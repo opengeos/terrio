@@ -761,6 +761,8 @@ impl Builder {
         let srs_id = if spatial { self.srs_id(&s, super::trusted_epsg(layer), super::output_wkt(layer)) } else { 0 };
         let type_name = declared.map_or("GEOMETRY".to_string(), |t| t.as_str().to_ascii_uppercase());
         let fields = layer.schema.fields();
+        // Column order: primary key is column 0, and for spatial tables `geom` is column 1.
+        // `stream::drop_geometry` relies on this layout when stripping a NULL geometry column.
         let mut col_names: Vec<String> = vec![self.fid_column.clone()];
         let mut kept = Vec::new();
         let mut json_columns = Vec::new();

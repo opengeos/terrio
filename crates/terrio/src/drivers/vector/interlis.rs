@@ -272,12 +272,21 @@ impl Features {
     /// The next features: at most `max`, and no more once they hold about `bytes`; none after the
     /// last.
     pub(crate) fn next_features(&mut self, max: usize, bytes: usize) -> Result<Vec<Feature>> {
-        let (mut out, mut held) = (Vec::new(), 0);
+        let (mut out, mut held) = (Vec::new(), 0usize);
+        let base = std::mem::size_of::<Feature>().saturating_add(self.fields.len().saturating_mul(std::mem::size_of::<FieldValue>()));
         while out.len() < max && self.fid < self.count && (out.is_empty() || held < bytes) {
             let row = read_row(&mut self.input)?;
-            held += row.1.iter().map(|v| v.1.len()).sum::<usize>();
             let feature = feature(self.fid, row, &self.fields);
-            held += feature.geometry.as_ref().map_or(0, crate::vector::coord_count) * std::mem::size_of::<Coord>();
+            let text: usize = feature
+                .attributes
+                .iter()
+                .map(|v| match v {
+                    FieldValue::Text(s) => s.len(),
+                    _ => 0,
+                })
+                .sum();
+            let coords = feature.geometry.as_ref().map_or(0, crate::vector::coord_count).saturating_mul(std::mem::size_of::<Coord>());
+            held = held.saturating_add(base).saturating_add(text).saturating_add(coords);
             out.push(feature);
             self.fid += 1;
         }
@@ -285,10 +294,13 @@ impl Features {
     }
 }
 
+/// The largest XTF object a streamed reading holds at once (256 MiB).
+const MAX_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Reads an XTF file once and returns its layers as streams.
 pub(crate) fn open_stream(path: &str) -> Result<Vec<LayerStream>> {
     let (reader, _) = open(path)?;
-    streams(scan(reader, Some(super::citygml::MAX_INPUT_BYTES as u64))?)
+    streams(scan(reader, Some(MAX_OBJECT_BYTES))?)
 }
 
 fn streams(collected: Vec<Collected>) -> Result<Vec<LayerStream>> {
@@ -422,6 +434,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>) -> Result<Vec<Collected>> 
     let mut layers: Vec<Collected> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     loop {
+        let before = reader.buffer_position();
         let event = reader.read_event_into(&mut buf).map_err(|e| invalid(format!("XML at byte {}: {e}", reader.buffer_position())))?;
         if depth == 0
             && let Event::Start(e) | Event::Empty(e) = &event
@@ -434,9 +447,20 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>) -> Result<Vec<Collected>> 
             }
             rooted = true;
         }
-        // shortcut: checked after each event, so one huge text is buffered before it is refused.
-        if !open.is_empty() && spool.is_some_and(|limit| reader.buffer_position() - object_at > limit) {
-            return Err(Error::ResourceLimit(format!("INTERLIS: an object exceeds {} bytes", spool.unwrap_or_default())));
+        // Checked after each event, so one huge token is buffered before it is refused.
+        if let Some(limit) = spool {
+            let start = if !open.is_empty() {
+                Some(object_at)
+            } else if in_data && depth == 3 && matches!(&event, Event::Start(_) | Event::Empty(_)) {
+                Some(before)
+            } else {
+                None
+            };
+            if let Some(start) = start
+                && reader.buffer_position().saturating_sub(start) > limit
+            {
+                return Err(Error::ResourceLimit(format!("INTERLIS: an object exceeds {limit} bytes")));
+            }
         }
         match &event {
             // The coding is UTF-8 (manual 3.3.3).
@@ -466,7 +490,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>) -> Result<Vec<Collected>> 
                 }
                 if in_data && depth >= 3 {
                     if open.is_empty() {
-                        object_at = reader.buffer_position();
+                        object_at = before;
                     }
                     open.push(xml::element(e, true)?);
                 }
@@ -850,9 +874,9 @@ mod tests {
 
     /// Reads whole and as a stream, which must give the same layers or the same error.
     fn parse(bytes: &[u8]) -> Result<Vec<Layer>> {
-        let whole = whole(bytes);
+        let whole_read = whole(bytes);
         let spooled = scan(bytes, Some(u64::MAX)).and_then(streams);
-        match (&whole, spooled) {
+        match (&whole_read, spooled) {
             (Ok(layers), Ok(spooled)) => {
                 assert_eq!(layers.len(), spooled.len());
                 for (layer, mut stream) in layers.iter().zip(spooled) {
@@ -880,14 +904,68 @@ mod tests {
             (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
             (a, b) => panic!("whole and streamed readings differ: {:?} / {:?}", a.is_ok(), b.is_ok()),
         }
-        whole
+        whole_read
     }
 
     #[test]
     fn xtf_stream_refuses_an_object_over_the_limit() {
-        let xtf = data(r#"<M.T.A TID="1"><N>0123456789</N></M.T.A>"#);
-        assert!(scan(xtf.as_bytes(), Some(1000)).is_ok());
-        assert!(matches!(scan(xtf.as_bytes(), Some(8)), Err(Error::ResourceLimit(_))));
+        let obj = r#"<M.T.A TID="1"><N>0123456789</N></M.T.A>"#;
+        let xtf = data(obj);
+        assert!(scan(xtf.as_bytes(), Some(obj.len() as u64)).is_ok());
+        assert!(matches!(scan(xtf.as_bytes(), Some(obj.len() as u64 - 1)), Err(Error::ResourceLimit(_))));
+
+        // Opening tags and self-closing objects count toward the limit too.
+        let wide_open = format!(r#"<M.T.A TID="{}"><N>x</N></M.T.A>"#, "a".repeat(64));
+        let open_only = format!(r#"<M.T.A TID="{}">"#, "a".repeat(64));
+        assert!(scan(data(&wide_open).as_bytes(), Some(wide_open.len() as u64)).is_ok());
+        assert!(matches!(scan(data(&wide_open).as_bytes(), Some(open_only.len() as u64 - 1)), Err(Error::ResourceLimit(_))));
+
+        let empty = format!(r#"<M.T.A TID="{}"/>"#, "a".repeat(64));
+        assert!(scan(data(&empty).as_bytes(), Some(empty.len() as u64)).is_ok());
+        assert!(matches!(scan(data(&empty).as_bytes(), Some(empty.len() as u64 - 1)), Err(Error::ResourceLimit(_))));
+    }
+
+    #[test]
+    fn xtf_stream_wide_schema_batch_splits_early() {
+        let mut wide = String::from(r#"<M.T.A TID="0">"#);
+        for i in 0..200 {
+            wide.push_str(&format!("<F{i}>x</F{i}>"));
+        }
+        wide.push_str("</M.T.A>");
+        for j in 1..=20 {
+            wide.push_str(&format!(r#"<M.T.A TID="{j}"/>"#));
+        }
+        let xtf = data(&wide);
+        let mut layer = streams(scan(xtf.as_bytes(), Some(MAX_OBJECT_BYTES)).unwrap()).unwrap().remove(0);
+        let field_count = layer.layer.schema.fields().len();
+        assert_eq!(field_count, 201);
+        let per_feature = std::mem::size_of::<Feature>() + field_count * std::mem::size_of::<FieldValue>();
+        // Budget fits about 3 dense feature vectors, well above all stored string bytes (~220 B).
+        let budget = per_feature * 3;
+        let mut batches = Vec::new();
+        loop {
+            let batch = layer.features.next_features(100, budget).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            batches.push(batch.len());
+        }
+        assert!(batches.len() > 1, "expected wide schema to split batches early, got {batches:?}");
+        assert!(batches.iter().all(|&n| n <= 3), "each batch should stop once budget is met, got {batches:?}");
+        assert_eq!(batches.iter().sum::<usize>(), 21);
+
+        // First-feature exception: a budget smaller than one feature still makes progress.
+        let mut again = layer.features.reopen();
+        let mut count = 0;
+        loop {
+            let batch = again.next_features(100, 1).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            assert_eq!(batch.len(), 1);
+            count += 1;
+        }
+        assert_eq!(count, 21);
     }
 
     const XTF: &str = r#"<?xml version="1.0" encoding="UTF-8"?>

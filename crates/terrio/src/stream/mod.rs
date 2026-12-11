@@ -681,24 +681,32 @@ fn starts_as_transfer(path: &str) -> bool {
 }
 
 /// Opens the layers of a local XTF file as streams: the file is read once, and each class is served
-/// from a temporary file.
+/// from a temporary file. Non-resource refusals fall back to GDAL when the `gdal` feature is
+/// enabled; resource refusals remain terminal.
 fn open_interlis(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     if !starts_as_transfer(path) {
         return open_layers_whole(path, options, batch);
     }
-    let streams = interlis::open_stream(path)?;
-    let names: Vec<&str> = streams.iter().map(|s| s.layer.name.as_str()).collect();
-    let selected = crate::dataset::layer_selection(&options.layers, &names, Some(path), false)?;
-    Ok(streams
-        .into_iter()
-        .zip(selected)
-        .filter(|(_, keep)| *keep)
-        .map(|(stream, _)| {
-            let layer = crate::dataset::fix_layer(stream.layer, path, VectorDriver::Interlis);
-            let source = InterlisSource { features: stream.features, batch, bytes: source_bytes(CHUNK_BYTES) };
-            FeatureReader::new(layer, Box::new(source)).with_range(options)
-        })
-        .collect())
+    let result = interlis::open_stream(path).and_then(|streams| {
+        let names: Vec<&str> = streams.iter().map(|s| s.layer.name.as_str()).collect();
+        let selected = crate::dataset::layer_selection(&options.layers, &names, Some(path), false)?;
+        Ok(streams
+            .into_iter()
+            .zip(selected)
+            .filter(|(_, keep)| *keep)
+            .map(|(stream, _)| {
+                let layer = crate::dataset::fix_layer(stream.layer, path, VectorDriver::Interlis);
+                let source = InterlisSource { features: stream.features, batch, bytes: source_bytes(CHUNK_BYTES) };
+                FeatureReader::new(layer, Box::new(source)).with_range(options)
+            })
+            .collect())
+    });
+    #[cfg(feature = "gdal")]
+    let result = crate::dataset::gdal_fallback(path, result, |p| {
+        let ds = crate::gdal_backend::open_vector(p, options)?;
+        Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect())
+    });
+    result
 }
 
 // GeoJSON
@@ -1991,11 +1999,12 @@ struct SpilledLayer {
 
 #[cfg(feature = "sqlite")]
 impl GpkgLayersSink {
-    /// `None` when a layer has an integer field named fid (which gives the rowids, to be checked
-    /// unique over all the features), or may or may not be spatial and has a column named geom:
-    /// such layers are written whole. A layer with neither a
-    /// geometry type nor a CRS is a spatial table only if some feature has a geometry, which
-    /// [`Self::finish`] knows. `fid` names the key column.
+    /// `None` when a layer has an integer field named `fid` (which gives the rowids, to be checked
+    /// unique over all the features), or when a layer whose spatiality is not yet known (neither a
+    /// geometry type nor a CRS) has a key column or field named `geom`, which would clash with the
+    /// geometry column if the layer turns out to be spatial. Such layers are written whole. A layer
+    /// with neither a geometry type nor a CRS is a spatial table only if some feature has a
+    /// geometry, which [`Self::finish`] decides. `fid` names the key column.
     pub(crate) fn create(path: &str, schemas: &[Layer], preserve: bool, fid: &str) -> Result<Option<Self>> {
         use wbvector::FieldType;
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
@@ -2103,7 +2112,7 @@ impl GpkgLayersSink {
                 rec.resize(u32::from_le_bytes(len) as usize, 0);
                 rows.read_exact(&mut rec)?;
                 if !cols.spatial {
-                    drop_geometry(&mut rec);
+                    drop_geometry(&mut rec)?;
                 }
                 table.push(rowid, &rec)?;
                 extent.add(rowid, bbox)?;
@@ -2133,21 +2142,31 @@ impl GpkgLayersSink {
 /// Takes the geometry out of an encoded row that has none: the second column, after the rowid's.
 /// Both are NULL, a serial type of 0 and no body.
 #[cfg(feature = "sqlite")]
-fn drop_geometry(rec: &mut Vec<u8>) {
+fn drop_geometry(rec: &mut Vec<u8>) -> Result<()> {
     use crate::drivers::vector::sqlite::{varint, varint_len};
     // The header starts with its own size, as a varint of 7 bits a byte.
-    let width = rec.iter().position(|b| b & 0x80 == 0).map_or(1, |i| i + 1);
+    let width = rec
+        .iter()
+        .position(|b| b & 0x80 == 0)
+        .map(|i| i + 1)
+        .ok_or_else(|| Error::InvalidData("GeoPackage: malformed spilled SQLite record header".into()))?;
+    if rec.len() < width + 2 {
+        return Err(Error::InvalidData("GeoPackage: spilled SQLite record is missing its geometry column".into()));
+    }
     let size = rec[..width].iter().fold(0usize, |n, b| (n << 7) | usize::from(b & 0x7f));
-    debug_assert_eq!(rec[width + 1], 0, "the geometry of a layer without geometries is NULL");
+    if size < width + 2 || size > rec.len() || rec[width + 1] != 0 {
+        return Err(Error::InvalidData("GeoPackage: expected a NULL geometry column in spilled record".into()));
+    }
     let types = size - width - 1;
-    let mut size = types + 1;
-    while varint_len(size as u64) + types != size {
-        size = varint_len(size as u64) + types;
+    let mut new_size = types + 1;
+    while varint_len(new_size as u64) + types != new_size {
+        new_size = varint_len(new_size as u64) + types;
     }
     let mut header = Vec::new();
-    varint(&mut header, size as u64);
+    varint(&mut header, new_size as u64);
     header.push(rec[width]);
     rec.splice(..width + 2, header);
+    Ok(())
 }
 
 /// Collects the features, written whole at the end.
