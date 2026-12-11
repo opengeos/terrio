@@ -292,9 +292,10 @@ def test_a_stored_init_file_is_never_opened(tmp_path, surface):
         assert not names_init_file("+proj=longlat +init  =epsg:4326")
 
 
-def test_wkt_proj4_extension_is_preserved():
+def test_wkt_proj4_extension_is_preserved(tmp_path):
     """A WKT definition containing an `EXTENSION["PROJ4", ...]` with an `init` parameter is
-    parsed as WKT, not as a PROJ string, so it keeps its CRS without warning.
+    parsed as WKT, not as a PROJ string, so it keeps its CRS without warning; a malformed WKT
+    prefix carrying trailing PROJ parameters is rejected by PROJ without opening a named pipe.
     """
     pytest.importorskip("pyproj")
     from terrio._crs import dataframe_crs, names_init_file
@@ -311,10 +312,25 @@ def test_wkt_proj4_extension_is_preserved():
     assert normalized is not None
     assert "6371000" in normalized
 
+    if hasattr(os, "mkfifo"):
+        pipe, log = tmp_path / "wkt_init", tmp_path / "wkt_opens.log"
+        os.mkfifo(pipe)
+        writer = subprocess.Popen(
+            [sys.executable, "-c", PIPE_WRITER, str(pipe), str(log), INIT_FILE]
+        )
+        try:
+            with pytest.warns(UserWarning, match="CRS definition cannot be parsed"):
+                assert dataframe_crs(f'GEOGCS["x"] +proj=longlat +init={pipe}:demo]') is None
+        finally:
+            writer.kill()
+            writer.wait()
+        assert not log.exists(), log.read_text()
+
 
 def test_quoted_proj_value_and_long_whitespace_are_handled():
     """Quoted non-`init` parameter values containing `+init=...` stay valid, quoted `init`
-    values naming a file are still rejected, and long whitespace runs scan in linear time.
+    values naming a file are still rejected, long whitespace runs scan in linear time, and
+    deeply nested JSON does not raise `RecursionError`.
     """
     import time
 
@@ -324,6 +340,7 @@ def test_quoted_proj_value_and_long_whitespace_are_handled():
     assert not names_init_file(quoted_title)
     assert names_init_file('+proj=longlat +init="/tmp/custom:demo"')
     assert names_init_file('+proj=longlat +init  =  "/tmp/custom:demo"')
+    assert not names_init_file('{"a":' + "[" * 5000)
 
     t0 = time.monotonic()
     assert not names_init_file("unknown" + " " * 40000 + "x")

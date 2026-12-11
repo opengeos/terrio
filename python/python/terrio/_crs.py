@@ -112,7 +112,7 @@ def names_init_file(definition: str) -> bool:
     if "{" in definition:
         try:
             params = json.loads(definition, strict=False)
-        except ValueError:
+        except (ValueError, RecursionError):
             params = None
         if isinstance(params, dict):
             if "proj" not in params and "init" not in params:
