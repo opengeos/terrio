@@ -171,6 +171,13 @@ fn open_once(remote: &Remote, offset: u64, length: Option<u64>, fetcher: std::sy
     let single = length.filter(|&len| len > 0 && len <= crate::http::SUBFILE_SINGLE_READ);
     let mut reader =
         RangeReader::open_subfile_with_first_read(remote, offset, length, options, crate::http::Redirects::for_reads(), None, single)?;
+    // Register keys immediately so `record_change` evicts the exact slice cache entry too.
+    if let Some(key) = reader.cache_key() {
+        fetcher.expect_key(key);
+    }
+    if let Some(key) = reader.slice_cache_key() {
+        fetcher.expect_evict_key(key);
+    }
     // First bytes of two versions (cached blocks of the older one, then fetched blocks of the
     // newer): the open is made again, from the newer version.
     if reader.changed() {
@@ -190,9 +197,6 @@ fn open_once(remote: &Remote, offset: u64, length: Option<u64>, fetcher: std::sy
     // band fetched with other settings than the reader's is not shared. They carry the file's
     // validator as the open saw it, and fail when the file changed since: a band of another
     // version is neither read under this header nor shared.
-    if let Some(key) = reader.cache_key() {
-        fetcher.expect_key(key);
-    }
     if let Some(validator) = reader.validator() {
         fetcher.expect_validator(validator);
     }

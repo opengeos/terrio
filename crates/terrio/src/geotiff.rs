@@ -960,8 +960,8 @@ impl FileCursor {
         }
         let avail = total - offset;
         let effective = match length {
-            Some(len) if len > 0 => len.min(avail),
-            _ => avail,
+            Some(len) => len.min(avail),
+            None => avail,
         };
         Ok(Self {
             file: std::sync::Arc::new(file),

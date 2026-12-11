@@ -724,6 +724,8 @@ fn cloud_aliases(href: &str) -> (bool, bool, bool) {
             provider = rest.strip_prefix('{').unwrap_or(rest);
         } else if let Some((_, target)) = provider.strip_prefix("/vsisubfile/").and_then(|r| r.split_once(',')) {
             provider = target;
+        } else if let Some(rest) = provider.strip_prefix("/vsicurl/") {
+            provider = rest;
         } else {
             break;
         }
@@ -3814,7 +3816,13 @@ mod tests {
         crate::config::with_options(
             &[("GDAL_HTTP_HEADERS", "X-Api-Key: test-key"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")],
             || {
-                for href in ["gs://private/a.tif", "/vsigs/private/a.tif", "/vsizip/{gs://private/a.zip}/a.tif"] {
+                for href in [
+                    "gs://private/a.tif",
+                    "/vsigs/private/a.tif",
+                    "/vsizip/{gs://private/a.zip}/a.tif",
+                    "/vsisubfile/0,gs://private/a.tif",
+                    "/vsisubfile/0,/vsicurl/gs://private/a.tif",
+                ] {
                     assert!(matches!(check_asset_access(doc, href), Err(Error::InvalidArgument(_))), "{href}");
                 }
                 assert!(check_asset_access(doc, "https://catalog.example/a.tif").is_ok());
@@ -3825,7 +3833,13 @@ mod tests {
             crate::config::with_options(
                 &[(key, value), ("AZURE_STORAGE_ACCOUNT", "testaccount"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")],
                 || {
-                    for href in ["az://private/a.tif", "/vsiaz/private/a.tif", "/vsizip/{az://private/a.zip}/a.tif"] {
+                    for href in [
+                        "az://private/a.tif",
+                        "/vsiaz/private/a.tif",
+                        "/vsizip/{az://private/a.zip}/a.tif",
+                        "/vsisubfile/0,az://private/a.tif",
+                        "/vsisubfile/0,/vsicurl/az://private/a.tif",
+                    ] {
                         assert!(matches!(check_asset_access(doc, href), Err(Error::InvalidArgument(_))), "{href}");
                         crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES")], || {
                             assert!(check_asset_access(doc, href).is_ok());

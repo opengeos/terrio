@@ -262,16 +262,35 @@ fn archive_end(s: &str, extensions: &[&str]) -> Option<(usize, usize)> {
 
 impl Node {
     fn parse(input: &str) -> Result<Node> {
+        Self::parse_with_depth(input, 0)
+    }
+
+    fn parse_with_depth(input: &str, depth: usize) -> Result<Node> {
         let original = input;
         let shown = listing::redact_url(input);
         if input.trim().is_empty() {
             return Err(Error::InvalidArgument("empty path".into()));
         }
-        if let Some(rest) = input.strip_prefix("/vsisubfile/") {
-            let (offset, length, target) = crate::vfs::parse_subfile_spec(rest)
-                .map_err(|reason| Error::InvalidArgument(format!("'{shown}' is not a valid /vsisubfile/ location: {reason}")))?;
-            let source = Node::parse(target)?;
-            return Ok(Node::Subfile { source: Box::new(source), offset, length });
+        if input.starts_with("/vsisubfile/") {
+            let mut layers = Vec::new();
+            let mut cur = input;
+            while let Some(rest) = cur.strip_prefix("/vsisubfile/") {
+                if depth + layers.len() >= crate::vfs::MAX_SUBFILE_DEPTH {
+                    return Err(Error::InvalidArgument(format!(
+                        "'{shown}' is not a valid /vsisubfile/ location: nesting depth exceeds maximum ({})",
+                        crate::vfs::MAX_SUBFILE_DEPTH
+                    )));
+                }
+                let (offset, length, target) = crate::vfs::parse_subfile_spec(rest)
+                    .map_err(|reason| Error::InvalidArgument(format!("'{shown}' is not a valid /vsisubfile/ location: {reason}")))?;
+                layers.push((offset, length));
+                cur = target;
+            }
+            let mut node = Node::parse_with_depth(cur, depth + layers.len())?;
+            for (offset, length) in layers.into_iter().rev() {
+                node = Node::Subfile { source: Box::new(node), offset, length };
+            }
+            return Ok(node);
         }
         for (prefix, exts) in [("/vsizip/", ZIP_EXTENSIONS), ("/vsitar/", TAR_EXTENSIONS)] {
             let Some(rest) = input.strip_prefix(prefix) else { continue };
@@ -298,7 +317,7 @@ impl Node {
                 (_, ".tar") => ArchiveKind::Tar,
                 _ => ArchiveKind::TarGz,
             };
-            let archive = Node::parse(archive_path)?;
+            let archive = Node::parse_with_depth(archive_path, depth)?;
             let inner = inner.to_string();
             return Ok(Node::Archive { archive: Box::new(archive), kind, inner });
         }
@@ -340,7 +359,7 @@ impl Node {
                 Node::Url { base: base.trim_end_matches('/').to_string(), query: query.to_string() }
             }
             crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. } => {
-                unreachable!("parse_unarchived returns no archive or subfile here")
+                return Err(Error::InvalidArgument(format!("'{shown}': invalid virtual prefix order")));
             }
         })
     }
@@ -594,11 +613,11 @@ fn stat_node(node: &Node) -> Result<Option<Stat>> {
                     }
                     let avail = total - offset;
                     Some(match length {
-                        Some(len) if len > 0 => len.min(avail),
-                        _ => avail,
+                        Some(len) => len.min(avail),
+                        None => avail,
                     })
                 }
-                None => length,
+                None => None,
             };
             Ok(Some(Stat { dir: false, size, modified: inner.modified, permissions: None, etag: None }))
         }
@@ -1427,8 +1446,8 @@ fn read_subfile(node: &Node, out: &mut dyn Sink) -> Result<u64> {
             }
             let avail = total - offset;
             let len = match length {
-                Some(l) if l > 0 => l.min(avail),
-                _ => avail,
+                Some(l) => l.min(avail),
+                None => avail,
             };
             let slice = &bytes.as_ref()[offset as usize..(offset + len) as usize];
             out.expect(len)?;
@@ -1504,13 +1523,13 @@ fn read_subfile(node: &Node, out: &mut dyn Sink) -> Result<u64> {
                     }
                     let avail = total - self.offset;
                     let want = match self.length {
-                        Some(l) if l > 0 => l.min(avail),
-                        _ => avail,
+                        Some(l) => l.min(avail),
+                        None => avail,
                     };
                     self.out.expect(want)
                 }
             }
-            let mut slice_sink = SliceSink { out, offset, length: length.filter(|&l| l > 0), seen: 0, written: 0, stopped: false };
+            let mut slice_sink = SliceSink { out, offset, length, seen: 0, written: 0, stopped: false };
             let result = read_member(archive, *kind, inner, &mut slice_sink);
             if !slice_sink.stopped {
                 result?;

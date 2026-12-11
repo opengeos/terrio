@@ -29,6 +29,9 @@ fn raw(node: &Node) -> String {
 pub(crate) fn name(path: &str) -> Result<String> {
     Ok(Node::parse(path)?.file_name())
 }
+pub(crate) fn is_subfile(path: &str) -> Result<bool> {
+    Ok(matches!(Node::parse(path)?, Node::Subfile { .. }))
+}
 pub(crate) fn sibling(path: &str, name: &str) -> Result<String> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err(Error::InvalidArgument("dataset component must be a single file name".into()));
@@ -380,17 +383,20 @@ pub(crate) fn check_write(path: &str) -> Result<()> {
     }
     Ok(())
 }
+fn check_regular_tree(node: &Node) -> Result<()> {
+    check_regular_source(node)?;
+    match node {
+        Node::Archive { archive, .. } => check_regular_tree(archive)?,
+        Node::Subfile { source, .. } => check_regular_tree(source)?,
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Read only the identifying prefix, preserving range requests for cloud sources.
 pub(crate) fn prefix(path: &str, size: usize) -> Result<Vec<u8>> {
     let node = Node::parse(path)?;
-    fn regular(node: &Node) -> Result<()> {
-        check_regular_source(node)?;
-        if let Node::Archive { archive, .. } = node {
-            regular(archive)?;
-        }
-        Ok(())
-    }
-    regular(&node)?;
+    check_regular_tree(&node)?;
     match node {
         Node::Local(p) => {
             let mut bytes = Vec::new();
@@ -555,10 +561,38 @@ impl std::io::Seek for MemberReader {
     }
 }
 
+/// A bounded `Read + Seek` window `[base, base + len)` over another `Read + Seek` reader, used
+/// for `/vsisubfile/` slices over archive members without buffering the slice in memory.
+struct SubfileSlice<R> {
+    inner: R,
+    base: u64,
+    len: u64,
+    pos: u64,
+}
+impl<R: Read + std::io::Seek> Read for SubfileSlice<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() || self.pos >= self.len {
+            return Ok(0);
+        }
+        let max = (self.len - self.pos).min(out.len() as u64) as usize;
+        self.inner.seek(std::io::SeekFrom::Start(self.base + self.pos))?;
+        let n = self.inner.read(&mut out[..max])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+impl<R> std::io::Seek for SubfileSlice<R> {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.pos = crate::sparse::seek_position(self.pos, self.len, from)?;
+        Ok(self.pos)
+    }
+}
+
 /// Read a file through its native, memory, HTTP/object-store or archive reader.
 /// Consumers choose the metadata ranges they need rather than materializing it.
 pub(crate) fn with_seekable<T>(path: &str, operation: impl FnOnce(&mut dyn ReadSeek) -> Result<T>) -> Result<T> {
     let node = Node::parse(path)?;
+    check_regular_tree(&node)?;
     match node {
         Node::Local(p) => operation(&mut std::io::BufReader::new(std::fs::File::open(p)?)),
         Node::Mem(k) => operation(&mut std::io::Cursor::new(crate::memfs::read_shared(Path::new(&k))?)),
@@ -577,8 +611,8 @@ pub(crate) fn with_seekable<T>(path: &str, operation: impl FnOnce(&mut dyn ReadS
                     }
                     let avail = total - offset;
                     let len = match length {
-                        Some(l) if l > 0 => l.min(avail),
-                        _ => avail,
+                        Some(l) => l.min(avail),
+                        None => avail,
                     };
                     let slice = bytes.as_ref()[offset as usize..(offset + len) as usize].to_vec();
                     operation(&mut std::io::Cursor::new(slice))
@@ -596,9 +630,20 @@ pub(crate) fn with_seekable<T>(path: &str, operation: impl FnOnce(&mut dyn ReadS
                 #[cfg(not(remote))]
                 Node::Url { .. } | Node::S3 { .. } => Err(Error::Unsupported(remote_disabled_message())),
                 Node::Archive { .. } => {
-                    let mut out = Memory::default();
-                    read_subfile(&node, &mut out)?;
-                    operation(&mut std::io::Cursor::new(out.0))
+                    let member = MemberReader::open(base.clone())?;
+                    if offset > member.len {
+                        return Err(Error::InvalidArgument(format!(
+                            "subfile offset {offset} is past the end of the archive member ({} bytes)",
+                            member.len
+                        )));
+                    }
+                    let avail = member.len - offset;
+                    let len = match length {
+                        Some(l) => l.min(avail),
+                        None => avail,
+                    };
+                    let mut slice = SubfileSlice { inner: member, base: offset, len, pos: 0 };
+                    operation(&mut slice)
                 }
                 Node::Subfile { .. } => unreachable!("flatten_subfile unwraps nested subfiles"),
             }

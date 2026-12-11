@@ -1192,11 +1192,20 @@ impl Client {
     /// whose body is streamed, not held: a 206 must carry exactly that range. A server that
     /// ignores the range is refused unless the range is the whole file from its start and the
     /// body is that long. Returns the bytes written.
-    fn stream_range(&mut self, first: u64, last: u64, out: &mut dyn io::Write) -> Result<u64> {
+    fn stream_range(&mut self, first: u64, last: u64, expected_validator: Option<&str>, out: &mut dyn io::Write) -> Result<u64> {
         let range = format!("bytes={first}-{last}");
         let want = last - first + 1;
-        let response = self.send_range(Some(range))?;
+        let prev_validator = std::mem::replace(&mut self.expected_validator, expected_validator.map(str::to_owned));
+        let sent = self.send_range(Some(range));
+        self.expected_validator = prev_validator;
+        let response = sent?;
         let status = response.status().as_u16();
+        let validator = validator_of(response.headers());
+        if origin(&self.response_url) == origin(&self.url) && shows_change(expected_validator, status, validator.as_deref()) {
+            record_fetch(&self.url, &self.stats_name(), 0);
+            self.changed = true;
+            return Err(file_changed(&self.url));
+        }
         let has_content_range = response.headers().get("content-range").is_some();
         if status != 206 && !(status == 200 && first == 0 && !has_content_range) {
             record_fetch(&self.url, &self.stats_name(), 0);
@@ -1636,6 +1645,9 @@ pub(crate) struct ObjectFetcher {
     /// The process-wide cache's key of the file whose requests must carry the same settings
     /// ([`ObjectFetcher::expect_key`]), and whether a fetch's did not.
     expected_key: std::sync::OnceLock<String>,
+    /// The actual key stored in the process-wide cache (differs from `expected_key` for
+    /// `/vsisubfile/` slices), evicted alongside `expected_key` on change.
+    evict_key: std::sync::OnceLock<String>,
     other_key: AtomicBool,
     /// The validator of the file's open ([`ObjectFetcher::expect_validator`]), and whether a
     /// response showed another.
@@ -1655,6 +1667,7 @@ impl ObjectFetcher {
             region: Mutex::new(None),
             crossed_origin: AtomicBool::new(false),
             expected_key: std::sync::OnceLock::new(),
+            evict_key: std::sync::OnceLock::new(),
             other_key: AtomicBool::new(false),
             expected_validator: std::sync::OnceLock::new(),
             changed: AtomicBool::new(false),
@@ -1700,6 +1713,9 @@ impl ObjectFetcher {
         if let Some(key) = self.expected_key.get() {
             file_cache().forget(key);
         }
+        if let Some(key) = self.evict_key.get() {
+            file_cache().forget(key);
+        }
         file_changed(url)
     }
 
@@ -1708,6 +1724,14 @@ impl ObjectFetcher {
     #[cfg(feature = "grib")]
     pub(crate) fn expect_key(&self, key: String) {
         let _ = self.expected_key.set(key);
+    }
+
+    /// Sets the exact process-wide cache key to evict on [`ObjectFetcher::record_change`] (for
+    /// `/vsisubfile/` slices whose cache key includes the byte range suffix); a key set already is
+    /// kept.
+    #[cfg(feature = "grib")]
+    pub(crate) fn expect_evict_key(&self, key: String) {
+        let _ = self.evict_key.set(key);
     }
 
     /// Fetches an object, or part of it. `None` when the object does not exist (status 404, or
@@ -2930,7 +2954,8 @@ impl RangeReader {
     }
 
     /// Opens a `/vsisubfile/` byte range of a remote object, requesting only bytes within
-    /// `[offset, offset + length)` (or `[offset, EOF)` when `length` is `None` or `Some(0)`).
+    /// `[offset, offset + length)` (or `[offset, EOF)` when `length` is `None`; `Some(0)` is an
+    /// empty slice).
     pub fn open_subfile(remote: &Remote, offset: u64, length: Option<u64>, options: HttpOptions) -> Result<Self> {
         Self::open_subfile_with_first_read(remote, offset, length, options, Redirects::for_reads(), None, None)
     }
@@ -2954,7 +2979,7 @@ impl RangeReader {
     ) -> Result<Self> {
         // Before any byte is read (see `RangeReader::sharing_key`).
         let generation = CACHE_GENERATION.load(Ordering::Relaxed);
-        let limit = length.filter(|&len| len > 0);
+        let limit = length;
         let is_subfile = offset > 0 || limit.is_some();
         let block_size = options.block_size.max(1);
         let max_blocks = (options.cache_size / block_size).max(16) as usize;
@@ -3037,7 +3062,9 @@ impl RangeReader {
                     if data.len() as u64 > shared.len {
                         data.truncate(shared.len as usize);
                     }
-                    if data.len() as u64 >= shared.len.min(block_size) {
+                    if shared.len == 0 {
+                        shared.store_whole(Arc::from(&[][..]));
+                    } else if data.len() as u64 >= shared.len.min(block_size) {
                         shared.store(0, data, true);
                     } else {
                         shared.store_prefix(data.into());
@@ -3141,6 +3168,13 @@ impl RangeReader {
     #[cfg(feature = "grib")]
     pub(crate) fn cache_key(&self) -> Option<String> {
         self.lock().ok().map(|s| s.client.cache_key())
+    }
+
+    /// The exact key under which this reader's bytes are stored in the process-wide cache
+    /// (including any `/vsisubfile/` byte-range suffix), for [`ObjectFetcher::expect_evict_key`].
+    #[cfg(feature = "grib")]
+    pub(crate) fn slice_cache_key(&self) -> Option<String> {
+        self.lock().ok().map(|s| s.key.clone())
     }
 
     /// Whether this reader may share what it decodes with the other readers of its file: not once
@@ -3910,6 +3944,9 @@ impl Shared {
     /// rest in one request (see [`Client::stream_range`]).
     fn copy_from(&mut self, from: u64, out: &mut dyn io::Write) -> Result<()> {
         self.client.check_cached_consent()?;
+        if self.changed {
+            return Err(file_changed(&self.client.url));
+        }
         if let Some(whole) = &self.whole {
             out.write_all(whole.get(from as usize..).unwrap_or_default())?;
             return Ok(());
@@ -3933,8 +3970,14 @@ impl Shared {
             at += (block.len() - off) as u64;
         }
         if at < self.len {
-            self.client.stream_range(self.base_offset + at, self.base_offset + self.len - 1, out)?;
+            let expected = self.validator.clone();
+            let res = self.client.stream_range(self.base_offset + at, self.base_offset + self.len - 1, expected.as_deref(), out);
             self.observe_source();
+            if self.client.changed {
+                self.changed = true;
+                file_cache().forget(&self.key);
+            }
+            res?;
         }
         Ok(())
     }
@@ -8369,5 +8412,114 @@ pub(crate) mod tests {
         );
         assert_eq!(resolve_redirect("https://origin.example", "next"), "https://origin.example/next");
         assert_eq!(resolve_redirect("https://origin.example/a/b", "https://cdn.example/c"), "https://cdn.example/c");
+    }
+
+    #[test]
+    fn subfile_zero_length_reads_empty_and_copy_checks_validator_change() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        clear_cache();
+        let body_v1 = vec![b'A'; 128 * 1024];
+        let body_v2 = vec![b'B'; 128 * 1024];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    continue;
+                }
+                let mut range_hdr = None;
+                let mut if_range_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("range") {
+                            range_hdr = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("if-range") {
+                            if_range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let is_empty_test = req_line.contains("/empty.bin");
+                let (data, etag) = if !is_empty_test && n >= 2 { (&body_v2, "\"v2\"") } else { (&body_v1, "\"v1\"") };
+                if let Some(ref ir) = if_range_hdr
+                    && ir != etag
+                {
+                    let hdr = format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(data);
+                    continue;
+                }
+                if let Some(r) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_string))
+                    && let Some((a, b)) = r.split_once('-')
+                {
+                    let start: usize = a.parse().unwrap();
+                    let end: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                }
+                if n >= 3 {
+                    break;
+                }
+            }
+        });
+
+        // 1. `Some(0)` subfile length yields an empty reader, never reading past `offset`.
+        let empty_remote = Remote::Url(format!("http://{addr}/empty.bin"));
+        let mut r0 = RangeReader::open_subfile(&empty_remote, 10, Some(0), HttpOptions::default()).unwrap();
+        assert_eq!(r0.len(), 0);
+        let mut buf = Vec::new();
+        r0.read_to_end(&mut buf).unwrap();
+        assert!(buf.is_empty());
+
+        // 2. `copy_to` / `stream_range` detects ETag change via `If-Range` and fails instead of mixing versions.
+        let changing_remote = Remote::Url(format!("http://{addr}/changing.bin"));
+        let opts = HttpOptions { block_size: 16 * 1024, ..HttpOptions::default() };
+        let r = RangeReader::open_subfile_with_first_read(
+            &changing_remote,
+            0,
+            Some(96 * 1024),
+            opts,
+            Redirects::for_reads(),
+            None,
+            Some(16 * 1024),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let err = r.copy_to(&mut out).unwrap_err();
+        assert!(err.to_string().contains("changed"), "expected file_changed error, got: {err}");
+        // Next open fetches fresh v2 bytes because the stale slice cache entry was evicted.
+        let opts2 = HttpOptions { block_size: 16 * 1024, ..HttpOptions::default() };
+        let mut r2 = RangeReader::open_subfile_with_first_read(
+            &changing_remote,
+            0,
+            Some(16 * 1024),
+            opts2,
+            Redirects::for_reads(),
+            None,
+            Some(16 * 1024),
+        )
+        .unwrap();
+        let mut fresh = Vec::new();
+        r2.read_to_end(&mut fresh).unwrap();
+        assert_eq!(fresh, vec![b'B'; 16 * 1024]);
+        let _ = server.join();
     }
 }

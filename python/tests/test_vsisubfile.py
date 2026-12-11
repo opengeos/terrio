@@ -438,3 +438,65 @@ def test_grib2_memoryfile_and_bytesio_without_extension():
             assert ds.read(1)[0, 0] == 77.0
         with rio.MemoryFile(payload) as mem, mem.open(driver="GRIB") as ds:
             assert ds.read(1)[0, 0] == 77.0
+
+
+def test_tiff_with_grib_marker_in_header_stays_tiff(tmp_path):
+    """Do not misclassify a TIFF whose metadata embeds `GRIB...\\x02` within the first 1,024 bytes.
+
+    Args:
+        tmp_path: Temporary directory for creating the synthetic GeoTIFF.
+    """
+    tif_path = tmp_path / "tagged.tif"
+    arr = np.arange(16, dtype=np.uint8).reshape(4, 4)
+    with rio.open(
+        str(tif_path),
+        "w",
+        driver="GTiff",
+        width=4,
+        height=4,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=rio.Affine(1, 0, 0, 0, -1, 4),
+    ) as dst:
+        dst.update_tags(DESCRIPTION="GRIB000\x02marker")
+        dst.write(arr, 1)
+    tif_bytes = tif_path.read_bytes()
+    assert b"GRIB000\x02" in tif_bytes[:1024]
+
+    with rio.open(io.BytesIO(tif_bytes)) as ds:
+        assert ds.driver == "GTiff"
+        np.testing.assert_array_equal(ds.read(1), arr)
+    with rio.MemoryFile(tif_bytes) as mem, mem.open() as ds:
+        assert ds.driver == "GTiff"
+        np.testing.assert_array_equal(ds.read(1), arr)
+
+
+def test_vsisubfile_local_overwrite_protection_preserves_data(tmp_path):
+    """Overwriting a local container from a `/vsisubfile/` slice of it must not corrupt output.
+
+    Args:
+        tmp_path: Temporary directory for the embedded GeoTIFF container.
+    """
+    inner = tmp_path / "inner.tif"
+    arr = np.arange(64 * 64, dtype=np.float32).reshape(64, 64)
+    with rio.open(
+        str(inner),
+        "w",
+        driver="GTiff",
+        width=64,
+        height=64,
+        count=1,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=rio.Affine(1, 0, 0, 0, -1, 64),
+    ) as dst:
+        dst.write(arr, 1)
+    tif_bytes = inner.read_bytes()
+    container = tmp_path / "container.bin"
+    container.write_bytes(b"P" * 4096 + tif_bytes + b"S" * 4096)
+
+    sub = f"/vsisubfile/4096_{len(tif_bytes)},{container}"
+    terrio.convert(sub, str(container), format="GTiff")
+    with rio.open(str(container)) as ds:
+        np.testing.assert_array_equal(ds.read(1), arr)

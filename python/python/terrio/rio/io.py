@@ -4175,6 +4175,8 @@ def _extension_from_signature(data: bytes) -> str:
         return ".webp"
     if data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n") or data.startswith(b"\xff\x4f\xff\x51"):
         return ".jp2"
+    if data.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")):
+        return ".tif"
     if data.startswith(b"GRIB"):
         return ".grib2"
     head = data[:1024]

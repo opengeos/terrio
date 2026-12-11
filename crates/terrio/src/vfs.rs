@@ -111,13 +111,39 @@ fn invalid_azure_location(name: &str) -> Option<String> {
     name.starts_with("azure+").then(|| format!("'{}...' is not a dataset name: `azure+` marks terrio's own URLs", &name[..6]))
 }
 
+/// Maximum nesting depth for `/vsisubfile/` layers, preventing stack overflow on adversarial
+/// deeply nested paths.
+pub(crate) const MAX_SUBFILE_DEPTH: usize = 16;
+
 /// Why a name that looks like a `/vsisubfile/` location is not one, for names [`Location::parse`]
 /// leaves local so callers report an invalid argument instead of a missing file.
 fn invalid_subfile_location(name: &str) -> Option<String> {
-    let rest = name.strip_prefix("/vsisubfile/")?;
-    let Err(reason) = parse_subfile_spec(rest) else { return None };
-    let shown = crate::vsi::redact_diagnostic_location(name);
-    Some(format!("'{shown}' is not a valid /vsisubfile/ location: {reason}"))
+    let mut cur = name;
+    let mut depth = 0usize;
+    loop {
+        if let Some(rest) = cur.strip_prefix("/vsisubfile/") {
+            depth += 1;
+            if depth > MAX_SUBFILE_DEPTH {
+                let shown = crate::vsi::redact_diagnostic_location(name);
+                return Some(format!(
+                    "'{shown}' is not a valid /vsisubfile/ location: nesting depth exceeds maximum ({MAX_SUBFILE_DEPTH})"
+                ));
+            }
+            match parse_subfile_spec(rest) {
+                Ok((_, _, target)) => cur = target,
+                Err(reason) => {
+                    let shown = crate::vsi::redact_diagnostic_location(name);
+                    return Some(format!("'{shown}' is not a valid /vsisubfile/ location: {reason}"));
+                }
+            }
+        } else if depth > 0
+            && let Some(rest) = cur.strip_prefix("/vsicurl/")
+        {
+            cur = rest;
+        } else {
+            return None;
+        }
+    }
 }
 
 /// Checks that a local path is not a malformed `/vsiaz/`, `az://`, `azure+`, or `/vsisubfile/`
@@ -142,9 +168,9 @@ pub(crate) fn parse_subfile_spec(rest: &str) -> std::result::Result<(u64, Option
     }
     let parse_u64 = |s: &str, label: &str| -> std::result::Result<u64, String> {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid {label} '{s}'"));
+            return Err(format!("{label} must contain only decimal digits"));
         }
-        s.parse::<u64>().map_err(|_| format!("{label} '{s}' overflows u64"))
+        s.parse::<u64>().map_err(|_| format!("{label} overflows u64"))
     };
     if let Some((off_s, len_s)) = range_spec.split_once('_') {
         let offset = parse_u64(off_s, "offset")?;
@@ -159,16 +185,39 @@ pub(crate) fn parse_subfile_spec(rest: &str) -> std::result::Result<(u64, Option
     }
 }
 
-/// Parses the target inside `/vsisubfile/<spec>,<target>`: explicit `/vsizip/` archives are
-/// parsed as archives, while everything else stays unarchived so a byte slice of a `.zip` file
-/// addresses the raw bytes of the archive rather than extracting its main dataset.
-fn parse_subfile_target(target: &str) -> Location {
-    if target.starts_with("/vsizip/") { Location::parse(target) } else { Location::parse_unarchived(target) }
+/// Parses one or more nested `/vsisubfile/<spec>,<target>` layers iteratively, enforcing
+/// [`MAX_SUBFILE_DEPTH`]. Explicit `/vsizip/` targets are parsed as archives, while everything
+/// else stays unarchived so a byte slice of a `.zip` file addresses the raw bytes of the archive
+/// rather than extracting its main dataset.
+fn parse_subfile_layers(input: &str, depth: usize) -> Location {
+    let mut layers = Vec::new();
+    let mut cur = input;
+    while let Some(rest) = cur.strip_prefix("/vsisubfile/") {
+        if depth + layers.len() >= MAX_SUBFILE_DEPTH {
+            return Location::Local(PathBuf::from(input));
+        }
+        let Ok((offset, length, target)) = parse_subfile_spec(rest) else {
+            return Location::Local(PathBuf::from(input));
+        };
+        layers.push((offset, length));
+        cur = target;
+    }
+    let next_depth = depth + layers.len();
+    let mut loc = if cur.starts_with("/vsizip/") {
+        Location::parse_with_depth(cur, next_depth)
+    } else {
+        Location::parse_unarchived_with_depth(cur, next_depth)
+    };
+    for (offset, length) in layers.into_iter().rev() {
+        loc = Location::Subfile { source: Box::new(loc), offset, length };
+    }
+    loc
 }
 
 /// Composes nested `(offset, length)` subfile layers from outermost to innermost into a single
 /// `(offset, length)` pair, validating bounds against outer explicit lengths and rejecting `u64`
-/// overflow. Shared by [`Location::flatten_subfile`] and [`crate::vsi`].
+/// overflow. Preserves `Some(0)` as an empty range rather than "to EOF". Shared by
+/// [`Location::flatten_subfile`] and [`crate::vsi`].
 pub(crate) fn compose_subfile_ranges(layers: &[(u64, Option<u64>)]) -> Result<(u64, Option<u64>)> {
     let mut acc_offset = 0u64;
     let mut acc_len: Option<u64> = None;
@@ -181,11 +230,11 @@ pub(crate) fn compose_subfile_ranges(layers: &[(u64, Option<u64>)]) -> Result<(u
             }
             let avail = outer_len - offset;
             acc_len = Some(match length {
-                Some(len) if len > 0 => len.min(avail),
-                _ => avail,
+                Some(len) => len.min(avail),
+                None => avail,
             });
         } else {
-            acc_len = length.filter(|&len| len > 0);
+            acc_len = length;
         }
         acc_offset = acc_offset.checked_add(offset).ok_or_else(|| Error::InvalidArgument("nested subfile offset overflows u64".into()))?;
         if let Some(len) = acc_len
@@ -269,18 +318,19 @@ pub enum Location {
 impl Location {
     /// Parses a dataset location.
     pub fn parse(input: &str) -> Self {
-        if let Some(rest) = input.strip_prefix("/vsisubfile/") {
-            return match parse_subfile_spec(rest) {
-                Ok((offset, length, target)) => Location::Subfile { source: Box::new(parse_subfile_target(target)), offset, length },
-                Err(_) => Location::Local(PathBuf::from(input)),
-            };
+        Self::parse_with_depth(input, 0)
+    }
+
+    fn parse_with_depth(input: &str, depth: usize) -> Self {
+        if input.starts_with("/vsisubfile/") {
+            return parse_subfile_layers(input, depth);
         }
         if let Some(rest) = input.strip_prefix("/vsizip/") {
             // GDAL's `/vsizip/{archive}/member`: the braces delimit the archive, whatever its name.
             if let Some((archive, inner)) = rest.strip_prefix('{').and_then(|r| r.split_once('}')) {
                 let inner = inner.trim_start_matches('/');
                 return Location::Zip {
-                    archive: Box::new(Location::parse_unarchived(archive)),
+                    archive: Box::new(Location::parse_unarchived_with_depth(archive, depth)),
                     inner: (!inner.is_empty()).then(|| inner.to_string()),
                 };
             }
@@ -289,32 +339,32 @@ impl Location {
                 Some(end) => {
                     let inner = rest[end..].trim_start_matches('/');
                     Location::Zip {
-                        archive: Box::new(Location::parse_unarchived(&rest[..end])),
+                        archive: Box::new(Location::parse_unarchived_with_depth(&rest[..end], depth)),
                         inner: (!inner.is_empty()).then(|| inner.to_string()),
                     }
                 }
-                None => Location::Zip { archive: Box::new(Location::parse_unarchived(&rest)), inner: None },
+                None => Location::Zip { archive: Box::new(Location::parse_unarchived_with_depth(&rest, depth)), inner: None },
             };
         }
         if let Some(rest) = input.strip_prefix("/vsicurl/") {
-            return Location::parse(rest);
+            return Location::parse_with_depth(rest, depth);
         }
         if let Some(rest) = input.strip_prefix("/vsis3/") {
-            return Location::parse(&format!("s3://{rest}"));
+            return Location::parse_with_depth(&format!("s3://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("/vsigs/") {
-            return Location::parse(&format!("gs://{rest}"));
+            return Location::parse_with_depth(&format!("gs://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("/vsiaz/") {
-            return Location::parse(&format!("az://{rest}"));
+            return Location::parse_with_depth(&format!("az://{rest}"), depth);
         }
         if let Some((archive, inner)) = input.split_once(".zip!") {
             return Location::Zip {
-                archive: Box::new(Location::parse_unarchived(&format!("{archive}.zip"))),
+                archive: Box::new(Location::parse_unarchived_with_depth(&format!("{archive}.zip"), depth)),
                 inner: Some(inner.trim_start_matches('/').to_string()),
             };
         }
-        let base = Location::parse_unarchived(input);
+        let base = Location::parse_unarchived_with_depth(input, depth);
         if extension_of(&base.file_name()).as_deref() == Some("zip") {
             return Location::Zip { archive: Box::new(base), inner: None };
         }
@@ -323,23 +373,24 @@ impl Location {
 
     /// Parses a location that is not looked into even when it is an archive.
     pub(crate) fn parse_unarchived(input: &str) -> Self {
-        if let Some(rest) = input.strip_prefix("/vsisubfile/") {
-            return match parse_subfile_spec(rest) {
-                Ok((offset, length, target)) => Location::Subfile { source: Box::new(parse_subfile_target(target)), offset, length },
-                Err(_) => Location::Local(PathBuf::from(input)),
-            };
+        Self::parse_unarchived_with_depth(input, 0)
+    }
+
+    fn parse_unarchived_with_depth(input: &str, depth: usize) -> Self {
+        if input.starts_with("/vsisubfile/") {
+            return parse_subfile_layers(input, depth);
         }
         if let Some(rest) = input.strip_prefix("/vsicurl/") {
-            return Location::parse_unarchived(rest);
+            return Location::parse_unarchived_with_depth(rest, depth);
         }
         if let Some(rest) = input.strip_prefix("/vsis3/") {
-            return Location::parse_unarchived(&format!("s3://{rest}"));
+            return Location::parse_unarchived_with_depth(&format!("s3://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("/vsigs/") {
-            return Location::parse_unarchived(&format!("gs://{rest}"));
+            return Location::parse_unarchived_with_depth(&format!("gs://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("/vsiaz/") {
-            return Location::parse_unarchived(&format!("az://{rest}"));
+            return Location::parse_unarchived_with_depth(&format!("az://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("s3://") {
             let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
@@ -1307,8 +1358,8 @@ fn bounded_subfile_len(total: u64, offset: u64, length: Option<u64>) -> Result<u
     }
     let avail = total - offset;
     Ok(match length {
-        Some(len) if len > 0 => len.min(avail),
-        _ => avail,
+        Some(len) => len.min(avail),
+        None => avail,
     })
 }
 
@@ -2505,8 +2556,18 @@ mod tests {
         assert_eq!((base, off, len), (&Location::Local("a.bin".into()), 7, Some(8)));
         let clamped = Location::parse("/vsisubfile/2_8,/vsisubfile/5_6,a.bin");
         assert_eq!(clamped.flatten_subfile().unwrap(), (&Location::Local("a.bin".into()), 7, Some(4)));
+        // Exact boundary nesting produces an empty range `Some(0)`, never "to EOF" (`None`).
+        let empty = Location::parse("/vsisubfile/4_2,/vsisubfile/2_4,a.bin");
+        assert_eq!(empty.flatten_subfile().unwrap(), (&Location::Local("a.bin".into()), 6, Some(0)));
         let oob = Location::parse("/vsisubfile/10_4,/vsisubfile/5_6,a.bin");
         assert!(matches!(oob.flatten_subfile(), Err(Error::InvalidArgument(_))));
+        // Excessive nesting depth is rejected iteratively without stack overflow.
+        let deep = format!("{}a.bin", "/vsisubfile/0,".repeat(100));
+        let deep_loc = Location::parse(&deep);
+        assert!(matches!(deep_loc, Location::Local(_)));
+        let err = resolve(&deep).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+        assert!(err.to_string().contains("nesting depth"), "{err}");
     }
 
     #[test]
@@ -2522,12 +2583,27 @@ mod tests {
             "/vsisubfile/18446744073709551615_1,a.bin",
             "/vsisubfile/99999999999999999999999_1,a.bin",
             "/vsisubfile/bad,/vsicurl/https://user:SECRET_PASS@example.test/f.grib2?token=SECRET_TOK",
+            "/vsisubfile/https://user:SECRET_PASS@example.test/a?sig=SECRET_TOK,foo.tif",
         ] {
             let err = resolve(bad).unwrap_err();
             assert!(matches!(err, Error::InvalidArgument(_)), "{bad}: {err:?}");
             let msg = err.to_string();
             assert!(!msg.contains("SECRET_PASS") && !msg.contains("SECRET_TOK"), "leaked secret in: {msg}");
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn subfile_over_duplicate_zip_members_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("duplicate_members.zip");
+        std::fs::write(&zip_path, include_bytes!("../tests/data/zip/duplicate_members.zip")).unwrap();
+        let path = format!("/vsisubfile/0_4,/vsizip/{}/data.tif", zip_path.display());
+        let loc = Location::parse(&path);
+        let err = loc.open_subfile_reader(&path).err().expect("duplicate ZIP names must fail");
+        assert!(err.to_string().contains(AMBIGUOUS_ZIP), "{err}");
+        let err = resolve(&path).unwrap_err();
+        assert!(err.to_string().contains(AMBIGUOUS_ZIP), "{err}");
     }
 
     #[test]
