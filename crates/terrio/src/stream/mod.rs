@@ -59,7 +59,7 @@ use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use wbvector::{Feature, FieldDef, FieldValue, Layer};
+use wbvector::{Feature, FieldValue, Layer};
 
 /// The default number of features in a chunk.
 pub const DEFAULT_CHUNK: usize = 65536;
@@ -2041,7 +2041,7 @@ impl GpkgLayersSink {
                 if aspatial.get(i).is_some_and(|a| *a) {
                     columns = Layer::new(&schema.name);
                     for (k, field) in schema.schema.fields().iter().enumerate() {
-                        columns.add_field(FieldDef { name: format!("f{k}"), ..field.clone() });
+                        columns.add_field(wbvector::FieldDef { name: format!("f{k}"), ..field.clone() });
                     }
                 }
                 scratch.layer_columns(&columns, false, None, false, None, |_| true)?
