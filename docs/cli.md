@@ -274,6 +274,12 @@ summarized from their header alone, and their overviews are listed. The subdatas
 HDF5 and GeoPackage files are listed as `gdalinfo` lists them (`SUBDATASET_N_NAME` and
 `SUBDATASET_N_DESC`).
 
+A shapefile, local or at a URL, is summarized from the headers of its files, as `ogrinfo -so`
+summarizes it: the feature count is the number of records in the `.shx`, records marked deleted
+in the `.dbf` included, and the extent the bounds in the `.shp` header; a type with Z or M values
+reads its first 100 geometries for them. With `-l` or `--oo`, and for a shapefile without an
+`.shx` or `.dbf`, the features are read: deleted records are left out of the count and the extent.
+
 A rotated raster's extent is the box around its four corners, and its text summary prints the
 geotransform in place of a pixel size. The WGS 84 extent is the box of the
 four transformed corners, as in `gdalinfo`, so it can miss an edge that bulges beyond them under a

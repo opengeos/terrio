@@ -669,3 +669,89 @@ fn a_remote_bbox_read_of_a_multipatch_shapefile_reads_by_range() {
     assert_eq!(keys(&remote), keys(&local));
     assert_eq!(terrio::vector::geometry_type_name(&remote), "MultiPolygon Z");
 }
+
+fn vector_info(path: &str) -> terrio::info::VectorInfo {
+    match terrio::info::info_path(path, &Default::default()).unwrap() {
+        terrio::info::Info::Vector(v) => v,
+        _ => panic!("{path} is not summarized as a vector"),
+    }
+}
+
+#[test]
+fn info_of_a_shapefile_reads_the_headers_of_its_files_as_ogrinfo_so_does() {
+    let directory = fixture(false);
+    let local = directory.path().join("points.shp");
+    let read = terrio::info::vector_info(&terrio::open_vector(local.to_str().unwrap(), &Default::default()).unwrap());
+    let summarized = vector_info(local.to_str().unwrap());
+    let (base, counter) = serve(directory.path().to_path_buf());
+    let remote = vector_info(&format!("{base}/points.shp"));
+    let (requests, bytes, paths) = counter.take();
+    // The headers, the `.prj` and the `.cpg` that is not there: no file downloaded.
+    assert!(bytes < 64 << 10, "{bytes} bytes: {paths:?}");
+    assert!(requests <= 6, "{requests} requests: {paths:?}");
+    assert!(!paths.contains(&"points.qix".to_string()), "{paths:?}");
+    let (a, b, c) = (&read.layers[0], &summarized.layers[0], &remote.layers[0]);
+    for l in [b, c] {
+        assert_eq!((&l.name, &l.geometry_type, l.crs.epsg, l.extent), (&a.name, &a.geometry_type, a.crs.epsg, a.extent));
+        assert_eq!(
+            l.fields.iter().map(|f| (&f.name, &f.field_type)).collect::<Vec<_>>(),
+            a.fields.iter().map(|f| (&f.name, &f.field_type)).collect::<Vec<_>>()
+        );
+        // The `.shx`'s records, slot 5050 deleted in the `.dbf` counted, as GDAL counts it; the
+        // features read leave it out.
+        assert_eq!(l.feature_count, POINTS);
+    }
+    assert_eq!(a.feature_count, POINTS - 1);
+    // A URL with a query, as a signed one has, is summarized too.
+    assert_eq!(vector_info(&format!("{base}/points.shp?token=a.b")).layers[0].feature_count, POINTS);
+    assert_eq!(summarized.driver, read.driver);
+    assert_eq!(remote.driver, read.driver);
+
+    // An `.shx` without its file code is not taken for one: the features are read.
+    let shx = directory.path().join("points.shx");
+    let good = std::fs::read(&shx).unwrap();
+    std::fs::write(&shx, [&[0u8; 4][..], &good[4..]].concat()).unwrap();
+    assert_eq!(vector_info(local.to_str().unwrap()).layers[0].feature_count, POINTS - 1);
+    std::fs::write(&shx, good).unwrap();
+
+    // Without an `.shx`, the features are read, here and at a URL: the deleted record left out.
+    std::fs::remove_file(directory.path().join("points.shx")).unwrap();
+    assert_eq!(vector_info(local.to_str().unwrap()).layers[0].feature_count, POINTS - 1);
+    // A server of its own: the process's HTTP cache still holds the `.shx` fetched above from the
+    // first server's URL.
+    let (base, _) = serve(directory.path().to_path_buf());
+    assert_eq!(vector_info(&format!("{base}/points.shp")).layers[0].feature_count, POINTS - 1);
+}
+
+#[test]
+fn info_of_a_shapefile_with_z_values_names_the_type_as_a_read_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("points.shp");
+    let mut layer = Layer::new("points");
+    layer.add_field(FieldDef::new("id", FieldType::Integer));
+    for i in 0..300 {
+        // Null geometries first, so that the first 100 geometries come from further records.
+        let geometry = (i >= 150).then(|| Geometry::point_z(i as f64, 1.0, 2.0));
+        layer.push(Feature { fid: i as u64, geometry, attributes: vec![FieldValue::Integer(i as i64)] });
+    }
+    terrio::write_vector(&[layer], path.to_str().unwrap(), &Default::default()).unwrap();
+    // A deleted slot among the first geometries: left out of them, counted as a record.
+    let dbf = directory.path().join("points.dbf");
+    let mut bytes = std::fs::read(&dbf).unwrap();
+    let (header, record) = (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, u16::from_le_bytes([bytes[10], bytes[11]]) as usize);
+    bytes[header + 200 * record] = b'*';
+    std::fs::write(dbf, bytes).unwrap();
+    let path = path.to_str().unwrap();
+    let read = terrio::info::vector_info(&terrio::open_vector(path, &Default::default()).unwrap());
+    let (base, counter) = serve(directory.path().to_path_buf());
+    let remote = vector_info(&format!("{base}/points.shp"));
+    // The headers, then the first `.shx` entries and `.shp` records: a few blocks.
+    let (requests, _, paths) = counter.take();
+    assert!(requests <= 8, "{requests} requests: {paths:?}");
+    for summarized in [vector_info(path), remote] {
+        let (a, b) = (&read.layers[0], &summarized.layers[0]);
+        assert!(a.geometry_type.ends_with(" Z") || a.geometry_type.ends_with(" ZM"), "{}", a.geometry_type);
+        assert_eq!((&b.geometry_type, b.extent), (&a.geometry_type, a.extent));
+        assert_eq!((b.feature_count, a.feature_count), (300, 299));
+    }
+}

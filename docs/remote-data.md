@@ -113,7 +113,11 @@ downloaded as before when the shapefile has no usable `.shx` or `.qix` (missing,
 another number of shapes), when there is no bbox, and, without `max`, when the records and rows
 would cost as much as half of the `.shp` and `.dbf`, counting each request as 16 KiB and the blocks around each
 record (a box over a large share of an unsorted shapefile). `terrio.list_layers` of such a URL
-requests the first bytes of the `.shp` only. The read by range needs the `.shp`, `.shx`, `.dbf`
+requests the first bytes of the `.shp` only, and `terrio info` (and `terrio.info`, without layers or
+open options) the headers of the `.shp`, `.shx` and `.dbf` and the whole `.prj` and `.cpg`, in one
+round, with no `.qix` needed: the feature count is the `.shx`'s and the extent the `.shp` header's,
+as `ogrinfo -so` reports them (see [`info`](cli.md#info)); a type with Z or M values also requests
+its first records. The read by range needs the `.shp`, `.shx`, `.dbf`
 and `.qix` (requested in the case of the `.shp`'s extension: `FOO.SHP` takes `FOO.QIX`), and takes
 the `.prj` and `.cpg` when they are there (a 404 or 403 for either reads as absent, as a download
 does). When any of the four is missing, any other request for a sidecar fails (a 403 or 410 as well
