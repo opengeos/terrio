@@ -199,9 +199,10 @@ fn pass_on(py: Python<'_>, warnings: Vec<String>, logger: &std::sync::Mutex<Opti
     }
 }
 
-/// The bytes of memory the process can use, as GDAL counts them (`CPLGetUsablePhysicalRAM`: the
-/// physical memory, less under a cgroup's memory limit or an address-space limit), which reads
-/// refuse windows past; `None` where it cannot be read.
+/// The bytes of memory the process can use, which reads refuse windows past: the physical
+/// memory, less under a cgroup's memory limit or an address-space limit (Linux, as GDAL's
+/// `CPLGetUsablePhysicalRAM` counts them), the innermost job object's memory limits (Windows), or an
+/// address-space limit (macOS); `None` where it cannot be read.
 #[pyfunction]
 fn usable_memory() -> Option<u64> {
     terrio::usable_memory()

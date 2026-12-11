@@ -2004,6 +2004,8 @@ impl<'a> Level<'a> {
             planes * per_plane,
             || None,
             |scratch, i| {
+                #[cfg(test)]
+                let _live = LiveCompression::enter();
                 let (plane, j) = (i / per_plane, i % per_plane);
                 let (x0, y0) = ((j % across) * chunk_w, (j / across) * chunk_h);
                 // Strips stop at the last row; tiles are padded to full size.
@@ -2216,6 +2218,37 @@ fn resample<T: Pixel>(
         }
     });
     out
+}
+
+/// Chunks being compressed by [`Level::sparse_image`], and the most there were at once.
+#[cfg(test)]
+static LIVE_COMPRESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static PEAK_COMPRESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Jobs [`CogWriter`] started on the thread pool.
+#[cfg(test)]
+pub(crate) static POOL_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a chunk being compressed while it lives.
+#[cfg(test)]
+struct LiveCompression;
+
+#[cfg(test)]
+impl LiveCompression {
+    fn enter() -> Self {
+        use std::sync::atomic::Ordering::AcqRel;
+        let live = LIVE_COMPRESSIONS.fetch_add(1, AcqRel) + 1;
+        PEAK_COMPRESSIONS.fetch_max(live, AcqRel);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveCompression {
+    fn drop(&mut self) {
+        LIVE_COMPRESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// Whether samples of type `t` hold `v` exactly: any value for floating-point samples (`F32`
@@ -4428,8 +4461,10 @@ impl CogWriter {
                 // With a mask, a block row is about three times the work (the image's weighted by the
                 // mask, and the mask's own): on the thread pool, while the next rows are given. Without
                 // one, the calling thread keeps up with it here, before its rows are dropped, as before.
+                // Inside a smaller `with_thread_limit` too, after the block rows started before: the
+                // limit is the calling thread's, and a job on the pool would not keep it.
                 #[cfg(not(target_family = "wasm"))]
-                let here = if mask.is_some() {
+                let here = if mask.is_some() && !Self::thread_limited() {
                     let bd = &self.builds[b];
                     let holds = [
                         (std::sync::Arc::downgrade(&bd.buf), bd.buf.len() * self.data_type.size_bytes()),
@@ -4438,6 +4473,8 @@ impl CogWriter {
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     #[cfg(test)]
                     let hold = self.hold.clone();
+                    #[cfg(test)]
+                    POOL_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     crate::par::spawn(move || {
                         #[cfg(test)]
                         drop(hold.read());
@@ -4446,7 +4483,8 @@ impl CogWriter {
                     self.builds[b].in_flight.push_back(BlockRowJob { rows: n, result: rx, holds });
                     None
                 } else {
-                    Some(compute())
+                    while self.land_block_row(b, true)? {}
+                    Some(self.run_here(compute))
                 };
                 #[cfg(target_family = "wasm")]
                 let here = Some(compute());
@@ -4552,6 +4590,25 @@ impl CogWriter {
         }
     }
 
+    /// Whether the calling thread is inside a [`crate::with_thread_limit`] of 1, or of fewer threads
+    /// than the pool, which jobs on the pool would not keep: the writer then starts none, and
+    /// compresses rows of tiles and computes block rows before its calls return. Within a larger
+    /// limit the jobs run on the pool, as without one, alongside the calling thread.
+    #[cfg(not(target_family = "wasm"))]
+    fn thread_limited() -> bool {
+        crate::par::scoped_thread_limit().is_some_and(|limit| limit == 1 || limit < crate::par::pool_threads())
+    }
+
+    /// Runs `work` on the calling thread. When it panics, the rows it works on are lost: the writer
+    /// has failed ([`Self::failed`]), as when a job on the pool panics.
+    #[cfg(not(target_family = "wasm"))]
+    fn run_here<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let failed = std::mem::replace(&mut self.failed, true);
+        let result = work();
+        self.failed = failed;
+        result
+    }
+
     /// Adds the oldest block row of build `b` being computed to its level, waiting for it when
     /// `wait`; whether one was added.
     #[cfg(not(target_family = "wasm"))]
@@ -4574,7 +4631,8 @@ impl CogWriter {
     }
 
     /// Compresses rows of tiles of level `i` (in parallel, on the thread pool, while the next rows
-    /// are given), to be added to its spools in turn.
+    /// are given), to be added to its spools in turn. Inside a [`crate::with_thread_limit`] smaller
+    /// than the pool, they are compressed before this returns, within the limit.
     fn compress(&mut self, i: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         let level = Level { cols: self.levels[i].cols, rows, bands: self.bands, data: std::borrow::Cow::Owned(data) };
         let (data_type, encoding) = (self.data_type, self.encoding.clone());
@@ -4588,7 +4646,17 @@ impl CogWriter {
         return self.add(i, rows, encode()?);
         #[cfg(not(target_family = "wasm"))]
         {
+            // After the rows of tiles given before, some maybe outside the limit.
+            if Self::thread_limited() {
+                while !self.in_flight.is_empty() {
+                    self.land()?;
+                }
+                let img = self.run_here(encode)?;
+                return self.add(i, rows, img);
+            }
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            #[cfg(test)]
+            POOL_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::par::spawn(move || {
                 let _ = tx.send(encode());
             });
@@ -7757,6 +7825,170 @@ following conditions:
     // The tests of the COG overview model of #165: each level reduced from the source,
     // 33x18, 17x9 and 9x5 for 65x35 with 16-pixel tiles. terrio's COG overviews are GDAL's
     // COG driver's (gdal_overview.rs): 32x17 and 16x8 there, each level from the previous one.
+    /// A COG written in rows inside [`crate::with_thread_limit`] compresses at most that many
+    /// chunks at once, with a mask or without, including the rows of tiles it compresses while the
+    /// next rows are given; the file is the one written without a limit.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn cog_rows_written_under_a_thread_limit_compress_within_it() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(8).unwrap();
+            use std::sync::atomic::Ordering::Relaxed;
+            let (cols, rows) = (1024, 1024);
+            let data = RasterData::F32((0..cols * rows).map(|i| ((i * 7919) % 10007) as f32 * 0.25).collect());
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+            let raster = Raster::from_data_native(config, data.clone()).unwrap();
+            let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 13 == 0 { 0 } else { 255 }).collect();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("limited.tif");
+            for masked in [false, true] {
+                let opts = TiffOptions {
+                    cog: true,
+                    tile_size: Some(64),
+                    compression: Compression::Deflate,
+                    mask: masked.then(|| mask.clone()),
+                    ..Default::default()
+                };
+                let write = || {
+                    let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+                    for r in (0..rows).step_by(96).map(|y| y..(y + 96).min(rows)) {
+                        let values = slice_rows(&data, rows, r.clone(), cols, 1);
+                        let slab_mask = masked.then(|| mask[r.start * cols..r.end * cols].to_vec());
+                        cog.write_rows_masked(values, r.len(), slab_mask).unwrap();
+                    }
+                    cog.finish().unwrap();
+                    std::fs::read(&path).unwrap()
+                };
+                POOL_JOBS.store(0, Relaxed);
+                let expected = write();
+                assert!(POOL_JOBS.load(Relaxed) > 0);
+                for limit in [1, 2] {
+                    PEAK_COMPRESSIONS.store(0, Relaxed);
+                    POOL_JOBS.store(0, Relaxed);
+                    let got = crate::with_thread_limit(limit, write);
+                    let peak = PEAK_COMPRESSIONS.load(Relaxed);
+                    assert!(peak <= limit, "limit {limit}, masked {masked}: {peak} chunks compressed at once");
+                    // Neither tiles nor masked block rows went to the pool, which has no such limit.
+                    assert_eq!(POOL_JOBS.load(Relaxed), 0, "limit {limit}, masked {masked}");
+                    assert_eq!(LIVE_COMPRESSIONS.load(Relaxed), 0);
+                    assert!(got == expected, "limit {limit}, masked {masked}: the file differs");
+                }
+            }
+            true
+        })
+    }
+
+    /// [`cog_rows_written_under_a_thread_limit_compress_within_it`] on a real DEM: 2048 x 2048
+    /// Float32 samples of `usgs_dem.tif` (`scripts/fetch_test_data.sh`, in `TERRIO_TEST_DATA`;
+    /// skipped without it), written in rows as a DEFLATE COG with the floating-point predictor.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn cog_rows_of_a_real_dem_written_under_a_thread_limit_compress_within_it() {
+        let Some(path) = std::env::var_os("TERRIO_TEST_DATA").map(|d| std::path::PathBuf::from(d).join("usgs_dem.tif")) else { return };
+        if !path.exists() {
+            return;
+        }
+        crate::par::alone(300, || {
+            crate::set_max_threads(8).unwrap();
+            use std::sync::atomic::Ordering::Relaxed;
+            let (cols, rows) = (2048, 2048);
+            let mut reader = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let window = reader.read_window(crate::Window::new(800, 800, cols, rows), &crate::WindowOptions::default()).unwrap();
+            let data = window.raster.data.clone();
+            let raster = window.raster;
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("dem.tif");
+            let opts = TiffOptions { cog: true, compression: Compression::Deflate, predictor: 3, ..Default::default() };
+            let write = || {
+                let mut cog = CogWriter::create(out.to_str().unwrap(), &raster, &opts).unwrap();
+                for r in (0..rows).step_by(256).map(|y| y..(y + 256).min(rows)) {
+                    cog.write_rows(slice_rows(&data, rows, r.clone(), cols, 1), r.len()).unwrap();
+                }
+                cog.finish().unwrap();
+                std::fs::read(&out).unwrap()
+            };
+            let expected = write();
+            for limit in [1, 2] {
+                PEAK_COMPRESSIONS.store(0, Relaxed);
+                let got = crate::with_thread_limit(limit, write);
+                let peak = PEAK_COMPRESSIONS.load(Relaxed);
+                assert!(peak <= limit, "limit {limit}: {peak} chunks compressed at once");
+                assert!(got == expected, "limit {limit}: the file differs");
+            }
+            true
+        })
+    }
+
+    /// Rows given outside a thread limit and then inside one, with tiles being compressed and masked
+    /// block rows being computed on the pool when the limit begins: the file is the one written
+    /// without a limit.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn cog_rows_given_in_and_out_of_a_thread_limit_are_written_in_order() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(8).unwrap();
+            let (cols, rows) = (512, 512);
+            let data = RasterData::F32((0..cols * rows).map(|i| ((i * 7919) % 10007) as f32 * 0.25).collect());
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+            let raster = Raster::from_data_native(config, data.clone()).unwrap();
+            let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 13 == 0 { 0 } else { 255 }).collect();
+            let opts = TiffOptions {
+                cog: true,
+                tile_size: Some(64),
+                compression: Compression::Deflate,
+                mask: Some(mask.clone()),
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mixed.tif");
+            let write = |mixed: bool| {
+                let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+                for (k, r) in (0..rows).step_by(64).map(|y| y..y + 64).enumerate() {
+                    let values = slice_rows(&data, rows, r.clone(), cols, 1);
+                    let mask = Some(mask[r.start * cols..r.end * cols].to_vec());
+                    if mixed && k % 2 == 1 {
+                        crate::with_thread_limit(1, || cog.write_rows_masked(values, 64, mask)).unwrap();
+                    } else if mixed {
+                        // The block rows started here wait until the next call, inside the limit, is
+                        // likely to be waiting for them.
+                        let (hold, (tx, rx)) = (cog.hold.clone(), std::sync::mpsc::channel());
+                        std::thread::spawn(move || {
+                            let _held = hold.write();
+                            tx.send(()).unwrap();
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        });
+                        rx.recv().unwrap();
+                        cog.write_rows_masked(values, 64, mask).unwrap();
+                    } else {
+                        cog.write_rows_masked(values, 64, mask).unwrap();
+                    }
+                }
+                cog.finish().unwrap();
+                std::fs::read(&path).unwrap()
+            };
+            assert!(write(false) == write(true), "the file differs");
+            true
+        })
+    }
+
+    /// Work on the calling thread that panics leaves the writer failed: a caller that catches the
+    /// panic cannot finish a file that misses the rows.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_panic_on_the_calling_thread_fails_the_cog_writer() {
+        let raster = overview_fixture(1, DataType::U8, RasterData::U8(vec![1; 65 * 35]));
+        let dir = tempfile::tempdir().unwrap();
+        let opts = TiffOptions { cog: true, tile_size: Some(16), ..Default::default() };
+        let mut cog = CogWriter::create(dir.path().join("panic.tif").to_str().unwrap(), &raster, &opts).unwrap();
+        assert_eq!(cog.run_here(|| 7), 7);
+        assert!(!cog.failed);
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cog.run_here::<()>(|| std::panic::resume_unwind(Box::new(())))));
+        assert!(panicked.is_err());
+        assert!(cog.write_rows(RasterData::U8(vec![1; 65 * 35]), 35).is_err());
+        assert!(cog.finish().is_err());
+    }
+
     // GDAL 3.12.1 agrees with terrio on 22 of the 23 scenarios below and with the model of #165
     // on none, so the tests whose oracle is that model are ignored here, and their scenarios run
     // against GDAL itself in python/tests/test_cog_overview_scenarios.py.
