@@ -482,12 +482,23 @@ impl Expr {
         out
     }
 
-    /// Whether the expression has more than `most` nodes, counted without recursion.
+    /// Whether the expression has more than `most` nodes, counted without recursion. A node's
+    /// children are counted before they are queued, so a node with very many children (a long
+    /// `or` chain) is rejected without queuing them.
     pub(super) fn has_more_nodes_than(&self, most: usize) -> bool {
-        let (mut stack, mut nodes) = (vec![self], 0);
+        // `found`: the nodes visited and queued so far.
+        let (mut stack, mut found) = (vec![self], 1);
         while let Some(e) = stack.pop() {
-            nodes += 1;
-            if nodes > most {
+            let children = match e {
+                Expr::Unary(..) | Expr::Not(_) => 1,
+                Expr::Binary(..) => 2,
+                Expr::Compare(_, rest) => 1 + rest.len(),
+                Expr::And(v) | Expr::Or(v) => v.len(),
+                Expr::Call(_, args, kwargs) => args.len() + kwargs.len(),
+                Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Name(_) => 0,
+            };
+            found += children;
+            if found > most {
                 return true;
             }
             match e {

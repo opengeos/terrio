@@ -553,12 +553,12 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
     // The interpreter takes an array of one pixel for a scalar in places (a power by an array of
     // one pixel is a power by a number): a raster whose last chunk has one pixel is left to it.
     let one_pixel_chunk = n > 0 && (n - 1) % chunk == 0;
+    // A raster whose declared type is not the type of its values (its fields are public) is left
+    // to the interpreter, which reads the values it holds.
+    let typed = sources.iter().all(|s| s.raster.data.data_type() == s.raster.data_type);
     for b in 0..band_count {
         let expr = &exprs[if exprs.len() > 1 { b } else { 0 }];
         let band_of = |i: usize| if all_bands_index == Some(i) { b + 1 } else { inputs[i].band };
-        // A raster whose declared type is not the type of its values (its fields are public) is
-        // left to the interpreter, which reads the values it holds.
-        let typed = sources.iter().all(|s| s.raster.data.data_type() == s.raster.data_type);
         if compiled && n > 0 && !one_pixel_chunk && typed {
             let compile_inputs: Vec<compile::Input> = inputs
                 .iter()

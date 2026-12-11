@@ -10,7 +10,7 @@
 //!
 //! The timing harness is ignored by default. Run it with
 //! `cargo test -p terrio --release --lib ops::calc::engines::timings -- --ignored --nocapture`,
-//! set by these variables:
+//! configured with these environment variables:
 //!
 //! - `TERRIO_CALC_SIZE`: synthetic rasters of N x N pixels (default 4096);
 //! - `TERRIO_CALC_RUNS`: timed runs of each engine, after one warm-up run each (default 5); the
@@ -27,12 +27,19 @@
 //! the speedup and `identical` (the harness stops on any difference). Every case is checked to
 //! run the compiled engine, so `compiled` is the compiled engine's time.
 
-use super::compile::tests::{COMPILED, check};
-use super::{CalcInput, CalcOptions, calc_with};
-use crate::RasterDataset;
-use crate::raster::{DataType, Raster, RasterConfig};
-use std::cell::Cell;
+use super::compile::tests::check;
+use super::{CalcInput, CalcOptions};
+use crate::raster::DataType;
+#[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
+#[cfg(not(target_family = "wasm"))]
+use {
+    super::calc_with,
+    super::compile::tests::COMPILED,
+    crate::RasterDataset,
+    crate::raster::{Raster, RasterConfig},
+    std::cell::Cell,
+};
 
 fn test_data(name: &str) -> Option<String> {
     let p = std::path::PathBuf::from(std::env::var_os("TERRIO_TEST_DATA")?).join(name);
@@ -73,7 +80,10 @@ fn compiled_calc_matches_the_interpreter_on_real_data() {
         }
     }
     for (f, a, b, expr, output_type) in cases {
-        let Some(p) = test_data(f) else { return };
+        let Some(p) = test_data(f) else {
+            eprintln!("skipped: set TERRIO_TEST_DATA to compare the engines on real files");
+            return;
+        };
         let ds = crate::open_raster(&p).unwrap();
         let inputs = [CalcInput { name: "A".into(), ds: &ds, band: a }, CalcInput { name: "B".into(), ds: &ds, band: b }];
         let inputs = if a == b { &inputs[..1] } else { &inputs[..] };
@@ -82,18 +92,21 @@ fn compiled_calc_matches_the_interpreter_on_real_data() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn synthetic(size: usize, dt: DataType, nodata: f64, f: impl Fn(usize, usize) -> f64) -> RasterDataset {
     let values = (0..size * size).map(|i| f(i / size, i % size)).collect();
     let cfg = RasterConfig { cols: size, rows: size, bands: 1, data_type: dt, nodata, ..Default::default() };
     RasterDataset::new(Raster::from_data(cfg, values).expect("synthetic raster"), true)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn median(mut t: Vec<f64>) -> f64 {
     t.sort_by(f64::total_cmp);
     let m = t.len() / 2;
     if t.len().is_multiple_of(2) { (t[m - 1] + t[m]) / 2.0 } else { t[m] }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn time(runs: usize, f: impl Fn() -> RasterDataset) -> f64 {
     drop(f());
     median(
@@ -107,6 +120,7 @@ fn time(runs: usize, f: impl Fn() -> RasterDataset) -> f64 {
     )
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn case(name: &str, inputs: &[CalcInput], expr: &str, output_type: Option<DataType>, runs: usize) {
     let o = CalcOptions { calc: vec![expr.into()], output_type, ..Default::default() };
     // The outputs are identical, and the compiled engine ran.
@@ -119,6 +133,8 @@ fn case(name: &str, inputs: &[CalcInput], expr: &str, output_type: Option<DataTy
     println!("{name:<34} {px:>10} px  interpreted {ti:>8.3} s  compiled {tc:>7.3} s  {:>6.1}x  identical  {expr}", ti / tc);
 }
 
+// The thread limit is not available on wasm.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "a timing harness: run it with --release --ignored --nocapture (see the module's documentation)"]
 fn timings() {
