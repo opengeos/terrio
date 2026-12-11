@@ -360,6 +360,14 @@ impl LazyRaster {
         self.read_resampled_masks_in_with_cancel(options, window_sampling, window, None)
     }
 
+    /// Reads the per-dataset mask (internal or `.msk` sidecar) resampled to `options.size` from
+    /// `options.window` and `options.overview`, without reading pixel data.
+    pub(crate) fn read_resampled_dataset_mask(&mut self, options: &ResampledReadOptions) -> Result<Vec<u8>> {
+        let _scope = self.enter_asset_read()?;
+        let read = self.check_resampled(options, WindowSampling::Fractional, false)?;
+        self.resampled_mask_band(&read)
+    }
+
     fn read_resampled_masks_in_with_cancel(
         &mut self,
         options: &ResampledReadOptions,

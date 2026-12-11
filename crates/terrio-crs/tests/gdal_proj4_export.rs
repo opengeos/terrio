@@ -101,3 +101,62 @@ fn a_bare_code_is_bound_and_a_proj_string_over_a_wkt_is_not() {
     let over = SpatialRef { epsg: Some(31467), wkt, proj4: Some("+proj=longlat +datum=WGS84 +no_defs".into()), ..Default::default() };
     assert_eq!(over.to_proj4_gdal().as_deref(), Some("+proj=longlat +datum=WGS84 +no_defs"));
 }
+
+#[test]
+fn projected_methods_grads_and_unsupported_epsg_crss_match_gdal() {
+    // Reference: GDAL 3.13.3 / PROJ 9.9.0 (`OSRExportToProj4`, network off).
+    let expected = [
+        (
+            2056,
+            "+proj=somerc +lat_0=46.9524055555556 +lon_0=7.43958333333333 +k_0=1 +x_0=2600000 +y_0=1200000 +ellps=bessel +towgs84=674.374,15.056,405.346,0,0,0,0 +units=m +no_defs",
+        ),
+        (
+            3078,
+            "+proj=omerc +no_uoff +lat_0=45.3091666666667 +lonc=-86 +alpha=337.25556 +gamma=337.25556 +k=0.9996 +x_0=2546731.496 +y_0=-4354009.816 +datum=NAD83 +units=m +no_defs",
+        ),
+        (
+            2066,
+            "+proj=cass +lat_0=11.2521786111111 +lon_0=-60.6860088888889 +x_0=37718.66159325 +y_0=36209.91512952 +a=6378293.64520876 +b=6356617.98767984 +to_meter=0.201166195164 +no_defs",
+        ),
+        (
+            3139,
+            "+proj=cass +hyperbolic +lat_0=-16.25 +lon_0=179.333333333333 +x_0=251727.9155424 +y_0=334519.953768 +a=6378306.3696 +b=6356571.996 +towgs84=51,391,-36,0,0,0,0 +units=link +no_defs",
+        ),
+        (2046, "+proj=tmerc +axis=wsu +lat_0=0 +lon_0=15 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs"),
+        (6933, "+proj=cea +lat_ts=30 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"),
+        (8857, "+proj=eqearth +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"),
+        (5472, "+proj=poly +lat_0=8.25 +lon_0=-81 +x_0=914391.7962 +y_0=999404.721715486 +ellps=clrk66 +to_meter=0.9143917962 +no_defs"),
+        (27200, "+proj=nzmg +lat_0=-41 +lon_0=173 +x_0=2510000 +y_0=6023150 +ellps=intl +units=m +no_defs"),
+        (
+            31300,
+            "+proj=lcc +lat_0=90 +lon_0=4.35693972222222 +lat_1=49.8333333333333 +lat_2=51.1666666666667 +x_0=150000.01256 +y_0=5400088.4378 +ellps=intl +units=m +no_defs",
+        ),
+        (
+            27561,
+            "+proj=lcc +lat_1=49.5 +lat_0=49.5 +lon_0=0 +k_0=0.999877341 +x_0=600000 +y_0=200000 +ellps=clrk80ign +pm=paris +towgs84=-168,-60,320,0,0,0,0 +units=m +no_defs",
+        ),
+        (9311, "+proj=laea +R_A +lat_0=45 +lon_0=-100 +x_0=0 +y_0=0 +datum=NAD27 +units=m +no_defs"),
+    ];
+    for (code, gdal) in expected {
+        let crs = SpatialRef::from_epsg(code).unwrap();
+        assert_eq!(crs.to_proj4_gdal().as_deref(), Some(gdal), "EPSG:{code}");
+        let wkt = crs.to_wkt().unwrap();
+        assert_eq!(SpatialRef::from_wkt(&wkt).to_proj4_gdal().as_deref(), Some(gdal), "EPSG:{code} via WKT");
+    }
+    // Polar Stereographic (variant C) is loaded in the default build and has no PROJ string.
+    for variant_c in [2985, 2986] {
+        let crs = SpatialRef::from_epsg(variant_c).unwrap();
+        assert_eq!(crs.to_proj4_gdal(), None, "EPSG:{variant_c}");
+    }
+    // Unsupported methods carried only under `wbprojection-fallback` also export no PROJ string;
+    // in the default build they are refused at load time.
+    #[cfg(feature = "wbprojection-fallback")]
+    for unsupported in [2218, 2963, 22300, 22700] {
+        let crs = SpatialRef::from_epsg(unsupported).unwrap();
+        assert_eq!(crs.to_proj4_gdal(), None, "EPSG:{unsupported}");
+    }
+    #[cfg(not(feature = "wbprojection-fallback"))]
+    for unsupported in [2218, 2963, 22300, 22700] {
+        assert!(SpatialRef::from_epsg(unsupported).is_err(), "EPSG:{unsupported}");
+    }
+}

@@ -1481,19 +1481,29 @@ fn partly_covered(a: &Array, (start, shape): (&[usize], &[usize]), origin: &[usi
     (0..origin.len()).any(|d| origin[d] < start[d] || (origin[d] + cshape[d]).min(a.shape[d]) > start[d] + shape[d])
 }
 
-/// The most bytes of decoded chunks an open array keeps in [`crate::block_cache`], whatever the
-/// cache's size: its least recently used are dropped first. Enough for the chunks a row of windows
-/// of 512 x 512 off the chunk grid keeps over an array 4096 elements wide in chunks of 256 x 256
-/// Float32 (at most three rows of 16, about 12 MiB).
+/// The most bytes of decoded chunks an open array keeps in [`crate::block_cache`] under the default
+/// 64 MiB cache, or any smaller one: its least recently used are dropped first. Enough for the
+/// chunks a row of windows of 512 x 512 off the chunk grid keeps over an array 4096 elements wide
+/// in chunks of 256 x 256 Float32 (at most three rows of 16, about 12 MiB).
 const KEPT_PER_ARRAY: u64 = 16 << 20;
+
+/// The most bytes of decoded chunks an open array keeps: [`KEPT_PER_ARRAY`], or a quarter of the
+/// cache ([`crate::block_cache::max_bytes`]) when larger, so that a cache raised with
+/// `TERRIO_CACHEMAX` or `GDAL_CACHEMAX` keeps the chunks of larger reads: with a 512 MiB cache, an
+/// array keeps up to 128 MiB, enough for all 96 MiB of decoded chunks of a 12-band 2048 x 2048
+/// UInt16 cube that 16 windows of 512 x 512 cover in part. Each open array has its own share; the
+/// cache's size still bounds them all.
+fn kept_per_array() -> u64 {
+    (crate::block_cache::max_bytes() / 4).max(KEPT_PER_ARRAY)
+}
 
 /// The region of shape `shape` at `start` of an array, when a read of it keeps the chunks it
 /// covers in part ([`decode_chunk`]): when the region's elements take at most a quarter of what the
-/// array may keep ([`KEPT_PER_ARRAY`], or the cache's size, [`crate::block_cache::max_bytes`], when
+/// array may keep ([`kept_per_array`], or the cache's size, [`crate::block_cache::max_bytes`], when
 /// smaller). A larger read keeps none, so that it adds nothing to the cache.
 fn kept_region<'a>(a: &Array, start: &'a [usize], shape: &'a [usize]) -> Option<(&'a [usize], &'a [usize])> {
     let bytes = shape.iter().try_fold(a.data_type.size_bytes() as u64, |n, &d| n.checked_mul(d as u64))?;
-    (bytes <= crate::block_cache::max_bytes().min(KEPT_PER_ARRAY) / 4).then_some((start, shape))
+    (bytes <= crate::block_cache::max_bytes().min(kept_per_array()) / 4).then_some((start, shape))
 }
 
 /// Decodes the chunk at grid position `idx` of an array and hands it to `put`; for a shard read by
@@ -1508,7 +1518,7 @@ fn kept_region<'a>(a: &Array, start: &'a [usize], shape: &'a [usize]) -> Option<
 /// block cache serves its Zarr blocks. GDAL keeps every block it decodes; a read here keeps none of
 /// the chunks it covers whole, and a read larger than a quarter of what the array may keep none at
 /// all, so the reads that take the most memory add nothing to the cache. An array keeps at most
-/// [`KEPT_PER_ARRAY`] bytes, its least recently used chunks dropped first.
+/// [`kept_per_array`] bytes, its least recently used chunks dropped first.
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk(
     a: &Array,
@@ -1547,7 +1557,7 @@ fn decode_chunk(
             // A placeholder image size: the cache counts a chunk's bytes, and Zarr reads never
             // use the size.
             let len = buf.bytes.len();
-            crate::block_cache::insert_within(a.cache.0, s, i, tiff::decoder::DecodingResult::U8(buf.bytes), (len, 1), KEPT_PER_ARRAY);
+            crate::block_cache::insert_within(a.cache.0, s, i, tiff::decoder::DecodingResult::U8(buf.bytes), (len, 1), kept_per_array());
         }
     };
     let Some(shard) = p.shard.as_ref().filter(|_| p.codecs.is_empty()) else {
@@ -1599,6 +1609,10 @@ fn decode_chunk(
         crate::dataset::fallible::check_usable(usize::try_from(span).ok(), || format!("cannot fetch Zarr shard range of {span} bytes"))
             .map_err(limited)?;
     }
+    // When runs are read on the whole pool, a run's inner chunks are decoded on it too: a window
+    // inside one shard is one chunk of the grid, and its runs (a row of inner chunks each) would
+    // otherwise decode one inner chunk after another, fewer at once than the pool runs.
+    let on_pool = !waiting && inner_at_once >= crate::par::threads();
     let fetch = |r: usize| -> Result<()> {
         if let Some(c) = cancel {
             c.check()?;
@@ -1606,7 +1620,7 @@ fn decode_chunk(
         let (s, e, to) = runs[r];
         let from = chosen[s].0;
         let Some(bytes) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
-        for (o, end, iorigin, j) in &chosen[s..e] {
+        let one = |(o, end, iorigin, j): &(u64, u64, Vec<usize>, usize)| -> Result<()> {
             if let Some(c) = cancel {
                 c.check()?;
             }
@@ -1622,8 +1636,13 @@ fn decode_chunk(
             let buf = chunk_buffer(&shard.inner, part, &shard.chunks, a.data_type, &fill, allow_big)?;
             put(&buf.bytes, &buf.strides, iorigin, &shard.chunks);
             keep(*j, iorigin, &shard.chunks, buf);
+            Ok(())
+        };
+        let run = &chosen[s..e];
+        if on_pool && run.len() > 1 {
+            return crate::par::map_range(run.len(), |k| one(&run[k])).into_iter().collect();
         }
-        Ok(())
+        run.iter().try_for_each(one)
     };
     if waiting {
         crate::par::map_waiting(runs.len(), inner_at_once, fetch).map(drop).map_err(err)
@@ -4188,12 +4207,12 @@ mod tests {
         assert!((0..64).all(|i| !kept(&a, i / 8, i % 8)));
     }
 
-    /// However large the cache, an open array keeps at most [`KEPT_PER_ARRAY`] bytes of chunks,
-    /// its least recently used dropped first: 16 windows, each covering four chunks of 512 KiB in
-    /// part, read 36 such chunks (18 MiB); the first window's are dropped, the last one's kept.
+    /// Under the default 64 MiB cache, an open array keeps at most [`KEPT_PER_ARRAY`] bytes of
+    /// chunks, its least recently used dropped first: 16 windows, each covering four chunks of
+    /// 512 KiB in part, read 36 such chunks (18 MiB); the first window's are dropped, the last
+    /// one's kept. Under a cache of 512 MiB, a quarter of it: all 36 are kept.
     #[test]
     fn an_array_keeps_at_most_its_share_of_the_cache() {
-        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("share.zarr");
         std::fs::create_dir_all(&p).unwrap();
@@ -4214,17 +4233,31 @@ mod tests {
                 std::fs::write(p.join(format!("c/{y}/{x}")), &zeros).unwrap();
             }
         }
+        // Along chunk rows 0 and 1, then one window over rows 2 and 3: the chunks kept.
+        let read = || {
+            let a = read_array(&Node::local(&p)).unwrap();
+            for x in 0..15 {
+                read_region(&a, &[256, x * 512 + 256], &[512, 512]).unwrap();
+            }
+            read_region(&a, &[1280, 256], &[512, 512]).unwrap();
+            (0..4)
+                .flat_map(|y| (0..16).map(move |x| (y, x)))
+                .filter(|&(y, x)| crate::block_cache::contains(a.cache.0, y * 16 + x, 0))
+                .collect::<Vec<_>>()
+        };
+        let kept = {
+            let _guard = crate::block_cache::tests::cache_test_guard(64 << 20);
+            read()
+        };
+        assert!(kept.len() * (512 * 512 * 2 + 64) <= KEPT_PER_ARRAY as usize, "{} chunks kept", kept.len());
+        assert!([(0, 0), (0, 1), (1, 0), (1, 1)].iter().all(|c| !kept.contains(c)), "the first window's are dropped");
+        assert!([(2, 0), (2, 1), (3, 0), (3, 1)].iter().all(|c| kept.contains(c)), "the last window's are kept");
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        assert_eq!(read().len(), 36, "a quarter of 512 MiB keeps every chunk covered in part");
+        // A read of 12 MiB, over the 4 MiB a 64 MiB cache allows and under 32 MiB, keeps its edges.
         let a = read_array(&Node::local(&p)).unwrap();
-        // Along chunk rows 0 and 1, then one window over rows 2 and 3.
-        for x in 0..15 {
-            read_region(&a, &[256, x * 512 + 256], &[512, 512]).unwrap();
-        }
-        read_region(&a, &[1280, 256], &[512, 512]).unwrap();
-        let kept = |y: usize, x: usize| crate::block_cache::contains(a.cache.0, y * 16 + x, 0);
-        let count = (0..4).flat_map(|y| (0..16).map(move |x| (y, x))).filter(|&(y, x)| kept(y, x)).count();
-        assert!(count * (512 * 512 * 2 + 64) <= KEPT_PER_ARRAY as usize, "{count} chunks kept");
-        assert!([(0, 0), (0, 1), (1, 0), (1, 1)].iter().all(|&(y, x)| !kept(y, x)), "the first window's are dropped");
-        assert!([(2, 0), (2, 1), (3, 0), (3, 1)].iter().all(|&(y, x)| kept(y, x)), "the last window's are kept");
+        read_region(&a, &[256, 256], &[1536, 4096]).unwrap();
+        assert!(crate::block_cache::contains(a.cache.0, 0, 0) && !crate::block_cache::contains(a.cache.0, 16 + 1, 0));
     }
 
     /// Chunks stored in Fortran order (v2, little- and big-endian) and transposed (v3: by the
@@ -4545,6 +4578,63 @@ mod tests {
         for (t, name) in names {
             assert_eq!(t.as_str(), name);
         }
+    }
+
+    /// The inner chunks of one run of a local shard, fetched in one read, are decoded several at
+    /// once on the pool: a window inside one shard (one chunk of the grid) is decoded as many inner
+    /// chunks at once as the pool runs, as unsharded chunks are.
+    #[test]
+    fn a_runs_inner_chunks_are_decoded_on_the_pool() {
+        if crate::par::threads() < 2 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("run.zarr");
+        std::fs::create_dir_all(store.join("c/0")).unwrap();
+        std::fs::write(
+            store.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [1, 8],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_location": "end"}}]}"#,
+        )
+        .unwrap();
+        // Eight rows of eight bytes, back to back: one run; then the index.
+        let mut shard: Vec<u8> = (0..64).collect();
+        for row in 0..8u64 {
+            shard.extend_from_slice(&(row * 8).to_le_bytes());
+            shard.extend_from_slice(&8u64.to_le_bytes());
+        }
+        std::fs::write(store.join("c/0/0"), &shard).unwrap();
+        let a = read_array(&Node::local(&store)).unwrap();
+        // (rows handed, chunks being handed now, most at once, whether the wait timed out): the
+        // first chunk handed waits up to 10 s for a second one to be handed at the same time
+        // (tests sharing the pool delay it; one keeping every pool thread busy for 10 s would fail
+        // this test).
+        let state = std::sync::Mutex::new((Vec::new(), 0usize, 0usize, false));
+        let overlap = std::sync::Condvar::new();
+        let put = |bytes: &[u8], _: &[usize], origin: &[usize], _: &[usize]| {
+            let mut s = state.lock().unwrap();
+            s.0.push((origin[0], bytes.to_vec()));
+            s.1 += 1;
+            s.2 = s.2.max(s.1);
+            overlap.notify_all();
+            if !s.3 {
+                let (mut g, wait) = overlap.wait_timeout_while(s, std::time::Duration::from_secs(10), |s| s.2 < 2).unwrap();
+                g.3 |= wait.timed_out();
+                s = g;
+            }
+            s.1 -= 1;
+        };
+        // On the pool, as a read's chunks are: a call from outside it runs serially while
+        // another test's call holds the pool.
+        crate::par::install(|| decode_chunk(&a, &[0, 0], false, (crate::par::threads(), false), None, None, &|_, _| true, &put)).unwrap();
+        let (mut rows, _, most, _) = state.into_inner().unwrap();
+        rows.sort();
+        assert_eq!(rows, (0..8).map(|r| (r, (r * 8..r * 8 + 8).map(|v| v as u8).collect::<Vec<_>>())).collect::<Vec<_>>());
+        assert!(most > 1, "the run's eight inner chunks were decoded one at a time");
     }
 
     #[test]

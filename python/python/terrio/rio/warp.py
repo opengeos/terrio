@@ -19,7 +19,7 @@ import numbers
 import re
 import warnings
 from collections.abc import Callable, Mapping
-from math import ceil, floor, isnan
+from math import ceil, floor, isfinite, isnan
 from typing import Any
 
 import numpy as np
@@ -98,10 +98,13 @@ def _crs_text(crs: Any) -> str:
     return f"EPSG:{code}" if code is not None and not explicit else c.to_wkt()
 
 
+_DOMAIN_ERROR_MSG = "Point outside of projection domain"
+
+
 def _transform_arrays(
     src: str, dst: str, xs: np.ndarray, ys: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Transforms coordinate arrays; points that fail become infinite, as in GDAL.
+    """Transforms coordinate arrays, raising if the operation or any point fails.
 
     Args:
         src: The source CRS.
@@ -111,13 +114,20 @@ def _transform_arrays(
 
     Returns:
         tuple: The transformed coordinates.
+
+    Raises:
+        TransformError: If the operation cannot be built or any point cannot be transformed.
     """
     try:
-        return _terrio.transform_points(xs, ys, src, dst, errcheck=False)
-    except TerrioCRSError:
-        # A batch setup failure affects every point. Preserve the existing infinite
-        # result without rebuilding the same failed operation once per coordinate.
-        return np.full(len(xs), np.inf), np.full(len(ys), np.inf)
+        ox, oy = _terrio.transform_points(xs, ys, src, dst, errcheck=True)
+    except TerrioCRSError as exc:
+        message = str(exc)
+        if "cannot transform (" in message:
+            raise TransformError(_DOMAIN_ERROR_MSG) from exc
+        raise TransformError(message) from exc
+    if not (np.isfinite(ox).all() and np.isfinite(oy).all()):
+        raise TransformError(_DOMAIN_ERROR_MSG)
+    return ox, oy
 
 
 def transform(src_crs: Any, dst_crs: Any, xs: Any, ys: Any, zs: Any = None) -> Any:
@@ -134,7 +144,7 @@ def transform(src_crs: Any, dst_crs: Any, xs: Any, ys: Any, zs: Any = None) -> A
         tuple: Lists `(xs, ys)`, or `(xs, ys, zs)` with heights.
 
     Raises:
-        TransformError: If the arrays differ in length.
+        TransformError: If the arrays differ in length or any point fails to transform.
     """
     if len(xs) != len(ys):
         raise TransformError("xs and ys arrays must be the same length")
@@ -146,7 +156,10 @@ def transform(src_crs: Any, dst_crs: Any, xs: Any, ys: Any, zs: Any = None) -> A
         _crs_text(src_crs), _crs_text(dst_crs), np.asarray(xs, float), np.asarray(ys, float)
     )
     if zs is not None:
-        return ox.tolist(), oy.tolist(), [float(z) for z in zs]
+        oz = [float(z) for z in zs]
+        if not all(isfinite(z) for z in oz):
+            raise TransformError(_DOMAIN_ERROR_MSG)
+        return ox.tolist(), oy.tolist(), oz
     return ox.tolist(), oy.tolist()
 
 
@@ -176,6 +189,7 @@ def transform_geom(
         precision, rasterio's `recursive_round` makes every sequence a list.
 
     Raises:
+        TransformError: If any point of a geometry fails to transform.
         ValueError: For a geometry without coordinates (or members), or of an unsupported type.
     """
     if antimeridian_cutting is not None or antimeridian_offset is not None:
@@ -313,11 +327,15 @@ def _transform_one_geom(src: str, dst: str, geom: Any, precision: int) -> dict[s
         xs = np.array([p[0] for p in pts], float)
         ys = np.array([p[1] for p in pts], float)
         ox, oy = _transform_arrays(src, dst, xs, ys)
-        for p, x, y in zip(pts, ox.tolist(), oy.tolist(), strict=True):
-            p[0], p[1] = x, y
-            if has_z:
-                p[2] = 0.0 if p[2] is None else float(p[2])
-            else:
+        if has_z:
+            oz = np.array([0.0 if p[2] is None else float(p[2]) for p in pts], float)
+            if not np.isfinite(oz).all():
+                raise TransformError(_DOMAIN_ERROR_MSG)
+            for p, x, y, z in zip(pts, ox.tolist(), oy.tolist(), oz.tolist(), strict=True):
+                p[0], p[1], p[2] = x, y, z
+        else:
+            for p, x, y in zip(pts, ox.tolist(), oy.tolist(), strict=True):
+                p[0], p[1] = x, y
                 del p[2]
 
     def leaf(p: list[Any]) -> Any:

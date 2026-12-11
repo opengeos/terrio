@@ -364,6 +364,7 @@ def cases(d, tmp):
     )
     add("warp UTM->WGS84 ECOSTRESS near", ["gdalwarp", "-t_srs", "EPSG:4326", eco], ["warp", eco, "--t-srs", "EPSG:4326"])
     add("warp UTM->WGS84 ECOSTRESS bilinear", ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "bilinear", eco], ["warp", eco, "--t-srs", "EPSG:4326", "-r", "bilinear"], 1e-3)
+    add("warp landsat same-grid cubicspline", ["gdalwarp", "-r", "cubicspline", landsat], ["warp", landsat, "-r", "cubicspline"])
     add("warp landsat ->4326 near", ["gdalwarp", "-t_srs", "EPSG:4326", landsat], ["warp", landsat, "--t-srs", "EPSG:4326"])
     add("warp landsat ->3857 cubic", ["gdalwarp", "-t_srs", "EPSG:3857", "-r", "cubic", landsat], ["warp", landsat, "--t-srs", "EPSG:3857", "-r", "cubic"], 1.0)
     rgba = rgba_with_holes(landsat, os.path.join(tmp, "landsat_rgba.tif"))

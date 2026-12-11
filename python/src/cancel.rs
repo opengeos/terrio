@@ -1,7 +1,7 @@
 //! Python bindings for cooperative cancellation (`CancelToken` and `_CancelScope`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
@@ -52,7 +52,7 @@ impl PyCancelToken {
 #[pyclass(module = "terrio", name = "_CancelScope", frozen)]
 pub(crate) struct PyCancelScope {
     tokens: Vec<CancelToken>,
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     deadline: Option<Instant>,
     expired: bool,
 }
@@ -65,11 +65,11 @@ impl Drop for PyCancelScope {
 
 impl PyCancelScope {
     pub(crate) fn to_cancellation(&self) -> Cancellation {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         {
             Cancellation::with_tokens_and_deadline(self.tokens.clone(), self.deadline, self.expired)
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         {
             Cancellation::with_tokens(self.tokens.clone(), self.expired)
         }
@@ -90,7 +90,7 @@ impl PyCancelScope {
         let mut tokens = parent.as_ref().map_or_else(Vec::new, |p| p.tokens.clone());
         tokens.push(token.inner.clone());
         let parent_expired = parent.as_ref().is_some_and(|p| p.expired);
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let (own_expired, own_deadline) = if let Some(abs_deadline) = deadline {
             // Capture Rust's monotonic clock before sampling Python's `time.monotonic()` so any
             // pause between the two reads can never extend the deadline past `abs_deadline`.
@@ -111,7 +111,7 @@ impl PyCancelScope {
         } else {
             (false, None)
         };
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         let own_expired = if let Some(abs_deadline) = deadline {
             let py_now: f64 = py.import("time")?.getattr("monotonic")?.call0()?.extract()?;
             let remaining = abs_deadline - py_now;
@@ -119,7 +119,7 @@ impl PyCancelScope {
         } else {
             timeout_secs.is_some_and(|s| s <= 0.0 || s.is_nan())
         };
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let deadline = {
             let parent_deadline = parent.as_ref().and_then(|p| p.deadline);
             match (parent_deadline, own_deadline) {
@@ -132,7 +132,7 @@ impl PyCancelScope {
         LIVE_SCOPES.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             tokens,
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
             deadline,
             expired: parent_expired || own_expired,
         })

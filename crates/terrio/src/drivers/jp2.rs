@@ -1067,7 +1067,21 @@ struct Jp2Window {
     layout: Option<tile_index::CodestreamLayout>,
     /// Cached tile-part byte offsets (populated from `TLM` or scanned lazily from `SOT` markers).
     tile_index: Option<std::sync::Mutex<tile_index::TileIndex>>,
+    /// The reader's tile bytes in [`crate::block_cache`] ([`Jp2Window::kept_tile`]).
+    cache_handle: u64,
 }
+
+impl Drop for Jp2Window {
+    fn drop(&mut self) {
+        crate::block_cache::remove_handle(self.cache_handle);
+    }
+}
+
+/// The most bytes of tiles an open file keeps in [`crate::block_cache`], whatever the cache's
+/// size: its least recently used are dropped first. Enough for the tiles that 16 windows of 512 x
+/// 512 spread over a 4096 x 4096 file in tiles of 1024 x 1024 visit (about 21 MB in one band of 16
+/// bits, 38 MB in three of 8, lossless).
+const KEPT_PER_FILE: u64 = 64 << 20;
 
 impl Jp2Window {
     /// Opens a JP2 file or a J2K codestream: its boxes, georeferencing and main header. Returns
@@ -1139,6 +1153,7 @@ impl Jp2Window {
             block: (1, 1),
             layout,
             tile_index,
+            cache_handle: crate::block_cache::new_handle(),
         };
         let (bands, data_type) = if palette {
             // OpenJPEG applies the palette when decoding: the bands and type are those of a
@@ -1147,7 +1162,7 @@ impl Jp2Window {
             let (tx0, ty0) = header.tile_origin;
             let probe_tile = ((y0 - ty0.min(y0)) / th).saturating_mul(header.tiles.0).saturating_add((x0 - tx0.min(x0)) / tw);
             let planned = reader.prepare_tiles(&[probe_tile])?;
-            let (_, _, px) = reader.decode([x0, y0, x0 + 1, y0 + 1], 0, planned.as_ref().map(|p| p[0].as_slice()))?;
+            let (_, _, px) = reader.decode([x0, y0, x0 + 1, y0 + 1], 0, planned.as_ref().map(|p| (probe_tile, p[0].as_slice())))?;
             let n = px.len().max(1);
             header.precisions = vec![header.precisions[0]; n];
             reader.header.precisions = header.precisions.clone();
@@ -1265,10 +1280,81 @@ impl Jp2Window {
         Ok(None)
     }
 
-    /// Decodes an area of the reference grid at a resolution level, on a stream of its own.
-    fn decode(&self, area: [u32; 4], reduce: u32, tile_parts: Option<&[tile_index::TilePart]>) -> Result<(usize, usize, RasterData)> {
-        if let (Some(layout), Some(parts)) = (&self.layout, tile_parts) {
-            let mut stream = self.source.open()?;
+    /// The area of the reference grid that tile `tile` covers.
+    fn tile_area(&self, tile: u32) -> [u32; 4] {
+        let [x0, y0, x1, y1] = self.header.area;
+        let (tw, th) = (self.header.tile.0.max(1), self.header.tile.1.max(1));
+        let (tx0, ty0) = self.header.tile_origin;
+        let tiles_x = self.header.tiles.0.max(1);
+        let (i, j) = (tile % tiles_x, tile / tiles_x);
+        [
+            x0.max(tx0.saturating_add(i.saturating_mul(tw))),
+            y0.max(ty0.saturating_add(j.saturating_mul(th))),
+            x1.min(tx0.saturating_add(i.saturating_add(1).saturating_mul(tw))),
+            y1.min(ty0.saturating_add(j.saturating_add(1).saturating_mul(th))),
+        ]
+    }
+
+    /// The bytes of tile `tile`'s parts, which the decoder reads whole for any area of the tile, as
+    /// this reader keeps them in [`crate::block_cache`] for its next windows. A read of `area`
+    /// keeps them when it covers the tile in part and they take at most a quarter of what the file
+    /// may keep ([`KEPT_PER_FILE`], or the cache's size when smaller), as a Zarr array keeps its
+    /// chunks. Only for a file on disk: a remote file's bytes are kept by its own cache, and bytes
+    /// in memory are read without a copy. `None` to read them from the file.
+    fn kept_tile(
+        &self,
+        tile: u32,
+        parts: &[tile_index::TilePart],
+        area: [u32; 4],
+    ) -> Result<Option<std::sync::Arc<crate::block_cache::CachedChunk>>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let file = match self.source {
+            StreamSource::File(_) => true,
+            #[cfg(test)]
+            StreamSource::Custom(_) => true,
+            _ => false,
+        };
+        if !file {
+            return Ok(None);
+        }
+        if let Some(kept) = crate::block_cache::get(self.cache_handle, 0, tile) {
+            return Ok(Some(kept));
+        }
+        let most = crate::block_cache::max_bytes().min(KEPT_PER_FILE);
+        let Some(len) = parts.iter().try_fold(0u64, |n, p| n.checked_add(p.len)) else { return Ok(None) };
+        if len == 0 || len > most / 4 || area == self.tile_area(tile) {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        let mut stream = self.source.open()?;
+        for p in parts {
+            stream.seek(SeekFrom::Start(p.offset))?;
+            stream.as_mut().take(p.len).read_to_end(&mut bytes)?;
+        }
+        // A file shorter than its tile index: read from the file, as without keeping.
+        if bytes.len() as u64 != len {
+            return Ok(None);
+        }
+        // Kept as a chunk of bytes, as a Zarr array keeps its chunks' bytes.
+        crate::block_cache::insert_within(self.cache_handle, 0, tile, tiff::decoder::DecodingResult::U8(bytes), (len as usize, 1), most);
+        Ok(crate::block_cache::get(self.cache_handle, 0, tile))
+    }
+
+    /// Decodes an area of the reference grid at a resolution level, on a stream of its own: from
+    /// the parts of one tile when `tile` gives them.
+    fn decode(&self, area: [u32; 4], reduce: u32, tile: Option<(u32, &[tile_index::TilePart])>) -> Result<(usize, usize, RasterData)> {
+        if let (Some(layout), Some((id, parts))) = (&self.layout, tile) {
+            let kept = self.kept_tile(id, parts, area)?;
+            let whole;
+            let (mut stream, parts): (Box<dyn codec::ReadSeek + '_>, &[tile_index::TilePart]) = match kept.as_deref() {
+                Some(crate::block_cache::CachedChunk { samples: tiff::decoder::DecodingResult::U8(bytes), .. }) => {
+                    // The kept bytes are the parts one after another.
+                    let ends_at_codestream_end = parts.last().is_some_and(|p| p.ends_at_codestream_end);
+                    whole = [tile_index::TilePart { offset: 0, len: bytes.len() as u64, ends_at_codestream_end }];
+                    (Box::new(std::io::Cursor::new(bytes.as_slice())), &whole)
+                }
+                _ => (self.source.open()?, parts),
+            };
             if let Some(mut subset) = tile_index::TileSubsetStream::new(stream.as_mut(), self.j2k, layout, parts) {
                 let subset_len = subset.total_len();
                 match codec::decode_area(&mut subset, subset_len, self.j2k, Some(area), reduce, self.alpha, self.preserve_band_order) {
@@ -1534,9 +1620,11 @@ impl Jp2Window {
         let tile_ids: Vec<u32> = parts.iter().map(|(id, _)| *id).collect();
         let planned = self.prepare_tiles(&tile_ids)?;
         let decoded: Vec<Result<(usize, usize, RasterData)>> = if parts.len() == 1 {
-            vec![self.decode(area, r, planned.as_ref().map(|p| p[0].as_slice()))]
+            vec![self.decode(area, r, planned.as_ref().map(|p| (parts[0].0, p[0].as_slice())))]
         } else {
-            crate::par::map_range_coarse(parts.len(), |k| self.decode(parts[k].1, r, planned.as_ref().map(|p| p[k].as_slice())))
+            crate::par::map_range_coarse(parts.len(), |k| {
+                self.decode(parts[k].1, r, planned.as_ref().map(|p| (parts[k].0, p[k].as_slice())))
+            })
         };
         let (ox, oy) = (ceil_shift(area[0], r), ceil_shift(area[1], r));
         for ((_, part), d) in parts.iter().zip(decoded) {
@@ -3189,6 +3277,86 @@ mod tests {
             tile15_reads.iter().all(|&(off, _)| off >= tile15_off),
             "subsequent read should use tile index instead of full-stream scan: reads={tile15_reads:?}, tile15_off={tile15_off}"
         );
+    }
+
+    /// Windows that cover a tile in part read its bytes once: the decoder reads a tile's parts
+    /// whole for any area of it, and a reader keeps them for its next windows. A window covering
+    /// whole tiles keeps none of them.
+    #[test]
+    fn windows_covering_a_tile_in_part_read_its_bytes_once() {
+        use std::io::{self, Read, Seek, SeekFrom};
+        use std::sync::{Arc, Mutex};
+
+        struct CountingStream {
+            data: Arc<[u8]>,
+            pos: u64,
+            reads: Arc<Mutex<Vec<(u64, usize)>>>,
+        }
+        impl Read for CountingStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let start = self.pos.min(self.data.len() as u64) as usize;
+                let n = buf.len().min(self.data.len() - start);
+                buf[..n].copy_from_slice(&self.data[start..start + n]);
+                if n > 0 {
+                    self.reads.lock().unwrap().push((self.pos, n));
+                }
+                self.pos += n as u64;
+                Ok(n)
+            }
+        }
+        impl Seek for CountingStream {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.pos = crate::sparse::seek_position(self.pos, self.data.len() as u64, pos)?;
+                Ok(self.pos)
+            }
+        }
+
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (w, h) = (512, 512);
+        let pixels = noisy_u16_pixels(w, h);
+        let opts = EncodingOptions::from_creation_options(&[]).unwrap();
+        let comp = [Component { precision: 16, signed: false, data: pixels.clone() }];
+        let j2k = codec::encode_with_tiling(w, h, &comp, false, &opts, Some((256, 256)), None).unwrap();
+        let (_, parts) = scan_j2k_tile_parts(&j2k);
+        let jp2: Arc<[u8]> = wrap_jp2(w, h, 16, false, &j2k).into();
+        let hdr_len = (jp2.len() - j2k.len()) as u64;
+        // Tile 0's data, after its 12-byte SOT header (which the tile index reads).
+        let tile0 = (hdr_len + parts[0].1 as u64 + 12, hdr_len + parts[0].1 as u64 + parts[0].2 as u64);
+        let reads: Arc<Mutex<Vec<(u64, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let source = StreamSource::Custom({
+            let (jp2, reads) = (jp2.clone(), reads.clone());
+            Arc::new(move || Ok(Box::new(CountingStream { data: jp2.clone(), pos: 0, reads: reads.clone() })))
+        });
+        let (reader, _) = Jp2Window::open(source).unwrap();
+        let tile0_bytes = |reads: &Mutex<Vec<(u64, usize)>>| -> u64 {
+            reads.lock().unwrap().drain(..).map(|(at, n)| (at + n as u64).min(tile0.1).saturating_sub(at.max(tile0.0))).sum()
+        };
+        tile0_bytes(&reads);
+
+        // Two windows inside tile 0: its bytes read for the first only.
+        for (i, (x, y)) in [(0, 0), (64, 64)].into_iter().enumerate() {
+            let RasterData::U16(got) = reader.read_level(0, crate::Window::new(x, y, 64, 64), &[1]).unwrap() else { panic!("U16") };
+            assert_eq!(got.as_slice(), cut_window_u16(&pixels, w, x, y, 64, 64).as_slice());
+            let read = tile0_bytes(&reads);
+            assert_eq!(read, if i == 0 { tile0.1 - tile0.0 } else { 0 }, "tile 0's bytes read by window {i}");
+        }
+        let handle = reader.cache_handle;
+        assert!(crate::block_cache::contains(handle, 0, 0));
+        drop(reader);
+        assert!(!crate::block_cache::contains(handle, 0, 0), "dropped with the reader");
+
+        // A window of whole tiles keeps none: the same tile is read again.
+        let source = StreamSource::Custom({
+            let (jp2, reads) = (jp2.clone(), reads.clone());
+            Arc::new(move || Ok(Box::new(CountingStream { data: jp2.clone(), pos: 0, reads: reads.clone() })))
+        });
+        let (reader, _) = Jp2Window::open(source).unwrap();
+        for _ in 0..2 {
+            tile0_bytes(&reads);
+            reader.read_level(0, crate::Window::new(0, 0, 256, 256), &[1]).unwrap();
+            assert_eq!(tile0_bytes(&reads), tile0.1 - tile0.0);
+        }
+        assert!(!crate::block_cache::contains(reader.cache_handle, 0, 0));
     }
 
     /// Regression test: an I/O error during `inspect_codestream_header` at open time must
