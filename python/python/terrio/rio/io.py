@@ -4759,11 +4759,25 @@ class ZipMemoryFile(MemoryFile):
         return self._held_by(DatasetReader(f"{self.name}!{path.lstrip('/')}"))
 
 
+# rasterio defines Cython base classes in `rasterio._io` and re-exports them from `rasterio.io`
+# for `isinstance` checks (`DatasetReaderBase` covers readers, writers and `WarpedVRT`;
+# `DatasetWriterBase` covers writers; `BufferedDatasetWriterBase` covers buffered writers;
+# `MemoryFileBase` covers `MemoryFile` and `ZipMemoryFile`). Terrio's classes already form that
+# inheritance hierarchy, so alias the base names to them.
+DatasetReaderBase = DatasetReader
+DatasetWriterBase = DatasetWriter
+BufferedDatasetWriterBase = BufferedDatasetWriter
+MemoryFileBase = MemoryFile
+
 __all__ = [
     "BufferedDatasetWriter",
+    "BufferedDatasetWriterBase",
     "DatasetReader",
+    "DatasetReaderBase",
     "DatasetWriter",
+    "DatasetWriterBase",
     "MemoryFile",
+    "MemoryFileBase",
     "Statistics",
     "ZipMemoryFile",
     "check_dtype",
