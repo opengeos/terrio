@@ -683,9 +683,10 @@ struct Client {
 /// The shortest time to a response's headers for `url` ([`Client::fastest`]), shared by the
 /// process's clients of that URL, its query string and fragment left out: a file opened again,
 /// signed again or not, starts with what its earlier opens measured, and no signature is kept.
-/// The last [`FASTEST_URLS`] URLs are kept.
+/// Up to [`FASTEST_URLS`] URLs are kept: past that, the URL first opened longest ago is dropped,
+/// however often it was opened since.
 fn fastest_response(url: &str) -> Arc<AtomicU64> {
-    // The times by URL, and the URLs oldest first.
+    // The times by URL, and the URLs in the order first opened.
     type ByUrl = (BTreeMap<String, Arc<AtomicU64>>, VecDeque<String>);
     static BY_URL: Mutex<ByUrl> = Mutex::new((BTreeMap::new(), VecDeque::new()));
     let url = url.split(['?', '#']).next().unwrap_or(url);
