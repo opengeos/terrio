@@ -314,7 +314,11 @@ fn stats(map: &Mutex<BTreeMap<String, FetchStats>>) -> std::sync::MutexGuard<'_,
     map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The requests made over HTTP by this process so far, and the bytes received and sent.
+/// The requests made over HTTP by this process so far, and the bytes received and sent. A request
+/// that failed after it may have reached the server (abandoned by a stopped read, timed out or
+/// reset, or its body cut short) is counted with the bytes it received; one that could not
+/// resolve its host, connect (refused or unreachable) or set up TLS is not. A whole-request
+/// timeout is counted wherever it fired, connecting included.
 pub fn fetch_stats() -> FetchStats {
     FetchStats {
         requests: REQUESTS.load(Ordering::Relaxed),
@@ -363,6 +367,32 @@ fn record_discarded(url: &str, name: &str, response: ureq::http::Response<ureq::
     let mut body = Vec::new();
     let _ = response.into_body().into_reader().take(1 << 20).read_to_end(&mut body);
     record_request(url, name, body.len() as u64, sent);
+}
+
+/// Whether a request that failed with `e` may have reached the server: an error of sending it or
+/// of its response, not one raised before it was sent (an invalid URL or header) nor a failure to
+/// resolve its host, to connect (refused or unreachable) or to set up TLS (mostly the handshake's).
+fn may_have_been_sent(e: &ureq::Error) -> bool {
+    match e {
+        _ if is_tls_error(e) => false,
+        // a whole-request timeout counts wherever it fired: ureq does not say in which phase
+        ureq::Error::Timeout(t) => !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect),
+        // the kinds ureq gives a connect that every address of the host refused or could not route
+        ureq::Error::Io(io) => !matches!(
+            io.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::NetworkDown
+                | io::ErrorKind::AddrNotAvailable
+        ),
+        ureq::Error::Protocol(_)
+        | ureq::Error::LargeResponseHeader(..)
+        | ureq::Error::BodyExceedsLimit(_)
+        | ureq::Error::Decompress(..)
+        | ureq::Error::BodyStalled => true,
+        _ => false,
+    }
 }
 
 /// Counts a response that returned `bytes` of body for a request to `url`, for the file `name`
@@ -994,6 +1024,13 @@ impl Client {
                     Err(e) => eprintln!("terrio: GET {} ({range}{signed}) -> {e}", redact(&url)),
                 }
             }
+            // A request that failed once it may have reached the server, abandoned (cancelled) or
+            // not answered, is counted too, with no body received.
+            if let Err(e) = &result
+                && may_have_been_sent(e)
+            {
+                record_fetch(&self.url, &self.stats_name(), 0);
+            }
             let response = match result {
                 Ok(r) => r,
                 Err(e) if attempt < self.options.max_retry && transient(&e) => {
@@ -1209,6 +1246,9 @@ impl Client {
                 Some(limit) => reader.take(limit.saturating_add(1)).read_to_end(&mut data),
                 None => { reader }.read_to_end(&mut data),
             };
+            // Counted whatever the read's outcome, with the bytes received: a body that failed or
+            // was abandoned part way too.
+            record_fetch(&self.url, &self.stats_name(), data.len() as u64);
             match read {
                 Ok(_) => {}
                 Err(ref e) if !is_tls_io(e) && attempt < self.options.max_retry => {
@@ -1225,10 +1265,8 @@ impl Client {
             if let Some(cap) = cap
                 && data.len() as u64 > cap
             {
-                record_fetch(&self.url, &self.stats_name(), data.len() as u64);
                 return Err(over_cap(&self.url, cap));
             }
-            record_fetch(&self.url, &self.stats_name(), data.len() as u64);
             if self.options.log {
                 eprintln!("terrio:   received {} bytes", data.len());
             }
@@ -1265,11 +1303,9 @@ impl Client {
         }
         let mut body = response.into_body().into_reader().take(want.saturating_add(1));
         let n = io::copy(&mut body, out);
-        let n = match n {
-            Ok(n) => n,
-            Err(e) => return Err(http_io_error(&self.url, e)),
-        };
-        record_fetch(&self.url, &self.stats_name(), n);
+        // the bytes received, also when the copy failed part way
+        record_fetch(&self.url, &self.stats_name(), want.saturating_add(1) - body.limit());
+        let n = n.map_err(|e| http_io_error(&self.url, e))?;
         if self.options.log {
             eprintln!("terrio:   received {n} bytes");
         }
@@ -5637,6 +5673,97 @@ pub(crate) mod tests {
             assert!(asked.contains(&failed), "{failure}: {asked:?}");
             assert!(!asked.contains(&(runs[8].0 as usize)), "{failure}: none sent after the failure: {asked:?}");
         }
+    }
+
+    #[test]
+    fn abandoned_parallel_requests_are_counted() {
+        // One run is refused while the other is unanswered: the fetch fails and abandons the
+        // unanswered request. Every request the server saw is counted for the file, the
+        // abandoned one included, with no bytes received.
+        let _serial = stats_test_guard();
+        let runs = separate_runs(2);
+        // the first run, stored first, fails: the second is then abandoned in flight
+        let (refused, stalled) = (runs[0].0 as usize, runs[1].0 as usize);
+        let release = Arc::new(AtomicBool::new(false));
+        let server_release = release.clone();
+        let (url, gate) = serve_gated(test_data(), move |first, gate| {
+            if first == stalled {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !server_release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if first == refused {
+                gate.wait_until(|seen| seen.firsts.contains(&stalled), Duration::from_secs(10));
+                return 416;
+            }
+            206
+        });
+        let r = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+        let name = format!("/vsicurl/{url}");
+        let counted = || fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes));
+        let (_, opened_bytes) = counted().unwrap();
+        let started = Instant::now();
+        let result = r.prefetch(&runs);
+        let promptly = started.elapsed() < Duration::from_secs(10);
+        release.store(true, Ordering::SeqCst);
+        assert!(result.is_err() && promptly, "the fetch must fail without waiting for the stalled response");
+        // every request the server saw, the open's included
+        let sent = gate.seen.lock().unwrap().firsts.clone();
+        assert!(sent.contains(&stalled) && sent.contains(&refused), "{sent:?}");
+        assert_eq!(counted(), Some((sent.len() as u64, opened_bytes)), "requests and bytes counted against those sent: {sent:?}");
+    }
+
+    #[test]
+    fn responses_cut_short_are_counted_with_their_bytes() {
+        // Each response sends 10 of its 100 bytes and closes: every attempt, retried or the last,
+        // is counted with the bytes it received.
+        let _serial = stats_test_guard();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_served = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                server_served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\n\r\n0123456789");
+            }
+        });
+        let opts = HttpOptions { max_retry: 2, ..options() };
+        for streamed in [false, true] {
+            served.store(0, Ordering::SeqCst);
+            let url = format!("{base}/cut-{streamed}");
+            let mut client = Client::new(&Remote::Url(url.clone()), opts.clone());
+            let result = if streamed {
+                client.stream_range(0, 99, None, &mut Vec::new()).map(drop)
+            } else {
+                client.fetch_range_limited(Some("bytes=0-99".to_string()), None).map(drop)
+            };
+            assert!(result.is_err(), "streamed={streamed}");
+            let n = served.load(Ordering::SeqCst) as u64;
+            assert!(n >= 1, "streamed={streamed}");
+            let name = format!("/vsicurl/{url}");
+            let counted = fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes));
+            assert_eq!(counted, Some((n, 10 * n)), "streamed={streamed}: {n} responses sent");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_is_not_counted() {
+        // Nothing listens on the port: no request reached a server, none is counted.
+        let _serial = stats_test_guard();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/refused");
+        let mut client = Client::new(&Remote::Url(url.clone()), HttpOptions { max_retry: 2, ..options() });
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        let name = format!("/vsicurl/{url}");
+        assert!(fetch_stats_by_file().iter().all(|(n, _)| n != &name), "{:?}", fetch_stats_by_file());
     }
 
     #[test]

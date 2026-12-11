@@ -178,7 +178,10 @@ fn vector_byte_extension(data: &[u8]) -> PyResult<Option<&'static str>> {
 /// (`host:port`) and per file, named as GDAL names them (`/vsiaz/container/blob`,
 /// `/vsicurl/<url>` without its query string). `requests` and `bytes` are the older names of
 /// `request_count` and `received_bytes`. Every response counts, error responses and their bodies
-/// included, as GDAL counts them. A redirect is not counted, nor the body of its request.
+/// included, as GDAL counts them. A request that failed after it may have reached the server
+/// (abandoned by a stopped read, timed out or reset, or its body cut short) counts too, with the
+/// bytes it received; one refused or unreachable when connecting does not. A redirect is not
+/// counted, nor the body of its request.
 /// `sent_bytes` counts the bodies of the requests counted: uploads (`PUT`), batch deletes and
 /// `POST` requests such as STAC searches.
 #[pyfunction]
