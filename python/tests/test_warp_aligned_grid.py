@@ -205,17 +205,17 @@ def test_native_warp_and_warpedvrt_copy_whole_pixel_aligned_grids(tmp_path):
     shifted_t = Affine(10.0, 0.0, 500030.0, 0.0, -10.0, 4000020.0)
     for dst_t, shape in [(SRC_T, (32, 32)), (shifted_t, (30, 30))]:
         h, w = shape
-        # Native terrio.warp
-        with terrio.open_raster(str(path)) as r:
-            warped = terrio.warp(
-                r,
-                t_srs=CRS,
-                dst_transform=dst_t.to_gdal(),
-                ts=(w, h),
-                resampling="cubicspline",
-                dstnodata=-9999.0,
-                et=0.0,
-            ).read(1)
+        # Native terrio.warp (terrio.open_raster returns an in-memory Raster, not a context manager)
+        r = terrio.open_raster(str(path))
+        warped = terrio.warp(
+            r,
+            t_srs=CRS,
+            dst_transform=dst_t.to_gdal(),
+            ts=(w, h),
+            resampling="cubicspline",
+            dstnodata=-9999.0,
+            et=0.0,
+        ).read(1)
         # GDAL WarpedVRT vs terrio WarpedVRT
         with (
             rasterio.open(path) as gsrc,
