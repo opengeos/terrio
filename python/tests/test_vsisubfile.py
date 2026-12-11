@@ -133,11 +133,12 @@ def _start_range_server(payload: bytes):
     return server, thread, f"http://127.0.0.1:{server.server_port}", requests
 
 
-def test_vsisubfile_grib2_reads_one_message_in_one_bounded_request(tmp_path):
+def test_vsisubfile_grib2_reads_one_message_in_one_bounded_request(tmp_path, monkeypatch):
     """Open one GRIB2 message by byte range in a single bounded HTTP request and locally.
 
     Args:
         tmp_path: Temporary directory for the local GRIB2 fixture.
+        monkeypatch: Pytest fixture for temporarily changing the working directory.
     """
     terrio.clear_http_cache()
     messages = [_grib2_message(k) for k in range(1, 201)]
@@ -199,10 +200,14 @@ def test_vsisubfile_grib2_reads_one_message_in_one_bounded_request(tmp_path):
     # Local `/vsisubfile/` (relative path, path with comma, omitted length, and length 0).
     local_file = tmp_path / "forecast,2026.grib2"
     local_file.write_bytes(blob)
-    rel = os.path.relpath(local_file)
-    with rio.open(f"/vsisubfile/{offset}_{length},{rel}") as ds:
-        assert ds.count == 1
-        assert ds.read(1)[0, 0] == 150.0
+    # Change into tmp_path so os.path.relpath works on Windows when tmp_path and cwd are on
+    # different drive letters (e.g. C: vs D: on GitHub Actions runners).
+    with monkeypatch.context() as mp:
+        mp.chdir(tmp_path)
+        rel = os.path.relpath(local_file)
+        with rio.open(f"/vsisubfile/{offset}_{length},{rel}") as ds:
+            assert ds.count == 1
+            assert ds.read(1)[0, 0] == 150.0
     with rio.open(f"/vsisubfile/{off50}_{len50},{local_file}") as ds:
         assert ds.count == 1
         assert ds.read(1)[0, 0] == 50.0
