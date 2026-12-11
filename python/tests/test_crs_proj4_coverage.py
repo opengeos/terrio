@@ -143,6 +143,15 @@ def test_proj4_export_preserves_quoted_whitespace_and_dms_prime_meridian():
     assert dms_crs.to_dict()["pm"] == "2d20'14.025\"E"
     assert "+pm=2d20'14.025\"E" in dms_crs.to_proj4()
 
+    # A value starting with `"` without whitespace must be quoted so later parameters stay intact.
+    from terrio.rio.crs import _format_proj_token, _proj_dict
+
+    leading_quote = " ".join(
+        _format_proj_token(k, v)
+        for k, v in [("proj", "longlat"), ("title", '"Foo'), ("ellps", "GRS80")]
+    )
+    assert _proj_dict(leading_quote) == {"proj": "longlat", "title": '"Foo', "ellps": "GRS80"}
+
 
 def test_all_non_deprecated_epsg_crss_match_native_gdal_export_and_proj_accuracy():
     """Every non-deprecated EPSG projected and geographic 2D CRS exports as GDAL does."""
@@ -179,8 +188,8 @@ def test_all_non_deprecated_epsg_crss_match_native_gdal_export_and_proj_accuracy
             if not p4:
                 empty_codes.add(code)
                 continue
-            # Check coordinate accuracy for every non-Greenwich PM CRS and every non-tmerc/utm/lcc
-            # projection family, plus all Swiss/Michigan/Cassini/CEA/Equal Earth/NZMG/Belge cases.
+            # Check coordinate accuracy for every non-Greenwich PM CRS and every projection family
+            # outside the common utm/tmerc/lcc/merc/aea/stere families (plus Swiss/Michigan/etc.).
             if (
                 info.type.name == "PROJECTED_CRS"
                 and code not in axis_dropped_by_proj4
@@ -197,8 +206,8 @@ def test_all_non_deprecated_epsg_crss_match_native_gdal_export_and_proj_accuracy
                 sample_accuracy_codes.append(code)
 
     assert checked == len(infos)
-    # Guard that the projection/prime-meridian accuracy filter covers at least 150 diverse EPSG CRSs
-    # (currently ~1,400+ in EPSG) and that only the ~21 GDAL-unrepresentable methods are empty.
+    # Guard that the filtered accuracy sample covers at least 150 diverse EPSG CRSs
+    # (currently ~1,400+ sampled) and that only the ~21 GDAL-unrepresentable methods are empty.
     assert len(sample_accuracy_codes) > 150
     assert set(UNSUPPORTED_EPSG_CODES).issubset(empty_codes)
     assert len(empty_codes) <= 25

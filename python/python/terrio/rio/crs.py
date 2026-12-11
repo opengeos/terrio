@@ -942,11 +942,11 @@ class CRS(Mapping[str, Any]):
 
 
 def _format_proj_token(key: str, value: Any) -> str:
-    """Format one PROJ parameter token, quoting values containing whitespace."""
+    """Format one PROJ parameter token, quoting values with whitespace or a leading quote."""
     if value is True:
         return f"+{key}"
     text = str(value)
-    if any(ch.isspace() for ch in text):
+    if any(ch.isspace() for ch in text) or text.startswith('"'):
         escaped = text.replace('"', '""')
         return f'+{key}="{escaped}"'
     return f"+{key}={text}"
