@@ -216,6 +216,9 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
                 }
                 if depth == 1 {
                     let local = e.local_name().into_inner();
+                    if !matches!(local, "HEADERSECTION" | "DATASECTION") {
+                        return Err(invalid(format!("unexpected {local} in TRANSFER")));
+                    }
                     in_header = local == "HEADERSECTION";
                     in_data = local == "DATASECTION";
                 }
@@ -226,6 +229,12 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
                     open.push(xml::element(e, true)?);
                 }
                 depth += 1;
+            }
+            Event::Empty(e) if depth == 1 => {
+                let local = e.local_name().into_inner();
+                if !matches!(local, "HEADERSECTION" | "DATASECTION") {
+                    return Err(invalid(format!("unexpected {local} in TRANSFER")));
+                }
             }
             Event::Empty(e) if in_data && depth >= 3 => {
                 let element = xml::element(e, true)?;
@@ -861,5 +870,21 @@ mod tests {
     fn xtf_arc_segments_are_refused() {
         let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T><M.T.A TID="1"><G><SURFACE><BOUNDARY><POLYLINE><ARC/></POLYLINE></BOUNDARY></SURFACE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#;
         assert!(parse(xtf.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn xtf_unexpected_top_level_sections_in_transfer_are_refused() {
+        let with_section = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><FOO><M.T.A TID="1"/></FOO><DATASECTION><M.T><M.T.A TID="2"/></M.T></DATASECTION></TRANSFER>"#;
+        let err = parse(with_section.as_bytes()).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "expected InvalidData, got {err:?}");
+        assert!(err.to_string().contains("unexpected FOO in TRANSFER"), "{err}");
+
+        let with_empty = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><FOO/><DATASECTION><M.T><M.T.A TID="2"/></M.T></DATASECTION></TRANSFER>"#;
+        let err = parse(with_empty.as_bytes()).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "expected InvalidData, got {err:?}");
+        assert!(err.to_string().contains("unexpected FOO in TRANSFER"), "{err}");
+
+        let with_empty_header = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION/><DATASECTION><M.T><M.T.A TID="2"/></M.T></DATASECTION></TRANSFER>"#;
+        assert!(parse(with_empty_header.as_bytes()).is_ok());
     }
 }
