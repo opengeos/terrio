@@ -833,7 +833,7 @@ class CRS(Mapping[str, Any]):
                     ignore_axis_order,
                 )
             )
-        except Exception:
+        except _NativeCRSError:
             return bool(self.wkt and self.wkt == o.wkt)
 
     def __eq__(self, other: object) -> bool:
@@ -848,7 +848,12 @@ class CRS(Mapping[str, Any]):
         return self.equals(other, ignore_axis_order=False)
 
     def __hash__(self) -> int:
-        """The hash of the WKT.
+        """The hash of the WKT representation.
+
+        Note:
+            Because ``__eq__`` compares CRSs semantically across equivalent WKT
+            spellings, two equal CRSs with distinct WKT strings may produce
+            different hashes.
 
         Returns:
             int: The hash.

@@ -402,3 +402,14 @@ def test_geotiff_written_by_gdal_equals_written_crs(tmp_path, spec):
     with rasterio.open(path) as r, trio.open(path) as t:
         assert r.crs == RCRS.from_user_input(spec)
         assert t.crs == TCRS.from_user_input(spec)
+
+
+def test_projected_compound_crs_is_projected():
+    """A compound CRS with a projected horizontal component reports is_projected=True."""
+    pyproj = pytest.importorskip("pyproj")
+    wkt2 = pyproj.CRS.from_epsg(7405).to_wkt()
+    r = RCRS.from_wkt(wkt2)
+    t = TCRS.from_wkt(wkt2)
+    assert r.is_projected is True
+    assert t.is_projected is True
+    assert t.is_geographic is False

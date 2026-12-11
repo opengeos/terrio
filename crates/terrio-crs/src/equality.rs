@@ -51,7 +51,8 @@ fn same_ellipsoid_sym(a: &crate::math::Ell, b: &crate::math::Ell) -> bool {
 fn is_crs84_reference(raw: Option<&str>) -> bool {
     let Some(raw) = raw else { return false };
     let upper = crate::until_nul(raw).trim().to_ascii_uppercase();
-    matches!(upper.as_str(), "OGC:CRS84" | "CRS84" | "URN:OGC:DEF:CRS:OGC:1.3:CRS84") || upper.ends_with("/OGC/1.3/CRS84")
+    matches!(upper.as_str(), "OGC:CRS84" | "CRS84" | "URN:OGC:DEF:CRS:OGC:1.3:CRS84" | "URN:OGC:DEF:CRS:OGC::CRS84")
+        || upper.ends_with("/OGC/1.3/CRS84")
 }
 
 /// Axis signature used when axis order is significant (`ignore_axis_order == false`).
@@ -178,14 +179,15 @@ enum ExplicitShift {
 }
 
 /// Explicit datum transformation attached to a CRS (`+towgs84`, `+nadgrids`, WKT1 `TOWGS84`,
-/// WKT2 `BOUNDCRS`), excluding Web Mercator's `@null` spherical convention.
+/// WKT2 `BOUNDCRS`), excluding Web Mercator's synthetic `@null` spherical convention while
+/// keeping any user-supplied transformations.
 fn explicit_shift(s: &SpatialRef) -> Option<ExplicitShift> {
-    if is_web_mercator_crs(s) {
-        return None;
-    }
+    let is_wm = is_web_mercator_crs(s);
     if let Some(p) = s.proj4_or_extension() {
         let parsed = Params::parse(&p);
-        if let Some(grids) = parsed.str("nadgrids") {
+        if let Some(grids) = parsed.str("nadgrids")
+            && !(is_wm && grids == "@null")
+        {
             return Some(ExplicitShift::Nadgrids(grids.to_string()));
         }
         if let Some(vals) = parsed.list("towgs84").filter(|v| v.len() == 3 || v.len() == 7) {
@@ -194,12 +196,15 @@ fn explicit_shift(s: &SpatialRef) -> Option<ExplicitShift> {
         return None;
     }
     let wkt = s.wkt.as_deref()?;
-    if !["TOWGS84", "ABRIDGEDTRANSFORMATION", "nadgrids"].iter().any(|k| wkt.contains(k)) {
+    let upper = wkt.to_ascii_uppercase();
+    if !["TOWGS84", "ABRIDGEDTRANSFORMATION", "NADGRIDS"].iter().any(|k| upper.contains(k)) {
         return None;
     }
     let proj = crate::wkt_proj(wkt)?;
     let parsed = Params::parse(&proj);
-    if let Some(grids) = parsed.str("nadgrids") {
+    if let Some(grids) = parsed.str("nadgrids")
+        && !(is_wm && grids == "@null")
+    {
         return Some(ExplicitShift::Nadgrids(grids.to_string()));
     }
     if let Some(vals) = parsed.list("towgs84").filter(|v| v.len() == 3 || v.len() == 7) {
@@ -568,6 +573,9 @@ mod tests {
     fn axis_order_respects_ignore_flag() {
         assert!(!SpatialRef::is_same_definitions("EPSG:4326", "OGC:CRS84", false).unwrap());
         assert!(SpatialRef::is_same_definitions("EPSG:4326", "OGC:CRS84", true).unwrap());
+        assert!(!SpatialRef::is_same_definitions("EPSG:4326", "urn:ogc:def:crs:OGC::CRS84", false).unwrap());
+        assert!(SpatialRef::is_same_definitions("OGC:CRS84", "urn:ogc:def:crs:OGC::CRS84", false).unwrap());
+        assert!(SpatialRef::is_same_definitions("EPSG:4326", "urn:ogc:def:crs:OGC::CRS84", true).unwrap());
         assert!(!SpatialRef::is_same_definitions("EPSG:4326", "+proj=longlat +datum=WGS84", false).unwrap());
         assert!(SpatialRef::is_same_definitions("EPSG:4326", "+proj=longlat +datum=WGS84", true).unwrap());
         assert!(SpatialRef::is_same_definitions("OGC:CRS84", "+proj=longlat +datum=WGS84", false).unwrap());
@@ -583,5 +591,19 @@ mod tests {
         assert!(SpatialRef::is_same_definitions(wkt2, wkt1, false).unwrap());
         assert!(SpatialRef::is_same_definitions(wkt2, proj, false).unwrap());
         assert!(SpatialRef::is_same_definitions(wkt1, proj, false).unwrap());
+
+        // Explicit Web Mercator +towgs84 shifts are preserved while synthetic @null is ignored.
+        assert!(
+            !SpatialRef::is_same_definitions(
+                "+proj=webmerc +datum=WGS84 +towgs84=1,2,3 +units=m",
+                "+proj=webmerc +datum=WGS84 +towgs84=4,5,6 +units=m",
+                false,
+            )
+            .unwrap()
+        );
+        // Lowercase WKT towgs84 keywords are detected and distinguished.
+        let lower_a = r#"GEOGCS["test",DATUM["D_test",SPHEROID["Bessel 1841",6377397.155,299.1528128],towgs84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        let lower_b = r#"GEOGCS["test",DATUM["D_test",SPHEROID["Bessel 1841",6377397.155,299.1528128],towgs84[4,5,6,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        assert!(!SpatialRef::is_same_definitions(lower_a, lower_b, false).unwrap());
     }
 }
