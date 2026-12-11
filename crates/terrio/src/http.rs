@@ -33,7 +33,7 @@
 //! | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 //! | `TERRIO_HTTP_CAINFO` (PEM bundle added to Mozilla roots) | `GDAL_HTTP_CAINFO` | none |
 //! | `TERRIO_HTTP_UNSAFESSL=YES`: do not verify TLS certificates or hostnames (curl's `CURLOPT_SSL_VERIFYPEER=0` and `CURLOPT_SSL_VERIFYHOST=0`, which GDAL sets for it); takes precedence over a CA bundle, and its connections and cached bytes never share a pool or cache entry with verified ones | `GDAL_HTTP_UNSAFESSL` | off |
-//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL` |
+//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset, a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
 //! | `TERRIO_HTTP_LOG=YES`: print each request, and each new process-wide connection pool, to standard error | `CPL_CURL_VERBOSE` | off |
 //! | `TERRIO_JSON_MAX_SIZE` (bytes, `K`, `M` or `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 //!
@@ -662,7 +662,36 @@ struct Client {
     expected_validator: Option<String>,
     /// Set when a response showed another validator than [`Client::expected_validator`].
     changed: bool,
+    /// The shortest time, in microseconds, any request for the client's URL waited for a
+    /// response's headers ([`fastest_response`]): about one round trip once a connection is open
+    /// (see [`RangeReader::unsplit_from`]). `u64::MAX` until a response came.
+    fastest: Arc<AtomicU64>,
 }
+
+/// The shortest wait for a response's headers for `url` ([`Client::fastest`]), shared by the
+/// process's clients of that URL: a file opened again starts with the round trip its earlier
+/// opens measured. The last [`FASTEST_URLS`] URLs are kept.
+fn fastest_response(url: &str) -> Arc<AtomicU64> {
+    // The round trips by URL, and the URLs oldest first.
+    type ByUrl = (BTreeMap<String, Arc<AtomicU64>>, VecDeque<String>);
+    static BY_URL: Mutex<ByUrl> = Mutex::new((BTreeMap::new(), VecDeque::new()));
+    crate::par::fork_safe();
+    let mut guard = BY_URL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (by_url, order) = &mut *guard;
+    if let Some(fastest) = by_url.get(url) {
+        return fastest.clone();
+    }
+    if order.len() >= FASTEST_URLS
+        && let Some(oldest) = order.pop_front()
+    {
+        by_url.remove(&oldest);
+    }
+    order.push_back(url.to_string());
+    by_url.entry(url.to_string()).or_insert_with(|| Arc::new(AtomicU64::new(u64::MAX))).clone()
+}
+
+/// How many URLs [`fastest_response`] keeps a round trip for.
+const FASTEST_URLS: usize = 1024;
 
 /// Where a request's redirects may lead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -758,6 +787,7 @@ impl Client {
                 (o.url(region.as_deref()), Some(S3Auth { creds, region, discovered: false }), false)
             }
         };
+        let fastest = fastest_response(&url);
         let mut client = Self {
             agent,
             pid: std::process::id(),
@@ -782,6 +812,7 @@ impl Client {
             cancel: None,
             expected_validator: None,
             changed: false,
+            fastest,
         };
         client.on_azure_endpoint = client.azure && client.resolve_on_azure_endpoint();
         client.headers = client.resolve_headers();
@@ -977,7 +1008,11 @@ impl Client {
                     req = req.header(k, v);
                 }
             }
+            let sent = Instant::now();
             let result = req.call();
+            if result.is_ok() {
+                self.fastest.fetch_min(sent.elapsed().as_micros().try_into().unwrap_or(u64::MAX), Ordering::Relaxed);
+            }
             let status = result.as_ref().map(|r| r.status().as_u16()).ok();
             if self.options.log {
                 let range = range_header.as_deref().unwrap_or("whole file");
@@ -3211,6 +3246,10 @@ struct Shared {
     /// ([`RangeReader::prefetch_only`]): its runs, split into pieces fetched in parallel, are cut
     /// at the blocks between the ranges rather than at equal lengths ([`split_span`]).
     plan_only: bool,
+    /// The round trip from which the file's runs are each fetched whole rather than split into
+    /// pieces fetched together ([`RangeReader::unsplit_from`]); `None`: as
+    /// [`HttpOptions::parallel_ranges`] says.
+    unsplit_from: Option<Duration>,
     /// Whether the last prefetch's blocks, fetched and already cached, fit in the cache together.
     prefetch_fits: bool,
     response_origin: Option<String>,
@@ -3311,6 +3350,7 @@ impl RangeReader {
             prefix: None,
             plan: VecDeque::new(),
             plan_only: false,
+            unsplit_from: None,
             prefetch_fits: false,
             response_origin: None,
             mixed_origins: false,
@@ -3576,6 +3616,18 @@ impl RangeReader {
     /// count, not its values, depends on that.
     pub(crate) fn prefetched_whole(&self) -> bool {
         self.lock().is_ok_and(|s| s.plan.is_empty() && s.prefetch_fits)
+    }
+
+    /// Fetches each of the file's runs whole, in one request, rather than split into pieces
+    /// fetched together ([`HttpOptions::parallel_ranges`]), while the shortest wait for a
+    /// response's headers for the file's URL, about one round trip on an open connection, is
+    /// `round_trip` or more; separate runs are still requested together. It is checked before
+    /// each fetch; before a response came, and over a faster link, runs are split as the options
+    /// say.
+    pub(crate) fn unsplit_from(&self, round_trip: Duration) {
+        if let Ok(mut s) = self.lock() {
+            s.unsplit_from = Some(round_trip);
+        }
     }
 
     /// Whether the byte at `offset` is in this reader's cache, so that reading it sends no
@@ -3869,6 +3921,16 @@ impl Shared {
         }
     }
 
+    /// Whether this fetch splits its long runs into pieces fetched together: with parallel range
+    /// requests ([`HttpOptions::parallel_ranges`]), but not while the link's round trip is
+    /// [`Shared::unsplit_from`] or more ([`RangeReader::unsplit_from`]). The round trip is the
+    /// shortest yet, so a later faster response splits the fetches after it again.
+    fn split_runs(&self) -> bool {
+        let fastest = self.client.fastest.load(Ordering::Relaxed);
+        self.client.options.parallel_ranges
+            && !(fastest != u64::MAX && self.unsplit_from.is_some_and(|t| u128::from(fastest) >= t.as_micros()))
+    }
+
     /// Fetches the given blocks (sorted, not cached), merging runs separated by at most `gap`
     /// blocks into one request. Blocks the process-wide cache holds are taken from it, and bytes
     /// the first request returned are not asked again. Separate runs are requested in parallel
@@ -3972,7 +4034,7 @@ impl Shared {
         // ([`split_span`]): each of a piece's two cuts may move a quarter piece into it, so a
         // piece then holds about half SPLIT_RUN_BYTES at least. Otherwise they are fetched for
         // later reads (a GeoPackage scan reads them).
-        if self.client.options.parallel_ranges {
+        if self.split_runs() {
             let slots = PARALLEL_RUNS as u64;
             // A span the file's first bytes hold whole needs no request: it is left out of the
             // shares, and its share of 1 only makes it one piece, which requests nothing.
@@ -4346,6 +4408,13 @@ impl parquet::file::reader::ChunkReader for RangeReader {
 /// ranges, and records each request's `Range` header (`None` without one). Returns its base URL.
 #[cfg(test)]
 pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    test_server_delayed(data, Duration::ZERO)
+}
+
+/// As [`test_server`], each response sent `delay` after its request came: a link of that round
+/// trip.
+#[cfg(test)]
+pub(crate) fn test_server_delayed(data: Vec<u8>, delay: Duration) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4383,6 +4452,7 @@ pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String
                 _ => [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).into_bytes(), data.clone()]
                     .concat(),
             };
+            std::thread::sleep(delay);
             let _ = stream.write_all(&response);
         }
     });
@@ -5659,6 +5729,33 @@ pub(crate) mod tests {
             assert_eq!(read_range(&mut r, 60 * 4096, 5000), data[60 * 4096..60 * 4096 + 5000]);
             assert_eq!(read_range(&mut r, 10 * 4096, 100), data[10 * 4096..10 * 4096 + 100]);
         }
+    }
+
+    #[test]
+    fn over_a_slow_link_runs_are_not_split_but_separate_runs_go_together() {
+        // `unsplit_from(ZERO)`: any measured response makes the link slow. After the open's
+        // response, a 2.5 MiB run is one request; three separate runs are still in flight
+        // together (each waits for three).
+        let data: Vec<u8> = (0..5u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
+        let (from, len) = (4096u64, 5u64 << 19);
+        let separate = [(3u64 << 20, 100), ((3u64 << 20) + 20 * 4096, 100), ((3u64 << 20) + 50 * 4096, 5000)];
+        let (url, gate) = serve_gated(data.clone(), move |first, gate| {
+            if first as u64 >= separate[0].0 {
+                gate.wait_until(|seen| seen.most >= 3, Duration::from_secs(10));
+            }
+            206
+        });
+        let opts = HttpOptions { cache_size: 64 << 20, ..options() };
+        let mut r = RangeReader::open_with(&Remote::Url(url), opts).unwrap();
+        r.unsplit_from(Duration::ZERO);
+        r.prefetch(&[(from, len)]).unwrap();
+        assert_eq!(gate.ranges_asked(), [4096], "the run in one request");
+        assert_eq!(read_range(&mut r, from, len as usize), data[from as usize..(from + len) as usize]);
+        r.prefetch(&separate).unwrap();
+        assert_eq!(gate.ranges_asked().len(), 4);
+        assert_eq!(gate.most(), 3, "separate runs together");
+        let (at, n) = separate[2];
+        assert_eq!(read_range(&mut r, at, n as usize), data[at as usize..(at + n) as usize]);
     }
 
     #[test]

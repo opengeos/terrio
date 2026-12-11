@@ -328,16 +328,35 @@ fn parse_source<R: parquet::file::reader::ChunkReader + 'static>(
 /// ranges of the row groups to its block cache ahead of the windows that decode them, at most
 /// half the cache at a time (see [`GroupWindows::next`]). The ranges are the column chunks a read
 /// decodes, so the bytes between them are not fetched with them
-/// ([`crate::http::RangeReader::prefetch_only`]); any other bytes are fetched as it reads them.
+/// ([`crate::http::RangeReader::prefetch_only`]), except over a link whose round trip is
+/// [`UNSPLIT_ROUNDS_FROM`] or more: there each run is fetched in one request, those bytes with
+/// it. Any other bytes are fetched as it reads them.
 #[cfg(remote)]
 pub(crate) fn open_remote_file(remote: &crate::http::Remote) -> Result<(crate::http::RangeReader, Prefetcher)> {
     let options = crate::http::HttpOptions::from_env();
     let budget = (options.cache_size / 2).max(1);
+    // `TERRIO_HTTP_MULTIRANGE` (or GDAL's option) set: its choice, whatever the link.
+    let chosen = crate::config::get_any(&["TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE"]).is_some();
     let file = crate::http::RangeReader::open_with(remote, options)?;
+    if !chosen {
+        file.unsplit_from(UNSPLIT_ROUNDS_FROM);
+    }
     let prefetcher = file.clone();
     let prefetch: Prefetcher = (Box::new(move |ranges: &[(u64, u64)]| Ok(prefetcher.prefetch_only(ranges)?)), budget);
     Ok((file, prefetch))
 }
+
+/// The round trip from which a remote file's read-ahead rounds are fetched a request a run rather
+/// than split into up to 8 pieces fetched in parallel (see [`open_remote_file`]), unless
+/// `TERRIO_HTTP_MULTIRANGE` chooses. On a slow link a round waits for its slowest piece, and a
+/// piece stalled with many connections in flight costs seconds: from AWS S3 (shortest response
+/// 191 ms), a whole read of a 98 MB file took 17% less time unsplit. On a link whose bandwidth
+/// bounds the read, the bytes between the column chunks a request a run fetches cost more than
+/// the round trips the split pieces save: unsplit, a simulated 120 ms, 50 Mbit/s link read the
+/// file 4% slower, the matrix's 20 ms link 4%. The round trip is the shortest wait for a
+/// response's headers for the file ([`crate::http::RangeReader::unsplit_from`]).
+#[cfg(remote)]
+const UNSPLIT_ROUNDS_FROM: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// A remote GeoParquet file (a URL whose file name ends in `.parquet` or `.geoparquet`) opened to
 /// be read by range requests: its footer, the covering column of the row groups a filter keeps,
@@ -2237,6 +2256,58 @@ mod tests {
         let mut s = ParquetStream::open(|| open_file(path), "t", None, None, 64, None, None).unwrap();
         assert!(s.skip_geometry().unwrap());
         assert_eq!(s.next_batch().unwrap().unwrap().len(), 20);
+    }
+
+    /// Over a link whose round trip is `UNSPLIT_ROUNDS_FROM` or more, a remote file's read-ahead
+    /// rounds are fetched a request a run, in as many requests as `TERRIO_HTTP_MULTIRANGE=SERIAL`
+    /// sends; over a faster link they are split into pieces fetched in parallel; a
+    /// `TERRIO_HTTP_MULTIRANGE` that is set decides on either link.
+    #[cfg(remote)]
+    #[test]
+    fn read_ahead_rounds_go_unsplit_over_a_slow_link() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("payload", FieldType::Text));
+        // Hex digits of a pseudo-random sequence: ~8 MB that compression cannot shrink much, a
+        // round of several 1 MiB pieces when split.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..100_000u64 {
+            let payload: String = (0..4)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    format!("{x:016x}")
+                })
+                .collect();
+            l.push(Feature { fid: i, geometry: Some(Geometry::point(i as f64, 0.0)), attributes: vec![FieldValue::Text(payload)] });
+        }
+        let bytes = to_bytes(&l).unwrap();
+        let slow = UNSPLIT_ROUNDS_FROM + std::time::Duration::from_millis(20);
+        // The requests a whole read sends over a link of round trip `delay`. The file is opened
+        // once before, as Python's `read_arrow` does: the reader that reads it sends its first
+        // request (the whole file, one round) without one of its own having measured the link.
+        let requests = |delay: std::time::Duration, multirange: Option<&str>| -> usize {
+            let (base, seen) = crate::http::test_server_delayed(bytes.clone(), delay);
+            // A name of its own: the round trip measured is kept by URL, and another test's server
+            // may have had this port.
+            let url = format!("{base}/read-ahead-over-a-{}-ms-link.parquet", delay.as_millis());
+            let options: Vec<(&str, &str)> = multirange.map(|m| ("TERRIO_HTTP_MULTIRANGE", m)).into_iter().collect();
+            crate::config::with_options(&options, || {
+                drop(open_remote(&url, None, 65536).unwrap().unwrap());
+                let mut s = open_remote(&url, None, 65536).unwrap().unwrap();
+                let mut rows = 0;
+                while let Some(batch) = s.next_batch().unwrap() {
+                    rows += batch.len();
+                }
+                assert_eq!(rows, 100_000);
+            });
+            seen.lock().unwrap().len()
+        };
+        let split = requests(std::time::Duration::ZERO, None);
+        let serial = requests(std::time::Duration::ZERO, Some("SERIAL"));
+        assert!(split > serial, "split rounds send more requests: {split} against {serial}");
+        assert_eq!(requests(slow, None), serial, "a slow link fetches rounds whole");
+        assert_eq!(requests(slow, Some("PARALLEL")), split, "a set TERRIO_HTTP_MULTIRANGE decides");
     }
 
     /// `-nlt NONE` on a remote GeoParquet file, in a conversion and in an SQL query, fetches no
