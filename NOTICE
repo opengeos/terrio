@@ -909,6 +909,8 @@ libjpeg-turbo (https://github.com/libjpeg-turbo/libjpeg-turbo)
 
 Terrio files derived from libjpeg-turbo source files (each file's header names them):
   crates/terrio/src/jpeg/color.rs
+  crates/terrio/src/jpeg/encode.rs
+  crates/terrio/src/jpeg/encode_simd.rs
   crates/terrio/src/jpeg/entropy.rs
   crates/terrio/src/jpeg/idct.rs
   crates/terrio/src/jpeg/markers.rs
@@ -1673,8 +1675,8 @@ Parquet (https://github.com/apache/arrow-rs), whose NOTICE reads:
 Independent JPEG Group
 -------------------------------------------------------------------------------
 
-terrio writes JPEG with the jpeg-encoder crate, which contains code under the IJG license:
-this software is based in part on the work of the Independent JPEG Group.
+terrio's JPEG encoder and decoder are based in part on the work of the Independent JPEG Group
+(see the libjpeg-turbo section above).
 
 -------------------------------------------------------------------------------
 acadrust / ACadSharp

@@ -926,11 +926,10 @@ fn encode_png(w: usize, h: usize, bands: usize, sixteen: bool, data: &[u8]) -> R
 }
 
 fn encode_jpeg(w: usize, h: usize, bands: usize, data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let enc = jpeg_encoder::Encoder::new(&mut out, 75);
-    let color = if bands == 1 { jpeg_encoder::ColorType::Luma } else { jpeg_encoder::ColorType::Rgb };
-    enc.encode(data, w as u16, h as u16, color).map_err(|e| Error::InvalidData(format!("GeoPackage tile: {e}")))?;
-    Ok(out)
+    let input =
+        if bands == 1 { crate::jpeg::encode::EncodeInput::Gray(data) } else { crate::jpeg::encode::EncodeInput::RgbInterleaved(data) };
+    let options = crate::jpeg::encode::EncodeOptions { quality: 75, ..Default::default() };
+    crate::jpeg::encode::encode(input, w as u16, h as u16, options).map_err(|e| Error::InvalidData(format!("GeoPackage tile: {e}")))
 }
 
 fn encode_tiff(w: usize, h: usize, values: Vec<f64>) -> Result<Vec<u8>> {

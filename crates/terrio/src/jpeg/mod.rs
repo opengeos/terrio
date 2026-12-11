@@ -11,8 +11,9 @@
 //! The submodules hold the stages, each naming the libjpeg-turbo sources it derives from:
 //! [`markers`] (segments shared by every parser), [`eager`] (the whole-image sequential decoder),
 //! [`header`] (the lazy reader's header and scan index), [`source`], [`entropy`], [`idct`],
-//! [`color`] (upsampling and colour conversion), [`smooth`] (progressive block smoothing) and
-//! [`stream`] (the row-streaming decoder).
+//! [`color`] (upsampling and colour conversion), [`smooth`] (progressive block smoothing),
+//! [`stream`] (the row-streaming decoder), and [`encode`] / [`encode_simd`] (the baseline 8-bit
+//! SIMD encoder).
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
@@ -20,6 +21,8 @@ use std::sync::Arc;
 
 mod color;
 mod eager;
+pub(crate) mod encode;
+mod encode_simd;
 mod entropy;
 mod header;
 mod idct;

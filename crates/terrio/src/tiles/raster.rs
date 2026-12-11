@@ -123,11 +123,10 @@ fn encode_png(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Vec<u8
 }
 
 fn encode_jpeg(w: usize, h: usize, channels: usize, data: &[u8], quality: u8) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    let color = if channels == 1 { jpeg_encoder::ColorType::Luma } else { jpeg_encoder::ColorType::Rgb };
-    enc.encode(data, w as u16, h as u16, color).map_err(|e| Error::InvalidData(format!("JPEG tile: {e}")))?;
-    Ok(out)
+    let input =
+        if channels == 1 { crate::jpeg::encode::EncodeInput::Gray(data) } else { crate::jpeg::encode::EncodeInput::RgbInterleaved(data) };
+    let options = crate::jpeg::encode::EncodeOptions { quality: quality.clamp(1, 100), ..Default::default() };
+    crate::jpeg::encode::encode(input, w as u16, h as u16, options).map_err(|e| Error::InvalidData(format!("JPEG tile: {e}")))
 }
 
 fn encode_webp(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Vec<u8>> {
