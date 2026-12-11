@@ -2693,7 +2693,17 @@ fn axes(a: &Array, attrs: &[&Value]) -> (usize, usize) {
 
 /// Reads a local Zarr store or array as a raster.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
-    read_node(&Node::local(path))
+    let node = Node::local(path);
+    read_node(&node).map_err(|e| {
+        // Errors name the store by its absolute path; a name written as a location is named as
+        // shown instead, without its credentials.
+        let given = path.to_string_lossy();
+        let shown = crate::vfs::shown_local_path(&given);
+        match e {
+            Error::InvalidData(m) if shown != given => Error::InvalidData(m.replace(node.store_and_key().0, &shown)),
+            e => e,
+        }
+    })
 }
 
 fn read_node(node: &Node) -> Result<RasterDataset> {
@@ -2741,7 +2751,7 @@ fn open_name(store: &str, array: Option<&str>) -> Result<Node> {
     let node = match &loc {
         crate::vfs::Location::Local(p) => {
             if !is_zarr(p) {
-                return Err(bad(format!("{} is not a Zarr store", p.display())));
+                return Err(bad(format!("{} is not a Zarr store", crate::vfs::shown_local_path(&p.to_string_lossy()))));
             }
             Node::local(p)
         }

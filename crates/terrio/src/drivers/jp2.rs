@@ -1756,8 +1756,13 @@ fn open_lazy_source(source: StreamSource, path: Option<&str>) -> Result<crate::L
 
 /// Reads a JPEG 2000 file, its tiles decoded in parallel.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
-    read_source(StreamSource::File(path.to_path_buf()))
-        .map_err(|e| if e.is_resource_refusal() { e } else { Error::InvalidData(format!("{}: {e}", path.display())) })
+    read_source(StreamSource::File(path.to_path_buf())).map_err(|e| {
+        if e.is_resource_refusal() {
+            e
+        } else {
+            Error::InvalidData(format!("{}: {e}", crate::vfs::shown_local_path(&path.to_string_lossy())))
+        }
+    })
 }
 
 /// The width, height and band count of a JP2 file or J2K codestream held in memory, from its

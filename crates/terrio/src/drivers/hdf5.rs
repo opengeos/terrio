@@ -35,7 +35,7 @@ use std::path::Path;
 const MAX_METADATA_LEN: usize = 32768;
 
 fn err(path: &Path, e: impl std::fmt::Display) -> Error {
-    Error::InvalidData(format!("{}: {e}", path.display()))
+    Error::InvalidData(format!("{}: {e}", crate::vfs::shown_local_path(&path.to_string_lossy())))
 }
 
 /// Parses GDAL's subdataset syntax, `HDF5:"file.h5"://path/dataset` (or with the file unquoted):
