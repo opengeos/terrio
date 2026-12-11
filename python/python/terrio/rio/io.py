@@ -4182,8 +4182,15 @@ def _extension_from_signature(data: bytes) -> str:
     head = data[:1024]
     pos = head.find(b"GRIB")
     while pos != -1 and pos + 8 <= len(head):
-        if head[pos + 7] in (1, 2):
-            return ".grib2"
+        edition = head[pos + 7]
+        if edition == 2 and pos + 16 <= len(head):
+            msg_len = int.from_bytes(head[pos + 8 : pos + 16], "big")
+            if 16 <= msg_len <= len(data) - pos:
+                return ".grib2"
+        elif edition == 1:
+            msg_len = int.from_bytes(head[pos + 4 : pos + 7], "big")
+            if 8 <= msg_len <= len(data) - pos:
+                return ".grib2"
         pos = head.find(b"GRIB", pos + 1)
     return ".tif"
 

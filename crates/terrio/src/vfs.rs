@@ -1351,8 +1351,7 @@ pub(crate) fn azure_token_endpoint(get: &dyn Fn(&str) -> Option<String>) -> Opti
 
 /// Computes the effective length of `[offset, offset + length)` inside a source of `total` bytes,
 /// refusing `offset > total` and clamping `length` at EOF (matching GDAL 3.13.3).
-#[cfg(not(target_family = "wasm"))]
-fn bounded_subfile_len(total: u64, offset: u64, length: Option<u64>) -> Result<u64> {
+pub(crate) fn bounded_subfile_len(total: u64, offset: u64, length: Option<u64>) -> Result<u64> {
     if offset > total {
         return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of the file ({total} bytes)")));
     }
@@ -1556,8 +1555,7 @@ fn copy_zip_member_slice<R: Read + Seek>(
     if skipped < offset {
         return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of '{member}' ({skipped} bytes)")));
     }
-    let copied =
-        std::io::copy(&mut (&mut entry).take(len), out).map_err(|e| if is_past_declared(&e) { past_declared() } else { e.into() })?;
+    std::io::copy(&mut (&mut entry).take(len), out).map_err(|e| if is_past_declared(&e) { past_declared() } else { e.into() })?;
     if length.is_none() {
         // Confirm an open-ended slice did not inflate past its declared size.
         let mut extra = [0u8; 1];
@@ -1568,7 +1566,6 @@ fn copy_zip_member_slice<R: Read + Seek>(
             Err(e) => return Err(e.into()),
         }
     }
-    let _ = copied;
     Ok(())
 }
 

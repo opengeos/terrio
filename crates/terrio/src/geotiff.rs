@@ -955,14 +955,7 @@ impl FileCursor {
     /// past EOF is clamped to the remaining bytes.
     pub(crate) fn new_subfile(file: std::fs::File, offset: u64, length: Option<u64>) -> crate::Result<Self> {
         let total = file.metadata()?.len();
-        if offset > total {
-            return Err(crate::Error::InvalidArgument(format!("subfile offset {offset} is past the end of the file ({total} bytes)")));
-        }
-        let avail = total - offset;
-        let effective = match length {
-            Some(len) => len.min(avail),
-            None => avail,
-        };
+        let effective = crate::vfs::bounded_subfile_len(total, offset, length)?;
         Ok(Self {
             file: std::sync::Arc::new(file),
             base: offset,

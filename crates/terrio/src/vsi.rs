@@ -365,11 +365,11 @@ impl Node {
     }
 
     /// The node of a child.
-    fn join(&self, name: &str) -> Node {
+    fn join(&self, name: &str) -> Result<Node> {
         match self {
-            Node::Local(p) => Node::Local(name.split('/').fold(p.clone(), |p, c| p.join(c))),
-            Node::Mem(k) => Node::Mem(format!("{k}/{name}")),
-            Node::S3 { bucket, key } => Node::S3 { bucket: bucket.clone(), key: join_key(key, name) },
+            Node::Local(p) => Ok(Node::Local(name.split('/').fold(p.clone(), |p, c| p.join(c)))),
+            Node::Mem(k) => Ok(Node::Mem(format!("{k}/{name}"))),
+            Node::S3 { bucket, key } => Ok(Node::S3 { bucket: bucket.clone(), key: join_key(key, name) }),
             Node::Url { base, query } => {
                 let encoded;
                 let name = if listing::Api::for_url(base).is_object_store() {
@@ -378,14 +378,12 @@ impl Node {
                 } else {
                     name
                 };
-                Node::Url { base: format!("{base}/{name}"), query: query.clone() }
+                Ok(Node::Url { base: format!("{base}/{name}"), query: query.clone() })
             }
-            Node::Archive { archive, kind, inner } => Node::Archive { archive: archive.clone(), kind: *kind, inner: join_key(inner, name) },
-            // Subfiles are never directories; callers guard against joining onto one.
-            Node::Subfile { .. } => {
-                debug_assert!(false, "Node::join called on a Node::Subfile");
-                self.clone()
+            Node::Archive { archive, kind, inner } => {
+                Ok(Node::Archive { archive: archive.clone(), kind: *kind, inner: join_key(inner, name) })
             }
+            Node::Subfile { .. } => Err(Error::Unsupported("subfiles are not directories".into())),
         }
     }
 
@@ -606,19 +604,7 @@ fn stat_node(node: &Node) -> Result<Option<Stat>> {
             if inner.dir {
                 return Err(Error::InvalidArgument("subfile target is a directory".into()));
             }
-            let size = match inner.size {
-                Some(total) => {
-                    if offset > total {
-                        return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of the file ({total} bytes)")));
-                    }
-                    let avail = total - offset;
-                    Some(match length {
-                        Some(len) => len.min(avail),
-                        None => avail,
-                    })
-                }
-                None => None,
-            };
+            let size = inner.size.map(|total| crate::vfs::bounded_subfile_len(total, offset, length)).transpose()?;
             Ok(Some(Stat { dir: false, size, modified: inner.modified, permissions: None, etag: None }))
         }
     }
@@ -1441,14 +1427,7 @@ fn read_subfile(node: &Node, out: &mut dyn Sink) -> Result<u64> {
         Node::Mem(k) => {
             let bytes = crate::memfs::read_shared(Path::new(k)).map_err(|e| io_context(e, k))?;
             let total = bytes.as_ref().len() as u64;
-            if offset > total {
-                return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of '{k}' ({total} bytes)")));
-            }
-            let avail = total - offset;
-            let len = match length {
-                Some(l) => l.min(avail),
-                None => avail,
-            };
+            let len = crate::vfs::bounded_subfile_len(total, offset, length)?;
             let slice = &bytes.as_ref()[offset as usize..(offset + len) as usize];
             out.expect(len)?;
             out.write_all(slice)?;
@@ -1515,17 +1494,7 @@ fn read_subfile(node: &Node, out: &mut dyn Sink) -> Result<u64> {
             }
             impl Sink for SliceSink<'_> {
                 fn expect(&mut self, total: u64) -> Result<()> {
-                    if self.offset > total {
-                        return Err(Error::InvalidArgument(format!(
-                            "subfile offset {} is past the end of the archive member ({total} bytes)",
-                            self.offset
-                        )));
-                    }
-                    let avail = total - self.offset;
-                    let want = match self.length {
-                        Some(l) => l.min(avail),
-                        None => avail,
-                    };
+                    let want = crate::vfs::bounded_subfile_len(total, self.offset, self.length)?;
                     self.out.expect(want)
                 }
             }
@@ -1919,7 +1888,7 @@ fn list_inner(path: &str, options: &ListOptions) -> Result<(bool, Vec<Entry>)> {
         && node.directory().is_some_and(|d| !crate::http::store::is_object_store(&d))
     {
         for e in entries.iter_mut().filter(|e| !e.is_dir() && e.size.is_none()) {
-            if let Some(remote) = node.join(&e.name).remote()
+            if let Some(remote) = node.join(&e.name)?.remote()
                 && let Ok(Some(s)) = crate::http::store::stat(&remote)
             {
                 e.size = s.size;
@@ -2127,13 +2096,10 @@ fn archive_target(root: &Node, name: &str) -> Result<Node> {
 }
 
 fn checked_child_target(root: &Node, name: &str, portable: bool) -> Result<Node> {
-    if matches!(root, Node::Subfile { .. }) {
-        return Err(Error::Unsupported("subfiles are not directories".into()));
-    }
     if unsafe_destination_name(root, name, portable) {
         return Err(Error::InvalidArgument("refusing unsafe path traversal in copy source".into()));
     }
-    let target = root.join(name);
+    let target = root.join(name)?;
     if let (Node::Local(root), Node::Local(path)) = (root, &target) {
         let root = std::fs::canonicalize(root).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -2277,7 +2243,7 @@ fn copy_tar_reader(
         for (at, _) in relative.match_indices('/') {
             let parent = &relative[..at];
             if made.insert(parent.to_string()) {
-                make_dir(&dst.join(parent))?;
+                make_dir(&dst.join(parent)?)?;
             }
         }
         let result = if info.is_dir() {
@@ -2389,7 +2355,7 @@ fn copy_tree(src: &Node, dst: &Node, skip_errors: bool, sync: Option<&SyncOption
     };
     let target_index: std::collections::HashMap<_, _> = target_entries.iter().map(|e| (e.name.as_str(), e)).collect();
     for e in &entries {
-        let from = src.join(&e.name);
+        let from = src.join(&e.name)?;
         if let Node::Local(path) = &from
             && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
             && e.is_dir()
@@ -2581,7 +2547,7 @@ pub fn delete(path: &str, recursive: bool) -> Result<Report> {
     }
     for e in &entries {
         if !e.is_dir() {
-            delete_file(&node.join(&e.name))?;
+            delete_file(&node.join(&e.name)?)?;
             report.deleted += 1;
         }
     }
@@ -2778,7 +2744,7 @@ pub fn sync(src: &str, dst: &str, options: &SyncOptions) -> Result<Report> {
         report.copied += 1;
         return Ok(report);
     }
-    let target = if src.ends_with('/') { dst_node.clone() } else { dst_node.join(&src_node.file_name()) };
+    let target = if src.ends_with('/') { dst_node.clone() } else { dst_node.join(&src_node.file_name())? };
     if is_within(&target, &src_node) {
         return Err(Error::InvalidArgument(format!(
             "cannot synchronize '{}' into itself ('{}')",

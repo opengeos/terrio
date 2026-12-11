@@ -985,11 +985,11 @@ fn inputs_of(input: &str, options: &SozipOptions) -> Result<Vec<InputFile>> {
     }
     let base = if remote { input.split(['?', '#']).next().unwrap_or(input) } else { input };
     let base = base.trim_end_matches('/');
-    Ok(super::read_dir(&node, true, None)?
+    super::read_dir(&node, true, None)?
         .into_iter()
         .filter(|e| !e.is_dir())
-        .map(|e| (node.join(&e.name), stored(&format!("{base}/{}", e.name)), e.size.unwrap_or(0), e.modified))
-        .collect())
+        .map(|e| Ok((node.join(&e.name)?, stored(&format!("{base}/{}", e.name)), e.size.unwrap_or(0), e.modified)))
+        .collect()
 }
 
 /// Creates a SOZip archive from files (or directories, with `recursive`), as

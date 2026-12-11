@@ -39,8 +39,8 @@ pub(crate) fn sibling(path: &str, name: &str) -> Result<String> {
     let parent = |s: &str| s.rsplit_once('/').map_or("", |(p, _)| p).to_string();
     let node = match Node::parse(path)? {
         Node::Local(p) => Node::Local(p.with_file_name(name)),
-        Node::Mem(k) => Node::Mem(parent(&k)).join(name),
-        Node::S3 { bucket, key } => Node::S3 { bucket, key: parent(&key) }.join(name),
+        Node::Mem(k) => Node::Mem(parent(&k)).join(name)?,
+        Node::S3 { bucket, key } => Node::S3 { bucket, key: parent(&key) }.join(name)?,
         Node::Url { base, query } => {
             // `name` comes from the URL spelling, so do not encode it a second time.
             Node::Url { base: format!("{}/{name}", parent(&base)), query }
@@ -55,10 +55,7 @@ pub(crate) fn child(path: &str, name: &str) -> Result<String> {
         return Err(Error::InvalidArgument("dataset component escapes its directory".into()));
     }
     let node = Node::parse(path)?;
-    if matches!(node, Node::Subfile { .. }) {
-        return Err(Error::Unsupported("subfiles are not directories".into()));
-    }
-    Ok(raw(&node.join(name)))
+    Ok(raw(&node.join(name)?))
 }
 pub(crate) fn siblings(path: &str) -> Result<Vec<String>> {
     let parent = |key: &str| key.rsplit_once('/').map_or("", |(parent, _)| parent).to_owned();
@@ -606,14 +603,7 @@ pub(crate) fn with_seekable<T>(path: &str, operation: impl FnOnce(&mut dyn ReadS
                 Node::Mem(k) => {
                     let bytes = crate::memfs::read_shared(Path::new(k))?;
                     let total = bytes.as_ref().len() as u64;
-                    if offset > total {
-                        return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of '{k}' ({total} bytes)")));
-                    }
-                    let avail = total - offset;
-                    let len = match length {
-                        Some(l) => l.min(avail),
-                        None => avail,
-                    };
+                    let len = crate::vfs::bounded_subfile_len(total, offset, length)?;
                     let slice = bytes.as_ref()[offset as usize..(offset + len) as usize].to_vec();
                     operation(&mut std::io::Cursor::new(slice))
                 }
@@ -631,17 +621,7 @@ pub(crate) fn with_seekable<T>(path: &str, operation: impl FnOnce(&mut dyn ReadS
                 Node::Url { .. } | Node::S3 { .. } => Err(Error::Unsupported(remote_disabled_message())),
                 Node::Archive { .. } => {
                     let member = MemberReader::open(base.clone())?;
-                    if offset > member.len {
-                        return Err(Error::InvalidArgument(format!(
-                            "subfile offset {offset} is past the end of the archive member ({} bytes)",
-                            member.len
-                        )));
-                    }
-                    let avail = member.len - offset;
-                    let len = match length {
-                        Some(l) => l.min(avail),
-                        None => avail,
-                    };
+                    let len = crate::vfs::bounded_subfile_len(member.len, offset, length)?;
                     let mut slice = SubfileSlice { inner: member, base: offset, len, pos: 0 };
                     operation(&mut slice)
                 }

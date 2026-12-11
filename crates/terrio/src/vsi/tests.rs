@@ -324,7 +324,8 @@ fn parses_locations() {
     // A plain zip path is the file itself.
     assert_eq!(Node::parse("a.zip").unwrap(), Node::Local("a.zip".into()));
     assert!(Node::parse("/vsigzip/a.gz").is_err());
-    assert_eq!(Node::parse("s3://b").unwrap().join("x").join("y"), Node::S3 { bucket: "b".into(), key: "x/y".into() });
+    assert_eq!(Node::parse("s3://b").unwrap().join("x").unwrap().join("y").unwrap(), Node::S3 { bucket: "b".into(), key: "x/y".into() });
+    assert!(matches!(Node::parse("/vsisubfile/0_4,a.bin").unwrap().join("x"), Err(Error::Unsupported(_))));
 }
 
 #[cfg(unix)]
@@ -466,7 +467,7 @@ fn tar_copy_reports_links_and_syncs_untimed_memory_by_content() {
         assert_eq!((report.copied, report.unchanged), (copied, unchanged));
         assert_eq!(report.errors.len(), 1);
     }
-    let Node::Mem(key) = memory.join("file.txt") else { unreachable!() };
+    let Ok(Node::Mem(key)) = memory.join("file.txt") else { unreachable!() };
     crate::memfs::write(Path::new(&key), b"edit").unwrap();
     let mut report = Report::default();
     copy_tar_reader(&mut &bytes[..], "", "t.tar", &memory, true, Some(&options), &mut report).unwrap();
@@ -584,11 +585,11 @@ fn move_replaces_an_existing_file_as_gdal_does() {
 fn object_names_encode_url_delimiters_and_windows_traversal_is_refused() {
     let node = Node::Url { base: "https://storage.googleapis.com/bucket".into(), query: String::new() };
     assert_eq!(
-        node.join("x#y?a% b.tif"),
+        node.join("x#y?a% b.tif").unwrap(),
         Node::Url { base: "https://storage.googleapis.com/bucket/x%23y%3Fa%25%20b.tif".into(), query: String::new() }
     );
     let html = Node::Url { base: "https://example.com/files".into(), query: String::new() };
-    assert_eq!(html.join("a%20b.tif"), Node::Url { base: "https://example.com/files/a%20b.tif".into(), query: String::new() });
+    assert_eq!(html.join("a%20b.tif").unwrap(), Node::Url { base: "https://example.com/files/a%20b.tif".into(), query: String::new() });
     for name in ["..\\escape", "nested/..\\escape", "C:escape", "\\absolute"] {
         assert!(unsafe_relative(name));
     }
