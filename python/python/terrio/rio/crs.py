@@ -878,7 +878,17 @@ class CRS(Mapping[str, Any]):
                 category=UserWarning,
             )
             da, db = self.to_dict(), o.to_dict()
-        if da == db and not any(key in da for key in ("datum", "towgs84", "nadgrids")):
+        same_params = bool(da) and da == db
+        if not same_params and self.wkt and o.wkt:
+            try:
+                pa = _terrio.crs_to_proj4(self.wkt)
+                pb = _terrio.crs_to_proj4(o.wkt)
+            except Exception:
+                pa = pb = None
+            same_params = bool(pa) and pa == pb
+        if same_params and not any(
+            key in d for d in (da, db) for key in ("datum", "towgs84", "nadgrids")
+        ):
             identities = []
             for crs in (self, o):
                 root = crs._root
@@ -893,7 +903,7 @@ class CRS(Mapping[str, Any]):
                 identities.append(_norm(datum[1]) if datum else None)
             if identities[0] != identities[1]:
                 return False
-        return bool(da) and da == db
+        return same_params
 
     def __hash__(self) -> int:
         """The hash of the WKT.
