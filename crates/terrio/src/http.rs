@@ -2748,6 +2748,7 @@ pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(path_options_write()));
     held.push(Box::new(retry_warnings()));
     held.push(Box::new(PROCESS_AGENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    held.push(Box::new(s3_regions()));
 }
 
 /// [`PATH_OPTIONS`] to change, also after a panic elsewhere poisoned its lock.
@@ -2766,7 +2767,7 @@ fn path_options_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<String, B
 /// it are requested again, and a GRIB file's readers opened after it share none of the bands its
 /// readers opened before it decoded.
 pub fn clear_cache() {
-    S3_REGIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    s3_regions().clear();
     let mut cache = file_cache();
     cache.files.clear();
     cache.missing.clear();
@@ -2838,12 +2839,21 @@ fn s3_bucket_key(object: &S3Object) -> String {
     S3Object { bucket: object.bucket.clone(), key: String::new() }.url(None)
 }
 
+/// [`S3_REGIONS`], also after a panic elsewhere poisoned its lock; held across a fork as the other
+/// locks of this module are (see [`hold_for_fork`]).
+fn s3_regions() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
+    crate::par::fork_safe();
+    S3_REGIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn learned_region(object: &S3Object) -> Option<String> {
-    S3_REGIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&s3_bucket_key(object)).cloned()
+    let key = s3_bucket_key(object);
+    s3_regions().get(&key).cloned()
 }
 
 fn learn_region(object: &S3Object, region: &str) {
-    S3_REGIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(s3_bucket_key(object), region.to_string());
+    let key = s3_bucket_key(object);
+    s3_regions().insert(key, region.to_string());
 }
 
 /// How many times [`clear_cache`] ran: part of the key under which the readers of a remote file
@@ -6016,6 +6026,11 @@ pub(crate) mod tests {
                     name: "process agent",
                     hold: || Box::new(PROCESS_AGENT.lock().unwrap()),
                     available: || PROCESS_AGENT.try_lock().is_ok(),
+                },
+                Case {
+                    name: "learned S3 regions",
+                    hold: || Box::new(S3_REGIONS.lock().unwrap()),
+                    available: || S3_REGIONS.try_lock().is_ok(),
                 },
             ];
             // Check each guard independently of thread scheduling. A fork that is delayed until
