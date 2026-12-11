@@ -133,11 +133,12 @@ def test_cut_detection_with_invalid_orthographic_corners():
     radius = 6378137
     grid = Affine(radius / 16, 0, -radius, 0, -radius / 16, radius)
     columns, rows = np.meshgrid(np.arange(32) + 0.5, np.arange(32) + 0.5)
-    lon, lat = transform(
+    lon, lat = terrio.transform_points(
+        (grid.c + columns * grid.a).ravel(),
+        (grid.f + rows * grid.e).ravel(),
         crs,
         "EPSG:4326",
-        (grid.c + columns * grid.a).ravel().tolist(),
-        (grid.f + rows * grid.e).ravel().tolist(),
+        errcheck=False,
     )
     covered = (np.isfinite(lon) & np.isfinite(lat)).reshape(32, 32)
     assert 0 < covered.sum() < covered.size
