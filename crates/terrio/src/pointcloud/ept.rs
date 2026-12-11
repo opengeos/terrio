@@ -195,7 +195,8 @@ fn fetch(base: &str, rel: &str) -> Result<Vec<u8>> {
         return crate::http::get(&remote);
     }
     match location {
-        crate::vfs::Location::Local(p) => std::fs::read(&p).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{path}': {e}")))),
+        crate::vfs::Location::Local(p) => std::fs::read(&p)
+            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{}': {e}", crate::vfs::shown_local_path(&path))))),
         _ => Err(Error::Unsupported(format!("cannot read EPT data from '{path}'"))),
     }
 }

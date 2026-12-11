@@ -3461,6 +3461,8 @@ mod tests {
             ("/vsis3_streaming/bucket/dem.tif?X-Amz-Signature=FAKE-TOKEN", "/vsis3_streaming/bucket/dem.tif?<redacted>"),
             ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.tif", "ftp://127.0.0.1/dem.tif"),
             ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.bil", "ftp://127.0.0.1/dem.bil"),
+            ("gcs://bucket/cloud.las?X-Goog-Signature=FAKE-TOKEN", "gcs://bucket/cloud.las?<redacted>"),
+            ("gcs://bucket/ept.json?X-Goog-Signature=FAKE-TOKEN", "gcs://bucket/ept.json?<redacted>"),
             ("az://UPPERCASE/container/dem.tif?sv=2024&sig=FAKE-TOKEN", "az://UPPERCASE/container/dem.tif?<redacted>"),
         ] {
             let errors = [
@@ -3468,6 +3470,7 @@ mod tests {
                 ("open_raster", crate::open_raster(name).err()),
                 ("open_raster_lazy", crate::open_raster_lazy(name).err()),
                 ("open_vector", crate::open_vector(name, &crate::VectorOpenOptions::default()).err()),
+                ("info_path", crate::info::info_path(name, &crate::info::InfoOptions::default()).err()),
             ];
             for (entry, error) in errors {
                 let error = error.unwrap_or_else(|| panic!("{entry}('{name}') succeeded")).to_string();

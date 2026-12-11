@@ -121,7 +121,8 @@ impl Source {
     /// Opens a local file (or downloads or extracts a remote or archived one).
     fn open_local(path: &str) -> Result<(Self, crate::vfs::LocalPath)> {
         let local = crate::vfs::resolve(path)?;
-        let file = std::fs::File::open(local.path()).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{path}': {e}"))))?;
+        let file = std::fs::File::open(local.path())
+            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{}': {e}", crate::vfs::shown_local_path(path)))))?;
         Ok((Source::File(std::io::BufReader::with_capacity(1 << 20, file)), local))
     }
 }
