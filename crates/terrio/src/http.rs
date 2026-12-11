@@ -72,6 +72,55 @@ fn slot_shares(lens: &[u64], slots: u64) -> Vec<u64> {
     shares
 }
 
+/// Splits the run of blocks `start..=end` into at most `pieces` requests of near-equal length,
+/// `(first, last)` block each. `blocks` (sorted; none for equal pieces) are the blocks wanted: a
+/// run joined over holes between them is cut at the hole nearest each equal cut, within a
+/// quarter of a piece of it, and that hole's blocks are left out; a cut without a hole that near
+/// falls where an equal split puts it. A cut is skipped rather than leave a piece empty, so no
+/// more requests are made than equal pieces would make, and no block is fetched that they would
+/// not fetch.
+fn split_span(blocks: &[u64], start: u64, end: u64, pieces: u64) -> Vec<(u64, u64)> {
+    let len = end - start + 1;
+    let pieces = pieces.min(len);
+    if pieces <= 1 {
+        return vec![(start, end)];
+    }
+    let (size, longer) = (len / pieces, len % pieces);
+    let from = blocks.partition_point(|&b| b < start);
+    let to = blocks.partition_point(|&b| b <= end);
+    let holes: Vec<(u64, u64)> = blocks[from..to].windows(2).filter(|w| w[1] - w[0] > 1).map(|w| (w[0] + 1, w[1] - 1)).collect();
+    let (mut out, mut first, mut h) = (Vec::with_capacity(pieces as usize), start, 0);
+    for k in 1..pieces {
+        // where an equal split starts piece `k`: the first `longer` pieces take one block more
+        let cut = start + k * size + k.min(longer);
+        let dist = |&(a, b): &(u64, u64)| if cut < a { a - cut } else { cut.saturating_sub(b + 1) };
+        // The holes after the current piece's first block: their distance to the cut falls, then
+        // rises past it, so the scan stops at the first that is farther than the one before.
+        let mut best = None;
+        for (i, hole) in holes.iter().enumerate().skip(h).filter(|(_, hole)| hole.0 > first) {
+            let d = dist(hole);
+            if best.is_some_and(|(_, bd)| d > bd) {
+                break;
+            }
+            best = Some((i, d));
+        }
+        match best.filter(|&(_, d)| 4 * d < size) {
+            Some((i, _)) => {
+                out.push((first, holes[i].0 - 1));
+                first = holes[i].1 + 1;
+                h = i + 1;
+            }
+            None if cut > first => {
+                out.push((first, cut - 1));
+                first = cut;
+            }
+            None => {}
+        }
+    }
+    out.push((first, end));
+    out
+}
+
 /// Redirects followed before giving up.
 const MAX_REDIRECTS: u32 = 10;
 
@@ -3158,6 +3207,10 @@ struct Shared {
     /// ([`Shared::fetch_planned`]), the next batch when a read reaches one not cached. A deque, so
     /// that taking batches from its front does not shift the rest.
     plan: VecDeque<u64>,
+    /// Whether the last prefetch's reader reads nothing outside its ranges
+    /// ([`RangeReader::prefetch_only`]): its runs, split into pieces fetched in parallel, are cut
+    /// at the blocks between the ranges rather than at equal lengths ([`split_span`]).
+    plan_only: bool,
     /// Whether the last prefetch's blocks, fetched and already cached, fit in the cache together.
     prefetch_fits: bool,
     response_origin: Option<String>,
@@ -3257,6 +3310,7 @@ impl RangeReader {
             whole: None,
             prefix: None,
             plan: VecDeque::new(),
+            plan_only: false,
             prefetch_fits: false,
             response_origin: None,
             mixed_origins: false,
@@ -3271,7 +3325,7 @@ impl RangeReader {
         } else if let Some(missing) = shared.load_cached(first_len) {
             // The blocks of the first bytes that the process-wide cache no longer holds, each run
             // of them in one request.
-            shared.fetch_blocks(&missing, 0)?;
+            shared.fetch_blocks(&missing, 0, false)?;
             // First bytes from the cache with another validator than a response's (one where they
             // had none, or none where they had one) may be of another version: compared exactly,
             // as the cache compares them, and dropped from the cache.
@@ -3458,6 +3512,21 @@ impl RangeReader {
     /// half the cache, the first now and the next ones as reads reach them, so that no block is
     /// evicted before it is read and then fetched again.
     pub fn prefetch(&self, ranges: &[(u64, u64)]) -> io::Result<()> {
+        self.prefetch_with(ranges, false)
+    }
+
+    /// As [`RangeReader::prefetch`], for a reader that does not read the bytes between `ranges`,
+    /// such as the column chunks of a Parquet read: a run its requests join over blocks between
+    /// the ranges and split into pieces fetched in parallel is cut at those blocks, and they are
+    /// not requested, where an equal split would fetch them for later reads ([`split_span`]); a
+    /// later read of them requests them then. It sends no more requests than `prefetch`. Without
+    /// parallel range requests ([`HttpOptions::parallel_ranges`]) runs are not split, and it
+    /// fetches what `prefetch` does.
+    pub(crate) fn prefetch_only(&self, ranges: &[(u64, u64)]) -> io::Result<()> {
+        self.prefetch_with(ranges, true)
+    }
+
+    fn prefetch_with(&self, ranges: &[(u64, u64)], only: bool) -> io::Result<()> {
         let mut s = self.lock()?;
         if s.whole.is_some() {
             return Ok(());
@@ -3492,6 +3561,7 @@ impl RangeReader {
         }
         s.prefetch_fits = s.make_room(&wanted, ranges);
         s.plan = wanted.into();
+        s.plan_only = only;
         let budget = s.fit_budget();
         s.fetch_planned(0, budget)
     }
@@ -3770,7 +3840,8 @@ impl Shared {
             next.truncate(blocks);
         }
         self.plan.drain(from..to);
-        self.fetch_blocks(&next, Self::PLAN_GAP)
+        let only = self.plan_only;
+        self.fetch_blocks(&next, Self::PLAN_GAP, only)
     }
 
     /// Stores `data` from block `first_block` in this reader's cache and, when `publish`, in the
@@ -3807,12 +3878,12 @@ impl Shared {
     /// Blocks another reader of the file is fetching are not requested again: they are waited
     /// for once this reader's own requests are answered, then taken from the process-wide cache
     /// (fetched here after all if it does not hold them, as when that fetch failed).
-    fn fetch_blocks(&mut self, blocks: &[u64], gap: u64) -> io::Result<()> {
+    fn fetch_blocks(&mut self, blocks: &[u64], gap: u64, only: bool) -> io::Result<()> {
         let blocks: Vec<u64> = blocks.iter().copied().filter(|&b| !self.load_cached_block(b)).collect();
         // A reader whose responses came from several origins keeps them out of the cache.
         // Nor is a block kept when the cache's budget is smaller: a waiter would find nothing.
         if self.mixed_origins || blocks.is_empty() || self.shared_budget < self.block_size {
-            return self.fetch_blocks_now(&blocks, gap);
+            return self.fetch_blocks_now(&blocks, gap, only);
         }
         // Runs of the blocks, as `fetch_blocks_now` forms them. A run other readers are fetching
         // whole is left to them. Any other run is fetched here whole, as without them, so that
@@ -3853,7 +3924,7 @@ impl Shared {
         }
         let mut claim = Claim { key: self.key.clone(), block_size: self.block_size, blocks: mine };
         self.claimed.clone_from(&claim.blocks);
-        let fetched = self.fetch_blocks_now(&fetch, gap);
+        let fetched = self.fetch_blocks_now(&fetch, gap, only);
         // The claim keeps only the blocks that did not land: those that did left the registry
         // then, and may since be another reader's claim.
         claim.blocks = std::mem::take(&mut self.claimed);
@@ -3869,12 +3940,12 @@ impl Shared {
         wait_in_flight(&self.key, self.block_size, &others, wait)?;
         let missing: Vec<u64> = others.into_iter().filter(|&b| !self.blocks.contains_key(&b) && !self.load_cached_block(b)).collect();
         // Requested again only once: a reader never waits twice.
-        self.fetch_blocks_now(&missing, gap)
+        self.fetch_blocks_now(&missing, gap, only)
     }
 
     /// Fetches the given blocks (sorted, not cached) as [`Shared::fetch_blocks`] does, whether or
     /// not other readers of the file are fetching them.
-    fn fetch_blocks_now(&mut self, blocks: &[u64], gap: u64) -> io::Result<()> {
+    fn fetch_blocks_now(&mut self, blocks: &[u64], gap: u64, only: bool) -> io::Result<()> {
         // Runs of consecutive missing blocks (or separated by at most `gap` cached ones).
         let mut spans = Vec::new();
         let mut i = 0;
@@ -3895,7 +3966,12 @@ impl Shared {
         // (the rows of tiles of a window) fill the slots once rather than queue pieces behind
         // each other, each a round trip more. Each piece holds SPLIT_RUN_BYTES at least: a run
         // under twice that stays whole, and its share's other slots stay idle. More than 8 runs
-        // are a piece each at least, through the 8 slots.
+        // are a piece each at least, through the 8 slots. With `only` (a reader that does not
+        // read the blocks between those wanted), a run joined over such blocks is cut at them
+        // where they lie within a quarter piece of a cut, and they are not requested
+        // ([`split_span`]): each of a piece's two cuts may move a quarter piece into it, so a
+        // piece then holds about half SPLIT_RUN_BYTES at least. Otherwise they are fetched for
+        // later reads (a GeoPackage scan reads them).
         if self.client.options.parallel_ranges {
             let slots = PARALLEL_RUNS as u64;
             // A span the file's first bytes hold whole needs no request: it is left out of the
@@ -3910,14 +3986,8 @@ impl Shared {
                 .into_iter()
                 .zip(shares)
                 .flat_map(|((start, end), share)| {
-                    let len = end - start + 1;
-                    let pieces = (len / least).min(share).clamp(1, slots);
-                    let (size, longer) = (len / pieces, len % pieces);
-                    // the first `longer` pieces take one block more
-                    (0..pieces).map(move |k| {
-                        let first = start + k * size + k.min(longer);
-                        (first, first + size + u64::from(k < longer) - 1)
-                    })
+                    let pieces = ((end - start + 1) / least).min(share).clamp(1, slots);
+                    split_span(if only { blocks } else { &[] }, start, end, pieces)
                 })
                 .collect();
         }
@@ -4129,7 +4199,7 @@ impl Shared {
                 // Requests of at most half the cache's blocks, as a prefetch's later batches are.
                 let batch = self.half_cache() as usize;
                 for chunk in missing.chunks(batch) {
-                    self.fetch_blocks(chunk, 0)?;
+                    self.fetch_blocks(chunk, 0, false)?;
                     if self.whole.is_some() {
                         break;
                     }
@@ -5623,6 +5693,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn prefetch_only_leaves_out_the_blocks_between_ranges_at_a_cut() {
+        // Two ranges of 320 blocks of 4 KiB, two blocks apart: one joined run of 642 blocks,
+        // fetched in two pieces. An equal split cuts it at block 385, the second hole block, and
+        // fetches both; `prefetch_only` cuts it at the hole and requests neither. Two requests
+        // either way, and the ranges read without another.
+        let data: Vec<u8> = (0..5u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
+        let (a, b) = ((64 * 4096u64, 320 * 4096u64), (386 * 4096u64, 320 * 4096u64));
+        for (only, second) in [(false, 385 * 4096), (true, 386 * 4096)] {
+            let (url, gate) = serve_gated(data.clone(), |_, _| 206);
+            let opts = HttpOptions { cache_size: 64 << 20, ..options() };
+            let mut r = RangeReader::open_with(&Remote::Url(url), opts).unwrap();
+            if only { r.prefetch_only(&[a, b]) } else { r.prefetch(&[a, b]) }.unwrap();
+            let mut asked = gate.ranges_asked();
+            asked.sort_unstable();
+            assert_eq!(asked, [64 * 4096, second], "only={only}");
+            for (off, len) in [a, b] {
+                assert_eq!(read_range(&mut r, off, len as usize), data[off as usize..(off + len) as usize]);
+            }
+            assert_eq!(gate.ranges_asked().len(), 2, "only={only}");
+        }
+    }
+
+    #[test]
     fn prefetch_has_at_most_eight_requests_in_flight() {
         // Nine runs: each request is held until eight are in flight, then until the ninth is sent
         // (the open's request and nine others), for a further 300 ms at most. The ninth is sent
@@ -5808,6 +5901,53 @@ pub(crate) mod tests {
         let many = slot_shares(&[50, 1, 1, 1, 1, 1, 1, 1, 1, 1], 8);
         assert!(many.iter().sum::<u64>() <= 8 && many[0] >= 7, "{many:?}");
         assert_eq!(slot_shares(&[], 8), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn split_span_cuts_at_holes_near_equal_cuts() {
+        // No hole: equal pieces, the first ones a block longer.
+        let all: Vec<u64> = (0..=100).collect();
+        assert_eq!(split_span(&all, 0, 100, 4), [(0, 25), (26, 50), (51, 75), (76, 100)]);
+        // A hole at an equal cut is left out; cuts with no hole near stay equal.
+        let one: Vec<u64> = (0..=49).chain(52..=99).collect();
+        assert_eq!(split_span(&one, 0, 99, 4), [(0, 24), (25, 49), (52, 74), (75, 99)]);
+        // Row groups of 7 blocks read, 2 skipped (a column read by none): 8 pieces, each cut at a
+        // hole, so 7 holes (14 blocks) are not requested.
+        let groups: Vec<u64> = (0..16).flat_map(|g| g * 9..g * 9 + 7).collect();
+        let pieces = split_span(&groups, 0, 141, 8);
+        assert_eq!(pieces.len(), 8);
+        assert!(pieces.iter().all(|&(a, b)| groups.binary_search(&a).is_ok() && groups.binary_search(&b).is_ok()), "{pieces:?}");
+        assert_eq!(pieces.iter().map(|&(a, b)| b - a + 1).sum::<u64>(), 142 - 14);
+        // Small pieces: a hole at the cut is left out; a cut that would leave a piece empty after
+        // a hole is skipped; more pieces than blocks make a piece a block.
+        assert_eq!(split_span(&[0, 1, 3, 4], 0, 4, 2), [(0, 1), (3, 4)]);
+        assert_eq!(split_span(&[0, 2], 0, 2, 3), [(0, 0), (2, 2)]);
+        assert_eq!(split_span(&[0, 1, 2], 0, 2, 8), [(0, 0), (1, 1), (2, 2)]);
+        // No wanted blocks given: equal pieces, holes or not.
+        assert_eq!(split_span(&[], 0, 99, 4), [(0, 24), (25, 49), (50, 74), (75, 99)]);
+        // Any wanted blocks: at most the pieces asked, in order, non-empty, within the run, every
+        // wanted block in one.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..2000 {
+            let mut blocks = vec![0u64];
+            for _ in 0..next(60) {
+                let last = *blocks.last().unwrap();
+                blocks.push(last + 1 + next(3));
+            }
+            let end = *blocks.last().unwrap();
+            let pieces = 1 + next(8);
+            let split = split_span(&blocks, 0, end, pieces);
+            assert!(!split.is_empty() && split.len() as u64 <= pieces, "{blocks:?} {pieces} {split:?}");
+            assert!(split.iter().all(|&(a, b)| a <= b && b <= end), "{split:?}");
+            assert!(split.windows(2).all(|w| w[0].1 < w[1].0), "{split:?}");
+            assert!(blocks.iter().all(|b| split.iter().any(|&(a, z)| (a..=z).contains(b))), "{blocks:?} {split:?}");
+        }
     }
 
     // A prefetch that cannot fit beside the cached blocks its ranges cover drops nothing to make
