@@ -981,12 +981,15 @@ fn caller_fetched_node_names_keep_url_delimiters() {
 /// A store opened again in one process asks for its chunks only: the metadata documents it
 /// found, and those it found missing, come from the process-wide cache that GeoTIFF and other
 /// remote files use (GDAL's `/vsicurl/` file cache), until `terrio::http::clear_cache` drops them.
+/// So does a v2 store without consolidated metadata, opened at its root or at its array.
 #[test]
 fn reopened_stores_request_no_metadata_again() {
     let dir = tempfile::tempdir().unwrap();
     let ds = raster(700, 500, 3);
     write_zarr(dir.path(), "v2.zarr", &ds, &[]);
     write_zarr(dir.path(), "v3.zarr", &ds, &[("FORMAT", "ZARR_V3")]);
+    let plain = write_zarr(dir.path(), "plain.zarr", &ds, &[]);
+    std::fs::remove_file(plain.join(".zmetadata")).unwrap();
     let (url, counter) = serve(dir.path().to_path_buf());
     let window = Window::new(110, 20, 50, 40);
     let read = |name: &str| {
@@ -995,7 +998,7 @@ fn reopened_stores_request_no_metadata_again() {
         let w = r.read_window(window, &WindowOptions { bands: vec![2], overview: None }).unwrap();
         (w.raster.data.to_f64_vec(), counter.take_paths())
     };
-    for name in ["v2.zarr", "v3.zarr"] {
+    for name in ["v2.zarr", "v3.zarr", "plain.zarr", "plain.zarr/plain"] {
         let (first, first_paths) = read(name);
         assert!(first_paths.iter().any(|p| p.ends_with("zarr.json") || p.ends_with(".zarray")), "{name}: {first_paths:?}");
         let (again, paths) = read(name);
@@ -1003,6 +1006,8 @@ fn reopened_stores_request_no_metadata_again() {
         // The coordinate arrays and the chunk are data, requested again; the metadata is not.
         let metadata: Vec<_> = paths.iter().filter(|p| p.ends_with("zarr.json") || p.contains("/.z")).collect();
         assert!(metadata.is_empty(), "{name}: metadata requested again: {paths:?}");
+        // Two coordinate arrays and one chunk.
+        assert_eq!(paths.len(), 3, "{name}: {paths:?}");
         // Dropped by `clear_cache`, as GDAL's `VSICurlClearCache` drops its file properties.
         terrio::http::clear_cache();
         let (_, mut after_clear) = read(name);
@@ -1010,11 +1015,12 @@ fn reopened_stores_request_no_metadata_again() {
         after_clear.sort();
         first_paths.sort();
         assert_eq!(after_clear, first_paths, "{name}");
+        terrio::http::clear_cache();
     }
 }
 
 /// A store opened before it exists (a reader polling for a producer's store) is found once it is
-/// written: the documents an open found missing are not kept when it found neither root document.
+/// written: the documents an open found missing are not kept when it found no Zarr metadata.
 #[test]
 fn a_store_missing_at_first_open_is_found_once_written() {
     let dir = tempfile::tempdir().unwrap();

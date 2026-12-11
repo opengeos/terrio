@@ -55,8 +55,6 @@ pub(crate) struct Store {
     /// The root of a remote store is a Zarr v3 node: v2 documents (`.zarray`, `.zattrs`,
     /// `.zgroup`) are missing without being requested, as a v3 hierarchy holds v3 nodes.
     v3: bool,
-    /// Documents found missing are kept for later opens (see `load_consolidated`).
-    keep_misses: bool,
     /// The child names listed so far of remote keys.
     #[cfg(remote)]
     listings: Mutex<HashMap<String, Vec<String>>>,
@@ -149,7 +147,6 @@ impl Store {
             consolidated: None,
             cache: Mutex::new(HashMap::new()),
             v3: false,
-            keep_misses: true,
             #[cfg(remote)]
             listings: Mutex::new(HashMap::new()),
         }
@@ -308,12 +305,7 @@ impl Store {
                 self.forget(key);
                 crate::Error::InvalidData(format!("Zarr: {key} of {} is not valid JSON: {e}", self.name))
             })?),
-            None => {
-                if !self.keep_misses {
-                    self.forget(key);
-                }
-                None
-            }
+            None => None,
         };
         if let Ok(mut c) = self.cache.lock() {
             c.insert(key.to_string(), v.clone());
@@ -363,8 +355,7 @@ impl Store {
         if self.is_sparse() && !node.is_empty() && found.iter().any(Result::is_err) {
             let _ = self.probe(&join_key(node, "zarr.json"));
         }
-        let forget_provisional = |store: &mut Self| {
-            store.keep_misses = false;
+        let forget_provisional = |store: &Self| {
             store.forget(".zmetadata");
             store.forget("zarr.json");
             if !node.is_empty() {
@@ -394,12 +385,6 @@ impl Store {
                 }
             }
         };
-        // Neither root document (a store not written yet, or a v2 store without consolidated
-        // metadata): no miss of this open is kept, so that an open waiting for a store finds it
-        // once it is written.
-        if v2.is_none() && root.is_none() {
-            forget_provisional(self);
-        }
         // Requests saved on a remote store only: a local one looks for every document, as it
         // costs nothing.
         self.v3 = !self.is_local() && root.as_ref().is_some_and(|r| r["zarr_format"] == 3);
@@ -494,6 +479,18 @@ impl Node {
             found = node.store.probe(&join_key(&node.key, f))?.is_some();
         }
         if !found {
+            // A store not written yet: no miss of this open is kept, so that an open waiting for
+            // the store finds it once it is written. A store found keeps its misses, those of a v2
+            // store without consolidated metadata (`.zmetadata`, `zarr.json`) included.
+            let misses: Vec<String> = node
+                .store
+                .cache
+                .lock()
+                .map(|c| c.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect())
+                .unwrap_or_default();
+            for k in &misses {
+                node.store.forget(k);
+            }
             return Err(crate::Error::InvalidData(format!("Zarr: no Zarr metadata at {}", node.display())));
         }
         Ok(node)
