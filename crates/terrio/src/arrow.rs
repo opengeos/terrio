@@ -645,7 +645,7 @@ impl ArrowEncoder {
             None => {
                 let mut b = BinaryBuilder::new();
                 for f in chunk {
-                    b.append_option(f.geometry.as_ref().map(Geometry::to_wkb));
+                    b.append_option(f.geometry.as_ref().map(crate::vector::to_wkb));
                 }
                 Arc::new(b.finish())
             }
@@ -1221,5 +1221,44 @@ mod tests {
         let l = layer_from_arrow(&schema, &[batch], "g").unwrap();
         assert_eq!(l.features[0].geometry, Some(Geometry::point(10.0, 20.0)));
         assert_eq!(l.features[1].geometry, None);
+    }
+
+    #[test]
+    fn arrow_wkb_preserves_measured_and_zm_geometries() {
+        let mut layer = Layer::new("measured").with_epsg(4326);
+        let geoms = vec![
+            Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(7.0) }),
+            Geometry::Point(Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(7.0) }),
+            Geometry::LineString(vec![Coord { x: 0.0, y: 0.0, z: None, m: Some(9.0) }, Coord { x: 1.0, y: 1.0, z: None, m: Some(8.0) }]),
+            Geometry::Polygon {
+                exterior: crate::vector::open_ring(vec![
+                    Coord { x: 0.0, y: 0.0, z: Some(5.0), m: Some(1.0) },
+                    Coord { x: 0.0, y: 1.0, z: Some(5.0), m: Some(2.0) },
+                    Coord { x: 1.0, y: 0.0, z: Some(5.0), m: Some(3.0) },
+                    Coord { x: 0.0, y: 0.0, z: Some(5.0), m: Some(1.0) },
+                ]),
+                interiors: vec![],
+            },
+            Geometry::MultiPoint(vec![Coord { x: 1.0, y: 2.0, z: None, m: Some(5.0) }, Coord { x: 2.0, y: 3.0, z: None, m: Some(6.0) }]),
+        ];
+        for g in &geoms {
+            layer.add_feature(Some(g.clone()), &[]).unwrap();
+        }
+        let table = layer_to_arrow(&layer, &ArrowWriteOptions::default()).unwrap();
+        let wkb_col = table.batches[0].column(0).as_any().downcast_ref::<arrow_array::BinaryArray>().unwrap();
+        let expected_codes = [2001u32, 3001, 2002, 3003, 2004];
+        for (i, expected_code) in expected_codes.into_iter().enumerate() {
+            let bytes = wkb_col.value(i);
+            assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), expected_code);
+        }
+        let back = layer_from_arrow(&table.schema, &table.batches, "measured").unwrap();
+        for (i, expected) in geoms.iter().enumerate() {
+            assert_eq!(back.features[i].geometry.as_ref(), Some(expected), "feature {i}");
+        }
+        let ipc = to_ipc_stream(&layer, &ArrowWriteOptions::default()).unwrap();
+        let from_stream = from_ipc(&ipc, "measured").unwrap();
+        for (i, expected) in geoms.iter().enumerate() {
+            assert_eq!(from_stream.features[i].geometry.as_ref(), Some(expected), "ipc feature {i}");
+        }
     }
 }

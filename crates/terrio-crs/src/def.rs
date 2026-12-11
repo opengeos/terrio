@@ -1575,6 +1575,42 @@ impl Def {
         self.is_geographic().then_some(360.0 / self.to_deg.abs()).filter(|v| v.is_finite() && *v > 0.0)
     }
 
+    /// Half of a longitude revolution in the native angular unit, for a geographic CRS that wraps
+    /// longitudes to ±180° (without `+over`).
+    pub(crate) fn wrapped_longitude_half_turn(&self) -> Option<f64> {
+        (self.is_geographic() && !self.over).then_some(180.0 / self.to_deg.abs()).filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Whether the first axis carries longitude (east/west) rather than latitude (north/south).
+    pub(crate) fn longitude_is_first_axis(&self) -> bool {
+        matches!(self.axis[0], b'e' | b'w')
+    }
+
+    /// The longitude coordinate of a point in a geographic CRS, according to its axis order.
+    pub(crate) fn longitude_coordinate(&self, x: f64, y: f64) -> f64 {
+        if self.longitude_is_first_axis() { x } else { y }
+    }
+
+    /// Span along the longitude axis of a bounding box in a geographic CRS.
+    pub(crate) fn longitude_span(&self, b: (f64, f64, f64, f64)) -> Option<f64> {
+        if !self.is_geographic() {
+            return None;
+        }
+        let span = if self.longitude_is_first_axis() { (b.2 - b.0).abs() } else { (b.3 - b.1).abs() };
+        span.is_finite().then_some(span)
+    }
+
+    /// Expands the longitude component of `bounds` to include `[-half, half]`.
+    pub(crate) fn expand_longitude_bounds(&self, bounds: &mut (f64, f64, f64, f64), half: f64) {
+        if self.longitude_is_first_axis() {
+            bounds.0 = bounds.0.min(-half);
+            bounds.2 = bounds.2.max(half);
+        } else {
+            bounds.1 = bounds.1.min(-half);
+            bounds.3 = bounds.3.max(half);
+        }
+    }
+
     /// Endpoints of the full longitude range at a pole, in this CRS's units and axis order.
     pub fn pole_bounds(&self, latitude: f64) -> [(f64, f64); 2] {
         let half = 180.0 / self.to_deg;

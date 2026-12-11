@@ -571,6 +571,8 @@ pub(super) fn inverse_wht(input: &[i16; 16]) -> [i16; 16] {
     out
 }
 
+const MAX_COEFF_LEVEL: i32 = 2_047;
+
 /// Quantizes coefficient.
 pub(super) fn quantize_coefficient(coeff: i16, quant: u16) -> (i16, i16) {
     if quant == 0 {
@@ -579,21 +581,121 @@ pub(super) fn quantize_coefficient(coeff: i16, quant: u16) -> (i16, i16) {
     let sign = if coeff < 0 { -1 } else { 1 };
     let abs = coeff.unsigned_abs() as i32;
     let quant = quant as i32;
-    let level = ((abs + (quant >> 1)) / quant).min(2_047);
+    let level = ((abs + (quant >> 1)) / quant).min(MAX_COEFF_LEVEL);
     let level = sign * level;
     (level as i16, (level * quant) as i16)
 }
 
-/// Quantizes block.
+/// Transform kind for a VP8 DC coefficient, pairing its coefficient-to-pixel scale with the
+/// exact DC-only inverse transform shift.
+#[derive(Clone, Copy, Debug)]
+enum DcTransform {
+    /// 4x4 DCT (`add_transform`): coefficient scale 8, shift `(level * quant + 4) >> 3`.
+    Dct4x4,
+    /// Intra-16x16 Y2 WHT followed by 4x4 DCT: scale 64, shift `(((level * quant + 3) >> 3) + 4) >> 3`.
+    WhtY2,
+}
+
+impl DcTransform {
+    const fn scale(self) -> i32 {
+        match self {
+            Self::Dct4x4 => 8,
+            Self::WhtY2 => 64,
+        }
+    }
+
+    const fn delta(self, level: i32, quant: i32) -> i32 {
+        match self {
+            Self::Dct4x4 => (level * quant + 4) >> 3,
+            Self::WhtY2 => (((level * quant + 3) >> 3) + 4) >> 3,
+        }
+    }
+}
+
+/// Quantizes a DC coefficient to minimize reconstructed pixel error without oscillating across
+/// predicted blocks.
+///
+/// When `quant >= scale`, each quantization step shifts reconstructed pixels by at least one
+/// level, so picking the level that minimizes `|scale * delta(level) - coeff|` (breaking ties
+/// toward smaller `|level|`) and suppressing a `+/-1` step on flat blocks unless it improves
+/// reconstructed error by more than one pixel level prevents checkerboard oscillation and
+/// first-block drift. When `quant < scale` and AC coefficients are present, half-up quantization
+/// preserves sub-pixel DC precision that combines with AC terms before the inverse-transform
+/// shift; because each step is at most one pixel level, residuals still converge without
+/// oscillating.
+fn quantize_dc_coefficient(coeff: i16, quant: u16, transform: DcTransform, has_ac: bool) -> (i16, i16) {
+    if quant == 0 || coeff == 0 {
+        return (0, 0);
+    }
+    let scale = transform.scale();
+    let q = i32::from(quant);
+    if q < scale && has_ac {
+        return quantize_coefficient(coeff, quant);
+    }
+    let c = i32::from(coeff);
+    let sign = if c < 0 { -1 } else { 1 };
+    let base = sign * (c.abs() / q).min(MAX_COEFF_LEVEL);
+    let mut best_level = base;
+    let mut best_err = (scale * transform.delta(base, q) - c).abs();
+    let mut try_candidate = |candidate: i32| {
+        let err = (scale * transform.delta(candidate, q) - c).abs();
+        if err < best_err || (err == best_err && candidate.abs() < best_level.abs()) {
+            best_level = candidate;
+            best_err = err;
+        }
+    };
+    if base.abs() < MAX_COEFF_LEVEL {
+        try_candidate(base + sign);
+    }
+    if base != 0 {
+        try_candidate(base - sign);
+    }
+    if (best_level != 0 && transform.delta(best_level, q) == 0)
+        || (!has_ac && best_level.abs() == 1 && q > scale && best_err + scale >= c.abs())
+    {
+        best_level = 0;
+    }
+    (best_level as i16, (best_level * q).clamp(i16::MIN as i32, i16::MAX as i32) as i16)
+}
+
+/// Returns whether any of the 16 intra-16x16 luma sub-blocks has a non-zero AC level.
+pub(super) fn luma_has_ac(y_levels: &[[i16; 16]; 16]) -> bool {
+    y_levels.iter().any(|levels| block_has_non_zero(levels, 1))
+}
+
+/// Quantizes a 4x4 DCT block.
 pub(super) fn quantize_block(coeffs: &[i16; 16], dc_quant: u16, ac_quant: u16, first: usize) -> ([i16; 16], [i16; 16]) {
     let mut levels = [0i16; 16];
     let mut dequantized = [0i16; 16];
-    for (index, coeff) in coeffs.iter().copied().enumerate().skip(first) {
-        let quant = if index == 0 { dc_quant } else { ac_quant };
-        let (level, dequant) = quantize_coefficient(coeff, quant);
+    let mut has_ac = false;
+    for (index, coeff) in coeffs.iter().copied().enumerate().skip(first.max(1)) {
+        let (level, dequant) = quantize_coefficient(coeff, ac_quant);
         levels[index] = level;
         dequantized[index] = dequant;
+        has_ac |= level != 0;
     }
+    if first == 0 {
+        let (level, dequant) = quantize_dc_coefficient(coeffs[0], dc_quant, DcTransform::Dct4x4, has_ac);
+        levels[0] = level;
+        dequantized[0] = dequant;
+    }
+    (levels, dequantized)
+}
+
+/// Quantizes a Y2 WHT block (the 16 DC terms of an intra 16x16 luma macroblock).
+pub(super) fn quantize_y2_block(coeffs: &[i16; 16], dc_quant: u16, ac_quant: u16, has_luma_ac: bool) -> ([i16; 16], [i16; 16]) {
+    let mut levels = [0i16; 16];
+    let mut dequantized = [0i16; 16];
+    let mut has_ac = has_luma_ac;
+    for (index, coeff) in coeffs.iter().copied().enumerate().skip(1) {
+        let (level, dequant) = quantize_coefficient(coeff, ac_quant);
+        levels[index] = level;
+        dequantized[index] = dequant;
+        has_ac |= level != 0;
+    }
+    let (level, dequant) = quantize_dc_coefficient(coeffs[0], dc_quant, DcTransform::WhtY2, has_ac);
+    levels[0] = level;
+    dequantized[0] = dequant;
     (levels, dequantized)
 }
 
@@ -974,7 +1076,7 @@ pub(super) fn evaluate_luma_mode(
     let y2_input = forward_wht(&y_dc);
     let mut prediction16 = [0u8; 256];
     prediction16.copy_from_slice(&prediction);
-    let (mut y2_levels, _) = quantize_block(&y2_input, quant.y2[0], quant.y2[1], 0);
+    let (mut y2_levels, _) = quantize_y2_block(&y2_input, quant.y2[0], quant.y2[1], luma_has_ac(&y_levels));
     let y2_coeffs = maybe_refine_y2_levels(
         profile,
         &source.y,
@@ -1337,4 +1439,66 @@ pub(super) fn choose_macroblock_mode(
     }
 
     MacroblockMode { luma: best_luma, sub_luma, chroma: best_chroma, segment: 0, skip: false }
+}
+
+#[cfg(test)]
+mod dc_quant_tests {
+    use super::*;
+
+    #[test]
+    fn dc_quantization_edge_cases_do_not_panic_or_overflow() {
+        for transform in [DcTransform::Dct4x4, DcTransform::WhtY2] {
+            for has_ac in [false, true] {
+                assert_eq!(quantize_dc_coefficient(0, 0, transform, has_ac), (0, 0));
+                assert_eq!(quantize_dc_coefficient(100, 0, transform, has_ac), (0, 0));
+                assert_eq!(quantize_dc_coefficient(0, 29, transform, has_ac), (0, 0));
+                for quant in [1u16, 4, 8, 13, 29, 64, 100, 314] {
+                    for coeff in [i16::MIN, -16_320, -64, -8, -1, 1, 8, 64, 16_320, i16::MAX] {
+                        let (level, _dequant) = quantize_dc_coefficient(coeff, quant, transform, has_ac);
+                        assert!(
+                            i32::from(level).abs() <= MAX_COEFF_LEVEL,
+                            "transform={transform:?} quant={quant} coeff={coeff} level={level}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dc_quantization_converges_without_oscillation_for_all_vp8_quantizers() {
+        for base_q in 0..128usize {
+            let cases = [(DcTransform::Dct4x4, DC_TABLE[base_q.min(117)] as u16), (DcTransform::WhtY2, (DC_TABLE[base_q] as u16) * 2)];
+            for (transform, quant) in cases {
+                let scale = transform.scale();
+                for initial_residual in -255..=255i32 {
+                    // AC-free (flat) blocks stabilize after the very first coded block.
+                    let (l0, _) = quantize_dc_coefficient((scale * initial_residual) as i16, quant, transform, false);
+                    let r1 = initial_residual - transform.delta(i32::from(l0), i32::from(quant));
+                    let (l1, _) = quantize_dc_coefficient((scale * r1) as i16, quant, transform, false);
+                    assert_eq!(
+                        l1, 0,
+                        "flat DC did not stabilize: {transform:?} base_q={base_q} q={quant} d0={initial_residual} r1={r1} l1={l1}"
+                    );
+
+                    // With AC energy (including the q < scale half-up path), DC never oscillates
+                    // and settles to level == 0 within at most 2 correction steps.
+                    let mut residual = initial_residual;
+                    let mut settled = false;
+                    for _step in 0..=2 {
+                        let (level, _) = quantize_dc_coefficient((scale * residual) as i16, quant, transform, true);
+                        if level == 0 {
+                            settled = true;
+                            break;
+                        }
+                        residual -= transform.delta(i32::from(level), i32::from(quant));
+                    }
+                    assert!(
+                        settled,
+                        "AC-present DC did not settle in 2 steps: {transform:?} base_q={base_q} q={quant} d0={initial_residual}"
+                    );
+                }
+            }
+        }
+    }
 }

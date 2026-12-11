@@ -2356,6 +2356,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         // GDAL's Zarr v3 writer keeps the CRS in a sidecar inside the store.
         crs = g.get("pam.aux.xml", Range::Whole).ok().flatten().and_then(|b| common::parse_pam(&String::from_utf8_lossy(&b)).crs);
     }
+    let has_gt = gt.is_some();
     let south_up = gt.is_some_and(|g| g[5] > 0.0);
     let gt = gt.unwrap_or(common::NO_GEOTRANSFORM);
     if gt[2] != 0.0 || gt[4] != 0.0 {
@@ -2376,6 +2377,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         data: RasterData::new_filled(array.data_type, 0, 0.0),
     };
     let mut header = RasterDataset::with_driver(raster, RasterDriver::Zarr, array.fill.is_some());
+    header.geotransform_present = Some(has_gt);
     header.band_metadata = (0..bands)
         .map(|i| {
             let colors = &array.attrs["COLOR_INTERPRETATION"];

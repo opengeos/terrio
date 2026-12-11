@@ -22,7 +22,8 @@
 //! and `read_s`; `io`, the process's `rchar` and `read_bytes` (Linux's `/proc/self/io`) at the
 //! start, after the open and after the read; and `rss_mb`, its peak resident memory (`VmHWM`).
 //! Then, after the measurements, each item's values: an 8-byte little-endian length, then an
-//! `.npy` array `(bands, rows, columns)` or an Arrow IPC stream. Linux only (`/proc`).
+//! `.npy` array `(bands, rows, columns)` or an Arrow IPC stream. Linux only (`/proc`). It allocates
+//! through `terrio::HugePageAllocator`, as the Python module and the `terrio` command do.
 
 use std::error::Error;
 use std::io::{BufRead, Write};
@@ -39,6 +40,12 @@ use terrio::raster::RasterData;
 use terrio::{LazyRaster, ResampledReadOptions, Window, WindowOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Large buffers backed by transparent huge pages, as in the Python package and the `terrio`
+/// command: see [`terrio::HugePageAllocator`].
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: terrio::HugePageAllocator = terrio::HugePageAllocator;
 
 /// What an item read.
 enum Values {

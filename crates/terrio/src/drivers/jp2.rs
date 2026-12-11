@@ -1640,7 +1640,7 @@ pub(crate) fn open_lazy_bytes(bytes: Vec<u8>) -> Result<crate::LazyRaster> {
 }
 
 fn open_lazy_source(source: StreamSource, path: Option<&str>) -> Result<crate::LazyRaster> {
-    let (reader, mut ds) = Jp2Window::open(source).map_err(|e| match path {
+    let (mut reader, mut ds) = Jp2Window::open(source).map_err(|e| match path {
         _ if e.is_resource_refusal() => e,
         Some(p) => Error::InvalidData(format!("{p}: {e}")),
         None => e,
@@ -1648,6 +1648,7 @@ fn open_lazy_source(source: StreamSource, path: Option<&str>) -> Result<crate::L
     if let Some(p) = path {
         super::nodata::apply_pam(p, &mut ds);
     }
+    reader.referenced = ds.geotransform_present.unwrap_or(false);
     Ok(crate::LazyRaster::from_source(ds, Box::new(reader)))
 }
 

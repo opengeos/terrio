@@ -5,6 +5,8 @@
 pub(crate) trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
     /// The size of a sample in bytes.
     const SIZE: usize;
+    /// Whether every value of this type is finite (integers, not floats).
+    const ALWAYS_FINITE: bool;
     /// The sample as `f64` (`as` conversion).
     fn to_f64(self) -> f64;
     /// A value as this type: integers rounded half away from zero and saturated (NaN becomes 0),
@@ -18,6 +20,7 @@ macro_rules! int_pixel {
     ($($t:ty),*) => {$(
         impl Pixel for $t {
             const SIZE: usize = std::mem::size_of::<$t>();
+            const ALWAYS_FINITE: bool = true;
             #[inline]
             fn to_f64(self) -> f64 {
                 self as f64
@@ -37,6 +40,7 @@ int_pixel!(u8, i8, u16, i16, u32, i32, u64, i64);
 
 impl Pixel for f32 {
     const SIZE: usize = 4;
+    const ALWAYS_FINITE: bool = false;
     #[inline]
     fn to_f64(self) -> f64 {
         self as f64
@@ -53,6 +57,7 @@ impl Pixel for f32 {
 
 impl Pixel for f64 {
     const SIZE: usize = 8;
+    const ALWAYS_FINITE: bool = false;
     #[inline]
     fn to_f64(self) -> f64 {
         self

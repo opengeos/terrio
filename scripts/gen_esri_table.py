@@ -30,6 +30,14 @@ from pyproj.enums import PJType  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(__file__), "..", "crates", "terrio-crs", "data", "esri.tsv.zst")
 
+# Upstream Esri Projection Engine data (ArcGIS Pro 3.6, carried verbatim into PROJ 9.9.0's
+# proj.db) assigns ESRI:102404 (NAD_1983_CORS96_UTM_Zone_4N, central meridian 159°W) the bounds of
+# zone 3N (EPSG:2133, 168°W to 162°W) instead of zone 4N (EPSG:2134, 162°W to 156°W). Kept in sync
+# with AREA_OVERRIDES in scripts/gen_crs_catalog.py.
+AREA_OVERRIDES = {
+    102404: ("-168.0,49.52,-161.99,74.29", "-162.0,50.98,-155.99,74.71"),
+}
+
 
 def esri_codes():
     """List the ESRI geographic (2D and 3D) and projected CRS codes, deprecated ones included.
@@ -116,6 +124,13 @@ def rows():
         flags = ("d" if srs.IsDynamic() else "") + ("3" if three_d else "")
         aou = crs.area_of_use
         area = ",".join(repr(round(v, 6)) for v in (aou.west, aou.south, aou.east, aou.north)) if aou else ""
+        override = AREA_OVERRIDES.get(code)
+        if override is not None:
+            buggy_area, fixed_area = override
+            if area == buggy_area:
+                area = fixed_area
+            else:
+                print(f"ESRI:{code}: upstream bounds changed ({area!r}); AREA_OVERRIDES entry may be obsolete")
         line = (code, name, datum, geog, flags, area, esri_proj(proj, srs, crs), wkt)
         crss.append((is_wgs84, pm, three_d, line))
 

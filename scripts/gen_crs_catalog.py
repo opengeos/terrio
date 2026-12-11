@@ -79,15 +79,52 @@ def table_codes(name, kinds, column=1):
     return codes
 
 
+# Upstream Esri Projection Engine data (ArcGIS Pro 3.6, carried verbatim into PROJ 9.9.0's
+# proj.db) assigns ESRI:102404 (NAD_1983_CORS96_UTM_Zone_4N, central meridian 159°W) the area of
+# use of zone 3N (EPSG:2133, 168°W to 162°W) instead of zone 4N (EPSG:2134, 162°W to 156°W, used
+# by EPSG:6333, EPSG:3711, EPSG:26704 and ESRI:102051). Override that copied zone 3N area with
+# EPSG:2134 from PROJ's database while upstream still carries the zone 3N bounds.
+AREA_OVERRIDES = {
+    ("ESRI", "102404"): (
+        "-168.0,49.52,-161.99,74.29",
+        ("EPSG", 2134),
+    ),
+}
+
+
+def proj_db_path():
+    """Locate PROJ's ``proj.db`` in GDAL's PROJ search paths."""
+    return next(p for p in (os.path.join(d, "proj.db") for d in osr.GetPROJSearchPaths()) if os.path.exists(p))
+
+
+def lookup_extent(db, auth, code):
+    """Read an extent's ``(bounds, area_name)`` from PROJ's database.
+
+    Matches the formatting of ``OSRGetCRSInfoListFromDatabase`` (which uses ``extent.description``
+    for ``area_name``).
+    """
+    row = db.execute(
+        "SELECT west_lon, south_lat, east_lon, north_lat, description FROM extent WHERE auth_name = ? AND code = ?",
+        (auth, code),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"extent {auth}:{code} not found in proj.db")
+    west, south, east, north, description = row
+    bounds = ",".join(repr(v) for v in (west, south, east, north))
+    return bounds, clean(description)
+
+
 def registry_versions():
     """Read the versions of the registries in PROJ's database.
 
     Returns:
         ``[(authority, version, date)]`` for EPSG, ESRI and IAU_2015.
     """
-    path = next(p for p in (os.path.join(d, "proj.db") for d in osr.GetPROJSearchPaths()) if os.path.exists(p))
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    meta = dict(db.execute("SELECT key, value FROM metadata"))
+    db = sqlite3.connect(f"file:{proj_db_path()}?mode=ro", uri=True)
+    try:
+        meta = dict(db.execute("SELECT key, value FROM metadata"))
+    finally:
+        db.close()
     return [
         ("EPSG", meta["EPSG.VERSION"], meta["EPSG.DATE"]),
         ("ESRI", meta["ESRI.VERSION"], meta["ESRI.DATE"]),
@@ -121,29 +158,41 @@ def rows():
         return index.setdefault(key, len(index))
 
     crs = []
-    for auth in ("EPSG", "ESRI", "IAU_2015"):
-        infos = osr.GetCRSInfoListFromDatabase(auth)
-        listed = {i.code for i in infos}
-        missing = sorted(resolved[auth] - listed, key=int)
-        if missing:
-            print(f"{auth}: {len(missing)} codes of terrio's table not in PROJ's database: {missing[:10]}")
-        seen = set()
-        # PROJ lists a CRS once per usage (EPSG:25832 has two areas of use), first that of
-        # `OSRGetAreaOfUse`: kept alone. The sort is stable.
-        for i in sorted(infos, key=lambda i: int(i.code)):
-            if i.code not in resolved[auth] or i.code in seen:
-                continue
-            seen.add(i.code)
-            bounds = (
-                ",".join(repr(v) for v in (i.west_lon_degree, i.south_lat_degree, i.east_lon_degree, i.north_lat_degree))
-                if i.bbox_valid
-                else ""
-            )
-            area = ident(areas, (bounds, clean(i.area_name))) if bounds or i.area_name else ""
-            method = ident(methods, clean(i.projection_method)) if i.projection_method else ""
-            body = ident(bodies, clean(i.celestial_body_name)) if i.celestial_body_name else ""
-            flags = "d" if i.deprecated else ""
-            crs.append(("C", auth, i.code, KINDS[i.type], flags, area, method, body, clean(i.name)))
+    db = sqlite3.connect(f"file:{proj_db_path()}?mode=ro", uri=True)
+    try:
+        for auth in ("EPSG", "ESRI", "IAU_2015"):
+            infos = osr.GetCRSInfoListFromDatabase(auth)
+            listed = {i.code for i in infos}
+            missing = sorted(resolved[auth] - listed, key=int)
+            if missing:
+                print(f"{auth}: {len(missing)} codes of terrio's table not in PROJ's database: {missing[:10]}")
+            seen = set()
+            # PROJ lists a CRS once per usage (EPSG:25832 has two areas of use), first that of
+            # `OSRGetAreaOfUse`: kept alone. The sort is stable.
+            for i in sorted(infos, key=lambda i: int(i.code)):
+                if i.code not in resolved[auth] or i.code in seen:
+                    continue
+                seen.add(i.code)
+                bounds = (
+                    ",".join(repr(v) for v in (i.west_lon_degree, i.south_lat_degree, i.east_lon_degree, i.north_lat_degree))
+                    if i.bbox_valid
+                    else ""
+                )
+                area_name = clean(i.area_name)
+                override = AREA_OVERRIDES.get((auth, i.code))
+                if override is not None:
+                    buggy_bounds, (ext_auth, ext_code) = override
+                    if bounds == buggy_bounds:
+                        bounds, area_name = lookup_extent(db, ext_auth, ext_code)
+                    else:
+                        print(f"{auth}:{i.code}: upstream bounds changed ({bounds!r}); AREA_OVERRIDES entry may be obsolete")
+                area = ident(areas, (bounds, area_name)) if bounds or area_name else ""
+                method = ident(methods, clean(i.projection_method)) if i.projection_method else ""
+                body = ident(bodies, clean(i.celestial_body_name)) if i.celestial_body_name else ""
+                flags = "d" if i.deprecated else ""
+                crs.append(("C", auth, i.code, KINDS[i.type], flags, area, method, body, clean(i.name)))
+    finally:
+        db.close()
     out = [("U", n, bounds, name) for (bounds, name), n in areas.items()]
     out += [("M", n, name) for name, n in methods.items()]
     out += [("B", n, name) for name, n in bodies.items()]

@@ -416,6 +416,10 @@ pub(crate) trait WindowSource: Send + Sync {
     fn overview_band_nodata(&self, _overview: usize, _bands: &[usize], _base: &RasterDataset) -> Option<Vec<Option<f64>>> {
         None
     }
+    /// The exact integer of a native 64-bit TIFF nodata tag (see [`LazyRaster::band_integer_nodata`]).
+    fn band_integer_nodata(&self, _band: usize, _overview: Option<usize>) -> Option<i128> {
+        None
+    }
     /// Native TIFF overview identity: whether external, and the original IFD index (GDAL 3.13.3).
     fn tiff_overview_ifd(&self, _overview: usize) -> Option<(bool, usize)> {
         None
@@ -632,6 +636,9 @@ impl WindowSource for SharedRaster {
     }
     fn overview_band_nodata(&self, overview: usize, bands: &[usize], _base: &RasterDataset) -> Option<Vec<Option<f64>>> {
         Some(self.lock().ok()?.level_band_nodata(bands, Some(overview)))
+    }
+    fn band_integer_nodata(&self, band: usize, overview: Option<usize>) -> Option<i128> {
+        self.lock().ok()?.band_integer_nodata(band, overview)
     }
     fn tiff_overview_ifd(&self, overview: usize) -> Option<(bool, usize)> {
         self.lock().ok()?.tiff_overview_ifd(overview)
@@ -1575,7 +1582,12 @@ impl LazyRaster {
         {
             return ovr.reader.lock().ok()?.band_integer_nodata(band, idx);
         }
-        let Inner::Tiff(tiff) = &self.inner else { return None };
+        let tiff = match &self.inner {
+            Inner::Tiff(tiff) => tiff,
+            // A shared handle asks the raster it shares.
+            Inner::Source(_, source) => return source.band_integer_nodata(band, overview),
+            Inner::Memory(_) => return None,
+        };
         let tags = tiff.tags_at_level(overview.map_or(0, |i| i + 1));
         if tags.band_nodata.iter().any(|(b, _)| *b == band) { None } else { tags.integer_nodata }
     }
@@ -1684,9 +1696,8 @@ impl LazyRaster {
 
     /// Whether the file gives a geotransform, for a GeoTIFF: one without (no transformation
     /// matrix, or no tie point with a pixel scale) has [`LazyRaster::geo_transform`] `(0, 1, 0,
-    /// height, 0, -1)`, which a georeferenced file can also have. `None` for other formats, whose
-    /// fallback the caller tells apart (rio's `has_transform`), unlike
-    /// [`LazyRaster::has_geo_transform`].
+    /// height, 0, -1)`, which a georeferenced file can also have. `None` for other formats; use
+    /// [`LazyRaster::has_geo_transform`] to ask across every format.
     pub fn geotiff_has_geo_transform(&self) -> Option<bool> {
         match &self.inner {
             Inner::Tiff(t) => Some(t.tags.corner_geo_transform().is_some()),
@@ -2821,7 +2832,9 @@ impl LazyRaster {
     }
 
     /// The nodata values of some bands (numbered from 1) at full resolution or of an overview,
-    /// whose own tags a GeoTIFF's overview may carry.
+    /// whose own tags a GeoTIFF's overview may carry. On the TIFF-sidecar overviews of a raw
+    /// (non-TIFF) raster, a Float32 band's nodata is rounded to Float32, and a finite value beyond
+    /// the Float32 range is `None` rather than the infinity it would round to.
     pub fn level_band_nodata(&self, bands: &[usize], overview: Option<usize>) -> Vec<Option<f64>> {
         if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, overview)
             && let Some(&(_, idx)) = ovr.levels.get(i)
@@ -2845,10 +2858,85 @@ impl LazyRaster {
         }
     }
 
+    /// A band's nodata value (numbered from 1) at full resolution or of an overview, as a sample of
+    /// the band's data type holds it. For 8- to 32-bit integer and floating-point bands, this is
+    /// the value to compare the band's pixels, widened to `f64`, with. **For Int64 and UInt64 bands
+    /// it is not exact beyond 2^53 in magnitude** (see below).
+    ///
+    /// A Float32 band whose nodata is declared as `-9999.9` holds `-9999.900390625` in its pixels:
+    /// this returns that value. [`Self::band_nodata`] returns `-9999.9` when the value comes from
+    /// metadata such as PAM (where terrio's writer puts it), which no pixel equals; a native Float32
+    /// `GDAL_NODATA` tag is already rounded when the file is opened. A
+    /// Float16 band (read as Float32) holds the value rounded to Float16: `-10000`. `None` when the
+    /// band has no nodata, or when no sample of its type holds the declared value:
+    ///
+    /// - an integer type: a fraction or an out-of-range value;
+    /// - Float32 or Float16: a finite value beyond the type's range (which would round to an
+    ///   infinity, a real pixel value), declared in metadata such as a PAM `NoDataValue` (where
+    ///   terrio's writer puts such a value). A native Float32 TIFF tag beyond the range is read as an
+    ///   infinity when the file is opened (terrio's TIFF reader rounds a Float32 band's tag to Float32)
+    ///   and is returned as that infinity, which also matches real `+inf` pixels.
+    ///
+    /// 64-bit integer types: a native TIFF tag's exact integer decides whether the type holds the
+    /// value (`18446744073709551615` for UInt64 does), but the value returned is an `f64`, so a
+    /// nodata beyond 2^53 in magnitude is the nearest `f64`, and comparing `f64` pixel values with it
+    /// also matches pixels one or more integers away; this API does not return the exact integer.
+    /// A 64-bit nodata from other metadata (a PAM `NoDataValue`, a VRT) is only its `f64`, so one
+    /// that rounds to 2^64 (UInt64) or 2^63 (Int64), such as the type's maximum, is `None`.
+    ///
+    /// A NaN nodata is returned as NaN, which no pixel equals: find those pixels with `f64::is_nan`
+    /// rather than `==`. A nonzero Float32 nodata below half the smallest subnormal rounds to zero,
+    /// as a cast rounds it, and so matches zero pixels.
+    pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
+        self.level_band_nodata_for_type(&[band], overview).into_iter().next().flatten()
+    }
+
+    /// [`Self::level_band_nodata`], each value as its band's data type holds it (see
+    /// [`Self::band_nodata_for_type`]); `None` for a band that does not exist.
+    pub fn level_band_nodata_for_type(&self, bands: &[usize], overview: Option<usize>) -> Vec<Option<f64>> {
+        let count = self.band_count();
+        self.level_band_nodata(bands, overview)
+            .into_iter()
+            .zip(bands)
+            .map(|(declared, &band)| {
+                if band == 0 || band > count {
+                    return None;
+                }
+                let (declared, dt) = (declared?, self.band_data_type(band));
+                // A 64-bit TIFF tag's exact integer decides whether the type holds it: its `f64`
+                // (`18446744073709551615` rounds to 2^64) may fall outside the type's range.
+                if matches!(dt, DataType::I64 | DataType::U64)
+                    && let Some(exact) = self.band_integer_nodata(band, overview).filter(|&exact| exact as f64 == declared)
+                {
+                    let holds = if dt == DataType::I64 { i64::try_from(exact).is_ok() } else { u64::try_from(exact).is_ok() };
+                    return holds.then_some(declared);
+                }
+                // Float16 samples are read as Float32 ([`Self::sample_bits`]); their pixels hold
+                // the declaration rounded to Float16.
+                if dt == DataType::F32 && self.level_sample_bits(overview) == Some(16) {
+                    let held = half::f16::from_f64(declared);
+                    return (held.is_finite() || !declared.is_finite()).then_some(held.to_f64());
+                }
+                nodata_for_data_type(declared, dt)
+            })
+            .collect()
+    }
+
+    /// A Float32 band's nodata value (numbered from 1) as `f32`, the value its pixels hold (see
+    /// [`Self::band_nodata_for_type`]), for callers that hold Float32 planes. `None` for a band of
+    /// any other type, whose nodata an `f32` may not hold exactly.
+    pub fn band_nodata_f32(&self, band: usize, overview: Option<usize>) -> Option<f32> {
+        if self.band_data_type(band) != DataType::F32 {
+            return None;
+        }
+        self.band_nodata_for_type(band, overview).map(|v| v as f32)
+    }
+
     /// Explicit TIFF-sidecar band nodata wins; otherwise per-band base metadata wins over a
     /// shared TIFF tag, including an unset value for a band. A scalar base sentinel is used when
     /// the sidecar has no nodata. GDAL 3.12.1 exposes the TIFF's shared value for all overview
-    /// bands; this deliberately preserves the base's per-band metadata instead.
+    /// bands; this deliberately preserves the base's per-band metadata instead. A Float32 reader's
+    /// value is then rounded to Float32, and one beyond the Float32 range is `None`.
     pub(crate) fn level_band_nodata_inheriting(&self, bands: &[usize], overview: Option<usize>, base: &RasterDataset) -> Vec<Option<f64>> {
         let mut values = self.level_band_nodata(bands, overview);
         if let Inner::Tiff(t) = &self.inner {
@@ -2860,8 +2948,11 @@ impl LazyRaster {
                         *value = inherited;
                     }
                 }
+                // Float16 samples are read as Float32 too, so their value is rounded to Float32 here and
+                // to Float16 by the typed accessors; a value very close to a Float16 midpoint can round
+                // differently than a direct rounding to Float16 would.
                 if self.data_type() == DataType::F32 {
-                    *value = value.map(|v| f64::from(v as f32));
+                    *value = value.and_then(|v| nodata_for_data_type(v, DataType::F32));
                 }
             }
         }
@@ -5046,6 +5137,29 @@ impl TiffRaster {
 /// The rows of a strip larger than the chunk limit read at a time: about this many bytes of them,
 /// or one row when a row is larger.
 const STRIP_ROWS_BYTES: usize = 8 << 20;
+
+/// A declared nodata value as a sample of `dt` holds it: for Float32, rounded to Float32 as a cast
+/// rounds it (a nonzero value below half the smallest subnormal becomes zero), and `None` for a finite
+/// value beyond the Float32 range (which would round to an infinity, a real pixel value); for
+/// Float64, unchanged; for an integer type, only an integer the type holds.
+fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
+    match dt {
+        DataType::F32 => {
+            let held = value as f32;
+            (held.is_finite() || !value.is_finite()).then_some(f64::from(held))
+        }
+        DataType::F64 => Some(value),
+        _ if !value.is_finite() || value.fract() != 0.0 => None,
+        DataType::U8 => (0.0..=f64::from(u8::MAX)).contains(&value).then_some(value),
+        DataType::I8 => (f64::from(i8::MIN)..=f64::from(i8::MAX)).contains(&value).then_some(value),
+        DataType::U16 => (0.0..=f64::from(u16::MAX)).contains(&value).then_some(value),
+        DataType::I16 => (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&value).then_some(value),
+        DataType::U32 => (0.0..=f64::from(u32::MAX)).contains(&value).then_some(value),
+        DataType::I32 => (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value).then_some(value),
+        DataType::U64 => (0.0..18_446_744_073_709_551_616.0).contains(&value).then_some(value),
+        DataType::I64 => (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value).then_some(value),
+    }
+}
 
 /// `len` samples of `data_type` in `bands.len()` bands of `plane` samples each, every band filled
 /// with its nodata (0 without one): the pixels of a chunk that a sparse file leaves out. `bands`
@@ -7945,5 +8059,210 @@ mod tests {
         // Overflow in either base or overview levels returns None (refused by check_usable).
         assert_eq!(super::whole_copy_bytes((usize::MAX, 2), 1, 1, false, &[], |_| false), None);
         assert_eq!(super::whole_copy_bytes((16, 16), 1, 1, true, &[(usize::MAX, 2)], |_| true), None);
+    }
+
+    fn typed_nodata_grid(width: usize, height: usize) -> crate::ops::Grid {
+        crate::ops::Grid { width, height, geo_transform: [0., 1., 0., 4., 0., -1.] }
+    }
+
+    fn typed_nodata_raster(width: usize, height: usize, bands: usize, dt: DataType, nodata: Option<f64>, fill: f64) -> RasterDataset {
+        let srs = crate::crs::SpatialRef::default();
+        crate::ops::build_raster(
+            typed_nodata_grid(width, height),
+            vec![vec![fill; width * height]; bands],
+            dt,
+            nodata,
+            &srs,
+            crate::ops::convert_value,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn band_nodata_for_type_rounds_float32_to_the_value_its_pixels_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("float32.tif");
+        let ds = typed_nodata_raster(4, 4, 1, DataType::F32, Some(-9999.9), -9999.9);
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+        let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let held = f64::from(-9999.9_f32);
+        assert_eq!(r.band_nodata(1), Some(-9999.9));
+        assert_eq!(r.band_nodata_for_type(1, None), Some(held));
+        assert_eq!(r.band_nodata_f32(1, None), Some(-9999.9_f32));
+        assert_eq!(r.level_band_nodata_for_type(&[1, 2], None), vec![Some(held), None]);
+        assert_eq!((r.band_nodata_for_type(0, None), r.band_nodata_for_type(2, None)), (None, None));
+        let pixels = r.read_window(Window::full(4, 4), &WindowOptions::default()).unwrap().raster.data.to_f64_vec();
+        assert!(pixels.iter().all(|&v| v == held), "the pixels hold the rounded value");
+    }
+
+    /// terrio's writer keeps a Float32 nodata beyond the Float32 range in the `.aux.xml` (PAM), so
+    /// the declaration is kept.
+    #[test]
+    fn band_nodata_for_type_is_none_for_a_written_float32_nodata_beyond_float32() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beyond.tif");
+        let ds = typed_nodata_raster(2, 1, 1, DataType::F32, Some(1e39), 1.);
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+        let r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(r.band_nodata(1), Some(1e39), "the declaration is kept");
+        assert_eq!(r.band_nodata_for_type(1, None), None, "not the infinity it would round to");
+        assert_eq!(r.level_band_nodata_for_type(&[1], None), vec![None]);
+        assert_eq!(r.band_nodata_f32(1, None), None);
+    }
+
+    /// A one-row, two-pixel float TIFF of `bits`-bit samples `pixels` (little-endian bytes) with a
+    /// `GDAL_NODATA` tag `nodata` and no `.aux.xml`.
+    fn float_tiff_with_nodata_tag(bits: u32, pixels: &[u8], nodata: &str) -> LazyRaster {
+        let nodata = format!("{nodata}\0");
+        // (tag, type, count, value); 273 and 42113 point past the IFD.
+        let tags: [(u16, u16, u32, u32); 11] = [
+            (256, 3, 1, 2),
+            (257, 3, 1, 1),
+            (258, 3, 1, bits),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, 0),
+            (277, 3, 1, 1),
+            (278, 3, 1, 1),
+            (279, 4, 1, pixels.len() as u32),
+            (339, 3, 1, 3),
+            (42113, 2, nodata.len() as u32, 0),
+        ];
+        let data_offset = 8 + 2 + tags.len() as u32 * 12 + 4;
+        let mut b = b"II*\0".to_vec();
+        b.extend(8u32.to_le_bytes());
+        b.extend((tags.len() as u16).to_le_bytes());
+        for (tag, typ, count, value) in tags {
+            b.extend(tag.to_le_bytes());
+            b.extend(typ.to_le_bytes());
+            b.extend(count.to_le_bytes());
+            let value = match tag {
+                273 => data_offset,
+                42113 => data_offset + pixels.len() as u32,
+                _ => value,
+            };
+            b.extend(value.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        b.extend(pixels);
+        b.extend(nodata.as_bytes());
+        LazyRaster::from_tiff_bytes(b).unwrap().unwrap()
+    }
+
+    /// A Float16 band, read as Float32, holds its nodata rounded to Float16: `-9999.9` is `-10000`.
+    #[test]
+    fn band_nodata_for_type_rounds_float16_to_the_value_its_pixels_hold() {
+        let held = half::f16::from_f64(-9999.9);
+        assert_eq!(held.to_f64(), -10000.);
+        let pixels: Vec<u8> = [held, half::f16::from_f32(1.)].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut r = float_tiff_with_nodata_tag(16, &pixels, "-9999.9");
+        assert_eq!((r.data_type(), r.sample_bits()), (DataType::F32, Some(16)));
+        assert_eq!(r.band_nodata(1), Some(-9999.9));
+        assert_eq!(r.band_nodata_for_type(1, None), Some(-10000.));
+        assert_eq!(r.band_nodata_f32(1, None), Some(-10000.));
+        let pixels = r.read_window(Window::full(2, 1), &WindowOptions::default()).unwrap().raster.data.to_f64_vec();
+        assert_eq!(pixels[0], -10000., "the pixel holds the Float16 value");
+    }
+
+    /// A native Float32 `GDAL_NODATA` tag beyond the Float32 range, without a PAM override, is read
+    /// as the infinity it rounds to when the file is opened (`geotiff.rs` rounds the tag), and stays that
+    /// infinity: the declaration is not kept.
+    #[test]
+    fn a_native_float32_tag_beyond_float32_is_read_as_an_infinity() {
+        let pixels: Vec<u8> = [f32::INFINITY, 1.].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let r = float_tiff_with_nodata_tag(32, &pixels, "1e39");
+        assert_eq!(r.band_nodata(1), Some(f64::INFINITY));
+        assert_eq!(r.band_nodata_for_type(1, None), Some(f64::INFINITY));
+        assert_eq!(r.band_nodata_f32(1, None), Some(f32::INFINITY));
+    }
+
+    #[test]
+    fn band_nodata_for_type_rounds_an_overviews_float32_nodata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("float32_overviews.tif");
+        let ds = typed_nodata_raster(32, 32, 1, DataType::F32, Some(-9999.9), -9999.9);
+        let options = crate::RasterWriteOptions { tile_size: Some(16), overviews: vec![2], ..Default::default() };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+        let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let (held, (w, h)) = (f64::from(-9999.9_f32), r.overviews()[0]);
+        assert_eq!(r.band_nodata_for_type(1, Some(0)), Some(held), "an overview's nodata as its samples hold it");
+        assert_eq!(r.level_band_nodata_for_type(&[1], Some(0)), vec![Some(held)]);
+        assert_eq!(r.band_nodata_f32(1, Some(0)), Some(-9999.9_f32));
+        let pixels =
+            r.read_window(Window::full(w, h), &WindowOptions { bands: vec![], overview: Some(0) }).unwrap().raster.data.to_f64_vec();
+        assert!(pixels.iter().all(|&v| v == held), "the overview's pixels hold the rounded value");
+    }
+
+    #[test]
+    fn band_nodata_for_type_keeps_only_integers_an_integer_band_holds() {
+        let mut ints = typed_nodata_raster(2, 1, 3, DataType::I16, None, 1.);
+        ints.band_nodata = vec![Some(-9999.), Some(1.5), Some(40000.)];
+        let r = LazyRaster::from(ints);
+        assert_eq!(r.level_band_nodata_for_type(&[1, 2, 3], None), vec![Some(-9999.), None, None]);
+        assert_eq!(r.band_nodata_f32(1, None), None, "an Int16 band's nodata is not given as f32");
+
+        let mut wide = typed_nodata_raster(2, 1, 1, DataType::I32, None, 1.);
+        wide.band_nodata = vec![Some(16_777_217.)];
+        let r = LazyRaster::from(wide);
+        assert_eq!(r.band_nodata_for_type(1, None), Some(16_777_217.));
+        assert_eq!(r.band_nodata_f32(1, None), None, "an f32 would hold 16777216");
+    }
+
+    /// 64-bit tags at the type's maximum, whose `f64` rounds past the type's range. terrio's writer
+    /// cannot write these values (it takes an `f64`), so it writes integers of the same length and
+    /// the test swaps the `GDAL_NODATA` text in place. This depends on the writer printing 64-bit
+    /// nodata as plain integers (`format_nodata_for`); the asserts below fail if it stops.
+    #[test]
+    fn band_nodata_for_type_holds_64_bit_tags_at_the_types_maximum() {
+        let dir = tempfile::tempdir().unwrap();
+        for (dt, written, max, max_f64) in [
+            (DataType::U64, 10_000_000_000_000_000_000_f64, "18446744073709551615", 18_446_744_073_709_551_616.0),
+            (DataType::I64, 1_000_000_000_000_000_000_f64, "9223372036854775807", 9_223_372_036_854_775_808.0),
+        ] {
+            let path = dir.path().join(format!("{dt:?}.tif"));
+            let mut ds = typed_nodata_raster(2, 1, 1, dt, Some(written), 1.);
+            // The type's maximum, then the next integer down, whose `f64` is the same as the maximum's.
+            ds.raster.data = match dt {
+                DataType::U64 => crate::raster::RasterData::U64(vec![u64::MAX, u64::MAX - 1]),
+                _ => crate::raster::RasterData::I64(vec![i64::MAX, i64::MAX - 1]),
+            };
+            crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+            let (mut bytes, text) = (std::fs::read(&path).unwrap(), format!("{}\0", written as u64));
+            assert_eq!(text.len(), max.len() + 1);
+            let at: Vec<usize> = bytes.windows(text.len()).enumerate().filter(|(_, w)| *w == text.as_bytes()).map(|(i, _)| i).collect();
+            assert_eq!(at.len(), 1, "{dt:?}: one GDAL_NODATA tag");
+            bytes[at[0]..at[0] + max.len()].copy_from_slice(max.as_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(r.band_integer_nodata(1, None), Some(max.parse::<i128>().unwrap()), "{dt:?}: the patched tag is read");
+            assert_eq!(r.band_nodata_for_type(1, None), Some(max_f64), "{dt:?}: the type holds its maximum");
+            assert_eq!(r.level_band_nodata_for_type(&[1], None), vec![Some(max_f64)]);
+            let mut alias = r.shared();
+            for handle in [&r, &alias] {
+                assert_eq!(handle.band_nodata_for_type(1, None), Some(max_f64), "{dt:?}: shared handles keep the exact tag");
+                assert_eq!(handle.level_band_nodata_for_type(&[1], None), vec![Some(max_f64)]);
+            }
+            // Masking by nodata through either handle: only the pixel at the maximum is invalid.
+            for handle in [&mut r, &mut alias] {
+                let values = handle.read_window_f32(Window::full(2, 1), &Default::default()).unwrap();
+                assert!(values[0].is_nan() && !values[1].is_nan(), "{dt:?}: {values:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nodata_for_data_type_checks_each_types_range() {
+        assert_eq!(nodata_for_data_type(-3.402_823_5e38, DataType::F32), Some(f64::from(f32::MIN)));
+        assert_eq!(nodata_for_data_type(1e39, DataType::F32), None, "beyond Float32: no sample holds it");
+        assert_eq!(nodata_for_data_type(-1e39, DataType::F32), None);
+        assert_eq!(nodata_for_data_type(f64::INFINITY, DataType::F32), Some(f64::INFINITY));
+        assert!(nodata_for_data_type(f64::NAN, DataType::F32).is_some_and(f64::is_nan));
+        assert_eq!(nodata_for_data_type(-9999.9, DataType::F64), Some(-9999.9));
+        assert_eq!(nodata_for_data_type(255., DataType::U8), Some(255.));
+        assert_eq!(nodata_for_data_type(256., DataType::U8), None);
+        assert_eq!(nodata_for_data_type(-1., DataType::U32), None);
+        assert_eq!(nodata_for_data_type(f64::NAN, DataType::I32), None);
+        assert_eq!(nodata_for_data_type(18_446_744_073_709_551_616.0, DataType::U64), None);
+        assert_eq!(nodata_for_data_type(-9_223_372_036_854_775_808.0, DataType::I64), Some(-9_223_372_036_854_775_808.0));
     }
 }

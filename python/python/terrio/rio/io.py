@@ -1544,13 +1544,9 @@ class DatasetReader(DatasetBase):
         self._structure = structure
         self._load_gcps_rpcs(structure)
         # terrio's geotransform for rasters without georeferencing is (0, 1, 0, height, 0, -1),
-        # which GDAL reports as the identity. A GeoTIFF says whether it has one: its own
-        # (1, 0, 0, 0, -1, height) is kept, as GDAL keeps it.
-        has_transform = getattr(raster, "has_transform", None)
-        if has_transform is False or (
-            has_transform is None
-            and self._transform == Affine(1.0, 0.0, 0.0, 0.0, -1.0, float(self.height))
-        ):
+        # which GDAL reports as the identity. `has_transform` reports whether the raster has a
+        # geotransform of its own, so a real (1, 0, 0, 0, -1, height) is kept as GDAL keeps it.
+        if not raster.has_transform:
             self._transform = Affine.identity()
             self._georeferenced = False
 
@@ -3945,11 +3941,11 @@ class DatasetWriter(DatasetReader):
         update passes one only for an RGB file. `ALPHA` makes the last band alpha. The other
         writers take neither option. A JPEG 2000 file is sRGB for three or four bands (red,
         green and blue, then undefined) and grayscale otherwise, which reads back gray for one
-        or two bands and undefined for more. A PNG is gray, gray and alpha, RGB or RGBA, and a
-        WebP RGB or RGBA. Zarr bands are undefined but a single one, gray; GRIB bands are
-        undefined; other formats' are gray, then undefined. `_flush` sends the writer each
-        band's interpretation that differs from these (a JPEG 2000 writer every band's, once
-        any is set).
+        or two bands and undefined for more. A JPEG is gray or RGB, a PNG gray, gray and alpha,
+        RGB or RGBA, and a WebP RGB or RGBA. Zarr bands are undefined but a single one, gray;
+        GRIB bands are undefined; other formats' are gray, then undefined. `_flush` sends the
+        writer each band's interpretation that differs from these (a JPEG 2000 writer every
+        band's, once any is set).
 
         Returns:
             list: One per band.
@@ -3975,6 +3971,8 @@ class DatasetWriter(DatasetReader):
                 ci = [ColorInterp.undefined] * n
         elif driver in ("PNG", "WEBP"):
             rgb, alpha = n >= 3, n in (2, 4)
+        elif driver == "JPEG":
+            rgb = n == 3
         elif driver == "GRIB" or (driver == "ZARR" and n > 1):
             ci = [ColorInterp.undefined] * n
         if rgb and n >= 3:

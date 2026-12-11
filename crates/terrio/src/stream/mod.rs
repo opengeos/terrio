@@ -117,6 +117,42 @@ trait FeatureSource: Send {
     }
 }
 
+/// The features of a source that reads a local copy of a remote file, which lives as long as the
+/// source does.
+struct CopiedSource {
+    inner: Box<dyn FeatureSource>,
+    copy: std::sync::Arc<crate::vfs::LocalPath>,
+    /// The URL the copy was made from, which errors name in place of the copy.
+    url: std::sync::Arc<str>,
+}
+
+impl FeatureSource for CopiedSource {
+    fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
+        self.inner.filter_attributes(expression)
+    }
+
+    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        self.inner.next_batch().map_err(|e| crate::dataset::naming_resolved_dataset(e, &self.url, &self.copy))
+    }
+
+    fn set_batch_bytes(&mut self, bytes: usize) {
+        self.inner.set_batch_bytes(bytes);
+    }
+
+    fn select_columns(&mut self, keep: &[usize]) -> Result<bool> {
+        self.inner.select_columns(keep)
+    }
+
+    fn skip_geometry(&mut self) -> Result<bool> {
+        self.inner.skip_geometry()
+    }
+
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        let (copy, url) = (self.copy.clone(), self.url.clone());
+        Some(self.inner.reopen()?.map(|inner| Box::new(CopiedSource { inner, copy, url }) as Box<dyn FeatureSource>))
+    }
+}
+
 /// A range over live features emitted by a source, after its candidate filtering.
 struct RangedSource {
     inner: Box<dyn FeatureSource>,
@@ -297,6 +333,13 @@ impl FeatureReader {
             int64_fields: self.int64_fields.clone(),
             ..Self::new(self.layer.clone(), source)
         }))
+    }
+
+    /// Keeps the local copy of a remote file this reader reads until the reader is dropped; its
+    /// errors name `url`.
+    fn keeping(mut self, copy: &std::sync::Arc<crate::vfs::LocalPath>, url: &std::sync::Arc<str>) -> Self {
+        self.source = Box::new(CopiedSource { inner: self.source, copy: copy.clone(), url: url.clone() });
+        self
     }
 
     /// Limits raw streamed sources once; whole-read fallbacks already kept their range.
@@ -488,6 +531,13 @@ pub fn open_layers(path: &str, options: &VectorOpenOptions, batch: usize) -> Res
 fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     options.oapif.validate_source(path)?;
     let batch = batch.max(1);
+    // A GeoJSON, GeoJSON text sequence or CSV file at a URL is read as a stream from a local copy.
+    if let Some(copy) = remote_text_copy(path)? {
+        let (copy, url) = (std::sync::Arc::new(copy), std::sync::Arc::<str>::from(path));
+        return open_untyped_layers(copy.as_str(), options, batch)
+            .map(|readers| readers.into_iter().map(|r| r.keeping(&copy, &url)).collect())
+            .map_err(|e| crate::dataset::naming_resolved_dataset(e, path, &copy));
+    }
     // `.json` files may be STAC items or collections, which the dataset reader recognizes.
     let driver = VectorDriver::for_extension(path).filter(|_| crate::formats::extension(path).as_deref() != Some("json"));
     let local = crate::vfs::Location::parse(path).is_local() && std::path::Path::new(path).is_file();
@@ -596,14 +646,14 @@ fn open_gml(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec
 // GeoJSON
 
 /// The features of a GeoJSON document: a FeatureCollection read feature by feature.
-struct GeoJsonSource {
-    collection: json::Collection<File>,
+struct GeoJsonSource<R: Read> {
+    collection: json::Collection<R>,
     decoder: geojson::FeatureDecoder,
     n: u64,
     batch: usize,
 }
 
-impl FeatureSource for GeoJsonSource {
+impl<R: Read + Send> FeatureSource for GeoJsonSource<R> {
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         let mut raw = Vec::new();
         let mut buf = Vec::new();
@@ -649,32 +699,79 @@ fn observe_batch(scan: &mut geojson::SchemaScan, raw: &mut Vec<Vec<u8>>, sequenc
     Ok(())
 }
 
-fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
-    let mut c = json::Collection::new(File::open(path)?)?;
+/// Scans a GeoJSON FeatureCollection, in one pass over its features, for the layer they make (its
+/// fields, geometry type and CRS) and the scan that found them, with the reader of its features.
+/// `open` gives the document from its start, as often as needed. `None` when the document is not a
+/// FeatureCollection that has a `features` array, or is one that [`geojson::parse`] reads
+/// otherwise than feature by feature: one with a member of `features` that is not a feature, an
+/// integer past the 64-bit range (which it refuses), a second `features` member (it keeps the
+/// last) or text after the document (which it refuses).
+fn scan_geojson<R: Read>(
+    open: impl Fn() -> Result<R>,
+    stem: &str,
+    batch: usize,
+) -> Result<Option<(Layer, geojson::SchemaScan, GeoJsonSource<R>)>> {
+    let mut c = json::Collection::new(open()?)?;
     let mut scan = geojson::SchemaScan::default();
     let mut raw = Vec::new();
     let mut buf = Vec::new();
     while c.next_feature(&mut buf)? {
+        if buf.first() != Some(&b'{') || wide_integer(&buf) {
+            return Ok(None);
+        }
         raw.push(std::mem::take(&mut buf));
         if raw.len() >= 16384 {
             observe_batch(&mut scan, &mut raw, false)?;
         }
     }
     observe_batch(&mut scan, &mut raw, false)?;
-    if !c.has_features || c.members.get("type").and_then(|t| t.as_str()) != Some("FeatureCollection") {
-        // A single feature or geometry: small enough to read whole.
-        let layer = geojson::read(path)?;
-        let mut l = layer;
-        let features = std::mem::take(&mut l.features);
-        return Ok((l, Box::new(MemorySource { features: features.into_iter(), batch })));
+    if !c.has_features
+        || c.repeated
+        || scan.non_feature
+        || c.members.get("type").and_then(|t| t.as_str()) != Some("FeatureCollection")
+        || c.members.values().any(|v| geojson::check_integers(v).is_err())
+        || !c.at_end()?
+    {
+        return Ok(None);
     }
     let name = c.members.get("name").and_then(|n| n.as_str()).unwrap_or(stem).to_string();
     let crs = geojson::read_crs_member(c.members.get("crs"), "GeoJSON")?;
     let layer = scan.geojson_layer(&name, crs);
-    geojson::declare_lists(&layer, &scan);
     let decoder = geojson::FeatureDecoder::new(&layer, &scan);
-    let collection = json::Collection::new(File::open(path)?)?;
-    Ok((layer, Box::new(GeoJsonSource { collection, decoder, n: 0, batch })))
+    let collection = json::Collection::new(open()?)?;
+    Ok(Some((layer, scan, GeoJsonSource { collection, decoder, n: 0, batch })))
+}
+
+/// Whether a feature's text holds an integer past the 64-bit signed range, which
+/// [`geojson::parse`] refuses: only a run of 19 digits can be one, so only text with one is decoded.
+fn wide_integer(raw: &[u8]) -> bool {
+    raw.split(|b| !b.is_ascii_digit()).any(|run| run.len() >= 19)
+        && serde_json::from_slice::<serde_json::Value>(raw).is_ok_and(|v| geojson::check_integers(&v).is_err())
+}
+
+fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
+    let Some((layer, scan, source)) = scan_geojson(|| Ok(File::open(path)?), stem, batch)? else {
+        // A single feature or geometry, small enough to read whole, or a document the whole read
+        // answers otherwise.
+        let mut l = geojson::read(path)?;
+        let features = std::mem::take(&mut l.features);
+        return Ok((l, Box::new(MemorySource { features: features.into_iter(), batch })));
+    };
+    geojson::declare_lists(&layer, &scan);
+    Ok((layer, Box::new(source)))
+}
+
+/// The layer of a GeoJSON FeatureCollection, read feature by feature as [`open_geojson`] streams
+/// it, so that memory holds the layer and a batch of features, not the document's parsed tree
+/// (many times its size). `open` gives the document from its start, as often as needed. `None`
+/// when [`scan_geojson`] gives none: the caller then parses the document whole.
+pub(crate) fn read_geojson_collection<R: Read + Send>(open: impl Fn() -> Result<R>, stem: &str) -> Result<Option<Layer>> {
+    let Some((mut layer, scan, mut source)) = scan_geojson(open, stem, 16384)? else { return Ok(None) };
+    while let Some(batch) = source.next_batch()? {
+        layer.features.extend(batch);
+    }
+    geojson::declare_read(&layer, &scan);
+    Ok(Some(layer))
 }
 
 /// The features of a GeoJSON text sequence, a line each.
@@ -1118,6 +1215,89 @@ fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
         let (len, _, header) = read_fgb_header(r, r.len())?;
         Ok(len..len + header.index_size)
     })
+}
+
+/// The driver of a GeoJSON, GeoJSON text sequence or CSV file at a URL or in S3, named so by its
+/// URL's file name (a query string aside; not `.json`, which may be STAC) and not an
+/// OGC API, WFS or ArcGIS feature service request: such a file is read from a local copy.
+fn remote_text_driver(path: &str) -> Option<VectorDriver> {
+    #[cfg(remote)]
+    {
+        use crate::drivers::vector::{featureservice, oapif, wfs};
+        let location = crate::vfs::Location::parse(path);
+        location.remote()?;
+        let name = location.file_name();
+        let driver = VectorDriver::for_extension(&name)
+            .filter(|d| matches!(d, VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV))
+            .filter(|_| crate::formats::extension(&name).as_deref() != Some("json"))?;
+        let service = oapif::service_target(path).is_some()
+            || wfs::service_target(path).is_some()
+            || wfs::is_feature_request(path)
+            || featureservice::is_query_url(path);
+        (!service).then_some(driver)
+    }
+    #[cfg(not(remote))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// A local copy of a remote file [`remote_text_driver`] names, downloaded as [`crate::vfs::resolve`]
+/// downloads it (by range, to a file, so memory holds none of it) and refused as `open_vector`
+/// refuses it. `None` for any other path, and for a `.geojson` document that may be STAC (one that
+/// names `stac_version` or `asset_templates`, or may name them with an escape), which
+/// `open_vector` reads from the document as a whole, as footprints. Such a document is found in
+/// its first bytes, which the download reads anyway, before it is downloaded, so that the whole
+/// read after this one is its only download; one that names them only further on is found after
+/// its download, and downloaded again.
+fn remote_text_copy(path: &str) -> Result<Option<crate::vfs::LocalPath>> {
+    let Some(driver) = remote_text_driver(path) else { return Ok(None) };
+    crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
+    let _scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
+    #[cfg(remote)]
+    if driver == VectorDriver::GeoJSON
+        && let Some(remote) = crate::vfs::Location::parse(path).remote()
+        && names_stac_member(&crate::http::head(&remote, crate::http::FIRST_READ)?)
+    {
+        return Ok(None);
+    }
+    let copy = crate::vfs::resolve(path)?;
+    if driver == VectorDriver::GeoJSON && file_names_stac_member(copy.path())? {
+        return Ok(None);
+    }
+    Ok(Some(copy))
+}
+
+/// Whether text holds `"stac_version"` or `"asset_templates"`, or an escaped lowercase letter or
+/// underscore (`\u005f`, `\u0060` to `\u007a`), which may spell either of them.
+fn names_stac_member(text: &[u8]) -> bool {
+    use memchr::memmem::{find, find_iter};
+    find(text, b"\"stac_version\"").is_some()
+        || find(text, b"\"asset_templates\"").is_some()
+        || find_iter(text, b"\\u00")
+            .any(|i| matches!(text.get(i + 4..i + 6), Some([b'5', b'f' | b'F'] | [b'6', _] | [b'7', b'0'..=b'9' | b'a' | b'A'])))
+}
+
+/// Whether a file holds `"stac_version"` or `"asset_templates"`.
+fn file_names_stac_member(path: &std::path::Path) -> Result<bool> {
+    // The longest of the two, less one byte, carried over from a read to the next.
+    const KEEP: usize = "\"asset_templates\"".len() - 1;
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; (1 << 20) + KEEP];
+    let mut held = 0;
+    loop {
+        let n = file.read(&mut buf[held..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let end = held + n;
+        if names_stac_member(&buf[..end]) {
+            return Ok(true);
+        }
+        held = KEEP.min(end);
+        buf.copy_within(end - held..end, 0);
+    }
 }
 
 // GeoParquet
@@ -2266,9 +2446,11 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
     #[cfg(not(remote))]
     let remote_gpkg = || false;
     let remote_fgb = remote_flatgeobuf(src, options);
+    let remote_text = remote_text_driver(src);
     let input = VectorDriver::for_extension(src)
         .or_else(|| remote_gpkg().then_some(VectorDriver::GPKG))
         .or_else(|| remote_fgb.then_some(VectorDriver::FlatGeobuf))
+        .or(remote_text)
         .filter(|_| ext.as_deref() != Some("json"));
     let pbf = || input == Some(VectorDriver::OSM) && ext.as_deref() == Some("pbf") && osm_sorted(src);
     // Last: for a remote file, it reads the file.
@@ -2283,10 +2465,12 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
             // the network, where the whole conversion downloads it once. GeoParquet needs one for
             // integer and date fields, which are not known before the file is opened, so every
             // GeoParquet output is converted whole. A FlatGeobuf is copied once, without its
-            // index, and read from the copy (see `remote_flatgeobuf`).
+            // index, and read from the copy (see `remote_flatgeobuf`). A GeoJSON, GeoJSON text
+            // sequence or CSV file is read from a copy too (see `remote_text_copy`).
             #[cfg(remote)]
             {
                 (remote_fgb
+                    || remote_text.is_some()
                     || (cfg!(feature = "parquet") && input == Some(VectorDriver::Parquet))
                     || (cfg!(feature = "sqlite")
                         && input == Some(VectorDriver::GPKG)
@@ -2398,6 +2582,14 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if remote_flatgeobuf(src, options) {
         let copy = flatgeobuf_copy(src)?;
         return convert(copy.as_str(), dst, options).map_err(|e| crate::dataset::naming_resolved_dataset(e, src, &copy));
+    }
+    // A remote GeoJSON, GeoJSON text sequence or CSV file is downloaded once and read from the copy,
+    // twice or thrice; one that may be STAC is converted whole.
+    if remote_text_driver(src).is_some() {
+        return match remote_text_copy(src)? {
+            Some(copy) => convert(copy.as_str(), dst, options).map_err(|e| crate::dataset::naming_resolved_dataset(e, src, &copy)),
+            None => convert_whole(src, dst, options),
+        };
     }
     let driver = output_driver(dst, options);
     let chunk = options.chunk_size.max(1);
