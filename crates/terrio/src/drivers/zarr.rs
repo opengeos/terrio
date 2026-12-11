@@ -1832,7 +1832,9 @@ fn subdatasets(group: &Node) -> Vec<(String, String)> {
         let mut names = node.children();
         // No more children looked at than subdatasets can still be listed.
         names.truncate(MAX_SUBDATASETS.saturating_sub(out.len()));
+        let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
         let kinds = crate::par::map_range(names.len(), |i| {
+            let Ok(_scope) = context.enter() else { return (None, false) };
             let child = node.join(&names[i]);
             match read_array_opt(&child) {
                 Ok(Some(a)) => (Some(a), false),
@@ -2542,10 +2544,10 @@ fn band_dim_metadata(array: &Array, bds: &[usize], coord: impl Fn(usize) -> Opti
     // Each dimension's coordinates at once, retaining its own shape check even when names
     // repeat. Scope only the blocking metadata lookup; decoding can yield to unrelated pool
     // work, so its chunk policy is passed explicitly instead of holding thread-local options.
-    let options = crate::config::ThreadOptions::capture();
+    let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
     let allow_big = big_chunks_allowed();
     let (values, units): (Vec<Option<Vec<f64>>>, Vec<Option<String>>) = crate::par::map_range(bds.len(), |k| {
-        let a = crate::config::with_thread_options(options.clone(), || coord(bds[k]).filter(|a| a.shape == [array.shape[bds[k]]]));
+        let a = context.enter().ok().and_then(|_scope| coord(bds[k]).filter(|a| a.shape == [array.shape[bds[k]]]));
         (
             a.as_ref().and_then(|a| read_all_f64_with_chunk_policy(a, allow_big)),
             a.and_then(|a| a.attrs["units"].as_str().map(str::to_string)),
