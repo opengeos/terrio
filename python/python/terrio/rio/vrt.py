@@ -163,14 +163,13 @@ class WarpedVRT(DatasetReader):
     a part at a time, each part from its own window, halved until each fits, so that a reduced
     read of a large source without overviews holds one part's window at a time (and with
     grid-invariant sampling, the default, produces the same pixels bit for bit). Several bands
-    with source and output nodata values are warped whole, as is a region one of whose halves
-    cannot be transformed. These exceptions can exceed `warp_mem_limit` or be refused by the sum
-    budget. A `sum` read one of whose windows would hold more than
-    `TERRIO_WARP_SUM_MAX_BYTES` (4 GiB by default) raises `ResourceLimitError` before that
-    region's windows are read. A `sum` warps a window in the source's type when `dtype` holds
-    every value of it
-    (uint16 or float32 in float64); otherwise the window is converted first and counts in both
-    types.
+    with source and output nodata values are warped whole, as are a single-pixel region (which
+    cannot be subdivided further) and a region one of whose halves cannot be transformed. These
+    exceptions can exceed `warp_mem_limit` or be refused by the sum budget. A `sum` read one of
+    whose windows would hold more than `TERRIO_WARP_SUM_MAX_BYTES` (4 GiB by default) raises
+    `ResourceLimitError` before that region's windows are read. A `sum` warps a window in the
+    source's type when `dtype` holds every value of it (uint16 or float32 in float64); otherwise
+    the window is converted first and counts in both types.
     """
 
     # A private hook for tests: called with the level, the source window and whether the window

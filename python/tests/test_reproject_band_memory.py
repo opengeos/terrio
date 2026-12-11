@@ -14,12 +14,14 @@ Covers issue #1611:
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import struct
 import subprocess
 import sys
 import textwrap
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -789,3 +791,281 @@ def test_reproject_multiband_init_dest_nodata_false_matches_array(tmp_path: Path
                 resampling=Resampling.bilinear,
             )
         np.testing.assert_array_equal(got, expected)
+
+
+def test_reproject_band_class_level_read_monkeypatch_uses_python_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacing `DatasetReader.read` on the class routes band `reproject` through Python read."""
+    from terrio.rio.io import DatasetReader
+
+    data = np.full((1, 32, 32), 10, dtype="uint8")
+    gt = from_origin(0.0, 32.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "cls_patch.tif", data, transform=gt, crs="EPSG:3857")
+
+    calls: list[object] = []
+    orig_read = DatasetReader.read
+
+    def patched_read(self, *args, **kwargs):
+        calls.append(kwargs.get("window"))
+        arr = orig_read(self, *args, **kwargs)
+        return arr + np.uint8(5)
+
+    monkeypatch.setattr(DatasetReader, "read", patched_read)
+    with trio.open(path) as src:
+        out = np.zeros((32, 32), "uint8")
+        reproject(
+            trio.band(src, 1),
+            out,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            resampling=Resampling.nearest,
+        )
+    assert len(calls) >= 1
+    np.testing.assert_array_equal(out, np.full((32, 32), 15, dtype="uint8"))
+
+
+def test_reproject_band_accepts_numpy_integer_band_index(tmp_path: Path) -> None:
+    """`band(src, np.int64(1))` and `band(dst, np.int64(1))` work as scalar band indexes."""
+    data = _pattern(2, 32, 32, "uint8")
+    gt = from_origin(0.0, 32.0, 1.0, 1.0)
+    src_path = _write_raster(tmp_path / "np_bidx_src.tif", data, transform=gt, crs="EPSG:3857")
+    dst_path = _write_raster(
+        tmp_path / "np_bidx_dst.tif",
+        np.zeros((2, 32, 32), "uint8"),
+        transform=gt,
+        crs="EPSG:3857",
+    )
+
+    with trio.open(src_path) as src:
+        out = np.zeros((32, 32), "uint8")
+        reproject(
+            trio.band(src, np.int64(2)),
+            out,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            resampling=Resampling.nearest,
+        )
+    np.testing.assert_array_equal(out, data[1])
+
+    with trio.open(src_path) as src, trio.open(dst_path, "r+") as dst:
+        reproject(
+            trio.band(src, np.int64(2)),
+            trio.band(dst, np.int64(1)),
+            resampling=Resampling.nearest,
+        )
+    with trio.open(dst_path) as dst:
+        np.testing.assert_array_equal(dst.read(1), data[1])
+
+
+def test_reproject_band_validates_band_indexes_before_empty_window_skip(tmp_path: Path) -> None:
+    """Out-of-range band indexes raise `IndexError` even when destination is off-source."""
+    data = _pattern(1, 32, 32, "uint8")
+    gt = from_origin(0.0, 32.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "one_band.tif", data, transform=gt, crs="EPSG:3857")
+    # Completely disjoint from [0, 32] x [0, 32].
+    off_gt = from_origin(500.0, 532.0, 1.0, 1.0)
+
+    with trio.open(path) as src:
+        with pytest.raises(IndexError):
+            reproject(
+                trio.band(src, 2),
+                np.zeros((16, 16), "uint8"),
+                dst_transform=off_gt,
+                dst_crs="EPSG:3857",
+                dst_nodata=99,
+            )
+        # Valid band outside source extent still returns an initialized destination.
+        out = np.zeros((16, 16), "uint8")
+        reproject(
+            trio.band(src, 1),
+            out,
+            dst_transform=off_gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=99,
+        )
+        np.testing.assert_array_equal(out, np.full((16, 16), 99, dtype="uint8"))
+
+
+def test_reproject_band_half_up_nodata_rounding_matches_across_skipped_and_processed(
+    tmp_path: Path,
+) -> None:
+    """Skipped and processed regions both round `dst_nodata=-1.5` half-up to `-1` for int16."""
+    data = np.full((1, 1024, 1024), 5, dtype="int16")
+    gt = from_origin(0.0, 1024.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "int16_nd.tif", data, transform=gt, crs="EPSG:3857")
+    # Destination covers [-512, 1024] in x so the left third is off-source (skipped) while
+    # the right two-thirds overlap the source and include unwritten border rows.
+    dst_gt = from_origin(-512.0, 1100.0, 1.0, 1.0)
+    dst_shape = (1100, 1536)
+
+    with trio.open(path) as src:
+        got = np.full(dst_shape, 99, dtype="int16")
+        reproject(
+            trio.band(src, 1),
+            got,
+            dst_transform=dst_gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=-1.5,
+            resampling=Resampling.nearest,
+            warp_mem_limit=1,
+        )
+    # Skipped off-source pixel (col 0) and unwritten pixel inside a processed part (row 0, col 600)
+    # must both receive -1 (half-up), matching RegionWarp.
+    assert int(got[500, 0]) == -1
+    assert int(got[0, 600]) == -1
+    assert int(got[500, 600]) == 5
+
+
+def test_reproject_band_leaves_caller_array_unchanged_on_error(tmp_path: Path) -> None:
+    """Failed reads or late-part partial-alpha errors do not mutate the caller's array."""
+    data = _pattern(4, 256, 512, "float32")
+    data[3] = 255.0
+    # Partial alpha only in the right half so an earlier part succeeds before the later part fails.
+    data[3, 100, 450] = 128.0
+    gt = from_origin(0.0, 256.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "late_partial.tif", data, transform=gt, crs="EPSG:3857")
+
+    # 1) First read raises -> caller array untouched.
+    with trio.open(path) as src:
+        sentinel = np.full((4, 256, 512), 77.0, dtype="float32")
+        before = sentinel.copy()
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("simulated read failure")
+
+        src.read = boom  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="simulated read failure"):
+            reproject(
+                trio.band(src, [1, 2, 3, 4]),
+                sentinel,
+                dst_transform=gt,
+                dst_crs="EPSG:3857",
+                dst_nodata=-999.0,
+                warp_mem_limit=1,
+            )
+        np.testing.assert_array_equal(sentinel, before)
+
+    # 2) Late part fails on partial alpha -> caller array still untouched.
+    with trio.open(path) as src:
+        sentinel = np.full((4, 256, 512), 77.0, dtype="float32")
+        before = sentinel.copy()
+        with pytest.raises(ValueError, match="binary alpha"):
+            reproject(
+                trio.band(src, [1, 2, 3, 4]),
+                sentinel,
+                dst_transform=gt,
+                dst_crs="EPSG:3857",
+                dst_nodata=-999.0,
+                src_alpha=4,
+                dst_alpha=4,
+                warp_mem_limit=1,
+            )
+        np.testing.assert_array_equal(sentinel, before)
+
+
+def test_reproject_band_single_band_nodata_avoidance_independent_of_mem_limit(
+    tmp_path: Path,
+) -> None:
+    """Single-band `init_dest_nodata=False` nodata avoidance does not change when split."""
+    data = np.zeros((1, 448, 2048), dtype="uint8")
+    gt = from_origin(0.0, 448.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "zeros_2048x448.tif", data, transform=gt, crs="EPSG:3857")
+
+    base = np.full((448, 2048), 7, dtype="uint8")
+    # Single zero in the left half only.
+    base[10, 10] = 0
+
+    expected = base.copy()
+    reproject(
+        data[0],
+        expected,
+        src_transform=gt,
+        src_crs="EPSG:3857",
+        dst_transform=gt,
+        dst_crs="EPSG:3857",
+        dst_nodata=0,
+        init_dest_nodata=False,
+        resampling=Resampling.nearest,
+    )
+
+    with trio.open(path) as src:
+        default_out = base.copy()
+        reproject(
+            trio.band(src, 1),
+            default_out,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=0,
+            init_dest_nodata=False,
+            resampling=Resampling.nearest,
+        )
+        split_out = base.copy()
+        reproject(
+            trio.band(src, 1),
+            split_out,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=0,
+            init_dest_nodata=False,
+            resampling=Resampling.nearest,
+            warp_mem_limit=1,
+        )
+
+    np.testing.assert_array_equal(default_out, expected)
+    np.testing.assert_array_equal(split_out, default_out)
+    # Every written zero (including the right half) must be nudged to 1.
+    assert int(split_out[200, 1800]) == 1
+
+
+def test_reproject_band_releases_previous_source_window_before_next_read(tmp_path: Path) -> None:
+    """The Python chunked path releases each part's source array before reading the next part."""
+    data = _pattern(1, 1024, 1024, "float32")
+    gt = from_origin(0.0, 1024.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "release.tif", data, transform=gt, crs="EPSG:3857")
+
+    with trio.open(path) as src:
+        own_read = src.read
+        prev_refs: list[weakref.ref[np.ndarray]] = []
+        alive_during_next_read: list[bool] = []
+
+        def spy_read(*args, **kwargs):
+            gc.collect()
+            if prev_refs:
+                alive_during_next_read.append(prev_refs[-1]() is not None)
+            arr = own_read(*args, **kwargs)
+            prev_refs.append(weakref.ref(arr))
+            return arr
+
+        src.read = spy_read  # type: ignore[method-assign]
+        out = np.zeros((1024, 1024), "float32")
+        reproject(
+            trio.band(src, 1),
+            out,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            resampling=Resampling.nearest,
+            warp_mem_limit=1,
+        )
+    assert len(prev_refs) > 1
+    assert alive_during_next_read == [False] * (len(prev_refs) - 1)
+
+
+def test_reproject_band_sample_steps_all_single_pixel(tmp_path: Path) -> None:
+    """A 1x1 destination with `SAMPLE_STEPS=ALL` and `grid_invariant=False` writes the pixel."""
+    data = np.full((1, 16, 16), 42, dtype="uint8")
+    gt = from_origin(0.0, 16.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "one_px.tif", data, transform=gt, crs="EPSG:3857")
+
+    with trio.open(path) as src:
+        out = np.zeros((1, 1), "uint8")
+        reproject(
+            trio.band(src, 1),
+            out,
+            dst_transform=from_origin(5.0, 11.0, 1.0, 1.0),
+            dst_crs="EPSG:3857",
+            resampling=Resampling.nearest,
+            grid_invariant=False,
+            SAMPLE_STEPS="ALL",
+        )
+    assert int(out[0, 0]) == 42
