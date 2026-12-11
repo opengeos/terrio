@@ -1,7 +1,12 @@
-// SPDX-FileCopyrightText: Copyright (C) 1991-1998, Thomas G. Lane.
-// SPDX-FileCopyrightText: Copyright (C) 2009, 2011-2016, 2019-2020, 2022, 2024-2026, D. R. Commander.
-// SPDX-FileCopyrightText: Copyright (C) 2015, Google, Inc.
-// SPDX-FileCopyrightText: Copyright (C) 2019-2020, Arm Limited.
+// SPDX-FileCopyrightText: Copyright (C) 1991-1996, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright (C) 1994-1996, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright (C) 1999, Ken Murchison.
+// SPDX-FileCopyrightText: Copyright (C) 1999-2006, MIYASAKA Masaru.
+// SPDX-FileCopyrightText: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+// SPDX-FileCopyrightText: Copyright (C) 2009-2012, 2015, 2022, 2024-2025, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2015, 2019, 2022, 2024-2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2015, 2020, 2022, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2011, 2014-2015, 2022, 2024-2026, D. R. Commander.
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT AND IJG
 //
@@ -122,6 +127,21 @@ pub(super) fn rgb_planar_420_pair(
     cb: &mut [i16],
     cr: &mut [i16],
 ) {
+    assert!(
+        width > 0
+            && r0.len() >= width
+            && g0.len() >= width
+            && b0.len() >= width
+            && r1.len() >= width
+            && g1.len() >= width
+            && b1.len() >= width
+            && y0.len() >= width
+            && y1.len() == y0.len()
+            && y0.len().is_multiple_of(2)
+            && cb.len() >= y0.len() / 2
+            && cr.len() >= y0.len() / 2,
+        "planar 4:2:0 slice bounds"
+    );
     let simd_w = match backend {
         #[cfg(target_arch = "x86_64")]
         SimdBackend::Avx2 => {
@@ -206,6 +226,17 @@ pub(super) fn rgb_interleaved_420_pair(
     cb: &mut [i16],
     cr: &mut [i16],
 ) {
+    assert!(
+        width > 0
+            && row0.len() >= width * 3
+            && row1.len() >= width * 3
+            && y0.len() >= width
+            && y1.len() == y0.len()
+            && y0.len().is_multiple_of(2)
+            && cb.len() >= y0.len() / 2
+            && cr.len() >= y0.len() / 2,
+        "interleaved 4:2:0 slice bounds"
+    );
     let simd_w = match backend {
         #[cfg(target_arch = "x86_64")]
         SimdBackend::Avx2 => {
@@ -284,6 +315,16 @@ pub(super) fn rgb_planar_444_row(
     cb: &mut [i16],
     cr: &mut [i16],
 ) {
+    assert!(
+        width > 0
+            && r.len() >= width
+            && g.len() >= width
+            && b.len() >= width
+            && y.len() >= width
+            && cb.len() >= y.len()
+            && cr.len() >= y.len(),
+        "planar 4:4:4 slice bounds"
+    );
     let simd_w = match backend {
         #[cfg(target_arch = "x86_64")]
         SimdBackend::Avx2 => {
@@ -316,6 +357,10 @@ pub(super) fn rgb_planar_444_row(
 }
 
 pub(super) fn rgb_interleaved_444_row(backend: SimdBackend, row: &[u8], width: usize, y: &mut [i16], cb: &mut [i16], cr: &mut [i16]) {
+    assert!(
+        width > 0 && row.len() >= width * 3 && y.len() >= width && cb.len() >= y.len() && cr.len() >= y.len(),
+        "interleaved 4:4:4 slice bounds"
+    );
     let simd_w = match backend {
         #[cfg(target_arch = "x86_64")]
         SimdBackend::Avx2 => {
@@ -363,6 +408,13 @@ pub(super) fn fdct_quant_2blocks(
     out_a: &mut [i16; 64],
     out_b: &mut [i16; 64],
 ) {
+    assert!(
+        col_a + 8 <= stride_a
+            && strip_a.len() >= 7 * stride_a + col_a + 8
+            && col_b + 8 <= stride_b
+            && strip_b.len() >= 7 * stride_b + col_b + 8,
+        "fdct_quant_2blocks strip bounds"
+    );
     match backend {
         #[cfg(target_arch = "x86_64")]
         SimdBackend::Avx2 => {
@@ -397,6 +449,7 @@ pub(super) fn fdct_quant_2blocks(
 /// Forward DCT + quantization of a single 8x8 block.
 #[inline]
 pub(super) fn fdct_quant_1block(backend: SimdBackend, strip: &[i16], stride: usize, col: usize, qt: &QuantTable, out: &mut [i16; 64]) {
+    assert!(col + 8 <= stride && strip.len() >= 7 * stride + col + 8, "fdct_quant_1block strip bounds");
     match backend {
         #[cfg(target_arch = "x86_64")]
         SimdBackend::Avx2 | SimdBackend::Sse2 => {
@@ -809,7 +862,6 @@ unsafe fn fdct_1d_sse2<const PASS2: bool>(v: &mut [std::arch::x86_64::__m128i; 8
     }
 
     let round = _mm_set1_epi32(if PASS2 { 16384 } else { 1024 });
-    let shift_const = if PASS2 { 15 } else { 11 };
 
     let t12_13_lo = _mm_unpacklo_epi16(tmp12, tmp13);
     let t12_13_hi = _mm_unpackhi_epi16(tmp12, tmp13);
@@ -822,7 +874,6 @@ unsafe fn fdct_1d_sse2<const PASS2: bool>(v: &mut [std::arch::x86_64::__m128i; 8
             _mm_packs_epi32(l, h)
         }};
     }
-    let _ = shift_const;
     v[2] = descale!(_mm_madd_epi16(t12_13_lo, k_c2), _mm_madd_epi16(t12_13_hi, k_c2));
     v[6] = descale!(_mm_madd_epi16(t12_13_lo, k_c6), _mm_madd_epi16(t12_13_hi, k_c6));
 

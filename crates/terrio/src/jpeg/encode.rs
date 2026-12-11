@@ -1,5 +1,23 @@
+// SPDX-FileCopyrightText: Copyright (C) 1991-1996, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright (C) 1994-1996, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright (C) 1991-1997, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright (C) 1994-1997, Thomas G. Lane.
 // SPDX-FileCopyrightText: Copyright (C) 1991-1998, Thomas G. Lane.
-// SPDX-FileCopyrightText: Copyright (C) 2009, 2011-2016, 2019-2020, 2022, 2024-2026, D. R. Commander.
+// SPDX-FileCopyrightText: Modified 2003-2008 by Guido Vollbeding.
+// SPDX-FileCopyrightText: Copyright (C) 1999, Ken Murchison.
+// SPDX-FileCopyrightText: Copyright (C) 1999-2006, MIYASAKA Masaru.
+// SPDX-FileCopyrightText: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+// SPDX-FileCopyrightText: Copyright (C) 2009-2012, 2015, 2022, 2024-2025, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2015, 2019, 2022, 2024-2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2015, 2020, 2022, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2011, 2014-2015, 2022, 2024-2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2009-2011, 2014-2016, 2018-2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2009-2011, 2018, 2023-2024, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2022, 2024-2025, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2015, Matthieu Darbois.
+// SPDX-FileCopyrightText: Copyright (C) 2018, Matthias Räncker.
+// SPDX-FileCopyrightText: Copyright (C) 2020, Arm Limited.
+// SPDX-FileCopyrightText: Copyright (C) 2022, Felix Hanau.
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT AND IJG
 //
@@ -11,6 +29,7 @@
 //     src/jcdctmgr.c
 //     src/jchuff.c
 //     src/jcparam.c
+//     src/jccoefct.c
 
 //! Pure-Rust baseline 8-bit JPEG encoder with deterministic SIMD kernels.
 //!
@@ -95,6 +114,17 @@ impl fmt::Display for EncodeError {
 }
 
 impl std::error::Error for EncodeError {}
+
+impl EncodeError {
+    /// Converts an encoding failure into a [`crate::Error`], preserving allocation refusals as
+    /// [`crate::Error::ResourceLimit`].
+    pub(crate) fn into_error(self, context: &str) -> crate::Error {
+        match self {
+            Self::Resource(msg) => crate::Error::ResourceLimit(msg),
+            Self::InvalidInput(msg) => crate::Error::InvalidData(format!("{context}: {msg}")),
+        }
+    }
+}
 
 /// ITU-T T.81 Table K.1: standard luminance quantization table (natural order).
 const ANNEX_K_LUMA: [u16; 64] = [
@@ -268,7 +298,9 @@ fn build_optimal_huffman(freq: &[u64; 256]) -> HuffmanSpec {
         active[i2] = active[n_active];
     }
 
-    let mut bits = [0u16; 33];
+    // For `u64` frequencies the worst-case Fibonacci Huffman tree reaches depth ~92; 128 entries
+    // safely bound every reachable depth.
+    let mut bits = [0u16; 128];
     for &sz in &codesize {
         if sz > 0 {
             bits[sz as usize] += 1;
@@ -276,7 +308,7 @@ fn build_optimal_huffman(freq: &[u64; 256]) -> HuffmanSpec {
     }
 
     // Annex K.2 Figure K.3: fold codes deeper than 16 bits up into <= 16 bits.
-    for i in (17..=32).rev() {
+    for i in (17..bits.len()).rev() {
         while bits[i] > 0 {
             let mut j = i - 2;
             while bits[j] == 0 {
@@ -302,7 +334,7 @@ fn build_optimal_huffman(freq: &[u64; 256]) -> HuffmanSpec {
     }
 
     let mut vals = Vec::with_capacity(256);
-    for len in 1..=32u8 {
+    for len in 1..=(bits.len() - 1) as u8 {
         for (sym, &sz) in codesize[..256].iter().enumerate() {
             if sz == len {
                 vals.push(sym as u8);
@@ -327,7 +359,7 @@ impl<'a> BitWriter<'a> {
     }
 
     #[inline(always)]
-    fn put_bits(&mut self, bits: u64, len: u32) {
+    fn put_bits(&mut self, bits: u64, len: u32) -> Result<(), EncodeError> {
         debug_assert!(len > 0 && len <= 27);
         let next = self.count + len;
         if next < 64 {
@@ -337,22 +369,33 @@ impl<'a> BitWriter<'a> {
             let rem = 64 - self.count;
             let shift = len - rem;
             let word = (self.buf << rem) | (bits >> shift);
-            self.flush_u64(word);
+            self.flush_u64(word)?;
             self.buf = bits;
             self.count = shift;
         }
+        Ok(())
     }
 
     #[inline(always)]
-    fn put_symbol(&mut self, lut: &CombinedLut, sym: u8, extra: u16) {
+    fn put_symbol(&mut self, lut: &CombinedLut, sym: u8, extra: u16) -> Result<(), EncodeError> {
         let entry = lut[usize::from(sym)];
         let bits = (entry & 0xFFFF_FFFF) | u64::from(extra);
         let len = (entry >> 32) as u32;
-        self.put_bits(bits, len);
+        self.put_bits(bits, len)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_out(&mut self) -> Result<(), EncodeError> {
+        let extra = self.out.len().clamp(4096, 16 * 1024 * 1024);
+        crate::dataset::fallible::reserve(self.out, extra, "the JPEG output").map_err(|e| EncodeError::Resource(e.to_string()))
     }
 
     #[inline(always)]
-    fn flush_u64(&mut self, word: u64) {
+    fn flush_u64(&mut self, word: u64) -> Result<(), EncodeError> {
+        if self.out.capacity() - self.out.len() < 16 {
+            self.grow_out()?;
+        }
         let inv = !word;
         let has_ff = (inv.wrapping_sub(0x0101_0101_0101_0101) & !inv & 0x8080_8080_8080_8080) != 0;
         if !has_ff {
@@ -360,6 +403,7 @@ impl<'a> BitWriter<'a> {
         } else {
             self.flush_u64_stuffed(word);
         }
+        Ok(())
     }
 
     #[cold]
@@ -373,9 +417,12 @@ impl<'a> BitWriter<'a> {
         }
     }
 
-    fn finish(mut self) {
+    fn finish(mut self) -> Result<(), EncodeError> {
+        if self.out.capacity() - self.out.len() < 18 {
+            self.grow_out()?;
+        }
         if self.count == 0 {
-            return;
+            return Ok(());
         }
         let valid = self.buf & ((1u64 << self.count) - 1);
         let full_bytes = (self.count / 8) as usize;
@@ -397,6 +444,7 @@ impl<'a> BitWriter<'a> {
         }
         self.buf = 0;
         self.count = 0;
+        Ok(())
     }
 }
 
@@ -426,9 +474,40 @@ enum EntropySink<'a> {
     },
 }
 
+#[cold]
+#[inline(never)]
+fn grow_tokens(tokens: &mut Vec<u32>) -> Result<(), EncodeError> {
+    let extra = tokens.len().clamp(4096, 8 * 1024 * 1024);
+    crate::dataset::fallible::reserve(tokens, extra, "JPEG Huffman tokens").map_err(|e| EncodeError::Resource(e.to_string()))
+}
+
 impl EntropySink<'_> {
+    /// Emits a libjpeg-turbo dummy block (DC difference 0, all-zero AC -> EOB) for a 4:2:0 luma
+    /// block that lies wholly outside the image (`jccoefct.c`).
+    #[inline]
+    fn emit_dummy_block(&mut self, is_chroma: bool) -> Result<(), EncodeError> {
+        let dc_tbl = if is_chroma { 2usize } else { 0usize };
+        let ac_tbl = dc_tbl + 1;
+        match self {
+            EntropySink::Direct { bw, luts } => {
+                bw.put_symbol(&luts[dc_tbl], 0x00, 0)?;
+                bw.put_symbol(&luts[ac_tbl], 0x00, 0)
+            }
+            EntropySink::Optimize { tokens, freq } => {
+                if tokens.capacity() - tokens.len() < 2 {
+                    grow_tokens(tokens)?;
+                }
+                freq[dc_tbl][0] += 1;
+                freq[ac_tbl][0] += 1;
+                tokens.push((dc_tbl as u32) << 24);
+                tokens.push((ac_tbl as u32) << 24);
+                Ok(())
+            }
+        }
+    }
+
     #[inline(always)]
-    fn emit_block(&mut self, backend: SimdBackend, nat: &[i16; 64], dc_pred: &mut i16, is_chroma: bool) {
+    fn emit_block(&mut self, backend: SimdBackend, nat: &[i16; 64], dc_pred: &mut i16, is_chroma: bool) -> Result<(), EncodeError> {
         let mut zz = [0i16; 64];
         let nz_mask = zigzag_and_mask(backend, nat, &mut zz);
 
@@ -441,7 +520,7 @@ impl EntropySink<'_> {
 
         match self {
             EntropySink::Direct { bw, luts } => {
-                bw.put_symbol(&luts[dc_tbl], dc_cat, dc_extra);
+                bw.put_symbol(&luts[dc_tbl], dc_cat, dc_extra)?;
                 let ac_lut = &luts[ac_tbl];
                 let mut ac_mask = nz_mask >> 1;
                 let mut pos = 0u32;
@@ -449,21 +528,26 @@ impl EntropySink<'_> {
                     let tz = ac_mask.trailing_zeros();
                     let mut run = tz;
                     while run >= 16 {
-                        bw.put_symbol(ac_lut, 0xF0, 0);
+                        bw.put_symbol(ac_lut, 0xF0, 0)?;
                         run -= 16;
                     }
                     pos += tz;
                     let val = zz[(pos + 1) as usize];
                     let (nbits, extra) = encode_coeff(val);
-                    bw.put_symbol(ac_lut, ((run as u8) << 4) | nbits, extra);
+                    bw.put_symbol(ac_lut, ((run as u8) << 4) | nbits, extra)?;
                     pos += 1;
                     ac_mask >>= tz + 1;
                 }
                 if pos < 63 {
-                    bw.put_symbol(ac_lut, 0x00, 0);
+                    bw.put_symbol(ac_lut, 0x00, 0)?;
                 }
+                Ok(())
             }
             EntropySink::Optimize { tokens, freq } => {
+                // At most 64 tokens per 8x8 block (1 DC + up to 63 AC).
+                if tokens.capacity() - tokens.len() < 64 {
+                    grow_tokens(tokens)?;
+                }
                 let dc_tag = (dc_tbl as u32) << 24;
                 let ac_tag = (ac_tbl as u32) << 24;
                 freq[dc_tbl][usize::from(dc_cat)] += 1;
@@ -493,6 +577,7 @@ impl EntropySink<'_> {
                     ac_freq[0x00] += 1;
                     tokens.push(ac_tag);
                 }
+                Ok(())
             }
         }
     }
@@ -564,15 +649,19 @@ pub(super) fn encode_with_backend(
     if w == 0 || h == 0 {
         return Err(EncodeError::InvalidInput(format!("JPEG dimensions must be non-zero, got {w}x{h}")));
     }
-    let npix = w * h;
+    let npix = w.checked_mul(h).ok_or_else(|| EncodeError::InvalidInput(format!("JPEG dimensions {w}x{h} overflow pixel count")))?;
 
-    // Validate input lengths.
+    // Validate input lengths with overflow-checked multiplication (important on 32-bit targets).
     match &input {
         EncodeInput::Gray(data) if data.len() != npix => {
             return Err(EncodeError::InvalidInput(format!("JPEG gray buffer has {} bytes, expected {npix}", data.len())));
         }
-        EncodeInput::RgbInterleaved(data) if data.len() != npix * 3 => {
-            return Err(EncodeError::InvalidInput(format!("JPEG RGB buffer has {} bytes, expected {}", data.len(), npix * 3)));
+        EncodeInput::RgbInterleaved(data) => {
+            let expected =
+                npix.checked_mul(3).ok_or_else(|| EncodeError::InvalidInput(format!("JPEG RGB dimensions {w}x{h} overflow byte count")))?;
+            if data.len() != expected {
+                return Err(EncodeError::InvalidInput(format!("JPEG RGB buffer has {} bytes, expected {expected}", data.len())));
+            }
         }
         EncodeInput::RgbPlanar { r, g, b } if r.len() != npix || g.len() != npix || b.len() != npix => {
             return Err(EncodeError::InvalidInput(format!(
@@ -587,11 +676,13 @@ pub(super) fn encode_with_backend(
             if !(1..=4).contains(&n) {
                 return Err(EncodeError::InvalidInput(format!("JPEG supports 1 to 4 raw components, got {n}")));
             }
-            if data.len() != npix * n {
+            let expected = npix
+                .checked_mul(n)
+                .ok_or_else(|| EncodeError::InvalidInput(format!("JPEG raw dimensions {w}x{h}x{n} overflow byte count")))?;
+            if data.len() != expected {
                 return Err(EncodeError::InvalidInput(format!(
-                    "JPEG raw buffer has {} bytes, expected {} for {w}x{h}x{n}",
-                    data.len(),
-                    npix * n
+                    "JPEG raw buffer has {} bytes, expected {expected} for {w}x{h}x{n}",
+                    data.len()
                 )));
             }
         }
@@ -660,7 +751,7 @@ pub(super) fn encode_with_backend(
         };
         encode_mcu_strips(backend, &input, w, h, options.subsampling, &luma_qt, &chroma_qt, &mut sink)?;
         if let EntropySink::Direct { bw, .. } = sink {
-            bw.finish();
+            bw.finish()?;
         }
         out.extend_from_slice(&[0xFF, 0xD9]);
         return Ok(out);
@@ -708,9 +799,9 @@ pub(super) fn encode_with_backend(
         let sym = ((tok >> 16) & 0xFF) as usize;
         let extra = u64::from(tok & 0xFFFF);
         let entry = luts[tbl][sym];
-        bw.put_bits((entry & 0xFFFF_FFFF) | extra, (entry >> 32) as u32);
+        bw.put_bits((entry & 0xFFFF_FFFF) | extra, (entry >> 32) as u32)?;
     }
-    bw.finish();
+    bw.finish()?;
     out.extend_from_slice(&[0xFF, 0xD9]);
     Ok(out)
 }
@@ -729,15 +820,61 @@ fn encode_mcu_strips(
     match input {
         EncodeInput::Gray(data) => encode_gray(backend, data, w, h, luma_qt, sink),
         EncodeInput::RgbPlanar { r, g, b } => match subsampling {
-            Subsampling::S420 => encode_ycbcr_420_planar(backend, r, g, b, w, h, luma_qt, chroma_qt, sink),
-            Subsampling::S444 => encode_ycbcr_444_planar(backend, r, g, b, w, h, luma_qt, chroma_qt, sink),
+            Subsampling::S420 => encode_ycbcr_420(backend, w, h, luma_qt, chroma_qt, sink, |sy0, sy1, y_top, y_bot, cb_row, cr_row| {
+                rgb_planar_420_pair(
+                    backend,
+                    &r[sy0 * w..(sy0 + 1) * w],
+                    &g[sy0 * w..(sy0 + 1) * w],
+                    &b[sy0 * w..(sy0 + 1) * w],
+                    &r[sy1 * w..(sy1 + 1) * w],
+                    &g[sy1 * w..(sy1 + 1) * w],
+                    &b[sy1 * w..(sy1 + 1) * w],
+                    w,
+                    y_top,
+                    y_bot,
+                    cb_row,
+                    cr_row,
+                );
+            }),
+            Subsampling::S444 => encode_ycbcr_444(backend, w, h, luma_qt, chroma_qt, sink, |sy, y_row, cb_row, cr_row| {
+                rgb_planar_444_row(
+                    backend,
+                    &r[sy * w..(sy + 1) * w],
+                    &g[sy * w..(sy + 1) * w],
+                    &b[sy * w..(sy + 1) * w],
+                    w,
+                    y_row,
+                    cb_row,
+                    cr_row,
+                );
+            }),
         },
-        EncodeInput::RgbInterleaved(data) => match subsampling {
-            Subsampling::S420 => encode_ycbcr_420_interleaved(backend, data, w, h, luma_qt, chroma_qt, sink),
-            Subsampling::S444 => encode_ycbcr_444_interleaved(backend, data, w, h, luma_qt, chroma_qt, sink),
-        },
+        EncodeInput::RgbInterleaved(data) => {
+            let row_bytes = w * 3;
+            match subsampling {
+                Subsampling::S420 => encode_ycbcr_420(backend, w, h, luma_qt, chroma_qt, sink, |sy0, sy1, y_top, y_bot, cb_row, cr_row| {
+                    rgb_interleaved_420_pair(
+                        backend,
+                        &data[sy0 * row_bytes..(sy0 + 1) * row_bytes],
+                        &data[sy1 * row_bytes..(sy1 + 1) * row_bytes],
+                        w,
+                        y_top,
+                        y_bot,
+                        cb_row,
+                        cr_row,
+                    );
+                }),
+                Subsampling::S444 => encode_ycbcr_444(backend, w, h, luma_qt, chroma_qt, sink, |sy, y_row, cb_row, cr_row| {
+                    rgb_interleaved_444_row(backend, &data[sy * row_bytes..(sy + 1) * row_bytes], w, y_row, cb_row, cr_row);
+                }),
+            }
+        }
         EncodeInput::RawInterleaved { data, components } => encode_raw_interleaved(backend, data, *components, w, h, luma_qt, sink),
     }
+}
+
+fn alloc_strip(len: usize) -> Result<Vec<i16>, EncodeError> {
+    crate::dataset::fallible::filled(len, 0i16, "a JPEG MCU strip").map_err(|e| EncodeError::Resource(e.to_string()))
 }
 
 fn fill_level_shifted_row(src: &[u8], dst: &mut [i16]) {
@@ -761,7 +898,7 @@ fn encode_gray(
 ) -> Result<(), EncodeError> {
     let mcu_cols = w.div_ceil(8);
     let padded_w = mcu_cols * 8;
-    let mut strip = vec![0i16; 8 * padded_w];
+    let mut strip = alloc_strip(8 * padded_w)?;
     let mut dc_pred = 0i16;
     let mut blk_a = [0i16; 64];
     let mut blk_b = [0i16; 64];
@@ -774,36 +911,34 @@ fn encode_gray(
         let mut bx = 0;
         while bx + 1 < mcu_cols {
             fdct_quant_2blocks(backend, &strip, padded_w, bx * 8, &strip, padded_w, (bx + 1) * 8, qt, &mut blk_a, &mut blk_b);
-            sink.emit_block(backend, &blk_a, &mut dc_pred, false);
-            sink.emit_block(backend, &blk_b, &mut dc_pred, false);
+            sink.emit_block(backend, &blk_a, &mut dc_pred, false)?;
+            sink.emit_block(backend, &blk_b, &mut dc_pred, false)?;
             bx += 2;
         }
         if bx < mcu_cols {
             fdct_quant_1block(backend, &strip, padded_w, bx * 8, qt, &mut blk_a);
-            sink.emit_block(backend, &blk_a, &mut dc_pred, false);
+            sink.emit_block(backend, &blk_a, &mut dc_pred, false)?;
         }
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_ycbcr_420_planar(
+fn encode_ycbcr_420(
     backend: SimdBackend,
-    r_plane: &[u8],
-    g_plane: &[u8],
-    b_plane: &[u8],
     w: usize,
     h: usize,
     luma_qt: &QuantTable,
     chroma_qt: &QuantTable,
     sink: &mut EntropySink<'_>,
+    mut fill_pair: impl FnMut(usize, usize, &mut [i16], &mut [i16], &mut [i16], &mut [i16]),
 ) -> Result<(), EncodeError> {
     let mcu_cols = w.div_ceil(16);
     let padded_w = mcu_cols * 16;
     let chroma_w = mcu_cols * 8;
-    let mut y_strip = vec![0i16; 16 * padded_w];
-    let mut cb_strip = vec![0i16; 8 * chroma_w];
-    let mut cr_strip = vec![0i16; 8 * chroma_w];
+    let mut y_strip = alloc_strip(16 * padded_w)?;
+    let mut cb_strip = alloc_strip(8 * chroma_w)?;
+    let mut cr_strip = alloc_strip(8 * chroma_w)?;
     let mut dc_pred = [0i16; 3];
     let mut blk_a = [0i16; 64];
     let mut blk_b = [0i16; 64];
@@ -816,152 +951,78 @@ fn encode_ycbcr_420_planar(
             let y_bot = &mut y_rest[..padded_w];
             let cb_row = &mut cb_strip[pair * chroma_w..(pair + 1) * chroma_w];
             let cr_row = &mut cr_strip[pair * chroma_w..(pair + 1) * chroma_w];
-            rgb_planar_420_pair(
-                backend,
-                &r_plane[sy0 * w..(sy0 + 1) * w],
-                &g_plane[sy0 * w..(sy0 + 1) * w],
-                &b_plane[sy0 * w..(sy0 + 1) * w],
-                &r_plane[sy1 * w..(sy1 + 1) * w],
-                &g_plane[sy1 * w..(sy1 + 1) * w],
-                &b_plane[sy1 * w..(sy1 + 1) * w],
-                w,
-                y_top,
-                y_bot,
-                cb_row,
-                cr_row,
-            );
+            fill_pair(sy0, sy1, y_top, y_bot, cb_row, cr_row);
         }
-        encode_420_strip_mcus(
-            backend,
-            &y_strip,
-            &cb_strip,
-            &cr_strip,
-            mcu_cols,
-            padded_w,
-            chroma_w,
-            luma_qt,
-            chroma_qt,
-            &mut dc_pred,
-            &mut blk_a,
-            &mut blk_b,
-            sink,
-        );
+        let has_bottom_luma = y0 + 8 < h;
+        let y_bot_strip = &y_strip[8 * padded_w..];
+        for mcu_x in 0..mcu_cols {
+            let y_col = mcu_x * 16;
+            let c_col = mcu_x * 8;
+            let has_right_luma = y_col + 8 < w;
+
+            // Y0, Y1 (top 8x16). Any 8x8 luma block wholly outside the image is emitted as a
+            // libjpeg-turbo dummy block (DC diff 0, all-zero AC).
+            if has_right_luma {
+                fdct_quant_2blocks(backend, &y_strip, padded_w, y_col, &y_strip, padded_w, y_col + 8, luma_qt, &mut blk_a, &mut blk_b);
+                sink.emit_block(backend, &blk_a, &mut dc_pred[0], false)?;
+                sink.emit_block(backend, &blk_b, &mut dc_pred[0], false)?;
+            } else {
+                fdct_quant_1block(backend, &y_strip, padded_w, y_col, luma_qt, &mut blk_a);
+                sink.emit_block(backend, &blk_a, &mut dc_pred[0], false)?;
+                sink.emit_dummy_block(false)?;
+            }
+
+            // Y2, Y3 (bottom 8x16).
+            if has_bottom_luma {
+                if has_right_luma {
+                    fdct_quant_2blocks(
+                        backend,
+                        y_bot_strip,
+                        padded_w,
+                        y_col,
+                        y_bot_strip,
+                        padded_w,
+                        y_col + 8,
+                        luma_qt,
+                        &mut blk_a,
+                        &mut blk_b,
+                    );
+                    sink.emit_block(backend, &blk_a, &mut dc_pred[0], false)?;
+                    sink.emit_block(backend, &blk_b, &mut dc_pred[0], false)?;
+                } else {
+                    fdct_quant_1block(backend, y_bot_strip, padded_w, y_col, luma_qt, &mut blk_a);
+                    sink.emit_block(backend, &blk_a, &mut dc_pred[0], false)?;
+                    sink.emit_dummy_block(false)?;
+                }
+            } else {
+                sink.emit_dummy_block(false)?;
+                sink.emit_dummy_block(false)?;
+            }
+
+            // Cb, Cr.
+            fdct_quant_2blocks(backend, &cb_strip, chroma_w, c_col, &cr_strip, chroma_w, c_col, chroma_qt, &mut blk_a, &mut blk_b);
+            sink.emit_block(backend, &blk_a, &mut dc_pred[1], true)?;
+            sink.emit_block(backend, &blk_b, &mut dc_pred[2], true)?;
+        }
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_ycbcr_420_interleaved(
+fn encode_ycbcr_444(
     backend: SimdBackend,
-    rgb: &[u8],
     w: usize,
     h: usize,
     luma_qt: &QuantTable,
     chroma_qt: &QuantTable,
     sink: &mut EntropySink<'_>,
-) -> Result<(), EncodeError> {
-    let mcu_cols = w.div_ceil(16);
-    let padded_w = mcu_cols * 16;
-    let chroma_w = mcu_cols * 8;
-    let row_bytes = w * 3;
-    let mut y_strip = vec![0i16; 16 * padded_w];
-    let mut cb_strip = vec![0i16; 8 * chroma_w];
-    let mut cr_strip = vec![0i16; 8 * chroma_w];
-    let mut dc_pred = [0i16; 3];
-    let mut blk_a = [0i16; 64];
-    let mut blk_b = [0i16; 64];
-
-    for y0 in (0..h).step_by(16) {
-        for pair in 0..8 {
-            let sy0 = (y0 + pair * 2).min(h - 1);
-            let sy1 = (y0 + pair * 2 + 1).min(h - 1);
-            let (y_top, y_rest) = y_strip[(pair * 2) * padded_w..].split_at_mut(padded_w);
-            let y_bot = &mut y_rest[..padded_w];
-            let cb_row = &mut cb_strip[pair * chroma_w..(pair + 1) * chroma_w];
-            let cr_row = &mut cr_strip[pair * chroma_w..(pair + 1) * chroma_w];
-            rgb_interleaved_420_pair(
-                backend,
-                &rgb[sy0 * row_bytes..(sy0 + 1) * row_bytes],
-                &rgb[sy1 * row_bytes..(sy1 + 1) * row_bytes],
-                w,
-                y_top,
-                y_bot,
-                cb_row,
-                cr_row,
-            );
-        }
-        encode_420_strip_mcus(
-            backend,
-            &y_strip,
-            &cb_strip,
-            &cr_strip,
-            mcu_cols,
-            padded_w,
-            chroma_w,
-            luma_qt,
-            chroma_qt,
-            &mut dc_pred,
-            &mut blk_a,
-            &mut blk_b,
-            sink,
-        );
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn encode_420_strip_mcus(
-    backend: SimdBackend,
-    y_strip: &[i16],
-    cb_strip: &[i16],
-    cr_strip: &[i16],
-    mcu_cols: usize,
-    padded_w: usize,
-    chroma_w: usize,
-    luma_qt: &QuantTable,
-    chroma_qt: &QuantTable,
-    dc_pred: &mut [i16; 3],
-    blk_a: &mut [i16; 64],
-    blk_b: &mut [i16; 64],
-    sink: &mut EntropySink<'_>,
-) {
-    let y_bot_strip = &y_strip[8 * padded_w..];
-    for mcu_x in 0..mcu_cols {
-        let y_col = mcu_x * 16;
-        let c_col = mcu_x * 8;
-        // Y0, Y1 (top 8x16)
-        fdct_quant_2blocks(backend, y_strip, padded_w, y_col, y_strip, padded_w, y_col + 8, luma_qt, blk_a, blk_b);
-        sink.emit_block(backend, blk_a, &mut dc_pred[0], false);
-        sink.emit_block(backend, blk_b, &mut dc_pred[0], false);
-        // Y2, Y3 (bottom 8x16)
-        fdct_quant_2blocks(backend, y_bot_strip, padded_w, y_col, y_bot_strip, padded_w, y_col + 8, luma_qt, blk_a, blk_b);
-        sink.emit_block(backend, blk_a, &mut dc_pred[0], false);
-        sink.emit_block(backend, blk_b, &mut dc_pred[0], false);
-        // Cb, Cr
-        fdct_quant_2blocks(backend, cb_strip, chroma_w, c_col, cr_strip, chroma_w, c_col, chroma_qt, blk_a, blk_b);
-        sink.emit_block(backend, blk_a, &mut dc_pred[1], true);
-        sink.emit_block(backend, blk_b, &mut dc_pred[2], true);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_ycbcr_444_planar(
-    backend: SimdBackend,
-    r_plane: &[u8],
-    g_plane: &[u8],
-    b_plane: &[u8],
-    w: usize,
-    h: usize,
-    luma_qt: &QuantTable,
-    chroma_qt: &QuantTable,
-    sink: &mut EntropySink<'_>,
+    mut fill_row: impl FnMut(usize, &mut [i16], &mut [i16], &mut [i16]),
 ) -> Result<(), EncodeError> {
     let mcu_cols = w.div_ceil(8);
     let padded_w = mcu_cols * 8;
-    let mut y_strip = vec![0i16; 8 * padded_w];
-    let mut cb_strip = vec![0i16; 8 * padded_w];
-    let mut cr_strip = vec![0i16; 8 * padded_w];
+    let mut y_strip = alloc_strip(8 * padded_w)?;
+    let mut cb_strip = alloc_strip(8 * padded_w)?;
+    let mut cr_strip = alloc_strip(8 * padded_w)?;
     let mut dc_pred = [0i16; 3];
     let mut blk_y = [0i16; 64];
     let mut blk_cb = [0i16; 64];
@@ -970,12 +1031,8 @@ fn encode_ycbcr_444_planar(
     for y0 in (0..h).step_by(8) {
         for r in 0..8 {
             let sy = (y0 + r).min(h - 1);
-            rgb_planar_444_row(
-                backend,
-                &r_plane[sy * w..(sy + 1) * w],
-                &g_plane[sy * w..(sy + 1) * w],
-                &b_plane[sy * w..(sy + 1) * w],
-                w,
+            fill_row(
+                sy,
                 &mut y_strip[r * padded_w..(r + 1) * padded_w],
                 &mut cb_strip[r * padded_w..(r + 1) * padded_w],
                 &mut cr_strip[r * padded_w..(r + 1) * padded_w],
@@ -985,54 +1042,9 @@ fn encode_ycbcr_444_planar(
             let col = mcu_x * 8;
             fdct_quant_1block(backend, &y_strip, padded_w, col, luma_qt, &mut blk_y);
             fdct_quant_2blocks(backend, &cb_strip, padded_w, col, &cr_strip, padded_w, col, chroma_qt, &mut blk_cb, &mut blk_cr);
-            sink.emit_block(backend, &blk_y, &mut dc_pred[0], false);
-            sink.emit_block(backend, &blk_cb, &mut dc_pred[1], true);
-            sink.emit_block(backend, &blk_cr, &mut dc_pred[2], true);
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_ycbcr_444_interleaved(
-    backend: SimdBackend,
-    rgb: &[u8],
-    w: usize,
-    h: usize,
-    luma_qt: &QuantTable,
-    chroma_qt: &QuantTable,
-    sink: &mut EntropySink<'_>,
-) -> Result<(), EncodeError> {
-    let mcu_cols = w.div_ceil(8);
-    let padded_w = mcu_cols * 8;
-    let row_bytes = w * 3;
-    let mut y_strip = vec![0i16; 8 * padded_w];
-    let mut cb_strip = vec![0i16; 8 * padded_w];
-    let mut cr_strip = vec![0i16; 8 * padded_w];
-    let mut dc_pred = [0i16; 3];
-    let mut blk_y = [0i16; 64];
-    let mut blk_cb = [0i16; 64];
-    let mut blk_cr = [0i16; 64];
-
-    for y0 in (0..h).step_by(8) {
-        for r in 0..8 {
-            let sy = (y0 + r).min(h - 1);
-            rgb_interleaved_444_row(
-                backend,
-                &rgb[sy * row_bytes..(sy + 1) * row_bytes],
-                w,
-                &mut y_strip[r * padded_w..(r + 1) * padded_w],
-                &mut cb_strip[r * padded_w..(r + 1) * padded_w],
-                &mut cr_strip[r * padded_w..(r + 1) * padded_w],
-            );
-        }
-        for mcu_x in 0..mcu_cols {
-            let col = mcu_x * 8;
-            fdct_quant_1block(backend, &y_strip, padded_w, col, luma_qt, &mut blk_y);
-            fdct_quant_2blocks(backend, &cb_strip, padded_w, col, &cr_strip, padded_w, col, chroma_qt, &mut blk_cb, &mut blk_cr);
-            sink.emit_block(backend, &blk_y, &mut dc_pred[0], false);
-            sink.emit_block(backend, &blk_cb, &mut dc_pred[1], true);
-            sink.emit_block(backend, &blk_cr, &mut dc_pred[2], true);
+            sink.emit_block(backend, &blk_y, &mut dc_pred[0], false)?;
+            sink.emit_block(backend, &blk_cb, &mut dc_pred[1], true)?;
+            sink.emit_block(backend, &blk_cr, &mut dc_pred[2], true)?;
         }
     }
     Ok(())
@@ -1051,7 +1063,7 @@ fn encode_raw_interleaved(
     let mcu_cols = w.div_ceil(8);
     let padded_w = mcu_cols * 8;
     let row_bytes = w * n;
-    let mut strips: Vec<Vec<i16>> = (0..n).map(|_| vec![0i16; 8 * padded_w]).collect();
+    let mut strips: Vec<Vec<i16>> = (0..n).map(|_| alloc_strip(8 * padded_w)).collect::<Result<_, _>>()?;
     let mut dc_pred = [0i16; 4];
     let mut blk_a = [0i16; 64];
     let mut blk_b = [0i16; 64];
@@ -1079,13 +1091,13 @@ fn encode_raw_interleaved(
             let mut c = 0;
             while c + 1 < n {
                 fdct_quant_2blocks(backend, &strips[c], padded_w, col, &strips[c + 1], padded_w, col, qt, &mut blk_a, &mut blk_b);
-                sink.emit_block(backend, &blk_a, &mut dc_pred[c], false);
-                sink.emit_block(backend, &blk_b, &mut dc_pred[c + 1], false);
+                sink.emit_block(backend, &blk_a, &mut dc_pred[c], false)?;
+                sink.emit_block(backend, &blk_b, &mut dc_pred[c + 1], false)?;
                 c += 2;
             }
             if c < n {
                 fdct_quant_1block(backend, &strips[c], padded_w, col, qt, &mut blk_a);
-                sink.emit_block(backend, &blk_a, &mut dc_pred[c], false);
+                sink.emit_block(backend, &blk_a, &mut dc_pred[c], false)?;
             }
         }
     }
@@ -1271,24 +1283,26 @@ mod tests {
     }
 
     /// Annex K.2 length-limiting produces valid canonical codes of length <= 16 even for
-    /// Fibonacci-skewed symbol frequencies whose unconstrained Huffman tree exceeds depth 16.
+    /// Fibonacci-skewed symbol frequencies whose unconstrained Huffman tree exceeds depth 32.
     #[test]
     fn optimal_huffman_limits_deep_trees_to_16_bits() {
-        let mut freq = [0u64; 256];
-        let (mut a, mut b) = (1u64, 1u64);
-        for slot in freq.iter_mut().take(30) {
-            *slot = a;
-            let next = a + b;
-            a = b;
-            b = next;
+        for count in [30usize, 40] {
+            let mut freq = [0u64; 256];
+            let (mut a, mut b) = (1u64, 1u64);
+            for slot in freq.iter_mut().take(count) {
+                *slot = a;
+                let next = a + b;
+                a = b;
+                b = next;
+            }
+            let spec = build_optimal_huffman(&freq);
+            let total: usize = spec.bits.iter().map(|&c| usize::from(c)).sum();
+            assert_eq!(total, count);
+            assert_eq!(spec.vals.len(), count);
+            // Verify Kraft inequality (< 2^16 because pseudo-symbol 256 reserved the all-1s code).
+            let kraft: u32 = spec.bits.iter().enumerate().map(|(i, &c)| u32::from(c) << (15 - i)).sum();
+            assert!(kraft < (1 << 16), "Kraft sum {kraft} must stay strictly below 2^16 (count={count})");
         }
-        let spec = build_optimal_huffman(&freq);
-        let total: usize = spec.bits.iter().map(|&c| usize::from(c)).sum();
-        assert_eq!(total, 30);
-        assert_eq!(spec.vals.len(), 30);
-        // Verify Kraft inequality (< 2^16 because pseudo-symbol 256 reserved the all-1s code).
-        let kraft: u32 = spec.bits.iter().enumerate().map(|(i, &c)| u32::from(c) << (15 - i)).sum();
-        assert!(kraft < (1 << 16), "Kraft sum {kraft} must stay strictly below 2^16");
     }
 
     /// Invalid dimensions, buffer lengths, and raw component counts return `EncodeError::InvalidInput`.

@@ -929,7 +929,7 @@ fn encode_jpeg(w: usize, h: usize, bands: usize, data: &[u8]) -> Result<Vec<u8>>
     let input =
         if bands == 1 { crate::jpeg::encode::EncodeInput::Gray(data) } else { crate::jpeg::encode::EncodeInput::RgbInterleaved(data) };
     let options = crate::jpeg::encode::EncodeOptions { quality: 75, ..Default::default() };
-    crate::jpeg::encode::encode(input, w as u16, h as u16, options).map_err(|e| Error::InvalidData(format!("GeoPackage tile: {e}")))
+    crate::jpeg::encode::encode(input, w as u16, h as u16, options).map_err(|e| e.into_error("GeoPackage tile"))
 }
 
 fn encode_tiff(w: usize, h: usize, values: Vec<f64>) -> Result<Vec<u8>> {

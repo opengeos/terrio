@@ -401,7 +401,7 @@ fn jpeg_encode(data: &[u8], c: &ChunkInfo, quality: u8, ycbcr: bool) -> Result<V
         ),
         (t, n) => return Err(Error::Unsupported(format!("JPEG is written for 1 to 4 Byte bands, not {n} {t:?} bands"))),
     };
-    crate::jpeg::encode::encode(input, w, h, options).map_err(|e| Error::InvalidData(format!("JPEG: {e}")))
+    crate::jpeg::encode::encode(input, w, h, options).map_err(|e| e.into_error("JPEG"))
 }
 
 /// Encodes a chunk of 2 or 4 pixel-interleaved Byte samples as a baseline JPEG of as many
@@ -424,8 +424,7 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
         optimize_huffman: false,
         write_jfif: false,
     };
-    crate::jpeg::encode::encode(EncodeInput::RawInterleaved { data, components: n as u8 }, w, h, options)
-        .map_err(|e| Error::InvalidData(format!("JPEG: {e}")))
+    crate::jpeg::encode::encode(EncodeInput::RawInterleaved { data, components: n as u8 }, w, h, options).map_err(|e| e.into_error("JPEG"))
 }
 
 /// A Zstandard chunk at `level` (with the `libzstd` feature; without it, `zrip`, at most level 4).
@@ -6717,7 +6716,7 @@ following conditions:
             let tables: Vec<Vec<u8>> = found.iter().flat_map(|seg| seg.chunks(65).map(<[u8]>::to_vec)).collect();
             assert!(!tables.is_empty(), "{bands} bands q{quality}");
             for table in &tables {
-                // 8-bit precision; jpeg-encoder also writes the same values as table 1, unused.
+                // 8-bit precision; LumaOnly writes only table 0.
                 assert_eq!(table[0] >> 4, 0, "{bands} bands q{quality}: 8-bit table");
                 assert_eq!(&table[1..], &expected[..], "{bands} bands q{quality}");
             }

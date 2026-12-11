@@ -126,7 +126,7 @@ fn encode_jpeg(w: usize, h: usize, channels: usize, data: &[u8], quality: u8) ->
     let input =
         if channels == 1 { crate::jpeg::encode::EncodeInput::Gray(data) } else { crate::jpeg::encode::EncodeInput::RgbInterleaved(data) };
     let options = crate::jpeg::encode::EncodeOptions { quality: quality.clamp(1, 100), ..Default::default() };
-    crate::jpeg::encode::encode(input, w as u16, h as u16, options).map_err(|e| Error::InvalidData(format!("JPEG tile: {e}")))
+    crate::jpeg::encode::encode(input, w as u16, h as u16, options).map_err(|e| e.into_error("JPEG tile"))
 }
 
 fn encode_webp(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Vec<u8>> {

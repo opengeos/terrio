@@ -278,10 +278,7 @@ pub(crate) fn encode(r: &Raster, quality: Option<&str>) -> Result<Vec<u8>> {
         optimize_huffman: true,
         write_jfif: true,
     };
-    crate::jpeg::encode::encode(input, w, h, options).map_err(|e| match e {
-        crate::jpeg::encode::EncodeError::Resource(msg) => Error::ResourceLimit(msg),
-        crate::jpeg::encode::EncodeError::InvalidInput(msg) => Error::InvalidData(format!("JPEG: {msg}")),
-    })
+    crate::jpeg::encode::encode(input, w, h, options).map_err(|e| e.into_error("JPEG"))
 }
 
 #[cfg(test)]
