@@ -1027,10 +1027,13 @@ enum StreamSource {
 impl StreamSource {
     fn is_remote(&self) -> bool {
         #[cfg(remote)]
-        if matches!(self, Self::Http(_)) {
-            return true;
+        {
+            matches!(self, Self::Http(_))
         }
-        false
+        #[cfg(not(remote))]
+        {
+            false
+        }
     }
 
     fn open(&self) -> Result<Box<dyn codec::ReadSeek>> {
