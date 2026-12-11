@@ -10,7 +10,9 @@
 //! thread_limit_cpu read GEOTIFF THREADS      # LazyRaster::read_window_with_threads, whole raster
 //! thread_limit_cpu cog GEOTIFF THREADS OUT   # 512-row slabs read and given to a COG GeoTiffWriter
 //! ```
-//! (DEFLATE), all inside `terrio::with_thread_limit(THREADS, ..)`; for `cog`, THREADS 0 sets no limit.
+//!
+//! The COG is DEFLATE-compressed, and `cog` runs inside `terrio::with_thread_limit(THREADS, ..)`;
+//! its THREADS 0 sets no limit.
 
 #[cfg(not(target_family = "wasm"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {

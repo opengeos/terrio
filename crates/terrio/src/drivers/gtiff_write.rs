@@ -7801,7 +7801,6 @@ following conditions:
     // GDAL 3.12.1 agrees with terrio on 22 of the 23 scenarios below and with the model of #165
     // on none, so the tests whose oracle is that model are ignored here, and their scenarios run
     // against GDAL itself in python/tests/test_cog_overview_scenarios.py.
-    // An odd-sized source large enough for factors 2, 4 and 8 with 16-pixel COG tiles.
     /// A COG written in rows inside [`crate::with_thread_limit`] compresses at most that many
     /// chunks at once, with a mask or without, including the rows of tiles it compresses while the
     /// next rows are given; the file is the one written without a limit.
@@ -7889,6 +7888,7 @@ following conditions:
         })
     }
 
+    // An odd-sized source large enough for factors 2, 4 and 8 with 16-pixel COG tiles.
     fn overview_fixture(bands: usize, data_type: DataType, data: RasterData) -> Raster {
         Raster::from_data_native(crate::raster::RasterConfig { cols: 65, rows: 35, bands, data_type, ..Default::default() }, data).unwrap()
     }
