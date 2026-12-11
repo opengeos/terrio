@@ -944,6 +944,8 @@ impl Client {
         let digest: String = h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
         // An S3 object under its URL at the bucket's default endpoint, whichever region its
         // requests go to: the region learned or discovered on the way does not change its key.
+        // What is cached under it is still taken only by a client whose responses come from the
+        // same origin (`FileCache::document`, `Shared::load_cached_block`); another refetches it.
         match &self.remote {
             Remote::S3(object) => format!("{} {digest}", object.url(None)),
             Remote::Url(_) => format!("{} {digest}", self.url),
@@ -2885,11 +2887,12 @@ pub(crate) fn forget_object(remote: &Remote) {
 }
 
 /// The regions of S3 buckets learned from their endpoints' redirects (`x-amz-bucket-region`) by
-/// any request, by the bucket's URL at the default endpoint ([`s3_bucket_key`]): a later
-/// [`ObjectFetcher`] (remote Zarr stores, STAC objects), [`RangeReader`] (single files), whole
-/// read, stat or listing of the bucket sends its requests to the regional endpoint from the first
-/// ([`Client::use_learned_region`]), as GDAL 3.13.3 keeps the regions it learned
-/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]).
+/// the reads of this module, by the bucket's URL at the default endpoint ([`s3_bucket_key`]): a
+/// later [`ObjectFetcher`] (remote Zarr stores, STAC objects), [`RangeReader`] (single files),
+/// whole read, stat or listing of the bucket sends its requests to the regional endpoint from the
+/// first ([`Client::use_learned_region`]), as GDAL 3.13.3 keeps the regions it learned
+/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]). Writes and deletes
+/// ([`store`]) discover a bucket's region on their own, and neither use nor record these.
 static S3_REGIONS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 /// The key of a bucket in [`S3_REGIONS`]: its URL at the endpoint and in the style the options set.
@@ -7483,7 +7486,7 @@ pub(crate) mod tests {
         // A stat and a listing of the bucket go there too.
         let stat = store::stat(&object("e.tif")).map(|s| s.is_some());
         let stat_signed = std::mem::take(&mut *signed_for.lock().unwrap());
-        let _ = list_subdirectories(&Directory::S3 { bucket: "bucket".into(), prefix: "p".into() });
+        let listed = list_subdirectories(&Directory::S3 { bucket: "bucket".into(), prefix: "p".into() }).map(|_| ());
         let listing_signed = std::mem::take(&mut *signed_for.lock().unwrap());
         // A region learned before the bucket moved: followed to the bucket's new one, kept instead.
         learn_region(&S3Object { bucket: "bucket".to_string(), key: String::new() }, "us-west-2");
@@ -7494,6 +7497,7 @@ pub(crate) mod tests {
         assert_eq!(first, (b"data".to_vec(), vec!["us-east-1".to_string(), "eu-west-1".to_string()]));
         assert_eq!(second, (b"data".to_vec(), vec!["eu-west-1".to_string()]));
         assert!(stat.unwrap());
+        assert!(listed.is_ok(), "{listed:?}");
         assert_eq!((stat_signed, listing_signed), (vec!["eu-west-1".to_string()], vec!["eu-west-1".to_string()]));
         assert_eq!(moved, (b"data".to_vec(), vec!["us-west-2".to_string(), "eu-west-1".to_string()]));
         assert_eq!(after, (b"data".to_vec(), vec!["eu-west-1".to_string()]));
