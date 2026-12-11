@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::{Duration, Instant};
 
 use crate::{Error, Result};
@@ -59,7 +59,7 @@ impl CancelToken {
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation {
     tokens: Vec<CancelToken>,
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     deadline: Option<Instant>,
     expired: bool,
 }
@@ -81,20 +81,20 @@ impl Cancellation {
     }
 
     /// Creates a cancellation state watching `tokens` and an optional monotonic `deadline`.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub fn with_tokens_and_deadline(tokens: Vec<CancelToken>, deadline: Option<Instant>, expired: bool) -> Self {
         Self { tokens, deadline, expired }
     }
 
-    /// Creates a cancellation state watching `tokens` (bare `wasm32-unknown-unknown` has no
+    /// Creates a cancellation state watching `tokens` (bare `wasm*-unknown-unknown` has no
     /// monotonic `Instant::now()`).
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     pub fn with_tokens(tokens: Vec<CancelToken>, expired: bool) -> Self {
         Self { tokens, expired }
     }
 
     /// Creates a cancellation state that cancels once `deadline` is reached.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub fn from_deadline(deadline: Instant) -> Self {
         Self { deadline: Some(deadline), ..Self::default() }
     }
@@ -103,7 +103,7 @@ impl Cancellation {
     ///
     /// A zero duration cancels immediately; a duration that overflows [`Instant`] leaves
     /// the deadline unset.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub fn from_timeout(timeout: Duration) -> Self {
         if timeout.is_zero() {
             return Self::cancelled();
@@ -119,9 +119,9 @@ impl Cancellation {
     /// Returns whether this cancellation state has no tokens, no deadline, and is not expired.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let has_deadline = self.deadline.is_some();
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         let has_deadline = false;
         !self.expired && !has_deadline && self.tokens.is_empty()
     }
@@ -137,7 +137,7 @@ impl Cancellation {
                 return true;
             }
         }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         if let Some(deadline) = self.deadline
             && Instant::now() >= deadline
         {
