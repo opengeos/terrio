@@ -77,6 +77,8 @@ pub struct VrtBand {
     pub data_type: DataType,
     /// The nodata value.
     pub nodata: Option<f64>,
+    /// The band description, when declared.
+    pub description: Option<String>,
     /// The color interpretation (`Red`, `Green`, `Blue`, `Alpha`...), when declared.
     pub color_interp: Option<String>,
     /// The sources, drawn in order (later ones on top).
@@ -222,8 +224,13 @@ impl VrtDataset {
                     properties,
                 });
             }
+            let description = b
+                .child("Description")
+                .map(|d| d.text.trim_start_matches([' ', '\t', '\r', '\n']))
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
             let color_interp = b.child("ColorInterp").map(|c| c.text.trim().to_string());
-            bands.push(VrtBand { data_type, nodata, color_interp, sources });
+            bands.push(VrtBand { data_type, nodata, description, color_interp, sources });
         }
         if bands.is_empty() {
             return Err(Error::InvalidData("VRT: no bands".into()));
@@ -245,6 +252,9 @@ impl VrtDataset {
         }
         for (i, b) in self.bands.iter().enumerate() {
             s += &format!("  <VRTRasterBand dataType=\"{}\" band=\"{}\">\n", data_type_name(b.data_type), i + 1);
+            if let Some(desc) = b.description.as_deref().filter(|d| !d.is_empty()) {
+                s += &format!("    <Description>{}</Description>\n", xml::escape(desc));
+            }
             if let Some(nd) = b.nodata {
                 s += &format!("    <NoDataValue>{}</NoDataValue>\n", fmt_number(nd));
             }

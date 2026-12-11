@@ -460,6 +460,9 @@ impl VirtualRaster {
             // GDAL's name for it, matched without case; `Undefined` when absent, empty or unknown.
             declared.color_interp =
                 Some(band.color_interp.as_deref().map_or("Undefined", crate::geotiff::color_interpretation).to_string());
+            if index == 0 && !declared.color_table.is_empty() {
+                header.color_table = std::mem::take(&mut declared.color_table);
+            }
             header.band_metadata.push(declared);
         }
         declared_dataset_metadata(&self.root, &mut header);
@@ -554,6 +557,17 @@ pub(crate) fn declared_band_metadata(
         unit: text("UnitType").map(str::to_string),
         ..Default::default()
     };
+    if let Some(table) = element.child("ColorTable") {
+        let channel = |entry: &xml::Element, name: &str, default: u8| -> u8 {
+            entry.attr(name).and_then(|v| v.trim().parse::<i32>().ok()).map_or(default, |v| v.clamp(0, 255) as u8)
+        };
+        band.color_table = table
+            .children
+            .iter()
+            .filter(|e| e.name == "Entry")
+            .map(|entry| [channel(entry, "c1", 0), channel(entry, "c2", 0), channel(entry, "c3", 0), channel(entry, "c4", 255)])
+            .collect();
+    }
     for (domain, items) in vrt_metadata(element) {
         if domain.is_empty() {
             band.items = items;

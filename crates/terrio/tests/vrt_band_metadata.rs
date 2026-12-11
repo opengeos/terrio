@@ -434,3 +434,50 @@ fn many_metadata_items_merge_quickly() {
     assert_eq!((metadata[0].0.as_str(), metadata[0].1.as_str()), ("k0", "b"));
     assert!(start.elapsed() < std::time::Duration::from_secs(30), "took {:?}", start.elapsed());
 }
+
+#[test]
+fn vrt_color_table_is_parsed_lazily_and_eagerly() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = r#"<VRTDataset rasterXSize="32" rasterYSize="32">
+  <VRTRasterBand dataType="Byte" band="1">
+    <ColorInterp>Palette</ColorInterp>
+    <ColorTable>
+      <Entry c1="255" c2="0" c3="0" c4="255" />
+      <Entry c1="0" c2="128" c3="64" c4="200" />
+      <Entry c1="10" c2="20" c3="30" />
+    </ColorTable>
+    <SimpleSource>
+      <SourceFilename relativeToVRT="1">meta.tif</SourceFilename>
+      <SourceBand>1</SourceBand>
+    </SimpleSource>
+  </VRTRasterBand>
+</VRTDataset>
+"#;
+    let path = vrt(dir.path(), "palette.vrt", xml);
+    let expected = [[255, 0, 0, 255], [0, 128, 64, 200], [10, 20, 30, 255]];
+    let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+    let eager = terrio::open_raster(&path).unwrap();
+    let read = lazy.read().unwrap();
+    assert_eq!(lazy.color_table(), expected);
+    assert_eq!(lazy.band_color_table(1), expected);
+    assert_eq!(eager.color_table, expected);
+    assert_eq!(read.color_table, expected);
+    assert_eq!(lazy.band_metadata()[0].color_interp.as_deref(), Some("Palette"));
+}
+
+#[test]
+fn mosaic_build_vrt_preserves_band_descriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("meta.tif");
+    source(&src_path);
+    let ds = terrio::open_raster(src_path.to_str().unwrap()).unwrap();
+    let src = terrio::ops::mosaic::MosaicSource { path: src_path.to_string_lossy().into_owned(), ds: &ds };
+    let built = terrio::ops::mosaic::build_vrt(&[src], &Default::default(), Some(dir.path())).unwrap();
+    assert_eq!(built.bands[0].description.as_deref(), Some("source1"));
+    assert_eq!(built.bands[1].description.as_deref(), Some("source2"));
+    let vrt_path = dir.path().join("mosaic.vrt");
+    built.write(vrt_path.to_str().unwrap()).unwrap();
+    let opened = terrio::open_raster_lazy(vrt_path.to_str().unwrap()).unwrap();
+    let descs: Vec<_> = opened.band_metadata().iter().map(|b| b.description.clone()).collect();
+    assert_eq!(descs, [Some("source1".to_string()), Some("source2".to_string())]);
+}

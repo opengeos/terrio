@@ -309,6 +309,12 @@ def default_structure(raster: Any, *, include_band_metadata: bool = True) -> Str
         s.band_tags[b] = dict(md.get("items") or {})
         if md.get("color_interp"):
             s.colorinterp[b] = color_interp_from_name(md["color_interp"])
+        if md.get("scale") is not None:
+            s.scales[b] = float(md["scale"])
+        if md.get("offset") is not None:
+            s.offsets[b] = float(md["offset"])
+        if md.get("unit"):
+            s.units[b] = md["unit"]
     # The color table of band 1 (a paletted PNG's), as GDAL reports it.
     table = getattr(raster, "color_table", None)
     if table:

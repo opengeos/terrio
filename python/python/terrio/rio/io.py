@@ -1424,6 +1424,8 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
 class DatasetReader(DatasetBase):
     """A dataset opened for reading."""
 
+    _from_memory_file: bool = False
+
     def __init__(self, path: Any, driver: Any = None, **kwargs: Any) -> None:
         """Opens a dataset for reading.
 
@@ -3005,6 +3007,11 @@ class DatasetWriter(DatasetReader):
             kwargs: Unused open options.
         """
         DatasetReader.__init__(self, self.name)
+        try:
+            _canonical_writer_driver(self.driver)
+        except Exception:
+            self.close()
+            raise
         self.mode = "r+"
         # GDAL infers a COG's layout for read-only datasets only.
         if self._structure is not None:
@@ -4093,6 +4100,11 @@ class MemPointerDataset(DatasetWriter):
 def _canonical_writer_driver(driver: str) -> str:
     """Resolve writable raster aliases once, before writer policy branches use the name."""
     name = _terrio.canonical_driver_name(driver)
+    if name == "VRT":
+        raise DriverCapabilityError(
+            "VRT datasets reference other files and cannot be opened for pixel writing; "
+            "use terrio.rio.shutil.copy() or terrio.mosaic() to build a VRT."
+        )
     if name == "COG":
         return "COG"
     for info in _terrio.drivers():
@@ -4399,6 +4411,7 @@ class MemoryFile:
         Returns:
             DatasetReader: The dataset.
         """
+        dataset._from_memory_file = True
         dataset._env.enter_context(contextlib.nullcontext(self))
         return dataset
 
