@@ -894,6 +894,97 @@ def test_large_geotiff_tiles_its_source_terrain_into_a_cog(tmp_path, monkeypatch
     assert perf_matrix.GeoTiffLarge.axes("tiny")["layout"] == "cog/band/1b/512"
 
 
+def test_large_zarr_tiles_its_source_terrain_in_chunks_and_shards(tmp_path, monkeypatch):
+    """The large arrays repeat their source's terrain k x k, in the fixture's chunks or shards.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped fixture tables.
+    """
+    import numpy as np
+
+    zarr = pytest.importorskip("zarr")
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "FIXTURES", {"tiny": (3, "uint16", 1, 512, 128, None, "zstd"),
+                                                            "tiny_shard": (3, "uint16", 1, 512, 128, 256, "zstd")})
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "TILE", 256)
+    perf_matrix.ZarrLarge.make(tmp_path)
+    tile = perf_matrix.terrain(np, 256, 1, "uint16")[0]
+    for name, files in (("tiny", 16), ("tiny_shard", 4)):
+        a = zarr.open_array(str(tmp_path / f"{name}.zarr"))[:]
+        assert a.shape == (512, 512) and tile.any()
+        for y in (0, 256):
+            for x in (0, 256):
+                assert (a[y:y + 256, x:x + 256] == tile).all()
+        assert sum(1 for f in (tmp_path / f"{name}.zarr" / "c").rglob("*") if f.is_file()) == files
+    assert perf_matrix.ZarrLarge.axes("tiny_shard")["layout"] == "shard 256/chunk 128/1b"
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "FIXTURES", {"odd": (3, "uint16", 1, 384, 128, None, "zstd")})
+    with pytest.raises(ValueError, match="not a multiple"):
+        perf_matrix.ZarrLarge.make(tmp_path)
+
+
+def test_large_zarr_translate_copies_the_store_as_the_large_geotiff_does(tmp_path, monkeypatch):
+    """`translate` copies a store to GDAL's reference options; its bytes are the store's files.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped fixture tables.
+    """
+    pytest.importorskip("zarr")
+    pytest.importorskip("osgeo.gdal")
+    pytest.importorskip("terrio")
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "FIXTURES", {"tiny": (3, "uint16", 1, 1024, 256, None, "zstd")})
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "TILE", 512)
+    perf_matrix.ZarrLarge.make(tmp_path)
+    store = tmp_path / "tiny.zarr"
+    meta = perf_matrix.ZarrLarge.meta(store, "translate")
+    assert meta["need_bytes"] == sum(f.stat().st_size for f in store.rglob("*") if f.is_file())
+    assert Path(meta["ref"]).name.startswith("_tiny.translate-") and meta["n"] == 1024 * 1024
+    results = {}
+    for tool in ("gdal", "terrio"):
+        open_, items, check, _ = perf_matrix.ZarrLarge.reader(tool, "translate", meta)
+        results[tool] = check(items[0](open_(str(store))))
+    assert results["gdal"] == (0, 1024 * 1024)
+    c = perf_matrix.ZarrLarge.compare_output(results["terrio"][2]["pending"], meta)
+    # Pixels only: the store has no georeferencing, and terrio 0.13.1 writes it a geotransform
+    assert (c["n"], c["differing"]) == (1024 * 1024, 0)
+    assert perf_matrix.ZarrLarge.meta(store, "window")["need_bytes"] > 0  # the reads: planned from the store's chunks
+
+
+def test_large_geoparquet_tiles_its_source_rows_translated(tmp_path, monkeypatch):
+    """Each copy of the source fixture keeps its rows, order and ids, translated by whole extents.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped fixture tables.
+    """
+    gdal = pytest.importorskip("osgeo.gdal")
+    pq = pytest.importorskip("pyarrow.parquet")
+    if gdal.GetDriverByName("Parquet") is None:
+        pytest.skip("GDAL's Parquet driver is required")
+    fixtures = {name: (kind, 20, 8, "ZSTD", "WKB", True, kind == "polygon") for name, kind in
+                [("poly", "polygon"), ("point", "point"), ("line", "line")]}
+    monkeypatch.setattr(perf_matrix.GeoParquet, "FIXTURES", fixtures)
+    monkeypatch.setattr(perf_matrix.GeoParquetLarge, "FIXTURES", {"tiny": ("poly", 2)})
+    monkeypatch.setattr(perf_matrix.GeoParquetLarge, "K", 2)
+    perf_matrix.GeoParquetLarge.make(tmp_path)
+    assert sorted(p.name for p in tmp_path.iterdir() if not p.name.startswith("_src_")) == ["_warmup.parquet", "tiny.parquet"]
+    t = pq.read_table(tmp_path / "tiny.parquet")
+    md = pq.ParquetFile(tmp_path / "tiny.parquet").metadata
+    assert (t.num_rows, md.num_row_groups) == (80, 10)  # groups of 8 rows across the copies
+    ids, box = t.column("id").to_pylist(), t.column("geometry_bbox").to_pylist()
+    assert ids == ids[:20] * 4 and sorted(ids[:20]) == list(range(20))
+    w = perf_matrix.GeoParquet.EXTENT[2] - perf_matrix.GeoParquet.EXTENT[0]
+    for copy, (dx, dy) in enumerate([(0, 0), (w, 0), (0, w), (w, w)]):
+        for a, b in zip(box[:20], box[20 * copy:20 * copy + 20], strict=True):
+            assert b["xmin"] == pytest.approx(a["xmin"] + dx) and b["ymax"] == pytest.approx(a["ymax"] + dy)
+    geo = json.loads(md.metadata[b"geo"])["columns"]["geometry"]
+    assert geo["geometry_types"] == ["Polygon"] and "covering" in geo
+    assert perf_matrix.GeoParquetLarge.axes("tiny")["layout"] == "rg 8/bbox/sorted/2x2 tiles"
+    monkeypatch.setattr(perf_matrix.GeoParquetLarge, "FIXTURES", {"other": ("poly", 3)})
+    with pytest.raises(ValueError, match="EXTENT covers 2"):
+        perf_matrix.GeoParquetLarge.make(tmp_path)
+
+
 def test_large_geotiff_translate_copies_the_whole_file_and_compares_it_in_strips(tmp_path, monkeypatch):
     """GDAL's reference is written with the case, terrio's copy is compared with it tile row by tile row and deleted.
 
