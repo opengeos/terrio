@@ -794,11 +794,12 @@ pub(crate) fn naming_resolved_dataset(e: Error, path: &str, local: &vfs::LocalPa
 }
 
 fn naming_dataset_copy(e: Error, path: &str, local: &str, directory: Option<&str>) -> Error {
-    if vfs::Location::parse(path).is_local() {
+    let loc = vfs::Location::parse(path);
+    if loc.is_local() {
         return e;
     }
-    let local_archive = matches!(vfs::Location::parse(path), vfs::Location::Zip { archive, .. } if archive.is_local());
-    let shown = if local_archive {
+    let local_backed = loc.is_local_backed();
+    let shown = if local_backed {
         crate::vsi::redact_diagnostic_location(path.trim())
     } else {
         crate::vsi::redact_diagnostic_location(path.trim().split(['?', '#']).next().unwrap_or(path))
@@ -1180,6 +1181,23 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         layers.iter_mut().for_each(|l| options.keep_range(l));
         return Ok(finish_vector(layers, path, VectorDriver::FlatGeobuf));
     }
+    // A remote shapefile with a spatial index is read with a bbox by range requests: the index
+    // nodes, then the records found and their attribute rows, not the whole files. Its skip and
+    // max apply there.
+    #[cfg(remote)]
+    if let Some(bbox) = options.spatial_filter
+        && let Some(layer) = crate::drivers::vector::shapefile_remote::read_filtered(
+            path,
+            bbox,
+            options.skip_features,
+            options.max_features,
+            &options.shapefile,
+        )?
+    {
+        let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+        let layers = select_layers(vec![layer], shown, options)?;
+        return Ok(finish_vector(layers, shown, VectorDriver::Shapefile));
+    }
     let local = vfs::resolve(path)?;
     match open_local(local.as_str(), options).map_err(|e| naming_resolved_dataset(e, path, &local))? {
         Dataset::Vector(v) => {
@@ -1234,6 +1252,11 @@ fn list_layers_native(path: &str) -> Result<Vec<String>> {
         return crate::tiles::layer_names(path);
         #[cfg(not(feature = "tiles"))]
         return Err(Error::disabled("tiles"));
+    }
+    // A shapefile at a URL has one layer, named after its file: only its first bytes are requested.
+    #[cfg(remote)]
+    if let Some(name) = crate::drivers::vector::shapefile_remote::layer_name(path)? {
+        return Ok(vec![name]);
     }
     let local = vfs::resolve(path)?;
     if VectorDriver::for_extension(local.as_str()) == Some(VectorDriver::GPKG) {
@@ -1485,7 +1508,7 @@ mod fallback_tests {
 /// Whether a path names a PMTiles or MBTiles archive (not inside a zip archive).
 fn is_tile_archive(path: &str) -> bool {
     let loc = vfs::Location::parse(path);
-    !matches!(loc, vfs::Location::Zip { .. }) && crate::tiles::archive_kind(&loc.file_name()).is_some()
+    !matches!(loc, vfs::Location::Zip { .. } | vfs::Location::Subfile { .. }) && crate::tiles::archive_kind(&loc.file_name()).is_some()
 }
 
 /// Opens a PMTiles or MBTiles archive, local or remote, in place.
@@ -1539,6 +1562,7 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
             "ESRIPBF" => Some(VectorDriver::ESRIPBF),
             _ if pbf => None,
             "CityGML" => Some(VectorDriver::CityGML),
+            "INTERLIS" => Some(VectorDriver::Interlis),
             "CityJSON" => Some(VectorDriver::CityJSON),
             // Its first bytes show ESRI JSON, but a root `type` further on can say GeoJSON: the JSON
             // reader decides on the whole document.

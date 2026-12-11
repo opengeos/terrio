@@ -113,30 +113,20 @@ fn pixel(img: &Image, i: usize, bands: usize, out: &mut [u8]) {
 }
 
 fn encode_png(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Vec<u8>> {
-    let err = |e: png::EncodingError| Error::InvalidData(format!("PNG tile: {e}"));
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-        enc.set_color(match channels {
-            1 => png::ColorType::Grayscale,
-            2 => png::ColorType::GrayscaleAlpha,
-            3 => png::ColorType::Rgb,
-            _ => png::ColorType::Rgba,
-        });
-        enc.set_depth(png::BitDepth::Eight);
-        let mut wr = enc.write_header().map_err(err)?;
-        wr.write_image_data(data).map_err(err)?;
-        wr.finish().map_err(err)?;
-    }
-    Ok(out)
+    let color = match channels {
+        1 => png::ColorType::Grayscale,
+        2 => png::ColorType::GrayscaleAlpha,
+        3 => png::ColorType::Rgb,
+        _ => png::ColorType::Rgba,
+    };
+    crate::drivers::png::encode_png_bytes(w, h, color, png::BitDepth::Eight, data, |e| Error::InvalidData(format!("PNG tile: {e}")))
 }
 
 fn encode_jpeg(w: usize, h: usize, channels: usize, data: &[u8], quality: u8) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    let color = if channels == 1 { jpeg_encoder::ColorType::Luma } else { jpeg_encoder::ColorType::Rgb };
-    enc.encode(data, w as u16, h as u16, color).map_err(|e| Error::InvalidData(format!("JPEG tile: {e}")))?;
-    Ok(out)
+    let input =
+        if channels == 1 { crate::jpeg::encode::EncodeInput::Gray(data) } else { crate::jpeg::encode::EncodeInput::RgbInterleaved(data) };
+    let options = crate::jpeg::encode::EncodeOptions { quality: quality.clamp(1, 100), ..Default::default() };
+    crate::jpeg::encode::encode(input, w as u16, h as u16, options).map_err(|e| e.into_error("JPEG tile"))
 }
 
 fn encode_webp(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Vec<u8>> {
@@ -433,7 +423,9 @@ impl crate::cog::WindowSource for TileRaster {
 /// does not name a tile archive.
 pub(crate) fn open_lazy(path: &str) -> Result<Option<TileRaster>> {
     let loc = crate::vfs::Location::parse(path);
-    if matches!(loc, crate::vfs::Location::Zip { .. }) || super::archive_kind(&loc.file_name()).is_none() {
+    if matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. })
+        || super::archive_kind(&loc.file_name()).is_none()
+    {
         return Ok(None);
     }
     let archive = TileArchive::open_named(path)?;

@@ -2261,24 +2261,11 @@ impl ResampledRead {
         out
     }
 
-    /// Resamples `bands` bands of the source `region` (see [`ResampledRead::region`]; band after
-    /// band) into the buffer, band after band. A band's mask (0 for invalid pixels, or alpha
-    /// values; `None` when all its pixels are valid) has the region's size.
-    pub(crate) fn read(
-        &self,
-        src: &RasterData,
-        region: (usize, usize, usize, usize),
-        bands: usize,
-        masks: &[Option<Vec<u8>>],
-        nodata: Option<f64>,
-    ) -> RasterData {
-        self.read_rows(src, region, bands, masks, BandResampling { nodata, palette: &[] }, 0..self.buf.1)
-    }
-
     /// Resamples the buffer's rows `rows`, whole blocks of rows of [`ResampledRead::row_blocks`],
-    /// as [`ResampledRead::read`] does from a source `region` holding the source rows they read:
-    /// those rows of the buffer, band after band.
-    pub(crate) fn read_rows(
+    /// from a source `region` holding the source rows they read: those rows of the buffer, band
+    /// after band. Stops between block jobs when `cancel` fires.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_rows_cancellable(
         &self,
         src: &RasterData,
         region: (usize, usize, usize, usize),
@@ -2286,10 +2273,23 @@ impl ResampledRead {
         masks: &[Option<Vec<u8>>],
         inputs: BandResampling<'_>,
         rows: std::ops::Range<usize>,
-    ) -> RasterData {
-        crate::pixel::map_data!(src, v => self.read_t(v, region, bands, masks, inputs, rows.clone()))
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> crate::Result<RasterData> {
+        let cancel = cancel.filter(|c| !c.is_empty());
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        macro_rules! try_read {
+            ($($variant:ident),*) => {
+                match src {
+                    $(RasterData::$variant(v) => Ok(RasterData::$variant(self.read_t(v, region, bands, masks, inputs, rows.clone(), cancel)?)),)*
+                }
+            };
+        }
+        try_read!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_t<T: Sample>(
         &self,
         src: &[T],
@@ -2298,7 +2298,8 @@ impl ResampledRead {
         masks: &[Option<Vec<u8>>],
         inputs: BandResampling<'_>,
         rows: std::ops::Range<usize>,
-    ) -> Vec<T> {
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> crate::Result<Vec<T>> {
         let g = self.geometry();
         let (bw, bh) = self.buf;
         let (rx0, ry0, rw, rh) = region;
@@ -2308,6 +2309,9 @@ impl ResampledRead {
         let blocks: Vec<ReadBlock> = g.blocks.iter().filter(|k| rows.contains(&k.dy0)).copied().collect();
         let jobs: Vec<(usize, ReadBlock)> = (0..bands).flat_map(|b| blocks.iter().map(move |k| (b, *k))).collect();
         let parts = crate::par::map_range(jobs.len(), |j| {
+            if cancel.is_some_and(crate::cancel::Cancellation::is_cancelled) {
+                return Vec::new();
+            }
             let (b, k) = jobs[j];
             let band = &src[b * rw * rh..(b + 1) * rw * rh];
             let (qx0, qxn, qy0, qyn) = (k.qx0 as usize - rx0, k.qxn as usize, k.qy0 as usize - ry0, k.qyn as usize);
@@ -2357,6 +2361,9 @@ impl ResampledRead {
             // RasterIO block has a mixed mask. The fully masked block shortcut above still applies.
             resample_block(self.method, &args, &win, inputs.palette)
         });
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let n = rows.len();
         let mut out = vec![T::default(); bands * bw * n];
         for ((b, k), part) in jobs.iter().zip(parts) {
@@ -2364,7 +2371,7 @@ impl ResampledRead {
                 out[b * bw * n + (k.dy0 - rows.start + r) * bw + k.dx0..][..k.dxn].copy_from_slice(&part[r * k.dxn..][..k.dxn]);
             }
         }
-        out
+        Ok(out)
     }
 }
 

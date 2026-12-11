@@ -126,3 +126,8 @@ reason = "HugePageAllocator, the global allocator of the Python extension and th
 count = 1
 origin = "added"
 reason = "avx2_rows!: a row loop's AVX2 copy called after is_x86_feature_detected!; the macro gives four row loops of ops/dem.rs and ops/neighbors.rs"
+
+[files."crates/terrio/src/jpeg/encode_simd.rs"]
+count = 60
+origin = "added"
+reason = "Runtime-dispatched SSE2, AVX2 and NEON baseline JPEG encoder kernels (RGB-to-YCbCr conversion, 4:2:0 downsampling, forward DCT and quantization); all raw-pointer loads and stores are guarded by slice length assertions at the safe dispatch boundaries"

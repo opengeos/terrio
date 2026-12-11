@@ -16,7 +16,7 @@
 //! types, bounds and CRS.
 
 use super::datetime::{format_date, format_datetime, parse_date, parse_datetime};
-use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher};
+use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows};
 use super::geoparquet_zstd::{self, SharedInput};
 use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
@@ -44,7 +44,7 @@ use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Geomet
 #[path = "geoparquet_predicate.rs"]
 mod predicate;
 
-type ReadColumns = Box<dyn Fn(usize, ProjectionMask) -> Result<ParquetRecordBatchReader> + Send>;
+type ReadColumns = Arc<dyn Fn(usize, ProjectionMask) -> Result<ParquetRecordBatchReader> + Send + Sync>;
 
 /// An attribute column: the path from a top-level column through struct members.
 #[derive(Clone)]
@@ -508,7 +508,7 @@ impl ParquetStream {
         let (window_meta, mask) = (meta.clone(), Arc::new(std::sync::Mutex::new(ProjectionMask::all())));
         let decode_mask = mask.clone();
         let (filter_input, filter_meta, filter_schema) = (input.clone(), meta.clone(), file_schema.clone());
-        let read_columns: ReadColumns = Box::new(move |g, mask| {
+        let read_columns: ReadColumns = Arc::new(move |g, mask| {
             geoparquet_zstd::reader(filter_input.clone(), &filter_meta, &filter_schema, mask, vec![g], None, batch_size)
                 .map_err(|e| perr(&e))
         });
@@ -538,8 +538,11 @@ impl ParquetStream {
             Some(crs) => layer.set_crs_epsg(epsg_only_crs(crs)),
         }
         if let Some(types) = col["geometry_types"].as_array() {
-            let types: Vec<&str> =
-                types.iter().filter_map(Value::as_str).map(|t| t.trim_end_matches(" Z").trim_end_matches(" M")).collect();
+            let types: Vec<&str> = types
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|t| t.strip_suffix(" ZM").or_else(|| t.strip_suffix(" Z")).or_else(|| t.strip_suffix(" M")).unwrap_or(t))
+                .collect();
             layer.geom_type = declared_type(&types);
         }
         let mut stream = Self {
@@ -660,6 +663,9 @@ impl ParquetStream {
     /// The features of the next record batch, decoded in parallel; `None` at the end.
     pub(crate) fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         let Some(batch) = self.windows.next()? else { return Ok(None) };
+        if let Some(fids) = &mut self.fids {
+            fids.extend(self.windows.take_fids());
+        }
         // the position in the batch of a top-level column of the file
         let at = |root: usize| self.roots.as_ref().map_or(root, |r| r.binary_search(&root).unwrap_or_default());
         let geoms = self.geom_index.map(|i| batch.column(at(i)).clone());

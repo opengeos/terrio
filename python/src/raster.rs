@@ -129,10 +129,17 @@ impl PyRaster {
     /// and falling back to a whole read when the source inventory is unavailable.
     pub(crate) fn write_with_options(&mut self, py: Python<'_>, path: &str, mut options: RasterWriteOptions) -> PyResult<()> {
         with_warnings(py, || {
-            self.inner.prepare_output_mask(path, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
+            // A COG written from a GeoTIFF with overviews copies them in strips, as GDAL's COG driver does.
+            if self.inner.copies_overviews(path, &options)? {
+                return self.inner.write(path, &options);
+            }
             if self.inner.can_stream_tile_archive(path, &options) {
                 return self.inner.write(path, &options);
             }
+            // Attach the source's own mask only for the whole-read `write_raster_dataset` fallback,
+            // never before `LazyRaster::write` (where `copy_decision` would mistake it for a
+            // caller-supplied destination mask).
+            self.inner.prepare_output_mask(path, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             self.with_dataset(|ds| terrio::write_raster_dataset(ds, path, &options))
         })
     }
@@ -574,11 +581,17 @@ impl PyRaster {
         (g[0], g[1], g[2], g[3], g[4], g[5])
     }
 
-    /// Whether a GeoTIFF gives a geotransform (`None` for other formats): without one,
-    /// `transform` is `(0, 1, 0, height, 0, -1)`, which a georeferenced file can also have.
+    /// Whether the raster has a geotransform of its own: `False` for an unreferenced image or a
+    /// GCP-only dataset, whose `transform` is the unit-pixel fallback `(0, 1, 0, height, 0, -1)`.
     #[getter]
-    fn has_transform(&self) -> Option<bool> {
-        self.inner.geotiff_has_geo_transform()
+    fn has_transform(&self) -> bool {
+        self.inner.has_geo_transform()
+    }
+
+    /// Ground control points of the raster, as `(pixel, line, x, y, z)` tuples.
+    #[getter]
+    fn gcps(&self) -> Vec<(f64, f64, f64, f64, f64)> {
+        self.inner.gcps().iter().map(|g| (g.pixel, g.line, g.x, g.y, g.z)).collect()
     }
 
     /// The pixel size `(x_resolution, y_resolution)`, both positive.
@@ -647,6 +660,10 @@ impl PyRaster {
         out_dtype: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let out_dtype = out_dtype.map(|d| py.import("numpy")?.call_method1("dtype", (d,))).transpose()?;
         let dtype_name = out_dtype.as_ref().map(|d| d.getattr("name")?.extract::<String>()).transpose()?;
         let double = matches!(dtype_name.as_deref(), Some("complex128" | "float64" | "int32" | "uint32" | "int64" | "uint64"));
@@ -680,7 +697,7 @@ impl PyRaster {
                 }
             };
             let options = WindowOptions { bands, overview };
-            let ds = py.detach_result(|| inner.read_window(window, &options)).py()?;
+            let ds = py.detach_result(|| inner.read_window_with_cancel(window, &options, cancel.as_ref())).py()?;
             let r = ds.raster;
             let count = if complex { r.bands / 2 } else { r.bands };
             let shape = if single { vec![r.rows, r.cols] } else { vec![count, r.rows, r.cols] };
@@ -764,12 +781,16 @@ impl PyRaster {
         rows: Vec<usize>,
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         if self.is_complex() {
             return Ok(None);
         }
         let options = WindowOptions { bands, overview };
         let inner = &mut self.inner;
-        let data = py.detach_result(|| inner.read_sampled(&cols, &rows, &options)).py()?;
+        let data = py.detach_result(|| inner.read_sampled_with_cancel(&cols, &rows, &options, cancel.as_ref())).py()?;
         let count = if options.bands.is_empty() { self.inner.band_count() } else { options.bands.len() };
         data.map(|d| to_numpy(py, d, &[count, rows.len(), cols.len()])).transpose()
     }
@@ -813,10 +834,14 @@ impl PyRaster {
         resampling: &str,
         overview: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let (options, single) = self.resampled_options(size, band, window, resampling, overview)?;
         let complex = self.is_complex();
         let inner = &mut self.inner;
-        let r = py.detach_result(|| inner.read_resampled(&options)).py()?.raster;
+        let r = py.detach_result(|| inner.read_resampled_with_cancel(&options, cancel.as_ref())).py()?.raster;
         let bands = if complex { r.bands / 2 } else { r.bands };
         let shape = if single { vec![r.rows, r.cols] } else { vec![bands, r.rows, r.cols] };
         if complex {
@@ -857,10 +882,14 @@ impl PyRaster {
         resampling: &str,
         overview: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let (options, single) = self.resampled_options(size, band, window, resampling, overview)?;
         let complex = self.is_complex();
         let inner = &mut self.inner;
-        let mut masks = py.detach_result(|| inner.read_resampled_masks(&options)).py()?;
+        let mut masks = py.detach_result(|| inner.read_resampled_masks_with_cancel(&options, cancel.as_ref())).py()?;
         let (w, h) = size;
         let plane = w * h;
         if complex {
@@ -898,10 +927,14 @@ impl PyRaster {
         resampling: &str,
         overview: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let (options, single) = self.resampled_options(size, band, window, resampling, overview)?;
         let complex = self.is_complex();
         let inner = &mut self.inner;
-        let (ds, mut masks) = py.detach_result(|| inner.read_resampled_with_masks(&options)).py()?;
+        let (ds, mut masks) = py.detach_result(|| inner.read_resampled_with_masks_and_cancel(&options, cancel.as_ref())).py()?;
         let r = ds.raster;
         let plane = r.rows * r.cols;
         let bands = if complex { r.bands / 2 } else { r.bands };
@@ -974,6 +1007,9 @@ impl PyRaster {
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = slf.py();
+        if let Some(cancel) = crate::cancel::current_cancellation(py)? {
+            cancel.check().py()?;
+        }
         Self::with_reader(slf, |inner| {
             let window = match window {
                 Some((x, y, w, h)) => Window::new(x, y, w, h),
@@ -1157,6 +1193,11 @@ impl PyRaster {
     ///     bigtiff: Write a BigTIFF.
     ///     options: Format-specific creation options, as GDAL names them, such as
     ///         `{"TILED": "YES", "BLOCKXSIZE": "256", "INTERLEAVE": "BAND"}` for GeoTIFF,
+    ///         or `{"OVERVIEWS": "IGNORE_EXISTING"}` for a COG: a lazy raster (`open_raster(path,
+    ///         lazy=True)`) of a GeoTIFF with overviews writes them to a COG as they are, as
+    ///         GDAL's COG driver does with its default `OVERVIEWS=AUTO` (`FORCE_USE_EXISTING`
+    ///         too; `IGNORE_EXISTING` computes new ones, `NONE` writes none, `OVERVIEW_COUNT`
+    ///         keeps the first levels; a raster read whole has no overviews to copy),
     ///         `{"FORMAT": "ZARR_V3", "GEOREFERENCING_CONVENTION": "SPATIAL_PROJ"}` for Zarr, or
     ///         `{"FORMAT": "NC4", "COMPRESS": "DEFLATE", "ZLEVEL": "6"}` for netCDF-4.
     ///     band_metadata: Band metadata, one dictionary per band with any of the keys
@@ -1591,6 +1632,7 @@ pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::Ban
 pub struct PyGeoTiffWriter {
     inner: Option<terrio::GeoTiffWriter>,
     width: usize,
+    height: usize,
     count: usize,
     data_type: DataType,
     complex: bool,
@@ -1661,13 +1703,123 @@ impl PyGeoTiffWriter {
             o.mask = Some(Vec::new());
         }
         let inner = crate::with_warnings(py, || terrio::GeoTiffWriter::create(path, &header, &o))?;
-        Ok(Self { inner: Some(inner), width, count, data_type, complex })
+        Ok(Self { inner: Some(inner), width, height, count, data_type, complex })
     }
 
     /// The number of rows written so far.
     #[getter]
     fn rows_written(&self) -> usize {
         self.inner.as_ref().map_or(0, |w| w.rows_written())
+    }
+
+    /// The block dimensions `(block_rows, block_cols)` of the output file.
+    #[getter]
+    fn block_shape(&self) -> PyResult<(usize, usize)> {
+        let w = self.inner.as_ref().ok_or_else(|| invalid("the writer is closed"))?;
+        Ok(w.block_shape())
+    }
+
+    /// The number of TIFF planes (`1` for pixel-interleaved or single-band; `count` for planar).
+    #[getter]
+    fn planes(&self) -> PyResult<usize> {
+        let w = self.inner.as_ref().ok_or_else(|| invalid("the writer is closed"))?;
+        Ok(w.planes())
+    }
+
+    /// Appends `rows` full rows filled with the writer's nodata value (or 0), without
+    /// materializing samples for complete block rows. For complex outputs, both real and
+    /// imaginary components receive the fill value, matching how left-out (`SPARSE_OK`) complex
+    /// blocks read back.
+    ///
+    /// Args:
+    ///     rows: Number of fill rows to append.
+    ///     mask: Optional `(rows, width)` uint8 mask when the writer has an internal mask.
+    #[pyo3(signature = (rows, mask=None))]
+    fn write_fill(&mut self, py: Python<'_>, rows: usize, mask: Option<numpy::PyReadonlyArray2<'_, u8>>) -> PyResult<()> {
+        let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
+        let mask: Option<Vec<u8>> = match mask {
+            Some(m) if m.shape() != [rows, self.width].as_slice() => {
+                return Err(invalid(format!("expected a mask of {rows} rows of {} columns, got one of shape {:?}", self.width, m.shape())));
+            }
+            Some(m) => Some(m.as_array().iter().copied().collect()),
+            None => None,
+        };
+        with_warnings(py, || w.write_fill_rows(rows, mask.as_deref()))
+    }
+
+    /// Writes one complete block row from only its populated blocks `(plane, block_col, array)`,
+    /// treating every other block in the row as fill (nodata, or 0; for complex outputs, both
+    /// real and imaginary components receive the fill value, matching `SPARSE_OK` read-back).
+    ///
+    /// Args:
+    ///     blocks: Sequence of `(plane, block_col, array)` tuples for populated blocks in the
+    ///         current block row.
+    ///     mask: Optional `(rows, width)` uint8 mask for this block row (fewer rows than
+    ///         `block_rows` for the last, partial row) when the writer has an internal mask.
+    #[pyo3(signature = (blocks, mask=None))]
+    fn write_block_row(
+        &mut self,
+        py: Python<'_>,
+        blocks: Vec<(usize, usize, Bound<'_, PyUntypedArray>)>,
+        mask: Option<numpy::PyReadonlyArray2<'_, u8>>,
+    ) -> PyResult<()> {
+        let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
+        if w.rows_written() >= self.height {
+            return Err(invalid(format!("{} rows past the raster's {}", w.rows_written() + 1, self.height)));
+        }
+        let planes = w.planes();
+        let expected_bands = if planes > 1 { 1 } else { self.count };
+        let (block_rows, block_cols) = w.block_shape();
+        let across = self.width.div_ceil(block_cols);
+        let expected_rows = block_rows.min(self.height - w.rows_written());
+        // Validate all block coordinates, uniqueness, and shapes before copying any pixel arrays.
+        let mut seen = std::collections::HashSet::with_capacity(blocks.len());
+        for &(plane, col, ref array) in &blocks {
+            if plane >= planes {
+                return Err(invalid(format!("plane {plane} out of range (expected < {planes})")));
+            }
+            if col >= across {
+                return Err(invalid(format!("block column {col} out of range (expected < {across})")));
+            }
+            if !seen.insert((plane, col)) {
+                return Err(invalid(format!("duplicate block (plane {plane}, col {col})")));
+            }
+            let shape = array.shape().to_vec();
+            let (bands, rows, cols) = match shape[..] {
+                [r, c] => (1, r, c),
+                [b, r, c] => (b, r, c),
+                _ => return Err(invalid("expected a 2-D or 3-D array for each block")),
+            };
+            if bands != expected_bands {
+                return Err(invalid(format!("expected {expected_bands} band(s) per block, got {bands}")));
+            }
+            let expected_cols = block_cols.min(self.width - col * block_cols);
+            if rows != expected_rows || cols != expected_cols {
+                return Err(invalid(format!(
+                    "block (plane {plane}, col {col}) has shape ({rows}, {cols}), expected ({expected_rows}, {expected_cols})"
+                )));
+            }
+        }
+        let mut parsed = Vec::with_capacity(blocks.len());
+        for (plane, col, array) in blocks {
+            let (data, complex) = raster_array_data(&array, self.complex.then_some(self.data_type))?;
+            if complex != self.complex || data.data_type() != self.data_type {
+                return Err(invalid("a block array's dtype is not the writer's"));
+            }
+            parsed.push((plane, col, data));
+        }
+        let mask: Option<Vec<u8>> = match mask {
+            Some(m) if m.shape() != [expected_rows, self.width].as_slice() => {
+                return Err(invalid(format!(
+                    "expected a mask of {expected_rows} rows of {} columns, got one of shape {:?}",
+                    self.width,
+                    m.shape()
+                )));
+            }
+            Some(m) => Some(m.as_array().iter().copied().collect()),
+            None => None,
+        };
+        with_warnings(py, || w.write_block_row(&parsed, mask.as_deref()))
     }
 
     /// Appends rows: a `(count, rows, width)` array (or `(rows, width)` for one band) of the

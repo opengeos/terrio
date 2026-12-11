@@ -56,9 +56,12 @@ fn limited(message: impl std::fmt::Display) -> Error {
     Error::ResourceLimit(format!("Zarr: {message}"))
 }
 
+/// The metadata files at the root of a Zarr store (or array), one of which [`is_zarr`] requires.
+pub(crate) const ROOT_FILES: [&str; 3] = [".zgroup", ".zarray", "zarr.json"];
+
 /// Whether a directory is a Zarr store (or array).
 pub(crate) fn is_zarr(path: &Path) -> bool {
-    memfs::is_dir(path) && [".zgroup", ".zarray", "zarr.json"].iter().any(|f| memfs::is_file(&path.join(f)))
+    memfs::is_dir(path) && ROOT_FILES.iter().any(|f| memfs::is_file(&path.join(f)))
 }
 
 /// A decompression step.
@@ -1506,20 +1509,27 @@ fn kept_region<'a>(a: &Array, start: &'a [usize], shape: &'a [usize]) -> Option<
 /// the chunks it covers whole, and a read larger than a quarter of what the array may keep none at
 /// all, so the reads that take the most memory add nothing to the cache. An array keeps at most
 /// [`KEPT_PER_ARRAY`] bytes, its least recently used chunks dropped first.
+#[allow(clippy::too_many_arguments)]
 fn decode_chunk(
     a: &Array,
     idx: &[usize],
     allow_big: bool,
     (inner_at_once, waiting): (usize, bool),
     region: Option<(&[usize], &[usize])>,
+    cancel: Option<&crate::cancel::Cancellation>,
     wanted: &(dyn Fn(&[usize], &[usize]) -> bool + Sync),
     put: &Put,
 ) -> Result<()> {
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     let p = &a.pipeline;
     let fill = a.fill_bytes();
     let origin: Vec<usize> = idx.iter().zip(&a.chunks).map(|(i, c)| i * c).collect();
     let key = a.chunk_key(idx);
-    let err = |e: Error| if e.is_resource_refusal() { e } else { bad(format!("chunk {}/{key}: {e}", a.node.display())) };
+    let err = |e: Error| {
+        if e.is_resource_refusal() || matches!(e, Error::Cancelled) { e } else { bad(format!("chunk {}/{key}: {e}", a.node.display())) }
+    };
     // Keyed by the chunk's place in the grid and an inner chunk's in its shard's index (0 unsharded).
     let slot = chunk_slot(a, idx);
     let cache_key = |inner: usize| Some((slot?, u32::try_from(inner).ok()?));
@@ -1590,10 +1600,16 @@ fn decode_chunk(
             .map_err(limited)?;
     }
     let fetch = |r: usize| -> Result<()> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let (s, e, to) = runs[r];
         let from = chosen[s].0;
         let Some(bytes) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
         for (o, end, iorigin, j) in &chosen[s..e] {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             let part = copied(
                 bytes
                     .get(
@@ -1623,12 +1639,22 @@ fn decode_chunk(
 /// intersecting the region are read, in parallel, as many at once as the memory allows
 /// ([`decoding_at_once`]); from a remote store, with at most [`request_budget`] requests in flight.
 fn read_region(a: &Array, start: &[usize], shape: &[usize]) -> Result<Vec<u8>> {
-    read_region_with(a, start, shape, request_budget(a), big_chunks_allowed())
+    read_region_with(a, start, shape, request_budget(a), big_chunks_allowed(), None)
 }
 
 /// [`read_region`], from a remote store with at most `requests` in flight ([`read_plan`]), and
 /// chunks past GDAL's size rule allowed or not as `allow_big` says.
-fn read_region_with(a: &Array, start: &[usize], shape: &[usize], requests: usize, allow_big: bool) -> Result<Vec<u8>> {
+fn read_region_with(
+    a: &Array,
+    start: &[usize],
+    shape: &[usize],
+    requests: usize,
+    allow_big: bool,
+    cancel: Option<&crate::cancel::Cancellation>,
+) -> Result<Vec<u8>> {
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     let nd = a.shape.len();
     if a.chunks.len() != nd || a.chunks.contains(&0) {
         return Err(bad("chunk shape and array shape differ in rank"));
@@ -1657,9 +1683,15 @@ fn read_region_with(a: &Array, start: &[usize], shape: &[usize], requests: usize
     let (at_once, inner_at_once, waiting) = read_plan(a, total, requests);
     let region = kept_region(a, start, shape);
     each(waiting, total, at_once, |i| {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let idx: Vec<usize> = unravel(i, &counts).iter().zip(&first).map(|(k, f)| k + f).collect();
-        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, &wanted, &put)
+        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, cancel, &wanted, &put)
     })?;
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     out.into_inner().map_err(|_| bad("a chunk decoder panicked"))
 }
 
@@ -1687,7 +1719,10 @@ fn by_chunk(indices: &[usize], chunk: usize) -> ByChunk {
 /// chunks (or, in shards read by parts, the inner chunks) holding a selected element are read,
 /// each once, and the elements are picked from them: no buffer beside the output is larger than a
 /// chunk, as GDAL's nearest-neighbour decimation reads the blocks holding the pixels it samples.
-fn read_points(a: &Array, sel: &[Vec<usize>]) -> Result<Vec<u8>> {
+fn read_points(a: &Array, sel: &[Vec<usize>], cancel: Option<&crate::cancel::Cancellation>) -> Result<Vec<u8>> {
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     let nd = a.shape.len();
     if sel.len() != nd || sel.iter().zip(&a.shape).any(|(s, &len)| s.iter().any(|&i| i >= len)) {
         return Err(bad("a selection outside the array"));
@@ -1714,6 +1749,9 @@ fn read_points(a: &Array, sel: &[Vec<usize>]) -> Result<Vec<u8>> {
     let total: usize = counts.iter().product();
     let (at_once, inner_at_once, waiting) = read_plan(a, total, request_budget(a));
     each(waiting, total, at_once, |i| {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let k = unravel(i, &counts);
         let members: Vec<&[(usize, usize)]> = (0..nd).map(|d| groups[d][k[d]].1.as_slice()).collect();
         let idx: Vec<usize> = (0..nd).map(|d| groups[d][k[d]].0).collect();
@@ -1752,8 +1790,11 @@ fn read_points(a: &Array, sel: &[Vec<usize>]) -> Result<Vec<u8>> {
                 }
             }
         };
-        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, &wanted, &put)
+        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, cancel, &wanted, &put)
     })?;
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     out.into_inner().map_err(|_| bad("a chunk decoder panicked"))
 }
 
@@ -1764,7 +1805,7 @@ fn read_all_f64(a: &Array) -> Option<Vec<f64>> {
 
 /// [`read_all_f64`], with chunks past GDAL's size rule allowed or not as `allow_big` says.
 fn read_all_f64_with_chunk_policy(a: &Array, allow_big: bool) -> Option<Vec<f64>> {
-    let bytes = read_region_with(a, &vec![0; a.shape.len()], &a.shape, request_budget(a), allow_big).ok()?;
+    let bytes = read_region_with(a, &vec![0; a.shape.len()], &a.shape, request_budget(a), allow_big, None).ok()?;
     let size = a.data_type.size_bytes();
     let n = bytes.len() / size;
     // As the region was: refused past the memory the process can use, allocated fallibly.
@@ -1791,7 +1832,9 @@ fn subdatasets(group: &Node) -> Vec<(String, String)> {
         let mut names = node.children();
         // No more children looked at than subdatasets can still be listed.
         names.truncate(MAX_SUBDATASETS.saturating_sub(out.len()));
+        let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
         let kinds = crate::par::map_range(names.len(), |i| {
+            let Ok(_scope) = context.enter() else { return (None, false) };
             let child = node.join(&names[i]);
             match read_array_opt(&child) {
                 Ok(Some(a)) => (Some(a), false),
@@ -2012,7 +2055,10 @@ impl Level {
     /// Reads a window (in north-up rows) of some bands (numbered from 1), band after band. Bands
     /// whose chunks lie apart are read apart, so that the chunks between them are not read. A
     /// window the process cannot hold is refused before anything is read.
-    fn read(&self, w: crate::Window, bands: &[usize]) -> Result<RasterData> {
+    fn read_with_cancel(&self, w: crate::Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let size = self.array.data_type.size_bytes();
         let bytes = bands.len().checked_mul(w.width).and_then(|n| n.checked_mul(w.height)).and_then(|n| n.checked_mul(size));
         crate::dataset::fallible::check_usable(bytes, || {
@@ -2023,7 +2069,7 @@ impl Level {
         let allow_big = big_chunks_allowed();
         // One budget for the whole read, shared by the groups read at once ([`split`]).
         let requests = request_budget(&self.array);
-        let Some(&last) = self.bds.last() else { return self.read_group(w, bands, requests, allow_big) };
+        let Some(&last) = self.bds.last() else { return self.read_group(w, bands, requests, allow_big, cancel) };
         let step = self.array.chunks[last].max(1);
         let mut unique: Vec<usize> = bands.to_vec();
         unique.sort_unstable();
@@ -2046,11 +2092,16 @@ impl Level {
             }
         }
         if groups.len() == 1 && groups[0] == bands {
-            return self.read_group(w, bands, requests, allow_big);
+            return self.read_group(w, bands, requests, allow_big, cancel);
         }
         // From a remote store, the groups share the read's requests in flight ([`split`]); else in
         // parallel unless their chunks are decoded a few at a time ([`decoding_at_once`]).
-        let read_with = |i: usize, requests: usize| Ok((groups[i].clone(), self.read_group(w, &groups[i], requests, allow_big)?));
+        let read_with = |i: usize, requests: usize| {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
+            Ok((groups[i].clone(), self.read_group(w, &groups[i], requests, allow_big, cancel)?))
+        };
         let parts = if waits(&self.array) {
             let (at_once, each) = split(requests, groups.len());
             crate::par::map_waiting(groups.len(), at_once, |i| read_with(i, each))?
@@ -2085,7 +2136,14 @@ impl Level {
     /// Reads a window of some bands, those between the first and the last (in band order) read
     /// together, with at most `requests` in flight from a remote store and chunks past GDAL's size
     /// rule allowed or not as `allow_big` says.
-    fn read_group(&self, w: crate::Window, bands: &[usize], requests: usize, allow_big: bool) -> Result<RasterData> {
+    fn read_group(
+        &self,
+        w: crate::Window,
+        bands: &[usize],
+        requests: usize,
+        allow_big: bool,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
         let a = &self.array;
         let nd = a.shape.len();
         let (_, rows) = self.size();
@@ -2103,7 +2161,7 @@ impl Level {
             start[d] = lo;
             shape[d] = hi - lo + 1;
         }
-        let bytes = read_region_with(a, &start, &shape, requests, allow_big)?;
+        let bytes = read_region_with(a, &start, &shape, requests, allow_big, cancel)?;
         // Rearranged band-major, north-up, from the region's little-endian elements.
         let size = a.data_type.size_bytes();
         let strides: Vec<usize> = (0..nd).map(|d| shape[d + 1..].iter().product()).collect();
@@ -2159,7 +2217,16 @@ impl Level {
     /// ([`read_points`]), no buffer beside the output larger than a chunk. A decimated read of an
     /// array of billions of columns reads the few chunks it samples, and one of a 1 GiB chunk holds
     /// that chunk once, not the window spanning the pixels.
-    fn read_sampled(&self, cols: &[usize], rows: &[usize], bands: &[usize]) -> Result<RasterData> {
+    fn read_sampled_with_cancel(
+        &self,
+        cols: &[usize],
+        rows: &[usize],
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let a = &self.array;
         let nd = a.shape.len();
         let (width, height) = self.size();
@@ -2188,7 +2255,7 @@ impl Level {
                 None => rows.iter().map(|&r| if self.south_up { height - 1 - r } else { r }).collect(),
             })
             .collect();
-        let values = read_points(a, &sel)?;
+        let values = read_points(a, &sel, cancel)?;
         // In C order over the selection.
         let strides: Vec<usize> = (0..nd).map(|d| sel[d + 1..].iter().map(Vec::len).product()).collect();
         let (xs, ys) = (strides[self.xd], strides[self.yd]);
@@ -2237,17 +2304,48 @@ impl crate::cog::WindowSource for ZarrSource {
     }
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_with_cancel(level, window, bands, None)
+    }
+
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
         let l = self.levels.get(level).ok_or_else(|| bad(format!("no overview {}", level.saturating_sub(1))))?;
         let (w, h) = l.size();
         if !window.fits(w, h) {
             return Err(bad(format!("window outside the {w}x{h} level")));
         }
-        l.read(window, bands)
+        l.read_with_cancel(window, bands, cancel)
+    }
+
+    fn read_for_resampling_with_cancel(
+        &mut self,
+        level: usize,
+        window: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        self.read_with_cancel(level, window, bands, cancel)
     }
 
     fn read_sampled(&mut self, level: usize, cols: &[usize], rows: &[usize], bands: &[usize]) -> Result<Option<RasterData>> {
+        self.read_sampled_with_cancel(level, cols, rows, bands, None)
+    }
+
+    fn read_sampled_with_cancel(
+        &mut self,
+        level: usize,
+        cols: &[usize],
+        rows: &[usize],
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<Option<RasterData>> {
         let l = self.levels.get(level).ok_or_else(|| bad(format!("no overview {}", level.saturating_sub(1))))?;
-        l.read_sampled(cols, rows, bands).map(Some)
+        l.read_sampled_with_cancel(cols, rows, bands, cancel).map(Some)
     }
 }
 
@@ -2356,6 +2454,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         // GDAL's Zarr v3 writer keeps the CRS in a sidecar inside the store.
         crs = g.get("pam.aux.xml", Range::Whole).ok().flatten().and_then(|b| common::parse_pam(&String::from_utf8_lossy(&b)).crs);
     }
+    let has_gt = gt.is_some();
     let south_up = gt.is_some_and(|g| g[5] > 0.0);
     let gt = gt.unwrap_or(common::NO_GEOTRANSFORM);
     if gt[2] != 0.0 || gt[4] != 0.0 {
@@ -2376,6 +2475,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         data: RasterData::new_filled(array.data_type, 0, 0.0),
     };
     let mut header = RasterDataset::with_driver(raster, RasterDriver::Zarr, array.fill.is_some());
+    header.geotransform_present = Some(has_gt);
     header.band_metadata = (0..bands)
         .map(|i| {
             let colors = &array.attrs["COLOR_INTERPRETATION"];
@@ -2444,10 +2544,10 @@ fn band_dim_metadata(array: &Array, bds: &[usize], coord: impl Fn(usize) -> Opti
     // Each dimension's coordinates at once, retaining its own shape check even when names
     // repeat. Scope only the blocking metadata lookup; decoding can yield to unrelated pool
     // work, so its chunk policy is passed explicitly instead of holding thread-local options.
-    let options = crate::config::ThreadOptions::capture();
+    let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
     let allow_big = big_chunks_allowed();
     let (values, units): (Vec<Option<Vec<f64>>>, Vec<Option<String>>) = crate::par::map_range(bds.len(), |k| {
-        let a = crate::config::with_thread_options(options.clone(), || coord(bds[k]).filter(|a| a.shape == [array.shape[bds[k]]]));
+        let a = context.enter().ok().and_then(|_scope| coord(bds[k]).filter(|a| a.shape == [array.shape[bds[k]]]));
         (
             a.as_ref().and_then(|a| read_all_f64_with_chunk_policy(a, allow_big)),
             a.and_then(|a| a.attrs["units"].as_str().map(str::to_string)),
@@ -2525,7 +2625,7 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
         crate::vfs::Location::S3 { key, .. } => {
             key.split('/').any(|s| s.to_ascii_lowercase().ends_with(".zarr")).then(|| (t.to_string(), None))
         }
-        crate::vfs::Location::Zip { .. } => None,
+        crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. } => None,
     }
 }
 
@@ -4476,5 +4576,44 @@ mod tests {
             assert_eq!(vals[2], 11.0);
             assert_eq!(vals[8], 21.0);
         }
+    }
+
+    #[test]
+    fn zarr_read_sampled_respects_cancellation() {
+        use crate::cancel::{CancelToken, Cancellation};
+        let dir = tempfile::tempdir().unwrap();
+        let zarr_path = dir.path().join("chunked.zarr");
+        let cfg = crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::new(
+            crate::raster::Raster::from_data_native(cfg, RasterData::U8((0..64 * 64).map(|i| (i % 251) as u8).collect())).unwrap(),
+            false,
+        );
+        let mut opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
+        opts.creation_options.push(("FORMAT".into(), "ZARR_V3".into()));
+        opts.creation_options.push(("BLOCKSIZE".into(), "16".into()));
+        crate::write_raster_dataset(&ds, zarr_path.to_str().unwrap(), &opts).unwrap();
+
+        let mut lazy = crate::LazyRaster::open(zarr_path.to_str().unwrap()).unwrap();
+        let token = CancelToken::new();
+        token.cancel();
+        let cancel = Cancellation::from_token(token);
+
+        let cols = [0, 16, 32, 48];
+        let rows = [0, 16, 32, 48];
+        let err = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), Some(&cancel));
+        assert!(matches!(err, Err(Error::Cancelled)), "expected Cancelled from read_sampled_with_cancel, got: {err:?}");
+
+        let resampled_err = lazy.read_resampled_with_cancel(
+            &crate::ResampledReadOptions { size: (8, 8), resampling: crate::ops::Resampling::Nearest, ..Default::default() },
+            Some(&cancel),
+        );
+        assert!(
+            matches!(resampled_err, Err(Error::Cancelled)),
+            "expected Cancelled from read_resampled_with_cancel, got: {resampled_err:?}"
+        );
+
+        // Uncancelled sampled read still succeeds and preserves sparse chunk selection.
+        let ok = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), None).unwrap();
+        assert!(ok.is_some());
     }
 }

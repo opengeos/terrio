@@ -629,7 +629,7 @@ struct VectorOpenOptions {
 /// (its extension tells the format when the content does not); `options` takes `layers` (names)
 /// `skipFeatures` and `maxFeatures` (a range per selected layer), and `openOptions`,
 /// the driver's open options by their GDAL names: the CSV and XLSX options, the
-/// tile archive options, the GML options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`,
+/// Shapefile options (`ENCODING`, `ORGANIZE_POLYGONS`), the tile archive options, the GML options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`,
 /// `GML_FIELDTYPES`; `XSD` needs a file system or the `remote` feature, which this build lacks)
 /// and those of the HECRAS driver for HEC-RAS geometry and plan HDF files
 /// (`CELL_SUMMARIES`, `TIME_STEP`, ...). A list option takes a comma-separated string or an
@@ -1059,7 +1059,8 @@ impl Dataset {
     /// `overviewData` (GeoTIFF/COG overviews written as they are, from the largest:
     /// `[{ width, height, data }]`, `data` a typed array of the raster's type with every band,
     /// each level smaller than the one before; as GDAL's COG driver writes a source's existing
-    /// overviews), and `metadata` (GeoTIFF/COG dataset items set over the raster's own). Zarr
+    /// overviews; a COG written from a GeoTIFF with overviews copies them as it does, unless
+    /// `creationOptions` has `OVERVIEWS=IGNORE_EXISTING` or `NONE`), and `metadata` (GeoTIFF/COG dataset items set over the raster's own). Zarr
     /// stores come back as a zip archive of their files. Shapefile output requires
     /// `roads.shp.zip` (MIME `application/zip`); `.shp` alone is refused. The ZIP holds
     /// `.shp`, `.shx`, `.dbf`, `.cpg` and, when a CRS is present, `.prj`.
@@ -1114,6 +1115,8 @@ impl Dataset {
                     }
                     (None, None) => Window::full(r.width(), r.height()),
                 };
+                // The whole raster as it is, which a COG gives the overviews the source has.
+                let whole = o.srcwin.is_none() && o.overview.is_none() && o.bands.is_none() && t_srs.is_none();
                 let opts = WindowOptions { bands: o.bands.unwrap_or_default(), overview: o.overview };
                 if t_srs.is_some() && r.has_mask() {
                     return Err(JsError::new("reprojected toBytes does not preserve dataset masks; use an explicit alpha band"));
@@ -1136,11 +1139,11 @@ impl Dataset {
                 let mut creation_options: Vec<(String, String)> = creation_option_pairs(o.creation_options)?;
                 creation_options.extend(o.minzoom.map(|z| ("MINZOOM".to_string(), z.to_string())));
                 creation_options.extend(o.maxzoom.map(|z| ("MAXZOOM".to_string(), z.to_string())));
-                let options = RasterWriteOptions {
+                let mut options = RasterWriteOptions {
                     driver,
                     compression: o.compress,
                     tile_size: o.tile_size,
-                    mask,
+                    mask: None,
                     creation_options,
                     overviews: o.overviews,
                     overview_resampling: o.overview_resampling,
@@ -1148,6 +1151,13 @@ impl Dataset {
                     metadata: o.metadata.unwrap_or_default().into_iter().collect(),
                     ..Default::default()
                 };
+                // A COG written from a GeoTIFF with overviews copies them, as GDAL's COG driver does.
+                // Check before attaching the source's own mask so `copy_decision` does not mistake
+                // it for a caller-supplied destination mask (which would decline even `OVERVIEW_COUNT=0`).
+                if whole && options.overviews.is_empty() && options.overview_data.is_empty() {
+                    options = r.with_copied_overviews(filename, &options).map_err(js_err)?;
+                }
+                options.mask = mask;
                 terrio::memory::write_raster_bytes(&ds, filename, &options).map_err(js_err)
             }
             Inner::Vector(layers, _) => {

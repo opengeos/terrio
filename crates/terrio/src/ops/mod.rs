@@ -367,6 +367,48 @@ pub(crate) fn convert_value(v: f64, dt: DataType) -> f64 {
     }
 }
 
+/// Above or at 2^52 every IEEE-754 `f64` is already an integer.
+pub(crate) const TWO_52: f64 = 4_503_599_627_370_496.0;
+
+/// `x.floor() as i64` for finite `x` within `i64` range, avoiding an out-of-line libm `floor`
+/// call on baseline x86-64 builds.
+#[inline]
+pub(crate) fn floor_to_i64(x: f64) -> i64 {
+    let t = x as i64;
+    if (t as f64) > x { t - 1 } else { t }
+}
+
+/// `x.floor()` via [`floor_to_i64`]. Exact for every finite `x` and preserves NaN/infinities.
+#[inline]
+fn fast_floor(x: f64) -> f64 {
+    if x.is_nan() || x.abs() >= TWO_52 {
+        return x;
+    }
+    floor_to_i64(x) as f64
+}
+
+/// Rounds `v` half-up and clamps to `[0, hi]` (with NaN → 0), returning the integer directly for
+/// `U8`, `U16`, and `U32` (`hi < 2^32`).
+#[inline]
+pub(crate) fn warp_round_unsigned(v: f64, hi: f64) -> i64 {
+    if v >= 0.0 { if v >= hi { hi as i64 } else { (v + 0.5) as i64 } } else { 0 }
+}
+
+/// Rounds `v` half-up and clamps to `[lo, hi]` (with NaN → 0), returning the integer directly for
+/// `I8`, `I16`, and `I32`.
+#[inline]
+pub(crate) fn warp_round_signed(v: f64, lo: f64, hi: f64) -> i64 {
+    if v.is_nan() {
+        0
+    } else if v <= lo {
+        lo as i64
+    } else if v >= hi {
+        hi as i64
+    } else {
+        floor_to_i64(v + 0.5)
+    }
+}
+
 /// Converts a value as GDAL's warp kernel does: integers are rounded half up (`floor(v + 0.5)`) and
 /// clamped.
 #[inline]
@@ -374,7 +416,19 @@ pub(crate) fn warp_round(v: f64, dt: DataType) -> f64 {
     match dt {
         DataType::F64 => v,
         DataType::F32 => v as f32 as f64,
-        _ => {
+        DataType::U8 | DataType::U16 | DataType::U32 => {
+            let hi = match dt {
+                DataType::U8 => 255.0,
+                DataType::U16 => 65535.0,
+                _ => 4294967295.0,
+            };
+            warp_round_unsigned(v, hi) as f64
+        }
+        DataType::I8 | DataType::I16 | DataType::I32 => {
+            let (lo, hi) = type_range(dt);
+            warp_round_signed(v, lo, hi) as f64
+        }
+        DataType::U64 | DataType::I64 => {
             if v.is_nan() {
                 return 0.0;
             }
@@ -384,7 +438,7 @@ pub(crate) fn warp_round(v: f64, dt: DataType) -> f64 {
             } else if v > hi {
                 hi
             } else {
-                (v + 0.5).floor()
+                fast_floor(v + 0.5)
             }
         }
     }
@@ -796,6 +850,86 @@ mod tests {
         assert_eq!(convert_value(-1.0, DataType::U8), 0.0);
         assert_eq!(convert_value(f64::NAN, DataType::I32), 0.0);
         assert_eq!(warp_round(-2.5, DataType::I16), -2.0);
+    }
+
+    #[test]
+    fn warp_round_matches_floor_half_up_across_all_types() {
+        let reference = |v: f64, dt: DataType| match dt {
+            DataType::F64 => v,
+            DataType::F32 => v as f32 as f64,
+            _ => {
+                if v.is_nan() {
+                    return 0.0;
+                }
+                let (lo, hi) = type_range(dt);
+                if v < lo {
+                    lo
+                } else if v > hi {
+                    hi
+                } else {
+                    (v + 0.5).floor()
+                }
+            }
+        };
+        let two_52 = (1u64 << 52) as f64;
+        let all_types = [
+            DataType::U8,
+            DataType::I8,
+            DataType::U16,
+            DataType::I16,
+            DataType::U32,
+            DataType::I32,
+            DataType::U64,
+            DataType::I64,
+            DataType::F32,
+            DataType::F64,
+        ];
+        for dt in all_types {
+            let (lo, hi) = type_range(dt);
+            let mut values = vec![
+                f64::NAN,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                -0.0,
+                0.0,
+                -2.6,
+                -2.5,
+                -2.4,
+                -1.5,
+                -0.500001,
+                -0.5,
+                -0.499999,
+                f64::from_bits(0.5f64.to_bits() - 1),
+                0.5,
+                f64::from_bits(0.5f64.to_bits() + 1),
+                1.5,
+                2.5,
+                two_52 - 1.5,
+                two_52 - 1.0,
+                two_52 - 0.5,
+                two_52,
+                two_52 + 1.0,
+                -(two_52 - 1.5),
+                -(two_52 - 1.0),
+                -two_52,
+                -two_52 - 1.0,
+            ];
+            if lo.is_finite() {
+                values.extend([lo - 1.0, lo, lo + 0.4, lo + 0.5, lo + 0.6]);
+            }
+            if hi.is_finite() {
+                values.extend([hi - 1.0, hi - 0.6, hi - 0.5, hi - 0.4, hi, hi + 1.0]);
+            }
+            for v in values {
+                let got = warp_round(v, dt);
+                let want = reference(v, dt);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "{dt:?} {v}: got {got}, want NaN");
+                } else {
+                    assert_eq!(got.to_bits(), want.to_bits(), "{dt:?} {v}: got {got}, want {want}");
+                }
+            }
+        }
     }
 
     #[test]

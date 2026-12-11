@@ -763,6 +763,7 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
             }
         }
     }
+    let has_gt = gt.is_some();
     let mut raster =
         common::make_raster(cols, rows, raster_bands, data, gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default(), nodata)?;
     if south_up {
@@ -783,6 +784,7 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
         }
     }
     let mut out = RasterDataset::with_driver(raster, RasterDriver::NetCDF, nodata.is_some());
+    out.geotransform_present = Some(has_gt);
     out.complex = complex.is_some();
     // The arrays' CRS: the geographic CRS of the raster's (WGS 84 without one), as GDAL.
     let geographic = out.crs().geographic_wkt();

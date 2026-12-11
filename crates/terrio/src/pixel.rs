@@ -5,6 +5,8 @@
 pub(crate) trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
     /// The size of a sample in bytes.
     const SIZE: usize;
+    /// Whether every value of this type is finite (integers, not floats).
+    const ALWAYS_FINITE: bool;
     /// The sample as `f64` (`as` conversion).
     fn to_f64(self) -> f64;
     /// A value as this type: integers rounded half away from zero and saturated (NaN becomes 0),
@@ -12,12 +14,16 @@ pub(crate) trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
     fn from_f64(v: f64) -> Self;
     /// Writes the sample's little-endian bytes into `out` (`SIZE` bytes).
     fn put_le(self, out: &mut [u8]);
+    /// Whether two samples have identical bit patterns (distinguishing `+0.0` from `-0.0`, and
+    /// matching equal NaN payloads).
+    fn same_bits(self, other: Self) -> bool;
 }
 
 macro_rules! int_pixel {
     ($($t:ty),*) => {$(
         impl Pixel for $t {
             const SIZE: usize = std::mem::size_of::<$t>();
+            const ALWAYS_FINITE: bool = true;
             #[inline]
             fn to_f64(self) -> f64 {
                 self as f64
@@ -30,6 +36,10 @@ macro_rules! int_pixel {
             fn put_le(self, out: &mut [u8]) {
                 out.copy_from_slice(&self.to_le_bytes());
             }
+            #[inline]
+            fn same_bits(self, other: Self) -> bool {
+                self == other
+            }
         }
     )*};
 }
@@ -37,6 +47,7 @@ int_pixel!(u8, i8, u16, i16, u32, i32, u64, i64);
 
 impl Pixel for f32 {
     const SIZE: usize = 4;
+    const ALWAYS_FINITE: bool = false;
     #[inline]
     fn to_f64(self) -> f64 {
         self as f64
@@ -49,10 +60,15 @@ impl Pixel for f32 {
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
     }
+    #[inline]
+    fn same_bits(self, other: Self) -> bool {
+        self.to_bits() == other.to_bits()
+    }
 }
 
 impl Pixel for f64 {
     const SIZE: usize = 8;
+    const ALWAYS_FINITE: bool = false;
     #[inline]
     fn to_f64(self) -> f64 {
         self
@@ -64,6 +80,10 @@ impl Pixel for f64 {
     #[inline]
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
+    }
+    #[inline]
+    fn same_bits(self, other: Self) -> bool {
+        self.to_bits() == other.to_bits()
     }
 }
 

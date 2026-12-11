@@ -229,6 +229,25 @@ test("supplied COG overviews are written as they are, with metadata items", () =
   assert.deepEqual(again.overviews, sizes);
 });
 
+test("a COG written from a GeoTIFF with overviews copies them, as GDAL's COG driver does", () => {
+  const base = terrio.rasterFromArray(Float32Array.from({ length: 70 * 50 }, (_, i) => (i * 7) % 97), 70, 50,
+    [500000, 10, 0, 4100000, 0, -10], "EPSG:32610");
+  // Factors 3 and 9 are not the halvings a COG computes.
+  const source = terrio.open(base.toBytes("g.tif", { overviews: [3, 9], overviewResampling: "average", tileSize: 16 }), "g.tif");
+  assert.deepEqual(source.overviews, [[24, 17], [8, 6]]);
+  const copied = terrio.open(source.toBytes("c.tif", { format: "COG", compress: "DEFLATE", tileSize: 16 }), "c.tif");
+  assert.deepEqual(copied.overviews, source.overviews);
+  for (const i of [0, 1]) assert.deepEqual([...copied.readBand(1, undefined, i)], [...source.readBand(1, undefined, i)]);
+  const computed = source.toBytes("c.tif", { format: "COG", tileSize: 16, creationOptions: { OVERVIEWS: "IGNORE_EXISTING" } });
+  assert.deepEqual(terrio.open(computed, "c.tif").overviews, [[35, 25], [17, 12], [8, 6]]);
+  assert.throws(() => source.toBytes("c.tif", { format: "COG", creationOptions: { OVERVIEWS: "SOMETIMES" } }), /OVERVIEWS/);
+  // A masked source's own mask is not mistaken for a caller-supplied mask option, so
+  // FORCE_USE_EXISTING with OVERVIEW_COUNT=0 succeeds and writes no overviews.
+  const masked = terrio.open(readFileSync(new URL("../../crates/terrio/tests/data/cog_copy/mask_after_overviews.tif", import.meta.url)), "m.tif");
+  const zeroOvr = terrio.open(masked.toBytes("c.tif", { format: "COG", creationOptions: { OVERVIEWS: "FORCE_USE_EXISTING", OVERVIEW_COUNT: "0" } }), "c.tif");
+  assert.deepEqual(zeroOvr.overviews, []);
+});
+
 test("whole-raster toBytes keeps source items before explicit overrides and domain filtering", () => {
   const base = terrio.rasterFromArray(new Float32Array(70 * 50), 70, 50, [0, 1, 0, 50, 0, -1], "EPSG:4326");
   const source = terrio.open(base.toBytes("seed.tif", { metadata: { A: "1", B: "old" } }), "seed.tif");
@@ -2278,6 +2297,69 @@ test("resampled reads from overviews, local and remote", async () => {
     const full = await terrio.openUrl(server.url + "dem.tif", { blockSize: 16384 });
     await full.readResampled({ size: [150, 120], resampling: "average", overview: "NONE" });
     assert.ok(reduced * 4 < full.stats().bytes, `${reduced} bytes from the overview, ${full.stats().bytes} from full resolution`);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("a remote GeoTIFF opens in one request of its first block", async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "terrio-open-"));
+  const data = Uint16Array.from({ length: 1024 * 768 }, (_, i) => i % 4093);
+  const dem = terrio.rasterFromArray(data, 1024, 768, [500000, 10, 0, 4100000, 0, -10], "EPSG:32610");
+  writeFileSync(join(dir, "dem.tif"), dem.toBytes("dem.tif", { format: "COG", compress: "DEFLATE", tileSize: 128 }));
+  const server = await serve(dir);
+  try {
+    const dataset = await terrio.openUrl(server.url + "dem.tif", { blockSize: 16384 });
+    // Its headers are in the first block: the open is that one range request, and the size and
+    // overviews come with it.
+    assert.deepEqual(dataset.stats(), { requests: 1, bytes: 16384 });
+    assert.deepEqual([dataset.width, dataset.height, dataset.count, dataset.dtype], [1024, 768, 1, "uint16"]);
+    assert.ok(dataset.overviews.length > 0);
+    // The CRS, from the remote dataset and from a read's dataset.
+    const window = [100, 200, 64, 32];
+    const read = await dataset.read({ window });
+    assert.equal(dataset.crs, "EPSG:32610");
+    assert.equal(read.crs, "EPSG:32610");
+    assert.deepEqual([...await dataset.readBand(1, window)], [...read.readBand(1)]);
+    assert.deepEqual([...read.readBand(1)], [...dem.readBand(1, window)]);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+// Opening a GeoTIFF reads its CRS from the EPSG table. The table is in chunks that compress on their
+// own, and the open decompresses a few of them, not the table (7.7 MB, indexed): the process's peak
+// resident size rises by about 1 MB over the open, by 14 to 21 MB when the whole table is read.
+test("opening a remote GeoTIFF reads its CRS from a few chunks of the EPSG table", { skip: process.env.TERRIO_JS_LOAD && "runs the module itself" }, async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { execFile } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const dir = mkdtempSync(join(tmpdir(), "terrio-chunks-"));
+  const raster = terrio.rasterFromArray(Uint8Array.from({ length: 256 * 256 }, (_, i) => i % 251), 256, 256, [500000, 10, 0, 4100000, 0, -10], "EPSG:32633");
+  writeFileSync(join(dir, "c.tif"), raster.toBytes("c.tif", { format: "COG", compress: "DEFLATE" }));
+  const server = await serve(dir);
+  const script = `
+    import { createRequire } from "node:module";
+    const [pkg, url] = process.argv.slice(1);
+    const terrio = createRequire(import.meta.url)(pkg);
+    const before = process.resourceUsage().maxRSS;
+    const remote = await terrio.openUrl(url);
+    const after = process.resourceUsage().maxRSS;
+    console.log(JSON.stringify({ crs: remote.crs, growth: (after - before) / 1024 }));
+  `;
+  try {
+    const pkg = fileURLToPath(new URL(process.env.TERRIO_JS_PKG ?? "../pkg-node/terrio.js", import.meta.url));
+    const { stdout } = await new Promise((resolve, reject) =>
+      execFile(process.execPath, ["--input-type=module", "-e", script, pkg, server.url + "c.tif"], (e, stdout, stderr) =>
+        e ? reject(new Error(`${e.message}\n${stderr}`)) : resolve({ stdout })));
+    const { crs, growth } = JSON.parse(stdout);
+    assert.equal(crs, "EPSG:32633");
+    assert.ok(growth < 8, `opening grew the process by ${growth.toFixed(1)} MB`);
   } finally {
     server.close();
     rmSync(dir, { recursive: true });

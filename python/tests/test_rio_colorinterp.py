@@ -266,6 +266,8 @@ def _case(driver, extension, count, dtype="uint8", **options):
         _case("JP2", "jp2", 4),
         _case("JP2", "jp2", 5),
         _case("JP2", "jp2", 4, alpha="yes"),
+        _case("JPEG", "jpg", 1),
+        _case("JPEG", "jpg", 3, photometric="minisblack"),
         _case("PNG", "png", 2),
         _case("PNG", "png", 3, photometric="minisblack"),
         _case("PNG", "png", 4),
@@ -300,3 +302,55 @@ def test_zarr_bands_read_back_the_color_interpretation_they_were_given(tmp_path,
     path = tmp_path / "a.zarr"
     _write(path, "Zarr", colorinterp)
     assert _read_back(path) == colorinterp
+
+
+def test_jpeg_color_interpretation_and_copies(tmp_path):
+    """Three-band JPEGs read back red, green and blue across lazy, eager and rio readers and keep
+    those roles when copied to GeoTIFF or COG (including JPEG-compressed COG); one-band JPEGs stay
+    gray."""
+    import terrio
+
+    rgb_path = tmp_path / "rgb.jpg"
+    assert _write(rgb_path, "JPEG", count=3, exact=False) == (R, G, B)
+    assert _read_back(rgb_path) == (R, G, B)
+    assert [m["color_interp"] for m in terrio.open(str(rgb_path)).band_metadata] == [
+        "Red",
+        "Green",
+        "Blue",
+    ]
+    assert [m["color_interp"] for m in terrio.open_raster(str(rgb_path)).band_metadata] == [
+        "Red",
+        "Green",
+        "Blue",
+    ]
+
+    for name, options in (
+        ("copy.tif", {"driver": "GTiff"}),
+        ("copy-cog.tif", {"driver": "COG"}),
+        ("copy-cog-jpeg.tif", {"driver": "COG", "compress": "JPEG"}),
+    ):
+        out = tmp_path / name
+        rio_shutil.copy(rgb_path, out, **options)
+        assert _read_back(out) == (R, G, B), name
+
+    for name, kwargs in (
+        ("convert.tif", {"format": "GTiff"}),
+        ("convert-cog.tif", {"format": "COG"}),
+        ("convert-cog-jpeg.tif", {"format": "COG", "compress": "JPEG"}),
+    ):
+        out = tmp_path / name
+        terrio.convert(str(rgb_path), str(out), **kwargs)
+        assert _read_back(out) == (R, G, B), name
+
+    gray_path = tmp_path / "gray.jpg"
+    assert _write(gray_path, "JPEG", count=1, exact=False) == (GRAY,)
+    assert _read_back(gray_path) == (GRAY,)
+    assert [m["color_interp"] for m in terrio.open(str(gray_path)).band_metadata] == ["Gray"]
+    assert [m["color_interp"] for m in terrio.open_raster(str(gray_path)).band_metadata] == ["Gray"]
+    for name, options in (
+        ("gray-copy.tif", {"driver": "GTiff"}),
+        ("gray-cog.tif", {"driver": "COG"}),
+    ):
+        out = tmp_path / name
+        rio_shutil.copy(gray_path, out, **options)
+        assert _read_back(out) == (GRAY,), name

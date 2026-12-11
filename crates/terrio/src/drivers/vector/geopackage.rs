@@ -64,86 +64,8 @@ pub(super) fn gpkg_geometry(g: &Geometry, srs_id: i32) -> Vec<u8> {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
-    write_iso_wkb(&mut out, g);
+    super::wkb::write_iso_wkb(&mut out, g);
     out
-}
-
-// ISO WKB dimensional offsets are 1000 (Z), 2000 (M), and 3000 (ZM).
-// Encode measures here because wbvector's encoder currently writes only XY/Z.
-fn write_iso_wkb(out: &mut Vec<u8>, geometry: &Geometry) {
-    fn count(out: &mut Vec<u8>, n: usize) {
-        out.extend_from_slice(&(n as u32).to_le_bytes());
-    }
-    fn header(out: &mut Vec<u8>, kind: u32, z: bool, m: bool) {
-        out.push(1);
-        out.extend_from_slice(&(kind + 1000 * u32::from(z) + 2000 * u32::from(m)).to_le_bytes());
-    }
-    fn coord(out: &mut Vec<u8>, c: &wbvector::Coord, z: bool, m: bool) {
-        for v in [Some(c.x), Some(c.y), z.then_some(c.z.unwrap_or(0.0)), m.then_some(c.m.unwrap_or(0.0))].into_iter().flatten() {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    fn line(out: &mut Vec<u8>, cs: &[wbvector::Coord], z: bool, m: bool) {
-        count(out, cs.len());
-        for c in cs {
-            coord(out, c, z, m);
-        }
-    }
-    fn ring(out: &mut Vec<u8>, r: &wbvector::Ring, z: bool, m: bool) {
-        let close = crate::vector::ring_needs_closing(&r.0);
-        count(out, r.0.len() + usize::from(close));
-        for c in &r.0 {
-            coord(out, c, z, m);
-        }
-        if close {
-            coord(out, &r.0[0], z, m);
-        }
-    }
-    fn polygon(out: &mut Vec<u8>, shell: &wbvector::Ring, holes: &[wbvector::Ring], z: bool, m: bool) {
-        if shell.0.is_empty() && holes.iter().all(|r| r.0.is_empty()) {
-            count(out, 0);
-            return;
-        }
-        count(out, 1 + holes.len());
-        ring(out, shell, z, m);
-        for hole in holes {
-            ring(out, hole, z, m);
-        }
-    }
-    let (z, m) = crate::vector::geometry_dims(geometry);
-    header(out, geometry.geom_type().wkb_type(), z, m);
-    match geometry {
-        Geometry::Point(c) => coord(out, c, z, m),
-        Geometry::LineString(cs) => line(out, cs, z, m),
-        Geometry::Polygon { exterior, interiors } => polygon(out, exterior, interiors, z, m),
-        Geometry::MultiPoint(cs) => {
-            count(out, cs.len());
-            for c in cs {
-                header(out, 1, z, m);
-                coord(out, c, z, m);
-            }
-        }
-        Geometry::MultiLineString(lines) => {
-            count(out, lines.len());
-            for cs in lines {
-                header(out, 2, z, m);
-                line(out, cs, z, m);
-            }
-        }
-        Geometry::MultiPolygon(parts) => {
-            count(out, parts.len());
-            for (shell, holes) in parts {
-                header(out, 3, z, m);
-                polygon(out, shell, holes, z, m);
-            }
-        }
-        Geometry::GeometryCollection(children) => {
-            count(out, children.len());
-            for child in children {
-                write_iso_wkb(out, child);
-            }
-        }
-    }
 }
 
 const UNDEFINED_WKT: &str =
@@ -839,6 +761,8 @@ impl Builder {
         let srs_id = if spatial { self.srs_id(&s, super::trusted_epsg(layer), super::output_wkt(layer)) } else { 0 };
         let type_name = declared.map_or("GEOMETRY".to_string(), |t| t.as_str().to_ascii_uppercase());
         let fields = layer.schema.fields();
+        // Column order: primary key is column 0, and for spatial tables `geom` is column 1.
+        // `stream::drop_geometry` relies on this layout when stripping a NULL geometry column.
         let mut col_names: Vec<String> = vec![self.fid_column.clone()];
         let mut kept = Vec::new();
         let mut json_columns = Vec::new();
@@ -1367,7 +1291,7 @@ mod tests {
             .collect();
         let geometry = Geometry::Polygon { exterior: wbvector::Ring(coords), interiors: vec![] };
         let mut bytes = Vec::new();
-        write_iso_wkb(&mut bytes, &geometry);
+        super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
         let last: Vec<_> = bytes[bytes.len() - 32..].as_chunks::<8>().0.iter().map(|v| f64::from_le_bytes(*v)).collect();
         assert_eq!(last, vec![0., 0., 1., 90.]);
@@ -1378,7 +1302,7 @@ mod tests {
         let coords = [(0., 0., 1.), (1., 1., 1.), (0., 0., 0.)].into_iter().map(|(x, y, z)| Coord::xyz(x, y, z)).collect();
         let geometry = Geometry::Polygon { exterior: wbvector::Ring(coords), interiors: vec![] };
         let mut bytes = Vec::new();
-        write_iso_wkb(&mut bytes, &geometry);
+        super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
         let last: Vec<_> = bytes[bytes.len() - 24..].as_chunks::<8>().0.iter().map(|v| f64::from_le_bytes(*v)).collect();
         assert_eq!(last, vec![0., 0., 1.]);
@@ -1389,7 +1313,7 @@ mod tests {
             .collect();
         let geometry = Geometry::Polygon { exterior: wbvector::Ring(zm_coords), interiors: vec![] };
         bytes.clear();
-        write_iso_wkb(&mut bytes, &geometry);
+        super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 5);
         let last: Vec<_> = bytes[bytes.len() - 32..].as_chunks::<8>().0.iter().map(|v| f64::from_le_bytes(*v)).collect();
         assert_eq!(last, vec![0., 0., 1., 10.]);

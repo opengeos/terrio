@@ -4,7 +4,7 @@ description = "Coordinate reference systems and transformations in WebAssembly, 
 publish = false
 # The npm package `terrio-crs` takes this version, which is terrio-crs's (crates/terrio-crs):
 # js/crs/build.mjs and js/tests/crs.test.mjs refuse a difference.
-version = "0.3.2"
+version = "0.3.3"
 edition.workspace = true
 # MIT for terrio-crs and for wbprojection, the fallback projection engine it links.
 license = "MIT"

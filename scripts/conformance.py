@@ -31,6 +31,8 @@ Suites:
     overviews         source overview selection and HTTP COG bytes vs gdalwarp -ovr
     supplied-overviews  COG overviews supplied as arrays vs GDAL's OVERVIEWS=FORCE_USE_EXISTING copy
                       (compare_supplied_overviews_with_gdal.py)
+    cog-copy-overviews  COG written from a GeoTIFF with overviews vs gdal_translate -of COG, which
+                      copies them (compare_cog_copy_overviews_with_gdal.py)
     warp-grid         aligned warp tiles and windows on real terrain
     sum-overviews     extensive sum estimates and exact NONE controls vs GDAL
     cog-area-matched  area-matched COG overviews read and validated by GDAL, beside GDAL's
@@ -724,6 +726,30 @@ def suite_supplied_overviews(ctx):
     return suite
 
 
+def suite_cog_copy_overviews(ctx):
+    """A COG written from a GeoTIFF with overviews against GDAL's COG driver, which copies them."""
+    suite = Suite("cog-copy-overviews", "COG copies of source overviews", "GDAL COG driver, OVERVIEWS=AUTO",
+                  "GeoTIFFs built by GDAL with overviews at gdaladdo's sizes (including factors 3 and 9, more levels than a COG "
+                  "computes, masks and an external .ovr), converted by GDAL and by terrio (convert and Raster.write): level "
+                  "sizes, every sample, masks, nodata, georeferencing, metadata and the recorded overview resampling exact, with "
+                  "OVERVIEW_COUNT and OVERVIEWS=FORCE_USE_EXISTING, IGNORE_EXISTING and NONE.")
+    missing = missing_modules("terrio", "numpy", "osgeo")
+    if missing:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_cog_copy_overviews_with_gdal.py"), "--json"])
+    try:
+        rows = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    for row in rows:
+        suite.cases.append(Case("COG copy", row["name"], IDENTICAL if row["status"] == "identical" else DIFFERS, row["detail"]))
+    if len(rows) < 15 or code and not any(case.status == DIFFERS for case in suite.cases):
+        suite.error = tail(err or out) or "incomplete COG overview-copy comparisons"
+    return suite
+
+
 def suite_shapefile_archives(ctx):
     """Filesystem-free Shapefile ZIPs cross-read with GDAL on real public geometry."""
     suite = Suite("shapefile-archives", "Shapefile ZIP archives", "GDAL/OGR",
@@ -1029,6 +1055,31 @@ def suite_shapefile_rings(ctx):
         suite.cases.append(Case("Shapefile rings", result["name"], result["status"], result["detail"]))
     if code and not any(case.status == DIFFERS for case in suite.cases):
         suite.error = tail(err or out) or f"exit {code}"
+    return suite
+
+
+def suite_shapefile_multipatch(ctx):
+    """Compare Shapefile MultiPatch (shape type 31) decoding against live GDAL/OGR (#1619)."""
+    suite = Suite(
+        "shapefile-multipatch",
+        "Shapefile MultiPatch records",
+        "GDAL/OGR",
+        "OGR-authored MultiPatch shapefiles (3D PolyhedralSurface with vertical wall hole and TIN "
+        "TriangleStrip) plus generated records covering all 6 ESRI part types and unknown part skipping: "
+        "exact 3D MultiPolygon rings and XYZ coordinates against GDAL/OGR ForceToMultiPolygon "
+        "(unordered polygon set for mixed ring + triangle records, where GDAL places TINs before rings).",
+    )
+    missing = missing_modules("terrio", "pytest", "osgeo")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, _ = run([sys.executable, "-c", "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code == 0 and version.strip():
+        suite.reference = f"GDAL {version.strip()} (ESRI Shapefile driver)"
+    complete, detail = _pytest_module_conformance(
+        ctx, "test_shapefile_multipatch.py", selection="gdal", expected_count=2
+    )
+    suite.cases.append(Case("Shapefile MultiPatch", "OGR-authored and part-type parity", IDENTICAL if complete else DIFFERS, detail))
     return suite
 
 
@@ -5190,6 +5241,7 @@ SUITES = OrderedDict(
         ("vsi", suite_vsi),
         ("vector-byte-packaging", suite_vector_byte_packaging),
         ("shapefile-rings", suite_shapefile_rings),
+        ("shapefile-multipatch", suite_shapefile_multipatch),
         ("shapefile-deleted", suite_shapefile_deleted),
         ("raster-roundtrip", suite_raster_roundtrip),
         ("complex-writes", suite_complex_writes),
@@ -5198,6 +5250,7 @@ SUITES = OrderedDict(
         ("webp-writer", suite_webp_writer),
         ("deflate", suite_deflate),
         ("supplied-overviews", suite_supplied_overviews),
+        ("cog-copy-overviews", suite_cog_copy_overviews),
         ("windows", suite_windows),
         ("ops", suite_ops),
         ("raster-masks", suite_raster_masks),

@@ -11,8 +11,9 @@
 //! The submodules hold the stages, each naming the libjpeg-turbo sources it derives from:
 //! [`markers`] (segments shared by every parser), [`eager`] (the whole-image sequential decoder),
 //! [`header`] (the lazy reader's header and scan index), [`source`], [`entropy`], [`idct`],
-//! [`color`] (upsampling and colour conversion), [`smooth`] (progressive block smoothing) and
-//! [`stream`] (the row-streaming decoder).
+//! [`color`] (upsampling and colour conversion), [`smooth`] (progressive block smoothing),
+//! [`stream`] (the row-streaming decoder), and [`encode`] / [`encode_simd`] (the baseline 8-bit
+//! SIMD encoder).
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
@@ -20,6 +21,8 @@ use std::sync::Arc;
 
 mod color;
 mod eager;
+pub(crate) mod encode;
+mod encode_simd;
 mod entropy;
 mod header;
 mod idct;
@@ -64,15 +67,18 @@ pub(crate) struct Image {
     pub data: Vec<u8>,
 }
 
-/// How the components of a three-component image are delivered.
+/// How the components of a multi-component image are delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Color {
     /// As coded (libjpeg's `JCS_UNKNOWN` output, as libtiff asks for RGB TIFFs).
     Raw,
     /// Converted from YCbCr to RGB.
     Rgb,
-    /// RGB, from YCbCr when the stream's markers and component identifiers say so, as libjpeg
-    /// decides (`jdapimin.c`: a JFIF marker, an Adobe marker's transform, identifiers 1, 2, 3).
+    /// Converted from Adobe YCCK to CMYK.
+    Cmyk,
+    /// RGB (from YCbCr) for 3-component streams or CMYK (from YCCK) for 4-component streams when
+    /// the stream's markers and component identifiers say so, as libjpeg decides (`jdapimin.c`:
+    /// a JFIF marker, an Adobe marker's transform, identifiers 1, 2, 3).
     Auto,
 }
 

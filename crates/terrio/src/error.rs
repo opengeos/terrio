@@ -56,7 +56,7 @@ pub enum Error {
     /// A dataset was found but its contents are not valid.
     #[error("{0}")]
     InvalidData(String),
-    /// The operation was cancelled by its progress callback.
+    /// The operation was cancelled by its progress callback, a cancel token, or a deadline.
     #[error("the operation was cancelled")]
     Cancelled,
 }

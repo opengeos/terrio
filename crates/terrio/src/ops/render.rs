@@ -209,15 +209,9 @@ impl Image {
     ///
     /// When encoding fails.
     pub fn to_png(&self) -> Result<Vec<u8>> {
-        let bad = |e: png::EncodingError| Error::InvalidData(format!("cannot encode the PNG: {e}"));
-        let mut out = Vec::new();
-        let mut encoder = png::Encoder::new(&mut out, self.width as u32, self.height as u32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(bad)?;
-        writer.write_image_data(&self.rgba).map_err(bad)?;
-        writer.finish().map_err(bad)?;
-        Ok(out)
+        crate::drivers::png::encode_png_bytes(self.width, self.height, png::ColorType::Rgba, png::BitDepth::Eight, &self.rgba, |e| {
+            Error::InvalidData(format!("cannot encode the PNG: {e}"))
+        })
     }
 }
 

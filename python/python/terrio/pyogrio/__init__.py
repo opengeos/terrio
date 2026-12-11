@@ -30,9 +30,11 @@ layers of a GPX file, the shapefiles of a directory or a zip archive...) is read
 time: `list_layers` lists them, `layer=` names one (in any case) or numbers it from 0, and
 without `layer` the first is read, with a warning naming the others.
 
-Not provided (they raise `NotImplementedError`): `where`, `sql`, `fids`, `encoding` (set the
-`SHAPE_ENCODING` option instead), dataset open options, writing any driver but GeoJSON, and
-`force_2d` and `mask` of `read_arrow` and `open_arrow` (`read_dataframe` takes both).
+Not provided (they raise `NotImplementedError`): `where`, `sql`, `fids`, dataset open options,
+writing any driver but GeoJSON, `encoding` on `write_dataframe`, `read_arrow` and `open_arrow`,
+and `force_2d` and `mask` of `read_arrow` and `open_arrow` (`read_dataframe` takes both, and
+`read_dataframe` and `read_info` accept `encoding` to override the declared Shapefile encoding,
+as does the `SHAPE_ENCODING` configuration option).
 
 GeoParquet files are read too. `read_arrow` and `open_arrow` hand out their Arrow record batches
 as pyogrio does through GDAL's Arrow stream (decoded in parallel, read by range requests from a
@@ -205,14 +207,18 @@ def read_dataframe(
     import pandas as pd  # type: ignore[import-untyped, import-not-found, unused-ignore]
     import shapely  # type: ignore[import-untyped, import-not-found, unused-ignore]
 
-    _unsupported(
-        encoding=encoding, where=where, fids=fids, sql=sql, sql_dialect=sql_dialect, **kwargs
-    )
+    _unsupported(where=where, fids=fids, sql=sql, sql_dialect=sql_dialect, **kwargs)
     if bbox is not None and mask is not None:
         raise ValueError("cannot set both 'bbox' and 'mask'")
     if hasattr(path_or_buffer, "__fspath__") and not hasattr(path_or_buffer, "read"):
         path_or_buffer = os.fspath(path_or_buffer)
-    if use_arrow and _is_geoparquet(path_or_buffer) and mask is None and not fid_as_index:
+    if (
+        use_arrow
+        and encoding is None
+        and _is_geoparquet(path_or_buffer)
+        and mask is None
+        and not fid_as_index
+    ):
         return _read_geoparquet_dataframe(
             path_or_buffer,
             layer=layer,
@@ -234,6 +240,7 @@ def read_dataframe(
             skip_features=0 if spatial else skip_features,
             max_features=None if spatial else max_features,
             return_fids=fid_as_index,
+            encoding=encoding,
         )
     if spatial:
         # GDAL filters before skipping and limiting: so does this.
@@ -570,9 +577,11 @@ def read_info(
     **kwargs,
 ):
     """A dataset's metadata, as pyogrio's `read_info` returns it (from a full read)."""
-    _unsupported(encoding=encoding, **kwargs)
+    _unsupported(**kwargs)
     with _scope():
-        meta, _, geometry, field_data = _read(path_or_buffer, layer=layer, read_geometry=True)
+        meta, _, geometry, field_data = _read(
+            path_or_buffer, layer=layer, read_geometry=True, encoding=encoding
+        )
     import shapely
 
     present = _present(geometry)

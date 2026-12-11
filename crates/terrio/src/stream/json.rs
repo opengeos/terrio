@@ -15,14 +15,14 @@ struct Scanner<R: Read> {
 }
 
 impl<R: Read> Scanner<R> {
-    /// The next byte that is not white space (nor a byte order mark), not consumed.
+    /// The next byte that is not JSON white space, not consumed.
     fn skip_ws(&mut self) -> Result<Option<u8>> {
         loop {
             let buf = self.r.fill_buf()?;
             if buf.is_empty() {
                 return Ok(None);
             }
-            match buf.iter().position(|b| !(b.is_ascii_whitespace() || matches!(b, 0xEF | 0xBB | 0xBF))) {
+            match buf.iter().position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
                 Some(i) => {
                     let b = buf[i];
                     self.r.consume(i);
@@ -116,26 +116,59 @@ enum State {
     Done,
 }
 
+/// What was last read in the object or array being read, which tells whether a `,` is due.
+#[derive(PartialEq, Clone, Copy)]
+enum Last {
+    Open,
+    Value,
+    Comma,
+}
+
 /// The features of a GeoJSON document, read one at a time; the document's other members
-/// (`type`, `name`, `crs`...) are collected as they are met.
+/// (`type`, `name`, `crs`...) are collected as they are met, until a `type` that is not
+/// `FeatureCollection`, where the document ends.
 pub(crate) struct Collection<R: Read> {
     s: Scanner<R>,
     state: State,
+    last: Last,
     /// The members other than `features` read so far (all of them once the features are read).
     pub members: Map<String, Value>,
     /// Whether the document has a `features` array.
     pub has_features: bool,
+    /// Whether the document has a second `features` member, where the scan stops: a whole parse
+    /// keeps the last one.
+    pub repeated: bool,
 }
 
 impl<R: Read> Collection<R> {
-    /// Starts reading a document, which must be a JSON object.
+    /// Starts reading a document, which must be a JSON object, after a byte order mark if it
+    /// starts with one.
     pub(crate) fn new(r: R) -> Result<Self> {
         let mut s = Scanner { r: BufReader::with_capacity(1 << 20, r) };
+        if s.r.fill_buf()?.starts_with(b"\xEF\xBB\xBF") {
+            s.r.consume(3);
+        }
         match s.skip_ws()? {
             Some(b'{') => s.bump(),
             _ => return Err(bad("the document is not a JSON object")),
         }
-        Ok(Self { s, state: State::Members, members: Map::new(), has_features: false })
+        Ok(Self { s, state: State::Members, last: Last::Open, members: Map::new(), has_features: false, repeated: false })
+    }
+
+    /// Fails unless what was last read allows `b` next: a `,` after a value, a value after an
+    /// opening or a `,`, a closing after an opening or a value.
+    fn expect(&mut self, b: u8) -> Result<()> {
+        let ok = match b {
+            b',' => self.last == Last::Value,
+            b'}' | b']' => self.last != Last::Comma,
+            _ => self.last != Last::Value,
+        };
+        if ok { Ok(()) } else { Err(bad(format!("unexpected '{}'", b as char))) }
+    }
+
+    /// Whether nothing but white space follows the document, once its features are read.
+    pub(crate) fn at_end(&mut self) -> Result<bool> {
+        Ok(self.state == State::Done && self.s.skip_ws()?.is_none())
     }
 
     /// Reads the next feature's text into `out` (cleared first). `false` at the end of the
@@ -147,11 +180,17 @@ impl<R: Read> Collection<R> {
                 State::Members => match self.s.skip_ws()? {
                     None => return Err(bad("unexpected end of file")),
                     Some(b'}') => {
+                        self.expect(b'}')?;
                         self.s.bump();
                         self.state = State::Done;
                     }
-                    Some(b',') => self.s.bump(),
-                    Some(_) => {
+                    Some(b',') => {
+                        self.expect(b',')?;
+                        self.s.bump();
+                        self.last = Last::Comma;
+                    }
+                    Some(b) => {
+                        self.expect(b)?;
                         let mut raw = Vec::new();
                         self.s.value(&mut raw)?;
                         let key: String = serde_json::from_slice(&raw).map_err(bad)?;
@@ -159,28 +198,47 @@ impl<R: Read> Collection<R> {
                             return Err(bad("expected ':'"));
                         }
                         self.s.bump();
+                        if key == "features" && (self.has_features || self.members.contains_key("features")) {
+                            self.repeated = true;
+                            self.state = State::Done;
+                            continue;
+                        }
                         if key == "features" && self.s.skip_ws()? == Some(b'[') {
                             self.s.bump();
                             self.has_features = true;
                             self.state = State::Features;
+                            self.last = Last::Open;
                             continue;
                         }
                         raw.clear();
                         self.s.value(&mut raw)?;
                         let v: Value = serde_json::from_slice(&raw).map_err(bad)?;
+                        // Another type is no collection: its other members are left unread.
+                        if key == "type" && v.as_str() != Some("FeatureCollection") {
+                            self.state = State::Done;
+                        }
                         self.members.insert(key, v);
+                        self.last = Last::Value;
                     }
                 },
                 State::Features => match self.s.skip_ws()? {
                     None => return Err(bad("unexpected end of file")),
                     Some(b']') => {
+                        self.expect(b']')?;
                         self.s.bump();
                         self.state = State::Members;
+                        self.last = Last::Value;
                     }
-                    Some(b',') => self.s.bump(),
-                    Some(_) => {
+                    Some(b',') => {
+                        self.expect(b',')?;
+                        self.s.bump();
+                        self.last = Last::Comma;
+                    }
+                    Some(b) => {
+                        self.expect(b)?;
                         out.clear();
                         self.s.value(out)?;
+                        self.last = Last::Value;
                         return Ok(true);
                     }
                 },
