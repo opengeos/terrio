@@ -25,7 +25,9 @@
 //! whatever its thread count and codec): its output holds every chunk, and keeping them too would
 //! double the read's memory. A multi-chunk whole-mask read likewise keeps no newly decoded chunks,
 //! and nor does a GeoTIFF or COG written from a GeoTIFF read in place ([`crate::LazyRaster::write`],
-//! `convert`), which reads each chunk once, in strips of whole rows of blocks.
+//! `convert`) when it reads its strips as whole rows of the source's blocks, which reads each chunk
+//! once. A copy whose row of blocks is too large to bound a strip (a very wide image), or of a
+//! source read through another driver (a VRT), keeps its chunks.
 //! An 8-bit CMYK image, which GDAL reads through its RGBA bands, keeps its chunks.
 //!
 //! An open Zarr array (each
