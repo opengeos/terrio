@@ -1874,7 +1874,9 @@ impl GpkgLayersWriter {
                 return Err(Error::InvalidArgument(format!("'{}' is a reserved GeoPackage table name", schema.name)));
             }
         }
-        let sink = GpkgLayersSink::create(path, schemas, false, "fid")?.ok_or_else(|| {
+        let known = schemas.iter().all(|s| s.geom_type.is_some() || !crate::crs::SpatialRef::from_layer(s).is_unknown());
+        let sink = if known { GpkgLayersSink::create(path, schemas, false, "fid")? } else { None };
+        let sink = sink.ok_or_else(|| {
             Error::Unsupported("streaming GeoPackage layers require a geometry type or CRS and no integer fid field".into())
         })?;
         Ok(Self { sink })
@@ -1932,9 +1934,10 @@ struct SpilledLayer {
 #[cfg(feature = "sqlite")]
 impl GpkgLayersSink {
     /// `None` when a layer has an integer field named fid (which gives the rowids, to be checked
-    /// unique over all the features), or neither a geometry type nor a CRS (whether it is a
-    /// spatial table depends on all its geometries): such layers are written whole. `fid` names
-    /// the key column.
+    /// unique over all the features), or may or may not be spatial and has a column named geom:
+    /// such layers are written whole. A layer with neither a
+    /// geometry type nor a CRS is a spatial table only if some feature has a geometry, which
+    /// [`Self::finish`] knows. `fid` names the key column.
     pub(crate) fn create(path: &str, schemas: &[Layer], preserve: bool, fid: &str) -> Result<Option<Self>> {
         use wbvector::FieldType;
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
@@ -1942,12 +1945,22 @@ impl GpkgLayersSink {
         let mut layers = Vec::with_capacity(schemas.len());
         for schema in schemas {
             let key = schema.schema.fields().iter().any(|f| f.name.eq_ignore_ascii_case(fid) && f.field_type == FieldType::Integer);
-            if key || (schema.geom_type.is_none() && crate::crs::SpatialRef::from_layer(schema).is_unknown()) {
+            // Nor can one with a column named geom be encoded before it is known to be spatial.
+            let undecided = schema.geom_type.is_none() && crate::crs::SpatialRef::from_layer(schema).is_unknown();
+            let geom = |name: &str| name.eq_ignore_ascii_case("geom");
+            if key || (undecided && (geom(fid) || schema.schema.fields().iter().any(|f| geom(&f.name)))) {
                 return Ok(None);
             }
             builder.claim(&schema.name)?;
             // The columns as rows are encoded; their declared types are settled at the end.
-            let cols = builder.layer_columns(schema, false, None, false, None, |_| true)?;
+            // A layer that may end up without geometry registers nothing in the file yet.
+            let cols = if undecided {
+                let mut scratch = crate::drivers::vector::geopackage::Builder::new();
+                scratch.set_fid_column(fid);
+                scratch.layer_columns(schema, false, None, false, None, |_| true)?
+            } else {
+                builder.layer_columns(schema, false, None, false, None, |_| true)?
+            };
             let rows = BufWriter::with_capacity(1 << 20, crate::drivers::vector::spill()?);
             layers.push(SpilledLayer { schema: schema_of(schema), cols, profile: LayerProfile::new(schema), rows, count: 0 });
         }
@@ -2001,6 +2014,17 @@ impl GpkgLayersSink {
             let mut rows = l.rows.into_inner().map_err(|e| Error::Io(e.into_error()))?;
             rows.seek(SeekFrom::Start(0))?;
             let mut rows = BufReader::with_capacity(1 << 20, rows);
+            // The schema decisions of the whole-layer writer, from the profile.
+            let g = &l.profile.geometry;
+            let all_none = g.count == 0;
+            let declared = if preserve || all_none { l.schema.geom_type } else { l.profile.uniform_type() };
+            let small = |i: usize| l.profile.fields.get(i).is_none_or(|f| f.no_int_beyond_int32);
+            let mut cols = builder.layer_columns(&l.schema, all_none, declared, g.any_z, None, small)?;
+            cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
+            cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
+            if preserve && declared.is_none() && g.any_z {
+                cols.z_hint = 2;
+            }
             let mut table = StreamTable::starting_at_spilled(&mut out, next)?;
             let mut extent = crate::drivers::vector::geopackage::spilled::Extent::new()?;
             let mut head = [0u8; 9];
@@ -2020,6 +2044,9 @@ impl GpkgLayersSink {
                 rows.read_exact(&mut len)?;
                 rec.resize(u32::from_le_bytes(len) as usize, 0);
                 rows.read_exact(&mut rec)?;
+                if !cols.spatial {
+                    drop_geometry(&mut rec);
+                }
                 table.push(rowid, &rec)?;
                 extent.add(rowid, bbox)?;
             }
@@ -2031,18 +2058,7 @@ impl GpkgLayersSink {
                 next = after;
                 Ok(built)
             };
-            // The schema decisions of the whole-layer writer, from the profile.
             let extent = extent.finish()?;
-            let g = &l.profile.geometry;
-            let all_none = g.count == 0;
-            let declared = if preserve || all_none { l.schema.geom_type } else { l.profile.uniform_type() };
-            let small = |i: usize| l.profile.fields.get(i).is_none_or(|f| f.no_int_beyond_int32);
-            let mut cols = builder.layer_columns(&l.schema, all_none, declared, g.any_z, None, small)?;
-            cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
-            cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
-            if preserve && declared.is_none() && g.any_z {
-                cols.z_hint = 2;
-            }
             let built = BuiltTable { name: l.schema.name.clone(), sql: cols.sql.clone(), root };
             builder.finish_layer(&l.schema.name, &cols, l.count, l.count as i64, extent, LayerTable::Built(built), Some(&mut write))?;
         }
@@ -2054,6 +2070,26 @@ impl GpkgLayersSink {
         out.flush()?;
         Ok(())
     }
+}
+
+/// Takes the geometry out of an encoded row that has none: the second column, after the rowid's.
+/// Both are NULL, a serial type of 0 and no body.
+#[cfg(feature = "sqlite")]
+fn drop_geometry(rec: &mut Vec<u8>) {
+    use crate::drivers::vector::sqlite::{varint, varint_len};
+    // The header starts with its own size, as a varint of 7 bits a byte.
+    let width = rec.iter().position(|b| b & 0x80 == 0).map_or(1, |i| i + 1);
+    let size = rec[..width].iter().fold(0usize, |n, b| (n << 7) | usize::from(b & 0x7f));
+    debug_assert_eq!(rec[width + 1], 0, "the geometry of a layer without geometries is NULL");
+    let types = size - width - 1;
+    let mut size = types + 1;
+    while varint_len(size as u64) + types != size {
+        size = varint_len(size as u64) + types;
+    }
+    let mut header = Vec::new();
+    varint(&mut header, size as u64);
+    header.push(rec[width]);
+    rec.splice(..width + 2, header);
 }
 
 /// Collects the features, written whole at the end.
