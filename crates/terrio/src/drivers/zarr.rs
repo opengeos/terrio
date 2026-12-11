@@ -733,19 +733,36 @@ const ZRIP_SLACK: usize = 64;
 /// `codec_output`'s is.
 fn zstd_decode(b: &[u8], most: usize) -> Result<Vec<u8>> {
     let mut out = buffer(most.saturating_add(ZRIP_SLACK), "a Zarr chunk's decoded bytes")?;
-    zrip::DecompressContext::new().decompress_into_with_limit(b, &mut out, most).map_err(|e| match e {
+    ZSTD.with_borrow_mut(|z| z.decompress_into_with_limit(b, &mut out, most)).map_err(|e| zstd_error(e, most))?;
+    Ok(out)
+}
+
+/// Decompresses every frame of `b` into `out`, more than `out.len()` bytes being an error, and
+/// returns how many bytes it decoded.
+fn zstd_into(b: &[u8], out: &mut [u8]) -> Result<usize> {
+    ZSTD.with_borrow_mut(|z| z.decompress_to_slice(b, out)).map_err(|e| zstd_error(e, out.len()))
+}
+
+fn zstd_error(e: zrip::DecompressError, most: usize) -> Error {
+    match e {
         zrip::DecompressError::OutputTooSmall => bad(format!("zstd: a chunk decompressing to more than {most} bytes")),
         e => bad(format!("zstd: {e}")),
-    })?;
-    Ok(out)
+    }
+}
+
+thread_local! {
+    /// This thread's Zstandard decoder, its tables and buffers reused from stream to stream (a
+    /// Blosc chunk holds one per block). Each thread keeps its own for its lifetime: a fixed
+    /// workspace, a block's literals and the entropy tables.
+    static ZSTD: std::cell::RefCell<zrip::DecompressContext> = std::cell::RefCell::new(zrip::DecompressContext::new());
 }
 
 /// Decompresses a Blosc (version 1 format) buffer of at most `most` bytes: a header declaring more
 /// is refused before anything is allocated, and each block decompresses to its size or is an
 /// error, as in c-blosc. A block is decompressed into the output; a byte-shuffled one is
 /// decompressed into a reused scratch block and interleaved into the output, and a bit-shuffled
-/// one has its byte planes built in the scratch and interleaved back. LZ4 and stored streams are
-/// decoded in place, the other compressors through their decoder's buffer.
+/// one has its byte planes built in the scratch and interleaved back. LZ4, Zstandard and stored
+/// streams are decoded in place, the other compressors through their decoder's buffer.
 fn blosc_decompress(src: &[u8], most: usize) -> Result<Vec<u8>> {
     if src.len() < 16 {
         return Err(bad("Blosc: truncated header"));
@@ -885,7 +902,7 @@ fn blosc_block(src: &[u8], mut pos: usize, nsplits: usize, compressor: u8, dst: 
             0 => put(part, blosclz_decompress(stream, neblock)?)?,
             1 => lz4_flex::block::decompress_into(stream, part).map_err(|e| bad(format!("Blosc LZ4: {e}")))?,
             3 => put(part, read_at_most(flate2::read::ZlibDecoder::new(stream), neblock, "Blosc zlib: a block")?)?,
-            4 => put(part, zstd_decode(stream, neblock)?)?,
+            4 => zstd_into(stream, part)?,
             c => return Err(Error::Unsupported(format!("Blosc compressor {c} is not supported"))),
         };
         if n != neblock {
@@ -1652,6 +1669,19 @@ fn read_region_with(
     allow_big: bool,
     cancel: Option<&crate::cancel::Cancellation>,
 ) -> Result<Vec<u8>> {
+    let n = region_len(a, shape, allow_big, cancel)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = repeated(&a.fill_bytes(), n, "a Zarr region")?;
+    fill_region(a, start, shape, requests, allow_big, cancel, &mut out)?;
+    Ok(out)
+}
+
+/// The elements of a region of shape `shape` of an array, once its chunks are known readable: a
+/// region the process cannot hold is refused before a chunk is listed or a byte allocated (its
+/// size comes from the metadata).
+fn region_len(a: &Array, shape: &[usize], allow_big: bool, cancel: Option<&crate::cancel::Cancellation>) -> Result<usize> {
     if let Some(c) = cancel {
         c.check()?;
     }
@@ -1660,15 +1690,27 @@ fn read_region_with(
         return Err(bad("chunk shape and array shape differ in rank"));
     }
     let size = a.data_type.size_bytes();
-    // A region the process cannot hold is refused before a chunk is listed or a byte allocated:
-    // its size comes from the metadata.
     let bytes = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).and_then(|n| n.checked_mul(size));
     let n = crate::dataset::fallible::check_usable(bytes, || format!("a region of shape {shape:?} is too large")).map_err(limited)? / size;
     check_chunks(a, allow_big)?;
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let out = std::sync::Mutex::new(repeated(&a.fill_bytes(), n, "a Zarr region")?);
+    Ok(n)
+}
+
+/// Decodes the chunks of the region of shape `shape` at `start` into `out`, its
+/// [`region_len`] little-endian elements in C order, set beforehand to the fill value where a
+/// chunk is missing: as [`read_region_with`].
+fn fill_region(
+    a: &Array,
+    start: &[usize],
+    shape: &[usize],
+    requests: usize,
+    allow_big: bool,
+    cancel: Option<&crate::cancel::Cancellation>,
+    out: &mut [u8],
+) -> Result<()> {
+    let nd = a.shape.len();
+    let size = a.data_type.size_bytes();
+    let out = std::sync::Mutex::new(out);
     let first: Vec<usize> = (0..nd).map(|d| start[d] / a.chunks[d]).collect();
     let counts: Vec<usize> = (0..nd).map(|d| (start[d] + shape[d] - 1) / a.chunks[d] - first[d] + 1).collect();
     // Fewer chunks than elements: the product of the counts does not overflow.
@@ -1692,7 +1734,7 @@ fn read_region_with(
     if let Some(c) = cancel {
         c.check()?;
     }
-    out.into_inner().map_err(|_| bad("a chunk decoder panicked"))
+    out.into_inner().map(|_| ()).map_err(|_| bad("a chunk decoder panicked"))
 }
 
 /// Selected positions grouped by chunk: `(chunk, [(position, index)])`, chunks in increasing order.
@@ -2161,20 +2203,58 @@ impl Level {
             start[d] = lo;
             shape[d] = hi - lo + 1;
         }
-        let bytes = read_region_with(a, &start, &shape, requests, allow_big, cancel)?;
-        // Rearranged band-major, north-up, from the region's little-endian elements.
         let size = a.data_type.size_bytes();
         let strides: Vec<usize> = (0..nd).map(|d| shape[d + 1..].iter().product()).collect();
         let (xs, ys) = (strides[self.xd], strides[self.yd]);
         // The offset of each band's values in the region read.
         let band_offsets: Vec<usize> =
             indices.iter().map(|i| self.bds.iter().enumerate().map(|(k, &d)| (i[k] - start[d]) * strides[d]).sum()).collect();
+        // Checked by `Level::read`.
+        let len = bands.len() * w.width * w.height;
+        // A region whose elements are the window's values in their order (north up, along rows,
+        // the bands one after another as asked, nothing else) is decoded into the values in place
+        // rather than into bytes copied into them: one buffer of the window's size, not two.
+        #[cfg(target_endian = "little")]
+        if len > 0
+            && !self.south_up
+            && xs == 1
+            && ys == w.width
+            && band_offsets.iter().enumerate().all(|(k, &o)| o == k * w.width * w.height)
+            && shape.iter().product::<usize>() == len
+        {
+            let n = region_len(a, &shape, allow_big, cancel)?;
+            let fill = a.fill_bytes();
+            macro_rules! in_place {
+                ($t:ty, $variant:ident) => {{
+                    let value = <$t>::from_le_bytes(fill[..].try_into().unwrap_or_default());
+                    let mut out: Vec<$t> = crate::dataset::fallible::filled(n, value, "a Zarr window")?;
+                    // SAFETY: the `n` elements of `out`, viewed as their bytes: every byte pattern
+                    // is an element of a number type, and the target stores them little-endian,
+                    // as the region's are.
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * size_of::<$t>()) };
+                    fill_region(a, &start, &shape, requests, allow_big, cancel, bytes)?;
+                    RasterData::$variant(out)
+                }};
+            }
+            return Ok(match a.data_type {
+                DataType::U8 => in_place!(u8, U8),
+                DataType::I8 => in_place!(i8, I8),
+                DataType::U16 => in_place!(u16, U16),
+                DataType::I16 => in_place!(i16, I16),
+                DataType::U32 => in_place!(u32, U32),
+                DataType::I32 => in_place!(i32, I32),
+                DataType::U64 => in_place!(u64, U64),
+                DataType::I64 => in_place!(i64, I64),
+                DataType::F32 => in_place!(f32, F32),
+                DataType::F64 => in_place!(f64, F64),
+            });
+        }
+        let bytes = read_region_with(a, &start, &shape, requests, allow_big, cancel)?;
+        // Rearranged band-major, north-up, from the region's little-endian elements.
         let index = |offset: usize, r: usize, c: usize| {
             let rr = if self.south_up { w.height - 1 - r } else { r };
             (c * xs + rr * ys + offset) * size
         };
-        // Checked by `Level::read`.
-        let len = bands.len() * w.width * w.height;
         macro_rules! reorder {
             ($t:ty, $variant:ident) => {{
                 let mut out: Vec<$t> = Vec::new();
@@ -3783,6 +3863,89 @@ mod tests {
         let short = lz4_flex::block::compress(&[7u8; 10]);
         let e = blosc_decompress(&chunk(2, 256, &[&[1u8; 128], &short]), 1 << 20).unwrap_err().to_string();
         assert!(e.contains("a block decompressing to 138 bytes, 256 expected"), "{e}");
+    }
+
+    /// Blosc Zstandard streams, one frame a block, decode into their blocks through the thread's
+    /// decoder, from block to block and chunk to chunk; a stream decoding to more or fewer bytes
+    /// than its block is an error.
+    #[test]
+    fn blosc_zstd_streams_decode_into_their_blocks() {
+        // Version 2, Zstandard (compressor 4), unsplit (0x10), unshuffled; blocks of 1000 bytes.
+        let chunk = |blocks: &[Vec<u8>]| {
+            let frames: Vec<Vec<u8>> = blocks.iter().map(|b| zrip::compress(b, 3).unwrap()).collect();
+            let mut src = vec![2, 1, 4 << 5 | 0x10, 1];
+            let nbytes: usize = blocks.iter().map(Vec::len).sum();
+            for v in [nbytes, 1000, 0] {
+                src.extend((v as u32).to_le_bytes());
+            }
+            let mut at = 16 + 4 * frames.len();
+            for f in &frames {
+                src.extend((at as u32).to_le_bytes());
+                at += 4 + f.len();
+            }
+            for f in &frames {
+                src.extend((f.len() as u32).to_le_bytes());
+                src.extend(f);
+            }
+            src
+        };
+        let blocks: Vec<Vec<u8>> = (0..3).map(|k| (0..1000).map(|i| ((i * (k + 3)) % 97 + k * 50) as u8).collect()).collect();
+        for _ in 0..2 {
+            assert_eq!(blosc_decompress(&chunk(&blocks), 3000).unwrap(), blocks.concat());
+        }
+        // The last block of 600 bytes: a leftover block.
+        let tail = vec![blocks[0].clone(), blocks[1][..600].to_vec()];
+        assert_eq!(blosc_decompress(&chunk(&tail), 1600).unwrap(), tail.concat());
+        // One block of 1000 bytes whose frame holds 1001, then one holding 999.
+        let one = |n: usize| {
+            let mut src = chunk(&[vec![5u8; 1000]]);
+            let frame = zrip::compress(&vec![5u8; n], 3).unwrap();
+            src.truncate(20);
+            src.extend((frame.len() as u32).to_le_bytes());
+            src.extend(&frame);
+            src
+        };
+        let e = blosc_decompress(&one(1001), 1000).unwrap_err().to_string();
+        assert!(e.contains("zstd: a chunk decompressing to more than 1000 bytes"), "{e}");
+        let e = blosc_decompress(&one(999), 1000).unwrap_err().to_string();
+        assert!(e.contains("a block decompressing to 999 bytes, 1000 expected"), "{e}");
+    }
+
+    /// Windows whose region is already in the window's order (north up, the bands asked one after
+    /// another) are decoded into the window's values in place: missing chunks hold the fill value,
+    /// edge chunks only their part inside the array, and bands asked out of order, repeated or
+    /// with gaps, read through the rearranging path, agree with them.
+    #[test]
+    fn windows_read_in_place_hold_the_fill_and_agree_with_rearranged_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        // 3 bands of 5 x 6 (rows x columns), chunks of 1 x 2 x 4, Int16, fill -9999; chunk (1, 0, 0)
+        // and the edge chunk (2, 2, 1) stored, every other chunk missing.
+        let path = dir.path().join("cube.zarr");
+        std::fs::create_dir_all(&path).unwrap();
+        let zarray = r#"{"zarr_format": 2, "shape": [3, 5, 6], "chunks": [1, 2, 4], "dtype": "<i2",
+            "compressor": null, "fill_value": -9999, "order": "C", "filters": null}"#;
+        std::fs::write(path.join(".zarray"), zarray).unwrap();
+        let value = |b: usize, y: usize, x: usize| (b * 100 + y * 10 + x) as i16;
+        let stored = |b: usize, cy: usize, cx: usize| -> Vec<u8> {
+            (0..2).flat_map(|y| (0..4).map(move |x| (cy * 2 + y, cx * 4 + x))).flat_map(|(y, x)| value(b, y, x).to_le_bytes()).collect()
+        };
+        std::fs::write(path.join("1.0.0"), stored(1, 0, 0)).unwrap();
+        std::fs::write(path.join("2.2.1"), stored(2, 2, 1)).unwrap();
+        let want = |b: usize, y: usize, x: usize| {
+            if (b == 1 && y < 2 && x < 4) || (b == 2 && y >= 4 && x >= 4) { value(b, y, x) } else { -9999 }
+        };
+        let mut r = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        for (x, y, width, height) in [(0, 0, 6, 5), (1, 1, 4, 4), (3, 0, 2, 5), (5, 4, 1, 1)] {
+            for bands in [vec![1, 2, 3], vec![2, 3], vec![3], vec![3, 1], vec![1, 3], vec![2, 2]] {
+                let w = crate::Window::new(x, y, width, height);
+                let got = r.read_window(w, &crate::WindowOptions { bands: bands.clone(), overview: None }).unwrap();
+                let expected: Vec<i16> = bands
+                    .iter()
+                    .flat_map(|&b| (y..y + height).flat_map(move |yy| (x..x + width).map(move |xx| want(b - 1, yy, xx))))
+                    .collect();
+                assert_eq!(got.raster.data_i16().unwrap(), &expected[..], "window {w:?}, bands {bands:?}");
+            }
+        }
     }
 
     /// Blosc's byte shuffle undone in [`blosc_decompress`]: byte `k` of element `e` is byte
