@@ -44,24 +44,26 @@ def _names_init_file_text(text: str) -> bool:
 
     Tokenizes PROJ parameters in a single linear pass so long whitespace runs cannot cause
     quadratic backtracking, and skips double-quoted values of non-`init` parameters while still
-    checking quoted `init` values.
+    checking quoted `init` values. PROJ separates parameters with whitespace or `;`, drops the
+    separators around `=`, and opens a quoted value only after `=`; pyproj drops a `+` beside
+    `=`.
     """
     n = len(text)
     i = 0
     while i < n:
-        while i < n and (text[i].isspace() or text[i] == "+"):
+        while i < n and (text[i].isspace() or text[i] in "+;"):
             i += 1
         if i >= n:
             break
         key_start = i
-        while i < n and not text[i].isspace() and text[i] not in '+="':
+        while i < n and not text[i].isspace() and text[i] not in "+=;":
             i += 1
         key = text[key_start:i]
-        while i < n and text[i].isspace():
+        while i < n and (text[i].isspace() or text[i] in "+;"):
             i += 1
         if i < n and text[i] == "=":
             i += 1
-            while i < n and text[i].isspace():
+            while i < n and (text[i].isspace() or text[i] in "+;"):
                 i += 1
             if i < n and text[i] == '"':
                 val_start = i + 1
@@ -74,14 +76,11 @@ def _names_init_file_text(text: str) -> bool:
                     i = end_quote + 1
             else:
                 val_start = i
-                while i < n and not text[i].isspace() and text[i] != "+":
+                while i < n and not text[i].isspace() and text[i] not in "+;":
                     i += 1
                 val = text[val_start:i]
             if key.lower() == "init" and not _EPSG_INIT.fullmatch(val):
                 return True
-        elif i < n and text[i] == '"':
-            end_quote = text.find('"', i + 1)
-            i = n if end_quote == -1 else end_quote + 1
     return False
 
 

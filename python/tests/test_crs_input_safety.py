@@ -180,6 +180,15 @@ while True:
 # An export that keeps a CRS it gives no reader of here (the Arrow stream without pyarrow).
 UNREAD = object()
 
+# GeoParquet `crs` PROJ strings whose `init` PROJ finds past a separator: `;` between parameters,
+# `+` or `;` before `=`, or a quote that opens no string (PROJ opens one only after `=`).
+SEPARATED = {
+    "geoparquet-semicolon": "+proj=longlat;init={init}",
+    "geoparquet-plus-before-equals": "+proj=longlat +init+={init}",
+    "geoparquet-semicolon-before-equals": "+proj=longlat +init;={init}",
+    "geoparquet-quote-before-init": '+proj=longlat +x "abc +init={init}"',
+}
+
 
 @pytest.mark.parametrize(
     "surface",
@@ -193,6 +202,7 @@ UNREAD = object()
         "geoparquet-json-embedded",
         "proj-spaced-init",
         "proj-with-brace",
+        *SEPARATED,
     ],
 )
 def test_a_stored_init_file_is_never_opened(tmp_path, surface):
@@ -229,6 +239,8 @@ def test_a_stored_init_file_is_never_opened(tmp_path, surface):
                 crs = f"+proj=longlat +init={init}"
             elif surface == "geoparquet-json-embedded":
                 crs = {"proj": f"longlat +init={init}"}
+            elif surface in SEPARATED:
+                crs = SEPARATED[surface].format(init=init)
             geo = {
                 "version": "1.0.0",
                 "primary_column": "geometry",
@@ -282,7 +294,14 @@ def test_a_stored_init_file_is_never_opened(tmp_path, surface):
         writer.wait()
     assert not log.exists(), log.read_text()
     assert crs is None or crs is UNREAD
-    if surface not in ("proj-with-brace", "proj-spaced-init"):
+    # No control where `epsg:4326` cannot be read either: pyproj refuses invalid JSON, PROJ resolves
+    # an EPSG `init` only when `init=` is written as such, and the quote would end the value.
+    no_control = (
+        "proj-with-brace",
+        "geoparquet-semicolon-before-equals",
+        "geoparquet-quote-before-init",
+    )
+    if surface not in (*no_control, "proj-spaced-init"):
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
             assert exported_crs(dataset("registry", "epsg:4326")) is not None

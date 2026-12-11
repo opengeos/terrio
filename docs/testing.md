@@ -208,8 +208,9 @@ its parsing reason and caller-visible name. The native regression is
 metadata cannot implicitly read a host file. Literal EPSG/WKT/PROJ definitions
 remain supported; trusted Rust and CLI file parsing has separate coverage in
 `crates/terrio-crs/tests/definition_files.rs`. A stored definition whose `init` names
-a file (`+init=FILE:KEY` in a `.prj` or a GeoParquet `crs`, or as a JSON object of PROJ
-parameters) is exported without a CRS through the Arrow stream, `to_geopandas` and
+a file (`+init=FILE:KEY` in a `.prj` or a GeoParquet `crs`, whatever separators PROJ accepts
+around it, or as a JSON object of PROJ parameters) is exported without a CRS through the Arrow
+stream, `to_geopandas` and
 `terrio.pyogrio`, and is never given to pyproj, whose PROJ would open the file: the test
 names a pipe that another process answers and counts its opens. `+init=epsg:<code>` keeps
 its CRS. Without pyproj, the Arrow stream does not pass such a definition on either. The
