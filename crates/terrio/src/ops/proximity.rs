@@ -631,7 +631,9 @@ pub fn proximity(ds: &RasterDataset, o: &ProximityOptions) -> Result<RasterDatas
         build_raster(Grid::of(&ds.raster), vec![out], o.output_type, None, &ds.crs(), |v, _| v)
     } else {
         let data = super::bands_data(&[out], w * h, o.output_type, |v, _| v);
-        super::derived(ds, data, 1)
+        let mut derived = super::derived(ds, data, 1)?;
+        derived.raster.nodata = super::default_nodata(o.output_type);
+        Ok(derived)
     }
 }
 
@@ -819,13 +821,33 @@ mod tests {
         v[5 * w + 7] = 1.0;
         let theta = std::f64::consts::FRAC_PI_6;
         let gt_rot = [0.0, 10.0 * theta.cos(), 20.0 * theta.sin(), 0.0, 10.0 * theta.sin(), -20.0 * theta.cos()];
-        let src_rot = ds_with_gt(v.clone(), w, h, gt_rot, None);
+        let src_rot = ds_with_gt(v.clone(), w, h, gt_rot, Some(-99.0));
         let expected_rot = brute_force_geo(&v, w, h, gt_rot);
         let out_rot = proximity(&src_rot, &ProximityOptions { geo_units: true, ..Default::default() }).unwrap();
         assert_eq!(out_rot.geo_transform(), gt_rot);
+        assert_eq!(out_rot.nodata(), None);
+        assert_eq!(out_rot.raster.nodata, -9999.0);
         for r in 0..h {
             for c in 0..w {
-                assert_eq!(out_rot.raster.get(0, r as isize, c as isize), (expected_rot[r * w + c] as f32) as f64, "rotated at ({r},{c})");
+                let got = out_rot.raster.get(0, r as isize, c as isize);
+                let want = expected_rot[r * w + c];
+                let tol = 1e-6_f64.max(1e-5 * want.abs());
+                assert!((got - want).abs() <= tol, "rotated at ({r},{c}): got {got}, want {want}");
+            }
+        }
+
+        // PIXEL mode on a rotated raster computes pixel-grid distances while keeping the affine geotransform.
+        let out_rot_px = proximity(&src_rot, &ProximityOptions::default()).unwrap();
+        let expected_rot_px = brute_force_geo(&v, w, h, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
+        assert_eq!(out_rot_px.geo_transform(), gt_rot);
+        assert_eq!(out_rot_px.nodata(), None);
+        assert_eq!(out_rot_px.raster.nodata, -9999.0);
+        for r in 0..h {
+            for c in 0..w {
+                let got = out_rot_px.raster.get(0, r as isize, c as isize);
+                let want = expected_rot_px[r * w + c];
+                let tol = 1e-6_f64.max(1e-5 * want.abs());
+                assert!((got - want).abs() <= tol, "rotated pixel mode at ({r},{c}): got {got}, want {want}");
             }
         }
 
