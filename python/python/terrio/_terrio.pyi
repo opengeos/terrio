@@ -3018,7 +3018,7 @@ def build_emit_quality_mask(
 ) -> NDArray[np.bool_]:
     """Build a boolean quality mask from an EMIT L2A mask cube.
 
-    Flags a pixel (``True``) when any selected band equals ``1.0``; fill values
+    Flags a pixel (``True``) when any selected band is strictly positive (``> 0.0``); fill values
     (such as ``-9999.0`` or ``NaN``) neither set nor clear other selected flags,
     and pixels whose selected bands are all ``0.0`` or fill return ``False``.
     """

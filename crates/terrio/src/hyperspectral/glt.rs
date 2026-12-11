@@ -236,8 +236,8 @@ pub fn unpack_emit_band_mask(packed: &[u8], rows: usize, cols: usize, packed_ban
 /// Combines selected binary flag bands from an EMIT L2A `mask` array
 /// (`[rows, cols, total_bands]`) into a single `[rows, cols]` `0`/`1` quality mask.
 ///
-/// A pixel is flagged (`1`) when any selected band equals `1.0`. Fill values (such as
-/// `-9999.0` or `NaN`) in one selected band neither set nor clear a flag set in another;
+/// A pixel is flagged (`1`) when any selected band is strictly positive (`> 0.0`). Fill values
+/// (such as `-9999.0` or `NaN`) in one selected band neither set nor clear a flag set in another;
 /// a pixel whose selected bands are all `0.0` or fill is left unflagged (`0`). Data bands
 /// 5 and 6 are rejected as in HyperCoast.
 pub fn build_emit_quality_mask(mask: &[f32], rows: usize, cols: usize, total_bands: usize, quality_bands: &[usize]) -> Result<Vec<u8>> {
@@ -263,7 +263,7 @@ pub fn build_emit_quality_mask(mask: &[f32], rows: usize, cols: usize, total_ban
     let mut out = fallible::filled(pixels, 0u8, "an EMIT quality mask")?;
     for (px, slot) in out.iter_mut().enumerate().take(pixels) {
         let base = px * total_bands;
-        if quality_bands.iter().any(|&b| mask[base + b] == 1.0) {
+        if quality_bands.iter().any(|&b| mask[base + b] > 0.0) {
             *slot = 1;
         }
     }
@@ -334,7 +334,8 @@ mod tests {
         // px 4: all selected bands 0
         // px 5: all selected bands raw -9999 fill
         // px 6: all selected bands NaN fill
-        let mut mask = vec![0.0f32; 7 * 8];
+        // px 7: positive non-binary value (2.0) + raw -9999 fill stays flagged
+        let mut mask = vec![0.0f32; 8 * 8];
         mask[0] = 1.0;
 
         mask[8] = 1.0;
@@ -356,7 +357,10 @@ mod tests {
         mask[6 * 8 + 1] = f32::NAN;
         mask[6 * 8 + 2] = f32::NAN;
 
-        let q = build_emit_quality_mask(&mask, 1, 7, 8, &[0, 1, 2]).unwrap();
-        assert_eq!(q, vec![1, 1, 1, 1, 0, 0, 0]);
+        mask[7 * 8] = 2.0;
+        mask[7 * 8 + 1] = -9999.0;
+
+        let q = build_emit_quality_mask(&mask, 1, 8, 8, &[0, 1, 2]).unwrap();
+        assert_eq!(q, vec![1, 1, 1, 1, 0, 0, 0, 1]);
     }
 }
