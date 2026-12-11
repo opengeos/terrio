@@ -298,6 +298,11 @@ def test_multipatch_matches_gdal_ogr(tmp_path):
         ("fan4", [(PART_TRIANGLE_FAN, fan4)], True),
         ("first_ring_hole", [(PART_FIRST_RING, cw_outer), (PART_RING, ccw_hole)], True),
         (
+            "outer_plus_unknown",
+            [(PART_OUTER_RING, cw_outer), (7, strip5[:3])],
+            True,
+        ),
+        (
             "mixed",
             [
                 (PART_OUTER_RING, cw_outer),
@@ -334,6 +339,68 @@ def test_multipatch_matches_gdal_ogr(tmp_path):
                 assert sorted(terrio_polys) == sorted(gdal_polys), (
                     f"polygon set mismatch for {name}"
                 )
+
+
+def test_multipatch_ogr_authored_matches_gdal(tmp_path):
+    """Compare Terrio against GDAL/OGR on OGR-authored MultiPatch (shape type 31) shapefiles."""
+    ogr = pytest.importorskip("osgeo.ogr")
+
+    cases = [
+        (
+            "polyhedral_building",
+            ogr.wkbPolyhedralSurfaceZ,
+            [
+                "POLYHEDRALSURFACE Z ("
+                "((0 0 0,0 4 0,4 4 0,4 0 0,0 0 0)),"
+                "((0 0 0,4 0 0,4 0 4,0 0 4,0 0 0),(1 0 1,3 0 1,3 0 3,1 0 3,1 0 1)),"
+                "((0 0 4,4 0 4,4 4 4,0 4 4,0 0 4))"
+                ")"
+            ],
+        ),
+        (
+            "tin_strip",
+            ogr.wkbTINZ,
+            [
+                "TIN Z ("
+                "((0 0 1,1 0 2,0 1 3,0 0 1)),"
+                "((1 0 2,0 1 3,1 1 4,1 0 2)),"
+                "((0 1 3,1 1 4,2 0 5,0 1 3))"
+                ")"
+            ],
+        ),
+    ]
+
+    with ogr.ExceptionMgr():
+        drv = ogr.GetDriverByName("ESRI Shapefile")
+        for name, geom_type, wkts in cases:
+            shp = tmp_path / f"ogr_authored_{name}.shp"
+            ds = drv.CreateDataSource(str(shp))
+            lyr = ds.CreateLayer(name, geom_type=geom_type)
+            for wkt in wkts:
+                feat = ogr.Feature(lyr.GetLayerDefn())
+                feat.SetGeometry(ogr.CreateGeometryFromWkt(wkt))
+                lyr.CreateFeature(feat)
+            ds = None
+
+            # Confirm OGR actually wrote a MultiPatch (shape type 31) shapefile.
+            assert struct.unpack_from("<i", shp.read_bytes(), 32)[0] == SHP_MULTIPATCH
+
+            ref_ds = ogr.Open(str(shp))
+            ref_lyr = ref_ds.GetLayer(0)
+            ref_polys_list = []
+            for feat in ref_lyr:
+                gdal_mp = ogr.ForceToMultiPolygon(feat.GetGeometryRef().Clone())
+                ref_polys_list.append(_multipolygon_rings_xyz(json.loads(gdal_mp.ExportToJson())))
+            ref_ds = None
+
+            terrio_lyr = terrio.open_vector(str(shp)).layers[0]
+            assert terrio_lyr.geometry_type == "MultiPolygon Z"
+            wkbs = terrio_lyr.to_wkb()
+            assert len(wkbs) == len(ref_polys_list)
+            for wkb, gdal_polys in zip(wkbs, ref_polys_list, strict=True):
+                terrio_geom = ogr.CreateGeometryFromWkb(wkb)
+                terrio_polys = _multipolygon_rings_xyz(json.loads(terrio_geom.ExportToJson()))
+                assert terrio_polys == gdal_polys, f"OGR-authored mismatch for {name}"
 
 
 def test_multipatch_arrow_geopandas_and_shapefile_roundtrip(tmp_path):

@@ -1085,6 +1085,9 @@ fn parse_shape(rec: &[u8], method: OrganizePolygons) -> Option<Geometry> {
 /// - `InnerRing` (3) and `Ring` (5) append an interior ring to the open ring polygon, or start a
 ///   new polygon when no ring polygon is open (such as at record start or after a triangle strip
 ///   or fan).
+/// - Unknown part types (outside `0..=5`) are skipped and close any open ring polygon, while the
+///   remaining valid parts of the record are still emitted; the record returns `None` if no
+///   polygons remain. This matches GDAL's handling of unrecognized part types in mixed records.
 /// - Optional M values (when present after the Z array and above `-1e38`) are preserved.
 fn parse_multipatch(rec: &[u8]) -> Option<Geometry> {
     let i32_at = |o: usize| rec.get(o..o + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
@@ -1138,7 +1141,7 @@ fn parse_multipatch(rec: &[u8]) -> Option<Geometry> {
             PART_TRIANGLE_STRIP => {
                 open_ring_polygon = false;
                 for tri in slice.windows(3) {
-                    polygons.push((open_ring(tri.to_vec()), Vec::new()));
+                    polygons.push((Ring::new(tri.to_vec()), Vec::new()));
                 }
             }
             PART_TRIANGLE_FAN => {
@@ -1146,7 +1149,7 @@ fn parse_multipatch(rec: &[u8]) -> Option<Geometry> {
                 if slice.len() >= 3 {
                     let origin = &slice[0];
                     for pair in slice[1..].windows(2) {
-                        polygons.push((open_ring(vec![origin.clone(), pair[0].clone(), pair[1].clone()]), Vec::new()));
+                        polygons.push((Ring::new(vec![origin.clone(), pair[0].clone(), pair[1].clone()]), Vec::new()));
                     }
                 }
             }
@@ -4115,5 +4118,49 @@ mod tests {
 
         let unknown = encode_multipatch_record(&[(99, &[(0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (0.0, 1.0, 1.0)])], None);
         assert_eq!(parse_shape(&unknown, OrganizePolygons::default()), None);
+
+        let unknown_7 = encode_multipatch_record(&[(7, &[(0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (0.0, 1.0, 1.0)])], None);
+        assert_eq!(parse_shape(&unknown_7, OrganizePolygons::default()), None);
+    }
+
+    #[test]
+    fn multipatch_degenerate_triangles_preserve_three_vertices() {
+        // A degenerate triangle [A, B, A] has no closing vertex to strip; it must retain all 3 vertices.
+        let degen = [(0.0, 0.0, 1.0), (1.0, 0.0, 2.0), (0.0, 0.0, 1.0)];
+        let want = Ring::new(degen.iter().map(|&(x, y, z)| Coord::xyz(x, y, z)).collect());
+
+        let strip_rec = encode_multipatch_record(&[(PART_TRIANGLE_STRIP, &degen)], None);
+        assert_eq!(parse_shape(&strip_rec, OrganizePolygons::default()), Some(Geometry::MultiPolygon(vec![(want.clone(), vec![])])));
+
+        let fan_rec = encode_multipatch_record(&[(PART_TRIANGLE_FAN, &degen)], None);
+        assert_eq!(parse_shape(&fan_rec, OrganizePolygons::default()), Some(Geometry::MultiPolygon(vec![(want, vec![])])));
+    }
+
+    #[test]
+    fn multipatch_skips_unknown_part_types_in_mixed_records() {
+        let outer = [(0.0, 0.0, 1.0), (0.0, 4.0, 1.0), (4.0, 4.0, 1.0), (4.0, 0.0, 1.0), (0.0, 0.0, 1.0)];
+        let hole = [(1.0, 1.0, 1.0), (3.0, 1.0, 1.0), (3.0, 3.0, 1.0), (1.0, 3.0, 1.0), (1.0, 1.0, 1.0)];
+        let tri = [(0.0, 0.0, 1.0), (1.0, 0.0, 2.0), (0.0, 1.0, 3.0)];
+        let xyz = |pts: &[(f64, f64, f64)]| Ring::new(pts.iter().map(|&(x, y, z)| Coord::xyz(x, y, z)).collect());
+
+        // Known part + unknown part: unknown part is skipped and known part is preserved.
+        let known_then_unknown = encode_multipatch_record(&[(PART_OUTER_RING, &outer), (7, &tri)], None);
+        assert_eq!(
+            parse_shape(&known_then_unknown, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![(xyz(&outer[..4]), vec![])]))
+        );
+
+        let unknown_then_known = encode_multipatch_record(&[(7, &tri), (PART_OUTER_RING, &outer)], None);
+        assert_eq!(
+            parse_shape(&unknown_then_known, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![(xyz(&outer[..4]), vec![])]))
+        );
+
+        // Unknown part closes the open ring polygon so a following InnerRing starts a new polygon.
+        let outer_unknown_inner = encode_multipatch_record(&[(PART_OUTER_RING, &outer), (7, &tri), (PART_INNER_RING, &hole)], None);
+        assert_eq!(
+            parse_shape(&outer_unknown_inner, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![(xyz(&outer[..4]), vec![]), (xyz(&hole[..4]), vec![])]))
+        );
     }
 }
