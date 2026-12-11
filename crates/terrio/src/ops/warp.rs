@@ -8243,6 +8243,9 @@ pub struct RegionWarp {
     grid_invariant: bool,
     periodic_longitude: bool,
     sum_scale: f64,
+    source_extra: Option<usize>,
+    sample_all: bool,
+    resolve_working_type: bool,
     /// The last source window [`RegionWarp::source_window`] computed, with the region and
     /// destination grid it was computed for, so that [`RegionWarp::warp`] reuses it instead of
     /// transforming the region's pixels again: one region at a time, the last one asked for.
@@ -8296,6 +8299,28 @@ impl RegionWarp {
     pub fn with_sum_scale(mut self, scale: f64) -> Self {
         self.clear_window_cache();
         self.sum_scale = scale;
+        self
+    }
+
+    /// Adds extra source pixels around each region's source window (`SOURCE_EXTRA`).
+    pub fn with_source_extra(mut self, extra: Option<usize>) -> Self {
+        self.clear_window_cache();
+        self.source_extra = extra;
+        self
+    }
+
+    /// Samples every point along each region's edges when computing its source window
+    /// (`SAMPLE_STEPS=ALL`).
+    pub fn with_sample_steps_all(mut self, enabled: bool) -> Self {
+        self.clear_window_cache();
+        self.sample_all = enabled;
+        self
+    }
+
+    /// Resolves GDAL's working data type from the source and output types and nodata values,
+    /// and keeps multi-band nodata avoidance chunk-independent, matching [`warp`].
+    pub fn with_resolved_working_type(mut self, enabled: bool) -> Self {
+        self.resolve_working_type = enabled;
         self
     }
 
@@ -8360,6 +8385,9 @@ impl RegionWarp {
             grid_invariant: grid_invariant_configured(),
             periodic_longitude: true,
             sum_scale: 1.0,
+            source_extra: None,
+            sample_all: false,
+            resolve_working_type: false,
             window_cache: std::sync::Mutex::new(None),
         })
     }
@@ -8398,6 +8426,9 @@ impl RegionWarp {
             grid_invariant: grid_invariant_configured(),
             periodic_longitude: true,
             sum_scale: 1.0,
+            source_extra: None,
+            sample_all: false,
+            resolve_working_type: false,
             window_cache: std::sync::Mutex::new(None),
         })
     }
@@ -8443,6 +8474,9 @@ impl RegionWarp {
             grid_invariant: grid_invariant_configured(),
             periodic_longitude: true,
             sum_scale: 1.0,
+            source_extra: None,
+            sample_all: false,
+            resolve_working_type: false,
             window_cache: std::sync::Mutex::new(None),
         })
     }
@@ -8478,13 +8512,12 @@ impl RegionWarp {
             kernel_version: self.kernel_version,
             grid_invariant: self.grid_invariant,
             periodic_longitude: self.periodic_longitude,
-            // GDAL's defaults: no SOURCE_EXTRA, SAMPLE_STEPS not ALL.
-            source_extra: None,
-            sample_all: false,
+            source_extra: self.source_extra,
+            sample_all: self.sample_all,
             src_grid: std::sync::OnceLock::new(),
             poles: std::sync::OnceLock::new(),
             sum_scale: self.sum_scale,
-            seq_accum: false,
+            seq_accum: self.resolve_working_type,
         }
     }
 
@@ -8617,36 +8650,51 @@ impl RegionWarp {
             ctx.unified_center = unified;
             let (raw_w, raw_h) = if padded_scale { (sw as f64, sh as f64) } else { (raw_w, raw_h) };
             let chunk = Chunk { dx, dy, dw, dh, sx, sy, sw, sh, raw_w, raw_h };
-            let src_masked = valid.iter().any(Option::is_some);
-            let holds_nodata = self.dst_nodata.is_some_and(|nd| is_nodata(warp_round(init, self.out_type), nd));
-            // As `Warp::context`: GDAL 3.12.2 moves only a pixel whose every band is at nodata.
-            // For a band subset without unified masking, keep the full band count's
-            // `runs_without_masks` decision so subset warps match full-band warps.
-            let avoid_nodata = if bands > 1 && unified {
-                Some(false)
-            } else if bands != self.src_nodata.len() && self.dst_nodata.is_some() {
-                let no_masks =
-                    runs_without_masks(self.out_type, self.resampling, self.dst_nodata, self.src_nodata.len(), holds_nodata, src_masked);
-                Some(!no_masks)
+            let (work_type, src_masked, holds_nodata, avoid_nodata, avoid_all_nodata) = if self.resolve_working_type {
+                let work_type = working_type(self.kernel_version, self.out_type, data.data_type(), src_nodata, &[self.dst_nodata]);
+                let src_masked = valid.iter().any(Option::is_some) || src_nodata.iter().any(Option::is_some);
+                let holds_nodata = self.dst_nodata.is_some_and(|nd| is_nodata(warp_round(init, work_type), nd));
+                let unified_multiband = bands > 1;
+                (work_type, src_masked, holds_nodata, unified_multiband.then_some(false), unified_multiband)
             } else {
-                None
+                let src_masked = valid.iter().any(Option::is_some);
+                let holds_nodata = self.dst_nodata.is_some_and(|nd| is_nodata(warp_round(init, self.out_type), nd));
+                // As `Warp::context`: GDAL 3.12.2 moves only a pixel whose every band is at nodata.
+                // For a band subset without unified masking, keep the full band count's
+                // `runs_without_masks` decision so subset warps match full-band warps.
+                let avoid_nodata = if bands > 1 && unified {
+                    Some(false)
+                } else if bands != self.src_nodata.len() && self.dst_nodata.is_some() {
+                    let no_masks = runs_without_masks(
+                        self.out_type,
+                        self.resampling,
+                        self.dst_nodata,
+                        self.src_nodata.len(),
+                        holds_nodata,
+                        src_masked,
+                    );
+                    Some(!no_masks)
+                } else {
+                    None
+                };
+                (self.out_type, src_masked, holds_nodata, avoid_nodata, bands > 1 && unified)
             };
-            // A warped VRT's bands are of its working type (rasterio sets it to the VRT's type).
+            // A warped VRT's bands are of its working type (rasterio sets it to the VRT's type);
+            // `reproject` resolves the working type from source, output, and nodata values.
             let storage = Storage {
-                work_type: self.out_type,
+                work_type,
                 out_type: self.out_type,
                 dst_nodata: vec![self.dst_nodata],
                 resampling: self.resampling,
                 bands,
                 src_masked,
                 avoid_nodata,
-                avoid_all_nodata: bands > 1 && unified,
+                avoid_all_nodata,
             };
             let mut sink = storage.sink(holds_nodata);
-            // The working type here is the output type, not the source's: nearest values of
-            // another type are still rounded and clamped by `Sink::value`.
-            sink.keeps_source_values &= data.data_type() == self.out_type;
-            if data.data_type() == self.out_type {
+            // Nearest values of another type or working type are still rounded and clamped by `Sink::value`.
+            sink.keeps_source_values &= data.data_type() == self.out_type && work_type == self.out_type;
+            if data.data_type() == self.out_type && work_type == self.out_type {
                 // Write directly into `out` in its own type, skipping an `f64` staging buffer and
                 // second conversion pass.
                 macro_rules! warp_same_type {
@@ -15259,5 +15307,126 @@ mod overview_tests {
         let sn = win_nd.2 * win_nd.3;
         let mask = vec![true; sn];
         assert!(rw_nd.warp_bands(region, win_nd, &RasterData::U8(vec![1u8; sn]), Some(&mask), &[None], 255.0, false).is_err());
+    }
+
+    #[test]
+    fn region_warp_resolved_working_type_matches_warp_across_chunks_with_multiband_nodata() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h, bands) = (32, 16, 3);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let mut pixels = vec![9u8; bands * w * h];
+        // Band 0 holds 7 everywhere (equal to dst_nodata); one unified nodata pixel sits in the
+        // right half only so the left half has zero source nodata pixels.
+        pixels[..w * h].fill(7);
+        for b in 0..bands {
+            pixels[b * w * h + 8 * w + 24] = 255;
+        }
+        let src = crate::ops::build_raster_data(
+            Grid { width: w, height: h, geo_transform: gt },
+            RasterData::U8(pixels.clone()),
+            bands,
+            Some(255.0),
+            &srs,
+        )
+        .unwrap();
+        let opts = WarpOptions {
+            dst_srs: Some(srs.clone()),
+            dst_transform: Some(gt),
+            size: Some((w, h)),
+            resampling: Resampling::Nearest,
+            src_nodata: Nodata::Values(vec![255.0]),
+            dst_nodata: Nodata::Values(vec![7.0]),
+            ..Default::default()
+        };
+        let expected = warp(&[&src], &opts).unwrap();
+        let RasterData::U8(expected_vals) = &expected.raster.data else {
+            panic!("expected U8 output");
+        };
+
+        let rw = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![Some(255.0); bands], Some(7.0))
+            .unwrap()
+            .with_resolved_working_type(true);
+        let mut assembled = vec![7u8; bands * w * h];
+        for half in [(0, 0, w / 2, h), (w / 2, 0, w - w / 2, h)] {
+            let win = rw.source_window(half).unwrap();
+            let (sx, sy, sw, sh) = win;
+            let mut win_data = Vec::with_capacity(bands * sw * sh);
+            for b in 0..bands {
+                for r in sy..sy + sh {
+                    let row_start = b * w * h + r * w + sx;
+                    win_data.extend_from_slice(&pixels[row_start..row_start + sw]);
+                }
+            }
+            let (part_out, _) = rw.warp(half, win, &RasterData::U8(win_data), None, 7.0, false).unwrap();
+            let RasterData::U8(part_vals) = part_out else {
+                panic!("expected U8 output");
+            };
+            let (dx, dy, dw, dh) = half;
+            for b in 0..bands {
+                for r in 0..dh {
+                    let dst_off = b * w * h + (dy + r) * w + dx;
+                    let src_off = b * dw * dh + r * dw;
+                    assembled[dst_off..dst_off + dw].copy_from_slice(&part_vals[src_off..src_off + dw]);
+                }
+            }
+        }
+        assert_eq!(assembled, *expected_vals);
+        // Band 0 stays 7 in the left half because bands 1..2 are 9 (multi-band nodata avoidance).
+        assert_eq!(assembled[8 * w + 4], 7);
+    }
+
+    #[test]
+    fn region_warp_resolved_working_type_matches_warp_for_narrowing_cast() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h) = (16, 16);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let pixels: Vec<f32> = (0..w * h).map(|i| (i % 5) as f32).collect();
+        let src =
+            crate::ops::build_raster_data(Grid { width: w, height: h, geo_transform: gt }, RasterData::F32(pixels.clone()), 1, None, &srs)
+                .unwrap();
+        let opts = WarpOptions {
+            dst_srs: Some(srs.clone()),
+            dst_transform: Some(gt),
+            size: Some((w, h)),
+            resampling: Resampling::Nearest,
+            src_nodata: Nodata::None,
+            dst_nodata: Nodata::Values(vec![0.0]),
+            output_type: Some(DataType::U8),
+            ..Default::default()
+        };
+        let expected = warp(&[&src], &opts).unwrap();
+        let RasterData::U8(expected_vals) = &expected.raster.data else {
+            panic!("expected U8 output");
+        };
+
+        let rw = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None], Some(0.0))
+            .unwrap()
+            .with_resolved_working_type(true);
+        let region = (0, 0, w, h);
+        let win = rw.source_window(region).unwrap();
+        let (out, _) = rw.warp(region, win, &RasterData::F32(pixels), None, 0.0, false).unwrap();
+        let RasterData::U8(got) = out else {
+            panic!("expected U8 output");
+        };
+        assert_eq!(got, *expected_vals);
+    }
+
+    #[test]
+    fn region_warp_source_extra_widens_source_window() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h) = (64, 64);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let base = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None], None)
+            .unwrap()
+            .with_grid_invariance(false);
+        let widened = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None], None)
+            .unwrap()
+            .with_grid_invariance(false)
+            .with_source_extra(Some(4))
+            .with_sample_steps_all(true);
+        let region = (20, 20, 10, 10);
+        let (bx, by, bw, bh) = base.source_window(region).unwrap();
+        let (wx, wy, ww, wh) = widened.source_window(region).unwrap();
+        assert_eq!((wx, wy, ww, wh), (bx - 4, by - 4, bw + 8, bh + 8));
     }
 }

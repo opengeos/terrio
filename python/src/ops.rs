@@ -2111,7 +2111,7 @@ pub struct PyRegionWarp {
 #[pymethods]
 impl PyRegionWarp {
     #[new]
-    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None))]
+    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None, source_extra=None, sample_steps_all=false, resolve_working_type=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -2134,6 +2134,9 @@ impl PyRegionWarp {
         sum_scale: f64,
         grid_invariant: Option<bool>,
         periodic_longitude: Option<bool>,
+        source_extra: Option<usize>,
+        sample_steps_all: bool,
+        resolve_working_type: bool,
     ) -> PyResult<Self> {
         if !(sum_scale.is_finite() && sum_scale > 0.0) {
             return Err(invalid(format!("sum_scale must be a positive number, not {sum_scale}")));
@@ -2168,7 +2171,10 @@ impl PyRegionWarp {
                     .with_kernel_version(kernel_version)
                     .with_grid_invariance(grid_invariant)
                     .with_periodic_longitude(periodic_longitude)
-                    .with_sum_scale(sum_scale),
+                    .with_sum_scale(sum_scale)
+                    .with_source_extra(source_extra)
+                    .with_sample_steps_all(sample_steps_all)
+                    .with_resolved_working_type(resolve_working_type),
             });
         }
         let inner = match gcps {
@@ -2210,7 +2216,10 @@ impl PyRegionWarp {
                 .with_kernel_version(kernel_version)
                 .with_grid_invariance(grid_invariant)
                 .with_periodic_longitude(periodic_longitude)
-                .with_sum_scale(sum_scale),
+                .with_sum_scale(sum_scale)
+                .with_source_extra(source_extra)
+                .with_sample_steps_all(sample_steps_all)
+                .with_resolved_working_type(resolve_working_type),
         })
     }
 

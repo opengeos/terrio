@@ -158,14 +158,14 @@ class WarpedVRT(DatasetReader):
     estimates the source's total. A source opened at an overview level (`overview_level`) counts
     its pixels the same way. A reduced read of a window can take an implicit overview, whose
     pixels are comparable with the VRT's, or resample the VRT's pixels, so its sum is not the
-    source's: read the window at full size for its total. A `sum` holds the source window it
-    warps from: a region whose window's working memory exceeds `warp_mem_limit` (64 MB by
-    default) is warped a part at a time, each part from its own window, halved until each fits,
-    with the same pixels, bit for bit, so that a reduced read of a large source without overviews
-    holds one part's window at a time. Several bands with source and output nodata values are
-    warped whole, as is a region one of whose halves cannot be transformed. These exceptions
-    can exceed `warp_mem_limit` or be refused by the sum budget. A `sum` read one of whose
-    windows would hold more than
+    source's: read the window at full size for its total. For every resampling method, a region
+    whose source window's working memory exceeds `warp_mem_limit` (64 MB by default) is warped
+    a part at a time, each part from its own window, halved until each fits, so that a reduced
+    read of a large source without overviews holds one part's window at a time (and with
+    grid-invariant sampling, the default, produces the same pixels bit for bit). Several bands
+    with source and output nodata values are warped whole, as is a region one of whose halves
+    cannot be transformed. These exceptions can exceed `warp_mem_limit` or be refused by the sum
+    budget. A `sum` read one of whose windows would hold more than
     `TERRIO_WARP_SUM_MAX_BYTES` (4 GiB by default) raises `ResourceLimitError` before that
     region's windows are read. A `sum` warps a window in the source's type when `dtype` holds
     every value of it
