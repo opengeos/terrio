@@ -1171,26 +1171,26 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 Some(src_mask) => {
                     let n = crate::dataset::fallible::len(&[ow, oh], "a translated mask")?;
                     let mut dst_mask = crate::dataset::fallible::filled(n, 0u8, "a translated mask")?;
-                    if let Some((s, d)) = geom.rects {
-                        let mask_raster = crate::raster::Raster::from_data_native(
-                            crate::raster::RasterConfig { cols: lw, rows: lh, bands: 1, data_type: DataType::U8, ..Default::default() },
-                            RasterData::U8(src_mask),
-                        )?;
-                        let read = SourceRead {
-                            values: super::BandView::of(&mask_raster, 0),
-                            valid: None,
-                            width: lw,
-                            height: lh,
-                            src_type: DataType::U8,
-                            src_rect: s,
-                            dst_rect: d,
-                            resampling: Resampling::Nearest,
-                            working_float: false,
-                            invalid_value: None,
-                            within_rects: false,
-                        };
-                        read.read_with_retained(ow, oh, &mut dst_mask, 0, |x| x as u8)?;
-                    }
+                    let (s, d) =
+                        geom.rects.ok_or_else(|| Error::InvalidArgument("the source window does not intersect the raster".into()))?;
+                    let mask_raster = crate::raster::Raster::from_data_native(
+                        crate::raster::RasterConfig { cols: lw, rows: lh, bands: 1, data_type: DataType::U8, ..Default::default() },
+                        RasterData::U8(src_mask),
+                    )?;
+                    let read = SourceRead {
+                        values: super::BandView::of(&mask_raster, 0),
+                        valid: None,
+                        width: lw,
+                        height: lh,
+                        src_type: DataType::U8,
+                        src_rect: s,
+                        dst_rect: d,
+                        resampling: Resampling::Nearest,
+                        working_float: false,
+                        invalid_value: None,
+                        within_rects: false,
+                    };
+                    read.read_with_retained(ow, oh, &mut dst_mask, 0, |x| x as u8)?;
                     Some(dst_mask)
                 }
                 None => None,

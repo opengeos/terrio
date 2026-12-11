@@ -502,14 +502,14 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
     let bits = first(258, 1);
     let cmyk_as_rgba =
         photometric == 5 && bits == 8 && first(339, 1) == 1 && first(332, 1) == 1 && samples >= 4 && (first(284, 1) != 2 || samples == 4);
-    // GDAL 3.12+ reads TIFFTAG_COLORMAP (tag 320) regardless of PhotometricInterpretation: a
+    // GDAL 3.12+ reads TIFFTAG_COLORMAP (tag 320) on palette and grayscale photometrics: a
     // GeoTIFF whose color table is written after pixels keeps PhotometricInterpretation=1 beside
-    // ColorMap and GDAL_METADATA COLORINTERP=Palette. Ignore tables whose count disagrees with
-    // BitsPerSample (as libtiff does) or on CMYK-as-RGBA images.
-    if bits <= 16
-        && !cmyk_as_rgba
+    // ColorMap and GDAL_METADATA COLORINTERP=Palette. For PhotometricInterpretation=3 (Palette)
+    // keep lenient acceptance of any non-empty table; for grayscale photometrics (0 | 1) require
+    // the exact count `3 * (1 << bits)` matching libtiff so stray tags are ignored.
+    if matches!(photometric, 0 | 1 | 3)
         && let Some(map) = shorts(320)
-        && map.len() == 3 * (1usize << bits)
+        && ((photometric == 3 && map.len() >= 3) || (bits <= 16 && map.len() == 3 * (1usize << bits)))
     {
         out.color_table = decode_color_map(map);
     }
@@ -520,7 +520,7 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
                 (5, 1) if cmyk_as_rgba => "Green",
                 (5, 2) if cmyk_as_rgba => "Blue",
                 (5, 3) if cmyk_as_rgba => "Alpha",
-                (_, 0) if !out.color_table.is_empty() => "Palette",
+                (0 | 1 | 3, 0) if !out.color_table.is_empty() => "Palette",
                 (0 | 1, 0) => "Gray",
                 (2, 0) => "Red",
                 (2, 1) => "Green",
@@ -4528,9 +4528,22 @@ mod tests {
         assert_eq!(tags_gray.color_table[3], [90, 165, 7, 255]);
         assert_eq!(tags_gray.band_properties[0].color_interp.as_deref(), Some("Gray"));
 
-        // Incorrect ColorMap entry count (8 instead of 256 for 8-bit) is ignored, matching libtiff/GDAL.
+        // Incorrect ColorMap entry count (8 instead of 256 for 8-bit) is ignored on grayscale, matching libtiff/GDAL.
         let tags_bad = read_geo_tags_from(std::io::Cursor::new(build_tiff(1, 1, 257, 8, false, None))).unwrap();
         assert!(tags_bad.color_table.is_empty());
         assert_eq!(tags_bad.band_properties[0].color_interp.as_deref(), Some("Gray"));
+
+        // Explicit Photometric=3 (Palette) retains lenient acceptance for non-standard/padded table lengths.
+        let tags_padded = read_geo_tags_from(std::io::Cursor::new(build_tiff(3, 1, 257, 300, false, None))).unwrap();
+        assert_eq!(tags_padded.color_table.len(), 300);
+        assert_eq!(tags_padded.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags_padded.band_properties[0].color_interp.as_deref(), Some("Palette"));
+
+        // Stray ColorMap on an RGB image (Photometric=2) is ignored so band 1 stays Red.
+        let tags_rgb = read_geo_tags_from(std::io::Cursor::new(build_tiff(2, 3, 257, 256, false, None))).unwrap();
+        assert!(tags_rgb.color_table.is_empty());
+        assert_eq!(tags_rgb.band_properties[0].color_interp.as_deref(), Some("Red"));
+        assert_eq!(tags_rgb.band_properties[1].color_interp.as_deref(), Some("Green"));
+        assert_eq!(tags_rgb.band_properties[2].color_interp.as_deref(), Some("Blue"));
     }
 }
