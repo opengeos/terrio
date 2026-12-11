@@ -215,12 +215,13 @@ PROJ-based method) is exported without a CRS through the Arrow stream, `to_geopa
 the CRS or builds an operation from it: the test names a pipe that another process answers
 and counts its opens. `+init=epsg:<code>` keeps its CRS, and so does a PROJ4 extension
 without an `init`, such as Web Mercator's. Without pyproj, the Arrow stream does not pass such
-a definition on either. The
-xarray accessor's CRS from CF grid-mapping attributes, read through pyproj for CF names and
-for a `spatial_ref` or `crs_wkt` terrio refuses, gives no CRS for such a value either, without
-opening the file. The PROJJSON of a `crs` attribute whose PROJ string has `+init=epsg:<code>`
-and another `init` naming a file is written from terrio's reading of it, without opening the
-file.
+a definition on either. The xarray accessor's CRS from CF grid-mapping attributes, read
+through pyproj for CF names and for a `spatial_ref` or `crs_wkt` terrio refuses, gives no CRS
+when an attribute pyproj parses (`crs_wkt`, `spatial_ref`, `geographic_crs_name`,
+`geopotential_datum_name`) holds such a definition, as text, PROJ parameters or an
+`auth:code` pair, without opening the file; other attributes, such as `comment`, are not read.
+The PROJJSON of a `crs` attribute whose PROJ string has `+init=epsg:<code>` and another `init`
+naming a file is written from terrio's reading of it, without opening the file.
 
 `python/tests/test_input_container_safety.py` checks archive provenance, rooted
 and escaping Zarr keys, normalized key collisions, and closed VRT source maps.

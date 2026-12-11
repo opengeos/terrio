@@ -486,16 +486,41 @@ def test_a_stored_init_file_is_not_passed_on_without_pyproj(tmp_path):
     assert result["crs"] is None
 
 
-@pytest.mark.parametrize("key", ["geographic_crs_name", "spatial_ref", "crs_wkt"])
-def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key):
+# A projected grid mapping that pyproj builds, as its `projected_crs_name` keeps terrio from
+# rendering it.
+TRANSVERSE_MERCATOR = {
+    "grid_mapping_name": "transverse_mercator",
+    "projected_crs_name": "x",
+    "scale_factor_at_central_meridian": 0.9996,
+    "longitude_of_central_meridian": 9.5,
+    "latitude_of_projection_origin": 0.0,
+    "false_easting": 500000.0,
+    "false_northing": 0.0,
+}
+
+
+@pytest.mark.parametrize(
+    ("key", "shape"),
+    [
+        ("geographic_crs_name", "text"),
+        ("spatial_ref", "text"),
+        ("crs_wkt", "text"),
+        ("crs_wkt", "mapping"),
+        ("geographic_crs_name", "pair"),
+        ("geopotential_datum_name", "text"),
+    ],
+)
+def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key, shape):
     """The xarray accessor reads the CRS of CF grid-mapping attributes through pyproj, when it is
     installed, for CF names and for a `spatial_ref` or `crs_wkt` that terrio refuses. A value whose
-    `init` names a file gives no CRS and the file is never opened: the test names a pipe that
-    another process answers and counts its opens. A plain CF name still gives a CRS.
+    `init` names a file, as text, PROJ parameters or an `auth:code` pair, gives no CRS and the file
+    is never opened: the test names a pipe that another process answers and counts its opens. A
+    plain CF name still gives a CRS.
 
     Args:
         tmp_path: Temporary directory holding the pipe.
         key: The attribute holding the definition.
+        shape: How the attribute holds it.
     """
     pytest.importorskip("pyproj")
     xarray = pytest.importorskip("xarray")
@@ -521,9 +546,15 @@ def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key):
         return data.terrio.crs
 
     lonlat = {"grid_mapping_name": "latitude_longitude"}
+    value = {
+        "text": f"+init={pipe}:demo",
+        "mapping": {"proj": "longlat", "init": f"{pipe}:demo"},
+        "pair": [f"+proj=longlat\tinit={pipe}", "demo"],
+    }[shape]
+    base = TRANSVERSE_MERCATOR if key == "geopotential_datum_name" else lonlat
     writer = subprocess.Popen([sys.executable, "-c", PIPE_WRITER, str(pipe), str(log), INIT_FILE])
     try:
-        found = crs({**lonlat, key: f"+init={pipe}:demo"}, allow_crs_error=True)
+        found = crs({**base, key: value}, allow_crs_error=True)
     finally:
         writer.kill()
         writer.wait()
