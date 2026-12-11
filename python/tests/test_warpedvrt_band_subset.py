@@ -6,8 +6,9 @@ Covers issue #1610:
 - Block cache strictly enforces `_BLOCK_CACHE_BYTES`, never keeping a single oversized block.
 - `warp_mem_limit` bounds working memory for multi-band reads (via band batching) and for
   large single-band / coupled regions (via spatial subdivision).
-- Bit-for-bit parity with full-band warps (and rasterio when available) across resamplings,
-  duplicate/reordered bands, windows, out_shape, out, masks, src_alpha, add_alpha, and dst_nodata.
+- Bit-for-bit parity with full-band warps (and rasterio when available, allowing macOS arm64
+  float64 tolerance for interpolated resamplings) across resamplings, duplicate/reordered bands,
+  windows, out_shape, out, masks, src_alpha, add_alpha, and dst_nodata.
 """
 
 from __future__ import annotations
@@ -573,6 +574,14 @@ def test_band_subset_parity_against_rasterio(tmp_path: Path, gdal_warp_grid) -> 
     path = _write_multiband(tmp_path / "rio5.tif", data, transform=utm_gt, crs="EPSG:32613")
     grid = {"crs": "EPSG:3857"}
 
+    def _assert_matches_rasterio(name: str, got: np.ndarray, want: np.ndarray, label: str) -> None:
+        if name == "nearest" or sys.platform != "darwin":
+            np.testing.assert_array_equal(_bits(got), _bits(want), err_msg=label)
+        else:
+            # Platform libm / FMA differences in PROJ/GDAL on macOS arm64 can shift
+            # UTM->WebMercator float64 interpolated outputs by ~1e-11 relative (~2e-8 abs).
+            np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-6, err_msg=label)
+
     for name in ("nearest", "bilinear", "cubic", "average"):
         with rasterio.open(path) as rsrc, RasterioVRT(rsrc, resampling=RR[name], **grid) as rvrt:
             exact_grid = {
@@ -594,27 +603,11 @@ def test_band_subset_parity_against_rasterio(tmp_path: Path, gdal_warp_grid) -> 
                         np.testing.assert_array_equal(
                             _bits(got), _bits(expected_subset), err_msg=f"{name} {indexes} vs full"
                         )
-                    if name == "nearest":
-                        np.testing.assert_array_equal(
-                            _bits(got), _bits(want), err_msg=f"{name} {indexes}"
-                        )
-                    else:
-                        # Platform libm / FMA differences in PROJ/GDAL on macOS arm64 can shift
-                        # float64 bilinear/cubic/average outputs by ~1e-14 relative.
-                        np.testing.assert_allclose(
-                            got, want, rtol=1e-12, atol=1e-10, err_msg=f"{name} {indexes}"
-                        )
+                    _assert_matches_rasterio(name, got, want, f"{name} {indexes}")
                 # Reduced out_shape band subset parity.
                 want_sub = rvrt.read([5, 2], out_shape=(2, 16, 16))
                 got_sub = tvrt.read([5, 2], out_shape=(2, 16, 16))
-                if name == "nearest":
-                    np.testing.assert_array_equal(
-                        _bits(got_sub), _bits(want_sub), err_msg=f"{name} out_shape"
-                    )
-                else:
-                    np.testing.assert_allclose(
-                        got_sub, want_sub, rtol=1e-12, atol=1e-10, err_msg=f"{name} out_shape"
-                    )
+                _assert_matches_rasterio(name, got_sub, want_sub, f"{name} out_shape")
 
 
 @needs_proc
