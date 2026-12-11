@@ -86,8 +86,8 @@ def _reference_gdal_version():
 if _reference_gdal_version() == "3.13" and not os.environ.get("TERRIO_GDAL_COMPAT", "").strip():
     os.environ["TERRIO_GDAL_COMPAT"] = "3.13"
 
-# Tests of the memory checks: their child processes set `RLIMIT_AS` and read `/proc`, or expect
-# `usable_memory`, which reads `/proc`.
+# Tests of the memory checks whose child processes set `RLIMIT_AS` and read `/proc`, or that were
+# written for Linux's `usable_memory`.
 NEEDS_LINUX_MEMORY_LIMITS = {
     "test_resource_limits.py::test_jpeg_allocation_refusal_is_a_memory_error",
     "test_grib_gdal.py::test_huge_grid_is_an_error_not_an_abort",

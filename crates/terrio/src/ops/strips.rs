@@ -213,13 +213,19 @@ impl StripWriter {
                 {
                     let mut w = tiff;
                     let (tx, rx) = std::sync::mpsc::sync_channel::<Strip>(1);
+                    // The caller's scoped thread limit is thread-local: the writer's thread takes it too.
+                    let limit = crate::par::scoped_thread_limit();
                     let handle = std::thread::spawn(move || {
-                        let result = (|| {
+                        let write = || {
                             for (level, data, n, mask) in rx {
                                 w.write_rows(level, data, n, mask)?;
                             }
                             w.finish()
-                        })();
+                        };
+                        let result = match limit {
+                            Some(limit) => crate::par::with_thread_limit(limit, write),
+                            None => write(),
+                        };
                         ThreadOutput { result, warnings: crate::warnings::take() }
                     });
                     Inner::Thread { tx, handle: Some(handle) }
@@ -561,6 +567,8 @@ pub(crate) fn read_ahead_by<R: Send>(
                 self.1.notify_all();
             }
         }
+        // As in [`pipelined`]: the caller's scoped thread limit is thread-local.
+        let limit = crate::par::scoped_thread_limit();
         std::thread::scope(|s| {
             let (tx, rx) = std::sync::mpsc::channel();
             for _ in 0..ahead.min(n) {
@@ -581,7 +589,10 @@ pub(crate) fn read_ahead_by<R: Send>(
                             st.next += 1;
                             st.next - 1
                         };
-                        let r = read(i);
+                        let r = match limit {
+                            Some(limit) => crate::par::with_thread_limit(limit, || read(i)),
+                            None => read(i),
+                        };
                         let failed = r.is_err();
                         // The receiver is gone when work failed.
                         if tx.send((i, r)).is_err() || failed {
@@ -663,7 +674,7 @@ mod tests {
 
     /// An output gathered whole (a format other than GeoTIFF and COG) that the process cannot hold
     /// is refused when its writer is created, before it is allocated: 2^20 x 2^20 pixels of 2,048
-    /// bands (2 TiB). Where the usable memory is not known (no `/proc`), nothing is refused.
+    /// bands (2 TiB). Where the usable memory is not known, nothing is refused.
     #[test]
     fn an_output_gathered_whole_the_process_cannot_hold_is_refused() {
         let (cols, rows, bands) = (1usize << 20, 1usize << 20, 2048usize);
@@ -1082,6 +1093,23 @@ mod tests {
         assert!(read_ahead(0, Ok, |_, _: usize| Ok(())).is_ok());
     }
 
+    /// The threads that read ahead take the caller's scoped thread limit; without one they have none.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn strips_are_read_ahead_within_the_callers_thread_limit() {
+        let limits = || {
+            let mut seen = Vec::new();
+            let push = |_, limit| {
+                seen.push(limit);
+                Ok(())
+            };
+            read_ahead(8, |_| Ok(crate::par::scoped_thread_limit()), push).unwrap();
+            seen
+        };
+        assert_eq!(crate::par::with_thread_limit(1, limits), vec![Some(1); 8]);
+        assert_eq!(limits(), vec![None; 8]);
+    }
+
     /// A panic in a read or in the work is propagated rather than leaving the readers waiting.
     #[test]
     fn strips_read_ahead_propagate_panics() {
@@ -1189,5 +1217,42 @@ mod tests {
             assert_eq!((1..=2).map(|band| opened.band_nodata(band)).collect::<Vec<_>>(), nodata);
             assert_eq!(opened.read().unwrap().band_nodata, nodata);
         }
+    }
+
+    /// The writer's thread takes the caller's scoped thread limit: a COG streamed inside one (as
+    /// every operation streams its output) is compressed within it, and is the same file.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_streamed_cog_is_compressed_within_the_callers_thread_limit() {
+        crate::par::alone(120, || {
+            use crate::drivers::gtiff_write::{PEAK_COMPRESSIONS, POOL_JOBS};
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::set_max_threads(8).unwrap();
+            let (cols, rows) = (2048, 2048);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+            let data = RasterData::F32((0..cols * rows).map(|i| ((i * 7919) % 10007) as f32 * 0.25).collect());
+            let ds = RasterDataset::new(crate::raster::Raster::from_data_native(config, data).unwrap(), false);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("streamed.tif");
+            let options = RasterWriteOptions { driver: Some(RasterDriver::Cog), compression: Some("DEFLATE".into()), ..Default::default() };
+            let write = || {
+                let mut writer = StripWriter::create(&ds, path.to_str().unwrap(), &options).unwrap();
+                for y in (0..rows).step_by(512) {
+                    writer.write(crate::cog::cut(&ds.raster, crate::Window::new(0, y, cols, 512), &[1]), 512).unwrap();
+                }
+                writer.finish().unwrap();
+                std::fs::read(&path).unwrap()
+            };
+            let expected = write();
+            assert!(POOL_JOBS.load(Relaxed) > 0);
+            for limit in [1, 2] {
+                POOL_JOBS.store(0, Relaxed);
+                PEAK_COMPRESSIONS.store(0, Relaxed);
+                assert!(crate::with_thread_limit(limit, write) == expected, "limit {limit}: the file differs");
+                assert_eq!(POOL_JOBS.load(Relaxed), 0, "limit {limit}");
+                assert!(PEAK_COMPRESSIONS.load(Relaxed) <= limit, "limit {limit}");
+            }
+            true
+        });
     }
 }
