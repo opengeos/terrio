@@ -222,8 +222,14 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
                     in_header = local == "HEADERSECTION";
                     in_data = local == "DATASECTION";
                 }
-                if in_data && depth == 2 && xml::element(e, true)?.attr("KIND") == Some("UPDATE") {
-                    return Err(incremental());
+                if in_data && depth == 2 {
+                    let basket = xml::element(e, true)?;
+                    if basket.attr("TID").is_some() {
+                        return Err(invalid("an object outside a basket"));
+                    }
+                    if basket.attr("KIND") == Some("UPDATE") {
+                        return Err(incremental());
+                    }
                 }
                 if in_data && depth >= 3 {
                     open.push(xml::element(e, true)?);
@@ -234,6 +240,15 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
                 let local = e.local_name().into_inner();
                 if !matches!(local, "HEADERSECTION" | "DATASECTION") {
                     return Err(invalid(format!("unexpected {local} in TRANSFER")));
+                }
+            }
+            Event::Empty(e) if in_data && depth == 2 => {
+                let basket = xml::element(e, true)?;
+                if basket.attr("TID").is_some() {
+                    return Err(invalid("an object outside a basket"));
+                }
+                if basket.attr("KIND") == Some("UPDATE") {
+                    return Err(incremental());
                 }
             }
             Event::Empty(e) if in_data && depth >= 3 => {
@@ -301,6 +316,7 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
         let mut found = Vec::new();
         if collect(attribute, &mut found)?
             && !found.is_empty()
+            && attribute.attr("REF").is_none()
             && *layer.geometry.get_or_insert_with(|| attribute.name.clone()) == attribute.name
         {
             geometry_parts.append(&mut found);
@@ -886,5 +902,36 @@ mod tests {
 
         let with_empty_header = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION/><DATASECTION><M.T><M.T.A TID="2"/></M.T></DATASECTION></TRANSFER>"#;
         assert!(parse(with_empty_header.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn xtf_objects_directly_inside_datasection_are_refused() {
+        for stray in [r#"<M.T.A TID="1"/>"#, r#"<M.T.A TID="1"><N>x</N></M.T.A>"#] {
+            let xtf = format!(
+                r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION>{stray}<M.T><M.T.A TID="2"/></M.T></DATASECTION></TRANSFER>"#
+            );
+            let err = parse(xtf.as_bytes()).unwrap_err();
+            assert!(matches!(err, Error::InvalidData(_)), "expected InvalidData for {stray}, got {err:?}");
+            assert!(err.to_string().contains("an object outside a basket"), "{err}");
+        }
+    }
+
+    #[test]
+    fn xtf_reference_attribute_with_geometry_link_keeps_ref_and_is_not_layer_geometry() {
+        let xtf = data(
+            r#"<M.T.A TID="1"><R REF="p"><M.T.As><G><COORD><C1>1</C1><C2>2</C2></COORD></G></M.T.As></R><P><COORD><C1>3</C1><C2>4</C2></COORD></P></M.T.A>"#,
+        );
+        let layers = parse(xtf.as_bytes()).unwrap();
+        let a = &layers[0];
+        assert_eq!(text(a, "R", 0), r#"{"REF":"p","M.T.As":{"G":{"COORD":[{"C1":["1"],"C2":["2"]}]}}}"#);
+        assert!(matches!(&a.features[0].geometry, Some(Geometry::Point(c)) if c.x == 3.0 && c.y == 4.0));
+
+        let ref_only = data(r#"<M.T.A TID="1"><R REF="p"><M.T.As><G><COORD><C1>1</C1><C2>2</C2></COORD></G></M.T.As></R></M.T.A>"#);
+        let layers = parse(ref_only.as_bytes()).unwrap();
+        assert!(layers[0].features[0].geometry.is_none());
+        assert_eq!(text(&layers[0], "R", 0), r#"{"REF":"p","M.T.As":{"G":{"COORD":[{"C1":["1"],"C2":["2"]}]}}}"#);
+
+        let bad_link_coord = data(r#"<M.T.A TID="1"><R REF="p"><M.T.As><G><COORD><C1>NaN</C1><C2>2</C2></COORD></G></M.T.As></R></M.T.A>"#);
+        assert!(parse(bad_link_coord.as_bytes()).is_err(), "geometry inside a REF link is still validated");
     }
 }
