@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import subprocess
 import sys
 import textwrap
@@ -574,13 +575,15 @@ def test_band_subset_parity_against_rasterio(tmp_path: Path, gdal_warp_grid) -> 
     path = _write_multiband(tmp_path / "rio5.tif", data, transform=utm_gt, crs="EPSG:32613")
     grid = {"crs": "EPSG:3857"}
 
+    macos_arm = sys.platform == "darwin" and platform.machine() == "arm64"
+
     def _assert_matches_rasterio(name: str, got: np.ndarray, want: np.ndarray, label: str) -> None:
-        if name == "nearest" or sys.platform != "darwin":
+        if name == "nearest" or not macos_arm:
             np.testing.assert_array_equal(_bits(got), _bits(want), err_msg=label)
         else:
             # Platform libm / FMA differences in PROJ/GDAL on macOS arm64 can shift
-            # UTM->WebMercator float64 interpolated outputs by ~1e-11 relative (~2e-8 abs).
-            np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-6, err_msg=label)
+            # UTM->WebMercator float64 interpolated outputs by up to ~1.1e-11 rel (~2.1e-8 abs).
+            np.testing.assert_allclose(got, want, rtol=1e-10, atol=1e-7, err_msg=label)
 
     for name in ("nearest", "bilinear", "cubic", "average"):
         with rasterio.open(path) as rsrc, RasterioVRT(rsrc, resampling=RR[name], **grid) as rvrt:
