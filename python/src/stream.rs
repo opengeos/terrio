@@ -130,16 +130,18 @@ fn pick(readers: Vec<FeatureReader>, layer: Option<&str>) -> terrio::Result<Feat
 ///         boxes in a FlatGeobuf file (other formats are not filtered).
 ///     columns: Only these fields, by name (the geometry is always read). A struct column of a
 ///         GeoParquet file is named as a whole: its members, `name.member` in the chunks.
+///     options: Driver open options by their GDAL names, as for `open_vector` (for example
+///         `{"ENCODING": "UTF-8"}` for Shapefiles).
 ///
 /// Returns:
 ///     FeatureStream: The stream.
 ///
 /// Raises:
-///     InvalidArgumentError: If the dataset has no such layer.
+///     InvalidArgumentError: If the dataset has no such layer, or an open option is unknown or invalid.
 ///     TerrioIOError: If opening the dataset fails. Deferred GeoParquet reads can raise this
 ///         when iteration or `read_all()` first opens the filtered reader.
 #[pyfunction]
-#[pyo3(signature = (path, layer=None, *, batch_size=65536, bbox=None, columns=None))]
+#[pyo3(signature = (path, layer=None, *, batch_size=65536, bbox=None, columns=None, options=None))]
 fn open_stream(
     py: Python<'_>,
     path: &str,
@@ -147,11 +149,14 @@ fn open_stream(
     batch_size: usize,
     bbox: Option<(f64, f64, f64, f64)>,
     columns: Option<Vec<String>>,
+    options: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<PyFeatureStream> {
     if batch_size == 0 {
         return Err(invalid("batch_size must be positive"));
     }
-    let options = VectorOpenOptions { spatial_filter: bbox, ..Default::default() };
+    let mut open = VectorOpenOptions { spatial_filter: bbox, ..Default::default() };
+    crate::ops::set_open_options(&mut open, options)?;
+    let options = open;
     // A GeoParquet file's bbox filter reads its geometries when the reader opens: here only the
     // layer is needed, from a reader without the filter.
     let location = terrio::vfs::Location::parse(path);
@@ -159,7 +164,7 @@ fn open_stream(
         || matches!(location, terrio::vfs::Location::Url(_) | terrio::vfs::Location::S3 { .. });
     // Whole-read fallbacks, including archives, must retain their filtered features.
     let deferred = bbox.is_some() && is_geoparquet(path) && native;
-    let probe = if deferred { VectorOpenOptions::default() } else { options.clone() };
+    let probe = if deferred { VectorOpenOptions { spatial_filter: None, ..options.clone() } } else { options.clone() };
     let reader = crate::with_warnings(py, || open_reader(path, &probe, layer, columns.as_deref(), batch_size))?;
     let layer = reader.layer().clone();
     let reader = Mutex::new((!deferred).then_some(reader));

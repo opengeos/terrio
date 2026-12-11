@@ -440,6 +440,69 @@ fn a_remote_bbox_read_decodes_text_as_the_cpg_or_the_language_driver_says() {
 }
 
 #[test]
+fn a_remote_bbox_read_respects_encoding_override_and_bom_cpg() {
+    let directory = fixture(true);
+    // Replace the first record's `point` prefix with CP1252 `€uro` (`0x80 75 72 6F 20`) and leave
+    // the writer's conflicting UTF-8 `.cpg` in place.
+    let dbf = directory.path().join("points.dbf");
+    let mut bytes = std::fs::read(&dbf).unwrap();
+    let (header, record) = (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, u16::from_le_bytes([bytes[10], bytes[11]]) as usize);
+    let at = bytes[header..header + record].windows(5).position(|w| w == b"point").unwrap() + header;
+    bytes[at..at + 5].copy_from_slice(b"\x80uro ");
+    bytes[29] = 0;
+    std::fs::write(&dbf, &bytes).unwrap();
+
+    let (base, counter) = serve(directory.path().to_path_buf());
+    let url = format!("{base}/points.shp");
+
+    // Explicit ENCODING=CP1252 overrides the conflicting UTF-8 `.cpg` and still reads by range.
+    let mut options = VectorOpenOptions { spatial_filter: Some((-1.0, -1.0, 1.0, 100.0)), max_features: Some(3), ..Default::default() };
+    assert!(options.set("ENCODING", "CP1252").unwrap());
+    let (res, encodings) = terrio::vector::with_declared_encodings(|| terrio::open_vector(&url, &options));
+    let remote = res.unwrap().layers.remove(0);
+    let (_, transferred, _) = counter.take();
+    assert!(transferred < 400_000, "{transferred} bytes: expected range read");
+    assert_eq!(encodings, vec![("points".to_string(), "UTF-8")]);
+    let FieldValue::Text(name) = &remote.features[0].attributes[1] else { panic!("no name") };
+    assert!(name.starts_with("€uro"), "{name:?}");
+
+    // Invalid explicit encoding override fails immediately without transferring the remote files.
+    let mut bad = VectorOpenOptions { spatial_filter: Some((-1.0, -1.0, 1.0, 100.0)), max_features: Some(3), ..Default::default() };
+    bad.shapefile.encoding = Some("NO_SUCH_ENCODING".into());
+    assert!(terrio::open_vector(&url, &bad).is_err());
+    let (requests, _, _) = counter.take();
+    assert_eq!(requests, 0, "invalid encoding should fail before network requests");
+
+    // UTF-8 BOM + `65001` `.cpg` decodes UTF-8 over HTTP range read, and absent `.cpg` with ldid=0
+    // reports `ISO-8859-1` via `with_declared_encodings`.
+    let utf8_dir = fixture(true);
+    let utf8_dbf = utf8_dir.path().join("points.dbf");
+    let mut utf8_bytes = std::fs::read(&utf8_dbf).unwrap();
+    let (h, r) =
+        (u16::from_le_bytes([utf8_bytes[8], utf8_bytes[9]]) as usize, u16::from_le_bytes([utf8_bytes[10], utf8_bytes[11]]) as usize);
+    let pos = utf8_bytes[h..h + r].windows(5).position(|w| w == b"point").unwrap() + h;
+    utf8_bytes[pos..pos + 5].copy_from_slice("café".as_bytes());
+    utf8_bytes[29] = 0;
+    std::fs::write(&utf8_dbf, &utf8_bytes).unwrap();
+    std::fs::write(utf8_dir.path().join("points.cpg"), b"\xEF\xBB\xBF65001\r\n").unwrap();
+    let (utf8_base, utf8_counter) = serve(utf8_dir.path().to_path_buf());
+    let plain = VectorOpenOptions { spatial_filter: Some((-1.0, -1.0, 1.0, 100.0)), max_features: Some(3), ..Default::default() };
+    let (res, encodings) = terrio::vector::with_declared_encodings(|| terrio::open_vector(&format!("{utf8_base}/points.shp"), &plain));
+    let layer = res.unwrap().layers.remove(0);
+    let (_, transferred, _) = utf8_counter.take();
+    assert!(transferred < 400_000, "{transferred} bytes: expected range read");
+    assert_eq!(encodings, vec![("points".to_string(), "UTF-8")]);
+    let FieldValue::Text(name) = &layer.features[0].attributes[1] else { panic!("no name") };
+    assert!(name.starts_with("café"), "{name:?}");
+
+    std::fs::remove_file(utf8_dir.path().join("points.cpg")).unwrap();
+    let (raw_base, _) = serve(utf8_dir.path().to_path_buf());
+    let (res, encodings) = terrio::vector::with_declared_encodings(|| terrio::open_vector(&format!("{raw_base}/points.shp"), &plain));
+    assert!(res.is_ok());
+    assert_eq!(encodings, vec![("points".to_string(), "ISO-8859-1")]);
+}
+
+#[test]
 fn a_remote_shapefile_that_is_not_one_is_refused() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("fake.shp"), vec![b'x'; 5000]).unwrap();

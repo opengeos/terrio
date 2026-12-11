@@ -979,6 +979,7 @@ def pyogrio_read(
     max_features: int | None = None,
     read_geometry: bool = True,
     layer: str | None = None,
+    encoding: str | None = None,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False
@@ -1048,6 +1049,7 @@ def open_stream(
     batch_size: int = 65536,
     bbox: _Bounds | None = None,
     columns: Sequence[str] | None = None,
+    options: Mapping[str, str] | None = None,
 ) -> FeatureStream: ...
 def convert(
     src: str,

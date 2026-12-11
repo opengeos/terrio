@@ -161,16 +161,9 @@ pub(crate) fn layer_name(path: &str) -> Result<Option<String>> {
 }
 
 impl Files {
-    /// Opens the shapefile at `path` when it is a URL whose file name is a `.shp` and it has a
-    /// `.qix`, `.shx` and `.dbf` as well: the `.qix` first, then the `.shp`, `.shx` and `.dbf` and
-    /// the whole `.prj` and `.cpg` that exist, in one round of requests. `None` for another path
-    /// and for anything else, which the download of the files reads as it reads any shapefile: a
-    /// file missing or whose request failed, or a `.shp` that is not one.
-    pub(crate) fn open(path: &str) -> Result<Option<Self>> {
-        let Some((location, remote, file_name, name)) = target(path)? else { return Ok(None) };
-        Ok(Self::open_files(&location, &remote, &file_name, name).ok())
-    }
-
+    /// Opens the shapefile at `location` when it has a `.qix`, `.shx` and `.dbf` as well: the
+    /// `.qix` first, then the `.shp`, `.shx` and `.dbf` and the whole `.prj` and `.cpg` that
+    /// exist, in one round of requests.
     fn open_files(location: &Location, remote: &Remote, file_name: &str, name: String) -> Result<Self> {
         let http = http_options();
         // In the case of the `.shp`'s extension, as a server that tells cases apart has them.
@@ -202,7 +195,7 @@ impl Files {
         };
         let (prj, cpg) = (next()?.1, next()?.1);
         let head = head_of(location, file_name, &shp)?;
-        let cpg = cpg.and_then(|bytes| String::from_utf8(bytes).ok());
+        let cpg = cpg.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
         Ok(Self { name, shp, shx, dbf, qix, prj, cpg, head, block: http.block_size })
     }
 
@@ -248,7 +241,9 @@ pub(crate) fn read_filtered(
     max: Option<usize>,
     options: &ShapefileOptions,
 ) -> Result<Option<Layer>> {
-    let Some(files) = Files::open(path)? else { return Ok(None) };
+    let Some((location, remote, file_name, name)) = target(path)? else { return Ok(None) };
+    options.encoding()?;
+    let Ok(files) = Files::open_files(&location, &remote, &file_name, name) else { return Ok(None) };
     // Nothing is returned before the read is done: whatever goes wrong on the way (a request that
     // fails, a file that is not what it should be) is left to the download of the files, which
     // reads or reports as it does for any shapefile.
@@ -266,7 +261,7 @@ fn read_with(
     let method = options.method();
     let shp_len = files.shp.len();
     let mut layer = shapefile::header_layer(&files.head, &files.name)?;
-    let mut dbf = Some(shapefile::dbf_random(files.dbf.clone(), files.dbf.len(), files.cpg.as_deref())?);
+    let mut dbf = Some(shapefile::dbf_random(files.dbf.clone(), files.dbf.len(), files.cpg.as_deref(), options.encoding.as_deref())?);
     if let Some((_, l, _)) = &dbf {
         for f in &l.fields {
             layer.add_field(f.clone());
@@ -349,6 +344,9 @@ fn read_with(
         }
     } else {
         prj = decode_prj();
+    }
+    if let Some((_, l, _)) = &dbf {
+        shapefile::declare_encoding(&files.name, l.encoding);
     }
     shapefile::apply_prj(&mut layer, prj.as_deref());
     Ok(Some(layer))

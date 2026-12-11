@@ -326,11 +326,14 @@ def _open(
     max_features: int | None,
     read_geometry: bool,
     layer: str | None = None,
+    encoding: str | None = None,
     *,
     source: _Source,
 ) -> dict:
     try:
-        return _terrio.pyogrio_read(path, skip_features, max_features, read_geometry, layer)
+        return _terrio.pyogrio_read(
+            path, skip_features, max_features, read_geometry, layer, encoding
+        )
     except _terrio_errors.TerrioError as e:
         raise source.refusal(e, path) from None
 
@@ -551,6 +554,7 @@ def read(
     skip_features=0,
     max_features=None,
     return_fids=False,
+    encoding=None,
 ):
     """Pyogrio's `raw.read`, for the arguments terrio supports: `(meta, fids, geometry, fields)`.
 
@@ -561,6 +565,8 @@ def read(
         raise ValueError("'skip_features' must be >= 0")
     if max_features is not None and max_features < 0:
         raise ValueError("'max_features' must be >= 0")
+    if encoding is not None and not isinstance(encoding, str):
+        raise ValueError(f"'encoding' parameter must be a str, got {type(encoding)}")
     if not (read_geometry or return_fids or columns is None or len(columns) > 0):
         raise ValueError(
             "at least one of read_geometry or return_fids must be True or columns must be None "
@@ -568,7 +574,14 @@ def read(
         )
     with _Source(path_or_buffer) as source:
         return read_source(
-            source, layer, columns, read_geometry, skip_features, max_features, return_fids
+            source,
+            layer,
+            columns,
+            read_geometry,
+            skip_features,
+            max_features,
+            return_fids,
+            encoding=encoding,
         )
 
 
@@ -580,6 +593,7 @@ def read_source(
     skip_features: int,
     max_features: int | None,
     return_fids: bool,
+    encoding: str | None = None,
 ):
     """`read` of an open `_Source`: the layer `layer` designates, or the first.
 
@@ -594,7 +608,15 @@ def read_source(
         if source.shapefiles is not None:
             # The shapefile is that layer alone.
             path, layer_name = dict(source.shapefiles[1])[layer_name], None
-    raw = _open(path, skip_features, max_features or None, read_geometry, layer_name, source=source)
+    raw = _open(
+        path,
+        skip_features,
+        max_features or None,
+        read_geometry,
+        layer_name,
+        encoding,
+        source=source,
+    )
     if layer is None:
         names = source.layer_names() if source.shapefiles is not None else raw["layers"]
         if len(names) > 1:
@@ -613,7 +635,7 @@ def read_source(
     fids = np.array(raw["fids"], dtype=np.int64) if return_fids else None
     meta = {
         "crs": _crs(raw["crs"], fallback=raw.get("crs_wkt")),
-        "encoding": "UTF-8",
+        "encoding": raw.get("encoding", "UTF-8"),
         "fields": np.array([f[0] for f in fields], dtype=object),
         "dtypes": np.array([f[3] for f in fields], dtype=object),
         "ogr_types": [f[1] for f in fields],
