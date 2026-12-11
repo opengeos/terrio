@@ -326,14 +326,16 @@ fn parse_source<R: parquet::file::reader::ChunkReader + 'static>(
 
 /// Opens a remote file to be read by range requests, and the prefetcher that announces the byte
 /// ranges of the row groups to its block cache ahead of the windows that decode them, at most
-/// half the cache at a time (see [`GroupWindows::next`]).
+/// half the cache at a time (see [`GroupWindows::next`]). The ranges are the column chunks a read
+/// decodes, so the bytes between them are not fetched with them
+/// ([`crate::http::RangeReader::prefetch_only`]); any other bytes are fetched as it reads them.
 #[cfg(remote)]
 pub(crate) fn open_remote_file(remote: &crate::http::Remote) -> Result<(crate::http::RangeReader, Prefetcher)> {
     let options = crate::http::HttpOptions::from_env();
     let budget = (options.cache_size / 2).max(1);
     let file = crate::http::RangeReader::open_with(remote, options)?;
     let prefetcher = file.clone();
-    let prefetch: Prefetcher = (Box::new(move |ranges: &[(u64, u64)]| Ok(prefetcher.prefetch(ranges)?)), budget);
+    let prefetch: Prefetcher = (Box::new(move |ranges: &[(u64, u64)]| Ok(prefetcher.prefetch_only(ranges)?)), budget);
     Ok((file, prefetch))
 }
 
