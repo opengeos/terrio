@@ -2148,11 +2148,22 @@ fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: u
             }
         } else {
             // Little-endian bytes: byte `b` goes to plane `size - 1 - b`, most significant first.
-            for b in 0..size {
-                let plane = &mut src[(size - b - 1) * row_samples..][..row_samples];
-                for (d, s) in plane.iter_mut().zip(row[b..].iter().step_by(size)) {
-                    *d = *s;
-                }
+            // Whole samples shifted and narrowed vectorize, which reading every `size`th byte does not.
+            macro_rules! planes {
+                ($t:ty) => {{
+                    const N: usize = std::mem::size_of::<$t>();
+                    for (b, plane) in src.chunks_exact_mut(row_samples).rev().enumerate() {
+                        for (d, s) in plane.iter_mut().zip(row.as_chunks::<N>().0) {
+                            *d = (<$t>::from_le_bytes(*s) >> (8 * b)) as u8;
+                        }
+                    }
+                }};
+            }
+            match size {
+                1 => src.copy_from_slice(row),
+                2 => planes!(u16),
+                4 => planes!(u32),
+                _ => planes!(u64),
             }
             // `src[at + k]` is paired with `src[k]`: `at` is `stride` whenever the loop runs.
             let at = stride.min(row_len);

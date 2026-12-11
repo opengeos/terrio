@@ -2,10 +2,21 @@
 
 The writer specializes whole independent chunks for TIFF's MSB, eight-bit alphabet,
 early-change LZW. Its public writer API and ordered parallel strip/tile collection
-are unchanged. A reusable 8192-slot packed-key hash table (32 KiB) and successor
-counts (4 KiB) replace the general-purpose weezl encoder's tree. Linear probing
-always has space: at most 3838 dictionary entries are live. Every chunk starts
-with clear code 256, ends with EOI 257, and resets its dictionary independently.
+are unchanged. Three reusable tables replace the general-purpose weezl encoder's tree:
+
+- a direct table of two-byte strings (65536 entries, 256 KiB), whose entries carry the dictionary's
+  number (epoch), so that clearing it is adding one;
+- a 16384-slot packed-key hash table (64 KiB) of longer strings, with successor counts (4 KiB).
+  Linear probing always has space: at most 3838 dictionary entries are live;
+- a 1024-entry table (16 KiB) that finds a string of eight bytes or more from its first eight. The
+  match is compared with the input a word at a time, and a string that matches only in part leads
+  to its longest matching prefix, through each code's parent. The code reached is the one that the
+  byte-by-byte search reaches, since every prefix of a stored string is stored.
+
+An encoder keeps about 380 KiB, one per compressing thread. Blocks under about 1 KB do not repay
+clearing the larger hash table: they take up to 0.6 us more each than with a 32 KiB table.
+
+Every chunk starts with clear code 256, ends with EOI 257, and resets its dictionary independently.
 No unsafe code or new dependency is needed.
 Compressed outputs start with at most 4 KiB capacity and grow as needed: ordered
 collection must not retain a raw-sized buffer for every sparse strip.
