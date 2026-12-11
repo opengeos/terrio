@@ -94,23 +94,25 @@ def test_exported_projections_match_gdal(code, point):
 
 
 @pytest.mark.parametrize(
-    "code,name,point",
+    "code,key,expected_value,point",
     [
-        (27700, "OSGB36", (-0.1276, 51.5072)),
-        (31467, "potsdam", (9, 50)),
-        (2100, "GGRS87", (23.73, 37.98)),
+        (32633, "datum", "WGS84", (15, 30)),
+        (5070, "datum", "NAD83", (-95, 40)),
+        (31467, "towgs84", "598.1,73.7,418.2,0.202,0.045,-2.455,6.7", (9, 50)),
+        (2100, "towgs84", "-199.87,74.79,246.62,0,0,0,0", (23.73, 37.98)),
     ],
 )
-def test_named_datums_keep_coordinate_operations(code, name, point):
-    """Named datums retain area-based operation selection, including grid availability.
+def test_named_datums_keep_coordinate_operations(code, key, expected_value, point):
+    """GDAL PROJ exports preserve named datums and single-area Helmert shifts.
 
     Args:
         code: EPSG CRS code.
-        name: PROJ datum name.
+        key: Expected datum or shift key in ``to_dict()``.
+        expected_value: Expected parameter value matching GDAL 3.13.3.
         point: Longitude and latitude in the CRS area.
     """
     original = CRS.from_epsg(code)
-    assert original.to_dict()["datum"] == name
+    assert original.to_dict()[key] == expected_value
     back = CRS.from_proj4(original.to_proj4())
     np.testing.assert_allclose(
         coordinates(back, point), coordinates(original, point), rtol=0, atol=1e-6
@@ -121,17 +123,19 @@ def test_named_datums_keep_coordinate_operations(code, name, point):
     np.testing.assert_allclose((x[0], y[0]), coordinates(original, point), rtol=0, atol=1e-6)
 
 
-@pytest.mark.parametrize("code", [23031, 28992, 4258])
+@pytest.mark.parametrize("code", [23031, 27700, 3035])
 def test_unrepresentable_datum_export_warns(code):
-    """A datum without a PROJ name or explicit shift is not silently reduced to an ellipsoid.
+    """A datum without a PROJ name or GDAL shift is not silently reduced to an ellipsoid.
 
     Args:
-        code: CRS whose datum cannot be represented by a PROJ datum name.
+        code: CRS whose GDAL PROJ export retains only its ellipsoid.
     """
     crs = CRS.from_epsg(code)
     with pytest.warns(UserWarning, match="omit datum.*to_wkt"):
         params = crs.to_dict()
-    assert "a" in params and "datum" not in params
+    assert (
+        ("ellps" in params or "a" in params) and "datum" not in params and "towgs84" not in params
+    )
     with pytest.warns(UserWarning, match="omit datum.*to_wkt"):
         assert crs.to_proj4()
 
@@ -456,37 +460,36 @@ def test_mapping_datum_warning_points_at_public_caller(access):
 
 
 def test_registry_parameter_exports_reuse_native_lookup(monkeypatch):
-    """Repeated parameter exports reuse their parsed registry definition.
+    """Repeated parameter exports reuse their cached native GDAL PROJ string.
 
     Args:
-        monkeypatch: Scoped native metadata lookup replacement.
+        monkeypatch: Scoped native PROJ export replacement.
     """
     from terrio import _terrio
 
     crs = CRS.from_wkt(CRS.from_epsg(32633).to_wkt())
-    original = _terrio.crs_info
+    original = _terrio.crs_to_proj4_gdal
     calls = []
 
     def observed(definition):
-        """Record only the registry lookup used for parameter export.
+        """Record native GDAL PROJ export calls.
 
         Args:
             definition: Native CRS input.
 
         Returns:
-            dict: Native metadata.
+            str | None: Exported PROJ string.
         """
-        if definition == "EPSG:32633":
-            calls.append(definition)
+        calls.append(definition)
         return original(definition)
 
-    monkeypatch.setattr(_terrio, "crs_info", observed)
+    monkeypatch.setattr(_terrio, "crs_to_proj4_gdal", observed)
     root = crs._root
     for _ in range(100):
         assert crs.to_dict()["zone"] == 33
         assert "+zone=33" in crs.to_proj4()
         assert crs._root is root
-    assert calls == ["EPSG:32633"]
+    assert calls == [crs.wkt]
 
 
 def test_unknown_declared_authority_has_safe_parameter_exports():
@@ -554,13 +557,20 @@ def test_non_epsg_authority_transforms_match_their_wkt(authority, point):
 
 
 def test_etrs89_export_reports_loss_of_datum_identity():
-    """An ellipsoid-only ETRS89 export explicitly reports its omitted datum identity."""
-    crs = CRS.from_epsg(25832)
+    """An ellipsoid-only ETRS89 export warns, while GDAL's zero-shift ETRS89 UTM keeps towgs84."""
+    ellipsoid_only = CRS.from_epsg(3035)
     with pytest.warns(UserWarning, match="omit datum") as caught:
-        parameters = crs.to_dict()
+        parameters = ellipsoid_only.to_dict()
     assert len(caught) == 1
-    assert "datum" not in parameters
-    assert parameters["a"] == 6378137
+    assert "datum" not in parameters and "towgs84" not in parameters
+    assert parameters["ellps"] == "GRS80"
+
+    utm = CRS.from_epsg(25832)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        utm_params = utm.to_dict()
+    assert utm_params["ellps"] == "GRS80"
+    assert utm_params["towgs84"] == "0,0,0,0,0,0,0"
 
 
 def test_distinct_unrepresentable_datums_are_not_equal():
@@ -650,7 +660,7 @@ def test_gdal_serialized_synthetic_shift_keeps_the_explicit_operation(code, poin
 
 
 def test_validated_extension_is_cached_without_changing_identity(monkeypatch):
-    """Repeated exports validate one captured WKT once and keep identity metadata intact.
+    """Repeated exports resolve Web Mercator once and keep identity metadata intact.
 
     Args:
         monkeypatch: Scoped native call replacement.
@@ -659,25 +669,25 @@ def test_validated_extension_is_cached_without_changing_identity(monkeypatch):
 
     crs = CRS.from_epsg(3857)
     before = dict(crs._info)
-    original = _terrio.crs_info
+    original = _terrio.crs_to_proj4_gdal
     calls = []
 
     def record(definition):
-        """Record native validation calls.
+        """Record native GDAL PROJ export calls.
 
         Args:
-            definition: The CRS being validated.
+            definition: The CRS being exported.
 
         Returns:
-            dict: Native CRS metadata.
+            str | None: Exported PROJ string.
         """
         calls.append(definition)
         return original(definition)
 
-    monkeypatch.setattr(_terrio, "crs_info", record)
+    monkeypatch.setattr(_terrio, "crs_to_proj4_gdal", record)
     assert crs.to_dict() == crs.to_dict()
     assert crs.to_proj4()
-    assert calls == [crs.wkt]
+    assert calls == ["EPSG:3857"]
     assert crs._info == before
 
 
