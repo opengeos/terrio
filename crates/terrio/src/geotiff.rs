@@ -488,11 +488,6 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
         })
     };
     let photometric = shorts(PHOTOMETRIC).and_then(|s| s.first()).copied().unwrap_or(1);
-    if photometric == 3
-        && let Some(map) = shorts(320)
-    {
-        out.color_table = decode_color_map(map);
-    }
     let samples = shorts(277).and_then(|s| s.first()).copied().unwrap_or(1) as usize;
     let jpeg = shorts(259).and_then(|s| s.first()).copied() == Some(7);
     let base = match photometric {
@@ -504,12 +499,20 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
     // (`cog::reads_cmyk_as_rgba`, the same rule on the same tags): its bands are red, green, blue
     // and alpha.
     let first = |tag: u16, default: u16| shorts(tag).and_then(|s| s.first()).copied().unwrap_or(default);
-    let cmyk_as_rgba = photometric == 5
-        && first(258, 1) == 8
-        && first(339, 1) == 1
-        && first(332, 1) == 1
-        && samples >= 4
-        && (first(284, 1) != 2 || samples == 4);
+    let bits = first(258, 1);
+    let cmyk_as_rgba =
+        photometric == 5 && bits == 8 && first(339, 1) == 1 && first(332, 1) == 1 && samples >= 4 && (first(284, 1) != 2 || samples == 4);
+    // GDAL 3.12+ reads TIFFTAG_COLORMAP (tag 320) regardless of PhotometricInterpretation: a
+    // GeoTIFF whose color table is written after pixels keeps PhotometricInterpretation=1 beside
+    // ColorMap and GDAL_METADATA COLORINTERP=Palette. Ignore tables whose count disagrees with
+    // BitsPerSample (as libtiff does) or on CMYK-as-RGBA images.
+    if bits <= 16
+        && !cmyk_as_rgba
+        && let Some(map) = shorts(320)
+        && map.len() == 3 * (1usize << bits)
+    {
+        out.color_table = decode_color_map(map);
+    }
     out.band_properties = (0..if cmyk_as_rgba { 4 } else { samples })
         .map(|i| {
             let color = match (photometric, i) {
@@ -517,6 +520,7 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
                 (5, 1) if cmyk_as_rgba => "Green",
                 (5, 2) if cmyk_as_rgba => "Blue",
                 (5, 3) if cmyk_as_rgba => "Alpha",
+                (_, 0) if !out.color_table.is_empty() => "Palette",
                 (0 | 1, 0) => "Gray",
                 (2, 0) => "Red",
                 (2, 1) => "Green",
@@ -876,10 +880,12 @@ fn palette_offset_in_ifd<R: Read + Seek>(f: &mut R, offset: u64, big: bool, le: 
     read_offset(f, big, le)
 }
 
-/// TIFF stores separate red, green and blue maps of 16-bit values.
+/// TIFF stores separate red, green and blue maps of 16-bit values (or 8-bit values in some
+/// non-standard files, which GDAL 3.12+ reads unscaled when every entry is <= 255).
 pub(crate) fn decode_color_map(map: &[u16]) -> Vec<[u8; 4]> {
     let n = map.len() / 3;
-    (0..n).map(|i| [(map[i] / 257) as u8, (map[n + i] / 257) as u8, (map[2 * n + i] / 257) as u8, 255]).collect()
+    let shift = if map.iter().all(|&v| v <= 255) { 0 } else { 8 };
+    (0..n).map(|i| [(map[i] >> shift) as u8, (map[n + i] >> shift) as u8, (map[2 * n + i] >> shift) as u8, 255]).collect()
 }
 
 pub(crate) fn parse_nodata(s: &str) -> Option<f64> {
@@ -4401,5 +4407,130 @@ mod tests {
         assert_eq!(fair_decode_want(3, 3, 1, 1, true), Some(3));
         assert_eq!(fair_decode_want(3, 3, 1, 2, true), Some(1));
         assert_eq!(fair_decode_want(3, 3, 1, 3, true), None);
+    }
+
+    /// GDAL 3.12+ reads `TIFFTAG_COLORMAP` (tag 320) regardless of `PhotometricInterpretation`
+    /// (e.g. GeoTIFFs where `write_colormap`/`SetColorTable` ran after writing pixels keep
+    /// `PhotometricInterpretation = 1` alongside `ColorMap`), supports unscaled 8-bit tables,
+    /// honors `GDAL_METADATA` `COLORINTERP` overrides, and ignores malformed table lengths.
+    #[test]
+    fn reads_colormap_tag_when_photometric_is_minisblack() {
+        fn build_tiff(photometric: u16, spp: u16, cm_scale: u16, cm_entries: usize, extra_alpha: bool, gdal_md: Option<&str>) -> Vec<u8> {
+            let pixels: Vec<u8> = (0..16 * spp as usize).map(|i| (i % 8) as u8).collect();
+            let mut tags: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+                (256, 3, 1, 4u16.to_le_bytes().to_vec()),
+                (257, 3, 1, 4u16.to_le_bytes().to_vec()),
+                (258, 3, u32::from(spp), (0..spp).flat_map(|_| 8u16.to_le_bytes()).collect()),
+                (259, 3, 1, 1u16.to_le_bytes().to_vec()),
+                (262, 3, 1, photometric.to_le_bytes().to_vec()),
+                (273, 4, 1, 8u32.to_le_bytes().to_vec()),
+                (277, 3, 1, spp.to_le_bytes().to_vec()),
+                (278, 3, 1, 4u16.to_le_bytes().to_vec()),
+                (279, 4, 1, (pixels.len() as u32).to_le_bytes().to_vec()),
+                (284, 3, 1, 1u16.to_le_bytes().to_vec()),
+                (339, 3, u32::from(spp), (0..spp).flat_map(|_| 1u16.to_le_bytes()).collect()),
+            ];
+            if cm_entries > 0 {
+                let mut cm = vec![0u16; 3 * cm_entries];
+                for i in 0..8.min(cm_entries) {
+                    cm[i] = (30 * i as u16) * cm_scale;
+                    cm[cm_entries + i] = (255 - 30 * i as u16) * cm_scale;
+                    cm[2 * cm_entries + i] = 7 * cm_scale;
+                }
+                let raw: Vec<u8> = cm.into_iter().flat_map(u16::to_le_bytes).collect();
+                tags.push((320, 3, (3 * cm_entries) as u32, raw));
+            }
+            if extra_alpha {
+                tags.push((338, 3, 1, 2u16.to_le_bytes().to_vec()));
+            }
+            if let Some(xml) = gdal_md {
+                let mut raw = xml.as_bytes().to_vec();
+                raw.push(0);
+                tags.push((42112, 2, raw.len() as u32, raw));
+            }
+            tags.sort_by_key(|(t, _, _, _)| *t);
+
+            let mut buf = b"II\x2a\x00\x00\x00\x00\x00".to_vec();
+            buf.extend_from_slice(&pixels);
+            if !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
+            let ifd_off = buf.len() as u32;
+            buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
+            buf.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+            let ext_start = buf.len() + tags.len() * 12 + 4;
+            let mut ext = Vec::new();
+            for (tag, typ, cnt, data) in tags {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&typ.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                if data.len() <= 4 {
+                    let mut inline = [0u8; 4];
+                    inline[..data.len()].copy_from_slice(&data);
+                    buf.extend_from_slice(&inline);
+                } else {
+                    let off = (ext_start + ext.len()) as u32;
+                    buf.extend_from_slice(&off.to_le_bytes());
+                    ext.extend_from_slice(&data);
+                    if !ext.len().is_multiple_of(2) {
+                        ext.push(0);
+                    }
+                }
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&ext);
+            buf
+        }
+
+        // Photometric=1 + ColorMap + GDAL_METADATA COLORINTERP=Palette (rasterio write_colormap after write).
+        let bytes = build_tiff(
+            1,
+            1,
+            257,
+            256,
+            false,
+            Some(r#"<GDALMetadata><Item name="COLORINTERP" sample="0" role="colorinterp">Palette</Item></GDALMetadata>"#),
+        );
+        let tags = read_geo_tags_from(std::io::Cursor::new(&bytes)).unwrap();
+        assert_eq!(tags.color_table.len(), 256);
+        assert_eq!(tags.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags.band_properties[0].color_interp.as_deref(), Some("Palette"));
+
+        // Photometric=1 + ColorMap without GDAL_METADATA still sets band 1 to Palette.
+        let bytes_no_md = build_tiff(1, 1, 257, 256, false, None);
+        let tags_no_md = read_geo_tags_from(std::io::Cursor::new(&bytes_no_md)).unwrap();
+        assert_eq!(tags_no_md.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags_no_md.band_properties[0].color_interp.as_deref(), Some("Palette"));
+
+        // Photometric=1 + ColorMap + Alpha (2 bands).
+        let bytes_pa = build_tiff(1, 2, 257, 256, true, None);
+        let tags_pa = read_geo_tags_from(std::io::Cursor::new(&bytes_pa)).unwrap();
+        assert_eq!(tags_pa.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags_pa.band_properties[0].color_interp.as_deref(), Some("Palette"));
+        assert_eq!(tags_pa.band_properties[1].color_interp.as_deref(), Some("Alpha"));
+
+        // Unscaled 8-bit ColorMap entries (<= 255) and <<8-scaled entries both decode accurately.
+        let tags_8bit = read_geo_tags_from(std::io::Cursor::new(build_tiff(1, 1, 1, 256, false, None))).unwrap();
+        assert_eq!(tags_8bit.color_table[3], [90, 165, 7, 255]);
+        let tags_256 = read_geo_tags_from(std::io::Cursor::new(build_tiff(1, 1, 256, 256, false, None))).unwrap();
+        assert_eq!(tags_256.color_table[3], [90, 165, 7, 255]);
+
+        // Explicit GDAL_METADATA COLORINTERP=Gray overrides default Palette interpretation while keeping table.
+        let bytes_gray = build_tiff(
+            1,
+            1,
+            257,
+            256,
+            false,
+            Some(r#"<GDALMetadata><Item name="COLORINTERP" sample="0" role="colorinterp">Gray</Item></GDALMetadata>"#),
+        );
+        let tags_gray = read_geo_tags_from(std::io::Cursor::new(&bytes_gray)).unwrap();
+        assert_eq!(tags_gray.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags_gray.band_properties[0].color_interp.as_deref(), Some("Gray"));
+
+        // Incorrect ColorMap entry count (8 instead of 256 for 8-bit) is ignored, matching libtiff/GDAL.
+        let tags_bad = read_geo_tags_from(std::io::Cursor::new(build_tiff(1, 1, 257, 8, false, None))).unwrap();
+        assert!(tags_bad.color_table.is_empty());
+        assert_eq!(tags_bad.band_properties[0].color_interp.as_deref(), Some("Gray"));
     }
 }

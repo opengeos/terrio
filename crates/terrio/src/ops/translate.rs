@@ -610,6 +610,9 @@ fn translate_pixels(
         res.color_table.clear();
         for band in &mut res.band_metadata {
             band.color_table.clear();
+            if band.color_interp.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("Palette")) {
+                band.color_interp = Some("Gray".into());
+            }
         }
     }
     if out_type == r.data_type && o.scale.is_none() && o.exponent.is_none() {
@@ -683,8 +686,8 @@ fn translate_pixels(
 ///
 /// As [`translate`].
 pub fn translate_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelection) -> Result<RasterDataset> {
-    match plan_lazy(src, o, overview)? {
-        Planned::Translated(ds) => Ok(ds),
+    match plan_lazy(src, o, overview, MaskPlan::Skip)? {
+        Planned::Translated(ds, _) => Ok(ds),
         Planned::Read(read) => read.rows(src, 0, read.read.size.1),
     }
 }
@@ -729,12 +732,27 @@ fn write_lazy(
     options: &crate::RasterWriteOptions,
     rows_per_strip: Option<usize>,
 ) -> Result<()> {
-    let read = match plan_lazy(src, o, overview)? {
-        Planned::Translated(ds) => return crate::write_raster_dataset(&ds, path, options),
+    let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path));
+    let mask_plan = if options.mask.is_some() {
+        MaskPlan::Skip
+    } else if matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog)) {
+        MaskPlan::Keep
+    } else {
+        MaskPlan::Refuse
+    };
+    let read = match plan_lazy(src, o, overview, mask_plan)? {
+        Planned::Translated(ds, mask) => {
+            if let Some(mask) = mask {
+                let mut options = options.clone();
+                options.mask = Some(mask);
+                return crate::write_raster_dataset(&ds, path, &options);
+            }
+            return crate::write_raster_dataset(&ds, path, options);
+        }
         Planned::Read(read) => read,
     };
     let (ow, oh) = read.read.size;
-    let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path));
+    let source_mask = read.has_mask;
     let streams = matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog))
         && !src.is_complex()
         && src.input_paths().is_ok_and(|inputs| !super::strips::overwrites(path, &inputs));
@@ -777,7 +795,13 @@ fn write_lazy(
             let options = src.with_copied_overviews(path, options)?;
             return crate::write_raster_dataset(&read.rows(src, 0, oh)?, path, &options);
         }
-        return crate::write_raster_dataset(&read.rows(src, 0, oh)?, path, options);
+        let ds = read.rows(src, 0, oh)?;
+        if source_mask {
+            let mut options = options.clone();
+            options.mask = Some(read.mask_rows(src, 0, oh)?);
+            return crate::write_raster_dataset(&ds, path, &options);
+        }
+        return crate::write_raster_dataset(&ds, path, options);
     }
     // About 64 MB of values per strip, counted as the 8-byte values sources such as VRTs read in;
     // a copy's strips are rows of the source's blocks (a VRT's sources'), so that each is read
@@ -797,33 +821,47 @@ fn write_lazy(
         None => options,
     };
     let mut first = read.rows(src, 0, rows)?;
+    let first_mask = source_mask.then(|| read.mask_rows(src, 0, rows)).transpose()?;
     let data = std::mem::replace(&mut first.raster.data, RasterData::new_filled(first.raster.data_type, 0, 0.0));
     let mut header = read.header(src, first, oh);
     if copy.is_some() {
         header = src.copy_header(header);
     }
-    let mut out = super::strips::StripWriter::create_copying(&header, path, options, false, copy.as_ref())?;
-    out.write(data, rows)?;
+    let mut out = super::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref())?;
+    out.write_masked(data, rows, first_mask)?;
     let rest = (oh - rows).div_ceil(rows);
     super::strips::pipelined(
         rest,
         |i| {
             let y = (i + 1) * rows;
             let h = rows.min(oh - y);
-            Ok((read.rows(src, y, h)?.raster.data, h))
+            let data = read.rows(src, y, h)?.raster.data;
+            let mask = source_mask.then(|| read.mask_rows(src, y, h)).transpose()?;
+            Ok((data, h, mask))
         },
-        |_, (data, h)| out.write(data, h),
+        |_, (data, h, mask)| out.write_masked(data, h, mask),
     )?;
     if let Some(copy) = &copy {
-        src.write_overviews(copy, &mut out, false)?;
+        src.write_overviews(copy, &mut out, source_mask)?;
     }
     out.finish()
 }
 
+/// How [`plan_lazy`] treats a source per-dataset mask.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaskPlan {
+    /// Do not read or check the source mask (`translate_lazy`, or an explicit `options.mask`).
+    Skip,
+    /// Propagate the source mask to the output (GeoTIFF or COG).
+    Keep,
+    /// Refuse a masked source when the output format cannot preserve dataset masks.
+    Refuse,
+}
+
 /// How [`translate_lazy`] makes its output.
 enum Planned {
-    /// Translated from the source (or the level) read whole.
-    Translated(RasterDataset),
+    /// Translated from the source (or the level) read whole, with its translated per-dataset mask.
+    Translated(RasterDataset, Option<Vec<u8>>),
     /// Read by window.
     Read(LazyRead),
 }
@@ -855,9 +893,23 @@ struct LazyRead {
     values: TranslateOptions,
     /// The output's dataset items ([`translated_items`]), the same for every strip of rows.
     metadata: Vec<(String, String)>,
+    /// Whether the selected level carries a per-dataset mask to propagate to the output.
+    has_mask: bool,
 }
 
 impl LazyRead {
+    fn strip_window(&self, y: usize, h: usize) -> Option<(f64, f64, f64, f64)> {
+        let (_, oh) = self.read.size;
+        if (y, h) == (0, oh) {
+            self.read.window
+        } else {
+            self.read.window.map(|(wx, wy, wxs, wys)| {
+                let ry = wys / oh as f64;
+                (wx, wy + y as f64 * ry, wxs, h as f64 * ry)
+            })
+        }
+    }
+
     /// Rows `y..y + h` of the output, as the whole output holds them: the window of the source
     /// they cover read into them, as GDAL reads a chunk of a virtual dataset's rows. The rows of
     /// the whole output are its whole read.
@@ -866,11 +918,7 @@ impl LazyRead {
         let read = if (y, h) == (0, oh) {
             self.read.clone()
         } else {
-            let window = self.read.window.map(|(wx, wy, wxs, wys)| {
-                let ry = wys / oh as f64;
-                (wx, wy + y as f64 * ry, wxs, h as f64 * ry)
-            });
-            ResampledReadOptions { window, size: (ow, h), ..self.read.clone() }
+            ResampledReadOptions { window: self.strip_window(y, h), size: (ow, h), ..self.read.clone() }
         };
         let mut resized = if self.together { src.read_resampled(&read)? } else { src.read_resampled_by_band(&read)? };
         if let Some(bits) = self.sample_bits {
@@ -892,6 +940,20 @@ impl LazyRead {
         let mut out = translate_owned(resized, &self.values)?;
         out.raster.metadata.clone_from(&self.metadata);
         Ok(out)
+    }
+
+    /// Rows `y..y + h` of the output's per-dataset mask, resampled by nearest neighbour as
+    /// `gdal_translate` resamples a VRT's `GMF_PER_DATASET` mask band (GDAL 3.12+).
+    fn mask_rows(&self, src: &mut LazyRaster, y: usize, h: usize) -> Result<Vec<u8>> {
+        let (ow, _) = self.read.size;
+        let read = ResampledReadOptions {
+            bands: vec![1],
+            window: self.strip_window(y, h),
+            size: (ow, h),
+            resampling: Resampling::Nearest,
+            overview: self.read.overview,
+        };
+        src.read_resampled_dataset_mask(&read)
     }
 
     /// The header of the whole output, of `oh` rows, from `first`, its first rows (their pixels
@@ -941,6 +1003,9 @@ impl LazyRead {
                 header.color_table.clear();
                 for band in &mut header.band_metadata {
                     band.color_table.clear();
+                    if band.color_interp.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("Palette")) {
+                        band.color_interp = Some("Gray".into());
+                    }
                 }
             }
         }
@@ -960,7 +1025,7 @@ fn retains_color_tables(
 }
 
 /// Plans [`translate_lazy`]: the output translated from the source read whole, or its read.
-fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelection) -> Result<Planned> {
+fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelection, mask_plan: MaskPlan) -> Result<Planned> {
     let header = src.header();
     let full = geometry(&header, o)?;
     let count = header.raster.bands;
@@ -1077,6 +1142,11 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 | Resampling::Rms
                 | Resampling::Mode
         );
+    let level_has_mask = level.map_or_else(|| src.has_mask(), |i| src.level_has_own_mask(i));
+    if mask_plan == MaskPlan::Refuse && level_has_mask {
+        return Err(Error::InvalidArgument("this output format does not preserve dataset masks; write GeoTIFF or COG".into()));
+    }
+    let keep_mask = mask_plan == MaskPlan::Keep && level_has_mask;
     if !lazy {
         if palette_read {
             return Err(Error::Unsupported(
@@ -1095,7 +1165,40 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             },
         };
         out.raster.metadata = metadata;
-        return Ok(Planned::Translated(out));
+        let mask = if keep_mask {
+            let (lw, lh) = level_size;
+            match src.read_level_mask(crate::Window::full(lw, lh), level)? {
+                Some(src_mask) => {
+                    let n = crate::dataset::fallible::len(&[ow, oh], "a translated mask")?;
+                    let mut dst_mask = crate::dataset::fallible::filled(n, 0u8, "a translated mask")?;
+                    if let Some((s, d)) = geom.rects {
+                        let mask_raster = crate::raster::Raster::from_data_native(
+                            crate::raster::RasterConfig { cols: lw, rows: lh, bands: 1, data_type: DataType::U8, ..Default::default() },
+                            RasterData::U8(src_mask),
+                        )?;
+                        let read = SourceRead {
+                            values: super::BandView::of(&mask_raster, 0),
+                            valid: None,
+                            width: lw,
+                            height: lh,
+                            src_type: DataType::U8,
+                            src_rect: s,
+                            dst_rect: d,
+                            resampling: Resampling::Nearest,
+                            working_float: false,
+                            invalid_value: None,
+                            within_rects: false,
+                        };
+                        read.read_with_retained(ow, oh, &mut dst_mask, 0, |x| x as u8)?;
+                    }
+                    Some(dst_mask)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        return Ok(Planned::Translated(out, mask));
     }
     // The request in full-resolution pixels, which `read_resampled` scales to a level read
     // alone as `gdal_translate -ovr` does, rounding it there as the VRT source does.
@@ -1159,7 +1262,19 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             }
         })
         .flatten();
-    Ok(Planned::Read(LazyRead { read, together, gt: geom.gt, gcps, whole, by_strips, copy, sample_bits, values, metadata }))
+    Ok(Planned::Read(LazyRead {
+        read,
+        together,
+        gt: geom.gt,
+        gcps,
+        whole,
+        by_strips,
+        copy,
+        sample_bits,
+        values,
+        metadata,
+        has_mask: keep_mask,
+    }))
 }
 
 /// A value within 0.001 of a whole number, rounded to it, as `gdal_translate`'s VRT source rounds
@@ -1624,7 +1739,7 @@ mod tests {
         // read alone (`NONE` or a level) that are not copies, and the Lanczos VRT.
         for (k, (input, o, overview)) in cases.iter().enumerate() {
             let mut src = crate::open_raster_lazy(input).unwrap();
-            let by_strips = matches!(plan_lazy(&mut src, o, *overview).unwrap(), Planned::Read(r) if r.by_strips);
+            let by_strips = matches!(plan_lazy(&mut src, o, *overview, MaskPlan::Skip).unwrap(), Planned::Read(r) if r.by_strips);
             let resampling = o.resampling.unwrap_or_default();
             let expected = !matches!(resampling, Resampling::Average | Resampling::Lanczos)
                 && *overview == OverviewSelection::Auto
@@ -1636,7 +1751,21 @@ mod tests {
                 let options = crate::RasterWriteOptions { driver: Some(driver), compression: Some("DEFLATE".into()), ..Default::default() };
                 let (whole, strips) = (at(&format!("{k}_whole.{ext}")), at(&format!("{k}_strips.{ext}")));
                 let mut src = crate::open_raster_lazy(input).unwrap();
-                crate::write_raster_dataset(&translate_lazy(&mut src, o, *overview).unwrap(), &whole, &options).unwrap();
+                let mut whole_options = options.clone();
+                let whole_ds = match plan_lazy(&mut src, o, *overview, MaskPlan::Keep).unwrap() {
+                    Planned::Translated(ds, mask) => {
+                        whole_options.mask = mask;
+                        ds
+                    }
+                    Planned::Read(r) => {
+                        let ds = r.rows(&mut src, 0, r.read.size.1).unwrap();
+                        if r.has_mask {
+                            whole_options.mask = Some(r.mask_rows(&mut src, 0, r.read.size.1).unwrap());
+                        }
+                        ds
+                    }
+                };
+                crate::write_raster_dataset(&whole_ds, &whole, &whole_options).unwrap();
                 write_lazy(&mut src, o, *overview, &strips, &options, Some(3)).unwrap();
                 let case = format!("case {k} ({driver:?}): {o:?}");
                 if driver == RasterDriver::Cog {
@@ -1713,7 +1842,9 @@ mod tests {
             assert!(masks.contains(&0) && masks.contains(&255), "{path} {bands:?}: masked and valid pixels");
             // translate takes that read, and gives what translating the whole source gives.
             let o = TranslateOptions { src_win: Some((3.0, 5.0, 20.0, 10.0)), bands: bands.clone(), ..Default::default() };
-            assert!(matches!(plan_lazy(&mut src, &o, OverviewSelection::Auto).unwrap(), Planned::Read(r) if r.together && r.copy));
+            assert!(
+                matches!(plan_lazy(&mut src, &o, OverviewSelection::Auto, MaskPlan::Skip).unwrap(), Planned::Read(r) if r.together && r.copy)
+            );
             let lazy = translate_lazy(&mut src, &o, OverviewSelection::Auto).unwrap();
             let eager = translate(&src.read().unwrap(), &o).unwrap();
             assert_eq!(lazy.raster.data.to_f64_vec(), eager.raster.data.to_f64_vec(), "{path} {bands:?}");
@@ -1734,7 +1865,9 @@ mod tests {
         let mut src = crate::open_raster_lazy(&whole).unwrap();
         assert!(!src.reads_by_window());
         let o = TranslateOptions { src_win: Some((2.0, 3.0, 10.0, 8.0)), bands: vec![2], ..Default::default() };
-        assert!(matches!(plan_lazy(&mut src, &o, OverviewSelection::Auto).unwrap(), Planned::Read(r) if r.copy && !r.together));
+        assert!(
+            matches!(plan_lazy(&mut src, &o, OverviewSelection::Auto, MaskPlan::Skip).unwrap(), Planned::Read(r) if r.copy && !r.together)
+        );
     }
 
     /// Dataset items exercising each of `gdal_translate`'s rules, and a dataset-level statistic,
@@ -2201,10 +2334,15 @@ mod tests {
             ] {
                 let o = TranslateOptions { resampling: Some(m), ..window.clone() };
                 let mut lazy = crate::open_raster_lazy(tif).unwrap();
-                assert!(matches!(plan_lazy(&mut lazy, &o, OverviewSelection::Auto).unwrap(), Planned::Read(_)), "{m:?} {window:?}");
+                assert!(
+                    matches!(plan_lazy(&mut lazy, &o, OverviewSelection::Auto, MaskPlan::Skip).unwrap(), Planned::Read(_)),
+                    "{m:?} {window:?}"
+                );
                 let read_whole = match open_path(asc, OverviewSelection::Auto).unwrap() {
                     OpenedRaster::Whole(_) => true,
-                    OpenedRaster::Lazy(mut s) => matches!(plan_lazy(&mut s, &o, OverviewSelection::Auto).unwrap(), Planned::Translated(_)),
+                    OpenedRaster::Lazy(mut s) => {
+                        matches!(plan_lazy(&mut s, &o, OverviewSelection::Auto, MaskPlan::Skip).unwrap(), Planned::Translated(..))
+                    }
                 };
                 assert!(read_whole, "{m:?} {window:?}");
                 let (expected, by_window) = (translate(&memory, &o).unwrap(), translate_path(tif, &o, OverviewSelection::Auto).unwrap());
@@ -2252,5 +2390,118 @@ mod tests {
                 assert_eq!(out.raster.data.to_f64_vec(), copied, "{m:?} {window:?}");
             }
         }
+    }
+
+    /// GDAL 3.12+ `gdal_translate` preserves a source's `GMF_PER_DATASET` mask across plain
+    /// copies, windows, resizing (always nearest-neighbour on the mask band), scaling, retyping
+    /// and partially out-of-bounds windows (filling outside pixels with 0), and matches across
+    /// multi-strip streaming and whole-image fallbacks.
+    #[test]
+    fn translate_lazy_to_file_streams_masks_across_strips_windows_and_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("masked.tif");
+        let (cols, rows) = (32, 24);
+        let pixels: Vec<u8> = (0..cols * rows).map(|i| (i % 200) as u8).collect();
+        let mask: Vec<u8> = (0..cols * rows).map(|i| if i % cols < 15 && i / cols < 11 { 0 } else { 255 }).collect();
+        let raster = Raster::from_data_native(
+            RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() },
+            RasterData::U8(pixels),
+        )
+        .unwrap();
+        let mut ds = RasterDataset::new(raster, false);
+        ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
+        crate::write_raster_dataset(
+            &ds,
+            src_path.to_str().unwrap(),
+            &crate::RasterWriteOptions { mask: Some(mask.clone()), tile_size: Some(16), ..Default::default() },
+        )
+        .unwrap();
+
+        let cases: [(&str, TranslateOptions, usize, usize); 6] = [
+            ("plain", TranslateOptions::default(), cols, rows),
+            ("srcwin", TranslateOptions { src_win: Some((4.0, 3.0, 20.0, 16.0)), ..Default::default() }, 20, 16),
+            ("outsize_nearest", TranslateOptions { out_size: Some((Size::Pixels(16), Size::Pixels(12))), ..Default::default() }, 16, 12),
+            (
+                "outsize_bilinear",
+                TranslateOptions {
+                    out_size: Some((Size::Pixels(17), Size::Pixels(13))),
+                    resampling: Some(Resampling::Bilinear),
+                    ..Default::default()
+                },
+                17,
+                13,
+            ),
+            (
+                "outsize_average",
+                TranslateOptions {
+                    out_size: Some((Size::Pixels(17), Size::Pixels(13))),
+                    resampling: Some(Resampling::Average),
+                    ..Default::default()
+                },
+                17,
+                13,
+            ),
+            (
+                "scaled_and_retyped",
+                TranslateOptions {
+                    scale: Some(Scale { src: Some((0.0, 200.0)), dst: Some((0.0, 100.0)) }),
+                    output_type: Some(DataType::F32),
+                    ..Default::default()
+                },
+                cols,
+                rows,
+            ),
+        ];
+
+        for (label, opts, ow, oh) in &cases {
+            for (driver, ext) in [(crate::formats::RasterDriver::GTiff, "tif"), (crate::formats::RasterDriver::Cog, "cog.tif")] {
+                let write_opts = crate::RasterWriteOptions { driver: Some(driver), tile_size: Some(16), ..Default::default() };
+                let out_single = dir.path().join(format!("{label}_single.{ext}"));
+                let out_multi = dir.path().join(format!("{label}_multi.{ext}"));
+                let mut src = crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap();
+                write_lazy(&mut src, opts, OverviewSelection::Auto, out_single.to_str().unwrap(), &write_opts, None).unwrap();
+                write_lazy(&mut src, opts, OverviewSelection::Auto, out_multi.to_str().unwrap(), &write_opts, Some(5)).unwrap();
+                let mut a = crate::open_raster_lazy(out_single.to_str().unwrap()).unwrap();
+                let mut b = crate::open_raster_lazy(out_multi.to_str().unwrap()).unwrap();
+                assert!(a.has_mask(), "{label} {driver:?}: single missing mask");
+                assert!(b.has_mask(), "{label} {driver:?}: multi missing mask");
+                let ma = a.read_mask(crate::Window::full(*ow, *oh), None).unwrap().unwrap();
+                let mb = b.read_mask(crate::Window::full(*ow, *oh), None).unwrap().unwrap();
+                assert_eq!(ma, mb, "{label} {driver:?}: multi-strip mask mismatch");
+                assert!(ma.contains(&0) && ma.contains(&255), "{label} {driver:?}: mask lost valid/invalid split");
+                if *label == "plain" || *label == "scaled_and_retyped" {
+                    assert_eq!(ma, mask, "{label} {driver:?}: exact mask");
+                }
+            }
+        }
+
+        // A partially out-of-bounds window falls back to whole-image translation and marks pixels
+        // outside the source extent invalid (0), matching GDAL `gdal_translate`.
+        let oob_out = dir.path().join("oob.tif");
+        let oob = TranslateOptions { src_win: Some((-4.0, -4.0, 16.0, 16.0)), ..Default::default() };
+        let mut src = crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap();
+        translate_lazy_to_file(&mut src, &oob, OverviewSelection::Auto, oob_out.to_str().unwrap(), &Default::default()).unwrap();
+        let mut out = crate::open_raster_lazy(oob_out.to_str().unwrap()).unwrap();
+        assert!(out.has_mask());
+        let oob_mask = out.read_mask(crate::Window::full(16, 16), None).unwrap().unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                let expected = if x < 4 || y < 4 { 0 } else { mask[(y - 4) * cols + (x - 4)] };
+                assert_eq!(oob_mask[y * 16 + x], expected, "oob pixel ({x}, {y})");
+            }
+        }
+
+        // Translating a masked source to a format that cannot preserve dataset masks fails cleanly.
+        let png_out = dir.path().join("refused.png");
+        let err = translate_lazy_to_file(
+            &mut src,
+            &TranslateOptions::default(),
+            OverviewSelection::Auto,
+            png_out.to_str().unwrap(),
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not preserve dataset masks"), "{err}");
+        assert!(!png_out.exists());
     }
 }
