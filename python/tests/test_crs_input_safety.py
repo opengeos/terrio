@@ -251,6 +251,14 @@ EMBEDDED = {
     ),
     "geoparquet-projjson-method": projjson_method,
     "geoparquet-projjson-remarks": projjson_remarks,
+    # terrio identifies this one as EPSG:3857, and passes the stored text on as it is.
+    "geoparquet-wkt-identified-extension": lambda init: (
+        f'PROJCS["x",{GEOGCS}],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],'
+        'PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],'
+        'UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],'
+        'EXTENSION["PROJ4","+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 '
+        f'+units=m +init={init} +wktext +no_defs"]]'
+    ),
 }
 
 
