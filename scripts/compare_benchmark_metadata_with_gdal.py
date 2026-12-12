@@ -53,7 +53,23 @@ def main():
             outputSRS=source.GetProjection(),
         )
         source = None
+        # The SRTM values in a Zarr store without georeferencing: GDAL copies it to a GeoTIFF
+        # without a geotransform.
+        srtm = gdal.Open(str(args.data / "srtm90.tif"))
+        plain = gdal.GetDriverByName("MEM").Create(
+            "", srtm.RasterXSize, srtm.RasterYSize, 1, srtm.GetRasterBand(1).DataType
+        )
+        plain.GetRasterBand(1).WriteArray(srtm.GetRasterBand(1).ReadAsArray())
+        unreferenced = tmp / "plain.zarr"
+        gdal.Translate(str(unreferenced), plain, format="Zarr", creationOptions=["FORMAT=ZARR_V3"])
+        srtm = plain = None
         cases = [
+            (
+                "Zarr without georeferencing to GeoTIFF: no geotransform, every pixel",
+                "unreferenced",
+                ["convert", unreferenced, tmp / "t-plain.tif"],
+                ["gdal_translate", "-q", unreferenced, tmp / "g-plain.tif"],
+            ),
             (
                 "COG GCP-only georeferencing and every pixel",
                 "gcps",
@@ -155,7 +171,32 @@ def main():
                     results.append(record)
                     continue
                 tpath, gpath = terrio[-1], reference[-1]
-                if kind == "vector":
+                if kind == "unreferenced":
+                    # Known difference, not compared: terrio leaves the band's color
+                    # interpretation Undefined, as the store has it, where GDAL writes Gray.
+                    t, g = (gdal.Open(str(path)) for path in (tpath, gpath))
+                    differences = [
+                        "a geotransform is written"
+                        for dataset in (t, g)
+                        if dataset.GetGeoTransform(can_return_null=True) is not None
+                    ]
+
+                    def shape(d):
+                        band = d.GetRasterBand(1)
+                        return (
+                            d.RasterXSize,
+                            d.RasterYSize,
+                            d.RasterCount,
+                            band.DataType,
+                            band.GetNoDataValue(),
+                            d.GetProjection(),
+                        )
+
+                    if shape(t) != shape(g):
+                        differences.append("grid, type, nodata or CRS differs")
+                    elif (t.ReadAsArray() != g.ReadAsArray()).any():
+                        differences.append("pixels differ")
+                elif kind == "vector":
                     gpath = tmp / "g.gpkg"
                     differences = compare_vectors(
                         ogr.Open(str(tpath)), ogr.Open(str(gpath))

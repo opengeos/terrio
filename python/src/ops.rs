@@ -758,9 +758,13 @@ fn convert(
                         ..Default::default()
                     };
                     r = terrio::ops::warp::warp(&[&r], &o)?;
-                } else if srcwin.is_none() && overview.is_none() {
-                    // GDAL computes COG overviews in blocks of the source's (square) blocks.
-                    options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
+                } else {
+                    // A source without a geotransform gives an output without one, as the CLI's.
+                    r.keep_unreferenced(&mut options, dst);
+                    if srcwin.is_none() && overview.is_none() {
+                        // GDAL computes COG overviews in blocks of the source's (square) blocks.
+                        options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
+                    }
                 }
                 terrio::write_raster_dataset(&r, dst, &options)
             }

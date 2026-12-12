@@ -280,6 +280,13 @@ impl RasterDataset {
         self.affine.unwrap_or_else(|| geo_transform(&self.raster))
     }
 
+    /// Marks `options` for writing this raster to `path` without a geotransform when its source
+    /// reported none ([`geotransform_present`](Self::geotransform_present) `Some(false)`), as
+    /// [`crate::LazyRaster::keep_unreferenced`] does for a raster read by window.
+    pub fn keep_unreferenced(&self, options: &mut RasterWriteOptions, path: &str) {
+        crate::drivers::common::keep_unreferenced(options, path, self.geotransform_present != Some(false));
+    }
+
     /// The nodata value of a band, numbered from one.
     pub fn band_nodata(&self, band: usize) -> Option<f64> {
         if band == 0 || band > self.raster.bands {

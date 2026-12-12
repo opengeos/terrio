@@ -541,6 +541,14 @@ impl Node {
         k.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
     }
 
+    /// The directory of a local store; `None` for others.
+    pub(crate) fn local_root(&self) -> Option<&Path> {
+        match &self.store.backend {
+            Backend::Local(root) => Some(root),
+            _ => None,
+        }
+    }
+
     /// The store's path or URL, and the node's key in it (`""` at the root).
     pub(crate) fn store_and_key(&self) -> (&str, &str) {
         (&self.store.name, &self.key)
