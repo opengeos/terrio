@@ -5171,6 +5171,7 @@ pub(crate) mod tests {
     /// When a multi-run read fetches two missing blocks that redirect to B and C, and only B
     /// reports a validator change while C advances `response_url`, `RangeReader::changed_urls`
     /// retains B so `record_change` still keeps overlapping document reads of B out of the cache.
+    #[cfg(feature = "grib")]
     #[test]
     fn two_run_redirect_validator_change_retains_changed_response_url() {
         let _serial = cache_test_guard();
@@ -5180,7 +5181,6 @@ pub(crate) mod tests {
         let block = 16 * 1024usize;
         let total = 4 * block;
         let server = std::thread::spawn(move || {
-            let mut a_count = 0usize;
             // Expect: open block 0 (/a), pre-read block 2 (/a),
             // run 1 block 1 (/a -> 302 /b -> 206 v2), run 2 block 3 (/a -> 302 /c -> 206 v1).
             for _ in 0..6 {
@@ -5201,24 +5201,25 @@ pub(crate) mod tests {
                 let body = vec![0x5Au8; e - s + 1];
                 match path {
                     "/a" => {
-                        a_count += 1;
-                        if a_count <= 2 {
+                        if s == 0 || s == 2 * block {
                             let hdr = format!(
                                 "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
                             stream.write_all(hdr.as_bytes()).unwrap();
                             stream.write_all(&body).unwrap();
-                        } else if a_count == 3 {
+                        } else if s == block {
                             let hdr = format!(
                                 "HTTP/1.1 302 Found\r\nLocation: http://{addr}/b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             );
                             stream.write_all(hdr.as_bytes()).unwrap();
-                        } else {
+                        } else if s == 3 * block {
                             let hdr = format!(
                                 "HTTP/1.1 302 Found\r\nLocation: http://{addr}/c\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             );
                             stream.write_all(hdr.as_bytes()).unwrap();
+                        } else {
+                            panic!("unexpected range start on /a: {s}");
                         }
                     }
                     "/b" => {
