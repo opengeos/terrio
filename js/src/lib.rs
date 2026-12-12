@@ -1405,6 +1405,13 @@ pub fn crs_to_wkt1_strict(crs: &str) -> Result<Option<String>, JsError> {
     terrio_crs_js_bindings::crs_to_wkt1_strict::<TerrioCrs>(crs)
 }
 
+/// Whether two CRS definitions describe the same coordinate reference system, matching GDAL's
+/// `OSRIsSameEx` (`ignoreAxisOrder` defaults to `false`).
+#[wasm_bindgen(js_name = crsEquals)]
+pub fn crs_equals(a: &str, b: &str, ignore_axis_order: Option<bool>) -> Result<bool, JsError> {
+    terrio_crs_js_bindings::crs_equals(a, b, ignore_axis_order)
+}
+
 /// The formats terrio reads and writes: `[{ name, long_name, kind, extensions, read, write }]`.
 /// In WebAssembly, only the formats with in-memory codecs can be used (see the README).
 #[wasm_bindgen]

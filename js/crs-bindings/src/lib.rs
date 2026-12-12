@@ -248,6 +248,11 @@ pub fn crs_to_wkt1_strict<B: CrsBackend>(crs: &str) -> Result<Option<String>, Js
     B::parse_literal(crs).map(|s| s.to_wkt1_strict()).map_err(B::map_error)
 }
 
+/// Returns whether two CRS definitions describe the same CRS, matching GDAL's `OSRIsSameEx`.
+pub fn crs_equals(a: &str, b: &str, ignore_axis_order: Option<bool>) -> Result<bool, JsError> {
+    terrio_crs::SpatialRef::is_same_definitions(a, b, ignore_axis_order.unwrap_or(false)).map_err(js_err)
+}
+
 /// Takes the warnings recorded since the previous call, oldest first.
 pub fn take_warnings<B: CrsBackend>() -> js_sys::Array {
     B::take_warnings().into_iter().map(JsValue::from).collect()

@@ -886,9 +886,22 @@ fn files() -> &'static FileCache {
     F.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A late lookup must not overwrite a result cached after a reset. Check while
-/// holding the cache lock so reset either invalidates this write or clears it.
+/// A late lookup must not overwrite a result cached after a reset or hide a grid registered
+/// meanwhile (`register_grid` stores into `registered` before clearing `files`, and locks are
+/// taken in [`hold_for_fork`]'s order: `registered` before `files`).
 fn cache_file_result(name: &str, generation: u64, file: Option<Arc<GridFile>>, warnings: Vec<String>) {
+    if file.is_none() {
+        let names = linked_names(name);
+        let reg = registered().lock().unwrap_or_else(PoisonError::into_inner);
+        if names.iter().any(|n| reg.contains_key(n.as_str())) {
+            return;
+        }
+        let mut cache = files().lock().unwrap_or_else(PoisonError::into_inner);
+        if generation == cache_generation() {
+            cache.insert(name.to_string(), (generation, None, warnings));
+        }
+        return;
+    }
     let mut cache = files().lock().unwrap_or_else(PoisonError::into_inner);
     if generation == cache_generation() {
         cache.insert(name.to_string(), (generation, file, warnings));
@@ -1471,13 +1484,28 @@ pub(crate) fn available(name: &str) -> bool {
         return a;
     }
     let a = present_locally(name) || (network_enabled() && cdn_name(name).is_some());
+    if !a {
+        // Hold `registered` before `availability` (matching `hold_for_fork`) so a lookup that
+        // started before `register_grid` cannot cache `false` after `register_grid` cleared the
+        // cache.
+        let names = linked_names(name);
+        let reg = registered().lock().unwrap_or_else(PoisonError::into_inner);
+        if names.iter().any(|n| reg.contains_key(n.as_str())) {
+            return true;
+        }
+        let mut m = availability().lock().unwrap_or_else(PoisonError::into_inner);
+        if generation == cache_generation() {
+            m.insert(name.to_string(), (generation, false));
+        }
+        return false;
+    }
     {
         let mut m = availability().lock().unwrap_or_else(PoisonError::into_inner);
         if generation == cache_generation() {
-            m.insert(name.to_string(), (generation, a));
+            m.insert(name.to_string(), (generation, true));
         }
     }
-    a
+    true
 }
 
 /// Forgets which grids were found, so that the next lookups search again (after the grid
@@ -3109,5 +3137,22 @@ mod tests {
             };
             assert_eq!(truncating.value(0, 0, 1), None);
         }
+    }
+
+    #[test]
+    fn late_negative_cache_writes_do_not_hide_a_registered_grid() {
+        let name = "terrio_test_late_cache_race_grid.gtx";
+        let generation = cache_generation();
+        // Simulate a grid being registered after another lookup captured `generation`.
+        register_grid(name, Vec::new());
+        // A late `None` file result from before registration must not poison `files()`.
+        cache_file_result(name, generation, None, Vec::new());
+        assert!(!files().lock().unwrap_or_else(PoisonError::into_inner).contains_key(name));
+        // Availability must report true once registered and never cache false.
+        assert!(available(name));
+        // Clean up only this synthetic key so parallel unit tests stay isolated.
+        registered().lock().unwrap_or_else(PoisonError::into_inner).remove(name);
+        files().lock().unwrap_or_else(PoisonError::into_inner).remove(name);
+        availability().lock().unwrap_or_else(PoisonError::into_inner).remove(name);
     }
 }

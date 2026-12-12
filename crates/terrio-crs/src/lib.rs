@@ -3496,7 +3496,7 @@ impl Transformer {
             return Ok((
                 tx,
                 ty,
-                match self.vertical_height(x, y, p) {
+                match self.vertical_height(x, y, p)? {
                     Some(h) => h / b.to_meter,
                     // None applies: heights are kept, as by PROJ's ballpark.
                     None => {
@@ -3602,14 +3602,24 @@ impl Transformer {
     /// between the vertical CRSs PROJ picks for it: the most accurate whose area holds the point,
     /// a transformation interpolating in another datum's geographic CRS counting the accuracy of
     /// the horizontal transformation to it both ways (as PROJ chains it); the next when it fails
-    /// (outside its grid), up to three. `None` when none applies.
-    fn vertical_height(&self, x: f64, y: f64, p: datum::Point) -> Option<f64> {
-        match self.vertical_pick(&self.vertical_ops, x, y, p, |_| false)? {
-            (i, Some(h)) => {
+    /// (outside its grid), up to three. Stops with an error when the selected operation fails due
+    /// to a failed grid download, matching PROJ 9.9.0's `proj_trans` network-error behavior.
+    /// Returns `Ok(None)` when no vertical operation applies.
+    fn vertical_height(&self, x: f64, y: f64, p: datum::Point) -> Result<Option<f64>> {
+        let failed = |i: usize| {
+            self.vertical_ops[i].0.network_failed()
+                || self.vertical_ops[i]
+                    .1
+                    .as_ref()
+                    .is_some_and(|r| r.grid_operations_at(&self.src_horizontal, x, y, p).into_iter().any(|op| op.network_failed()))
+        };
+        match self.vertical_pick(&self.vertical_ops, x, y, p, failed) {
+            Some((i, Some(h))) => {
                 route::note(Some(&self.vertical_ops[i].0), false, route::OpKind::Vertical);
-                Some(h)
+                Ok(Some(h))
             }
-            (_, None) => None,
+            Some((_, None)) => Err(Error::Crs(format!("cannot transform ({x}, {y}, {})", p.h))),
+            None => Ok(None),
         }
     }
 
