@@ -33,6 +33,8 @@ import zipfile
 
 from osgeo import gdal, ogr, osr
 
+import gdal_oracle
+
 gdal.UseExceptions()
 gdal.PushErrorHandler("CPLQuietErrorHandler")
 
@@ -207,18 +209,24 @@ def compare_pixels(path, gdal_path):
             g = gdal.Open(subdatasets[0][0])
         t = gdal.Open(out)
         diffs = []
+        is_tiff = gdal_path.lower().endswith((".tif", ".tiff"))
         for i in range(1, g.RasterCount + 1):
+            gb, tb = g.GetRasterBand(i), t.GetRasterBand(i)
             try:
-                a = g.GetRasterBand(i).ReadAsArray()
+                a = gb.ReadAsArray()
             except RuntimeError:
                 continue  # pixels GDAL cannot read
-            b = t.GetRasterBand(i).ReadAsArray()
+            b = tb.ReadAsArray()
             if a.shape != b.shape:
                 return [f"band {i} shape {b.shape} vs {a.shape}"]
             same = (a == b) | (np.isnan(a) & np.isnan(b)) if a.dtype.kind == "f" else a == b
             if not same.all():
                 err = np.abs(a.astype(np.float64) - b.astype(np.float64))
                 diffs.append(f"band {i} pixels differ ({int((~same).sum())} of {a.size}, up to {np.nanmax(err)})")
+            if is_tiff:
+                # Verify per-band color tables survive round-trip reads.
+                if gdal_oracle._extract_color_table(gb) != gdal_oracle._extract_color_table(tb):
+                    diffs.append(f"band {i} color table differs")
         return diffs
 
 
@@ -435,7 +443,7 @@ def normalize_text(v):
 
 
 def same_geometry(a, b):
-    """Whether two geometries match: same area, length and bounds within a tolerance.
+    """Whether two geometries match: closed rings, matching area, length and bounds within tolerance.
 
     Args:
         a: The source GDAL geometry, or None.
@@ -446,6 +454,8 @@ def same_geometry(a, b):
     """
     if a is None or b is None or a.IsEmpty() or b.IsEmpty():
         return (a is None or a.IsEmpty()) == (b is None or b.IsEmpty())
+    if gdal_oracle._rings_closed(b):
+        return False
     if not all(close(x, y, 1e-7) for x, y in zip(a.GetEnvelope(), b.GetEnvelope())):
         return False
     return close(a.GetArea(), b.GetArea(), 1e-6) and close(a.Length(), b.Length(), 1e-6)

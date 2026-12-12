@@ -24,6 +24,8 @@ import tempfile
 import numpy as np
 from osgeo import gdal, osr
 
+import gdal_oracle
+
 gdal.UseExceptions()
 
 
@@ -112,15 +114,28 @@ def compare(gdal_path, terrio_path, tol):
     }
     px = abs(g["gt"][1]) or 1.0
     res["gt_diff_px"] = max(abs(a - b) for a, b in zip(g["gt"], t["gt"])) / px
-    if g["srs"] is None or t["srs"] is None:
-        res["same_crs"] = g["srs"] is None and t["srs"] is None
-    else:
-        res["same_crs"] = bool(g["srs"].IsSame(t["srs"], ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES", "CRITERION=EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS"]))
+    crs_diffs = gdal_oracle.compare_srs(g["srs"], t["srs"])
+    res["same_crs"] = not crs_diffs
     if gdal_path.endswith(".nc"):
         # netCDF attributes, as GDAL reads them from both files.
         res["same_metadata"] = g["metadata"] == t["metadata"]
     if not res["same_size"]:
         return res
+    # Check band color tables and color interpretation via the shared oracle.
+    g_ds, t_ds = gdal.Open(gdal_path), gdal.Open(terrio_path)
+    extra_diffs = gdal_oracle.compare_raster_datasets(
+        g_ds,
+        t_ds,
+        check_pixels=False,
+        check_crs=False,
+        check_nodata=False,
+        check_type=False,
+        check_masks=False,
+        check_color_table=True,
+        check_color_interp=True,
+    )
+    if extra_diffs:
+        res["extra_diffs"] = extra_diffs
     gd, td = g["data"], t["data"]
     gnd = g["nodata"][0]
     tnd = t["nodata"][0]

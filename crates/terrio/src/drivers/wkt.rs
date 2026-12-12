@@ -36,9 +36,12 @@ pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
     if let Some(w) = crs.epsg.and_then(crate::crs::epsg_wkt) {
         return Some(w.to_string());
     }
-    // A PROJ string: GDAL's WKT 1 of it, which terrio stores; or a WKT with its PROJ4 extension.
-    if crs.epsg.is_none() && (crs.proj4.is_some() || crs.wkt.as_deref().is_some_and(terrio_crs::has_proj4_extension)) {
-        return crs.to_file_wkt();
+    // A CRS without an EPSG code: preserve its WKT (datum, ellipsoid and projection names)
+    // rather than rebuilding a lossy "Custom" datum through wbprojection.
+    if crs.epsg.is_none()
+        && let Some(w) = crs.to_file_wkt()
+    {
+        return Some(w);
     }
     let built = match crs.epsg {
         Some(code) => wbprojection::Crs::from_epsg(code).ok().and_then(|c| build(&c, Some(code))),
@@ -256,5 +259,15 @@ mod tests {
         assert_eq!(gdal_wkt(&crs).as_deref(), Some(wkt));
         let raster = SpatialRef::from_raster_crs(&crate::raster::CrsInfo { epsg: None, wkt: Some(wkt.into()), proj4: None });
         assert_eq!((raster.epsg, raster.wkt.as_deref()), (None, Some(wkt)));
+    }
+
+    #[test]
+    fn custom_wkt_preserves_datum_and_ellipsoid_names() {
+        let wkt = r#"PROJCS["custom_laea_grs80",GEOGCS["unknown",DATUM["Unknown based on GRS 1980 ellipsoid",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Azimuthal_Equal_Area"],PARAMETER["latitude_of_center",45],PARAMETER["longitude_of_center",-100],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let crs = SpatialRef::from_wkt(wkt);
+        let out = gdal_wkt(&crs).unwrap();
+        assert!(out.contains("Unknown based on GRS 1980 ellipsoid"), "{out}");
+        assert!(out.contains("GRS 1980"), "{out}");
+        assert!(!out.contains(r#"DATUM["Custom""#), "{out}");
     }
 }
