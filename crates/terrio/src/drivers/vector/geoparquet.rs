@@ -53,10 +53,11 @@ pub(crate) struct Column {
     pub(crate) field_type: FieldType,
 }
 
-/// Reads a GeoParquet file, skipping the features whose bounding box is outside `bbox`
-/// `(min_x, min_y, max_x, max_y)`: whole row groups by the statistics of the bounding-box
-/// covering column or native geometry bounds, then rows by covering values (or by their
-/// geometries without one). Feature ids stay the row numbers in the file, as in GDAL.
+/// Reads a GeoParquet file, keeping the features whose geometry intersects `bbox`
+/// `(min_x, min_y, max_x, max_y)`, as GDAL's filter does: whole row groups are skipped by the
+/// statistics of the bounding-box covering column or native geometry bounds, then rows by covering
+/// values (or by their geometries without one), and the features read are kept when their geometry
+/// intersects the box. Feature ids stay the row numbers in the file, as in GDAL.
 pub fn read_filtered(path: &str, bbox: Option<(f64, f64, f64, f64)>) -> Result<Layer> {
     let name = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
     parse_source(|| open_file(path), name, None, bbox, None)
@@ -420,6 +421,8 @@ pub(crate) struct ParquetStream {
     /// A filter whose rows were picked by bounding box: the features kept must also intersect it
     /// by their geometry, as GDAL tests it.
     geometry_rect: Option<(f64, f64, f64, f64)>,
+    /// The features are handed out without the geometry that `geometry_rect` tested.
+    drop_geometry: bool,
     meta: Arc<parquet::file::metadata::ParquetMetaData>,
     /// The columns decoded (all by default; see [`Self::select_columns`]), and the file's
     /// top-level columns a decoded batch holds, in order, when not all.
@@ -597,6 +600,7 @@ impl ParquetStream {
             fids,
             fid: 0,
             geometry_rect: bbox,
+            drop_geometry: false,
             meta: window_meta,
             mask,
             roots: None,
@@ -659,12 +663,14 @@ impl ParquetStream {
     /// covering column) is neither fetched nor decoded, only the fields' columns. With no field
     /// to read, the smallest other column is read to count the rows (the geometry only in a file
     /// that has no other). `false`, changing nothing, when batches decoded with other columns are
-    /// held.
+    /// held. With a bounding-box filter the geometry is read to test the rows, and dropped.
     pub(crate) fn skip_geometry(&mut self) -> Result<bool> {
         if self.geom_index.is_none() {
             return Ok(true);
         }
-        let mut roots: Vec<usize> = self.columns.iter().map(|c| c.path[0]).collect();
+        // A bounding-box filter tests the geometry of the rows it picks: it is read, then dropped.
+        let tested = self.geometry_rect.is_some();
+        let mut roots: Vec<usize> = self.columns.iter().map(|c| c.path[0]).chain(self.geom_index.filter(|_| tested)).collect();
         roots.sort_unstable();
         roots.dedup();
         if roots.is_empty() {
@@ -684,7 +690,11 @@ impl ParquetStream {
         if !self.read_roots(roots) {
             return Ok(false);
         }
-        self.geom_index = None;
+        if tested {
+            self.drop_geometry = true;
+        } else {
+            self.geom_index = None;
+        }
         Ok(true)
     }
 
@@ -716,6 +726,9 @@ impl ParquetStream {
                 if features.is_empty() {
                     continue;
                 }
+            }
+            if self.drop_geometry {
+                features.iter_mut().for_each(|f| f.geometry = None);
             }
             return Ok(Some(features));
         }
@@ -780,7 +793,9 @@ pub(crate) fn apply_crs(layer: &mut Layer, crs: &Value) {
 
 /// The row groups and rows a bounding-box filter keeps, with the file row numbers of the kept
 /// rows. Row groups are kept when the statistics of the covering column overlap the rectangle
-/// (or are missing); rows when their covering bounding box (or else their geometry's) does.
+/// (or are missing); rows when their covering bounding box (or else their geometry's) does. This
+/// is the first pass: [`ParquetStream::next_batch`] then keeps the features whose geometry
+/// intersects the rectangle.
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
 fn select_rows<T: parquet::file::reader::ChunkReader + 'static>(
@@ -2267,13 +2282,14 @@ mod tests {
                 );
             }
             assert_eq!(ranges, roots(&["a", "b", "geometry"]), "bbox {bbox:?}");
-            // No geometry: the fields' chunks alone count the rows, not the covering column.
+            // No geometry: the fields' chunks alone count the rows, not the covering column; with
+            // a filter the geometry's are read too, to test the rows, and the geometry dropped.
             let mut s = open();
             assert!(s.skip_geometry().unwrap());
             let (features, ranges, _) = announced(s);
             assert_eq!(features.iter().map(|f| f.fid).collect::<Vec<_>>(), ids.iter().map(|&i| i as u64).collect::<Vec<_>>());
             assert!(features.iter().all(|f| f.geometry.is_none()));
-            assert_eq!(ranges, roots(&["a", "b"]), "bbox {bbox:?}");
+            assert_eq!(ranges, if bbox.is_some() { roots(&["a", "b", "geometry"]) } else { roots(&["a", "b"]) }, "bbox {bbox:?}");
             // A selection after the open.
             let mut s = open();
             assert!(s.select_columns(&[1]).unwrap());

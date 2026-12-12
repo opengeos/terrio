@@ -72,7 +72,7 @@ fn file() -> tempfile::NamedTempFile {
         .set_max_row_group_row_count(Some(2))
         .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
         .build();
-    let file = tempfile::Builder::new().suffix(".parquet").tempfile().unwrap();
+    let file = tempfile::Builder::new().prefix("bbox").suffix(".parquet").tempfile().unwrap();
     let mut w = parquet::arrow::ArrowWriter::try_new(file.reopen().unwrap(), schema, Some(props)).unwrap();
     w.write(&batch).unwrap();
     w.close().unwrap();
@@ -97,5 +97,24 @@ fn feature_bbox_read_keeps_the_rows_whose_geometry_meets_the_box() {
     let layer = terrio::open_vector(file.path().to_str().unwrap(), &options).unwrap().layers.remove(0);
     let id = layer.schema.fields().iter().position(|f| f.name == "id").unwrap();
     let ids: Vec<_> = layer.features.iter().map(|f| f.attributes[id].clone()).collect();
+    assert_eq!(ids, [FieldValue::Integer(1), FieldValue::Integer(3), FieldValue::Integer(5)]);
+}
+
+/// A query that reads no geometry leaves it undecoded, but the rows are those of the same read
+/// with the geometry.
+#[test]
+fn feature_bbox_read_without_geometry_keeps_the_same_rows() {
+    let file = file();
+    let path = file.path().to_str().unwrap();
+    let stem = file.path().file_stem().unwrap().to_str().unwrap();
+    let options = VectorOpenOptions { spatial_filter: Some(BOX), ..Default::default() };
+    let layer = terrio::ops::sql::query_path_with(
+        path,
+        &format!("SELECT id FROM \"{stem}\""),
+        &options,
+        Some(terrio::ops::vector_filter::GeometryConversion::NoGeometry),
+    )
+    .unwrap();
+    let ids: Vec<_> = layer.features.iter().map(|f| f.attributes[0].clone()).collect();
     assert_eq!(ids, [FieldValue::Integer(1), FieldValue::Integer(3), FieldValue::Integer(5)]);
 }
