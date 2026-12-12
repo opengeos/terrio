@@ -948,7 +948,8 @@ impl FeatureSource for CsvSource {
 // Shapefile
 
 /// A shapefile's `.shp` or `.dbf`: a local file, or a file at a URL read as it arrives (seeking
-/// forward only, see [`crate::drivers::vector::shapefile_remote::Streamed`]).
+/// forward only, see [`crate::drivers::vector::shapefile_remote::Streamed`]): a streamed `.dbf`
+/// is read by ascending record, as a scan finds them, and a seek back fails rather than misreads.
 type ShpFile = Box<dyn ReadSeek>;
 trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
@@ -1246,6 +1247,9 @@ fn shapefile_source(files: ShpFiles, options: &crate::VectorOpenOptions, batch: 
 /// shapefile without an `.shx` and `.dbf`, which is downloaded.
 #[cfg(remote)]
 pub(crate) fn open_remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Option<FeatureReader>> {
+    if !crate::drivers::vector::shapefile_remote::is_remote_shapefile(path) {
+        return Ok(None);
+    }
     options.shapefile.encoding()?;
     let opened = remote_shapefile(path, options, batch).map_err(|e| crate::dataset::naming_remote_dataset(e, path))?;
     Ok(opened.map(|reader| reader.naming(path)))

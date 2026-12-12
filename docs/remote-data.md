@@ -128,10 +128,12 @@ A shapefile at a URL not read so, with or without a bbox, is read as GDAL reads 
 `/vsicurl/` without a `.qix`: after the first bytes of the `.shp`, `.shx` and `.dbf` and the whole
 `.prj` and `.cpg`, in one round, the rest of the `.shp` and of the `.dbf` is requested once each, the
 two at once, and decoded as it arrives, without a copy on disk and without the rest of the `.shx`.
-`terrio.open_stream` holds at most 4 MiB of each file besides its batches (a transfer waits while
-they are unread) and stops the transfers when it is dropped; a response cut short fails the read. The files are
-downloaded as before when the `.shx` or `.dbf` is missing or any of these requests fails (a 404 or
-403 for the `.prj` or `.cpg` reads as absent). A bbox read of the whole `.shp` and `.dbf` transfers
+`terrio.open_stream` holds about 3.5 MiB of each file besides its batches (2.5 MiB of transfer
+queue, a transfer waiting while it is full, and a 1 MiB read buffer); a dropped stream stops each
+transfer when it next hands on 256 KiB. The files are downloaded as before when opening fails: the
+`.shx` or `.dbf` is missing or a request for the first bytes of a file or for a sidecar fails (a
+404 or 403 for the `.prj` or `.cpg` reads as absent). Once the transfers have started, a failure or
+a response cut short fails the read. A bbox read of the whole `.shp` and `.dbf` transfers
 the bytes GDAL does; fetching only the `.dbf` rows of the records in the box would save bytes, but
 their scattered requests cost more than the bytes they save on a fast link.
 

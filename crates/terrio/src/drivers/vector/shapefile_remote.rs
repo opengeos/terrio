@@ -24,8 +24,8 @@ use wbvector::{Feature, Layer};
 
 /// The bytes a streamed file hands from its transfer to its reader at a time, and how many of
 /// them wait at most: the most a stream holds is their product.
-const PIECE: usize = 256 << 10;
-const PIECES: usize = 8;
+const QUEUE_PIECE_BYTES: usize = 256 << 10;
+const QUEUE_PIECES: usize = 8;
 
 /// The most bytes of a `.prj` or `.cpg` fetched: a larger one is not read.
 const SIDECAR_CAP: u64 = 16 << 20;
@@ -285,8 +285,11 @@ pub(crate) fn summary(path: &str) -> Result<Option<shapefile::Summary>> {
 
 /// A file at a URL read from its start as it arrives, in one request (after the bytes its reader
 /// already holds), as GDAL's `/vsicurl/` reads a file front to back. A thread copies the response
-/// into a bounded queue; a read that reaches the end reports the transfer's error, if it failed,
-/// rather than the end of the file. Seeks go forward only, past bytes read and dropped.
+/// into a queue of [`QUEUE_PIECES`] pieces of [`QUEUE_PIECE_BYTES`] bytes (2.5 MiB with the one it fills and the one being read);
+/// a read that reaches the end reports the transfer's error, if it failed, rather than the end of
+/// the file, and the read fails (the files are not downloaded then). Dropped, it stops the transfer
+/// at the transfer's next piece. Seeks go forward only, past bytes read and dropped: a seek back
+/// fails.
 pub(crate) struct Streamed {
     pieces: std::sync::mpsc::Receiver<Vec<u8>>,
     piece: Vec<u8>,
@@ -306,7 +309,7 @@ struct Queue {
 impl std::io::Write for Queue {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.piece.extend_from_slice(bytes);
-        if self.piece.len() >= PIECE {
+        if self.piece.len() >= QUEUE_PIECE_BYTES {
             self.flush()?;
         }
         Ok(bytes.len())
@@ -314,7 +317,7 @@ impl std::io::Write for Queue {
 
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.piece.is_empty() {
-            let piece = std::mem::replace(&mut self.piece, Vec::with_capacity(PIECE));
+            let piece = std::mem::replace(&mut self.piece, Vec::with_capacity(QUEUE_PIECE_BYTES));
             // The reader is gone: the transfer stops.
             self.pieces.send(piece).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the read stopped"))?;
         }
@@ -324,9 +327,9 @@ impl std::io::Write for Queue {
 
 impl Streamed {
     fn open(file: RangeReader) -> Result<Self> {
-        let (sender, pieces) = std::sync::mpsc::sync_channel(PIECES);
+        let (sender, pieces) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
         let transfer = std::thread::Builder::new().name("terrio-shapefile".into()).spawn(move || {
-            let mut queue = Queue { pieces: sender, piece: Vec::with_capacity(PIECE) };
+            let mut queue = Queue { pieces: sender, piece: Vec::with_capacity(QUEUE_PIECE_BYTES) };
             file.copy_to(&mut queue)?;
             std::io::Write::flush(&mut queue).map_err(Error::from)
         })?;

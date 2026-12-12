@@ -979,3 +979,29 @@ fn a_remote_read_without_a_box_of_awkward_files_is_the_local_read() {
     let (base, _) = serve(directory.path().to_path_buf());
     assert_whole_read_is_local(&shp, &format!("{base}/shapes.shp"), "short dbf");
 }
+
+#[test]
+fn a_shapefile_encoding_option_does_not_fail_the_open_of_another_format() {
+    let directory = fixture(false);
+    let geojson = directory.path().join("points.geojson");
+    std::fs::write(&geojson, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+    let mut options = VectorOpenOptions::default();
+    options.shapefile.encoding = Some("no-such-encoding".into());
+    assert!(terrio::open_vector(geojson.to_str().unwrap(), &options).is_ok());
+}
+
+#[test]
+fn a_remote_read_that_fails_part_way_does_not_show_the_query_of_any_file() {
+    let directory = fixture(false);
+    for ext in ["shp", "dbf"] {
+        let (base, counter) = serve(directory.path().to_path_buf());
+        // Past the first bytes of each file: the transfer of the rest fails.
+        counter.failing_ranges.lock().unwrap().push((format!("points.{ext}"), 403, 1));
+        let url = format!("{base}/points.shp?sig=SECRET");
+        for options in [VectorOpenOptions::default(), VectorOpenOptions { spatial_filter: Some(BOXES[2]), ..Default::default() }] {
+            let error = whole_reads(&url, &options).map(|_| ()).unwrap_err().to_string();
+            assert!(!error.contains("SECRET"), "{ext}: {error}");
+            assert!(error.contains("points."), "{ext}: {error}");
+        }
+    }
+}
