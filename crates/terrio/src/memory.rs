@@ -1640,6 +1640,19 @@ mod tests {
                 ds.band_metadata = vec![crate::BandMetadata { color_interp: Some(u.into()), ..Default::default() }; bands];
                 assert_eq!(read(&ds, driver), expected, "{driver:?} {bands} {dt:?}");
             }
+            // Another band with an entry of its own keeps band 1's Undefined; Alpha does not.
+            let mixed: [(DataType, &[&str], &[&str]); 4] = [
+                (DataType::U16, &[u, "Green", "Blue"], &[u, "Green", "Blue"]),
+                (DataType::U16, &[u, u, "Blue"], &[u, u, "Blue"]),
+                (DataType::U16, &[u, "Alpha"], &[g, "Alpha"]),
+                (DataType::F32, &[u, u, u, "Alpha"], &[g, u, u, "Alpha"]),
+            ];
+            for (dt, given, expected) in mixed {
+                let mut ds = raster(given.len(), dt);
+                ds.band_metadata =
+                    given.iter().map(|c| crate::BandMetadata { color_interp: Some((*c).into()), ..Default::default() }).collect();
+                assert_eq!(read(&ds, driver), expected, "{driver:?} {dt:?} {given:?}");
+            }
             // With PHOTOMETRIC=MINISBLACK given, three and four Byte bands read Gray first, as GDAL.
             for bands in [3, 4] {
                 let mut ds = raster(bands, DataType::U8);
