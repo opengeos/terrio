@@ -1199,7 +1199,6 @@ impl Parser {
     }
 }
 
-/// Reads the models of the text of an `.ili` file, which holds one or several.
 /// The largest model file read: the models of the cadastral exchange are under 1 MiB.
 pub(crate) const MAX_MODEL_BYTES: u64 = 16 << 20;
 
@@ -1220,6 +1219,7 @@ fn read_model(path: &std::path::Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Reads the models of the text of an `.ili` file, which holds one or several.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Model>> {
     let text = xml::decode(bytes);
     let fail = |e: String| Error::InvalidData(format!("INTERLIS model: {e}"));

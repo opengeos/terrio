@@ -307,18 +307,24 @@ fn real(s: &str) -> Option<f64> {
     (canonical(s) == canonical(&format!("{v:e}"))).then_some(v)
 }
 
+/// The exponent of a number, which saturates when it does not fit an `i64` (it is not zero).
+fn exponent(e: &str) -> i64 {
+    e.parse().unwrap_or(if e.starts_with('-') { i64::MIN } else { i64::MAX })
+}
+
 /// A decimal number as sign, significant digits and the power of ten of the last one, so that two
 /// writings of one value are equal.
 fn canonical(s: &str) -> (bool, String, i64) {
     let negative = s.starts_with('-');
     let s = s.trim_start_matches(['+', '-']);
-    let (mantissa, exponent) = s.split_once(['e', 'E']).map_or((s, 0i64), |(m, e)| (m, e.parse().unwrap_or(0)));
+    let (mantissa, exponent) = s.split_once(['e', 'E']).map_or((s, 0i64), |(m, e)| (m, exponent(e)));
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let mut digits = format!("{whole}{fraction}").trim_start_matches('0').to_string();
-    let mut power = exponent - fraction.len() as i64;
+    // Saturating, as an exponent may be as large as a number written in the file can make it: no such value equals a double.
+    let mut power = exponent.saturating_sub(fraction.len() as i64);
     while digits.ends_with('0') {
         digits.pop();
-        power += 1;
+        power = power.saturating_add(1);
     }
     if digits.is_empty() { (false, digits, 0) } else { (negative, digits, power) }
 }
@@ -357,4 +363,28 @@ fn time(s: &str) -> bool {
     let Some(fraction) = s.get(8..) else { return false };
     let decimals = |f: &str| !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit());
     hours < 24 && minutes < 60 && seconds < 60 && (fraction.is_empty() || fraction.strip_prefix('.').is_some_and(decimals))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_with_an_exponent_beyond_i64_is_text_and_never_a_crash() {
+        for s in [
+            "0.5e-9223372036854775808",
+            "0.5e-99999999999999999999999",
+            "1e99999999999999999999999",
+            "1e-99999999999999999999999",
+            "0e99999999999999999999999",
+            "10e9223372036854775807",
+            "1.5e9223372036854775807",
+        ] {
+            // Whether it fits is not the point: it must be decided without overflowing.
+            let _ = fits(Kind::Float, false, s);
+        }
+        assert!(!fits(Kind::Float, false, "0.5e-9223372036854775808"));
+        assert!(!fits(Kind::Float, false, "1e-99999999999999999999999"));
+        assert!(fits(Kind::Float, false, "1.5e3") && fits(Kind::Float, false, "0.1"));
+    }
 }
