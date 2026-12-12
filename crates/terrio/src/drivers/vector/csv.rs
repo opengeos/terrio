@@ -242,8 +242,10 @@ pub fn parse(text: &str, name: &str, options: &CsvOptions) -> Result<Layer> {
     Ok(layer)
 }
 
-/// The records the first pass hands to the threads at a time.
+/// The records the first pass hands to the threads at a time, or as many as hold this many bytes
+/// (rows with large geometries), whichever comes first.
 const SCAN_BATCH: usize = 16384;
+const SCAN_BATCH_BYTES: usize = 64 << 20;
 
 /// The rows of a CSV file, read as a stream: a first pass infers the field types, geometry
 /// columns and CRS (as [`parse`] does over the whole text; the threads each scan a share of the
@@ -285,13 +287,16 @@ impl CsvStream {
         // Decoded once the encoding is known.
         scan.start(&header_bytes.iter().map(|f| String::from_utf8_lossy(f).into_owned()).collect::<Vec<_>>(), &options);
         let mut batch = Vec::with_capacity(SCAN_BATCH);
+        let mut batch_bytes = 0;
         loop {
             let next = rows.next_record()?;
             let done = next.is_none();
+            batch_bytes += next.iter().flatten().map(Vec::len).sum::<usize>();
             batch.extend(next);
-            if batch.len() == SCAN_BATCH || done {
+            if batch.len() == SCAN_BATCH || batch_bytes >= SCAN_BATCH_BYTES || done {
                 utf8 &= scan.add_batch(&batch);
                 batch.clear();
+                batch_bytes = 0;
             }
             if done {
                 break;
@@ -601,7 +606,7 @@ impl CsvScan {
     /// Adds records in order, spread over the threads: each takes a share, from `self`'s state
     /// before the batch, and the shares are merged in order. Returns whether every field is UTF-8.
     fn add_batch(&mut self, records: &[Vec<Vec<u8>>]) -> bool {
-        let size = crate::par::chunk_len(records.len(), 256);
+        let size = crate::par::chunk_len(records.len(), 16);
         let blank = self.blank();
         let parts = crate::par::map_range_coarse(records.len().div_ceil(size), |i| {
             let mut part = blank.clone();
@@ -621,7 +626,15 @@ impl CsvScan {
     /// This scan's columns, before any row.
     fn blank(&self) -> Self {
         let wkt = self.wkt.iter().map(|c| WktCandidate { column: c.column, lonlat: true, ..Default::default() }).collect();
-        Self { types: vec![TypeInference::default(); self.types.len()], wkt, lonlat_xy: true, any_xy: false, ..self.clone() }
+        Self {
+            x_col: self.x_col,
+            y_col: self.y_col,
+            z_col: self.z_col,
+            wkt,
+            types: vec![TypeInference::default(); self.types.len()],
+            any_xy: false,
+            lonlat_xy: true,
+        }
     }
 
     /// Adds what `later`, a scan of rows after this one's, found.
@@ -894,7 +907,11 @@ impl<R: std::io::Read> Records<R> {
             }
             let b = self.buf[self.pos];
             self.pos += 1;
-            if b == self.sep {
+            if b == b'"' && blank {
+                // A quote separator still opens a quoted field where a quote may.
+                field.clear();
+                quoted = true;
+            } else if b == self.sep {
                 fields.push(std::mem::take(&mut field));
                 blank = true;
             } else {
@@ -1436,7 +1453,7 @@ mod tests {
                     alphabet[(seed >> 33) as usize % alphabet.len()]
                 })
                 .collect();
-            for sep in *b",\t" {
+            for sep in *b",\t\n\r\"" {
                 let expected = records_by_byte(&data, sep);
                 for buffer in [1, 2, 3, 5, 64] {
                     let mut rows = Records::new(&data[..], sep);
