@@ -534,6 +534,9 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     if let Some(result) = crate::stac::info(path, options) {
         return result;
     }
+    if let Some(v) = shapefile_vector_info(path) {
+        return Ok(Info::Vector(v));
+    }
     // A feature-service query's server may ignore the ranges the probes below ask for.
     #[cfg(remote)]
     if let Some(result) = crate::dataset::open_remote_vector(path, &Default::default()) {
@@ -621,7 +624,7 @@ pub fn band_statistics(ds: &RasterDataset, band: usize) -> Option<Statistics> {
 
 /// Statistics accumulated over pixels given in order (Welford's method): adding a band's pixels
 /// whole, or row by row in order, gives the same values.
-struct StatsAcc {
+pub(crate) struct StatsAcc {
     nodata: Option<f64>,
     n: u64,
     min: f64,
@@ -631,25 +634,30 @@ struct StatsAcc {
 }
 
 impl StatsAcc {
-    fn new(nodata: Option<f64>) -> Self {
+    pub(crate) fn new(nodata: Option<f64>) -> Self {
         Self { nodata, n: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, mean: 0.0, m2: 0.0 }
     }
 
-    fn add(&mut self, values: &[f64]) {
+    #[inline]
+    pub(crate) fn push(&mut self, v: f64) {
+        if v.is_nan() || self.nodata.is_some_and(|nd| v == nd) {
+            return;
+        }
+        self.n += 1;
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        let d = v - self.mean;
+        self.mean += d / self.n as f64;
+        self.m2 += d * (v - self.mean);
+    }
+
+    pub(crate) fn add(&mut self, values: &[f64]) {
         for &v in values {
-            if v.is_nan() || self.nodata.is_some_and(|nd| v == nd) {
-                continue;
-            }
-            self.n += 1;
-            self.min = self.min.min(v);
-            self.max = self.max.max(v);
-            let d = v - self.mean;
-            self.mean += d / self.n as f64;
-            self.m2 += d * (v - self.mean);
+            self.push(v);
         }
     }
 
-    fn finish(&self) -> Option<Statistics> {
+    pub(crate) fn finish(&self) -> Option<Statistics> {
         (self.n > 0).then(|| Statistics {
             min: self.min,
             max: self.max,
@@ -726,6 +734,32 @@ fn layer_info(l: &wbvector::Layer, feature_count: usize, geometry_type: String, 
             .map(|f| FieldInfo { name: f.name.clone(), field_type: f.field_type.as_str().to_string() })
             .collect(),
     }
+}
+
+/// Summarizes a shapefile, local or at a URL, from the headers of its files, as GDAL 3.13.3's
+/// `ogrinfo -so` does (see [`crate::drivers::vector::shapefile::Summary`]). `None` for another
+/// path, and for a shapefile that is read whole instead, whatever stopped its summary: the read
+/// reports it.
+fn shapefile_vector_info(path: &str) -> Option<VectorInfo> {
+    use crate::drivers::vector::shapefile;
+    use crate::formats::VectorDriver;
+    let summary = if matches!(crate::vfs::Location::parse(path), crate::vfs::Location::Local(_)) {
+        if VectorDriver::for_extension(path) != Some(VectorDriver::Shapefile) || !std::path::Path::new(path).is_file() {
+            return None;
+        }
+        shapefile::summary(path)
+    } else {
+        // `shapefile_remote::target` judges a URL by its file name (without its query), before
+        // any request.
+        #[cfg(remote)]
+        let summary = crate::drivers::vector::shapefile_remote::summary(path);
+        #[cfg(not(remote))]
+        let summary = Ok(None);
+        summary
+    };
+    let s = summary.ok().flatten()?;
+    let layers = vec![layer_info(&s.layer, s.feature_count, s.geometry_type, s.extent)];
+    Some(VectorInfo { driver: VectorDriver::Shapefile.name().to_string(), layers, subdatasets: Vec::new() })
 }
 
 /// Summarizes the vector layers of a local GeoPackage without reading their attributes. `None`

@@ -49,6 +49,8 @@ objects of public AWS buckets from AWS S3 itself, unsigned. osm reads two OpenSt
 extracts, pinned likewise, layer by layer. geotiff-large is a GeoTIFF larger than a worker
 capped with --memory-max (Linux, systemd-run --user), read in windows and decimated, and copied
 whole (translate, local and cold only), terrio's copy compared with GDAL's reference copy.
+zarr-large is a Zarr array of the same size, read in windows and copied whole likewise, and
+geoparquet-large a GeoParquet file of polygons larger than the cap, read in bboxes and filtered.
 """
 
 from __future__ import annotations
@@ -502,9 +504,10 @@ class Zarr:
     # As GeoTIFF's, with `band` (one band of a cube) in place of an overview.
     ACCESS = ["window", "windows16", "full", "band", "threads4"]
     EXT = ".zarr"
+    TILE = None  # the side of the terrain repeated over the array: None, the array's own side
 
-    @staticmethod
-    def axes(name: str) -> dict:
+    @classmethod
+    def axes(cls, name: str) -> dict:
         """The values of the matrix's axes for a fixture.
 
         Args:
@@ -513,7 +516,7 @@ class Zarr:
         Returns:
             Its `codec`, `dtype` and `layout`.
         """
-        fmt, dtype, bands, _, chunk, shard, comp = Zarr.FIXTURES[name]
+        fmt, dtype, bands, _, chunk, shard, comp = cls.FIXTURES[name]
         side = chunk if isinstance(chunk, int) else "x".join(map(str, chunk))
         return {
             "codec": f"v{fmt}/{comp}",
@@ -548,8 +551,8 @@ class Zarr:
             return BloscCodec(cname=cname, clevel=5, shuffle=shuffle)
         return {"gzip": GzipCodec(level=6), "zstd": ZstdCodec(level=3)}[comp]
 
-    @staticmethod
-    def make(out: Path) -> None:
+    @classmethod
+    def make(cls, out: Path) -> None:
         """Writes the format's fixtures that are not there yet, and its warm-up file.
 
         Args:
@@ -568,30 +571,35 @@ class Zarr:
             w[:] = 1
 
         publish(out / "_warmup.zarr", warmup)
-        for name, (fmt, dtype, bands, size, chunk, shard, comp) in Zarr.FIXTURES.items():
+        for name, (fmt, dtype, bands, size, chunk, shard, comp) in cls.FIXTURES.items():
             path = out / f"{name}.zarr"
             if path.exists():
                 continue
-            data = terrain(np, size, bands, dtype)
+            tile = cls.TILE or size
+            if size % tile:
+                raise ValueError(f"{name}: its side, {size}, is not a multiple of the terrain's, {tile}")
+            data = terrain(np, tile, bands, dtype)
             if bands == 1:
                 data = data[0]
             chunks = (chunk, chunk) if isinstance(chunk, int) else chunk
             shards = (shard, shard) if shard else None
 
-            def write(tmp, data=data, chunks=chunks, shards=shards, fmt=fmt, dtype=dtype, comp=comp, bands=bands):
+            def write(tmp, data=data, size=size, tile=tile, chunks=chunks, shards=shards, fmt=fmt, dtype=dtype, comp=comp, bands=bands):
                 z = zarr.create_array(
-                    str(tmp), shape=data.shape, chunks=chunks, shards=shards, dtype=dtype, zarr_format=fmt,
+                    str(tmp), shape=(*data.shape[:-2], size, size), chunks=chunks, shards=shards, dtype=dtype, zarr_format=fmt,
                     compressors=Zarr._codecs(fmt, comp), fill_value=0,
                     dimension_names=None if fmt == 2 else (["band", "y", "x"] if bands > 1 else ["y", "x"]),
                 )
-                z[:] = data
+                for y in range(0, size, tile):
+                    for x in range(0, size, tile):
+                        z[..., y:y + tile, x:x + tile] = data
 
             publish(path, write)
             mb = sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) >> 20
             print(f"{path.name}: {mb} MB", flush=True)
 
-    @staticmethod
-    def meta(path: Path, access: str) -> dict | None:
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
         """What a read of a fixture needs, from the fixture's own chunk tables.
 
         Args:
@@ -601,7 +609,7 @@ class Zarr:
         Returns:
             `need_bytes` (and what the reader needs), or `None` when the access does not apply.
         """
-        fmt, dtype, bands, size, chunk, shard, _ = Zarr.FIXTURES[path.stem]
+        fmt, dtype, bands, size, chunk, shard, _ = cls.FIXTURES[path.stem]
         if access == "band" and bands == 1:
             return None
         cb, ch = (1, chunk) if isinstance(chunk, int) else (chunk[0], chunk[1])
@@ -720,6 +728,7 @@ class GeoParquet:
     ACCESS = ["full", "columns", "bbox", "bbox16", "threads4", "where"]
     EXT = ".parquet"
     EXTENT = (0.0, 0.0, 100_000.0, 100_000.0)
+    BOX = 10  # a bbox's side: 1/BOX of the extent's
 
     @staticmethod
     def axes(name: str) -> dict:
@@ -828,7 +837,7 @@ class GeoParquet:
 
     @classmethod
     def bboxes(cls, n: int) -> list[tuple[float, float, float, float]]:
-        """The n boxes of 1/10 x 1/10 of the extent (1% of its area), spread over it.
+        """The n boxes of 1/BOX x 1/BOX of the extent (1% of its area at 10), spread over it.
 
         Args:
             n: The number of boxes.
@@ -837,7 +846,7 @@ class GeoParquet:
             `(min_x, min_y, max_x, max_y)` of each box.
         """
         x0, y0, x1, y1 = cls.EXTENT
-        w, h = (x1 - x0) / 10, (y1 - y0) / 10
+        w, h = (x1 - x0) / cls.BOX, (y1 - y0) / cls.BOX
         corners = [(x0 + (x1 - x0 - w) * ((i * 0.37 + 0.45) % 1), y0 + (y1 - y0 - h) * ((i * 0.61 + 0.45) % 1)) for i in range(n)]
         return [(bx, by, bx + w, by + h) for bx, by in corners]
 
@@ -3397,7 +3406,7 @@ PATHS["zonal"] = [
 ]
 
 
-ON_REQUEST = {"geotiff-large"}  # never chosen by changed files: a 2.1 GB fixture and --memory-max, local
+ON_REQUEST = {"geotiff-large", "zarr-large", "geoparquet-large"}  # never chosen by changed files: GB fixtures and --memory-max, local
 
 
 def touched(paths: list[str]) -> list[str]:
@@ -5107,12 +5116,12 @@ class GeoTiffLarge(GeoTiff):
         """What a case needs: as GeoTIFF's, or for `translate` GDAL's reference output, written now.
 
         Args:
-            path: The fixture.
+            path: The fixture: a file, or a directory store (`ZarrLarge`'s).
             access: The access pattern.
 
         Returns:
             As `GeoTiff.meta`; for `translate`, the source, output directory and reference, `n`
-            and `need_bytes` (the whole file).
+            and `need_bytes` (every byte of the fixture).
         """
         if access != "translate":
             return GeoTiff.meta(path, access)
@@ -5125,14 +5134,14 @@ class GeoTiffLarge(GeoTiff):
         out = _writes_dir(path.parent)
         # Kept beside the fixture for every source and run: named after the source's size and
         # time, the options and GDAL's version, so a change writes a new one beside the old.
-        st = path.stat()
-        key = hashlib.sha256(f"{st.st_size} {st.st_mtime_ns} {GeoTiffLarge.TRANSLATE} {gdal.__version__}".encode()).hexdigest()[:12]
+        size = sum(f.stat().st_size for f in _files(path))
+        key = hashlib.sha256(f"{size} {path.stat().st_mtime_ns} {GeoTiffLarge.TRANSLATE} {gdal.__version__}".encode()).hexdigest()[:12]
         ref = path.with_name(f"_{path.stem}.translate-{key}.tif")
         if not ref.exists():
             # Older references stay: another run, with another GDAL, may be comparing with one.
             publish(ref, lambda tmp: _spawned(GeoTiffLarge.reference, str(path), str(tmp)))
         return {"src": str(path), "out": str(out), "ref": str(ref), "n": ds.RasterXSize * ds.RasterYSize * ds.RasterCount,
-                "need_bytes": path.stat().st_size, "gdal_out_bytes": ref.stat().st_size}
+                "need_bytes": size, "gdal_out_bytes": ref.stat().st_size}
 
     @staticmethod
     def gdal_translate(src: str, dst: str, threads: str) -> None:
@@ -5329,6 +5338,135 @@ class GeoTiffLarge(GeoTiff):
 
 
 FORMATS["geotiff-large"] = GeoTiffLarge
+
+
+class ZarrLarge(Zarr):
+    """A Zarr array larger than a capped worker's memory (`run --memory-max`): reads of bounded
+    outputs (windows, threads), as Zarr's, without the whole array, and `geotiff-large`'s
+    whole-file copy to a tiled DEFLATE GeoTIFF (`translate`, local or cold).
+
+    `v3_zstd_u16`'s terrain tiled 8 x 8, written by zarr-python with that fixture's options: in
+    chunks of 512 pixels, and in shards of 4096 pixels holding them.
+    """
+
+    FIXTURES = {
+        "v3_zstd_u16_32768": (3, "uint16", 1, 32768, 512, None, "zstd"),  # 2 GiB of pixels
+        "v3_shard4096_u16_32768": (3, "uint16", 1, 32768, 512, 4096, "zstd"),
+    }
+    ACCESS = ["window", "windows16", "threads4", "translate"]
+    OUTPUT_ACCESS, NO_REMOTE = GeoTiffLarge.OUTPUT_ACCESS, GeoTiffLarge.NO_REMOTE
+    TILE = Zarr.FIXTURES["v3_zstd_u16"][3]
+    compare_output = GeoTiffLarge.compare_output
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """What a case needs: as Zarr's, or for `translate` as `geotiff-large`'s.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            As `Zarr.meta`, or `GeoTiffLarge.meta`.
+        """
+        return GeoTiffLarge.meta(path, access) if access == "translate" else super().meta(path, access)
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture: as Zarr's, or for `translate` as `geotiff-large`'s.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            As `Zarr.reader`, or `GeoTiffLarge.reader`.
+        """
+        return GeoTiffLarge.reader(tool, access, meta) if access == "translate" else super().reader(tool, access, meta)
+
+
+FORMATS["zarr-large"] = ZarrLarge
+
+
+class GeoParquetLarge(GeoParquet):
+    """A GeoParquet file larger than a capped worker's memory (`run --memory-max`): reads of
+    bounded outputs (bboxes, threads, an attribute filter), as GeoParquet's, without every row.
+
+    A GeoParquet fixture's rows tiled k x k over k x k of its extents, each copy's geometries
+    translated by GDAL's SQLite dialect (`ST_Translate`, SpatiaLite; reference: GDAL 3.13.3) and
+    written by GDAL with that fixture's options, without sorting again: each copy keeps the
+    fixture's order (sorted by bbox), the copies in rows of tiles. The reads return about as many
+    rows as from the source fixture: bboxes of GeoParquet's size (1/(10 K) of the extent's side),
+    spread over the copies, and a `where` of `id < 4000 // K²` over the copies' `id`s, which every
+    row group holds.
+    """
+
+    # name: (the GeoParquet fixture whose rows are tiled, tiles per side)
+    FIXTURES = {"poly_wkb_rg64k_zstd_bbox_sorted_6x6": ("poly_wkb_rg64k_zstd_bbox_sorted", 6)}
+    ACCESS = ["bbox", "bbox16", "threads4", "where"]
+    K = 6  # tiles per side of every fixture: `EXTENT`, `BOX` and `WHERE` are theirs
+    EXTENT = (GeoParquet.EXTENT[0], GeoParquet.EXTENT[1], GeoParquet.EXTENT[0] + K * (GeoParquet.EXTENT[2] - GeoParquet.EXTENT[0]),
+              GeoParquet.EXTENT[1] + K * (GeoParquet.EXTENT[3] - GeoParquet.EXTENT[1]))
+    BOX = GeoParquet.BOX * K
+    WHERE_BELOW = GeoParquet.WHERE_BELOW // K**2  # 111 of each copy's ids: 3,996 rows
+    WHERE = f"{GeoParquet.WHERE_COLUMN} < {WHERE_BELOW}"
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        src, k = cls.FIXTURES[name]
+        axes = GeoParquet.axes(src)
+        return {**axes, "layout": f"{axes['layout']}/{k}x{k} tiles"}
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Writes the fixtures that are not there yet, through a VRT of translated copies of their
+        source fixture, and the warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        from xml.sax.saxutils import escape
+
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        sources = GeoParquet.sources(out)
+        x0, y0, x1, y1 = GeoParquet.EXTENT
+        for name, (src, k) in cls.FIXTURES.items():
+            path = out / f"{name}.parquet"
+            if path.exists():
+                continue
+            if k != cls.K:
+                raise ValueError(f"{name}: {k} tiles per side, where EXTENT covers {cls.K}")
+            geom, rows, rg, comp, enc, cover, sort = GeoParquet.FIXTURES[src]
+            lco = [f"ROW_GROUP_SIZE={rg}", f"COMPRESSION={comp}", f"GEOMETRY_ENCODING={enc}", f"WRITE_COVERING_BBOX={'YES' if cover else 'NO'}"]
+            with tempfile.TemporaryDirectory(dir=out) as work:  # the source fixture once, gone once the file is written
+                tile = Path(work) / "tile.parquet"
+                gdal.VectorTranslate(str(tile), str(sources[geom]), format="Parquet",
+                                     layerCreationOptions=[*lco, f"SORT_BY_BBOX={'YES' if sort else 'NO'}"], limit=rows)
+                layers = "".join(
+                    f'<OGRVRTLayer name="t{j}_{i}"><SrcDataSource>{escape(str(tile))}</SrcDataSource>'
+                    f'<SrcSQL dialect="SQLite">SELECT ST_Translate(geometry, {i * (x1 - x0)}, {j * (y1 - y0)}, 0) AS geometry, id, value, class, year FROM tile</SrcSQL>'
+                    f'<LayerSRS>EPSG:32631</LayerSRS></OGRVRTLayer>'
+                    for j in range(k) for i in range(k))
+                kind = {"polygon": "wkbPolygon", "point": "wkbPoint", "line": "wkbLineString"}[geom]
+                vrt = (f'<OGRVRTDataSource><OGRVRTUnionLayer name="{name}">{layers}<GeometryType>{kind}</GeometryType>'
+                       '<LayerSRS>EPSG:32631</LayerSRS></OGRVRTUnionLayer></OGRVRTDataSource>')
+                publish(path, lambda tmp, vrt=vrt, lco=lco: gdal.VectorTranslate(str(tmp), vrt, format="Parquet", layerCreationOptions=[*lco, "SORT_BY_BBOX=NO"]))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+        publish(out / "_warmup.parquet", lambda tmp: gdal.VectorTranslate(str(tmp), str(sources["point"]), format="Parquet", limit=100))
+
+
+FORMATS["geoparquet-large"] = GeoParquetLarge
 
 
 # =============================================================================================
@@ -7956,7 +8094,7 @@ def main() -> None:
             p.error(f"--js: the Node.js readers read {', '.join(JS_TOOLS)}")
         if a.memory_max is not None and getattr(FORMATS[a.format], "COMPARES_OUTPUT", False):
             # their workers compare the output with GDAL's, which the cap would count as terrio's
-            p.error(f"--memory-max: {a.format} compares its outputs in the capped worker; read formats and geotiff-large only")
+            p.error(f"--memory-max: {a.format} compares its outputs in the capped worker; read and large formats only")
         if a.rust and a.format not in RUST_FORMATS:
             p.error(f"--rust: {a.format} is not read by the Rust API's program: {', '.join(RUST_FORMATS)} only")
         if a.rust and a.memory_max is not None:  # the worker holds a copy of the values the capped program sends it

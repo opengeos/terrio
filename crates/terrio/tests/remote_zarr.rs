@@ -981,12 +981,16 @@ fn caller_fetched_node_names_keep_url_delimiters() {
 /// A store opened again in one process asks for its chunks only: the metadata documents it
 /// found, and those it found missing, come from the process-wide cache that GeoTIFF and other
 /// remote files use (GDAL's `/vsicurl/` file cache), until `terrio::http::clear_cache` drops them.
+/// So does a v2 store without consolidated metadata, opened at its root or at its array, but for
+/// its `.zmetadata`, looked for again in case the store was being written.
 #[test]
 fn reopened_stores_request_no_metadata_again() {
     let dir = tempfile::tempdir().unwrap();
     let ds = raster(700, 500, 3);
     write_zarr(dir.path(), "v2.zarr", &ds, &[]);
     write_zarr(dir.path(), "v3.zarr", &ds, &[("FORMAT", "ZARR_V3")]);
+    let plain = write_zarr(dir.path(), "plain.zarr", &ds, &[]);
+    std::fs::remove_file(plain.join(".zmetadata")).unwrap();
     let (url, counter) = serve(dir.path().to_path_buf());
     let window = Window::new(110, 20, 50, 40);
     let read = |name: &str| {
@@ -995,14 +999,18 @@ fn reopened_stores_request_no_metadata_again() {
         let w = r.read_window(window, &WindowOptions { bands: vec![2], overview: None }).unwrap();
         (w.raster.data.to_f64_vec(), counter.take_paths())
     };
-    for name in ["v2.zarr", "v3.zarr"] {
+    for name in ["v2.zarr", "v3.zarr", "plain.zarr", "plain.zarr/plain"] {
         let (first, first_paths) = read(name);
         assert!(first_paths.iter().any(|p| p.ends_with("zarr.json") || p.ends_with(".zarray")), "{name}: {first_paths:?}");
         let (again, paths) = read(name);
         assert_eq!(again, first, "{name}");
         // The coordinate arrays and the chunk are data, requested again; the metadata is not.
         let metadata: Vec<_> = paths.iter().filter(|p| p.ends_with("zarr.json") || p.contains("/.z")).collect();
-        assert!(metadata.is_empty(), "{name}: metadata requested again: {paths:?}");
+        let plain = name.starts_with("plain");
+        let expected: &[&str] = if plain { &["plain.zarr/.zmetadata"] } else { &[] };
+        assert_eq!(metadata, expected, "{name}: metadata requested again: {paths:?}");
+        // Two coordinate arrays and one chunk.
+        assert_eq!(paths.len(), 3 + usize::from(plain), "{name}: {paths:?}");
         // Dropped by `clear_cache`, as GDAL's `VSICurlClearCache` drops its file properties.
         terrio::http::clear_cache();
         let (_, mut after_clear) = read(name);
@@ -1010,11 +1018,12 @@ fn reopened_stores_request_no_metadata_again() {
         after_clear.sort();
         first_paths.sort();
         assert_eq!(after_clear, first_paths, "{name}");
+        terrio::http::clear_cache();
     }
 }
 
 /// A store opened before it exists (a reader polling for a producer's store) is found once it is
-/// written: the documents an open found missing are not kept when it found neither root document.
+/// written: the documents an open found missing are not kept when it found no Zarr metadata.
 #[test]
 fn a_store_missing_at_first_open_is_found_once_written() {
     let dir = tempfile::tempdir().unwrap();
@@ -1065,4 +1074,50 @@ fn failed_root_discovery_does_not_retain_provisional_misses() {
     assert_eq!(terrio::open_raster_lazy(&remote_v3).unwrap().width(), 30);
     let paths_v3 = counter.take_paths();
     assert!(paths_v3.iter().any(|p| p == "demo3.zarr/zarr.json"), "must re-request zarr.json: {paths_v3:?}");
+}
+
+/// Writes a v2 store whose array is not named after the store, so that only its `.zmetadata`
+/// names it (a plain-HTTP open without consolidated metadata does not find it).
+fn write_renamed_v2(dir: &Path, name: &str) {
+    let store = write_zarr(dir, name, &raster(30, 20, 1), &[]);
+    let base = name.trim_end_matches(".zarr");
+    std::fs::rename(store.join(base), store.join("temperature")).unwrap();
+    let meta = std::fs::read_to_string(store.join(".zmetadata")).unwrap().replace(&format!("\"{base}/"), "\"temperature/");
+    std::fs::write(store.join(".zmetadata"), meta).unwrap();
+}
+
+/// An open whose root documents are missing and whose next probe fails (a server error) keeps
+/// none of its misses: a reader polling for a store being written finds it once it is written.
+#[test]
+fn a_failed_probe_keeps_no_root_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let remote = format!("{url}/late.zarr");
+    counter.fail_paths.lock().unwrap().push("late.zarr/.zarray".into());
+    assert!(terrio::open_raster_lazy(&remote).is_err());
+    counter.fail_paths.lock().unwrap().clear();
+    write_renamed_v2(dir.path(), "late.zarr");
+    counter.take_paths();
+    assert_eq!(terrio::open_raster_lazy(&remote).unwrap().width(), 30);
+    let paths = counter.take_paths();
+    assert!(paths.iter().any(|p| p == "late.zarr/.zmetadata"), "must re-request .zmetadata: {paths:?}");
+}
+
+/// A v2 store opened while it is written, its `.zgroup` there and its `.zmetadata` not yet, is
+/// opened with its consolidated metadata once that is written: the open that fell back to probing
+/// its documents does not keep `.zmetadata` missing.
+#[test]
+fn a_partly_written_v2_store_finds_its_zmetadata_once_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let remote = format!("{url}/partial.zarr");
+    std::fs::create_dir(dir.path().join("partial.zarr")).unwrap();
+    std::fs::write(dir.path().join("partial.zarr/.zgroup"), br#"{"zarr_format": 2}"#).unwrap();
+    assert!(terrio::open_raster_lazy(&remote).is_err());
+    std::fs::remove_dir_all(dir.path().join("partial.zarr")).unwrap();
+    write_renamed_v2(dir.path(), "partial.zarr");
+    counter.take_paths();
+    assert_eq!(terrio::open_raster_lazy(&remote).unwrap().width(), 30);
+    let paths = counter.take_paths();
+    assert!(paths.iter().any(|p| p == "partial.zarr/.zmetadata"), "must re-request .zmetadata: {paths:?}");
 }

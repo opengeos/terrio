@@ -57,6 +57,7 @@ fdeflate.workspace = true
 weezl.workspace = true
 png.workspace = true
 lz4_flex = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
 zrip.workspace = true
 netcdf-reader = { workspace = true, optional = true }
 hdf5-reader = { workspace = true, optional = true }
@@ -147,7 +148,7 @@ pointcloud = ["dep:laz", "dep:e57", "dep:delaunator"]
 ## Raster and vector tiles: MBTiles, PMTiles and MVT (the `tiles` module).
 tiles = ["sqlite"]
 ## Zarr v2 and v3.
-zarr = ["dep:lz4_flex"]
+zarr = ["dep:lz4_flex", "dep:bytemuck"]
 ## GeoPackage (vector and raster tiles), SQLite/SpatiaLite and the SQLite store of MBTiles.
 sqlite = ["dep:memmap2"]
 ## Zstandard (GeoTIFF chunks and EPT tiles) with the zstd C library, natively: it writes levels
@@ -200,7 +201,15 @@ rustls = { workspace = true, optional = true, features = ["ring"] }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    # The memory the process can use (`usable_memory`): physical memory and job object limits.
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 # Windows file identity (including hard links) for dataset destination guards.
 same-file.workspace = true
 
@@ -208,6 +217,10 @@ same-file.workspace = true
 jpeg-encoder.workspace = true
 tempfile.workspace = true
 webpki-root-certs.workspace = true
+
+# Windows tests create a job object for memory limits and mark large test files sparse on NTFS.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Ioctl", "Win32_System_SystemServices"] }
 
 # The bounded-memory test of compressed XLSX workbooks maps its input.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]

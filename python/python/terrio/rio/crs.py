@@ -314,7 +314,7 @@ class CRS(Mapping[str, Any]):
                     parts.append(f"+{k}=False")
                 continue
             else:
-                parts.append(f"+{k}={v}")
+                parts.append(_format_proj_token(k, v))
         proj = " ".join(parts)
         if "init" in params:
             try:
@@ -432,9 +432,9 @@ class CRS(Mapping[str, Any]):
         Returns:
             bool: True for projected CRSs.
         """
-        root = self._root
-        if root is not None:
-            return str(root[0]).upper() in ("PROJCS", "PROJCRS", "PROJECTEDCRS")
+        node = _horizontal_root(self._root)
+        if node is not None:
+            return str(node[0]).upper() in ("PROJCS", "PROJCRS", "PROJECTEDCRS")
         return self.is_valid and not self.is_geographic
 
     @property
@@ -452,15 +452,9 @@ class CRS(Mapping[str, Any]):
         Returns:
             tuple | None: `(name, factor)`.
         """
-        root = self._root
-        if root is None:
+        node = _horizontal_root(self._root)
+        if node is None:
             return None
-        node = root
-        if str(root[0]).upper() in ("COMPD_CS", "COMPOUNDCRS"):
-            first = next((c for c in root[1:] if isinstance(c, list)), None)
-            if first is None:
-                return None
-            node = first
         unit = _child(node, "UNIT", "LENGTHUNIT", "ANGLEUNIT")
         if unit is None:
             cs = _child(node, "CS")
@@ -632,23 +626,27 @@ class CRS(Mapping[str, Any]):
     def to_proj4(self) -> str:
         """The CRS as a PROJ string, with enabled boolean flags written without values.
 
-        Named PROJ datums are retained when representable. An explicit WKT TOWGS84 uses
-        its shift and ellipsoid instead of a datum name. Other datum identities and
-        area-dependent operations cannot be represented by an ellipsoid alone;
-        use WKT, PROJJSON or an authority code to preserve them. Unsupported projections
-        return an empty string. This is rasterio's parameter string;
-        ``terrio._terrio.crs_to_proj4`` writes the string PROJ 9.9.0 writes
-        (``pyproj.CRS.to_proj4()``), ``None`` when PROJ has none.
+        Uses GDAL 3.13.3's PROJ export (``OSRExportToProj4`` via
+        ``terrio._terrio.crs_to_proj4_gdal``), preserving user-supplied PROJ definitions
+        and validated WKT ``PROJ4`` extensions. Named PROJ datums (``WGS84``, ``NAD83``,
+        ``NAD27``), GDAL's single-area ``+towgs84`` shifts, and explicit WKT ``TOWGS84``
+        operations are kept; other datums retain only their ellipsoid, so use WKT,
+        PROJJSON or an authority code to preserve datum identity and operation selection.
+        Returns an empty string where GDAL writes none (such as engineering CRSs,
+        Lambert Conic Conformal (West Orientated), Polar Stereographic (variant C), or
+        Tunisia Mining Grid). For custom definitions that the native GDAL exporter cannot
+        parse, falls back to the WKT1 parameter parser. ``terrio._terrio.crs_to_proj4``
+        writes the string PROJ 9.9.0 writes (``pyproj.CRS.to_proj4()``), ``None`` when
+        PROJ has none.
 
         Returns:
             str: The PROJ string.
 
         Warns:
             UserWarning: A named datum is reduced to its ellipsoid without its operations.
-                An authority identity overrides conflicting WKT parameters.
         """
         return " ".join(
-            f"+{key}" if value is True else f"+{key}={value}"
+            _format_proj_token(key, value)
             for key, value in self._proj_parameters().items()
             if value is not False
         )
@@ -706,14 +704,16 @@ class CRS(Mapping[str, Any]):
                 (PROJ 9.7.1) does, for the geographic and projected CRSs it models.
 
         Returns:
-            dict: The parameters, or the PROJJSON document. An unsupported projection gives
-                an empty parameter dictionary. Named PROJ datums and explicit WKT TOWGS84
-                operations are kept; other datums may retain only their ellipsoid. Use WKT,
-                PROJJSON or an authority code to retain their identity and operation selection.
+            dict: The parameters, or the PROJJSON document. Returns an empty parameter
+                dictionary where GDAL writes no PROJ string. Falls back to the WKT1
+                parameter parser only for custom definitions that the native GDAL exporter
+                cannot parse. Named PROJ datums, GDAL's single-area ``towgs84`` shifts and
+                explicit WKT ``TOWGS84`` operations are kept; other datums retain only
+                their ellipsoid. Use WKT, PROJJSON or an authority code to retain their
+                identity and operation selection.
 
         Warns:
             UserWarning: PROJ parameter export omits a named datum's identity and operations.
-                An authority identity overrides conflicting WKT parameters.
 
         Raises:
             CRSError: If PROJJSON is asked for, pyproj is not installed, and terrio cannot write
@@ -743,77 +743,34 @@ class CRS(Mapping[str, Any]):
         Returns:
             dict: The representable PROJ parameters.
         """
+        if not self.is_valid:
+            return {}
         proj4 = self._info.get("proj4")
         if proj4:
             return _proj_dict(proj4)
-        root = self._root
-        if root is not None and any(
-            isinstance(node, list)
-            and len(node) > 2
-            and str(node[0]).upper() == "EXTENSION"
-            and str(node[1]).upper() == "PROJ4"
-            for node in root[1:]
-        ):
-            # Use only an extension the native reader validates against the entire WKT.
-            # Authority constructors retain the WKT but do not populate their PROJ field.
-            wkt = self.wkt
-            cached = self.__dict__.get("_validated_proj4")
-            if cached is None or cached[0] != wkt:
-                cached = (wkt, _terrio.crs_info(wkt).get("proj4"))
-                self._validated_proj4 = cached
-            validated = cached[1]
-            if validated:
-                return _proj_dict(validated)
-        code = self.to_epsg()
-        if code is not None and not re.search(
-            r"\b(?:TOWGS84|BOUNDCRS|ABRIDGEDTRANSFORMATION)\s*[\[(]",
-            self.wkt,
-            re.IGNORECASE,
-        ):
-            # Ordinary authority-tagged WKT transforms through the registry definition.
-            # Export that effective definition too, including when the caller changed
-            # its spheroid but retained the outer authority. Explicit operations above
-            # and validated PROJ extensions retain their own parameters.
-            cached = self.__dict__.get("_registry_root")
-            if cached is None or cached[0] != code:
-                try:
-                    registry = _terrio.crs_info(f"EPSG:{code}")
-                except _NativeCRSError:
-                    # Without a registry definition, native transforms use the WKT.
-                    # Keep its representable parameters for export too.
-                    cached = (code, None, None)
-                else:
-                    registry_root = _parse_wkt(registry["wkt"])
-                    registry_proj4 = registry.get("proj4")
-                    if registry_root is not None and any(
-                        isinstance(node, list)
-                        and len(node) > 2
-                        and str(node[0]).upper() == "EXTENSION"
-                        and str(node[1]).upper() == "PROJ4"
-                        for node in registry_root[1:]
-                    ):
-                        registry_proj4 = _terrio.crs_info(registry["wkt"]).get("proj4")
-                    cached = (code, registry_root, registry_proj4)
-                self._registry_root = cached
-            if (
-                root is not None
-                and str(root[0]).upper() in {"GEOGCS", "PROJCS"}
-                and cached[1] is not None
-                and root != cached[1]
-            ):
-                effective = (
-                    _proj_dict(cached[2]) if cached[2] else _wkt_to_proj(cached[1], warn=False)
-                )
-                if _wkt_to_proj(root, warn=False) != effective:
+        definition = self._construction_definition()
+        cached = self.__dict__.get("_gdal_proj4")
+        if cached is None or cached[0] != definition:
+            try:
+                gdal_proj4 = _terrio.crs_to_proj4_gdal(definition)
+                cached = (definition, True, gdal_proj4)
+            except _NativeCRSError:
+                cached = (definition, False, None)
+            self._gdal_proj4 = cached
+        if cached[1]:
+            if not cached[2]:
+                return {}
+            params = _proj_dict(cached[2])
+            if not any(key in params for key in ("datum", "towgs84", "nadgrids")):
+                datum_name = _wkt_datum_name(self._root)
+                if datum_name and not _is_unnamed_or_ellipsoid_datum(datum_name):
                     warn_user(
-                        f"PROJ parameter export uses the EPSG:{code} registry definition "
-                        "instead of conflicting WKT parameters; remove the authority identity "
-                        "when defining a custom CRS"
+                        f"PROJ parameters retain the ellipsoid but omit datum '{datum_name}' "
+                        "and its coordinate operations; use to_wkt() or an authority code "
+                        "to preserve datum identity"
                     )
-            if cached[1] is not None:
-                root = cached[1]
-            if cached[2]:
-                return _proj_dict(cached[2])
+            return params
+        root = self._root
         return _wkt_to_proj(root) if root is not None else {}
 
     def _native_projjson(self) -> dict[str, Any]:
@@ -848,11 +805,16 @@ class CRS(Mapping[str, Any]):
 
     # Comparison.
 
-    def __eq__(self, other: object) -> bool:
-        """Whether two CRSs are the same.
+    def equals(self, other: object, ignore_axis_order: bool = False) -> bool:
+        """Whether two CRSs describe the same coordinate reference system.
+
+        Matches GDAL 3.12.1 (``OSRIsSameEx`` with ``IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=NO``
+        by default, or ``=YES`` when ``ignore_axis_order`` is True).
 
         Args:
             other: A `CRS` or anything `from_user_input` accepts.
+            ignore_axis_order: Treat CRSs that differ only in axis order (such as
+                ``EPSG:4326`` and ``OGC:CRS84``) as equal.
 
         Returns:
             bool: True when they describe the same system.
@@ -863,40 +825,35 @@ class CRS(Mapping[str, Any]):
             return False
         if not self.is_valid or not o.is_valid:
             return self.is_valid == o.is_valid
-        a, b = self.to_epsg(), o.to_epsg()
-        if a is not None and b is not None:
-            return a == b
-        a, b = self._info.get("esri"), o._info.get("esri")
-        if a is not None and b is not None:
-            return a == b
-        if self.wkt and self.wkt == o.wkt:
-            return True
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="PROJ parameter",
-                category=UserWarning,
-            )
-            da, db = self.to_dict(), o.to_dict()
-        if da == db and not any(key in da for key in ("datum", "towgs84", "nadgrids")):
-            identities = []
-            for crs in (self, o):
-                root = crs._root
-                geog = (
-                    root
-                    if root and str(root[0]).upper() == "GEOGCS"
-                    else _child(root, "GEOGCS")
-                    if root
-                    else None
+        try:
+            return bool(
+                _terrio.crs_equals(
+                    self._construction_definition(),
+                    o._construction_definition(),
+                    ignore_axis_order,
                 )
-                datum = _child(geog, "DATUM") if geog else None
-                identities.append(_norm(datum[1]) if datum else None)
-            if identities[0] != identities[1]:
-                return False
-        return bool(da) and da == db
+            )
+        except _NativeCRSError:
+            return bool(self.wkt and self.wkt == o.wkt)
+
+    def __eq__(self, other: object) -> bool:
+        """Whether two CRSs are the same, including axis order.
+
+        Args:
+            other: A `CRS` or anything `from_user_input` accepts.
+
+        Returns:
+            bool: True when they describe the same system.
+        """
+        return self.equals(other, ignore_axis_order=False)
 
     def __hash__(self) -> int:
-        """The hash of the WKT.
+        """The hash of the WKT representation.
+
+        Note:
+            Because ``__eq__`` compares CRSs semantically across equivalent WKT
+            spellings, two equal CRSs with distinct WKT strings may produce
+            different hashes.
 
         Returns:
             int: The hash.
@@ -986,6 +943,85 @@ class CRS(Mapping[str, Any]):
         return len(self.data)
 
 
+def _format_proj_token(key: str, value: Any) -> str:
+    """Format one PROJ parameter token, quoting values with whitespace, leading quote, or `="`."""
+    if value is True:
+        return f"+{key}"
+    text = str(value)
+    if any(ch.isspace() for ch in text) or text.startswith('"') or '="' in text:
+        escaped = text.replace('"', '""')
+        return f'+{key}="{escaped}"'
+    return f"+{key}={text}"
+
+
+def _proj_tokens(proj4: str) -> list[str]:
+    """Split a PROJ string into tokens, unquoting `=`-opened quoted values."""
+    tokens: list[str] = []
+    token: list[str] = []
+    quoted = False
+    i = 0
+    n = len(proj4)
+    while i < n:
+        c = proj4[i]
+        if c == '"' and quoted and i + 1 < n and proj4[i + 1] == '"':
+            token.append('"')
+            i += 2
+            continue
+        if c == '"' and (quoted or (token and token[-1] == "=")):
+            quoted = not quoted
+        elif c.isspace() and not quoted:
+            if token:
+                tokens.append("".join(token))
+                token.clear()
+        else:
+            token.append(c)
+        i += 1
+    if token:
+        tokens.append("".join(token))
+    return tokens
+
+
+def _horizontal_root(root: list[Any] | None) -> list[Any] | None:
+    """The horizontal CRS node, unwrapping compound and bound CRSs."""
+    node = root
+    while node is not None:
+        kind = str(node[0]).upper()
+        if kind in {"COMPD_CS", "COMPOUNDCRS"}:
+            node = next((c for c in node[1:] if isinstance(c, list)), None)
+        elif kind == "BOUNDCRS":
+            source = _child(node, "SOURCECRS")
+            node = next((c for c in source[1:] if isinstance(c, list)), None) if source else None
+        else:
+            return node
+    return None
+
+
+def _is_unnamed_or_ellipsoid_datum(name: str) -> bool:
+    """Whether a WKT datum name represents an unspecified or ellipsoid-only datum."""
+    if _norm(name) in {"unknown", "unnamed", "undefined"}:
+        return True
+    return name.strip().lower().startswith("unknown based on ")
+
+
+def _wkt_datum_name(root: list[Any] | None) -> str | None:
+    """The horizontal datum or ensemble name of a parsed WKT1 or WKT2 node."""
+    node = _horizontal_root(root)
+    if node is None:
+        return None
+    kind = str(node[0]).upper()
+    geog: list[Any] | None = (
+        node
+        if kind in {"GEOGCS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"}
+        else _child(node, "GEOGCS", "BASEGEOGCRS", "BASEGEODCRS", "GEOGCRS", "GEOGRAPHICCRS")
+    )
+    if geog is None:
+        return None
+    datum = _child(geog, "DATUM", "ENSEMBLE")
+    if datum is None or len(datum) < 2:
+        return None
+    return str(datum[1])
+
+
 def _proj_dict(proj4: str) -> dict[str, Any]:
     """PROJ parameters from a PROJ string.
 
@@ -997,7 +1033,7 @@ def _proj_dict(proj4: str) -> dict[str, Any]:
     """
     out: dict[str, Any] = {}
     flags = dict(_terrio.proj_boolean_parameters(proj4))
-    for part in proj4.split():
+    for part in _proj_tokens(proj4):
         part = part.lstrip("+")
         if not part:
             continue

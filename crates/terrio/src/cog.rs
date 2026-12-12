@@ -2405,19 +2405,22 @@ impl LazyRaster {
             header.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
         }
         let rows = crate::ops::strips::strip_rows(width, bands, value_size, block);
-        let mut out = crate::ops::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref())?;
+        // Read on this thread, the next strip while the writer's thread compresses the last, and
+        // handed to it once it is done (none queued): two strips at a time. Strips of whole rows of
+        // a GeoTIFF's blocks read each block once, which the cache would keep for nothing (a VRT's
+        // sources' blocks may straddle its strips).
+        let mut out = crate::ops::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref(), 0)?;
         let read = WindowOptions::default();
-        crate::ops::strips::pipelined(
-            height.div_ceil(rows),
-            |i| {
-                let y = i * rows;
-                let h = rows.min(height - y);
-                let window = Window::new(0, y, width, h);
-                let mask = if source_mask { self.read_mask(window, None)? } else { None };
-                Ok((self.read_window(window, &read)?.raster.data, h, mask))
-            },
-            |_, (data, h, mask)| out.write_masked(data, h, mask),
-        )?;
+        let once = block.is_some() && matches!(self.inner, Inner::Tiff(_));
+        for y in (0..height).step_by(rows) {
+            let h = rows.min(height - y);
+            let window = Window::new(0, y, width, h);
+            // A mask's blocks need not line up with the strips: its chunks stay cacheable.
+            let mask = if source_mask { self.read_mask(window, None)? } else { None };
+            let mut pixels = || self.read_window(window, &read);
+            let data = if once { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
+            out.write_masked(data, h, mask)?;
+        }
         if let Some(copy) = &copy {
             self.write_overviews(copy, &mut out, source_mask)?;
         }
@@ -2721,28 +2724,23 @@ impl LazyRaster {
                 Inner::Tiff(t) => t.levels.get(i + 1).map(|l| l.block.1),
                 _ => None,
             };
-            let rows = crate::ops::strips::strip_rows(
-                width,
-                bands,
-                value_size,
-                crate::ops::strips::bounded_alignment(width, bands, value_size, block),
-            );
+            let aligned = crate::ops::strips::bounded_alignment(width, bands, value_size, block);
+            let rows = crate::ops::strips::strip_rows(width, bands, value_size, aligned);
             let read = WindowOptions { bands: Vec::new(), overview: Some(i) };
-            crate::ops::strips::pipelined(
-                height.div_ceil(rows),
-                |n| {
-                    let window = Window::new(0, n * rows, width, rows.min(height - n * rows));
-                    let mask = if source_mask {
-                        Some(self.read_level_mask(window, Some(i))?.ok_or_else(|| {
-                            Error::InvalidData(format!("overview {i} has no mask of its own, though the source's mask is copied with it"))
-                        })?)
-                    } else {
-                        None
-                    };
-                    Ok((self.read_window(window, &read)?.raster.data, window.height, mask))
-                },
-                |_, (data, h, mask)| out.write_level(i + 1, data, h, mask),
-            )?;
+            // As the full resolution's strips (see `LazyRaster::write`).
+            for y in (0..height).step_by(rows) {
+                let window = Window::new(0, y, width, rows.min(height - y));
+                let mask = if source_mask {
+                    Some(self.read_level_mask(window, Some(i))?.ok_or_else(|| {
+                        Error::InvalidData(format!("overview {i} has no mask of its own, though the source's mask is copied with it"))
+                    })?)
+                } else {
+                    None
+                };
+                let mut pixels = || self.read_window(window, &read);
+                let data = if aligned.is_some() { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
+                out.write_level(i + 1, data, window.height, mask)?;
+            }
         }
         Ok(())
     }
@@ -3007,6 +3005,35 @@ impl LazyRaster {
             Inner::Tiff(t) => t.read_with_cancel(options.overview.map_or(0, |i| i + 1), window, &bands, cancel),
             Inner::Memory(_) | Inner::Source(..) => Err(Error::InvalidArgument("not a GeoTIFF".into())),
         }
+    }
+
+    /// [`LazyRaster::read_window`] with a thread limit: the read runs under
+    /// [`crate::with_thread_limit`], so its chunk decoding and band copying use at most `max_threads`
+    /// threads (fewer inside a smaller limit), without changing the process-wide pool or other
+    /// threads. With `max_threads == 1` it starts no decode workers. Codecs that parallelize on the
+    /// shared pool, network requests and external backends follow their own policies, as
+    /// [`crate::with_thread_limit`] describes. The pixels are those of [`LazyRaster::read_window`]
+    /// for any `max_threads`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `max_threads` is 0; otherwise the errors of
+    /// [`LazyRaster::read_window`].
+    pub fn read_window_with_threads(&mut self, window: Window, options: &WindowOptions, max_threads: usize) -> Result<RasterDataset> {
+        check_max_threads(max_threads)?;
+        crate::with_thread_limit(max_threads, || self.read_window(window, options))
+    }
+
+    /// [`LazyRaster::read_geotiff_samples`] with a thread limit, as
+    /// [`LazyRaster::read_window_with_threads`] applies it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `max_threads` is 0; otherwise the errors of
+    /// [`LazyRaster::read_geotiff_samples`].
+    pub fn read_geotiff_samples_with_threads(&mut self, window: Window, options: &WindowOptions, max_threads: usize) -> Result<RasterData> {
+        check_max_threads(max_threads)?;
+        crate::with_thread_limit(max_threads, || self.read_geotiff_samples(window, options))
     }
 
     /// The nodata values of some bands (numbered from 1) at full resolution or of an overview,
@@ -4970,8 +4997,9 @@ impl TiffRaster {
         // multi-threaded read of a whole image skips its block cache (`GDAL_NUM_THREADS` above 1,
         // `GTiffDataset::IRasterIO` and `MultiThreadedRead`; terrio does so whatever its thread
         // count and codec): the output holds them, and the cache would double the read's memory.
+        // Nor does a read of a copy that reads each chunk once ([`crate::block_cache::read_once`]).
         let whole = whole_uncached && blocks_beyond_one && w == Window::full(lw, lh) && (planar || bands.iter().copied().eq(1..=spp));
-        let keep = caching && !whole;
+        let keep = caching && !whole && !crate::block_cache::reading_once();
         let mut misses: Vec<u32> = if caching {
             let mut misses = Vec::new();
             crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
@@ -5806,6 +5834,14 @@ pub(crate) fn sample_type<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<(DataT
     })
 }
 
+/// Refuses a per-call thread budget of 0, which [`crate::with_thread_limit`] would read as 1.
+fn check_max_threads(max_threads: usize) -> Result<()> {
+    if max_threads == 0 {
+        return Err(Error::InvalidArgument("max_threads must be at least 1".into()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// A GeoTIFF is opened to be copied by window; a format read whole, or a file the lazy reader
@@ -6463,6 +6499,25 @@ mod tests {
         read_f64(&mut r, Window::full(16, 16), &[1, 1], None);
         read_f64(&mut r, Window::full(16, 16), &[1, 1], None);
         assert_eq!(crate::block_cache::tests::take_lookups(), (1, 1), "a one-chunk read of a band asked twice is cached");
+    }
+
+    /// A window read in `block_cache::read_once` (a strip of a streamed copy) leaves the chunks it
+    /// decodes out of the cache, and still takes those the cache holds; the next read keeps them.
+    #[test]
+    fn a_window_read_once_leaves_its_chunks_out_of_the_cache() {
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiled.tif");
+        write_tiled_tiff(&path, (70, 50, 1), sequence(DataType::U16, 70 * 50, 1), &[]);
+        let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let strip = Window::new(0, 0, 70, 32);
+        let first = crate::block_cache::read_once(|| read_f64(&mut r, strip, &[1], None));
+        assert!(!crate::block_cache::reading_once(), "the scope ends with the call");
+        assert_eq!(crate::block_cache::tests::take_lookups(), (0, 5 * 2));
+        assert_eq!(read_f64(&mut r, strip, &[1], None), first);
+        assert_eq!(crate::block_cache::tests::take_lookups(), (0, 5 * 2), "read once: none of its tiles was kept");
+        crate::block_cache::read_once(|| read_f64(&mut r, strip, &[1], None));
+        assert_eq!(crate::block_cache::tests::take_lookups(), (5 * 2, 0), "the tiles the cache holds are taken");
     }
 
     /// `approx_min_max` returns the range stored in a PAM sidecar without decoding a chunk.
@@ -7327,6 +7382,80 @@ mod tests {
                 let b = r_scoped.read_window(Window::full(ow, oh), &wo).unwrap();
                 assert_eq!(a.raster.data.to_f64_vec(), b.raster.data.to_f64_vec());
             }
+            true
+        });
+    }
+
+    /// [`LazyRaster::read_window_with_threads`] on a real DEM (`usgs_dem.tif` of
+    /// `scripts/fetch_test_data.sh`, a 3612 x 3612 Float32 COG with LZW and the floating-point
+    /// predictor, in `TERRIO_TEST_DATA`; skipped without it): the whole raster and a window across
+    /// tiles equal [`LazyRaster::read_window`]'s for any budget, decoded by fewer workers than it.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn reads_with_threads_of_a_real_dem_match_unbounded_reads() {
+        let Some(path) = std::env::var_os("TERRIO_TEST_DATA").map(|d| std::path::PathBuf::from(d).join("usgs_dem.tif")) else { return };
+        if !path.exists() {
+            return;
+        }
+        crate::par::alone(300, || {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let options = WindowOptions::default();
+            let windows = [Window::full(reader.width(), reader.height()), Window::new(700, 900, 1500, 1100)];
+            for window in windows {
+                let expected = reader.read_window(window, &options).unwrap();
+                for cap in [1usize, 2, 8] {
+                    crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+                    let got = reader.read_window_with_threads(window, &options, cap).unwrap();
+                    assert!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed) < cap, "max_threads {cap}");
+                    let (RasterData::F32(got_values), RasterData::F32(expected_values)) = (&got.raster.data, &expected.raster.data) else {
+                        panic!("Float32 samples")
+                    };
+                    assert!(
+                        got_values.iter().zip(expected_values).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "max_threads {cap}, {window:?}"
+                    );
+                    assert_eq!(got.geo_transform(), expected.geo_transform());
+                }
+            }
+            true
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn reads_with_threads_bound_workers_and_match_unbounded_reads() {
+        crate::par::alone(60, || {
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = crate::block_cache::tests::cache_test_guard(0);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("with_threads.tif");
+            let (cols, rows, bands) = (160, 160, 3);
+            let data = sequence(DataType::U16, cols * rows * bands, 5);
+            write_tiled_tiff(&path, (cols, rows, bands), data.clone(), &[("INTERLEAVE", "PIXEL")]);
+            let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let full = Window::full(cols, rows);
+            let options = WindowOptions::default();
+            assert!(matches!(reader.read_window_with_threads(full, &options, 0), Err(Error::InvalidArgument(_))));
+            assert!(matches!(reader.read_geotiff_samples_with_threads(full, &options, 0), Err(Error::InvalidArgument(_))));
+
+            let window = Window::new(10, 20, 130, 90);
+            let banded = WindowOptions { bands: vec![3, 1], overview: None };
+            let expected = reader.read_window(window, &banded).unwrap();
+            for cap in [1usize, 2, 4] {
+                crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+                let got = reader.read_window_with_threads(full, &options, cap).unwrap();
+                assert_eq!(got.raster.data.to_f64_vec(), data.to_f64_vec());
+                assert!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed) < cap, "max_threads {cap}");
+                let got = reader.read_window_with_threads(window, &banded, cap).unwrap();
+                assert_eq!(got.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec());
+                assert_eq!(got.geo_transform(), expected.geo_transform());
+                let samples = reader.read_geotiff_samples_with_threads(window, &banded, cap).unwrap();
+                assert_eq!(samples.to_f64_vec(), expected.raster.data.to_f64_vec());
+                assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
+            }
+            // The cap ends with the call.
+            assert_eq!(crate::par::scoped_thread_limit(), None);
             true
         });
     }

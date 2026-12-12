@@ -457,6 +457,38 @@ def test_aviris_enmap_desis_wyvern_and_remote_multidim_xarray(tmp_path: Path) ->
         server.server_close()
 
 
+def test_emit_quality_mask_preserves_set_flags_with_fill_values() -> None:
+    """Set flags remain flagged when other selected bands contain -9999 or NaN fill."""
+    flags = [0, 1, 2]
+    mask = np.zeros((1, 7, 8), dtype=np.float32)
+    # 0: single flag set
+    mask[0, 0, 0] = 1.0
+    # 1: cloud=1, cirrus=-9999 (raw _FillValue)
+    mask[0, 1, 0] = 1.0
+    mask[0, 1, 1] = -9999.0
+    # 2: cloud=1, water=NaN (decoded fill)
+    mask[0, 2, 0] = 1.0
+    mask[0, 2, 2] = np.nan
+    # 3: two selected flags set
+    mask[0, 3, 0] = 1.0
+    mask[0, 3, 2] = 1.0
+    # 4: all selected bands 0 (unselected band 7 set)
+    mask[0, 4, 7] = 1.0
+    # 5: all selected bands raw fill -9999 (documented: False)
+    mask[0, 5, flags] = -9999.0
+    # 6: all selected bands NaN fill (documented: False)
+    mask[0, 6, flags] = np.nan
+
+    want = (mask[..., flags] == 1.0).any(axis=-1)
+    assert np.array_equal(want, [[True, True, True, True, False, False, False]])
+
+    got_top = terrio.build_emit_quality_mask(mask, flags)
+    got_sub = hs.build_emit_quality_mask(mask, flags)
+    assert got_top.dtype == np.bool_
+    np.testing.assert_array_equal(got_top, want)
+    np.testing.assert_array_equal(got_sub, want)
+
+
 HYPERCOAST_SAMPLE_URLS: list[tuple[str, str, dict[str, object], tuple[int, int, int]]] = [
     (
         "emit",

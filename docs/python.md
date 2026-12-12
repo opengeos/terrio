@@ -488,8 +488,9 @@ raster = terrio.open_bytes(data, "dem.tif")  # from bytes; to bytes with raster.
 `transform_points` raises on failed points by default. Pass `errcheck=False` to
 set every output ordinate of a failed point to positive infinity and continue
 with the same transformer. Invalid CRS definitions, operation setup and unequal
-array lengths still raise. The rio coordinate and geometry helpers use this
-batch mode to keep valid points when a batch contains missing or invalid values.
+array lengths still raise. The rasterio-compatible `terrio.rio.warp.transform`
+and `terrio.rio.warp.transform_geom` helpers raise `TransformError` when any
+point fails to transform, matching rasterio's failure behavior.
 The `errcheck` option currently applies to Python. JavaScript `transformPoints`
 retains its strict failure policy; adding the equivalent optional batch policy
 to that binding remains a follow-up.
@@ -1103,6 +1104,10 @@ must agree; data pages are not validated. See [CLI supported scope](cli.md#parqu
 `gpkg_repack_bytes(data)` returns a compacted `bytes` copy of a self-contained GeoPackage,
 leaving the input unchanged. Both preserve encoded table/index records and schema SQL.
 See [supported scope and storage safety](cli.md#geopackage-repacking).
+
+`import_interlis_gpkg(src, dst, *, epsg=None)` imports an INTERLIS 2.3 (XTF) file as a GeoPackage
+with its relations and returns the counts of what was written and left unrelated. See
+[INTERLIS import](cli.md#interlis-import).
 
 ## COG validation
 

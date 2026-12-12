@@ -280,6 +280,8 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoParquet, real data (`geoparquet-real`) | one public file: 737,334 building footprints | as GeoParquet's, on the file's own extent and columns |
 | OpenStreetMap PBF (`osm`) | two public extracts: Liechtenstein (3 MB) and Luxembourg (46 MB) | each of the five layers of GDAL's OSM driver whole, two columns of `lines`, `multipolygons` read eagerly |
 | GeoTIFF larger than a worker's memory (`geotiff-large`) | `u16_deflate_p2`'s terrain tiled 8 × 8: a 32768 × 32768 UInt16 COG (BigTIFF), 2 GiB of pixels, 2.1 GB | as GeoTIFF's, without the whole raster, and a whole-file copy (`translate`), with `--memory-max` |
+| Zarr larger than a worker's memory (`zarr-large`) | `v3_zstd_u16`'s terrain tiled 8 × 8: a 32768 × 32768 UInt16 Zarr v3 array, Zstandard, in chunks of 512 pixels, and in shards of 4096 holding them; 2 GiB of pixels, 1.7 GB each | as Zarr's, without the whole array or a band, and `geotiff-large`'s whole-file copy (`translate`), with `--memory-max` |
+| GeoParquet larger than a worker's memory (`geoparquet-large`) | `poly_wkb_rg64k_zstd_bbox_sorted`'s 400,000 polygons tiled 6 × 6 over 6 × 6 of its extents: 14,400,000 polygons, 1.9 GB | as GeoParquet's bboxes, threads and `where`, returning about as many rows: bboxes of GeoParquet's size (1/60 of the side), `id < 111`; with `--memory-max` |
 
 GDAL or zarr-python writes one fixture per file combination. terrio and GDAL each read every
 fixture in every way, from a local path and over HTTP from a local server that adds a 20 ms
@@ -1250,6 +1252,9 @@ python scripts/perf_matrix.py run --format geotiff-real --quick
 python scripts/perf_matrix.py run --format geoparquet-real --source s3-public  # from AWS S3, unsigned
 python scripts/perf_matrix.py fixtures --format geotiff-large # 2.1 GB
 python scripts/perf_matrix.py run --format geotiff-large --memory-max 256  # MiB
+python scripts/perf_matrix.py fixtures --format zarr-large   # 3.5 GB
+python scripts/perf_matrix.py fixtures --format geoparquet-large # 1.9 GB, and geoparquet's sources
+python scripts/perf_matrix.py run --format geoparquet-large --memory-max 256
 # `run` prints its results file path; report summarizes one again:
 python scripts/perf_matrix.py report "$HOME/.cache/terrio-bench/matrix/geotiff/results-20261124-120000.jsonl"
 # I/O counts of the COUNT_CASES HTTP reads, terrio alone, against another build:
@@ -1290,9 +1295,10 @@ report prints it with the machine, and it warns when combined files mix limits.
 `--expand-environment=no` where systemd has it; Linux with cgroup v2 and a user systemd
 manager; local runs only, not set up on GitHub's runners). Past the cap the kernel kills the
 worker, reported as `SIGKILL under --memory-max 256 MiB` for a 256 MiB cap. Without
-`--memory-max`, `geotiff-large` runs uncapped with a warning. The cap holds a process's anonymous
-memory and the page cache it newly reads or writes, which the kernel reclaims rather than kills
-for; library and fixture pages already cached by another process are charged elsewhere, so the
+`--memory-max`, `geotiff-large`, `zarr-large` and `geoparquet-large` run uncapped with a
+warning. The cap holds a process's anonymous memory and the page cache it newly reads or
+writes, which the kernel reclaims rather than kills for; library and fixture pages already
+cached by another process are charged elsewhere, so the
 peak resident memory the report shows can exceed the cap: a window read of `geotiff-large`
 reports 86 MB under a 64 MiB cap, and a 40 MiB cap kills a 16-window read (the report's MB are
 MiB). With a cap, terrio and GDAL get one block cache budget, `GDAL_CACHEMAX` and
@@ -1306,8 +1312,9 @@ their output with GDAL's: the cap would count the comparison against terrio. The
 cap is rounded down to whole pages, and before it opens its results file `run` checks that the
 worker's cgroup has the cap and no swap: `memory.swap.max` 0, or no such file and no active
 swap on the machine. It refuses a cap above a parent cgroup's `memory.max`, which would cap the
-workers lower. `geotiff-large` is run on request only: a changed file never selects it, as
-it needs its 2.1 GB fixture and is meant to run with `--memory-max`.
+workers lower. `geotiff-large`, `zarr-large` and `geoparquet-large` are run on request only: a
+changed file never selects them, as they need their 1.7–2.1 GB fixtures and are meant to run with
+`--memory-max`.
 
 `geotiff-large` measures the peak memory and time of reads of a file several times the cap
 (figures below: terrio 0.10.0 unless stated, GDAL 3.13.3). Its reads of bounded outputs (windows, threads, decimated; local and HTTP) peak on a desktop at
@@ -1334,6 +1341,31 @@ copies it under 512 MiB (13–16 s at 134–138 MB, five runs) and under 256 MiB
 (15 s at 117 MB); the other five were killed under the 256 MiB cap. A bare `gdal.Translate` under the same 256 MiB cap
 was never killed in four runs, at 64 MiB of anonymous memory and up to 40 MiB of dirty pages:
 the harness's worker (Python, numpy, the harness itself) adds the rest.
+
+`zarr-large` and `geoparquet-large` measure the same on a Zarr array and a GeoParquet file (terrio
+0.13.1, GDAL 3.13.3, one run of three samples per setting at loads of 3.6–13.5; times provisional).
+Under a 256 MiB cap, `zarr-large`'s window and threaded reads peak at 82–138 MB for terrio and
+94–165 MB for GDAL, locally and over HTTP, values exact (82–142 and 95–177 MB uncapped). Under the
+cap GDAL fails eight of the twelve reads of the store of plain chunks (`windows16` and `threads1` to
+`threads4`, local and HTTP): "CACHE_SIZE=… is not big enough to cache all needed tiles", with its
+12.8 MiB block cache. Its `translate` copies the array to `geotiff-large`'s tiled DEFLATE GeoTIFF.
+Uncapped, terrio's `convert` took 7.1–7.5 s at 3,840 MB (it reads the whole array), GDAL 6.4 s at
+188 MB from the chunks and 7.1 s at 3,206 MB from the shards, with identical pixels (1,073,741,824
+values). A known difference, tracked in #1278: terrio gives its copy of the ungeoreferenced store a
+geotransform, (0, 1, 0, 65536, 0, -1) (its origin at twice the height), where GDAL writes none, so
+the comparison reports a geotransform mismatch. Under a 512 MiB cap terrio refuses both copies (`ResourceLimitError`: a window of the
+whole 2 GiB array), and GDAL copies the chunks in 11.8 s at 130 MB and is killed on the shards;
+under 256 MiB GDAL is killed on both.
+
+`geoparquet-large`'s reads return about as many rows as GeoParquet's: 3,941 polygons in a bbox,
+64,694 in 16, and 3,996 rows for `where`, which reads every row group of the 1.9 GB file. Uncapped,
+terrio peaks at 150–303 MB locally and 197–689 MB over HTTP (689 at `threads8`), GDAL at 432–6,203
+MB and 547–6,288 MB (`where` the highest). Under a 256 MiB cap GDAL is killed in every case. terrio
+completes every local case (150–304 MB under the cap) and, over HTTP, `bbox` and `where` (199–273
+MB); it is killed over HTTP on the 16 bboxes through one handle or threads, which read 426–468 MiB
+over HTTP against 316 MiB locally. terrio's 16 bboxes return one polygon more than GDAL's: its
+covering bbox (float32, rounded outward) meets the box, its geometry does not, and GDAL tests the
+geometry.
 
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install
@@ -1376,7 +1408,8 @@ On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a Gi
 3.13.3, with the base branch's harness, and posts the report. With no arguments it runs every
 format but the vector writes, `vector-ops`, `mcp`, `mcp-vector`, `warped-vrt` and the real-data formats (`geotiff-real`, `geoparquet-real`,
 `osm`) with one sample per tool
-(`geotiff-large` is meant to run locally, with `--memory-max`: the workflow does not offer it);
+(`geotiff-large`, `zarr-large` and `geoparquet-large` are meant to run locally, with
+`--memory-max`: the workflow does not offer them);
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones and `warped-vrt`;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,

@@ -288,6 +288,12 @@ impl RasterDataset {
         self.band_nodata.get(band - 1).copied().unwrap_or_else(|| self.nodata())
     }
 
+    /// Effective per-band nodata for each band when `band_nodata` is non-empty, resolving omitted
+    /// trailing entries via [`Self::band_nodata`].
+    pub(crate) fn resolved_band_nodata(&self) -> Vec<Option<f64>> {
+        if self.band_nodata.is_empty() { Vec::new() } else { (1..=self.raster.bands).map(|b| self.band_nodata(b)).collect() }
+    }
+
     /// The color interpretation of a one-based band, as GDAL names it.
     pub fn band_color_interp(&self, band: usize) -> &str {
         if band == 0 || band > self.band_count() {
@@ -2118,7 +2124,8 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     let pam = needs_nodata_pam(ds) && matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
     let tag = if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) { tiff_nodata(ds) } else { ds.nodata() };
     let values = if ds.band_nodata.is_empty() { vec![ds.nodata(); ds.raster.bands] } else { ds.band_nodata.clone() };
-    write_raster_with_nodata(&ds.raster, tag, &ds.band_nodata, ds.complex, path, &options, Some(&values))?;
+    let resolved_band_nodata = ds.resolved_band_nodata();
+    write_raster_with_nodata(&ds.raster, tag, &resolved_band_nodata, ds.complex, path, &options, Some(&values))?;
     if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) {
         let mut aux = std::ffi::OsString::from(path);
         aux.push(".aux.xml");
@@ -2300,6 +2307,7 @@ fn write_raster_with_nodata(
         }
         // Complex bands as complex samples, as GDAL writes CInt16... CFloat64 GeoTIFFs.
         opts.complex = complex;
+        opts.band_nodata = band_nodata.to_vec();
         opts.sparse_unless_sidecar_differs(path, sidecar, raster.bands / if complex { 2 } else { 1 }, raster.data_type);
         return crate::drivers::gtiff_write::write(raster, path, &opts);
     }
@@ -2800,18 +2808,96 @@ pub(crate) mod fallible {
         Ok(v)
     }
 
-    /// The bytes of memory the process can use, as GDAL 3.12.1 counts them
+    /// The bytes of memory the process can use. On Linux, as GDAL 3.12.1 counts them
     /// (`CPLGetUsablePhysicalRAM`): the physical memory (`MemTotal`), less under the memory limit
     /// of the process's cgroup or of one above it (`memory.max`, or `memory.limit_in_bytes` in
     /// cgroup version 1), and less under its address-space or resident-set limit (`RLIMIT_AS`,
-    /// `RLIMIT_RSS`). `None` where none of them can be read (systems without `/proc`).
+    /// `RLIMIT_RSS`). On Windows, the physical memory (`GlobalMemoryStatusEx`), less under the
+    /// process's virtual address space and the process and job memory limits of the innermost job
+    /// object the process is in (Windows does not report those of the jobs around it, and the
+    /// job's other processes share its job limit). On macOS, the physical memory (`hw.memsize`), less under the
+    /// address-space limit (`RLIMIT_AS`, which `RLIMIT_RSS` names there too). `None` where none
+    /// of them can be read (other systems without `/proc`).
     ///
-    /// Where the system overcommits memory, an allocation of more succeeds and the process is
-    /// killed as its pages are written: a buffer sized from a file is checked against this first.
+    /// This is a ceiling for the buffers a read allocates, not the memory free now. Where the
+    /// system overcommits memory, an allocation of more succeeds and the process is killed as its
+    /// pages are written; where it does not (Windows), it succeeds while the page file holds it and
+    /// the machine pages: a buffer sized from a file is checked against this first.
     pub fn usable_memory() -> Option<u64> {
-        static PHYSICAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let physical = *PHYSICAL.get_or_init(|| physical_memory(&|path| std::fs::read_to_string(path).ok()));
-        usable_within(physical, &std::fs::read_to_string("/proc/self/limits").unwrap_or_default())
+        #[cfg(windows)]
+        return windows_memory();
+        #[cfg(target_os = "macos")]
+        return macos_memory();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            static PHYSICAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let physical = *PHYSICAL.get_or_init(|| physical_memory(&|path| std::fs::read_to_string(path).ok()));
+            usable_within(physical, &std::fs::read_to_string("/proc/self/limits").unwrap_or_default())
+        }
+    }
+
+    /// [`usable_memory`] on Windows: the least of the physical memory, the process's virtual
+    /// address space, and the process and job memory limits of the job object it is in, when it
+    /// is in one with those limits set.
+    #[cfg(windows)]
+    fn windows_memory() -> Option<u64> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        };
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: `status` is writable, and its `dwLength` gives its size, as the call requires.
+        let has_status = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        let mut job = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: a null job handle asks about the job object the calling process is in. The
+        // output buffer is writable and has the layout and size of this information class; the
+        // call fails, writing nothing, when the process is in no job.
+        let has_job = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_mut(&mut job).cast(),
+                size_of_val(&job) as u32,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        let flags = job.BasicLimitInformation.LimitFlags;
+        [
+            has_status.then_some(status.ullTotalPhys),
+            has_status.then_some(status.ullTotalVirtual),
+            (has_job && flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0).then_some(job.ProcessMemoryLimit as u64),
+            (has_job && flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0).then_some(job.JobMemoryLimit as u64),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&bytes| bytes > 0)
+        .min()
+    }
+
+    /// [`usable_memory`] on macOS: the least of the physical memory and the soft address-space
+    /// limit.
+    #[cfg(target_os = "macos")]
+    fn macos_memory() -> Option<u64> {
+        let mut total = 0u64;
+        let mut len = size_of_val(&total);
+        // SAFETY: `hw.memsize` is a 64-bit value; the output buffer and its length are writable
+        // and give its size. A null new value of length 0 makes the call read only.
+        let has_total =
+            unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), std::ptr::from_mut(&mut total).cast(), &mut len, std::ptr::null_mut(), 0) }
+                == 0;
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `limit` is writable and of the type the call fills.
+        let has_limit = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } == 0;
+        [
+            (has_total && len == size_of_val(&total)).then_some(total),
+            (has_limit && limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&bytes| bytes > 0)
+        .min()
     }
 
     /// The memory a cgroup's limit or the resident-set limit (`RLIMIT_RSS`) holds the process to,
@@ -3303,6 +3389,92 @@ mod tests {
         std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/grib/temperature.grib2"), &path).unwrap();
         let result = crate::open(path.to_str().unwrap());
         assert!(matches!(result, Err(crate::Error::ResourceLimit(_))), "{result:?}");
+    }
+
+    /// The memory the process can use is known on the systems whose memory is read, and is in
+    /// the range of a machine's.
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    #[test]
+    fn usable_memory_is_known_and_plausible() {
+        let bytes = crate::usable_memory().expect("the memory the process can use");
+        assert!((1 << 24..=1 << 50).contains(&bytes), "{bytes} bytes");
+    }
+
+    /// On Windows, the memory a process can use is held to the process and job memory limits of
+    /// the job object it is in, and a window read past them is refused before its buffer is
+    /// allocated. Run in a process of its own: a process cannot leave a job.
+    #[cfg(windows)]
+    #[test]
+    fn a_job_memory_limit_is_part_of_the_usable_memory() {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        const CHILD: &str = "TERRIO_TEST_JOB_MEMORY_LIMIT";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "dataset::tests::a_job_memory_limit_is_part_of_the_usable_memory", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && out.contains("1 passed"), "{out}{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        let unlimited = crate::usable_memory().expect("the memory the process can use");
+        // A raster of 256 MiB of samples, a few KiB compressed, written before the limits apply.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.tif");
+        let (cols, rows) = (8192, 8192);
+        let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: crate::DataType::F32, ..Default::default() };
+        let raster = crate::raster::Raster::from_data_native(config, crate::raster::RasterData::F32(vec![1.5; cols * rows])).unwrap();
+        let options = crate::RasterWriteOptions { compression: Some("DEFLATE".into()), tile_size: Some(512), ..Default::default() };
+        crate::write_raster(&raster, path.to_str().unwrap(), &options).unwrap();
+        drop(raster);
+
+        // SAFETY: null arguments create an unnamed job object with default security.
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        assert!(!raw.is_null(), "{}", std::io::Error::last_os_error());
+        // SAFETY: `raw` is a job handle this process now owns, closed when `_job` drops.
+        let _job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let set_limits = |flags, process: usize, job: usize| {
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = flags;
+            limits.ProcessMemoryLimit = process;
+            limits.JobMemoryLimit = job;
+            // SAFETY: `raw` is a live job handle, and the input has the layout and size of this
+            // information class.
+            let set = unsafe {
+                SetInformationJobObject(
+                    raw,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&limits).cast(),
+                    size_of_val(&limits) as u32,
+                )
+            };
+            assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+        };
+        set_limits(JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY, 192 << 20, 512 << 20);
+        // SAFETY: both handles are valid in this process.
+        let assigned = unsafe { AssignProcessToJobObject(raw, GetCurrentProcess()) };
+        assert_ne!(assigned, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(crate::usable_memory(), Some((192u64 << 20).min(unlimited)));
+
+        let mut lazy = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        let options = crate::WindowOptions::default();
+        let refused = lazy.read_window(crate::Window::full(cols, rows), &options);
+        assert!(matches!(&refused, Err(crate::Error::ResourceLimit(m)) if m.contains("memory the process can use")), "{refused:?}");
+        // A window that fits is read.
+        let window = lazy.read_window(crate::Window::new(0, 0, 4096, 4096), &options).unwrap();
+        let crate::raster::RasterData::F32(values) = &window.raster.data else { panic!("Float32 samples") };
+        assert!(values.iter().all(|&v| v == 1.5));
+
+        // The job's limit alone.
+        set_limits(JOB_OBJECT_LIMIT_JOB_MEMORY, 0, 512 << 20);
+        assert_eq!(crate::usable_memory(), Some((512u64 << 20).min(unlimited)));
     }
 
     /// The memory a process can use counts its cgroup's limit and those of the groups above it

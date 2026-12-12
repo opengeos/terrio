@@ -827,7 +827,7 @@ fn write_lazy(
     if copy.is_some() {
         header = src.copy_header(header);
     }
-    let mut out = super::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref())?;
+    let mut out = super::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref(), 1)?;
     out.write_masked(data, rows, first_mask)?;
     let rest = (oh - rows).div_ceil(rows);
     super::strips::pipelined(

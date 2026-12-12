@@ -814,7 +814,7 @@ fn north_up(grid: &Grid) -> Result<()> {
 }
 
 /// The nodata value stored in rasters that declare none (rasters always carry one).
-fn default_nodata(dt: DataType) -> f64 {
+pub(crate) fn default_nodata(dt: DataType) -> f64 {
     match dt {
         DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64 => 0.0,
         _ => -9999.0,
