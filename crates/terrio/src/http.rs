@@ -1898,16 +1898,17 @@ impl ObjectFetcher {
 
     /// Records that the file changed since its open ([`ObjectFetcher::changed`]), and drops its
     /// entry in the process-wide cache. Returns the error a read of the change fails with.
-    pub(crate) fn record_change(&self, url: &str) -> Error {
+    pub(crate) fn record_change(&self, remote: &Remote, url: &str) -> Error {
         self.changed.store(true, Ordering::Relaxed);
         let mut cache = file_cache();
         let keys: Vec<String> = [self.expected_key.get(), self.evict_key.get()].into_iter().flatten().cloned().collect();
         for key in &keys {
             cache.forget(key);
         }
-        // The reads in flight of this file under any key (another query string or credentials).
-        let changed = written_matcher(&Remote::Url(url.to_string()));
-        cache.record_forgotten(Box::new(move |k| keys.iter().any(|key| key == k) || changed(k)));
+        // The reads in flight of this file under any key (another query string, credentials or S3
+        // region), and at the URL it was fetched from.
+        let (object, fetched) = (written_matcher(remote), written_matcher(&Remote::Url(url.to_string())));
+        cache.record_forgotten(Box::new(move |k| keys.iter().any(|key| key == k) || object(k) || fetched(k)));
         drop(cache);
         file_changed(url)
     }
@@ -2035,7 +2036,7 @@ impl ObjectFetcher {
             self.crossed_origin.store(true, Ordering::Relaxed);
         }
         if client.changed {
-            return Err(self.record_change(&client.url));
+            return Err(self.record_change(remote, &client.url));
         }
         let fetched = fetched?;
         if let Some((key, epoch, writes)) = &shared
@@ -2044,7 +2045,12 @@ impl ObjectFetcher {
             // Decided before the lock is taken, from the settings the key was made of.
             let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
             let mut cache = file_cache();
-            if cache.document_epoch == *epoch && !cache.written_since(*writes, key) {
+            // A read that followed a redirect is also the object it was sent to.
+            let redirected = client.response_url != client.url;
+            if cache.document_epoch == *epoch
+                && !cache.written_since(*writes, key)
+                && !(redirected && cache.written_since(*writes, &client.response_url))
+            {
                 match fetched.status {
                     200 => {
                         let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
@@ -4985,6 +4991,22 @@ pub(crate) mod tests {
         // One more, and the first write since `since` is forgotten: it might have been this one.
         cache.record_forgotten(written_matcher(&url("http://h/other/last")));
         assert!(cache.written_since(since, key));
+    }
+
+    /// A read of an S3 object is kept out by a write of the object in any region or URL style,
+    /// and a read that followed a redirect by a write of where it was sent (checked by its URL).
+    #[test]
+    fn writes_of_s3_objects_and_redirect_targets_keep_reads_out() {
+        let mut cache = FileCache::new();
+        let since = cache.writes;
+        let object = Remote::S3(crate::s3::S3Object { bucket: "bucket".into(), key: "a/zarr.json".into() });
+        cache.record_forgotten(written_matcher(&object));
+        assert!(cache.written_since(since, "https://bucket.s3.us-west-2.amazonaws.com/a/zarr.json k"));
+        assert!(cache.written_since(since, "http://127.0.0.1:9000/bucket/a/zarr.json k"));
+        assert!(!cache.written_since(since, "https://other.s3.amazonaws.com/a/zarr.json k"));
+        cache.record_forgotten(written_matcher(&Remote::Url("http://h/v2/zarr.json".into())));
+        assert!(!cache.written_since(since, "http://h/a/zarr.json k"));
+        assert!(cache.written_since(since, "http://h/v2/zarr.json"));
     }
 
     #[test]
