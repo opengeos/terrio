@@ -676,6 +676,9 @@ struct Client {
     url: String,
     /// The final response location, kept separately so redirect auth stays tied to `url`.
     response_url: String,
+    /// Every URL requests were sent to (the first, those of S3 regions and of redirects, the
+    /// last): a document read in flight is not stored if one of them was written meanwhile.
+    visited: Vec<String>,
     asset_policy: Option<crate::stac::AssetReadPolicy>,
     /// Redirect history for a caller-selected document. This observes its transport only;
     /// nested asset consent remains governed by `asset_policy`.
@@ -863,6 +866,7 @@ impl Client {
             options,
             remote: remote.clone(),
             response_url: url.clone(),
+            visited: Vec::new(),
             asset_policy: crate::stac::AssetReadPolicy::current(),
             document_observer: crate::stac::AssetReadPolicy::document_observer(),
             crossed_origin: Default::default(),
@@ -1071,6 +1075,9 @@ impl Client {
         loop {
             self.check_cancelled()?;
             self.check_asset_request(&url)?;
+            if !self.visited.contains(&url) {
+                self.visited.push(url.clone());
+            }
             let mut req = agent_in(self.pid, &self.agent, || own_agent(&self.options)).get(&url);
             if let Some(r) = &range_header {
                 req = req.header("Range", r);
@@ -2045,11 +2052,11 @@ impl ObjectFetcher {
             // Decided before the lock is taken, from the settings the key was made of.
             let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
             let mut cache = file_cache();
-            // A read that followed a redirect is also the object it was sent to.
-            let redirected = client.response_url != client.url;
+            // A read is also each object it was sent to: the S3 region's URL, and every one a
+            // redirect passed through.
             if cache.document_epoch == *epoch
                 && !cache.written_since(*writes, key)
-                && !(redirected && cache.written_since(*writes, &client.response_url))
+                && !client.visited.iter().any(|url| cache.written_since(*writes, url))
             {
                 match fetched.status {
                     200 => {
@@ -2962,6 +2969,7 @@ pub fn clear_cache() {
     cache.files.clear();
     cache.missing.clear();
     cache.order.clear();
+    cache.written.clear();
     cache.bytes = 0;
     cache.document_epoch = cache.document_epoch.wrapping_add(1);
     CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -3105,8 +3113,9 @@ struct FileCache {
     /// The parts stored, oldest first, for eviction.
     order: VecDeque<(String, Slot)>,
     bytes: u64,
-    /// Bumped on every invalidation of the whole cache ([`clear_cache`]) under the cache lock so an in-flight document read that started before an invalidation
-    /// never populates the cache with stale bytes or misses after it.
+    /// Bumped on every invalidation of the whole cache ([`clear_cache`]) under the cache lock, so
+    /// an in-flight document read that started before it never populates the cache with stale
+    /// bytes or misses after it.
     document_epoch: u64,
     /// The number of objects forgotten ([`FileCache::record_forgotten`]: written, changed or found
     /// unreadable), and the keys of the last [`WRITES_MAX`] of them by number: an in-flight
@@ -5007,6 +5016,70 @@ pub(crate) mod tests {
         cache.record_forgotten(written_matcher(&Remote::Url("http://h/v2/zarr.json".into())));
         assert!(!cache.written_since(since, "http://h/a/zarr.json k"));
         assert!(cache.written_since(since, "http://h/v2/zarr.json"));
+    }
+
+    /// A document read that followed redirects (`/old` to `/mid` to `/new`) is kept out of the
+    /// cache by a write, while it was in flight, of any object it was sent to, and not by a write
+    /// of another object.
+    #[test]
+    fn redirected_document_reads_in_flight_are_kept_out_by_writes_of_their_targets() {
+        let _serial = cache_test_guard();
+        for (name, written, requests, second_body) in [
+            ("target written", "new", 6, b"{\"v\":2}".as_slice()),
+            ("redirect written", "mid", 6, b"{\"v\":2}".as_slice()),
+            ("other written", "other", 3, b"{\"v\":1}".as_slice()),
+        ] {
+            clear_cache();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            let server = std::thread::spawn(move || {
+                let mut target_reads = 0;
+                for _ in 0..requests {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap();
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let to = if request.starts_with("GET /old/") {
+                        Some("/mid/zarr.json")
+                    } else if request.starts_with("GET /mid/") {
+                        Some("/new/zarr.json")
+                    } else {
+                        None
+                    };
+                    if let Some(to) = to {
+                        let head = format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        stream.write_all(head.as_bytes()).unwrap();
+                        continue;
+                    }
+                    target_reads += 1;
+                    if target_reads == 1 {
+                        arrived_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    }
+                    let body: &[u8] = if target_reads == 1 { b"{\"v\":1}" } else { b"{\"v\":2}" };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(body).unwrap();
+                }
+            });
+            let remote = Remote::Url(format!("{base}/old/zarr.json"));
+            let remote_bg = remote.clone();
+            let reader = std::thread::spawn(move || ObjectFetcher::new().get_document(&remote_bg).unwrap());
+            arrived_rx.recv().unwrap();
+            forget_object(&Remote::Url(format!("{base}/{written}/zarr.json")));
+            release_tx.send(()).unwrap();
+            assert_eq!(reader.join().unwrap().as_deref(), Some(&b"{\"v\":1}"[..]), "{name}: first read");
+            let second = ObjectFetcher::new().get_document(&remote).unwrap();
+            assert_eq!(second.as_deref(), Some(second_body), "{name}: second read");
+            server.join().unwrap();
+            assert_eq!(hits.load(Ordering::SeqCst), requests, "{name}: requests served");
+        }
+        clear_cache();
     }
 
     #[test]
