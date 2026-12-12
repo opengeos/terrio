@@ -4022,17 +4022,18 @@ and other virtual paths, which `convert` reads, are not.
 INTERLIS 2.3 models. Without it the output is the same as before.
 
 - Columns are `INTEGER`, `REAL`, `BOOLEAN`, `DATE`, `DATETIME` or `TEXT` as the attribute's type
-  says; structures, `BAG` and `LIST` are JSON. Enumerations stay text. `MANDATORY` is only
-  reported (`missing_mandatory`), not a `NOT NULL`.
+  says; structures, `BAG` and `LIST` are JSON. Enumerations stay text. `MANDATORY`, on the attribute or on its domain, is only
+  reported (`missing_mandatory`, a missing geometry included), not a `NOT NULL`.
 - A class of the models named in the file's header with no objects is an empty table, with a
   geometry column when the model gives it one (`empty_tables`). Abstract classes get none.
-- No value is dropped or nulled, though a number is stored as a number: `+1` is `1` and `1e2` is
-  `100.0`. If one value does not fit the column's type, the whole column is
+- No value is changed or dropped, except that an empty element is undefined (manual 2.8.1): NULL in
+  a typed column, and the empty text in a text column, as without `--models`. A number is stored as a
+  number: `+1` is `1` and `1e2` is `100.0`. If one value does not fit the column's type, the whole column is
   text and the report lists it with an example (`text_columns`): integers must fit 64 bits, a real
   must come back digit for digit from a double, a boolean is `true` or `false`, a date is a valid
   `YYYY-MM-DD` of the years 1582 to 2999 of the manual.
 - A date and time is written as the file has it, such as `2020-01-15T17:03:31.892`: an XTF
-  carries no time zone, so terrio neither adds a `Z` nor converts to UTC. ili2gpkg converts from
+  carries no time zone (`INTERLIS.XMLDateTime` has none, manual 2.8.7), so terrio neither adds a `Z` nor converts to UTC. ili2gpkg converts from
   the local zone and writes `Z`, so the same moment differs by the offset between the two tools.
 - A column that is text because of a misfit (`text_columns`) is not the type of the same column
   in a delivery without one, so appending that delivery to an earlier typed GeoPackage with
@@ -4044,7 +4045,8 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   the columns that depend on it text.
 - A model that is not valid INTERLIS 2.3, or nesting deeper than 32, is an error naming the file
   and line. A type no model defines (or a domain that refers to itself) is an error naming the class
-  and attribute. The output is not written.
+  and attribute, as is a base class no model defines, an attribute called `fid` (the key of the
+  table) and two attributes that end in one column (`TID` and `TID_1`). The output is not written.
 
 ## GeoPackage repacking
 

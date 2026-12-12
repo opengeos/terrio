@@ -208,7 +208,7 @@ fn empty_tables(
                 let owner = class.topic.map_or(topic.name.as_str(), |t| t.name.as_str());
                 let table = format!("{owner}.{}", class.class.name);
                 if names.insert(table.to_lowercase()) {
-                    let typing = Typing::of_empty_class(catalog, class, &table, report)?;
+                    let mut typing = Typing::of_empty_class(catalog, class, &table, report)?;
                     typing.finish(report);
                     out.push((typing.schema(&table), typing));
                     report.empty_tables += 1;
@@ -932,5 +932,65 @@ END M.
         let (_, report) =
             typed(&transfer(r#"<M.T BID="b"><M.T.Parcel TID="p1"/><M.T.Person TID="a"><parcel REF="p1" BID="b"/></M.T.Person></M.T>"#));
         assert!(report.text_columns.is_empty(), "{:?}", report.text_columns);
+    }
+
+    fn import_with(ili: &str, body: &str) -> Result<(crate::VectorDataset, InterlisImport)> {
+        let files = vec![("m.ili".to_string(), ili.as_bytes().to_vec())];
+        let (bytes, report) = import_interlis_gpkg_bytes(transfer(body).as_bytes(), None, &files)?;
+        let file = tempfile::Builder::new().suffix(".gpkg").tempfile().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        Ok((crate::open_vector(file.path().to_str().unwrap(), &Default::default()).unwrap(), report))
+    }
+
+    #[test]
+    fn xtf_import_with_models_binds_the_references_and_attributes_named_tid_to_their_renamed_column() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS P = END P; CLASS A = END A; \
+                   ASSOCIATION R = tid -- {0..1} P; a -- {0..*} A; END R; \
+                   ASSOCIATION L = x -- {*} P; y -- {*} A; tid : 0 .. 99; END L; END T; END M.";
+        let body = r#"<M.T BID="b"><M.T.P TID="1"/><M.T.A TID="a"><tid REF="1"/></M.T.A><M.T.L><x REF="1"/><y REF="a"/><tid>7</tid></M.T.L></M.T>"#;
+        let (data, report) = import_with(ili, body).unwrap();
+        assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
+        // The reference reaches the relation table, and the association attribute is typed.
+        let names: Vec<_> = data.layers.iter().map(|l| l.name.as_str()).collect();
+        assert!(names.contains(&"T.A__tid_1"), "{names:?}");
+        assert_eq!(value(&data, "T.L", "tid_1", 0), wbvector::FieldValue::Integer(7));
+    }
+
+    #[test]
+    fn xtf_import_with_models_refuses_an_attribute_called_fid_and_two_attributes_in_one_column() {
+        let model = |attributes: &str| {
+            format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = {attributes} END A; END T; END M.")
+        };
+        let body = r#"<M.T BID="b"><M.T.A TID="a"/></M.T>"#;
+        let e = import_with(&model("fid : 0 .. 100;"), body).err().unwrap().to_string();
+        assert!(e.contains("T") && e.contains("fid") && e.contains("key"), "{e}");
+        let e = import_with(&model("TID : TEXT; TID_1 : TEXT;"), body).err().unwrap().to_string();
+        assert!(e.contains("TID_1") && e.contains("both"), "{e}");
+    }
+
+    #[test]
+    fn xtf_import_with_models_reads_an_empty_geometry_and_an_empty_structure_as_undefined() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Pt = COORD 0.0 .. 9.0, 0.0 .. 9.0; \
+                   STRUCTURE Note = Text : TEXT; END Note; \
+                   TOPIC T = CLASS A = G : Pt; Notes : BAG {0..*} OF Note; END A; END T; END M.";
+        let body = r#"<M.T BID="b"><M.T.A TID="a"><G><COORD><C1>1</C1><C2>2</C2></COORD></G><Notes><M.Note><Text>hi</Text></M.Note></Notes></M.T.A>
+            <M.T.A TID="b"><G/><Notes/></M.T.A></M.T>"#;
+        let (data, report) = import_with(ili, body).unwrap();
+        // `<G/>` is an undefined geometry: no column, nothing unknown. An empty list is NULL.
+        assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
+        assert!(column(&data, "T.A").iter().all(|(name, _)| name != "G"));
+        assert_eq!(value(&data, "T.A", "Notes", 1), wbvector::FieldValue::Null);
+    }
+
+    #[test]
+    fn xtf_import_with_models_counts_a_mandatory_domain_and_a_mandatory_geometry() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Nm = MANDATORY TEXT*20; DOMAIN Nn EXTENDS Nm = MANDATORY; \
+                   DOMAIN Pt = COORD 0.0 .. 9.0, 0.0 .. 9.0; \
+                   TOPIC T = CLASS A = X : Nm; Y : Nn; G : MANDATORY Pt; END A; END T; END M.";
+        let body = r#"<M.T BID="b"><M.T.A TID="a"><X>x</X><Y>y</Y><G><COORD><C1>1</C1><C2>2</C2></COORD></G></M.T.A>
+            <M.T.A TID="b"/></M.T>"#;
+        // The second object lacks the three.
+        let (_, report) = import_with(ili, body).unwrap();
+        assert_eq!(report.missing_mandatory, 3);
     }
 }

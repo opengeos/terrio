@@ -343,7 +343,7 @@ impl Index {
         }
         for child in &object.children {
             if let Some(tid) = child.attr("REF")
-                && let Some(&field) = fields.get(&child.name)
+                && let Some(&field) = fields.get(&attribute_column(&child.name))
             {
                 let basket = child.attr("BID").map(|b| self.basket_id(b));
                 self.references.push(Reference { layer, field: field as u32, fid, tid: tid.into(), basket });

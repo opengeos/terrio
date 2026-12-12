@@ -82,6 +82,8 @@ pub(crate) struct Domain {
     pub extends: Option<String>,
     /// `None`: `= MANDATORY;` alone, which takes the type of the base domain.
     pub ty: Option<Type>,
+    /// `= MANDATORY ...`: an attribute of the domain must have a value.
+    pub mandatory: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -617,13 +619,14 @@ impl Parser {
             if reserved(k) {
                 break;
             }
-            let mut domain = Domain { name: self.ident()?, extends: None, ty: None };
+            let mut domain = Domain { name: self.ident()?, extends: None, ty: None, mandatory: false };
             self.properties()?;
             if self.eat_kw("EXTENDS") {
                 domain.extends = Some(self.qname()?);
             }
             self.expect_sym("=")?;
             if self.eat_kw("MANDATORY") {
+                domain.mandatory = true;
                 if !self.is_sym(";") {
                     domain.ty = Some(self.ty(false)?);
                 }
@@ -1202,15 +1205,22 @@ impl Parser {
 /// The largest model file read: the models of the cadastral exchange are under 1 MiB.
 pub(crate) const MAX_MODEL_BYTES: u64 = 16 << 20;
 
+/// Whether a path is a regular file; an error when it cannot be told.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn read_model_is_file(path: &std::path::Path) -> Result<bool> {
+    std::fs::metadata(path).map(|m| m.is_file()).map_err(|e| Error::InvalidData(format!("{}: {e}", path.display())))
+}
+
 /// A model file whole, refused when it is not a regular file or is over `MAX_MODEL_BYTES`.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn read_model(path: &std::path::Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let fail = |why: String| Error::InvalidData(format!("{}: {why}", path.display()));
-    let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
-    if !file.metadata().map_err(|e| fail(e.to_string()))?.is_file() {
+    // Before opening it: a FIFO with no writer would block the open.
+    if !std::fs::metadata(path).map_err(|e| fail(e.to_string()))?.is_file() {
         return Err(fail("not a regular file".into()));
     }
+    let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
     let mut bytes = Vec::new();
     file.take(MAX_MODEL_BYTES + 1).read_to_end(&mut bytes).map_err(|e| fail(e.to_string()))?;
     if bytes.len() as u64 > MAX_MODEL_BYTES {
@@ -1307,10 +1317,15 @@ impl Catalog {
         for path in paths {
             let path = std::path::Path::new(path);
             if path.is_dir() {
-                let mut found: Vec<_> = std::fs::read_dir(path)?
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ili")))
-                    .collect();
+                // An entry that cannot be read is an error, not a model missing from the catalog.
+                let mut found = Vec::new();
+                for entry in std::fs::read_dir(path)? {
+                    let entry = entry.map_err(|e| Error::InvalidData(format!("{}: {e}", path.display())))?;
+                    let p = entry.path();
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ili")) && read_model_is_file(&p)? {
+                        found.push(p);
+                    }
+                }
                 found.sort();
                 if found.is_empty() {
                     return Err(Error::InvalidData(format!("{}: no .ili files in the directory", path.display())));
@@ -1486,7 +1501,13 @@ impl Catalog {
                     Ok(Defined::Structure(c)) => Some(c),
                     Ok(Defined::Domain(..)) => None,
                     // A base class in a model that was not given: its attributes are not known.
-                    Err(_) => None,
+                    Err(e) if !e.missing.is_empty() || base.starts_with("INTERLIS.") => None,
+                    Err(_) => {
+                        return Err(Error::InvalidData(format!(
+                            "INTERLIS model: the base {base} of the class {} is not defined by the models given",
+                            last.class.name
+                        )));
+                    }
                 },
                 (None, true, Some(topic)) => self.topic_chain(last.model, topic).into_iter().skip(1).find_map(|(m, t)| {
                     t.classes.iter().find(|c| c.name == last.class.name).map(|class| ClassRef { model: m, topic: Some(t), class })
@@ -1610,6 +1631,24 @@ impl Catalog {
         self.kind_at(scope, ty, 0)
     }
 
+    /// Whether the type is a domain that is `MANDATORY`, or extends one (manual 2.8.1: the
+    /// attribute of such a domain must have a value).
+    pub(crate) fn mandatory_domain(&self, scope: Scope<'_>, ty: &Type) -> bool {
+        let Type::Named(name) = ty else { return false };
+        let Ok(Defined::Domain(mut at, mut domain)) = self.lookup(scope, name) else { return false };
+        for _ in 0..=MAX_NESTING {
+            if domain.mandatory {
+                return true;
+            }
+            let Some(base) = &domain.extends else { return false };
+            match self.lookup(at, base) {
+                Ok(Defined::Domain(s, d)) => (at, domain) = (s, d),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn kind_at(&self, scope: Scope<'_>, ty: &Type, depth: usize) -> std::result::Result<Kind, Unresolved> {
         if depth > MAX_NESTING {
             return Err(Unresolved { name: format!("a domain (nested deeper than {MAX_NESTING})"), missing: Vec::new(), limit: true });
@@ -1672,7 +1711,7 @@ impl Catalog {
         memo: &mut HashMap<*const Class, bool>,
     ) -> std::result::Result<bool, Unresolved> {
         if depth > MAX_NESTING {
-            return Ok(false);
+            return Err(Unresolved { name: format!("a structure (nested deeper than {MAX_NESTING})"), missing: Vec::new(), limit: true });
         }
         match ty {
             Type::Geometry => Ok(true),
@@ -1704,15 +1743,16 @@ impl Catalog {
                         if attributes.is_empty() {
                             return Ok(false);
                         }
+                        // A structure that holds itself is not geometry; and every attribute is looked at, so that a type
+                        // that no model defines is found wherever it is.
+                        memo.insert(key, false);
+                        let mut all = true;
                         for r in attributes {
                             let at = Scope { model: r.model, topic: r.topic };
-                            if !self.is_geometry(at, &r.attribute.ty, depth + 1, memo)? {
-                                memo.insert(key, false);
-                                return Ok(false);
-                            }
+                            all &= self.is_geometry(at, &r.attribute.ty, depth + 1, memo)?;
                         }
-                        memo.insert(key, true);
-                        Ok(true)
+                        memo.insert(key, all);
+                        Ok(all)
                     }
                 }
             }
@@ -1790,6 +1830,67 @@ mod tests {
     fn ili_a_parse_error_does_not_echo_the_text_it_found() {
         let e = error("INTERLIS 2.3; MODEL secret_token_value");
         assert!(e.contains("line 1") && !e.contains("secret_token_value"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ili_a_fifo_given_as_a_model_is_refused_and_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("m.ili");
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            return;
+        }
+        let e = Catalog::load(&[fifo.display().to_string()]).err().unwrap().to_string();
+        assert!(e.contains("not a regular file"), "{e}");
+        // Within a directory it is not a model either, and the other files still are.
+        std::fs::write(dir.path().join("a.ili"), "INTERLIS 2.3; MODEL A (en) AT \"u\" VERSION \"1\" = END A.").unwrap();
+        assert_eq!(Catalog::load(&[dir.path().display().to_string()]).unwrap().models.len(), 1);
+    }
+
+    #[test]
+    fn ili_a_mandatory_domain_is_mandatory_for_its_attributes_and_those_of_the_domains_that_extend_it() {
+        let c = catalog(
+            "DOMAIN Nm = MANDATORY TEXT*20; DOMAIN Nn EXTENDS Nm = MANDATORY; DOMAIN P = TEXT; TOPIC T = CLASS C = A : Nm; END C; END T;",
+        );
+        let named = |n: &str| c.mandatory_domain(scope(&c), &Type::Named(n.into()));
+        assert!(named("Nm") && named("Nn") && !named("P") && !named("Typo"));
+    }
+
+    #[test]
+    fn ili_a_base_class_that_no_model_defines_is_an_error_unless_a_model_not_given_may_hold_it() {
+        let c = catalog("TOPIC T = CLASS C EXTENDS Typo = X : TEXT; END C; END T;");
+        let e = c.chain(c.class("M.T.C").unwrap()).err().unwrap().to_string();
+        assert!(e.contains("Typo") && e.contains("not defined"), "{e}");
+        let c = catalog("IMPORTS Far; TOPIC T = CLASS C EXTENDS Far.Base = X : TEXT; END C; END T;");
+        assert_eq!(c.chain(c.class("M.T.C").unwrap()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ili_structures_nested_too_deep_or_with_an_undefined_type_are_an_error_wherever_the_type_is() {
+        let chain = |n: usize| {
+            let mut body = String::new();
+            for i in 0..n {
+                body += &format!("STRUCTURE S{i} = a : S{}; END S{i}; ", i + 1);
+            }
+            body += &format!("STRUCTURE S{n} = p : COORD 0.0 .. 9.0, 0.0 .. 9.0; END S{n}; TOPIC T = CLASS C = g : S0; END C; END T;");
+            catalog(&body)
+        };
+        let short = chain(3);
+        assert_eq!(kind_of(&short, "T", "C", "g"), Kind::Geometry);
+        let deep = chain(40);
+        let model = &deep.models[0];
+        let class = deep.class("M.T.C").unwrap();
+        let r = deep.attributes(class).unwrap().remove(0);
+        let e = deep.kind(Scope { model, topic: r.topic }, &r.attribute.ty).unwrap_err();
+        assert!(e.limit && e.name.contains("nested deeper than 32"), "{}", e.name);
+        // The undefined type is found after an attribute that is not geometry, as before it.
+        for attributes in ["Label : TEXT; Broken : Typo;", "Broken : Typo; Label : TEXT;"] {
+            let c = catalog(&format!("STRUCTURE S = {attributes} END S; TOPIC T = CLASS C = g : S; END C; END T;"));
+            let class = c.class("M.T.C").unwrap();
+            let r = c.attributes(class).unwrap().remove(0);
+            let e = c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty).unwrap_err();
+            assert_eq!(e.name, "Typo", "{attributes}");
+        }
     }
 
     fn scope(catalog: &Catalog) -> Scope<'_> {

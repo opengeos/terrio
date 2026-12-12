@@ -32,11 +32,26 @@ struct Column {
     /// The first value that does not fit, and how many values are missing.
     misfit: Option<String>,
     missing: usize,
+    /// A field of the file named as the geometry of the class: the objects with a coordinate in it
+    /// have it as geometry, the others (`<G/>`) leave an empty text here.
+    geometry_field: bool,
+    /// Whether any value of the field is not empty.
+    seen: bool,
 }
 
 impl Column {
     fn new(name: impl Into<String>, wanted: Kind, mandatory: bool) -> Self {
-        Self { name: name.into(), wanted, source: None, json: false, mandatory, misfit: None, missing: 0 }
+        Self {
+            name: name.into(),
+            wanted,
+            source: None,
+            json: false,
+            mandatory,
+            misfit: None,
+            missing: 0,
+            geometry_field: false,
+            seen: false,
+        }
     }
 
     /// The type the column is written with: the model's, or text when a value does not fit.
@@ -54,6 +69,9 @@ pub(crate) struct Typing {
     columns: Vec<Column>,
     /// Whether the class has a geometry, in the file or in the model.
     pub geometry: bool,
+    /// Whether the model says the geometry is `MANDATORY`, and how many objects have none.
+    geometry_mandatory: bool,
+    missing_geometry: usize,
     /// The table, for the report.
     table: String,
 }
@@ -81,30 +99,31 @@ impl Typing {
     fn of_class(catalog: &Catalog, class: ClassRef<'_>, table: &str, geometry: Option<&str>, report: &mut InterlisImport) -> Result<Self> {
         let mut columns = vec![Column::new("TID", Kind::Text, false)];
         let mut spatial = geometry.is_some();
+        let mut geometry_mandatory = false;
         for r in catalog.attributes(class)? {
             let scope = Scope { model: r.model, topic: r.topic };
+            let mandatory = r.attribute.mandatory || catalog.mandatory_domain(scope, &r.attribute.ty);
             let kind = match resolve(catalog, scope, r.attribute, &class.class.name, report)? {
-                Kind::Geometry if geometry == Some(r.attribute.name.as_str()) => continue,
+                Kind::Geometry if geometry == Some(r.attribute.name.as_str()) => {
+                    geometry_mandatory = mandatory;
+                    continue;
+                }
                 // Without geometry in the file, the first one is the geometry of the class.
                 Kind::Geometry if !spatial => {
                     spatial = true;
+                    geometry_mandatory = mandatory;
                     continue;
                 }
                 Kind::Geometry => Kind::Json,
                 kind => kind,
             };
-            let name = super::interlis::attribute_column(&r.attribute.name);
-            if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
-                columns.push(Column::new(name, kind, r.attribute.mandatory));
-            }
+            push_column(&mut columns, &class.class.name, &r.attribute.name, kind, mandatory)?;
         }
         for name in catalog.embedded_roles(class)? {
-            if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
-                columns.push(Column::new(name, Kind::Text, false));
-            }
+            push_column(&mut columns, &class.class.name, &name, Kind::Text, false)?;
         }
         add_missing(report, catalog.missing_bases(class));
-        Ok(Self { columns, geometry: spatial, table: table.to_string() })
+        Ok(Self { columns, geometry: spatial, geometry_mandatory, missing_geometry: 0, table: table.to_string() })
     }
 
     /// The columns of a table of the file, or `None` when the models do not describe its class.
@@ -122,16 +141,18 @@ impl Typing {
         let mut typing = if let Some(c) = catalog.class(qualified) {
             Self::of_class(catalog, c, table, class.geometry.as_deref(), report)?
         } else if let Some((model, topic, association)) = catalog.association(qualified) {
-            let mut columns: Vec<Column> = association.roles.iter().map(|r| Column::new(&r.name, Kind::Text, false)).collect();
+            let mut columns: Vec<Column> =
+                association.roles.iter().map(|r| Column::new(super::interlis::attribute_column(&r.name), Kind::Text, false)).collect();
             for a in &association.attributes {
                 let scope = Scope { model, topic: Some(topic) };
                 let kind = match resolve(catalog, scope, a, &association.name, report)? {
                     Kind::Geometry => Kind::Json,
                     kind => kind,
                 };
-                columns.push(Column::new(&a.name, kind, a.mandatory));
+                let mandatory = a.mandatory || catalog.mandatory_domain(Scope { model, topic: Some(topic) }, &a.ty);
+                push_column(&mut columns, &association.name, &a.name, kind, mandatory)?;
             }
-            Self { columns, geometry: class.geometry.is_some(), table: table.to_string() }
+            Self { columns, geometry: class.geometry.is_some(), geometry_mandatory: false, missing_geometry: 0, table: table.to_string() }
         } else {
             report.unknown_classes.push(table.to_string());
             return Ok(None);
@@ -141,11 +162,14 @@ impl Typing {
                 Some(at) => at,
                 None => {
                     // The identifier is an XML attribute, not an attribute of the model.
-                    if field.name != "TID" {
+                    let geometry_field = class.geometry.as_deref() == Some(field.name.as_str());
+                    if field.name != "TID" && !geometry_field {
                         report.unknown_fields.push(format!("{table}.{}", field.name));
                     }
                     let kind = if field.field_type == FieldType::Json { Kind::Json } else { Kind::Text };
-                    typing.columns.push(Column::new(&field.name, kind, false));
+                    let mut column = Column::new(&field.name, kind, false);
+                    column.geometry_field = geometry_field;
+                    typing.columns.push(column);
                     typing.columns.len() - 1
                 }
             };
@@ -163,13 +187,17 @@ impl Typing {
     /// Looks at the values of a batch of features of the file: which fit the type of their column,
     /// and which are missing.
     pub(crate) fn observe(&mut self, features: &[Feature]) {
+        if self.geometry_mandatory {
+            self.missing_geometry += features.iter().filter(|f| f.geometry.is_none()).count();
+        }
         for column in &mut self.columns {
             for feature in features {
                 match column.source.and_then(|i| feature.attributes.get(i)) {
                     // A string of length zero is undefined (manual 2.8.1, 3.3.11.1), as an attribute that is not transferred: it
                     // is missing, and not a value that fails to fit the type.
-                    Some(FieldValue::Text(s)) if s.is_empty() => column.missing += usize::from(column.mandatory),
+                    Some(FieldValue::Text(s)) if undefined(column, s) => column.missing += usize::from(column.mandatory),
                     Some(FieldValue::Text(s)) => {
+                        column.seen = true;
                         if column.misfit.is_none() && !fits(column.wanted, column.json, s) {
                             column.misfit = Some(s.clone());
                         }
@@ -182,7 +210,14 @@ impl Typing {
 
     /// The columns once every value has been seen: the report gets those that are text and the
     /// values missing.
-    pub(crate) fn finish(&self, report: &mut InterlisImport) {
+    pub(crate) fn finish(&mut self, report: &mut InterlisImport) {
+        // The geometry field of the class holds only what the reader could not read as geometry:
+        // nothing for the empty ones, which are an undefined geometry, and a column to list otherwise.
+        for column in self.columns.iter().filter(|c| c.geometry_field && c.seen) {
+            report.unknown_fields.push(format!("{}.{}", self.table, column.name));
+        }
+        self.columns.retain(|c| !c.geometry_field || c.seen);
+        report.missing_mandatory += self.missing_geometry;
         for column in &self.columns {
             report.missing_mandatory += column.missing;
             // A column that the file fills with structures is JSON, not text: nothing to list.
@@ -222,10 +257,8 @@ impl Typing {
             .columns
             .iter()
             .map(|c| match c.source.and_then(|i| old.get_mut(i)) {
-                // Undefined in a typed column; a text column keeps the empty text of the file.
-                Some(FieldValue::Text(s)) if s.is_empty() && !matches!(c.kind(), Kind::Text | Kind::Json | Kind::Geometry) => {
-                    FieldValue::Null
-                }
+                // Undefined is NULL in a typed column; a text column keeps the empty text of the file, as the import without models does.
+                Some(FieldValue::Text(s)) if undefined(c, s) && !matches!(c.kind(), Kind::Text | Kind::Geometry) => FieldValue::Null,
                 Some(FieldValue::Text(s)) => value(c.kind(), std::mem::take(s)),
                 _ => FieldValue::Null,
             })
@@ -247,6 +280,25 @@ fn resolve(catalog: &Catalog, scope: Scope<'_>, attribute: &Attribute, owner: &s
     }
 }
 
+/// Adds the column of an attribute of the model. A name that is already a column is the same
+/// column (SQLite names do not tell capitals apart), except when the rename of an attribute called
+/// `TID` made it (`TID_1`): then two attributes of the model are written to one column, which is
+/// refused as `Collected::claim` refuses it for the file. `fid` is the key of the table, not a column.
+fn push_column(columns: &mut Vec<Column>, owner: &str, attribute: &str, kind: Kind, mandatory: bool) -> Result<()> {
+    let name = super::interlis::attribute_column(attribute);
+    if name.eq_ignore_ascii_case("fid") {
+        return Err(invalid(format!("{owner}.{attribute} is called fid, which is the key of the GeoPackage table")));
+    }
+    if columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+        if name.eq_ignore_ascii_case("TID_1") {
+            return Err(invalid(format!("two attributes of {owner} are both written to the column {name}")));
+        }
+    } else {
+        columns.push(Column::new(name, kind, mandatory));
+    }
+    Ok(())
+}
+
 fn add_missing(report: &mut InterlisImport, models: Vec<String>) {
     for model in models {
         if !report.missing_models.contains(&model) {
@@ -254,6 +306,12 @@ fn add_missing(report: &mut InterlisImport, models: Vec<String>) {
         }
     }
     report.missing_models.sort();
+}
+
+/// Whether a value of the file is undefined: an empty text, or the JSON text of one in a column of
+/// structures (the reader writes a text as JSON when another object of the class has a structure).
+fn undefined(column: &Column, s: &str) -> bool {
+    s.is_empty() || (column.json && s == "\"\"")
 }
 
 /// Whether a value written in the file can be a value of `kind`, for a column whose values are
