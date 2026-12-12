@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # The merge queue's commit: main's ruleset requires this workflow's checks on it.
   merge_group:
   schedule:
@@ -62,11 +63,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          EVENT_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           emit() {
             printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
           }
+          LABELS="$EVENT_LABELS"
+          if [ "$EVENT" = pull_request ] && [ -n "$PR" ]; then
+            # Fetch live PR labels so labels applied right after creation are never missed.
+            if live_labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" -q '[.labels[].name]'); then
+              LABELS="$live_labels"
+            fi
+          fi
           has_label() {
             echo "$LABELS" | jq -e --arg l "$1" 'index($l) != null or index("ci:all") != null' > /dev/null 2>&1
           }
@@ -159,7 +167,7 @@ jobs:
             else
               echo "WASM job skipped: no file it depends on changed."
             fi
-            if echo "$files" | grep -Eq '^(js/|Cargo\.(toml|lock)$|crates/terrio/Cargo\.toml$|crates/terrio-crs/Cargo\.toml$|\.github/workflows/ci\.yml$)'; then
+            if echo "$files" | grep -Eq '^(js/.*|Cargo\.(toml|lock)|crates/terrio/Cargo\.toml|crates/terrio-crs/Cargo\.toml|\.github/workflows/ci\.yml)$'; then
               wasm_variants=true
             fi
           fi
@@ -172,22 +180,22 @@ jobs:
           fi
 
           features=false
-          if has_label ci:features || echo "$files" | grep -Eq '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml|crates/terrio-crs/|js/([^/]+/)?Cargo\.toml|\.github/workflows/ci\.yml)$'; then
+          if has_label ci:features || echo "$files" | grep -Eq '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml|crates/terrio-crs/.*|js/([^/]+/)?Cargo\.toml|\.github/workflows/ci\.yml)$'; then
             features=true
           fi
 
           msrv=false
-          if has_label ci:msrv || echo "$files" | grep -Eq '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml|crates/terrio-crs/|\.github/workflows/ci\.yml)$'; then
+          if has_label ci:msrv || echo "$files" | grep -Eq '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml|crates/terrio-crs/.*|\.github/workflows/ci\.yml)$'; then
             msrv=true
           fi
 
           fuzz=false
-          if has_label ci:all || echo "$files" | grep -Eq '^(fuzz/|Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
+          if has_label ci:fuzz || echo "$files" | grep -Eq '^(fuzz/.*|Cargo\.lock|\.github/workflows/ci\.yml)$'; then
             fuzz=true
           fi
 
           publish_dry_run=false
-          if has_label ci:all || echo "$files" | grep -Eq '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml|LICENSE.*|NOTICE|README\.md|\.github/workflows/ci\.yml)$'; then
+          if has_label ci:packaging || echo "$files" | grep -Eq '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml|LICENSE.*|NOTICE|README\.md|\.github/workflows/ci\.yml)$'; then
             publish_dry_run=true
           fi
 

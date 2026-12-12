@@ -1651,8 +1651,8 @@ change:
 | `GDAL backend (feature build)` (`ci.yml`) | Label `ci:gdal` or `ci:all`, or changes to GDAL backend files or `Cargo.toml`/`Cargo.lock` | 03:00 UTC (`ci.yml`) |
 | `Cargo features` (`ci.yml`) | Label `ci:features` or `ci:all`, or changes to `Cargo.toml`/`Cargo.lock` or `crates/terrio-crs/` | 03:00 UTC (`ci.yml`) |
 | `MSRV (Rust 1.90)` (`ci.yml`) | Label `ci:msrv` or `ci:all`, or changes to `Cargo.toml`/`Cargo.lock` or `crates/terrio-crs/` | 03:00 UTC (`ci.yml`) |
-| `Fuzz targets` (`ci.yml`) | Label `ci:all`, or changes to `fuzz/` or `Cargo.lock` | 03:00 UTC (`ci.yml`) |
-| `cargo publish --dry-run` (`API docs and packaging` in `ci.yml`) | Label `ci:all`, or changes to manifests, `LICENSE*`, `NOTICE` or `README.md` | 03:00 UTC (`ci.yml`) |
+| `Fuzz targets` (`ci.yml`) | Label `ci:fuzz` or `ci:all`, or changes to `fuzz/` or `Cargo.lock` | 03:00 UTC (`ci.yml`) |
+| `cargo publish --dry-run` (`API docs and packaging` in `ci.yml`) | Label `ci:packaging` or `ci:all`, or changes to manifests, `LICENSE*`, `NOTICE` or `README.md` | 03:00 UTC (`ci.yml`) |
 | macOS and Windows (`ci-platforms.yml`) | Label `ci:macos`, `ci:windows` or `ci:all` | 04:00 UTC |
 | `npm package`, `HEC-RAS corpus`, `point clouds and conformance vs GDAL` (`ci-extended.yml`) | Label `ci:npm`, `ci:hecras`, `ci:conformance` (or `ci:conformance-subset` for changed-file suites only) or `ci:all` | 05:00 UTC |
 | Instruction-count benchmarks (`bench.yml`) | Label `ci:bench` or `ci:all` (when Rust sources/manifests change) | 06:00 UTC |
