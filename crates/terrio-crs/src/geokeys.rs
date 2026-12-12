@@ -467,21 +467,146 @@ fn user_defined_projected_crs(k: &GeoKeys, proj4: &str) -> Option<SpatialRef> {
         return Some(SpatialRef { epsg: None, wkt: Some(esri), proj4: None, esri: None });
     }
     let mut out = wkt.clone();
+    let mut drop_proj4 = false;
     if let Some(unit) = linear_unit_wkt(k) {
         out = with_unit(&out, &unit)?;
+        drop_proj4 = true;
     }
     if let Some(rf) = computed_inverse_flattening(k)
-        && let Some(i) = out.find("SPHEROID[")
         && !geogcs_has_code(&out)
     {
-        // SPHEROID["name",a,rf...]: the third field.
-        let body = &out[i..];
-        let first = body.find(',')? + 1;
-        let second = first + body[first..].find(',')? + 1;
-        let end = second + body[second..].find([',', ']'])?;
-        out = format!("{}{}{}", &out[..i + second], wkt_number(rf), &out[i + end..]);
+        out = replace_spheroid_rf(&out, rf)?;
+        drop_proj4 = true;
     }
-    (out != wkt).then_some(SpatialRef { epsg: None, wkt: Some(out), proj4: None, esri: None })
+    if let Some(cited) = apply_citations(k, &out) {
+        if cited != out && restores_datum_citation(k, &out) {
+            // Datum citations restore datum identity omitted from the numeric PROJ string; drop
+            // `proj4` so equality inspects the enriched WKT rather than an ellipsoid-only PROJ4,
+            // while keeping exact PROJ parameters when only the projected CRS name changed.
+            drop_proj4 = true;
+        }
+        out = cited;
+    }
+    (out != wkt).then_some(SpatialRef { epsg: None, wkt: Some(out), proj4: (!drop_proj4).then(|| proj4.to_string()), esri: None })
+}
+
+/// Replaces the inverse-flattening field (third argument) of `SPHEROID["name",a,rf...]` in `wkt`
+/// while skipping over the quoted spheroid name (which may contain commas, e.g.
+/// `"International 1924 (Hayford 1909, 1910)"`, or `""` escaped quotes).
+fn replace_spheroid_rf(wkt: &str, rf: f64) -> Option<String> {
+    let i = wkt.find("SPHEROID[")?;
+    let body = &wkt[i..];
+    let bytes = body.as_bytes();
+    let mut pos = "SPHEROID[".len();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b'"') {
+        pos += 1;
+        while pos < bytes.len() {
+            if bytes[pos] == b'"' {
+                if bytes.get(pos + 1) == Some(&b'"') {
+                    pos += 2;
+                    continue;
+                }
+                pos += 1;
+                break;
+            }
+            pos += 1;
+        }
+    }
+    let first = pos + body[pos..].find(',')? + 1;
+    let second = first + body[first..].find(',')? + 1;
+    let end = second + body[second..].find([',', ']'])?;
+    Some(format!("{}{}{}", &wkt[..i + second], wkt_number(rf), &wkt[i + end..]))
+}
+
+/// Whether `apply_citations` restores a `Datum = ...` name from `GeogCitationGeoKey` (2049) on a
+/// user-defined geographic CRS without an authority code.
+fn restores_datum_citation(k: &GeoKeys, wkt: &str) -> bool {
+    let user_geog =
+        k.short(2048).is_none_or(|c| c == USER_DEFINED) && k.short(2050).is_none_or(|c| c == USER_DEFINED) && !geogcs_has_code(wkt);
+    user_geog && k.text(2049).is_some_and(|c| c.split('|').any(|p| p.trim().strip_prefix("Datum = ").is_some_and(|v| !v.trim().is_empty())))
+}
+
+/// Applies `GeogCitationGeoKey` (2049) and, for a user-defined projected CRS, `GTCitationGeoKey`
+/// (1026) / `PCSCitationGeoKey` (3073) to a WKT 1 built from user-defined GeoKeys, matching GDAL
+/// 3.12.1 (`GetGeogCSFromCitation`) so geographic CRS, datum, ellipsoid and prime meridian names
+/// survive a GeoTIFF round trip.
+fn apply_citations(k: &GeoKeys, wkt: &str) -> Option<String> {
+    if wkt.contains("EXTENSION[") {
+        return None;
+    }
+    let user_geog =
+        k.short(2048).is_none_or(|c| c == USER_DEFINED) && k.short(2050).is_none_or(|c| c == USER_DEFINED) && !geogcs_has_code(wkt);
+    let user_proj = k.short(1024) == Some(1) && k.short(3072).is_none_or(|c| c == USER_DEFINED);
+    if !user_geog && !user_proj {
+        return None;
+    }
+    let cited = |key: &str| {
+        k.text(2049)
+            .and_then(|c| c.split('|').find_map(|p| p.trim().strip_prefix(key).map(|v| v.trim().to_string())))
+            .filter(|v| !v.is_empty())
+    };
+    let proj_name = user_proj
+        .then(|| {
+            [3073, 1026]
+                .iter()
+                .find_map(|id| k.text(*id))
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty() && !n.contains(" = ") && !n.contains('|'))
+        })
+        .flatten();
+    let gcs_name = user_geog.then(|| cited("GCS Name = ")).flatten();
+    let datum_name = user_geog.then(|| cited("Datum = ")).flatten();
+    let ellps_name = user_geog.then(|| cited("Ellipsoid = ")).flatten();
+    let primem_name = user_geog.then(|| cited("Primem = ")).flatten();
+    if proj_name.is_none() && gcs_name.is_none() && datum_name.is_none() && ellps_name.is_none() && primem_name.is_none() {
+        return None;
+    }
+    let mut root = crate::wkt1::parse(wkt)?;
+    let set_name = |node: &mut crate::wkt1::Node, name: String| {
+        if let Some(crate::wkt1::Arg::Str(s)) = node.args.first_mut() {
+            *s = name;
+        }
+    };
+    if let Some(name) = proj_name
+        && root.key.eq_ignore_ascii_case("PROJCS")
+    {
+        set_name(&mut root, name);
+    }
+    let geog = if root.key.eq_ignore_ascii_case("GEOGCS") {
+        Some(&mut root)
+    } else if root.key.eq_ignore_ascii_case("PROJCS") {
+        root.child_mut("GEOGCS")
+    } else {
+        None
+    };
+    if let Some(geog) = geog {
+        if let Some(name) = gcs_name {
+            set_name(geog, name);
+        }
+        if let Some(datum) = geog.child_mut("DATUM") {
+            if let Some(name) = datum_name {
+                set_name(datum, name);
+            }
+            if let Some(name) = ellps_name
+                && let Some(spheroid) = datum.child_mut("SPHEROID")
+            {
+                set_name(spheroid, name);
+            }
+        }
+        if let Some(name) = primem_name
+            && let Some(primem) = geog.child_mut("PRIMEM")
+        {
+            if !name.eq_ignore_ascii_case("Greenwich") {
+                primem.args.retain(|a| !matches!(a, crate::wkt1::Arg::Node(n) if n.key.eq_ignore_ascii_case("AUTHORITY")));
+            }
+            set_name(primem, name);
+        }
+    }
+    let out = root.to_wkt();
+    (out != wkt).then_some(out)
 }
 
 /// Whether the `GEOGCS` of a projected CRS's WKT 1 has a code: an `AUTHORITY` as its own (last)
@@ -598,14 +723,39 @@ fn user_defined_crs(k: &GeoKeys) -> Option<SpatialRef> {
     let (guess, guess_wkt): (Option<u32>, Option<String>) = (None, None);
     // The WKT GDAL writes for the PROJ string, which describes it whole.
     let own = SpatialRef::from_proj4(proj.trim()).ok().and_then(|s| s.wkt);
+    // For a user-defined geographic CRS, apply GDAL's computed inverse flattening and
+    // GeogCitationGeoKey names so the CRS reads back as GDAL reads it.
+    let own_enriched = own.as_deref().and_then(|w| {
+        let mut out = w.to_string();
+        let mut drop_proj4 = false;
+        if let Some(rf) = computed_inverse_flattening(k)
+            && !geogcs_has_code(&out)
+        {
+            out = replace_spheroid_rf(&out, rf)?;
+            drop_proj4 = true;
+        }
+        if let Some(cited) = apply_citations(k, &out) {
+            if cited != out && restores_datum_citation(k, &out) {
+                drop_proj4 = true;
+            }
+            out = cited;
+        }
+        (out != w).then_some((out, drop_proj4))
+    });
+    let own_wkt = own_enriched.as_ref().map(|(w, _)| w.as_str()).or(own.as_deref());
     // wbprojection's code, when terrio reads the PROJ string, only if terrio identifies the CRS
     // as it: wbprojection's identification ignores the prime meridian and datum shift
     // (`+proj=longlat +ellps=bessel +pm=paris` is not EPSG:4162). When terrio cannot read it,
     // wbprojection's code and WKT stay the fallback.
-    let epsg = match own.as_deref() {
+    let epsg = match own_wkt {
         Some(w) => guess.filter(|code| crate::identify_epsg(w) == Some(*code)),
         None => guess,
     };
+    if epsg.is_none()
+        && let Some((w, drop_proj4)) = own_enriched
+    {
+        return Some(SpatialRef { epsg: None, wkt: Some(w), proj4: (!drop_proj4).then(|| proj.trim().to_string()), esri: None });
+    }
     let wkt = own.or(guess_wkt);
     #[cfg(feature = "wbprojection-fallback")]
     let wkt = wkt.or_else(|| wbprojection::from_proj_string(&proj).ok().map(|c| wbprojection::crs_to_wkt(&c)));
@@ -1187,11 +1337,81 @@ fn angular_unit(k: &GeoKeys) -> std::result::Result<Option<(f64, String)>, ()> {
     Ok(Some((degrees, unit)))
 }
 
+/// Geographic CRS names and ellipsoid EPSG code for `GeogCitationGeoKey` (2049) and
+/// `GeogEllipsoidGeoKey` (2056), as GDAL 3.12.1 writes them (`GTIFSetFromOGISDefnEx`).
+struct GeogMeta {
+    gcs_name: String,
+    datum_name: String,
+    ellipsoid_name: String,
+    ellipsoid_code: Option<u16>,
+    primem_name: String,
+}
+
+impl GeogMeta {
+    /// Formats `GeogCitationGeoKey` (2049) for a user-defined geographic CRS:
+    /// `GCS Name = ...|Datum = ...|[Ellipsoid = ...|]Primem = ...|`.
+    /// `include_ellipsoid` is true when `GeogEllipsoidGeoKey` (2056) is user-defined (32767).
+    fn citation(&self, include_ellipsoid: bool) -> String {
+        let clean = |s: &str| s.replace('|', " ");
+        let mut out = format!("GCS Name = {}|Datum = {}|", clean(&self.gcs_name), clean(&self.datum_name));
+        if include_ellipsoid {
+            out.push_str(&format!("Ellipsoid = {}|", clean(&self.ellipsoid_name)));
+        }
+        out.push_str(&format!("Primem = {}|", clean(&self.primem_name)));
+        out
+    }
+}
+
+/// Extracts [`GeogMeta`] from a WKT 1 or WKT 2 tree's horizontal geodetic CRS node.
+fn geog_meta_from_wkt(wkt: &str) -> Option<GeogMeta> {
+    let root = crate::parsed::tree(wkt)?;
+    let geog = root.horizontal_geodetic()?;
+    let gcs_name = geog.name().filter(|s| !s.is_empty()).unwrap_or("unknown").to_string();
+    let datum = geog.datum();
+    let datum_name = datum.and_then(|d| d.name()).filter(|s| !s.is_empty()).unwrap_or("unknown").to_string();
+    let ellipsoid = datum.and_then(|d| d.first_in(crate::keywords::ELLIPSOID));
+    let ellipsoid_name = ellipsoid.and_then(|e| e.name()).filter(|s| !s.is_empty()).unwrap_or("unknown").to_string();
+    let mut ellipsoid_code = ellipsoid.and_then(|e| {
+        e.ids().find_map(|id| {
+            id.name()
+                .filter(|a| a.eq_ignore_ascii_case("EPSG"))
+                .and_then(|_| id.code())
+                .and_then(|c| u16::try_from(c).ok())
+                .filter(|c| *c != 0 && *c != USER_DEFINED)
+        })
+    });
+    // Match GRS 1980 (7019) and WGS 84 (7030) when a WKT omits the ellipsoid's EPSG identifier
+    // node, provided both the name and axes match.
+    if ellipsoid_code.is_none()
+        && let Some((a, rf)) = ellipsoid.and_then(|e| e.ellipsoid())
+    {
+        let norm: String = ellipsoid_name.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
+        if norm == "grs1980" && (a - 6_378_137.0).abs() < 1e-3 && (rf - 298.257_222_101).abs() < 1e-6 {
+            ellipsoid_code = Some(7019);
+        } else if norm == "wgs84" && (a - 6_378_137.0).abs() < 1e-3 && (rf - 298.257_223_563).abs() < 1e-6 {
+            ellipsoid_code = Some(7030);
+        }
+    }
+    let primem_name =
+        geog.child_in(&["PRIMEM", "PRIMEMERIDIAN"]).and_then(|p| p.name()).filter(|s| !s.is_empty()).unwrap_or("Greenwich").to_string();
+    Some(GeogMeta { gcs_name, datum_name, ellipsoid_name, ellipsoid_code, primem_name })
+}
+
+/// Geographic CRS names and ellipsoid code for `crs`, from its stored WKT or the WKT 1 built for
+/// its PROJ string.
+fn geog_meta(crs: &SpatialRef, proj4: Option<&str>) -> Option<GeogMeta> {
+    crs.wkt
+        .as_deref()
+        .and_then(geog_meta_from_wkt)
+        .or_else(|| proj4.and_then(crate::wkt1_write::from_proj).as_deref().and_then(geog_meta_from_wkt))
+}
+
 /// GeoKeys for a CRS without an EPSG code, as GDAL writes them: from its PROJ string when it has
 /// one, else from the projection engine's model of it. `None` when GeoKeys cannot describe it.
 pub fn user_defined_keys(crs: &SpatialRef, name: &str) -> Option<GeoKeyValues> {
     if let Some(p) = &crs.proj4 {
-        return keys_for_proj(p, name, None);
+        let meta = geog_meta(crs, Some(p));
+        return keys_for_proj(p, name, None, meta.as_ref());
     }
     // A WKT: its PROJ string as terrio reads it, on the EPSG geographic CRS it is identified on;
     // not a PROJ4 extension computed on otherwise than its PROJ string's CRS rules read it.
@@ -1199,13 +1419,14 @@ pub fn user_defined_keys(crs: &SpatialRef, name: &str) -> Option<GeoKeyValues> {
     if crs.wkt.as_deref().is_some_and(step_only) {
         return None;
     }
+    let meta = geog_meta(crs, None);
     if let Some(p) = crs.wkt.as_deref().and_then(crate::wkt_proj) {
         // The geographic CRS it is placed on, not one its name alone identifies on a datum no CRS
         // is on (ESRI's GCS_Greenland_1996, placed by a ballpark rather than as GR96).
         let geog = crate::def::Def::new(crs).ok().and_then(|d| d.geog());
-        return keys_for_proj(&p, name, geog);
+        return keys_for_proj(&p, name, geog, meta.as_ref());
     }
-    wbprojection_keys(crs, name)
+    wbprojection_keys(crs, name, meta.as_ref())
 }
 
 /// The `+towgs84` (3 or 7 values) of a CRS's own definition: its PROJ string, else its WKT's (a
@@ -1270,19 +1491,19 @@ fn bound_beyond_towgs84(crs: &SpatialRef) -> bool {
 
 /// GeoKeys from wbprojection's model of a CRS, when terrio is built with it.
 #[cfg(feature = "wbprojection-fallback")]
-fn wbprojection_keys(crs: &SpatialRef, name: &str) -> Option<GeoKeyValues> {
-    crs.to_wbp().ok().and_then(|c| keys_for_crs(&c, name))
+fn wbprojection_keys(crs: &SpatialRef, name: &str, meta: Option<&GeogMeta>) -> Option<GeoKeyValues> {
+    crs.to_wbp().ok().and_then(|c| keys_for_crs(&c, name, meta))
 }
 
 #[cfg(not(feature = "wbprojection-fallback"))]
-fn wbprojection_keys(_: &SpatialRef, _: &str) -> Option<GeoKeyValues> {
+fn wbprojection_keys(_: &SpatialRef, _: &str, _: Option<&GeogMeta>) -> Option<GeoKeyValues> {
     None
 }
 
 /// GeoKeys for a PROJ string, as GDAL writes them, from its WKT 1 description, on an EPSG
 /// geographic CRS when given one. `None` when the method has no GeoTIFF equivalent or the WKT 1
 /// needs the PROJ string to describe it.
-fn keys_for_proj(proj4: &str, name: &str, geog: Option<u32>) -> Option<GeoKeyValues> {
+fn keys_for_proj(proj4: &str, name: &str, geog: Option<u32>, meta: Option<&GeogMeta>) -> Option<GeoKeyValues> {
     let d = crate::describe(proj4)?;
     let mut v = GeoKeyValues::default();
     // The geographic CRS it was identified on, unless the PROJ string shifts its datum itself.
@@ -1299,7 +1520,8 @@ fn keys_for_proj(proj4: &str, name: &str, geog: Option<u32>) -> Option<GeoKeyVal
             v.shorts.push((2048, USER_DEFINED));
             v.shorts.push((2050, USER_DEFINED));
             v.shorts.push((2054, 9102));
-            v.shorts.push((2056, d.ellipsoid.and_then(|c| u16::try_from(c).ok()).unwrap_or(USER_DEFINED)));
+            let ellps_code = meta.and_then(|m| m.ellipsoid_code).or_else(|| d.ellipsoid.and_then(|c| u16::try_from(c).ok()));
+            v.shorts.push((2056, ellps_code.unwrap_or(USER_DEFINED)));
             v.doubles.push((2057, d.a));
             if d.rf > 0.0 {
                 v.doubles.push((2059, d.rf));
@@ -1312,6 +1534,9 @@ fn keys_for_proj(proj4: &str, name: &str, geog: Option<u32>) -> Option<GeoKeyVal
             }
             if let Some(t) = d.towgs84 {
                 v.doubles.extend(t.into_iter().map(|x| (2062, x)));
+            }
+            if let Some(m) = meta {
+                v.ascii.push((2049, m.citation(ellps_code.is_none())));
             }
         }
     }
@@ -1389,7 +1614,7 @@ fn keys_for_proj(proj4: &str, name: &str, geog: Option<u32>) -> Option<GeoKeyVal
 /// double keys, ascii keys)` by key id. `None` when the projection method has no GeoTIFF
 /// equivalent.
 #[cfg(feature = "wbprojection-fallback")]
-fn keys_for_crs(crs: &wbprojection::Crs, name: &str) -> Option<GeoKeyValues> {
+fn keys_for_crs(crs: &wbprojection::Crs, name: &str, meta: Option<&GeogMeta>) -> Option<GeoKeyValues> {
     use wbprojection::ProjectionKind as K;
     let p = crs.projection.params();
     let mut v = GeoKeyValues::default();
@@ -1405,14 +1630,29 @@ fn keys_for_crs(crs: &wbprojection::Crs, name: &str) -> Option<GeoKeyValues> {
         Some(code) => v.shorts.push((2048, code)),
         None => {
             let e = &crs.datum.ellipsoid;
+            let ellps_code = meta.and_then(|m| m.ellipsoid_code);
             v.shorts.push((2048, USER_DEFINED));
             v.shorts.push((2050, USER_DEFINED));
             v.shorts.push((2054, 9102));
+            v.shorts.push((2056, ellps_code.unwrap_or(USER_DEFINED)));
             v.doubles.push((2057, e.a));
             if e.f > 0.0 {
                 v.doubles.push((2059, 1.0 / e.f));
             } else {
                 v.doubles.push((2058, e.b));
+            }
+            if let Some(m) = meta {
+                v.ascii.push((2049, m.citation(ellps_code.is_none())));
+            } else {
+                let datum = if crs.datum.name.is_empty() { "unknown" } else { crs.datum.name };
+                let fallback = GeogMeta {
+                    gcs_name: "unknown".into(),
+                    datum_name: datum.into(),
+                    ellipsoid_name: "unknown".into(),
+                    ellipsoid_code: None,
+                    primem_name: "Greenwich".into(),
+                };
+                v.ascii.push((2049, fallback.citation(true)));
             }
         }
     }
@@ -1507,8 +1747,10 @@ impl GeoKeyValues {
         shorts.sort_by_key(|k| k.0);
         let mut keys: Vec<[u16; 4]> = shorts.iter().map(|(id, val)| [*id, 0, 1, *val]).collect();
         keys.extend(self.double_keys());
+        let mut ascii_entries = self.ascii.clone();
+        ascii_entries.sort_by_key(|k| k.0);
         let mut ascii = String::new();
-        for (id, text) in &self.ascii {
+        for (id, text) in &ascii_entries {
             let text = format!("{text}|");
             let count = u16::try_from(text.len()).map_err(|_| too_long("an ASCII key"))?;
             let offset = u16::try_from(ascii.len()).map_err(|_| too_long("GeoAsciiParamsTag"))?;
@@ -1891,5 +2133,172 @@ mod tests {
         assert_eq!(datum.name(), Some("My Datum SPHEROID[z]"), "{wkt}");
         let spheroid = datum.child("SPHEROID").unwrap_or_else(|| panic!("missing SPHEROID: {wkt}"));
         assert_eq!(spheroid.name(), Some("My Ellipsoid DATUM[w]"), "{wkt}");
+    }
+
+    /// User-defined GeoKeys include `GeogCitationGeoKey` (2049) with the GCS, datum, optional
+    /// ellipsoid (when `GeogEllipsoidGeoKey` is user-defined), and prime meridian names, and write
+    /// `GeogEllipsoidGeoKey` (2056) = 7019 / 7030 for GRS 1980 / WGS 84 from both PROJ strings and
+    /// WKT, matching GDAL 3.12.1 (`GTIFSetFromOGISDefnEx`).
+    #[test]
+    fn user_defined_geokeys_write_geog_citation_and_ellipsoid_codes() {
+        let short = |k: &GeoKeyValues, id: u16| k.shorts.iter().find(|s| s.0 == id).map(|s| s.1);
+        fn ascii(k: &GeoKeyValues, id: u16) -> Option<&str> {
+            k.ascii.iter().find(|a| a.0 == id).map(|a| a.1.as_str())
+        }
+
+        let ellipsoids = [
+            ("WGS84", "WGS 84", 7030u16),
+            ("GRS80", "GRS 1980", 7019),
+            ("WGS72", "WGS 72", USER_DEFINED),
+            ("bessel", "Bessel 1841", USER_DEFINED),
+            ("intl", "International 1924 (Hayford 1909, 1910)", USER_DEFINED),
+            ("clrk66", "Clarke 1866", USER_DEFINED),
+            ("clrk80", "Clarke 1880 mod.", USER_DEFINED),
+            ("clrk80ign", "Clarke 1880 (IGN).", USER_DEFINED),
+            ("airy", "Airy 1830", USER_DEFINED),
+            ("mod_airy", "Modified Airy", USER_DEFINED),
+            ("krass", "Krassovsky, 1942", USER_DEFINED),
+            ("aust_SA", "Australian Natl & S. Amer. 1969", USER_DEFINED),
+            ("helmert", "Helmert 1906", USER_DEFINED),
+            ("GRS67", "GRS 67(IUGG 1967)", USER_DEFINED),
+            ("evrst30", "Everest 1830", USER_DEFINED),
+            ("sphere", "Normal Sphere (r=6370997)", USER_DEFINED),
+        ];
+        for (proj_name, wkt_name, expected_code) in ellipsoids {
+            let spec = format!("+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps={proj_name} +units=m +no_defs");
+            let from_proj = SpatialRef::from_proj4(&spec).unwrap();
+            let from_wkt = SpatialRef::from_wkt(&from_proj.to_wkt().unwrap());
+            for (kind, crs) in [("proj", &from_proj), ("wkt", &from_wkt)] {
+                let keys = crs.to_geokeys().unwrap();
+                assert_eq!(short(&keys, 2056), Some(expected_code), "{proj_name} ({kind})");
+                let expected_citation = if expected_code == USER_DEFINED {
+                    format!("GCS Name = unknown|Datum = Unknown based on {wkt_name} ellipsoid|Ellipsoid = {wkt_name}|Primem = Greenwich|")
+                } else {
+                    format!("GCS Name = unknown|Datum = Unknown based on {wkt_name} ellipsoid|Primem = Greenwich|")
+                };
+                assert_eq!(ascii(&keys, 2049), Some(expected_citation.as_str()), "{proj_name} ({kind})");
+                let tags = keys.encode().unwrap();
+                let back = SpatialRef::from_geokeys(&tags.directory, &tags.doubles, tags.ascii.as_bytes()).unwrap();
+                let back_wkt = back.to_wkt().unwrap();
+                assert!(back_wkt.contains(&format!("DATUM[\"Unknown based on {wkt_name} ellipsoid\"")), "{proj_name} ({kind}): {back_wkt}");
+                assert!(back_wkt.contains(&format!("SPHEROID[\"{wkt_name}\",")), "{proj_name} ({kind}): {back_wkt}");
+            }
+        }
+
+        // Bare WKT1 without AUTHORITY on GRS 1980 still writes 7019; WKT2 with ID["EPSG",7019] too.
+        let bare_grs80 = r#"PROJCS["unknown",GEOGCS["unknown",DATUM["Unknown based on GRS 1980 ellipsoid",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Azimuthal_Equal_Area"],PARAMETER["latitude_of_center",52],PARAMETER["longitude_of_center",10],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let keys = SpatialRef::from_wkt(bare_grs80).to_geokeys().unwrap();
+        assert_eq!(short(&keys, 2056), Some(7019));
+        assert_eq!(ascii(&keys, 2049), Some("GCS Name = unknown|Datum = Unknown based on GRS 1980 ellipsoid|Primem = Greenwich|"));
+
+        // Custom / unnamed ellipsoid.
+        let custom = SpatialRef::from_proj4("+proj=laea +lat_0=52 +lon_0=10 +a=6378000 +rf=300 +units=m +no_defs").unwrap();
+        let keys = custom.to_geokeys().unwrap();
+        assert_eq!(short(&keys, 2056), Some(USER_DEFINED));
+        assert_eq!(ascii(&keys, 2049), Some("GCS Name = unknown|Datum = unknown|Ellipsoid = unknown|Primem = Greenwich|"));
+
+        // Geographic CRS without an EPSG code.
+        let geog = SpatialRef::from_proj4("+proj=longlat +ellps=GRS80 +no_defs").unwrap();
+        let keys = geog.to_geokeys().unwrap();
+        assert_eq!(short(&keys, 1024), Some(2));
+        assert_eq!(short(&keys, 2056), Some(7019));
+        assert_eq!(ascii(&keys, 2049), Some("GCS Name = unknown|Datum = Unknown based on GRS 1980 ellipsoid|Primem = Greenwich|"));
+        let tags = keys.encode().unwrap();
+        let back = SpatialRef::from_geokeys(&tags.directory, &tags.doubles, tags.ascii.as_bytes()).unwrap();
+        assert!(back.to_wkt().unwrap().contains("DATUM[\"Unknown based on GRS 1980 ellipsoid\""));
+
+        // Non-Greenwich prime meridian.
+        let paris = SpatialRef::from_proj4("+proj=laea +lat_0=46 +lon_0=0 +ellps=GRS80 +pm=paris +units=m +no_defs").unwrap();
+        let keys = paris.to_geokeys().unwrap();
+        assert_eq!(ascii(&keys, 2049), Some("GCS Name = unknown|Datum = Unknown based on GRS 1980 ellipsoid|Primem = Paris|"));
+        let tags = keys.encode().unwrap();
+        let back = SpatialRef::from_geokeys(&tags.directory, &tags.doubles, tags.ascii.as_bytes()).unwrap();
+        assert!(back.to_wkt().unwrap().contains("PRIMEM[\"Paris\","));
+
+        // Named datum without an EPSG geographic CRS (+towgs84 and custom WKT names).
+        let shifted = SpatialRef::from_proj4("+proj=laea +lat_0=52 +lon_0=10 +ellps=intl +towgs84=10,20,30 +units=m +no_defs").unwrap();
+        let keys = shifted.to_geokeys().unwrap();
+        assert_eq!(
+            ascii(&keys, 2049),
+            Some(
+                "GCS Name = unknown|Datum = Unknown based on International 1924 (Hayford 1909, 1910) ellipsoid using towgs84=10,20,30|Ellipsoid = International 1924 (Hayford 1909, 1910)|Primem = Greenwich|"
+            )
+        );
+        let named_wkt = r#"PROJCS["MyLAEA",GEOGCS["MyGCS",DATUM["My_Custom_Datum",SPHEROID["My_Ellps",6378000,300],TOWGS84[10,20,30,0,0,0,0]],PRIMEM["My_PM",5.5],UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Azimuthal_Equal_Area"],PARAMETER["latitude_of_center",52],PARAMETER["longitude_of_center",10],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let keys = SpatialRef::from_wkt(named_wkt).to_geokeys().unwrap();
+        assert_eq!(short(&keys, 2056), Some(USER_DEFINED));
+        assert_eq!(ascii(&keys, 1026), Some("MyLAEA"));
+        assert_eq!(ascii(&keys, 2049), Some("GCS Name = MyGCS|Datum = My_Custom_Datum|Ellipsoid = My_Ellps|Primem = My_PM|"));
+        let tags = keys.encode().unwrap();
+        let back = SpatialRef::from_geokeys(&tags.directory, &tags.doubles, tags.ascii.as_bytes()).unwrap();
+        let back_wkt = back.to_wkt().unwrap();
+        for expected in ["PROJCS[\"MyLAEA\"", "GEOGCS[\"MyGCS\"", "DATUM[\"My_Custom_Datum\"", "SPHEROID[\"My_Ellps\"", "PRIMEM[\"My_PM\""]
+        {
+            assert!(back_wkt.contains(expected), "missing {expected} in {back_wkt}");
+        }
+        // Restored datum identity must match the reparsed WKT under semantic equality.
+        assert!(back.is_same(&SpatialRef::from_wkt(&back_wkt), false));
+
+        // Coded International 1924 (7022) without a geographic citation uses a comma-bearing
+        // SPHEROID name ("International 1924 (Hayford 1909, 1910)"): inverse-flattening
+        // replacement must skip the quoted name and preserve semi-major axis 6378388.
+        let intl_dir = [
+            1,
+            1,
+            0,
+            12,
+            1024,
+            0,
+            1,
+            1,
+            2048,
+            0,
+            1,
+            USER_DEFINED,
+            2050,
+            0,
+            1,
+            USER_DEFINED,
+            2056,
+            0,
+            1,
+            7022,
+            2057,
+            34736,
+            1,
+            0,
+            2059,
+            34736,
+            1,
+            1,
+            3072,
+            0,
+            1,
+            USER_DEFINED,
+            3074,
+            0,
+            1,
+            USER_DEFINED,
+            3075,
+            0,
+            1,
+            10,
+            3076,
+            0,
+            1,
+            9001,
+            3088,
+            34736,
+            1,
+            2,
+            3089,
+            34736,
+            1,
+            3,
+        ];
+        let intl_doubles = [6378388.0, 297.0, 10.0, 52.0];
+        let intl_back = SpatialRef::from_geokeys(&intl_dir, &intl_doubles, b"").unwrap();
+        let intl_wkt = intl_back.to_wkt().unwrap();
+        assert!(intl_wkt.contains(r#"SPHEROID["International 1924 (Hayford 1909, 1910)",6378388,297"#), "corrupted SPHEROID in {intl_wkt}");
     }
 }
