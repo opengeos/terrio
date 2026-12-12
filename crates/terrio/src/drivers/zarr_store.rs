@@ -60,6 +60,23 @@ pub(crate) struct Store {
     listings: Mutex<HashMap<String, Vec<String>>>,
 }
 
+/// How long before a read a local chunk file's newest time must be for the chunk to be kept
+/// ([`Node::stamp`]).
+#[cfg_attr(test, allow(dead_code))]
+const STAMP_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`STAMP_SETTLE`]; in tests, in milliseconds as set by [`SETTLE_MILLIS`] (0: every file is
+/// settled, as tests write files and read them at once).
+fn stamp_settle() -> std::time::Duration {
+    #[cfg(test)]
+    return std::time::Duration::from_millis(SETTLE_MILLIS.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(not(test))]
+    STAMP_SETTLE
+}
+
+#[cfg(test)]
+pub(crate) static SETTLE_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A node (group, array or object) of a store: its key, `""` for the store's root.
 #[derive(Clone)]
 pub(crate) struct Node {
@@ -570,28 +587,40 @@ impl Node {
         self.store.get(&join_key(&self.key, rel), range)
     }
 
-    /// A number that changes when the local file at `rel` below the node does (its identity, size
-    /// and times; never 0), or 0 for a store that is not a local directory, a file that is missing
-    /// and one whose metadata cannot be read: a decoded chunk is kept with the stamp of its file
-    /// taken before the file was read, and is served only while the stamp is the same.
-    pub(crate) fn stamp(&self, rel: &str) -> u64 {
+    /// What identifies the local file at `rel` below the node as it is now, for the chunks kept
+    /// decoded from it: a number that changes when the file does (its identity, size and times,
+    /// where the system tells them: its length and modification time elsewhere than on Unix), or
+    /// `Some(0)` for a store that is not a local directory on the disk (nothing tells that a
+    /// chunk changed there). `None` for a local file that is missing, whose metadata cannot be
+    /// read, or whose newest time is less than [`STAMP_SETTLE`] before now: a later rewrite of the
+    /// same size within a tick of the file system's clock (a few milliseconds on some, up to 2
+    /// seconds on others) could leave its times as they are. A chunk is kept with the stamp of
+    /// its file taken before the file was read, and is served only while the stamp is the same.
+    pub(crate) fn stamp(&self, rel: &str) -> Option<u64> {
         use std::hash::{Hash, Hasher};
-        let Backend::Local(root) = &self.store.backend else { return 0 };
+        let Backend::Local(root) = &self.store.backend else { return Some(0) };
         let key = join_key(&self.key, rel);
-        if crate::memfs::is_virtual(root) || !safe_key(&key, true, false) {
-            return 0;
+        if crate::memfs::is_virtual(root) {
+            return Some(0);
         }
-        let Ok(m) = std::fs::metadata(root.join(key)) else { return 0 };
+        if !safe_key(&key, true, false) {
+            return None;
+        }
+        let m = std::fs::metadata(root.join(key)).ok()?;
+        let mut newest = m.modified().ok()?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         m.len().hash(&mut h);
+        newest.hash(&mut h);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()).hash(&mut h);
+            if let Ok(after) = u64::try_from(m.ctime()) {
+                newest = newest.max(std::time::UNIX_EPOCH + std::time::Duration::new(after, m.ctime_nsec() as u32));
+            }
         }
-        #[cfg(not(unix))]
-        m.modified().ok().hash(&mut h);
-        h.finish() | 1
+        let settled = newest.checked_add(stamp_settle()).is_some_and(|t| t <= std::time::SystemTime::now());
+        settled.then(|| h.finish() | 1)
     }
 
     /// The names of the child nodes: the subdirectories of a local store, the nodes the
@@ -642,6 +671,24 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A missing file or one that cannot be read has no stamp, so nothing is kept from it or placed
+    /// for it; a settled one has a stamp that changes with its times and size.
+    #[test]
+    fn a_stamp_needs_a_file_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("zarr.json"), "{}").unwrap();
+        let f = dir.path().join("c0");
+        std::fs::write(&f, [1u8; 8]).unwrap();
+        let node = Node::local(dir.path());
+        assert_eq!(node.stamp("missing"), None);
+        assert_eq!(node.stamp("../escape"), None);
+        let first = node.stamp("c0").expect("a file settled in tests");
+        assert_ne!(first, 0);
+        assert_eq!(node.stamp("c0"), Some(first));
+        std::fs::write(&f, [1u8; 9]).unwrap();
+        assert_ne!(node.stamp("c0"), Some(first));
+    }
 
     #[test]
     fn joins_keys() {

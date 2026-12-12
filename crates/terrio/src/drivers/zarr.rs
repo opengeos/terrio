@@ -349,7 +349,7 @@ impl CacheHandle {
     /// several readers of one array (a dataset per thread) decode each chunk once between them,
     /// within the cache's size. Another reader's own for any other store (a store in memory, a
     /// remote one, whose objects nothing tells changed), and for an array whose document differs.
-    /// A chunk read from another reader's is checked against its file ([`chunk_stamp`]).
+    /// A chunk another reader kept is checked against its file ([`Node::stamp`]).
     fn of(node: &Node, meta: &Value) -> Self {
         let Some(root) = node.local_root().filter(|r| !crate::memfs::is_virtual(r)) else { return Self::default() };
         let key = format!("{}\0{}\0{meta}", root.display(), node.store_and_key().1);
@@ -366,7 +366,7 @@ impl CacheHandle {
 }
 
 /// Parsed shard indexes and the bytes their entries take, at most [`SHARD_INDEX_CACHE_BYTES`].
-type ShardIndexes = std::sync::Mutex<(std::collections::HashMap<String, ShardIndex>, usize)>;
+type ShardIndexes = std::sync::Mutex<(std::collections::HashMap<String, (u64, ShardIndex)>, usize)>;
 
 /// A parsed shard index (see [`parse_index`]).
 type ShardIndex = std::sync::Arc<[Option<(u64, u64)>]>;
@@ -385,10 +385,14 @@ impl Array {
     }
 
     /// The index of the shard `key`, of `count` entries read from `range`, read once while the
-    /// array is open, as zarrita keeps them: a later window, or a strip of a window, in
-    /// the same shard fetches only its inner chunks. `None` when the shard is missing.
-    fn shard_index(&self, key: &str, count: usize, range: Range) -> Result<Option<ShardIndex>> {
-        if let Some(index) = self.shard_indexes.lock().ok().and_then(|c| c.0.get(key).cloned()) {
+    /// array is open and the shard is as it was (`stamp`, [`Node::stamp`]: `None` keeps none), as
+    /// zarrita keeps them: a later window, or a strip of a window, in the same shard fetches only
+    /// its inner chunks. `None` when the shard is missing.
+    fn shard_index(&self, key: &str, count: usize, range: Range, stamp: Option<u64>) -> Result<Option<ShardIndex>> {
+        if let Some(stamp) = stamp
+            && let Some(index) =
+                self.shard_indexes.lock().ok().and_then(|c| c.0.get(key).filter(|(s, _)| *s == stamp).map(|(_, i)| i.clone()))
+        {
             return Ok(Some(index));
         }
         let Some(bytes) = self.node.get(key, range)? else { return Ok(None) };
@@ -397,16 +401,20 @@ impl Array {
         }
         let index: ShardIndex = parse_index(&bytes[..count * 16]).into();
         // Kept unless another window read it meanwhile, which counted its bytes.
-        if let Ok(mut c) = self.shard_indexes.lock()
-            && !c.0.contains_key(key)
+        if let Some(stamp) = stamp
+            && let Ok(mut c) = self.shard_indexes.lock()
+            && c.0.get(key).is_none_or(|(s, _)| *s != stamp)
         {
             let size = count * std::mem::size_of::<Option<(u64, u64)>>();
             // Dropped all at once when full: an LRU would suit windows wandering over many shards.
             if size <= SHARD_INDEX_CACHE_BYTES {
+                if c.0.remove(key).is_some() {
+                    c.1 -= size;
+                }
                 if c.1 + size > SHARD_INDEX_CACHE_BYTES {
                     *c = Default::default();
                 }
-                c.0.insert(key.to_string(), index.clone());
+                c.0.insert(key.to_string(), (stamp, index.clone()));
                 c.1 += size;
             }
         }
@@ -1645,11 +1653,6 @@ fn kept_region<'a>(a: &Array, start: &'a [usize], shape: &'a [usize]) -> Option<
     (bytes <= crate::block_cache::max_bytes().min(kept_per_array()) / 4).then_some((start, shape))
 }
 
-/// A file's stamp ([`Node::stamp`]) as the height of a kept chunk's placeholder image size.
-fn stamp_dim(stamp: u64) -> usize {
-    (stamp ^ (stamp >> 32)) as usize
-}
-
 /// Decodes the chunk at grid position `idx` of an array and hands it to `put`; for a shard read by
 /// parts, its index, then the inner chunks `wanted` keeps (given an inner chunk's origin and
 /// shape), nearby ones fetched in one request, decoded `inner_at_once` at a time (on threads
@@ -1687,40 +1690,40 @@ fn decode_chunk(
     // Keyed by the chunk's place in the grid and an inner chunk's in its shard's index (0 unsharded).
     let slot = chunk_slot(a, idx);
     let cache_key = |inner: usize| Some((slot?, u32::try_from(inner).ok()?));
-    // The chunk's file as it is now, taken before the file is read: a kept chunk is placed only if
-    // its file is still as it was ([`Node::stamp`]), which another reader of the array's chunks
-    // ([`CacheHandle::of`]) may have kept long ago.
-    let stamp = a.node.stamp(&key);
+    // The chunk's file as it is now ([`Node::stamp`]), taken once and before the file is read, and
+    // only when a chunk may be placed from the cache or kept (a read that does neither, such as a
+    // whole array's, asks the file system nothing): a kept chunk is placed only if its file is
+    // still as it was, which another reader of the array's chunks ([`CacheHandle::of`]) may have
+    // kept long ago. `None`: the chunk is neither kept nor placed.
+    let stamped = std::sync::OnceLock::new();
+    let stamp_now = || *stamped.get_or_init(|| a.node.stamp(&key));
     // Places the chunk from the cache into the output through `put`, if it is there: whether it was.
     let place_cached = |pipeline: &Pipeline, inner: usize, origin: &[usize], cshape: &[usize]| {
         let Some(chunk) = cache_key(inner).and_then(|(s, i)| crate::block_cache::get(a.cache.0, s, i)) else { return false };
         let tiff::decoder::DecodingResult::U8(bytes) = &chunk.samples else { return false };
-        if chunk.dims.1 != stamp_dim(stamp) {
+        if stamp_now().is_none_or(|s| chunk.stamp != s) {
             return false;
         }
         put(bytes, &stored_strides(pipeline, cshape), origin, cshape);
         true
     };
+    let keeps = |origin: &[usize], cshape: &[usize]| region.is_some_and(|r| partly_covered(a, r, origin, cshape));
     let keep = |inner: usize, origin: &[usize], cshape: &[usize], buf: Decoded| {
+        // The stamp taken before the read: none taken, or `None`, keeps nothing.
         if let Some((s, i)) = cache_key(inner)
-            && region.is_some_and(|r| partly_covered(a, r, origin, cshape))
+            && keeps(origin, cshape)
+            && let Some(Some(stamp)) = stamped.get().copied()
         {
-            // A placeholder image size, with the file's stamp as its height: the cache counts a
-            // chunk's bytes, and Zarr reads never use the size.
-            let len = buf.bytes.len();
-            crate::block_cache::insert_within(
-                a.cache.0,
-                s,
-                i,
-                tiff::decoder::DecodingResult::U8(buf.bytes),
-                (len, stamp_dim(stamp)),
-                kept_per_array(),
-            );
+            // The chunk's bytes are counted by the cache: Zarr reads never use an image size.
+            crate::block_cache::insert_stamped(a.cache.0, s, i, tiff::decoder::DecodingResult::U8(buf.bytes), stamp, kept_per_array());
         }
     };
     let Some(shard) = p.shard.as_ref().filter(|_| p.codecs.is_empty()) else {
         if place_cached(p, 0, &origin, &a.chunks) {
             return Ok(());
+        }
+        if keeps(&origin, &a.chunks) {
+            stamp_now();
         }
         let Some(raw) = a.node.get(&key, Range::Whole).map_err(err)? else { return Ok(()) };
         let buf = chunk_buffer(p, raw, &a.chunks, a.data_type, &fill, allow_big).map_err(err)?;
@@ -1730,7 +1733,10 @@ fn decode_chunk(
     };
     let (count, index_len) = shard.index_len(&a.chunks).map_err(err)?;
     let range = if shard.index_at_start { Range::At(0, index_len as u64) } else { Range::Suffix(index_len as u64) };
-    let Some(index) = a.shard_index(&key, count, range).map_err(err)? else { return Ok(()) };
+    // The shard as it is now, before its index is read: that index, and the inner chunks kept
+    // from it, are of the shard that has this stamp.
+    let stamp = stamp_now();
+    let Some(index) = a.shard_index(&key, count, range, stamp).map_err(err)? else { return Ok(()) };
     let inner_grid: Vec<usize> = a.chunks.iter().zip(&shard.chunks).map(|(c, i)| c.div_ceil(*i)).collect();
     // The inner chunks wanted and not cached, by offset in the shard: (offset, end, origin, index).
     let mut chosen: Vec<(u64, u64, Vec<usize>, usize)> = Vec::new();
@@ -4943,6 +4949,93 @@ mod tests {
         drop(b);
         assert!(!crate::block_cache::contains(id, 0, 0) && !crate::block_cache::contains(id, 1, 0));
         assert_eq!(read_array(&Node::local(&p)).unwrap().cache.0, other.cache.0);
+    }
+
+    /// A shard rewritten with another layout is read by every array open at once through its new
+    /// index: an array that kept the old index re-reads it, and never keeps for the others what
+    /// the old index decoded from the new file.
+    #[test]
+    fn a_shard_rewritten_in_another_layout_is_read_through_its_new_index() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shard.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [2, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [1, 8],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_location": "end"}}]}"#,
+        )
+        .unwrap();
+        // Two inner chunks of 8 bytes: rows 0 and 1 in the shard's order `first`, then the index.
+        let write = |rows: [(u8, u64); 2], secs: u64| {
+            let mut shard: Vec<u8> = Vec::new();
+            let mut index = [(0u64, 0u64); 2];
+            for (i, (value, row)) in rows.iter().enumerate() {
+                index[*row as usize] = (shard.len() as u64, 8);
+                shard.extend_from_slice(&[*value; 8]);
+                let _ = i;
+            }
+            for (o, l) in index {
+                shard.extend_from_slice(&o.to_le_bytes());
+                shard.extend_from_slice(&l.to_le_bytes());
+            }
+            let f = std::fs::File::create(p.join("c/0/0")).unwrap();
+            std::io::Write::write_all(&mut &f, &shard).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + secs)).unwrap();
+        };
+        write([(1, 0), (2, 1)], 0);
+        let node = Node::local(&p);
+        let (a, b) = (read_array(&node).unwrap(), read_array(&node).unwrap());
+        let (start, shape) = (&[0usize, 2][..], &[2usize, 4][..]);
+        assert_eq!(read_region(&a, start, shape).unwrap(), [[1u8; 4], [2; 4]].concat());
+        // Rewritten with the rows swapped in the file: row 0 is 7s, row 1 is 9s, the same size.
+        write([(9, 1), (7, 0)], 10);
+        let expected = [[7u8; 4], [9; 4]].concat();
+        assert_eq!(read_region(&a, start, shape).unwrap(), expected, "the array that kept the old index");
+        assert_eq!(read_region(&b, start, shape).unwrap(), expected, "the array that did not");
+    }
+
+    /// A chunk whose file changed less than 2 seconds ago is neither kept nor placed from the
+    /// cache: a file system's timestamps may not tell a later change within their tick from it.
+    #[test]
+    fn a_chunk_modified_just_now_is_not_kept() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("fresh.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 16], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(p.join("c/0/0"), [3u8; 64]).unwrap();
+        std::fs::write(p.join("c/0/1"), [4u8; 64]).unwrap();
+        // Files count as settled in tests unless a test sets how long they must have been.
+        struct Settle;
+        impl Drop for Settle {
+            fn drop(&mut self) {
+                super::super::zarr_store::SETTLE_MILLIS.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        super::super::zarr_store::SETTLE_MILLIS.store(2000, std::sync::atomic::Ordering::Relaxed);
+        let _settle = Settle;
+        let a = read_array(&Node::local(&p)).unwrap();
+        let window = (&[2usize, 4][..], &[4usize, 8][..]);
+        assert_eq!(read_region(&a, window.0, window.1).unwrap(), [[3u8; 4], [4; 4]].concat().repeat(4));
+        assert!(!crate::block_cache::contains(a.cache.0, 0, 0), "written just now");
+        // Its modification time set far back leaves its change time, as recent: the newest counts.
+        let f = std::fs::File::options().write(true).open(p.join("c/0/1")).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+        read_region(&a, window.0, window.1).unwrap();
+        assert!(!crate::block_cache::contains(a.cache.0, 1, 0), "changed just now");
+        assert_eq!(Node::local(&p).stamp("c/0/0"), None);
     }
 
     /// A dataset per thread over one local array reads what one reader does, the chunks being
