@@ -89,6 +89,7 @@ fn list_pages_api(api: Api, recursive: bool, max: Option<u32>, allow_partial: bo
                 let mut client = Client::new(&remote, HttpOptions::from_env());
                 client.missing_ok = true;
                 client.refused_ok = true;
+                client.use_learned_region();
                 client.query = format!("?{}", api.query_limited(token.as_deref(), recursive, max));
                 client.url = format!("{}{}", client.url, client.query);
                 let fetched = client.fetch_range_limited(None, Some(super::MAX_LISTING_PAGE_BYTES as usize))?;
@@ -201,6 +202,7 @@ pub(crate) fn list_html(url: &str) -> Result<Option<Vec<ObjectEntry>>> {
 pub(crate) fn stat(remote: &Remote) -> Result<Option<ObjectStat>> {
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.missing_ok = true;
+    client.use_learned_region();
     let response = client.send_range(Some("bytes=0-0".to_string()))?;
     let status = response.status().as_u16();
     let header = |n: &str| response.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
