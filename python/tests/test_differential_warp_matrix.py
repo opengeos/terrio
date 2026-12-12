@@ -105,7 +105,12 @@ def test_warp_all_14_resamplers_against_gdal(
     rng = np.random.default_rng(1739)
     h, w = 48, 64
     if np.issubdtype(dtype, np.floating):
-        arr = rng.uniform(10.0, 500.0, (h, w)).astype(dtype)
+        if resampler == "mode":
+            # Use repeated 4x4 Float32 class blocks so every 2x2 footprint has an unambiguous mode.
+            classes = np.array([[10.5, 20.5, 30.5, 40.5] * 4] * 12, dtype=dtype)
+            arr = np.repeat(np.repeat(classes, 4, axis=0), 4, axis=1)[:h, :w].copy()
+        else:
+            arr = rng.uniform(10.0, 500.0, (h, w)).astype(dtype)
     elif dtype == np.uint8:
         # Keep uint8 samples <= 49 so 2x2 sum aggregation does not saturate at 255.
         arr = rng.integers(1, 50, (h, w), dtype=dtype)
@@ -178,17 +183,8 @@ def test_warp_all_14_resamplers_against_gdal(
         exact_rate = float(np.mean(ga[both] == ta[both]))
         assert exact_rate >= 0.95, f"{resampler}/{dtype}: exact match rate {exact_rate:.3f} < 0.95"
     elif resampler == "mode":
-        if np.issubdtype(dtype, np.integer):
-            exact_rate = float(np.mean(ga[both] == ta[both]))
-            assert exact_rate >= 0.90, (
-                f"{resampler}/{dtype}: exact match rate {exact_rate:.3f} < 0.90"
-            )
-        else:
-            # Continuous random float32 values have no ties within a 2x2 footprint, so tie-breaking
-            # order is arbitrary; check that terrio emits valid source-range samples.
-            valid_src = arr[arr != nodata]
-            assert float(np.min(ta[both])) >= float(np.min(valid_src))
-            assert float(np.max(ta[both])) <= float(np.max(valid_src))
+        exact_rate = float(np.mean(ga[both] == ta[both]))
+        assert exact_rate >= 0.90, f"{resampler}/{dtype}: exact match rate {exact_rate:.3f} < 0.90"
 
 
 @pytest.mark.parametrize("resampler", ["nearest", "bilinear", "cubic", "cubicspline", "lanczos"])
@@ -320,8 +316,8 @@ def test_warp_with_internal_mask_and_rgb_color_interp_matches_gdal(tmp_path: Pat
     ga = g_ds.ReadAsArray().astype(np.int16)
     ta = t_ds.ReadAsArray().astype(np.int16)
     assert ga.shape == ta.shape
-    # Alpha band masks out the masked corner identically, and RGB bands agree on opaque pixels.
-    np.testing.assert_array_equal(ga[3] == 255, ta[3] == 255)
+    # Alpha band matches GDAL exactly, and RGB bands agree on opaque pixels.
+    np.testing.assert_array_equal(ga[3], ta[3])
     opaque = (ga[3] == 255) & (ta[3] == 255)
     assert opaque.any()
     assert not opaque.all(), "expected masked corner to produce transparent output pixels"

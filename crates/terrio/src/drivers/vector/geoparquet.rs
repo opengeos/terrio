@@ -1275,16 +1275,19 @@ impl ParquetEncoder {
         let mut bounds = [Float64Builder::new(), Float64Builder::new(), Float64Builder::new(), Float64Builder::new()];
         let mut valid = Vec::with_capacity(chunk.len());
         let mut geo = GeoStats::default();
-        // Each geometry's bounds, WKB, type and Z, computed in parallel.
+        // Each geometry's bounds, ISO WKB, type and Z/M dimensions, computed in parallel.
         let encoded = crate::par::map_range(chunk.len(), |j| {
             let g = chunk[j].geometry.as_ref();
             let bb = g.and_then(|g| g.bbox());
-            let t = g.map(|g| (g.geom_type(), crate::vector::geometry_has_z(g)));
+            let t = g.map(|g| {
+                let (z, m) = crate::vector::geometry_dims(g);
+                (g.geom_type(), z, m)
+            });
             (bb.is_some().then(|| g.map(crate::vector::to_wkb)).flatten(), bb, t)
         });
         for (geometry, bb, t) in encoded {
-            if let Some((t, z)) = t {
-                super::profile::add_type_name(&mut geo.type_names, t, z);
+            if let Some((t, z, m)) = t {
+                super::profile::add_type_name(&mut geo.type_names, t, z, m);
             }
             if let Some(b) = &bb {
                 geo.add_bbox([b.min_x, b.min_y, b.max_x, b.max_y]);
@@ -2470,5 +2473,15 @@ mod tests {
             Some(Geometry::Point(c)) => assert_eq!((c.z, c.m), (None, Some(42.5))),
             other => panic!("expected Point M, got {other:?}"),
         }
+
+        // Verify the GeoParquet 1.1 `geo` footer metadata matches the M/ZM WKB dimensions.
+        use parquet::file::reader::FileReader;
+        let reader = parquet::file::reader::SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
+        let kv = reader.metadata().file_metadata().key_value_metadata().unwrap();
+        let geo_str = kv.iter().find(|entry| entry.key == "geo").and_then(|entry| entry.value.as_deref()).unwrap();
+        let geo_json: serde_json::Value = serde_json::from_str(geo_str).unwrap();
+        let gtypes: Vec<&str> =
+            geo_json["columns"]["geometry"]["geometry_types"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(gtypes, vec!["LineString ZM", "Point M"]);
     }
 }

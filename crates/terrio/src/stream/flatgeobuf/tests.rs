@@ -445,8 +445,9 @@ fn inferred_stream_writer_preserves_m_across_schema_upgrade_chunks() {
     for feat in &parsed.features {
         if let Some(Geometry::Point(c)) = &feat.geometry {
             if (c.x - 1.0).abs() < 1e-9 && (c.y - 2.0).abs() < 1e-9 {
-                // Inferred FlatGeobuf writes a single header-level `has_z`/`has_m`, zero-filling
-                // earlier XY coordinates when a later chunk upgrades the layer to XYZM.
+                // Known limitation (#1739): inferred FlatGeobuf writes a single header-level
+                // `has_z`/`has_m`, zero-filling earlier XY coordinates when a later chunk upgrades
+                // the layer to XYZM (matching existing `has_z` and OGR FlatGeobuf behavior).
                 assert_eq!((c.z, c.m), (Some(0.0), Some(0.0)));
                 saw_upgraded_xy = true;
             } else if (c.x - 3.0).abs() < 1e-9 && (c.y - 4.0).abs() < 1e-9 {

@@ -113,9 +113,16 @@ fn shared_type(a: GeometryType, b: GeometryType) -> Option<GeometryType> {
     }
 }
 
-/// Adds the name of a geometry type (`Polygon`, `Point Z`) to `names` when it is not there yet.
-pub(crate) fn add_type_name(names: &mut Vec<String>, t: GeometryType, z: bool) {
-    let (base, suffix) = (t.as_str(), if z { " Z" } else { "" });
+/// Adds the name of a geometry type (`Polygon`, `Point Z`, `Point M`, `LineString ZM`) to `names`
+/// when it is not there yet.
+pub(crate) fn add_type_name(names: &mut Vec<String>, t: GeometryType, z: bool, m: bool) {
+    let suffix = match (z, m) {
+        (true, true) => " ZM",
+        (true, false) => " Z",
+        (false, true) => " M",
+        (false, false) => "",
+    };
+    let base = t.as_str();
     if !names.iter().any(|n| n.strip_prefix(base) == Some(suffix)) {
         names.push(format!("{base}{suffix}"));
     }
@@ -165,7 +172,7 @@ pub(crate) fn dimension_hint(present: bool, missing: bool) -> i64 {
 // the seven linear types, only GeometryCollection has concrete subtypes.
 #[cfg(feature = "sqlite")]
 fn assignable(actual: &str, declared: GeometryType) -> bool {
-    let actual = actual.strip_suffix(" Z").unwrap_or(actual);
+    let actual = actual.strip_suffix(" ZM").or_else(|| actual.strip_suffix(" Z")).or_else(|| actual.strip_suffix(" M")).unwrap_or(actual);
     actual == declared.as_str()
         || (declared == GeometryType::GeometryCollection && matches!(actual, "MultiPoint" | "MultiLineString" | "MultiPolygon"))
 }
@@ -319,7 +326,7 @@ impl LayerProfile {
             g.has_m |= am;
             g.missing_m |= !am;
             g.non_point |= !matches!(geom, wbvector::Geometry::Point(_));
-            add_type_name(&mut g.type_names, t, z);
+            add_type_name(&mut g.type_names, t, az, am);
             match geom.bbox() {
                 Some(b) => {
                     g.bbox = Some(match g.bbox {
