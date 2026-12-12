@@ -7,7 +7,9 @@
 //! Subsequent planes on the identical grids apply the table via fork-safe parallel gather
 //! ([`crate::par`]) with zero per-plane coordinate transformations.
 
-use super::{Approx, GenImgProj, KernelVersion, WarpContext, grid_invariant_configured, is_pixel_translation};
+use super::{
+    Approx, GenImgProj, KernelVersion, WarpContext, grid_invariant_configured, is_pixel_translation, is_value_exact_as, working_type,
+};
 use crate::crs::{SpatialRef, TransformOptions};
 use crate::ops::{Grid, Resampling, invert_gt};
 use crate::pixel::Pixel;
@@ -244,7 +246,9 @@ impl NearestWarpPlan {
     }
 
     /// Applies this plan to a single-band `f32` plane, in parallel, as [`super::warp`] with
-    /// [`super::Resampling::Nearest`] warps it with these source and destination nodata values.
+    /// [`super::Resampling::Nearest`] warps it with these source and destination nodata values
+    /// given explicitly: `None` stands for [`super::Nodata::None`], not for `warp`'s default
+    /// ([`super::Nodata::Auto`], which gives the output the source's nodata value).
     ///
     /// Destination pixels outside the source, or whose source pixel is `src_nodata` (any NaN
     /// matching a NaN `src_nodata`), get `dst_nodata`, or 0 without one. Every other pixel copies
@@ -261,14 +265,34 @@ impl NearestWarpPlan {
     }
 
     /// Applies this plan to a single-band plane of any data type, as [`Self::apply_f32`], and
-    /// returns the destination plane in the same type. The nodata values are converted to the
-    /// plane's type first (integers rounded and saturated).
+    /// returns the destination plane in the same type. A `src_nodata` the plane's type cannot
+    /// hold exactly is ignored, as `warp` ignores it.
+    ///
+    /// Planes that `warp` computes in a wider type than their own are refused rather than given
+    /// other pixels: 64-bit integers (which `warp` stores through `f64`), a `dst_nodata` the
+    /// plane's type cannot hold exactly, and any other plane whose working type (GDAL's
+    /// `GDALWarpResolveWorkingDataType()`, such as `Int16` for an `Int8` plane in the GDAL 3.12
+    /// mode) is not its own type. Warp those with [`super::warp`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidArgument`] if `src` does not hold `src_width * src_height` values,
-    /// and an error if the destination plane cannot be allocated.
+    /// [`Error::Unsupported`] for the planes above, and an error if the destination plane cannot
+    /// be allocated.
     pub fn apply_data(&self, src: &RasterData, src_nodata: Option<f64>, dst_nodata: Option<f64>) -> Result<RasterData> {
+        let data_type = src.data_type();
+        let src_nodata = src_nodata.filter(|&v| is_value_exact_as(v, data_type));
+        let refused = |why: &str| Err(Error::Unsupported(format!("a nearest warp plan applied to a {data_type:?} plane {why}: use warp")));
+        if matches!(data_type, DataType::I64 | DataType::U64) {
+            return refused("(warp stores 64-bit integers through f64)");
+        }
+        if dst_nodata.is_some_and(|v| !is_value_exact_as(v, data_type)) {
+            return refused("with a destination nodata value the type cannot hold");
+        }
+        let work_type = working_type(KernelVersion::default(), data_type, data_type, &[src_nodata], &[dst_nodata]);
+        if work_type != data_type {
+            return refused(&format!("(warp computes it as {work_type:?})"));
+        }
         fn run<T: Pixel>(
             plan: &NearestWarpPlan,
             src: &[T],
@@ -907,5 +931,42 @@ mod warp_lookup {
         let mut dst_f64 = [0.0f64; 4];
         plan.apply_slice(&src_f64, Some(f64::NAN), Some(-1.0), DataType::F64, &mut dst_f64).unwrap();
         assert_eq!(dst_f64, [4.5, -1.0, -1.0, 1.5]);
+    }
+
+    /// A source nodata value the plane's type cannot hold is ignored, as `warp` ignores it, and
+    /// planes `warp` computes in a wider type than their own are refused.
+    #[test]
+    fn apply_data_ignores_unusable_source_nodata_and_refuses_wider_working_types() {
+        let (src_grid, src_srs, dst_grid, dst_srs) = texas_2277_to_3857_grids(41, 37, 47, 43);
+        let plan = NearestWarpPlan::new(src_grid, &src_srs, dst_grid, &dst_srs, 0.125).unwrap();
+        let values: Vec<u16> = (0..41 * 37).map(|i| (i % 13) as u16).collect();
+        for src_nodata in [-9999.0, 2.4, f64::NAN] {
+            let got = plan.apply_data(&RasterData::U16(values.clone()), Some(src_nodata), Some(9.0)).unwrap();
+            let want = reference_warp(
+                src_grid,
+                &src_srs,
+                dst_grid,
+                &dst_srs,
+                RasterData::U16(values.clone()),
+                Some(src_nodata),
+                Some(9.0),
+                0.125,
+                None,
+            );
+            assert_eq!(got.as_u16_slice().unwrap(), want.as_u16_slice().unwrap(), "u16, source nodata {src_nodata}");
+        }
+        let floats: Vec<f32> = (0..41 * 37).map(|i| if i % 5 == 0 { 0.1 } else { i as f32 }).collect();
+        let got = plan.apply_data(&RasterData::F32(floats.clone()), Some(0.1), Some(-1.0)).unwrap();
+        let want = reference_warp(src_grid, &src_srs, dst_grid, &dst_srs, RasterData::F32(floats), Some(0.1), Some(-1.0), 0.125, None);
+        assert_f32_bits_identical(got.as_f32_slice().unwrap(), want.as_f32_slice().unwrap(), "f32, source nodata 0.1");
+
+        let unsupported = |r: Result<RasterData>| matches!(r, Err(Error::Unsupported(_)));
+        let bytes = RasterData::U8(vec![255; 41 * 37]);
+        assert!(unsupported(plan.apply_data(&bytes, None, Some(256.0))));
+        assert!(unsupported(plan.apply_data(&bytes, None, Some(7.5))));
+        assert!(unsupported(plan.apply_data(&RasterData::I64(vec![1; 41 * 37]), None, None)));
+        assert!(unsupported(plan.apply_data(&RasterData::U64(vec![1; 41 * 37]), None, None)));
+        let int8 = plan.apply_data(&RasterData::I8(vec![-128; 41 * 37]), None, Some(-128.0));
+        assert_eq!(unsupported(int8), KernelVersion::default() == KernelVersion::Gdal312);
     }
 }
