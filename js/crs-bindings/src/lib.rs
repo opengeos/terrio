@@ -254,7 +254,7 @@ pub fn crs_to_wkt1_strict<B: CrsBackend>(crs: &str) -> Result<Option<String>, Js
     B::parse_literal(crs).map(|s| s.to_wkt1_strict()).map_err(B::map_error)
 }
 
-/// Returns whether two CRS definitions describe the same CRS, matching GDAL's `OSRIsSameEx`.
+/// Returns whether two CRS definitions describe the same CRS, matching GDAL 3.13's `OSRIsSameEx`.
 pub fn crs_equals<B: CrsBackend>(a: &str, b: &str, ignore_axis_order: Option<bool>) -> Result<bool, JsError> {
     B::is_same_definitions(a, b, ignore_axis_order.unwrap_or(false)).map_err(B::map_error)
 }

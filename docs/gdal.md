@@ -117,6 +117,7 @@ deliberately differs from GDAL, why, and how to select GDAL's behavior where an 
 | Vector tile (MBTiles / PMTiles) omitted FIDs | Assigns deterministic sequential feature IDs when MVT features omit `id` | OGR assigns 0-based or driver-specific synthetic FIDs | Include explicit feature IDs in source tiles | Deterministic feature iteration across streaming reads |
 | Native CAD (DWG/DXF) driver priority | Native `cad` driver takes priority over the optional GDAL backend for DXF/DWG | GDAL uses its own DXF driver | Use `GDAL:` prefix for reads, or `gdal_backend::write_vector` explicitly for DXF writes | Keeps pure-Rust behavior consistent whether `--features gdal` is enabled or not |
 | Resource limit refusals with `--features gdal` | `ResourceLimit` / `DecodedLimitExceeded` errors are terminal and never fall back to GDAL | GDAL has no equivalent unified native memory/expansion budget | Raise the relevant budget option (for example `TERRIO_GDAL_MAX_VECTOR_BYTES`) | Prevents untrusted inputs from bypassing native safety limits via fallback |
+| Remote grid fetch-failure tracking | Records network fetch failures per grid name until `reset_grid_cache()` or `register_grid()`, so subsequent points falling back out of that grid also error | PROJ 9.9.0 tracks network errors per call | Call `reset_grid_cache()` or register the grid locally via `register_grid()` | Matches horizontal datum `transform_with` failure tracking and avoids silent fallback to ballpark after a network failure |
 
 ## The optional GDAL backend
 

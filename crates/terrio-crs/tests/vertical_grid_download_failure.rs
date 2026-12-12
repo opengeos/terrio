@@ -133,10 +133,15 @@ fn a_vertical_grid_that_fails_to_download_fails_the_point_as_proj_does() {
     assert!(matches!(err, Error::Crs(_)), "unexpected error on pixel block failure: {err:?}");
     assert!(pixel_errors.load(Ordering::SeqCst) > 0);
 
+    // 2b. Because `fetch_failed` is tracked per grid name until cache reset or grid registration,
+    // a subsequent point outside the synthetic [-105, -95] grid extent (still inside VERTCON's
+    // area of use) also returns an error rather than silently falling through to ballpark.
+    let out_of_coverage = t.transform_3d(-90.0, 40.0, 100.0).unwrap_err();
+    assert!(matches!(out_of_coverage, Error::Crs(_)), "expected sticky per-grid error on out-of-coverage point, got: {out_of_coverage:?}");
+
     // 3. Once the grid is registered in memory, the prior failed download no longer counts and
-    // the vertical shift applies cleanly.
+    // the vertical shift applies cleanly on the same `Transformer` (testing in-place epoch refresh).
     terrio_crs::register_grid("us_noaa_vertconc.tif", grid_bytes);
-    let t = Transformer::new(&src, &dst).unwrap();
     let (_, _, z) = t.transform_3d(-100.0, 40.0, 100.0).unwrap();
     assert!((z - 101.5).abs() < 1e-4, "expected 101.5, got {z}");
 }
