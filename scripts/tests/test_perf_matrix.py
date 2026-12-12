@@ -15,7 +15,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import perf_matrix
-from perf_matrix import WIN, Zarr, report, rounds, summarize, windows
+from perf_matrix import WIN, Zarr, report, rounds, single_blas_threads, summarize, windows
 
 
 @pytest.fixture(autouse=True)
@@ -4480,3 +4480,9 @@ def test_the_rust_program_dies_with_its_worker(tmp_path):
             pytest.fail("the program outlived its worker")
     finally:
         worker.kill()
+
+
+def test_workers_run_with_one_blas_thread_unless_the_user_set_more():
+    env = {"PATH": "/bin", "OPENBLAS_NUM_THREADS": "8"}
+    assert single_blas_threads(env) == {"PATH": "/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "8"}
+    assert env == {"PATH": "/bin", "OPENBLAS_NUM_THREADS": "8"}  # the caller's environment is left alone

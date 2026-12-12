@@ -98,6 +98,23 @@ def windows(size: int, n: int) -> list[tuple[int, int, int, int]]:
     ]
 
 
+def single_blas_threads(env) -> dict:
+    """A copy of `env` with NumPy's BLAS and OpenMP pools at one thread, a user's own values kept.
+
+    conda-forge's NumPy (OpenBLAS) starts one thread per CPU on import, and they spin for the next
+    ~100 ms. A worker's first read comes right after its imports, and on a loaded machine its
+    threads compete with them: a 4-thread terrio window read of a Zarr store took 5 to 13 ms
+    instead of 1.5 to 2, and GDAL's reads slowed too (docs/benchmarks.md, "the environment").
+
+    Args:
+        env: The environment (a mapping).
+
+    Returns:
+        A dict of `env` with `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` set to 1 where unset.
+    """
+    return {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", **env}
+
+
 def terrain(np, size: int, bands: int, dtype: str):
     """Smooth terrain plus noise, per band, that compresses like real imagery or a DEM.
 
@@ -7147,7 +7164,7 @@ def run(args: argparse.Namespace) -> None:
         cleanup.callback(server.shutdown)
         base = f"http://127.0.0.1:{server.server_address[1]}/"
 
-        env = dict(os.environ)
+        env = single_blas_threads(os.environ)
         env.pop("PERF_MATRIX_TERRIO_BIN", None)  # the native tool's alone
         env.update(
             RAYON_NUM_THREADS=str(args.threads),

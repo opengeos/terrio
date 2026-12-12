@@ -1088,7 +1088,7 @@ the process had 32 threads, and with `OMP_NUM_THREADS=1` or `OPENBLAS_NUM_THREAD
 a fresh worker's first window read took 3 ms instead of 3 to 20. With both set to 1 in the run's
 environment, local GeoTIFF reads took the Rust time (x0.98 over 24 cases), the Rust times did not
 change, and GDAL's, whose bindings import NumPy too, fell (terrio over GDAL x1.41 before, x1.26
-after): set them for local timings. In one process, a repeated window read through `terrio.rio`
+after): `run` sets them to 1 for its workers unless the environment already sets them (load 18 to 21, 7 samples: four Zarr Zstandard stores' single `window` reads took x1.03 to x2.56 GDAL's time before, x0.58 to x0.81 after; whole reads x0.81 to x1.44 before, x0.64 to x0.82 after; provisional). In one process, a repeated window read through `terrio.rio`
 or `terrio.open_raster` costs 0.02 to 0.2 ms besides the reader. GeoParquet's `where` took 1.2 to
 2.6 times the Rust time, but the first `pyarrow.table()` of a process imports pandas (about 110 ms
 here); a second `pyarrow.table(terrio.sql(...))` took 57 ms against the Rust read's 68. Whole Zarr
@@ -1273,7 +1273,8 @@ the cases measured with both. `--access threads4` selects one thread count, as b
 are reading threads: the libraries' own pools stay at `--threads` for every access, so `threads1`
 is one reading thread, not a single-threaded process; `--threads 1` measures that.
 
-`--threads` sets `RAYON_NUM_THREADS` and `GDAL_NUM_THREADS` (4 by default), `--latency-ms` the
+`--threads` sets `RAYON_NUM_THREADS` and `GDAL_NUM_THREADS` (4 by default; `OMP_NUM_THREADS` and
+`OPENBLAS_NUM_THREADS` default to 1, as NumPy's spinning BLAS threads slow a worker's first read), `--latency-ms` the
 simulated round-trip time, `--samples` the samples per tool, and `--quick` takes one. A read that
 takes longer than `--timeout` seconds (120) is reported as a timeout and not repeated. `run`
 refuses to start on battery power (`--allow-battery` to override) and writes each run to a new
