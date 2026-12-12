@@ -110,9 +110,10 @@ def single_blas_threads(env) -> dict:
         env: The environment (a mapping).
 
     Returns:
-        A dict of `env` with `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` set to 1 where unset.
+        A dict of `env` with `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` set to 1 where unset or
+        empty. Only OpenMP and OpenBLAS are pinned, not MKL or Accelerate.
     """
-    return {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", **env}
+    return {**env, **{k: env.get(k) or "1" for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")}}
 
 
 def terrain(np, size: int, bands: int, dtype: str):

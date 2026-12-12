@@ -4486,3 +4486,4 @@ def test_workers_run_with_one_blas_thread_unless_the_user_set_more():
     env = {"PATH": "/bin", "OPENBLAS_NUM_THREADS": "8"}
     assert single_blas_threads(env) == {"PATH": "/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "8"}
     assert env == {"PATH": "/bin", "OPENBLAS_NUM_THREADS": "8"}  # the caller's environment is left alone
+    assert single_blas_threads({"OMP_NUM_THREADS": ""})["OMP_NUM_THREADS"] == "1"  # empty counts as unset
