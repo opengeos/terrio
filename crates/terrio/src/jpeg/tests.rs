@@ -293,14 +293,80 @@ fn decodes_subsampled_and_restarted_streams() {
     assert_eq!((ours.width, ours.height, ours.components), (w, h, 1));
 }
 
+/// The wide refill reads the same bits as a byte-by-byte reader whatever its alignment: stuffed
+/// `0xFF 0x00` pairs at every offset of an eight-byte window, then the marker that ends the
+/// segment and the zero bits after it.
+#[test]
+fn wide_refill_reads_stuffed_streams_bit_for_bit() {
+    for seed in 0..96u64 {
+        let spacing = 1 + seed as usize % 11;
+        let raw: Vec<u8> =
+            noise(150 + seed as usize, seed).into_iter().enumerate().map(|(i, b)| if i % spacing == 0 { 0xff } else { b }).collect();
+        let mut data: Vec<u8> = raw.iter().flat_map(|&b| if b == 0xff { vec![0xff, 0x00] } else { vec![b] }).collect();
+        data.extend_from_slice(&[0xff, 0xd9]);
+        let expected_bits: Vec<u8> =
+            raw.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i & 1)).chain(std::iter::repeat_n(0, 128)).collect();
+        let widths = [1u32, 7, 3, 16, 5, 13, 8, 2, 11, 9, 24, 4];
+        let mut bits = Bits::new(&data, 0);
+        let mut at = 0usize;
+        for n in widths.iter().cycle() {
+            if at > raw.len() * 8 + 64 {
+                break;
+            }
+            let want = expected_bits[at..at + *n as usize].iter().fold(0u32, |v, &b| v << 1 | b as u32);
+            assert_eq!(bits.bits(*n), want, "seed {seed}, bit {at}");
+            at += *n as usize;
+        }
+        assert!(bits.marker, "seed {seed}");
+    }
+}
+
+/// Streams full of stuffed bytes (noise at quality 100) decode alike with the combined-lookup
+/// block decoder of the whole-image reader and the streaming reader's per-symbol one, with and
+/// without restart intervals, optimized Huffman tables (codes past the lookup) and subsampling.
+#[test]
+fn combined_lookup_decoder_matches_the_streaming_reader_on_noisy_streams() {
+    use jpeg_encoder::SamplingFactor as F;
+    let (w, h) = (61usize, 45usize);
+    let rgb = noise(w * h * 3, 7);
+    let (mut checked, mut stuffed) = (0, 0);
+    for (sampling, restart, optimized, quality) in
+        [(F::F_1_1, 0, false, 100), (F::F_1_1, 0, true, 100), (F::F_2_2, 5, false, 95), (F::F_2_1, 3, false, 60), (F::F_1_2, 0, false, 100)]
+    {
+        let mut bytes = Vec::new();
+        let mut enc = jpeg_encoder::Encoder::new(&mut bytes, quality);
+        enc.set_sampling_factor(sampling);
+        enc.set_optimized_huffman_tables(optimized);
+        if restart > 0 {
+            enc.set_restart_interval(restart);
+        }
+        enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+        stuffed += bytes.windows(2).filter(|p| *p == [0xff, 0x00]).count();
+        for color in [Color::Raw, Color::Rgb] {
+            let eager = decode(&bytes, color).unwrap();
+            let streaming = decode_streaming_bytes(&bytes, color).unwrap();
+            assert!(eager.data == streaming.data, "{sampling:?}, restart {restart}, optimized {optimized}");
+            checked += 1;
+        }
+        // Cut anywhere in the entropy-coded data, as libjpeg continues with zero bits: the two
+        // readers still agree, errors included.
+        for cut in (bytes.len() - 12..bytes.len()).chain((600..bytes.len()).step_by(37)) {
+            let (eager, streaming) = (decode(&bytes[..cut], Color::Raw), decode_streaming_bytes(&bytes[..cut], Color::Raw));
+            assert_eq!(eager.map(|i| i.data).ok(), streaming.map(|i| i.data).ok(), "{sampling:?}, restart {restart}, cut {cut}");
+        }
+    }
+    assert_eq!(checked, 10);
+    assert!(stuffed > 20, "{stuffed} stuffed bytes");
+}
+
 /// A table with more codes of one length than fit in that many bits is an error, not a panic.
 #[test]
 fn overfull_huffman_table_is_an_error() {
     let mut counts = [0u8; 16];
     counts[0] = 2;
-    assert!(Huffman::new(&counts, vec![0, 1]).is_ok());
+    assert!(Huffman::new(&counts, vec![0, 1], true).is_ok());
     counts[0] = 3;
-    assert!(Huffman::new(&counts, vec![0, 1, 2]).is_err());
+    assert!(Huffman::new(&counts, vec![0, 1, 2], true).is_err());
 }
 
 /// A scan naming a Huffman table beyond JPEG's four is an error, not a panic.

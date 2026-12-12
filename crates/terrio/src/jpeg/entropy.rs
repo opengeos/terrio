@@ -13,7 +13,8 @@
 //   libjpeg-turbo 3.2.1:
 //     src/jdphuff.c
 //     src/jdmarker.c (read_restart_marker, next_marker, jpeg_resync_to_restart)
-//     src/jdhuff.c (jpeg_fill_bit_buffer, process_restart: the insufficient-data flag)
+//     src/jdhuff.c (jpeg_fill_bit_buffer, process_restart: the insufficient-data flag;
+//       HUFF_DECODE: the lookahead table)
 
 //! Huffman entropy decoding: the tables, the bit readers over a slice and over a
 //! [`super::source::SourceHandle`], restart marker resynchronization (`jdmarker.c`), and the
@@ -31,13 +32,28 @@ pub(super) struct Huffman {
     pub(super) values: Vec<u8>,
     /// Lookup of codes up to 8 bits: (length, value), length 0 when longer.
     pub(super) fast: Vec<(u8, u8)>,
+    /// Lookup by the next [`COMBINED_BITS`] bits that decodes a whole symbol with its extra bits
+    /// when both fit (see [`Huffman::new`]); 0 when they do not.
+    pub(super) combined: Vec<u32>,
 }
 
+/// The bits [`Huffman::combined`] is indexed by.
+pub(super) const COMBINED_BITS: u32 = 10;
+
 impl Huffman {
-    pub(super) fn new(counts: &[u8; 16], values: Vec<u8>) -> Result<Self> {
+    /// Builds the table; `ac` says whether its symbols are AC run/size bytes (`RRRRSSSS`) or DC
+    /// sizes.
+    ///
+    /// An entry of [`Self::combined`] is `total_bits | (run + 1) << 8 | coefficient << 16`, with
+    /// the coefficient a sign-extended `i16`: `total_bits` is the code's length plus the `SSSS`
+    /// extra bits that follow it. The run field is 16 for a ZRL symbol (`0xF0`) and 0 for any
+    /// other symbol without extra bits (end of block, as a sequential scan reads them: the
+    /// progressive decoders do not use this table); DC entries leave it 0.
+    pub(super) fn new(counts: &[u8; 16], values: Vec<u8>, ac: bool) -> Result<Self> {
         let mut maxcode = [-1i32; 18];
         let mut valptr = [0i32; 17];
         let mut fast = vec![(0u8, 0u8); 256];
+        let mut combined = vec![0u32; 1 << COMBINED_BITS];
         let (mut code, mut k) = (0i32, 0usize);
         for len in 1..=16 {
             let n = counts[len - 1] as usize;
@@ -54,6 +70,10 @@ impl Huffman {
                         *e = (len as u8, *values.get(k).ok_or("Huffman table too short")?);
                     }
                 }
+                if len as u32 <= COMBINED_BITS {
+                    let symbol = *values.get(k).ok_or("Huffman table too short")?;
+                    fill_combined(&mut combined, ac, code as usize, len as u32, symbol);
+                }
                 code += 1;
                 k += 1;
             }
@@ -69,7 +89,26 @@ impl Huffman {
         if k > values.len() {
             return Err("Huffman table too short".into());
         }
-        Ok(Self { maxcode, valptr, values, fast })
+        Ok(Self { maxcode, valptr, values, fast, combined })
+    }
+}
+
+/// Fills the [`Huffman::combined`] entries of the code `code` (`len` bits long) for `symbol`.
+fn fill_combined(combined: &mut [u32], ac: bool, code: usize, len: u32, symbol: u8) {
+    let free = COMBINED_BITS - len;
+    let base = code << free;
+    let (run, size) = if ac { ((symbol >> 4) as u32, (symbol & 15) as u32) } else { (0, symbol as u32) };
+    if size == 0 {
+        let entry = len | if ac && run == 15 { 16 << 8 } else { 0 };
+        combined[base..base + (1 << free)].fill(entry);
+    } else if size <= free && (ac || size <= 11) {
+        let span = 1usize << (free - size);
+        for extra in 0..1usize << size {
+            let value = if extra < 1 << (size - 1) { extra as i32 - (1 << size) + 1 } else { extra as i32 };
+            let entry = (len + size) | (run + 1) << 8 | (value as i16 as u16 as u32) << 16;
+            let at = base + extra * span;
+            combined[at..at + span].fill(entry);
+        }
     }
 }
 
@@ -96,7 +135,30 @@ impl<'a> Bits<'a> {
         Self { data, pos, acc: 0, count: 0, marker: false, pad: 0, insufficient: false, next_restart: 0 }
     }
 
+    /// Tops the buffer up to at least 57 bits. Eight bytes without a `0xFF` are read at once;
+    /// near a stuffed byte or a marker the bytes are read one by one.
+    #[inline]
     pub(super) fn fill(&mut self) {
+        if self.count <= 56
+            && !self.marker
+            && let Some(&chunk) = self.data.get(self.pos..).and_then(|rest| rest.first_chunk::<8>())
+        {
+            let word = u64::from_be_bytes(chunk);
+            // The word has a 0xFF byte when `!word` has a zero byte.
+            if (!word).wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080 == 0 {
+                let bytes = (64 - self.count) / 8;
+                let shift = 64 - 8 * bytes;
+                self.acc |= ((word >> shift) << shift) >> self.count;
+                self.count += 8 * bytes;
+                self.pos += bytes as usize;
+                return;
+            }
+        }
+        self.fill_bytewise();
+    }
+
+    #[inline(never)]
+    fn fill_bytewise(&mut self) {
         while self.count <= 56 {
             let mut byte = 0u8;
             if !self.marker {
@@ -163,6 +225,100 @@ impl<'a> Bits<'a> {
             }
         }
         Err("invalid Huffman code".into())
+    }
+
+    /// Decodes one sequential Huffman block into `block` (zeroed by the caller), adding the DC
+    /// difference to `pred`. Codes and extra bits that fit [`COMBINED_BITS`] together come from
+    /// one table lookup. The bit buffer lives in locals between table lookups: the reader's fields
+    /// are written back before a refill or a bit-by-bit decode and at the end, where `insufficient`
+    /// is set as [`Self::skip`] would (the buffer only runs out of real bits in the block's last
+    /// symbols, and the bits consumed past a marker stay consumed).
+    pub(super) fn decode_block(&mut self, dct: &Huffman, act: &Huffman, pred: &mut i32, block: &mut [i32; 64]) -> Result<()> {
+        let (mut acc, mut count) = (self.acc, self.count);
+        // At least 32 bits are buffered before each symbol: a code and its extra bits are at
+        // most 16 + 15.
+        macro_rules! refill {
+            () => {
+                if count < 32 {
+                    self.acc = acc;
+                    self.count = count;
+                    self.fill();
+                    acc = self.acc;
+                    count = self.count;
+                }
+            };
+        }
+        refill!();
+        let entry = dct.combined[(acc >> (64 - COMBINED_BITS)) as usize];
+        let diff = if entry != 0 {
+            let n = entry & 0xff;
+            acc <<= n;
+            count -= n;
+            (entry as i32) >> 16
+        } else {
+            self.acc = acc;
+            self.count = count;
+            let s = self.decode(dct)?;
+            if s > 11 {
+                return Err("invalid JPEG DC coefficient".into());
+            }
+            let diff = self.receive_extend(s);
+            (acc, count) = (self.acc, self.count);
+            diff
+        };
+        *pred = pred.wrapping_add(diff);
+        block[0] = *pred;
+        let mut k = 1;
+        while k < 64 {
+            refill!();
+            let entry = act.combined[(acc >> (64 - COMBINED_BITS)) as usize];
+            if entry != 0 {
+                let n = entry & 0xff;
+                acc <<= n;
+                count -= n;
+                let value = (entry as i32) >> 16;
+                let advance = ((entry >> 8) & 0xff) as usize;
+                if value != 0 {
+                    k += advance - 1;
+                    if k > 63 {
+                        return Err("invalid JPEG coefficient".into());
+                    }
+                    block[ZIGZAG[k] & 63] = value;
+                    k += 1;
+                } else if advance == 0 {
+                    break;
+                } else {
+                    k += 16;
+                }
+                continue;
+            }
+            self.acc = acc;
+            self.count = count;
+            let rs = self.decode(act)?;
+            let (r, s) = ((rs >> 4) as usize, rs & 15);
+            if s == 0 {
+                (acc, count) = (self.acc, self.count);
+                if r != 15 {
+                    break;
+                }
+                k += 16;
+                continue;
+            }
+            k += r;
+            if k > 63 {
+                return Err("invalid JPEG coefficient".into());
+            }
+            block[ZIGZAG[k] & 63] = self.receive_extend(s);
+            (acc, count) = (self.acc, self.count);
+            k += 1;
+        }
+        self.acc = acc;
+        self.count = count;
+        if count < self.pad {
+            self.pad = count;
+            self.insufficient = true;
+        }
+        Ok(())
     }
 
     /// A coefficient of `s` bits, sign-extended (F.2.2.1).
