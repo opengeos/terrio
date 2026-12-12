@@ -2518,10 +2518,12 @@ impl crate::cog::WindowSource for ZarrSource {
     fn row_alignment(&mut self) -> Option<usize> {
         let l = &self.levels[0];
         let p = &l.array.pipeline;
+        // A chunk shape short of the array's rank has none, and is refused when read.
         let h = match &p.shard {
-            Some(shard) if p.codecs.is_empty() => shard.chunks[l.yd],
-            _ => l.array.chunks[l.yd],
-        };
+            Some(shard) if p.codecs.is_empty() => shard.chunks.get(l.yd),
+            _ => l.array.chunks.get(l.yd),
+        }
+        .copied()?;
         let rows = l.array.shape[l.yd];
         (h > 0 && (!l.south_up || rows.is_multiple_of(h))).then_some(h)
     }
@@ -4733,6 +4735,19 @@ mod tests {
         a.write(out.to_str().unwrap(), &Default::default()).unwrap();
         let copy = crate::open_raster(out.to_str().unwrap()).unwrap();
         assert!(!copy.raster.metadata.iter().any(|(k, _)| k.starts_with("SUBDATASET_")), "{:?}", copy.raster.metadata);
+
+        // An array whose chunk shape lacks dimensions is refused when read, not by a panic.
+        let ranks = dir.path().join("ranks.zarr");
+        std::fs::create_dir_all(&ranks).unwrap();
+        std::fs::write(
+            ranks.join(".zarray"),
+            r#"{"zarr_format": 2, "shape": [2, 2], "chunks": [], "dtype": "<u2", "compressor": null, "fill_value": 0, "order": "C", "filters": null}"#,
+        )
+        .unwrap();
+        let mut r = crate::open_raster_by_window(ranks.to_str().unwrap()).unwrap();
+        assert_eq!(r.row_alignment(), None);
+        let error = r.write(dir.path().join("ranks.tif").to_str().unwrap(), &Default::default()).unwrap_err();
+        assert!(error.to_string().contains("differ in rank"), "{error}");
     }
 
     /// A read keeps the chunks it covers in part while its elements take at most a quarter of the

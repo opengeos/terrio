@@ -172,9 +172,15 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
     let header = src.header();
     super::sample::check_raster(&header)?;
     super::sample::check_band(&header, options.band)?;
-    let size = src.band_data_type(options.band).size_bytes();
-    let strip = contour_strip_rows(src.width(), size, src.block_size().map(|b| b.1));
+    let strip = lazy_strip_rows(src, options.band);
     contour_in_strips(src, &header, options, strip)
+}
+
+/// The rows of each strip [`contour_lazy`] reads of `band` of `src`, aligned to the rows of the
+/// blocks its reads decode (a Zarr store's chunks, a VRT's sources' blocks).
+fn lazy_strip_rows(src: &mut crate::LazyRaster, band: usize) -> usize {
+    let size = src.band_data_type(band).size_bytes();
+    contour_strip_rows(src.width(), size, src.row_alignment())
 }
 
 /// The rows of each strip [`contour_lazy`] reads from a raster `width` pixels wide, of values of
@@ -1160,6 +1166,27 @@ mod tests {
             }
             assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
         }
+    }
+
+    /// Strips of a Zarr store follow its rows of chunks (it has no blocks), so that each chunk is
+    /// decoded once: 8 MiB strips of a store 1 MiB wide in 64-row chunks would decode each eight
+    /// times.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn strips_of_a_zarr_store_follow_its_rows_of_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.zarr");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [256, 1048576], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 1048576]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes"}], "dimension_names": ["y", "x"]}"#,
+        )
+        .unwrap();
+        let mut src = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        assert_eq!(lazy_strip_rows(&mut src, 1), 64);
     }
 
     #[test]
