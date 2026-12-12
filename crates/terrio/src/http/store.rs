@@ -820,8 +820,9 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
     match failed.first() {
         None => Ok(true),
         Some((key, error)) => Err(Error::Http(format!(
-            "DeleteObjects: at least {} key(s) not deleted, the first s3://{bucket}/{key}: {}",
+            "DeleteObjects: at least {} key(s) not deleted, the first {}: {}",
             failed.len(),
+            crate::vsi::redact_diagnostic_location(&format!("s3://{bucket}/{key}")),
             error.trim_end_matches(": ")
         ))),
     }
@@ -869,7 +870,8 @@ pub(crate) fn s3_copy(from: &S3Object, to: &S3Object, size: u64) -> Result<()> {
     // S3 may answer 200 with an error in the body.
     let text = String::from_utf8_lossy(&reply.body);
     if reply.status == 200 && text.contains("<Error>") {
-        return Err(Error::Http(format!("copy to s3://{}/{}: {}", to.bucket, to.key, text.trim())));
+        let to = crate::vsi::redact_diagnostic_location(&format!("s3://{}/{}", to.bucket, to.key)).into_owned();
+        return Err(Error::Http(format!("copy to {to}: {}", text.trim())));
     }
     Ok(())
 }
@@ -1162,6 +1164,38 @@ mod tests {
         let object = S3Object { bucket: "b".into(), key: "k".into() };
         let err = s3_copy(&object, &object, MAX_SINGLE_UPLOAD + 1).unwrap_err();
         assert!(err.to_string().contains("5 GiB"), "{err}");
+    }
+
+    /// Catches the copy and the batched deletion of an object whose key holds a `?` naming it
+    /// (`s3://bucket/key`) with what follows the `?`, when the service refuses them.
+    #[test]
+    fn copy_and_delete_errors_name_a_key_without_what_follows_its_query() {
+        let key = "dem.tif?X-Amz-Signature=FAKE";
+        let error = |body: &str| body.as_bytes().to_vec();
+        let (base, _) = crate::http::test_routes(vec![
+            ("/bucket/dem.tif%3FX-Amz-Signature%3DFAKE".into(), 200, Vec::new(), error("<Error><Code>InternalError</Code></Error>")),
+            (
+                "/bucket/".into(),
+                200,
+                Vec::new(),
+                error(&format!(
+                    "<DeleteResult><Error><Key>{key}</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
+                )),
+            ),
+        ]);
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", base.trim_start_matches("http://")),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_NO_SIGN_REQUEST", "YES"),
+        ]));
+        let object = |key: &str| S3Object { bucket: "bucket".into(), key: key.into() };
+        let copied = s3_copy(&object("src.tif"), &object(key), 4).unwrap_err().to_string();
+        let deleted = delete_objects("bucket", &[&[key.to_string()]]).unwrap_err().to_string();
+        crate::config::pop_scope();
+        assert!(copied.contains("copy to s3://bucket/dem.tif?<redacted>: ") && !copied.contains("FAKE"), "{copied}");
+        assert!(deleted.contains("the first s3://bucket/dem.tif?<redacted>: ") && !deleted.contains("FAKE"), "{deleted}");
     }
 
     #[test]

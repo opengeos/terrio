@@ -261,6 +261,11 @@ such as "unexpected token" remain intact when no credential parameter is present
 The same policy applies to schemeless `#` fragments. Bare schemeless suffixes
 without a `name=value` credential parameter remain literal filenames or keys;
 queries and fragments of locations with a URL scheme are always redacted.
+An object whose key holds a `?` or `#` (terrio reads `s3://bucket/dem.tif?X-Amz-Signature=...`
+as such a key) is requested with them percent-encoded (`%3F`, `%23`).
+`cargo test -p terrio --lib without_what_follows` checks that the HTTP layer's messages name its
+request URL without what follows them, and that the errors of its copy and batched deletion, and a
+copy report's entries, name it as the rest of terrio does (`s3://bucket/dem.tif?<redacted>`).
 A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.open`,
 `terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
 errors name the file without its query; the whole exception chain is checked. The native
