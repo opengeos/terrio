@@ -1279,8 +1279,13 @@ fn read_area(r: &mut impl std::io::Read) -> Result<Option<Area>> {
             Err(e) => return Err(e.into()),
         }
     }
-    let mut record = vec![0u8; u32::from_le_bytes(b4) as usize];
-    r.read_exact(&mut record)?;
+    // Read through `take`, so that a corrupt length costs the bytes there are, not its size.
+    let len = u64::from(u32::from_le_bytes(b4));
+    let mut record = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut *r, len), &mut record)?;
+    if record.len() as u64 != len {
+        return Err(Error::InvalidData("OSM PBF: spilled area cut short".into()));
+    }
     let id = record.first_chunk::<8>().map(|b| i64::from_le_bytes(*b));
     let way = id.and_then(|_| decode_member(&record, 8));
     let (Some(id), Some(way)) = (id, way) else { return Err(Error::InvalidData("OSM PBF: spilled area cut short".into())) };
@@ -1387,6 +1392,24 @@ pub(crate) fn read_sorted_pbf(
     wanted: [bool; 5],
     emit: &mut dyn FnMut(usize, Vec<Feature>) -> Result<()>,
 ) -> Result<bool> {
+    read_sorted_pbf_until(input, wanted, &std::sync::atomic::AtomicBool::new(false), emit)
+}
+
+/// The message of the error [`read_sorted_pbf_until`] gives when it is cancelled.
+pub(crate) const CANCELLED: &str = "OSM PBF: the read was cancelled";
+
+/// [`read_sorted_pbf`], which stops with a [`CANCELLED`] error, at its next block, chunk of
+/// relations or chunk of areas, once `cancel` is set: the node store and the spill are freed then,
+/// not when the whole file has been read.
+pub(crate) fn read_sorted_pbf_until(
+    input: &mut dyn PbfInput,
+    wanted: [bool; 5],
+    cancel: &std::sync::atomic::AtomicBool,
+    emit: &mut dyn FnMut(usize, Vec<Feature>) -> Result<()>,
+) -> Result<bool> {
+    let cancelled = || {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { Err(Error::InvalidData(CANCELLED.into())) } else { Ok(()) }
+    };
     let (spans, sorted) = blob_spans(input)?;
     if !sorted {
         return Ok(false);
@@ -1445,6 +1468,7 @@ pub(crate) fn read_sorted_pbf(
     let end = if need_relations { last } else { spans.len() };
     let mut i = 0;
     while i < end {
+        cancelled()?;
         let n = batch.min(end - i);
         let bytes = read_spans(input, &spans[i..i + n])?;
         let base = spans[i].start;
@@ -1522,6 +1546,7 @@ pub(crate) fn read_sorted_pbf(
     let node = |id: i64| nodes.get(id);
     let mut used_as_outer = std::collections::HashSet::new();
     for rels in relation_chunks(&relations, &wanted, &member_ways) {
+        cancelled()?;
         let mut out: Vec<Vec<Feature>> = vec![Vec::new(); 5];
         used_as_outer.extend(relation_features(rels, &wanted, &member, &node, &schemas, &mut |l, f| out[l].push(f)));
         for (l, features) in out.into_iter().enumerate() {
@@ -1539,6 +1564,7 @@ pub(crate) fn read_sorted_pbf(
     spilled.seek(std::io::SeekFrom::Start(0))?;
     let mut r = std::io::BufReader::with_capacity(1 << 20, spilled);
     loop {
+        cancelled()?;
         let mut chunk = Vec::new();
         while chunk.len() < 16384
             && let Some(area) = read_area(&mut r)?
@@ -2312,6 +2338,57 @@ mod tests {
         assert!(input.read <= bytes.len() + 3 * 20, "{} bytes read of {}", input.read, bytes.len());
     }
 
+    /// A read cancelled stops at its next block: it reads a part of the file, then reports it.
+    #[test]
+    fn cancelled_reads_stop_at_the_next_block() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Cancelling<'a> {
+            inner: std::io::Cursor<&'a [u8]>,
+            cancel: &'a AtomicBool,
+            after: u64,
+            read: u64,
+        }
+        impl std::io::Read for Cancelling<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(out)?;
+                self.read += n as u64;
+                if self.read > self.after {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl std::io::Seek for Cancelling<'_> {
+            fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(position)
+            }
+        }
+        let (nodes, ways, relations) = objects_of_every_layer();
+        let mut blocks = vec![vec![nodes]];
+        for k in 0..200i64 {
+            let node = Msg::default().int(1, zz(100 + k)).int(8, zz(k)).int(9, zz(k)).0;
+            blocks.push(vec![Msg::default().bytes(1, &node)]);
+        }
+        blocks.push(vec![ways]);
+        blocks.push(vec![relations]);
+        let bytes = pbf(&blocks);
+        let wanted = [false, false, false, true, false];
+        let all = std::sync::atomic::AtomicBool::new(false);
+        let mut features = 0;
+        let mut whole = Cancelling { inner: std::io::Cursor::new(&bytes), cancel: &all, after: u64::MAX, read: 0 };
+        read_sorted_pbf_until(&mut whole, wanted, &all, &mut |_, f| {
+            features += f.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(features, 1);
+        let cancel = AtomicBool::new(false);
+        let mut input = Cancelling { inner: std::io::Cursor::new(&bytes), cancel: &cancel, after: bytes.len() as u64 / 20, read: 0 };
+        let e = read_sorted_pbf_until(&mut input, wanted, &cancel, &mut |_, _| panic!("nothing is emitted")).unwrap_err();
+        assert!(matches!(&e, Error::InvalidData(m) if m == CANCELLED), "{e}");
+        assert!(input.read < bytes.len() as u64 / 2, "{} bytes read of {}", input.read, bytes.len());
+    }
+
     /// A read of the `points` layer does not decode ways (nor relations): a malformed way, which
     /// the `lines` layer reports, does not stop it.
     #[test]
@@ -2386,6 +2463,9 @@ mod tests {
         for cut in [3, 6, 12, area.len() - 1] {
             assert!(read_area(&mut std::io::Cursor::new(&area[..cut])).is_err(), "cut at {cut}");
         }
+        // A corrupt length asks for no allocation of its size.
+        let huge = [u32::MAX.to_le_bytes().as_slice(), &7i64.to_le_bytes()].concat();
+        assert!(read_area(&mut std::io::Cursor::new(huge)).is_err());
     }
 
     #[test]

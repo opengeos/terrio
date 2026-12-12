@@ -604,7 +604,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         }
     }
     #[cfg(all(feature = "osm", not(target_family = "wasm")))]
-    if local && let Some(reader) = open_osm_relations(path, options)? {
+    if local && let Some(reader) = open_osm_relations(path, options, batch)? {
         return Ok(vec![reader]);
     }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
@@ -676,8 +676,21 @@ struct OsmSource {
     path: String,
     layer: usize,
     state: OsmState,
+    /// The most features a batch holds.
     batch: usize,
+    /// The features of the last chunk received, not yet handed out.
+    pending: std::vec::IntoIter<Feature>,
+    /// Whether a feature was handed out (a file found unsorted after that is an error).
     sent: bool,
+    /// Set when the source is dropped: the thread stops reading at its next block.
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(feature = "osm", not(target_family = "wasm")))]
+impl Drop for OsmSource {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(all(feature = "osm", not(target_family = "wasm")))]
@@ -685,15 +698,21 @@ impl FeatureSource for OsmSource {
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         use crate::drivers::vector::osm;
         loop {
+            let batch: Vec<Feature> = self.pending.by_ref().take(self.batch).collect();
+            if !batch.is_empty() {
+                self.sent = true;
+                return Ok(Some(batch));
+            }
             match &mut self.state {
                 OsmState::Idle => {
                     // Bounded: the thread reads on while one chunk is converted, not further.
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     let (path, mut wanted) = (self.path.clone(), [false; 5]);
                     wanted[self.layer] = true;
+                    let cancel = self.cancel.clone();
                     std::thread::spawn(move || {
                         let read = File::open(&path).map_err(Error::from).and_then(|mut file| {
-                            osm::read_sorted_pbf(&mut file, wanted, &mut |_, features| {
+                            osm::read_sorted_pbf_until(&mut file, wanted, &cancel, &mut |_, features| {
                                 // The reader is gone: the stream was dropped.
                                 tx.send(OsmMessage::Features(features)).map_err(|_| Error::InvalidData("the stream was closed".into()))
                             })
@@ -703,10 +722,7 @@ impl FeatureSource for OsmSource {
                     self.state = OsmState::Running(rx);
                 }
                 OsmState::Running(rx) => match rx.recv() {
-                    Ok(OsmMessage::Features(features)) => {
-                        self.sent = true;
-                        return Ok(Some(features));
-                    }
+                    Ok(OsmMessage::Features(features)) => self.pending = features.into_iter(),
                     Ok(OsmMessage::End(Ok(true))) => self.state = OsmState::Done,
                     // A file not sorted as its header says, found before its first relation is
                     // built, is read whole.
@@ -744,12 +760,14 @@ impl OsmSource {
 /// then id, when it is built from relations; `None` for other files and layers, which are read
 /// whole (the layers of nodes and ways emit features before the file is known to be sorted).
 #[cfg(all(feature = "osm", not(target_family = "wasm")))]
-fn open_osm_relations(path: &str, options: &VectorOpenOptions) -> Result<Option<FeatureReader>> {
+fn open_osm_relations(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Option<FeatureReader>> {
     use crate::drivers::vector::osm;
-    if !path.to_ascii_lowercase().ends_with(".osm.pbf")
-        || options.layers.len() != 1
-        || !File::open(path).is_ok_and(|mut f| osm::is_sorted_pbf(&mut f))
-    {
+    if !path.to_ascii_lowercase().ends_with(".osm.pbf") || options.layers.len() != 1 {
+        return Ok(None);
+    }
+    // As `open_vector` judges the file, before it is read.
+    crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
+    if !File::open(path).is_ok_and(|mut f| osm::is_sorted_pbf(&mut f)) {
         return Ok(None);
     }
     let schemas = osm::layer_schemas();
@@ -759,8 +777,15 @@ fn open_osm_relations(path: &str, options: &VectorOpenOptions) -> Result<Option<
     if layer < 2 {
         return Ok(None);
     }
-    crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
-    let source = OsmSource { path: path.to_string(), layer, state: OsmState::Idle, batch: DEFAULT_CHUNK, sent: false };
+    let source = OsmSource {
+        path: path.to_string(),
+        layer,
+        state: OsmState::Idle,
+        batch,
+        pending: Vec::new().into_iter(),
+        sent: false,
+        cancel: std::sync::Arc::default(),
+    };
     let schema = crate::dataset::fix_layer(schemas[layer].clone(), path, VectorDriver::OSM);
     Ok(Some(FeatureReader::new(schema, Box::new(source)).with_range(options)))
 }
