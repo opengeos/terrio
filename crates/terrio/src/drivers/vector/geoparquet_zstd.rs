@@ -98,8 +98,8 @@ impl<R: ChunkReader + 'static> RowGroups for ZstdRowGroups<R> {
     }
 }
 
-/// The page readers of a column's chunks. Metadata is read without its page index, so pages are
-/// found from their headers.
+/// The page readers of a column's chunks. Metadata read without its page index leaves the pages to
+/// be found from their headers.
 struct Chunks<R> {
     input: Arc<R>,
     meta: Arc<ParquetMetaData>,
@@ -112,12 +112,15 @@ impl<R: ChunkReader + 'static> Chunks<R> {
         let rg = self.meta.row_group(group);
         let chunk = rg.column(self.column);
         let rows = rg.num_rows() as usize;
+        // With the offset index, a page is found without reading the headers before it, so a
+        // remote read that fetched only the pages it needs does not request the others' headers.
+        let locations = || self.meta.page_index_for_row_group(group).offset_index(self.column).map(|o| o.page_locations().clone());
         if !matches!(chunk.compression(), Compression::ZSTD(_)) {
-            return Ok(Box::new(SerializedPageReader::new(self.input.clone(), chunk, rows, None)?));
+            return Ok(Box::new(SerializedPageReader::new(self.input.clone(), chunk, rows, locations())?));
         }
         let raw: ColumnChunkMetaData = chunk.clone().into_builder().set_compression(Compression::UNCOMPRESSED).build()?;
         let limit = usize::try_from(chunk.uncompressed_size()).map_err(|e| ParquetError::External(Box::new(e)))?;
-        Ok(Box::new(ZstdPages { pages: SerializedPageReader::new(self.input.clone(), &raw, rows, None)?, limit }))
+        Ok(Box::new(ZstdPages { pages: SerializedPageReader::new(self.input.clone(), &raw, rows, locations())?, limit }))
     }
 }
 

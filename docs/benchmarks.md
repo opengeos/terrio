@@ -1359,13 +1359,17 @@ under 256 MiB GDAL is killed on both.
 
 `geoparquet-large`'s reads return about as many rows as GeoParquet's: 3,941 polygons in a bbox,
 64,694 in 16, and 3,996 rows for `where`, which reads every row group of the 1.9 GB file. Uncapped,
-terrio peaks at 150–303 MB locally and 197–689 MB over HTTP (689 at `threads8`), GDAL at 432–6,203
-MB and 547–6,288 MB (`where` the highest). Under a 256 MiB cap GDAL is killed in every case. terrio
-completes every local case (150–304 MB under the cap) and, over HTTP, `bbox` and `where` (199–273
-MB); it is killed over HTTP on the 16 bboxes through one handle or threads, which read 426–468 MiB
-over HTTP against 316 MiB locally. terrio's 16 bboxes return one polygon more than GDAL's: its
-covering bbox (float32, rounded outward) meets the box, its geometry does not, and GDAL tests the
-geometry.
+terrio peaks at 151–242 MB locally and 186–423 MB over HTTP (423 at `threads8`), GDAL at 438–6,146
+MB and 526–6,281 MB (`where` the highest). Under a 256 MiB cap GDAL is killed in every case. terrio
+completes every local case (152–243 MB under the cap) and, over HTTP, `bbox`, `where`, the 16
+bboxes through one handle and `threads1` (188–316 MB); it is killed over HTTP on `threads2`,
+`threads4` and `threads8` (329–423 MB uncapped, against the local reads' 227–243). A bbox read fetches the data pages
+that hold its rows, as the local read reads them, not whole column chunks: the 16 bboxes read 262 MB
+over HTTP (207 requests) and 304 MB locally, whereas whole chunks read 490 MB (258 requests) over
+HTTP, where the build before was killed on all of them (344–694 MB uncapped); the decoded row
+groups' memory goes back to the system after each row group and window. terrio's 16 bboxes return
+one polygon more than GDAL's: its covering bbox (float32, rounded outward) meets the box, its
+geometry does not, and GDAL tests the geometry.
 
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install

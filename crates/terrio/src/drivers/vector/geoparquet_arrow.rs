@@ -15,6 +15,7 @@ use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchReader}
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, RowSelection};
+use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::reader::ChunkReader;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -29,7 +30,8 @@ pub struct GeoParquetReadOptions {
     /// Only the rows whose bounding box intersects `(min_x, min_y, max_x, max_y)`, in the file's
     /// CRS: whole row groups are skipped by covering or native geometry statistics, and rows by covering
     /// values (or by their geometries' bounding boxes without one). With a covering column, the
-    /// other columns are fetched only for the row groups with rows in the rectangle. An inverted
+    /// other columns are fetched only for the row groups with rows in the rectangle, and, from a
+    /// file with an offset index, only the pages of the rows. An inverted
     /// rectangle (its corners swapped) is taken by its corners' extent.
     pub bbox: Option<(f64, f64, f64, f64)>,
     /// The most rows in a batch.
@@ -104,6 +106,10 @@ pub(crate) struct GroupWindows {
     decode: DecodeGroup,
     /// The byte ranges of the column chunks read in each row group of the file.
     ranges: Vec<Vec<(u64, u64)>>,
+    /// The file's metadata, whose offset index (when it has one) locates the pages of those
+    /// column chunks, and the leaf columns of the chunks, in the order of `ranges`.
+    meta: Option<Arc<parquet::file::metadata::ParquetMetaData>>,
+    leaves: Vec<usize>,
     /// The bytes the columns read take decoded (uncompressed), in each row group of the file.
     decoded: Vec<u64>,
     prefetch: Option<Prefetcher>,
@@ -140,7 +146,7 @@ impl GroupWindows {
     pub(crate) fn new(
         groups: impl IntoIterator<Item = (usize, Option<RowSelection>)>,
         decode: DecodeGroup,
-        meta: &parquet::file::metadata::ParquetMetaData,
+        meta: &Arc<parquet::file::metadata::ParquetMetaData>,
         mask: &ProjectionMask,
         prefetch: Option<Prefetcher>,
     ) -> Self {
@@ -149,6 +155,8 @@ impl GroupWindows {
             ready: VecDeque::new(),
             decode,
             ranges: Vec::new(),
+            meta: None,
+            leaves: Vec::new(),
             decoded: Vec::new(),
             prefetch,
             announced: 0,
@@ -166,13 +174,15 @@ impl GroupWindows {
     /// Takes the row groups to read the columns of `mask` from now on, as their decoder does:
     /// the ranges announced and the decoded bytes of a window. `false`, changing nothing, when
     /// batches decoded with the earlier columns are held.
-    pub(crate) fn set_mask(&mut self, meta: &parquet::file::metadata::ParquetMetaData, mask: &ProjectionMask) -> bool {
+    pub(crate) fn set_mask(&mut self, meta: &Arc<parquet::file::metadata::ParquetMetaData>, mask: &ProjectionMask) -> bool {
         if !self.ready.is_empty() {
             return false;
         }
         let read =
             |rg: &parquet::file::metadata::RowGroupMetaData| (0..rg.num_columns()).filter(|&i| mask.leaf_included(i)).collect::<Vec<_>>();
         self.ranges = meta.row_groups().iter().map(|rg| read(rg).into_iter().map(|i| rg.column(i).byte_range()).collect()).collect();
+        self.leaves = (0..meta.row_groups().first().map_or(0, |rg| rg.num_columns())).filter(|&i| mask.leaf_included(i)).collect();
+        self.meta = Some(meta.clone());
         self.decoded = meta
             .row_groups()
             .iter()
@@ -297,6 +307,41 @@ impl GroupWindows {
         prefetch(ranges)
     }
 
+    /// The byte ranges read in row group `g` when only the rows of `rows` are (all by default): the
+    /// pages of the column chunks that hold them, with a dictionary page, when the file has an
+    /// offset index; whole column chunks otherwise.
+    fn read_ranges(&self, g: usize, rows: Option<&RowSelection>) -> Vec<(u64, u64)> {
+        let (Some(rows), Some(meta)) = (rows, &self.meta) else { return self.ranges[g].clone() };
+        let index = meta.page_index_for_row_group(g);
+        let mut out = Vec::with_capacity(self.ranges[g].len());
+        for (k, &(start, len)) in self.ranges[g].iter().enumerate() {
+            let end = start.saturating_add(len);
+            let pages = self.leaves.get(k).and_then(|&leaf| index.offset_index(leaf)).map_or(&[][..], |o| o.page_locations().as_slice());
+            // An index that does not lie in its chunk is not trusted: the whole chunk is announced.
+            let within = |p: &PageLocation| match (u64::try_from(p.offset), u64::try_from(p.compressed_page_size)) {
+                (Ok(offset), Ok(size)) => size > 0 && offset >= start && offset.saturating_add(size) <= end,
+                _ => false,
+            };
+            if pages.is_empty() || !pages.iter().all(within) {
+                out.push((start, len));
+                continue;
+            }
+            // The pages of the rows and the dictionary page before them, those next to each other
+            // as one range.
+            let first = pages[0].offset as u64;
+            let dictionary = (first > start).then_some(first - start).map(|n| start..start + n);
+            let mut merged: Vec<std::ops::Range<u64>> = Vec::new();
+            for r in dictionary.into_iter().chain(rows.scan_ranges(pages)) {
+                match merged.last_mut() {
+                    Some(last) if last.end == r.start => last.end = r.end,
+                    _ => merged.push(r),
+                }
+            }
+            out.extend(merged.into_iter().map(|r| (r.start, r.end - r.start)));
+        }
+        out
+    }
+
     /// The byte ranges of the column chunks read in the row groups left.
     pub(crate) fn ranges_left(&self) -> Vec<(u64, u64)> {
         self.groups.iter().flat_map(|(g, _)| self.ranges[*g].iter().copied()).collect()
@@ -329,14 +374,19 @@ impl GroupWindows {
                 continue;
             }
             // Footer lengths, saturated: a corrupt footer's cannot overflow.
-            let bytes = |g: usize| self.ranges[g].iter().fold(0u64, |t, r| t.saturating_add(r.1));
+            // The pages of a row group's selected rows, not its whole column chunks, when the file
+            // has an offset index.
+            let bytes = |i: usize| {
+                let (g, rows) = &self.groups[i];
+                self.read_ranges(*g, rows.as_ref()).iter().fold(0u64, |t, r| t.saturating_add(r.1))
+            };
             let budget = self.prefetch.as_ref().map_or(u64::MAX, |p| p.1);
             // within the bytes the prefetcher takes at once and the decoded bytes a window holds
             // (sums checked: a row group whose sum overflows goes to the next window).
             let (mut n, mut total, mut decoded) = (0, 0u64, 0u64);
             while n < self.window.min(chosen) {
                 let g = self.groups[n].0;
-                let (t, d) = (total.checked_add(bytes(g)), decoded.checked_add(self.decoded[g]));
+                let (t, d) = (total.checked_add(bytes(n)), decoded.checked_add(self.decoded[g]));
                 if n > 0 && !(t.is_some_and(|t| t <= budget) && d.is_some_and(|d| d <= DECODED_WINDOW_BYTES)) {
                     break;
                 }
@@ -351,12 +401,12 @@ impl GroupWindows {
                     false => self.ahead.saturating_mul(2).clamp(total, budget.max(total)),
                 };
                 let (mut end, mut size) = (0, 0u64);
-                while end < chosen && (end < n || size.saturating_add(bytes(self.groups[end].0)) <= limit) {
-                    size = size.saturating_add(bytes(self.groups[end].0));
+                while end < chosen && (end < n || size.saturating_add(bytes(end)) <= limit) {
+                    size = size.saturating_add(bytes(end));
                     end += 1;
                 }
                 let ranges = |upto: usize| -> Vec<(u64, u64)> {
-                    self.groups.range(..upto).flat_map(|(g, _)| self.ranges[*g].iter().copied()).collect()
+                    self.groups.range(..upto).flat_map(|(g, rows)| self.read_ranges(*g, rows.as_ref())).collect()
                 };
                 // A failed read-ahead fails only the reads of its row groups: the window is
                 // announced alone again, and so are the windows after it.
@@ -364,8 +414,9 @@ impl GroupWindows {
                     if end == n {
                         return Err(e);
                     }
-                    (end, size, self.no_read_ahead) = (n, total, true);
+                    (end, size) = (n, total);
                     self.prefetch(&mut ranges(n))?;
+                    self.no_read_ahead = true;
                 }
                 (self.announced, self.ahead) = (end, size);
             }
@@ -377,10 +428,14 @@ impl GroupWindows {
             let (decode, context) = (&self.decode, &self.context);
             for batches in crate::par::map_range_coarse(n, |i| {
                 let _scope = context.enter()?;
-                decode(window[i].0, window[i].1.clone())
+                let batches = decode(window[i].0, window[i].1.clone());
+                // The pages and arrays of this row group, freed in the arena of this thread.
+                crate::ops::zonal::release_freed_memory();
+                batches
             }) {
                 self.ready.extend(batches?);
             }
+            crate::ops::zonal::release_freed_memory();
         }
         Ok(self.ready.pop_front())
     }
@@ -1000,6 +1055,12 @@ mod tests {
     /// last points of each row group are far apart, so that every row group's statistics overlap
     /// any rectangle; `(1510, -1, 1599.5, 1)` has rows in row group 3 alone.
     fn sparse_rows_file() -> Vec<u8> {
+        sparse_rows_file_in_pages(None)
+    }
+
+    /// [`sparse_rows_file`], its column chunks cut into data pages of `page_rows` rows, without
+    /// dictionaries (a dictionary page holds every value of its chunk).
+    fn sparse_rows_file_in_pages(page_rows: Option<usize>) -> Vec<u8> {
         use arrow_array::{BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray};
         use arrow_schema::{DataType, Field, Fields, Schema};
         use std::sync::Arc;
@@ -1033,12 +1094,14 @@ mod tests {
         let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {
             "encoding": "WKB", "geometry_types": ["Point"],
             "covering": {"bbox": {"xmin": ["bbox", "xmin"], "ymin": ["bbox", "ymin"], "xmax": ["bbox", "xmax"], "ymax": ["bbox", "ymax"]}}}}});
-        let props = parquet::file::properties::WriterProperties::builder()
+        let mut props = parquet::file::properties::WriterProperties::builder()
             .set_max_row_group_row_count(Some(500))
-            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
-            .build();
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]));
+        if let Some(rows) = page_rows {
+            props = props.set_data_page_row_count_limit(rows).set_write_batch_size(rows).set_dictionary_enabled(false);
+        }
         let mut data = Vec::new();
-        let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props)).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props.build())).unwrap();
         w.write(&batch).unwrap();
         w.close().unwrap();
         data
@@ -1084,6 +1147,50 @@ mod tests {
             } else {
                 assert!(fetched <= 2 * 4096, "row group {g}: {fetched} of {len} bytes fetched: {requested:?}");
             }
+        }
+    }
+
+    /// Remote bbox reads of a file with an offset index fetch the data pages that hold the rows in
+    /// each rectangle, not the whole column chunks of their row groups, however many rectangles
+    /// are read: the rows are those the chunks hold, and the pages' blocks cross the wire.
+    #[cfg(remote)]
+    #[test]
+    fn remote_bbox_reads_fetch_only_the_pages_of_the_rows_in_them() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        // Pages of 25 rows (about 5 KB of text): rows 10 to 99 of row group 3 are in its first
+        // four, rows 110 to 139 of row group 5 in its fifth to ninth.
+        let data = sparse_rows_file_in_pages(Some(25));
+        let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
+            .unwrap()
+            .metadata()
+            .clone();
+        let (base, seen) = crate::http::test_server(data);
+        for (group, rows) in [(3, 1510..=1599), (5, 2610..=2639)] {
+            seen.lock().unwrap().clear();
+            let options =
+                GeoParquetReadOptions { bbox: Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0)), ..Default::default() };
+            let got: Vec<RecordBatch> = crate::config::with_options(&[("TERRIO_HTTP_BLOCK_SIZE", "4096")], || {
+                open_geoparquet(&format!("{base}/paged.parquet"), &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+            });
+            let ids: Vec<i64> =
+                got.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+            assert_eq!(ids, rows.clone().collect::<Vec<_>>());
+            let text =
+                got.iter().flat_map(|b| b.column(1).as_any().downcast_ref::<StringArray>().unwrap().iter().flatten().map(str::to_owned));
+            assert!(text.zip(rows).all(|(t, i)| t == format!("{i:0>200}")));
+            let (start, len) = meta.row_group(group).column(1).byte_range();
+            let fetched: u64 = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let (a, b) = r.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap() + 1)
+                })
+                .map(|(a, b)| b.min(start + len).saturating_sub(a.max(start)))
+                .sum();
+            assert!(fetched * 2 < len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
         }
     }
 
@@ -1345,6 +1452,8 @@ mod tests {
                     Ok(vec![RecordBatch::try_from_iter([("g", Arc::new(Int32Array::from(vec![g as i32])) as ArrayRef)]).unwrap()])
                 }),
                 ranges: vec![vec![(0, u64::MAX), (0, u64::MAX)]; 3],
+                meta: None,
+                leaves: Vec::new(),
                 decoded: vec![u64::MAX; 3],
                 prefetch: Some((Box::new(|_: &[(u64, u64)]| Ok(())), u64::MAX)),
                 announced: 0,
@@ -1386,6 +1495,8 @@ mod tests {
                     Ok(vec![RecordBatch::try_from_iter([("g", Arc::new(Int32Array::from(vec![g as i32])) as ArrayRef)]).unwrap()])
                 }),
                 ranges: (0..16).map(|g| vec![(g * 100, 100)]).collect(),
+                meta: None,
+                leaves: Vec::new(),
                 decoded: vec![1; 16],
                 prefetch: Some((
                     Box::new(move |r: &[(u64, u64)]| {
@@ -1444,6 +1555,8 @@ mod tests {
             ready: Default::default(),
             decode: Box::new(move |g, _| Ok(vec![batch(g)])),
             ranges: (0..4).map(|g| vec![(g * 100, 100)]).collect(),
+            meta: None,
+            leaves: Vec::new(),
             decoded: vec![1; 4],
             prefetch: Some((
                 Box::new(move |r: &[(u64, u64)]| {
@@ -1480,6 +1593,8 @@ mod tests {
             ready: Default::default(),
             decode: Box::new(move |g, _| if g == 1 { Err(perr(&"broken")) } else { Ok(vec![batch(g)]) }),
             ranges: vec![Vec::new(); 3],
+            meta: None,
+            leaves: Vec::new(),
             decoded: vec![0; 3],
             prefetch: None,
             announced: 0,
@@ -1513,6 +1628,8 @@ mod tests {
                     Ok(vec![batch.clone()])
                 }),
                 ranges: vec![Vec::new(); decoded.len()],
+                meta: None,
+                leaves: Vec::new(),
                 decoded: decoded.to_vec(),
                 prefetch: None,
                 announced: 0,
