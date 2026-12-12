@@ -34,14 +34,15 @@ const WGS84_WKT: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",63
 /// Writes layers as a GeoPackage.
 pub fn write(layers: &[Layer], path: &str) -> Result<()> {
     #[cfg(not(target_family = "wasm"))]
-    if let Some(staged) = write_staged(layers, path)? {
-        return staged.persist();
+    if write_streamed(layers, path)? {
+        return Ok(());
     }
     std::fs::write(path, to_bytes(layers)?)?;
     Ok(())
 }
 
-/// The most features and the most coordinate bytes (about) of a chunk written at once.
+/// A chunk written at once holds at most this many features, and stops growing once its
+/// geometries' coordinates (counted at 48 bytes each; attributes are not counted) pass `CHUNK_BYTES`.
 #[cfg(not(target_family = "wasm"))]
 const CHUNK_FEATURES: usize = 65_536;
 #[cfg(not(target_family = "wasm"))]
@@ -49,36 +50,38 @@ const CHUNK_BYTES: usize = 8 << 20;
 
 /// [`write`], through the multi-layer sink: the rows are encoded a chunk at a time into temporary
 /// files and copied into the database, so that the file is not held whole beside the rows (the
-/// tables and values are those of [`to_bytes`]). The file is staged beside `path`. `None` where
-/// the sink cannot write the layers (see [`crate::stream::GpkgLayersWriter`]): they are then
-/// written whole.
+/// tables and values are those of [`to_bytes`]). The file is written in place, as
+/// [`std::fs::write`] writes it. `false`, with the file untouched, where the sink cannot write the
+/// layers (see [`crate::stream::GpkgLayersWriter`]) or `path` is not a regular file (a device or
+/// pipe, which the sink would have to seek): they are then written whole.
 #[cfg(not(target_family = "wasm"))]
-fn write_staged(layers: &[Layer], path: &str) -> Result<Option<crate::drivers::gtiff_update::Staged>> {
+fn write_streamed(layers: &[Layer], path: &str) -> Result<bool> {
     use crate::stream::{GpkgLayersSink, schema_of};
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Ok(false);
+    }
     let schemas: Vec<Layer> = layers.iter().map(schema_of).collect();
-    let (written, staged) = crate::drivers::gtiff_update::stage_replace(std::path::Path::new(path), |file| {
-        let Some(mut sink) = GpkgLayersSink::create_with(|| file.try_clone(), &schemas, false, "fid", &[])? else {
-            return Ok(false);
-        };
-        for (i, layer) in layers.iter().enumerate() {
-            let mut start = 0;
-            while start < layer.features.len() {
-                let (mut end, mut bytes) = (start, 0usize);
-                while end < layer.features.len() && end - start < CHUNK_FEATURES && (end == start || bytes < CHUNK_BYTES) {
-                    let coords = layer.features[end].geometry.as_ref().map_or(0, crate::vector::coord_count);
-                    bytes = bytes.saturating_add(coords.saturating_mul(std::mem::size_of::<wbvector::Coord>()));
-                    end += 1;
-                }
-                let mut chunk = schemas[i].clone();
-                chunk.features = layer.features[start..end].to_vec();
-                sink.write(i, &chunk)?;
-                start = end;
+    let open = || std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path);
+    let Some(mut sink) = GpkgLayersSink::create_with(open, &schemas, false, "fid", &[])? else {
+        return Ok(false);
+    };
+    for (i, layer) in layers.iter().enumerate() {
+        let mut start = 0;
+        while start < layer.features.len() {
+            let (mut end, mut bytes) = (start, 0usize);
+            while end < layer.features.len() && end - start < CHUNK_FEATURES && (end == start || bytes < CHUNK_BYTES) {
+                let coords = layer.features[end].geometry.as_ref().map_or(0, crate::vector::coord_count);
+                bytes = bytes.saturating_add(coords.saturating_mul(std::mem::size_of::<wbvector::Coord>()));
+                end += 1;
             }
+            let mut chunk = schemas[i].clone();
+            chunk.features = layer.features[start..end].to_vec();
+            sink.write(i, &chunk)?;
+            start = end;
         }
-        sink.finish()?;
-        Ok(true)
-    })?;
-    Ok(written.then_some(staged))
+    }
+    sink.finish()?;
+    Ok(true)
 }
 
 fn quote(name: &str) -> String {
@@ -1496,7 +1499,11 @@ mod tests {
         points.add_field(FieldDef::new("n", FieldType::Integer));
         points.add_field(FieldDef::new("x", FieldType::Float));
         for i in 0..70_000i64 {
-            let g = if i % 5 == 0 { None } else { Some(Geometry::point(i as f64 * 0.001, -(i as f64) * 0.0005)) };
+            let g = match i {
+                69_999 => Some(Geometry::point_z(1.0, 2.0, 3.0)), // the only Z, in the last chunk
+                _ if i % 5 == 0 => None,
+                _ => Some(Geometry::point(i as f64 * 0.001, -(i as f64) * 0.0005)),
+            };
             let n = if i == 3 { 1 << 40 } else { i };
             let attributes = vec![
                 if i % 7 == 0 { FieldValue::Null } else { FieldValue::Text(format!("p{i}")) },
@@ -1532,5 +1539,31 @@ mod tests {
         }
         let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(leftovers, 2, "only the two outputs are left in their directory");
+    }
+
+    /// A file is written as it is, not replaced: a writable file in a directory that is not, and
+    /// a device that cannot be seeked or renamed over.
+    #[cfg(unix)]
+    #[test]
+    fn write_goes_into_the_target_file_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut layer = Layer::new("points").with_epsg(4326);
+        layer.add_field(FieldDef::new("n", FieldType::Integer));
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let target = locked.join("out.gpkg");
+        std::fs::write(&target, b"old").unwrap();
+        let link = dir.path().join("link.gpkg");
+        std::fs::hard_link(&target, &link).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let written = write(std::slice::from_ref(&layer), target.to_str().unwrap());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        written.unwrap();
+        // The hard link sees it: the file was not replaced by another.
+        assert_eq!(std::fs::read(&link).unwrap(), std::fs::read(&target).unwrap());
+        assert_eq!(wbvector::geopackage::read_layer(link.to_str().unwrap(), "points").unwrap().len(), 1);
+        write(std::slice::from_ref(&layer), "/dev/null").unwrap();
     }
 }

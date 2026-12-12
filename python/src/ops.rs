@@ -465,7 +465,8 @@ fn write_vector(
     options: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<()> {
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
-    // A layer is written where it is, as a copy of a large one would double its memory.
+    // A layer, or a dataset of one layer, is written where it is, as a copy of a large one would
+    // double its memory; lists of layers and other data are converted (copied) first.
     let held = match data.cast::<PyLayer>() {
         Ok(l) => Some(l.clone().unbind()),
         Err(_) => data.cast::<PyVectorDataset>().ok().and_then(|ds| ds.borrow().sole_layer(py)),
@@ -483,11 +484,11 @@ fn write_vector(
     options.citygml_version = parse_citygml_version(citygml_version)?;
     options.citygml_lod0_surface = parse_citygml_lod0_surface(citygml_lod0_surface)?;
     let mode = write_mode(append, overwrite)?;
-    let layers = match &resolved {
+    let to_write = match &resolved {
         Some(layer) => std::slice::from_ref(&**layer),
         None => &layers,
     };
-    crate::with_warnings(py, || terrio::ops::vector_filter::write_vector_with_mode(layers, path, &options, mode))
+    crate::with_warnings(py, || terrio::ops::vector_filter::write_vector_with_mode(to_write, path, &options, mode))
 }
 
 /// Converts a dataset to another format, optionally reprojecting, subsetting and filtering it,
