@@ -1915,7 +1915,8 @@ impl ObjectFetcher {
         // The reads in flight of this file under any key (another query string, credentials or S3
         // region), and at the URL it was fetched from.
         let (object, fetched_from) = (written_matcher(remote), written_matcher(&Remote::Url(url.to_string())));
-        cache.record_forgotten(Box::new(move |k| keys.iter().any(|key| key == k) || object(k) || fetched_from(k)));
+        let keys: Vec<u64> = keys.iter().map(|key| key_hash(key)).collect();
+        cache.record_forgotten(Box::new(move |k| keys.contains(&key_hash(k)) || object(k) || fetched_from(k)));
         drop(cache);
         file_changed(url)
     }
@@ -1962,8 +1963,8 @@ impl ObjectFetcher {
             let key = self.client(remote).cache_key();
             let mut cache = file_cache();
             cache.forget(&key);
-            let object = written_matcher(remote);
-            cache.record_forgotten(Box::new(move |k| k == key || object(k)));
+            let (object, key) = (written_matcher(remote), key_hash(&key));
+            cache.record_forgotten(Box::new(move |k| key_hash(k) == key || object(k)));
         });
     }
 
@@ -3022,6 +3023,15 @@ fn written_matcher(remote: &Remote) -> WrittenMatcher {
     }
 }
 
+/// A cache key as the matchers of forgotten objects keep it: hashed, since its URL's query string
+/// may hold a signature. Two keys with one hash only keep a read in flight out of the cache.
+fn key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
 /// A cache key's (or a URL's) URL without its settings digest and query string.
 fn key_url(key: &str) -> &str {
     let url = key.rsplit_once(' ').map_or(key, |(url, _)| url);
@@ -3147,15 +3157,15 @@ impl FileCache {
         }
     }
 
-    /// Whether the object of `key` may have been written since [`FileCache::writes`] was
-    /// `since`: one remembered as written since then is its own, or some written since then are
-    /// no longer remembered.
     /// Whether a document read that started at `since` is of an object written since: its key's,
     /// or that of a URL its requests went to (the S3 region's URL, each redirect's target).
     fn read_written_since(&self, since: u64, key: &str, visited: &[String]) -> bool {
         self.written_since(since, key) || visited.iter().any(|url| self.written_since(since, url))
     }
 
+    /// Whether the object of `key` may have been written since [`FileCache::writes`] was
+    /// `since`: one remembered as written since then is its own, or some written since then are
+    /// no longer remembered.
     fn written_since(&self, since: u64, key: &str) -> bool {
         if self.writes == since {
             return false;
