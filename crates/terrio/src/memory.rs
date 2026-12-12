@@ -1612,18 +1612,39 @@ mod tests {
         assert_eq!(open(Some("GTiff,Zarr")), Ok("Zarr"));
     }
 
+    /// A band 1 given as Undefined reads back as Gray when the photometric is gray, in a GeoTIFF
+    /// or COG, as GDAL 3.13.3's `Create` + `SetColorInterpretation`, update and `CreateCopy` of a
+    /// `MEM` dataset do. Three or four Byte bands keep every Undefined: GDAL writes them as RGB
+    /// samples, so the override stays. Other overrides are kept.
     #[test]
-    fn memory_codec_preserves_color_overrides() {
-        let mut ds = raster(1, DataType::U8);
-        ds.band_metadata = vec![crate::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() }];
-        let bytes = codec::write_raster(&ds, RasterDriver::GTiff, &RasterWriteOptions::default(), "raster").unwrap();
-        let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
-        assert_eq!(back.band_color_interp(1), "Alpha");
-        // GDAL 3.13.3 writes a gray band 1 given as Undefined as Gray.
-        ds.band_metadata = vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }];
-        let bytes = codec::write_raster(&ds, RasterDriver::GTiff, &RasterWriteOptions::default(), "raster").unwrap();
-        let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
-        assert_eq!(back.band_color_interp(1), "Gray");
+    fn memory_codec_color_overrides_follow_gdal() {
+        let (u, g) = ("Undefined", "Gray");
+        let cases: [(usize, DataType, &[&str]); 8] = [
+            (1, DataType::U8, &[g]),
+            (1, DataType::U16, &[g]),
+            (1, DataType::F32, &[g]),
+            (2, DataType::U8, &[g, u]),
+            (3, DataType::U8, &[u, u, u]),
+            (4, DataType::U8, &[u, u, u, u]),
+            (3, DataType::U16, &[g, u, u]),
+            (5, DataType::U8, &[g, u, u, u, u]),
+        ];
+        let read = |ds: &RasterDataset, driver| {
+            let bytes = codec::write_raster(ds, driver, &RasterWriteOptions::default(), "raster").unwrap();
+            let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
+            (1..=ds.raster.bands).map(|b| back.band_color_interp(b).to_string()).collect::<Vec<_>>()
+        };
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            for (bands, dt, expected) in cases {
+                let mut ds = raster(bands, dt);
+                ds.band_metadata = vec![crate::BandMetadata { color_interp: Some(u.into()), ..Default::default() }; bands];
+                assert_eq!(read(&ds, driver), expected, "{driver:?} {bands} {dt:?}");
+            }
+            let mut ds = raster(2, DataType::U8);
+            ds.band_metadata =
+                ["Gray", "Alpha"].map(|c| crate::BandMetadata { color_interp: Some(c.into()), ..Default::default() }).to_vec();
+            assert_eq!(read(&ds, driver), [g, "Alpha"], "{driver:?} gray and alpha");
+        }
     }
 
     #[test]

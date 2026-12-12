@@ -1621,10 +1621,13 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
     // interpretations under PHOTOMETRIC=RGB given, and their Undefined ones in YCbCr: those read
     // as red, green and blue. Others, such as Gray or Blue first, are kept in YCbCr. A gray first
     // band given as Undefined (a source without colour interpretations, as a Zarr array) reads as
-    // Gray: GDAL 3.13.3's `SetColorInterpretation` takes Undefined for the photometric's own.
+    // Gray: GDAL 3.13.3's `SetColorInterpretation` takes Undefined for the photometric's own. Not
+    // on four Byte bands, which GDAL writes as RGB samples whatever their interpretations: its
+    // Undefined ones are kept, as on three.
+    let gdal_rgb_default = opts.photometric.is_none() && samples == 4 && raster.data_type == DataType::U8;
     let ignored = |i: usize, c: &str| {
         implied.get(i).is_some_and(|m| m.eq_ignore_ascii_case(c))
-            || (i == 0 && c.eq_ignore_ascii_case("Undefined") && implied.first() == Some(&"Gray"))
+            || (i == 0 && c.eq_ignore_ascii_case("Undefined") && implied.first() == Some(&"Gray") && !gdal_rgb_default)
             || (i < 3 && (opts.photometric == Some(2) || (photometric == 6 && c.eq_ignore_ascii_case("Undefined"))))
     };
     let layout = Layout {
@@ -2707,7 +2710,9 @@ fn implied_color_interp(photometric: u16, extra: &[u16], base: usize, i: usize) 
 /// whether a band's colour interpretation is left out: one the written photometric and extra
 /// samples give the band, as GDAL's `GTiffDataset::WriteMetadata` writes only the bands' other
 /// colour interpretations to GDAL_METADATA (GDAL 3.12.1 copies a gray or RGB file without it, and
-/// three gray Byte bands, written as RGB, with theirs), or one the photometric given overrides.
+/// three gray Byte bands, written as RGB, with theirs), one the photometric given overrides, or a
+/// gray band 1 given as Undefined, which GDAL 3.13.3 writes as Gray (`Create` and `CreateCopy`;
+/// not on three or four Byte bands, written as RGB).
 fn geo_tags(
     r: &Raster,
     opts: &TiffOptions,
