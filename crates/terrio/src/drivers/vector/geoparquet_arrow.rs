@@ -1084,12 +1084,14 @@ mod tests {
     /// last points of each row group are far apart, so that every row group's statistics overlap
     /// any rectangle; `(1510, -1, 1599.5, 1)` has rows in row group 3 alone.
     fn sparse_rows_file() -> Vec<u8> {
-        sparse_rows_file_in_pages(None, false)
+        sparse_rows_file_in_pages(None, false, true)
     }
 
     /// [`sparse_rows_file`], its column chunks cut into data pages of `page_rows` rows, without
-    /// dictionaries (a dictionary page holds every value of its chunk) unless `dictionary`.
-    fn sparse_rows_file_in_pages(page_rows: Option<usize>, dictionary: bool) -> Vec<u8> {
+    /// dictionaries (a dictionary page holds every value of its chunk) unless `dictionary`, which
+    /// limits them to 8 KiB (a chunk's first pages use one, the others are plain), and with an
+    /// offset index when `offset_index`.
+    fn sparse_rows_file_in_pages(page_rows: Option<usize>, dictionary: bool, offset_index: bool) -> Vec<u8> {
         use arrow_array::{BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray};
         use arrow_schema::{DataType, Field, Fields, Schema};
         use std::sync::Arc;
@@ -1128,7 +1130,11 @@ mod tests {
             .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]));
         if let Some(rows) = page_rows {
             props = props.set_data_page_row_count_limit(rows).set_write_batch_size(rows).set_dictionary_enabled(dictionary);
+            if dictionary {
+                props = props.set_dictionary_page_size_limit(8192);
+            }
         }
+        props = props.set_offset_index_disabled(!offset_index);
         let mut data = Vec::new();
         let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props.build())).unwrap();
         w.write(&batch).unwrap();
@@ -1226,22 +1232,45 @@ mod tests {
     #[cfg(remote)]
     #[test]
     fn remote_bbox_reads_fetch_only_the_pages_of_the_rows_in_them() {
-        let data = sparse_rows_file_in_pages(Some(25), false);
+        let data = sparse_rows_file_in_pages(Some(25), false, true);
         for (group, rows) in PAGE_RECTANGLES {
             let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows);
             assert!(fetched * 2 < len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
         }
     }
 
-    /// Dictionary-encoded chunks (the usual encoding of strings) are read as well: their dictionary
-    /// page is fetched with the pages of the rows, and the values read are the same.
+    /// Dictionary-encoded chunks (the usual encoding of strings) are read as well: the dictionary
+    /// page is fetched with the pages of the rows, and the other pages are not.
     #[cfg(remote)]
     #[test]
-    fn remote_bbox_reads_of_dictionary_encoded_chunks_return_the_rows() {
-        let data = sparse_rows_file_in_pages(Some(25), true);
+    fn remote_bbox_reads_of_dictionary_encoded_chunks_fetch_the_dictionary_and_the_pages_of_the_rows() {
+        let data = sparse_rows_file_in_pages(Some(25), true, true);
         for (group, rows) in PAGE_RECTANGLES {
             let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows);
-            assert!(fetched <= len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+            assert!(fetched * 2 < len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        }
+    }
+
+    /// A file without an offset index is announced by whole chunks, and its rows are those a local
+    /// read gives.
+    #[cfg(remote)]
+    #[test]
+    fn a_file_without_an_offset_index_is_announced_by_its_whole_chunks() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{Int64Array, RecordBatch};
+        let data = sparse_rows_file_in_pages(Some(25), false, false);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &data).unwrap();
+        for (group, rows) in PAGE_RECTANGLES {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows.clone());
+            assert!(fetched >= len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+            let options =
+                GeoParquetReadOptions { bbox: Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0)), ..Default::default() };
+            let local: Vec<RecordBatch> =
+                open_geoparquet(file.path().to_str().unwrap(), &options).unwrap().collect::<Result<_, _>>().unwrap();
+            let ids: Vec<i64> =
+                local.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+            assert_eq!(ids, rows.collect::<Vec<_>>());
         }
     }
 
@@ -1249,7 +1278,7 @@ mod tests {
     #[cfg(remote)]
     #[test]
     fn a_file_the_cache_holds_is_announced_by_its_whole_chunks() {
-        let data = sparse_rows_file_in_pages(Some(25), false);
+        let data = sparse_rows_file_in_pages(Some(25), false, true);
         for (group, rows) in PAGE_RECTANGLES {
             let (fetched, len) = remote_bbox_text_bytes(data.clone(), "67108864", group, rows);
             assert!(fetched >= len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
@@ -1265,7 +1294,7 @@ mod tests {
         use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
         use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
         use std::sync::Arc;
-        let data = sparse_rows_file_in_pages(Some(25), false);
+        let data = sparse_rows_file_in_pages(Some(25), false, true);
         let read = |data: &[u8]| {
             let meta = Arc::new(
                 ParquetMetaDataReader::new()

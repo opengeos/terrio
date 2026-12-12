@@ -1360,13 +1360,13 @@ under 256 MiB GDAL is killed on both.
 `geoparquet-large`'s reads return about as many rows as GeoParquet's: 3,941 polygons in a bbox,
 64,694 in 16, and 3,996 rows for `where`, which reads every row group of the 1.9 GB file. Peak
 memory is the worker's peak resident set (MiB, `VmHWM`), which includes about 60-80 MiB of mapped
-libraries that a cgroup reclaims; bytes read are MB. Uncapped, terrio peaks at 150-253 MiB locally
+libraries that a cgroup reclaims; bytes read are MB. Uncapped, terrio peaks at 150-252 MiB locally
 and 186-437 MiB over HTTP (437 at `threads8`), GDAL at 434-6,155 MiB and 544-6,281 MiB (`where`
 the highest). Under a 256 MiB cap GDAL is killed in every case. terrio completes every local case
 (149-253 MiB) and, over HTTP, `bbox`, `where`, the 16 bboxes through one handle and `threads1`
 (186-323 MiB, which is below the cap as the cgroup counts it); it is killed over HTTP on
 `threads2`, `threads4` and `threads8` (342-437 MiB uncapped, against the local reads' 236-252).
-The build before was killed on all five 16-bbox cases over HTTP (344-702 MiB uncapped). A bbox
+The build before was killed on all five 16-bbox cases over HTTP (342-702 MiB uncapped). A bbox
 read of a file larger than the HTTP cache (64 MiB by default) fetches the data pages that hold its
 rows, as the local read reads them, not whole column chunks: the 16 bboxes read 262 MB over HTTP
 (207 requests) and 323 MB locally, where whole chunks read 490 MB (258 requests) over HTTP. A file

@@ -124,10 +124,14 @@ impl<R: ChunkReader + 'static> Chunks<R> {
         // With the offset index, a page is found without reading the headers before it, so a
         // remote read that fetched only the pages it needs does not request the others' headers.
         let locations = || {
+            // A read of all rows does not consult the index.
+            if !self.indexed {
+                return None;
+            }
             let (start, len) = chunk.byte_range();
             let index = self.meta.page_index_for_row_group(group);
             let pages = index.offset_index(self.column)?.page_locations();
-            (self.indexed && super::geoparquet_arrow::pages_fill_chunk(pages, start, len)).then(|| pages.clone())
+            super::geoparquet_arrow::pages_fill_chunk(pages, start, len).then(|| pages.clone())
         };
         if !matches!(chunk.compression(), Compression::ZSTD(_)) {
             return Ok(Box::new(SerializedPageReader::new(self.input.clone(), chunk, rows, locations())?));
