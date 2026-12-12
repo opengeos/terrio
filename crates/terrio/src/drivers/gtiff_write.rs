@@ -3361,19 +3361,6 @@ impl TiffRows {
         let mut layout = plan.layout;
         layout.rows_per_strip = Some(block_rows as u32);
         check_jxl_alpha(opts.compression, &layout)?;
-        // The chunks are written as they come, so the file's size is estimated: uncompressed,
-        // its padded chunks and at most a quarter more for the mask (packed in bits, then
-        // compressed); compressed, a quarter more than its samples.
-        let image = uncompressed_size((cols, rows), bands, size, plan.tile, []);
-        let compressed = opts.compression != Compression::None;
-        let estimate = if compressed {
-            uncompressed_size((cols, rows), bands, size, None, []).and_then(|raw| raw.checked_add(raw / 4))
-        } else if with_mask {
-            image.and_then(|n| n.checked_add(uncompressed_size((cols, rows), 1, 1, plan.tile, [])? / 4))
-        } else {
-            image
-        };
-        let big = opts.bigtiff.bigtiff(image, compressed, FileSize::Estimated(estimate))?;
         let mut tags = plan.geo;
         if let Some(cm) = plan.color_map {
             tags.push((320, cm));
@@ -3384,6 +3371,22 @@ impl TiffRows {
             .and_then(|n| n.checked_mul(down))
             .ok_or_else(|| Error::ResourceLimit("a GeoTIFF chunk index is too large to allocate".into()))?;
         let mask_chunks = if with_mask { across.checked_mul(down) } else { Some(0) };
+        // The chunks are written as they come, so the file's size is estimated: uncompressed,
+        // its padded chunks and at most a quarter more for the mask (packed in bits, then
+        // compressed); compressed, a quarter more than its samples. Either way with the chunk
+        // tables, a classic TIFF's 4-byte offset and byte count of every chunk.
+        let image = uncompressed_size((cols, rows), bands, size, plan.tile, []);
+        let compressed = opts.compression != Compression::None;
+        let tables = mask_chunks.and_then(|m| n.checked_add(m)).and_then(|c| (c as u64).checked_mul(8));
+        let estimate = if compressed {
+            uncompressed_size((cols, rows), bands, size, None, []).and_then(|raw| raw.checked_add(raw / 4))
+        } else if with_mask {
+            image.and_then(|n| n.checked_add(uncompressed_size((cols, rows), 1, 1, plan.tile, [])? / 4))
+        } else {
+            image
+        };
+        let estimate = estimate.zip(tables).and_then(|(e, t)| e.checked_add(t));
+        let big = opts.bigtiff.bigtiff(image, compressed, FileSize::Estimated(estimate))?;
         // Index arrays and serialized directories can coexist when finish writes the IFDs.
         let index_bytes = mask_chunks
             .and_then(|m| n.checked_add(m))
@@ -4200,12 +4203,17 @@ impl TiffRows {
             Some(_) => encode_ifd(&tags, first, second, self.big),
             None => main,
         };
+        let mask_ifd = mask_ifd.map(|mt| encode_ifd(&mt, second, 0, self.big));
+        let end = mask_ifd.as_ref().map_or(first + main.len() as u64, |m| second + m.len() as u64);
+        if !self.big && end > u32::MAX as u64 {
+            return Err(Error::InvalidData("the GeoTIFF's directory would end past 4 GiB: write it as a BigTIFF (BIGTIFF=YES)".into()));
+        }
         self.file.write_all(&main)?;
-        if let Some(mt) = mask_ifd {
+        if let Some(m) = mask_ifd {
             if main.len() % 2 == 1 {
                 self.file.write_all(&[0])?;
             }
-            self.file.write_all(&encode_ifd(&mt, second, 0, self.big))?;
+            self.file.write_all(&m)?;
         }
         // The first directory's offset, in the header, which `finish` writes last: until then
         // the file is no TIFF.
@@ -6206,6 +6214,26 @@ mod tests {
             if expected.is_none() {
                 assert!(matches!(big, Err(Error::InvalidArgument(_))), "{big:?}");
             }
+        }
+    }
+
+    /// Rows written as they come count their chunk tables: 16 by 16 tiles of a Byte image under
+    /// GDAL's 4.2 GB, whose 16.4 million offsets and byte counts take the file past 4 GiB, make a
+    /// BigTIFF with `IF_NEEDED` (as GDAL, a classic TIFF with `NO`, refused when its directory
+    /// would end past 4 GiB).
+    #[test]
+    fn streamed_geotiffs_count_their_chunk_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small_tiles.tif");
+        let path = path.to_str().unwrap();
+        let header = large_header(100_000, 41_984);
+        for (policy, expected) in [("IF_NEEDED", true), ("NO", false)] {
+            let creation_options = [("TILED", "YES"), ("BLOCKXSIZE", "16"), ("BLOCKYSIZE", "16"), ("BIGTIFF", policy)]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .to_vec();
+            let options = crate::RasterWriteOptions { creation_options, ..Default::default() };
+            let big = TiffRows::create(path, &header, &options, None).map(|w| w.big);
+            assert_eq!(big.ok(), Some(expected), "BIGTIFF={policy}");
         }
     }
 

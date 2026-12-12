@@ -2063,8 +2063,13 @@ pub struct RasterWriteOptions {
 /// tiles (or of its rows, in strips), and terrio makes the same choice. terrio also writes a
 /// BigTIFF where a classic TIFF would not hold the file: with [`BigTiffPolicy::IfNeeded`] or
 /// [`BigTiffPolicy::IfSafer`] when its compressed size is known (an in-memory raster or a COG) or
-/// estimated (rows written as they come: a quarter more than the uncompressed size) to exceed
-/// 4 GiB, where GDAL writes a classic TIFF and fails once it does.
+/// estimated to exceed 4 GiB, where GDAL writes a classic TIFF and fails once it does. Rows
+/// written as they come are estimated before they are: compressed, a quarter more than the
+/// samples; uncompressed, the padded chunks and a quarter of the mask's, if it has one; both with
+/// the chunks' offsets and byte counts.
+///
+/// Given `BIGTIFF` more than once, the last value counts, as for terrio's other creation options
+/// (GDAL takes the first).
 ///
 /// ```
 /// use terrio::BigTiffPolicy;
