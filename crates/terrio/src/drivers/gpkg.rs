@@ -8,7 +8,8 @@
 //! PNG or 32-bit float TIFF tiles), read at full resolution (the highest zoom level), over the
 //! extent in `gpkg_contents`, as GDAL reads them; and written as GDAL writes them. Opened by
 //! window ([`crate::LazyRaster`]), a tile pyramid decodes only the tiles a window covers, and its
-//! lower zoom levels that have tiles are its overviews, as in GDAL; a coverage is read whole.
+//! lower zoom levels that have tiles are its overviews, as in GDAL; a coverage is read whole. A
+//! tile pyramid at a URL is read the same way, its pages fetched by range requests.
 //!
 //! Files holding vector layers and rasters open as their vector layers; their raster tables are
 //! subdatasets, named as GDAL names them (`GPKG:file.gpkg:table`).
@@ -34,6 +35,53 @@ fn f(t: &Table, row: &[Value], col: &str) -> Option<f64> {
 
 fn i(t: &Table, row: &[Value], col: &str) -> Option<i64> {
     t.get(row, col).and_then(Value::as_i64)
+}
+
+/// What reading a tile pyramid asks of a database: its tables, the index of its tiles' keys and
+/// its rows by rowid. The database is in memory or a mapped file ([`Db`]), or at a URL, its pages
+/// fetched as they are read.
+pub(crate) trait TileDb: Tables {
+    /// The root page and `CREATE TABLE` statement of a rowid table.
+    fn table_root(&self, name: &str) -> Result<(u32, String)>;
+    /// The records of an index b-tree that start with `prefix`, in order, until `visit` returns
+    /// `false`.
+    fn index_prefix(&self, root: u32, prefix: &[Value], visit: &mut dyn FnMut(Vec<Value>) -> bool) -> Result<()>;
+    /// The rowid and `columns` of each row of a table b-tree, in rowid order.
+    fn scan_columns(&self, root: u32, columns: &[usize], f: &mut dyn FnMut(i64, Vec<Value>)) -> Result<()>;
+    /// Whether the pages are fetched as they are read (over the network).
+    fn paged(&self) -> bool {
+        false
+    }
+}
+
+impl TileDb for Db {
+    fn table_root(&self, name: &str) -> Result<(u32, String)> {
+        Db::table_root(self, name)
+    }
+    fn index_prefix(&self, root: u32, prefix: &[Value], visit: &mut dyn FnMut(Vec<Value>) -> bool) -> Result<()> {
+        Db::index_prefix(self, root, prefix, visit)
+    }
+    fn scan_columns(&self, root: u32, columns: &[usize], f: &mut dyn FnMut(i64, Vec<Value>)) -> Result<()> {
+        Db::scan_columns(self, root, columns, f)
+    }
+}
+
+/// A tile table of a database at a URL is found by its index: listing its keys would read the
+/// tiles' bytes with them.
+#[cfg(remote)]
+impl TileDb for crate::stream::sqlite::FileDb {
+    fn table_root(&self, name: &str) -> Result<(u32, String)> {
+        crate::stream::sqlite::FileDb::table_root(self, name)
+    }
+    fn index_prefix(&self, root: u32, prefix: &[Value], visit: &mut dyn FnMut(Vec<Value>) -> bool) -> Result<()> {
+        crate::stream::sqlite::FileDb::index_prefix(self, root, prefix, visit)
+    }
+    fn paged(&self) -> bool {
+        true
+    }
+    fn scan_columns(&self, _: u32, _: &[usize], _: &mut dyn FnMut(i64, Vec<Value>)) -> Result<()> {
+        Err(Error::Unsupported("a tile table without an index of its keys, read by range requests".into()))
+    }
 }
 
 /// A decoded tile: `(width, height, bands, samples)`, pixel-interleaved, as f64.
@@ -240,13 +288,7 @@ pub(crate) fn open_bytes(bytes: Vec<u8>, name: &str, options: &crate::VectorOpen
 pub(crate) fn subdatasets(path: &str) -> Vec<(String, String)> {
     let Ok(db) = super::sqlite_edit::read_consistent(Path::new(path)).and_then(Db::new) else { return Vec::new() };
     let Ok((_, rasters)) = crate::drivers::vector::gpkg_read::contents(&db) else { return Vec::new() };
-    rasters
-        .into_iter()
-        .map(|c| {
-            let desc = if c.description.is_empty() { c.name.clone() } else { c.description.clone() };
-            (format!("GPKG:{path}:{}", c.name), format!("{} - {desc}", c.name))
-        })
-        .collect()
+    named_tables(path, rasters)
 }
 
 /// Splits a GDAL GeoPackage subdataset name, `GPKG:<path>:<table>`.
@@ -321,7 +363,7 @@ struct Matrix {
 
 impl Matrix {
     /// Reads a raster table's metadata (the first raster table's when `table` is `None`).
-    fn open(db: &Db, table: Option<&str>, path: &Path) -> Result<Self> {
+    fn open(db: &impl Tables, table: Option<&str>, path: &Path) -> Result<Self> {
         let contents = db.table("gpkg_contents")?;
         let row = contents
             .rows
@@ -426,7 +468,7 @@ impl Matrix {
     }
 
     /// The dataset of the full resolution: with `data`, or without pixels (a header).
-    fn dataset(&self, db: &Db, bands: usize, data: Option<RasterData>) -> Result<RasterDataset> {
+    fn dataset(&self, db: &impl Tables, bands: usize, data: Option<RasterData>) -> Result<RasterDataset> {
         let crs = self.srs_id.map(|id| crs_for_srs(db, id)).transpose()?.flatten().unwrap_or_default();
         let top = self.levels[0];
         let gt = [self.extent[0], top.rx, 0.0, self.extent[3], 0.0, -top.ry];
@@ -456,7 +498,7 @@ struct TileRows {
 }
 
 impl TileRows {
-    fn new(db: &Db, table: &str) -> Result<Self> {
+    fn new(db: &impl TileDb, table: &str) -> Result<Self> {
         let (root, sql) = db.table_root(table)?;
         let names: Vec<String> = super::sqlite::column_types(&sql).into_iter().map(|(n, _)| n).collect();
         let column = |name: &str| {
@@ -467,7 +509,8 @@ impl TileRows {
         };
         let key = [column("zoom_level")?, column("tile_column")?, column("tile_row")?];
         let data = column("tile_data")?;
-        let keys = match super::sqlite::find_index(&db.schema()?, table, &sql, &key) {
+        // Over the network, only an index of the keys alone: a covering one would be read with the tiles.
+        let keys = match super::sqlite::find_index_exact(&db.schema()?, table, &sql, &key, db.paged()) {
             Some(index) => TileKeys::Index(index),
             None => Self::scan(db, root, &sql, key)?,
         };
@@ -475,7 +518,7 @@ impl TileRows {
     }
 
     /// The keys of a table's tiles, listed from its key columns.
-    fn scan(db: &Db, root: u32, sql: &str, key: [usize; 3]) -> Result<TileKeys> {
+    fn scan(db: &impl TileDb, root: u32, sql: &str, key: [usize; 3]) -> Result<TileKeys> {
         let alias = super::sqlite::rowid_column(sql);
         let mut rowids = std::collections::BTreeMap::new();
         db.scan_columns(root, &key, &mut |rowid, values| {
@@ -488,7 +531,7 @@ impl TileRows {
     }
 
     /// Whether zoom level `z` has a tile.
-    fn has_zoom(&self, db: &Db, z: i64) -> Result<bool> {
+    fn has_zoom(&self, db: &impl TileDb, z: i64) -> Result<bool> {
         match &self.keys {
             TileKeys::Index(index) => {
                 let mut found = false;
@@ -504,7 +547,7 @@ impl TileRows {
 
     /// The rows `(tile_row, rowid)` of the tiles of zoom level `z` in column `c` from row `r0` to
     /// row `r1`.
-    fn column(&self, db: &Db, z: i64, c: i64, r0: i64, r1: i64) -> Result<Vec<(i64, i64)>> {
+    fn column(&self, db: &impl TileDb, z: i64, c: i64, r0: i64, r1: i64) -> Result<Vec<(i64, i64)>> {
         let mut out = Vec::new();
         match &self.keys {
             TileKeys::Index(index) => db.index_prefix(*index, &[Value::Int(z), Value::Int(c)], &mut |record| {
@@ -523,7 +566,7 @@ impl TileRows {
     }
 
     /// The bytes of the tile in row `rowid`, `None` when it holds none.
-    fn tile(&self, db: &Db, rowid: i64) -> Result<Option<Vec<u8>>> {
+    fn tile(&self, db: &impl Tables, rowid: i64) -> Result<Option<Vec<u8>>> {
         let Some(payload) = db.lookup(self.root, rowid)? else { return Ok(None) };
         Ok(match Db::record_column(&payload, self.data)? {
             Value::Blob(b) => Some(b),
@@ -531,6 +574,9 @@ impl TileRows {
         })
     }
 }
+
+/// The most tiles of a window placed together (their pages prefetched together over the network).
+const TILE_BATCH: usize = 512;
 
 /// A tile pyramid (8-bit PNG, JPEG or WebP tiles) read by window: the full resolution and the
 /// lower zoom levels that have tiles, as overviews, down to the first smaller than a tile both
@@ -547,7 +593,7 @@ impl Pyramid {
     /// The pyramid of `matrix`, with its header, completed by the `.aux.xml` beside `pam` when it
     /// has one, and that sidecar's path. The pixels no tile covers hold the header's band 1 nodata
     /// value, rounded and clamped to a byte, as GDAL 3.13.3 fills them.
-    fn open(db: &Db, mut matrix: Matrix, pam: Option<&str>) -> Result<(Self, RasterDataset, Option<std::path::PathBuf>)> {
+    fn open(db: &impl TileDb, mut matrix: Matrix, pam: Option<&str>) -> Result<(Self, RasterDataset, Option<std::path::PathBuf>)> {
         let tiles = TileRows::new(db, &matrix.name)?;
         let mut levels = vec![matrix.levels[0]];
         for &l in &matrix.levels[1..] {
@@ -569,7 +615,7 @@ impl Pyramid {
 
     /// Reads a window of a level (0 for the full resolution, `i + 1` for overview `i`) for some
     /// bands (from 1), band-major.
-    fn read(&self, db: &Db, level: usize, win: crate::Window, bands: &[usize]) -> Result<Vec<u8>> {
+    fn read(&self, db: &impl TileDb, level: usize, win: crate::Window, bands: &[usize]) -> Result<Vec<u8>> {
         let l = *self.matrix.levels.get(level).ok_or_else(|| Error::InvalidArgument(format!("no level {level}")))?;
         if bands.iter().any(|&b| b == 0 || b > self.bands) {
             return Err(Error::InvalidArgument(format!("the raster has {} bands", self.bands)));
@@ -590,48 +636,75 @@ impl Pyramid {
         let (gx1, gy1) = (gx0 + w as i128, gy0 + h as i128);
         let to_i64 = |v: i128| i64::try_from(v.clamp(i64::MIN.into(), i64::MAX.into())).unwrap_or_default();
         let (r0, r1) = (to_i64(gy0.div_euclid(th)), to_i64((gy1 - 1).div_euclid(th)));
-        for c in to_i64(gx0.div_euclid(tw))..=to_i64((gx1 - 1).div_euclid(tw)) {
-            for (r, rowid) in self.tiles.column(db, l.zoom, c, r0, r1)? {
-                let Some(blob) = self.tiles.tile(db, rowid)? else { continue };
-                let (tile_w, tile_h, tile_bands, values) = decode_tile(&blob, |tile| {
-                    // The tile's decoding buffers, its samples mapped to the raster's bands, and the window.
-                    let mapped = if tile.bands == nb { Some(0) } else { buffer_bytes(&[tile.width, tile.height, nb], 8) };
-                    check_working_set(tile.peak.zip(mapped).and_then(|(a, b)| a.checked_add(b)?.checked_add(len)))
-                })?;
-                let values = select_bands(tile_bands, values, nb)?;
-                let (x_base, y_base) = (i128::from(c) * tw - gx0, i128::from(r) * th - gy0);
-                for y in 0..tile_h.min(l.th) {
-                    let oy = y_base + y as i128;
-                    if oy < 0 || oy >= h as i128 {
-                        continue;
-                    }
-                    for x in 0..tile_w.min(l.tw) {
-                        let ox = x_base + x as i128;
-                        if ox < 0 || ox >= w as i128 {
+        // The tiles a window covers are placed a batch at a time, so that a window of many tiles
+        // holds neither a list of them all nor, over the network, more of their pages than a
+        // prefetch asks for at once.
+        let mut place = |found: &mut Vec<(i64, i64, i64)>| -> Result<()> {
+            // In the order the tiles are stored in, so that a database at a URL fetches the pages
+            // of many of them together.
+            found.sort_unstable();
+            let ids: Vec<i64> = found.iter().map(|t| t.0).collect();
+            let mut done = 0;
+            while done < found.len() {
+                let covered = db.prefetch_rows(self.tiles.root, &ids[done..])?.clamp(1, found.len() - done);
+                for &(rowid, c, r) in &found[done..done + covered] {
+                    let Some(blob) = self.tiles.tile(db, rowid)? else { continue };
+                    let (tile_w, tile_h, tile_bands, values) = decode_tile(&blob, |tile| {
+                        // The tile's decoding buffers, its samples mapped to the raster's bands, and the window.
+                        let mapped = if tile.bands == nb { Some(0) } else { buffer_bytes(&[tile.width, tile.height, nb], 8) };
+                        check_working_set(tile.peak.zip(mapped).and_then(|(a, b)| a.checked_add(b)?.checked_add(len)))
+                    })?;
+                    let values = select_bands(tile_bands, values, nb)?;
+                    let (x_base, y_base) = (i128::from(c) * tw - gx0, i128::from(r) * th - gy0);
+                    for y in 0..tile_h.min(l.th) {
+                        let oy = y_base + y as i128;
+                        if oy < 0 || oy >= h as i128 {
                             continue;
                         }
-                        let px = &values[(y * tile_w + x) * nb..][..nb];
-                        for (k, &b) in bands.iter().enumerate() {
-                            out[(k * h + oy as usize) * w + ox as usize] = px[b - 1] as u8;
+                        for x in 0..tile_w.min(l.tw) {
+                            let ox = x_base + x as i128;
+                            if ox < 0 || ox >= w as i128 {
+                                continue;
+                            }
+                            let px = &values[(y * tile_w + x) * nb..][..nb];
+                            for (k, &b) in bands.iter().enumerate() {
+                                out[(k * h + oy as usize) * w + ox as usize] = px[b - 1] as u8;
+                            }
                         }
                     }
                 }
+                done += covered;
+            }
+            found.clear();
+            Ok(())
+        };
+        let mut found = Vec::new();
+        for c in to_i64(gx0.div_euclid(tw))..=to_i64((gx1 - 1).div_euclid(tw)) {
+            found.extend(self.tiles.column(db, l.zoom, c, r0, r1)?.into_iter().map(|(r, rowid)| (rowid, c, r)));
+            if found.len() >= TILE_BATCH {
+                place(&mut found)?;
             }
         }
+        place(&mut found)?;
         Ok(out)
     }
 }
 
-/// A tile pyramid of a GeoPackage file, read by window.
-#[derive(Clone)]
-struct TileSource {
-    db: std::sync::Arc<Db>,
+/// A tile pyramid of a GeoPackage, read by window.
+struct TileSource<D> {
+    db: std::sync::Arc<D>,
     pyramid: std::sync::Arc<Pyramid>,
     /// The file, and its `.aux.xml` when it has one.
     inputs: Vec<String>,
 }
 
-impl crate::cog::WindowSource for TileSource {
+impl<D> Clone for TileSource<D> {
+    fn clone(&self) -> Self {
+        Self { db: self.db.clone(), pyramid: self.pyramid.clone(), inputs: self.inputs.clone() }
+    }
+}
+
+impl<D: TileDb + Send + Sync + 'static> crate::cog::WindowSource for TileSource<D> {
     fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
         Some(Box::new(self.clone()))
     }
@@ -658,51 +731,172 @@ impl crate::cog::WindowSource for TileSource {
     }
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
-        Ok(RasterData::U8(self.pyramid.read(&self.db, level, window, bands)?))
+        Ok(RasterData::U8(self.pyramid.read(&*self.db, level, window, bands)?))
     }
 }
 
-/// Opens the raster of a local GeoPackage (its first raster table, or the table of a GDAL
-/// subdataset name, `GPKG:file.gpkg:table`) for reading by window. `None` when `path` names no
-/// local GeoPackage.
+/// Opens the raster of a GeoPackage, local or at a URL (its first raster table, or the table of a
+/// GDAL subdataset name, `GPKG:file.gpkg:table`) for reading by window. `None` when `path` names no
+/// GeoPackage, or one at a URL that is to be read whole (a gridded coverage, a tile table without
+/// an index of its keys).
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
+    open_lazy_listing(path, false).map(|r| r.map(|(raster, _)| raster))
+}
+
+/// A raster opened by window, with the `(name, description)` of the raster tables of its file.
+type Listed = (crate::LazyRaster, Vec<(String, String)>);
+
+/// [`open_lazy`] for `info`: the raster, with the `(name, description)` of the raster tables. `None`
+/// also for a GeoPackage with vector layers, which `info` summarizes as vectors, and for a
+/// subdataset name.
+pub(crate) fn info_lazy(path: &str) -> Option<Result<Listed>> {
+    if parse_subdataset(path).is_some() { None } else { open_lazy_listing(path, true) }
+}
+
+/// [`open_lazy`], with the raster tables listed (and a GeoPackage with vector layers not opened)
+/// when `list` says so.
+fn open_lazy_listing(path: &str, list: bool) -> Option<Result<Listed>> {
     let (file, table) = match parse_subdataset(path) {
         Some((file, table)) => (file, Some(table)),
-        None if RasterDriver::for_extension(path) == Some(RasterDriver::GPKG) => (path.to_string(), None),
-        None => return None,
+        None => (path.to_string(), None),
     };
-    let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(&file) else { return None };
-    // A file named `.gpkg` that is no SQLite database (a GeoTIFF, say) is left to the readers that
-    // recognise it by its content, as GDAL identifies it; a `GPKG:` name is a GeoPackage's.
-    if table.is_none() {
-        use std::io::Read;
-        let mut head = [0; 16];
-        if std::fs::File::open(&local).and_then(|mut f| f.read_exact(&mut head)).is_err() || &head != b"SQLite format 3\0" {
-            return None;
-        }
+    let location = crate::vfs::Location::parse(&file);
+    // Named as a GeoPackage by its file name, a query string aside.
+    if table.is_none() && RasterDriver::for_extension(&location.file_name()) != Some(RasterDriver::GPKG) {
+        return None;
     }
-    let result = super::check_recognised(RasterDriver::GPKG, &file).and_then(|()| open_lazy_table(&file, &local, table.as_deref()));
+    let opened = match &location {
+        crate::vfs::Location::Local(local) => {
+            // A file named `.gpkg` that is no SQLite database (a GeoTIFF, say) is left to the readers that
+            // recognise it by its content, as GDAL identifies it; a `GPKG:` name is a GeoPackage's.
+            if table.is_none() {
+                use std::io::Read;
+                let mut head = [0; 16];
+                if std::fs::File::open(local).and_then(|mut f| f.read_exact(&mut head)).is_err() || &head != b"SQLite format 3\0" {
+                    return None;
+                }
+            }
+            super::check_recognised(RasterDriver::GPKG, &file).and_then(|()| open_lazy_table(&file, local, table.as_deref(), list))
+        }
+        #[cfg(remote)]
+        location => {
+            let remote = location.remote()?;
+            super::check_recognised(RasterDriver::GPKG, &file).and_then(|()| open_remote_table(&file, &remote, table.as_deref(), list))
+        }
+        #[cfg(not(remote))]
+        _ => return None,
+    };
     #[cfg(feature = "gdal")]
-    let result = crate::dataset::gdal_fallback(path, result, |p| crate::gdal_backend::open_raster(p).map(crate::LazyRaster::from));
-    Some(result)
+    let opened = crate::dataset::gdal_fallback(path, opened, |p| {
+        let raster = crate::LazyRaster::from(crate::gdal_backend::open_raster(p)?);
+        // The raster tables listed from the file read whole, as `info` listed them before.
+        let tables =
+            if list { crate::vfs::resolve(&file).map(|local| subdatasets(local.as_str())).unwrap_or_default() } else { Vec::new() };
+        Ok(Some((raster, tables)))
+    });
+    opened.transpose()
 }
 
 /// Opens a raster table of the GeoPackage `file` (`local` on disk; the first table when `table`
 /// is `None`) for reading by window: a tile pyramid is read a tile at a time, a gridded coverage
-/// whole.
-fn open_lazy_table(file: &str, local: &Path, table: Option<&str>) -> Result<crate::LazyRaster> {
+/// whole. `None` for a GeoPackage with vector layers when `list` says so.
+fn open_lazy_table(file: &str, local: &Path, table: Option<&str>, list: bool) -> Result<Option<Listed>> {
     let db = super::sqlite_edit::open_consistent(local)?;
+    let tables = if list {
+        let Some(tables) = raster_tables(&db, file, true).ok().flatten() else { return Ok(None) };
+        tables
+    } else {
+        Vec::new()
+    };
     let matrix = Matrix::open(&db, table, local)?;
     if matrix.gridded {
         let mut ds = read_matrix(&db, matrix, None)?;
         nodata::apply_pam(file, &mut ds);
-        return Ok(ds.into());
+        return Ok(Some((ds.into(), tables)));
     }
     let (pyramid, header, aux) = Pyramid::open(&db, matrix, Some(file))?;
     let mut inputs = vec![file.to_string()];
     inputs.extend(aux.map(|aux| aux.to_string_lossy().into_owned()));
+    Ok(Some((tile_source(db, pyramid, header, inputs), tables)))
+}
+
+/// The size up to which a GeoPackage at a URL is downloaded whole rather than read by pages: its
+/// pages cost a few round trips, more than its bytes on any usual link.
+#[cfg(remote)]
+const WHOLE_DOWNLOAD: u64 = 256 * 1024;
+
+/// [`open_lazy_table`] for a GeoPackage at a URL, its pages fetched as they are read: the first
+/// request takes the header and the first pages, the tables of the open together, then a read takes
+/// the pages of the index and of the tiles it needs. `None` for a file that is no SQLite database
+/// (unless a `GPKG:` name says it is one), and for what is read whole: a file of up to
+/// [`WHOLE_DOWNLOAD`] bytes, a gridded coverage, a tile table without an index of its keys.
+#[cfg(remote)]
+fn open_remote_table(file: &str, remote: &crate::http::Remote, table: Option<&str>, list: bool) -> Result<Option<Listed>> {
+    // The first 16 bytes and the file's length, from the request that the whole download shares.
+    // Any failure here (a server that ignores ranges, for one) leaves the file to the whole
+    // download, which reads it or reports the failure as before.
+    let Ok((head, len)) = crate::http::read_prefix(remote, 16) else { return Ok(None) };
+    // Named without its query, where a signed URL carries its credentials.
+    let shown = crate::vsi::redact_diagnostic_location(file);
+    if (table.is_none() && head != *b"SQLite format 3\0") || len.is_some_and(|len| len <= WHOLE_DOWNLOAD) {
+        return Ok(None);
+    }
+    let mut http = crate::http::HttpOptions::from_env();
+    // As a GeoPackage's features are streamed: pages of 4 KiB, and a first request as large as with
+    // the default blocks.
+    let set = crate::config::get_any(&["TERRIO_HTTP_BLOCK_SIZE", "CPL_VSIL_CURL_CHUNK_SIZE"]);
+    if set.and_then(|v| v.trim().parse::<u64>().ok()).is_none_or(|b| b < 1024) {
+        http.block_size = 4096;
+        http.ingested_bytes_at_open.get_or_insert(crate::http::FIRST_READ);
+    }
+    let reader = crate::http::RangeReader::open_with(remote, http.clone())?;
+    let opened = (|| {
+        let db = crate::stream::sqlite::FileDb::open_remote(reader, &http)?;
+        // A GeoPackage with no raster table (or, for `info`, with vector layers) is read as it was.
+        let Some(tables) = raster_tables(&db, &shown, list).ok().flatten() else { return Ok(None) };
+        let matrix = Matrix::open(&db, table, Path::new(&*shown))?;
+        if matrix.gridded {
+            return Ok(None);
+        }
+        // A sidecar is looked for beside a file on disk only.
+        let (pyramid, header, _) = Pyramid::open(&db, matrix, None)?;
+        Ok(Some((tile_source(db, pyramid, header, vec![file.to_string()]), tables)))
+    })();
+    match opened {
+        Err(Error::Unsupported(_)) => Ok(None),
+        opened => opened,
+    }
+}
+
+fn tile_source<D: TileDb + Send + Sync + 'static>(
+    db: D,
+    pyramid: Pyramid,
+    header: RasterDataset,
+    inputs: Vec<String>,
+) -> crate::LazyRaster {
     let source = TileSource { db: std::sync::Arc::new(db), pyramid: std::sync::Arc::new(pyramid), inputs };
-    Ok(crate::LazyRaster::from_source(header, Box::new(source)))
+    crate::LazyRaster::from_source(header, Box::new(source))
+}
+
+/// The `(name, description)` of the raster tables of a database, as GDAL's subdatasets name them
+/// (none unless `list` says so); `None` when it has no raster table, or, when `list` says so,
+/// has vector layers: it is read as it was before the raster was opened by window.
+fn raster_tables(db: &impl Tables, file: &str, list: bool) -> Result<Option<Vec<(String, String)>>> {
+    let (layers, rasters) = crate::drivers::vector::gpkg_read::contents(db)?;
+    if rasters.is_empty() || (list && !layers.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(if list { named_tables(file, rasters) } else { Vec::new() }))
+}
+
+fn named_tables(file: &str, rasters: Vec<crate::drivers::vector::gpkg_read::Content>) -> Vec<(String, String)> {
+    rasters
+        .into_iter()
+        .map(|c| {
+            let desc = if c.description.is_empty() { c.name.clone() } else { c.description.clone() };
+            (format!("GPKG:{file}:{}", c.name), format!("{} - {desc}", c.name))
+        })
+        .collect()
 }
 
 /// Reads a raster table (the first when `table` is `None`); `path` names the file in errors, and
@@ -824,7 +1018,7 @@ fn read_matrix(db: &Db, matrix: Matrix, pam: Option<&str>) -> Result<RasterDatas
 }
 
 /// The CRS of a `gpkg_spatial_ref_sys` entry.
-fn crs_for_srs(db: &Db, id: i64) -> Result<Option<CrsInfo>> {
+fn crs_for_srs(db: &impl Tables, id: i64) -> Result<Option<CrsInfo>> {
     let Some(t) = db.optional_table("gpkg_spatial_ref_sys")? else { return Ok(None) };
     let Some(row) = t.rows.iter().find(|r| i(&t, r, "srs_id") == Some(id)) else { return Ok(None) };
     if let Some(crs) = t.get(row, "definition").and_then(Value::as_str).and_then(common::crs_from_text) {
@@ -1253,6 +1447,248 @@ mod tests {
         assert_eq!(DECODED.with(|n| n.get()), 4);
         assert_eq!(ds.raster.data.to_f64_vec(), expected(1, 20, 4, 8, 8).into_iter().map(f64::from).collect::<Vec<_>>());
         assert_eq!(lazy.overviews(), vec![(16, 16)]);
+    }
+
+    /// A GeoPackage of 3-band noise tile pyramids named `names`, each of 32 x 32 tiles of 16 x 16
+    /// pixels at zoom level 1 and 16 x 16 at zoom level 0: the index on a table's tile keys has
+    /// interior pages, and the file is larger than the size a remote file is read whole up to.
+    #[cfg(remote)]
+    fn noise_pyramids(names: &[&str]) -> Vec<u8> {
+        let noise = |z: i64, x: i64, y: i64, b: i64| ((x * 7919 + y * 104_729 + b * 31 + z * 977) ^ (x * y)) as u8;
+        let mut builder = super::super::vector::geopackage::Builder::new();
+        let extent = [0., 0., 512., 512.];
+        for name in names {
+            let mut tiles = Vec::new();
+            for (z, n) in [(0, 16), (1, 32)] {
+                for r in 0..n {
+                    for c in 0..n {
+                        let rgb: Vec<u8> =
+                            (0..16 * 16).flat_map(|i| (0..3).map(move |b| noise(z, c * 16 + i % 16, r * 16 + i / 16, b))).collect();
+                        tiles.push((z, c, r, encode_png(16, 16, 3, false, &rgb).unwrap()));
+                    }
+                }
+            }
+            builder
+                .add_tiles(name, "tiles", 0, extent, extent, &[(0, 16, 16, 16, 16, 2., 2.), (1, 32, 32, 16, 16, 1., 1.)], tiles)
+                .unwrap();
+            builder.add_metadata(
+                name,
+                r#"<GDALMultiDomainMetadata><Metadata domain="IMAGE_STRUCTURE"><MDI key="BAND_COUNT">3</MDI></Metadata></GDALMultiDomainMetadata>"#
+                    .to_string(),
+            );
+        }
+        builder.finish().unwrap()
+    }
+
+    /// `info` of a raster-only GeoPackage, opened by window, gives the statistics, histogram and
+    /// nodata of the raster read whole.
+    #[cfg(remote)]
+    #[test]
+    fn info_statistics_equal_those_of_the_raster_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rgb.gpkg");
+        std::fs::write(&path, noise_pyramids(&["rgb"])).unwrap();
+        let path = path.to_str().unwrap();
+        let options = crate::info::InfoOptions { statistics: true, histogram: true };
+        let crate::info::Info::Raster(lazy) = crate::info::info_path(path, &options).unwrap() else { panic!("a raster") };
+        let crate::info::Info::Raster(whole) = crate::info::info(&crate::open(path).unwrap(), &options) else { panic!("a raster") };
+        assert_eq!(lazy.bands.len(), 3);
+        for (l, w) in lazy.bands.iter().zip(&whole.bands) {
+            assert!(l.statistics.is_some() && l.histogram.is_some());
+            assert_eq!(format!("{:?}", (&l.statistics, &l.histogram, l.nodata)), format!("{:?}", (&w.statistics, &w.histogram, w.nodata)));
+        }
+    }
+
+    /// `info` refuses a tile pyramid whose declared size an open refuses (`TERRIO_MAX_BANDS`), as it
+    /// refuses the other rasters it opens by window.
+    #[cfg(remote)]
+    #[test]
+    fn info_refuses_a_pyramid_beyond_the_declared_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rgb.gpkg");
+        std::fs::write(&path, noise_pyramids(&["rgb"])).unwrap();
+        let path = path.to_str().unwrap();
+        assert!(crate::info::info_path(path, &Default::default()).is_ok());
+        let refused =
+            crate::config::with_options(&[(crate::declared::MAX_BANDS_OPTION, "1")], || crate::info::info_path(path, &Default::default()));
+        assert!(refused.is_err_and(|e| e.to_string().contains("TERRIO_MAX_BANDS")));
+    }
+
+    /// A tile table whose only index goes on past the keys (a covering index that holds the tile
+    /// data) is read at a URL as a table without one: the descent of such an index reads the tiles'
+    /// pages with the keys. The same file on disk is read through it as before.
+    #[cfg(remote)]
+    #[test]
+    fn a_covering_index_is_not_descended_over_the_network() {
+        use super::super::vector::sqlite as writer;
+        let _serial = crate::http::cache_test_guard();
+        let bytes = noise_pyramids(&["rgb"]);
+        let db = Db::new(bytes).unwrap();
+        let convert = |v: Value| match v {
+            Value::Null => writer::Value::Null,
+            Value::Int(v) => writer::Value::Int(v),
+            Value::Real(v) => writer::Value::Real(v),
+            Value::Text(v) => writer::Value::Text(v),
+            Value::Blob(v) => writer::Value::Blob(v),
+        };
+        let tables: Vec<_> = db
+            .schema()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.0 == "table")
+            .map(|e| {
+                let tiles = e.1 == "rgb";
+                let sql = if tiles { e.4.replace(",UNIQUE (zoom_level, tile_column, tile_row)", "") } else { e.4.clone() };
+                assert!(!tiles || sql != e.4, "the tile table's constraint is dropped");
+                writer::Table {
+                    rows: db.stored_rows(e.3).unwrap().into_iter().map(|(id, row)| (id, row.into_iter().map(convert).collect())).collect(),
+                    autoindexes: if tiles { Vec::new() } else { super::super::sqlite::autoindex_columns(&e.4) },
+                    name: e.1,
+                    sql,
+                }
+            })
+            .collect();
+        let cover = writer::Index {
+            name: "rgb_cover".into(),
+            table: "rgb".into(),
+            sql: "CREATE UNIQUE INDEX rgb_cover ON rgb (zoom_level, tile_column, tile_row, tile_data)".into(),
+            columns: vec![1, 2, 3, 4],
+        };
+        let bytes = writer::write_database_with_indexes(&tables, &[cover], &[], 10400, 0x47504b47).unwrap();
+        assert!(bytes.len() as u64 > WHOLE_DOWNLOAD);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("cover.gpkg");
+        std::fs::write(&local, &bytes).unwrap();
+        let mut lazy = LazyRaster::open(local.to_str().unwrap()).unwrap();
+        let window = Window::new(100, 130, 150, 90);
+        assert_eq!(lazy.read_window(window, &WindowOptions::default()).unwrap().raster.bands, 3);
+        let (base, _) = crate::http::test_server(bytes);
+        assert!(open_lazy(&format!("{base}/cover.gpkg")).is_none(), "read whole, as before");
+    }
+
+    /// A remote GeoPackage names itself without its query (a signed URL carries credentials) in
+    /// what `info` lists and in errors, and one from a server that ignores ranges is left to the whole
+    /// download, which refuses it for a file this large as before.
+    #[cfg(remote)]
+    #[test]
+    fn a_remote_geopackage_hides_its_query_and_takes_a_server_without_ranges() {
+        let _serial = crate::http::cache_test_guard();
+        let bytes = noise_pyramids(&["rgb", "other"]);
+        let (base, _) = crate::http::test_server(bytes.clone());
+        let url = format!("{base}/pyramid.gpkg?sig=SECRET");
+        let info = crate::info::info_path(&url, &Default::default()).unwrap();
+        let crate::info::Info::Raster(info) = info else { panic!("a raster") };
+        assert_eq!(info.subdatasets.len(), 2);
+        let listed = format!("{:?}", info.subdatasets);
+        assert!(!listed.contains("SECRET"), "{listed}");
+        let e = LazyRaster::open(&format!("GPKG:{url}:missing")).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("no raster table 'missing'") && !e.contains("SECRET"), "{e}");
+        let (served, _) = crate::http::tests::serve(bytes, crate::http::tests::Mode::NoRanges);
+        let url = served.replace("/data", "/pyramid.gpkg");
+        // Left to the whole download, which refuses such a server for a file this large as it did.
+        assert!(open_lazy(&url).is_none());
+        let e = LazyRaster::open(&url).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("range downloading not supported"), "{e}");
+    }
+
+    /// A tile pyramid at a URL is read by range requests, with the pixels of the same file on disk:
+    /// a window, an overview, a whole level and `info` fetch part of the file, in few requests, and
+    /// never the file whole.
+    #[cfg(remote)]
+    #[test]
+    fn remote_tile_pyramids_are_read_by_range() {
+        // Its requests and the process-wide cache are its own for the test's length.
+        let _serial = crate::http::cache_test_guard();
+        let bytes = noise_pyramids(&["rgb"]);
+        let size = bytes.len();
+        // The index on the tiles' keys has interior pages, which the walks of its descents cross.
+        let db = Db::new(bytes.clone()).unwrap();
+        let root = db.schema().unwrap().into_iter().find(|e| e.0 == "index" && e.2 == "rgb").unwrap().3;
+        let page = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        assert_eq!(bytes[(root as usize - 1) * page], 0x02, "an interior index page");
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("pyramid.gpkg").to_str().unwrap().to_string();
+        std::fs::write(&local, &bytes).unwrap();
+        let (base, seen) = crate::http::test_server(bytes);
+        let url = format!("{base}/pyramid.gpkg");
+        // (requests, bytes) since the last call.
+        let fetched = || {
+            let ranges = std::mem::take(&mut *seen.lock().unwrap());
+            let bytes = ranges
+                .iter()
+                .map(|r| {
+                    let (a, b) = r.as_deref().expect("a range request").strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    b.parse::<usize>().unwrap().min(size - 1) + 1 - a.parse::<usize>().unwrap()
+                })
+                .sum::<usize>();
+            (ranges.len(), bytes)
+        };
+        let mut want = LazyRaster::open(&local).unwrap();
+        let mut got = LazyRaster::open(&url).unwrap();
+        let (requests, bytes) = fetched();
+        assert!(requests <= 6 && bytes * 8 < size, "the open took {requests} requests and {bytes} of {size} bytes");
+        assert_eq!(got.overviews(), want.overviews());
+        // Three tiles across and two down at full resolution, then the same pixels of an overview,
+        // then a band of the first tile row.
+        for (window, options) in [
+            (Window::new(100, 130, 150, 90), WindowOptions::default()),
+            (Window::new(20, 40, 150, 100), WindowOptions { bands: vec![], overview: Some(0) }),
+            (Window::new(0, 0, 512, 40), WindowOptions { bands: vec![2], overview: None }),
+        ] {
+            let (a, b) = (want.read_window(window, &options).unwrap(), got.read_window(window, &options).unwrap());
+            assert_eq!(a.raster.data.to_f64_vec(), b.raster.data.to_f64_vec(), "{window:?}");
+            assert_eq!((a.geo_transform(), a.nodata()), (b.geo_transform(), b.nodata()));
+            let (requests, bytes) = fetched();
+            assert!(requests <= 12 && bytes * 5 < size, "{window:?}: {requests} requests and {bytes} of {size} bytes");
+        }
+        // A whole level, as the file on disk gives it.
+        assert_eq!(want.read().unwrap().raster.data.to_f64_vec(), got.read().unwrap().raster.data.to_f64_vec());
+        let (_, bytes) = fetched();
+        assert!(bytes < size + size / 8, "a whole level fetched {bytes} of {size} bytes");
+        // `info` reads the tables alone.
+        let options = crate::info::InfoOptions::default();
+        let (want_info, got_info) = (crate::info::info_path(&local, &options).unwrap(), crate::info::info_path(&url, &options).unwrap());
+        let (crate::info::Info::Raster(want_info), crate::info::Info::Raster(got_info)) = (want_info, got_info) else { panic!("rasters") };
+        assert_eq!(
+            (got_info.size, got_info.band_count, got_info.geo_transform),
+            (want_info.size, want_info.band_count, want_info.geo_transform)
+        );
+        assert_eq!(got_info.overviews, want_info.overviews);
+        let (requests, bytes) = fetched();
+        assert!(requests <= 3 && bytes * 8 < size, "info took {requests} requests and {bytes} of {size} bytes");
+    }
+
+    /// A GeoPackage with no raster table is not opened as a raster by `info` (an empty one is
+    /// summarized as it was), and one at a URL, of more than the size read whole, is left to the
+    /// whole download after its tables are read: no layer or table of it is an error here.
+    #[test]
+    fn a_geopackage_without_raster_tables_is_left_to_the_readers_it_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.gpkg");
+        std::fs::write(&empty, crate::drivers::vector::geopackage::to_bytes(&[]).unwrap()).unwrap();
+        let empty = empty.to_str().unwrap();
+        assert!(info_lazy(empty).is_none(), "an empty file has no raster to describe");
+        let info = crate::info::info_path(empty, &Default::default());
+        assert!(matches!(info, Ok(crate::info::Info::Vector(_))), "{:?}", info.err());
+        #[cfg(remote)]
+        {
+            let _serial = crate::http::cache_test_guard();
+            let mut layer = wbvector::Layer::new("points");
+            layer.add_field(wbvector::FieldDef::new("name", wbvector::FieldType::Text));
+            for i in 0..5000 {
+                layer.push(wbvector::Feature {
+                    fid: i,
+                    geometry: Some(wbvector::Geometry::point(i as f64, 0.0)),
+                    attributes: vec![wbvector::FieldValue::Text(format!("row {i} {}", "x".repeat(100)))],
+                });
+            }
+            let bytes = crate::drivers::vector::geopackage::to_bytes(&[layer]).unwrap();
+            assert!(bytes.len() as u64 > WHOLE_DOWNLOAD);
+            let (base, _) = crate::http::test_server(bytes);
+            let url = format!("{base}/points.gpkg");
+            assert!(open_lazy(&url).is_none(), "no raster table: read whole as before");
+            assert!(info_lazy(&url).is_none(), "vector layers: summarized as vectors");
+        }
     }
 
     /// Tiles are found alike by the index on their keys and by the keys listed without one.
