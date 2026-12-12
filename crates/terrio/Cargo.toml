@@ -494,3 +494,8 @@ required-features = ["geotiff"]
 name = "netcdf_incremental"
 path = "tests/netcdf_incremental.rs"
 required-features = ["netcdf-hdf5"]
+
+[[test]]
+name = "netcdf_hdf5_windows"
+path = "tests/netcdf_hdf5_windows.rs"
+required-features = ["netcdf-hdf5"]

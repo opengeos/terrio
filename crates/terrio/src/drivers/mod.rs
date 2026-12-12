@@ -376,6 +376,93 @@ pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
     None
 }
 
+/// Opens a netCDF variable or an HDF5 dataset to be read by window: a window is read from the
+/// chunks (or the rows of a contiguous variable) it covers alone. A subdataset name
+/// (`NETCDF:"file.nc":variable`, `HDF5:"file.h5"://dataset`, whose file, if remote, is downloaded
+/// whole once), or the name of a local file with a netCDF or HDF5 extension (its first variable or dataset). `None` for anything else, and when the file
+/// cannot be opened for windows, which the whole read opens (or refuses). A variable that cannot
+/// be read by window is read whole, as the whole read does.
+#[cfg(feature = "netcdf-hdf5")]
+pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRaster>> {
+    enum Kind {
+        Hdf5,
+        NetCdf,
+    }
+    let (kind, file, selected) = if let Some((file, dataset)) = hdf5::parse_subdataset(path) {
+        (Kind::Hdf5, file, Some(dataset))
+    } else if let Some((file, variable)) = netcdf::parse_subdataset(path) {
+        (Kind::NetCdf, file, Some(variable))
+    } else {
+        let kind = match RasterDriver::for_extension(path) {
+            Some(RasterDriver::HDF5) => Kind::Hdf5,
+            Some(RasterDriver::NetCDF) => Kind::NetCdf,
+            _ => return None,
+        };
+        if !Path::new(path).is_file() {
+            return None;
+        }
+        (kind, path.to_string(), None)
+    };
+    // A failure to open for windows (a file the pure reader refuses, a driver that is not built or
+    // not allowed) leaves a local file to the whole read, as before: its own fallbacks (GDAL's,
+    // when built) and its errors apply. A remote file, downloaded for this open, is not downloaded
+    // again for that: the whole read of the copy gives the result.
+    let remote = !matches!(crate::vfs::Location::parse(&file), crate::vfs::Location::Local(_));
+    let local = match crate::vfs::resolve(&file) {
+        Ok(local) => std::sync::Arc::new(local),
+        Err(e) if remote => return Some(whole_fallback(path, Err(e))),
+        Err(_) => return None,
+    };
+    let driver = if matches!(kind, Kind::Hdf5) { RasterDriver::HDF5 } else { RasterDriver::NetCDF };
+    let p = local.path().to_path_buf();
+    let windowed = driver.ensure_built().ok().and_then(|()| {
+        let keep = Box::new(std::sync::Arc::clone(&local));
+        let (mut ds, source) = match kind {
+            Kind::Hdf5 => match hdf5::open_lazy(&p, &file, selected.as_deref(), keep).ok()? {
+                hdf5::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
+                hdf5::Opened::Whole(ds) => (ds, None),
+            },
+            Kind::NetCdf => match netcdf::open_lazy(&p, selected.as_deref(), keep).ok()? {
+                netcdf::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
+                netcdf::Opened::Whole(ds) => (ds, None),
+            },
+        };
+        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
+        Some(match source {
+            Some(source) => crate::LazyRaster::from_source(*ds, source),
+            None => (*ds).into(),
+        })
+    });
+    match windowed {
+        Some(raster) => Some(Ok(raster)),
+        None if !remote => None,
+        None => {
+            // As `open_subdataset` reads it, from the copy.
+            let whole = match kind {
+                Kind::Hdf5 => hdf5::read(&p, &file, selected.as_deref()),
+                Kind::NetCdf => netcdf::read(&p, selected.as_deref()),
+            };
+            Some(whole_fallback(
+                path,
+                whole.map(|mut ds| {
+                    nodata::apply_pam(&p.to_string_lossy(), &mut ds);
+                    ds.into()
+                }),
+            ))
+        }
+    }
+}
+
+/// The result of a whole read of a subdataset of a remote file, as `open_raster` gives it: GDAL
+/// reads what terrio's drivers refuse, when GDAL is built in.
+fn whole_fallback(path: &str, result: Result<crate::LazyRaster>) -> Result<crate::LazyRaster> {
+    #[cfg(feature = "gdal")]
+    let result = crate::dataset::gdal_fallback(path, result, |p| crate::gdal_backend::open_raster(p).map(crate::LazyRaster::from));
+    #[cfg(not(feature = "gdal"))]
+    let _ = path;
+    result
+}
+
 /// Writes rasters into one netCDF-4 file, each in its group (see `netcdf_write::groups_to_bytes`).
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn write_netcdf_groups(rasters: &[(&str, &RasterDataset)], path: &str, options: &crate::RasterWriteOptions) -> Result<()> {

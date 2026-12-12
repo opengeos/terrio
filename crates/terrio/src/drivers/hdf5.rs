@@ -537,6 +537,63 @@ pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, subdataset: Option<&str>) -
 }
 
 fn read_file(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>) -> Result<RasterDataset> {
+    match read_selected(f, path, name, subdataset, false)? {
+        Read::Whole(ds) | Read::Window(ds, _) => Ok(ds),
+    }
+}
+
+/// What reading a dataset gives: the dataset whole, or without pixels and how to read them.
+enum Read {
+    Whole(RasterDataset),
+    Window(RasterDataset, Plan),
+}
+
+/// Where the pixels of a dataset are: the standard layout (columns last, rows before them, at
+/// most one dimension of bands first) of a numeric type.
+struct Plan {
+    path: String,
+    t: NumType,
+    dimensions: usize,
+    cols: usize,
+    rows: usize,
+    bands: usize,
+    /// The bytes of the raw dataset and of its decoded pixels.
+    whole_len: usize,
+    output_len: usize,
+}
+
+/// A dataset of a local file opened to be read by window: see [`open_lazy`].
+pub(crate) enum Opened {
+    /// The dataset without pixels, and the reader of its windows.
+    Window(Box<RasterDataset>, Box<Hdf5Window>),
+    /// The dataset read whole: a layout the windows are not read from (complex or half-float
+    /// values, geolocation arrays, an HDF-EOS field's own dimension order, more than three
+    /// dimensions).
+    Whole(Box<RasterDataset>),
+}
+
+/// Opens a dataset of a local file (by default the first) to be read by window: the pixels of a
+/// window are read from the chunks (or the rows of a contiguous dataset) it covers alone. `keep`
+/// is held as long as the reader, for the file a remote one was downloaded to.
+pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
+    let f = open_file(path)?;
+    // A file with a user block is held whole in memory (its addresses are relative to the
+    // superblock, which the reader does not account for): read whole, and the copy dropped.
+    let by_window = signature_offset(path) == Some(0);
+    match read_selected(&f, path, name, subdataset, by_window)? {
+        Read::Window(ds, plan) => {
+            let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
+            let inputs = vec![path.display().to_string()];
+            Ok(Opened::Window(
+                Box::new(ds),
+                Box::new(Hdf5Window { dataset, _file: f, path: path.to_path_buf(), plan, inputs, _keep: keep }),
+            ))
+        }
+        Read::Whole(ds) => Ok(Opened::Whole(Box::new(ds))),
+    }
+}
+
+fn read_selected(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>, by_window: bool) -> Result<Read> {
     let w = walk(f)?;
     let eos = eos_structure(f, path)?;
     let subs = subdatasets(&w, name, eos.as_ref());
@@ -565,7 +622,7 @@ fn read_file(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>) ->
             }
         }
     };
-    read_dataset(f, path, name, &w, eos.as_ref(), entry, metadata)
+    read_dataset(f, path, name, &w, eos.as_ref(), entry, metadata, by_window)
 }
 
 /// Whether `x`, `y` and `other` name distinct dimensions of `shape` (columns, rows and bands).
@@ -636,6 +693,7 @@ fn decode_parts(raw: &[u8], t: NumType, cols: usize, rows: usize, bands: usize) 
     common::decode(raw, &layout)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_dataset(
     f: &Hdf5File,
     path: &Path,
@@ -644,7 +702,8 @@ fn read_dataset(
     eos: Option<&Eos>,
     e: &Entry,
     metadata: Option<Vec<(String, String)>>,
-) -> Result<RasterDataset> {
+    by_window: bool,
+) -> Result<Read> {
     let t = e.num_type.ok_or_else(|| Error::Unsupported(format!("{}: {}: unsupported HDF5 data type", path.display(), e.path)))?;
     let ds = f.dataset(&e.path).map_err(|e| err(path, e))?;
     let element = t.element_size();
@@ -708,43 +767,52 @@ fn read_dataset(
     let raster_bands = crate::declared::component_band_count(bands, t.complex.is_some())?;
     crate::declared::check(cols, rows, raster_bands, t.data_type, t.complex.is_some())?;
     let standard = x == nd - 1 && y == nd.checked_sub(2) && (other.is_none() || other == Some(0));
-    // Bound every simultaneously live pixel buffer before the first whole read. Using the
-    // whole shape for the selected output conservatively covers omitted dimensions too.
-    let reordered = if standard { 0 } else { whole_len };
-    let parts = if t.complex.is_some() { checked_dataset_bytes(&shape, t.part_size().checked_mul(2), &dataset_name)? } else { 0 };
-    checked_peak_bytes(&[whole_len, reordered, parts, output_len], fallible::usable_memory(), &dataset_name)?;
-    let raw = ds.read_raw_bytes().map_err(|e| err(path, e))?;
-    // The whole dataset: a layout other than GDAL's is gathered with the strides of its shape.
-    let whole = raw.get(..whole_len).ok_or_else(|| err(path, "dataset shorter than its shape"))?;
-    let n = fallible::len(&[cols, rows, bands], "an HDF5 raster")?;
-    let ordered = if standard {
-        // Columns, rows and bands are distinct dimensions: they hold at most the whole dataset.
-        std::borrow::Cow::Borrowed(whole.get(..n * element).ok_or_else(|| err(path, "dataset shorter than its shape"))?)
+    // A dataset in the standard layout of a plain numeric type opened to be read by window is
+    // read from the chunks (or rows) a window covers: nothing is read whole here.
+    let window_plan = (by_window && standard && t.complex.is_none() && !t.half && swath_geolocation.is_none() && matches!(nd, 2 | 3))
+        .then(|| Plan { path: e.path.clone(), t, dimensions: nd, cols, rows, bands, whole_len, output_len });
+    let (data, raster_bands) = if window_plan.is_some() {
+        (None, raster_bands)
     } else {
-        // Refusals of the data name the file; allocation and resource refusals stay as they are.
-        let ordered = to_bsq(whole, &shape, element, x, y, other).map_err(|failure| match failure {
-            Error::InvalidData(m) => err(path, format!("{}: {m}", e.path)),
-            failure => failure,
-        })?;
-        std::borrow::Cow::Owned(ordered)
-    };
-    let (data, raster_bands) = match t.complex {
-        // Complex elements: each band becomes its real parts then its imaginary parts.
-        Some((im, size)) => {
-            let part = t.part_size();
-            let plane = cols * rows;
-            let mut parts = Vec::with_capacity(n * 2 * part);
-            for b in 0..bands {
-                for offset in [0, im] {
-                    for i in 0..plane {
-                        let at = (b * plane + i) * size + offset;
-                        parts.extend_from_slice(&ordered[at..at + part]);
+        // Bound every simultaneously live pixel buffer before the first whole read. Using the
+        // whole shape for the selected output conservatively covers omitted dimensions too.
+        let reordered = if standard { 0 } else { whole_len };
+        let parts = if t.complex.is_some() { checked_dataset_bytes(&shape, t.part_size().checked_mul(2), &dataset_name)? } else { 0 };
+        checked_peak_bytes(&[whole_len, reordered, parts, output_len], fallible::usable_memory(), &dataset_name)?;
+        let raw = ds.read_raw_bytes().map_err(|e| err(path, e))?;
+        // The whole dataset: a layout other than GDAL's is gathered with the strides of its shape.
+        let whole = raw.get(..whole_len).ok_or_else(|| err(path, "dataset shorter than its shape"))?;
+        let n = fallible::len(&[cols, rows, bands], "an HDF5 raster")?;
+        let ordered = if standard {
+            // Columns, rows and bands are distinct dimensions: they hold at most the whole dataset.
+            std::borrow::Cow::Borrowed(whole.get(..n * element).ok_or_else(|| err(path, "dataset shorter than its shape"))?)
+        } else {
+            // Refusals of the data name the file; allocation and resource refusals stay as they are.
+            let ordered = to_bsq(whole, &shape, element, x, y, other).map_err(|failure| match failure {
+                Error::InvalidData(m) => err(path, format!("{}: {m}", e.path)),
+                failure => failure,
+            })?;
+            std::borrow::Cow::Owned(ordered)
+        };
+        let decoded = match t.complex {
+            // Complex elements: each band becomes its real parts then its imaginary parts.
+            Some((im, size)) => {
+                let part = t.part_size();
+                let plane = cols * rows;
+                let mut parts = Vec::with_capacity(n * 2 * part);
+                for b in 0..bands {
+                    for offset in [0, im] {
+                        for i in 0..plane {
+                            let at = (b * plane + i) * size + offset;
+                            parts.extend_from_slice(&ordered[at..at + part]);
+                        }
                     }
                 }
+                (decode_parts(&parts, t, cols, rows, raster_bands)?, raster_bands)
             }
-            (decode_parts(&parts, t, cols, rows, raster_bands)?, raster_bands)
-        }
-        None => (decode_parts(&ordered, t, cols, rows, bands)?, bands),
+            None => (decode_parts(&ordered, t, cols, rows, bands)?, bands),
+        };
+        (Some(decoded.0), decoded.1)
     };
     let attrs = ds.attributes();
     let nodata = if t.complex.is_some() { None } else { attr_f64(&attrs, "_FillValue") };
@@ -769,8 +837,11 @@ fn read_dataset(
         }
     }
     let has_gt = gt.is_some();
-    let mut raster =
-        common::make_raster(cols, rows, raster_bands, data, gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default(), nodata)?;
+    let (gt, crs) = (gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default());
+    let mut raster = match data {
+        Some(data) => common::make_raster(cols, rows, raster_bands, data, gt, crs, nodata)?,
+        None => common::raster_header(cols, rows, raster_bands, t.data_type, gt, crs, nodata)?,
+    };
     raster.metadata = match metadata {
         Some(md) => md,
         None => {
@@ -795,7 +866,146 @@ fn read_dataset(
         line_step: g.line_step as f64,
         pixel_center: true,
     });
-    Ok(out)
+    Ok(match window_plan {
+        Some(plan) => Read::Window(out, plan),
+        None => Read::Whole(out),
+    })
+}
+
+/// The reader of the windows of a dataset of a local file.
+pub(crate) struct Hdf5Window {
+    dataset: hdf5_reader::dataset::Dataset,
+    /// Keeps the file's metadata and chunk cache beside the dataset.
+    _file: Hdf5File,
+    path: std::path::PathBuf,
+    plan: Plan,
+    inputs: Vec<String>,
+    /// What the file is read from, for a copy of a remote one.
+    _keep: Box<dyn Send + Sync>,
+}
+
+impl Hdf5Window {
+    /// The samples of a window of some bands (numbered from 1), band after band.
+    fn read_window(&self, w: crate::Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
+        use hdf5_reader::dataset::{SliceInfo, SliceInfoElem::Slice};
+        let p = &self.plan;
+        let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
+        macro_rules! slices {
+            ($t:ty) => {{
+                let mut out: Vec<$t> = Vec::new();
+                let n = fallible::len(&[w.width, w.height, bands.len()], "an HDF5 window")?;
+                let mut i = 0;
+                while i < bands.len() {
+                    if let Some(c) = cancel {
+                        c.check()?;
+                    }
+                    // Bands that follow one another are one slice, so that a chunk holding several
+                    // of them is decoded once.
+                    let mut j = i + 1;
+                    while p.has_band_dimension() && j < bands.len() && bands[j] == bands[j - 1] + 1 {
+                        j += 1;
+                    }
+                    let mut selections = Vec::with_capacity(3);
+                    if p.has_band_dimension() {
+                        selections.push(range(bands[i] - 1, j - i));
+                    }
+                    selections.push(range(w.y, w.height));
+                    selections.push(range(w.x, w.width));
+                    let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
+                    // The first slice's values are taken as they are, not copied, when they are all of the
+                    // array's buffer (as `ndarray_ext`'s `into_buffer` checks, which needs the `ndarray` feature).
+                    let (first, len) = (a.as_ptr(), a.len());
+                    if out.is_empty() && a.is_standard_layout() {
+                        let (values, _) = a.into_raw_vec_and_offset();
+                        let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
+                        out = if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() };
+                    } else {
+                        // Room for the other slices, reserved once the first slice's buffer is
+                        // held (or here, for a first slice that is copied): a window of one slice
+                        // holds its values once besides what the reader decodes them from.
+                        if out.capacity() < n {
+                            let extra = n - out.len();
+                            fallible::reserve(&mut out, extra, "an HDF5 window")?;
+                        }
+                        out.extend(a.iter().copied());
+                    }
+                    i = j;
+                }
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                out
+            }};
+        }
+        use crate::raster::DataType as D;
+        Ok(match p.t.data_type {
+            D::U8 => RasterData::U8(slices!(u8)),
+            D::I8 => RasterData::I8(slices!(i8)),
+            D::U16 => RasterData::U16(slices!(u16)),
+            D::I16 => RasterData::I16(slices!(i16)),
+            D::U32 => RasterData::U32(slices!(u32)),
+            D::I32 => RasterData::I32(slices!(i32)),
+            D::U64 => RasterData::U64(slices!(u64)),
+            D::I64 => RasterData::I64(slices!(i64)),
+            D::F32 => RasterData::F32(slices!(f32)),
+            D::F64 => RasterData::F64(slices!(f64)),
+        })
+    }
+}
+
+impl Plan {
+    /// Whether the dataset has a dimension of bands (before the rows).
+    fn has_band_dimension(&self) -> bool {
+        self.dimensions == 3
+    }
+}
+
+impl crate::cog::WindowSource for Hdf5Window {
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
+    }
+
+    fn overviews(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(self.inputs.clone())
+    }
+
+    fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_with_cancel(level, window, bands, None)
+    }
+
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if level != 0 {
+            return Err(Error::InvalidArgument("HDF5 datasets have no overviews".into()));
+        }
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        let p = &self.plan;
+        window.check(p.cols, p.rows)?;
+        let bands_of_dataset = p.bands;
+        let bands = crate::cog::read_bands(bands, bands_of_dataset)?;
+        fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), p.t.data_type)?;
+        if window == crate::Window::full(p.cols, p.rows) && bands.iter().copied().eq(1..=bands_of_dataset) {
+            // The whole dataset, as the whole read reads it: its raw bytes, decoded; the raw and
+            // decoded buffers coexist, as in the whole read.
+            checked_peak_bytes(&[p.whole_len, p.output_len], fallible::usable_memory(), &p.path)?;
+            let raw = self.dataset.read_raw_bytes().map_err(|e| err(&self.path, e))?;
+            let n = fallible::len(&[p.cols, p.rows, bands_of_dataset], "an HDF5 raster")?;
+            let used = raw.get(..n * p.t.element_size()).ok_or_else(|| err(&self.path, "dataset shorter than its shape"))?;
+            return decode_parts(used, p.t, p.cols, p.rows, bands_of_dataset);
+        }
+        self.read_window(window, &bands, cancel)
+    }
 }
 
 /// Checks a whole raw or decoded pixel buffer before asking the HDF5 reader to allocate it.
@@ -977,6 +1187,43 @@ fn georeferencing(f: &Hdf5File, w: &Walk, e: &Entry, attrs: &[Attribute], nd: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window source refuses bands the variable does not have, and a window of more samples
+    /// than the process can hold, before it allocates or indexes anything.
+    #[test]
+    fn a_window_refuses_bands_that_do_not_exist_and_buffers_that_cannot_be_held() {
+        use crate::cog::WindowSource;
+        use crate::raster::{CrsInfo, DataType, RasterData};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nc");
+        let (cols, rows, bands) = (40, 30, 3);
+        let data = RasterData::from_f64_vec(DataType::F32, (0..cols * rows * bands).map(|i| (i % 100) as f64).collect());
+        let r =
+            common::make_raster(cols, rows, bands, data, [10.0, 0.5, 0.0, 50.0, 0.0, -0.25], CrsInfo::from_epsg(4326), Some(-1.0)).unwrap();
+        super::super::netcdf_write::write(
+            &r,
+            None,
+            &path,
+            &super::super::netcdf_write::Options { format: Some("NC4"), ..Default::default() },
+        )
+        .unwrap();
+        let Opened::Window(_, mut source) = open_lazy(&path, "a.nc", None, Box::new(())).unwrap() else { panic!("not read by window") };
+        let window = crate::Window { x: 0, y: 0, width: 4, height: 4 };
+        for bad in [vec![0], vec![4], vec![1, 0]] {
+            assert!(matches!(source.read(0, window, &bad), Err(Error::InvalidArgument(_))), "bands {bad:?}");
+        }
+        assert_eq!(source.read(0, window, &[3, 1]).unwrap().len(), 32);
+        // A cancelled read stops, and an uncancelled one reads.
+        let cancelled = crate::cancel::Cancellation::cancelled();
+        assert!(source.read_with_cancel(0, window, &[1], Some(&cancelled)).is_err());
+        assert!(source.read_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
+        if let Some(usable) = crate::dataset::fallible::usable_memory() {
+            let repeats = usable as usize / (cols * rows * 4) + 2;
+            let many = vec![1; repeats];
+            let full = crate::Window::full(cols, rows);
+            assert!(matches!(source.read(0, full, &many), Err(Error::ResourceLimit(_))));
+        }
+    }
 
     #[test]
     fn refuses_fill_only_datasets_before_decoding() {
