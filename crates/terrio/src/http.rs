@@ -325,7 +325,14 @@ fn stats(map: &Mutex<BTreeMap<String, FetchStats>>) -> std::sync::MutexGuard<'_,
     map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The requests made over HTTP by this process so far, and the bytes received and sent.
+/// The requests made over HTTP by this process so far, and the bytes received and sent. A request
+/// that failed after it may have reached the server (abandoned by a stopped read, timed out or
+/// reset, or its body cut short) is counted with the bytes it received, and no bytes sent unless
+/// it was answered; one whose host did not resolve, or that could not connect (refused,
+/// unreachable or not permitted) is not. Counted as possibly sent: a whole-request timeout
+/// wherever it fired, connecting included; a protocol error, which may come before sending; a
+/// pooled connection the server had already closed. A TLS failure is not counted, though one
+/// after the handshake follows a request sent.
 pub fn fetch_stats() -> FetchStats {
     FetchStats {
         requests: REQUESTS.load(Ordering::Relaxed),
@@ -374,6 +381,46 @@ fn record_discarded(url: &str, name: &str, response: ureq::http::Response<ureq::
     let mut body = Vec::new();
     let _ = response.into_body().into_reader().take(1 << 20).read_to_end(&mut body);
     record_request(url, name, body.len() as u64, sent);
+}
+
+/// Whether a request that failed with `e` may have reached the server: an error of sending it or
+/// of its response, not one raised before it was sent (an invalid URL or header) nor a failure to
+/// resolve its host, to connect (refused or unreachable) or to set up TLS (mostly the handshake's).
+fn may_have_been_sent(e: &ureq::Error) -> bool {
+    match e {
+        _ if is_tls_error(e) => false,
+        // a whole-request timeout counts wherever it fired: ureq does not say in which phase
+        ureq::Error::Timeout(t) => !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect),
+        // a lookup that failed, the kinds ureq gives a connect that every address of the host
+        // refused or could not route, and a connect the system did not permit (a connect that
+        // timed out is `Timeout::Connect`)
+        ureq::Error::Io(err) => {
+            !is_lookup_failure(err)
+                && !matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::NetworkDown
+                        | io::ErrorKind::AddrNotAvailable
+                )
+        }
+        ureq::Error::Protocol(_)
+        | ureq::Error::LargeResponseHeader(..)
+        | ureq::Error::BodyExceedsLimit(_)
+        | ureq::Error::Decompress(..)
+        | ureq::Error::BodyStalled => true,
+        _ => false,
+    }
+}
+
+/// Whether `err` is a failed host lookup: ureq passes on the system resolver's error as is, std's
+/// "failed to lookup address information" (`getaddrinfo`), or Windows' `WSAHOST_NOT_FOUND`,
+/// `WSATRY_AGAIN` and `WSANO_DATA`.
+fn is_lookup_failure(err: &io::Error) -> bool {
+    err.to_string().starts_with("failed to lookup address information")
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(11001 | 11002 | 11004)))
 }
 
 /// Counts a response that returned `bytes` of body for a request to `url`, for the file `name`
@@ -1051,6 +1098,13 @@ impl Client {
                     Err(e) => eprintln!("terrio: GET {} ({range}{signed}) -> {e}", redact(&url)),
                 }
             }
+            // A request that failed once it may have reached the server, abandoned (cancelled) or
+            // not answered, is counted too, with no body received.
+            if let Err(e) = &result
+                && may_have_been_sent(e)
+            {
+                record_fetch(&self.url, &self.stats_name(), 0);
+            }
             let response = match result {
                 Ok(r) => r,
                 Err(e) if attempt < self.options.max_retry && transient(&e) => {
@@ -1228,6 +1282,8 @@ impl Client {
                 Some((_, len)) if status == 206 => Some(len),
                 Some((first, len)) if status == 200 && content_range.is_none() => {
                     if first != 0 || declared.is_some_and(|n| n > len.saturating_mul(10)) {
+                        // Not read: a request with no body received.
+                        record_fetch(&self.url, &self.stats_name(), 0);
                         return Err(Error::Http(format!("{}: range downloading not supported by this server", redact(&self.url))));
                     }
                     Some(len.saturating_mul(10))
@@ -1266,6 +1322,9 @@ impl Client {
                 Some(limit) => reader.take(limit.saturating_add(1)).read_to_end(&mut data),
                 None => { reader }.read_to_end(&mut data),
             };
+            // Counted whatever the read's outcome, with the bytes received: a body that failed or
+            // was abandoned part way too.
+            record_fetch(&self.url, &self.stats_name(), data.len() as u64);
             match read {
                 Ok(_) => {}
                 Err(ref e) if !is_tls_io(e) && attempt < self.options.max_retry => {
@@ -1282,10 +1341,8 @@ impl Client {
             if let Some(cap) = cap
                 && data.len() as u64 > cap
             {
-                record_fetch(&self.url, &self.stats_name(), data.len() as u64);
                 return Err(over_cap(&self.url, cap));
             }
-            record_fetch(&self.url, &self.stats_name(), data.len() as u64);
             if self.options.log {
                 eprintln!("terrio:   received {} bytes", data.len());
             }
@@ -1322,11 +1379,9 @@ impl Client {
         }
         let mut body = response.into_body().into_reader().take(want.saturating_add(1));
         let n = io::copy(&mut body, out);
-        let n = match n {
-            Ok(n) => n,
-            Err(e) => return Err(http_io_error(&self.url, e)),
-        };
-        record_fetch(&self.url, &self.stats_name(), n);
+        // the bytes received, also when the copy failed part way
+        record_fetch(&self.url, &self.stats_name(), want.saturating_add(1) - body.limit());
+        let n = n.map_err(|e| http_io_error(&self.url, e))?;
         if self.options.log {
             eprintln!("terrio:   received {n} bytes");
         }
@@ -2600,6 +2655,13 @@ pub(crate) fn request_response(
                 Err(e) => eprintln!("terrio: {method} {} -> {e}", redact(&url)),
             }
         }
+        // As [`Client::send_range`] counts it: a request that failed once it may have been sent,
+        // with no bytes sent, as how much of its body left is not known.
+        if let Err(e) = &result
+            && may_have_been_sent(e)
+        {
+            record_request(asked, &name, 0, 0);
+        }
         let response = match result {
             Ok(r) => r,
             Err(e) if attempt < options.max_retry && transient(&e) => {
@@ -2650,8 +2712,10 @@ pub(crate) fn request_response(
             continue;
         }
         let mut data = Vec::new();
-        response.into_body().into_reader().take(cap.saturating_add(1)).read_to_end(&mut data).map_err(|e| http_io_error(&url, e))?;
+        let read = response.into_body().into_reader().take(cap.saturating_add(1)).read_to_end(&mut data);
+        // counted with the bytes received, also when the body failed part way
         record_request(asked, &name, data.len() as u64, sent);
+        read.map_err(|e| http_io_error(&url, e))?;
         if data.len() as u64 > cap {
             return Err(over_cap(&url, cap));
         }
@@ -4431,13 +4495,34 @@ impl parquet::file::reader::ChunkReader for RangeReader {
 /// ranges, and records each request's `Range` header (`None` without one). Returns its base URL.
 #[cfg(test)]
 pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
-    test_server_delayed(data, Duration::ZERO)
+    test_server_with(data, Duration::ZERO, |_, _| false)
 }
 
 /// As [`test_server`], each response sent `delay` after its request came: a link of that round
 /// trip.
 #[cfg(test)]
 pub(crate) fn test_server_delayed(data: Vec<u8>, delay: Duration) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    test_server_with(data, delay, |_, _| false)
+}
+
+/// A [`test_server`] that answers a range request `(first, last)` with status 503 when `fail`
+/// returns true for it.
+#[cfg(test)]
+pub(crate) fn test_server_failing(
+    data: Vec<u8>,
+    fail: impl FnMut(usize, usize) -> bool + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    test_server_with(data, Duration::ZERO, fail)
+}
+
+/// A [`test_server`] whose responses are sent `delay` after their request and that answers a
+/// range request `(first, last)` with status 503 when `fail` returns true for it.
+#[cfg(test)]
+fn test_server_with(
+    data: Vec<u8>,
+    delay: Duration,
+    mut fail: impl FnMut(usize, usize) -> bool + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4463,6 +4548,9 @@ pub(crate) fn test_server_delayed(data: Vec<u8>, delay: Duration) -> (String, Ar
                 Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
             });
             let response = match parsed {
+                Some((a, b)) if fail(a, b) => {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                }
                 Some((a, b)) if a < data.len() => {
                     let b = b.min(data.len() - 1);
                     let head = format!(
@@ -5730,6 +5818,182 @@ pub(crate) mod tests {
             assert!(asked.contains(&failed), "{failure}: {asked:?}");
             assert!(!asked.contains(&(runs[8].0 as usize)), "{failure}: none sent after the failure: {asked:?}");
         }
+    }
+
+    #[test]
+    fn abandoned_parallel_requests_are_counted() {
+        // One run is refused while the other is unanswered: the fetch fails and abandons the
+        // unanswered request. Every request the server saw is counted for the file, the
+        // abandoned one included, with no bytes received.
+        let _serial = stats_test_guard();
+        let runs = separate_runs(2);
+        // the first run, stored first, fails: the second is then abandoned in flight
+        let (refused, stalled) = (runs[0].0 as usize, runs[1].0 as usize);
+        let release = Arc::new(AtomicBool::new(false));
+        let server_release = release.clone();
+        let (url, gate) = serve_gated(test_data(), move |first, gate| {
+            if first == stalled {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !server_release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if first == refused {
+                gate.wait_until(|seen| seen.firsts.contains(&stalled), Duration::from_secs(10));
+                return 416;
+            }
+            206
+        });
+        let r = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+        let name = format!("/vsicurl/{url}");
+        let counted = || fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes));
+        let (_, opened_bytes) = counted().unwrap();
+        let started = Instant::now();
+        let result = r.prefetch(&runs);
+        let promptly = started.elapsed() < Duration::from_secs(10);
+        release.store(true, Ordering::SeqCst);
+        assert!(result.is_err() && promptly, "the fetch must fail without waiting for the stalled response");
+        // every request the server saw, the open's included
+        let sent = gate.seen.lock().unwrap().firsts.clone();
+        assert!(sent.contains(&stalled) && sent.contains(&refused), "{sent:?}");
+        assert_eq!(counted(), Some((sent.len() as u64, opened_bytes)), "requests and bytes counted against those sent: {sent:?}");
+    }
+
+    #[test]
+    fn responses_cut_short_are_counted_with_their_bytes() {
+        // Each response sends 10 of its 100 bytes and closes: every attempt, retried or the last,
+        // is counted with the bytes it received.
+        let _serial = stats_test_guard();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_served = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                server_served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\n\r\n0123456789");
+            }
+        });
+        let opts = HttpOptions { max_retry: 2, ..options() };
+        for streamed in [false, true] {
+            served.store(0, Ordering::SeqCst);
+            let url = format!("{base}/cut-{streamed}");
+            let mut client = Client::new(&Remote::Url(url.clone()), opts.clone());
+            let result = if streamed {
+                client.stream_range(0, 99, None, &mut Vec::new()).map(drop)
+            } else {
+                client.fetch_range_limited(Some("bytes=0-99".to_string()), None).map(drop)
+            };
+            assert!(result.is_err(), "streamed={streamed}");
+            let n = served.load(Ordering::SeqCst) as u64;
+            assert!(n >= 1, "streamed={streamed}");
+            let name = format!("/vsicurl/{url}");
+            let counted = fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes));
+            assert_eq!(counted, Some((n, 10 * n)), "streamed={streamed}: {n} responses sent");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_is_not_counted() {
+        // Nothing listens on the port: no request reached a server, none is counted.
+        let _serial = stats_test_guard();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/refused");
+        let mut client = Client::new(&Remote::Url(url.clone()), HttpOptions { max_retry: 2, ..options() });
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        let name = format!("/vsicurl/{url}");
+        assert!(fetch_stats_by_file().iter().all(|(n, _)| n != &name), "{:?}", fetch_stats_by_file());
+    }
+
+    /// A server that reads each request's head (and a declared body) and answers it with `answer`
+    /// as is, then closes the connection; with the number of requests it read.
+    pub(crate) fn serve_raw(answer: &'static [u8]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_served = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let _ = (&mut reader).take(length).read_to_end(&mut Vec::new());
+                server_served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(answer);
+            }
+        });
+        (base, served)
+    }
+
+    /// The requests and bytes received counted for the file at `url`.
+    pub(crate) fn counted_for(url: &str) -> Option<(u64, u64)> {
+        let name = format!("/vsicurl/{url}");
+        fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes))
+    }
+
+    #[test]
+    fn a_host_that_does_not_resolve_is_not_counted() {
+        // `.invalid` never resolves (RFC 6761): no request reached a server, none is counted, for
+        // the range reads and the JSON requests.
+        let _serial = stats_test_guard();
+        let url = "http://nonexistent.invalid/a.tif".to_string();
+        let mut client = Client::new(&Remote::Url(url.clone()), HttpOptions { max_retry: 2, ..options() });
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        assert_eq!(counted_for(&url), None);
+        let url = "http://nonexistent.invalid/search".to_string();
+        crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "2"), ("GDAL_HTTP_RETRY_DELAY", "0.001")], || {
+            assert!(get_json_response(&url, "application/json", 1 << 20).is_err());
+        });
+        assert_eq!(counted_for(&url), None);
+    }
+
+    #[test]
+    fn json_requests_unanswered_or_cut_short_are_counted() {
+        // A request whose connection closes before an answer, and one whose answer stops at 10 of
+        // its 100 bytes: each is counted, with the bytes it received.
+        let _serial = stats_test_guard();
+        for (answer, bytes) in [(&b""[..], 0), (b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789", 10)] {
+            let (base, served) = serve_raw(answer);
+            let url = format!("{base}/search");
+            crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+                assert!(get_json_response(&url, "application/json", 1 << 20).is_err());
+            });
+            assert_eq!(served.load(Ordering::SeqCst), 1);
+            assert_eq!(counted_for(&url), Some((1, bytes)), "{bytes} bytes received");
+            // A POST unanswered counts no bytes sent (how much of its body left is not known); one
+            // cut short was answered, so its whole body was sent.
+            let url = format!("{base}/post");
+            crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+                assert!(request_response("POST", &url, Some(&[7; 32]), &[], 1 << 20, Redirects::SameOrigin).is_err());
+            });
+            let name = format!("/vsicurl/{url}");
+            let sent = fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes, s.sent_bytes));
+            assert_eq!(sent, Some((1, bytes, if bytes == 0 { 0 } else { 32 })), "{bytes} bytes received");
+        }
+    }
+
+    #[test]
+    fn a_range_refused_by_a_server_that_ignores_ranges_is_counted() {
+        // A 200 for a range that does not start the file is refused before its body is read.
+        let _serial = stats_test_guard();
+        let (url, count) = serve(test_data(), Mode::NoRanges);
+        let mut client = Client::new(&Remote::Url(url.clone()), options());
+        let error = client.fetch_range_limited(Some("bytes=100-199".to_string()), None).map(drop).unwrap_err().to_string();
+        assert!(error.contains("range downloading not supported"), "{error}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(counted_for(&url), Some((1, 0)));
     }
 
     #[test]

@@ -75,6 +75,8 @@ pub(crate) mod gpkg_update;
 pub mod gpx;
 pub mod hecras_options;
 pub(crate) mod interlis;
+#[cfg(feature = "sqlite")]
+pub(crate) mod interlis_gpkg;
 pub mod kml;
 pub mod kml_style;
 pub mod mapinfo;

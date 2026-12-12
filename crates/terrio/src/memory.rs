@@ -1057,6 +1057,7 @@ pub(crate) mod codec {
                 })?;
                 // Complex bands as complex samples, as the file writer stores them.
                 opts.complex = ds.complex;
+                opts.band_nodata = ds.resolved_band_nodata();
                 encode(&ds.raster, &opts)
             }
             RasterDriver::AAIGrid => {

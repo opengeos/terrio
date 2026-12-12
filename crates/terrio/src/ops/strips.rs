@@ -172,18 +172,22 @@ impl StripWriter {
 
     /// A source mask is supplied with each strip instead of held in `options.mask`.
     pub fn create_masked(header: &RasterDataset, path: &str, options: &RasterWriteOptions, source_mask: bool) -> Result<Self> {
-        Self::create_copying(header, path, options, source_mask, None)
+        Self::create_copying(header, path, options, source_mask, None, 1)
     }
 
     /// [`StripWriter::create_masked`], for a COG that copies the overviews `copy` describes
     /// (their rows are given to [`StripWriter::write_level`]). Refused when the output is not a COG
-    /// terrio's writer streams.
+    /// terrio's writer streams. `queued`: the strips given that wait for the writer's thread while
+    /// it writes one, 1 for a caller that computes its strips (it goes on to the next while the
+    /// thread compresses the last), 0 for one that only reads them (a copy), which then holds one
+    /// strip less.
     pub fn create_copying(
         header: &RasterDataset,
         path: &str,
         options: &RasterWriteOptions,
         source_mask: bool,
         copy: Option<&OverviewCopy>,
+        queued: usize,
     ) -> Result<Self> {
         let derived = crate::dataset::color_options(header, path, options);
         let options = derived.as_ref().unwrap_or(options);
@@ -212,7 +216,7 @@ impl StripWriter {
                 #[cfg(not(target_family = "wasm"))]
                 {
                     let mut w = tiff;
-                    let (tx, rx) = std::sync::mpsc::sync_channel::<Strip>(1);
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<Strip>(queued);
                     // The caller's scoped thread limit is thread-local: the writer's thread takes it too.
                     let limit = crate::par::scoped_thread_limit();
                     let handle = std::thread::spawn(move || {
@@ -230,8 +234,12 @@ impl StripWriter {
                     });
                     Inner::Thread { tx, handle: Some(handle) }
                 }
+                // Written as they come, on the caller's thread: nothing is queued.
                 #[cfg(target_family = "wasm")]
-                Inner::Tiff(tiff)
+                {
+                    let _ = queued;
+                    Inner::Tiff(tiff)
+                }
             };
             return Ok(Self {
                 inner: Some(inner),
@@ -436,6 +444,7 @@ impl Tiff {
             opts.geo_transform = header.affine;
         }
         opts.complex = header.complex;
+        opts.band_nodata = header.resolved_band_nodata();
         if let Some(copy) = copy {
             opts.copied_levels = copy.sizes.clone();
             opts.copied_resampling = copy.resampling.clone();

@@ -2027,6 +2027,53 @@ mod tests {
         }
     }
 
+    /// Marks `file` sparse on Windows so `set_len` to a multi-gigabyte length does not allocate
+    /// disk blocks on NTFS. Returns `Ok(false)` only when the volume reports no sparse-file
+    /// support, and returns any unexpected Win32 error so the test fails loudly.
+    #[cfg(windows)]
+    fn mark_sparse(file: &std::fs::File) -> std::io::Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+        use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_SPARSE_FILES;
+
+        let handle = file.as_raw_handle();
+        let mut flags = 0u32;
+        // SAFETY: `handle` is open for the call; optional output pointers are null with zero
+        // lengths, and `flags` is a valid writable `u32`.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut flags,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if flags & FILE_SUPPORTS_SPARSE_FILES == 0 {
+            return Ok(false);
+        }
+
+        let mut returned = 0u32;
+        // SAFETY: `handle` is open for the call; null input/output buffers with zero sizes are
+        // what `FSCTL_SET_SPARSE` expects to set the sparse attribute, and `returned` is a valid
+        // writable `u32`.
+        let ok = unsafe {
+            DeviceIoControl(handle, FSCTL_SET_SPARSE, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut())
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+
     /// The samples of a raw raster are allocated fallibly, after a check against the memory the
     /// process can use: a header whose grid holds more (a 64 GiB sparse data file here) is refused
     /// with an error naming the buffer, where an infallible allocation ends the process.
@@ -2039,7 +2086,12 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sparse.bin");
-        std::fs::File::create(&path).unwrap().set_len((cols * rows) as u64).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        #[cfg(windows)]
+        if !mark_sparse(&file).unwrap() {
+            return;
+        }
+        file.set_len((cols * rows) as u64).unwrap();
         let l = Layout {
             cols,
             rows,

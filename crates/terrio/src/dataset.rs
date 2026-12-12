@@ -288,6 +288,12 @@ impl RasterDataset {
         self.band_nodata.get(band - 1).copied().unwrap_or_else(|| self.nodata())
     }
 
+    /// Effective per-band nodata for each band when `band_nodata` is non-empty, resolving omitted
+    /// trailing entries via [`Self::band_nodata`].
+    pub(crate) fn resolved_band_nodata(&self) -> Vec<Option<f64>> {
+        if self.band_nodata.is_empty() { Vec::new() } else { (1..=self.raster.bands).map(|b| self.band_nodata(b)).collect() }
+    }
+
     /// The color interpretation of a one-based band, as GDAL names it.
     pub fn band_color_interp(&self, band: usize) -> &str {
         if band == 0 || band > self.band_count() {
@@ -2118,7 +2124,8 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     let pam = needs_nodata_pam(ds) && matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
     let tag = if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) { tiff_nodata(ds) } else { ds.nodata() };
     let values = if ds.band_nodata.is_empty() { vec![ds.nodata(); ds.raster.bands] } else { ds.band_nodata.clone() };
-    write_raster_with_nodata(&ds.raster, tag, &ds.band_nodata, ds.complex, path, &options, Some(&values))?;
+    let resolved_band_nodata = ds.resolved_band_nodata();
+    write_raster_with_nodata(&ds.raster, tag, &resolved_band_nodata, ds.complex, path, &options, Some(&values))?;
     if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) {
         let mut aux = std::ffi::OsString::from(path);
         aux.push(".aux.xml");
@@ -2300,6 +2307,7 @@ fn write_raster_with_nodata(
         }
         // Complex bands as complex samples, as GDAL writes CInt16... CFloat64 GeoTIFFs.
         opts.complex = complex;
+        opts.band_nodata = band_nodata.to_vec();
         opts.sparse_unless_sidecar_differs(path, sidecar, raster.bands / if complex { 2 } else { 1 }, raster.data_type);
         return crate::drivers::gtiff_write::write(raster, path, &opts);
     }

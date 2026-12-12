@@ -836,6 +836,135 @@ pub(crate) fn dbf_random<R: std::io::Read + std::io::Seek>(
     Ok((f, layout, total))
 }
 
+/// What `info` reports of a shapefile, from its headers: its layer (name, fields and CRS, no
+/// features), the number of records the `.shx` holds, its geometry type and the `.shp` header's
+/// bounds (`None` for no records), as GDAL 3.13.3's `ogrinfo -so` reports them: the records the
+/// `.dbf` marks deleted are counted and inside the bounds, where a read of the features leaves
+/// them out.
+pub(crate) struct Summary {
+    pub layer: Layer,
+    pub feature_count: usize,
+    pub geometry_type: String,
+    pub extent: Option<(f64, f64, f64, f64)>,
+}
+
+/// The most bytes of `.shx` entries and `.shp` records [`summarize`] reads to find whether the
+/// geometries have Z or M values: past it the files are read whole instead, as they would be
+/// anyway, rather than record by record.
+const SAMPLED_BYTES: u64 = 1 << 20;
+
+/// The [`Summary`] of the shapefile whose `.shp` starts with `head` and is `shp_len` long, its
+/// `.shx` `shx_len` long, its `.dbf` opened by [`dbf_random`] and its `.prj` text (`prj` is
+/// called only once the summary is certain, so a `.prj` that is not UTF-8 is warned of once,
+/// whether the summary or the read of the features follows): the files are
+/// read for their headers, and a type with Z or M values for its first 100 live geometries, as
+/// [`crate::vector::geometry_type_name`] looks at a layer read whole. `None` for a shapefile to
+/// read whole instead: an unknown or null shape type, a `.shx` that is not one, bounds that are
+/// not finite, or more than [`SAMPLED_BYTES`] to read for those geometries (judged first from
+/// the records' mean size, so that large records are not fetched at all).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn summarize<S: std::io::Read + std::io::Seek, X: std::io::Read + std::io::Seek, D: std::io::Read + std::io::Seek>(
+    head: &[u8; 100],
+    name: &str,
+    mut shp: S,
+    shp_len: u64,
+    mut shx: X,
+    shx_len: u64,
+    mut dbf: Option<(D, DbfLayout, usize)>,
+    prj: impl FnOnce() -> Option<String>,
+) -> Result<Option<Summary>> {
+    let mut layer = header_layer(head, name)?;
+    let shape_type = i32::from_le_bytes([head[32], head[33], head[34], head[35]]);
+    if layer.geom_type.is_none() || shx_len < 100 || !(shx_len - 100).is_multiple_of(8) {
+        return Ok(None);
+    }
+    // An `.shx` starts as a `.shp` does, with the file code 9994.
+    let mut code = [0u8; 4];
+    shx.seek(std::io::SeekFrom::Start(0))?;
+    shx.read_exact(&mut code)?;
+    if u32::from_be_bytes(code) != 9994 {
+        return Ok(None);
+    }
+    let Ok(feature_count) = usize::try_from((shx_len - 100) / 8) else { return Ok(None) };
+    let bound = |i: usize| f64::from_le_bytes(head[36 + 8 * i..44 + 8 * i].try_into().expect("8 bytes of a 100-byte header"));
+    let extent = (feature_count > 0).then(|| (bound(0), bound(1), bound(2), bound(3)));
+    if extent.is_some_and(|(a, b, c, d)| [a, b, c, d].iter().any(|v| !v.is_finite())) {
+        return Ok(None);
+    }
+    if let Some((_, l, _)) = &dbf {
+        for f in &l.fields {
+            layer.add_field(f.clone());
+        }
+    }
+    // A 2D type's geometries have neither Z nor M.
+    let (mut has_z, mut has_m) = (false, false);
+    if !matches!(shape_type, 1 | 3 | 5 | 8) {
+        // 100 records of the mean size (in the `.shp` after its header) would not fit.
+        if (shp_len.saturating_sub(100) / feature_count.max(1) as u64 + 8).saturating_mul(100) > SAMPLED_BYTES {
+            return Ok(None);
+        }
+        let (fields, method, everywhere) =
+            (layer.schema.len(), ShapefileOptions::default().method(), (f64::MIN, f64::MIN, f64::MAX, f64::MAX));
+        let (mut content, mut record, mut entry) = (Vec::new(), Vec::new(), [0u8; 8]);
+        let (mut fid, mut geometries, mut read) = (0, 0, 0u64);
+        while geometries < 100 && fid < feature_count {
+            shx.seek(std::io::SeekFrom::Start(100 + 8 * fid as u64))?;
+            shx.read_exact(&mut entry)?;
+            // The entry, the record's 8-byte header and its content, of the length (in 16-bit
+            // words) the `.shx` gives or, when larger, the one the record's header gives, which
+            // its read takes.
+            let words = |b: &[u8]| 2 * u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+            let offset = words(&entry[..4]);
+            read += 16 + words(&entry[4..]);
+            if read > SAMPLED_BYTES {
+                return Ok(None);
+            }
+            let mut record_head = [0u8; 8];
+            if offset + 8 <= shp_len {
+                shp.seek(std::io::SeekFrom::Start(offset))?;
+                shp.read_exact(&mut record_head)?;
+                if read + words(&record_head[4..]).saturating_sub(words(&entry[4..])) > SAMPLED_BYTES {
+                    return Ok(None);
+                }
+            }
+            if let Some(geometry) = read_indexed_shape_if_intersects(&mut shp, shp_len, offset, everywhere, method, &mut content)?
+                && read_dbf_slot(dbf.as_mut(), fid, fields, &mut record)?.is_some()
+            {
+                let (z, m) = crate::vector::geometry_dims(&geometry);
+                (has_z, has_m, geometries) = (has_z | z, has_m | m, geometries + 1);
+            }
+            fid += 1;
+        }
+    }
+    // The type is declared: the geometries' own types do not change its name.
+    let geometry_type = crate::vector::geometry_type_name_of(layer.geom_type, std::iter::empty(), has_z, has_m);
+    if let Some((_, l, _)) = &dbf {
+        declare_encoding(name, l.encoding);
+    }
+    apply_prj(&mut layer, prj().as_deref());
+    Ok(Some(Summary { layer, feature_count, geometry_type, extent }))
+}
+
+/// The [`Summary`] of the shapefile at the local `path`, read by [`summarize`]. `None` when it has
+/// no `.shx` or `.dbf` (as for one at a URL), or [`summarize`] reads it whole.
+pub(crate) fn summary(path: &str) -> Result<Option<Summary>> {
+    use std::io::Read;
+    let base = Path::new(path);
+    let Some(shx_path) = sidecar(base, "shx") else { return Ok(None) };
+    let mut shp = std::fs::File::open(path)?;
+    let shp_len = shp.metadata()?.len();
+    let mut head = [0u8; 100];
+    if shp.read_exact(&mut head).is_err() {
+        return Ok(None);
+    }
+    let shx = std::fs::File::open(shx_path)?;
+    let shx_len = shx.metadata()?.len();
+    let name = base.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    let Some(dbf) = open_dbf_random(base, read_cpg(base).as_deref(), None)? else { return Ok(None) };
+    let prj = || sidecar(base, "prj").as_deref().and_then(read_prj);
+    summarize(&head, name, std::io::BufReader::new(shp), shp_len, std::io::BufReader::new(shx), shx_len, Some(dbf), prj)
+}
+
 /// Reads the live features of a shapefile whose bounding box intersects `bbox`, honoring `skip`
 /// and `max` over matching live features. Uses the `.qix` quadtree spatial index and `.shx` when
 /// both are present and valid; otherwise scans `.shp` record bounding boxes without decoding

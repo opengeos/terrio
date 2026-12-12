@@ -52,6 +52,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`hsinfo`](hyperspectral.md#command-line) | Inspect a hyperspectral scene and its wavelengths |
 | [`identify`](#identify) | Identify many datasets from their headers |
 | [`info`](#info) | Summarize a raster, vector dataset or point cloud |
+| [`interlis-import`](#interlis-import) | Import an INTERLIS 2.3 file as a GeoPackage |
 | [`is-valid`](#vector-topology) | Report the validity of each feature's geometry |
 | [`layer-algebra`](#vector-topology) | Polygon, line and point layer algebra (seven operations) |
 | [`lineref`](#lineref) | Linear referencing (like ogrlineref) |
@@ -273,6 +274,13 @@ computes band minimum, maximum, mean and standard deviation over valid pixels. R
 summarized from their header alone, and their overviews are listed. The subdatasets of netCDF,
 HDF5 and GeoPackage files are listed as `gdalinfo` lists them (`SUBDATASET_N_NAME` and
 `SUBDATASET_N_DESC`).
+
+A shapefile, local or at a URL, is summarized from the headers of its files, as `ogrinfo -so`
+summarizes it: the feature count is the number of records in the `.shx`, records marked deleted
+in the `.dbf` included, and the extent the bounds in the `.shp` header; a type with Z or M values
+reads its first 100 geometries for them (or is read whole when they would take more than
+1 MiB). With `-l` or `--oo`, and for a shapefile without an
+`.shx` or `.dbf`, the features are read: deleted records are left out of the count and the extent.
 
 A rotated raster's extent is the box around its four corners, and its text summary prints the
 geotransform in place of a pixel size. The WGS 84 extent is the box of the
@@ -2441,7 +2449,9 @@ terrio proximity INPUT OUTPUT [--values 1,2] [--distunits PIXEL|GEO] [--maxdist 
 
 `--srcband`, `--nodata` (the value of pixels beyond `--maxdist`, 65535 by default),
 `--use-input-nodata`, `--fixed-buf-val`, `--ot` (Float32 by default). Targets are the non-zero
-pixels unless `--values` lists them.
+pixels unless `--values` lists them. `--distunits GEO` computes georeferenced Euclidean distances
+across both axes (including non-square and rotated pixels), rather than scaling by pixel width
+alone as GDAL does.
 
 ## clean-collar and nearblack
 
@@ -3967,6 +3977,37 @@ projection value. Use normally generated parts for meaningful reference position
 
 Grouped route failures are reported as per-route warnings; as with ogrlineref,
 creation can succeed with an empty output if every selected route fails.
+
+## INTERLIS import
+
+```sh
+terrio interlis-import transfer.xtf cadastre.gpkg --epsg 9377 --json
+```
+
+Writes an INTERLIS 2.3 transfer file (XTF) as a GeoPackage, read without the `.ili` model. The
+tables of the classes are those of `terrio convert` (see [INTERLIS](formats.md#interlis)); the
+references are also recorded as relations of the
+[Related Tables extension](https://docs.ogc.org/is/18-000/18-000.html), in
+`gpkgext_relations`, joining `fid`s:
+
+- A reference attribute or embedded role of a class gets the mapping table `Topic.Class__name`.
+- A class whose objects have no `TID` and two reference fields is an association, with the
+  mapping table `Topic.Association__link`.
+- A relation joins two tables, so references to several classes are split, one mapping table
+  each, named after the classes too.
+
+Not related, and counted in the report: references to objects the file does not hold (including
+a `BID` naming another basket than the object's), association objects lacking one or both of
+their references, references inside structures, and classes without `TID` with one or more than
+two reference fields in the file. Two objects with the same `TID` are an
+error. `--epsg` sets the CRS of the geometries, without reprojecting. The output is replaced only
+when the import succeeds, and a pending write-ahead log or hot journal beside it is refused;
+memory grows with the number of objects. As with `convert`, an attribute named `fid`, the key
+column, is an error.
+
+GDAL names a relationship after its two tables, so of several relations between the same two
+tables it lists one; all of them are in `gpkgext_relations`. The input is a local file: `/vsizip/`
+and other virtual paths, which `convert` reads, are not.
 
 ## GeoPackage repacking
 

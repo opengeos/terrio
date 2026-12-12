@@ -29,6 +29,7 @@ __all__ = [
     "__version__",
     "gpkg_repack",
     "gpkg_repack_bytes",
+    "import_interlis_gpkg",
     "Raster",
     "GeoTiffWriter",
     "Layer",
@@ -142,6 +143,7 @@ __all__ = [
     "crs_to_proj4",
     "crs_to_proj4_gdal",
     "crs_to_wkt1_strict",
+    "crs_equals",
     "suggested_grid",
     "warped_vrt_type",
     "gcp_transform",
@@ -1857,6 +1859,7 @@ def crs_to_projjson(crs: str) -> str: ...
 def crs_to_proj4(crs: str) -> str | None: ...
 def crs_to_proj4_gdal(crs: str) -> str | None: ...
 def crs_to_wkt1_strict(crs: str) -> str | None: ...
+def crs_equals(a: str, b: str, ignore_axis_order: bool = False) -> bool: ...
 def crs_projjson(crs: str, database: bool) -> str: ...
 def gcp_transform(
     gcps: Sequence[tuple[float, float, float, float, float]],
@@ -2481,6 +2484,11 @@ def blend(
 
 def gpkg_repack(path: str | os.PathLike[str]) -> dict[str, Any]: ...
 def gpkg_repack_bytes(data: bytes) -> bytes: ...
+def import_interlis_gpkg(
+    src: str | os.PathLike[str], dst: str | os.PathLike[str], *, epsg: int | None = None
+) -> dict[str, Any]:
+    """Import an INTERLIS 2.3 (XTF) file as a GeoPackage with Related Tables relations."""
+
 def mosaic_multidim(
     sources: Sequence[MultidimDataset | str | os.PathLike[str] | bytes | dict[str, bytes]],
     dst: str | os.PathLike[str] | None = None,

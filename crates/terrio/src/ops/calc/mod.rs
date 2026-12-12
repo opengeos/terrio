@@ -37,6 +37,9 @@
 //! conversions (`A.astype(float32)`, `float32(A)`) and the constants `pi`, `e`, `nan`, `inf`.
 //! Functions may be prefixed with `numpy.` or `np.`. Nothing else is evaluated.
 
+mod compile;
+#[cfg(test)]
+mod engines;
 pub mod eval;
 pub mod expr;
 
@@ -226,41 +229,71 @@ fn read_chunk(r: &crate::raster::Raster, band: usize, start: usize, end: usize) 
     Arr { dt: dtype_of(r.data_type), data }
 }
 
-/// Converts an array to an output type as GDAL's `GDALCopyWords()` does (NumPy booleans are
-/// written as bytes), into `dst` through `put` (from the value as `f64`).
-fn to_output<T>(a: &Arr, out: DataType, dst: &mut [T], put: impl Fn(f64) -> T) -> Result<()> {
-    let int_out = !matches!(out, DataType::F32 | DataType::F64);
-    let (lo, hi) = super::type_range(out);
-    let unsigned = matches!(out, DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64);
-    // Through `i64` where the value fits, which converts without `i128`'s software routine and
-    // rounds alike (to nearest, ties to even).
-    let int = |x: i128| -> f64 {
-        if int_out {
-            let x = x.clamp(lo as i128, hi as i128);
+/// GDAL's conversion (`GDALCopyWords()`) of one value to an output type, as `f64`: integers are
+/// clamped to the type's range, floats rounded half away from zero (in `float32` for a `float32`
+/// value) and clamped, NaN giving 0.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputConversion {
+    /// The output type.
+    pub(crate) out: DataType,
+    /// The output type's range.
+    pub(crate) lo: f64,
+    pub(crate) hi: f64,
+    /// Whether the output type is an integer type.
+    pub(crate) int_out: bool,
+    unsigned: bool,
+}
+
+impl OutputConversion {
+    pub(crate) fn new(out: DataType) -> Self {
+        let (lo, hi) = super::type_range(out);
+        Self {
+            out,
+            lo,
+            hi,
+            int_out: !matches!(out, DataType::F32 | DataType::F64),
+            unsigned: matches!(out, DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64),
+        }
+    }
+
+    /// An integer value: through `i64` where it fits, which converts without `i128`'s software
+    /// routine and rounds alike (to nearest, ties to even).
+    pub(crate) fn int(&self, x: i128) -> f64 {
+        if self.int_out {
+            let x = x.clamp(self.lo as i128, self.hi as i128);
             i64::try_from(x).map_or(x as f64, |x| x as f64)
-        } else if out == DataType::F32 {
+        } else if self.out == DataType::F32 {
             i64::try_from(x).map_or(x as f32, |x| x as f32) as f64
         } else {
             i64::try_from(x).map_or(x as f64, |x| x as f64)
         }
-    };
-    let float = |x: f64| -> f64 {
-        if !int_out {
-            return if out == DataType::F32 { x as f32 as f64 } else { x };
+    }
+
+    /// A floating-point value, of type `float32` when `f32_src`.
+    pub(crate) fn float(&self, x: f64, f32_src: bool) -> f64 {
+        if !self.int_out {
+            return if self.out == DataType::F32 { x as f32 as f64 } else { x };
         }
         if x.is_nan() {
             return 0.0;
         }
-        let r = if a.dt == DType::F32 {
+        let r = if f32_src {
             let x = x as f32;
-            (if unsigned || x > 0.0 { x + 0.5 } else { x - 0.5 }) as f64
-        } else if unsigned || x > 0.0 {
+            (if self.unsigned || x > 0.0 { x + 0.5 } else { x - 0.5 }) as f64
+        } else if self.unsigned || x > 0.0 {
             x + 0.5
         } else {
             x - 0.5
         };
-        r.clamp(lo, hi).trunc()
-    };
+        r.clamp(self.lo, self.hi).trunc()
+    }
+}
+
+/// Converts an array to an output type as GDAL's `GDALCopyWords()` does (NumPy booleans are
+/// written as bytes), into `dst` through `put` (from the value as `f64`).
+fn to_output<T>(a: &Arr, out: DataType, dst: &mut [T], put: impl Fn(f64) -> T) -> Result<()> {
+    let conv = OutputConversion::new(out);
+    let f32_src = a.dt == DType::F32;
     // A single value (a scalar result) fills the output.
     fn each<S: Copy, T>(v: &[S], dst: &mut [T], f: impl Fn(S) -> f64, put: impl Fn(f64) -> T) -> Result<()> {
         if v.len() != 1 && v.len() != dst.len() {
@@ -276,8 +309,8 @@ fn to_output<T>(a: &Arr, out: DataType, dst: &mut [T], put: impl Fn(f64) -> T) -
     }
     match &a.data {
         Data::B(v) => each(v, dst, |x| x as u8 as f64, put),
-        Data::I(v) => each(v, dst, int, put),
-        Data::F(v) => each(v, dst, float, put),
+        Data::I(v) => each(v, dst, |x| conv.int(x), put),
+        Data::F(v) => each(v, dst, |x| conv.float(x, f32_src), put),
     }
 }
 
@@ -343,7 +376,22 @@ impl Rect {
 }
 
 /// Evaluates expressions over input bands, as `gdal_calc.py` does.
+///
+/// Each expression is compiled to a typed program over blocks of pixels, run in parallel (see
+/// `compile`), whose results are those of the interpreter of [`eval`], bit for bit but for the sign
+/// and payload of NaNs; the few expressions it does not compile are evaluated by the interpreter.
 pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
+    calc_with(inputs, o, true)
+}
+
+/// [`calc`] evaluating every expression with the interpreter of [`eval`]: the reference that
+/// compiled expressions are tested against.
+#[cfg(test)]
+fn calc_interpreted(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
+    calc_with(inputs, o, false)
+}
+
+fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<RasterDataset> {
     if o.calc.is_empty() {
         return Err(Error::InvalidArgument("no calculation provided".into()));
     }
@@ -474,6 +522,16 @@ pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
         (width, height) = (sources[0].raster.cols, sources[0].raster.rows);
     }
 
+    // Aligned rasters can have different numbers of pixels, for example when their pixel sizes
+    // differ within the tolerance above.
+    if let Some(i) = sources.iter().position(|s| (s.raster.cols, s.raster.rows) != (width, height)) {
+        let (s, name) = (&sources[i].raster, &inputs[i].name);
+        return Err(Error::InvalidArgument(format!(
+            "input '{name}' is {} x {} pixels, not {width} x {height} as the first input (their pixel sizes differ within the tolerance)",
+            s.cols, s.rows
+        )));
+    }
+
     // The output type and nodata value.
     let out_type = match o.output_type {
         Some(t) => t,
@@ -492,15 +550,42 @@ pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
     let chunk = (32_768 / width.max(1)).max(1) * width;
     // Each chunk is written to the output as it is computed.
     let mut data = RasterData::new_filled(out_type, n * band_count, 0.0);
+    // A workaround for an inconsistency of the interpreter, which is the reference: it takes an
+    // array of one pixel for a scalar in places (a power by an array of one pixel is a power by a
+    // number, `x * x` for `x ** 2`), so its results can depend on the chunks. A band whose last
+    // chunk has one pixel is left to it. Chunks are whole rows, so this is a single-column raster
+    // whose height is one more than a multiple of the chunk's rows (32,768), or a raster of one
+    // pixel.
+    let one_pixel_chunk = n > 0 && (n - 1) % chunk == 0;
+    // A raster whose declared type is not the type of its values (its fields are public) is left
+    // to the interpreter, which reads the values it holds.
+    let typed = sources.iter().all(|s| s.raster.data.data_type() == s.raster.data_type);
     for b in 0..band_count {
         let expr = &exprs[if exprs.len() > 1 { b } else { 0 }];
+        let band_of = |i: usize| if all_bands_index == Some(i) { b + 1 } else { inputs[i].band };
+        if compiled && n > 0 && !one_pixel_chunk && typed {
+            let compile_inputs: Vec<compile::Input> = inputs
+                .iter()
+                .zip(&sources)
+                .enumerate()
+                .map(|(i, (a, s))| compile::Input {
+                    name: a.name.clone(),
+                    dt: dtype_of(s.raster.data_type),
+                    nodata: if o.hide_nodata { None } else { s.band_nodata(band_of(i)) },
+                })
+                .collect();
+            let slices = || sources.iter().enumerate().map(|(i, s)| band_slice(&s.raster, band_of(i))).collect();
+            if try_run_compiled(expr, &compile_inputs, slices, out_nodata.as_ref(), &mut data, b * n..(b + 1) * n) {
+                continue;
+            }
+        }
         let run = |c: usize| -> Result<Arr> {
             let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
             let len = end - start;
             let mut mask: Option<Vec<bool>> = None;
             let mut vars: Vec<(String, Val)> = Vec::with_capacity(inputs.len());
             for (i, (a, s)) in inputs.iter().zip(&sources).enumerate() {
-                let band = if all_bands_index == Some(i) { b + 1 } else { a.band };
+                let band = band_of(i);
                 let arr = read_chunk(&s.raster, band, start, end);
                 if !o.hide_nodata
                     && let Some(nd) = s.band_nodata(band)
@@ -566,6 +651,71 @@ pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
         Val::Arr(_) => unreachable!("Python number"),
     });
     build_raster_data(grid, data, band_count, nodata, &first.crs())
+}
+
+/// The pixels of a band.
+fn band_slice(r: &crate::raster::Raster, band: usize) -> compile::Slice<'_> {
+    let n = r.rows * r.cols;
+    let (s, e) = ((band - 1) * n, band * n);
+    match &r.data {
+        RasterData::U8(v) => compile::Slice::U8(&v[s..e]),
+        RasterData::I8(v) => compile::Slice::I8(&v[s..e]),
+        RasterData::U16(v) => compile::Slice::U16(&v[s..e]),
+        RasterData::I16(v) => compile::Slice::I16(&v[s..e]),
+        RasterData::U32(v) => compile::Slice::U32(&v[s..e]),
+        RasterData::I32(v) => compile::Slice::I32(&v[s..e]),
+        RasterData::U64(v) => compile::Slice::U64(&v[s..e]),
+        RasterData::I64(v) => compile::Slice::I64(&v[s..e]),
+        RasterData::F32(v) => compile::Slice::F32(&v[s..e]),
+        RasterData::F64(v) => compile::Slice::F64(&v[s..e]),
+    }
+}
+
+/// Evaluates `expr` into `range` of `data` with a compiled program, or returns `false` (and
+/// writes nothing) when the expression is left to the interpreter. `slices` gives the inputs'
+/// values for the band.
+fn try_run_compiled<'a>(
+    expr: &Expr,
+    inputs: &[compile::Input],
+    slices: impl FnOnce() -> Vec<compile::Slice<'a>>,
+    out_nodata: Option<&Val>,
+    data: &mut RasterData,
+    range: std::ops::Range<usize>,
+) -> bool {
+    let Some(program) = compile::compile(expr, inputs, out_nodata) else { return false };
+    let slices = slices();
+    let conv = OutputConversion::new(data.data_type());
+    macro_rules! run {
+        ($v:expr) => {
+            run_compiled(&program, &slices, &mut $v[range], &conv)
+        };
+    }
+    match data {
+        RasterData::U8(v) => run!(v),
+        RasterData::I8(v) => run!(v),
+        RasterData::U16(v) => run!(v),
+        RasterData::I16(v) => run!(v),
+        RasterData::U32(v) => run!(v),
+        RasterData::I32(v) => run!(v),
+        RasterData::U64(v) => run!(v),
+        RasterData::I64(v) => run!(v),
+        RasterData::F32(v) => run!(v),
+        RasterData::F64(v) => run!(v),
+    }
+    #[cfg(test)]
+    compile::tests::COMPILED.with(|c| c.set(c.get() + 1));
+    true
+}
+
+/// Runs a compiled program over a band, in parallel over chunks of blocks of pixels.
+fn run_compiled<O: compile::OutNative>(program: &compile::Program, inputs: &[compile::Slice], out: &mut [O], conv: &OutputConversion) {
+    let size = crate::par::chunk_len(out.len(), 16 * compile::BLOCK).next_multiple_of(compile::BLOCK);
+    crate::par::chunks_mut_coarse(out, size, |c, part| {
+        let mut regs = program.registers();
+        for (k, block) in part.chunks_mut(compile::BLOCK).enumerate() {
+            program.run_block(inputs, c * size + k * compile::BLOCK, &mut regs, block, conv);
+        }
+    });
 }
 
 /// Runs `f` on each part with its index, in parallel where threads are available, and returns
@@ -654,6 +804,25 @@ mod tests {
         assert_eq!(i.geo_transform()[0], 1.0);
         let c = ds(vec![2.0; 6], 3, 2, DataType::I16, None, 0.0);
         assert!(calc(&[input("A", &a), input("C", &c)], &base).is_err());
+    }
+
+    /// Pixel sizes that differ within the tolerance give aligned rasters of different widths: an
+    /// error (it panicked, or read the pixels of another row or band).
+    #[test]
+    fn aligned_inputs_of_different_sizes_are_an_error() {
+        let ds = |size: f64, x0: f64| {
+            let grid = Grid { width: 2000, height: 1, geo_transform: [x0, size, 0.0, 0.0, 0.0, -size] };
+            build_raster_data(grid, RasterData::U8(vec![1; 2000]), 1, None, &crate::crs::SpatialRef::default()).unwrap()
+        };
+        let (a, b) = (ds(1.0e-5, 0.0), ds(1.05e-5, 0.01));
+        let o = CalcOptions { calc: vec!["A + B".into()], extent: CalcExtent::Union, ..Default::default() };
+        for f in [calc, calc_interpreted] {
+            let e = f(&[input("A", &a), input("B", &b)], &o).unwrap_err().to_string();
+            assert!(
+                e.contains("input 'B' is 2952 x 1 pixels, not 3100 x 1 as the first input (their pixel sizes differ within the tolerance)"),
+                "{e}"
+            );
+        }
     }
 
     /// An off-window input is aligned to fill pixels, as in GDAL 3.13.3 gdal_calc.

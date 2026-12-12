@@ -178,9 +178,12 @@ fn vector_byte_extension(data: &[u8]) -> PyResult<Option<&'static str>> {
 /// (`host:port`) and per file, named as GDAL names them (`/vsiaz/container/blob`,
 /// `/vsicurl/<url>` without its query string). `requests` and `bytes` are the older names of
 /// `request_count` and `received_bytes`. Every response counts, error responses and their bodies
-/// included, as GDAL counts them. A redirect is not counted, nor the body of its request.
-/// `sent_bytes` counts the bodies of the requests counted: uploads (`PUT`), batch deletes and
-/// `POST` requests such as STAC searches.
+/// included, as GDAL counts them. terrio also counts a request that failed after it may have
+/// reached the server (abandoned by a stopped read, timed out or reset, or its body cut short),
+/// with the bytes it received; not one whose host did not resolve or that could not connect. A
+/// redirect is not counted, nor the body of its request.
+/// `sent_bytes` counts the bodies of the requests answered: uploads (`PUT`), batch deletes and
+/// `POST` requests such as STAC searches. A request that failed unanswered counts no bytes sent.
 #[pyfunction]
 fn network_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     fn counters(d: &Bound<'_, PyDict>, requests: u64, bytes: u64, sent: u64) -> PyResult<()> {

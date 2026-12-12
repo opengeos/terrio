@@ -44,7 +44,8 @@ pub(crate) struct Files {
     shp: RangeReader,
     shx: RangeReader,
     dbf: RangeReader,
-    qix: RangeReader,
+    /// `None` when the files are opened for their headers alone.
+    qix: Option<RangeReader>,
     prj: Option<Vec<u8>>,
     cpg: Option<String>,
     head: [u8; 100],
@@ -161,19 +162,19 @@ pub(crate) fn layer_name(path: &str) -> Result<Option<String>> {
 }
 
 impl Files {
-    /// Opens the shapefile at `location` when it has a `.qix`, `.shx` and `.dbf` as well: the
-    /// `.qix` first, then the `.shp`, `.shx` and `.dbf` and the whole `.prj` and `.cpg` that
-    /// exist, in one round of requests.
-    fn open_files(location: &Location, remote: &Remote, file_name: &str, name: String) -> Result<Self> {
+    /// Opens the shapefile at `location` when it has an `.shx` and `.dbf` as well, and a `.qix`
+    /// when `with_qix`: the `.qix` first, then the `.shp`, `.shx` and `.dbf` and the whole `.prj`
+    /// and `.cpg` that exist, in one round of requests.
+    fn open_files(location: &Location, remote: &Remote, file_name: &str, name: String, with_qix: bool) -> Result<Self> {
         let http = http_options();
         // In the case of the `.shp`'s extension, as a server that tells cases apart has them.
         let sidecar = |ext: &str| {
             let located = location.with_extension(&sidecar_extension(file_name, ext)).and_then(|l| l.remote());
             located.ok_or_else(|| Error::InvalidArgument("no sidecar name".into()))
         };
-        // The `.qix` first: without one the files are downloaded, and no other file is opened for
-        // it (a request, where the download's own read of the `.shp` starts).
-        let qix = RangeReader::open_with(&sidecar("qix")?, http.clone())?;
+        // The `.qix` first, for a bbox read: without one the files are downloaded, and no other
+        // file is opened for it (a request, where the download's own read of the `.shp` starts).
+        let qix = if with_qix { Some(RangeReader::open_with(&sidecar("qix")?, http.clone())?) } else { None };
         let text = |ext: &str| match fetch_whole(&sidecar(ext)?, &http) {
             Err(error) if is_missing(&error) => Ok(None),
             found => found.map(Some),
@@ -204,14 +205,15 @@ impl Files {
     /// shapefile; `None` when the `.shx` or `.qix` is absent, malformed or stale, or `proceed`,
     /// given the record numbers the `.qix` finds, says no. The `.shx` entries are fetched together.
     fn candidates(&self, rect: (f64, f64, f64, f64), proceed: &dyn Fn(&[usize]) -> bool) -> Result<Option<Vec<(usize, u64, u32)>>> {
-        let (qix_file, shx_file) = (self.qix.clone(), self.shx.clone());
+        let Some(qix) = &self.qix else { return Ok(None) };
+        let (qix_file, shx_file) = (qix.clone(), self.shx.clone());
         let (fetch_qix, fetch_shx) = (
             |ranges: &[(u64, u64)]| qix_file.prefetch(ranges).map_err(Error::from),
             |ranges: &[(u64, u64)]| shx_file.prefetch(ranges).map_err(Error::from),
         );
         shapefile::qix_candidates_of(
             Sidecar { reader: &mut self.shx.clone(), len: self.shx.len(), fetch: Some(&fetch_shx) },
-            Sidecar { reader: &mut self.qix.clone(), len: self.qix.len(), fetch: Some(&fetch_qix) },
+            Sidecar { reader: &mut qix.clone(), len: qix.len(), fetch: Some(&fetch_qix) },
             rect,
             self.shp.len(),
             proceed,
@@ -243,11 +245,36 @@ pub(crate) fn read_filtered(
 ) -> Result<Option<Layer>> {
     let Some((location, remote, file_name, name)) = target(path)? else { return Ok(None) };
     options.encoding()?;
-    let Ok(files) = Files::open_files(&location, &remote, &file_name, name) else { return Ok(None) };
+    let Ok(files) = Files::open_files(&location, &remote, &file_name, name, true) else { return Ok(None) };
     // Nothing is returned before the read is done: whatever goes wrong on the way (a request that
     // fails, a file that is not what it should be) is left to the download of the files, which
     // reads or reports as it does for any shapefile.
     Ok(read_with(&files, bbox, skip, max, options).ok().flatten())
+}
+
+/// What `info` reports of the shapefile at `path`, when it is a URL of one, read from the headers
+/// of its files by range ([`shapefile::summarize`]) rather than from the files downloaded. `None`
+/// for another path, and for a shapefile without an `.shx` and `.dbf` or one that
+/// [`shapefile::summarize`] reads whole: the caller downloads the files, as before, after the
+/// requests for their headers.
+pub(crate) fn summary(path: &str) -> Result<Option<shapefile::Summary>> {
+    let Some((location, remote, file_name, name)) = target(path)? else { return Ok(None) };
+    let Ok(files) = Files::open_files(&location, &remote, &file_name, name, false) else { return Ok(None) };
+    let summarized = shapefile::dbf_random(files.dbf.clone(), files.dbf.len(), files.cpg.as_deref(), None).and_then(|dbf| {
+        let prj = || files.prj.clone().and_then(|bytes| shapefile::decode_prj(bytes, &format!("{}.prj", files.name)));
+        shapefile::summarize(
+            &files.head,
+            &files.name,
+            files.shp.clone(),
+            files.shp.len(),
+            files.shx.clone(),
+            files.shx.len(),
+            Some(dbf),
+            prj,
+        )
+    });
+    // Whatever goes wrong is the download's to report, as for any other read of the shapefile.
+    Ok(summarized.ok().flatten())
 }
 
 fn read_with(

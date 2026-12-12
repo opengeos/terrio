@@ -1570,6 +1570,42 @@ impl Def {
         self.to_meter
     }
 
+    pub(crate) fn to_deg(&self) -> f64 {
+        self.to_deg
+    }
+
+    pub(crate) fn lam0(&self) -> f64 {
+        self.lam0
+    }
+
+    pub(crate) fn phi0(&self) -> f64 {
+        self.phi0
+    }
+
+    pub(crate) fn x0(&self) -> f64 {
+        self.x0
+    }
+
+    pub(crate) fn y0(&self) -> f64 {
+        self.y0
+    }
+
+    pub(crate) fn over(&self) -> bool {
+        self.over
+    }
+
+    pub(crate) fn ocentric(&self) -> bool {
+        self.ocentric
+    }
+
+    pub(crate) fn z_down(&self) -> bool {
+        self.z_down
+    }
+
+    pub(crate) fn iau_datum(&self) -> Option<u32> {
+        self.iau_datum
+    }
+
     /// Longitude revolution in the native angular unit, for a geographic CRS.
     pub fn longitude_period(&self) -> Option<f64> {
         self.is_geographic().then_some(360.0 / self.to_deg.abs()).filter(|v| v.is_finite() && *v > 0.0)
