@@ -1280,7 +1280,7 @@ impl ParquetEncoder {
             let g = chunk[j].geometry.as_ref();
             let bb = g.and_then(|g| g.bbox());
             let t = g.map(|g| (g.geom_type(), crate::vector::geometry_has_z(g)));
-            (bb.is_some().then(|| g.map(Geometry::to_wkb)).flatten(), bb, t)
+            (bb.is_some().then(|| g.map(crate::vector::to_wkb)).flatten(), bb, t)
         });
         for (geometry, bb, t) in encoded {
             if let Some((t, z)) = t {
@@ -2436,5 +2436,39 @@ mod tests {
         assert_eq!(&shared.get_bytes(len - 4, 4).unwrap()[..], b"PAR1");
         assert!(shared.get_bytes(len - 4, 5).is_err(), "a read past the end is refused");
         assert!(shared.get_bytes(u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn write_preserves_m_and_zm_coordinates() {
+        let mut layer = Layer::new("measured").with_epsg(4326);
+        layer.push(Feature {
+            fid: 1,
+            geometry: Some(Geometry::LineString(vec![
+                wbvector::Coord { x: 0.0, y: 0.0, z: Some(1.0), m: Some(10.0) },
+                wbvector::Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(20.0) },
+            ])),
+            attributes: Vec::new(),
+        });
+        layer.push(Feature {
+            fid: 2,
+            geometry: Some(Geometry::Point(wbvector::Coord { x: 5.0, y: 6.0, z: None, m: Some(42.5) })),
+            attributes: Vec::new(),
+        });
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&layer, path).unwrap();
+        let back = read_filtered(path, None).unwrap();
+        assert_eq!(back.len(), 2);
+        match back.features[0].geometry.as_ref() {
+            Some(Geometry::LineString(coords)) => {
+                assert_eq!((coords[0].z, coords[0].m), (Some(1.0), Some(10.0)));
+                assert_eq!((coords[1].z, coords[1].m), (Some(3.0), Some(20.0)));
+            }
+            other => panic!("expected LineString ZM, got {other:?}"),
+        }
+        match back.features[1].geometry.as_ref() {
+            Some(Geometry::Point(c)) => assert_eq!((c.z, c.m), (None, Some(42.5))),
+            other => panic!("expected Point M, got {other:?}"),
+        }
     }
 }

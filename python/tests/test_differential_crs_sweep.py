@@ -42,6 +42,13 @@ def _same_srs(a: osr.SpatialReference, b: osr.SpatialReference) -> bool:
     )
 
 
+def _safe_proj4(srs: osr.SpatialReference) -> str:
+    try:
+        return (srs.ExportToProj4() or "").strip()
+    except RuntimeError:
+        return ""
+
+
 def test_registry_epsg_proj4_and_wkt_sweep():
     """Verify a broad stratified sweep of EPSG CRSs produces valid WKT and PROJ4 matching GDAL."""
     entries = terrio.list_crs(authority="EPSG")
@@ -89,7 +96,7 @@ def test_registry_epsg_proj4_and_wkt_sweep():
             ref.ImportFromEPSG(code)
         except RuntimeError:
             continue
-        ref_p4 = (ref.ExportToProj4() or "").strip()
+        ref_p4 = _safe_proj4(ref)
 
         tcrs = TerrioCRS.from_epsg(code)
         got_p4 = tcrs.to_proj4().strip()
@@ -111,7 +118,7 @@ def test_registry_epsg_proj4_and_wkt_sweep():
             wkt_mismatches.append((code, f"unparseable WKT: {exc}"))
             continue
         if not _same_srs(ref, parsed):
-            wkt_mismatches.append((code, f"WKT not IsSame ({parsed.ExportToProj4()} vs {ref_p4})"))
+            wkt_mismatches.append((code, f"WKT not IsSame ({_safe_proj4(parsed)} vs {ref_p4})"))
 
     assert not empty_proj4_regressions, (
         f"Empty to_proj4() for EPSG codes: {empty_proj4_regressions[:10]}"
@@ -152,7 +159,7 @@ def test_registry_esri_and_iau_sweep():
             except RuntimeError:
                 continue
             tcrs = TerrioCRS.from_authority(authority, code)
-            ref_p4 = (ref.ExportToProj4() or "").strip()
+            ref_p4 = _safe_proj4(ref)
             if ref_p4:
                 assert tcrs.to_proj4().strip(), f"Empty to_proj4() for {authority}:{code}"
             got_wkt = tcrs.to_wkt()
@@ -166,13 +173,13 @@ def test_registry_esri_and_iau_sweep():
             parsed = osr.SpatialReference()
             parsed.ImportFromWkt(got_wkt)
             if ref_p4:
-                got_p4 = parsed.ExportToProj4()
+                got_p4 = _safe_proj4(parsed)
                 assert _proj_family(got_p4) == _proj_family(ref_p4), (
                     f"{authority}:{code} projection differs: {got_p4} vs {ref_p4}"
                 )
             if code in must_set:
                 assert _same_srs(ref, parsed), (
-                    f"{authority}:{code} IsSame failed: {parsed.ExportToProj4()} vs {ref_p4}"
+                    f"{authority}:{code} IsSame failed: {_safe_proj4(parsed)} vs {ref_p4}"
                 )
 
 
