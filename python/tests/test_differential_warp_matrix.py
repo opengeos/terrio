@@ -107,7 +107,8 @@ def test_warp_all_14_resamplers_against_gdal(
     if np.issubdtype(dtype, np.floating):
         arr = rng.uniform(10.0, 500.0, (h, w)).astype(dtype)
     elif dtype == np.uint8:
-        arr = rng.integers(1, 200, (h, w), dtype=dtype)
+        # Keep uint8 samples <= 49 so 2x2 sum aggregation does not saturate at 255.
+        arr = rng.integers(1, 50, (h, w), dtype=dtype)
     else:
         arr = rng.integers(1, 2000, (h, w), dtype=dtype)
     arr[:8, :10] = nodata
@@ -166,6 +167,28 @@ def test_warp_all_14_resamplers_against_gdal(
         tol = 2.0 if np.issubdtype(dtype, np.integer) else 0.5
         max_diff = float(np.max(np.abs(ga[interior] - ta[interior])))
         assert max_diff <= tol, f"{resampler}/{dtype}: interior max diff {max_diff} > {tol}"
+    elif resampler == "sum":
+        interior = np.zeros_like(both)
+        interior[2:-2, 2:-2] = both[2:-2, 2:-2]
+        assert interior.any()
+        tol = 2.0 if dtype == np.uint8 else (10.0 if dtype == np.int16 else 5.0)
+        max_diff = float(np.max(np.abs(ga[interior] - ta[interior])))
+        assert max_diff <= tol, f"{resampler}/{dtype}: interior max diff {max_diff} > {tol}"
+    elif resampler in ("max", "min", "med", "q1", "q3"):
+        exact_rate = float(np.mean(ga[both] == ta[both]))
+        assert exact_rate >= 0.95, f"{resampler}/{dtype}: exact match rate {exact_rate:.3f} < 0.95"
+    elif resampler == "mode":
+        if np.issubdtype(dtype, np.integer):
+            exact_rate = float(np.mean(ga[both] == ta[both]))
+            assert exact_rate >= 0.90, (
+                f"{resampler}/{dtype}: exact match rate {exact_rate:.3f} < 0.90"
+            )
+        else:
+            # Continuous random float32 values have no ties within a 2x2 footprint, so tie-breaking
+            # order is arbitrary; check that terrio emits valid source-range samples.
+            valid_src = arr[arr != nodata]
+            assert float(np.min(ta[both])) >= float(np.min(valid_src))
+            assert float(np.max(ta[both])) <= float(np.max(valid_src))
 
 
 @pytest.mark.parametrize("resampler", ["nearest", "bilinear", "cubic", "cubicspline", "lanczos"])

@@ -307,6 +307,26 @@ def test_random_2d_points_and_unicode_schema_roundtrip(tmp_path: Path, ext: str)
                 assert av == ev
 
 
+def _assert_linestring_zm_roundtrip(tmp: Path, coords: list[tuple[float, float, float, float]]):
+    pts = ", ".join(f"{x} {y} {z} {m}" for x, y, z, m in coords)
+    src = _write_ogr_gpkg(
+        tmp / "src.gpkg",
+        ogr.wkbLineStringZM,
+        [f"LINESTRING ZM ({pts})"],
+        [{"label": "fuzz", "count": len(coords), "score": 1.0}],
+    )
+    layer = terrio.open_vector(str(src)).layers[0]
+    for ext in (".gpkg", ".fgb"):
+        out = tmp / f"out{ext}"
+        layer.write(str(out))
+        ref_ds, got_ds = ogr.Open(str(src)), ogr.Open(str(out))
+        ref_feat = ref_ds.GetLayer(0).GetNextFeature()
+        got_feat = got_ds.GetLayer(0).GetNextFeature()
+        assert _extract_coords(got_feat.GetGeometryRef()) == _extract_coords(
+            ref_feat.GetGeometryRef()
+        )
+
+
 if HAS_HYPOTHESIS:
     from hypothesis import given, settings
     from hypothesis import strategies as st
@@ -334,18 +354,23 @@ if HAS_HYPOTHESIS:
     )
     def test_hypothesis_linestring_zm_roundtrip(tmp_path_factory, coords):
         """Arbitrary LineString ZM round-trips identically through GPKG and FGB."""
-        tmp = tmp_path_factory.mktemp("hyp_zm")
-        pts = ", ".join(f"{x} {y} {z} {m}" for x, y, z, m in coords)
-        src = _write_ogr_gpkg(
-            tmp / "src.gpkg",
-            ogr.wkbLineStringZM,
-            [f"LINESTRING ZM ({pts})"],
-            [{"label": "hyp", "count": len(coords), "score": 1.0}],
-        )
-        layer = terrio.open_vector(str(src)).layers[0]
-        for ext in (".gpkg", ".fgb"):
-            out = tmp / f"out{ext}"
-            layer.write(str(out))
-            ref_g = ogr.Open(str(src)).GetLayer(0).GetNextFeature().GetGeometryRef()
-            got_g = ogr.Open(str(out)).GetLayer(0).GetNextFeature().GetGeometryRef()
-            assert _extract_coords(got_g) == _extract_coords(ref_g)
+        _assert_linestring_zm_roundtrip(tmp_path_factory.mktemp("hyp_zm"), coords)
+else:
+
+    def test_seeded_linestring_zm_roundtrip(tmp_path: Path):
+        """Deterministic seeded fallback when Hypothesis is not installed."""
+        rng = random.Random(1739)
+        for case_idx in range(15):
+            n = rng.randint(2, 6)
+            coords = [
+                (
+                    round(rng.uniform(-120.0, 120.0), 4),
+                    round(rng.uniform(-60.0, 60.0), 4),
+                    round(rng.uniform(-500.0, 5000.0), 2),
+                    round(rng.uniform(0.0, 1000.0), 2),
+                )
+                for _ in range(n)
+            ]
+            sub = tmp_path / f"case_{case_idx}"
+            sub.mkdir()
+            _assert_linestring_zm_roundtrip(sub, coords)

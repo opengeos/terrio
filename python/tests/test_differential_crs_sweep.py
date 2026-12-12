@@ -120,10 +120,16 @@ def test_registry_epsg_proj4_and_wkt_sweep():
 
 
 def test_registry_esri_and_iau_sweep():
-    """Verify sampled ESRI and IAU_2015 registry CRSs export valid PROJ4/WKT matching GDAL."""
+    """Verify ESRI/IAU_2015 CRSs parse in GDAL, match projection family, and key codes IsSame."""
+    import re
+
+    def _proj_family(proj4: str) -> str:
+        match = re.search(r"\+proj=(\S+)", proj4)
+        return match.group(1) if match else ""
+
     for authority, must_codes in (
-        ("ESRI", ("54009", "54030", "102003")),
-        ("IAU_2015", ("49900", "30100")),
+        ("ESRI", ("54009", "54030", "102003", "102008", "54004")),
+        ("IAU_2015", ("49900", "30100", "49910")),
     ):
         entries = terrio.list_crs(authority=authority)
         candidates = [
@@ -132,7 +138,8 @@ def test_registry_esri_and_iau_sweep():
             if not e.get("deprecated") and e.get("kind") in ("projected", "geographic_2d")
         ]
         assert candidates, f"expected {authority} entries"
-        sampled = [e for e in candidates if str(e["code"]) in must_codes] + candidates[::40]
+        must_set = set(must_codes)
+        sampled = [e for e in candidates if str(e["code"]) in must_set] + candidates[::40]
         seen: set[str] = set()
         for entry in sampled:
             code = str(entry["code"])
@@ -150,6 +157,23 @@ def test_registry_esri_and_iau_sweep():
                 assert tcrs.to_proj4().strip(), f"Empty to_proj4() for {authority}:{code}"
             got_wkt = tcrs.to_wkt()
             assert got_wkt, f"Empty to_wkt() for {authority}:{code}"
+            try:
+                ref_wkt1 = ref.ExportToWkt(["FORMAT=WKT1_GDAL"])
+            except RuntimeError:
+                ref_wkt1 = ""
+            if not ref_wkt1:
+                continue
+            parsed = osr.SpatialReference()
+            parsed.ImportFromWkt(got_wkt)
+            if ref_p4:
+                got_p4 = parsed.ExportToProj4()
+                assert _proj_family(got_p4) == _proj_family(ref_p4), (
+                    f"{authority}:{code} projection differs: {got_p4} vs {ref_p4}"
+                )
+            if code in must_set:
+                assert _same_srs(ref, parsed), (
+                    f"{authority}:{code} IsSame failed: {parsed.ExportToProj4()} vs {ref_p4}"
+                )
 
 
 @pytest.mark.parametrize(
@@ -186,7 +210,8 @@ def test_custom_wkt2_proj4_equality_and_geotiff_roundtrip(proj_str: str):
     r_proj = RioCRS.from_proj4(proj_str)
 
     assert t_wkt2.to_proj4().strip(), f"empty to_proj4() for WKT2 of {proj_str}"
-    assert (t_wkt2 == t_wkt1) == (r_wkt2 == r_wkt1)
+    assert r_wkt2 == r_wkt1, f"expected rasterio reference WKT2 == WKT1 for {proj_str}"
+    assert t_wkt2 == t_wkt1, f"expected terrio WKT2 == WKT1 for {proj_str}"
     assert (t_wkt2 == t_proj) == (r_wkt2 == r_proj)
 
     # GeoTIFF write -> GDAL readback preserves semantic CRS equality.
