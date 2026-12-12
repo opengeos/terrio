@@ -647,8 +647,8 @@ pub const PARALLEL_REQUESTS: usize = 12;
 /// A part of an object: its key and range.
 type Part = (String, ObjectRange);
 
-/// The parts fetched (`None`: no such object), and the bytes they hold.
-type Held = (HashMap<Part, Option<Vec<u8>>>, u64);
+/// The parts fetched, grouped by object key (`None`: no such object), and the bytes they hold.
+type Held = (HashMap<String, HashMap<ObjectRange, Option<Vec<u8>>>>, u64);
 
 /// The objects of a store (a Zarr store's metadata documents, chunks and shard parts) fetched by
 /// the caller, as a [`SparseFile`] holds the blocks of one file: a read of a part not fetched
@@ -672,8 +672,6 @@ type Held = (HashMap<Part, Option<Vec<u8>>>, u64);
 pub struct SparseObjects {
     held: Mutex<Held>,
     missing: Mutex<(Vec<Part>, HashSet<Part>)>,
-    /// The requests the caller keeps in flight, when reads should fill them (0: not asked).
-    parallel: std::sync::atomic::AtomicUsize,
 }
 
 impl SparseObjects {
@@ -683,10 +681,34 @@ impl SparseObjects {
     }
 
     /// A part of an object: `None` when the object does not exist, an error recording the part
-    /// when it is not fetched yet.
+    /// when it is not fetched yet. A range inside one held is read from it: a read run again plans
+    /// its runs of a shard afresh, around the chunks it has kept since, and must not fetch bytes
+    /// it holds.
     pub fn get(&self, key: &str, range: ObjectRange) -> io::Result<Option<Vec<u8>>> {
-        if let Some(held) = lock(&self.held).0.get(&(key.to_string(), range)) {
-            return Ok(held.clone());
+        {
+            let held = lock(&self.held);
+            if let Some(parts) = held.0.get(key) {
+                if let Some(part) = parts.get(&range) {
+                    return Ok(part.clone());
+                }
+                if let ObjectRange::At(offset, length) = range
+                    && let Some(end) = offset.checked_add(length)
+                {
+                    for (r, data) in parts {
+                        match (*r, data) {
+                            (ObjectRange::Whole | ObjectRange::At(..), None) => return Ok(None),
+                            (ObjectRange::At(from, _), Some(data)) if offset >= from => {
+                                if let (Ok(a), Ok(b)) = (usize::try_from(offset - from), usize::try_from(end - from))
+                                    && let Some(part) = data.get(a..b)
+                                {
+                                    return Ok(Some(part.to_vec()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
         let mut missing = lock(&self.missing);
         let part = (key.to_string(), range);
@@ -694,20 +716,6 @@ impl SparseObjects {
             missing.0.push(part);
         }
         Err(io::Error::other(format!("{key} ({range:?}) is not fetched yet")))
-    }
-
-    /// Asks reads to split their parts into at least `n` requests where they can, as the caller
-    /// keeps `n` in flight at once: Zarr reads then split the inner chunks of a shard into that
-    /// many runs, rather than runs of up to 1 MiB. Worth it where requests at once are not queued:
-    /// in Node.js, not in browsers, which keep 6 connections to an HTTP/1.1 server such as S3.
-    /// Not asked (0), the default, parts are as reads choose them.
-    pub fn set_parallel_requests(&self, n: usize) {
-        self.parallel.store(n, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The requests reads should fill ([`SparseObjects::set_parallel_requests`]), when asked.
-    pub fn parallel_requests(&self) -> Option<usize> {
-        Some(self.parallel.load(std::sync::atomic::Ordering::Relaxed)).filter(|&n| n > 0)
     }
 
     /// Whether a read missed parts not fetched since.
@@ -723,10 +731,18 @@ impl SparseObjects {
     /// Hands over a part fetched: its bytes, or `None` when the object does not exist.
     pub fn insert(&self, key: &str, range: ObjectRange, data: Option<Vec<u8>>) {
         let mut held = lock(&self.held);
-        let overhead = key.len() as u64 + std::mem::size_of::<(Part, Option<Vec<u8>>)>() as u64;
-        held.1 += overhead + data.as_ref().map_or(0, |d| d.len() as u64);
-        if let Some(old) = held.0.insert((key.to_string(), range), data) {
-            held.1 -= overhead + old.map_or(0, |d| d.len() as u64);
+        let (by_key, bytes) = &mut *held;
+        let entry_overhead = std::mem::size_of::<(ObjectRange, Option<Vec<u8>>)>() as u64;
+        let parts = match by_key.get_mut(key) {
+            Some(parts) => parts,
+            None => {
+                *bytes += key.len() as u64 + std::mem::size_of::<(String, HashMap<ObjectRange, Option<Vec<u8>>>)>() as u64;
+                by_key.entry(key.to_string()).or_default()
+            }
+        };
+        *bytes += entry_overhead + data.as_ref().map_or(0, |d| d.len() as u64);
+        if let Some(old) = parts.insert(range, data) {
+            *bytes -= entry_overhead + old.map_or(0, |d| d.len() as u64);
         }
     }
 
@@ -765,6 +781,31 @@ mod object_tests {
     }
 
     #[test]
+    fn a_range_inside_a_part_held_is_read_from_it() {
+        let objects = SparseObjects::new();
+        objects.insert("c", ObjectRange::At(10, 6), Some(b"abcdef".to_vec()));
+        assert_eq!(objects.get("c", ObjectRange::At(12, 3)).unwrap(), Some(b"cde".to_vec()));
+        assert_eq!(objects.get("c", ObjectRange::At(10, 6)).unwrap(), Some(b"abcdef".to_vec()));
+        assert!(!objects.has_missing());
+        // Not inside it: before it, past its end, of another object, of the whole, in length overflow.
+        for (key, range) in [
+            ("c", ObjectRange::At(9, 2)),
+            ("c", ObjectRange::At(14, 3)),
+            ("d", ObjectRange::At(12, 3)),
+            ("c", ObjectRange::Whole),
+            ("c", ObjectRange::Suffix(3)),
+            ("c", ObjectRange::At(12, u64::MAX)),
+        ] {
+            assert!(objects.get(key, range).is_err(), "{key} {range:?}");
+        }
+        assert_eq!(objects.missing().len(), 6);
+        // A range on an object already known absent returns `Ok(None)` without another fetch.
+        objects.insert("absent", ObjectRange::Whole, None);
+        assert_eq!(objects.get("absent", ObjectRange::At(0, 4)).unwrap(), None);
+        assert!(!objects.has_missing());
+    }
+
+    #[test]
     fn absent_objects_count_toward_cache_budget() {
         let objects = SparseObjects::new();
         objects.insert("missing", ObjectRange::Whole, None);
@@ -773,7 +814,10 @@ mod object_tests {
         objects.insert("missing", ObjectRange::Whole, None);
         objects.insert("missing", ObjectRange::Whole, None);
         let held = lock(&objects.held);
-        assert_eq!(held.1, 7 + std::mem::size_of::<(Part, Option<Vec<u8>>)>() as u64);
+        let expected = 7
+            + std::mem::size_of::<(String, HashMap<ObjectRange, Option<Vec<u8>>>)>() as u64
+            + std::mem::size_of::<(ObjectRange, Option<Vec<u8>>)>() as u64;
+        assert_eq!(held.1, expected);
     }
 
     #[test]

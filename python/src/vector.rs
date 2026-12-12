@@ -46,6 +46,11 @@ pub(crate) fn dataframe_crs(py: Python<'_>, crs: Option<&str>, fallback: Option<
     py.import("terrio._crs")?.call_method1("dataframe_crs", (crs, normalize, fallback))?.extract()
 }
 
+/// Whether a stored CRS definition has an `init` that names a file, which PROJ would open.
+pub(crate) fn names_init_file(py: Python<'_>, definition: &str) -> PyResult<bool> {
+    py.import("terrio._crs")?.call_method1("names_init_file", (definition,))?.extract()
+}
+
 impl PyLayer {
     /// The layer with each `@id` style reference replaced by its definition: borrowed when the
     /// dataset it came from has no style table.
@@ -120,6 +125,14 @@ impl PyVectorDataset {
         };
         let borrowed = layer.borrow(py);
         apply(&borrowed.inner)
+    }
+
+    /// The layer of a dataset of one, to be used where it is rather than copied.
+    pub(crate) fn sole_layer(&self, py: Python<'_>) -> Option<Py<PyLayer>> {
+        match self.layers.as_slice() {
+            [layer] => Some(layer.clone_ref(py)),
+            _ => None,
+        }
     }
 
     /// The name of the driver that read the dataset.
@@ -300,7 +313,8 @@ impl PyLayer {
         SpatialRef::from_layer(&self.inner).to_wkt()
     }
 
-    /// The geometry type, such as `"Polygon"`, `"MultiLineString Z"`, `"Unknown"` or `"None"`.
+    /// The geometry type, such as `"Polygon"`, `"MultiLineString Z"`, `"Point M"`, `"Point ZM"`,
+    /// `"Unknown"` or `"None"`.
     #[getter]
     fn geometry_type(&self) -> String {
         terrio::vector::geometry_type_name(&self.inner)
@@ -364,7 +378,7 @@ impl PyLayer {
             .features
             .iter()
             .map(|f| match &f.geometry {
-                Some(g) => PyBytes::new(py, &g.to_wkb()).into_any(),
+                Some(g) => PyBytes::new(py, &terrio::vector::to_wkb(g)).into_any(),
                 None => py.None().into_bound(py),
             })
             .collect();

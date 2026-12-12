@@ -280,6 +280,8 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoParquet, real data (`geoparquet-real`) | one public file: 737,334 building footprints | as GeoParquet's, on the file's own extent and columns |
 | OpenStreetMap PBF (`osm`) | two public extracts: Liechtenstein (3 MB) and Luxembourg (46 MB) | each of the five layers of GDAL's OSM driver whole, two columns of `lines`, `multipolygons` read eagerly |
 | GeoTIFF larger than a worker's memory (`geotiff-large`) | `u16_deflate_p2`'s terrain tiled 8 × 8: a 32768 × 32768 UInt16 COG (BigTIFF), 2 GiB of pixels, 2.1 GB | as GeoTIFF's, without the whole raster, and a whole-file copy (`translate`), with `--memory-max` |
+| Zarr larger than a worker's memory (`zarr-large`) | `v3_zstd_u16`'s terrain tiled 8 × 8: a 32768 × 32768 UInt16 Zarr v3 array, Zstandard, in chunks of 512 pixels, and in shards of 4096 holding them; 2 GiB of pixels, 1.7 GB each | as Zarr's, without the whole array or a band, and `geotiff-large`'s whole-file copy (`translate`), with `--memory-max` |
+| GeoParquet larger than a worker's memory (`geoparquet-large`) | `poly_wkb_rg64k_zstd_bbox_sorted`'s 400,000 polygons tiled 6 × 6 over 6 × 6 of its extents: 14,400,000 polygons, 1.9 GB | as GeoParquet's bboxes, threads and `where`, returning about as many rows: bboxes of GeoParquet's size (1/60 of the side), `id < 111`; with `--memory-max` |
 
 GDAL or zarr-python writes one fixture per file combination. terrio and GDAL each read every
 fixture in every way, from a local path and over HTTP from a local server that adds a 20 ms
@@ -454,8 +456,8 @@ sources; GDAL writes GeoJSON text sequences in WGS 84, and CSV geometry as WKT i
 Text has no index or columnar layout, so every read needs the whole file and parses it whole.
 terrio reads every column through `terrio.open_stream` (`full`) and `terrio.open_vector`
 (`eager`), and two columns through `open_stream`; GDAL reads all three with `pyogrio.read_arrow`,
-a CSV with `AUTODETECT_TYPE=YES`, terrio's default. terrio streams a local file only: over HTTP,
-`open_stream` downloads the file and reads it eagerly, so `full` and `eager` time the same path.
+a CSV with `AUTODETECT_TYPE=YES`, terrio's default. Over HTTP, `open_stream` downloads the file
+once to a temporary file and streams it from there, while `open_vector` reads the document whole.
 For CSV, both keep the `WKT` column as text. GDAL detects the column types from the first megabyte
 (`AUTODETECT_SIZE_LIMIT`), terrio from the whole file in a pass of its own, which its time includes.
 
@@ -809,9 +811,8 @@ comparison take a minute or more): request it by name.
 crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio. In the author's run the
 105 clipped `id`s (of 105,480 features) that differ were such lines, with the same length as GDAL's
 parts; the harness does not check the length, so the case is labeled `DIFFER` and not ranked.
-`clip_polygons` differs in one polygon wholly inside the box (`id` 374002): GDAL returns it as it
-is, terrio without a vertex that lies on the line between its neighbours, so the areas are equal and
-the case is within its tolerance.
+`clip_polygons` matches GDAL's parts `id` for `id` after GEOS's normalization (all 104,923 clipped
+`id`s, checked with `terrio vector-clip` against `gdal vector clip`).
 
 ### Command line
 
@@ -838,7 +839,7 @@ the GDAL bindings.
 |---|---|---|---|
 | `cli` | `info` | `terrio info --json` | `gdalinfo -json` |
 | `cli` | `translate_window`: a 2048 x 2048 window to an uncompressed GeoTIFF | `terrio translate --srcwin` | `gdal_translate -srcwin` |
-| `cli` | `convert_cog`: the whole raster to a DEFLATE COG with average overviews | `terrio convert -f COG` | `gdal_translate -of COG` |
+| `cli` | `convert_cog`: the whole raster to a DEFLATE COG, copying its overviews | `terrio convert -f COG` | `gdal_translate -of COG` |
 | `cli-vector` | `convert_gpkg`: 400,000 polygons from FlatGeobuf to GeoPackage | `terrio convert` | `ogr2ogr -f GPKG` |
 
 The raster commands read `u16_deflate_p2`, the vector one `poly_index`, from a local path and over
@@ -855,9 +856,9 @@ least about 14 MB (`true` started the same way reports 13.5 MB). After each terr
 nodata, not its CRS or metadata, so an `info` case's "exact" covers those fields only; a raster's
 every pixel and overview level; a vector's features. GDAL's reference output is written once per
 case, untimed; a reference that takes over 900 s is the case's error. `gdal_translate -of COG`
-copies a source's overviews by default where `terrio convert -f COG` computes them with cubic
-resampling, so both are given
-`OVERVIEW_RESAMPLING=AVERAGE` and GDAL `OVERVIEWS=IGNORE_EXISTING`.
+and `terrio convert -f COG` both copy a source's overviews by default, so the `cli` COG case gives
+both their defaults (before terrio copied them, the case had terrio compute them with cubic
+resampling and GDAL average them: 5,418,546 of 22,282,240 overview values differed).
 
 A run on 3 December 2026 (32-CPU desktop, load 6.8 to 9.9, 20 ms latency) gave process starts
 (`init`, local) of 7 to 13 ms for the binary, 21 to 37 ms for `python -m terrio` and 18 to 34 ms
@@ -889,8 +890,9 @@ commands' own changes select `cli` and `cli-vector`. They read local files only.
 
 ### JavaScript (Node.js)
 
-`run --js` adds, to the `geotiff`, `zarr` and `geoparquet` runs, two readers in Node.js: terrio's
-lean WebAssembly module of the format and a reference JavaScript library. Each reads the same
+`run --js` adds, to the `geotiff`, `zarr` and `geoparquet` runs, three readers in Node.js: terrio's
+lean WebAssembly module of the format, the full `terrio-js` module and a reference JavaScript
+library; `--js-web` adds the full module's threaded and memory64 builds. Each reads the same
 fixtures in the same access patterns as terrio's Python module and GDAL, which stay in the row, and
 gets its own time ratio to GDAL and values check against GDAL's; a failure of either drops only its
 own ratio. `js/bench/matrix.mjs` runs one sample in a Node.js process of its own, started by the
@@ -905,18 +907,23 @@ The report ranks a reader against GDAL in every case whose values match GDAL's, 
 Python samples succeeded or not; its ratio to terrio's Python time covers only the cases whose
 Python samples all succeeded and match GDAL's, with its own case count. HTTP requests are counted by the server from the timed open, as for the
 other tools (`process.hrtime` and Python's `perf_counter` share Linux's `CLOCK_MONOTONIC`).
+The report lists each reader's ratios by source: `local`, `cold`, `http` and `s3`.
 
 | Format | terrio | Reference | What a reader cannot do (the case's error) |
 |---|---|---|---|
-| `geotiff` | `terrio_js`: `terrio-js/cog`, `openCog` then `read` | `geotiff_js`: geotiff.js 3.0.5, `fromFile` or `fromUrl`, `readRasters` (`readRGB` for a YCbCr JPEG) | `terrio_js`: LERC; `geotiff_js`: WebP (its decoder needs `createImageBitmap`, which Node.js lacks) |
-| `zarr` | `terrio_js`: `terrio-js/zarr`, `openZarr` then `read` | `zarrita`: zarrita 0.7.7, `FileSystemStore` or `FetchStore`, `zarr.get` | |
-| `geoparquet` | `terrio_js`: `terrio-js/geoparquet`, `openGeoParquet` then `read` (GeoJSON) | `hyparquet`: hyparquet 1.34.1 with hyparquet-compressors 1.1.3, `parquetReadObjects` | `terrio_js`: an attribute filter (`where`); `hyparquet`: a bbox (`bbox`, `bbox16`, threads) |
+| `geotiff` | `terrio_js`: `terrio-js/cog`, `openCog` then `read`; `terrio_js_full`: `terrio-js`, `openUrl`, `read`, then `readBand` per band | `geotiff_js`: geotiff.js 3.0.5, `fromFile` or `fromUrl`, `readRasters` (`readRGB` for a YCbCr JPEG) | `terrio_js`: LERC; `geotiff_js`: WebP (its decoder needs `createImageBitmap`, which Node.js lacks) |
+| `zarr` | `terrio_js`: `terrio-js/zarr`, `openZarr` then `read`; `terrio_js_full`: `openUrl` (`format: "Zarr"`), `read`, `readBand` | `zarrita`: zarrita 0.7.7, `FileSystemStore` or `FetchStore`, `zarr.get` | |
+| `geoparquet` | `terrio_js`: `terrio-js/geoparquet`, `openGeoParquet` then `read` (GeoJSON); `terrio_js_full`: `openUrl`, `read`, then `toGeoJSON` | `hyparquet`: hyparquet 1.34.1 with hyparquet-compressors 1.1.3, `parquetReadObjects` | `terrio_js` and `terrio_js_full`: an attribute filter (`where`); `hyparquet`: a bbox (`bbox`, `bbox16`, threads) |
 
 What they read, and how it differs from the Python tools:
 
-- terrio's lean modules read through `fetch`. A local source is read through a `fetch` that answers
-  their range requests from the file (`fileFetch` in the script): that is how these modules read a
-  local file in Node.js, not a separate local reader. The full `terrio-js` module is not measured.
+- terrio's modules read through `fetch`. A local source is read through a `fetch` that answers
+  their range requests from the file (`fileFetch` in the script): that is how the lean modules read
+  a local file in Node.js, not a separate local reader. The full module is read the same way,
+  through `openUrl`, so that the difference between it and the lean module is the module, not the
+  I/O path: `open(bytes)`, which holds the whole file, is not measured. `read` returns a dataset
+  (the window or bbox, in memory), of which the script takes each band as a typed array
+  (`readBand`) or the GeoJSON (`toGeoJSON`), and frees it.
 - A table's values are its `id` column (`value` when `id` is not read) and its row count, as the
   sum check of the Python tools: terrio-js returns GeoJSON and hyparquet row objects, so their
   geometry is read but not compared, and a GeoParquet case matches by sum and count at most
@@ -925,43 +932,110 @@ What they read, and how it differs from the Python tools:
   level GDAL's 8x decimated read takes. The `columns` access reads the geometry and the two columns
   in every reader (hyparquet is given the geometry column by name).
 - `threadsN` opens N handles at once in the one Node.js thread, each reading every Nth window or
-  bbox, concurrently through promises. The WebAssembly modules are single-threaded, and geotiff.js
-  runs without its worker pool, while terrio's Python module decodes on `--threads` threads.
-- The `cold` and `s3` sources are not read (the case's error says so).
+  bbox, concurrently through promises. The lean, full, and memory64 WebAssembly modules are
+  single-threaded (the `--js-web` threaded build decodes on its `--threads` worker pool), and
+  geotiff.js runs without its worker pool, while terrio's Python module decodes on `--threads`
+  threads.
+- `cold`: as for the Python tools, the fixture leaves the page cache after the warm-up and before
+  the open. The script prints `ready` once warmed up, the worker evicts the fixture (`cache_pages`,
+  `resident_before` and `resident_after`, as `evict` counts them) and answers `go`; the sample is
+  rejected unless the fixture left the cache and the Node.js process read from a block device
+  (`disk_bytes`: `read_bytes` of `/proc/self/io` over the open and the read, so any file read then
+  counts, a module's included). The eviction is neither `init` nor the read, as for the Rust
+  program.
+- `s3`: the Node.js readers have no S3 client. They read the object's URL, `s3://perf-matrix/<file>`
+  as `http://127.0.0.1:PORT/perf-matrix/<file>`, the path-style form of a public bucket, from the
+  harness's server, unsigned and without a listing. The bytes and requests are those of `http` (the
+  rounds can differ with the timing); only the Python tools and GDAL, whose clients sign and list,
+  differ. This measures the
+  readers against the S3 emulation (#1480), not a signing client. `s3-public` is not read (the
+  case's error says so).
+- `terrio_js_threads` and `terrio_js_memory64` (`--js-web`) are the full module's `terrio-js/threads`
+  and `terrio-js/memory64` builds, loaded through `terrio-js/load` from the package `node js/build.mjs`
+  builds. `load` falls back to another build when one does not run, silently: the script refuses a
+  sample whose `features().build` and `threads` are not the ones asked for (a pool that did not
+  start included, except with `--threads 1`, where `load` skips `initThreadPool`,
+  `features().threads` reports 1, and the sample is accepted and runs on the calling thread), so a
+  threaded or memory64 sample is never a single-threaded module's. The thread pool has `--threads`
+  threads. memory64 needs Node.js 24 or later.
 
-In the author's quick run (one sample per case, Node.js 22.23, a load average of 3 to 13 on 32
-CPUs, so the times are provisional; values, bytes and requests are not), of 14 of the 17 GeoTIFF
-fixtures (`u8_none`, `u8_rgb_webp` and `u8_rgb_deflate_band`, read in an earlier run, matched GDAL
-exactly in both readers but geotiff.js's WebP), every Zarr fixture, with the `threads4` thread count
-only, and every GeoParquet fixture:
+In the author's quick run (one sample per case, Node.js 24.24, terrio's Python module 0.12.0 from a
+locally installed wheel of unverified commit and terrio-js 0.13.0, a load average of 6 to 17 on 32
+CPUs, so the times are provisional; values, bytes and requests are not), over every fixture of each
+format in the accesses `window`, `windows16`,
+`full`, `overview` (GeoTIFF), `band` (Zarr), `bbox`, `bbox16`, `columns` and `where` (GeoParquet) and
+`threads4`, from the four sources: 332 GeoTIFF cases, 264 Zarr cases and 240 GeoParquet cases:
 
-| Format, reader (cases) | Values | Reader time / GDAL's, local and http | Reader time / terrio's Python |
+| Format, reader (cases) | Values | Reader time / GDAL's: local, cold, http, s3 | Reader time / terrio's Python |
 |---|---|---|---|
-| `geotiff`, `terrio_js` (126) | exact in every case but the LERC fixture's (fails) | x4.73, x1.24 | x3.77, x1.60 |
-| `geotiff`, `geotiff_js` (126) | exact but WebP (fails) and the YCbCr JPEG (differs: sums within 0.1%) | x10.49, x4.76 | x8.75, x6.09 |
-| `zarr`, `terrio_js` (132) | exact in every case | x2.46, x0.44 | x2.60, x1.91 |
-| `zarr`, `zarrita` (132) | exact in every case | x2.07, x0.47 | x2.19, x2.06 |
-| `geoparquet`, `terrio_js` (100) | sum and count in every case but `where` (fails) | x4.56, x1.39 | x11.37, x3.62 |
-| `geoparquet`, `hyparquet` (56) | sum and count in `full` and `columns`, and in `where` on the WKB fixtures (on GeoArrow, GDAL's `where` returns no rows); bbox reads fail | x10.68, x3.23 | x14.89, x4.88 |
+| `geotiff`, `terrio_js` (311) | exact; fails on LERC (20) and once timed out (below) | x3.26, x2.90, x0.99, x1.22 | x1.76 |
+| `geotiff`, `terrio_js_full` (332) | exact, LERC and WebP included | x4.61, x4.02, x1.15, x1.41 | x2.25 |
+| `geotiff`, `terrio_js_threads` (332) | exact | x4.17, x3.57, x1.07, x1.31 | x2.05 |
+| `geotiff`, `terrio_js_memory64` (332) | exact | x5.35, x4.71, x1.26, x1.55 | x2.55 |
+| `geotiff`, `geotiff_js` (292) | exact but WebP (fails, 20) and the YCbCr JPEG (differs, 20: sums within 0.1%) | x6.37, x5.10, x3.95, x4.82 | x4.91 |
+| `zarr`, `terrio_js` (262) | exact | x2.36, x3.24, x0.13, x0.40 | x2.24 |
+| `zarr`, `terrio_js_full` (262) | exact | x2.27, x3.05, x0.12, x0.40 | x2.16 |
+| `zarr`, `terrio_js_threads` (262) | exact | x2.07, x2.83, x0.12, x0.38 | x2.03 |
+| `zarr`, `terrio_js_memory64` (262) | exact | x2.52, x3.48, x0.13, x0.42 | x2.35 |
+| `zarr`, `zarrita` (262) | exact | x1.88, x2.27, x0.13, x0.43 | x1.98 |
+| `geoparquet`, `terrio_js` (200) | sum and count; `where` fails (40) | x1.62, x1.62, x0.96, x0.92 | x4.85 |
+| `geoparquet`, `terrio_js_full` (200) | sum and count; `where` fails (40) | x1.55, x1.56, x0.95, x0.90 | x4.71 |
+| `geoparquet`, `terrio_js_threads` (200) | sum and count; `where` fails (40) | x1.53, x1.51, x0.95, x0.91 | x4.67 |
+| `geoparquet`, `terrio_js_memory64` (200) | sum and count; `where` fails (40) | x1.82, x1.80, x1.08, x1.02 | x5.43 |
+| `geoparquet`, `hyparquet` (120) | sum and count in `full`, `columns` and `where`; the 120 bbox reads fail | x2.90, x2.62, x1.47, x1.40 | x6.79 |
 
-On the GeoArrow fixtures, GDAL's `where` returns no rows where terrio and hyparquet return the
-same 4,000, so those cases count as mismatches. terrio-js reads 16 windows of the 12-band Zarr cubes
-with the bytes they need (85 and 81 MiB), keeping chunks between reads, where terrio's Python
-module (0.11.0) transfers 277 and 190 MiB over HTTP and zarrita 341 and 190 MiB. terrio-js/cog sends more
-requests than terrio's Python module for the same bytes: 69 against 31 for 16 windows of
-`u16_zstd_p2` over HTTP.
+Two Zarr cases have no GDAL sample (GDAL timed out after 120 s: `v2_zlib_c512` `threads4` over
+S3, `v3_cube12_all_bands` `threads4` cold), and `terrio_js`'s cold `u8_rgb_webp` `threads4` read
+timed out once: a Node.js process that did not exit after printing its sample (a reproduction under
+`strace` showed it waiting on a thread at exit). It stopped when the script no longer forced the exit
+and stopped reading its standard input; which of the two mattered was not isolated. The script now
+ends the process itself only for the threaded module, whose pool keeps it alive, and the case reads
+in 0.50 s (exact) on a rerun.
+
+What the full module, its builds and the libraries cost, against the lean module (geometric means of
+the reader's time over the cases both read; the memory is `VmHWM` of the Node.js process, a median):
+
+- The full module is slower than the lean one on GeoTIFF, x1.27 over all cases (local x1.43, HTTP
+  x1.16) and x2.01 on the `overview` access, whose reads take a few milliseconds: opening a GeoTIFF
+  through `openUrl` takes 22 ms locally (median) where `openCog` takes 1.4 ms (45 against 24 ms over
+  HTTP). The same open costs nothing more for Zarr, and GeoParquet takes x0.97 of the lean module's time
+  through the full module. The full module's median peak memory is 246 MB for GeoTIFF where the lean
+  module's is 167 MB and geotiff.js's 139 MB, 255 MB for Zarr (lean 189, zarrita 149) and 572 MB
+  for GeoParquet (lean 505), and its first open and read (`init`) takes 112 ms against 56. The cause of the
+  slower open is not investigated here; the lean module links no CRS engine.
+- The threaded build, with a pool of `--threads` (4), reads x0.91 as long as the single-threaded full
+  module on GeoTIFF (`full` x0.74, `threads4` x0.83, a single small window x1.04), x0.94 on Zarr and
+  x0.99 on GeoParquet, where the work stays on the calling thread; it takes 317 MB (GeoTIFF),
+  338 MB (Zarr) and 698 MB (GeoParquet) at the median, and 176 ms of `init` (GeoTIFF), which starts the pool.
+- The memory64 build is x1.13 (GeoTIFF), x1.09 (Zarr) and x1.15 (GeoParquet) the full module's
+  time, as the README says (7 to 17% slower); it reads the same bytes. On Node.js 22 `load` falls back
+  to the 32-bit module, the script refuses that sample (`loaded terrio-js, not terrio-js/memory64`),
+  and the case reports the error.
+- Over HTTP the full module sends the requests and bytes terrio's Python module sends, with some
+  differences: of the 83 GeoTIFF cases over HTTP, it sends more requests in 30, fewer in 7, and
+  reads over 10% more bytes in 21; of the 50 GeoParquet cases, more requests in 20, fewer in 28,
+  more bytes in 16. The requests and bytes of every Node.js reader over `s3` are those over `http`,
+  in every case it read both ways (as the sources are built: the same server, no signing, no listing).
+- terrio-js reads 16 windows of the 12-band Zarr cubes over HTTP with the bytes they need (85 and
+  81 MiB, 194 and 63 requests), keeping chunks between reads, where terrio's Python module (0.12.0)
+  transfers 277 and 190 MiB (626 and 146 requests) and zarrita 341 and 190 MiB. For 16 windows of
+  `u16_zstd_p2` terrio-js/cog now sends the 31 requests of terrio's Python module (it sent 69 in
+  the earlier run), for the same 19.0 MiB; geotiff.js sends 164 requests and 23.7 MiB.
 
 The libraries are installed, pinned and unsaved, in the ignored `js/node_modules`, and terrio's
-modules built for Node.js in `js/pkg-node` (`--js DIR` names another directory); the results' first
-line records Node.js's version and the libraries'. `js/bench/bench.mjs` stays as it is: it times
+modules built for Node.js in `js/pkg-node` (`--js DIR` names another directory) and, for the
+threads and memory64 builds, the web package of `node js/build.mjs` in `js/pkg` (`--js-web DIR`); the
+results' first line records Node.js's version, the libraries' and terrio-js's. `js/bench/bench.mjs` stays as it is: it times
 the full module's decoding and writing of real files and its thread pool, which the matrix does not.
 
 ```sh
 npm install --prefix js --no-save --no-package-lock geotiff@3.0.5 zarrita@0.7.7 @zarrita/storage@0.2.1 hyparquet@1.34.1 hyparquet-compressors@1.1.3
+wasm-pack build js --profile wasm-release --target nodejs --out-dir pkg-node --out-name terrio
 for m in cog zarr geoparquet; do
   wasm-pack build js/$m --profile wasm-release --target nodejs --out-dir ../pkg-node/$m --out-name terrio --no-pack
 done
-python scripts/perf_matrix.py run --format zarr --js
+node js/build.mjs   # the threads and memory64 builds, needing the nightly Rust it names; js/pkg
+python scripts/perf_matrix.py run --format zarr --js --js-web   # --js-web: threads and memory64 (Node.js 24 or later)
 ```
 
 ### Rust API
@@ -996,9 +1070,10 @@ Rust API's failures, which drop only its ratio.
 
 The difference is what Python adds to a read, and what its process does besides: the module's
 per-call work, NumPy and PyArrow (and what they load on first use), and the extension module's
-allocator, which advises transparent huge pages for buffers of 4 MiB and more, where the program
-uses the system allocator. Peak memory compares a Python process (interpreter, NumPy, PyArrow) with
-a small native one. Not covered: the other formats, `geotiff-real` and `geoparquet-real`'s own
+allocator, which advises transparent huge pages for buffers of 4 MiB and more (the program declares
+the same `terrio::HugePageAllocator` on Linux, as the `terrio` command does; before 10 December 2026
+it used the system allocator). Peak memory compares a Python process (interpreter, NumPy, PyArrow)
+with a small native one. Not covered: the other formats, `geotiff-real` and `geoparquet-real`'s own
 reads, and `--memory-max`, under which the worker's copy of the values would count against the
 program's cap. Linux only (`/proc`).
 
@@ -1021,6 +1096,17 @@ arrays took 0.49 to 0.77 times the Rust time in Python: for `v2_blosc_lz4_shuffl
 51 ms), with transparent huge pages disabled for the Python process it took the Rust time (49 to
 51 ms), so there a Rust caller of `LazyRaster` gets slower page faults under the `madvise`
 setting; whole GeoTIFF reads showed no such gain (x0.91 to x1.12).
+
+The program's own allocator choice was then measured (10 December 2026, load 8 to 17, local reads,
+`OMP_NUM_THREADS=1`, medians over runs of 3 samples each: 4 runs of whole Zarr reads, 2 of Zarr
+windows, 3 of GeoTIFF; times provisional). With the system allocator, whole Zarr reads took x1.56 GDAL's time (geometric mean of 16 fixtures, x1.12 to x2.33)
+and with `HugePageAllocator` x1.13 (x0.92 to x1.49), the program's time x0.72 of the system
+allocator's (x0.56 to x0.84); the minor page faults of a whole read of a 50 to 65 MB array fell from
+about 61,000 to 30,000 (108,000 to 46,000 for `v3_zstd_f64`), against about 1,000 to 2,000 for
+GDAL's, whose NumPy buffer is advised too. Window and band reads of Zarr, and the GeoTIFF reads
+(geometric mean x0.97 of the system allocator's time over 20 cases of 5 fixtures; faults of a whole
+read 30,000 to 55,000 down to 19,000 to 40,000 for floats and 16-bit, 9,800 to 6,200 for `u8_none`),
+showed no consistent difference.
 
 ### Real data
 
@@ -1166,6 +1252,9 @@ python scripts/perf_matrix.py run --format geotiff-real --quick
 python scripts/perf_matrix.py run --format geoparquet-real --source s3-public  # from AWS S3, unsigned
 python scripts/perf_matrix.py fixtures --format geotiff-large # 2.1 GB
 python scripts/perf_matrix.py run --format geotiff-large --memory-max 256  # MiB
+python scripts/perf_matrix.py fixtures --format zarr-large   # 3.5 GB
+python scripts/perf_matrix.py fixtures --format geoparquet-large # 1.9 GB, and geoparquet's sources
+python scripts/perf_matrix.py run --format geoparquet-large --memory-max 256
 # `run` prints its results file path; report summarizes one again:
 python scripts/perf_matrix.py report "$HOME/.cache/terrio-bench/matrix/geotiff/results-20261124-120000.jsonl"
 # I/O counts of the COUNT_CASES HTTP reads, terrio alone, against another build:
@@ -1206,9 +1295,10 @@ report prints it with the machine, and it warns when combined files mix limits.
 `--expand-environment=no` where systemd has it; Linux with cgroup v2 and a user systemd
 manager; local runs only, not set up on GitHub's runners). Past the cap the kernel kills the
 worker, reported as `SIGKILL under --memory-max 256 MiB` for a 256 MiB cap. Without
-`--memory-max`, `geotiff-large` runs uncapped with a warning. The cap holds a process's anonymous
-memory and the page cache it newly reads or writes, which the kernel reclaims rather than kills
-for; library and fixture pages already cached by another process are charged elsewhere, so the
+`--memory-max`, `geotiff-large`, `zarr-large` and `geoparquet-large` run uncapped with a
+warning. The cap holds a process's anonymous memory and the page cache it newly reads or
+writes, which the kernel reclaims rather than kills for; library and fixture pages already
+cached by another process are charged elsewhere, so the
 peak resident memory the report shows can exceed the cap: a window read of `geotiff-large`
 reports 86 MB under a 64 MiB cap, and a 40 MiB cap kills a 16-window read (the report's MB are
 MiB). With a cap, terrio and GDAL get one block cache budget, `GDAL_CACHEMAX` and
@@ -1222,8 +1312,9 @@ their output with GDAL's: the cap would count the comparison against terrio. The
 cap is rounded down to whole pages, and before it opens its results file `run` checks that the
 worker's cgroup has the cap and no swap: `memory.swap.max` 0, or no such file and no active
 swap on the machine. It refuses a cap above a parent cgroup's `memory.max`, which would cap the
-workers lower. `geotiff-large` is run on request only: a changed file never selects it, as
-it needs its 2.1 GB fixture and is meant to run with `--memory-max`.
+workers lower. `geotiff-large`, `zarr-large` and `geoparquet-large` are run on request only: a
+changed file never selects them, as they need their 1.7–2.1 GB fixtures and are meant to run with
+`--memory-max`.
 
 `geotiff-large` measures the peak memory and time of reads of a file several times the cap
 (figures below: terrio 0.10.0 unless stated, GDAL 3.13.3). Its reads of bounded outputs (windows, threads, decimated; local and HTTP) peak on a desktop at
@@ -1250,6 +1341,31 @@ copies it under 512 MiB (13–16 s at 134–138 MB, five runs) and under 256 MiB
 (15 s at 117 MB); the other five were killed under the 256 MiB cap. A bare `gdal.Translate` under the same 256 MiB cap
 was never killed in four runs, at 64 MiB of anonymous memory and up to 40 MiB of dirty pages:
 the harness's worker (Python, numpy, the harness itself) adds the rest.
+
+`zarr-large` and `geoparquet-large` measure the same on a Zarr array and a GeoParquet file (terrio
+0.13.1, GDAL 3.13.3, one run of three samples per setting at loads of 3.6–13.5; times provisional).
+Under a 256 MiB cap, `zarr-large`'s window and threaded reads peak at 82–138 MB for terrio and
+94–165 MB for GDAL, locally and over HTTP, values exact (82–142 and 95–177 MB uncapped). Under the
+cap GDAL fails eight of the twelve reads of the store of plain chunks (`windows16` and `threads1` to
+`threads4`, local and HTTP): "CACHE_SIZE=… is not big enough to cache all needed tiles", with its
+12.8 MiB block cache. Its `translate` copies the array to `geotiff-large`'s tiled DEFLATE GeoTIFF.
+Uncapped, terrio's `convert` took 7.1–7.5 s at 3,840 MB (it reads the whole array), GDAL 6.4 s at
+188 MB from the chunks and 7.1 s at 3,206 MB from the shards, with identical pixels (1,073,741,824
+values). A known difference, tracked in #1278: terrio gives its copy of the ungeoreferenced store a
+geotransform, (0, 1, 0, 65536, 0, -1) (its origin at twice the height), where GDAL writes none, so
+the comparison reports a geotransform mismatch. Under a 512 MiB cap terrio refuses both copies (`ResourceLimitError`: a window of the
+whole 2 GiB array), and GDAL copies the chunks in 11.8 s at 130 MB and is killed on the shards;
+under 256 MiB GDAL is killed on both.
+
+`geoparquet-large`'s reads return about as many rows as GeoParquet's: 3,941 polygons in a bbox,
+64,694 in 16, and 3,996 rows for `where`, which reads every row group of the 1.9 GB file. Uncapped,
+terrio peaks at 150–303 MB locally and 197–689 MB over HTTP (689 at `threads8`), GDAL at 432–6,203
+MB and 547–6,288 MB (`where` the highest). Under a 256 MiB cap GDAL is killed in every case. terrio
+completes every local case (150–304 MB under the cap) and, over HTTP, `bbox` and `where` (199–273
+MB); it is killed over HTTP on the 16 bboxes through one handle or threads, which read 426–468 MiB
+over HTTP against 316 MiB locally. terrio's 16 bboxes return one polygon more than GDAL's: its
+covering bbox (float32, rounded outward) meets the box, its geometry does not, and GDAL tests the
+geometry.
 
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install
@@ -1292,7 +1408,8 @@ On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a Gi
 3.13.3, with the base branch's harness, and posts the report. With no arguments it runs every
 format but the vector writes, `vector-ops`, `mcp`, `mcp-vector`, `warped-vrt` and the real-data formats (`geotiff-real`, `geoparquet-real`,
 `osm`) with one sample per tool
-(`geotiff-large` is meant to run locally, with `--memory-max`: the workflow does not offer it);
+(`geotiff-large`, `zarr-large` and `geoparquet-large` are meant to run locally, with
+`--memory-max`: the workflow does not offer them);
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones and `warped-vrt`;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,

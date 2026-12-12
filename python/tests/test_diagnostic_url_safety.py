@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Dataset diagnostics must not disclose authentication carried by input URLs."""
 
+import functools
 import io
 import logging
 import subprocess
 import sys
 import threading
+import traceback
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -44,6 +46,14 @@ SECRET = "PRIVATE-DIAGNOSTIC-TEST-SECRET"
         ("/data/file#notes.txt", "/data/file#notes.txt"),
         ("/vsiaz/c/b.tif?BARE_VALUE", "/vsiaz/c/b.tif?BARE_VALUE"),
         (f"/vsimem/a.zip?sig={SECRET}", "/vsimem/a.zip?<redacted>"),
+        (
+            f"/vsisubfile/0_100,/vsicurl/https://user:{SECRET}@example.test/f.grib2?token={SECRET}",
+            "/vsisubfile/0_100,/vsicurl/https://example.test/f.grib2?<redacted>",
+        ),
+        (
+            f"/vsisubfile/0_100,/vsiaz/c/b.grib2?sig={SECRET}",
+            "/vsisubfile/0_100,/vsiaz/c/b.grib2?<redacted>",
+        ),
         (f"/data/a?next=https://host/x&sig={SECRET}", "/data/a?<redacted>"),
     ],
 )
@@ -84,6 +94,16 @@ def diagnostic_server(tmp_path):
             np.ones((2, 2), dtype="uint8"), (0, 1, 0, 2, 0, -1), crs=crs
         ).write(str(path))
         files[f"/{name}"] = path.read_bytes()
+    # A JPEG 2000 file cut inside its codestream header and a GRIB2 file cut inside its message.
+    for name, keep in [
+        ("cut.jp2", lambda data: data[:200]),
+        ("cut.grib2", lambda data: data[: len(data) // 2]),
+    ]:
+        path = tmp_path / name
+        terrio.Raster.from_array(
+            np.ones((64, 64), dtype="uint8"), (0, 1, 0, 64, 0, -1), crs="EPSG:4326"
+        ).write(str(path))
+        files[f"/{name}"] = keep(path.read_bytes())
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as z:
         z.writestr("a.tif", files["/a.tif"])
@@ -165,6 +185,30 @@ def test_failed_remote_opens_redact_credentials(diagnostic_server, auth, op):
     with pytest.raises(Exception) as caught:
         op(url)
     assert SECRET not in str(caught.value)
+
+
+@pytest.mark.parametrize("name", ["cut.jp2", "cut.grib2"])
+@pytest.mark.parametrize(
+    "op",
+    [rio.open, functools.partial(terrio.open_raster, lazy=True), terrio.info],
+    ids=["rio.open", "open_raster-lazy", "info"],
+)
+def test_decoder_errors_of_remote_files_redact_credentials(diagnostic_server, name, op):
+    """Keep authentication out of the errors of JPEG 2000 and GRIB files cut short.
+
+    The decoders of these remote files name the file in their own messages, which the denied
+    datasets above never reach. The whole exception chain is checked.
+
+    Args:
+        diagnostic_server: Loopback fixtures.
+        name: A file cut short.
+        op: API reading the file lazily.
+    """
+    base, _, _, _ = diagnostic_server
+    with pytest.raises(Exception) as caught:
+        op(f"{base}/{name}?sig={SECRET}")
+    assert f"/{name}" in str(caught.value)
+    assert SECRET not in "".join(traceback.format_exception(caught.value))
 
 
 @pytest.mark.parametrize(
@@ -286,3 +330,20 @@ def test_redaction_does_not_change_network_urls(diagnostic_server):
     with rio.open(f"{base}/a.tif?sig={SECRET}") as dataset:
         np.testing.assert_array_equal(dataset.read(1), np.ones((2, 2), dtype="uint8"))
     assert any(f"sig={SECRET}" in path for path in requests)
+
+
+def test_vsisubfile_diagnostics_redact_credentials(diagnostic_server):
+    """Keep credentials out of errors raised by remote or malformed `/vsisubfile/` paths.
+
+    Args:
+        diagnostic_server: Loopback fixtures.
+    """
+    base, _, _, _ = diagnostic_server
+    authed = base.replace("http://", f"http://user:{SECRET}@")
+    for target in (
+        f"/vsisubfile/0_100,/vsicurl/{authed}/denied.tif?token={SECRET}",
+        f"/vsisubfile/bad,/vsicurl/{authed}/a.tif?token={SECRET}",
+    ):
+        with pytest.raises(Exception) as exc:
+            terrio.open_raster(target)
+        assert SECRET not in str(exc.value)

@@ -420,8 +420,8 @@ fn the_issues_geotiffs_are_refused_by_what_they_declare_before_their_pixels() {
 /// A GeoTIFF declaring about a terabyte (65,535 UInt8 bands of 4,096 x 4,096 pixels, each band a
 /// strip of 16 MiB pointing to the same deflated block), more than any test machine's memory: its
 /// whole read, eager, lazy or into another buffer, is refused before its buffer is asked for, naming
-/// the sizes; a window of it that fits (a band) is read. Where terrio cannot read the usable memory (no `/proc`:
-/// Windows, macOS), nothing is refused and the test is skipped.
+/// the sizes; a window of it that fits (a band) is read. Where the usable memory is
+/// not known, nothing is refused and the test is skipped.
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn whole_reads_the_process_cannot_hold_are_refused_before_their_buffer() {
@@ -1518,7 +1518,7 @@ fn eager_translation_refuses_an_unrepresentable_output_before_allocation() {
 /// twice while a strip is appended: a writer whose rows cannot fit in the usable memory is refused
 /// before its file is created, here a row of 512-row tiles of 2,048 bands of 2^20 pixels (2 TiB).
 /// The same raster written in one-row strips holds a row (twice), and its writer is created. Where
-/// terrio cannot read the usable memory (Windows, macOS), the test is skipped.
+/// the usable memory is not known, the test is skipped.
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn the_streaming_writers_refuse_rows_they_cannot_hold() {
@@ -1555,9 +1555,8 @@ fn the_streaming_writers_refuse_rows_they_cannot_hold() {
 
 /// The row a writer holds is counted twice, as it is held while a strip is appended: a row of
 /// 512-row tiles of 2^20 pixels in as many 1-byte bands as fit once in the usable memory (at least
-/// one, 512 MiB) does not fit twice, and its writer is refused when it is created. Where terrio
-/// cannot read the usable memory (Windows, macOS), or it is less than one such band, the test is
-/// skipped.
+/// one, 512 MiB) does not fit twice, and its writer is refused when it is created. Where the
+/// usable memory is not known, or is less than one such band, the test is skipped.
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn a_writer_whose_rows_fit_once_but_not_twice_is_refused() {
@@ -2155,7 +2154,20 @@ fn vrt_and_source_resampling_check_their_working_arrays() {
     }
     let dir = tempfile::tempdir().unwrap();
     let vrt = dir.path().join("empty.vrt");
-    std::fs::write(&vrt, "<VRTDataset rasterXSize=\"3000\" rasterYSize=\"3000\"><VRTRasterBand dataType=\"Byte\" band=\"1\"><NoDataValue>7</NoDataValue></VRTRasterBand></VRTDataset>").unwrap();
+    let band = |source: &str| {
+        format!(
+            "<VRTDataset rasterXSize=\"3000\" rasterYSize=\"3000\"><VRTRasterBand dataType=\"Byte\" band=\"1\"><NoDataValue>7</NoDataValue>{source}</VRTRasterBand></VRTDataset>"
+        )
+    };
+    // Without sources, the band is copied plainly: its Byte output is all it holds.
+    std::fs::write(&vrt, band("")).unwrap();
+    let (result, largest) = largest_during(|| terrio::open_raster_lazy(vrt.to_str().unwrap()).unwrap().read());
+    assert!(matches!(result.unwrap().raster.data, RasterData::U8(v) if v.len() == 9_000_000 && v.iter().all(|&v| v == 7)));
+    if COUNTED {
+        assert!(largest <= 9_000_000, "a plain copy requested {largest} bytes");
+    }
+    // A ComplexSource, off the raster and never opened, composites it through Float64 arrays.
+    std::fs::write(&vrt, band("<ComplexSource><SourceFilename>missing.tif</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/><DstRect xOff=\"4000\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/></ComplexSource>")).unwrap();
     let mut source = terrio::open_raster_lazy(vrt.to_str().unwrap()).unwrap();
     let small = source.read_window(terrio::Window::full(16, 16), &Default::default()).unwrap();
     assert_eq!(small.raster.data.to_f64_vec(), vec![7.; 256]);

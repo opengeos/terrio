@@ -488,11 +488,6 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
         })
     };
     let photometric = shorts(PHOTOMETRIC).and_then(|s| s.first()).copied().unwrap_or(1);
-    if photometric == 3
-        && let Some(map) = shorts(320)
-    {
-        out.color_table = decode_color_map(map);
-    }
     let samples = shorts(277).and_then(|s| s.first()).copied().unwrap_or(1) as usize;
     let jpeg = shorts(259).and_then(|s| s.first()).copied() == Some(7);
     let base = match photometric {
@@ -504,12 +499,20 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
     // (`cog::reads_cmyk_as_rgba`, the same rule on the same tags): its bands are red, green, blue
     // and alpha.
     let first = |tag: u16, default: u16| shorts(tag).and_then(|s| s.first()).copied().unwrap_or(default);
-    let cmyk_as_rgba = photometric == 5
-        && first(258, 1) == 8
-        && first(339, 1) == 1
-        && first(332, 1) == 1
-        && samples >= 4
-        && (first(284, 1) != 2 || samples == 4);
+    let bits = first(258, 1);
+    let cmyk_as_rgba =
+        photometric == 5 && bits == 8 && first(339, 1) == 1 && first(332, 1) == 1 && samples >= 4 && (first(284, 1) != 2 || samples == 4);
+    // GDAL 3.12+ reads TIFFTAG_COLORMAP (tag 320) on palette and grayscale photometrics: a
+    // GeoTIFF whose color table is written after pixels keeps PhotometricInterpretation=1 beside
+    // ColorMap and GDAL_METADATA COLORINTERP=Palette. For PhotometricInterpretation=3 (Palette)
+    // keep lenient acceptance of any non-empty table; for grayscale photometrics (0 | 1) require
+    // the exact count `3 * (1 << bits)` matching libtiff so stray tags are ignored.
+    if matches!(photometric, 0 | 1 | 3)
+        && let Some(map) = shorts(320)
+        && ((photometric == 3 && map.len() >= 3) || (bits <= 16 && map.len() == 3 * (1usize << bits)))
+    {
+        out.color_table = decode_color_map(map);
+    }
     out.band_properties = (0..if cmyk_as_rgba { 4 } else { samples })
         .map(|i| {
             let color = match (photometric, i) {
@@ -517,6 +520,7 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
                 (5, 1) if cmyk_as_rgba => "Green",
                 (5, 2) if cmyk_as_rgba => "Blue",
                 (5, 3) if cmyk_as_rgba => "Alpha",
+                (0 | 1 | 3, 0) if !out.color_table.is_empty() => "Palette",
                 (0 | 1, 0) => "Gray",
                 (2, 0) => "Red",
                 (2, 1) => "Green",
@@ -876,10 +880,12 @@ fn palette_offset_in_ifd<R: Read + Seek>(f: &mut R, offset: u64, big: bool, le: 
     read_offset(f, big, le)
 }
 
-/// TIFF stores separate red, green and blue maps of 16-bit values.
+/// TIFF stores separate red, green and blue maps of 16-bit values (or 8-bit values in some
+/// non-standard files, which GDAL 3.12+ reads unscaled when every entry is <= 255).
 pub(crate) fn decode_color_map(map: &[u16]) -> Vec<[u8; 4]> {
     let n = map.len() / 3;
-    (0..n).map(|i| [(map[i] / 257) as u8, (map[n + i] / 257) as u8, (map[2 * n + i] / 257) as u8, 255]).collect()
+    let shift = if map.iter().all(|&v| v <= 255) { 0 } else { 8 };
+    (0..n).map(|i| [(map[i] >> shift) as u8, (map[n + i] >> shift) as u8, (map[2 * n + i] >> shift) as u8, 255]).collect()
 }
 
 pub(crate) fn parse_nodata(s: &str) -> Option<f64> {
@@ -927,9 +933,12 @@ fn c_strtoull(s: &str) -> u64 {
 
 /// Independent cursors sharing one open file identity, including after a rename/unlink.
 /// Positioned reads avoid the shared kernel offset of `File::try_clone` on Unix/Windows.
+/// Optionally bounded to a byte range `[base, base + limit)` for `/vsisubfile/` reads.
 #[derive(Clone)]
 pub(crate) struct FileCursor {
     file: std::sync::Arc<std::fs::File>,
+    base: u64,
+    limit: Option<u64>,
     pos: u64,
     #[cfg(not(any(unix, windows)))]
     lock: std::sync::Arc<std::sync::Mutex<()>>,
@@ -939,28 +948,63 @@ impl FileCursor {
     pub(crate) fn new(file: std::fs::File) -> Self {
         Self {
             file: std::sync::Arc::new(file),
+            base: 0,
+            limit: None,
             pos: 0,
             #[cfg(not(any(unix, windows)))]
             lock: Default::default(),
         }
     }
 
+    /// A cursor bounded to `[offset, offset + effective_len)` of `file`, matching GDAL 3.13.3's
+    /// `/vsisubfile/` bounds: an `offset` past the end of the file is refused; a `length` extending
+    /// past EOF is clamped to the remaining bytes.
+    pub(crate) fn new_subfile(file: std::fs::File, offset: u64, length: Option<u64>) -> crate::Result<Self> {
+        let total = file.metadata()?.len();
+        let effective = crate::vfs::bounded_subfile_len(total, offset, length)?;
+        Ok(Self {
+            file: std::sync::Arc::new(file),
+            base: offset,
+            limit: Some(effective),
+            pos: 0,
+            #[cfg(not(any(unix, windows)))]
+            lock: Default::default(),
+        })
+    }
+
     pub(crate) fn len(&self) -> std::io::Result<u64> {
-        Ok(self.file.metadata()?.len())
+        match self.limit {
+            Some(limit) => Ok(limit),
+            None => Ok(self.file.metadata()?.len()),
+        }
     }
 }
 
 impl Read for FileCursor {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let buf = if let Some(limit) = self.limit {
+            if self.pos >= limit {
+                return Ok(0);
+            }
+            let remaining = (limit - self.pos).min(buf.len() as u64) as usize;
+            &mut buf[..remaining]
+        } else {
+            buf
+        };
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let file_pos =
+            self.base.checked_add(self.pos).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "file offset overflow"))?;
         #[cfg(unix)]
-        let n = std::os::unix::fs::FileExt::read_at(&*self.file, buf, self.pos)?;
+        let n = std::os::unix::fs::FileExt::read_at(&*self.file, buf, file_pos)?;
         #[cfg(windows)]
-        let n = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, self.pos)?;
+        let n = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, file_pos)?;
         #[cfg(not(any(unix, windows)))]
         let n = {
             let _guard = self.lock.lock().map_err(|_| std::io::Error::other("file cursor lock poisoned"))?;
             let mut file = &*self.file;
-            file.seek(SeekFrom::Start(self.pos))?;
+            file.seek(SeekFrom::Start(file_pos))?;
             file.read(buf)?
         };
         self.pos += n as u64;
@@ -983,6 +1027,9 @@ impl Seek for FileCursor {
 /// A TIFF decoder over a local file.
 pub(crate) type FileDecoder = tiff::decoder::Decoder<PatchedReader<crate::vfs::NearSeek<FileCursor>>>;
 
+/// Read buffer capacity for local GeoTIFF `NearSeek` file decoders (charged to spare-decoder budgets).
+pub(crate) const LOCAL_READ_BUFFER_BYTES: usize = 64 * 1024;
+
 fn file_decoder(
     mut file: FileCursor,
     tags: &GeoTags,
@@ -991,7 +1038,7 @@ fn file_decoder(
 ) -> crate::Result<FileDecoder> {
     let len = file.len()?;
     file.seek(SeekFrom::Start(0))?;
-    let file = PatchedReader::new(crate::vfs::NearSeek::new(file), tags);
+    let file = PatchedReader::new(crate::vfs::NearSeek::with_capacity(LOCAL_READ_BUFFER_BYTES, file), tags);
     let dec = tiff::decoder::Decoder::new(file).map_err(|e| match e {
         tiff::TiffError::LimitsExceeded => limits.error()(e),
         tiff::TiffError::IoError(e) if e.kind() == std::io::ErrorKind::OutOfMemory => crate::Error::Io(e),
@@ -1034,7 +1081,7 @@ pub(crate) fn check_stored_chunks(compression: u16, chunks: impl IntoIterator<It
 
 /// Opens another decoder over the same TIFF (a local file, or bytes in memory), for decoding
 /// chunks in parallel.
-pub(crate) type Reopen<'a, D> = &'a (dyn Fn() -> crate::Result<tiff::decoder::Decoder<D>> + Sync);
+pub(crate) type Reopen<D> = std::sync::Arc<dyn Fn() -> crate::Result<tiff::decoder::Decoder<D>> + Send + Sync>;
 
 /// The decoders that the workers of [`decode_chunks`] leave for the next window read of the same
 /// TIFF.
@@ -1080,11 +1127,13 @@ pub(crate) const SPARE_DECODER_OVERHEAD: u64 = 16 << 10;
 /// `TERRIO_TIFF_SPARE_CACHEMAX` until first use, without a lazy-initialization lock across fork.
 static SPARE_DECODERS: SpareDecoders = SpareDecoders::new(u64::MAX);
 
-/// Holds the spare decoders' lock across a fork, for [`crate::par`]: the forking thread takes it
-/// before the process is copied and lets it go after, so that the child never starts with it held
-/// by a thread it does not have.
+/// Holds the decode worker pool's and spare decoders' locks across a fork, for [`crate::par`]:
+/// the forking thread first joins decode worker threads that have already exited and are
+/// mid-teardown, then holds both locks across the fork so the child never inherits a locked
+/// mutex or a half-exited worker thread.
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
+    held.push(Box::new(DECODE_POOL.hold_for_fork()));
     held.push(Box::new(SPARE_DECODERS.lock()));
 }
 
@@ -1274,15 +1323,24 @@ impl<D: Read + Seek + Send + 'static> DecoderPool<D> {
 
     /// Keeps a decoder positioned on image `ifd` for a later read, unless the pool is full; the
     /// decoders of other rasters that no longer fit the budget are closed.
+    #[cfg(test)]
+    fn give_back(&self, ifd: usize, dec: tiff::decoder::Decoder<D>) {
+        self.give_back_with_overhead(ifd, dec, 0);
+    }
+
+    /// Keeps a decoder positioned on image `ifd` for a later read, charging `extra_overhead`
+    /// bytes (for example a local `NearSeek` read buffer) on top of [`SPARE_DECODER_OVERHEAD`].
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    fn give_back(&self, ifd: usize, mut dec: tiff::decoder::Decoder<D>) {
+    fn give_back_with_overhead(&self, ifd: usize, mut dec: tiff::decoder::Decoder<D>, extra_overhead: u64) {
         let chunks = match dec.get_chunk_type() {
             tiff::decoder::ChunkType::Tile => dec.tile_count(),
             tiff::decoder::ChunkType::Strip => dec.strip_count(),
         };
         // Offset and byte count, 8 bytes each.
         let Ok(chunks) = chunks else { return };
-        let mut cost = SPARE_DECODER_OVERHEAD + 16 * u64::from(chunks);
+        let Some(mut cost) = SPARE_DECODER_OVERHEAD.checked_add(extra_overhead).and_then(|c| c.checked_add(16 * u64::from(chunks))) else {
+            return;
+        };
         // Image's JPEG tables are an owned byte vector. Read only the loaded directory entry,
         // not the tag's payload: accounting must not copy or reread a potentially large table.
         if let Some(entry) = dec.image_ifd().find_entry(tiff::tags::Tag::JPEGTables) {
@@ -1434,18 +1492,25 @@ fn chunk_buffer(t: Option<tiff::decoder::DecodingSampleType>, bytes: usize) -> t
 pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     dec: &mut tiff::decoder::Decoder<R>,
     reopen: Option<Reopen<D>>,
-    pool: Option<&DecoderPool<D>>,
+    pool: Option<&std::sync::Arc<DecoderPool<D>>>,
+    extra_overhead: u64,
     ifd: usize,
     chunks: &[u32],
-    codec: Option<&crate::tiff_codecs::ChunkCodec>,
+    codec: Option<&std::sync::Arc<crate::tiff_codecs::ChunkCodec>>,
     limit: usize,
-    err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
+    err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
+    cancel: Option<&crate::cancel::Cancellation>,
     mut place: impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<()> {
+    if let Some(c) = cancel {
+        c.check()?;
+    }
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    let _active_reader = (chunks.len() >= 2 && reopen.is_some()).then(ActiveDecodeReader::enter);
     // Chunks `..first` were decoded by other threads.
     #[cfg(threads)]
     let first = match reopen {
-        Some(reopen) => match decode_in_threads(reopen, pool, ifd, chunks, codec, limit, err, &mut place) {
+        Some(reopen) => match decode_in_threads(reopen, pool, extra_overhead, ifd, chunks, codec, limit, err.clone(), cancel, &mut place) {
             // Quiet worker reads can discover bytes beyond the prefetched ranges. Replay
             // through the primary decoder so its nonquiet source records the missing blocks.
             // Placement overwrites output samples; resource refusals remain terminal.
@@ -1457,11 +1522,15 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     };
     #[cfg(not(threads))]
     let first = {
-        let _ = (reopen, pool, ifd);
+        let _ = (reopen, pool, extra_overhead, ifd);
         0
     };
+    let codec_ref = codec.map(std::sync::Arc::as_ref);
     for &idx in &chunks[first..] {
-        place(decode_chunk(dec, codec, idx, limit, err)?)?;
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        place(decode_chunk(dec, codec_ref, idx, limit, &*err)?)?;
     }
     Ok(())
 }
@@ -1511,6 +1580,380 @@ fn resolve_decode_budget(
     }
 }
 
+/// Idle-expiring reusable pool of OS threads for [`decode_in_threads`].
+///
+/// Reusing warm decode threads avoids per-window OS thread creation and teardown overhead (hundreds
+/// of microseconds per thread on Windows) while staying decoupled from `par::pool` (no work
+/// stealing into caller pools) and cleanly expiring idle threads after a short timeout.
+#[cfg(not(target_family = "wasm"))]
+struct DecodeThreadPool {
+    state: std::sync::Mutex<DecodeThreadPoolState>,
+    /// Signals parked idle workers when tasks are queued.
+    wake: std::sync::Condvar,
+    /// Signals [`DecodeThreadPool::hold_for_fork`] when in-flight thread spawns finish.
+    spawn_done: std::sync::Condvar,
+    /// Signals deterministic reuse tests when a worker parks in the idle loop.
+    #[cfg(test)]
+    parked: std::sync::Condvar,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct DecodeThreadPoolState {
+    queue: std::collections::VecDeque<Box<dyn FnOnce() + Send>>,
+    idle: usize,
+    fork_gen: u64,
+    next_id: u64,
+    spawning: usize,
+    /// Live worker handles, keyed by worker id. Moved to `exiting` before a worker returns so
+    /// [`DecodeThreadPool::hold_for_fork`] (and subsequent submits) can join exiting workers
+    /// before a `fork()` copies the process.
+    handles: std::collections::BTreeMap<u64, std::thread::JoinHandle<()>>,
+    /// Worker threads that have left the pool and are finishing thread teardown.
+    exiting: Vec<std::thread::JoinHandle<()>>,
+    /// Workers that decided to exit before `submit` stored their `JoinHandle`.
+    exited_early: std::collections::BTreeSet<u64>,
+    /// Thread IDs currently parked in the idle wait (for deterministic reuse tests).
+    #[cfg(test)]
+    parked_ids: Vec<std::thread::ThreadId>,
+    /// When true in tests, idle workers stay parked until woken instead of expiring on timeout.
+    #[cfg(test)]
+    hold_idle: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl DecodeThreadPool {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(DecodeThreadPoolState {
+                queue: std::collections::VecDeque::new(),
+                idle: 0,
+                fork_gen: 0,
+                next_id: 1,
+                spawning: 0,
+                handles: std::collections::BTreeMap::new(),
+                exiting: Vec::new(),
+                exited_early: std::collections::BTreeSet::new(),
+                #[cfg(test)]
+                parked_ids: Vec::new(),
+                #[cfg(test)]
+                hold_idle: false,
+            }),
+            wake: std::sync::Condvar::new(),
+            spawn_done: std::sync::Condvar::new(),
+            #[cfg(test)]
+            parked: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DecodeThreadPoolState> {
+        crate::par::fork_safe();
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Joins every decode worker that has left the pool and is finishing thread teardown, then
+    /// returns the pool lock held across `fork()`. Any remaining parked idle worker is blocked on
+    /// `self.state` inside `wait_timeout_while`, so no worker can enter thread teardown while the
+    /// returned guard is held.
+    #[cfg(unix)]
+    fn hold_for_fork(&self) -> std::sync::MutexGuard<'_, DecodeThreadPoolState> {
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while state.spawning > 0 {
+                state = self.spawn_done.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if state.exiting.is_empty() {
+                return state;
+            }
+            let to_join = std::mem::take(&mut state.exiting);
+            drop(state);
+            for handle in to_join {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Dispatches each job in `tasks` either to a parked idle worker or to a newly spawned worker
+    /// thread. If spawning a new OS thread fails, that job is dropped immediately (just like a
+    /// failed `spawn_scoped` call), leaving the remaining workers or caller to handle its chunks.
+    fn submit(&self, mut tasks: Vec<Box<dyn FnOnce() + Send>>) {
+        if tasks.is_empty() {
+            return;
+        }
+        let now_gen = crate::par::fork_generation();
+        let (reap, spawn_jobs) = {
+            let mut state = self.lock();
+            if state.fork_gen != now_gen {
+                // In a forked child, parent JoinHandles refer to threads that do not exist here;
+                // never drop them (which would call pthread_detach on a stale thread id).
+                state.queue.clear();
+                state.idle = 0;
+                state.spawning = 0;
+                state.exited_early.clear();
+                #[cfg(test)]
+                {
+                    state.parked_ids.clear();
+                    state.hold_idle = false;
+                }
+                std::mem::forget(std::mem::take(&mut state.handles));
+                std::mem::forget(std::mem::take(&mut state.exiting));
+                state.fork_gen = now_gen;
+            }
+            let reap = std::mem::take(&mut state.exiting);
+            let free_idle = state.idle.saturating_sub(state.queue.len());
+            let reuse = free_idle.min(tasks.len());
+            let remaining = tasks.split_off(reuse);
+            if reuse > 0 {
+                state.queue.extend(tasks);
+                if reuse >= state.idle {
+                    self.wake.notify_all();
+                } else {
+                    for _ in 0..reuse {
+                        self.wake.notify_one();
+                    }
+                }
+            }
+            let mut jobs = Vec::with_capacity(remaining.len());
+            for job in remaining {
+                let id = state.next_id;
+                state.next_id = state.next_id.wrapping_add(1).max(1);
+                jobs.push((id, job));
+            }
+            state.spawning += jobs.len();
+            (reap, jobs)
+        };
+        for handle in reap {
+            let _ = handle.join();
+        }
+        if spawn_jobs.is_empty() {
+            return;
+        }
+        let spawned_count = spawn_jobs.len();
+        let mut spawned = Vec::with_capacity(spawned_count);
+        for (id, job) in spawn_jobs {
+            if let Ok(handle) = std::thread::Builder::new().spawn(move || Self::worker_loop(id, now_gen, job)) {
+                spawned.push((id, handle));
+            }
+        }
+        let reap_now = {
+            let mut state = self.lock();
+            state.spawning = state.spawning.saturating_sub(spawned_count);
+            let mut reap_now = Vec::new();
+            if state.fork_gen == now_gen {
+                for (id, handle) in spawned {
+                    if state.exited_early.remove(&id) {
+                        reap_now.push(handle);
+                    } else {
+                        state.handles.insert(id, handle);
+                    }
+                }
+            } else {
+                std::mem::forget(spawned);
+            }
+            if state.spawning == 0 {
+                self.spawn_done.notify_all();
+            }
+            reap_now
+        };
+        for handle in reap_now {
+            let _ = handle.join();
+        }
+    }
+
+    fn worker_loop(worker_id: u64, my_gen: u64, first_job: Box<dyn FnOnce() + Send>) {
+        struct ExitGuard {
+            worker_id: u64,
+            my_gen: u64,
+            retired: bool,
+        }
+        impl ExitGuard {
+            fn retire_locked(&mut self, state: &mut DecodeThreadPoolState) {
+                if self.retired {
+                    return;
+                }
+                self.retired = true;
+                if state.fork_gen == self.my_gen {
+                    if let Some(handle) = state.handles.remove(&self.worker_id) {
+                        state.exiting.push(handle);
+                    } else {
+                        state.exited_early.insert(self.worker_id);
+                    }
+                }
+            }
+        }
+        impl Drop for ExitGuard {
+            fn drop(&mut self) {
+                if !self.retired {
+                    let mut state = DECODE_POOL.lock();
+                    self.retire_locked(&mut state);
+                }
+            }
+        }
+
+        // Keep idle decode workers alive across short inter-request gaps in tiled reads so
+        // repeated strips do not churn OS threads, while retiring them promptly once idle; tests
+        // use a shorter timeout so pool-retirement checks finish quickly.
+        #[cfg(test)]
+        const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+        #[cfg(not(test))]
+        const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+        let mut exit = ExitGuard { worker_id, my_gen, retired: false };
+        let mut job = Some(first_job);
+        loop {
+            if let Some(j) = job.take() {
+                j();
+            }
+            let mut state = DECODE_POOL.lock();
+            if state.fork_gen != my_gen {
+                exit.retired = true;
+                return;
+            }
+            if let Some(next_job) = state.queue.pop_front() {
+                drop(state);
+                job = Some(next_job);
+                continue;
+            }
+            state.idle += 1;
+            #[cfg(test)]
+            let tid = std::thread::current().id();
+            #[cfg(test)]
+            {
+                state.parked_ids.push(tid);
+                DECODE_POOL.parked.notify_all();
+            }
+            #[cfg(test)]
+            let (mut state, timed_out) = if state.hold_idle {
+                let s = DECODE_POOL
+                    .wake
+                    .wait_while(state, |s| s.fork_gen == my_gen && s.queue.is_empty() && s.hold_idle)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (s, false)
+            } else {
+                let (s, wait_res) = DECODE_POOL
+                    .wake
+                    .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (s, wait_res.timed_out())
+            };
+            #[cfg(not(test))]
+            let (mut state, timed_out) = {
+                let (s, wait_res) = DECODE_POOL
+                    .wake
+                    .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (s, wait_res.timed_out())
+            };
+            #[cfg(test)]
+            state.parked_ids.retain(|&id| id != tid);
+            state.idle = state.idle.saturating_sub(1);
+            if state.fork_gen != my_gen {
+                exit.retired = true;
+                return;
+            }
+            if let Some(next_job) = state.queue.pop_front() {
+                drop(state);
+                job = Some(next_job);
+                continue;
+            }
+            if timed_out {
+                exit.retire_locked(&mut state);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+static DECODE_POOL: DecodeThreadPool = DecodeThreadPool::new();
+
+/// Join barrier for a batch of tasks submitted to [`DECODE_POOL`].
+#[cfg(not(target_family = "wasm"))]
+struct TaskBarrier {
+    remaining: std::sync::Mutex<usize>,
+    done: std::sync::Condvar,
+    panicked: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl TaskBarrier {
+    fn new(count: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            remaining: std::sync::Mutex::new(count),
+            done: std::sync::Condvar::new(),
+            panicked: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn wait_all(&self) {
+        self.wait_all_ignoring_panic();
+        if self.panicked.load(std::sync::atomic::Ordering::Acquire) {
+            panic!("TIFF decode worker panicked");
+        }
+    }
+
+    fn wait_all_ignoring_panic(&self) {
+        let mut guard = self.remaining.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *guard > 0 {
+            guard = self.done.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Ensures pool decode tasks stop and finish before `_running` (fork gate) and `reserved`
+/// (`DECODE_WORKERS`) are released, even if `place` unwinds with a panic.
+#[cfg(not(target_family = "wasm"))]
+struct DecodeCleanup<T> {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: Option<std::sync::mpsc::Receiver<T>>,
+    barrier: std::sync::Arc<TaskBarrier>,
+    finished: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> DecodeCleanup<T> {
+    fn finish(mut self) {
+        self.finished = true;
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.rx.take();
+        self.barrier.wait_all();
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> Drop for DecodeCleanup<T> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.rx.take();
+        if std::thread::panicking() {
+            self.barrier.wait_all_ignoring_panic();
+        } else {
+            self.barrier.wait_all();
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct TaskBarrierGuard(std::sync::Arc<TaskBarrier>);
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for TaskBarrierGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.panicked.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let mut guard = self.0.remaining.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard -= 1;
+        if *guard == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+static RECORDED_DECODE_WORKERS: std::sync::Mutex<Option<Vec<std::thread::ThreadId>>> = std::sync::Mutex::new(None);
+
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). An explicit
@@ -1521,22 +1964,29 @@ fn resolve_decode_budget(
 #[allow(clippy::too_many_arguments)]
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
     reopen: Reopen<D>,
-    pool: Option<&DecoderPool<D>>,
+    pool: Option<&std::sync::Arc<DecoderPool<D>>>,
+    extra_overhead: u64,
     ifd: usize,
     chunks: &[u32],
-    codec: Option<&crate::tiff_codecs::ChunkCodec>,
+    codec: Option<&std::sync::Arc<crate::tiff_codecs::ChunkCodec>>,
     limit: usize,
-    err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
+    err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
+    cancel: Option<&crate::cancel::Cancellation>,
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let Some((want, minimum, worker_limit)) = resolve_decode_budget(
         chunks.len(),
-        codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool),
+        codec.is_some_and(|c| c.uses_cpu_pool()),
         crate::par::scoped_thread_limit(),
         crate::par::explicit_thread_limit,
         crate::par::pool_threads,
     ) else {
+        return Ok(0);
+    };
+    let active_readers = ACTIVE_DECODE_READERS.load(Ordering::Relaxed).max(1);
+    let Some(want) = fair_decode_want(want, worker_limit, minimum, active_readers, crate::par::explicit_thread_limit().is_some()) else {
         return Ok(0);
     };
     // Skip fork-gate traffic when the shared budget is already full (for example, concurrent
@@ -1544,7 +1994,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     if DECODE_WORKERS.load(Ordering::Relaxed) + minimum > worker_limit {
         return Ok(0);
     }
-    // Placement overlaps decoding. Count the caller and keep the scoped workers inside
+    // Placement overlaps decoding. Count the caller and keep the workers inside
     // the fork gate so no child inherits a reservation without its decoder threads.
     let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
     // A read that cannot reserve workers stays serial for its entire window. Waiting for space
@@ -1552,80 +2002,160 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     let Some(reserved) = DecodeWorkers::reserve_from(&DECODE_WORKERS, chunks.len().min(want), worker_limit, minimum) else { return Ok(0) };
     let workers = reserved.count;
     // The next chunk to decode, and whether to stop.
-    let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let next = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let chunks_arc: Arc<[u32]> = Arc::from(chunks);
     // The workers' range requests (over HTTP, a block evicted since the prefetch) stop with the
     // caller's.
     #[cfg(remote)]
-    let cancellation = crate::http::ReadCancellation::current();
+    let cancellation = Arc::new(crate::http::ReadCancellation::current());
     // The caller's scoped options and STAC asset read policy: a worker's HTTP reads check
     // consent against them, as `par::map_waiting`'s threads do.
-    let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
-    std::thread::scope(|scope| -> crate::Result<()> {
-        // A bounded queue: decoding never runs far ahead of placing.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<crate::Result<DecodedChunk>>(workers * 2);
-        for _ in 0..workers {
-            let (tx, next, stop) = (tx.clone(), &next, &stop);
+    let context = Arc::new(crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current()));
+    // Claim contiguous runs of chunks per worker so striped files keep `NearSeek` buffer hits
+    // and avoid per-strip channel wakeups; small chunk counts keep batch = 1 for load balance.
+    let batch = (chunks.len() / (workers * 4)).clamp(1, 32);
+    const CHANNEL_BATCH_BYTES: usize = 512 * 1024;
+    // A bounded queue: decoding never runs far ahead of placing.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<crate::Result<Vec<DecodedChunk>>>(workers * 2);
+    let barrier = TaskBarrier::new(workers);
+    let mut tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let guard = TaskBarrierGuard(barrier.clone());
+        let tx = tx.clone();
+        let next = next.clone();
+        let stop = stop.clone();
+        let reopen = reopen.clone();
+        let pool = pool.cloned();
+        let chunks = chunks_arc.clone();
+        let codec = codec.cloned();
+        let err = err.clone();
+        let cancel_worker = cancel.cloned();
+        #[cfg(remote)]
+        let cancellation = cancellation.clone();
+        let context = context.clone();
+        tasks.push(Box::new(move || {
+            // Kept as the first binding so it drops after the body's guards (`_live`,
+            // `_cancellation`, `_context`, and `give_back_with_overhead`) and before captured
+            // upvars (including `tx`, whose receiver is already dropped in `DecodeCleanup`).
+            let _done = guard;
+            #[cfg(test)]
+            let _live = LiveWorker::enter();
             #[cfg(remote)]
-            let cancellation = &cancellation;
-            let context = &context;
-            // A thread that cannot be started (its stack not allocated) leaves the chunks to
-            // the others, or to the caller.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
-                #[cfg(test)]
-                let _live = LiveWorker::enter();
-                #[cfg(remote)]
-                let _cancellation = cancellation.as_ref().map(crate::http::ReadCancellation::enter);
-                // A thread that cannot enter it (consent revoked since the read began) leaves the
-                // chunks to the others, or to the caller.
-                let Ok(_context) = context.enter() else { return };
-                // A decoder that an earlier read left, else a new one. A thread that cannot
-                // open the file leaves the chunks to the others.
-                let (at, mut d) = match pool.and_then(|p| p.take(ifd)) {
-                    Some(spare) => spare,
-                    None => match reopen() {
-                        Ok(d) => {
-                            #[cfg(test)]
-                            if let Some(p) = pool {
-                                p.opened.fetch_add(1, Ordering::Relaxed);
-                            }
-                            (0, d)
+            let _cancellation = cancellation.as_ref().as_ref().map(crate::http::ReadCancellation::enter);
+            // A thread that cannot enter it (consent revoked since the read began) leaves the
+            // chunks to the others, or to the caller.
+            let Ok(_context) = context.enter() else { return };
+            // A decoder that an earlier read left, else a new one. A thread that cannot
+            // open the file leaves the chunks to the others.
+            let (at, mut d) = match pool.as_deref().and_then(|p| p.take(ifd)) {
+                Some(spare) => spare,
+                None => match reopen() {
+                    Ok(d) => {
+                        #[cfg(test)]
+                        if let Some(p) = pool.as_deref() {
+                            p.opened.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(_) => return,
-                    },
-                };
-                if at != ifd && d.seek_to_image(ifd).is_err() {
-                    return;
+                        (0, d)
+                    }
+                    Err(_) => return,
+                },
+            };
+            if at != ifd && d.seek_to_image(ifd).is_err() {
+                return;
+            }
+            let codec_ref = codec.as_deref();
+            let mut failed = false;
+            let mut out_batch: Vec<DecodedChunk> = Vec::with_capacity(batch);
+            let mut batch_bytes = 0usize;
+            'outer: while !stop.load(Ordering::Relaxed) && !cancel_worker.as_ref().is_some_and(crate::cancel::Cancellation::is_cancelled) {
+                let start = next.fetch_add(batch, Ordering::Relaxed);
+                if start >= chunks.len() {
+                    break;
                 }
-                let mut failed = false;
-                while !stop.load(Ordering::Relaxed) {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&idx) = chunks.get(i) else { break };
-                    let r = decode_chunk(&mut d, codec, idx, limit, err);
-                    failed = r.is_err();
-                    if tx.send(r).is_err() || failed {
-                        break;
+                let end = (start + batch).min(chunks.len());
+                for &idx in &chunks[start..end] {
+                    if stop.load(Ordering::Relaxed) || cancel_worker.as_ref().is_some_and(crate::cancel::Cancellation::is_cancelled) {
+                        break 'outer;
+                    }
+                    match decode_chunk(&mut d, codec_ref, idx, limit, &*err) {
+                        Ok(decoded) => {
+                            #[cfg(test)]
+                            if let Some(log) = RECORDED_DECODE_WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+                                log.push(std::thread::current().id());
+                            }
+                            batch_bytes += crate::block_cache::samples_bytes(&decoded.1);
+                            out_batch.push(decoded);
+                            if out_batch.len() >= batch || batch_bytes >= CHANNEL_BATCH_BYTES {
+                                let send = std::mem::replace(&mut out_batch, Vec::with_capacity(batch));
+                                batch_bytes = 0;
+                                if tx.send(Ok(send)).is_err() {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            failed = true;
+                            let _ = tx.send(Err(e));
+                            break 'outer;
+                        }
                     }
                 }
-                // A decoder that failed is not kept: its state is not known.
-                if let (Some(p), false) = (pool, failed) {
-                    p.give_back(ifd, d);
+                if !out_batch.is_empty() {
+                    let send = std::mem::replace(&mut out_batch, Vec::with_capacity(batch));
+                    batch_bytes = 0;
+                    if tx.send(Ok(send)).is_err() {
+                        break 'outer;
+                    }
                 }
-            });
+            }
+            // A decoder that failed is not kept: its state is not known.
+            if let (Some(p), false) = (pool.as_deref(), failed) {
+                p.give_back_with_overhead(ifd, d, extra_overhead);
+            }
+        }));
+    }
+    drop(tx);
+    DECODE_POOL.submit(tasks);
+    // Declared after `_running` and `reserved` so unwind drops workers first.
+    let cleanup = DecodeCleanup { stop, rx: Some(rx), barrier, finished: false };
+    let mut result = Ok(());
+    'recv: for r in cleanup.rx.as_ref().expect("receiver live") {
+        if let Some(c) = cancel
+            && let Err(e) = c.check()
+        {
+            result = Err(e);
+            break 'recv;
         }
-        drop(tx);
-        let mut result = Ok(());
-        for r in &rx {
-            if let Err(e) = r.and_then(&mut *place) {
+        match r {
+            Ok(decoded_batch) => {
+                for chunk in decoded_batch {
+                    if let Some(c) = cancel
+                        && let Err(e) = c.check()
+                    {
+                        result = Err(e);
+                        break 'recv;
+                    }
+                    if let Err(e) = place(chunk) {
+                        result = Err(e);
+                        break 'recv;
+                    }
+                }
+            }
+            Err(e) => {
                 result = Err(e);
-                break;
+                break 'recv;
             }
         }
-        // Stop the workers early on an error.
-        stop.store(true, Ordering::Relaxed);
-        drop(rx);
-        result
-    })?;
-    Ok(next.into_inner().min(chunks.len()))
+    }
+    // Stop the workers early on an error, drop the receiver so any blocked sender unblocks,
+    // and wait for every worker to exit before releasing `_running` and `reserved`.
+    cleanup.finish();
+    result?;
+    if let Some(c) = cancel {
+        c.check()?;
+    }
+    Ok(next.load(Ordering::Relaxed).min(chunks.len()))
 }
 
 /// Decode worker threads running, over all reads: a read starts only as many as keep the total
@@ -1634,12 +2164,71 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
 #[cfg(not(target_family = "wasm"))]
 static DECODE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Clears [`DECODE_WORKERS`] in a child after `fork()` (async-signal-safe atomic store).
-/// Surviving [`DecodeWorkers`] guards from the parent carry the previous fork generation and
-/// skip their decrement when dropped in the child.
+/// Concurrent multi-chunk readers currently inside [`decode_chunks`], used to divide the shared
+/// decode worker budget fairly instead of letting one reader claim all workers and oversubscribe
+/// the machine while other caller threads are actively reading.
+#[cfg(not(target_family = "wasm"))]
+static ACTIVE_DECODE_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tracks one active multi-chunk reader in [`ACTIVE_DECODE_READERS`] until dropped in the same
+/// process generation.
+#[cfg(all(threads, not(target_family = "wasm")))]
+struct ActiveDecodeReader {
+    forks: u64,
+}
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+impl ActiveDecodeReader {
+    fn enter() -> Self {
+        crate::par::fork_safe();
+        let forks = crate::par::fork_generation();
+        ACTIVE_DECODE_READERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self { forks }
+    }
+}
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+impl Drop for ActiveDecodeReader {
+    fn drop(&mut self) {
+        if self.forks == crate::par::fork_generation() {
+            ACTIVE_DECODE_READERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+/// Fair per-reader decode worker target for `active_readers` concurrent multi-chunk readers.
+///
+/// A lone reader keeps its full `want`. When several callers decode concurrently, reserve one
+/// logical CPU per active caller thread and split the remaining budget evenly so no single reader
+/// starves its peers or oversubscribes the machine (and on Windows, fewer workers contend on each
+/// reader's shared file handle). Returns `None` when the fair share falls below `minimum`, letting
+/// the caller threads decode directly on their own threads.
+#[cfg(not(target_family = "wasm"))]
+fn fair_decode_want(want: usize, worker_limit: usize, minimum: usize, active_readers: usize, has_explicit_cap: bool) -> Option<usize> {
+    let per_reader = if active_readers <= 1 {
+        want
+    } else {
+        // Explicit caps already subtracted one slot for a single caller (`worker_limit = cap - 1`);
+        // account for the remaining `active_readers - 1` callers. Default limits equal core count.
+        let caller_slots = if has_explicit_cap { active_readers - 1 } else { active_readers };
+        want.min(worker_limit.saturating_sub(caller_slots) / active_readers)
+    };
+    (per_reader >= minimum).then_some(per_reader)
+}
+
+/// Number of GeoTIFF decode workers currently reserved across all reads.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn active_decode_workers() -> usize {
+    DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clears [`DECODE_WORKERS`] and [`ACTIVE_DECODE_READERS`] in a child after `fork()`
+/// (async-signal-safe atomic stores). Surviving guards from the parent carry the previous fork
+/// generation and skip their decrement when dropped in the child.
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub(crate) fn reset_decode_workers_after_fork() {
     DECODE_WORKERS.store(0, std::sync::atomic::Ordering::SeqCst);
+    ACTIVE_DECODE_READERS.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Worker threads reserved for one read, given back when dropped in the same process generation.
@@ -1774,12 +2363,14 @@ impl Drop for LiveWorker {
 #[allow(clippy::too_many_arguments)]
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
     reopen: Reopen<D>,
-    _pool: Option<&DecoderPool<D>>,
+    _pool: Option<&std::sync::Arc<DecoderPool<D>>>,
+    _extra_overhead: u64,
     ifd: usize,
     chunks: &[u32],
-    codec: Option<&crate::tiff_codecs::ChunkCodec>,
+    codec: Option<&std::sync::Arc<crate::tiff_codecs::ChunkCodec>>,
     limit: usize,
-    err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
+    err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
+    cancel: Option<&crate::cancel::Cancellation>,
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
     let workers = crate::par::threads().min(chunks.len());
@@ -1789,13 +2380,20 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     let open = || -> crate::Result<tiff::decoder::Decoder<D>> {
         let mut d = reopen()?;
         if ifd != 0 {
-            d.seek_to_image(ifd).map_err(err)?;
+            d.seek_to_image(ifd).map_err(&*err)?;
         }
         Ok(d)
     };
+    let codec_ref = codec.map(std::sync::Arc::as_ref);
     // A batch at a time: decoding never runs far ahead of placing.
     for batch in chunks.chunks(workers * 4) {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let decoded = crate::par::map_init(batch, open, |d, &idx| -> crate::Result<DecodedChunk> {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             let d = d.as_mut().map_err(|e| match e {
                 crate::Error::DecodedLimitExceeded { resource, limit } => crate::Error::DecodedLimitExceeded { resource, limit: *limit },
                 crate::Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory => {
@@ -1808,9 +2406,12 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
                 e if e.is_resource_refusal() => crate::Error::ResourceLimit(e.to_string()),
                 e => crate::Error::InvalidData(e.to_string()),
             })?;
-            decode_chunk(d, codec, idx, limit, err)
+            decode_chunk(d, codec_ref, idx, limit, &*err)
         });
         for c in decoded {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             place(c?)?;
         }
     }
@@ -1829,11 +2430,13 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
     use tiff::decoder::DecodingResult;
     use tiff::tags::Tag;
 
-    let tiff_err = |e: tiff::TiffError| match e {
+    let path_str = path.display().to_string();
+    let err_arc: std::sync::Arc<dyn Fn(tiff::TiffError) -> Error + Send + Sync> = std::sync::Arc::new(move |e: tiff::TiffError| match e {
         tiff::TiffError::LimitsExceeded => limits.error()(e),
         tiff::TiffError::IoError(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Error::Io(e),
-        e => Error::InvalidData(format!("{}: {e}", path.display())),
-    };
+        e => Error::InvalidData(format!("{path_str}: {e}")),
+    });
+    let tiff_err = |e| err_arc(e);
     let mut file = FileCursor::new(std::fs::File::open(path)?);
     let mut tags = read_geo_tags_from(crate::vfs::NearSeek::new(&mut file)).unwrap_or_default();
     tags.check_structure()?;
@@ -1916,15 +2519,31 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
         data = Some(crate::cog::nodata_filled(&tags, data_type, &bands, parts, w * h, raster_len)?);
     }
     let file = dec.inner().get_ref().get_ref().clone();
-    let reopen = || file_decoder(file.clone(), &tags, limits, path);
+    let tags = std::sync::Arc::new(tags);
+    let path_owned = path.to_path_buf();
+    let reopen: Reopen<PatchedReader<crate::vfs::NearSeek<FileCursor>>> = {
+        let tags = tags.clone();
+        std::sync::Arc::new(move || file_decoder(file.clone(), &tags, limits, &path_owned))
+    };
     // The compressions the `tiff` crate does not decode (alone), with the same limit.
-    let codec = crate::tiff_codecs::ChunkCodec::new(&mut dec, limits.chunk_bytes, codec_tables).map_err(tiff_err)?;
-    decode_chunks(&mut dec, Some(&reopen), None, 0, &chunks, codec.as_ref(), limits.chunk_bytes, &tiff_err, |(idx, chunk, (dw, dh))| {
-        let idx = idx as usize;
-        let (plane, rest) = (idx / per_plane, idx % per_plane);
-        let geom = ChunkGeom { x0: (rest % across) * cw, y0: (rest / across) * ch, dw, dh, spp };
-        let map = &maps[if planar { plane } else { 0 }];
-        macro_rules! place {
+    let codec = crate::tiff_codecs::ChunkCodec::new(&mut dec, limits.chunk_bytes, codec_tables).map_err(tiff_err)?.map(std::sync::Arc::new);
+    decode_chunks(
+        &mut dec,
+        Some(reopen),
+        None,
+        0,
+        0,
+        &chunks,
+        codec.as_ref(),
+        limits.chunk_bytes,
+        err_arc.clone(),
+        None,
+        |(idx, chunk, (dw, dh))| {
+            let idx = idx as usize;
+            let (plane, rest) = (idx / per_plane, idx % per_plane);
+            let geom = ChunkGeom { x0: (rest % across) * cw, y0: (rest / across) * ch, dw, dh, spp };
+            let map = &maps[if planar { plane } else { 0 }];
+            macro_rules! place {
             ($($out:ident <- $res:ident),*) => {
                 match chunk {
                     $(DecodingResult::$res(v) => {
@@ -1954,9 +2573,10 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
                 }
             };
         }
-        place!(U8 <- U8, U16 <- U16, U32 <- U32, U64 <- U64, I8 <- I8, I16 <- I16, I32 <- I32, I64 <- I64, F32 <- F32, F64 <- F64);
-        Ok(())
-    })?;
+            place!(U8 <- U8, U16 <- U16, U32 <- U32, U64 <- U64, I8 <- I8, I16 <- I16, I32 <- I32, I64 <- I64, F32 <- F32, F64 <- F64);
+            Ok(())
+        },
+    )?;
     let data = data.ok_or_else(|| Error::InvalidData(format!("{}: no image data", path.display())))?;
     // CMYK as GDAL reads it, as RGBA (as the lazy reader does).
     // Its bands' colour interpretations are the tags' (`GeoTags::band_properties`), which apply
@@ -2069,6 +2689,26 @@ mod tests {
         assert!(matches!(&eager, crate::Error::Unsupported(_)), "{eager:?}");
         assert!(matches!(&lazy, crate::Error::Unsupported(_)), "{lazy:?}");
         assert_eq!(eager.to_string(), lazy.to_string());
+    }
+
+    /// A COG's `OVERVIEW_RESAMPLING` item is read when asked for (a copy of its overviews), not
+    /// parsed from the `GDAL_METADATA` tag by every open.
+    #[test]
+    fn a_cogs_overview_resampling_is_read_when_asked_for() {
+        let cfg = crate::RasterConfig { cols: 200, rows: 200, data_type: crate::DataType::U8, ..Default::default() };
+        let ds =
+            crate::RasterDataset::new(crate::Raster::from_data(cfg, (0..200 * 200).map(|i| (i % 251) as f64).collect()).unwrap(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cog.tif");
+        let options = crate::RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::Cog),
+            creation_options: vec![("BLOCKSIZE".into(), "64".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+        assert!(super::read_geo_tags(&path).unwrap().overview_resampling.is_none());
+        let mut lazy = crate::LazyRaster::open_tiff(path.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(lazy.copied_overview_resampling().as_deref(), Some("CUBIC"));
     }
 
     #[test]
@@ -3227,19 +3867,22 @@ mod tests {
     fn decode_workers_open_under_the_callers_thread_options() {
         use std::sync::Mutex;
         let key = "TERRIO_TEST_DECODE_WORKER_OPTION";
-        let seen: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+        let seen: std::sync::Arc<Mutex<Vec<Option<String>>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
         // Records the option as a worker sees it, then opens nothing: the chunks are left to
         // the caller.
-        let reopen = || -> crate::Result<tiff::decoder::Decoder<std::io::Cursor<Vec<u8>>>> {
-            seen.lock().unwrap().push(crate::config::get(key));
-            Err(crate::Error::InvalidData("not opened".into()))
-        };
-        let err = |e: tiff::TiffError| crate::Error::InvalidData(e.to_string());
+        let seen_clone = seen.clone();
+        let reopen: Reopen<std::io::Cursor<Vec<u8>>> =
+            std::sync::Arc::new(move || -> crate::Result<tiff::decoder::Decoder<std::io::Cursor<Vec<u8>>>> {
+                seen_clone.lock().unwrap().push(crate::config::get(key));
+                Err(crate::Error::InvalidData("not opened".into()))
+            });
+        let err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync> =
+            std::sync::Arc::new(|e: tiff::TiffError| crate::Error::InvalidData(e.to_string()));
         // Up to 10 s: a loaded runner's tests can hold the budget for a while.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let decoded = crate::config::with_options(&[(key, "YES")], || {
-                decode_in_threads(&reopen, None, 0, &[0, 1, 2, 3], None, usize::MAX, &err, &mut |_| Ok(())).unwrap()
+                decode_in_threads(reopen.clone(), None, 0, 0, &[0, 1, 2, 3], None, usize::MAX, err.clone(), None, &mut |_| Ok(())).unwrap()
             });
             assert_eq!(decoded, 0, "no worker opened a decoder");
             if !seen.lock().unwrap().is_empty() || crate::par::threads() < 2 || std::time::Instant::now() > deadline {
@@ -3247,11 +3890,67 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let seen = seen.into_inner().unwrap();
+        let seen = seen.lock().unwrap().clone();
         if crate::par::threads() > 1 {
             assert!(!seen.is_empty(), "no read got decode workers");
         }
         assert!(seen.iter().all(|v| v.as_deref() == Some("YES")), "a worker lost the caller's options: {seen:?}");
+    }
+
+    #[test]
+    fn decode_chunks_stops_between_tiles_when_cancelled() {
+        use crate::cancel::{CancelToken, Cancellation};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiled.tif");
+        let cfg =
+            crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let ds = crate::RasterDataset::new(
+            crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(vec![7u8; 64 * 64])).unwrap(),
+            false,
+        );
+        let mut opts = crate::RasterWriteOptions::default();
+        opts.creation_options.push(("TILED".into(), "YES".into()));
+        opts.creation_options.push(("BLOCKXSIZE".into(), "16".into()));
+        opts.creation_options.push(("BLOCKYSIZE".into(), "16".into()));
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &opts).unwrap();
+
+        let chunks: Vec<u32> = (0..16).collect();
+        let err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync> =
+            std::sync::Arc::new(|e: tiff::TiffError| crate::Error::InvalidData(e.to_string()));
+
+        // Serial path: cancelling after the first tile stops immediately without decoding the rest.
+        let file = std::fs::File::open(&path).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(file).unwrap();
+        let token = CancelToken::new();
+        let cancel = Cancellation::from_token(token.clone());
+        let mut placed = 0usize;
+        let res =
+            decode_chunks::<_, std::fs::File>(&mut dec, None, None, 0, 0, &chunks, None, usize::MAX, err.clone(), Some(&cancel), |_| {
+                placed += 1;
+                token.cancel();
+                Ok(())
+            });
+        assert!(matches!(res, Err(crate::Error::Cancelled)), "expected Cancelled, got: {res:?}");
+        assert_eq!(placed, 1, "serial decode_chunks must stop after the cancelled tile");
+
+        // Threaded path: cancelling on placement stops remaining tiles and returns Cancelled.
+        let file = std::fs::File::open(&path).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(file).unwrap();
+        let path_reopen = path.clone();
+        let reopen: Reopen<std::fs::File> = std::sync::Arc::new(move || {
+            let f = std::fs::File::open(&path_reopen)?;
+            tiff::decoder::Decoder::new(f).map_err(|e| crate::Error::InvalidData(e.to_string()))
+        });
+        let token = CancelToken::new();
+        let cancel = Cancellation::from_token(token.clone());
+        let mut placed = 0usize;
+        let res = decode_chunks(&mut dec, Some(reopen), None, 0, 0, &chunks, None, usize::MAX, err, Some(&cancel), |_| {
+            placed += 1;
+            token.cancel();
+            Ok(())
+        });
+        assert!(matches!(res, Err(crate::Error::Cancelled)), "expected Cancelled, got: {res:?}");
+        assert!(placed < chunks.len(), "threaded decode_chunks must stop early (placed {placed} of {})", chunks.len());
     }
 
     /// A decoder whose strip count overflows must not retain unaccounted chunk tables.
@@ -3538,5 +4237,313 @@ mod tests {
         // Uncapped path uses pool_threads() and decode_worker_limit().
         let budget = resolve_decode_budget(4, false, None, || None, || 4);
         assert_eq!(budget, Some((4, 2, decode_worker_limit(4))));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn concurrent_single_row_strip_reads_reuse_decode_workers_cleanly() {
+        let run = || {
+            use crate::raster::{DataType, Raster, RasterConfig, RasterData};
+            use crate::{Window, WindowOptions};
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("strip1_planar.tif");
+            let (cols, rows, bands) = (128usize, 512usize, 3usize);
+            let mut data = vec![0u8; cols * rows * bands];
+            for b in 0..bands {
+                for y in 0..rows {
+                    for x in 0..cols {
+                        data[b * rows * cols + y * cols + x] = ((b * 53 + y * 7 + x) & 0xff) as u8;
+                    }
+                }
+            }
+            let cfg = RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+            let raster = Raster::from_data_native(cfg, RasterData::U8(data.clone())).unwrap();
+            let dataset = crate::RasterDataset::with_driver(raster, crate::formats::RasterDriver::GTiff, false);
+            let write_opts = crate::RasterWriteOptions {
+                driver: Some(crate::formats::RasterDriver::GTiff),
+                compression: Some("LZW".into()),
+                creation_options: vec![
+                    ("INTERLEAVE".into(), "BAND".into()),
+                    ("TILED".into(), "NO".into()),
+                    ("BLOCKYSIZE".into(), "1".into()),
+                ],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&dataset, path.to_str().unwrap(), &write_opts).unwrap();
+            let path_str = path.to_str().unwrap().to_string();
+
+            #[cfg(not(target_family = "wasm"))]
+            {
+                struct HoldIdle;
+                impl HoldIdle {
+                    fn enter() -> Self {
+                        DECODE_POOL.lock().hold_idle = true;
+                        Self
+                    }
+                }
+                impl Drop for HoldIdle {
+                    fn drop(&mut self) {
+                        DECODE_POOL.lock().hold_idle = false;
+                        DECODE_POOL.wake.notify_all();
+                    }
+                }
+
+                let mut reader = crate::open_raster_lazy(&path_str).unwrap();
+                let read_and_record = |reader: &mut crate::LazyRaster, y0: usize| -> std::collections::HashSet<std::thread::ThreadId> {
+                    *RECORDED_DECODE_WORKERS.lock().unwrap() = Some(Vec::new());
+                    let w = Window::new(0, y0, cols, 64);
+                    let ds = reader.read_window(w, &WindowOptions { bands: vec![1, 2, 3], overview: None }).unwrap();
+                    let got = ds.raster.data.as_u8_slice().unwrap();
+                    for b in 0..bands {
+                        for dy in 0..64 {
+                            let src_off = b * rows * cols + (y0 + dy) * cols;
+                            let dst_off = b * 64 * cols + dy * cols;
+                            assert_eq!(&got[dst_off..dst_off + cols], &data[src_off..src_off + cols]);
+                        }
+                    }
+                    RECORDED_DECODE_WORKERS.lock().unwrap().take().unwrap().into_iter().collect()
+                };
+                if crate::par::threads() > 1 {
+                    // Controlled same-worker reuse check: hold idle workers in `DECODE_POOL` so
+                    // the 100 ms idle timeout cannot fire between windows, and run both disjoint
+                    // uncached windows with a 1-worker budget (`with_thread_limit(2)`).
+                    {
+                        let _hold = HoldIdle::enter();
+                        let first = crate::with_thread_limit(2, || read_and_record(&mut reader, 0));
+                        assert_eq!(first.len(), 1, "expected 1 decode worker under thread limit 2, got {first:?}");
+                        let state = DECODE_POOL.lock();
+                        let _state = DECODE_POOL
+                            .parked
+                            .wait_while(state, |s| !s.parked_ids.iter().any(|id| first.contains(id)))
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        drop(_state);
+                        let second = crate::with_thread_limit(2, || read_and_record(&mut reader, 64));
+                        assert_eq!(
+                            second, first,
+                            "expected parked decode worker ({first:?}) to be reused for second disjoint window ({second:?})"
+                        );
+                    }
+                    // Multi-worker coverage with normal idle-timeout behavior restored.
+                    let multi = read_and_record(&mut reader, 128);
+                    assert!(!multi.is_empty(), "expected parallel strip decode workers on multi-worker window");
+                }
+                crate::block_cache::clear();
+            }
+
+            std::thread::scope(|scope| {
+                for t in 0..4usize {
+                    let path_str = &path_str;
+                    let data = &data;
+                    scope.spawn(move || {
+                        let mut reader = crate::open_raster_lazy(path_str).unwrap();
+                        // Step across disjoint y ranges so every successive window touches uncached
+                        // 1-row strips and submits fresh decode work rather than hitting cached rows.
+                        for row_tile in 0..4usize {
+                            let y0 = (t * 4 + row_tile) * 32;
+                            let w = Window::new(0, y0, cols, 32);
+                            let ds = reader.read_window(w, &WindowOptions { bands: vec![1, 2, 3], overview: None }).unwrap();
+                            let got = ds.raster.data.as_u8_slice().unwrap();
+                            for b in 0..bands {
+                                for dy in 0..32 {
+                                    let src_off = b * rows * cols + (y0 + dy) * cols;
+                                    let dst_off = b * 32 * cols + dy * cols;
+                                    assert_eq!(&got[dst_off..dst_off + cols], &data[src_off..src_off + cols]);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            true
+        };
+        // Run in an isolated process so unrelated parallel tests cannot exhaust `DECODE_WORKERS`
+        // (which would fall back to serial decoding) or steal our parked pool workers.
+        #[cfg(not(target_family = "wasm"))]
+        crate::par::alone(30, run);
+        #[cfg(target_family = "wasm")]
+        assert!(run());
+    }
+
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn decode_pool_hold_for_fork_joins_timed_out_workers() {
+        // Isolate in its own process so no concurrent test submits to `DECODE_POOL` and reaps
+        // `exiting` before we verify `hold_for_fork` joins the timed-out worker.
+        crate::par::alone(30, || {
+            let barrier = TaskBarrier::new(1);
+            let guard = TaskBarrierGuard(barrier.clone());
+            DECODE_POOL.submit(vec![Box::new(move || {
+                let _done = guard;
+            })]);
+            barrier.wait_all();
+            // Poll with a bounded deadline until the worker times out (100 ms) and queues its
+            // JoinHandle in `exiting`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while DECODE_POOL.lock().exiting.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!DECODE_POOL.lock().exiting.is_empty(), "expected timed-out decode worker in exiting list before hold_for_fork");
+            let held = DECODE_POOL.hold_for_fork();
+            assert!(held.exiting.is_empty());
+            drop(held);
+            true
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn fair_decode_want_splits_budget_across_concurrent_readers() {
+        // Default 12-core budget (`worker_limit = 12`, `minimum = 2`):
+        // a lone reader keeps full parallelism; concurrent readers divide remaining cores evenly
+        // so `active_readers * (1 + per_reader) <= worker_limit`, falling back to serial once
+        // the fair share drops below `minimum`.
+        assert_eq!(fair_decode_want(12, 12, 2, 1, false), Some(12));
+        assert_eq!(fair_decode_want(12, 12, 2, 2, false), Some(5));
+        assert_eq!(fair_decode_want(12, 12, 2, 3, false), Some(3));
+        assert_eq!(fair_decode_want(12, 12, 2, 4, false), Some(2));
+        assert_eq!(fair_decode_want(12, 12, 2, 5, false), None);
+        assert_eq!(fair_decode_want(12, 12, 2, 8, false), None);
+        // Explicit cap (`set_max_threads(4)` => `worker_limit = 3`, `want = 3`, `minimum = 1`).
+        assert_eq!(fair_decode_want(3, 3, 1, 1, true), Some(3));
+        assert_eq!(fair_decode_want(3, 3, 1, 2, true), Some(1));
+        assert_eq!(fair_decode_want(3, 3, 1, 3, true), None);
+    }
+
+    /// GDAL 3.12+ reads `TIFFTAG_COLORMAP` (tag 320) regardless of `PhotometricInterpretation`
+    /// (e.g. GeoTIFFs where `write_colormap`/`SetColorTable` ran after writing pixels keep
+    /// `PhotometricInterpretation = 1` alongside `ColorMap`), supports unscaled 8-bit tables,
+    /// honors `GDAL_METADATA` `COLORINTERP` overrides, and ignores malformed table lengths.
+    #[test]
+    fn reads_colormap_tag_when_photometric_is_minisblack() {
+        fn build_tiff(photometric: u16, spp: u16, cm_scale: u16, cm_entries: usize, extra_alpha: bool, gdal_md: Option<&str>) -> Vec<u8> {
+            let pixels: Vec<u8> = (0..16 * spp as usize).map(|i| (i % 8) as u8).collect();
+            let mut tags: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+                (256, 3, 1, 4u16.to_le_bytes().to_vec()),
+                (257, 3, 1, 4u16.to_le_bytes().to_vec()),
+                (258, 3, u32::from(spp), (0..spp).flat_map(|_| 8u16.to_le_bytes()).collect()),
+                (259, 3, 1, 1u16.to_le_bytes().to_vec()),
+                (262, 3, 1, photometric.to_le_bytes().to_vec()),
+                (273, 4, 1, 8u32.to_le_bytes().to_vec()),
+                (277, 3, 1, spp.to_le_bytes().to_vec()),
+                (278, 3, 1, 4u16.to_le_bytes().to_vec()),
+                (279, 4, 1, (pixels.len() as u32).to_le_bytes().to_vec()),
+                (284, 3, 1, 1u16.to_le_bytes().to_vec()),
+                (339, 3, u32::from(spp), (0..spp).flat_map(|_| 1u16.to_le_bytes()).collect()),
+            ];
+            if cm_entries > 0 {
+                let mut cm = vec![0u16; 3 * cm_entries];
+                for i in 0..8.min(cm_entries) {
+                    cm[i] = (30 * i as u16) * cm_scale;
+                    cm[cm_entries + i] = (255 - 30 * i as u16) * cm_scale;
+                    cm[2 * cm_entries + i] = 7 * cm_scale;
+                }
+                let raw: Vec<u8> = cm.into_iter().flat_map(u16::to_le_bytes).collect();
+                tags.push((320, 3, (3 * cm_entries) as u32, raw));
+            }
+            if extra_alpha {
+                tags.push((338, 3, 1, 2u16.to_le_bytes().to_vec()));
+            }
+            if let Some(xml) = gdal_md {
+                let mut raw = xml.as_bytes().to_vec();
+                raw.push(0);
+                tags.push((42112, 2, raw.len() as u32, raw));
+            }
+            tags.sort_by_key(|(t, _, _, _)| *t);
+
+            let mut buf = b"II\x2a\x00\x00\x00\x00\x00".to_vec();
+            buf.extend_from_slice(&pixels);
+            if !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
+            let ifd_off = buf.len() as u32;
+            buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
+            buf.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+            let ext_start = buf.len() + tags.len() * 12 + 4;
+            let mut ext = Vec::new();
+            for (tag, typ, cnt, data) in tags {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&typ.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                if data.len() <= 4 {
+                    let mut inline = [0u8; 4];
+                    inline[..data.len()].copy_from_slice(&data);
+                    buf.extend_from_slice(&inline);
+                } else {
+                    let off = (ext_start + ext.len()) as u32;
+                    buf.extend_from_slice(&off.to_le_bytes());
+                    ext.extend_from_slice(&data);
+                    if !ext.len().is_multiple_of(2) {
+                        ext.push(0);
+                    }
+                }
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&ext);
+            buf
+        }
+
+        // Photometric=1 + ColorMap + GDAL_METADATA COLORINTERP=Palette (rasterio write_colormap after write).
+        let bytes = build_tiff(
+            1,
+            1,
+            257,
+            256,
+            false,
+            Some(r#"<GDALMetadata><Item name="COLORINTERP" sample="0" role="colorinterp">Palette</Item></GDALMetadata>"#),
+        );
+        let tags = read_geo_tags_from(std::io::Cursor::new(&bytes)).unwrap();
+        assert_eq!(tags.color_table.len(), 256);
+        assert_eq!(tags.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags.band_properties[0].color_interp.as_deref(), Some("Palette"));
+
+        // Photometric=1 + ColorMap without GDAL_METADATA still sets band 1 to Palette.
+        let bytes_no_md = build_tiff(1, 1, 257, 256, false, None);
+        let tags_no_md = read_geo_tags_from(std::io::Cursor::new(&bytes_no_md)).unwrap();
+        assert_eq!(tags_no_md.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags_no_md.band_properties[0].color_interp.as_deref(), Some("Palette"));
+
+        // Photometric=1 + ColorMap + Alpha (2 bands).
+        let bytes_pa = build_tiff(1, 2, 257, 256, true, None);
+        let tags_pa = read_geo_tags_from(std::io::Cursor::new(&bytes_pa)).unwrap();
+        assert_eq!(tags_pa.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags_pa.band_properties[0].color_interp.as_deref(), Some("Palette"));
+        assert_eq!(tags_pa.band_properties[1].color_interp.as_deref(), Some("Alpha"));
+
+        // Unscaled 8-bit ColorMap entries (<= 255) and <<8-scaled entries both decode accurately.
+        let tags_8bit = read_geo_tags_from(std::io::Cursor::new(build_tiff(1, 1, 1, 256, false, None))).unwrap();
+        assert_eq!(tags_8bit.color_table[3], [90, 165, 7, 255]);
+        let tags_256 = read_geo_tags_from(std::io::Cursor::new(build_tiff(1, 1, 256, 256, false, None))).unwrap();
+        assert_eq!(tags_256.color_table[3], [90, 165, 7, 255]);
+
+        // Explicit GDAL_METADATA COLORINTERP=Gray overrides default Palette interpretation while keeping table.
+        let bytes_gray = build_tiff(
+            1,
+            1,
+            257,
+            256,
+            false,
+            Some(r#"<GDALMetadata><Item name="COLORINTERP" sample="0" role="colorinterp">Gray</Item></GDALMetadata>"#),
+        );
+        let tags_gray = read_geo_tags_from(std::io::Cursor::new(&bytes_gray)).unwrap();
+        assert_eq!(tags_gray.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags_gray.band_properties[0].color_interp.as_deref(), Some("Gray"));
+
+        // Incorrect ColorMap entry count (8 instead of 256 for 8-bit) is ignored on grayscale, matching libtiff/GDAL.
+        let tags_bad = read_geo_tags_from(std::io::Cursor::new(build_tiff(1, 1, 257, 8, false, None))).unwrap();
+        assert!(tags_bad.color_table.is_empty());
+        assert_eq!(tags_bad.band_properties[0].color_interp.as_deref(), Some("Gray"));
+
+        // Explicit Photometric=3 (Palette) retains lenient acceptance for non-standard/padded table lengths.
+        let tags_padded = read_geo_tags_from(std::io::Cursor::new(build_tiff(3, 1, 257, 300, false, None))).unwrap();
+        assert_eq!(tags_padded.color_table.len(), 300);
+        assert_eq!(tags_padded.color_table[3], [90, 165, 7, 255]);
+        assert_eq!(tags_padded.band_properties[0].color_interp.as_deref(), Some("Palette"));
+
+        // Stray ColorMap on an RGB image (Photometric=2) is ignored so band 1 stays Red.
+        let tags_rgb = read_geo_tags_from(std::io::Cursor::new(build_tiff(2, 3, 257, 256, false, None))).unwrap();
+        assert!(tags_rgb.color_table.is_empty());
+        assert_eq!(tags_rgb.band_properties[0].color_interp.as_deref(), Some("Red"));
+        assert_eq!(tags_rgb.band_properties[1].color_interp.as_deref(), Some("Green"));
+        assert_eq!(tags_rgb.band_properties[2].color_interp.as_deref(), Some("Blue"));
     }
 }

@@ -416,6 +416,16 @@ impl SpatialRef {
     pub fn same_as(&self, other: &Self) -> bool {
         self.as_core().same_as(&other.as_core())
     }
+    /// Whether these definitions are semantically equivalent (GDAL 3.12.1 `OSRIsSameEx`),
+    /// optionally ignoring axis order.
+    pub fn is_same(&self, other: &Self, ignore_axis_order: bool) -> bool {
+        self.as_core().is_same(&other.as_core(), ignore_axis_order)
+    }
+    /// Whether two literal CRS definition strings are semantically equivalent (GDAL 3.12.1
+    /// `OSRIsSameEx`), optionally ignoring axis order.
+    pub fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool> {
+        terrio_crs::SpatialRef::is_same_definitions(a, b, ignore_axis_order).map_err(Into::into)
+    }
     /// The ESRI authority only when retained parameters agree with its registry definition.
     pub(crate) fn trusted_esri(&self) -> Option<u32> {
         self.as_core().trusted_esri()

@@ -118,7 +118,8 @@ python scripts/diagnose_benchmark_outputs.py terrio.gpkg gdal.gpkg --key FIPS
 python -m unittest discover -s scripts/tests -v
 ```
 
-`benchmark-metadata` checks four exact metadata/GCP/conversion cases.
+`benchmark-metadata` checks five exact metadata/GCP/conversion cases, one of them a Zarr
+store without georeferencing copied to a GeoTIFF without a geotransform.
 `benchmark-compat` checks recursive DEM/optical COGs, versioned terrain, WebP
 lossless/quality/alpha and eight JPEG XL layouts using independent GDAL reads.
 See [testing](testing.md#benchmark-mismatch-regressions) for supported scope.

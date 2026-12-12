@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use terrio::sparse::{SparseFile, SparseObjects};
-use terrio_js_fetch::{Fetcher, MAX_PARALLEL, Remote, get, server_runtime, typed_bands};
+use terrio_js_fetch::{Fetcher, Remote, get, typed_bands};
 use wasm_bindgen::prelude::*;
 
 fn err(e: terrio::Error) -> JsError {
@@ -66,11 +66,6 @@ pub async fn open_zarr(url: String, options: JsValue) -> Result<ZarrArray, JsErr
     };
     let path = url.split(['?', '#']).next().unwrap_or(&url).to_string();
     let objects = Arc::new(SparseObjects::new());
-    // Shard reads split into requests that fill those in flight where they are not queued
-    // (Node.js, Deno, Bun), as terrio-js does.
-    if server_runtime() {
-        objects.set_parallel_requests(MAX_PARALLEL);
-    }
     let remote = Remote::new(SparseFile::new(0), Some(objects.clone()), fetcher, cache_size);
     let mut opened = None;
     remote

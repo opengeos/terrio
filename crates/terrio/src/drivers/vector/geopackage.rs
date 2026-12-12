@@ -33,8 +33,65 @@ const WGS84_WKT: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",63
 
 /// Writes layers as a GeoPackage.
 pub fn write(layers: &[Layer], path: &str) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    if write_streamed(layers, path)? {
+        return Ok(());
+    }
     std::fs::write(path, to_bytes(layers)?)?;
     Ok(())
+}
+
+/// A chunk written at once holds at most this many features, and stops growing once its
+/// geometries' coordinates (counted at 48 bytes each; attributes are not counted) pass `CHUNK_BYTES`.
+#[cfg(not(target_family = "wasm"))]
+const CHUNK_FEATURES: usize = 65_536;
+#[cfg(not(target_family = "wasm"))]
+const CHUNK_BYTES: usize = 8 << 20;
+
+/// [`write`], through the multi-layer sink: the rows are encoded a chunk at a time into temporary
+/// files and copied into the database, so that the file is not held whole beside the rows (the
+/// tables and values are those of [`to_bytes`]). The file is written in place, as
+/// [`std::fs::write`] writes it, so that only an I/O error leaves a partial file (the layers the
+/// whole-layer writer refuses are left to it). `false`, with the file untouched, where the sink
+/// cannot write the layers (see [`crate::stream::GpkgLayersWriter`]) or `path` is not a regular file (a device or
+/// pipe, which the sink would have to seek): they are then written whole.
+#[cfg(not(target_family = "wasm"))]
+fn write_streamed(layers: &[Layer], path: &str) -> Result<bool> {
+    use crate::stream::{GpkgLayersSink, schema_of};
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Ok(false);
+    }
+    // A JSON field adds the `gpkg_data_columns` tables, and a layer named as one is refused only
+    // when the tables are written, after the file is opened: the whole-layer writer refuses it
+    // before the file is touched, and so is left to.
+    let json = layers.iter().any(|l| l.schema.fields().iter().any(|f| f.field_type == wbvector::FieldType::Json));
+    let taken = |l: &Layer| ["gpkg_data_columns", "gpkg_data_column_constraints"].iter().any(|n| l.name.eq_ignore_ascii_case(n));
+    if json && layers.iter().any(taken) {
+        return Ok(false);
+    }
+    let schemas: Vec<Layer> = layers.iter().map(schema_of).collect();
+    // The sink only writes and seeks the file.
+    let open = || std::fs::File::create(path);
+    let Some(mut sink) = GpkgLayersSink::create_with(open, &schemas, false, "fid", &[])? else {
+        return Ok(false);
+    };
+    for (i, layer) in layers.iter().enumerate() {
+        let mut start = 0;
+        while start < layer.features.len() {
+            let (mut end, mut bytes) = (start, 0usize);
+            while end < layer.features.len() && end - start < CHUNK_FEATURES && (end == start || bytes < CHUNK_BYTES) {
+                let coords = layer.features[end].geometry.as_ref().map_or(0, crate::vector::coord_count);
+                bytes = bytes.saturating_add(coords.saturating_mul(std::mem::size_of::<wbvector::Coord>()));
+                end += 1;
+            }
+            let mut chunk = schemas[i].clone();
+            chunk.features = layer.features[start..end].to_vec();
+            sink.write(i, &chunk)?;
+            start = end;
+        }
+    }
+    sink.finish()?;
+    Ok(true)
 }
 
 fn quote(name: &str) -> String {
@@ -64,86 +121,8 @@ pub(super) fn gpkg_geometry(g: &Geometry, srs_id: i32) -> Vec<u8> {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
-    write_iso_wkb(&mut out, g);
+    super::wkb::write_iso_wkb(&mut out, g);
     out
-}
-
-// ISO WKB dimensional offsets are 1000 (Z), 2000 (M), and 3000 (ZM).
-// Encode measures here because wbvector's encoder currently writes only XY/Z.
-fn write_iso_wkb(out: &mut Vec<u8>, geometry: &Geometry) {
-    fn count(out: &mut Vec<u8>, n: usize) {
-        out.extend_from_slice(&(n as u32).to_le_bytes());
-    }
-    fn header(out: &mut Vec<u8>, kind: u32, z: bool, m: bool) {
-        out.push(1);
-        out.extend_from_slice(&(kind + 1000 * u32::from(z) + 2000 * u32::from(m)).to_le_bytes());
-    }
-    fn coord(out: &mut Vec<u8>, c: &wbvector::Coord, z: bool, m: bool) {
-        for v in [Some(c.x), Some(c.y), z.then_some(c.z.unwrap_or(0.0)), m.then_some(c.m.unwrap_or(0.0))].into_iter().flatten() {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    fn line(out: &mut Vec<u8>, cs: &[wbvector::Coord], z: bool, m: bool) {
-        count(out, cs.len());
-        for c in cs {
-            coord(out, c, z, m);
-        }
-    }
-    fn ring(out: &mut Vec<u8>, r: &wbvector::Ring, z: bool, m: bool) {
-        let close = crate::vector::ring_needs_closing(&r.0);
-        count(out, r.0.len() + usize::from(close));
-        for c in &r.0 {
-            coord(out, c, z, m);
-        }
-        if close {
-            coord(out, &r.0[0], z, m);
-        }
-    }
-    fn polygon(out: &mut Vec<u8>, shell: &wbvector::Ring, holes: &[wbvector::Ring], z: bool, m: bool) {
-        if shell.0.is_empty() && holes.iter().all(|r| r.0.is_empty()) {
-            count(out, 0);
-            return;
-        }
-        count(out, 1 + holes.len());
-        ring(out, shell, z, m);
-        for hole in holes {
-            ring(out, hole, z, m);
-        }
-    }
-    let (z, m) = crate::vector::geometry_dims(geometry);
-    header(out, geometry.geom_type().wkb_type(), z, m);
-    match geometry {
-        Geometry::Point(c) => coord(out, c, z, m),
-        Geometry::LineString(cs) => line(out, cs, z, m),
-        Geometry::Polygon { exterior, interiors } => polygon(out, exterior, interiors, z, m),
-        Geometry::MultiPoint(cs) => {
-            count(out, cs.len());
-            for c in cs {
-                header(out, 1, z, m);
-                coord(out, c, z, m);
-            }
-        }
-        Geometry::MultiLineString(lines) => {
-            count(out, lines.len());
-            for cs in lines {
-                header(out, 2, z, m);
-                line(out, cs, z, m);
-            }
-        }
-        Geometry::MultiPolygon(parts) => {
-            count(out, parts.len());
-            for (shell, holes) in parts {
-                header(out, 3, z, m);
-                polygon(out, shell, holes, z, m);
-            }
-        }
-        Geometry::GeometryCollection(children) => {
-            count(out, children.len());
-            for child in children {
-                write_iso_wkb(out, child);
-            }
-        }
-    }
 }
 
 const UNDEFINED_WKT: &str =
@@ -151,6 +130,8 @@ const UNDEFINED_WKT: &str =
 pub(super) const OGR_CONTENTS_SQL: &str =
     "CREATE TABLE gpkg_ogr_contents(table_name TEXT NOT NULL PRIMARY KEY,feature_count INTEGER DEFAULT NULL)";
 pub(super) const EXTENSIONS_SQL: &str = "CREATE TABLE gpkg_extensions (table_name TEXT,column_name TEXT,extension_name TEXT NOT NULL,definition TEXT NOT NULL,scope TEXT NOT NULL,CONSTRAINT ge_tce UNIQUE (table_name, column_name, extension_name))";
+/// OGC 18-000 (Related Tables), annex D.
+const RELATIONS_SQL: &str = "CREATE TABLE gpkgext_relations (id INTEGER PRIMARY KEY AUTOINCREMENT,base_table_name TEXT NOT NULL,base_primary_column TEXT NOT NULL DEFAULT 'id',related_table_name TEXT NOT NULL,related_primary_column TEXT NOT NULL DEFAULT 'id',relation_name TEXT NOT NULL,mapping_table_name TEXT NOT NULL UNIQUE)";
 const TILE_MATRIX_SET_SQL: &str = "CREATE TABLE gpkg_tile_matrix_set (table_name TEXT NOT NULL PRIMARY KEY,srs_id INTEGER NOT NULL,min_x DOUBLE NOT NULL,min_y DOUBLE NOT NULL,max_x DOUBLE NOT NULL,max_y DOUBLE NOT NULL,CONSTRAINT fk_gtms_table_name FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name),CONSTRAINT fk_gtms_srs FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys (srs_id))";
 const TILE_MATRIX_SQL: &str = "CREATE TABLE gpkg_tile_matrix (table_name TEXT NOT NULL,zoom_level INTEGER NOT NULL,matrix_width INTEGER NOT NULL,matrix_height INTEGER NOT NULL,tile_width INTEGER NOT NULL,tile_height INTEGER NOT NULL,pixel_x_size DOUBLE NOT NULL,pixel_y_size DOUBLE NOT NULL,CONSTRAINT pk_ttm PRIMARY KEY (table_name, zoom_level),CONSTRAINT fk_tmm_table_name FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name))";
 pub(super) const METADATA_SQL: &str = "CREATE TABLE gpkg_metadata (id INTEGER CONSTRAINT m_pk PRIMARY KEY ASC NOT NULL,md_scope TEXT NOT NULL DEFAULT 'dataset',md_standard_uri TEXT NOT NULL,mime_type TEXT NOT NULL DEFAULT 'text/xml',metadata TEXT NOT NULL DEFAULT '')";
@@ -602,6 +583,7 @@ pub(crate) struct Builder {
     data_columns: Vec<Vec<Value>>,
     coverage: Vec<Vec<Value>>,
     tile_ancillary: Vec<Vec<Value>>,
+    relations: Vec<Vec<Value>>,
     tables: Vec<Table>,
     /// Tables already written, each listed before the table of `tables` at its index.
     built: Vec<(usize, BuiltTable)>,
@@ -662,6 +644,7 @@ impl Builder {
             data_columns: Vec::new(),
             coverage: Vec::new(),
             tile_ancillary: Vec::new(),
+            relations: Vec::new(),
             tables: Vec::new(),
             built: Vec::new(),
             objects: tile_matrix_triggers(),
@@ -745,6 +728,47 @@ impl Builder {
         if !self.extensions.contains(&row) {
             self.extensions.push(row);
         }
+    }
+
+    /// Adds a many-to-many relation of Related Tables between the `fid`s of two tables, whose
+    /// pairs go to the mapping table `name`. `kind` is `features` or `attributes`, after the
+    /// related table.
+    pub(crate) fn add_relation(&mut self, name: &str, base: &str, related: &str, kind: &str, pairs: &[(u32, u32)]) -> Result<()> {
+        const EXTENSION: &str = "gpkg_related_tables";
+        self.claim(name)?;
+        if self.relations.is_empty() {
+            self.claim("gpkgext_relations")?;
+            // The abstract test A.1.3 asks for `TBD` as the definition.
+            self.extension(Some("gpkgext_relations"), None, EXTENSION, "TBD", "read-write");
+        }
+        self.extension(Some(name), None, EXTENSION, "TBD", "read-write");
+        let text = |s: &str| Value::Text(s.into());
+        self.relations.push(vec![
+            Value::Null,
+            text(base),
+            text(&self.fid_column),
+            text(related),
+            text(&self.fid_column),
+            text(kind),
+            text(name),
+        ]);
+        let mut contents = vec![text(name), text("attributes"), text(name), text(""), Value::Text(now())];
+        contents.extend([Value::Null, Value::Null, Value::Null, Value::Null, Value::Int(0)]);
+        self.contents.push(contents);
+        self.ogr_contents.push(vec![text(name), Value::Int(pairs.len() as i64)]);
+        self.objects.extend(feature_count_triggers(name));
+        self.sequence.push((name.into(), pairs.len() as i64));
+        let rows = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (a, b))| (i as i64 + 1, vec![Value::Null, Value::Int(i64::from(*a)), Value::Int(i64::from(*b))]))
+            .collect();
+        let sql = format!(
+            "CREATE TABLE {} ( id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, base_id INTEGER NOT NULL, related_id INTEGER NOT NULL)",
+            quote(name)
+        );
+        self.tables.push(Table { name: name.into(), sql, rows, autoindexes: vec![] });
+        Ok(())
     }
 
     /// Adds a vector layer, with its R-tree index.
@@ -839,6 +863,8 @@ impl Builder {
         let srs_id = if spatial { self.srs_id(&s, super::trusted_epsg(layer), super::output_wkt(layer)) } else { 0 };
         let type_name = declared.map_or("GEOMETRY".to_string(), |t| t.as_str().to_ascii_uppercase());
         let fields = layer.schema.fields();
+        // Column order: primary key is column 0, and for spatial tables `geom` is column 1.
+        // `stream::drop_geometry` relies on this layout when stripping a NULL geometry column.
         let mut col_names: Vec<String> = vec![self.fid_column.clone()];
         let mut kept = Vec::new();
         let mut json_columns = Vec::new();
@@ -1220,6 +1246,10 @@ impl Builder {
             tables.push(table("gpkg_2d_gridded_coverage_ancillary", COVERAGE_SQL, numbered(self.coverage), vec![vec![1]]));
             tables.push(table("gpkg_2d_gridded_tile_ancillary", TILE_ANCILLARY_SQL, numbered(self.tile_ancillary), vec![vec![1, 2]]));
         }
+        if !self.relations.is_empty() {
+            sequence.push(("gpkgext_relations".into(), self.relations.len() as i64));
+            tables.push(table("gpkgext_relations", RELATIONS_SQL, numbered(self.relations), vec![vec![6]]));
+        }
         let offset = tables.len();
         tables.extend(self.tables);
         let built: Vec<(usize, BuiltTable)> = self.built.into_iter().map(|(at, b)| (at + offset, b)).collect();
@@ -1367,7 +1397,7 @@ mod tests {
             .collect();
         let geometry = Geometry::Polygon { exterior: wbvector::Ring(coords), interiors: vec![] };
         let mut bytes = Vec::new();
-        write_iso_wkb(&mut bytes, &geometry);
+        super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
         let last: Vec<_> = bytes[bytes.len() - 32..].as_chunks::<8>().0.iter().map(|v| f64::from_le_bytes(*v)).collect();
         assert_eq!(last, vec![0., 0., 1., 90.]);
@@ -1378,7 +1408,7 @@ mod tests {
         let coords = [(0., 0., 1.), (1., 1., 1.), (0., 0., 0.)].into_iter().map(|(x, y, z)| Coord::xyz(x, y, z)).collect();
         let geometry = Geometry::Polygon { exterior: wbvector::Ring(coords), interiors: vec![] };
         let mut bytes = Vec::new();
-        write_iso_wkb(&mut bytes, &geometry);
+        super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
         let last: Vec<_> = bytes[bytes.len() - 24..].as_chunks::<8>().0.iter().map(|v| f64::from_le_bytes(*v)).collect();
         assert_eq!(last, vec![0., 0., 1.]);
@@ -1389,7 +1419,7 @@ mod tests {
             .collect();
         let geometry = Geometry::Polygon { exterior: wbvector::Ring(zm_coords), interiors: vec![] };
         bytes.clear();
-        write_iso_wkb(&mut bytes, &geometry);
+        super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 5);
         let last: Vec<_> = bytes[bytes.len() - 32..].as_chunks::<8>().0.iter().map(|v| f64::from_le_bytes(*v)).collect();
         assert_eq!(last, vec![0., 0., 1., 10.]);
@@ -1443,5 +1473,142 @@ mod tests {
         assert_eq!(back.len(), 3000);
         assert_eq!(back.crs_epsg(), Some(32633));
         assert_eq!(back.features[2999].geometry, l.features[2999].geometry);
+    }
+
+    /// Every object of a file (its schema entry and, for a table, its rows) but for the time of
+    /// writing (`gpkg_contents.last_change`) and the page the object is on.
+    fn contents(path: &str) -> Vec<(String, String, String, String)> {
+        let db = crate::drivers::sqlite::Db::new(std::fs::read(path).unwrap()).unwrap();
+        let mut out: Vec<_> = db
+            .schema()
+            .unwrap()
+            .into_iter()
+            .map(|(kind, name, table, root, sql)| {
+                let mut rows = String::new();
+                if kind == "table" && root != 0 {
+                    let mut t = db.table(&name).unwrap();
+                    if let Some(c) = t.column("last_change") {
+                        t.rows.iter_mut().for_each(|r| r[c] = crate::drivers::sqlite::Value::Null);
+                    }
+                    rows = format!("{:?}", t.rows);
+                }
+                (kind, name, format!("{table} {sql}"), rows)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// [`write`] makes the tables and rows [`to_bytes`] makes: layers of every kind (several chunks of
+    /// points, wide integers and Z, mixed geometry types, an attribute table, an empty layer, a
+    /// `fid` field that the sink cannot stream), but for the time of writing and the order of the pages.
+    #[test]
+    fn write_makes_the_whole_layer_writers_file() {
+        let mut points = Layer::new("points").with_epsg(4326);
+        points.add_field(FieldDef::new("name", FieldType::Text));
+        points.add_field(FieldDef::new("n", FieldType::Integer));
+        points.add_field(FieldDef::new("x", FieldType::Float));
+        for i in 0..70_000i64 {
+            let g = match i {
+                69_999 => Some(Geometry::point_z(1.0, 2.0, 3.0)), // the only Z, in the last chunk
+                _ if i % 5 == 0 => None,
+                _ => Some(Geometry::point(i as f64 * 0.001, -(i as f64) * 0.0005)),
+            };
+            let n = if i == 3 { 1 << 40 } else { i };
+            let attributes = vec![
+                if i % 7 == 0 { FieldValue::Null } else { FieldValue::Text(format!("p{i}")) },
+                FieldValue::Integer(n),
+                FieldValue::Float(i as f64 / 3.0),
+            ];
+            points.push(Feature { fid: i as u64, geometry: g, attributes });
+        }
+        let mut mixed = Layer::new("mixed").with_epsg(32633);
+        mixed.add_field(FieldDef::new("k", FieldType::Integer));
+        let line = Geometry::line_string(vec![Coord::xyz(0.0, 0.0, 1.0), Coord::xyz(5.0, 5.0, 2.0)]);
+        let ring = vec![Coord::xy(0.0, 0.0), Coord::xy(4.0, 0.0), Coord::xy(0.0, 4.0)];
+        for (i, g) in [Geometry::point(1.0, 2.0), line, Geometry::polygon(ring, vec![])].into_iter().enumerate() {
+            mixed.push(Feature { fid: i as u64, geometry: Some(g), attributes: vec![FieldValue::Integer(i as i64)] });
+        }
+        let mut table = Layer::new("table");
+        table.add_field(FieldDef::new("label", FieldType::Text));
+        table.push(Feature { fid: 0, geometry: None, attributes: vec![FieldValue::Text("a".into())] });
+        let empty = Layer::new("empty").with_epsg(4326);
+        let mut keyed = Layer::new("keyed").with_epsg(4326);
+        keyed.add_field(FieldDef::new("fid", FieldType::Integer));
+        keyed.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 1.0)), attributes: vec![FieldValue::Integer(7)] });
+
+        let dir = tempfile::tempdir().unwrap();
+        for layers in [vec![points], vec![mixed.clone(), table.clone(), empty.clone()], vec![keyed], vec![mixed, table, empty]] {
+            let path = dir.path().join("t.gpkg");
+            let path = path.to_str().unwrap();
+            write(&layers, path).unwrap();
+            let whole = dir.path().join("whole.gpkg");
+            let whole = whole.to_str().unwrap();
+            std::fs::write(whole, to_bytes(&layers).unwrap()).unwrap();
+            assert_eq!(contents(path), contents(whole));
+        }
+        let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(leftovers, 2, "only the two outputs are left in their directory");
+    }
+
+    /// A file is written as it is, not replaced: a writable file in a directory that is not, and
+    /// a device that cannot be seeked or renamed over.
+    #[cfg(unix)]
+    #[test]
+    fn write_goes_into_the_target_file_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut layer = Layer::new("points").with_epsg(4326);
+        layer.add_field(FieldDef::new("n", FieldType::Integer));
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let target = locked.join("out.gpkg");
+        std::fs::write(&target, b"old").unwrap();
+        let link = dir.path().join("link.gpkg");
+        std::fs::hard_link(&target, &link).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let written = write(std::slice::from_ref(&layer), target.to_str().unwrap());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        written.unwrap();
+        // The hard link sees it: the file was not replaced by another.
+        assert_eq!(std::fs::read(&link).unwrap(), std::fs::read(&target).unwrap());
+        assert_eq!(wbvector::geopackage::read_layer(link.to_str().unwrap(), "points").unwrap().len(), 1);
+        write(std::slice::from_ref(&layer), "/dev/null").unwrap();
+    }
+
+    /// An existing file that can be written but not read is overwritten, as `fs::write` does.
+    #[cfg(unix)]
+    #[test]
+    fn write_overwrites_a_write_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut layer = Layer::new("points").with_epsg(4326);
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![] });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.gpkg");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        write(std::slice::from_ref(&layer), path.to_str().unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(wbvector::geopackage::read_layer(path.to_str().unwrap(), "points").unwrap().len(), 1);
+    }
+
+    /// A write that fails leaves an existing file as it was, as when the whole file is built
+    /// before it is written: here a layer named as the table that a JSON field adds, which only
+    /// shows once the layers' tables are written.
+    #[test]
+    fn a_failed_write_leaves_the_existing_file() {
+        let mut json = Layer::new("data").with_epsg(4326);
+        json.add_field(FieldDef::new("doc", FieldType::Json));
+        json.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Text("{}".into())] });
+        let mut taken = Layer::new("gpkg_data_columns").with_epsg(4326);
+        taken.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![] });
+        let layers = [taken, json];
+        assert!(to_bytes(&layers).is_err(), "the whole-layer writer refuses the layers");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.gpkg");
+        std::fs::write(&path, b"existing").unwrap();
+        assert!(write(&layers, path.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     }
 }

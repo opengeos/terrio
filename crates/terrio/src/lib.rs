@@ -279,6 +279,10 @@ mod gpkg_validate;
 mod gpkg_validation;
 pub use gpkg_validate::{GpkgRequirement, GpkgValidation, GpkgValidationOptions, GpkgViolation, validate_gpkg, validate_gpkg_bytes};
 mod histogram;
+#[cfg(all(feature = "sqlite", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub use drivers::vector::interlis_gpkg::import_interlis_gpkg;
+#[cfg(feature = "sqlite")]
+pub use drivers::vector::interlis_gpkg::{InterlisImport, import_interlis_gpkg_bytes};
 mod hugepage_alloc;
 pub use hugepage_alloc::HugePageAllocator;
 #[cfg(remote)]
@@ -314,6 +318,7 @@ pub mod tiles;
 pub mod vector;
 mod zstandard;
 
+pub mod cancel;
 pub mod catalog;
 pub mod check;
 /// In-memory raster data model: pixel storage, georeferencing, CRS records and raster errors.
@@ -333,6 +338,7 @@ pub mod xlsx {
     };
 }
 
+pub use cancel::{CancelToken, Cancellation};
 pub use cog::{LazyRaster, TiffReadLimits, Window, WindowOptions, open_raster_by_window, open_raster_lazy};
 pub use cog_validate::{
     CogValidation, CogValidationOptions, CogValidationProfile, gdal_infers_cog_layout, validate_cog, validate_cog_bytes,

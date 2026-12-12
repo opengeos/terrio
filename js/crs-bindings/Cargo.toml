@@ -1,0 +1,18 @@
+[package]
+name = "terrio-crs-js-bindings"
+description = "Shared WebAssembly CRS bindings for terrio-js and terrio-crs (no exports of its own)"
+publish = false
+version.workspace = true
+edition.workspace = true
+# This unpublished crate's source is MIT; the outer npm packages declare their own
+# licenses and ship all dependency notices.
+license = "MIT"
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+terrio-crs.workspace = true
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+serde.workspace = true
+serde_json.workspace = true

@@ -181,6 +181,48 @@ def test_write_vector_formats(tmp_path, ext):
     assert terrio.list_layers(str(path)) == ["squares"]
 
 
+@pytest.mark.parametrize("ext", ["gpkg", "fgb"])
+def test_write_vector_of_a_dataset_or_layer_reads_back_the_same(tmp_path, ext):
+    """A layer, a dataset of one layer and a list of one layer write the same, and leave the source as it was."""
+    src = tmp_path / f"squares.{ext}"
+    terrio.write_vector(POLYGONS, str(src))
+    ds = terrio.open_vector(str(src))
+    before = ds[0].to_geojson()
+    for name, data in (("dataset", ds), ("layer", ds[0]), ("list", [ds[0]])):
+        out = tmp_path / f"{name}.{ext}"
+        terrio.write_vector(data, str(out))
+        back = terrio.open_vector(str(out))
+        assert back[0].to_geojson() == before
+    assert ds[0].to_geojson() == before
+
+
+def test_write_vector_warnings_are_issued_after_the_layer_is_released(tmp_path):
+    """A warning handler may change the layer being written, as when the layer was copied first."""
+    import warnings
+
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {"geom": "a"}, "geometry": {"type": "Point", "coordinates": [1, 2]}}
+            ],
+        },
+        name="points",
+    )
+    seen = []
+
+    def show(message, *args, **kwargs):
+        seen.append(str(message))
+        layer.name = "renamed"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = show
+        terrio.write_vector(layer, str(tmp_path / "out.gpkg"))
+    assert seen, "writing the field named as the geometry column warns"
+    assert layer.name == "renamed"
+
+
 def test_vector_dataset_access(tmp_path):
     a = terrio.Layer.from_geojson(POLYGONS, name="a")
     b = terrio.Layer.from_geojson(POLYGONS, name="b")
@@ -528,6 +570,27 @@ def test_proximity_and_sieve():
     sieved = terrio.sieve(r, threshold=2).read(1)
     assert sieved[2, 2] == 0
     assert terrio.sieve(r, threshold=1).read(1)[2, 2] == 1
+
+
+def test_proximity_geo_non_square_pixels():
+    """GEO proximity on non-square pixels returns exact Euclidean distances and honors maxdist."""
+    dx, dy = 10.0, 20.0
+    data = np.zeros((1, 5, 5), dtype=np.uint8)
+    data[0, 2, 2] = 1
+    r = terrio.Raster.from_array(data, (0.0, dx, 0.0, 100.0, 0.0, -dy), crs="EPSG:32633")
+
+    got = terrio.proximity(r, values=[1], distunits="GEO").read(1)
+    rows, cols = np.mgrid[0:5, 0:5]
+    want = np.hypot((rows - 2) * dy, (cols - 2) * dx).astype(np.float32)
+    np.testing.assert_allclose(got, want, rtol=1e-6, atol=0)
+
+    clipped = terrio.proximity(r, values=[1], distunits="GEO", maxdist=15.0, nodata=-1.0).read(1)
+    assert clipped[2, 2] == 0.0
+    assert clipped[2, 3] == 10.0
+    assert clipped[3, 2] == -1.0
+
+    px = terrio.proximity(r, values=[1], distunits="PIXEL").read(1)
+    assert px[3, 2] == 1.0 and px[2, 3] == 1.0
 
 
 def test_sql_expressions_distinct_summary():

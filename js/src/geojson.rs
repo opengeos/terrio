@@ -8,31 +8,65 @@ use serde_json::ser::{CompactFormatter, Formatter};
 use wasm_bindgen::prelude::*;
 use wbvector::{Coord, Feature, FieldValue, Geometry, Layer, Ring};
 
-/// The length of the text parsed at once, and the bytes of coordinates given to JavaScript at once.
-const CHUNK: usize = 8 << 20;
+/// The length of the text parsed at once: small, as its buffer stays in wasm memory, which never
+/// shrinks, and each chunk's text is a JavaScript string until the heap collects it.
+const CHUNK: usize = 1 << 20;
+/// The coordinates given to JavaScript at once (8 MB of them): fewer per call made polygon reads
+/// slower.
+const COORDS: usize = 1 << 20;
 
 /// `{ type: "FeatureCollection", features }`, as `wbvector::geojson::to_string` writes it, with
 /// strings escaped as JSON requires and property numbers that are not finite written as `null`.
 pub(crate) fn feature_collection(layer: &Layer) -> Result<JsValue, JsError> {
-    let keys: Vec<Vec<u8>> = layer.schema.fields().iter().map(|f| string(&f.name)).collect();
-    let chunks = js_sys::Array::new();
-    let mut s = Vec::with_capacity(CHUNK + (CHUNK >> 4));
-    let mut g = Geometries::default();
-    for (n, f) in layer.features.iter().enumerate() {
-        s.push(if s.is_empty() { b'[' } else { b',' });
-        feature(&mut s, f, &keys);
-        match &f.geometry {
-            Some(geometry) => g.geometry(geometry),
-            None => g.shape.push(0),
-        }
-        if s.len() >= CHUNK || g.coords.len() >= CHUNK / 8 || n + 1 == layer.features.len() {
-            chunks.push(&parse(&mut s, &mut g)?);
+    let mut fc = FeatureCollection::new(layer);
+    for f in &layer.features {
+        fc.push(f)?;
+    }
+    fc.finish()
+}
+
+/// A FeatureCollection made a feature at a time: a caller that reads the features in batches
+/// holds one batch of them, not the layer's.
+pub(crate) struct FeatureCollection {
+    keys: Vec<Vec<u8>>,
+    chunks: js_sys::Array,
+    s: Vec<u8>,
+    g: Geometries,
+}
+
+impl FeatureCollection {
+    /// A collection of features with the fields of `layer` (its own features are not added).
+    pub(crate) fn new(layer: &Layer) -> Self {
+        Self {
+            keys: layer.schema.fields().iter().map(|f| string(&f.name)).collect(),
+            chunks: js_sys::Array::new(),
+            s: Vec::with_capacity(CHUNK + (CHUNK >> 4)),
+            g: Geometries::default(),
         }
     }
-    let fc = js_sys::Object::new();
-    js_sys::Reflect::set(&fc, &"type".into(), &"FeatureCollection".into()).map_err(|_| JsError::new("GeoJSON"))?;
-    js_sys::Reflect::set(&fc, &"features".into(), &chunks.flat(1)).map_err(|_| JsError::new("GeoJSON"))?;
-    Ok(fc.into())
+
+    pub(crate) fn push(&mut self, f: &Feature) -> Result<(), JsError> {
+        self.s.push(if self.s.is_empty() { b'[' } else { b',' });
+        feature(&mut self.s, f, &self.keys);
+        match &f.geometry {
+            Some(geometry) => self.g.geometry(geometry),
+            None => self.g.shape.push(0),
+        }
+        if self.s.len() >= CHUNK || self.g.coords.len() >= COORDS {
+            self.chunks.push(&parse(&mut self.s, &mut self.g)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<JsValue, JsError> {
+        if !self.s.is_empty() {
+            self.chunks.push(&parse(&mut self.s, &mut self.g)?);
+        }
+        let fc = js_sys::Object::new();
+        js_sys::Reflect::set(&fc, &"type".into(), &"FeatureCollection".into()).map_err(|_| JsError::new("GeoJSON"))?;
+        js_sys::Reflect::set(&fc, &"features".into(), &self.chunks.flat(1)).map_err(|_| JsError::new("GeoJSON"))?;
+        Ok(fc.into())
+    }
 }
 
 /// The features written so far, as an array, with their geometries `g`; `s` and `g` are emptied.

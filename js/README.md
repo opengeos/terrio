@@ -123,6 +123,12 @@ not a guarantee for other Rust/wasm-opt versions:
 | `terrio-js` | 22.10 MB | 7.71 MB | 5.67 MB |
 | `terrio-js/core` | 9.67 MB | 3.36 MB | 2.56 MB |
 
+The modules that carry the CRS engine (`terrio-js`, `terrio-js/core`, the `terrio-crs` package) hold the EPSG table in
+chunks of 128 KiB that compress on their own, with an index of the CRSs, so that reading one CRS (opening a GeoTIFF, `describeCrs`)
+decompresses a few of them, not the whole table: the first lookup of a process takes about 7 ms and 6 MB instead of 22 ms and 40 MB.
+The chunks are 0.45 MB larger than the table compressed whole (a local `wasm-release` build: `terrio-js` 34.33 to 34.78 MB, gzip
+12.13 to 12.51 MB), which the table above, from CI at that commit, does not include.
+
 ```js
 import init, { open, features } from "terrio-js/core";
 
@@ -233,6 +239,16 @@ give; for a URL whose file name ends in `.parquet`, with the same requests (`ope
 names from their start). The open reads the file's GeoParquet metadata, which `openUrl` reads at
 its first read, so a file whose metadata terrio refuses fails to open.
 
+A read decodes its features a record batch (8,192 rows) at a time and appends each to the GeoJSON,
+so the layer's features are not all held beside the GeoJSON: on a 400,000-polygon file the peak
+was 0.76-0.79 GB, against 1.1 GB when the layer was built whole. The GeoJSON objects (about
+520 MB there), the decoded row groups and the blocks fetched for the read are still held (an
+active read fetches all selected column chunks before trimming retained blocks down to `cacheSize`
+at completion, so `cacheSize` bounds blocks kept between reads rather than peak cached blocks
+during a read). A full read without a `bbox` filter skips the file's covering `bbox` column, which
+is not an output; a `bbox` read still fetches it for row filtering even though the payload pass
+excludes it.
+
 Without the CRS engine, `epsg` is the EPSG code the file's `crs` names, read from its text: a
 PROJJSON identifier (or a bound CRS's source; 4326 for OGC:CRS84 or an unidentified WGS 84
 geographic CRS), or a reference such as `EPSG:32631`, its URN or URL forms or `OGC:CRS84`; 4326
@@ -327,7 +343,7 @@ node --test js/tests/node.test.mjs        # TERRIO_TEST_DATA=... adds real files
 wasm-pack build js --release --target nodejs --out-dir pkg-node/core --out-name terrio --no-pack -- --no-default-features --features core
 TERRIO_JS_PKG=../pkg-node/core/terrio.js node --test js/tests/node.test.mjs
 node js/bench/bench.mjs ../terrio-data    # timings of decoding and writing real files
-python scripts/perf_matrix.py run --format geotiff --js  # terrio-js/cog against geotiff.js and GDAL, in the matrix (docs/benchmarks.md)
+python scripts/perf_matrix.py run --format geotiff --js  # terrio-js/cog and terrio-js against geotiff.js and GDAL, in the matrix (docs/benchmarks.md)
 ```
 
 ### Warp source overviews

@@ -1,6 +1,6 @@
 //! Conservative row group statistics and a filter-column pass for OGR SQL predicates.
 
-use super::{Column, ParquetStream, nested, perr, value};
+use super::{Column, ParquetStream, SelectRows, nested, perr, value};
 use crate::Result;
 use crate::ops::sql::Expression;
 use arrow_array::BooleanArray;
@@ -65,9 +65,6 @@ impl ParquetStream {
         roots.sort_unstable();
         roots.dedup();
         let mask = ProjectionMask::roots(self.meta.file_metadata().schema_descr(), roots.iter().copied());
-        let mut groups = Vec::new();
-        let mut fids = Vec::new();
-        let mut feature = Feature { fid: 0, geometry: None, attributes: vec![FieldValue::Null; self.columns.len()] };
         let first: Vec<u64> = self
             .meta
             .row_groups()
@@ -84,65 +81,50 @@ impl ParquetStream {
             .into_iter()
             .filter(|(g, _)| predicate.may_match_ranges(|i| bounds(self.meta.row_group(*g), &self.file_schema, &self.columns[i])))
             .collect();
-        // The predicate columns' chunks of each candidate group. With a prefetcher (a remote
-        // file), they are fetched together, at most its budget at a time (a group alone when it
-        // is larger), rather than one group per round trip.
-        let chunks = |g: usize| {
-            let rg = self.meta.row_group(g);
-            (0..rg.num_columns()).filter(|&i| mask.leaf_included(i)).map(|i| rg.column(i).byte_range()).collect::<Vec<_>>()
-        };
-        let budget = self.windows.prefetch_budget();
-        let mut announced = 0;
-        for (k, (g, spatial)) in candidates.iter().cloned().enumerate() {
-            if let Some(budget) = budget
-                && k == announced
-            {
-                let mut ranges = chunks(g);
-                let mut total = ranges.iter().fold(0u64, |t, r| t.saturating_add(r.1));
-                announced += 1;
-                while let Some((next, _)) = candidates.get(announced) {
-                    let more = chunks(*next);
-                    let size = more.iter().fold(0u64, |t, r| t.saturating_add(r.1));
-                    if total.saturating_add(size) > budget {
-                        break;
-                    }
-                    total = total.saturating_add(size);
-                    ranges.extend(more);
-                    announced += 1;
-                }
-                self.windows.prefetch(&mut ranges)?;
-            }
+        // The predicate columns' chunks of each row group, which the windows announce ahead of
+        // the others (see `GroupWindows::set_predicate`).
+        let ranges = self
+            .meta
+            .row_groups()
+            .iter()
+            .map(|rg| (0..rg.num_columns()).filter(|&i| mask.leaf_included(i)).map(|i| rg.column(i).byte_range()).collect())
+            .collect();
+        let (read_columns, meta) = (self.read_columns.clone(), self.meta.clone());
+        let columns: Vec<_> = indices.iter().map(|&i| (i, self.columns[i].path.clone(), self.columns[i].field_type)).collect();
+        let mut feature = Feature { fid: 0, geometry: None, attributes: vec![FieldValue::Null; self.columns.len()] };
+        let select: SelectRows = Box::new(move |g, spatial| {
             let mut keep = Vec::new();
             let mut row = 0;
             // Read just this group's predicate columns. The regular decoder later reads the
             // selected output columns, and no payload from groups with zero matching rows.
-            for batch in (self.read_columns)(g, mask.clone())? {
+            for batch in read_columns(g, mask.clone())? {
                 let batch = batch.map_err(|e| perr(&e))?;
-                let arrays: Vec<_> = indices
+                let arrays: Vec<_> = columns
                     .iter()
-                    .map(|&i| {
-                        let mut path = self.columns[i].path.clone();
+                    .map(|(_, path, _)| {
+                        let mut path = path.clone();
                         path[0] = roots.binary_search(&path[0]).unwrap_or_default();
                         nested(&batch, &path)
                     })
                     .collect();
                 for r in 0..batch.num_rows() {
                     feature.fid = first[g] + row;
-                    for (&i, array) in indices.iter().zip(&arrays) {
-                        feature.attributes[i] = value(array.as_ref(), r, self.columns[i].field_type);
+                    for ((i, _, field_type), array) in columns.iter().zip(&arrays) {
+                        feature.attributes[*i] = value(array.as_ref(), r, *field_type);
                     }
                     keep.push(predicate.matches(&feature));
                     row += 1;
                 }
             }
-            if row != self.meta.row_group(g).num_rows() as u64 {
+            if row != meta.row_group(g).num_rows() as u64 {
                 return Err(perr(&"predicate row count mismatch"));
             }
             let selection = RowSelection::from_filters(&[BooleanArray::from(keep)]);
             let selection = spatial.map_or_else(|| selection.clone(), |s| s.intersection(&selection));
             if !selection.selects_any() {
-                continue;
+                return Ok(None);
             }
+            let mut fids = Vec::new();
             let mut row = first[g];
             for selector in selection.iter() {
                 if !selector.skip {
@@ -150,10 +132,11 @@ impl ParquetStream {
                 }
                 row += selector.row_count as u64;
             }
-            groups.push((g, Some(selection)));
-        }
-        self.windows.select_groups(groups);
-        self.fids = Some(fids);
+            Ok(Some((selection, fids)))
+        });
+        self.windows.select_groups(candidates);
+        self.windows.set_predicate(ranges, select);
+        self.fids = Some(Vec::new());
         Ok(())
     }
 }
@@ -176,6 +159,11 @@ mod tests {
         let mut stream = ParquetStream::open(|| super::super::open_file(path), "t", None, None, 4, None, None).unwrap();
         assert_eq!(stream.next_batch().unwrap().unwrap().len(), 4);
         assert!(stream.filter_attributes(&Expression::parse("v > 10").unwrap()).unwrap_err().to_string().contains("first batch"));
+        // A second filter applies with the first: a row is read when both keep it.
+        let mut filtered = ParquetStream::open(|| super::super::open_file(path), "t", None, None, 4, None, None).unwrap();
+        filtered.filter_attributes(&Expression::parse("v > 10").unwrap()).unwrap();
+        filtered.filter_attributes(&Expression::parse("v < 15").unwrap()).unwrap();
+        assert_eq!(filtered.read_all().unwrap().features.iter().map(|f| f.fid).collect::<Vec<_>>(), (11..15).collect::<Vec<_>>());
         let remaining = stream.read_all().unwrap();
         assert_eq!(remaining.features.iter().map(|f| f.fid).collect::<Vec<_>>(), (4..20).collect::<Vec<_>>());
     }
@@ -270,38 +258,104 @@ mod tests {
         data.into()
     }
 
-    /// With a prefetcher (a remote file), the predicate pass announces the filter columns of the
-    /// row groups its statistics keep before reading them, many groups per call, within the
-    /// prefetcher's budget.
+    /// The ranges of each call to a prefetcher of a read of `grouped_file` with `filter`, two row
+    /// groups a window, and the feature ids read.
+    fn announced(budget: u64, filter: &str) -> (Vec<Vec<(u64, u64)>>, Vec<u64>) {
+        use std::sync::{Arc, Mutex};
+        let data = grouped_file();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let prefetch = move |r: &[(u64, u64)]| {
+            record.lock().unwrap().push(r.to_vec());
+            Ok(())
+        };
+        let mut stream = crate::par::with_thread_limit(2, || ParquetStream::open(|| Ok(data.clone()), "t", None, None, 64, None, None))
+            .unwrap()
+            .with_prefetcher((Box::new(prefetch), budget));
+        stream.filter_attributes(&Expression::parse(filter).unwrap()).unwrap();
+        let fids = stream.read_all().unwrap().features.iter().map(|f| f.fid).collect();
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        (seen, fids)
+    }
+
+    /// With a prefetcher (a remote file), the predicate's columns of a window's row groups are
+    /// announced first, then those of the row groups its statistics keep, many per call within
+    /// the prefetcher's budget; the other columns of a row group are announced only once its rows
+    /// are chosen, and never for a row group without a row to read.
     #[test]
     fn predicate_columns_are_prefetched_together_within_the_budget() {
-        use std::sync::{Arc, Mutex};
         let data = grouped_file();
         let meta = parquet::arrow::arrow_reader::ArrowReaderMetadata::load(&data, Default::default()).unwrap().metadata().clone();
         let id_chunk = |g: usize| meta.row_group(g).column(0).byte_range();
-        // `id < 35 OR id >= 180`: groups 0..4 and 18..20.
-        let kept: Vec<usize> = (0..4).chain(18..20).collect();
-        // Two of the largest kept chunks: the kept groups in pairs.
-        let pair = 2 * kept.iter().map(|&g| id_chunk(g).1).max().unwrap();
-        for (budget, calls) in [(u64::MAX, 1), (pair, 3)] {
-            // The ranges of each call to the prefetcher.
-            type Calls = Arc<Mutex<Vec<Vec<(u64, u64)>>>>;
-            let seen = Calls::default();
-            let record = seen.clone();
-            let prefetch = move |r: &[(u64, u64)]| {
-                record.lock().unwrap().push(r.to_vec());
-                Ok(())
-            };
-            let mut stream = ParquetStream::open(|| Ok(data.clone()), "t", None, None, 64, None, None)
-                .unwrap()
-                .with_prefetcher((Box::new(prefetch), budget));
-            stream.filter_attributes(&Expression::parse("id < 35 OR id >= 180").unwrap()).unwrap();
-            let seen = std::mem::take(&mut *seen.lock().unwrap());
+        let name_chunk = |g: usize| meta.row_group(g).column(1).byte_range();
+        // `id * 2 = 41` matches no row, and statistics cannot tell: after the first window, the
+        // `id` chunks of the 18 other row groups, in calls of the budget.
+        let two = id_chunk(2).1 + id_chunk(3).1;
+        for (budget, calls) in [(u64::MAX, 2), (two, 10)] {
+            let (seen, fids) = announced(budget, "id * 2 = 41");
             assert_eq!(seen.len(), calls, "budget {budget}");
-            assert_eq!(seen.concat(), kept.iter().map(|&g| id_chunk(g)).collect::<Vec<_>>(), "budget {budget}");
-            let fids: Vec<u64> = stream.read_all().unwrap().features.iter().map(|f| f.fid).collect();
-            assert_eq!(fids, (0..35).chain(180..200).collect::<Vec<_>>());
+            assert_eq!(seen[0], [id_chunk(0), id_chunk(1)], "budget {budget}");
+            assert_eq!(seen.concat(), (0..20).map(id_chunk).collect::<Vec<_>>(), "budget {budget}");
+            assert!(fids.is_empty());
         }
+        // `id < 35 OR id >= 180`: groups 0..4 and 18..20, each with rows to read.
+        let (seen, fids) = announced(u64::MAX, "id < 35 OR id >= 180");
+        assert_eq!(seen[0], [id_chunk(0), id_chunk(1)]);
+        let kept: Vec<usize> = (0..4).chain(18..20).collect();
+        assert!(seen.concat().iter().all(|r| kept.iter().any(|&g| *r == id_chunk(g) || *r == name_chunk(g))), "{seen:?}");
+        assert_eq!(fids, (0..35).chain(180..200).collect::<Vec<_>>());
+    }
+
+    /// Once every row group of a choice kept rows, the predicate's columns of the next ones are
+    /// announced with their other columns, in one call: a filter that prunes no row group reads
+    /// the file in about the requests of a read without a filter, not one more per row group.
+    #[test]
+    fn row_groups_that_all_match_are_announced_with_their_other_columns() {
+        let data = grouped_file();
+        let meta = parquet::arrow::arrow_reader::ArrowReaderMetadata::load(&data, Default::default()).unwrap().metadata().clone();
+        let id_chunk = |g: usize| meta.row_group(g).column(0).byte_range();
+        let name_chunk = |g: usize| meta.row_group(g).column(1).byte_range();
+        let (seen, fids) = announced(u64::MAX, "id >= 0");
+        assert_eq!(fids, (0..200).collect::<Vec<_>>());
+        // The first window's `id` chunks alone, then the columns it reads.
+        assert_eq!(seen[0], [id_chunk(0), id_chunk(1)]);
+        assert_eq!(seen[1], [id_chunk(0), name_chunk(0), id_chunk(1), name_chunk(1)]);
+        // Every later row group in one call with both its chunks.
+        for g in 2..20 {
+            assert!(seen.iter().any(|call| call.contains(&id_chunk(g)) && call.contains(&name_chunk(g))), "group {g}: {seen:?}");
+        }
+        assert_eq!(seen.concat().iter().filter(|r| (2..20).any(|g| **r == id_chunk(g))).count(), 18);
+    }
+
+    /// A failed announcement of row groups with their other columns loses only that read-ahead:
+    /// the predicate's chunks are then announced alone, each window its own columns, and every
+    /// row is read.
+    #[test]
+    fn a_failed_combined_announcement_falls_back_to_the_window_alone() {
+        use std::sync::{Arc, Mutex};
+        let data = grouped_file();
+        let meta = parquet::arrow::arrow_reader::ArrowReaderMetadata::load(&data, Default::default()).unwrap().metadata().clone();
+        let names: Vec<(u64, u64)> = meta.row_groups().iter().map(|g| g.column(1).byte_range()).collect();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        // A call with the `name` chunks of more than a window's two row groups fails.
+        let prefetch = move |r: &[(u64, u64)]| {
+            record.lock().unwrap().push(r.to_vec());
+            match r.iter().filter(|r| names.contains(r)).count() > 2 {
+                true => Err(perr(&"refused")),
+                false => Ok(()),
+            }
+        };
+        let mut stream = crate::par::with_thread_limit(2, || ParquetStream::open(|| Ok(data.clone()), "t", None, None, 64, None, None))
+            .unwrap()
+            .with_prefetcher((Box::new(prefetch), u64::MAX));
+        stream.filter_attributes(&Expression::parse("id >= 0").unwrap()).unwrap();
+        let fids: Vec<u64> = stream.read_all().unwrap().features.iter().map(|f| f.fid).collect();
+        assert_eq!(fids, (0..200).collect::<Vec<_>>());
+        let names: Vec<(u64, u64)> = meta.row_groups().iter().map(|g| g.column(1).byte_range()).collect();
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        let failed = seen.iter().position(|call| call.iter().filter(|r| names.contains(r)).count() > 2).expect("a combined announcement");
+        assert!(seen[failed + 1..].iter().all(|call| call.iter().filter(|r| names.contains(r)).count() <= 2), "{seen:?}");
     }
 
     /// A query on a remote GeoParquet file filters its rows in the reader, as on a local one.

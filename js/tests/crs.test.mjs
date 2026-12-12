@@ -101,6 +101,10 @@ test("listCrs lists the registry CRSs", () => {
   assert.equal(albers.name, "GDA94 / Australian Albers");
   assert.equal(albers.kind, "projected");
   assert.equal(albers.bounds.length, 4);
+  const [zone4n] = crs.listCrs("ESRI:102404");
+  assert.equal(zone4n.name, "NAD_1983_CORS96_UTM_Zone_4N");
+  assert.equal(zone4n.area_name, "United States (USA) - between 162°W and 156°W - Alaska and offshore continental shelf (OCS).");
+  assert.deepEqual(zone4n.bounds, [-162, 50.98, -155.99, 74.71]);
   assert.ok(crs.listCrs(undefined, { authority: "EPSG", kind: ["geographic_2d"] }).every((e) => e.kind === "geographic_2d"));
   assert.deepEqual(crs.listCrs("EPSG:3785"), []);
   assert.equal(crs.listCrs("EPSG:3785", { includeDeprecated: true })[0].deprecated, true);
@@ -132,8 +136,7 @@ test("the results are terrio-js's", { skip: !existsSync(fullPath) && `${full} is
     assert.deepEqual(crs.transformPoints(...args), terrio.transformPoints(...args), target);
   }
   assert.deepEqual(crs.listCrs("utm zone 33"), terrio.listCrs("utm zone 33"));
-  // The same errors for the same bad input. The one documented difference, a non-finite option
-  // (refused by its name here), is not in the list.
+  // The same errors for the same bad input.
   const message = (f) => {
     try {
       f();
@@ -149,6 +152,8 @@ test("the results are terrio-js's", { skip: !existsSync(fullPath) && `${full} is
     "an unwritable PROJJSON": (m) => m.crsToProjjson("+proj=longlat +lon_0=10 +datum=WGS84"),
     "arrays of different lengths": (m) => m.transformPoints([0, 1], [0], "EPSG:4326", "EPSG:3857"),
     "an unknown option": (m) => m.transformPoints([0], [0], "EPSG:4326", "EPSG:3857", undefined, { sCoordEpoc: 2010 }),
+    "a non-finite option": (m) => m.transformPoints([0], [0], "EPSG:4326", "EPSG:3857", undefined, { sCoordEpoch: NaN }),
+    "an infinite option": (m) => m.transformPoints([0], [0], "EPSG:4326", "EPSG:3857", undefined, { tCoordEpoch: Infinity }),
     "an option of the wrong type": (m) => m.transformPoints([0], [0], "EPSG:4326", "EPSG:3857", undefined, { onlyBest: "yes" }),
     "an unknown authority": (m) => m.listCrs(undefined, { authority: "OGC" }),
     "an unknown kind": (m) => m.listCrs(undefined, { kind: "geographic" }),

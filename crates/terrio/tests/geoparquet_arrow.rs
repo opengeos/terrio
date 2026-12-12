@@ -101,7 +101,7 @@ fn filters_by_the_geometries_without_a_covering_column() {
     let mut geo = geo;
     geo["columns"]["geometry"].as_object_mut().unwrap().remove("covering");
     let file = tempfile::NamedTempFile::new().unwrap();
-    let schema = Arc::new(all[0].schema().as_ref().clone().with_metadata(Default::default()));
+    let schema = Arc::new(all[0].schema().as_ref().clone().with_metadata(terrio::arrow::arrow_schema::Metadata::new()));
     let props = parquet::file::properties::WriterProperties::builder()
         .set_max_row_group_row_count(Some(100))
         .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))

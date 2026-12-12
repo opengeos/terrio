@@ -361,6 +361,10 @@ fn unpack_emit_band_mask<'py>(py: Python<'py>, packed: PyReadonlyArray3<'py, u8>
 }
 
 /// Build a boolean quality mask from an EMIT L2A mask cube (rows, cols, bands) and zero-based quality band indices.
+///
+/// A pixel is flagged (`True`) when any selected band is strictly positive (`> 0.0`). Fill values (such as
+/// `-9999.0` or `NaN`) in one selected band neither set nor clear a flag set in another;
+/// a pixel whose selected bands are all `0.0` or fill is left unflagged (`False`).
 #[pyfunction]
 fn build_emit_quality_mask<'py>(
     py: Python<'py>,

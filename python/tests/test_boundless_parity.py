@@ -203,3 +203,51 @@ def test_resampled_boundless_reads_match_rasterio(
         b_plain = s.read(window=TW(*win), fill_value=fill_value, **kw)
     _assert_same(a, b)
     assert np.array_equal(a_plain, b_plain), f"{(a_plain != b_plain).mean():.3%} of pixels differ"
+
+
+@pytest.mark.parametrize(
+    ("kind", "indexes"),
+    [
+        ("alpha", [1, 2, 3]),
+        ("alpha", 1),
+        ("alpha", [3, 1]),
+        ("alpha", [2, 2]),
+        ("alpha", [4]),
+        ("alpha16", 1),
+        ("alpha16", [1]),
+        ("alpha16", [1, 1]),
+    ],
+)
+@pytest.mark.parametrize("where", ["top-left", "around", "inside", "outside"])
+@pytest.mark.parametrize(
+    ("shape", "resampling"),
+    [
+        ("window", "nearest"),
+        ("down", "nearest"),
+        ("down", "bilinear"),
+        ("up", "cubic"),
+    ],
+)
+@pytest.mark.parametrize("fill_value", [None, 7])
+def test_boundless_alpha_band_subsets_match_rasterio(
+    sources, kind, indexes, where, shape, resampling, fill_value
+):
+    """Boundless reads of band subsets that omit the alpha band match rasterio exactly."""
+    win = WINDOWS[where]
+    sh = SHAPES[shape]
+    if sh is None:
+        out_shape = None
+    elif isinstance(indexes, int):
+        out_shape = sh
+    else:
+        out_shape = (len(indexes), *sh)
+    with rasterio.open(sources[kind]) as s:
+        kw = dict(out_shape=out_shape, boundless=True, resampling=RR[resampling])
+        a = s.read(indexes, window=RW(*win), masked=True, fill_value=fill_value, **kw)
+        a_plain = s.read(indexes, window=RW(*win), fill_value=fill_value, **kw)
+    with trio.open(sources[kind]) as s:
+        kw = dict(out_shape=out_shape, boundless=True, resampling=TR[resampling])
+        b = s.read(indexes, window=TW(*win), masked=True, fill_value=fill_value, **kw)
+        b_plain = s.read(indexes, window=TW(*win), fill_value=fill_value, **kw)
+    _assert_same(a, b)
+    assert np.array_equal(a_plain, b_plain), f"{(a_plain != b_plain).mean():.3%} of pixels differ"

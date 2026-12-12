@@ -132,12 +132,20 @@ impl VectorTranslateOptions {
     }
 
     /// The `-spat` rectangle for readers of `input` that use it to skip features (GeoPackage's
-    /// R-tree, GeoParquet's bounding boxes, the BBOX of OAPIF and WFS requests): when it is in
+    /// R-tree, GeoParquet's bounding boxes, a remote shapefile's `.qix`, the BBOX of OAPIF and
+    /// WFS requests): when it is in
     /// the layer's CRS (no `-spat_srs` or `-s_srs`) and applies to the layers as read (no
     /// `-sql`). [`translate`] still filters the features by their geometries.
     pub fn read_filter(&self, input: &str) -> Option<(f64, f64, f64, f64)> {
         use crate::formats::VectorDriver;
+        // A shapefile at a URL is read by range requests, with its `.qix` (see
+        // [`crate::drivers::vector::shapefile_remote`]); a local one is read whole, as before.
+        #[cfg(remote)]
+        let remote_shapefile = crate::drivers::vector::shapefile_remote::is_remote_shapefile(input);
+        #[cfg(not(remote))]
+        let remote_shapefile = false;
         let indexed = matches!(VectorDriver::for_extension(input), Some(VectorDriver::Parquet | VectorDriver::GPKG))
+            || remote_shapefile
             || crate::drivers::vector::oapif::service_target(input).is_some()
             || crate::drivers::vector::wfs::is_service(input);
         let plain = self.spatial_filter_srs.is_none() && self.src_srs.is_none() && self.sql.is_none();

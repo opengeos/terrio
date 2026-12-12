@@ -170,8 +170,9 @@ A GeoTIFF read whole (`terrio::open_raster`, a lazy raster's `read`) or by windo
 with a resource error (Python's `ResourceLimitError`) before its buffer is allocated when the
 buffer is more than the memory the process can use (`terrio::usable_memory`: the physical memory,
 or less under the memory limit of the process's cgroup or its address-space or resident-set
-limit); the message gives both sizes. This usable-memory estimate currently reads Linux
-`/proc` files. On macOS, Windows and other systems without those files, there is no
+limit on Linux; under the process and job memory limits of its innermost job object, and its
+virtual address space, on Windows; under its address-space limit on macOS); the message gives both
+sizes. On other systems, and in WebAssembly, the usable memory is unknown and there is no
 physical-memory refusal; allocation arithmetic, address-space checks and explicitly
 configured limits still apply. A window that fits is read. The GeoTIFF and COG writers that
 `translate`, `convert` and other operations stream their output to keep a row of their blocks of
@@ -345,7 +346,11 @@ resolution levels; mixed component precisions and palette-expanded pixels remain
 conservative when no single stored width describes them.
 Implicit inheritance is omitted when nodata cannot fit the stored domain. A COG copy
 carrying wider source overviews uses their widest stored width by default; an explicit
-narrower width is refused when copied descendant overview values would be clipped.
+narrower width is refused when copied descendant overview values would be clipped, in a COG
+written with the raster read whole (`LazyRaster::write` over the source file or from a remote or
+in-memory source, or the options of `LazyRaster::with_copied_overviews`). A COG written by `convert`, `translate` or `LazyRaster::write` to
+another file copies overviews a strip at a time and clips their values with the full-resolution
+image's warning instead.
 The selected level becomes ordinary output input and follows the same explicit-width
 clipping policy as the full-resolution image. Bilevel clipping
 is silent, as in GDAL 3.13.3; wider packed domains report a clipping warning, including
@@ -417,7 +422,10 @@ The overview pixels differ from those of every GDAL method by design; the full-r
 written as with any other method.
 
 JPEG 2000 is decoded and encoded with the Rust port of OpenJPEG, the codec of GDAL's JP2OpenJPEG
-driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). Georeferencing comes from
+driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). A window of a tiled file on
+disk keeps the bytes of a tile it covers in part in the block cache (`TERRIO_CACHEMAX`) for the
+reader's next windows, when they take at most a quarter of the cache and at most 16 MiB, so a
+later window of the reader that shares such a tile does not read it again. Georeferencing comes from
 the GeoJP2 box or the GMLJP2 box (Sentinel-2's), a 1-bit alpha channel is promoted to 0 and 255 as
 GDAL does. Files default to lossless output with a GeoJP2 box, and nodata in a `.aux.xml`
 sidecar. The dataset metadata GDAL keeps in a JP2's GDAL metadata box (an `xml ` box written
@@ -530,7 +538,8 @@ one message's header at a time, and nothing it read is kept once the
 file is open. Non-regular paths, such as FIFOs, and paths reporting zero size fall back to reading
 the whole input into memory. The dataset keeps the file open until it is closed, as a lazy GeoTIFF reader does. A
 read of several bands holds the messages of the bands it decodes at once: as many bands as hold in
-256 MiB, counting their decoded Float64 values and those messages (at least one). The bands read are
+256 MiB, counting their decoded Float64 values, the Float32 copies of the rows they keep in the
+cache and those messages (at least one). The bands read are
 kept in the process-wide [decoded block cache](remote-data.md#decoded-block-cache)
 (`TERRIO_CACHEMAX`), with the decoded chunks of other files: a band is decoded anew when a read
 needs rows of it that the cache no longer holds, because the bands one read asks for are larger than
@@ -667,10 +676,9 @@ CRS, and NISAR's coordinates its geotransform, as GDAL 3.13 reads them.
 HDF5 raster datasets are decoded whole. Before decoding, the declared raw and expanded
 pixel buffers are each checked against the address space and the process's usable-memory
 limit, when known. Their combined peak (raw, reordered, complex-component and decoded
-pixel buffers) is also checked before decoding. Hosts without memory discovery use a
-512 MiB combined pixel-buffer budget, including WASM, macOS and Windows (memory discovery
-currently reads Linux `/proc` files). This intentionally refuses larger desktop HDF5
-reads too, even with the GDAL backend enabled. This budget excludes metadata,
+pixel buffers) is also checked before decoding. Hosts without memory discovery (WASM, and
+systems other than Linux, Windows and macOS) use a 512 MiB combined pixel-buffer budget,
+even with the GDAL backend enabled. This budget excludes metadata,
 input bytes and decoder scratch allocations; it is not a process-wide memory guarantee.
 For ordinary standard-layout pixels, raw and decoded buffers coexist, so a 512 MiB combined
 budget permits about 256 MiB of raw pixels. Reordering and complex components can add buffers.
@@ -753,6 +761,7 @@ options say how a written store is compressed and georeferenced and whether it h
 |---|---|
 | `FORMAT` | `ZARR_V2` (default), `ZARR_V3` |
 | `COMPRESS` | `NONE` (default), `GZIP` or `ZSTD` (both versions), or `ZLIB` (alias `DEFLATE`) in v2 only; the compression given apart (`compress=`) wins |
+| `ZLIB_LEVEL`, `GZIP_LEVEL`, `ZSTD_LEVEL` | The level of `ZLIB` and `GZIP` (1 to 9, 6 by default) and `ZSTD` (1 to 22, 1 by default, where GDAL takes 13; above 4 without the `libzstd` feature, compressed at 4); the level given is written in the codec's metadata, as GDAL writes it; as in GDAL, a level out of range is refused whatever the compression, and the levels of other codecs are ignored |
 | `GEOREFERENCING_CONVENTION` | `GDAL` (default), `SPATIAL_PROJ` (GeoZarr, plus `_CRS` for GDAL 3.12), `CF` (rioxarray's `spatial_ref`) |
 | `OVERVIEW_LEVELS` | `2,4,8`..., or `AUTO` (halving until 256 pixels): `ovr_<N>x` groups and a `multiscales` layout, as GDAL lays out Zarr overviews |
 | `OVERVIEW_RESAMPLING` | `nearest` (default, sampled as `gdaladdo` samples), or any `terrio translate` method |
@@ -831,6 +840,7 @@ terrio convert 'STACTA:"https://example.com/pyramid/stacta.json":bands' preview.
 | GeoJSON | GeoJSON | ✓ | ✓ | geojson, json |
 | CityJSON | CityJSON 1.1 and 2.0 (flat XYZ view) | ✓ | ✓ | city.json, cityjson, json (by content) |
 | CityGML | CityGML 2.0 and 3.0 (flat XYZ view) | ✓ | ✓ | citygml, gml/xml (by content) |
+| INTERLIS | INTERLIS 2.3 transfer files (XTF), one layer per class, read without the `.ili` model | ✓ | — | xtf (by content) |
 | WFS | Read-only WFS 1.0, 1.1 and 2.0 services | ✓ | — | WFS: endpoint or GetCapabilities URL |
 | OAPIF | Read-only OGC API Features services | ✓ | — | OAPIF: service, collections or items URL |
 | ESRIJSON | JSON of ArcGIS feature-service queries, from files and URLs | ✓ | — | json (by content), query URLs |
@@ -1147,6 +1157,36 @@ that GDAL rejects: their declared type is retained, so referenced `xs:string`
 values `1, 2` remain a string list where GDAL instead infers an integer list after
 discarding that schema. Declared scalar strings retain their whitespace according
 to the schema's whitespace facet, as before; GDAL removes leading whitespace.
+
+### INTERLIS
+
+The `INTERLIS` reader takes INTERLIS 2.3 transfer files (XTF) in UTF-8, by
+`.xtf` or by a `TRANSFER` root in the 2.3 namespace, without their `.ili` model.
+Each class or association is a layer named `Topic.Class`, with `TID` first.
+Simple values are text; a reference is the identifier, or an object when it has a
+`BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
+are always a JSON array of `{"Model.Struct": {...}}`. The first geometry
+attribute of a class supplies the layer's geometry (Point for one `COORD`,
+MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection
+when kinds mix); without the model, layers have no declared geometry type
+(features in one layer may mix types) and no CRS. `ARC`
+segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
+errors. Model validation is not done. To keep the references as GeoPackage
+relations, use [`terrio interlis-import`](cli.md#interlis-import).
+
+`terrio convert` and `open_layers` read a local file as a stream: one pass spools
+the objects of each class to a temporary file, from which each layer is read in
+batches, so memory does not grow with the file. The layers, values and errors are
+those of the whole read, and an object larger than 256 MiB is refused. The
+temporary files take space of the order of the data in the system's temporary
+directory; where that is a memory file system, set `TMPDIR` to a disk.
+
+`open_vector` holds the file in memory whole. Input already in memory is limited
+to 256 MiB; a file read from its path, including the local copy of a remote one,
+is not capped by size, but is refused up front when the system cannot grant about
+three times its size, because municipal exchange files exceed 1 GB (about 3.3 GB
+of memory for 1.26 GB). Don't open files from untrusted sources without a memory
+limit.
 
 ### CityGML
 
@@ -1619,7 +1659,7 @@ geometry-column options to distinguish it from coordinate-like attributes.
   `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with `GeometryRead::Omit`
   still read each record but do not decode its geometry, so a geometry that a decoding read
   refuses is reported only when that feature's geometry is decoded.
-- **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq, CSV and GML
+- **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq, CSV, INTERLIS and GML
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
   through the R-tree with `--spat`; GeoParquet a record batch at a time; GML a feature at a time,
   see [GML streaming](#gml-streaming)), and FlatGeobuf,
@@ -1628,7 +1668,11 @@ geometry-column options to distinguish it from coordinate-like attributes.
   bookkeeping in memory. GeoJSON, CSV and GML inputs are read twice, the first time to infer the
   fields, as GDAL does; CSV, Shapefile and GeoParquet outputs need the field widths, integer
   ranges and geometry types of all the features before the first is written, so the input is read
-  twice for them too (GeoParquet only with integer, date or date-time fields). FlatGeobuf outputs
+  twice for them too (GeoParquet only with integer, date or date-time fields). GeoPackage outputs
+  read the input once, their geometry type, Z, M and integer declarations gathered as the rows
+  are written (twice for a layer with neither a geometry type nor a CRS, and with
+  `preserve_declared_geometry_type`, which refuses a feature of another type before an existing
+  output is replaced). FlatGeobuf outputs
   read the input once: their features are spooled to a temporary file next to the output, with
   the types of the features seen so far (re-encoded if a later feature widens them), then written
   in the order of the spatial index. A streamed file is identical to the one written from the
@@ -1680,6 +1724,15 @@ geometry-column options to distinguish it from coordinate-like attributes.
   counter-clockwise ring a hole of the clockwise ring before it, and `SKIP` makes every ring a
   polygon. With every method, a ring of a multi-part record that touches itself at a vertex to
   enclose a hole is first split into its exterior and holes, as GDAL 3.13 does.
+- **Shapefile MultiPatch** records (shape type 31) are read as 3D `MultiPolygon` geometries with Z
+  (and M when present and above `-1e38`) across eager, ranged, streamed, spatially filtered,
+  remote and archive reads; the layer geometry type is `MultiPolygon`. Outer and first rings start
+  polygons, inner and plain rings attach as holes to the open ring polygon (or start a polygon when
+  none is open), and triangle strips and triangle fans expand into individual triangle polygons.
+  Unknown part types are skipped (closing any open ring polygon) while the remaining valid parts of
+  the record are still decoded; records with no valid parts yield null geometries. MultiPatch
+  writing is not supported; writing a read MultiPatch layer to Shapefile writes `PolygonZ` records
+  instead.
 - **Shapefile `.prj`** files give the layer the EPSG CRS they are identified as (see
   [Identification](crs.md#identification)), otherwise the definition they hold, as it is: one that
   has the form of a definition, which is WKT whose first keyword is a CRS's (WKT 1 or 2, such as

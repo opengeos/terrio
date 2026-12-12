@@ -479,3 +479,30 @@ fn contour_of_a_gdal_path_matches_the_native_read() {
         assert_eq!(format!("{:?}", layer(&d.join(name)).features), format!("{:?}", native.features), "{name}");
     }
 }
+
+#[test]
+fn proximity_geo_non_square_pixels_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let cfg = terrio::RasterConfig { cols: 5, rows: 5, data_type: terrio::DataType::U8, ..Default::default() };
+    let mut values = vec![0.0; 25];
+    values[2 * 5 + 2] = 1.0;
+    let mut r = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    r.set_geo_transform([0.0, 10.0, 0.0, 100.0, 0.0, -20.0]);
+    r.raster.crs.epsg = Some(32633);
+    terrio::write_raster_dataset(&r, d.join("target.tif").to_str().unwrap(), &Default::default()).unwrap();
+
+    ok(&["proximity", "target.tif", "geo.tif", "--values", "1", "--distunits", "GEO"], d);
+    let geo = terrio::open_raster(d.join("geo.tif").to_str().unwrap()).unwrap();
+    for row in 0..5isize {
+        for col in 0..5isize {
+            let want = (((row as f64 - 2.0) * 20.0).hypot((col as f64 - 2.0) * 10.0) as f32) as f64;
+            assert_eq!(geo.raster.get(0, row, col), want, "CLI GEO mismatch at ({row},{col})");
+        }
+    }
+
+    ok(&["proximity", "target.tif", "clipped.tif", "--values", "1", "--distunits", "GEO", "--maxdist", "15", "--nodata", "-1"], d);
+    let clipped = terrio::open_raster(d.join("clipped.tif").to_str().unwrap()).unwrap();
+    assert_eq!(clipped.raster.get(0, 2, 3), 10.0);
+    assert_eq!(clipped.raster.get(0, 3, 2), -1.0);
+}

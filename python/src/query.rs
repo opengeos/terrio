@@ -282,7 +282,7 @@ fn xyz<'py>(
     bands: Option<Vec<usize>>,
     all_bands: bool,
     skip: Option<&Bound<'py, PyAny>>,
-    srcwin: Option<(usize, usize, usize, usize)>,
+    srcwin: Option<&Bound<'py, PyAny>>,
     skip_nodata: bool,
     src_nodata: Option<&Bound<'py, PyAny>>,
     dst_nodata: Option<&Bound<'py, PyAny>>,
@@ -304,10 +304,11 @@ fn xyz<'py>(
             Err(_) => s.extract::<(usize, usize)>().map_err(|_| invalid("skip is a number or (columns, rows)"))?,
         },
     };
-    let options = XyzOptions {
+    let srcwin = srcwin.map(|w| crate::raster::parse_window(w, "srcwin")).transpose()?;
+    let mut options = XyzOptions {
         bands: if all_bands { Vec::new() } else { bands.filter(|b| !b.is_empty()).unwrap_or_else(|| vec![1]) },
         skip,
-        srcwin: srcwin.map(|(x, y, w, h)| [x, y, w, h]),
+        srcwin: None,
         skip_nodata,
         src_nodata: numbers(src_nodata)?,
         dst_nodata: numbers(dst_nodata)?,
@@ -321,11 +322,15 @@ fn xyz<'py>(
             }) {
                 return Err(invalid("the output would overwrite the input"));
             }
-            let lines = with_raster(py, src, |r| terrio::ops::xyz::write_xyz_file(r, &path, &options))?;
+            let lines = with_raster(py, src, move |r| {
+                options.srcwin = srcwin.as_ref().map(|w| w.resolve_xyz_srcwin(r.width(), r.height())).transpose()?;
+                terrio::ops::xyz::write_xyz_file(r, &path, &options)
+            })?;
             Ok(lines.into_pyobject(py)?.into_any())
         }
         None => {
-            let text = with_raster(py, src, |r| {
+            let text = with_raster(py, src, move |r| {
+                options.srcwin = srcwin.as_ref().map(|w| w.resolve_xyz_srcwin(r.width(), r.height())).transpose()?;
                 let mut out = Vec::new();
                 terrio::ops::xyz::write_xyz(r, &mut out, &options)?;
                 Ok(String::from_utf8_lossy(&out).into_owned())

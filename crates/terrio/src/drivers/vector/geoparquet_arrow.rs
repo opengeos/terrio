@@ -49,6 +49,26 @@ pub(crate) type DecodeGroup = Box<dyn Fn(usize, Option<RowSelection>) -> Result<
 /// (a remote file's block cache), with the most bytes worth announcing at once.
 pub(crate) type Prefetcher = (Box<dyn Fn(&[(u64, u64)]) -> Result<()> + Send + Sync>, u64);
 
+/// The rows of a row group an attribute predicate keeps, within the rows given (`None`: all), with
+/// their feature ids; `None` when it keeps none. See [`GroupWindows::set_predicate`].
+pub(crate) type SelectRows = Box<dyn FnMut(usize, Option<RowSelection>) -> Result<Option<(RowSelection, Vec<u64>)>> + Send>;
+
+/// An attribute predicate that chooses the rows of the row groups as the windows reach them.
+struct Predicate {
+    /// The byte ranges of the column chunks the predicate reads, in each row group of the file.
+    ranges: Vec<Vec<(u64, u64)>>,
+    select: SelectRows,
+    /// The row groups at the front of the queue whose rows were chosen.
+    chosen: usize,
+    /// Whether rows were chosen in some row group already.
+    started: bool,
+    /// Whether every row group of the last choice kept rows: the next one then announces the
+    /// columns read with the predicate's, in one round trip rather than two.
+    all_kept: bool,
+    /// The feature ids of the rows chosen, not yet taken (see [`GroupWindows::take_fids`]).
+    fids: Vec<u64>,
+}
+
 /// The record batches of a GeoParquet file, read as they are asked for: see the
 /// documentation of [`crate::arrow::open_geoparquet`]. An [`arrow_array::RecordBatchReader`].
 pub struct GeoParquetBatches {
@@ -67,9 +87,10 @@ impl std::fmt::Debug for GeoParquetBatches {
 /// holds a window, however many threads decode it.
 const DECODED_WINDOW_BYTES: u64 = 512 << 20;
 
-/// An announcement takes at most the prefetcher's budget divided by this (8 MiB of the default
-/// 64 MiB cache), or the window's own row groups when they take more: the bytes of an
-/// announcement arrive while the block cache is full, so they add to a read's memory.
+/// A predicate's choice of row groups announced with their other columns takes at most the
+/// prefetcher's budget divided by this (8 MiB of the default 64 MiB cache), or a window's row
+/// groups when they take more: such a choice may fetch the other columns of row groups that then
+/// keep no row. The windows' own read-ahead grows to the whole budget ([`GroupWindows::next`]).
 const READ_AHEAD_SHARE: u64 = 4;
 
 /// The row groups of a file decoded in parallel, a window at a time, and their batches handed out
@@ -97,6 +118,7 @@ pub(crate) struct GroupWindows {
     window: usize,
     /// Set once a window failed: its row groups are gone, so no later window is read.
     failed: bool,
+    predicate: Option<Predicate>,
 }
 
 impl GroupWindows {
@@ -135,6 +157,7 @@ impl GroupWindows {
             context: crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current()),
             window: crate::par::threads().max(1),
             failed: false,
+            predicate: None,
         };
         windows.set_mask(meta, mask);
         windows
@@ -166,9 +189,103 @@ impl GroupWindows {
         (self.announced, self.ahead) = (0, 0);
     }
 
-    /// The prefetcher's budget: the bytes it takes at once (`None` without one).
-    pub(crate) fn prefetch_budget(&self) -> Option<u64> {
-        self.prefetch.as_ref().map(|p| p.1)
+    /// Reads only the rows `select` keeps from now on, chosen a few row groups at a time as the
+    /// windows reach them; `ranges` are the byte ranges of the column chunks it reads in each row
+    /// group of the file. With a prefetcher, the predicate's chunks are announced first, alone,
+    /// so that the other columns of a row group without a row to read are not fetched; once every
+    /// row group of a choice kept rows, the next choice announces them with the other columns,
+    /// in one round trip and requests that span row groups, as a read without a predicate does.
+    /// Such a choice fetches the other columns of its row groups that then keep no row (at most a
+    /// window's row groups or the read-ahead share of the budget), and the next choice announces
+    /// the predicate's chunks alone again. A predicate set earlier still applies: a row is read
+    /// when both keep it.
+    pub(crate) fn set_predicate(&mut self, mut ranges: Vec<Vec<(u64, u64)>>, mut select: SelectRows) {
+        debug_assert!(self.ready.is_empty(), "set a predicate before decoding batches");
+        if let Some(mut earlier) = self.predicate.take() {
+            for (group, more) in ranges.iter_mut().zip(earlier.ranges) {
+                group.extend(more);
+            }
+            select = Box::new(move |g, rows| match (earlier.select)(g, rows)? {
+                Some((rows, _)) => select(g, Some(rows)),
+                None => Ok(None),
+            });
+        }
+        self.predicate = Some(Predicate { ranges, select, chosen: 0, started: false, all_kept: false, fids: Vec::new() });
+        (self.announced, self.ahead) = (0, 0);
+    }
+
+    /// The feature ids of the rows the predicate chose since the last call, in the order their
+    /// batches come out (none without a predicate).
+    pub(crate) fn take_fids(&mut self) -> Vec<u64> {
+        self.predicate.as_mut().map(|p| std::mem::take(&mut p.fids)).unwrap_or_default()
+    }
+
+    /// Chooses the rows of the row groups at the front of the queue with the predicate, when
+    /// none chosen are left, and returns how many front row groups have their rows chosen (all
+    /// without a predicate). A first choice takes a window's row groups; later ones as many as
+    /// the prefetcher's budget takes of the predicate's chunks, or, after a choice that kept
+    /// rows in all its row groups, of all the columns read within a share of the budget
+    /// ([`READ_AHEAD_SHARE`]); a window's row groups at least.
+    fn choose_rows(&mut self) -> Result<usize> {
+        let Some(p) = &self.predicate else { return Ok(self.groups.len()) };
+        if p.chosen > 0 {
+            return Ok(p.chosen);
+        }
+        let budget = self.prefetch.as_ref().map(|f| f.1);
+        let mut together = p.all_kept && budget.is_some() && !self.no_read_ahead;
+        // The ranges announced for a row group: the predicate's chunks, and the other columns'.
+        let group_ranges = |g: usize, together: bool| {
+            let mut ranges: Vec<(u64, u64)> = p.ranges[g].iter().chain(if together { &self.ranges[g][..] } else { &[] }).copied().collect();
+            // The predicate's chunks are among the columns read when it reads output columns.
+            ranges.sort_unstable();
+            ranges.dedup();
+            ranges
+        };
+        let bytes = |g: usize| group_ranges(g, together).iter().fold(0u64, |t, r| t.saturating_add(r.1));
+        let limit = match budget {
+            Some(b) if together => b / READ_AHEAD_SHARE,
+            Some(b) if p.started => b,
+            _ => 0,
+        };
+        let (mut count, mut size) = (0, 0u64);
+        while count < self.groups.len() && (count < self.window || size.saturating_add(bytes(self.groups[count].0)) <= limit) {
+            size = size.saturating_add(bytes(self.groups[count].0));
+            count += 1;
+        }
+        let ranges =
+            |together: bool| -> Vec<(u64, u64)> { self.groups.range(..count).flat_map(|(g, _)| group_ranges(*g, together)).collect() };
+        // A failed announcement of the other columns loses only their read-ahead, as a window's
+        // does: the predicate's chunks are announced alone, and so are the windows after it.
+        if let Err(e) = self.prefetch(&mut ranges(together)) {
+            if !together {
+                return Err(e);
+            }
+            together = false;
+            self.prefetch(&mut ranges(false))?;
+            self.no_read_ahead = true;
+        }
+        let _scope = self.context.enter()?;
+        let p = self.predicate.as_mut().expect("a predicate");
+        let mut kept = Vec::with_capacity(count);
+        for (g, rows) in self.groups.drain(..count) {
+            if let Some((rows, fids)) = (p.select)(g, rows)? {
+                kept.push((g, Some(rows)));
+                p.fids.extend(fids);
+            }
+        }
+        (p.chosen, p.started, p.all_kept) = (kept.len(), true, kept.len() == count);
+        // The chunks of the row groups kept were announced with the predicate's, or are not yet;
+        // the read-ahead grows from the bytes of the row groups kept, or from none.
+        if together {
+            let read = |g: usize| self.ranges[g].iter().fold(0u64, |t, r| t.saturating_add(r.1));
+            (self.announced, self.ahead) = (kept.len(), kept.iter().fold(0u64, |t, (g, _)| t.saturating_add(read(*g))));
+        } else {
+            (self.announced, self.ahead) = (0, 0);
+        }
+        for group in kept.into_iter().rev() {
+            self.groups.push_front(group);
+        }
+        Ok(p.chosen)
     }
 
     /// Announces `ranges`, sorted in place, to the prefetcher, when there is one, which fetches
@@ -189,11 +306,12 @@ impl GroupWindows {
     /// an error, every call fails: the rest of the file would be read without the failed window.
     ///
     /// A window whose row groups were not all announced to the prefetcher announces them with
-    /// the row groups after it, up to twice the bytes of the last announcement, within a share of
-    /// the prefetcher's budget or the window's own bytes, whichever is larger
-    /// ([`READ_AHEAD_SHARE`]): a remote file read whole takes a few
-    /// round trips rather than one a window, and a reader that stops early has fetched at most
-    /// about twice the row groups it decoded.
+    /// the row groups after it, up to twice the bytes of the last announcement, within the
+    /// prefetcher's budget (half the block cache) or the window's own bytes, whichever is larger:
+    /// a remote file read whole takes a few round trips rather than one a window, and a reader
+    /// that stops early has fetched at most about twice the row groups it decoded. The bytes of an
+    /// announcement arrive while the block cache is full, so they add up to the budget to a read's
+    /// peak memory.
     pub(crate) fn next(&mut self) -> Result<Option<RecordBatch>> {
         if self.failed {
             return Err(perr(&"an earlier read of this file failed"));
@@ -205,13 +323,18 @@ impl GroupWindows {
 
     fn next_window(&mut self) -> Result<Option<RecordBatch>> {
         while self.ready.is_empty() && !self.groups.is_empty() {
+            // The row groups whose rows are chosen, all of them without a predicate.
+            let chosen = self.choose_rows()?;
+            if chosen == 0 {
+                continue;
+            }
             // Footer lengths, saturated: a corrupt footer's cannot overflow.
             let bytes = |g: usize| self.ranges[g].iter().fold(0u64, |t, r| t.saturating_add(r.1));
             let budget = self.prefetch.as_ref().map_or(u64::MAX, |p| p.1);
             // within the bytes the prefetcher takes at once and the decoded bytes a window holds
             // (sums checked: a row group whose sum overflows goes to the next window).
             let (mut n, mut total, mut decoded) = (0, 0u64, 0u64);
-            while n < self.window.min(self.groups.len()) {
+            while n < self.window.min(chosen) {
                 let g = self.groups[n].0;
                 let (t, d) = (total.checked_add(bytes(g)), decoded.checked_add(self.decoded[g]));
                 if n > 0 && !(t.is_some_and(|t| t <= budget) && d.is_some_and(|d| d <= DECODED_WINDOW_BYTES)) {
@@ -225,10 +348,10 @@ impl GroupWindows {
                 // covers, so those announced earlier stay until they are decoded.
                 let limit = match self.no_read_ahead {
                     true => total,
-                    false => self.ahead.saturating_mul(2).clamp(total, (budget / READ_AHEAD_SHARE).max(total)),
+                    false => self.ahead.saturating_mul(2).clamp(total, budget.max(total)),
                 };
                 let (mut end, mut size) = (0, 0u64);
-                while end < self.groups.len() && (end < n || size.saturating_add(bytes(self.groups[end].0)) <= limit) {
+                while end < chosen && (end < n || size.saturating_add(bytes(self.groups[end].0)) <= limit) {
                     size = size.saturating_add(bytes(self.groups[end].0));
                     end += 1;
                 }
@@ -247,6 +370,9 @@ impl GroupWindows {
                 (self.announced, self.ahead) = (end, size);
             }
             self.announced = self.announced.saturating_sub(n);
+            if let Some(p) = &mut self.predicate {
+                p.chosen -= n;
+            }
             let window: Vec<(usize, Option<RowSelection>)> = self.groups.drain(..n).collect();
             let (decode, context) = (&self.decode, &self.context);
             for batches in crate::par::map_range_coarse(n, |i| {
@@ -361,7 +487,7 @@ impl GeoParquetBatches {
                 });
             }
             if !geo.is_null() {
-                schema_meta.insert("geo".into(), geo.to_string());
+                schema_meta.insert("geo", geo.to_string());
             }
         }
         let schema = Arc::new(Schema::new_with_metadata(fields, schema_meta));
@@ -400,9 +526,8 @@ impl GeoParquetBatches {
         // select their rows in the rectangle: the other columns of a row group with none are not
         // fetched. Its chunks are announced to the prefetcher as many row groups at a time as its
         // budget takes (one when it is larger), and decoded in parallel. Every row group announced
-        // is decoded at once, as a window's own row groups are, so the share that bounds what the
-        // windows announce ahead ([`READ_AHEAD_SHARE`]) does not apply: the whole budget saves
-        // request rounds for a little more peak memory, which the budget bounds. A failed
+        // is decoded at once, as a window's own row groups are: the whole budget saves request
+        // rounds for a little more peak memory, which the budget bounds. A failed
         // announcement only loses the prefetch: the reads fetch the chunks.
         let queue: Vec<(usize, Option<RowSelection>)> = match (&cover_mask, &filter) {
             (Some(cover), Some((rect, f))) => {
@@ -607,8 +732,8 @@ fn geoarrow_field(f: &Field, col: &Value) -> Field {
         ext.insert("edges".into(), edges.clone());
     }
     let mut metadata = f.metadata().clone();
-    metadata.insert(crate::arrow::EXTENSION_NAME.into(), format!("geoarrow.{encoding}"));
-    metadata.insert(crate::arrow::EXTENSION_METADATA.into(), Value::Object(ext).to_string());
+    metadata.insert(crate::arrow::EXTENSION_NAME, format!("geoarrow.{encoding}"));
+    metadata.insert(crate::arrow::EXTENSION_METADATA, Value::Object(ext).to_string());
     f.clone().with_metadata(metadata)
 }
 
@@ -1069,13 +1194,139 @@ mod tests {
         .unwrap();
         let ids: Vec<i64> = got.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
         assert_eq!(ids, (0..n).collect::<Vec<_>>());
-        // The footer's 4 requests, then those of each announcement, twice the bytes of the last
+        // The open's 2 requests, then those of each announcement, twice the bytes of the last
         // from the first window's: 6 to 11 announcements for 1024 row groups (32 threads to 1),
-        // 11 to 15 requests in all from 32 threads to 1 (a long run is split in pieces). One
-        // announcement a window would make 4 + 1024 / threads requests (36 with 32 threads, 260
+        // 9 to 13 requests in all from 32 threads to 1 (a long run is split in pieces). One
+        // announcement a window would make 2 + 1024 / threads requests (34 with 32 threads, 258
         // with 4).
         let requests = seen.lock().unwrap().len();
         assert!(requests <= 20, "{requests} requests");
+    }
+
+    /// A remote file's open takes two requests, its first bytes and then the whole blocks of its
+    /// last 512 KiB, when its footer and page index fit in them: not one more request for the
+    /// footer's metadata and another for the page index, each waiting for the one before.
+    #[cfg(remote)]
+    #[test]
+    fn a_remote_open_fetches_the_footer_and_page_index_in_one_request() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{BinaryArray, Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+        // 512 row groups of 8 points with 600 bytes of text each: a footer of several 64 KiB
+        // blocks and a page index before it, both in the last 512 KiB of the file
+        let n = 4096;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new("geometry", DataType::Binary, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n)),
+                Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("{i:0>600}")))),
+                Arc::new(BinaryArray::from_iter_values((0..n).map(|i| Geometry::point(i as f64, 0.0).to_wkb()))),
+            ],
+        )
+        .unwrap();
+        let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {"encoding": "WKB"}}});
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(8))
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
+            .build();
+        let mut data = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
+            .unwrap()
+            .metadata()
+            .clone();
+        let footer = u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap()) as usize;
+        let index = meta
+            .row_groups()
+            .iter()
+            .flat_map(|g| g.columns())
+            .flat_map(|c| [c.column_index_offset(), c.offset_index_offset()])
+            .flatten()
+            .min()
+            .unwrap() as usize;
+        let len = data.len();
+        // The open's footer read: the whole 64 KiB blocks of the last 512 KiB.
+        let start = (len - (512 << 10)).div_ceil(65536) * 65536;
+        assert!(footer > 65536 && len - index > footer + 65536 && index >= start, "footer {footer}, index at {index} of {len}");
+
+        let (base, seen) = crate::http::test_server(data.clone());
+        let options = [("TERRIO_HTTP_BLOCK_SIZE", "65536"), ("TERRIO_HTTP_CACHE_SIZE", "67108864")];
+        let batches = crate::config::with_options(&options, || {
+            open_geoparquet(&format!("{base}/many_groups.parquet"), &GeoParquetReadOptions::default())
+        })
+        .unwrap();
+        assert_eq!(batches.schema.fields().len(), 3);
+        assert_eq!(*seen.lock().unwrap(), [Some("bytes=0-16383".to_string()), Some(format!("bytes={start}-{}", len - 1))]);
+
+        // With blocks larger than the footer read, the last block alone, even when the file's last
+        // 512 KiB reach into the block before it.
+        let block = 1_500_000;
+        assert!(len % block < 512 << 10 && len > 2 * block, "{len}");
+        let (base, seen) = crate::http::test_server(data);
+        let options = [("TERRIO_HTTP_BLOCK_SIZE", "1500000"), ("TERRIO_HTTP_CACHE_SIZE", "67108864")];
+        crate::config::with_options(&options, || {
+            open_geoparquet(&format!("{base}/many_groups.parquet"), &GeoParquetReadOptions::default())
+        })
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[..2], [Some("bytes=0-16383".to_string()), Some(format!("bytes={}-{}", len / block * block, len - 1))]);
+    }
+
+    /// A failed footer read at the open is not the open's failure: the footer's own reads fetch
+    /// what it would have, and report any error.
+    #[cfg(remote)]
+    #[test]
+    fn a_failed_footer_read_does_not_fail_the_open() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{BinaryArray, Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+        let n = 4096;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("geometry", DataType::Binary, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n)),
+                Arc::new(BinaryArray::from_iter_values((0..n).map(|i| Geometry::point(i as f64, 0.0).to_wkb()))),
+            ],
+        )
+        .unwrap();
+        let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {"encoding": "WKB"}}});
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(64))
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
+            .build();
+        let mut data = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let len = data.len();
+        // The first request reaching the file's end over more than one 4 KiB block fails once.
+        let mut failed = false;
+        let (base, seen) = crate::http::test_server_failing(data, move |a, b| {
+            let fail = !failed && b >= len - 1 && b - a >= 4096;
+            failed |= fail;
+            fail
+        });
+        let options = [("TERRIO_HTTP_BLOCK_SIZE", "4096"), ("TERRIO_HTTP_MAX_RETRY", "0")];
+        let got: Vec<RecordBatch> = crate::config::with_options(&options, || {
+            open_geoparquet(&format!("{base}/failed_footer.parquet"), &GeoParquetReadOptions::default())
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap();
+        let ids: Vec<i64> = got.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+        assert_eq!(ids, (0..n).collect::<Vec<_>>());
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() > 2, "the footer read failed and was read again: {seen:?}");
     }
 
     /// Column chunk lengths and decoded sizes from a footer that overflow when summed saturate,
@@ -1102,6 +1353,7 @@ mod tests {
                 context: crate::stac::AssetReadContext::capture(None),
                 window,
                 failed: false,
+                predicate: None,
             };
             for _ in 0..3 {
                 assert!(w.next().unwrap().is_some(), "window {window}");
@@ -1111,8 +1363,8 @@ mod tests {
     }
 
     /// The row groups whose column chunks are announced to the prefetcher at each call: the
-    /// window's, with those after it up to twice the bytes of the last announcement, within a
-    /// share of the budget, and none while the window's were announced already.
+    /// window's, with those after it up to twice the bytes of the last announcement, within the
+    /// budget, and none while the window's were announced already.
     #[test]
     fn row_groups_are_announced_ahead_of_their_windows() {
         use super::GroupWindows;
@@ -1148,6 +1400,7 @@ mod tests {
                 context: crate::stac::AssetReadContext::capture(None),
                 window,
                 failed: false,
+                predicate: None,
             };
             for g in 0..batches {
                 let batch = w.next().unwrap().unwrap();
@@ -1161,14 +1414,16 @@ mod tests {
         let groups = |r: std::ops::Range<u64>| r.collect::<Vec<_>>();
         assert_eq!(announced(1, u64::MAX, 16), [groups(0..1), groups(1..3), groups(3..7), groups(7..15), groups(15..16)]);
         assert_eq!(announced(4, u64::MAX, 16), [groups(0..4), groups(4..12), groups(12..16)]);
-        // Within a share of the budget (a quarter): three or five row groups. A window the last
-        // announcement ends in is announced again from its first row group, whose blocks the
-        // cache then keeps.
+        // Within the budget: three or five row groups. A window the last announcement ends in is
+        // announced again from its first row group, whose blocks the cache then keeps.
         assert_eq!(
-            announced(1, 1200, 16),
+            announced(1, 300, 16),
             [groups(0..1), groups(1..3), groups(3..6), groups(6..9), groups(9..12), groups(12..15), groups(15..16)]
         );
-        assert_eq!(announced(2, 2000, 16), [groups(0..2), groups(2..6), groups(6..11), groups(10..15), groups(14..16)]);
+        assert_eq!(announced(2, 500, 16), [groups(0..2), groups(2..6), groups(6..11), groups(10..15), groups(14..16)]);
+        // The read-ahead grows to the whole budget, not a share of it: 3 announcements of a whole
+        // read of 4-row-group windows within 1600 bytes (4 with a quarter of the budget).
+        assert_eq!(announced(4, 1600, 16), [groups(0..4), groups(4..12), groups(12..16)]);
         // A reader that stops after the first batch was told of the first window only.
         assert_eq!(announced(1, u64::MAX, 1), [groups(0..1)]);
     }
@@ -1203,6 +1458,7 @@ mod tests {
             context: crate::stac::AssetReadContext::capture(None),
             window: 1,
             failed: false,
+            predicate: None,
         };
         // row groups 0, then 1 announced with 2, which fails: 1 is announced alone, and so is 2
         let g = |b: RecordBatch| b.column(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0);
@@ -1232,6 +1488,7 @@ mod tests {
             context: crate::stac::AssetReadContext::capture(None),
             window: 1,
             failed: false,
+            predicate: None,
         };
         assert!(w.next().unwrap().is_some());
         assert!(w.next().is_err());
@@ -1264,6 +1521,7 @@ mod tests {
                 context: crate::stac::AssetReadContext::capture(None),
                 window: 8,
                 failed: false,
+                predicate: None,
             };
             assert!(w.next().unwrap().is_some());
             let mut groups = calls.lock().unwrap().clone();

@@ -205,3 +205,211 @@ def test_cog_writes_ignore_photometric(tmp_path, photometric, count, dtype):
             out.append(([c.name for c in s.colorinterp], s.read()))
     assert out[1][0] == out[0][0]
     np.testing.assert_array_equal(out[1][1], out[0][1])
+
+
+_LAEA_WKT = (
+    'PROJCS["Custom LAEA",GEOGCS["ETRS89",DATUM["{datum}",SPHEROID["GRS 1980",6378137,{rf}]],'
+    'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],'
+    'PROJECTION["Lambert_Azimuthal_Equal_Area"],PARAMETER["latitude_of_center",{lat0}],'
+    'PARAMETER["longitude_of_center",9],PARAMETER["false_easting",0],'
+    'PARAMETER["false_northing",0],UNIT["metre",1]]'
+)
+_LAEA_BASE = {
+    "datum": "European_Terrestrial_Reference_System_1989",
+    "rf": "298.257222101",
+    "lat0": "48",
+}
+_TM_TEMPLATE = "+proj=tmerc +lat_0=0 +lon_0=16 +k=0.9996 +x_0=500000 +y_0=0 {} +units=m +no_defs"
+
+
+@pytest.mark.parametrize(
+    "label,left,right,expected",
+    [
+        (
+            "inv_flattening_roundtrip",
+            _LAEA_WKT.format(**_LAEA_BASE),
+            _LAEA_WKT.format(**{**_LAEA_BASE, "rf": "298.2572221010042"}),
+            True,
+        ),
+        (
+            "latitude_within_tolerance",
+            _LAEA_WKT.format(**_LAEA_BASE),
+            _LAEA_WKT.format(**{**_LAEA_BASE, "lat0": "48.0000000001"}),
+            True,
+        ),
+        (
+            "non_integer_latitude_within_tolerance",
+            _LAEA_WKT.format(**{**_LAEA_BASE, "lat0": "48.123456"}),
+            _LAEA_WKT.format(**{**_LAEA_BASE, "lat0": "48.1234560001"}),
+            True,
+        ),
+        (
+            "latitude_outside_tolerance_1e5",
+            _LAEA_WKT.format(**_LAEA_BASE),
+            _LAEA_WKT.format(**{**_LAEA_BASE, "lat0": "48.00001"}),
+            False,
+        ),
+        (
+            "latitude_outside_tolerance_1e3",
+            _LAEA_WKT.format(**_LAEA_BASE),
+            _LAEA_WKT.format(**{**_LAEA_BASE, "lat0": "48.001"}),
+            False,
+        ),
+        (
+            "named_ellipsoid_vs_axes",
+            _TM_TEMPLATE.format("+ellps=intl"),
+            _TM_TEMPLATE.format("+a=6378388 +rf=297"),
+            True,
+        ),
+        (
+            "named_ellipsoid_vs_semi_axes",
+            _TM_TEMPLATE.format("+ellps=GRS80"),
+            _TM_TEMPLATE.format("+a=6378137 +b=6356752.314140356"),
+            True,
+        ),
+        (
+            "sphere_radius_vs_equal_axes",
+            "+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R=6371007.181 +units=m +no_defs",
+            "+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +a=6371007.181 +b=6371007.181 +units=m +no_defs",
+            True,
+        ),
+        (
+            "named_datum_vs_unknown",
+            _LAEA_WKT.format(**_LAEA_BASE),
+            _LAEA_WKT.format(**{**_LAEA_BASE, "datum": "unknown"}),
+            True,
+        ),
+        (
+            "named_datum_vs_d_unknown",
+            _LAEA_WKT.format(**_LAEA_BASE),
+            _LAEA_WKT.format(**{**_LAEA_BASE, "datum": "D_unknown"}),
+            True,
+        ),
+        (
+            "datum_wgs84_vs_ellps_wgs84_longlat",
+            "+proj=longlat +datum=WGS84",
+            "+proj=longlat +ellps=WGS84",
+            False,
+        ),
+        (
+            "datum_wgs84_vs_ellps_wgs84_tmerc",
+            "+proj=tmerc +lon_0=9 +datum=WGS84 +units=m",
+            "+proj=tmerc +lon_0=9 +ellps=WGS84 +units=m",
+            False,
+        ),
+        (
+            "named_datum_vs_ellipsoid_only_wkt",
+            _LAEA_WKT.format(**_LAEA_BASE),
+            _LAEA_WKT.format(**{**_LAEA_BASE, "datum": "Unknown based on GRS 1980 ellipsoid"}),
+            False,
+        ),
+        (
+            "epsg_4326_vs_ogc_crs84",
+            "EPSG:4326",
+            "OGC:CRS84",
+            False,
+        ),
+        (
+            "epsg_4326_vs_longlat_wgs84",
+            "EPSG:4326",
+            "+proj=longlat +datum=WGS84",
+            False,
+        ),
+        (
+            "ogc_crs84_vs_longlat_wgs84",
+            "OGC:CRS84",
+            "+proj=longlat +datum=WGS84",
+            True,
+        ),
+        (
+            "units_us_ft_vs_to_meter",
+            (
+                "+proj=tmerc +lat_0=40 +lon_0=-74.5 +k=0.9999 +x_0=150000 +y_0=0 "
+                "+datum=NAD83 +units=us-ft"
+            ),
+            (
+                "+proj=tmerc +lat_0=40 +lon_0=-74.5 +k=0.9999 +x_0=150000 +y_0=0 "
+                "+datum=NAD83 +to_meter=0.3048006096012192"
+            ),
+            True,
+        ),
+    ],
+)
+def test_semantic_crs_equality_matches_rasterio(label, left, right, expected):
+    """Semantic CRS equality matches GDAL's OSRIsSameEx (validated against rasterio)."""
+    r_left, r_right = RCRS.from_user_input(left), RCRS.from_user_input(right)
+    t_left, t_right = TCRS.from_user_input(left), TCRS.from_user_input(right)
+    assert (r_left == r_right) is expected, label
+    assert (t_left == t_right) is expected, label
+    assert (t_right == t_left) is expected, label
+
+
+def test_crs_equals_ignore_axis_order_and_non_crs_inputs():
+    """CRS.equals mirrors rasterio for axis-order toggling and non-CRS operands."""
+    for left, right, eq_strict, eq_ignored in [
+        ("EPSG:4326", "OGC:CRS84", False, True),
+        ("EPSG:4326", "+proj=longlat +datum=WGS84", False, True),
+        ("EPSG:32661", "EPSG:5041", False, True),
+        ("+proj=longlat +datum=WGS84", "+proj=longlat +ellps=WGS84", False, False),
+    ]:
+        r_a, r_b = RCRS.from_user_input(left), RCRS.from_user_input(right)
+        t_a, t_b = TCRS.from_user_input(left), TCRS.from_user_input(right)
+        assert r_a.equals(r_b) is eq_strict
+        assert t_a.equals(t_b) is eq_strict
+        assert r_a.equals(r_b, ignore_axis_order=True) is eq_ignored
+        assert t_a.equals(t_b, ignore_axis_order=True) is eq_ignored
+
+    r4326, t4326 = RCRS.from_epsg(4326), TCRS.from_epsg(4326)
+    for other in (None, "EPSG:4326", 4326, "not_a_crs", {}, object()):
+        assert (t4326 == other) == (r4326 == other)
+        assert t4326.equals(other) == r4326.equals(other)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m +no_defs",
+        (
+            "+proj=lcc +lat_0=39 +lon_0=-96 +lat_1=33 +lat_2=45 +x_0=0 +y_0=0 "
+            "+datum=WGS84 +units=m +no_defs"
+        ),
+        "+proj=tmerc +lat_0=0 +lon_0=16 +k=0.9996 +x_0=500000 +y_0=0 +ellps=intl +units=m +no_defs",
+        _LAEA_WKT.format(**_LAEA_BASE),
+        (
+            "+proj=lcc +lat_0=37.6666666666667 +lon_0=-122 +lat_1=38.4333333333333 "
+            "+lat_2=37.0666666666667 +x_0=2000000.0001016 +y_0=500000.0001016 "
+            "+ellps=GRS80 +units=us-ft +no_defs"
+        ),
+        "EPSG:4326",
+    ],
+)
+def test_geotiff_written_by_gdal_equals_written_crs(tmp_path, spec):
+    """A CRS read back from a GDAL-written GeoTIFF compares equal to the CRS it was written with."""
+    path = str(tmp_path / "crs_roundtrip.tif")
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=4,
+        height=4,
+        count=1,
+        dtype="uint8",
+        crs=spec,
+        transform=Affine(10, 0, 0, 0, -10, 0),
+    ) as dst:
+        dst.write(np.zeros((1, 4, 4), "uint8"))
+
+    with rasterio.open(path) as r, trio.open(path) as t:
+        assert r.crs == RCRS.from_user_input(spec)
+        assert t.crs == TCRS.from_user_input(spec)
+
+
+def test_projected_compound_crs_is_projected():
+    """A compound CRS with a projected horizontal component reports is_projected=True."""
+    pyproj = pytest.importorskip("pyproj")
+    wkt2 = pyproj.CRS.from_epsg(7405).to_wkt()
+    r = RCRS.from_wkt(wkt2)
+    t = TCRS.from_wkt(wkt2)
+    assert r.is_projected is True
+    assert t.is_projected is True
+    assert t.is_geographic is False

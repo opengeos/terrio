@@ -26,6 +26,7 @@ from collections.abc import Iterator as _Iterator
 from contextlib import contextmanager as _contextmanager
 from typing import Any as _Any
 
+from terrio._cancel import CancelToken, cancel_scope
 from terrio._terrio import (
     ArrowArray,
     ArrowTable,
@@ -102,6 +103,7 @@ from terrio._terrio import (
     grid_points,
     identify,
     identify_drivers,
+    import_interlis_gpkg,
     info,
     layer_algebra,
     lineref_coordinates,
@@ -227,6 +229,7 @@ __all__ = [
     "ArrowArray",
     "ArrowTable",
     "CRSError",
+    "CancelToken",
     "CancelledError",
     "DatasetIndex",
     "FeatureStream",
@@ -257,6 +260,7 @@ __all__ = [
     "append_points",
     "as_features",
     "calc",
+    "cancel_scope",
     "check_dataset",
     "check_coverage",
     "clean_coverage",
@@ -297,6 +301,7 @@ __all__ = [
     "gpkg_repack_bytes",
     "identify",
     "identify_drivers",
+    "import_interlis_gpkg",
     "info",
     "iter_features",
     "list_layers",

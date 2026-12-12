@@ -215,3 +215,15 @@ connection.close()
             raise
     assert child.returncode == 0, error
     terrio.gpkg_repack(path)
+
+
+def test_import_interlis_gpkg(tmp_path):
+    xtf = tmp_path / "a.xtf"
+    xtf.write_text(
+        '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b">'
+        '<M.T.Person TID="p"/><M.T.Parcel TID="a"><Owner REF="p"/></M.T.Parcel>'
+        "</M.T></DATASECTION></TRANSFER>"
+    )
+    report = terrio.import_interlis_gpkg(xtf, tmp_path / "a.gpkg", epsg=9377)
+    assert (report["tables"], report["relations"], report["dangling"]) == (2, 1, 0)
+    assert terrio.validate_gpkg(tmp_path / "a.gpkg")["valid"]

@@ -351,13 +351,9 @@ fn post_request(source: &str) -> Request {
     Request { url: url.to_string(), body: Some(Value::Object(body)), headers: Vec::new() }
 }
 
-/// Whether a location is on the local file system: a local path, or a zip archive held in one.
+/// Whether a location is on the local file system: a local path, or an archive or subfile held in one.
 fn local_backed(loc: &crate::vfs::Location) -> bool {
-    match loc {
-        crate::vfs::Location::Local(_) => true,
-        crate::vfs::Location::Zip { archive, .. } => local_backed(archive),
-        _ => false,
-    }
+    loc.is_local_backed()
 }
 
 /// Whether `href`, resolved from a document at `doc_loc`, names local files although the document
@@ -707,14 +703,8 @@ fn same_http_asset_origin(document: &str, href: &str) -> bool {
     if cloud.0 || cloud.1 || cloud.2 {
         return false;
     }
-    fn backing(location: &crate::vfs::Location) -> &crate::vfs::Location {
-        match location {
-            crate::vfs::Location::Zip { archive, .. } => backing(archive),
-            other => other,
-        }
-    }
     let (document, asset) = (crate::vfs::Location::parse(document), crate::vfs::Location::parse(href));
-    match (backing(&document), backing(&asset)) {
+    match (document.backing(), asset.backing()) {
         (crate::vfs::Location::Url(from), crate::vfs::Location::Url(to)) => {
             #[cfg(remote)]
             let (from, to) = (
@@ -729,8 +719,16 @@ fn same_http_asset_origin(document: &str, href: &str) -> bool {
 
 fn cloud_aliases(href: &str) -> (bool, bool, bool) {
     let mut provider = href;
-    while let Some(rest) = provider.strip_prefix("/vsizip/") {
-        provider = rest.strip_prefix('{').unwrap_or(rest);
+    loop {
+        if let Some(rest) = provider.strip_prefix("/vsizip/") {
+            provider = rest.strip_prefix('{').unwrap_or(rest);
+        } else if let Some((_, target)) = provider.strip_prefix("/vsisubfile/").and_then(|r| r.split_once(',')) {
+            provider = target;
+        } else if let Some(rest) = provider.strip_prefix("/vsicurl/") {
+            provider = rest;
+        } else {
+            break;
+        }
     }
     #[cfg(remote)]
     let marked_azure = provider.starts_with(crate::http::azure_bearer_prefix());
@@ -748,14 +746,8 @@ fn cloud_aliases(href: &str) -> (bool, bool, bool) {
 fn asset_uses_credentials_with_origin(doc_loc: &str, href: &str, same_origin_allowed: bool) -> bool {
     let href = asset_location(href);
     use crate::vfs::Location;
-    fn backing(location: &Location) -> &Location {
-        match location {
-            Location::Zip { archive, .. } => backing(archive),
-            other => other,
-        }
-    }
     let location = Location::parse(href);
-    let object = backing(&location);
+    let object = location.backing();
     let aliases = cloud_aliases(href);
     let s3 = matches!(object, Location::S3 { .. }) || aliases.0;
     let (gs, az) = (aliases.1, aliases.2);
@@ -877,6 +869,13 @@ fn profile_section_has_credentials(path: &std::path::Path, section: Option<&str>
 }
 
 /// An href resolved against the location of the document holding it.
+///
+/// Windows path rules (both separators, drive-letter and `\\server\share` hrefs as absolute paths,
+/// `\data\a.tif` as rooted) apply on Windows, and to a base written in a Windows form (`C:\...`,
+/// `\\server\share\...`, `\\?\...`) wherever it is read. Off Windows, a POSIX base keeps `\` as an
+/// ordinary name character and joins Windows-form hrefs under its own directory. Empty, `.` and
+/// `..` segments of the base collapse as on the filesystem, and `..` never climbs above the base's
+/// root: `/`, a drive, a share or a verbatim volume.
 pub(crate) fn resolve_href(base: &str, href: &str) -> String {
     if href.contains("://") || href.starts_with("/vsi") {
         return href.to_string();
@@ -930,25 +929,83 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
         } else {
             format!("{scheme}://{authority}/{}{href_tail}", parts.join("/"))
         };
-    } else if href.starts_with('/') || std::path::Path::new(href).is_absolute() {
+    }
+    // A query or fragment is dropped from the base; the `?` of a verbatim prefix (`\\?\`) is not one.
+    let base_clean = match base.strip_prefix(r"\\?\") {
+        Some(after) => &base[..4 + after.find(['?', '#']).unwrap_or(after.len())],
+        None => base.split(['?', '#']).next().unwrap_or(base),
+    };
+    // Windows path rules apply on Windows, and to a base written in a Windows form wherever it is
+    // read. A POSIX base read elsewhere keeps `\` as a name character and joins Windows-form hrefs
+    // under its own directory, as before.
+    let windows_base =
+        base_clean.starts_with(r"\\") || is_windows_drive_path(base_clean) || (cfg!(windows) && base_clean.starts_with("//"));
+    let windows_rules = cfg!(windows) || windows_base;
+    if href.starts_with('/')
+        || std::path::Path::new(href).is_absolute()
+        || (windows_rules && (is_windows_drive_path(href) || href.starts_with(r"\\")))
+    {
         return href.to_string();
     }
-    let dir = base.split(['?', '#']).next().unwrap_or(base);
-    let dir = match dir.rfind(['/', '\\']) {
-        Some(i) => &dir[..i],
+    let separators: &[char] = if windows_rules { &['/', '\\'] } else { &['/'] };
+    let dir = match base_clean.rfind(separators) {
+        Some(i) => &base_clean[..i],
         None => "",
     };
-    let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split('/').collect() };
-    for seg in href.split('/') {
-        match seg {
-            "." | "" => {}
-            ".." if parts.len() > 1 && parts.last() != Some(&"..") => {
-                parts.pop();
-            }
-            s => parts.push(s),
+    // The base's prefix, the rest of its directory, how many leading segments of that rest form
+    // its root (which `..` never leaves), and the separator the result is joined with.
+    let (prefix, rest, root_len, joiner) = if let Some(rest) = dir.strip_prefix(r"\\?\") {
+        // A verbatim path keeps its volume (`\\?\C:`) or its share (`\\?\UNC\server\share`).
+        let unc = rest.split(separators).next().is_some_and(|p| p.eq_ignore_ascii_case("UNC"));
+        (r"\\?\", rest, if unc { 3 } else { 1 }, r"\")
+    } else if let Some(rest) = dir.strip_prefix(r"\\").or_else(|| if windows_base { dir.strip_prefix("//") } else { None }) {
+        // A UNC path keeps its server and share.
+        (r"\\", rest, 2, r"\")
+    } else if is_windows_drive_path(base_clean) {
+        ("", dir, 1, "/")
+    } else if base_clean.starts_with('/') || (windows_rules && base_clean.starts_with('\\')) {
+        // A rooted path without a drive: its root is the leading separator itself.
+        ("/", dir.trim_start_matches(separators), 0, "/")
+    } else {
+        ("", dir, 0, "/")
+    };
+    let mut segments = rest.split(separators);
+    let mut parts: Vec<&str> = segments.by_ref().take(root_len).collect();
+    let root_len = parts.len();
+    // A rooted href without a drive (`\data\a.tif`) starts at the base's root, as Windows resolves it.
+    let href_rooted = windows_rules && href.starts_with('\\');
+    let prefix = if href_rooted && prefix.is_empty() && root_len == 0 { "/" } else { prefix };
+    let clamped = root_len > 0 || prefix == "/";
+    if !href_rooted {
+        // Empty, `.` and `..` segments of the base collapse as they would on the filesystem.
+        for seg in segments {
+            push_segment(&mut parts, seg, root_len, clamped);
         }
     }
-    parts.join("/")
+    for seg in href.split(separators) {
+        push_segment(&mut parts, seg, root_len, clamped);
+    }
+    format!("{prefix}{}", parts.join(joiner))
+}
+
+/// Appends one segment of a relative path to `parts`. The first `root_len` segments are never
+/// removed. When the path is `clamped` (it has a root), `..` at the root is dropped; otherwise it
+/// is kept, as in `../a.tif`.
+fn push_segment<'a>(parts: &mut Vec<&'a str>, seg: &'a str, root_len: usize, clamped: bool) {
+    match seg {
+        "." | "" => {}
+        ".." if parts.len() > root_len && parts.last() != Some(&"..") => {
+            parts.pop();
+        }
+        ".." if clamped => {}
+        s => parts.push(s),
+    }
+}
+
+/// Whether `path` starts with a Windows drive prefix such as `C:/` or `C:\`.
+fn is_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
 }
 
 /// What kind of STAC document a JSON value is.
@@ -3759,7 +3816,13 @@ mod tests {
         crate::config::with_options(
             &[("GDAL_HTTP_HEADERS", "X-Api-Key: test-key"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")],
             || {
-                for href in ["gs://private/a.tif", "/vsigs/private/a.tif", "/vsizip/{gs://private/a.zip}/a.tif"] {
+                for href in [
+                    "gs://private/a.tif",
+                    "/vsigs/private/a.tif",
+                    "/vsizip/{gs://private/a.zip}/a.tif",
+                    "/vsisubfile/0,gs://private/a.tif",
+                    "/vsisubfile/0,/vsicurl/gs://private/a.tif",
+                ] {
                     assert!(matches!(check_asset_access(doc, href), Err(Error::InvalidArgument(_))), "{href}");
                 }
                 assert!(check_asset_access(doc, "https://catalog.example/a.tif").is_ok());
@@ -3770,7 +3833,13 @@ mod tests {
             crate::config::with_options(
                 &[(key, value), ("AZURE_STORAGE_ACCOUNT", "testaccount"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")],
                 || {
-                    for href in ["az://private/a.tif", "/vsiaz/private/a.tif", "/vsizip/{az://private/a.zip}/a.tif"] {
+                    for href in [
+                        "az://private/a.tif",
+                        "/vsiaz/private/a.tif",
+                        "/vsizip/{az://private/a.zip}/a.tif",
+                        "/vsisubfile/0,az://private/a.tif",
+                        "/vsisubfile/0,/vsicurl/az://private/a.tif",
+                    ] {
                         assert!(matches!(check_asset_access(doc, href), Err(Error::InvalidArgument(_))), "{href}");
                         crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES")], || {
                             assert!(check_asset_access(doc, href).is_ok());
@@ -4684,5 +4753,82 @@ mod tests {
         // Empty segments of the base path are kept.
         assert_eq!(resolve_href("s3://bucket/a//item.json", "data.tif"), "s3://bucket/a//data.tif");
         assert_eq!(resolve_href("https://host/item.json", "data.tif"), "https://host/data.tif");
+    }
+
+    #[test]
+    fn resolve_href_handles_windows_mixed_and_verbatim_paths() {
+        assert_eq!(resolve_href(r"C:/runs/unit\out\c.vrt", "../library/a.tif"), "C:/runs/unit/library/a.tif");
+        assert_eq!(resolve_href(r"C:\runs\unit\out\c.vrt", r"..\library\a.tif"), "C:/runs/unit/library/a.tif");
+        assert_eq!(resolve_href(r"C:/runs/c.vrt", "../../outside.tif"), "C:/outside.tif");
+        assert_eq!(resolve_href(r"\\?\C:\runs\unit\out\c.vrt", "../library/a.tif"), r"\\?\C:\runs\unit\library\a.tif");
+        assert_eq!(resolve_href(r"\\server\share\unit\out\c.vrt", "../library/a.tif"), r"\\server\share\unit\library\a.tif");
+        assert_eq!(resolve_href(r"\\server\share\out\c.vrt", "../../outside.tif"), r"\\server\share\outside.tif");
+        assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"D:\other\a.tif"), r"D:\other\a.tif");
+        // Empty and `.` segments of the base are not directories for `..` to leave.
+        assert_eq!(resolve_href(r"C:\runs\unit\out\\c.vrt", "../library/a.tif"), "C:/runs/unit/library/a.tif");
+        assert_eq!(resolve_href(r"C:\runs\.\out\c.vrt", "../../a.tif"), "C:/a.tif");
+        // A rooted href without a drive is relative to the root of the base's drive.
+        assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"\data\a.tif"), "C:/data/a.tif");
+        assert_eq!(resolve_href(r"C:/runs/c.vrt", r"\..\..\x.tif"), "C:/x.tif");
+        // `..` inside the base collapses before the href is applied.
+        assert_eq!(resolve_href(r"C:\runs\a\..\b\c.vrt", "../../x.tif"), "C:/x.tif");
+    }
+
+    #[test]
+    fn resolve_href_starts_rooted_hrefs_at_the_share_or_verbatim_volume() {
+        assert_eq!(resolve_href(r"\\server\share\unit\c.vrt", r"\data\a.tif"), r"\\server\share\data\a.tif");
+        assert_eq!(resolve_href(r"\\?\C:\runs\c.vrt", r"\data\a.tif"), r"\\?\C:\data\a.tif");
+        assert_eq!(resolve_href(r"\\?\UNC\server\share\unit\c.vrt", r"\data\a.tif"), r"\\?\UNC\server\share\data\a.tif");
+    }
+
+    #[test]
+    fn resolve_href_skips_dot_and_empty_segments_of_verbatim_bases() {
+        assert_eq!(resolve_href(r"\\?\C:\runs\.\out\c.vrt", "../../a.tif"), r"\\?\C:\a.tif");
+        assert_eq!(resolve_href(r"\\?\C:\runs\\out\c.vrt", "../../a.tif"), r"\\?\C:\a.tif");
+    }
+
+    #[test]
+    fn resolve_href_leaves_the_only_directory_of_a_relative_base() {
+        assert_eq!(resolve_href("out/c.vrt", "../x.tif"), "x.tif");
+        assert_eq!(resolve_href("out/c.vrt", "../../x.tif"), "../x.tif");
+        assert_eq!(resolve_href("../c.vrt", "../x.tif"), "../../x.tif");
+    }
+
+    #[test]
+    fn resolve_href_stays_under_the_root_of_a_rooted_base() {
+        assert_eq!(resolve_href("/c.vrt", "../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("/c.vrt", "../../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("/tmp/c.vrt", "../../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("/tmp//dir/./c.vrt", "../a.tif"), "/tmp/a.tif");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_href_treats_drive_less_rooted_paths_as_rooted_on_windows() {
+        assert_eq!(resolve_href(r"\runs\c.vrt", "../x.tif"), "/x.tif");
+        assert_eq!(resolve_href(r"\runs\c.vrt", "../../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("out/c.vrt", r"\data\a.tif"), "/data/a.tif");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolve_href_keeps_windows_form_hrefs_under_a_posix_base() {
+        assert_eq!(resolve_href("/tmp/doc/c.vrt", "C:/a.tif"), "/tmp/doc/C:/a.tif");
+        assert_eq!(resolve_href("/tmp/doc/c.vrt", r"\\server\share\a.tif"), r"/tmp/doc/\\server\share\a.tif");
+        assert_eq!(resolve_href("/tmp/doc/c.vrt", r"\data\a.tif"), r"/tmp/doc/\data\a.tif");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_href_clamps_forward_slash_unc_bases_at_the_share() {
+        assert_eq!(resolve_href("//server/share/out/c.vrt", "../../x.tif"), r"\\server\share\x.tif");
+        assert_eq!(resolve_href("//server/share/unit/out/c.vrt", "../library/a.tif"), r"\\server\share\unit\library\a.tif");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolve_href_preserves_unix_backslashes_in_posix_paths() {
+        assert_eq!(resolve_href(r"/tmp/dir\name/sub/c.vrt", "../a.tif"), r"/tmp/dir\name/a.tif");
+        assert_eq!(resolve_href(r"/tmp/a\b.vrt", "x.tif"), "/tmp/x.tif");
     }
 }

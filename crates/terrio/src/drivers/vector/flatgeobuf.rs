@@ -1761,6 +1761,8 @@ mod tests {
     #[cfg(remote)]
     #[test]
     fn remote_indexed_bbox_reads_fetch_the_index_nodes_and_features_found() {
+        // The stream re-reads the blocks the open cached: other tests' stores must not evict them.
+        let _serial = crate::http::cache_test_guard();
         let rect = (20.5, 30.5, 25.5, 33.5);
         let options = crate::VectorOpenOptions { spatial_filter: Some(rect), ..Default::default() };
         for index in [true, false] {

@@ -1,10 +1,11 @@
-//! Thin GeoPackage repacking bindings.
+//! Thin GeoPackage bindings.
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gpkg_repack, m)?)?;
     m.add_function(wrap_pyfunction!(gpkg_repack_bytes, m)?)?;
-    m.add_function(wrap_pyfunction!(validate_gpkg, m)?)
+    m.add_function(wrap_pyfunction!(validate_gpkg, m)?)?;
+    m.add_function(wrap_pyfunction!(import_interlis_gpkg, m)?)
 }
 /// Repack a native or /vsimem/ GeoPackage in place, returning physical storage counts.
 #[pyfunction]
@@ -44,6 +45,23 @@ fn validate_gpkg<'py>(
         let path: std::path::PathBuf = path.extract()?;
         crate::with_warnings(py, || terrio::validate_gpkg(&path, &options))?
     };
+    let text = serde_json::to_string(&report).map_err(|e| crate::invalid(e.to_string()))?;
+    py.import("json")?.call_method1("loads", (text,))
+}
+
+/// Import an INTERLIS 2.3 (XTF) file as a GeoPackage with its relations; returns the report.
+#[pyfunction]
+#[pyo3(signature=(src, dst, *, epsg=None))]
+fn import_interlis_gpkg<'py>(
+    py: Python<'py>,
+    src: std::path::PathBuf,
+    dst: std::path::PathBuf,
+    epsg: Option<u32>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let utf8 =
+        |p: &std::path::Path| p.to_str().map(str::to_string).ok_or_else(|| crate::invalid("the path is not valid UTF-8".to_string()));
+    let (src, dst) = (utf8(&src)?, utf8(&dst)?);
+    let report = crate::with_warnings(py, || terrio::import_interlis_gpkg(&src, &dst, epsg))?;
     let text = serde_json::to_string(&report).map_err(|e| crate::invalid(e.to_string()))?;
     py.import("json")?.call_method1("loads", (text,))
 }

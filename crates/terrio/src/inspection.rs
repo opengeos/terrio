@@ -227,6 +227,9 @@ fn identify_header(bytes: &[u8], name: &str, length: Option<u64>) -> Option<Iden
     if crate::drivers::vector::citygml::looks_like(bytes) {
         return vector(VectorDriver::CityGML);
     }
+    if crate::drivers::vector::interlis::looks_like(bytes) {
+        return vector(VectorDriver::Interlis);
+    }
     if bytes.contains(&0) {
         return None;
     }
@@ -425,6 +428,8 @@ pub(crate) fn identify_unjudged(path: &str, deep: bool) -> Result<Option<Identif
         }
         #[cfg(not(remote))]
         crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => return Err(crate::Error::disabled("remote")),
+        crate::vfs::Location::Subfile { .. } => crate::vfs::subfile_head_and_len(&location, IDENTIFICATION_HEADER_BYTES as u64)
+            .and_then(|(header, length)| identify_header(&header, path, Some(length))),
         _ => None,
     };
     if identified.is_some() || !deep {

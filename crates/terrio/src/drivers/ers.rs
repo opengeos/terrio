@@ -117,6 +117,7 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
             }
         },
     };
+    let has_gt = origin.is_some();
     let gt = match origin {
         Some((x, y)) => {
             let (cx, cy) = (f("rasterinfo.registrationcellx").unwrap_or(0.0), f("rasterinfo.registrationcelly").unwrap_or(0.0));
@@ -128,7 +129,9 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
         .unwrap_or_default();
     let nodata = f("rasterinfo.nullcellvalue");
     let raster = common::raster_header(layout.cols, layout.rows, layout.bands, data_type, gt, crs, nodata)?;
-    RawRaster::open(RasterDataset::with_driver(raster, RasterDriver::ERS, nodata.is_some()), &data_file, layout, &[path])
+    let mut ds = RasterDataset::with_driver(raster, RasterDriver::ERS, nodata.is_some());
+    ds.geotransform_present = Some(has_gt);
+    RawRaster::open(ds, &data_file, layout, &[path])
 }
 
 /// The data file of a header: the header's path without its extension.

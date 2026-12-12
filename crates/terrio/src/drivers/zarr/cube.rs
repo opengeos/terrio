@@ -308,8 +308,8 @@ fn write_array_v3(
     attrs: Value,
 ) -> Result<()> {
     let chunks: Vec<usize> = shape.iter().map(|&s| s.max(1)).collect();
-    let array = NewArray { shape, chunks: &chunks, data_type, bytes, fill, dims: json!(dims), attrs };
-    write_array(&path.join(name), &array, Some("ZSTD"), Version::V3)?;
+    let array = NewArray { shape, chunks: &chunks, data_type, data: Samples::Le(bytes), fill, dims: json!(dims), attrs };
+    write_array(&path.join(name), &array, &compressor(Some("ZSTD"), &[], Version::V3)?, Version::V3)?;
     Ok(())
 }
 

@@ -14,8 +14,18 @@
 //! libjpeg's integer IDCTs: the full 8x8 "islow" (`jidctint.c`) and the DCT-scaled 4x4, 2x2 and
 //! 1x1 ones (`jidctred.c`), with libjpeg's output range limiting.
 
-/// libjpeg's slow-but-accurate integer IDCT (`jpeg_idct_islow`), with its output range limiting.
+/// libjpeg's slow-but-accurate integer IDCT (`jpeg_idct_islow`), with its output range limiting:
+/// with AVX2 in 32-bit lanes ([`super::decode_simd::try_idct_islow`]) when the quantizers (8-bit) and coefficients fit them,
+/// otherwise in 64-bit arithmetic, one column or row at a time.
 pub(super) fn idct_islow(coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stride: usize) {
+    if !super::decode_simd::try_idct_islow(coef, q, out, stride) {
+        idct_islow_scalar(coef, q, out, stride);
+    }
+}
+
+/// [`idct_islow`] in 64-bit arithmetic, for any coefficients.
+#[inline(never)]
+pub(super) fn idct_islow_scalar(coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stride: usize) {
     const CONST_BITS: i32 = 13;
     const PASS1_BITS: i32 = 2;
     const F_0_298631336: i64 = 2446;

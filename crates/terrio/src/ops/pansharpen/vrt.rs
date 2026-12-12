@@ -398,6 +398,7 @@ impl PansharpenVrt {
             })
             .collect::<Result<Vec<_>>>()?;
         header.driver = crate::formats::RasterDriver::VRT;
+        header.geotransform_present = Some(self.root.child("GeoTransform").is_some() || headers[0].geotransform_present.unwrap_or(true));
         // What each output band's element declares, found by its number as for nodata above. Its
         // `<ColorInterp>` is read as for a plain VRT band (GDAL's name, without case; `Undefined`
         // when absent, empty or unknown): GDAL does not take it from the spectral source band.

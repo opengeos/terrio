@@ -121,7 +121,10 @@ impl Source {
     /// Opens a local file (or downloads or extracts a remote or archived one).
     fn open_local(path: &str) -> Result<(Self, crate::vfs::LocalPath)> {
         let local = crate::vfs::resolve(path)?;
-        let file = std::fs::File::open(local.path()).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{path}': {e}"))))?;
+        let file = std::fs::File::open(local.path()).map_err(|e| {
+            let shown = crate::vfs::shown_local_path(path);
+            Error::Io(std::io::Error::new(e.kind(), format!("'{shown}': {e}")))
+        })?;
         Ok((Source::File(std::io::BufReader::with_capacity(1 << 20, file)), local))
     }
 }
@@ -136,6 +139,10 @@ pub(crate) trait FormatReader: Send + Sync {
     fn crs(&self) -> &LasCrs;
     /// The dimensions: `(name, type)`.
     fn dimensions(&self) -> Vec<(String, ValueType)>;
+    /// The LAS point record layout, for LAS, LAZ and COPC files.
+    fn layout(&self) -> Option<&Layout> {
+        None
+    }
     /// The format's name.
     fn format_name(&self) -> &'static str;
     /// Prepares reading the points in chunks of about `chunk` points.
@@ -408,6 +415,11 @@ impl PointCloudReader {
         self.inner.dimensions()
     }
 
+    /// The LAS point record layout, for LAS, LAZ and COPC files.
+    pub(crate) fn layout(&self) -> Option<&Layout> {
+        self.inner.layout()
+    }
+
     /// The COPC information record, for COPC files.
     pub fn copc_info(&self) -> Option<&CopcInfo> {
         self.inner.copc_info()
@@ -642,6 +654,10 @@ impl FormatReader for LasReader {
 
     fn dimensions(&self) -> Vec<(String, ValueType)> {
         self.layout.fields.iter().map(|f| (f.name.clone(), f.value_type)).collect()
+    }
+
+    fn layout(&self) -> Option<&Layout> {
+        Some(&self.layout)
     }
 
     fn format_name(&self) -> &'static str {

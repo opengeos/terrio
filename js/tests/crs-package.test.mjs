@@ -47,6 +47,10 @@ test("crs.json is the module's catalog", async () => {
   const albers = catalog.find((e) => e.authority === "EPSG" && e.code === 3577);
   assert.deepEqual(Object.keys(albers), ["authority", "code", "name", "kind", "deprecated", "replaced_by", "area_name", "bounds", "projection_method", "celestial_body"]);
   assert.equal(albers.name, "GDA94 / Australian Albers");
+  const zone4n = catalog.find((e) => e.authority === "ESRI" && e.code === 102404);
+  assert.equal(zone4n.name, "NAD_1983_CORS96_UTM_Zone_4N");
+  assert.equal(zone4n.area_name, "United States (USA) - between 162°W and 156°W - Alaska and offshore continental shelf (OCS).");
+  assert.deepEqual(zone4n.bounds, [-162, 50.98, -155.99, 74.71]);
   assert.ok(catalog.some((e) => e.deprecated) && catalog.some((e) => !e.deprecated));
 });
 

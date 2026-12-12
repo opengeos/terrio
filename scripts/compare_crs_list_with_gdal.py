@@ -18,7 +18,9 @@ reference, GDAL 3.12.2), the fields EPSG and ESRI changed between the two
 (``crates/terrio-crs/tests/data/crs_list_changes.json``, ``scripts/gen_crs_list_changes.py``) are
 reported as such and compared with PROJ 9.9.0's values: GDAL must have each changed field's PROJ
 9.8.1 value and terrio its PROJ 9.9.0 value, and a CRS added since is compared with PROJ 9.9.0's
-entry. Any other difference is reported as one.
+entry. Known upstream PROJ/Esri area-of-use errors corrected in ``scripts/gen_crs_catalog.py``
+(``AREA_OVERRIDES``) are checked against the corrected values and reported apart. Any other
+difference is reported as one.
 """
 
 import argparse
@@ -48,6 +50,18 @@ CHANGES = ROOT / "crates" / "terrio-crs" / "tests" / "data" / "crs_list_changes.
 # v13.102). Missing registry entries must fail even if a newer GDAL database lists additional
 # codes.
 EXPECTED_COUNTS = {"EPSG": 7961, "ESRI": 2582, "IAU_2015": 2201}
+
+# Intentional area-of-use corrections for upstream PROJ/Esri database errors (kept in sync with
+# AREA_OVERRIDES in scripts/gen_crs_catalog.py).
+AREA_OVERRIDES = {
+    ("ESRI", 102404): {
+        "upstream_area_name": "United States (USA) - between 168°W and 162°W - Alaska and offshore continental shelf (OCS).",
+        "upstream_bounds": [-168.0, 49.52, -161.99, 74.29],
+        "area_name": "United States (USA) - between 162°W and 156°W - Alaska and offshore continental shelf (OCS).",
+        "bounds": [-162.0, 50.98, -155.99, 74.71],
+        "reason": "EPSG:2134 (zone 4N) instead of Esri/PROJ's copied zone 3N area",
+    },
+}
 
 KINDS = {
     osr.OSR_CRS_TYPE_GEOGRAPHIC_2D: "geographic_2d",
@@ -118,7 +132,7 @@ def main():
     for authority in ("EPSG", "ESRI", "IAU_2015"):
         reference = gdal_entries(authority)
         ours = [e for e in listed if e["authority"] == authority]
-        differs, changed = [], []
+        differs, changed, overridden = [], [], []
         # The CRSs the registry removed since GDAL's PROJ: no rejection of terrio's, but terrio
         # must not list them.
         removed = set(changes["removed"][authority]) if changes else set()
@@ -156,6 +170,11 @@ def main():
                 if stale:
                     differs.append(f"{authority}:{e['code']} GDAL's {', '.join(stale)} is not {changes['from']}'s")
                 expected = {k: registry[k][1] if k in registry else v for k, v in expected.items()}
+            override = AREA_OVERRIDES.get((authority, e["code"]))
+            overridden_entry = False
+            if override is not None and expected["area_name"] == override["upstream_area_name"] and expected["bounds"] == override["upstream_bounds"]:
+                expected = {**expected, "area_name": override["area_name"], "bounds": override["bounds"]}
+                overridden_entry = True
             # A field terrio leaves out differs, also from an explicit null.
             fields = [k for k in expected if e.get(k, MISSING) != expected[k]]
             if fields:
@@ -163,6 +182,8 @@ def main():
             elif (added is not None or registry is not None) and not stale:
                 # Only a CRS that passed every check is counted as the registry's change.
                 changed.append(e["code"])
+            if not fields and overridden_entry:
+                overridden.append((e["code"], override["reason"]))
         name = f"{authority}: {len(ours)} listed CRSs, every field"
         if changed:
             name += f" (those the registry added or changed since {changes['from']} as {changes['to']} has them)"
@@ -174,6 +195,10 @@ def main():
             detail = (f"compared with {changes['to']}'s values (crs_list_changes.json): GDAL's {changes['from']} has them "
                       f"before {authority} added or changed them, e.g. {authority}:{changed[0]}")
             cases.append({"name": f"{authority}: {len(changed)} CRSs added or changed after {changes['from']}",
+                          "status": "not compared", "detail": detail})
+        if overridden:
+            detail = "; ".join(f"{authority}:{c} uses {r}" for c, r in overridden)
+            cases.append({"name": f"{authority}: {len(overridden)} CRS with upstream area-of-use override",
                           "status": "not compared", "detail": detail})
         codes = {e["code"] for e in ours}
         left_out = Counter(e["kind"] for c, e in reference.items() if c not in codes and c not in removed and c not in added_codes)

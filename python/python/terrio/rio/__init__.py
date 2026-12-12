@@ -38,6 +38,7 @@ from affine import Affine
 
 from terrio import __version__ as _terrio_version
 from terrio import _terrio
+from terrio._cancel import CancelToken, cancel_scope
 from terrio.rio import (
     coords,
     crs,
@@ -254,9 +255,9 @@ def open(
     if mode in ("w", "w+"):
         if not driver:
             driver = driver_from_extension(path)
-        get_writer_for_driver(driver)
+        writer_cls = get_writer_for_driver(driver)
         write_args["driver"] = driver
-        return DatasetWriter(path, mode, **write_args, **kwargs)
+        return writer_cls(path, mode, **write_args, **kwargs)
     raise DriverCapabilityError(f"mode must be one of 'r', 'r+', or 'w', not {mode}")
 
 
@@ -264,10 +265,12 @@ __all__ = [
     "CRS",
     "Affine",
     "Band",
+    "CancelToken",
     "Env",
     "MemoryFile",
     "band",
     "bool_",
+    "cancel_scope",
     "check_dtype",
     "complex128",
     "complex64",

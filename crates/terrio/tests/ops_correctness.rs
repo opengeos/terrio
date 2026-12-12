@@ -32,6 +32,46 @@ fn proximity_u64_computes_bottom_up_distances() {
 }
 
 #[test]
+fn proximity_geo_non_square_pixels_exact_distances_and_maxdist() {
+    let config = RasterConfig { cols: 5, rows: 5, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let mut values = vec![0u8; 25];
+    values[2 * 5 + 2] = 1;
+    let mut src = RasterDataset::new(Raster::from_data_native(config, RasterData::U8(values)).unwrap(), false);
+    // 10 m wide, 20 m tall pixels.
+    src.set_geo_transform([0.0, 10.0, 0.0, 100.0, 0.0, -20.0]);
+    src.raster.crs.epsg = Some(32633);
+
+    let geo = proximity(&src, &ProximityOptions { values: vec![1], geo_units: true, ..Default::default() }).unwrap();
+    for r in 0..5isize {
+        for c in 0..5isize {
+            let want = (((r as f64 - 2.0) * 20.0).hypot((c as f64 - 2.0) * 10.0) as f32) as f64;
+            assert_eq!(geo.raster.get(0, r, c), want, "non-square GEO mismatch at ({r},{c})");
+        }
+    }
+
+    // maxdist cuts an elliptical buffer in pixel space (15 m keeps +/-1 col = 10 m, drops +/-1 row = 20 m).
+    let clipped = proximity(
+        &src,
+        &ProximityOptions { values: vec![1], geo_units: true, max_distance: Some(15.0), nodata: Some(-1.0), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(clipped.raster.get(0, 2, 2), 0.0);
+    assert_eq!(clipped.raster.get(0, 2, 3), 10.0);
+    assert_eq!(clipped.raster.get(0, 3, 2), -1.0);
+
+    // PIXEL units remain pixel-space Euclidean regardless of pixel aspect ratio.
+    let px = proximity(&src, &ProximityOptions { values: vec![1], ..Default::default() }).unwrap();
+    assert_eq!(px.raster.get(0, 3, 2), 1.0);
+    assert_eq!(px.raster.get(0, 2, 3), 1.0);
+
+    // Square north-up pixels remain unchanged.
+    src.set_geo_transform([0.0, 10.0, 0.0, 50.0, 0.0, -10.0]);
+    let square = proximity(&src, &ProximityOptions { values: vec![1], geo_units: true, ..Default::default() }).unwrap();
+    assert_eq!(square.raster.get(0, 3, 2), 10.0);
+    assert_eq!(square.raster.get(0, 0, 0), ((800.0f64).sqrt() as f32) as f64);
+}
+
+#[test]
 fn sieve_preserves_nan_nodata_and_unmerged_float_values() {
     let config = RasterConfig { cols: 3, rows: 2, bands: 1, data_type: DataType::F32, nodata: f64::NAN, ..Default::default() };
     let values = vec![1.5f32, 1.5, f32::NAN, 1.5, 1.5, 1.5];

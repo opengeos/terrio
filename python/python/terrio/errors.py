@@ -39,7 +39,7 @@ class ResourceLimitError(TerrioError, MemoryError):
 
 
 class CancelledError(TerrioError):
-    """An operation was cancelled by its progress callback."""
+    """An operation was cancelled by its progress callback, a cancel token, or a deadline."""
 
 
 class InternalError(TerrioError):

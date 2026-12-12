@@ -22,6 +22,8 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 # Remote reads through `fetch` (`remote.rs`), shared with `terrio-js/zarr`.
 terrio-js-fetch = { path = "fetch" }
+# Shared CRS WebAssembly glue, also used by `terrio-crs` (`js/crs`).
+terrio-crs-js-bindings = { path = "crs-bindings" }
 js-sys = "0.3"
 console_error_panic_hook = "0.1"
 # The thread pool of the threaded module (the `threads` feature), whose main thread spins rather

@@ -110,3 +110,37 @@ fn emit_mask_helpers_public_api() {
     let q = build_emit_quality_mask(&[0.0, 1.0, 0.0, 0.0], 1, 2, 2, &[0, 1]).unwrap();
     assert_eq!(q, vec![1u8, 0u8]);
 }
+
+#[test]
+fn emit_quality_mask_handles_fill_and_multiple_flags() {
+    // 1x8 cube with 8 bands; selected bands = [0, 1, 2] (cloud, cirrus, water).
+    let mut mask = vec![0.0f32; 8 * 8];
+    // Pixel 0: cloud=1
+    mask[0] = 1.0;
+    // Pixel 1: cloud=1, cirrus=-9999 (raw _FillValue)
+    mask[8] = 1.0;
+    mask[8 + 1] = -9999.0;
+    // Pixel 2: cloud=1, water=NaN (decoded fill)
+    mask[2 * 8] = 1.0;
+    mask[2 * 8 + 2] = f32::NAN;
+    // Pixel 3: cloud=1, cirrus=1 (two flags set)
+    mask[3 * 8] = 1.0;
+    mask[3 * 8 + 1] = 1.0;
+    // Pixel 4: all selected bands 0 (unselected band 7 set should not affect result)
+    mask[4 * 8 + 7] = 1.0;
+    // Pixel 5: all selected bands raw fill -9999 (documented: unflagged)
+    mask[5 * 8] = -9999.0;
+    mask[5 * 8 + 1] = -9999.0;
+    mask[5 * 8 + 2] = -9999.0;
+    // Pixel 6: all selected bands NaN fill (documented: unflagged)
+    mask[6 * 8] = f32::NAN;
+    mask[6 * 8 + 1] = f32::NAN;
+    mask[6 * 8 + 2] = f32::NAN;
+    // Pixel 7: mix of raw fill and NaN fill, no set flag (documented: unflagged)
+    mask[7 * 8] = -9999.0;
+    mask[7 * 8 + 1] = f32::NAN;
+    mask[7 * 8 + 2] = 0.0;
+
+    let q = build_emit_quality_mask(&mask, 1, 8, 8, &[0, 1, 2]).unwrap();
+    assert_eq!(q, vec![1u8, 1, 1, 1, 0, 0, 0, 0]);
+}

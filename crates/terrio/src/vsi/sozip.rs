@@ -985,11 +985,11 @@ fn inputs_of(input: &str, options: &SozipOptions) -> Result<Vec<InputFile>> {
     }
     let base = if remote { input.split(['?', '#']).next().unwrap_or(input) } else { input };
     let base = base.trim_end_matches('/');
-    Ok(super::read_dir(&node, true, None)?
+    super::read_dir(&node, true, None)?
         .into_iter()
         .filter(|e| !e.is_dir())
-        .map(|e| (node.join(&e.name), stored(&format!("{base}/{}", e.name)), e.size.unwrap_or(0), e.modified))
-        .collect())
+        .map(|e| Ok((node.join(&e.name)?, stored(&format!("{base}/{}", e.name)), e.size.unwrap_or(0), e.modified)))
+        .collect()
 }
 
 /// Creates a SOZip archive from files (or directories, with `recursive`), as
@@ -1401,8 +1401,21 @@ impl MemberReader {
     /// Opens `inner` (a zip archive) at a member, when it can be read at random positions:
     /// stored, or Deflate with a valid SOZip index. `None` otherwise.
     pub(crate) fn open(mut inner: Box<dyn ReadSeek + Send + Sync>, member: &str) -> Result<Option<Self>> {
-        let cd = zipdir::central_directory(&mut *inner)?;
-        let e = cd.iter().find(|e| super::clean_member(&e.name) == member).ok_or_else(|| not_found(member))?;
+        let cd = zipdir::central_directory_within(&mut *inner, &crate::vfs::ZipLimits::from_config())?;
+        let mut seen = HashSet::with_capacity(cd.len());
+        let mut matched: Option<&CdEntry> = None;
+        for entry in &cd {
+            if !seen.insert(entry.name.as_str()) {
+                return Err(Error::InvalidData(crate::vfs::AMBIGUOUS_ZIP.into()));
+            }
+            if super::clean_member(&entry.name) == member {
+                if matched.is_some() {
+                    return Err(Error::InvalidData(crate::vfs::AMBIGUOUS_ZIP.into()));
+                }
+                matched = Some(entry);
+            }
+        }
+        let e = matched.ok_or_else(|| not_found(member))?;
         let data_start = zipdir::data_offset(&mut *inner, e)?;
         let index = match e.method {
             0 => {

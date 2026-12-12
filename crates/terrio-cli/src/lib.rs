@@ -47,6 +47,10 @@ enum Command {
     ///
     /// Checks core and extension requirements.
     GpkgValidate(cmd::gpkg::ValidateArgs),
+    /// Import an INTERLIS 2.3 file as a GeoPackage.
+    ///
+    /// One table per class; references become Related Tables relations.
+    InterlisImport(cmd::gpkg::InterlisImportArgs),
     /// Identify many datasets from their headers.
     ///
     /// Reads bounded headers, without decoding payloads.
@@ -432,6 +436,8 @@ enum Command {
     /// expressions, assignments, tiles, normals, clusters, sampling, covariance features, outlier
     /// factors, raster values and polygon attributes.
     Filter(cmd::filter::Args),
+    /// Build virtual point clouds (.vpc) from point cloud tiles.
+    Vpc(cmd::vpc::Args),
     /// Manage local, in-memory, cloud and archive files.
     ///
     /// Works on local, in-memory (/vsimem/), cloud (S3, GCS, Azure), HTTP and archive (zip, tar)
@@ -563,6 +569,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::RpftocCreate(a) => cmd::rpftoc::run(&a),
         Command::GpkgRepack(a) => cmd::gpkg::repack(a),
         Command::GpkgValidate(a) => cmd::gpkg::validate(a),
+        Command::InterlisImport(a) => cmd::gpkg::interlis_import(a),
         Command::Identify(a) => cmd::inspection::identify(a),
         Command::DatasetCopy(a) => cmd::dataset_files::transfer(a, false),
         Command::DatasetRename(a) => cmd::dataset_files::transfer(a, true),
@@ -663,6 +670,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::VectorGrid(a) => cmd::vector_grid::run(a),
         Command::Lineref(a) => cmd::lineref::run(a),
         Command::Filter(a) => cmd::filter::run(a),
+        Command::Vpc(a) => cmd::vpc::run(a),
         Command::Vsi(a) => cmd::vsi::run(a),
         Command::Mcp => serve_mcp(terrio, threads),
         Command::Ui(a) => serve_ui(a, terrio, threads),

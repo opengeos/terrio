@@ -18,7 +18,7 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
     python scripts/perf_matrix.py report RESULTS.jsonl             # the summary of a run again
     python scripts/perf_matrix.py run --format zarr --base /tmp/terrio-main   # also time another build
     python scripts/perf_matrix.py counts --out /tmp/counts --base /tmp/terrio-main  # exact I/O counts
-    python scripts/perf_matrix.py run --format zarr --js           # also terrio-js/zarr and zarrita in Node.js
+    python scripts/perf_matrix.py run --format zarr --js           # also terrio-js and terrio-js/zarr, and zarrita, in Node.js
 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
@@ -49,6 +49,8 @@ objects of public AWS buckets from AWS S3 itself, unsigned. osm reads two OpenSt
 extracts, pinned likewise, layer by layer. geotiff-large is a GeoTIFF larger than a worker
 capped with --memory-max (Linux, systemd-run --user), read in windows and decimated, and copied
 whole (translate, local and cold only), terrio's copy compared with GDAL's reference copy.
+zarr-large is a Zarr array of the same size, read in windows and copied whole likewise, and
+geoparquet-large a GeoParquet file of polygons larger than the cap, read in bboxes and filtered.
 """
 
 from __future__ import annotations
@@ -502,9 +504,10 @@ class Zarr:
     # As GeoTIFF's, with `band` (one band of a cube) in place of an overview.
     ACCESS = ["window", "windows16", "full", "band", "threads4"]
     EXT = ".zarr"
+    TILE = None  # the side of the terrain repeated over the array: None, the array's own side
 
-    @staticmethod
-    def axes(name: str) -> dict:
+    @classmethod
+    def axes(cls, name: str) -> dict:
         """The values of the matrix's axes for a fixture.
 
         Args:
@@ -513,7 +516,7 @@ class Zarr:
         Returns:
             Its `codec`, `dtype` and `layout`.
         """
-        fmt, dtype, bands, _, chunk, shard, comp = Zarr.FIXTURES[name]
+        fmt, dtype, bands, _, chunk, shard, comp = cls.FIXTURES[name]
         side = chunk if isinstance(chunk, int) else "x".join(map(str, chunk))
         return {
             "codec": f"v{fmt}/{comp}",
@@ -548,8 +551,8 @@ class Zarr:
             return BloscCodec(cname=cname, clevel=5, shuffle=shuffle)
         return {"gzip": GzipCodec(level=6), "zstd": ZstdCodec(level=3)}[comp]
 
-    @staticmethod
-    def make(out: Path) -> None:
+    @classmethod
+    def make(cls, out: Path) -> None:
         """Writes the format's fixtures that are not there yet, and its warm-up file.
 
         Args:
@@ -568,30 +571,35 @@ class Zarr:
             w[:] = 1
 
         publish(out / "_warmup.zarr", warmup)
-        for name, (fmt, dtype, bands, size, chunk, shard, comp) in Zarr.FIXTURES.items():
+        for name, (fmt, dtype, bands, size, chunk, shard, comp) in cls.FIXTURES.items():
             path = out / f"{name}.zarr"
             if path.exists():
                 continue
-            data = terrain(np, size, bands, dtype)
+            tile = cls.TILE or size
+            if size % tile:
+                raise ValueError(f"{name}: its side, {size}, is not a multiple of the terrain's, {tile}")
+            data = terrain(np, tile, bands, dtype)
             if bands == 1:
                 data = data[0]
             chunks = (chunk, chunk) if isinstance(chunk, int) else chunk
             shards = (shard, shard) if shard else None
 
-            def write(tmp, data=data, chunks=chunks, shards=shards, fmt=fmt, dtype=dtype, comp=comp, bands=bands):
+            def write(tmp, data=data, size=size, tile=tile, chunks=chunks, shards=shards, fmt=fmt, dtype=dtype, comp=comp, bands=bands):
                 z = zarr.create_array(
-                    str(tmp), shape=data.shape, chunks=chunks, shards=shards, dtype=dtype, zarr_format=fmt,
+                    str(tmp), shape=(*data.shape[:-2], size, size), chunks=chunks, shards=shards, dtype=dtype, zarr_format=fmt,
                     compressors=Zarr._codecs(fmt, comp), fill_value=0,
                     dimension_names=None if fmt == 2 else (["band", "y", "x"] if bands > 1 else ["y", "x"]),
                 )
-                z[:] = data
+                for y in range(0, size, tile):
+                    for x in range(0, size, tile):
+                        z[..., y:y + tile, x:x + tile] = data
 
             publish(path, write)
             mb = sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) >> 20
             print(f"{path.name}: {mb} MB", flush=True)
 
-    @staticmethod
-    def meta(path: Path, access: str) -> dict | None:
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
         """What a read of a fixture needs, from the fixture's own chunk tables.
 
         Args:
@@ -601,7 +609,7 @@ class Zarr:
         Returns:
             `need_bytes` (and what the reader needs), or `None` when the access does not apply.
         """
-        fmt, dtype, bands, size, chunk, shard, _ = Zarr.FIXTURES[path.stem]
+        fmt, dtype, bands, size, chunk, shard, _ = cls.FIXTURES[path.stem]
         if access == "band" and bands == 1:
             return None
         cb, ch = (1, chunk) if isinstance(chunk, int) else (chunk[0], chunk[1])
@@ -720,6 +728,7 @@ class GeoParquet:
     ACCESS = ["full", "columns", "bbox", "bbox16", "threads4", "where"]
     EXT = ".parquet"
     EXTENT = (0.0, 0.0, 100_000.0, 100_000.0)
+    BOX = 10  # a bbox's side: 1/BOX of the extent's
 
     @staticmethod
     def axes(name: str) -> dict:
@@ -828,7 +837,7 @@ class GeoParquet:
 
     @classmethod
     def bboxes(cls, n: int) -> list[tuple[float, float, float, float]]:
-        """The n boxes of 1/10 x 1/10 of the extent (1% of its area), spread over it.
+        """The n boxes of 1/BOX x 1/BOX of the extent (1% of its area at 10), spread over it.
 
         Args:
             n: The number of boxes.
@@ -837,7 +846,7 @@ class GeoParquet:
             `(min_x, min_y, max_x, max_y)` of each box.
         """
         x0, y0, x1, y1 = cls.EXTENT
-        w, h = (x1 - x0) / 10, (y1 - y0) / 10
+        w, h = (x1 - x0) / cls.BOX, (y1 - y0) / cls.BOX
         corners = [(x0 + (x1 - x0 - w) * ((i * 0.37 + 0.45) % 1), y0 + (y1 - y0 - h) * ((i * 0.61 + 0.45) % 1)) for i in range(n)]
         return [(bx, by, bx + w, by + h) for bx, by in corners]
 
@@ -1759,9 +1768,10 @@ class Shapefile:
     A shapefile is several files (`.shp`, `.shx`, `.dbf`, `.prj`, `.cpg` and `.qix`): each fixture
     is a directory holding one, so a case's HTTP requests are those under the fixture's name.
     terrio reads a bbox with `terrio.open_vector`, and every feature or two columns with
-    `terrio.open_stream`. It searches a local file's `.qix`; for a URL it downloads the `.shp`, `.shx`,
-    `.dbf`, `.prj` and `.cpg` whole, without the `.qix`, before reading them. GDAL reads those files
-    and the `.qix` by range requests instead.
+    `terrio.open_stream`. A bbox read searches the `.qix` of a local file, and of a URL by range
+    requests, fetching the `.shx` entries, `.shp` records and `.dbf` rows of the shapes it finds, as
+    GDAL does; a URL without a `.qix` (or `.shx`), and a read of every feature or two columns,
+    download the `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` whole before reading them.
     """
 
     # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The encoding is
@@ -2032,9 +2042,9 @@ class GeoJson:
 
     Text formats have no index and no columnar layout: every read parses the whole file, so the
     reads are of every feature, through terrio's streamed reader (`open_stream`) and its eager one
-    (`open_vector`), and of two columns. GDAL reads all three with pyogrio's `read_arrow`. terrio
-    streams a local file only: over HTTP, `open_stream` downloads the file and reads it eagerly,
-    so `full` and `eager` time the same path there. Reference: GDAL 3.13.3.
+    (`open_vector`), and of two columns. GDAL reads all three with pyogrio's `read_arrow`. Over
+    HTTP, terrio's `open_stream` downloads the file once to a temporary file and streams it from
+    there, where `open_vector` reads the document whole. Reference: GDAL 3.13.3.
     """
 
     DRIVER, EXT = "GeoJSON", ".geojson"
@@ -3396,7 +3406,7 @@ PATHS["zonal"] = [
 ]
 
 
-ON_REQUEST = {"geotiff-large"}  # never chosen by changed files: a 2.1 GB fixture and --memory-max, local
+ON_REQUEST = {"geotiff-large", "zarr-large", "geoparquet-large"}  # never chosen by changed files: GB fixtures and --memory-max, local
 
 
 def touched(paths: list[str]) -> list[str]:
@@ -3777,8 +3787,6 @@ class VectorOps(_Operation):
         # features) are self-crossing lines GDAL splits; a report with another count is a change.
         "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
-        # One polygon wholly inside the box (id 374002) loses a collinear vertex in terrio's clip:
-        # its WKB differs from GDAL's, its area does not, so the case is within its tolerance.
         "clip_polygons": ("poly_valid_noindex", "clip", 0.5, 1e-9),
         "buffer_polygons": ("poly_valid_noindex", "buffer", 5.0, 5e-4),
     }
@@ -3931,15 +3939,14 @@ class Cli:
     REFERENCE_TIMEOUT = 900  # seconds: the reference runs once per case, untimed, outside `run --timeout`
     WARM = (["info", "{src}"], ["gdalinfo", "{src}"])  # terrio's arguments, GDAL's command
     # access: (input fixture, terrio's arguments, GDAL's command, output extension). A command
-    # without `{dst}` writes its output to standard output. Both COGs compute their overviews by
-    # averaging: by default GDAL copies the source's and terrio computes them with cubic.
+    # without `{dst}` writes its output to standard output. Both COGs copy the source's overviews
+    # (`OVERVIEWS=AUTO`, both tools' default).
     CASES = {
         "info": ("u16_deflate_p2", ["info", "--json", "{src}"], ["gdalinfo", "-json", "{src}"], ".json"),
         "translate_window": ("u16_deflate_p2", ["translate", "--srcwin", "1000", "1000", "2048", "2048", "{src}", "{dst}"],
                              ["gdal_translate", "-q", "-srcwin", "1000", "1000", "2048", "2048", "{src}", "{dst}"], ".tif"),
-        "convert_cog": ("u16_deflate_p2", ["convert", "-f", "COG", "--co", "COMPRESS=DEFLATE", "--co", "OVERVIEW_RESAMPLING=AVERAGE", "{src}", "{dst}"],
-                        ["gdal_translate", "-q", "-of", "COG", "-co", "COMPRESS=DEFLATE", "-co", "OVERVIEW_RESAMPLING=AVERAGE",
-                         "-co", "OVERVIEWS=IGNORE_EXISTING", "-co", "NUM_THREADS={threads}", "{src}", "{dst}"], ".tif"),
+        "convert_cog": ("u16_deflate_p2", ["convert", "-f", "COG", "--co", "COMPRESS=DEFLATE", "{src}", "{dst}"],
+                        ["gdal_translate", "-q", "-of", "COG", "-co", "COMPRESS=DEFLATE", "-co", "NUM_THREADS={threads}", "{src}", "{dst}"], ".tif"),
     }
     ACCESS = list(CASES)
 
@@ -5109,12 +5116,12 @@ class GeoTiffLarge(GeoTiff):
         """What a case needs: as GeoTIFF's, or for `translate` GDAL's reference output, written now.
 
         Args:
-            path: The fixture.
+            path: The fixture: a file, or a directory store (`ZarrLarge`'s).
             access: The access pattern.
 
         Returns:
             As `GeoTiff.meta`; for `translate`, the source, output directory and reference, `n`
-            and `need_bytes` (the whole file).
+            and `need_bytes` (every byte of the fixture).
         """
         if access != "translate":
             return GeoTiff.meta(path, access)
@@ -5127,14 +5134,14 @@ class GeoTiffLarge(GeoTiff):
         out = _writes_dir(path.parent)
         # Kept beside the fixture for every source and run: named after the source's size and
         # time, the options and GDAL's version, so a change writes a new one beside the old.
-        st = path.stat()
-        key = hashlib.sha256(f"{st.st_size} {st.st_mtime_ns} {GeoTiffLarge.TRANSLATE} {gdal.__version__}".encode()).hexdigest()[:12]
+        size = sum(f.stat().st_size for f in _files(path))
+        key = hashlib.sha256(f"{size} {path.stat().st_mtime_ns} {GeoTiffLarge.TRANSLATE} {gdal.__version__}".encode()).hexdigest()[:12]
         ref = path.with_name(f"_{path.stem}.translate-{key}.tif")
         if not ref.exists():
             # Older references stay: another run, with another GDAL, may be comparing with one.
             publish(ref, lambda tmp: _spawned(GeoTiffLarge.reference, str(path), str(tmp)))
         return {"src": str(path), "out": str(out), "ref": str(ref), "n": ds.RasterXSize * ds.RasterYSize * ds.RasterCount,
-                "need_bytes": path.stat().st_size, "gdal_out_bytes": ref.stat().st_size}
+                "need_bytes": size, "gdal_out_bytes": ref.stat().st_size}
 
     @staticmethod
     def gdal_translate(src: str, dst: str, threads: str) -> None:
@@ -5331,6 +5338,135 @@ class GeoTiffLarge(GeoTiff):
 
 
 FORMATS["geotiff-large"] = GeoTiffLarge
+
+
+class ZarrLarge(Zarr):
+    """A Zarr array larger than a capped worker's memory (`run --memory-max`): reads of bounded
+    outputs (windows, threads), as Zarr's, without the whole array, and `geotiff-large`'s
+    whole-file copy to a tiled DEFLATE GeoTIFF (`translate`, local or cold).
+
+    `v3_zstd_u16`'s terrain tiled 8 x 8, written by zarr-python with that fixture's options: in
+    chunks of 512 pixels, and in shards of 4096 pixels holding them.
+    """
+
+    FIXTURES = {
+        "v3_zstd_u16_32768": (3, "uint16", 1, 32768, 512, None, "zstd"),  # 2 GiB of pixels
+        "v3_shard4096_u16_32768": (3, "uint16", 1, 32768, 512, 4096, "zstd"),
+    }
+    ACCESS = ["window", "windows16", "threads4", "translate"]
+    OUTPUT_ACCESS, NO_REMOTE = GeoTiffLarge.OUTPUT_ACCESS, GeoTiffLarge.NO_REMOTE
+    TILE = Zarr.FIXTURES["v3_zstd_u16"][3]
+    compare_output = GeoTiffLarge.compare_output
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """What a case needs: as Zarr's, or for `translate` as `geotiff-large`'s.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            As `Zarr.meta`, or `GeoTiffLarge.meta`.
+        """
+        return GeoTiffLarge.meta(path, access) if access == "translate" else super().meta(path, access)
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture: as Zarr's, or for `translate` as `geotiff-large`'s.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            As `Zarr.reader`, or `GeoTiffLarge.reader`.
+        """
+        return GeoTiffLarge.reader(tool, access, meta) if access == "translate" else super().reader(tool, access, meta)
+
+
+FORMATS["zarr-large"] = ZarrLarge
+
+
+class GeoParquetLarge(GeoParquet):
+    """A GeoParquet file larger than a capped worker's memory (`run --memory-max`): reads of
+    bounded outputs (bboxes, threads, an attribute filter), as GeoParquet's, without every row.
+
+    A GeoParquet fixture's rows tiled k x k over k x k of its extents, each copy's geometries
+    translated by GDAL's SQLite dialect (`ST_Translate`, SpatiaLite; reference: GDAL 3.13.3) and
+    written by GDAL with that fixture's options, without sorting again: each copy keeps the
+    fixture's order (sorted by bbox), the copies in rows of tiles. The reads return about as many
+    rows as from the source fixture: bboxes of GeoParquet's size (1/(10 K) of the extent's side),
+    spread over the copies, and a `where` of `id < 4000 // K²` over the copies' `id`s, which every
+    row group holds.
+    """
+
+    # name: (the GeoParquet fixture whose rows are tiled, tiles per side)
+    FIXTURES = {"poly_wkb_rg64k_zstd_bbox_sorted_6x6": ("poly_wkb_rg64k_zstd_bbox_sorted", 6)}
+    ACCESS = ["bbox", "bbox16", "threads4", "where"]
+    K = 6  # tiles per side of every fixture: `EXTENT`, `BOX` and `WHERE` are theirs
+    EXTENT = (GeoParquet.EXTENT[0], GeoParquet.EXTENT[1], GeoParquet.EXTENT[0] + K * (GeoParquet.EXTENT[2] - GeoParquet.EXTENT[0]),
+              GeoParquet.EXTENT[1] + K * (GeoParquet.EXTENT[3] - GeoParquet.EXTENT[1]))
+    BOX = GeoParquet.BOX * K
+    WHERE_BELOW = GeoParquet.WHERE_BELOW // K**2  # 111 of each copy's ids: 3,996 rows
+    WHERE = f"{GeoParquet.WHERE_COLUMN} < {WHERE_BELOW}"
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        src, k = cls.FIXTURES[name]
+        axes = GeoParquet.axes(src)
+        return {**axes, "layout": f"{axes['layout']}/{k}x{k} tiles"}
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Writes the fixtures that are not there yet, through a VRT of translated copies of their
+        source fixture, and the warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        from xml.sax.saxutils import escape
+
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        sources = GeoParquet.sources(out)
+        x0, y0, x1, y1 = GeoParquet.EXTENT
+        for name, (src, k) in cls.FIXTURES.items():
+            path = out / f"{name}.parquet"
+            if path.exists():
+                continue
+            if k != cls.K:
+                raise ValueError(f"{name}: {k} tiles per side, where EXTENT covers {cls.K}")
+            geom, rows, rg, comp, enc, cover, sort = GeoParquet.FIXTURES[src]
+            lco = [f"ROW_GROUP_SIZE={rg}", f"COMPRESSION={comp}", f"GEOMETRY_ENCODING={enc}", f"WRITE_COVERING_BBOX={'YES' if cover else 'NO'}"]
+            with tempfile.TemporaryDirectory(dir=out) as work:  # the source fixture once, gone once the file is written
+                tile = Path(work) / "tile.parquet"
+                gdal.VectorTranslate(str(tile), str(sources[geom]), format="Parquet",
+                                     layerCreationOptions=[*lco, f"SORT_BY_BBOX={'YES' if sort else 'NO'}"], limit=rows)
+                layers = "".join(
+                    f'<OGRVRTLayer name="t{j}_{i}"><SrcDataSource>{escape(str(tile))}</SrcDataSource>'
+                    f'<SrcSQL dialect="SQLite">SELECT ST_Translate(geometry, {i * (x1 - x0)}, {j * (y1 - y0)}, 0) AS geometry, id, value, class, year FROM tile</SrcSQL>'
+                    f'<LayerSRS>EPSG:32631</LayerSRS></OGRVRTLayer>'
+                    for j in range(k) for i in range(k))
+                kind = {"polygon": "wkbPolygon", "point": "wkbPoint", "line": "wkbLineString"}[geom]
+                vrt = (f'<OGRVRTDataSource><OGRVRTUnionLayer name="{name}">{layers}<GeometryType>{kind}</GeometryType>'
+                       '<LayerSRS>EPSG:32631</LayerSRS></OGRVRTUnionLayer></OGRVRTDataSource>')
+                publish(path, lambda tmp, vrt=vrt, lco=lco: gdal.VectorTranslate(str(tmp), vrt, format="Parquet", layerCreationOptions=[*lco, "SORT_BY_BBOX=NO"]))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+        publish(out / "_warmup.parquet", lambda tmp: gdal.VectorTranslate(str(tmp), str(sources["point"]), format="Parquet", limit=100))
+
+
+FORMATS["geoparquet-large"] = GeoParquetLarge
 
 
 # =============================================================================================
@@ -6237,6 +6373,9 @@ def _transmit(n: int, rate: float, continued: bool) -> None:
 
 class _Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # TCP_NODELAY: the headers and the body go out in separate writes, so with Nagle's algorithm
+    # a small body waits for the client's delayed ACK of the headers (~40 ms on Linux).
+    disable_nagle_algorithm = True
     latency = 0.02
     rate = 0.0  # bytes per second of the shared link; 0 is unlimited
 
@@ -6381,10 +6520,14 @@ def threads(access: str) -> int:
 
 
 JS_SCRIPT = Path(__file__).resolve().parent.parent / "js" / "bench" / "matrix.mjs"
-# A format's Node.js readers: terrio's lean WebAssembly module (terrio-js/cog, /zarr, /geoparquet)
-# and the reference JavaScript library.
-JS_TOOLS = {"geotiff": ("terrio_js", "geotiff_js"), "zarr": ("terrio_js", "zarrita"), "geoparquet": ("terrio_js", "hyparquet")}
-JS_NAMES = ("terrio_js", "geotiff_js", "zarrita", "hyparquet")
+# A format's Node.js readers: terrio's lean WebAssembly module (`terrio_js`: terrio-js/cog, /zarr,
+# /geoparquet), its full module (`terrio_js_full`: terrio-js) and the reference JavaScript library.
+JS_TOOLS = {"geotiff": ("terrio_js", "terrio_js_full", "geotiff_js"), "zarr": ("terrio_js", "terrio_js_full", "zarrita"),
+            "geoparquet": ("terrio_js", "terrio_js_full", "hyparquet")}
+# The full module's other builds, from the package `node js/build.mjs` builds (`--js-web`).
+JS_WEB_TOOLS = ("terrio_js_threads", "terrio_js_memory64")
+JS_NAMES = ("terrio_js", "terrio_js_full", *JS_WEB_TOOLS, "geotiff_js", "zarrita", "hyparquet")
+JS_SOURCES = ("local", "cold", "http", "s3")  # what the Node.js readers read (not `s3-public`)
 
 
 def js_items(fmt: str, access: str, meta: dict) -> list[dict]:
@@ -6413,6 +6556,63 @@ def js_items(fmt: str, access: str, meta: dict) -> list[dict]:
     return [{"band": 6}] if access == "band" else [{}]
 
 
+def js_url(src: str) -> str:
+    """The URL or path a Node.js reader opens for a case's source.
+
+    The Node.js readers have no S3 client: they read an S3 source as the path-style URL of the
+    harness's server (`AWS_S3_ENDPOINT`, which an S3 sample's environment holds), unsigned.
+
+    Args:
+        src: A local path, an HTTP URL or an `s3://` URL.
+
+    Returns:
+        The path, or the HTTP URL.
+    """
+    if not src.startswith("s3://"):
+        return src
+    return f"http://{os.environ['AWS_S3_ENDPOINT']}/{src.removeprefix('s3://')}"
+
+
+def _run_node(cmd: list[str], prctl, cold_path: str | None) -> tuple[int, str, str, dict]:
+    """Runs Node.js to its end; for a cold read, drops the fixture from the page cache between the warm-up and the read.
+
+    Args:
+        cmd: The command: node, js/bench/matrix.mjs and its job.
+        prctl: libc's `prctl`, or None: with it Node.js dies with this process (`PR_SET_PDEATHSIG`).
+        cold_path: The fixture to evict once the script says `ready` (it then waits for `go`), or None.
+
+    Returns:
+        Its exit status, standard output and standard error, and the eviction's counts (`cache_pages`,
+        `resident_before`, `resident_after`) for a cold read.
+    """
+    hook = (lambda: prctl(1, 9)) if prctl else None  # PR_SET_PDEATHSIG, SIGKILL
+    if cold_path is None:
+        p = subprocess.run(cmd, capture_output=True, text=True, preexec_fn=hook)
+        return p.returncode, p.stdout, p.stderr, {}
+    cold = {}
+    with tempfile.TemporaryFile("w+") as err:  # a file, not a pipe that a chatty process could fill
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, preexec_fn=hook)
+        try:
+            out = p.stdout.readline()
+            if out.strip() == "ready":
+                cold = evict(Path(cold_path))
+                p.stdin.write("go\n")
+                p.stdin.flush()
+                out = ""
+            out += p.stdout.read()
+        except BrokenPipeError:  # it died after `ready`: reported with its status
+            out = ""
+        except BaseException:
+            p.kill()
+            raise
+        finally:
+            with contextlib.suppress(BrokenPipeError):
+                p.stdin.close()
+            code = p.wait()
+        err.seek(0)
+        return code, out, err.read(), cold
+
+
 def js_worker(spec: dict) -> dict:
     """Reads one case in Node.js: one sample of a JavaScript reader, as `worker`'s.
 
@@ -6420,40 +6620,46 @@ def js_worker(spec: dict) -> dict:
     the read in its own process, and takes its bytes (`rchar`) and peak memory (`VmHWM`); this
     process then hashes and sums the values it wrote, as `worker` does a Python reader's. A
     table's values are its `id` (else `value`) column alone, so a table case has no digest and
-    matches by sum and count at most. Node.js dies with this worker (`PR_SET_PDEATHSIG`).
+    matches by sum and count at most. Node.js dies with this worker (`PR_SET_PDEATHSIG`). A cold
+    read is the Rust program's protocol: the script says `ready` after its warm-up, this process
+    evicts the fixture and answers `go`.
 
     Args:
-        spec: As `worker`'s; the environment's `TERRIO_JS_PKG` is the directory of terrio's modules.
+        spec: As `worker`'s; the environment's `TERRIO_JS_PKG` is the directory of terrio's Node.js
+            builds, `TERRIO_JS_WEB` that of the web package (the threads and memory64 builds), and
+            the S3 sample's `AWS_S3_ENDPOINT` the server an `s3://` source is read from.
 
     Returns:
         The sample, as `worker`'s.
 
     Raises:
-        RuntimeError: A source other than a local path or HTTP, or the reader's failure: what
-            js/bench/matrix.mjs reports, such as a read the library cannot do.
+        RuntimeError: A public S3 source, or the reader's failure: what js/bench/matrix.mjs
+            reports, such as a read the library cannot do.
     """
     import numpy as np
 
-    src, n = spec["src"], threads(spec["access"])
-    if spec.get("cold") or not src.startswith(("/", "http://")):
-        raise RuntimeError(f"{spec['tool']}: the Node.js readers read the local and http sources only")
-    prctl = _libc().prctl if sys.platform.startswith("linux") else None
+    n = threads(spec["access"])
+    if "local_copy" in spec:
+        raise RuntimeError(f"{spec['tool']}: the Node.js readers do not read public S3 objects")
+    src, cold = js_url(spec["src"]), bool(spec.get("cold"))
     # The runner's directory for the values, which it removes after this process ends, even killed
     # at its timeout; called alone, this process's own.
     given = spec.get("values_dir")
     with contextlib.nullcontext(given) if given else tempfile.TemporaryDirectory() as d:
+        js_dir = JS_SCRIPT.parents[1]
         job = {"tool": spec["tool"], "format": spec["format"], "src": src, "warm": src.rsplit("/", 1)[0] + "/_warmup" + FORMATS[spec["format"]].EXT,
-               "items": js_items(spec["format"], "threads4" if n else spec["access"], spec["meta"]), "threads": n,
-               "pkg": os.environ.get("TERRIO_JS_PKG", str(JS_SCRIPT.parents[1] / "pkg-node")), "out": f"{d}/values"}
-        p = subprocess.run(["node", str(JS_SCRIPT), json.dumps(job)], capture_output=True, text=True,
-                           preexec_fn=(lambda: prctl(1, 9)) if prctl else None)  # PR_SET_PDEATHSIG, SIGKILL
-        if p.returncode:
-            raise RuntimeError((p.stderr.strip().splitlines() or [f"node exit {p.returncode}"])[-1][:300])
-        r = json.loads(p.stdout.strip().splitlines()[-1])
+               "items": js_items(spec["format"], "threads4" if n else spec["access"], spec["meta"]), "threads": n, "cold": cold,
+               "pkg": os.environ.get("TERRIO_JS_PKG", str(js_dir / "pkg-node")), "web": os.environ.get("TERRIO_JS_WEB", str(js_dir / "pkg")),
+               "out": f"{d}/values"}
+        prctl = _libc().prctl if sys.platform.startswith("linux") else None
+        code, stdout, stderr, evicted = _run_node(["node", str(JS_SCRIPT), json.dumps(job)], prctl, spec["src"] if cold else None)
+        if code:
+            raise RuntimeError((stderr.strip().splitlines() or [f"node exit {code}"])[-1][:300])
+        r = json.loads(stdout.strip().splitlines()[-1])
         with open(job["out"], "rb") as f:
             out = [np.fromfile(f, it["dtype"], math.prod(it["shape"])).reshape(it["shape"]) for it in r.pop("items")]
     sums = [checksum(a) for a in out]
-    return {**r, "sum": sum(s[0] for s in sums), "n": sum(s[1] for s in sums),
+    return {**evicted, **r, "sum": sum(s[0] for s in sums), "n": sum(s[1] for s in sums),
             "digest": None if spec["format"] == "geoparquet" else digest(out)}
 
 
@@ -7008,16 +7214,21 @@ def run(args: argparse.Namespace) -> None:
             envs["gdal_allcpus"] = {k: v for k, v in env.items() if k != "GDAL_CACHEMAX"} | {"GDAL_NUM_THREADS": "ALL_CPUS"}
             tools.append("gdal_allcpus")
             head["machine"]["gdal_allcpus"] = True
-        if getattr(args, "js", None):  # the format's Node.js readers, terrio's modules from --js
-            for t in JS_TOOLS[args.format]:
+        if getattr(args, "js", None):  # the format's Node.js readers, terrio's modules from --js and --js-web
+            web = args.js_web.expanduser().resolve() if getattr(args, "js_web", None) else None
+            for t in (*JS_TOOLS[args.format], *(JS_WEB_TOOLS if web else ())):
                 tools.append(t)
-                envs[t] = {**env, "TERRIO_JS_PKG": str(args.js.expanduser().resolve())}
+                envs[t] = {**env, "TERRIO_JS_PKG": str(args.js.expanduser().resolve()), **({"TERRIO_JS_WEB": str(web)} if web else {})}
             if not shutil.which("node"):
                 sys.exit("--js needs Node.js (`node`) on PATH")
             head["machine"]["node"] = subprocess.run(["node", "--version"], capture_output=True, text=True, check=True).stdout.strip()
             modules = JS_SCRIPT.parents[1] / "node_modules"
             head["machine"]["versions"] |= {m: json.loads((modules / m / "package.json").read_text())["version"]
                                             for m in ("geotiff", "zarrita", "@zarrita/storage", "hyparquet", "hyparquet-compressors") if (modules / m).is_dir()}
+            # terrio's own builds: the Node.js package's version (and the web package's, for the threads and memory64 builds)
+            for label, d in (("terrio-js", args.js.expanduser()), ("terrio-js web", web)):
+                if d and (d / "package.json").is_file():
+                    head["machine"]["versions"][label] = json.loads((d / "package.json").read_text())["version"]
         if head["machine"]["on_ac"] is False and not args.allow_battery:
             sys.exit("on battery, timings are slower and vary: plug in, or pass --allow-battery")
         # Each worker in its own cgroup: past the cap its anonymous memory is not reclaimable (no
@@ -7547,7 +7758,7 @@ def _js_section(rows: list[dict]) -> list[str]:
             vs_py = f"x{gm(r[t]['total_s'] / r['terrio']['total_s'] for r in py):.2f}" if py else "-"
             return f"x{gm(r[f'{t}_ratio'] for r in rs):.2f} ({len(rs)}) / {vs_py} ({len(py)})"
 
-        by_source = "".join(f"  {src} {cell(rs)}" for src in ("local", "http") if (rs := [r for r in ok if r["source"] == src]))
+        by_source = "".join(f"  {src} {cell(rs)}" for src in JS_SOURCES if (rs := [r for r in ok if r["source"] == src]))
         lines.append(f"{t:10} {cell(ok)}{by_source}" if ok else f"{t:10} no case with values matching GDAL's")
         differ = [r for r in rows if f"{t}_values" in r and r[f"{t}_values"] not in MATCH]
         lines.append(f"{t} values differ from GDAL's: {len(differ)}" + "".join(
@@ -7734,7 +7945,8 @@ COUNT_CASES = [
     ("geoparquet", "poly_wkb_rg64k_zstd_bbox_sorted", ["bbox", "full"]),
     ("flatgeobuf", "poly_index", ["bbox", "bbox16", "full"]),
     ("geopackage", "poly_rtree_sorted", ["bbox", "full"]),
-    ("shapefile", "poly_qix", ["bbox"]),  # a URL's shapefile is downloaded whole: full reads the same
+    ("shapefile", "poly_qix", ["bbox", "bbox16", "full"]),  # full downloads the files whole
+    ("shapefile", "poly_noindex", ["bbox"]),  # without a .qix, the files are downloaded whole
 ]
 
 
@@ -7852,8 +8064,12 @@ def main() -> None:
                    help="also time GDAL with its default GDAL_CACHEMAX (under --memory-max, the capped budget) and GDAL_NUM_THREADS=ALL_CPUS, "
                         "a second reference configuration")
     r.add_argument("--js", type=Path, nargs="?", const=JS_SCRIPT.parents[1] / "pkg-node", metavar="PKG",
-                   help=f"also time the format's Node.js readers ({', '.join(f'{f}: {a} and {b}' for f, (a, b) in JS_TOOLS.items())}), "
-                        "terrio's modules built for Node.js in PKG (default js/pkg-node), the libraries in js/node_modules; local and http sources")
+                   help=f"also time the format's Node.js readers ({', '.join(f'{f}: {a}, {b} and {c}' for f, (a, b, c) in JS_TOOLS.items())}), "
+                        "terrio's modules built for Node.js in PKG (default js/pkg-node: the full module's terrio.js, cog/, zarr/, geoparquet/), "
+                        "the libraries in js/node_modules; the local, cold, http and s3 sources (an S3 source as the server's unsigned path-style URL)")
+    r.add_argument("--js-web", type=Path, nargs="?", const=JS_SCRIPT.parents[1] / "pkg", metavar="PKG",
+                   help="with --js: also time the full module's threaded and memory64 builds (terrio_js_threads, terrio_js_memory64), "
+                        "loaded through `load` from the package `node js/build.mjs` builds in PKG (default js/pkg); memory64 needs Node.js 24 or later")
     r.add_argument("--rust", type=Path, help="also time terrio's Rust API, without Python: the program "
                    "`cargo build --release -p terrio --example perf_matrix_reader` builds (target/release/examples/perf_matrix_reader); "
                    + ", ".join(RUST_FORMATS) + " only")
@@ -7872,11 +8088,13 @@ def main() -> None:
             value = getattr(a, name)
             if value is not None and (not math.isfinite(value) or value <= 0):
                 p.error(f"--{name.replace('_', '-')} must be positive and finite")
+        if a.js_web and not a.js:
+            p.error("--js-web: also give --js")
         if a.js and a.format not in JS_TOOLS:
             p.error(f"--js: the Node.js readers read {', '.join(JS_TOOLS)}")
         if a.memory_max is not None and getattr(FORMATS[a.format], "COMPARES_OUTPUT", False):
             # their workers compare the output with GDAL's, which the cap would count as terrio's
-            p.error(f"--memory-max: {a.format} compares its outputs in the capped worker; read formats and geotiff-large only")
+            p.error(f"--memory-max: {a.format} compares its outputs in the capped worker; read and large formats only")
         if a.rust and a.format not in RUST_FORMATS:
             p.error(f"--rust: {a.format} is not read by the Rust API's program: {', '.join(RUST_FORMATS)} only")
         if a.rust and a.memory_max is not None:  # the worker holds a copy of the values the capped program sends it

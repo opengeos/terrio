@@ -414,6 +414,12 @@ def test_http_ranges_larger_than_a_piece_are_served_whole_and_counted(tmp_path, 
         server.server_close()
 
 
+def test_range_server_sends_without_nagle_delays():
+    """The headers and the body are written separately: without TCP_NODELAY a small body waits
+    for the client's delayed ACK (~40 ms), inflating every remote time."""
+    assert perf_matrix._Handler.disable_nagle_algorithm
+
+
 def test_s3_source_reads_the_served_files_as_a_bucket_through_gdal(tmp_path, monkeypatch):
     """GDAL's `/vsis3/` reads `s3://BUCKET/<file>` from the HTTP source, path-style and signed.
 
@@ -886,6 +892,97 @@ def test_large_geotiff_tiles_its_source_terrain_into_a_cog(tmp_path, monkeypatch
     assert (a[:256, :256] == a[256:, 256:]).all() and (a[:256, :256] == a[:256, 256:]).all()
     assert ds.GetMetadata("IMAGE_STRUCTURE")["COMPRESSION"] == "DEFLATE" and ds.GetRasterBand(1).GetOverviewCount() > 0
     assert perf_matrix.GeoTiffLarge.axes("tiny")["layout"] == "cog/band/1b/512"
+
+
+def test_large_zarr_tiles_its_source_terrain_in_chunks_and_shards(tmp_path, monkeypatch):
+    """The large arrays repeat their source's terrain k x k, in the fixture's chunks or shards.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped fixture tables.
+    """
+    import numpy as np
+
+    zarr = pytest.importorskip("zarr")
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "FIXTURES", {"tiny": (3, "uint16", 1, 512, 128, None, "zstd"),
+                                                            "tiny_shard": (3, "uint16", 1, 512, 128, 256, "zstd")})
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "TILE", 256)
+    perf_matrix.ZarrLarge.make(tmp_path)
+    tile = perf_matrix.terrain(np, 256, 1, "uint16")[0]
+    for name, files in (("tiny", 16), ("tiny_shard", 4)):
+        a = zarr.open_array(str(tmp_path / f"{name}.zarr"))[:]
+        assert a.shape == (512, 512) and tile.any()
+        for y in (0, 256):
+            for x in (0, 256):
+                assert (a[y:y + 256, x:x + 256] == tile).all()
+        assert sum(1 for f in (tmp_path / f"{name}.zarr" / "c").rglob("*") if f.is_file()) == files
+    assert perf_matrix.ZarrLarge.axes("tiny_shard")["layout"] == "shard 256/chunk 128/1b"
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "FIXTURES", {"odd": (3, "uint16", 1, 384, 128, None, "zstd")})
+    with pytest.raises(ValueError, match="not a multiple"):
+        perf_matrix.ZarrLarge.make(tmp_path)
+
+
+def test_large_zarr_translate_copies_the_store_as_the_large_geotiff_does(tmp_path, monkeypatch):
+    """`translate` copies a store to GDAL's reference options; its bytes are the store's files.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped fixture tables.
+    """
+    pytest.importorskip("zarr")
+    pytest.importorskip("osgeo.gdal")
+    pytest.importorskip("terrio")
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "FIXTURES", {"tiny": (3, "uint16", 1, 1024, 256, None, "zstd")})
+    monkeypatch.setattr(perf_matrix.ZarrLarge, "TILE", 512)
+    perf_matrix.ZarrLarge.make(tmp_path)
+    store = tmp_path / "tiny.zarr"
+    meta = perf_matrix.ZarrLarge.meta(store, "translate")
+    assert meta["need_bytes"] == sum(f.stat().st_size for f in store.rglob("*") if f.is_file())
+    assert Path(meta["ref"]).name.startswith("_tiny.translate-") and meta["n"] == 1024 * 1024
+    results = {}
+    for tool in ("gdal", "terrio"):
+        open_, items, check, _ = perf_matrix.ZarrLarge.reader(tool, "translate", meta)
+        results[tool] = check(items[0](open_(str(store))))
+    assert results["gdal"] == (0, 1024 * 1024)
+    c = perf_matrix.ZarrLarge.compare_output(results["terrio"][2]["pending"], meta)
+    # Pixels only: the store has no georeferencing, and terrio 0.13.1 writes it a geotransform
+    assert (c["n"], c["differing"]) == (1024 * 1024, 0)
+    assert perf_matrix.ZarrLarge.meta(store, "window")["need_bytes"] > 0  # the reads: planned from the store's chunks
+
+
+def test_large_geoparquet_tiles_its_source_rows_translated(tmp_path, monkeypatch):
+    """Each copy of the source fixture keeps its rows, order and ids, translated by whole extents.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped fixture tables.
+    """
+    gdal = pytest.importorskip("osgeo.gdal")
+    pq = pytest.importorskip("pyarrow.parquet")
+    if gdal.GetDriverByName("Parquet") is None:
+        pytest.skip("GDAL's Parquet driver is required")
+    fixtures = {name: (kind, 20, 8, "ZSTD", "WKB", True, kind == "polygon") for name, kind in
+                [("poly", "polygon"), ("point", "point"), ("line", "line")]}
+    monkeypatch.setattr(perf_matrix.GeoParquet, "FIXTURES", fixtures)
+    monkeypatch.setattr(perf_matrix.GeoParquetLarge, "FIXTURES", {"tiny": ("poly", 2)})
+    monkeypatch.setattr(perf_matrix.GeoParquetLarge, "K", 2)
+    perf_matrix.GeoParquetLarge.make(tmp_path)
+    assert sorted(p.name for p in tmp_path.iterdir() if not p.name.startswith("_src_")) == ["_warmup.parquet", "tiny.parquet"]
+    t = pq.read_table(tmp_path / "tiny.parquet")
+    md = pq.ParquetFile(tmp_path / "tiny.parquet").metadata
+    assert (t.num_rows, md.num_row_groups) == (80, 10)  # groups of 8 rows across the copies
+    ids, box = t.column("id").to_pylist(), t.column("geometry_bbox").to_pylist()
+    assert ids == ids[:20] * 4 and sorted(ids[:20]) == list(range(20))
+    w = perf_matrix.GeoParquet.EXTENT[2] - perf_matrix.GeoParquet.EXTENT[0]
+    for copy, (dx, dy) in enumerate([(0, 0), (w, 0), (0, w), (w, w)]):
+        for a, b in zip(box[:20], box[20 * copy:20 * copy + 20], strict=True):
+            assert b["xmin"] == pytest.approx(a["xmin"] + dx) and b["ymax"] == pytest.approx(a["ymax"] + dy)
+    geo = json.loads(md.metadata[b"geo"])["columns"]["geometry"]
+    assert geo["geometry_types"] == ["Polygon"] and "covering" in geo
+    assert perf_matrix.GeoParquetLarge.axes("tiny")["layout"] == "rg 8/bbox/sorted/2x2 tiles"
+    monkeypatch.setattr(perf_matrix.GeoParquetLarge, "FIXTURES", {"other": ("poly", 3)})
+    with pytest.raises(ValueError, match="EXTENT covers 2"):
+        perf_matrix.GeoParquetLarge.make(tmp_path)
 
 
 def test_large_geotiff_translate_copies_the_whole_file_and_compares_it_in_strips(tmp_path, monkeypatch):
@@ -4069,15 +4166,18 @@ def _node_tool(tool, *paths):
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the Node.js readers count bytes and memory from /proc")
-@pytest.mark.parametrize("tool, needs", [("terrio_js", "pkg-node/cog/terrio.js"), ("geotiff_js", "node_modules/geotiff")])
-def test_a_javascript_reader_reads_the_values_gdal_reads(tmp_path, monkeypatch, tool, needs):
-    """Hash a Node.js reader's windows and overview exactly as GDAL's.
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("tool, needs", [("terrio_js", "pkg-node/cog/terrio.js"), ("terrio_js_full", "pkg-node/terrio.js"),
+                                         ("geotiff_js", "node_modules/geotiff")])
+def test_a_javascript_reader_reads_the_values_gdal_reads(tmp_path, monkeypatch, tool, needs, cold):
+    """Hash a Node.js reader's windows and overview exactly as GDAL's, warm or from an evicted file.
 
     Args:
         tmp_path: The fixture directory.
         monkeypatch: The JavaScript builds' directory.
         tool: The Node.js reader.
         needs: What it reads with.
+        cold: Whether the fixture leaves the page cache between the warm-up and the read.
     """
     _node_tool(tool, needs)
     gdal = pytest.importorskip("osgeo.gdal")
@@ -4095,8 +4195,10 @@ def test_a_javascript_reader_reads_the_values_gdal_reads(tmp_path, monkeypatch, 
     for access in ("windows16", "overview", "threads2"):
         meta = perf_matrix.GeoTiff.meta(tmp_path / "dem.tif", "threads4" if access == "threads2" else access)
         spec = {"format": "geotiff", "src": str(tmp_path / "dem.tif"), "access": access, "meta": meta}
-        ref, js = perf_matrix.worker({**spec, "tool": "gdal"}), perf_matrix.js_worker({**spec, "tool": tool})
+        ref, js = perf_matrix.worker({**spec, "tool": "gdal"}), perf_matrix.js_worker({**spec, "tool": tool, "cold": cold})
         assert (js["digest"], js["n"]) == (ref["digest"], ref["n"]) and js["read_bytes"] > 0 and js["rss_mb"] > 0
+        # The fixture's pages and the block-device bytes, which the runner rejects a cold sample without
+        assert all(k in js for k in ("cache_pages", "resident_before", "resident_after", "disk_bytes")) == cold
 
 
 def test_the_worker_runs_a_javascript_reader_in_node(monkeypatch):
@@ -4106,7 +4208,7 @@ def test_the_worker_runs_a_javascript_reader_in_node(monkeypatch):
         monkeypatch: The Node.js sample.
     """
     monkeypatch.setattr(perf_matrix, "js_worker", lambda spec: {"node": spec["tool"]})
-    for tool in ("terrio_js", "geotiff_js", "zarrita", "hyparquet"):
+    for tool in perf_matrix.JS_NAMES:
         assert perf_matrix.worker({"format": "geotiff", "tool": tool, "src": "/x.tif", "access": "window", "meta": {}}) == {"node": tool}
 
 
@@ -4130,6 +4232,77 @@ def test_a_javascript_sample_writes_its_values_in_the_runner_s_directory(tmp_pat
     spec = {"format": "geotiff", "tool": "terrio_js", "src": "/data/x.tif", "access": "full", "meta": {}, "values_dir": str(tmp_path)}
     r = perf_matrix.js_worker(spec)
     assert (r["n"], r["sum"]) == (4, 6) and (tmp_path / "values").exists()
+
+
+def test_a_javascript_reader_reads_an_s3_source_as_the_servers_path_style_url(tmp_path, monkeypatch):
+    """Give Node.js the harness's endpoint and bucket as an unsigned URL, for the fixture and its warm-up file.
+
+    Args:
+        tmp_path: The runner's values directory.
+        monkeypatch: The S3 sample's endpoint, and a stand-in for Node.js.
+    """
+    import numpy as np
+
+    jobs = []
+
+    def node(cmd, **kwargs):
+        jobs.append(json.loads(cmd[-1]))
+        np.arange(4, dtype="uint8").tofile(jobs[-1]["out"])
+        line = {"init_s": 0, "open_s": 0, "read_s": 0, "open_bytes": 0, "read_bytes": 4, "t0": 0, "rss_mb": 1,
+                "items": [{"dtype": "uint8", "shape": [1, 2, 2]}]}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(line) + "\n", "")
+
+    monkeypatch.setattr(perf_matrix.subprocess, "run", node)
+    monkeypatch.setenv("AWS_S3_ENDPOINT", "127.0.0.1:8123")
+    assert perf_matrix.js_url("s3://perf-matrix/x.tif") == "http://127.0.0.1:8123/perf-matrix/x.tif"
+    assert perf_matrix.js_url("http://127.0.0.1:1/x.tif") == "http://127.0.0.1:1/x.tif" and perf_matrix.js_url("/d/x.tif") == "/d/x.tif"
+    spec = {"format": "geotiff", "tool": "terrio_js_full", "src": "s3://perf-matrix/x.tif", "access": "full", "meta": {}, "values_dir": str(tmp_path)}
+    perf_matrix.js_worker(spec)
+    assert (jobs[0]["src"], jobs[0]["warm"]) == ("http://127.0.0.1:8123/perf-matrix/x.tif", "http://127.0.0.1:8123/perf-matrix/_warmup.tif")
+    with pytest.raises(RuntimeError, match="public S3"):  # no unsigned AWS reads of the real buckets
+        perf_matrix.js_worker({**spec, "local_copy": "/d/x.tif"})
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="eviction counts pages through mincore")
+def test_a_cold_node_run_evicts_the_fixture_between_the_warm_up_and_the_read(tmp_path, monkeypatch):
+    """Answer `go` only after the fixture left the page cache, and return the eviction's counts."""
+    import shutil
+
+    if not shutil.which("node"):
+        pytest.skip("needs node")
+    fixture = tmp_path / "x.bin"
+    fixture.write_bytes(b"x" * (2 * os.sysconf("SC_PAGE_SIZE")))
+    # What matrix.mjs does around the read: say ready, wait for a line, print the sample. The
+    # eviction leaves a marker, which the script looks for when the line arrives.
+    marker, evict = tmp_path / "evicted", perf_matrix.evict
+
+    def evict_and_mark(path):
+        counts = evict(path)
+        marker.touch()
+        return counts
+
+    monkeypatch.setattr(perf_matrix, "evict", evict_and_mark)
+    script = ('console.log("ready"); process.stdin.once("data", () => { '
+              f'console.log(JSON.stringify({{ evicted_before_go: require("fs").existsSync({json.dumps(str(marker))}) }})); process.exit(0); }});')
+    code, out, err, cold = perf_matrix._run_node(["node", "-e", script], None, str(fixture))
+    assert (code, json.loads(out), err) == (0, {"evicted_before_go": True}, "")
+    assert cold["cache_pages"] >= 2 and set(cold) == {"cache_pages", "resident_before", "resident_after"}
+    # Without a cold path nothing is evicted or awaited
+    code, out, _, cold = perf_matrix._run_node(["node", "-e", 'console.log("{}")'], None, None)
+    assert (code, json.loads(out), cold) == (0, {}, {})
+
+
+def test_the_report_ranks_a_javascript_reader_by_each_source_it_read():
+    """List a Node.js reader's cold and S3 cases beside its local and HTTP ones, the full module apart from the lean one."""
+    def sample(t, source):
+        return {**_sample(t), "requests": 1, "rounds": 1} if source in ("http", "s3") else _sample(t)
+
+    rows = [summarize(_row(source=source, terrio=[sample(2, source)], gdal=[sample(1, source)], terrio_js=[sample(3, source)],
+                           terrio_js_full=[sample(4, source)]))
+            for source in ("local", "cold", "http", "s3")]
+    text = report(rows)
+    assert "terrio_js  x3.00 (4) / x1.50 (4)  local x3.00 (1) / x1.50 (1)  cold x3.00 (1) / x1.50 (1)  http x3.00 (1) / x1.50 (1)  s3 x3.00 (1) / x1.50 (1)" in text
+    assert "terrio_js_full x4.00 (4) / x2.00 (4)" in text
 
 
 def test_a_rust_api_sample_gets_its_own_ratio_and_values_check():

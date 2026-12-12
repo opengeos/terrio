@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import terrio
+from terrio.rio.errors import TransformError
 from terrio.rio.warp import transform
 
 # The WGS 84 EASE-Grid 2.0 South and the WGS 84 North Pole LAEA Atlantic, on the ellipsoid, and
@@ -28,8 +29,11 @@ def rim(crs, opposite):
 def test_coordinates_beyond_a_polar_lambert_azimuthal_disk_transform_to_infinity(crs, opposite):
     """Points 1,000 km beyond the rim, in four directions, and an infinite point."""
     r = rim(crs, opposite) + 1e6
-    lon, lat = transform(crs, "EPSG:4326", [0.0, r, 0.0, -r, math.inf], [r, 0.0, -r, 0.0, math.inf])
+    xs, ys = [0.0, r, 0.0, -r, math.inf], [r, 0.0, -r, 0.0, math.inf]
+    lon, lat = terrio.transform_points(xs, ys, crs, "EPSG:4326", errcheck=False)
     assert np.isinf(lon).all() and np.isinf(lat).all(), (lon, lat)
+    with pytest.raises(TransformError, match="Point outside of projection domain"):
+        transform(crs, "EPSG:4326", xs, ys)
 
 
 @pytest.mark.parametrize(("crs", "opposite"), POLAR)
@@ -46,7 +50,7 @@ def test_a_world_warped_into_a_polar_lambert_azimuthal_disk_fills_the_disk_only(
     cx, cy = np.meshgrid(
         t[0] + (np.arange(out.width) + 0.5) * t[1], t[3] + (np.arange(out.height) + 0.5) * t[5]
     )
-    lon, lat = transform(crs, "EPSG:4326", cx.ravel().tolist(), cy.ravel().tolist())
+    lon, lat = terrio.transform_points(cx.ravel(), cy.ravel(), crs, "EPSG:4326", errcheck=False)
     lon, lat = np.reshape(lon, a.shape), np.reshape(lat, a.shape)
     inverts = np.isfinite(lon) & np.isfinite(lat)
     row = np.clip(np.floor(90.0 - np.where(inverts, lat, 0.0)), 0, 179).astype(int)

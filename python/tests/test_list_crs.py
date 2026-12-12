@@ -63,3 +63,15 @@ def test_listed_crs_resolve():
     for entry in entries[::211]:
         info = terrio._terrio.crs_info(f"{entry['authority']}:{entry['code']}")
         assert info["name"] is not None, entry
+
+
+def test_esri_cors96_utm_zone_4n_area_of_use():
+    entries = terrio.list_crs("ESRI:102404")
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["name"] == "NAD_1983_CORS96_UTM_Zone_4N"
+    assert entry["area_name"] == (
+        "United States (USA) - between 162°W and 156°W - Alaska and offshore continental shelf "
+        "(OCS)."
+    )
+    assert entry["bounds"] == [-162.0, 50.98, -155.99, 74.71]

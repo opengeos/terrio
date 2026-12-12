@@ -208,6 +208,15 @@ impl Band<'_> {
         self.grid().map_or(0, |g| (g.nx as usize).saturating_mul(g.ny as usize))
     }
 
+    /// Whether its decoded values are expected to be Float32 ([`CachedGrid`]): those of a GRIB2
+    /// field whose units are not converted are unpacked to Float32, but for integer fields above
+    /// 2^24 and missing values moved above the data. A GRIB1 field is decoded in Float64. The
+    /// expectation sizes the band's claim ([`Source::keeps_whole`]); what is kept depends on the
+    /// values themselves ([`Source::decode_and_keep`]), whatever was expected.
+    fn float32(&self) -> bool {
+        matches!(self, Band::Grib2(f) if tables::unit_conversion(f).is_none())
+    }
+
     /// The band's nodata, as GDAL reports it.
     fn nodata(&self) -> Result<Option<f64>> {
         match self {
@@ -300,16 +309,17 @@ fn decode_band(b: &Band, i: usize, file_len: usize) -> Result<Decoded> {
 /// and remote ones by range. `None` when `path` is not a GRIB file.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     use crate::vfs::Location;
-    let lower = path.to_ascii_lowercase();
-    let lower = lower.split(['?', '#']).next().unwrap_or_default();
-    let by_extension = RasterDriver::for_extension(lower);
     let location = Location::parse(path);
+    let by_extension = RasterDriver::for_extension(&location.file_name());
     let grib = match &location {
         Location::Local(p) => by_extension == Some(RasterDriver::GRIB) || (by_extension.is_none() && p.is_file() && is_grib(p)),
         // A remote file without a raster extension (NOAA's `gfs.t00z.pgrb2.1p00.f000`) by its
         // first bytes, so that it is read by range as a named one is, not downloaded whole.
         Location::Url(_) | Location::S3 { .. } => {
             by_extension == Some(RasterDriver::GRIB) || (by_extension.is_none() && crate::formats::remote_is_grib(&location))
+        }
+        Location::Subfile { .. } => {
+            by_extension == Some(RasterDriver::GRIB) || (by_extension.is_none() && crate::formats::subfile_is_grib(&location))
         }
         _ => by_extension == Some(RasterDriver::GRIB),
     };
@@ -322,10 +332,32 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     {
         return Some(Err(e));
     }
+    #[cfg(not(target_family = "wasm"))]
+    if matches!(location, Location::Subfile { .. }) {
+        let (base, offset, length) = match location.flatten_subfile() {
+            Ok(parts) => parts,
+            Err(e) => return Some(Err(e)),
+        };
+        #[cfg(remote)]
+        if let Some(remote) = base.remote() {
+            return Some(remote::open_subfile(&remote, offset, length).map_err(|e| match e {
+                Error::InvalidData(m) => Error::InvalidData(format!("{}: {m}", crate::vsi::redact_diagnostic_location(path))),
+                e => e,
+            }));
+        }
+        if let Location::Local(p) = base {
+            if let Err(e) = crate::vfs::check_local_not_invalid_vsi(p) {
+                return Some(Err(e));
+            }
+            return Some(local::open_subfile(p, offset, length));
+        }
+        return Some(crate::vfs::resolve(path).and_then(local::open));
+    }
     #[cfg(remote)]
     if let Some(remote) = location.remote().filter(|_| matches!(location, Location::Url(_) | Location::S3 { .. })) {
+        // The error names the file without the userinfo, query or fragment of its URL.
         return Some(remote::open(&remote).map_err(|e| match e {
-            Error::InvalidData(m) => Error::InvalidData(format!("{path}: {m}")),
+            Error::InvalidData(m) => Error::InvalidData(format!("{}: {m}", crate::vsi::redact_diagnostic_location(path))),
             e => e,
         }));
     }
@@ -341,12 +373,13 @@ pub(crate) fn open_lazy_bytes(bytes: Vec<u8>) -> Result<crate::LazyRaster> {
 fn bytes_source(bytes: Vec<u8>) -> Result<(RasterDataset, Source)> {
     let normalize = normalize_units();
     let (header, split) = header(&bands(&bytes, normalize)?, bytes.len())?;
-    let index = band_index(&bytes)?;
+    let index = band_index(&bytes, normalize)?;
     Ok(Source::new(header, split, normalize, Store::Bytes(bytes, index), crate::block_cache::Handle::new()))
 }
 
 /// The most bytes a read of several bands decodes them with at once, at least one band: the decoded
-/// values of the bands it decodes in parallel and, for a local file, the messages read for them.
+/// values of the bands it decodes in parallel, the Float32 copies of the rows they keep in the
+/// block cache and, for a local file, the messages read for them.
 const DECODE_BYTES: usize = 256 << 20;
 
 /// The chunk of the block cache that holds a band, or the part of it a read keeps.
@@ -365,11 +398,13 @@ struct BandAt {
     /// The points of its grid, whose decoded Float64 values take 8 bytes each: 0 when the grid
     /// cannot be read, which the band's decode then reports.
     points: usize,
+    /// Whether its decoded values are expected to be Float32 ([`Band::float32`]).
+    float32: bool,
 }
 
 impl BandAt {
     fn of(start: usize, len: usize, k: usize, band: &Band) -> BandAt {
-        BandAt { start, len, k, points: band.points() }
+        BandAt { start, len, k, points: band.points(), float32: band.float32() }
     }
 }
 
@@ -415,6 +450,16 @@ impl Store {
         }
     }
 
+    /// Whether the decoded values of band `b` (from 1) are expected to be Float32
+    /// ([`Band::float32`]).
+    fn float32(&self, b: usize) -> bool {
+        match self {
+            Store::Bytes(_, index) | Store::File(_, index) => index.get(b.wrapping_sub(1)).is_some_and(|at| at.float32),
+            #[cfg(remote)]
+            Store::Remote(messages) => messages.float32(b.wrapping_sub(1)),
+        }
+    }
+
     /// The message of band `b` (from 1), and the band's index among the message's bands.
     fn message(&self, b: usize) -> Result<(std::borrow::Cow<'_, [u8]>, usize)> {
         let out_of_range = || Error::InvalidArgument(format!("band {b} out of range"));
@@ -438,12 +483,14 @@ impl Store {
 
 /// A GRIB file read band by band: the bands read are decoded whole, as GDAL decodes them, and
 /// kept as decoded in the process-wide block cache ([`crate::block_cache`], `TERRIO_CACHEMAX`),
-/// one chunk a band, with the decoded chunks of other files. A read shares the cache equally among
-/// the bands it reads, and keeps of each band the rows it needed and as many of those after them
-/// (then before them) as its share holds: the whole band when it fits. A later read of rows the
-/// cache no longer holds decodes the band again. A band that a read keeps whole is claimed while
-/// it is decoded: the other readers of the file that miss it meanwhile wait for it. A band kept in
-/// part is not claimed: each reader that needs rows the cache does not hold decodes it.
+/// one chunk a band (as Float32 when its values are, [`CachedGrid`]), with the decoded chunks of
+/// other files. A read shares the cache equally among the bands it reads, and keeps of each band
+/// the rows it needed and as many of those after them (then before them) as its share holds: the
+/// whole band when it fits. A later read of rows the cache no longer holds decodes the band again.
+/// A band that a read keeps whole ([`Source::keeps_whole`]) is claimed while it is decoded: the
+/// other readers of the file that miss it meanwhile wait for it, and decode it themselves if the
+/// cache then does not hold their rows. A band kept in part is not claimed: each reader that needs
+/// rows the cache does not hold decodes it.
 struct Source {
     store: Store,
     cols: usize,
@@ -470,23 +517,78 @@ fn kept_rows(wanted: std::ops::Range<usize>, rows: usize, held: usize) -> std::o
     wanted.start - before..wanted.end + after
 }
 
-/// Where each band of the messages in `b` is, in band order, as [`bands`] finds them.
-fn band_index(b: &[u8]) -> Result<Vec<BandAt>> {
+/// Where each band of the messages in `b` is, in band order, as [`bands`] finds them, its values
+/// read with units normalized or not (`normalize`).
+fn band_index(b: &[u8], normalize: bool) -> Result<Vec<BandAt>> {
     let mut out = Vec::new();
     for (start, len) in message_spans(b)? {
-        let bands = message_bands(&b[start..start + len], len, b.len(), true)?;
+        let bands = message_bands(&b[start..start + len], len, b.len(), normalize)?;
         out.extend(bands.iter().enumerate().map(|(k, band)| BandAt::of(start, len, k, band)));
     }
     Ok(out)
 }
 
+/// A band's values as the block cache keeps them: as Float32 when each of them is one, as the
+/// values of most GRIB2 fields are (they are unpacked to Float32; a unit conversion, for one, makes
+/// others), which takes half the memory, else as Float64.
+enum CachedGrid<'a> {
+    F64(GridValues<'a, f64>),
+    F32(GridValues<'a, f32>),
+}
+
+impl CachedGrid<'_> {
+    /// [`GridValues::holds`].
+    fn holds(&self, rows: std::ops::Range<usize>) -> bool {
+        match self {
+            Self::F64(g) => g.holds(rows),
+            Self::F32(g) => g.holds(rows),
+        }
+    }
+
+    /// [`place`].
+    fn place(self, cols: usize, split: usize, window: crate::Window, out: &mut Vec<f64>) {
+        match self {
+            Self::F64(g) => place(g, cols, split, window, out),
+            Self::F32(g) => place(g, cols, split, window, out),
+        }
+    }
+}
+
 /// The grid, or the part of it, that a chunk of a [`Source`] in the block cache holds: its size,
 /// the first of its rows the chunk holds (degrib's order, south to north) and their values.
-fn grid_of(chunk: &crate::block_cache::CachedChunk) -> Option<GridValues<'_>> {
+fn grid_of(chunk: &crate::block_cache::CachedChunk) -> Option<CachedGrid<'_>> {
+    fn part<T>(nx: usize, ny: usize, first: usize, values: &[T]) -> Option<GridValues<'_, T>> {
+        let held = values.len().checked_div(nx)?;
+        (held * nx == values.len() && first + held <= ny).then_some(GridValues { nx, ny, first, values })
+    }
     let ((nx, ny), first) = (chunk.dims, chunk.first_row);
-    let tiff::decoder::DecodingResult::F64(values) = &chunk.samples else { return None };
-    let held = values.len().checked_div(nx)?;
-    (held * nx == values.len() && first + held <= ny).then_some(GridValues { nx, ny, first, values })
+    match &chunk.samples {
+        tiff::decoder::DecodingResult::F64(values) => part(nx, ny, first, values).map(CachedGrid::F64),
+        tiff::decoder::DecodingResult::F32(values) => part(nx, ny, first, values).map(CachedGrid::F32),
+        _ => None,
+    }
+}
+
+/// The values `start..end` of `values`, moved to its front and its end given back, so that keeping
+/// part of a band takes no memory it did not have.
+fn keep_part<T: Copy>(mut values: Vec<T>, start: usize, end: usize) -> Vec<T> {
+    if start > 0 {
+        values.copy_within(start..end, 0);
+    }
+    values.truncate(end - start);
+    values.shrink_to_fit();
+    values
+}
+
+/// `values` as Float32 when each of them is one, bit for bit (`NaN` payloads and the sign of zero
+/// included), so that widening them back gives `values`.
+fn exact_f32(values: &[f64]) -> Option<Vec<f32>> {
+    if !values.iter().all(|&v| f64::from(v as f32).to_bits() == v.to_bits()) {
+        return None;
+    }
+    let mut out = try_vec(values.len()).ok()?;
+    out.extend(values.iter().map(|&v| v as f32));
+    Some(out)
 }
 
 impl Source {
@@ -555,40 +657,64 @@ impl Source {
         Ok(())
     }
 
-    /// Whether a read that decodes band `b` keeps it whole in its `share` of the block cache.
+    /// Whether a read that decodes band `b` keeps it whole in its `share` of the block cache: as
+    /// Float32 when its values are expected to be ([`Band::float32`]; should they not all be, it
+    /// is kept in part, and a reader that waited for it decodes it itself), else as Float64.
     fn keeps_whole(&self, b: usize, share: u64) -> bool {
-        self.store.points(b).is_some_and(|p| p > 0 && crate::block_cache::entry_cost((p as u64).saturating_mul(8)) <= share)
+        let width = if self.store.float32(b) { 4 } else { 8 };
+        self.store.points(b).is_some_and(|p| p > 0 && crate::block_cache::entry_cost((p as u64).saturating_mul(width)) <= share)
     }
 
     /// Band `b` (from 1), band `k` of `message`, decoded: the values of `window`, placed north up.
-    /// The rows of the band its `share` of the block cache holds go in it ([`kept_rows`]): moved to
-    /// the front of the decoded values, whose end is given back, so that keeping part of a band
-    /// takes no memory it did not have.
+    /// The rows of the band its `share` of the block cache holds go in it ([`kept_rows`]): as
+    /// Float32 when each value of the rows it holds as Float32 is one ([`CachedGrid`]), copied
+    /// before the decoded values are dropped (at most half a band more for the time of the copy,
+    /// and no more than `share`, which [`Source::at_once`] counts),
+    /// else as Float64, moved to the front of the decoded values, whose end is given back
+    /// ([`keep_part`]), so that keeping part of a band takes no memory it did not have.
     fn decode_and_keep(&self, message: &[u8], k: usize, b: usize, window: crate::Window, share: u64) -> Result<Vec<f64>> {
         let file_len = self.store.file_len();
         let bands = message_bands(message, message.len(), file_len, self.normalize)?;
         let band = bands.get(k).ok_or_else(|| Error::InvalidArgument(format!("band {b} out of range")))?;
-        let Decoded { nx, ny, mut values } = decode_band(band, b - 1, file_len)?;
+        let Decoded { nx, ny, values } = decode_band(band, b - 1, file_len)?;
         let mut out = try_vec(window.width * window.height)?;
         place(GridValues { nx, ny, first: 0, values: &values }, self.cols, self.split, window, &mut out);
-        // The most rows whose values, with the cache's entry, hold in `share`.
-        let row_bytes = (nx as u64).saturating_mul(8).max(1);
-        let held = usize::try_from(share.saturating_sub(crate::block_cache::entry_cost(0)) / row_bytes).unwrap_or(usize::MAX);
+        if share < crate::block_cache::entry_cost(0) || !self.may_keep_shared() {
+            return Ok(out);
+        }
+        // The most rows whose values, `width` bytes each, with the cache's entry, hold in `share`,
+        // and those of them kept.
         let wanted = window.y.min(ny)..(window.y + window.height).min(ny);
-        let rows = kept_rows(wanted.clone(), ny, held.min(ny));
+        let kept = |width: u64| {
+            let row_bytes = (nx as u64).saturating_mul(width).max(1);
+            let held = usize::try_from(share.saturating_sub(crate::block_cache::entry_cost(0)) / row_bytes).unwrap_or(usize::MAX);
+            kept_rows(wanted.clone(), ny, held.min(ny))
+        };
+        // As Float32 when the rows Float32 values would keep are all Float32: twice as many.
+        let narrow = kept(4);
         // A window below a grid shorter than its band keeps no row but the grid's size, which
         // serves the windows below it.
-        if share < crate::block_cache::entry_cost(0) || (rows.is_empty() && !wanted.is_empty()) || !self.may_keep_shared() {
+        if narrow.is_empty() && !wanted.is_empty() {
             return Ok(out);
         }
         // The grid's rows are south to north: the band's rows `rows` are its rows from `first`.
+        let values_of = |rows: &std::ops::Range<usize>| (ny - rows.end) * nx..(ny - rows.start) * nx;
+        let (rows, samples) = match exact_f32(&values[values_of(&narrow)]) {
+            Some(f32s) => {
+                drop(values);
+                (narrow, tiff::decoder::DecodingResult::F32(f32s))
+            }
+            None => {
+                let rows = kept(8);
+                if rows.is_empty() && !wanted.is_empty() {
+                    return Ok(out);
+                }
+                let at = values_of(&rows);
+                (rows, tiff::decoder::DecodingResult::F64(keep_part(values, at.start, at.end)))
+            }
+        };
         let first = ny - rows.end;
-        if first > 0 {
-            values.copy_within(first * nx..(first + rows.len()) * nx, 0);
-        }
-        values.truncate(rows.len() * nx);
-        values.shrink_to_fit();
-        crate::block_cache::insert_part(self.handle.id(), b, BAND_CHUNK, tiff::decoder::DecodingResult::F64(values), (nx, ny), first);
+        crate::block_cache::insert_part(self.handle.id(), b, BAND_CHUNK, samples, (nx, ny), first);
         Ok(out)
     }
 
@@ -623,7 +749,7 @@ impl Source {
         let mut out = Vec::with_capacity(missing.len());
         let mut rest = missing.as_slice();
         while !rest.is_empty() {
-            let (now, later) = rest.split_at(self.at_once(rest));
+            let (now, later) = rest.split_at(self.at_once(rest, share));
             out.extend(self.decode_together(now, window, share)?);
             rest = later;
         }
@@ -632,9 +758,10 @@ impl Source {
 
     /// How many of the bands `missing` (from 1, sorted), from the first, are decoded at once: the
     /// first, then as many as hold in [`DECODE_BYTES`] with it, counting the decoded values of each
-    /// band's own grid and, for a local file, the messages read for them, which are held until they
-    /// are all decoded.
-    fn at_once(&self, missing: &[usize]) -> usize {
+    /// band's own grid, the Float32 copy of the rows each may keep in its `share` of the block
+    /// cache ([`Source::decode_and_keep`]) and, for a local file, the messages read for them, which
+    /// are held until they are all decoded.
+    fn at_once(&self, missing: &[usize], share: u64) -> usize {
         let index = match &self.store {
             Store::Bytes(_, index) | Store::File(_, index) => index,
             #[cfg(remote)]
@@ -652,7 +779,8 @@ impl Source {
                 } else {
                     0
                 };
-                bytes = bytes.saturating_add(at.points.saturating_mul(8)).saturating_add(message);
+                let copy = usize::try_from(share).unwrap_or(usize::MAX).min(at.points.saturating_mul(4));
+                bytes = bytes.saturating_add(at.points.saturating_mul(8)).saturating_add(copy).saturating_add(message);
             }
             bytes <= DECODE_BYTES
         };
@@ -778,7 +906,7 @@ impl crate::cog::WindowSource for Source {
                 if let Some((_, values)) = decoded.iter().find(|(k, _)| *k == b) {
                     out.extend_from_slice(values);
                 } else if let Some(grid) = cached.iter().find(|(k, _)| *k == b).and_then(|(_, c)| grid_of(c)) {
-                    place(grid, self.cols, self.split, window, &mut out);
+                    grid.place(self.cols, self.split, window, &mut out);
                 } else {
                     // Not reached: each band of the group is decoded, or found in the cache with a
                     // grid. Should that change, the read fails rather than return fewer values.
@@ -800,7 +928,7 @@ fn place_band(d: &Decoded, cols: usize, rows: usize, split: usize, out: &mut Vec
 /// The values of `window` of the band of `cols` columns that [`place_band`] places from the grid
 /// `g`: in each row, the grid's columns from the split column on, then those before it, then zeros.
 /// `g` holds the grid's rows the window needs ([`GridValues::holds`]).
-fn place(g: GridValues<'_>, cols: usize, split: usize, window: crate::Window, out: &mut Vec<f64>) {
+fn place<T: Copy + Into<f64>>(g: GridValues<'_, T>, cols: usize, split: usize, window: crate::Window, out: &mut Vec<f64>) {
     let (gx, gy) = (g.nx, g.ny);
     let split = if gx != cols { 0 } else { split };
     let copy = cols.min(gx);
@@ -814,8 +942,8 @@ fn place(g: GridValues<'_>, cols: usize, split: usize, window: crate::Window, ou
         }
         let at = gy - r - 1 - g.first;
         let src = &g.values[at * gx..(at + 1) * gx];
-        out.extend_from_slice(&src[split + x0.min(wrap)..split + x1.min(wrap)]);
-        out.extend_from_slice(&src[x0.clamp(wrap, copy) - wrap..x1.clamp(wrap, copy) - wrap]);
+        out.extend(src[split + x0.min(wrap)..split + x1.min(wrap)].iter().map(|&v| v.into()));
+        out.extend(src[x0.clamp(wrap, copy) - wrap..x1.clamp(wrap, copy) - wrap].iter().map(|&v| v.into()));
         out.resize(out.len() + x1.max(copy) - x0.max(copy), 0.0);
     }
 }
@@ -1997,14 +2125,14 @@ impl Decoded {
 /// The values of a decoded grid of `nx` x `ny` points, or of its rows from `first` on (degrib's
 /// order, south to north), as [`Decoded`] holds them or the block cache keeps them.
 #[derive(Clone, Copy)]
-struct GridValues<'a> {
+struct GridValues<'a, T = f64> {
     nx: usize,
     ny: usize,
     first: usize,
-    values: &'a [f64],
+    values: &'a [T],
 }
 
-impl GridValues<'_> {
+impl<T> GridValues<'_, T> {
     /// Whether it holds the values of the band's rows `rows` (north up) that the grid has: the
     /// others are zeros.
     fn holds(&self, rows: std::ops::Range<usize>) -> bool {
@@ -2919,10 +3047,45 @@ mod tests {
                         let mut placed = Vec::new();
                         place(g, cols, split, window, &mut placed);
                         assert_eq!(placed, cropped, "grid {nx} x {ny} from row {}, split {split}, {window:?}", g.first);
+                        // The same grid kept as Float32 places the same values.
+                        let narrow = exact_f32(g.values).unwrap();
+                        let mut placed = Vec::new();
+                        place(GridValues { values: &narrow, nx: g.nx, ny: g.ny, first: g.first }, cols, split, window, &mut placed);
+                        assert_eq!(placed, cropped, "Float32 grid {nx} x {ny} from row {}, split {split}, {window:?}", g.first);
                     }
                 }
             }
         }
+    }
+
+    /// Catches a band expected to be Float32 that is converted, or the reverse: a GRIB2 field of
+    /// temperatures read in Celsius is not, once `GRIB_NORMALIZE_UNITS` keeps them in Kelvin it
+    /// is, and IEEE Float32 values are; so too where a file in memory records its bands.
+    #[test]
+    fn grib2_fields_without_unit_conversion_are_expected_to_be_float32() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/grib");
+        for (name, normalize, float32) in
+            [("temperature.grib2", true, false), ("temperature.grib2", false, true), ("ieee.grib2", true, true)]
+        {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            let bands = message_bands(&bytes, bytes.len(), bytes.len(), normalize).unwrap();
+            assert_eq!(bands[0].float32(), float32, "{name}, normalized: {normalize}");
+            let values = decode_band(&bands[0], 0, bytes.len()).unwrap().values;
+            assert_eq!(exact_f32(&values).is_some(), float32, "{name}, normalized: {normalize}");
+            assert_eq!(band_index(&bytes, normalize).unwrap()[0].float32, float32, "{name} in memory, normalized: {normalize}");
+        }
+    }
+
+    /// Catches values kept as Float32 that Float32 does not hold: 0.1, or a NaN with a payload
+    /// Float32 cannot hold, give no Float32 values; Float32 values, signed zeros, infinities and
+    /// the quiet NaN included, are kept bit for bit.
+    #[test]
+    fn exact_f32_keeps_only_what_float32_holds() {
+        assert_eq!(exact_f32(&[0.1]), None);
+        assert_eq!(exact_f32(&[f64::from_bits(0x7ff8_0000_0000_0001)]), None);
+        let values = [1.5, -0.0, f64::INFINITY, f64::from(f32::MAX), f64::NAN];
+        let kept = exact_f32(&values).unwrap();
+        assert_eq!(kept.iter().map(|&v| f64::from(v).to_bits()).collect::<Vec<_>>(), values.map(f64::to_bits));
     }
 
     #[cfg(feature = "gdal")]

@@ -4,7 +4,7 @@
 //     doc/source/programs/gdal_driver_gpkg_repack.rst
 // No code is translated from these sources.
 
-//! GeoPackage storage maintenance, shared with the MCP command surface.
+//! GeoPackage commands (maintenance, validation, INTERLIS import), shared with the MCP surface.
 #[derive(clap::Args)]
 pub struct RepackArgs {
     /// Native GeoPackage or an in-memory /vsimem/ file to compact in place.
@@ -78,5 +78,42 @@ pub fn validate(args: ValidateArgs) -> terrio::Result<()> {
     } else {
         1
     });
+    Ok(())
+}
+
+/// Import an INTERLIS 2.3 transfer file as a GeoPackage with its relations.
+#[derive(clap::Args)]
+pub struct InterlisImportArgs {
+    /// The XTF file.
+    input: String,
+    /// The GeoPackage to write; an existing file is replaced.
+    output: String,
+    /// The EPSG code of the geometries, which the file does not declare (not reprojected).
+    #[arg(long)]
+    epsg: Option<u32>,
+    /// Print what was written as JSON.
+    #[arg(long)]
+    json: bool,
+}
+pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
+    let report = super::quiet(|| terrio::import_interlis_gpkg(&args.input, &args.output, args.epsg))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| terrio::Error::InvalidData(e.to_string()))?);
+        return Ok(());
+    }
+    println!("{}: {} tables, {} relations", args.output, report.tables, report.relations);
+    for (count, what) in [
+        (report.split, "Reference fields or associations that point to several classes, one relation for each"),
+        (report.dangling, "References that resolve to no object (missing TID, or not in the basket named)"),
+        (report.unpaired, "Association objects that lack one or both references"),
+        (report.nested, "References inside structures, not related"),
+    ] {
+        if count > 0 {
+            println!("{what}: {count}");
+        }
+    }
+    if !report.unrelated.is_empty() {
+        println!("Not related, as the file does not say what they join: {}", report.unrelated.join(", "));
+    }
     Ok(())
 }

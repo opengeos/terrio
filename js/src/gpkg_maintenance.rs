@@ -35,3 +35,16 @@ fn validation_options(value: &JsValue) -> Result<terrio::GpkgValidationOptions, 
     let options: Options = crate::parse_options(value)?;
     Ok(terrio::GpkgValidationOptions { full_check: options.full_check, strict: options.strict, unicode_case: options.unicode_case })
 }
+
+/// Import INTERLIS 2.3 (XTF) bytes, up to 256 MiB, as `{ data, report }`: the bytes of a
+/// GeoPackage with its relations, and what was written. `epsg` is the CRS of the geometries.
+#[cfg(feature = "sqlite")]
+#[wasm_bindgen(js_name=importInterlisGpkg)]
+pub fn import_interlis_gpkg(bytes: &[u8], epsg: Option<u32>) -> Result<JsValue, JsError> {
+    let (data, report) = terrio::import_interlis_gpkg_bytes(bytes, epsg).map_err(js_err)?;
+    let out = js_sys::Object::new();
+    for (key, value) in [("data", JsValue::from(js_sys::Uint8Array::from(data.as_slice()))), ("report", to_js(&report)?)] {
+        js_sys::Reflect::set(&out, &key.into(), &value).map_err(|_| JsError::new("could not build the result"))?;
+    }
+    Ok(out.into())
+}

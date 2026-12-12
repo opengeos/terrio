@@ -7,10 +7,13 @@ a fresh interpreter each.
 
 import http.server
 import importlib.util
+import inspect
+import io
 import subprocess
 import sys
 import textwrap
 import threading
+import zipfile
 
 import numpy as np
 import pytest
@@ -497,3 +500,203 @@ def test_config_options_enumerate_the_calling_threads_options():
         thread.join()
     assert "TERRIO_EXAMPLE_OPTION" not in seen
     assert "TERRIO_EXAMPLE_OPTION" not in terrio.config_options()
+
+
+def test_rio_io_base_classes_cover_readers_writers_and_memory_files(tmp_path):
+    """`terrio.rio.io` exports rasterio's four base classes with matching `isinstance` and
+    `issubclass` relations across readers, writers, buffered writers, `MemPointerDataset`,
+    `WarpedVRT`, `MemoryFile` and `ZipMemoryFile`."""
+    base_names = (
+        "DatasetReaderBase",
+        "DatasetWriterBase",
+        "BufferedDatasetWriterBase",
+        "MemoryFileBase",
+    )
+    for name in base_names:
+        assert hasattr(rio.io, name), f"terrio.rio.io lacks {name}"
+        assert name in rio.io.__all__, f"{name} missing from terrio.rio.io.__all__"
+        assert inspect.isclass(getattr(rio.io, name))
+
+    assert issubclass(rio.io.DatasetReader, rio.io.DatasetReaderBase)
+    assert issubclass(rio.io.DatasetReaderBase, rio.io.DatasetBase)
+    assert issubclass(rio.io.DatasetWriter, rio.io.DatasetWriterBase)
+    assert issubclass(rio.io.DatasetWriterBase, rio.io.DatasetReaderBase)
+    assert issubclass(rio.io.BufferedDatasetWriter, rio.io.BufferedDatasetWriterBase)
+    assert issubclass(rio.io.BufferedDatasetWriterBase, rio.io.DatasetWriterBase)
+    assert issubclass(rio.io.BufferedDatasetWriterBase, rio.io.DatasetReaderBase)
+    assert issubclass(rio.io.MemPointerDataset, rio.io.DatasetWriterBase)
+    assert issubclass(rio.io.MemPointerDataset, rio.io.DatasetReaderBase)
+    assert issubclass(rio.vrt.WarpedVRT, rio.io.DatasetReaderBase)
+    assert issubclass(rio.io.MemoryFile, rio.io.MemoryFileBase)
+    assert issubclass(rio.io.ZipMemoryFile, rio.io.MemoryFileBase)
+
+    tif_path = tmp_path / "source.tif"
+    _write_tif(tif_path)
+    profile = dict(
+        driver="GTiff",
+        width=4,
+        height=4,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=rio.transform.from_origin(0, 4, 1, 1),
+    )
+
+    with rio.open(tif_path, "r") as reader:
+        assert isinstance(reader, rio.io.DatasetReaderBase)
+        assert not isinstance(reader, rio.io.DatasetWriterBase)
+        assert not isinstance(reader, rio.io.BufferedDatasetWriterBase)
+        with rio.vrt.WarpedVRT(reader) as vrt:
+            assert isinstance(vrt, rio.io.DatasetReaderBase)
+            assert not isinstance(vrt, rio.io.DatasetWriterBase)
+            assert not isinstance(vrt, rio.io.BufferedDatasetWriterBase)
+
+    with rio.open(tmp_path / "written.tif", "w", **profile) as writer:
+        assert isinstance(writer, rio.io.DatasetReaderBase)
+        assert isinstance(writer, rio.io.DatasetWriterBase)
+        assert not isinstance(writer, rio.io.BufferedDatasetWriterBase)
+        writer.write(np.zeros((1, 4, 4), "uint8"))
+
+    with rio.open(tif_path, "r+") as updater:
+        assert isinstance(updater, rio.io.DatasetReaderBase)
+        assert isinstance(updater, rio.io.DatasetWriterBase)
+        assert not isinstance(updater, rio.io.BufferedDatasetWriterBase)
+
+    with rio.open(tmp_path / "written.png", "w", **{**profile, "driver": "PNG"}) as buffered:
+        assert isinstance(buffered, rio.io.DatasetReaderBase)
+        assert isinstance(buffered, rio.io.DatasetWriterBase)
+        assert isinstance(buffered, rio.io.BufferedDatasetWriterBase)
+        buffered.write(np.zeros((1, 4, 4), "uint8"))
+
+    with rio.io.MemoryFile(ext=".png") as mem_png:
+        with mem_png.open(**{**profile, "driver": "PNG"}) as ds:
+            assert isinstance(ds, rio.io.DatasetReaderBase)
+            assert isinstance(ds, rio.io.DatasetWriterBase)
+            assert isinstance(ds, rio.io.BufferedDatasetWriterBase)
+            ds.write(np.zeros((1, 4, 4), "uint8"))
+
+    arr = np.arange(12, dtype="uint8").reshape(1, 3, 4)
+    ptr = arr.__array_interface__["data"][0]
+    mem_name = (
+        f"MEM:::DATAPOINTER={ptr},PIXELS=4,LINES=3,BANDS=1,DATATYPE=Byte,"
+        "BANDOFFSET=12,LINEOFFSET=4,PIXELOFFSET=1"
+    )
+    with rio.Env(GDAL_MEM_ENABLE_OPEN=True), rio.open(mem_name, "r+") as mem_ds:
+        assert isinstance(mem_ds, rio.io.MemPointerDataset)
+        assert isinstance(mem_ds, rio.io.DatasetReaderBase)
+        assert isinstance(mem_ds, rio.io.DatasetWriterBase)
+        assert not isinstance(mem_ds, rio.io.BufferedDatasetWriterBase)
+
+    tif_bytes = tif_path.read_bytes()
+    with rio.io.MemoryFile(tif_bytes) as mem_read:
+        assert isinstance(mem_read, rio.io.MemoryFileBase)
+        with mem_read.open() as ds:
+            assert isinstance(ds, rio.io.DatasetReaderBase)
+            assert not isinstance(ds, rio.io.DatasetWriterBase)
+
+    with rio.io.MemoryFile() as mem_write:
+        assert isinstance(mem_write, rio.io.MemoryFileBase)
+        with mem_write.open(**profile) as ds:
+            assert isinstance(ds, rio.io.DatasetReaderBase)
+            assert isinstance(ds, rio.io.DatasetWriterBase)
+            ds.write(np.zeros((1, 4, 4), "uint8"))
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("a.tif", tif_bytes)
+    with rio.io.ZipMemoryFile(zip_buf.getvalue()) as zmf:
+        assert isinstance(zmf, rio.io.MemoryFileBase)
+        with zmf.open("a.tif") as ds:
+            assert isinstance(ds, rio.io.DatasetReaderBase)
+            assert not isinstance(ds, rio.io.DatasetWriterBase)
+
+
+def test_rio_io_exported_classes_match_rasterio_io(tmp_path):
+    """Every public class exported by `rasterio.io` exists in `terrio.rio.io` or is explicitly
+    listed as unsupported, and `isinstance` checks against the four base classes match rasterio."""
+    pytest.importorskip("rasterio")
+    import rasterio
+    import rasterio.io
+    import rasterio.vrt
+
+    # Deprecated in rasterio 1.4 (removed in 2.0) and not implemented by terrio;
+    # `RasterioDeprecationWarning` is only imported in `rasterio.io` for `FilePath` and lives in
+    # `terrio.rio.errors`.
+    unsupported = frozenset({"FilePath", "FilePathBase", "RasterioDeprecationWarning"})
+
+    rasterio_classes = {
+        name
+        for name, obj in inspect.getmembers(rasterio.io, inspect.isclass)
+        if not name.startswith("_")
+    }
+    missing = {
+        name
+        for name in rasterio_classes - unsupported
+        if not inspect.isclass(getattr(rio.io, name, None))
+    }
+    assert not missing, (
+        f"terrio.rio.io is missing classes exported by rasterio.io: {sorted(missing)}"
+    )
+
+    tif_path = tmp_path / "parity.tif"
+    _write_tif(tif_path)
+    profile = dict(
+        driver="GTiff",
+        width=4,
+        height=4,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=rio.transform.from_origin(0, 4, 1, 1),
+    )
+    tif_bytes = tif_path.read_bytes()
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("a.tif", tif_bytes)
+    zip_bytes = zip_buf.getvalue()
+
+    base_names = (
+        "DatasetReaderBase",
+        "DatasetWriterBase",
+        "BufferedDatasetWriterBase",
+        "MemoryFileBase",
+    )
+
+    def flags(lib_io, obj):
+        return tuple(isinstance(obj, getattr(lib_io, name)) for name in base_names)
+
+    def collect(lib, lib_io, lib_vrt, suffix):
+        results = {}
+        with lib.open(tif_path, "r") as ds:
+            results["open_r"] = flags(lib_io, ds)
+            with lib_vrt.WarpedVRT(ds) as vrt:
+                results["warped_vrt"] = flags(lib_io, vrt)
+        with lib.open(tmp_path / f"w_{suffix}.tif", "w", **profile) as ds:
+            results["open_w"] = flags(lib_io, ds)
+            ds.write(np.zeros((1, 4, 4), "uint8"))
+        with lib.open(tmp_path / f"w_{suffix}.png", "w", **{**profile, "driver": "PNG"}) as ds:
+            results["open_w_png"] = flags(lib_io, ds)
+            ds.write(np.zeros((1, 4, 4), "uint8"))
+        with lib.open(tif_path, "r+") as ds:
+            results["open_rplus"] = flags(lib_io, ds)
+        with lib_io.MemoryFile(tif_bytes) as mf:
+            results["memfile"] = flags(lib_io, mf)
+            with mf.open() as ds:
+                results["memfile_open_r"] = flags(lib_io, ds)
+        with lib_io.MemoryFile() as mf:
+            with mf.open(**profile) as ds:
+                results["memfile_open_w"] = flags(lib_io, ds)
+                ds.write(np.zeros((1, 4, 4), "uint8"))
+        with lib_io.MemoryFile(ext=".png") as mf:
+            with mf.open(**{**profile, "driver": "PNG"}) as ds:
+                results["memfile_open_w_png"] = flags(lib_io, ds)
+                ds.write(np.zeros((1, 4, 4), "uint8"))
+        with lib_io.ZipMemoryFile(zip_bytes) as zmf:
+            results["zip_memfile"] = flags(lib_io, zmf)
+            with zmf.open("a.tif") as ds:
+                results["zip_memfile_open"] = flags(lib_io, ds)
+        return results
+
+    assert collect(rio, rio.io, rio.vrt, "terrio") == collect(
+        rasterio, rasterio.io, rasterio.vrt, "rasterio"
+    )

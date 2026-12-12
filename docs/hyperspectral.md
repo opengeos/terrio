@@ -94,13 +94,13 @@ let pixels = rgb.read_f32()?; // [bands, rows, cols]
 To build `terrio` without hyperspectral support:
 
 ```toml
-terrio = { version = "0.12", default-features = false, features = ["geotiff"] }
+terrio = { version = "0.13", default-features = false, features = ["geotiff"] }
 ```
 
 To enable only the hyperspectral feature and its `netcdf-hdf5` dependency:
 
 ```toml
-terrio = { version = "0.12", default-features = false, features = ["hyperspectral"] }
+terrio = { version = "0.13", default-features = false, features = ["hyperspectral"] }
 ```
 
 ## JavaScript / WebAssembly

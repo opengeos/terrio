@@ -117,6 +117,28 @@ fn safe_key(key: &str, local: bool, remote_url: bool) -> bool {
     true
 }
 
+/// The object of a remote store at `key`.
+#[cfg(remote)]
+fn remote_object(base: &RemoteBase, key: &str) -> crate::http::Remote {
+    use crate::http::Remote;
+    match base {
+        RemoteBase::Url { prefix, query } => {
+            Remote::Url(if key.is_empty() { format!("{prefix}{query}") } else { format!("{prefix}/{key}{query}") })
+        }
+        RemoteBase::S3 { bucket, prefix } => Remote::S3(crate::s3::S3Object {
+            bucket: bucket.clone(),
+            key: if prefix.is_empty() { key.to_string() } else { format!("{prefix}/{key}") },
+        }),
+    }
+}
+
+/// Whether [`Store::read`] fetches raw object data or a cacheable metadata document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadKind {
+    Data,
+    Document,
+}
+
 impl Store {
     fn new(backend: Backend, name: String) -> Self {
         Self {
@@ -132,6 +154,14 @@ impl Store {
 
     /// Reads a key: `None` when there is no such object.
     pub(crate) fn get(&self, key: &str, range: Range) -> Result<Option<Vec<u8>>> {
+        self.read(key, range, ReadKind::Data)
+    }
+
+    /// Reads a key as raw data or as a metadata document. On a remote store, a metadata document
+    /// kept from an earlier open is returned from the process-wide cache without a request (see
+    /// `ObjectFetcher::get_document`).
+    #[cfg_attr(not(remote), allow(unused_variables))]
+    fn read(&self, key: &str, range: Range, kind: ReadKind) -> Result<Option<Vec<u8>>> {
         let local = matches!(self.backend, Backend::Local(_));
         #[cfg(remote)]
         let remote_url = matches!(self.backend, Backend::Remote { base: RemoteBase::Url { .. }, .. });
@@ -182,22 +212,17 @@ impl Store {
             Backend::Sparse(objects) => Ok(objects.get(key, range)?),
             #[cfg(remote)]
             Backend::Remote { base, fetcher } => {
-                use crate::http::{ByteRange, Remote};
-                let remote = match base {
-                    RemoteBase::Url { prefix, query } => {
-                        Remote::Url(if key.is_empty() { format!("{prefix}{query}") } else { format!("{prefix}/{key}{query}") })
-                    }
-                    RemoteBase::S3 { bucket, prefix } => Remote::S3(crate::s3::S3Object {
-                        bucket: bucket.clone(),
-                        key: if prefix.is_empty() { key.to_string() } else { format!("{prefix}/{key}") },
-                    }),
-                };
+                use crate::http::ByteRange;
+                let remote = remote_object(base, key);
                 let range = match range {
                     Range::Whole => ByteRange::Whole,
                     Range::At(o, l) => ByteRange::At(o, l),
                     Range::Suffix(n) => ByteRange::Suffix(n),
                 };
-                fetcher.get(&remote, range)
+                match kind {
+                    ReadKind::Document => fetcher.get_document(&remote),
+                    ReadKind::Data => fetcher.get(&remote, range),
+                }
             }
         }
     }
@@ -274,17 +299,28 @@ impl Store {
         if self.v3 && matches!(key.rsplit('/').next(), Some(".zarray" | ".zattrs" | ".zgroup")) {
             return Ok(None);
         }
-        let v = match self.get(key, Range::Whole)? {
-            Some(b) => Some(
-                serde_json::from_slice::<Value>(&b)
-                    .map_err(|e| crate::Error::InvalidData(format!("Zarr: {key} of {} is not valid JSON: {e}", self.name)))?,
-            ),
+        let v = match self.read(key, Range::Whole, ReadKind::Document)? {
+            Some(b) => Some(serde_json::from_slice::<Value>(&b).map_err(|e| {
+                // Not kept for the next open either: the server may answer well once it recovers.
+                self.forget(key);
+                crate::Error::InvalidData(format!("Zarr: {key} of {} is not valid JSON: {e}", self.name))
+            })?),
             None => None,
         };
         if let Ok(mut c) = self.cache.lock() {
             c.insert(key.to_string(), v.clone());
         }
         Ok(v)
+    }
+
+    /// Drops what the process-wide cache keeps of a remote store's document, found or missing.
+    fn forget(&self, key: &str) {
+        #[cfg(remote)]
+        if let Backend::Remote { base, fetcher } = &self.backend {
+            fetcher.forget_document(&remote_object(base, key));
+        }
+        #[cfg(not(remote))]
+        let _ = key;
     }
 
     /// A metadata document looked for (that may not be there): one that is not JSON counts as
@@ -305,23 +341,56 @@ impl Store {
     /// stores nearly always have consolidated metadata.
     fn load_consolidated(&mut self, node: &str) -> Result<()> {
         let mut map = HashMap::new();
-        // Both looked for at once: on a remote store, each is a round trip.
+        // Both looked for at once: on a remote store, each is a round trip. Carry both the
+        // caller's thread options and any STAC asset read policy into pool workers so STAC cache
+        // exclusion and consent checks behave identically to the serial path.
         let this = &*self;
-        let options = crate::config::ThreadOptions::capture();
+        let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
         let found = crate::par::map_range(2, |i| {
-            crate::config::with_thread_options(options.clone(), || this.probe([".zmetadata", "zarr.json"][i]))
+            let _scope = context.enter()?;
+            this.probe([".zmetadata", "zarr.json"][i])
         });
         // The first round (the root's documents not fetched yet): the node's `zarr.json` is
         // requested with them. Its result is not used here; the lookups that need it read it later.
         if self.is_sparse() && !node.is_empty() && found.iter().any(Result::is_err) {
             let _ = self.probe(&join_key(node, "zarr.json"));
         }
+        let forget_provisional = |store: &Self| {
+            store.forget(".zmetadata");
+            store.forget("zarr.json");
+            if !node.is_empty() {
+                store.forget(&join_key(node, "zarr.json"));
+            }
+        };
         let mut found = found.into_iter();
-        let v2 = found.next().unwrap_or(Ok(None))?;
+        let v2_res = found.next().unwrap_or(Ok(None));
+        let root_res = found.next().unwrap_or(Ok(None));
+        let v2 = match v2_res {
+            Ok(v) => v,
+            Err(err) => {
+                forget_provisional(self);
+                return Err(err);
+            }
+        };
         // A v2 store's consolidated metadata stands alone: a failed read of the root's
         // `zarr.json` (a transient error, a 403) does not fail it.
-        let root = found.next().unwrap_or(Ok(None));
-        let root = if v2.as_ref().is_some_and(|m| m["metadata"].is_object()) { root.unwrap_or(None) } else { root? };
+        let root = if v2.as_ref().is_some_and(|m| m["metadata"].is_object()) {
+            root_res.unwrap_or(None)
+        } else {
+            match root_res {
+                Ok(v) => v,
+                Err(err) => {
+                    forget_provisional(self);
+                    return Err(err);
+                }
+            }
+        };
+        // Neither root document: a v2 store without consolidated metadata, or one being written
+        // (its `.zgroup` there before its `.zmetadata`). `.zmetadata` is looked for again at the
+        // next open, so that a store written since is opened with its consolidated metadata.
+        if v2.is_none() && root.is_none() {
+            self.forget(".zmetadata");
+        }
         // Requests saved on a remote store only: a local one looks for every document, as it
         // costs nothing.
         self.v3 = !self.is_local() && root.as_ref().is_some_and(|r| r["zarr_format"] == 3);
@@ -408,17 +477,35 @@ impl Node {
         let mut store = Store::new(Backend::Remote { base, fetcher: Box::new(crate::http::ObjectFetcher::new()) }, name);
         store.load_consolidated("")?;
         let node = Node { store: Arc::new(store), key };
-        let mut found = node.store.consolidated.is_some();
+        let found = node.has_metadata();
+        if !matches!(found, Ok(true)) {
+            // A store not written yet, or a probe that failed (a server error): no miss of this
+            // open is kept, so that an open waiting for the store finds it once it is written.
+            let misses: Vec<String> = node
+                .store
+                .cache
+                .lock()
+                .map(|c| c.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect())
+                .unwrap_or_default();
+            for k in &misses {
+                node.store.forget(k);
+            }
+            found?;
+            return Err(crate::Error::InvalidData(format!("Zarr: no Zarr metadata at {}", node.display())));
+        }
+        Ok(node)
+    }
+
+    /// Whether the store has consolidated metadata or the node a metadata document.
+    fn has_metadata(&self) -> Result<bool> {
+        let mut found = self.store.consolidated.is_some();
         for f in METADATA_FILES {
             if found {
                 break;
             }
-            found = node.store.probe(&join_key(&node.key, f))?.is_some();
+            found = self.store.probe(&join_key(&self.key, f))?.is_some();
         }
-        if !found {
-            return Err(crate::Error::InvalidData(format!("Zarr: no Zarr metadata at {}", node.display())));
-        }
-        Ok(node)
+        Ok(found)
     }
 
     /// Opens a store whose objects the caller fetches (see [`crate::sparse::SparseObjects`]),
@@ -429,14 +516,7 @@ impl Node {
         let mut store = Store::new(Backend::Sparse(objects), name.to_string());
         store.load_consolidated(key)?;
         let node = Node { store: Arc::new(store), key: key.to_string() };
-        let mut found = node.store.consolidated.is_some();
-        for f in METADATA_FILES {
-            if found {
-                break;
-            }
-            found = node.store.probe(&join_key(&node.key, f))?.is_some();
-        }
-        if !found {
+        if !node.has_metadata()? {
             return Err(crate::Error::InvalidData(format!("Zarr: no Zarr metadata at {}", node.display())));
         }
         Ok(node)
@@ -459,6 +539,14 @@ impl Node {
     pub(crate) fn name(&self) -> String {
         let k = if self.key.is_empty() { self.store.name.trim_end_matches('/') } else { &self.key };
         k.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
+    }
+
+    /// The directory of a local store; `None` for others.
+    pub(crate) fn local_root(&self) -> Option<&Path> {
+        match &self.store.backend {
+            Backend::Local(root) => Some(root),
+            _ => None,
+        }
     }
 
     /// The store's path or URL, and the node's key in it (`""` at the root).
@@ -525,15 +613,6 @@ impl Node {
     pub(crate) fn is_served(&self) -> bool {
         self.store.is_served()
     }
-
-    /// The requests the caller fetching the store's objects keeps in flight, when it asks reads to
-    /// fill them ([`crate::sparse::SparseObjects::set_parallel_requests`]).
-    pub(crate) fn parallel_requests(&self) -> Option<usize> {
-        match &self.store.backend {
-            Backend::Sparse(objects) => objects.parallel_requests(),
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -574,5 +653,35 @@ mod tests {
         assert_eq!(node.get("c/0/0", Range::Suffix(3)).unwrap(), Some(vec![7u8; 3]));
         assert_eq!(crate::memfs::COPIED.with(|c| c.get()), 0);
         assert!(crate::memfs::remove_file(&root.join("c/0/0")));
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn parallel_root_probes_honor_stac_asset_read_policy() {
+        let _serial = crate::http::cache_test_guard();
+        let (base, seen) = crate::http::test_routes(vec![(
+            "/stac.zarr/zarr.json".into(),
+            200,
+            Vec::new(),
+            br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+        )]);
+        let loc = crate::vfs::Location::Url(format!("{base}/stac.zarr"));
+        let policy = crate::stac::AssetReadPolicy::for_tests(&base, false);
+        {
+            let _scope = policy.enter().unwrap();
+            // Both root probes (`.zmetadata` 404 and `zarr.json` 200) run through `par::map_range`:
+            // neither may populate or read from the process-wide document cache under STAC.
+            for expected in [2usize, 4] {
+                Node::remote_named(&loc, "").unwrap();
+                assert_eq!(seen.lock().unwrap().len(), expected, "STAC open must re-request both root documents");
+            }
+        }
+        // Outside the STAC scope, the store was never cached during the STAC opens, so the first
+        // plain open fetches both root documents and the second reuses them from cache.
+        Node::remote_named(&loc, "").unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 6);
+        Node::remote_named(&loc, "").unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 6);
+        crate::http::clear_cache();
     }
 }

@@ -23,6 +23,8 @@ fill_nodata fill-nodata {dem} {out}.tif
 contour contour -i 250 {dem} {out}.fgb
 overviews overviews -r average {fresh_dem} 2 4 8
 calc calc --input A={dem} --input B={int16} --calc A-B {out}.tif
+calc_classes calc --input A={dem} --calc (A>1000)*1+(A>1500)*1+(A>2000)*1 --type Byte {out}.tif
+calc_ndvi calc --input R={rgb} --input-band R=1 --input N={rgb} --input-band N=2 --calc (N.astype(float32)-R)/(N.astype(float32)+R) --type Float32 {out}.tif
 resample translate --outsize 50% 50% -r bilinear {dem} {out}.tif
 
 # GeoTIFF decoding: each compression to an uncompressed GeoTIFF.

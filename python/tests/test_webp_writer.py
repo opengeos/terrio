@@ -292,3 +292,35 @@ def test_webp_numeric_quality_keeps_its_encoding(quality, canonical):
     expected = _encode(MemoryFile, "WEBP", rgb, quality=canonical)
     assert b"VP8 " in actual
     assert actual == expected
+
+
+@pytest.mark.parametrize("quality", [50, 55, 75, 90, 91, 92, 100])
+def test_lossy_webp_flat_color_has_no_checkerboard(quality):
+    """Flat RGB tiles decode as a single colour through both terrio and GDAL/libwebp.
+
+    Args:
+        quality: Lossy WebP quality setting.
+    """
+    flat = np.stack([np.full((256, 256), c, dtype="uint8") for c in (90, 140, 200)])
+    encoded = _encode(MemoryFile, "WEBP", flat, quality=quality, lossless=False)
+    assert len(encoded) <= 220
+    decoded = _gdal_read(encoded)
+    spread = int((decoded.max(axis=(1, 2)) - decoded.min(axis=(1, 2))).max())
+    assert spread == 0
+
+
+def test_geotiff_webp_flat_color_has_no_checkerboard():
+    """Tiled GeoTIFF with default lossy WebP compression preserves flat colours cleanly."""
+    flat = np.stack([np.full((512, 512), c, dtype="uint8") for c in (90, 140, 200)])
+    encoded = _encode(
+        MemoryFile,
+        "GTiff",
+        flat,
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        compress="webp",
+    )
+    decoded = _gdal_read(encoded)
+    spread = int((decoded.max(axis=(1, 2)) - decoded.min(axis=(1, 2))).max())
+    assert spread == 0

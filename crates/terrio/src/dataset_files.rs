@@ -224,6 +224,9 @@ fn inventory(path: &str, format: Option<&str>) -> Result<Option<FileSet>> {
     let name = location::name(path)?;
     let base = stem(&name);
     let mut files = vec![path.to_string()];
+    if location::is_subfile(path)? {
+        return Ok(Some(FileSet { driver, files, directory: false }));
+    }
     if matches!(driver.as_str(), "EHdr" | "ENVI" | "ERS" | "RST" | "SAGA") {
         // These readers have native lazy inventories, including raw headers and masks.
         let reader = match raw_reader {

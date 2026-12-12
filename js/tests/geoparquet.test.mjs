@@ -4,6 +4,7 @@
 // `node --test js/tests/geoparquet.test.mjs` (TERRIO_JS_GEOPARQUET_PKG and TERRIO_JS_PKG name other
 // builds; TERRIO_TEST_DATA, a directory with ne_places_rg.parquet, adds a real file).
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -12,7 +13,8 @@ import { join } from "node:path";
 import test from "node:test";
 
 const require = createRequire(import.meta.url);
-const gp = require(process.env.TERRIO_JS_GEOPARQUET_PKG ?? "../pkg-node/geoparquet/terrio.js");
+const GEOPARQUET_PKG = process.env.TERRIO_JS_GEOPARQUET_PKG ?? "../pkg-node/geoparquet/terrio.js";
+const gp = require(GEOPARQUET_PKG);
 const terrio = require(process.env.TERRIO_JS_PKG ?? "../pkg-node/terrio.js");
 const DATA = process.env.TERRIO_TEST_DATA;
 
@@ -118,6 +120,93 @@ test("terrio-js/geoparquet reads features as terrio-js's openUrl does", async ()
     await assert.rejects(gp.openGeoParquet(server.url + "cells.parquet", { array: "x" }), /unknown option `array`/);
     await assert.rejects(gp.openGeoParquet(server.url + "not.parquet"), /not a Parquet file/);
     await assert.rejects(gp.openGeoParquet(server.url + "missing.parquet"));
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("terrio-js/geoparquet fetches the columns it outputs, not the covering bbox column", async () => {
+  // Two row groups of 65,536 rows at most: squares in rows, each with its own covering bbox.
+  const fc = { type: "FeatureCollection", features: [] };
+  // mulberry32: 32-bit arithmetic, so that the values stay scattered and incompressible.
+  let seed = 1;
+  const random = () => {
+    let t = (seed = (seed + 0x6d2b79f5) | 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = 0; i < 70000; i++) {
+    const [x, y] = [random() * 350 - 175, random() * 170 - 85];
+    const ring = [[x, y], [x + 0.37, y], [x + 0.37, y + 0.29], [x, y + 0.29], [x, y]];
+    fc.features.push({ type: "Feature", properties: { id: i }, geometry: { type: "Polygon", coordinates: [ring] } });
+  }
+  const dir = mkdtempSync(join(tmpdir(), "terrio-geoparquet-"));
+  const bytes = terrio.fromGeoJSON(fc, "squares").toBytes("squares.parquet");
+  writeFileSync(join(dir, "squares.parquet"), bytes);
+  const server = await serve(dir);
+  try {
+    const bytesOf = async (options) => {
+      const f = await gp.openGeoParquet(server.url + "squares.parquet");
+      assert.ok(f.rowGroups.length >= 2);
+      const out = await f.read(options);
+      return { out, bytes: f.stats().bytes };
+    };
+    const full = await bytesOf({});
+    const only = await bytesOf({ columns: ["id"] });
+    assert.equal(full.out.features.length, 70000);
+    assert.deepEqual(full.out, only.out);
+    assert.deepEqual(Object.keys(full.out.features[0].properties), ["id"]);
+    // The covering column is a good part of the file: the full read leaves it out, as `columns` does.
+    assert.equal(full.bytes, only.bytes);
+    assert.ok(full.bytes < bytes.length * 0.9, `${full.bytes} of ${bytes.length} bytes`);
+    // A bbox keeps the features that intersect it, whichever batch they are in.
+    const box = [-20, -30, 20, 30];
+    const inBox = (await bytesOf({ bbox: box })).out.features;
+    const expected = full.out.features.filter((f) => f.geometry.coordinates[0].some(([x, y]) => x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3]));
+    assert.ok(inBox.length > 0 && inBox.length < 70000);
+    assert.equal(inBox.length, expected.length);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("terrio-js/geoparquet builds its GeoJSON in small chunks of text", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrio-geoparquet-"));
+  // 20,000 squares: about 2 MB of feature text, across chunks of it.
+  const source = cells();
+  source.features = Array.from({ length: 20000 }, (_, k) => {
+    const f = structuredClone(source.features[k % 1500]);
+    f.properties = { id: k, name: `${f.properties.name}-${k}` };
+    return f;
+  });
+  writeFileSync(join(dir, "many.parquet"), terrio.fromGeoJSON(source, "many").toBytes("many.parquet"));
+  writeFileSync(join(dir, "cells.parquet"), terrio.fromGeoJSON(cells(), "cells").toBytes("cells.parquet"));
+  const server = await serve(dir);
+  try {
+    const f = await gp.openGeoParquet(server.url + "many.parquet");
+    assert.deepEqual((await f.read({})).features, source.features);
+    // How much wasm memory, which never shrinks, a read of 1,500 squares adds: a fresh module's, in a
+    // process of its own (process.memoryUsage's external memory less its ArrayBuffers). With 8 MB
+    // chunks it added 9.7 MB, mostly the text buffer; it now adds about 1.2 MB.
+    const script = `
+      const gp = require(process.argv[1]);
+      const wasm = () => { const m = process.memoryUsage(); return m.external - m.arrayBuffers; };
+      (async () => {
+        const f = await gp.openGeoParquet(process.argv[2]);
+        const before = wasm();
+        const fc = await f.read({});
+        console.log(JSON.stringify([fc.features.length, wasm() - before]));
+      })().catch((e) => { console.error(e); process.exit(1); });`;
+    const pkg = require.resolve(GEOPARQUET_PKG);
+    const out = await new Promise((resolve, reject) =>
+      execFile(process.execPath, ["-e", script, pkg, server.url + "cells.parquet"], (e, stdout, stderr) => (e ? reject(new Error(stderr || e.message)) : resolve(stdout))),
+    );
+    const [features, grown] = JSON.parse(out);
+    assert.equal(features, 1500);
+    assert.ok(grown < 4e6, `the read grew wasm memory by ${grown} bytes`);
   } finally {
     server.close();
     rmSync(dir, { recursive: true });

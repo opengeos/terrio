@@ -2,7 +2,7 @@
 
 ```toml
 [dependencies]
-terrio = "0.12"
+terrio = "0.13"
 ```
 
 The API reference, with an example on each entry point, is on [docs.rs](https://docs.rs/terrio);
@@ -98,6 +98,18 @@ fits in a tile, and GDAL's pixels: each level is computed from the previous one,
 per-dataset masks weighting the samples as in GDAL, and the masks given overviews of their own.
 Row-streamed COG output computes the same pixels, whatever the input row chunk size, without
 retaining the whole source image.
+
+A COG written by `LazyRaster::write` from a GeoTIFF with overviews copies them, as GDAL's COG
+driver does with its default `OVERVIEWS=AUTO`: the source's levels at its sizes and pixels (and
+their masks), with none of the computed overviews' resampling. They are read and written a strip
+of rows at a time from a local file to another file; a write over the source file, from memory or
+from a remote source holds an unmasked raster and its copied levels whole when they fit in memory
+(otherwise, or for a masked source, overviews are computed with a warning and `FORCE_USE_EXISTING`
+refuses), and a masked local source whose overviews have no masks of their own is read whole when
+it fits in memory, else its overviews are computed (`FORCE_USE_EXISTING` refuses). The `OVERVIEWS` creation option takes GDAL's values (`AUTO`, `IGNORE_EXISTING`,
+`FORCE_USE_EXISTING`, `NONE`) and `OVERVIEW_COUNT` keeps the first levels. `write_raster_dataset`
+has no source to take overviews from: it computes them, unless the caller supplies them
+(`RasterWriteOptions::overview_data`).
 
 `area_matched`, and `area_matched_mode` for classes, are terrio's own (GDAL 3.13 has no
 equivalent): overviews of a raster with nodata whose valid cells cover the valid area of the
@@ -783,7 +795,7 @@ features off and names the ones it uses, for a smaller dependency tree, faster b
 smaller WebAssembly module. A COG writer, say:
 
 ```toml
-terrio = { version = "0.12", default-features = false, features = ["geotiff"] }
+terrio = { version = "0.13", default-features = false, features = ["geotiff"] }
 ```
 
 The core, always built, is GeoTIFF and COG (deflate, LZW, PackBits, ZSTD, WebP and JPEG), the

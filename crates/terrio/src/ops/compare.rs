@@ -365,6 +365,17 @@ fn open_bytes(path: &str, which: &str) -> Result<Option<Bytes>> {
             let f = std::fs::File::open(local.path())?;
             Ok(Some(Bytes { len: f.metadata()?.len(), reader: Box::new(f) }))
         }
+        #[cfg(not(target_family = "wasm"))]
+        Location::Subfile { .. } => match loc.open_subfile_reader(path)? {
+            Some(r) => Ok(Some(Bytes { len: r.len()?, reader: Box::new(r) })),
+            None => {
+                crate::warnings::warn(format!(
+                    "{which} dataset '{}' is not a file. Skipping binary file comparison",
+                    crate::vsi::redact_diagnostic_location(path)
+                ));
+                Ok(None)
+            }
+        },
         _ => {
             crate::warnings::warn(format!(
                 "{which} dataset '{}' is not a file. Skipping binary file comparison",

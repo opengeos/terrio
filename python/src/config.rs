@@ -147,9 +147,9 @@ fn canonical_driver_name(name: &str) -> String {
     terrio::formats::canonical_driver_name(name)
 }
 
-/// What a dataset's name and first bytes say its format is, as the allow-list judges it:
+/// What a dataset's name and content say its format is, as the allow-list judges it:
 /// `(by_name, by_content)`. Not `terrio.identify`, which is format identification
-/// (`inspection.rs`). The first bytes are read without the GIL.
+/// (`inspection.rs`). The content is read without the GIL.
 #[pyfunction]
 fn identify_drivers(py: Python<'_>, path: &str) -> PyResult<(Vec<String>, Option<String>)> {
     let id = py.detach_result(|| Ok(terrio::formats::identify(path))).py()?;
@@ -178,9 +178,12 @@ fn vector_byte_extension(data: &[u8]) -> PyResult<Option<&'static str>> {
 /// (`host:port`) and per file, named as GDAL names them (`/vsiaz/container/blob`,
 /// `/vsicurl/<url>` without its query string). `requests` and `bytes` are the older names of
 /// `request_count` and `received_bytes`. Every response counts, error responses and their bodies
-/// included, as GDAL counts them. A redirect is not counted, nor the body of its request.
-/// `sent_bytes` counts the bodies of the requests counted: uploads (`PUT`), batch deletes and
-/// `POST` requests such as STAC searches.
+/// included, as GDAL counts them. terrio also counts a request that failed after it may have
+/// reached the server (abandoned by a stopped read, timed out or reset, or its body cut short),
+/// with the bytes it received; not one whose host did not resolve or that could not connect. A
+/// redirect is not counted, nor the body of its request.
+/// `sent_bytes` counts the bodies of the requests answered: uploads (`PUT`), batch deletes and
+/// `POST` requests such as STAC searches. A request that failed unanswered counts no bytes sent.
 #[pyfunction]
 fn network_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     fn counters(d: &Bound<'_, PyDict>, requests: u64, bytes: u64, sent: u64) -> PyResult<()> {

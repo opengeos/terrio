@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "python", "js", "js/fetch", "js/zarr", "js/cog", "js/geoparquet", "js/crs"]
+members = ["crates/*", "python", "js", "js/fetch", "js/zarr", "js/cog", "js/geoparquet", "js/crs-bindings", "js/crs"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"
@@ -14,8 +14,8 @@ authors = ["Qiusheng Wu <giswqs@gmail.com>"]
 [workspace.dependencies]
 # Memory-mapped reads of SQLite files (GeoPackage, MBTiles), native builds only.
 memmap2 = "0.9"
-terrio = { path = "crates/terrio", version = "0.12.0" }
-terrio-crs = { path = "crates/terrio-crs", version = "0.3.2", default-features = false }
+terrio = { path = "crates/terrio", version = "0.13.1" }
+terrio-crs = { path = "crates/terrio-crs", version = "0.3.3", default-features = false }
 # For the Python package (not published to crates.io), so without a version to keep in step.
 terrio-cli = { path = "crates/terrio-cli" }
 
@@ -27,15 +27,14 @@ wbprojection = "0.3.3"
 # Karney's geodesics, for the ellipsoidal gnomonic projection (pure Rust).
 geographiclib-rs = { version = "0.2.7", default-features = false }
 # Planar topology, buffering, validity and polygon repair, without native libraries.
-geo = { version = "0.33.1", default-features = false, features = ["spade"] }
-# Candidate lookup for polygon overlays, pure Rust. geo 0.33 still uses rstar 0.12, so a build has
-# both.
+geo = { version = "0.34.0", default-features = false, features = ["spade"] }
+# Candidate lookup for polygon overlays, pure Rust. geo 0.34 uses the same rstar 0.14.
 rstar = "0.14.0"
 # Delaunay and constrained triangulations for hulls and linear gridding; the version geo uses.
 spade = "2.15.1"
 
 # Native CAD codecs, sequential on every target (including WebAssembly).
-acadrust = { version = "=0.6.8", default-features = false }
+acadrust = { version = "=0.6.9", default-features = false }
 
 flatgeobuf = { version = "6", default-features = false }
 # The version flatgeobuf's generated code is built with.
@@ -43,13 +42,13 @@ flatbuffers = "=24.12.23"
 # GeoParquet reading and writing (drivers/vector/geoparquet.rs).
 # Without its Zstandard (the zstd C library): terrio reads Zstandard pages itself
 # (drivers/vector/geoparquet_zstd.rs).
-parquet = { version = "58", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "base64", "simdutf8"] }
-arrow-array = "58"
-arrow-schema = "58"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "base64", "simdutf8"] }
+arrow-array = "60"
+arrow-schema = "60"
 # Arrow IPC streams of vector layers; already built for parquet.
-arrow-ipc = { version = "58", default-features = false }
-arrow-buffer = "58"
-arrow-select = "58"
+arrow-ipc = { version = "60", default-features = false }
+arrow-buffer = "60"
+arrow-select = "60"
 bytes = "1"
 quick-xml = "0.42"
 # Finds markup in the features of a GML stream (drivers/vector/gml_stream.rs); quick-xml's own.
@@ -61,6 +60,8 @@ encoding_rs = "0.8.35"
 # terrio-crs built on its own: terrio decodes GeoTIFF Zstandard itself (zstd 0.14 or `zrip`).
 tiff = { version = "0.11", features = ["webp"] }
 half = "2"
+# Typed buffers viewed as their bytes (Zarr windows decoded in place); already a dependency of `wide`.
+bytemuck = { version = "1", default-features = false }
 flate2 = "1"
 fdeflate = "0.3"
 weezl = "0.2"
@@ -76,13 +77,13 @@ zrip = { version = "0.8.25", default-features = false, features = ["std", "simd"
 netcdf-reader = { version = "0.13.0", default-features = false, features = ["netcdf4"] }
 hdf5-reader = { version = "0.13.0", default-features = false }
 # Native incremental NetCDF-4 encoding, with pure-Rust DEFLATE only.
-rust-hdf5 = { version = "=0.7.16", default-features = false, features = ["deflate", "threadsafe"] }
+rust-hdf5 = { version = "=0.8.4", default-features = false, features = ["deflate", "threadsafe"] }
 # HEC-RAS geometry and plan HDF files (the `hecras` feature): the read-only engine behind
 # ras-commander. It owns every HEC-RAS rule; terrio's driver only translates its values.
 ras-commander-fast-hdf = { version = "0.5.0", default-features = false, features = ["hdf", "mesh", "results"] }
 # The portable decoder: the same pixels on every platform, closer to libjpeg's than its SIMD paths.
 jpeg-decoder = { version = "0.3", default-features = false, features = ["platform_independent"] }
-# GeoPackage JPEG tiles.
+# Test fixture generator for progressive and CMYK/YCCK JPEG decoder tests (dev-dependency only).
 jpeg-encoder = "0.7"
 # WebP tiles of PMTiles and MBTiles archives; the version tiff already uses.
 image-webp = "0.2"
@@ -125,7 +126,7 @@ hmac = "0.13"
 sha2 = "0.11"
 clap = { version = "4", features = ["derive"] }
 # Win32 file APIs (file identity, reparse points, file locks), where Unix builds use `libc`.
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 # Adler-32 for the zlib streams of `deflate_compress`.
 zlib-rs = "0.6"
 # GRIB2's CCSDS packing (template 5.42).

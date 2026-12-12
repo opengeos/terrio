@@ -33,7 +33,7 @@
 //! | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 //! | `TERRIO_HTTP_CAINFO` (PEM bundle added to Mozilla roots) | `GDAL_HTTP_CAINFO` | none |
 //! | `TERRIO_HTTP_UNSAFESSL=YES`: do not verify TLS certificates or hostnames (curl's `CURLOPT_SSL_VERIFYPEER=0` and `CURLOPT_SSL_VERIFYHOST=0`, which GDAL sets for it); takes precedence over a CA bundle, and its connections and cached bytes never share a pool or cache entry with verified ones | `GDAL_HTTP_UNSAFESSL` | off |
-//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL` |
+//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset (or another value), a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
 //! | `TERRIO_HTTP_LOG=YES`: print each request, and each new process-wide connection pool, to standard error | `CPL_CURL_VERBOSE` | off |
 //! | `TERRIO_JSON_MAX_SIZE` (bytes, `K`, `M` or `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 //!
@@ -70,6 +70,55 @@ fn slot_shares(lens: &[u64], slots: u64) -> Vec<u64> {
         shares[i] += 1;
     }
     shares
+}
+
+/// Splits the run of blocks `start..=end` into at most `pieces` requests of near-equal length,
+/// `(first, last)` block each. `blocks` (sorted; none for equal pieces) are the blocks wanted: a
+/// run joined over holes between them is cut at the hole nearest each equal cut, within a
+/// quarter of a piece of it, and that hole's blocks are left out; a cut without a hole that near
+/// falls where an equal split puts it. A cut is skipped rather than leave a piece empty, so no
+/// more requests are made than equal pieces would make, and no block is fetched that they would
+/// not fetch.
+fn split_span(blocks: &[u64], start: u64, end: u64, pieces: u64) -> Vec<(u64, u64)> {
+    let len = end - start + 1;
+    let pieces = pieces.min(len);
+    if pieces <= 1 {
+        return vec![(start, end)];
+    }
+    let (size, longer) = (len / pieces, len % pieces);
+    let from = blocks.partition_point(|&b| b < start);
+    let to = blocks.partition_point(|&b| b <= end);
+    let holes: Vec<(u64, u64)> = blocks[from..to].windows(2).filter(|w| w[1] - w[0] > 1).map(|w| (w[0] + 1, w[1] - 1)).collect();
+    let (mut out, mut first, mut h) = (Vec::with_capacity(pieces as usize), start, 0);
+    for k in 1..pieces {
+        // where an equal split starts piece `k`: the first `longer` pieces take one block more
+        let cut = start + k * size + k.min(longer);
+        let dist = |&(a, b): &(u64, u64)| if cut < a { a - cut } else { cut.saturating_sub(b + 1) };
+        // The holes after the current piece's first block: their distance to the cut falls, then
+        // rises past it, so the scan stops at the first that is farther than the one before.
+        let mut best = None;
+        for (i, hole) in holes.iter().enumerate().skip(h).filter(|(_, hole)| hole.0 > first) {
+            let d = dist(hole);
+            if best.is_some_and(|(_, bd)| d > bd) {
+                break;
+            }
+            best = Some((i, d));
+        }
+        match best.filter(|&(_, d)| 4 * d < size) {
+            Some((i, _)) => {
+                out.push((first, holes[i].0 - 1));
+                first = holes[i].1 + 1;
+                h = i + 1;
+            }
+            None if cut > first => {
+                out.push((first, cut - 1));
+                first = cut;
+            }
+            None => {}
+        }
+    }
+    out.push((first, end));
+    out
 }
 
 /// Redirects followed before giving up.
@@ -223,8 +272,19 @@ impl HttpOptions {
             // SERIAL is one request at a time, any value but SINGLE_GET parallel. GDAL's SINGLE_GET
             // asks for every range in one multipart request, which terrio does not parse: it is
             // taken as SERIAL.
-            parallel_ranges: var("TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE")
-                .is_none_or(|v| !matches!(v.to_ascii_uppercase().as_str(), "SERIAL" | "SINGLE_GET")),
+            parallel_ranges: Self::multirange().unwrap_or(true),
+        }
+    }
+
+    /// The `TERRIO_HTTP_MULTIRANGE` (or `GDAL_HTTP_MULTIRANGE`) choice, [`Self::parallel_ranges`]:
+    /// `Some(true)` for `PARALLEL`, `Some(false)` for `SERIAL` or `SINGLE_GET`, any case. `None`
+    /// unset or any other value, which [`Self::from_env`] takes as `PARALLEL`.
+    pub(crate) fn multirange() -> Option<bool> {
+        let value = crate::config::get_any(&["TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE"])?;
+        match value.trim().to_ascii_uppercase().as_str() {
+            "PARALLEL" => Some(true),
+            "SERIAL" | "SINGLE_GET" => Some(false),
+            _ => None,
         }
     }
 }
@@ -265,7 +325,14 @@ fn stats(map: &Mutex<BTreeMap<String, FetchStats>>) -> std::sync::MutexGuard<'_,
     map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The requests made over HTTP by this process so far, and the bytes received and sent.
+/// The requests made over HTTP by this process so far, and the bytes received and sent. A request
+/// that failed after it may have reached the server (abandoned by a stopped read, timed out or
+/// reset, or its body cut short) is counted with the bytes it received, and no bytes sent unless
+/// it was answered; one whose host did not resolve, or that could not connect (refused,
+/// unreachable or not permitted) is not. Counted as possibly sent: a whole-request timeout
+/// wherever it fired, connecting included; a protocol error, which may come before sending; a
+/// pooled connection the server had already closed. A TLS failure is not counted, though one
+/// after the handshake follows a request sent.
 pub fn fetch_stats() -> FetchStats {
     FetchStats {
         requests: REQUESTS.load(Ordering::Relaxed),
@@ -314,6 +381,46 @@ fn record_discarded(url: &str, name: &str, response: ureq::http::Response<ureq::
     let mut body = Vec::new();
     let _ = response.into_body().into_reader().take(1 << 20).read_to_end(&mut body);
     record_request(url, name, body.len() as u64, sent);
+}
+
+/// Whether a request that failed with `e` may have reached the server: an error of sending it or
+/// of its response, not one raised before it was sent (an invalid URL or header) nor a failure to
+/// resolve its host, to connect (refused or unreachable) or to set up TLS (mostly the handshake's).
+fn may_have_been_sent(e: &ureq::Error) -> bool {
+    match e {
+        _ if is_tls_error(e) => false,
+        // a whole-request timeout counts wherever it fired: ureq does not say in which phase
+        ureq::Error::Timeout(t) => !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect),
+        // a lookup that failed, the kinds ureq gives a connect that every address of the host
+        // refused or could not route, and a connect the system did not permit (a connect that
+        // timed out is `Timeout::Connect`)
+        ureq::Error::Io(err) => {
+            !is_lookup_failure(err)
+                && !matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::NetworkDown
+                        | io::ErrorKind::AddrNotAvailable
+                )
+        }
+        ureq::Error::Protocol(_)
+        | ureq::Error::LargeResponseHeader(..)
+        | ureq::Error::BodyExceedsLimit(_)
+        | ureq::Error::Decompress(..)
+        | ureq::Error::BodyStalled => true,
+        _ => false,
+    }
+}
+
+/// Whether `err` is a failed host lookup: ureq passes on the system resolver's error as is, std's
+/// "failed to lookup address information" (`getaddrinfo`), or Windows' `WSAHOST_NOT_FOUND`,
+/// `WSATRY_AGAIN` and `WSANO_DATA`.
+fn is_lookup_failure(err: &io::Error) -> bool {
+    err.to_string().starts_with("failed to lookup address information")
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(11001 | 11002 | 11004)))
 }
 
 /// Counts a response that returned `bytes` of body for a request to `url`, for the file `name`
@@ -613,7 +720,47 @@ struct Client {
     expected_validator: Option<String>,
     /// Set when a response showed another validator than [`Client::expected_validator`].
     changed: bool,
+    /// The shortest time to a response's headers, in microseconds, of any request for the
+    /// client's URL ([`fastest_response`]): a round trip and the server's time, plus connection
+    /// setup on a new connection (see [`RangeReader::unsplit_from`]). `u64::MAX` until a response
+    /// came.
+    fastest: Arc<AtomicU64>,
 }
+
+/// The shortest time to a response's headers for `url` ([`Client::fastest`]), shared by the
+/// process's clients of that URL, its query string and fragment left out: a file opened again,
+/// signed again or not, starts with what its earlier opens measured, and no signature is kept.
+/// Up to [`FASTEST_URLS`] URLs are kept: past that, the URL first opened longest ago is dropped,
+/// however often it was opened since.
+fn fastest_response(url: &str) -> Arc<AtomicU64> {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    let mut guard = fastest_by_url();
+    let (by_url, order) = &mut *guard;
+    if let Some(fastest) = by_url.get(url) {
+        return fastest.clone();
+    }
+    if order.len() >= FASTEST_URLS
+        && let Some(oldest) = order.pop_front()
+    {
+        by_url.remove(&oldest);
+    }
+    order.push_back(url.to_string());
+    by_url.entry(url.to_string()).or_insert_with(|| Arc::new(AtomicU64::new(u64::MAX))).clone()
+}
+
+/// The times of [`fastest_response`] by URL, and the URLs in the order first opened.
+type FastestByUrl = (BTreeMap<String, Arc<AtomicU64>>, VecDeque<String>);
+static FASTEST_BY_URL: Mutex<FastestByUrl> = Mutex::new((BTreeMap::new(), VecDeque::new()));
+
+/// [`FASTEST_BY_URL`], also after a panic elsewhere poisoned its lock; held across a fork as the
+/// other locks of this module are (see [`hold_for_fork`]).
+fn fastest_by_url() -> std::sync::MutexGuard<'static, FastestByUrl> {
+    crate::par::fork_safe();
+    FASTEST_BY_URL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How many URLs [`fastest_response`] keeps a round trip for.
+const FASTEST_URLS: usize = 1024;
 
 /// Where a request's redirects may lead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -709,6 +856,7 @@ impl Client {
                 (o.url(region.as_deref()), Some(S3Auth { creds, region, discovered: false }), false)
             }
         };
+        let fastest = fastest_response(&url);
         let mut client = Self {
             agent,
             pid: std::process::id(),
@@ -733,6 +881,7 @@ impl Client {
             cancel: None,
             expected_validator: None,
             changed: false,
+            fastest,
         };
         client.on_azure_endpoint = client.azure && client.resolve_on_azure_endpoint();
         client.headers = client.resolve_headers();
@@ -854,6 +1003,24 @@ impl Client {
         })
     }
 
+    /// Sends this S3 object's requests to the region an earlier request learned for its bucket
+    /// ([`S3_REGIONS`]), where its redirects may go. The region is taken as a configured one is:
+    /// a bucket that has moved since names its new region, which is followed once and kept.
+    /// Returns the region taken.
+    fn use_learned_region(&mut self) -> Option<String> {
+        let Remote::S3(object) = &self.remote else { return None };
+        let region = learned_region(object)?;
+        let next = object.url(Some(&region));
+        if !self.redirects.allow(&self.url, &next) {
+            return None;
+        }
+        let auth = self.s3.as_mut()?;
+        auth.region = Some(region.clone());
+        self.response_url.clone_from(&next);
+        self.url = next;
+        Some(region)
+    }
+
     /// The file's key in the process-wide cache ([`FILE_CACHE`]): its URL, and a digest of the
     /// headers and credentials its requests carry (resolved when the client was created, as every
     /// request sends them), of where its redirects may lead and of its TLS settings, so that bytes
@@ -875,7 +1042,14 @@ impl Client {
             h.update(format!("{}\n{}\n{:?}\n", c.access_key_id, c.secret_access_key, c.session_token).as_bytes());
         }
         let digest: String = h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
-        format!("{} {digest}", self.url)
+        // An S3 object under its URL at the bucket's default endpoint, whichever region its
+        // requests go to: the region learned or discovered on the way does not change its key.
+        // What is cached under it is still taken only by a client whose responses come from the
+        // same origin (`FileCache::document`, `Shared::load_cached_block`); another refetches it.
+        match &self.remote {
+            Remote::S3(object) => format!("{} {digest}", object.url(None)),
+            Remote::Url(_) => format!("{} {digest}", self.url),
+        }
     }
 
     /// Sends a `GET` with a `Range` header value (`bytes=0-99`, `bytes=-16`), if any. With
@@ -928,7 +1102,11 @@ impl Client {
                     req = req.header(k, v);
                 }
             }
+            let sent = Instant::now();
             let result = req.call();
+            if result.is_ok() {
+                self.fastest.fetch_min(sent.elapsed().as_micros().try_into().unwrap_or(u64::MAX), Ordering::Relaxed);
+            }
             let status = result.as_ref().map(|r| r.status().as_u16()).ok();
             if self.options.log {
                 let range = range_header.as_deref().unwrap_or("whole file");
@@ -944,6 +1122,13 @@ impl Client {
                     }
                     Err(e) => eprintln!("terrio: GET {} ({range}{signed}) -> {e}", redact(&url)),
                 }
+            }
+            // A request that failed once it may have reached the server, abandoned (cancelled) or
+            // not answered, is counted too, with no body received.
+            if let Err(e) = &result
+                && may_have_been_sent(e)
+            {
+                record_fetch(&self.url, &self.stats_name(), 0);
             }
             let response = match result {
                 Ok(r) => r,
@@ -978,6 +1163,7 @@ impl Client {
                 if !self.redirects.allow(&self.url, &next) {
                     return Err(redirect_refused(self.redirects, &self.url, &next));
                 }
+                learn_region(object, &region);
                 auth.discovered = true;
                 auth.region = Some(region);
                 self.url = next;
@@ -1025,7 +1211,7 @@ impl Client {
                         }
                         _ => "",
                     };
-                    return Err(Error::Http(format!("{}: status {status}{hint}", redact(&url))));
+                    return Err(status_error(&url, status, hint));
                 }
             }
         }
@@ -1122,6 +1308,8 @@ impl Client {
                 Some((_, len)) if status == 206 => Some(len),
                 Some((first, len)) if status == 200 && content_range.is_none() => {
                     if first != 0 || declared.is_some_and(|n| n > len.saturating_mul(10)) {
+                        // Not read: a request with no body received.
+                        record_fetch(&self.url, &self.stats_name(), 0);
                         return Err(Error::Http(format!("{}: range downloading not supported by this server", redact(&self.url))));
                     }
                     Some(len.saturating_mul(10))
@@ -1160,6 +1348,9 @@ impl Client {
                 Some(limit) => reader.take(limit.saturating_add(1)).read_to_end(&mut data),
                 None => { reader }.read_to_end(&mut data),
             };
+            // Counted whatever the read's outcome, with the bytes received: a body that failed or
+            // was abandoned part way too.
+            record_fetch(&self.url, &self.stats_name(), data.len() as u64);
             match read {
                 Ok(_) => {}
                 Err(ref e) if !is_tls_io(e) && attempt < self.options.max_retry => {
@@ -1176,10 +1367,8 @@ impl Client {
             if let Some(cap) = cap
                 && data.len() as u64 > cap
             {
-                record_fetch(&self.url, &self.stats_name(), data.len() as u64);
                 return Err(over_cap(&self.url, cap));
             }
-            record_fetch(&self.url, &self.stats_name(), data.len() as u64);
             if self.options.log {
                 eprintln!("terrio:   received {} bytes", data.len());
             }
@@ -1192,11 +1381,20 @@ impl Client {
     /// whose body is streamed, not held: a 206 must carry exactly that range. A server that
     /// ignores the range is refused unless the range is the whole file from its start and the
     /// body is that long. Returns the bytes written.
-    fn stream_range(&mut self, first: u64, last: u64, out: &mut dyn io::Write) -> Result<u64> {
+    fn stream_range(&mut self, first: u64, last: u64, expected_validator: Option<&str>, out: &mut dyn io::Write) -> Result<u64> {
         let range = format!("bytes={first}-{last}");
         let want = last - first + 1;
-        let response = self.send_range(Some(range))?;
+        let prev_validator = std::mem::replace(&mut self.expected_validator, expected_validator.map(str::to_owned));
+        let sent = self.send_range(Some(range));
+        self.expected_validator = prev_validator;
+        let response = sent?;
         let status = response.status().as_u16();
+        let validator = validator_of(response.headers());
+        if origin(&self.response_url) == origin(&self.url) && shows_change(expected_validator, status, validator.as_deref()) {
+            record_fetch(&self.url, &self.stats_name(), 0);
+            self.changed = true;
+            return Err(file_changed(&self.url));
+        }
         let has_content_range = response.headers().get("content-range").is_some();
         if status != 206 && !(status == 200 && first == 0 && !has_content_range) {
             record_fetch(&self.url, &self.stats_name(), 0);
@@ -1207,11 +1405,9 @@ impl Client {
         }
         let mut body = response.into_body().into_reader().take(want.saturating_add(1));
         let n = io::copy(&mut body, out);
-        let n = match n {
-            Ok(n) => n,
-            Err(e) => return Err(http_io_error(&self.url, e)),
-        };
-        record_fetch(&self.url, &self.stats_name(), n);
+        // the bytes received, also when the copy failed part way
+        record_fetch(&self.url, &self.stats_name(), want.saturating_add(1) - body.limit());
+        let n = n.map_err(|e| http_io_error(&self.url, e))?;
         if self.options.log {
             eprintln!("terrio:   received {n} bytes");
         }
@@ -1627,6 +1823,8 @@ pub(crate) struct ObjectFetcher {
     pid: u32,
     options: HttpOptions,
     region: Mutex<Option<String>>,
+    /// Whether [`S3_REGIONS`] was looked up for a region an earlier open learned (once a fetcher).
+    learned_looked_up: AtomicBool,
     /// S3 credentials and region from the environment, read once rather than for every object.
     auth: (Option<Credentials>, Option<String>),
     /// The creating thread's options (see [`crate::config`]): objects are fetched from any thread.
@@ -1636,6 +1834,9 @@ pub(crate) struct ObjectFetcher {
     /// The process-wide cache's key of the file whose requests must carry the same settings
     /// ([`ObjectFetcher::expect_key`]), and whether a fetch's did not.
     expected_key: std::sync::OnceLock<String>,
+    /// The actual key stored in the process-wide cache (differs from `expected_key` for
+    /// `/vsisubfile/` slices), evicted alongside `expected_key` on change.
+    evict_key: std::sync::OnceLock<String>,
     other_key: AtomicBool,
     /// The validator of the file's open ([`ObjectFetcher::expect_validator`]), and whether a
     /// response showed another.
@@ -1653,8 +1854,10 @@ impl ObjectFetcher {
             pid: std::process::id(),
             options,
             region: Mutex::new(None),
+            learned_looked_up: AtomicBool::new(false),
             crossed_origin: AtomicBool::new(false),
             expected_key: std::sync::OnceLock::new(),
+            evict_key: std::sync::OnceLock::new(),
             other_key: AtomicBool::new(false),
             expected_validator: std::sync::OnceLock::new(),
             changed: AtomicBool::new(false),
@@ -1697,9 +1900,15 @@ impl ObjectFetcher {
     /// entry in the process-wide cache. Returns the error a read of the change fails with.
     pub(crate) fn record_change(&self, url: &str) -> Error {
         self.changed.store(true, Ordering::Relaxed);
+        let mut cache = file_cache();
         if let Some(key) = self.expected_key.get() {
-            file_cache().forget(key);
+            cache.forget(key);
         }
+        if let Some(key) = self.evict_key.get() {
+            cache.forget(key);
+        }
+        cache.document_epoch = cache.document_epoch.wrapping_add(1);
+        drop(cache);
         file_changed(url)
     }
 
@@ -1710,9 +1919,47 @@ impl ObjectFetcher {
         let _ = self.expected_key.set(key);
     }
 
+    /// Sets the exact process-wide cache key to evict on [`ObjectFetcher::record_change`] (for
+    /// `/vsisubfile/` slices whose cache key includes the byte range suffix); a key set already is
+    /// kept.
+    #[cfg(feature = "grib")]
+    pub(crate) fn expect_evict_key(&self, key: String) {
+        let _ = self.evict_key.set(key);
+    }
+
     /// Fetches an object, or part of it. `None` when the object does not exist (status 404, or
     /// 403 as S3 answers anonymous requests for missing keys; a signed request's 403 is an error).
     pub(crate) fn get(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
+        self.get_as(remote, range, FetchKind::Object)
+    }
+
+    /// [`ObjectFetcher::get`] of a small metadata document (a Zarr store's `zarr.json` or
+    /// `.zmetadata`), whole, through the process-wide cache of remote files ([`FILE_CACHE`]): a
+    /// document an earlier open of the store fetched, or found missing, is returned without a
+    /// request, as GDAL 3.13.3's `/vsicurl/` returns the properties it kept of a file, until
+    /// [`clear_cache`] or the cache's budget drops it. It is cached under the key of any other
+    /// read of the URL ([`Client::cache_key`]: with the credentials, headers and TLS settings its
+    /// request carries), and not at all under a STAC asset read policy, or when a response came
+    /// from another origin than the URL's. A 403 counts as missing only for a request that sends
+    /// no credentials, as an anonymous request to an object store is refused for a missing key.
+    pub(crate) fn get_document(&self, remote: &Remote) -> Result<Option<Vec<u8>>> {
+        self.get_as(remote, ByteRange::Whole, FetchKind::Document)
+    }
+
+    /// Forgets what [`ObjectFetcher::get_document`] kept of a document (one whose body turned out
+    /// not to be what it is read as, a truncated JSON document or an error page sent with 200):
+    /// the next read requests it again.
+    pub(crate) fn forget_document(&self, remote: &Remote) {
+        self.scoped(|| {
+            let key = self.client(remote).cache_key();
+            let mut cache = file_cache();
+            cache.forget(&key);
+            cache.document_epoch = cache.document_epoch.wrapping_add(1);
+        });
+    }
+
+    /// Runs `read` with the creating thread's options (and the STAC consent of this thread).
+    fn scoped<T>(&self, read: impl FnOnce() -> T) -> T {
         // A blocking leaf: resolve endpoint and header options from the fetcher's creator,
         // never from an unrelated task suspended on this pool worker.
         let mut options = self.config.clone();
@@ -1722,19 +1969,39 @@ impl ObjectFetcher {
             let key = "TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS";
             options.insert(key.into(), crate::config::get(key));
         }
-        crate::config::with_thread_options(options, || self.get_with_options(remote, range))
+        crate::config::with_thread_options(options, read)
     }
 
-    fn get_with_options(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
+    fn get_as(&self, remote: &Remote, range: ByteRange, kind: FetchKind) -> Result<Option<Vec<u8>>> {
+        self.scoped(|| self.get_with_options(remote, range, kind))
+    }
+
+    /// The client of a request for `remote`, as the fetcher's settings make it.
+    fn client(&self, remote: &Remote) -> Client {
         // A region already learned is the client's from the start (its URL is the regional one).
         let known = self.region.lock().ok().and_then(|r| r.clone());
         let auth = (self.auth.0.clone(), known.clone().or_else(|| self.auth.1.clone()));
         let agent = agent_in(self.pid, &self.agent, || own_agent(&self.options));
         let mut client = Client::with_auth(remote, self.options.clone(), agent, Some(auth), self.config.clone());
         client.missing_ok = true;
-        if let (Remote::S3(_), Some(auth), Some(_)) = (remote, client.s3.as_mut(), known) {
+        if let (Remote::S3(_), Some(auth), Some(_)) = (remote, client.s3.as_mut(), &known) {
             auth.discovered = true;
         }
+        // A region an earlier open learned for the bucket, where this client's redirects may go:
+        // looked up by the fetcher's first client, and kept as the fetcher's own.
+        if known.is_none()
+            && matches!(remote, Remote::S3(_))
+            && !self.learned_looked_up.swap(true, Ordering::Relaxed)
+            && let Some(region) = client.use_learned_region()
+            && let Ok(mut learned) = self.region.lock()
+        {
+            *learned = Some(region);
+        }
+        client
+    }
+
+    fn get_with_options(&self, remote: &Remote, range: ByteRange, kind: FetchKind) -> Result<Option<Vec<u8>>> {
+        let mut client = self.client(remote);
         let header = match range {
             ByteRange::Whole => None,
             ByteRange::At(_, 0) | ByteRange::Suffix(0) => return Ok(Some(Vec::new())),
@@ -1748,6 +2015,20 @@ impl ObjectFetcher {
             self.other_key.store(true, Ordering::Relaxed);
         }
         client.expected_validator = self.expected_validator.get().cloned();
+        // A cache of size 0 keeps no document, found or missing. Capture the invalidation epoch
+        // under the cache lock before fetching so an overlapping write, delete or `clear_cache`
+        // cannot be undone when this response lands.
+        let shared = if kind == FetchKind::Document && self.options.cache_size > 0 && crate::stac::AssetReadPolicy::current().is_none() {
+            let key = client.cache_key();
+            let cache = file_cache();
+            if let Some(hit) = cache.document(&key, &client.url) {
+                return Ok(hit.map(|bytes| bytes.to_vec()));
+            }
+            Some((key, cache.document_epoch))
+        } else {
+            None
+        };
+        let known_region = client.s3.as_ref().is_some_and(|auth| auth.discovered);
         let fetched = client.fetch_range(header);
         if client.crossed_origin.load(Ordering::Relaxed) {
             self.crossed_origin.store(true, Ordering::Relaxed);
@@ -1756,7 +2037,33 @@ impl ObjectFetcher {
             return Err(self.record_change(&client.url));
         }
         let fetched = fetched?;
-        if let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
+        if let Some((key, epoch)) = &shared
+            && !client.crossed_origin.load(Ordering::Relaxed)
+        {
+            // Decided before the lock is taken, from the settings the key was made of.
+            let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
+            let mut cache = file_cache();
+            if cache.document_epoch == *epoch {
+                match fetched.status {
+                    200 => {
+                        let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
+                        cache.store(
+                            source,
+                            fetched.data.len() as u64,
+                            Slot::Whole,
+                            fetched.data.as_slice().into(),
+                            self.options.cache_size,
+                        );
+                    }
+                    404 => cache.store_missing(key),
+                    403 if anonymous => cache.store_missing(key),
+                    _ => {}
+                }
+            }
+        }
+        // A region this request learned (not one the client started with).
+        if !known_region
+            && let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
             && let Ok(mut known) = self.region.lock()
         {
             *known = Some(r.clone());
@@ -1779,6 +2086,13 @@ impl ObjectFetcher {
             (status, _) => Err(Error::Http(format!("{}: unexpected status {status}", redact(&client.url)))),
         }
     }
+}
+
+/// Whether [`ObjectFetcher::get_as`] reads raw object data or a cacheable metadata document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchKind {
+    Object,
+    Document,
 }
 
 /// Whether retry warnings are recorded (see [`record_retry_warnings`]).
@@ -1825,6 +2139,18 @@ fn retry_warning(code: u16, url: &str, delay: Duration, attempt: u32) {
     if warnings.len() < RETRY_WARNINGS_MAX {
         warnings.push(message);
     }
+}
+
+/// The error of a request answered with an unaccepted `status`: `<url>: status <n><hint>`.
+fn status_error(url: &str, status: u16, hint: &str) -> Error {
+    Error::Http(format!("{}: status {status}{hint}", redact(url)))
+}
+
+/// The HTTP status a request's error reports (see [`status_error`]); `None` for any other error.
+pub(crate) fn error_status(error: &Error) -> Option<u16> {
+    let Error::Http(message) = error else { return None };
+    let (_, status) = message.rsplit_once(": status ")?;
+    status.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 /// Whether a request error is worth retrying.
@@ -2036,6 +2362,31 @@ pub(crate) fn head_and_len(remote: &Remote, n: u64) -> Result<(Vec<u8>, u64)> {
     Ok((s.head(n)?, s.len))
 }
 
+/// The first `n` bytes of a remote `/vsisubfile/` byte range and its effective length,
+/// read through a subfile [`RangeReader`] so the bytes stay in the process-wide cache.
+pub(crate) fn subfile_head_and_len(remote: &Remote, offset: u64, length: Option<u64>, n: u64) -> Result<(Vec<u8>, u64)> {
+    let reader = RangeReader::open_subfile(remote, offset, length, HttpOptions::from_env())?;
+    let mut s = reader.lock()?;
+    Ok((s.head(n)?, s.len))
+}
+
+/// Streams a remote `/vsisubfile/` byte range into `out`, never requesting bytes outside
+/// `[offset, offset + length)`.
+pub(crate) fn download_subfile_to(remote: &Remote, offset: u64, length: Option<u64>, out: &mut dyn crate::vsi::Sink) -> Result<u64> {
+    let single = length.filter(|&len| len > 0 && len <= SUBFILE_SINGLE_READ);
+    let reader =
+        RangeReader::open_subfile_with_first_read(remote, offset, length, HttpOptions::from_env(), Redirects::for_reads(), None, single)?;
+    let mut s = reader.lock()?;
+    out.expect(s.len)?;
+    let mut counted = CountingWriter { inner: out, bytes: 0 };
+    s.copy_to(&mut counted)?;
+    Ok(counted.bytes)
+}
+
+/// Subfiles up to this size with a known length are fetched in a single range request when
+/// opened for reading whole or as a single GRIB message.
+pub(crate) const SUBFILE_SINGLE_READ: u64 = 1 << 20;
+
 /// The first `maximum` bytes of a remote file (fewer when it is shorter) and its length, for format
 /// identification (`inspection::identify`): read as [`head_and_len`] reads them, through a
 /// [`RangeReader`], so from the process-wide cache or by range (one request of [`FIRST_READ`] bytes
@@ -2092,6 +2443,7 @@ pub(crate) fn with_reader_status<T>(
 ) -> Result<T> {
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.service_errors = service_errors;
+    client.use_learned_region();
     let response = client.send_range(None)?;
     let status = response.status().as_u16();
     let mut reader = MeasuredReader { inner: response.into_body().into_reader(), bytes: 0 };
@@ -2135,6 +2487,7 @@ pub(crate) fn get_capped_response(remote: &Remote, cap: u64, redirects: Redirect
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.body_cap = Some(cap);
     client.redirects = redirects;
+    client.use_learned_region();
     let body = client.fetch(None)?.data;
     Ok(JsonResponse { body, url: client.response_url })
 }
@@ -2314,6 +2667,13 @@ pub(crate) fn request_response(
                 Err(e) => eprintln!("terrio: {method} {} -> {e}", redact(&url)),
             }
         }
+        // As [`Client::send_range`] counts it: a request that failed once it may have been sent,
+        // with no bytes sent, as how much of its body left is not known.
+        if let Err(e) = &result
+            && may_have_been_sent(e)
+        {
+            record_request(asked, &name, 0, 0);
+        }
         let response = match result {
             Ok(r) => r,
             Err(e) if attempt < options.max_retry && transient(&e) => {
@@ -2364,8 +2724,10 @@ pub(crate) fn request_response(
             continue;
         }
         let mut data = Vec::new();
-        response.into_body().into_reader().take(cap.saturating_add(1)).read_to_end(&mut data).map_err(|e| http_io_error(&url, e))?;
+        let read = response.into_body().into_reader().take(cap.saturating_add(1)).read_to_end(&mut data);
+        // counted with the bytes received, also when the body failed part way
         record_request(asked, &name, data.len() as u64, sent);
+        read.map_err(|e| http_io_error(&url, e))?;
         if data.len() as u64 > cap {
             return Err(over_cap(&url, cap));
         }
@@ -2555,8 +2917,8 @@ impl Drop for CacheTestGuard {
 }
 
 /// Holds this module's process-wide locks (the cache of remote files, the requests in flight,
-/// the request statistics, the path-specific options, the retry warnings and the process's
-/// agent) across a fork, for [`crate::par`]: the forking thread takes them before the process is
+/// the request statistics, the path-specific options, the retry warnings, the process's agent,
+/// the S3 regions and the round trips by URL) across a fork, for [`crate::par`]: the forking thread takes them before the process is
 /// copied and lets them go after, so that the child never starts with one held by a thread it
 /// does not have.
 #[cfg(unix)]
@@ -2568,6 +2930,8 @@ pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(path_options_write()));
     held.push(Box::new(retry_warnings()));
     held.push(Box::new(PROCESS_AGENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    held.push(Box::new(s3_regions()));
+    held.push(Box::new(fastest_by_url()));
 }
 
 /// [`PATH_OPTIONS`] to change, also after a panic elsewhere poisoned its lock.
@@ -2586,16 +2950,101 @@ fn path_options_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<String, B
 /// it are requested again, and a GRIB file's readers opened after it share none of the bands its
 /// readers opened before it decoded.
 pub fn clear_cache() {
+    s3_regions().clear();
     let mut cache = file_cache();
     cache.files.clear();
+    cache.missing.clear();
     cache.order.clear();
     cache.bytes = 0;
+    cache.document_epoch = cache.document_epoch.wrapping_add(1);
     CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Drops what the process-wide cache holds of an object terrio writes or deletes, under every key
+/// it was read with (any query string, credentials or bucket region), as GDAL 3.13.3 forgets its
+/// cached properties of a file it writes: a Zarr store's metadata documents are requested again.
+/// For S3 objects, matches the bucket as either the virtual-host prefix (`{bucket}.`) or the path
+/// segment (`/{bucket}/{key}`) so custom endpoints and regions are covered without over-evicting
+/// unrelated hosts.
+pub(crate) fn forget_object(remote: &Remote) {
+    let (s3_tail, s3_path_tail) = match remote {
+        Remote::S3(o) => {
+            let encoded_key = crate::s3::uri_encode(&o.key, false);
+            let encoded_bucket = if crate::s3::valid_bucket(&o.bucket) {
+                std::borrow::Cow::Borrowed(o.bucket.as_str())
+            } else {
+                std::borrow::Cow::Owned(crate::s3::uri_encode(&o.bucket, true))
+            };
+            (format!("/{encoded_key}"), format!("/{encoded_bucket}/{encoded_key}"))
+        }
+        Remote::Url(_) => (String::new(), String::new()),
+    };
+    let written = |key: &str| {
+        let url = key.rsplit_once(' ').map_or(key, |(url, _)| url);
+        let url = url.split('?').next().unwrap_or(url);
+        match remote {
+            Remote::Url(u) => {
+                let u = u.strip_prefix(azure_bearer_prefix()).unwrap_or(u);
+                url == u.split('?').next().unwrap_or(u)
+            }
+            Remote::S3(o) => {
+                let Some((_, rest)) = url.split_once("://") else { return false };
+                let Some(slash) = rest.find('/') else { return false };
+                let (authority, path) = (&rest[..slash], &rest[slash..]);
+                let virtual_hosted = authority.len() > o.bucket.len()
+                    && authority.get(..o.bucket.len()).is_some_and(|b| b.eq_ignore_ascii_case(&o.bucket))
+                    && authority.as_bytes()[o.bucket.len()] == b'.'
+                    && path.ends_with(&s3_tail);
+                virtual_hosted || path.ends_with(&s3_path_tail)
+            }
+        }
+    };
+    let mut cache = file_cache();
+    let keys: Vec<String> = cache.files.keys().filter(|key| written(key)).cloned().collect();
+    for key in keys {
+        cache.forget(&key);
+    }
+    cache.missing.retain(|key| !written(key));
+    cache.document_epoch = cache.document_epoch.wrapping_add(1);
+}
+
+/// The regions of S3 buckets learned from their endpoints' redirects (`x-amz-bucket-region`) by
+/// the reads of this module, by the bucket's URL at the default endpoint ([`s3_bucket_key`]): a
+/// later [`ObjectFetcher`] (remote Zarr stores, STAC objects), [`RangeReader`] (single files),
+/// whole read, stat or listing of the bucket sends its requests to the regional endpoint from the
+/// first ([`Client::use_learned_region`]), as GDAL 3.13.3 keeps the regions it learned
+/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]). Writes and deletes
+/// ([`store`]) discover a bucket's region on their own, and neither use nor record these.
+static S3_REGIONS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// The key of a bucket in [`S3_REGIONS`]: its URL at the endpoint and in the style the options set.
+fn s3_bucket_key(object: &S3Object) -> String {
+    S3Object { bucket: object.bucket.clone(), key: String::new() }.url(None)
+}
+
+/// [`S3_REGIONS`], also after a panic elsewhere poisoned its lock; held across a fork as the other
+/// locks of this module are (see [`hold_for_fork`]).
+fn s3_regions() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
+    crate::par::fork_safe();
+    S3_REGIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn learned_region(object: &S3Object) -> Option<String> {
+    let key = s3_bucket_key(object);
+    s3_regions().get(&key).cloned()
+}
+
+fn learn_region(object: &S3Object, region: &str) {
+    let key = s3_bucket_key(object);
+    s3_regions().insert(key, region.to_string());
 }
 
 /// How many times [`clear_cache`] ran: part of the key under which the readers of a remote file
 /// share what they decode, so that a file opened after it never shares with one opened before.
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The most documents the process-wide cache remembers as missing.
+const MISSING_MAX: usize = 1024;
 
 /// What the process-wide cache holds of one file.
 #[derive(Default)]
@@ -2629,17 +3078,48 @@ enum Slot {
 
 struct FileCache {
     files: BTreeMap<String, CachedFile>,
+    /// The keys of documents a server answered as missing ([`ObjectFetcher::get_document`]),
+    /// oldest first, at most [`MISSING_MAX`]: GDAL 3.13.3 keeps a file's non-existence as well.
+    missing: VecDeque<String>,
     /// The parts stored, oldest first, for eviction.
     order: VecDeque<(String, Slot)>,
     bytes: u64,
+    /// Bumped on every explicit invalidation ([`clear_cache`], [`forget_object`],
+    /// [`ObjectFetcher::forget_document`], [`ObjectFetcher::record_change`]) under the cache lock
+    /// so an in-flight document read that started before an invalidation never populates the cache
+    /// with stale bytes or misses after it.
+    document_epoch: u64,
 }
 
 impl FileCache {
     const fn new() -> Self {
-        Self { files: BTreeMap::new(), order: VecDeque::new(), bytes: 0 }
+        Self { files: BTreeMap::new(), missing: VecDeque::new(), order: VecDeque::new(), bytes: 0, document_epoch: 0 }
+    }
+
+    /// What the cache holds of a metadata document at `url`, for [`ObjectFetcher::get_document`]:
+    /// `Some(None)` for one found missing, `Some(Some(bytes))` for one fetched whole, from the
+    /// URL's own origin.
+    fn document(&self, key: &str, url: &str) -> Option<Option<Arc<[u8]>>> {
+        if self.missing.iter().any(|k| k == key) {
+            return Some(None);
+        }
+        let file = self.files.get(key)?;
+        let whole = file.whole.as_ref()?;
+        (!file.crossed_origin && same_response_origin(&file.response_url, url)).then(|| Some(whole.clone()))
+    }
+
+    /// Records that the file answered as missing: whatever the cache held of it is of a version
+    /// that no longer exists.
+    fn store_missing(&mut self, key: &str) {
+        self.forget(key);
+        self.missing.push_back(key.to_string());
+        if self.missing.len() > MISSING_MAX {
+            self.missing.pop_front();
+        }
     }
 
     fn forget(&mut self, key: &str) {
+        self.missing.retain(|k| k != key);
         if let Some(old) = self.files.remove(key) {
             let bytes = old.whole.iter().chain(old.prefix.iter()).map(|data| data.len() as u64).sum::<u64>()
                 + old.blocks.values().map(|data| data.len() as u64).sum::<u64>();
@@ -2667,6 +3147,7 @@ impl FileCache {
         {
             self.forget(key);
         }
+        self.missing.retain(|k| k != key);
         let file = self.files.entry(key.to_string()).or_default();
         file.len = len;
         file.response_url = response_url.to_string();
@@ -2835,6 +3316,10 @@ struct Shared {
     client: Client,
     /// The file's key in the process-wide cache.
     key: String,
+    /// Byte offset of this view inside the underlying remote object (0 for a whole file).
+    base_offset: u64,
+    /// Whether this reader views a bounded `/vsisubfile/` slice rather than the whole object.
+    is_subfile: bool,
     /// How many times [`clear_cache`] had run when the reader was opened.
     generation: u64,
     len: u64,
@@ -2856,6 +3341,14 @@ struct Shared {
     /// ([`Shared::fetch_planned`]), the next batch when a read reaches one not cached. A deque, so
     /// that taking batches from its front does not shift the rest.
     plan: VecDeque<u64>,
+    /// Whether the last prefetch's reader reads nothing outside its ranges
+    /// ([`RangeReader::prefetch_only`]): its runs, split into pieces fetched in parallel, are cut
+    /// at the blocks between the ranges rather than at equal lengths ([`split_span`]).
+    plan_only: bool,
+    /// The round trip from which the file's runs are each fetched whole rather than split into
+    /// pieces fetched together ([`RangeReader::unsplit_from`]); `None`: as
+    /// [`HttpOptions::parallel_ranges`] says.
+    unsplit_from: Option<Duration>,
     /// Whether the last prefetch's blocks, fetched and already cached, fit in the cache together.
     prefetch_fits: bool,
     response_origin: Option<String>,
@@ -2888,25 +3381,65 @@ impl RangeReader {
         Self::open_following_capped(remote, options, redirects, None)
     }
 
+    /// Opens a `/vsisubfile/` byte range of a remote object, requesting only bytes within
+    /// `[offset, offset + length)` (or `[offset, EOF)` when `length` is `None`; `Some(0)` is an
+    /// empty slice).
+    pub fn open_subfile(remote: &Remote, offset: u64, length: Option<u64>, options: HttpOptions) -> Result<Self> {
+        Self::open_subfile_with_first_read(remote, offset, length, options, Redirects::for_reads(), None, None)
+    }
+
     /// A document read whose cap applies to the initial response and subsequent range bodies.
     fn open_following_capped(remote: &Remote, options: HttpOptions, redirects: Redirects, cap: Option<u64>) -> Result<Self> {
+        Self::open_subfile_with_first_read(remote, 0, None, options, redirects, cap, None)
+    }
+
+    /// Opens a whole file (`offset == 0, length == None`) or a `/vsisubfile/` byte range.
+    /// When `first_read_override` is set, the initial range request asks for that many bytes
+    /// (clamped to `length` and `cap`) so small bounded subfiles complete in one request.
+    pub(crate) fn open_subfile_with_first_read(
+        remote: &Remote,
+        offset: u64,
+        length: Option<u64>,
+        options: HttpOptions,
+        redirects: Redirects,
+        cap: Option<u64>,
+        first_read_override: Option<u64>,
+    ) -> Result<Self> {
         // Before any byte is read (see `RangeReader::sharing_key`).
         let generation = CACHE_GENERATION.load(Ordering::Relaxed);
+        let limit = length;
+        let is_subfile = offset > 0 || limit.is_some();
         let block_size = options.block_size.max(1);
         let max_blocks = (options.cache_size / block_size).max(16) as usize;
         let shared_budget = options.cache_size;
         // GDAL_INGESTED_BYTES_AT_OPEN: a whole header in the first request, in whole blocks.
-        let first_len =
-            options.ingested_bytes_at_open.map_or(FIRST_READ.min(block_size), |n| n.max(block_size).div_ceil(block_size) * block_size);
+        let mut first_len = first_read_override.map_or_else(
+            || options.ingested_bytes_at_open.map_or(FIRST_READ.min(block_size), |n| n.max(block_size).div_ceil(block_size) * block_size),
+            |n| n.max(1).min((max_blocks as u64).saturating_mul(block_size)),
+        );
+        if let Some(limit) = limit {
+            first_len = first_len.min(limit.max(1));
+        }
         let first_len = cap.map_or(first_len, |cap| first_len.min(cap.max(1)));
         let mut client = Client::new(remote, options);
         client.redirects = redirects;
         client.body_cap = cap;
+        client.use_learned_region();
         client.check_asset_request(&client.url.clone())?;
-        let key = client.cache_key();
+        let file_key = client.cache_key();
+        let key = if is_subfile {
+            match limit {
+                Some(len) => format!("{file_key}\nsubfile:{offset}:{len}"),
+                None => format!("{file_key}\nsubfile:{offset}:eof"),
+            }
+        } else {
+            file_key
+        };
         let mut shared = Shared {
             client,
             key,
+            base_offset: offset,
+            is_subfile,
             len: 0,
             block_size,
             max_blocks,
@@ -2917,6 +3450,8 @@ impl RangeReader {
             whole: None,
             prefix: None,
             plan: VecDeque::new(),
+            plan_only: false,
+            unsplit_from: None,
             prefetch_fits: false,
             response_origin: None,
             mixed_origins: false,
@@ -2925,10 +3460,13 @@ impl RangeReader {
             changed: false,
             generation,
         };
-        if let Some(missing) = shared.load_cached(first_len) {
+        if limit == Some(0) {
+            shared.len = 0;
+            shared.whole = Some(Arc::from(&[][..]));
+        } else if let Some(missing) = shared.load_cached(first_len) {
             // The blocks of the first bytes that the process-wide cache no longer holds, each run
             // of them in one request.
-            shared.fetch_blocks(&missing, 0)?;
+            shared.fetch_blocks(&missing, 0, false)?;
             // First bytes from the cache with another validator than a response's (one where they
             // had none, or none where they had one) may be of another version: compared exactly,
             // as the cache compares them, and dropped from the cache.
@@ -2937,26 +3475,74 @@ impl RangeReader {
                 file_cache().forget(&shared.key);
             }
         } else {
-            let first = shared.client.fetch(Some((0, first_len - 1)))?;
+            let range_end =
+                offset.checked_add(first_len - 1).ok_or_else(|| Error::InvalidArgument("subfile byte range overflows u64".into()))?;
+            let first = shared.client.fetch(Some((offset, range_end)))?;
             shared.observe_source();
             shared.observe_validator(first.validator.clone());
             match first.status {
                 206 => {
-                    shared.len = first.total_len.ok_or_else(|| {
+                    let total_len = first.total_len.ok_or_else(|| {
                         Error::Http(format!("{}: {}", redact(&shared.client.url), no_total_length(first.content_range.as_deref())))
                     })?;
-                    if first.data.len() as u64 >= shared.len.min(block_size) {
-                        shared.store(0, first.data, true);
+                    if offset > total_len {
+                        return Err(Error::InvalidArgument(format!(
+                            "subfile offset {offset} is past the end of '{}' ({total_len} bytes)",
+                            redact(&shared.client.url)
+                        )));
+                    }
+                    let avail = total_len - offset;
+                    shared.len = limit.map_or(avail, |len| len.min(avail));
+                    let mut data = first.data;
+                    if data.len() as u64 > shared.len {
+                        data.truncate(shared.len as usize);
+                    }
+                    if shared.len == 0 {
+                        shared.store_whole(Arc::from(&[][..]));
+                    } else if data.len() as u64 >= shared.len.min(block_size) {
+                        shared.store(0, data, true);
                     } else {
-                        shared.store_prefix(first.data.into());
+                        shared.store_prefix(data.into());
                     }
                 }
                 200 => {
-                    shared.len = first.data.len() as u64;
-                    shared.store_whole(first.data.into());
+                    let total_len = first.data.len() as u64;
+                    if offset > total_len {
+                        return Err(Error::InvalidArgument(format!(
+                            "subfile offset {offset} is past the end of '{}' ({total_len} bytes)",
+                            redact(&shared.client.url)
+                        )));
+                    }
+                    let avail = total_len - offset;
+                    shared.len = limit.map_or(avail, |len| len.min(avail));
+                    let data: Arc<[u8]> = if offset == 0 && shared.len == total_len {
+                        first.data.into()
+                    } else {
+                        first.data[offset as usize..(offset + shared.len) as usize].into()
+                    };
+                    shared.store_whole(data);
                 }
-                // The range starts past the end: an empty file.
-                _ => shared.len = first.total_len.unwrap_or(0),
+                // The range starts past the end: an empty file (at offset 0 or exact EOF), or an
+                // out-of-bounds subfile offset.
+                status => {
+                    if offset > 0 {
+                        if first.total_len == Some(offset) {
+                            shared.len = 0;
+                        } else if let Some(total_len) = first.total_len {
+                            return Err(Error::InvalidArgument(format!(
+                                "subfile offset {offset} is past the end of '{}' ({total_len} bytes)",
+                                redact(&shared.client.url)
+                            )));
+                        } else {
+                            return Err(Error::Http(format!(
+                                "{}: subfile offset {offset} is past the end of the file (status {status})",
+                                redact(&shared.client.url)
+                            )));
+                        }
+                    } else {
+                        shared.len = first.total_len.unwrap_or(0);
+                    }
+                }
             }
         }
         if shared.client.crossed_origin.load(Ordering::Relaxed) {
@@ -3011,10 +3597,18 @@ impl RangeReader {
         self.lock().is_ok_and(|s| s.changed)
     }
 
-    /// The file's key in the process-wide cache: its URL, and a digest of the credentials,
-    /// headers, redirects and TLS settings of its requests.
+    /// The underlying remote object's key in the process-wide cache: its URL, and a digest of the
+    /// credentials, headers, redirects and TLS settings of its requests (without any subfile suffix,
+    /// matching [`ObjectFetcher::expect_key`]).
     #[cfg(feature = "grib")]
     pub(crate) fn cache_key(&self) -> Option<String> {
+        self.lock().ok().map(|s| s.client.cache_key())
+    }
+
+    /// The exact key under which this reader's bytes are stored in the process-wide cache
+    /// (including any `/vsisubfile/` byte-range suffix), for [`ObjectFetcher::expect_evict_key`].
+    #[cfg(feature = "grib")]
+    pub(crate) fn slice_cache_key(&self) -> Option<String> {
         self.lock().ok().map(|s| s.key.clone())
     }
 
@@ -3059,6 +3653,21 @@ impl RangeReader {
     /// half the cache, the first now and the next ones as reads reach them, so that no block is
     /// evicted before it is read and then fetched again.
     pub fn prefetch(&self, ranges: &[(u64, u64)]) -> io::Result<()> {
+        self.prefetch_with(ranges, false)
+    }
+
+    /// As [`RangeReader::prefetch`], for a reader that does not read the bytes between `ranges`,
+    /// such as the column chunks of a Parquet read: a run its requests join over blocks between
+    /// the ranges and split into pieces fetched in parallel is cut at those blocks, and they are
+    /// not requested, where an equal split would fetch them for later reads ([`split_span`]); a
+    /// later read of them requests them then. It sends no more requests than `prefetch`. Without
+    /// parallel range requests ([`HttpOptions::parallel_ranges`]) runs are not split, and it
+    /// fetches what `prefetch` does.
+    pub(crate) fn prefetch_only(&self, ranges: &[(u64, u64)]) -> io::Result<()> {
+        self.prefetch_with(ranges, true)
+    }
+
+    fn prefetch_with(&self, ranges: &[(u64, u64)], only: bool) -> io::Result<()> {
         let mut s = self.lock()?;
         if s.whole.is_some() {
             return Ok(());
@@ -3093,6 +3702,7 @@ impl RangeReader {
         }
         s.prefetch_fits = s.make_room(&wanted, ranges);
         s.plan = wanted.into();
+        s.plan_only = only;
         let budget = s.fit_budget();
         s.fetch_planned(0, budget)
     }
@@ -3109,6 +3719,18 @@ impl RangeReader {
         self.lock().is_ok_and(|s| s.plan.is_empty() && s.prefetch_fits)
     }
 
+    /// Fetches each of the file's runs whole, in one request, rather than split into pieces
+    /// fetched together ([`HttpOptions::parallel_ranges`]), while the shortest time to a
+    /// response's headers for the file's URL (a round trip and the server's time on an open
+    /// connection) is `round_trip` or more; separate runs are still requested together. It is
+    /// checked before each fetch; before a response came, and over a faster link, runs are split
+    /// as the options say.
+    pub(crate) fn unsplit_from(&self, round_trip: Duration) {
+        if let Ok(mut s) = self.lock() {
+            s.unsplit_from = Some(round_trip);
+        }
+    }
+
     /// Whether the byte at `offset` is in this reader's cache, so that reading it sends no
     /// request.
     pub(crate) fn is_cached(&self, offset: u64) -> bool {
@@ -3117,6 +3739,11 @@ impl RangeReader {
                 || s.prefix.as_ref().is_some_and(|p| offset < p.len() as u64)
                 || s.blocks.contains_key(&(offset / s.block_size))
         })
+    }
+
+    /// Streams the whole reader (or subfile slice) into `out` in as few requests as possible.
+    pub(crate) fn copy_to(&self, out: &mut dyn io::Write) -> Result<()> {
+        self.lock()?.copy_to(out)
     }
 
     fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, Shared>> {
@@ -3366,7 +3993,8 @@ impl Shared {
             next.truncate(blocks);
         }
         self.plan.drain(from..to);
-        self.fetch_blocks(&next, Self::PLAN_GAP)
+        let only = self.plan_only;
+        self.fetch_blocks(&next, Self::PLAN_GAP, only)
     }
 
     /// Stores `data` from block `first_block` in this reader's cache and, when `publish`, in the
@@ -3394,6 +4022,16 @@ impl Shared {
         }
     }
 
+    /// Whether this fetch splits its long runs into pieces fetched together: with parallel range
+    /// requests ([`HttpOptions::parallel_ranges`]), but not while the link's round trip is
+    /// [`Shared::unsplit_from`] or more ([`RangeReader::unsplit_from`]). The round trip is the
+    /// shortest yet, so a later faster response splits the fetches after it again.
+    fn split_runs(&self) -> bool {
+        let fastest = self.client.fastest.load(Ordering::Relaxed);
+        self.client.options.parallel_ranges
+            && !(fastest != u64::MAX && self.unsplit_from.is_some_and(|t| u128::from(fastest) >= t.as_micros()))
+    }
+
     /// Fetches the given blocks (sorted, not cached), merging runs separated by at most `gap`
     /// blocks into one request. Blocks the process-wide cache holds are taken from it, and bytes
     /// the first request returned are not asked again. Separate runs are requested in parallel
@@ -3403,12 +4041,12 @@ impl Shared {
     /// Blocks another reader of the file is fetching are not requested again: they are waited
     /// for once this reader's own requests are answered, then taken from the process-wide cache
     /// (fetched here after all if it does not hold them, as when that fetch failed).
-    fn fetch_blocks(&mut self, blocks: &[u64], gap: u64) -> io::Result<()> {
+    fn fetch_blocks(&mut self, blocks: &[u64], gap: u64, only: bool) -> io::Result<()> {
         let blocks: Vec<u64> = blocks.iter().copied().filter(|&b| !self.load_cached_block(b)).collect();
         // A reader whose responses came from several origins keeps them out of the cache.
         // Nor is a block kept when the cache's budget is smaller: a waiter would find nothing.
         if self.mixed_origins || blocks.is_empty() || self.shared_budget < self.block_size {
-            return self.fetch_blocks_now(&blocks, gap);
+            return self.fetch_blocks_now(&blocks, gap, only);
         }
         // Runs of the blocks, as `fetch_blocks_now` forms them. A run other readers are fetching
         // whole is left to them. Any other run is fetched here whole, as without them, so that
@@ -3449,7 +4087,7 @@ impl Shared {
         }
         let mut claim = Claim { key: self.key.clone(), block_size: self.block_size, blocks: mine };
         self.claimed.clone_from(&claim.blocks);
-        let fetched = self.fetch_blocks_now(&fetch, gap);
+        let fetched = self.fetch_blocks_now(&fetch, gap, only);
         // The claim keeps only the blocks that did not land: those that did left the registry
         // then, and may since be another reader's claim.
         claim.blocks = std::mem::take(&mut self.claimed);
@@ -3465,12 +4103,12 @@ impl Shared {
         wait_in_flight(&self.key, self.block_size, &others, wait)?;
         let missing: Vec<u64> = others.into_iter().filter(|&b| !self.blocks.contains_key(&b) && !self.load_cached_block(b)).collect();
         // Requested again only once: a reader never waits twice.
-        self.fetch_blocks_now(&missing, gap)
+        self.fetch_blocks_now(&missing, gap, only)
     }
 
     /// Fetches the given blocks (sorted, not cached) as [`Shared::fetch_blocks`] does, whether or
     /// not other readers of the file are fetching them.
-    fn fetch_blocks_now(&mut self, blocks: &[u64], gap: u64) -> io::Result<()> {
+    fn fetch_blocks_now(&mut self, blocks: &[u64], gap: u64, only: bool) -> io::Result<()> {
         // Runs of consecutive missing blocks (or separated by at most `gap` cached ones).
         let mut spans = Vec::new();
         let mut i = 0;
@@ -3491,8 +4129,13 @@ impl Shared {
         // (the rows of tiles of a window) fill the slots once rather than queue pieces behind
         // each other, each a round trip more. Each piece holds SPLIT_RUN_BYTES at least: a run
         // under twice that stays whole, and its share's other slots stay idle. More than 8 runs
-        // are a piece each at least, through the 8 slots.
-        if self.client.options.parallel_ranges {
+        // are a piece each at least, through the 8 slots. With `only` (a reader that does not
+        // read the blocks between those wanted), a run joined over such blocks is cut at them
+        // where they lie within a quarter piece of a cut, and they are not requested
+        // ([`split_span`]): each of a piece's two cuts may move a quarter piece into it, so a
+        // piece then holds about half SPLIT_RUN_BYTES at least. Otherwise they are fetched for
+        // later reads (a GeoPackage scan reads them).
+        if self.split_runs() {
             let slots = PARALLEL_RUNS as u64;
             // A span the file's first bytes hold whole needs no request: it is left out of the
             // shares, and its share of 1 only makes it one piece, which requests nothing.
@@ -3506,14 +4149,8 @@ impl Shared {
                 .into_iter()
                 .zip(shares)
                 .flat_map(|((start, end), share)| {
-                    let len = end - start + 1;
-                    let pieces = (len / least).min(share).clamp(1, slots);
-                    let (size, longer) = (len / pieces, len % pieces);
-                    // the first `longer` pieces take one block more
-                    (0..pieces).map(move |k| {
-                        let first = start + k * size + k.min(longer);
-                        (first, first + size + u64::from(k < longer) - 1)
-                    })
+                    let pieces = ((end - start + 1) / least).min(share).clamp(1, slots);
+                    split_span(if only { blocks } else { &[] }, start, end, pieces)
                 })
                 .collect();
         }
@@ -3537,8 +4174,9 @@ impl Shared {
 
     /// Fetches and stores `runs` one after another.
     fn fetch_runs_serially(&mut self, runs: Vec<Run>) -> io::Result<()> {
+        let base = self.base_offset;
         for run in runs {
-            let fetched = run.requests().then(|| self.client.fetch(Some((run.from, run.last))));
+            let fetched = run.requests().then(|| self.client.fetch(Some((base + run.from, base + run.last))));
             if self.store_run(run, fetched)? {
                 break;
             }
@@ -3561,8 +4199,9 @@ impl Shared {
     /// No request outlives the fetch.
     fn fetch_runs_in_parallel(&mut self, runs: Vec<Run>) -> io::Result<()> {
         // (index of the run, first byte, last byte) of each request
+        let base = self.base_offset;
         let requests: Vec<(usize, u64, u64)> =
-            runs.iter().enumerate().filter(|(_, run)| run.requests()).map(|(i, run)| (i, run.from, run.last)).collect();
+            runs.iter().enumerate().filter(|(_, run)| run.requests()).map(|(i, run)| (i, base + run.from, base + run.last)).collect();
         let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
         let window = RequestWindow::new(PARALLEL_RUNS);
         let cancellation = ReadCancellation::capture_with(window.cancel.clone());
@@ -3670,14 +4309,22 @@ impl Shared {
                 // the response itself when nothing was held: one copy of the run less
                 206 if fetched.data.len() as u64 == last - from + 1 && data.is_empty() => data = fetched.data,
                 206 if fetched.data.len() as u64 == last - from + 1 => data.extend_from_slice(&fetched.data),
-                200 if fetched.data.len() as u64 == self.len => {
+                200 if !self.is_subfile && fetched.data.len() as u64 == self.len => {
                     self.store_whole(fetched.data.into());
+                    return Ok(true);
+                }
+                200 if self.is_subfile && self.base_offset.checked_add(self.len).is_some_and(|end| end <= fetched.data.len() as u64) => {
+                    let start = self.base_offset as usize;
+                    let end = (self.base_offset + self.len) as usize;
+                    self.store_whole(fetched.data[start..end].into());
                     return Ok(true);
                 }
                 status => {
                     return Err(io::Error::other(Error::Http(format!(
-                        "{}: bytes {from}-{last}: unexpected response (status {status}, {} bytes)",
+                        "{}: bytes {}-{}: unexpected response (status {status}, {} bytes)",
                         redact(&self.client.url),
+                        self.base_offset + from,
+                        self.base_offset + last,
                         fetched.data.len()
                     ))));
                 }
@@ -3715,7 +4362,7 @@ impl Shared {
                 // Requests of at most half the cache's blocks, as a prefetch's later batches are.
                 let batch = self.half_cache() as usize;
                 for chunk in missing.chunks(batch) {
-                    self.fetch_blocks(chunk, 0)?;
+                    self.fetch_blocks(chunk, 0, false)?;
                     if self.whole.is_some() {
                         break;
                     }
@@ -3770,6 +4417,9 @@ impl Shared {
     /// rest in one request (see [`Client::stream_range`]).
     fn copy_from(&mut self, from: u64, out: &mut dyn io::Write) -> Result<()> {
         self.client.check_cached_consent()?;
+        if self.changed {
+            return Err(file_changed(&self.client.url));
+        }
         if let Some(whole) = &self.whole {
             out.write_all(whole.get(from as usize..).unwrap_or_default())?;
             return Ok(());
@@ -3793,8 +4443,14 @@ impl Shared {
             at += (block.len() - off) as u64;
         }
         if at < self.len {
-            self.client.stream_range(at, self.len - 1, out)?;
+            let expected = self.validator.clone();
+            let res = self.client.stream_range(self.base_offset + at, self.base_offset + self.len - 1, expected.as_deref(), out);
             self.observe_source();
+            if self.client.changed {
+                self.changed = true;
+                file_cache().forget(&self.key);
+            }
+            res?;
         }
         Ok(())
     }
@@ -3853,6 +4509,34 @@ impl parquet::file::reader::ChunkReader for RangeReader {
 /// ranges, and records each request's `Range` header (`None` without one). Returns its base URL.
 #[cfg(test)]
 pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    test_server_with(data, Duration::ZERO, |_, _| false)
+}
+
+/// As [`test_server`], each response sent `delay` after its request came: a link of that round
+/// trip.
+#[cfg(test)]
+pub(crate) fn test_server_delayed(data: Vec<u8>, delay: Duration) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    test_server_with(data, delay, |_, _| false)
+}
+
+/// A [`test_server`] that answers a range request `(first, last)` with status 503 when `fail`
+/// returns true for it.
+#[cfg(test)]
+pub(crate) fn test_server_failing(
+    data: Vec<u8>,
+    fail: impl FnMut(usize, usize) -> bool + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    test_server_with(data, Duration::ZERO, fail)
+}
+
+/// A [`test_server`] whose responses are sent `delay` after their request and that answers a
+/// range request `(first, last)` with status 503 when `fail` returns true for it.
+#[cfg(test)]
+fn test_server_with(
+    data: Vec<u8>,
+    delay: Duration,
+    mut fail: impl FnMut(usize, usize) -> bool + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3878,6 +4562,9 @@ pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String
                 Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
             });
             let response = match parsed {
+                Some((a, b)) if fail(a, b) => {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                }
                 Some((a, b)) if a < data.len() => {
                     let b = b.min(data.len() - 1);
                     let head = format!(
@@ -3890,6 +4577,7 @@ pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String
                 _ => [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).into_bytes(), data.clone()]
                     .concat(),
             };
+            std::thread::sleep(delay);
             let _ = stream.write_all(&response);
         }
     });
@@ -3960,6 +4648,15 @@ pub(crate) fn test_routes_with(make_routes: impl FnOnce(&str) -> Vec<TestRoute>)
 pub(crate) mod tests {
     use super::*;
     use crate::vsi::listing::{xml_elements, xml_unescape};
+
+    #[test]
+    fn the_status_of_a_failed_request_is_read_from_its_error() {
+        let (base, _) = test_routes(vec![("/found".into(), 503, Vec::new(), vec![b'x'; 10])]);
+        let missing = RangeReader::open(&Remote::Url(format!("{base}/missing.dbf"))).unwrap_err();
+        assert_eq!(error_status(&missing), Some(404), "{missing}");
+        assert_eq!(error_status(&Error::Http("no status here".into())), None);
+        assert_eq!(error_status(&Error::InvalidData("x: status 404".into())), None);
+    }
 
     #[test]
     fn tls_failures_keep_their_own_error_variant() {
@@ -4044,6 +4741,194 @@ pub(crate) mod tests {
             fetcher.get(&Remote::S3(S3Object { bucket: "scope-test".into(), key: "key".into() }), ByteRange::Whole).unwrap();
         });
         assert!(seen.lock().unwrap().iter().any(|(request, _)| request.starts_with("GET /expected/scope-test/key ")));
+    }
+
+    #[test]
+    fn object_fetcher_documents_are_kept_per_url_query_and_credentials() {
+        let _serial = cache_test_guard();
+        let doc = |path: &str, status: u16, body: &[u8]| (path.to_string(), status, Vec::new(), body.to_vec());
+        let (base, seen) = test_routes(vec![
+            doc("/s/zarr.json", 200, b"{}"),
+            doc("/s/denied", 403, b""),
+            doc("/s/refused", 401, b""),
+            doc("/s/empty.json", 200, b""),
+        ]);
+        let requests = || seen.lock().unwrap().len();
+        let get = |path: &str| ObjectFetcher::new().get_document(&Remote::Url(format!("{base}{path}")));
+        let with_header =
+            |path: &str| crate::config::with_options(&[("GDAL_HTTP_HEADERS", "Authorization: synthetic-scope")], || get(path));
+        // Found, missing and empty documents are requested once.
+        for _ in 0..2 {
+            assert_eq!(get("/s/zarr.json").unwrap().as_deref(), Some(&b"{}"[..]));
+            assert_eq!(get("/s/.zmetadata").unwrap(), None);
+            assert_eq!(get("/s/empty.json").unwrap().as_deref(), Some(&b""[..]));
+        }
+        assert_eq!(requests(), 3);
+        // Another query string, and the same URL with other credentials, are other files.
+        assert!(get("/s/zarr.json?token=1").unwrap().is_some());
+        assert!(with_header("/s/zarr.json").unwrap().is_some());
+        assert_eq!(with_header("/s/.zmetadata").unwrap(), None);
+        assert_eq!(requests(), 6);
+        assert!(with_header("/s/zarr.json").unwrap().is_some());
+        assert_eq!(requests(), 6);
+        // A 403 is missing for a request without credentials only; a failure is not remembered.
+        assert_eq!(get("/s/denied").unwrap(), None);
+        assert_eq!(get("/s/denied").unwrap(), None);
+        assert_eq!(requests(), 7);
+        assert_eq!(with_header("/s/denied").unwrap(), None);
+        assert_eq!(with_header("/s/denied").unwrap(), None);
+        assert_eq!(requests(), 9);
+        assert!(get("/s/refused").is_err() && get("/s/refused").is_err());
+        assert_eq!(requests(), 11);
+        // Other reads of the URL (chunks, ranges) are not served from the documents.
+        let fetcher = ObjectFetcher::new();
+        let url = Remote::Url(format!("{base}/s/zarr.json"));
+        assert_eq!(fetcher.get(&url, ByteRange::Whole).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(requests(), 12);
+        clear_cache();
+        assert!(get("/s/zarr.json").unwrap().is_some() && get("/s/.zmetadata").unwrap().is_none());
+        assert_eq!(requests(), 14);
+    }
+
+    #[test]
+    fn object_fetcher_documents_are_not_kept_across_origins_or_under_an_asset_policy() {
+        let _serial = cache_test_guard();
+        let (far, far_seen) = test_routes(vec![("/d.json".into(), 200, Vec::new(), b"{}".to_vec())]);
+        let target = format!("{far}/d.json");
+        let (base, seen) = test_routes(vec![
+            ("/redirect.json".into(), 302, vec![("Location".into(), target)], Vec::new()),
+            ("/plain.json".into(), 200, Vec::new(), b"{}".to_vec()),
+        ]);
+        let get = |path: &str| ObjectFetcher::new().get_document(&Remote::Url(format!("{base}{path}"))).unwrap();
+        // The response came from another origin than the URL's: asked for again each time.
+        for _ in 0..2 {
+            assert_eq!(get("/redirect.json").as_deref(), Some(&b"{}"[..]));
+        }
+        assert_eq!((seen.lock().unwrap().len(), far_seen.lock().unwrap().len()), (2, 2));
+        // Under a STAC asset read policy, also on the threads a waiting read fans out to.
+        let policy = crate::stac::AssetReadPolicy::for_tests(&base, false);
+        let _scope = policy.enter().unwrap();
+        for _ in 0..2 {
+            assert_eq!(get("/plain.json").as_deref(), Some(&b"{}"[..]));
+            crate::par::map_waiting(2, 2, |_| Ok(get("/plain.json").is_some())).unwrap().iter().for_each(|found| assert!(found));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2 + 6);
+    }
+
+    #[test]
+    fn object_fetcher_forgets_a_document_on_request() {
+        let _serial = cache_test_guard();
+        let (base, seen) = test_routes(vec![("/zarr.json".into(), 200, Vec::new(), b"{".to_vec())]);
+        let remote = Remote::Url(format!("{base}/zarr.json"));
+        let fetcher = ObjectFetcher::new();
+        fetcher.get_document(&remote).unwrap();
+        fetcher.get_document(&remote).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        fetcher.forget_document(&remote);
+        fetcher.get_document(&remote).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_written_s3_object_is_forgotten_in_every_region_and_style() {
+        let _serial = cache_test_guard();
+        let keys = [
+            "https://bucket.s3.amazonaws.com/a/zarr.json k1",
+            "https://bucket.s3.us-west-2.amazonaws.com/a/zarr.json?x=1 k2",
+            "http://127.0.0.1:9000/bucket/a/zarr.json k3",
+            "http://127.0.0.1:9000/prefix/bucket/a/zarr.json k4",
+            "https://bucket.s3.amazonaws.com/a/zarr.json.bak k5",
+            "https://other.s3.amazonaws.com/a/zarr.json k6",
+            "https://mybucket.s3.amazonaws.com/a/zarr.json k7",
+            "https://mybucket.example.com/x/a/zarr.json k8",
+            "https://other.example.com/mybucket/a/zarr.json k9",
+            // A host whose byte at the bucket name's length falls inside a character.
+            "https://abcde\u{e9}x.example/a/zarr.json k10",
+        ];
+        for key in keys {
+            file_cache().store_missing(key);
+        }
+        forget_object(&Remote::S3(crate::s3::S3Object { bucket: "bucket".into(), key: "a/zarr.json".into() }));
+        let kept: Vec<String> = file_cache().missing.iter().filter(|k| keys.contains(&k.as_str())).cloned().collect();
+        assert_eq!(kept, keys[4..]);
+        clear_cache();
+    }
+
+    #[test]
+    fn in_flight_document_reads_do_not_publish_after_invalidation() {
+        let _serial = cache_test_guard();
+        // Each scenario holds the first GET on the server until an invalidation runs, then lets
+        // the old response finish and checks that the next open re-fetches instead of reusing it.
+        for (name, first_status, first_body, invalidate_all) in [
+            ("write-vs-read", 200u16, b"{\"v\":1}".as_slice(), false),
+            ("create-vs-404", 404u16, b"".as_slice(), false),
+            ("clear-vs-read", 200u16, b"{\"v\":1}".as_slice(), true),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            let first_body_srv = first_body.to_vec();
+            let server = std::thread::spawn(move || {
+                for n in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        arrived_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        let status_line = if first_status == 200 { "200 OK" } else { "404 Not Found" };
+                        let head =
+                            format!("HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", first_body_srv.len());
+                        stream.write_all(head.as_bytes()).unwrap();
+                        stream.write_all(&first_body_srv).unwrap();
+                    } else {
+                        let body = b"{\"v\":2}";
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        stream.write_all(head.as_bytes()).unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                }
+            });
+            let remote = Remote::Url(format!("{base}/zarr.json"));
+            let remote_bg = remote.clone();
+            let reader = std::thread::spawn(move || ObjectFetcher::new().get_document(&remote_bg).unwrap());
+            arrived_rx.recv().unwrap();
+            if invalidate_all {
+                clear_cache();
+            } else {
+                forget_object(&remote);
+            }
+            release_tx.send(()).unwrap();
+            let first = reader.join().unwrap();
+            let expected_first = (first_status == 200).then(|| first_body.to_vec());
+            assert_eq!(first, expected_first, "{name}: first response");
+            let second = ObjectFetcher::new().get_document(&remote).unwrap();
+            assert_eq!(second.as_deref(), Some(&b"{\"v\":2}"[..]), "{name}: must re-fetch after invalidation");
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{name}: expected 2 server requests");
+            server.join().unwrap();
+        }
+        clear_cache();
+    }
+
+    #[test]
+    fn documents_found_missing_are_remembered_up_to_a_bound() {
+        let mut cache = FileCache::new();
+        for i in 0..MISSING_MAX + 10 {
+            cache.store_missing(&format!("key {i}"));
+        }
+        assert_eq!(cache.missing.len(), MISSING_MAX);
+        assert_eq!(cache.document("key 0", "http://a/x"), None);
+        assert_eq!(cache.document(&format!("key {}", MISSING_MAX + 9), "http://a/x"), Some(None));
+        // A document that exists again replaces the memory of its absence.
+        let key = format!("key {}", MISSING_MAX + 9);
+        cache.store((&key, "http://a/x", false, None), 2, Slot::Whole, Arc::from(&b"{}"[..]), 1024);
+        assert_eq!(cache.document(&key, "http://a/x").flatten().as_deref(), Some(&b"{}"[..]));
+        // From another origin than the one that answered, it is fetched again.
+        assert_eq!(cache.document(&key, "http://b/x"), None);
     }
 
     #[test]
@@ -4950,6 +5835,182 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn abandoned_parallel_requests_are_counted() {
+        // One run is refused while the other is unanswered: the fetch fails and abandons the
+        // unanswered request. Every request the server saw is counted for the file, the
+        // abandoned one included, with no bytes received.
+        let _serial = stats_test_guard();
+        let runs = separate_runs(2);
+        // the first run, stored first, fails: the second is then abandoned in flight
+        let (refused, stalled) = (runs[0].0 as usize, runs[1].0 as usize);
+        let release = Arc::new(AtomicBool::new(false));
+        let server_release = release.clone();
+        let (url, gate) = serve_gated(test_data(), move |first, gate| {
+            if first == stalled {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !server_release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if first == refused {
+                gate.wait_until(|seen| seen.firsts.contains(&stalled), Duration::from_secs(10));
+                return 416;
+            }
+            206
+        });
+        let r = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+        let name = format!("/vsicurl/{url}");
+        let counted = || fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes));
+        let (_, opened_bytes) = counted().unwrap();
+        let started = Instant::now();
+        let result = r.prefetch(&runs);
+        let promptly = started.elapsed() < Duration::from_secs(10);
+        release.store(true, Ordering::SeqCst);
+        assert!(result.is_err() && promptly, "the fetch must fail without waiting for the stalled response");
+        // every request the server saw, the open's included
+        let sent = gate.seen.lock().unwrap().firsts.clone();
+        assert!(sent.contains(&stalled) && sent.contains(&refused), "{sent:?}");
+        assert_eq!(counted(), Some((sent.len() as u64, opened_bytes)), "requests and bytes counted against those sent: {sent:?}");
+    }
+
+    #[test]
+    fn responses_cut_short_are_counted_with_their_bytes() {
+        // Each response sends 10 of its 100 bytes and closes: every attempt, retried or the last,
+        // is counted with the bytes it received.
+        let _serial = stats_test_guard();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_served = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                server_served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\n\r\n0123456789");
+            }
+        });
+        let opts = HttpOptions { max_retry: 2, ..options() };
+        for streamed in [false, true] {
+            served.store(0, Ordering::SeqCst);
+            let url = format!("{base}/cut-{streamed}");
+            let mut client = Client::new(&Remote::Url(url.clone()), opts.clone());
+            let result = if streamed {
+                client.stream_range(0, 99, None, &mut Vec::new()).map(drop)
+            } else {
+                client.fetch_range_limited(Some("bytes=0-99".to_string()), None).map(drop)
+            };
+            assert!(result.is_err(), "streamed={streamed}");
+            let n = served.load(Ordering::SeqCst) as u64;
+            assert!(n >= 1, "streamed={streamed}");
+            let name = format!("/vsicurl/{url}");
+            let counted = fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes));
+            assert_eq!(counted, Some((n, 10 * n)), "streamed={streamed}: {n} responses sent");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_is_not_counted() {
+        // Nothing listens on the port: no request reached a server, none is counted.
+        let _serial = stats_test_guard();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/refused");
+        let mut client = Client::new(&Remote::Url(url.clone()), HttpOptions { max_retry: 2, ..options() });
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        let name = format!("/vsicurl/{url}");
+        assert!(fetch_stats_by_file().iter().all(|(n, _)| n != &name), "{:?}", fetch_stats_by_file());
+    }
+
+    /// A server that reads each request's head (and a declared body) and answers it with `answer`
+    /// as is, then closes the connection; with the number of requests it read.
+    pub(crate) fn serve_raw(answer: &'static [u8]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_served = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let _ = (&mut reader).take(length).read_to_end(&mut Vec::new());
+                server_served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(answer);
+            }
+        });
+        (base, served)
+    }
+
+    /// The requests and bytes received counted for the file at `url`.
+    pub(crate) fn counted_for(url: &str) -> Option<(u64, u64)> {
+        let name = format!("/vsicurl/{url}");
+        fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes))
+    }
+
+    #[test]
+    fn a_host_that_does_not_resolve_is_not_counted() {
+        // `.invalid` never resolves (RFC 6761): no request reached a server, none is counted, for
+        // the range reads and the JSON requests.
+        let _serial = stats_test_guard();
+        let url = "http://nonexistent.invalid/a.tif".to_string();
+        let mut client = Client::new(&Remote::Url(url.clone()), HttpOptions { max_retry: 2, ..options() });
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        assert_eq!(counted_for(&url), None);
+        let url = "http://nonexistent.invalid/search".to_string();
+        crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "2"), ("GDAL_HTTP_RETRY_DELAY", "0.001")], || {
+            assert!(get_json_response(&url, "application/json", 1 << 20).is_err());
+        });
+        assert_eq!(counted_for(&url), None);
+    }
+
+    #[test]
+    fn json_requests_unanswered_or_cut_short_are_counted() {
+        // A request whose connection closes before an answer, and one whose answer stops at 10 of
+        // its 100 bytes: each is counted, with the bytes it received.
+        let _serial = stats_test_guard();
+        for (answer, bytes) in [(&b""[..], 0), (b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789", 10)] {
+            let (base, served) = serve_raw(answer);
+            let url = format!("{base}/search");
+            crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+                assert!(get_json_response(&url, "application/json", 1 << 20).is_err());
+            });
+            assert_eq!(served.load(Ordering::SeqCst), 1);
+            assert_eq!(counted_for(&url), Some((1, bytes)), "{bytes} bytes received");
+            // A POST unanswered counts no bytes sent (how much of its body left is not known); one
+            // cut short was answered, so its whole body was sent.
+            let url = format!("{base}/post");
+            crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+                assert!(request_response("POST", &url, Some(&[7; 32]), &[], 1 << 20, Redirects::SameOrigin).is_err());
+            });
+            let name = format!("/vsicurl/{url}");
+            let sent = fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes, s.sent_bytes));
+            assert_eq!(sent, Some((1, bytes, if bytes == 0 { 0 } else { 32 })), "{bytes} bytes received");
+        }
+    }
+
+    #[test]
+    fn a_range_refused_by_a_server_that_ignores_ranges_is_counted() {
+        // A 200 for a range that does not start the file is refused before its body is read.
+        let _serial = stats_test_guard();
+        let (url, count) = serve(test_data(), Mode::NoRanges);
+        let mut client = Client::new(&Remote::Url(url.clone()), options());
+        let error = client.fetch_range_limited(Some("bytes=100-199".to_string()), None).map(drop).unwrap_err().to_string();
+        assert!(error.contains("range downloading not supported"), "{error}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(counted_for(&url), Some((1, 0)));
+    }
+
+    #[test]
     fn prefetch_requests_separate_runs_in_parallel() {
         let data = test_data();
         for parallel in [true, false] {
@@ -4969,6 +6030,82 @@ pub(crate) mod tests {
             assert_eq!(read_range(&mut r, 60 * 4096, 5000), data[60 * 4096..60 * 4096 + 5000]);
             assert_eq!(read_range(&mut r, 10 * 4096, 100), data[10 * 4096..10 * 4096 + 100]);
         }
+    }
+
+    /// A thread holds the round trips by URL when another forks: the fork waits for it, and the
+    /// child's first remote client, which takes them, does not hang.
+    #[test]
+    #[cfg(unix)]
+    fn a_child_never_starts_with_the_round_trips_by_url_held() {
+        crate::par::alone(60, || {
+            let holding = Arc::new(AtomicBool::new(false));
+            let h = holding.clone();
+            let holder = std::thread::spawn(move || {
+                let held = fastest_by_url();
+                h.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(300));
+                drop(held);
+            });
+            while !holding.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let exit = crate::par::in_child(30, || {
+                drop(fastest_response("https://fork.example/f.parquet"));
+                true
+            });
+            assert_eq!(exit, Some(0), "the child hung on the lock (None) or failed (1)");
+            holder.join().unwrap();
+            true
+        });
+    }
+
+    #[test]
+    fn a_url_signed_again_shares_its_fastest_response() {
+        let first = fastest_response("https://fastest.example/f.parquet?X-Amz-Signature=1");
+        let again = fastest_response("https://fastest.example/f.parquet?X-Amz-Signature=2#part");
+        assert!(Arc::ptr_eq(&first, &again), "the query string and fragment are left out");
+        assert!(!Arc::ptr_eq(&first, &fastest_response("https://fastest.example/g.parquet")));
+    }
+
+    #[test]
+    fn multirange_counts_only_the_values_it_knows() {
+        for (value, expected) in
+            [("PARALLEL", Some(true)), ("serial", Some(false)), (" Single_Get ", Some(false)), ("yes", None), ("", None)]
+        {
+            let got = crate::config::with_options(&[("TERRIO_HTTP_MULTIRANGE", value)], HttpOptions::multirange);
+            assert_eq!(got, expected, "{value:?}");
+            let parallel = crate::config::with_options(&[("TERRIO_HTTP_MULTIRANGE", value)], || HttpOptions::from_env().parallel_ranges);
+            assert_eq!(parallel, expected.unwrap_or(true), "{value:?}");
+        }
+        let gdal = crate::config::with_options(&[("GDAL_HTTP_MULTIRANGE", "SERIAL")], HttpOptions::multirange);
+        assert_eq!(gdal, Some(false));
+    }
+
+    #[test]
+    fn over_a_slow_link_runs_are_not_split_but_separate_runs_go_together() {
+        // `unsplit_from(ZERO)`: any measured response makes the link slow. After the open's
+        // response, a 2.5 MiB run is one request; three separate runs are still in flight
+        // together (each waits for three).
+        let data: Vec<u8> = (0..5u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
+        let (from, len) = (4096u64, 5u64 << 19);
+        let separate = [(3u64 << 20, 100), ((3u64 << 20) + 20 * 4096, 100), ((3u64 << 20) + 50 * 4096, 5000)];
+        let (url, gate) = serve_gated(data.clone(), move |first, gate| {
+            if first as u64 >= separate[0].0 {
+                gate.wait_until(|seen| seen.most >= 3, Duration::from_secs(10));
+            }
+            206
+        });
+        let opts = HttpOptions { cache_size: 64 << 20, ..options() };
+        let mut r = RangeReader::open_with(&Remote::Url(url), opts).unwrap();
+        r.unsplit_from(Duration::ZERO);
+        r.prefetch(&[(from, len)]).unwrap();
+        assert_eq!(gate.ranges_asked(), [4096], "the run in one request");
+        assert_eq!(read_range(&mut r, from, len as usize), data[from as usize..(from + len) as usize]);
+        r.prefetch(&separate).unwrap();
+        assert_eq!(gate.ranges_asked().len(), 4);
+        assert_eq!(gate.most(), 3, "separate runs together");
+        let (at, n) = separate[2];
+        assert_eq!(read_range(&mut r, at, n as usize), data[at as usize..(at + n) as usize]);
     }
 
     #[test]
@@ -4999,6 +6136,29 @@ pub(crate) mod tests {
             r.prefetch(&[(short_from, short_len)]).unwrap();
             assert_eq!(gate.ranges_asked().len(), pieces.len() + 1, "one request for a run under 2 MiB");
             assert_eq!(read_range(&mut r, short_from, short_len as usize), data[short_from as usize..(short_from + short_len) as usize]);
+        }
+    }
+
+    #[test]
+    fn prefetch_only_leaves_out_the_blocks_between_ranges_at_a_cut() {
+        // Two ranges of 320 blocks of 4 KiB, two blocks apart: one joined run of 642 blocks,
+        // fetched in two pieces. An equal split cuts it at block 385, the second hole block, and
+        // fetches both; `prefetch_only` cuts it at the hole and requests neither. Two requests
+        // either way, and the ranges read without another.
+        let data: Vec<u8> = (0..5u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
+        let (a, b) = ((64 * 4096u64, 320 * 4096u64), (386 * 4096u64, 320 * 4096u64));
+        for (only, second) in [(false, 385 * 4096), (true, 386 * 4096)] {
+            let (url, gate) = serve_gated(data.clone(), |_, _| 206);
+            let opts = HttpOptions { cache_size: 64 << 20, ..options() };
+            let mut r = RangeReader::open_with(&Remote::Url(url), opts).unwrap();
+            if only { r.prefetch_only(&[a, b]) } else { r.prefetch(&[a, b]) }.unwrap();
+            let mut asked = gate.ranges_asked();
+            asked.sort_unstable();
+            assert_eq!(asked, [64 * 4096, second], "only={only}");
+            for (off, len) in [a, b] {
+                assert_eq!(read_range(&mut r, off, len as usize), data[off as usize..(off + len) as usize]);
+            }
+            assert_eq!(gate.ranges_asked().len(), 2, "only={only}");
         }
     }
 
@@ -5188,6 +6348,53 @@ pub(crate) mod tests {
         let many = slot_shares(&[50, 1, 1, 1, 1, 1, 1, 1, 1, 1], 8);
         assert!(many.iter().sum::<u64>() <= 8 && many[0] >= 7, "{many:?}");
         assert_eq!(slot_shares(&[], 8), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn split_span_cuts_at_holes_near_equal_cuts() {
+        // No hole: equal pieces, the first ones a block longer.
+        let all: Vec<u64> = (0..=100).collect();
+        assert_eq!(split_span(&all, 0, 100, 4), [(0, 25), (26, 50), (51, 75), (76, 100)]);
+        // A hole at an equal cut is left out; cuts with no hole near stay equal.
+        let one: Vec<u64> = (0..=49).chain(52..=99).collect();
+        assert_eq!(split_span(&one, 0, 99, 4), [(0, 24), (25, 49), (52, 74), (75, 99)]);
+        // Row groups of 7 blocks read, 2 skipped (a column read by none): 8 pieces, each cut at a
+        // hole, so 7 holes (14 blocks) are not requested.
+        let groups: Vec<u64> = (0..16).flat_map(|g| g * 9..g * 9 + 7).collect();
+        let pieces = split_span(&groups, 0, 141, 8);
+        assert_eq!(pieces.len(), 8);
+        assert!(pieces.iter().all(|&(a, b)| groups.binary_search(&a).is_ok() && groups.binary_search(&b).is_ok()), "{pieces:?}");
+        assert_eq!(pieces.iter().map(|&(a, b)| b - a + 1).sum::<u64>(), 142 - 14);
+        // Small pieces: a hole at the cut is left out; a cut that would leave a piece empty after
+        // a hole is skipped; more pieces than blocks make a piece a block.
+        assert_eq!(split_span(&[0, 1, 3, 4], 0, 4, 2), [(0, 1), (3, 4)]);
+        assert_eq!(split_span(&[0, 2], 0, 2, 3), [(0, 0), (2, 2)]);
+        assert_eq!(split_span(&[0, 1, 2], 0, 2, 8), [(0, 0), (1, 1), (2, 2)]);
+        // No wanted blocks given: equal pieces, holes or not.
+        assert_eq!(split_span(&[], 0, 99, 4), [(0, 24), (25, 49), (50, 74), (75, 99)]);
+        // Any wanted blocks: at most the pieces asked, in order, non-empty, within the run, every
+        // wanted block in one.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..2000 {
+            let mut blocks = vec![0u64];
+            for _ in 0..next(60) {
+                let last = *blocks.last().unwrap();
+                blocks.push(last + 1 + next(3));
+            }
+            let end = *blocks.last().unwrap();
+            let pieces = 1 + next(8);
+            let split = split_span(&blocks, 0, end, pieces);
+            assert!(!split.is_empty() && split.len() as u64 <= pieces, "{blocks:?} {pieces} {split:?}");
+            assert!(split.iter().all(|&(a, b)| a <= b && b <= end), "{split:?}");
+            assert!(split.windows(2).all(|w| w[0].1 < w[1].0), "{split:?}");
+            assert!(blocks.iter().all(|b| split.iter().any(|&(a, z)| (a..=z).contains(b))), "{blocks:?} {split:?}");
+        }
     }
 
     // A prefetch that cannot fit beside the cached blocks its ranges cover drops nothing to make
@@ -5406,6 +6613,11 @@ pub(crate) mod tests {
                     name: "process agent",
                     hold: || Box::new(PROCESS_AGENT.lock().unwrap()),
                     available: || PROCESS_AGENT.try_lock().is_ok(),
+                },
+                Case {
+                    name: "learned S3 regions",
+                    hold: || Box::new(S3_REGIONS.lock().unwrap()),
+                    available: || S3_REGIONS.try_lock().is_ok(),
                 },
             ];
             // Check each guard independently of thread scheduling. A fork that is delayed until
@@ -6566,6 +7778,8 @@ pub(crate) mod tests {
     /// followed to its regional endpoint.
     #[test]
     fn a_bucket_region_that_is_not_a_region_name_reaches_no_other_host() {
+        // The region learned at the end is kept for the process: not left to other tests.
+        let _serial = cache_test_guard();
         let refused = [
             "evil.example",
             "evil.example/x?",
@@ -6603,9 +7817,171 @@ pub(crate) mod tests {
         let mut client = amazon_client(agent);
         let got = client.fetch(Some((0, 99))).map(|f| f.data);
         crate::config::pop_scope();
+        clear_cache();
         assert_eq!(got.unwrap(), b"data");
         let expected = ["bucket.s3.amazonaws.com:80", "bucket.s3.us-west-2.amazonaws.com:80"];
         assert_eq!(*targets.lock().unwrap(), expected.map(String::from).to_vec());
+    }
+
+    /// A bucket's region learned from a redirect is kept for the process, as GDAL 3.13.3 keeps it
+    /// (`VSIS3UpdateParams`) until `VSICurlClearCache`: a store opened again sends its requests to
+    /// the regional endpoint from the first, and finds the documents its first open read cached.
+    #[test]
+    fn a_reopened_s3_store_uses_the_region_its_first_open_learned() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let (agent, targets) = serve_proxy(|target| match target {
+            "bucket.s3.amazonaws.com:80" => {
+                "HTTP/1.1 301 Moved Permanently\r\nx-amz-bucket-region: us-west-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            _ => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+        });
+        let object = |key: &str| Remote::S3(S3Object { bucket: "bucket".to_string(), key: key.to_string() });
+        crate::config::push_scope(amazon_scope());
+        let open = || {
+            let mut fetcher = ObjectFetcher::new();
+            fetcher.agent = agent.clone();
+            fetcher.auth = (None, None);
+            let doc = fetcher.get_document(&object("s.zarr/zarr.json")).unwrap();
+            let chunk = fetcher.get(&object("s.zarr/c/0"), ByteRange::Whole).unwrap();
+            (doc, chunk, std::mem::take(&mut *targets.lock().unwrap()))
+        };
+        let (global, regional) = ("bucket.s3.amazonaws.com:80".to_string(), "bucket.s3.us-west-2.amazonaws.com:80".to_string());
+        let first = open();
+        let again = open();
+        // A fetcher whose reads stay on their origin is not sent to the learned region.
+        let mut scope = amazon_scope();
+        scope.insert(FOLLOW_CROSS_ORIGIN.to_string(), Some("NO".to_string()));
+        crate::config::push_scope(scope);
+        let mut same_origin = ObjectFetcher::new();
+        same_origin.agent = agent.clone();
+        same_origin.auth = (None, None);
+        assert!(same_origin.get(&object("s.zarr/c/1"), ByteRange::Whole).is_err());
+        crate::config::pop_scope();
+        assert_eq!(std::mem::take(&mut *targets.lock().unwrap()), std::slice::from_ref(&global));
+        clear_cache();
+        let cleared = open();
+        crate::config::pop_scope();
+        assert_eq!(first.2, [global.clone(), regional.clone(), regional.clone()]);
+        assert_eq!((again.0.as_deref(), again.1.as_deref()), (Some(&b"{}"[..]), Some(&b"{}"[..])));
+        assert_eq!(again.2, [regional]);
+        assert_eq!(cleared.2, first.2);
+        // The region learned is not left to other tests' fetchers of `bucket`.
+        clear_cache();
+    }
+
+    /// A single file opened in a bucket whose region an earlier open learned sends its requests
+    /// there from the first, as a reopened store's do: a server answering with the bucket's
+    /// region (`x-amz-bucket-region`) until a request is signed for it sees one request per open,
+    /// not two.
+    #[test]
+    fn a_file_opened_in_a_bucket_whose_region_was_learned_requests_it_directly() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let signed_for: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = signed_for.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let head = read_head(&mut BufReader::new(stream.try_clone().unwrap()));
+                let auth = head.iter().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).cloned().unwrap_or_default();
+                // `Credential=<key>/<date>/<region>/s3/aws4_request`.
+                let region = auth.split('/').nth(2).unwrap_or_default().to_string();
+                let answer = if region == "eu-west-1" {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+                } else {
+                    "HTTP/1.1 301 Moved Permanently\r\nx-amz-bucket-region: eu-west-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                record.lock().unwrap().push(region);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", &host),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_ACCESS_KEY_ID", "AKID"),
+            scope("AWS_SECRET_ACCESS_KEY", "secret"),
+            scope("AWS_REGION", "us-east-1"),
+        ]));
+        let object = |key: &str| Remote::S3(S3Object { bucket: "bucket".to_string(), key: key.to_string() });
+        let open = |key: &str| {
+            let mut r = RangeReader::open_with(&object(key), options()).unwrap();
+            let data = read_range(&mut r, 0, 4);
+            (data, std::mem::take(&mut *signed_for.lock().unwrap()))
+        };
+        let first = open("a.tif");
+        let second = open("b.tif");
+        // A stat and a listing of the bucket go there too.
+        let stat = store::stat(&object("e.tif")).map(|s| s.is_some());
+        let stat_signed = std::mem::take(&mut *signed_for.lock().unwrap());
+        let listed = list_subdirectories(&Directory::S3 { bucket: "bucket".into(), prefix: "p".into() }).map(|_| ());
+        let listing_signed = std::mem::take(&mut *signed_for.lock().unwrap());
+        // A region learned before the bucket moved: followed to the bucket's new one, kept instead.
+        learn_region(&S3Object { bucket: "bucket".to_string(), key: String::new() }, "us-west-2");
+        let moved = open("c.tif");
+        let after = open("d.tif");
+        crate::config::pop_scope();
+        clear_cache();
+        assert_eq!(first, (b"data".to_vec(), vec!["us-east-1".to_string(), "eu-west-1".to_string()]));
+        assert_eq!(second, (b"data".to_vec(), vec!["eu-west-1".to_string()]));
+        assert!(stat.unwrap());
+        assert!(listed.is_ok(), "{listed:?}");
+        assert_eq!((stat_signed, listing_signed), (vec!["eu-west-1".to_string()], vec!["eu-west-1".to_string()]));
+        assert_eq!(moved, (b"data".to_vec(), vec!["us-west-2".to_string(), "eu-west-1".to_string()]));
+        assert_eq!(after, (b"data".to_vec(), vec!["eu-west-1".to_string()]));
+        // On Amazon's endpoints the learned region is another host: taken only where the client's
+        // redirects may go.
+        crate::config::push_scope(amazon_scope());
+        learn_region(&S3Object { bucket: "bucket".to_string(), key: String::new() }, "us-west-2");
+        let mut same_origin = amazon_client(agent(&options()));
+        same_origin.redirects = Redirects::SameOriginRead;
+        let refused = (same_origin.use_learned_region(), same_origin.url.clone());
+        let mut any = amazon_client(agent(&options()));
+        any.redirects = Redirects::Any;
+        let taken = (any.use_learned_region(), any.url.clone());
+        crate::config::pop_scope();
+        clear_cache();
+        assert_eq!(refused, (None, "http://bucket.s3.amazonaws.com/key.tif".to_string()));
+        assert_eq!(taken, (Some("us-west-2".to_string()), "http://bucket.s3.us-west-2.amazonaws.com/key.tif".to_string()));
+    }
+
+    /// An S3 object is kept in the process-wide cache under its URL at the bucket's default
+    /// endpoint, whichever region its requests go to: a file opened with a learned region, or one
+    /// whose region a request discovers, has the key its open stored it under, which a GRIB
+    /// reader's fetcher compares its own requests' with and drops when the file changes.
+    #[test]
+    fn an_s3_object_has_one_cache_key_in_every_region() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let (agent, _) = serve_proxy(|target| match target {
+            "bucket.s3.amazonaws.com:80" => {
+                "HTTP/1.1 301 Moved Permanently\r\nx-amz-bucket-region: us-west-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            _ => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+                .to_string(),
+        });
+        crate::config::push_scope(amazon_scope());
+        let mut discovering = amazon_client(agent.clone());
+        let before = discovering.cache_key();
+        let fetched = discovering.fetch(Some((0, 3))).map(|f| f.data);
+        let discovered = (discovering.url.clone(), discovering.cache_key());
+        let mut learning = amazon_client(agent);
+        learning.redirects = Redirects::Any;
+        let default_key = learning.cache_key();
+        learning.use_learned_region();
+        let learned = (learning.url.clone(), learning.cache_key());
+        crate::config::pop_scope();
+        clear_cache();
+        assert_eq!(fetched.unwrap(), b"data");
+        let regional = "http://bucket.s3.us-west-2.amazonaws.com/key.tif".to_string();
+        assert_eq!(discovered, (regional.clone(), before));
+        assert_eq!(learned, (regional, default_key));
     }
 
     #[test]
@@ -8220,5 +9596,112 @@ pub(crate) mod tests {
         );
         assert_eq!(resolve_redirect("https://origin.example", "next"), "https://origin.example/next");
         assert_eq!(resolve_redirect("https://origin.example/a/b", "https://cdn.example/c"), "https://cdn.example/c");
+    }
+
+    #[test]
+    fn subfile_zero_length_reads_empty_and_copy_checks_validator_change() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = cache_test_guard();
+        clear_cache();
+        let body_v1 = vec![b'A'; 128 * 1024];
+        let body_v2 = vec![b'B'; 128 * 1024];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    continue;
+                }
+                let mut range_hdr = None;
+                let mut if_range_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("range") {
+                            range_hdr = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("if-range") {
+                            if_range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let (data, etag) = if n >= 1 { (&body_v2, "\"v2\"") } else { (&body_v1, "\"v1\"") };
+                if let Some(ref ir) = if_range_hdr
+                    && ir != etag
+                {
+                    let hdr = format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(data);
+                    continue;
+                }
+                if let Some(r) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_string))
+                    && let Some((a, b)) = r.split_once('-')
+                {
+                    let start: usize = a.parse().unwrap();
+                    let end: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                }
+            }
+        });
+
+        // 1. `Some(0)` subfile length yields an empty reader with zero network requests.
+        let empty_remote = Remote::Url(format!("http://{addr}/empty.bin"));
+        let mut r0 = RangeReader::open_subfile(&empty_remote, 10, Some(0), HttpOptions::default()).unwrap();
+        assert_eq!(r0.len(), 0);
+        let mut buf = Vec::new();
+        r0.read_to_end(&mut buf).unwrap();
+        assert!(buf.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. `copy_to` / `stream_range` detects ETag change via `If-Range` and fails instead of mixing versions.
+        let changing_remote = Remote::Url(format!("http://{addr}/changing.bin"));
+        let opts = HttpOptions { block_size: 16 * 1024, ..HttpOptions::default() };
+        let r = RangeReader::open_subfile_with_first_read(
+            &changing_remote,
+            0,
+            Some(96 * 1024),
+            opts,
+            Redirects::for_reads(),
+            None,
+            Some(16 * 1024),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let err = r.copy_to(&mut out).unwrap_err();
+        assert!(err.to_string().contains("changed"), "expected file_changed error, got: {err}");
+        // Next open fetches fresh v2 bytes because the stale slice cache entry was evicted.
+        let opts2 = HttpOptions { block_size: 16 * 1024, ..HttpOptions::default() };
+        let mut r2 = RangeReader::open_subfile_with_first_read(
+            &changing_remote,
+            0,
+            Some(16 * 1024),
+            opts2,
+            Redirects::for_reads(),
+            None,
+            Some(16 * 1024),
+        )
+        .unwrap();
+        let mut fresh = Vec::new();
+        r2.read_to_end(&mut fresh).unwrap();
+        assert_eq!(fresh, vec![b'B'; 16 * 1024]);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 }

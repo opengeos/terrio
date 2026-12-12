@@ -1422,6 +1422,17 @@ fn helmert_shift(t: &Wkt2Transformation, to_wgs84: bool) -> Result<Option<BoundS
     Ok(Some((v.towgs84(), to_wgs84, v.beyond_towgs84())))
 }
 
+/// Whether `wkt` is a WKT 2 `BOUNDCRS` whose parsed `ABRIDGEDTRANSFORMATION` uses a 7-parameter
+/// Helmert method (anything other than 3-parameter geocentric translations), reusing
+/// [`helmert_method`] so every supported EPSG code (including 1033/1032/9606/9607) is handled
+/// identically and quoted CRS names cannot match.
+pub(crate) fn is_seven_param_bound_crs(wkt: &str) -> bool {
+    let Some(root) = crate::wkt1::parse(wkt) else { return false };
+    let Some(trans) = root.child("ABRIDGEDTRANSFORMATION") else { return false };
+    let t = Wkt2Transformation::read(trans);
+    helmert_method(&t).is_some_and(|m| m.kind != HelmertKind::Translations)
+}
+
 /// Whether a `BOUNDCRS`'s Helmert transformation has a PROJ string that places points where
 /// PROJ 9.8.1 transforms them (`transformation.cpp`'s `getTOWGS84Parameters`): position vector
 /// and coordinate frame with each of their seven parameters (one given twice leaves another out),

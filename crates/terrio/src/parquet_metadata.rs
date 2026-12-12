@@ -269,7 +269,8 @@ mod enabled {
         }
         let omitted_metadata_keys =
             all.into_iter().filter(|key| key != "ARROW:schema" && key != "geo" && !common.contains_key(key)).collect();
-        let arrow_metadata = common.iter().filter_map(|(key, value)| value.as_ref().map(|value| (key.clone(), value.clone()))).collect();
+        let arrow_metadata: arrow_schema::Metadata =
+            common.iter().filter_map(|(key, value)| value.as_ref().map(|value| (key.clone(), value.clone()))).collect();
         let encoded = encode_arrow_schema(&arrow.clone().with_metadata(arrow_metadata));
         common.insert("ARROW:schema".into(), Some(encoded));
         let kv = common.into_iter().map(|(key, value)| KeyValue::new(key, value)).collect();
@@ -411,9 +412,12 @@ mod enabled {
             let mut reader = ParquetMetaDataReader::new_with_metadata(catalog).with_page_index_policy(PageIndexPolicy::Required);
             reader.read_page_indexes(&file).unwrap();
             let indexed = reader.finish().unwrap();
-            assert_eq!(indexed.column_index(), original.column_index());
-            assert_eq!(indexed.offset_index(), original.offset_index());
-            assert!(indexed.offset_index().unwrap()[0][0].page_locations().len() > 1);
+            let indexed_rg = indexed.page_index_for_row_group(0);
+            let original_rg = original.page_index_for_row_group(0);
+            assert!(indexed_rg.column_index(0).is_some());
+            assert_eq!(indexed_rg.column_index(0), original_rg.column_index(0));
+            assert_eq!(indexed_rg.offset_index(0), original_rg.offset_index(0));
+            assert!(indexed_rg.offset_index(0).unwrap().page_locations().len() > 1);
             let arrow = ArrowReaderMetadata::try_new(Arc::new(indexed), ArrowReaderOptions::default()).unwrap();
             let selection = RowSelection::from(vec![RowSelector::skip(4), RowSelector::select(2)]);
             let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow)

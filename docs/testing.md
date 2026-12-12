@@ -132,21 +132,23 @@ types, inexact string statistics and expressions remain candidates and use the
 ordinary SQL evaluator. These are Terrio I/O and predicate-semantics checks,
 rather than numerical GDAL conformance claims.
 
-The predicate pass evaluates all candidate groups before returning a batch and
-holds their selected file row IDs. On unselective data, it reads all predicate
-columns even with a conversion limit of one. Only payload decoding and prefetch
-use the bounded row group windows. Predicate arrays are evaluated one record
-batch at a time. Selected file row IDs require eight bytes
-per matching row, in addition to the row selections. An unselective LIKE regression records this
-behavior with HTTP ranges and a one-row conversion limit. Remote conversion
+The predicate chooses the rows of the candidate groups as the row group windows
+reach them: a window's groups first, then, remote, as many as the prefetcher's
+budget takes of the predicate columns, or, once every group of a choice kept
+rows, of all the columns read, announced together in one round trip. On
+unselective data, a conversion with a limit of one still reads every predicate
+column. Predicate arrays are evaluated one record batch at a time. Selected file
+row IDs require eight bytes per matching row, in addition to the row selections.
+An unselective LIKE regression records this behavior with HTTP ranges and a
+one-row conversion limit. Remote conversion
 regressions also check credentialed STAC policy refusal before any request and
 removal of a partial output after a corrupt Parquet page fails decoding.
 
 A bbox read of a GeoParquet file with a covering column through the Arrow stream
 (`open_geoparquet`, `terrio.pyogrio`, `open_stream(bbox=...)`) reads the covering
 column of the candidate row groups when it opens, then the other columns of the
-row groups with rows in the rectangle only. Like the predicate pass, it reads the
-covering column of every candidate before the first batch.
+row groups with rows in the rectangle only. It reads the covering column of every
+candidate before the first batch.
 `cargo test -p terrio --lib a_remote_bbox_read_fetches_only_the_covering_column`
 checks over HTTP that row groups whose statistics overlap the rectangle but hold
 none of its rows fetch no more of their other columns than the block or two a
@@ -207,7 +209,21 @@ its parsing reason and caller-visible name. The native regression is
 `python/tests/test_crs_input_safety.py` checks that Python CRS strings and dataset
 metadata cannot implicitly read a host file. Literal EPSG/WKT/PROJ definitions
 remain supported; trusted Rust and CLI file parsing has separate coverage in
-`crates/terrio-crs/tests/definition_files.rs`.
+`crates/terrio-crs/tests/definition_files.rs`. A stored definition whose `init` names
+a file (`+init=FILE:KEY` in a `.prj` or a GeoParquet `crs`, whatever separators PROJ accepts
+around it, as a JSON object of PROJ parameters, or in a WKT or PROJJSON PROJ4 extension or
+PROJ-based method) is exported without a CRS through the Arrow stream, `to_geopandas` and
+`terrio.pyogrio`, and is never given to pyproj, whose PROJ would open the file when it reads
+the CRS or builds an operation from it: the test names a pipe that another process answers
+and counts its opens. `+init=epsg:<code>` keeps its CRS, and so does a PROJ4 extension
+without an `init`, such as Web Mercator's. Without pyproj, the Arrow stream does not pass such
+a definition on either. The xarray accessor's CRS from CF grid-mapping attributes, read
+through pyproj for CF names and for a `spatial_ref` or `crs_wkt` terrio refuses, gives no CRS
+when an attribute pyproj parses (`crs_wkt`, `spatial_ref`, `geographic_crs_name`,
+`geopotential_datum_name`) holds such a definition, as text, PROJ parameters or an
+`auth:code` pair, without opening the file; other attributes, such as `comment`, are not read.
+The PROJJSON of a `crs` attribute whose PROJ string has `+init=epsg:<code>` and another `init`
+naming a file is written from terrio's reading of it, without opening the file.
 
 `python/tests/test_input_container_safety.py` checks archive provenance, rooted
 and escaping Zarr keys, normalized key collisions, and closed VRT source maps.
@@ -223,6 +239,17 @@ check formatted Python exception chains and native sidecar/directory failures
 for private extraction paths. Named malformed CRS and MIF-header refusals remain
 terminal under the optional GDAL fallback.
 
+The Python tests of `driver=` lists include a derived one,
+`test_a_driver_list_takes_a_dataset_only_for_the_driver_it_opens_with`: it gives each raster
+dataset terrio writes (a file with the files beside it, or a directory) and an ERDAS Imagine file
+the name of every raster driver, as local files and as zip archive members, and checks that
+`terrio.check_drivers(path, [driver])` lets a dataset through only when
+`DatasetReader(path, driver=[driver])` and `terrio.open_raster` open it with that driver. The
+check knows the formats the readers find whatever the name: an Imagine file by its header, an
+ENVI or EHdr data file by the header beside it, an SRTM tile by its name and size and a Zarr
+store by its metadata files, in an archive's member as in the copy the readers extract, which
+must hold the size the member declares. The native regressions are `cargo test -p terrio --lib -- a_format_a_reader_takes_whatever_its_name_is_identified_by_its_content an_archive_member_is_identified_as_its_extracted_copy_is a_member_holding_fewer_bytes_than_it_declares_is_refused`.
+
 `python/tests/test_diagnostic_url_safety.py` uses a loopback range server and fake
 credentials to check exceptions, multilayer warnings, notebook display logs, and
 CLI stderr. It checks custom authentication parameter names as well as signed URL
@@ -234,6 +261,17 @@ such as "unexpected token" remain intact when no credential parameter is present
 The same policy applies to schemeless `#` fragments. Bare schemeless suffixes
 without a `name=value` credential parameter remain literal filenames or keys;
 queries and fragments of locations with a URL scheme are always redacted.
+A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.open`,
+`terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
+errors name the file without its query; the whole exception chain is checked. The native
+regressions are `cargo test -p terrio --lib the_error_of_a_remote_file_names_it_without_its_query`.
+`cargo test -p terrio --lib locations_without` opens missing names that terrio reads as local
+paths but that are written as locations (URLs of schemes terrio does not read, such as `ftp://`
+and `gcs://`, and `/vsi` prefixes it does not read, such as `/vsis3_streaming/`), and an `az://`
+location whose account name is not valid, through `open`, `open_raster` (eager and lazy),
+`open_vector` and `info::info_path` (on Unix, without the `gdal` feature). It checks that each
+error names the location without its userinfo, query and fragment, and that a local file name,
+`?` and `#` included, is shown as given.
 
 ## Configuration alias precedence
 
@@ -323,6 +361,15 @@ window across four uncompressed 512 KiB tiles with terrio-js/cog, from one
 handle and from four handles at once. Each read sends two requests, one per
 tile row, and returns the full module's values exactly.
 
+`node --test --test-name-pattern='runs the native reader sends' js/tests/zarr.test.mjs`
+reads a window of four 128 KiB inner chunks of one Zarr shard with terrio-js/zarr
+(the shard's index and one request for each row's pair of chunks), then the whole
+shard (two requests), and compares the values exactly; shard reads are not split
+further to fill the requests in flight. `cargo test -p terrio --test remote_zarr
+caller_fetched_shard_reads` checks the same runs on the shared path, and
+`cargo test -p terrio --lib sparse::object_tests` that a range inside a part
+already fetched is not requested again.
+
 A local comparison used the existing `usgs_dem.tif` fixture (3612 by 3612,
 Float32, 51,486,544 bytes), Node.js 26.13.1 and geotiff.js 3.0.5. Baseline and
 candidate used matching single-threaded core WASM release builds with
@@ -391,27 +438,31 @@ system networking libraries are safe to call after a multithreaded fork.
 ## Mixed-validity coordinate batches
 
 `python/tests/test_rio_transform_batch.py` verifies that rio coordinate and
-geometry transforms use one native batch when a point fails. Good points remain
-exactly equal to the all-valid Terrio batch; failed ordinates remain positive
-infinity. Native `transform_points` retains its strict default, with optional
-`errcheck=False` for this behavior in 2D and 3D. Invalid CRS definitions and
-array lengths still raise in the native API. The rio helper retains its existing
-all-infinity result for batch setup failures without retrying every point.
+geometry transforms fail in one native batch with `TransformError` (matching
+rasterio) when any point fails or batch setup fails, without per-point retries.
+Native `transform_points` retains its strict default and optional
+`errcheck=False` mode in 2D and 3D (where valid points stay equal to the
+all-valid batch and failed ordinates become positive infinity). Invalid CRS
+definitions and array lengths still raise in the native API.
 
 `python scripts/conformance.py DATA --only transform-batches --strict` requires
 all 22 tests, including two 1,000-point Natural Earth populated-place batches
-transformed to EPSG:3857 and EPSG:3395. Successful coordinates after inserting a
-NaN agree with GDAL via rasterio within 1e-7 metres. Failed-point output follows
-Terrio's existing policy; rasterio raises on these mixed-invalid batches. The
-reference for local validation is GDAL 3.12.1. Timing is measured separately;
-the regression uses a deterministic native-call count instead of a timing limit.
+transformed to EPSG:3857 and EPSG:3395. Valid coordinates agree with GDAL via
+rasterio within 1e-7 metres; inserting a NaN raises in both `terrio.rio.warp`
+and rasterio, while `terrio.transform_points(..., errcheck=False)` preserves
+the remaining 999 coordinates within 1e-7 metres. The reference for local
+validation is GDAL 3.12.1. Timing is measured separately; the regression uses a
+deterministic native-call count instead of a timing limit.
 
 ## Transformed polar bounds
 
-`cargo test -p terrio-crs --lib transform_bounds` checks pole inclusion, explicit
-edge densification and diagnostics. `python/tests/test_transform_bounds_poles.py`
-checks Python and xarray, including the northern and southern NSIDC 25 km grid
-extents from #903. `terrio info` and operations use the same CRS implementation.
+`cargo test -p terrio-crs --lib transform_bounds` checks pole inclusion,
+antimeridian-crossing expansion, explicit edge densification and diagnostics.
+`python/tests/test_transform_bounds_poles.py` checks Python and xarray, including
+the northern and southern NSIDC 25 km grid extents from #903, and
+`python/tests/test_transform_bounds_antimeridian.py` checks antimeridian-crossing
+boxes from #1613 across geographic, Web Mercator, UTM and polar CRSs.
+`terrio info` and operations use the same CRS implementation.
 
 `python scripts/conformance.py ../terrio-data --only transform-bounds --strict`
 compares 48 polar and regional boxes with live GDAL via rasterio: four polar
@@ -419,8 +470,10 @@ stereographic CRSs, EPSG:4326/OGC:CRS84 targets, and 2, 21 or 40 interior points
 per edge. Pole latitudes and full longitude endpoints must be exact; other
 bounds allow absolute error of 1e-8 target units. Regional UTM checks also
 require no warnings from synthetic pole probes. The reference for development
-is GDAL 3.12.1 via rasterio 1.5.0. Antimeridian crossings without an interior pole retain scalar
-longitude minima/maxima; wrapped bounds are outside this comparison's scope.
+is GDAL 3.12.1 via rasterio 1.5.0. Non-identity antimeridian crossings into a
+wrapping geographic target expand to the scalar `[-180°, 180°]` longitude range
+(in the target's angular units) rather than returning wrapped `min_x > max_x`
+bounds, which are outside this comparison's scope.
 Poles on an edge retain GDAL's edge-sampling behavior; only an interior pole
 forces the full longitude range. Sampling counts above 65,536 per edge are
 refused. The conformance runner clears inherited pytest options and requires
@@ -454,6 +507,29 @@ sizes, nodata and a metadata item must be GDAL's. Samples must be exact for DEFL
 LZW. LERC levels must lie within `MAX_Z_ERROR` plus one Float32 spacing of the supplied
 values (the decoded sample's rounding; GDAL's own levels need the same allowance), with nodata
 pixels exact; the two LERC encoders' bytes are not compared.
+
+## COG copies of source overviews
+
+`python scripts/conformance.py DATA --only cog-copy-overviews --strict` runs
+`scripts/compare_cog_copy_overviews_with_gdal.py` (osgeo, GDAL 3.13.3). Each of its 15 cases
+builds a GeoTIFF with GDAL (overviews at `gdaladdo`'s sizes, factors 3 and 9, more levels than a
+COG computes, a per-dataset mask with masks of its own at every level or written after the
+overviews, an external `.ovr`, none at all) and converts it to a COG with GDAL's COG driver and with terrio's `convert` and
+`Raster.write`, with `OVERVIEWS` left at `AUTO` or set to `FORCE_USE_EXISTING`,
+`IGNORE_EXISTING` or `NONE`, and `OVERVIEW_COUNT`. The number and sizes of the levels, every
+sample of every band at every level, every level's mask, nodata, geotransform, CRS, the COG's
+`IMAGE_STRUCTURE` and the `RESAMPLING` of the first overview of band 1 are exactly GDAL's, and so
+is the dataset metadata of `convert`'s output and of `Raster.write`'s when it copies overviews
+(a lazy `Raster.write` of a source with none leaves the dataset's metadata items out, which the
+comparison does not check). The `INTERLEAVE` of a band-interleaved source is not compared (terrio writes pixel
+interleaved COGs; GDAL keeps the source's when the call gives no `COMPRESS`).
+
+On the matrix fixtures (`~/.cache/terrio-bench/matrix/geotiff`) the 16 GeoTIFFs with overviews,
+converted with default options, have every overview level (and the full-resolution image) equal
+to `gdal_translate -of COG`'s, where terrio used to compute cubic overviews (5,418,546 of
+22,282,240 overview values of `u16_deflate_p2` differed, by up to 156). Nodata, georeferencing,
+metadata and `IMAGE_STRUCTURE` match too, but for the `INTERLEAVE` of the two band-interleaved
+fixtures (see above).
 
 ## TIFF block metadata
 

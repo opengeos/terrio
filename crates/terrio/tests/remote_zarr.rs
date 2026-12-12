@@ -243,30 +243,30 @@ fn stores_fetched_by_the_caller_are_read_in_rounds() {
     assert!(requests > 0);
 }
 
-/// A read of many inner chunks of one shard, from a store whose objects the caller fetches, is
-/// split into the requests the caller keeps in flight when it asks (terrio-js in Node.js), rather
-/// than into runs of up to 1 MiB, which it is otherwise (in browsers, which queue requests).
+/// A read of inner chunks of one shard, from a store whose objects the caller fetches (terrio-js),
+/// is sent as the native reader sends it: the shard's index, then runs of inner chunks at most
+/// 4 KiB apart, each run at most 1 MiB, and never split further to fill the requests in flight.
 #[test]
-fn caller_fetched_shard_reads_fill_the_parallel_requests() {
-    use terrio::sparse::{ObjectRange, PARALLEL_REQUESTS, SparseObjects};
+fn caller_fetched_shard_reads_send_the_runs_of_a_native_read() {
+    use terrio::sparse::{ObjectRange, SparseObjects};
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("s.zarr");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("zarr.json"), r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#).unwrap();
-    // One shard of 48 x 48: 36 inner chunks of 8 x 8 (128 bytes each), next to each other.
+    // One shard of 768 x 768: 9 inner chunks of 256 x 256 (128 KiB each), next to each other.
     let meta = serde_json::json!({
-        "zarr_format": 3, "node_type": "array", "shape": [48, 48], "data_type": "uint16",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [48, 48]}},
+        "zarr_format": 3, "node_type": "array", "shape": [768, 768], "data_type": "uint16",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [768, 768]}},
         "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
         "fill_value": 0,
         "codecs": [{"name": "sharding_indexed", "configuration": {
-            "chunk_shape": [8, 8], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "chunk_shape": [256, 256], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
             "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
             "index_location": "end"}}]
     });
-    let value = |r: usize, c: usize| (r * 100 + c) as u16;
-    write_sharded(&store.join("a"), [48, 48], [48, 48], [8, 8], meta, |iy, ix| {
-        Some((iy * 8..iy * 8 + 8).flat_map(|r| (ix * 8..ix * 8 + 8).flat_map(move |c| value(r, c).to_le_bytes())).collect())
+    let value = |r: usize, c: usize| (r * 7 + c) as u16;
+    write_sharded(&store.join("a"), [768, 768], [768, 768], [256, 256], meta, |iy, ix| {
+        Some((iy * 256..iy * 256 + 256).flat_map(|r| (ix * 256..ix * 256 + 256).flat_map(move |c| value(r, c).to_le_bytes())).collect())
     });
     // Fetches the objects missed: the parts of them asked for.
     let fetch = |objects: &SparseObjects| -> Vec<ObjectRange> {
@@ -282,30 +282,39 @@ fn caller_fetched_shard_reads_fill_the_parallel_requests() {
         }
         missing.into_iter().map(|(_, r)| r).collect()
     };
-    // The whole array, the requests in flight asked or not: the shard's index (its last bytes),
-    // then its inner chunks, in runs.
-    for (parallel, expected) in [(None, 1), (Some(PARALLEL_REQUESTS), PARALLEL_REQUESTS)] {
-        let objects = Arc::new(SparseObjects::new());
-        if let Some(n) = parallel {
-            objects.set_parallel_requests(n);
+    let objects = Arc::new(SparseObjects::new());
+    let mut r = loop {
+        match terrio::LazyRaster::from_zarr_objects(objects.clone(), "s.zarr", "a") {
+            Ok(r) if !objects.has_missing() => break r,
+            _ => drop(fetch(&objects)),
         }
-        let mut r = loop {
-            match terrio::LazyRaster::from_zarr_objects(objects.clone(), "s.zarr", "a") {
-                Ok(r) if !objects.has_missing() => break r,
-                _ => drop(fetch(&objects)),
-            }
-        };
-        let mut runs = 0;
+    };
+    // A window of two inner chunks of two rows: a run of each row's two, 128 KiB apart. Then the
+    // whole array, less those four chunks, which the window kept: a run of the third chunk and one
+    // of the other four, as they are next to each other.
+    let k = 128 << 10;
+    for (window, runs) in [
+        (Window::new(100, 37, 300, 300), vec![ObjectRange::At(0, 2 * k), ObjectRange::At(3 * k, 2 * k)]),
+        (Window::new(0, 0, 768, 768), vec![ObjectRange::At(2 * k, k), ObjectRange::At(5 * k, 4 * k)]),
+    ] {
+        let mut sent = Vec::new();
         let w = loop {
-            match r.read_window(Window::new(0, 0, 48, 48), &WindowOptions::default()) {
+            match r.read_window(window, &WindowOptions::default()) {
                 Ok(w) if !objects.has_missing() => break w,
-                _ => runs = fetch(&objects).iter().filter(|r| matches!(r, ObjectRange::At(..))).count(),
+                _ => sent.extend(fetch(&objects).into_iter().filter(|r| matches!(r, ObjectRange::At(..)))),
             }
         };
-        assert_eq!(runs, expected, "{parallel:?}");
+        // Inner-chunk runs are fetched concurrently across threads, so missing ranges can be
+        // recorded in any order.
+        sent.sort_unstable_by_key(|r| match *r {
+            ObjectRange::At(offset, length) => (offset, length),
+            _ => (u64::MAX, u64::MAX),
+        });
+        assert_eq!(sent, runs, "{window:?}");
+        let (x, y) = (window.x + window.width - 1, window.y + window.height - 1);
         assert_eq!(
-            (w.raster.get(0, 0, 0), w.raster.get(0, 47, 47), w.raster.get(0, 20, 9)),
-            (0.0, value(47, 47) as f64, value(20, 9) as f64)
+            (w.raster.get(0, 0, 0), w.raster.get(0, window.height as isize - 1, window.width as isize - 1)),
+            (value(window.y, window.x) as f64, value(y, x) as f64)
         );
     }
 }
@@ -492,14 +501,21 @@ fn metadata_read_failures_are_errors() {
     assert_eq!(terrio::open_raster_lazy(&remote).unwrap().width(), 30);
     counter.fail_paths.lock().unwrap().clear();
     // An array document that is not JSON (as a truncated or error body sent with 200) is
-    // reported as such, not taken for a missing array.
-    let store = dir.path().join("v2.zarr");
+    // reported as such, not taken for a missing array, and the next open asks for it again.
+    write_zarr(dir.path(), "broken.zarr", &raster(30, 20, 1), &[]);
+    let store = dir.path().join("broken.zarr");
     let _ = std::fs::remove_file(store.join(".zmetadata"));
     // The data variable is named after the store.
-    std::fs::write(store.join("v2/.zarray"), b"{\"zarr_format\": 2, \"shape\"").unwrap();
-    let Err(err) = terrio::open_raster_lazy(&format!("{remote}/v2")) else { panic!("a broken .zarray") };
-    let err = err.to_string();
-    assert!(err.contains("not valid JSON"), "{err}");
+    let good = std::fs::read(store.join("broken/.zarray")).unwrap();
+    std::fs::write(store.join("broken/.zarray"), b"{\"zarr_format\": 2, \"shape\"").unwrap();
+    let broken = format!("{url}/broken.zarr/broken");
+    for _ in 0..2 {
+        let Err(err) = terrio::open_raster_lazy(&broken) else { panic!("a broken .zarray") };
+        let err = err.to_string();
+        assert!(err.contains("not valid JSON"), "{err}");
+    }
+    std::fs::write(store.join("broken/.zarray"), good).unwrap();
+    assert_eq!(terrio::open_raster_lazy(&broken).unwrap().width(), 30);
 }
 
 /// Little-endian bytes of the CRC32C checksum (Castagnoli) of `data`.
@@ -960,4 +976,148 @@ fn caller_fetched_node_names_keep_url_delimiters() {
         }
     };
     assert_eq!((w.raster.get(0, 0, 0), w.raster.get(0, 1, 1)), (1.0, 4.0));
+}
+
+/// A store opened again in one process asks for its chunks only: the metadata documents it
+/// found, and those it found missing, come from the process-wide cache that GeoTIFF and other
+/// remote files use (GDAL's `/vsicurl/` file cache), until `terrio::http::clear_cache` drops them.
+/// So does a v2 store without consolidated metadata, opened at its root or at its array, but for
+/// its `.zmetadata`, looked for again in case the store was being written.
+#[test]
+fn reopened_stores_request_no_metadata_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = raster(700, 500, 3);
+    write_zarr(dir.path(), "v2.zarr", &ds, &[]);
+    write_zarr(dir.path(), "v3.zarr", &ds, &[("FORMAT", "ZARR_V3")]);
+    let plain = write_zarr(dir.path(), "plain.zarr", &ds, &[]);
+    std::fs::remove_file(plain.join(".zmetadata")).unwrap();
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let window = Window::new(110, 20, 50, 40);
+    let read = |name: &str| {
+        counter.take_paths();
+        let mut r = terrio::open_raster_lazy(&format!("{url}/{name}")).unwrap();
+        let w = r.read_window(window, &WindowOptions { bands: vec![2], overview: None }).unwrap();
+        (w.raster.data.to_f64_vec(), counter.take_paths())
+    };
+    for name in ["v2.zarr", "v3.zarr", "plain.zarr", "plain.zarr/plain"] {
+        let (first, first_paths) = read(name);
+        assert!(first_paths.iter().any(|p| p.ends_with("zarr.json") || p.ends_with(".zarray")), "{name}: {first_paths:?}");
+        let (again, paths) = read(name);
+        assert_eq!(again, first, "{name}");
+        // The coordinate arrays and the chunk are data, requested again; the metadata is not.
+        let metadata: Vec<_> = paths.iter().filter(|p| p.ends_with("zarr.json") || p.contains("/.z")).collect();
+        let plain = name.starts_with("plain");
+        let expected: &[&str] = if plain { &["plain.zarr/.zmetadata"] } else { &[] };
+        assert_eq!(metadata, expected, "{name}: metadata requested again: {paths:?}");
+        // Two coordinate arrays and one chunk.
+        assert_eq!(paths.len(), 3 + usize::from(plain), "{name}: {paths:?}");
+        // Dropped by `clear_cache`, as GDAL's `VSICurlClearCache` drops its file properties.
+        terrio::http::clear_cache();
+        let (_, mut after_clear) = read(name);
+        let mut first_paths = first_paths;
+        after_clear.sort();
+        first_paths.sort();
+        assert_eq!(after_clear, first_paths, "{name}");
+        terrio::http::clear_cache();
+    }
+}
+
+/// A store opened before it exists (a reader polling for a producer's store) is found once it is
+/// written: the documents an open found missing are not kept when it found no Zarr metadata.
+#[test]
+fn a_store_missing_at_first_open_is_found_once_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _counter) = serve(dir.path().to_path_buf());
+    for (name, options, consolidated) in
+        [("later2.zarr", &[][..], true), ("plain2.zarr", &[][..], false), ("later3.zarr", &[("FORMAT", "ZARR_V3")][..], true)]
+    {
+        let remote = format!("{url}/{name}");
+        assert!(terrio::open_raster_lazy(&remote).is_err(), "{name}");
+        let store = write_zarr(dir.path(), name, &raster(30, 20, 1), options);
+        if !consolidated {
+            std::fs::remove_file(store.join(".zmetadata")).unwrap();
+        }
+        assert_eq!(terrio::open_raster_lazy(&remote).unwrap().width(), 30, "{name}");
+    }
+}
+
+/// A failed root discovery (one root probe returning 404 while the other returns 401) must not
+/// retain provisional root misses: once the failure clears and a store is written, the very next
+/// open finds it immediately (even when the v2 array name differs from the store basename).
+#[test]
+fn failed_root_discovery_does_not_retain_provisional_misses() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, counter) = serve(dir.path().to_path_buf());
+
+    // Case 1: `.zmetadata` returns 404 and `zarr.json` returns 401 -> discovery fails.
+    counter.fail_paths.lock().unwrap().push("demo.zarr/zarr.json".into());
+    let remote_v2 = format!("{url}/demo.zarr");
+    assert!(terrio::open_raster_lazy(&remote_v2).is_err());
+    counter.fail_paths.lock().unwrap().clear();
+    let store_v2 = write_zarr(dir.path(), "demo.zarr", &raster(30, 20, 1), &[]);
+    // Rename the data array so plain-HTTP basename fallback cannot discover it without `.zmetadata`.
+    std::fs::rename(store_v2.join("demo"), store_v2.join("temperature")).unwrap();
+    let meta = std::fs::read_to_string(store_v2.join(".zmetadata")).unwrap().replace("\"demo/", "\"temperature/");
+    std::fs::write(store_v2.join(".zmetadata"), meta).unwrap();
+    counter.take_paths();
+    assert_eq!(terrio::open_raster_lazy(&remote_v2).unwrap().width(), 30);
+    let paths_v2 = counter.take_paths();
+    assert!(paths_v2.iter().any(|p| p == "demo.zarr/.zmetadata"), "must re-request .zmetadata: {paths_v2:?}");
+
+    // Case 2: `.zmetadata` returns 401 and `zarr.json` returns 404 -> discovery fails.
+    counter.fail_paths.lock().unwrap().push("demo3.zarr/.zmetadata".into());
+    let remote_v3 = format!("{url}/demo3.zarr");
+    assert!(terrio::open_raster_lazy(&remote_v3).is_err());
+    counter.fail_paths.lock().unwrap().clear();
+    write_zarr(dir.path(), "demo3.zarr", &raster(30, 20, 1), &[("FORMAT", "ZARR_V3")]);
+    counter.take_paths();
+    assert_eq!(terrio::open_raster_lazy(&remote_v3).unwrap().width(), 30);
+    let paths_v3 = counter.take_paths();
+    assert!(paths_v3.iter().any(|p| p == "demo3.zarr/zarr.json"), "must re-request zarr.json: {paths_v3:?}");
+}
+
+/// Writes a v2 store whose array is not named after the store, so that only its `.zmetadata`
+/// names it (a plain-HTTP open without consolidated metadata does not find it).
+fn write_renamed_v2(dir: &Path, name: &str) {
+    let store = write_zarr(dir, name, &raster(30, 20, 1), &[]);
+    let base = name.trim_end_matches(".zarr");
+    std::fs::rename(store.join(base), store.join("temperature")).unwrap();
+    let meta = std::fs::read_to_string(store.join(".zmetadata")).unwrap().replace(&format!("\"{base}/"), "\"temperature/");
+    std::fs::write(store.join(".zmetadata"), meta).unwrap();
+}
+
+/// An open whose root documents are missing and whose next probe fails (a server error) keeps
+/// none of its misses: a reader polling for a store being written finds it once it is written.
+#[test]
+fn a_failed_probe_keeps_no_root_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let remote = format!("{url}/late.zarr");
+    counter.fail_paths.lock().unwrap().push("late.zarr/.zarray".into());
+    assert!(terrio::open_raster_lazy(&remote).is_err());
+    counter.fail_paths.lock().unwrap().clear();
+    write_renamed_v2(dir.path(), "late.zarr");
+    counter.take_paths();
+    assert_eq!(terrio::open_raster_lazy(&remote).unwrap().width(), 30);
+    let paths = counter.take_paths();
+    assert!(paths.iter().any(|p| p == "late.zarr/.zmetadata"), "must re-request .zmetadata: {paths:?}");
+}
+
+/// A v2 store opened while it is written, its `.zgroup` there and its `.zmetadata` not yet, is
+/// opened with its consolidated metadata once that is written: the open that fell back to probing
+/// its documents does not keep `.zmetadata` missing.
+#[test]
+fn a_partly_written_v2_store_finds_its_zmetadata_once_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let remote = format!("{url}/partial.zarr");
+    std::fs::create_dir(dir.path().join("partial.zarr")).unwrap();
+    std::fs::write(dir.path().join("partial.zarr/.zgroup"), br#"{"zarr_format": 2}"#).unwrap();
+    assert!(terrio::open_raster_lazy(&remote).is_err());
+    std::fs::remove_dir_all(dir.path().join("partial.zarr")).unwrap();
+    write_renamed_v2(dir.path(), "partial.zarr");
+    counter.take_paths();
+    assert_eq!(terrio::open_raster_lazy(&remote).unwrap().width(), 30);
+    let paths = counter.take_paths();
+    assert!(paths.iter().any(|p| p == "partial.zarr/.zmetadata"), "must re-request .zmetadata: {paths:?}");
 }

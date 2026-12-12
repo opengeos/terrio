@@ -57,6 +57,7 @@ fdeflate.workspace = true
 weezl.workspace = true
 png.workspace = true
 lz4_flex = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
 zrip.workspace = true
 netcdf-reader = { workspace = true, optional = true }
 hdf5-reader = { workspace = true, optional = true }
@@ -65,7 +66,6 @@ jpeg-decoder.workspace = true
 laz = { workspace = true, optional = true }
 e57 = { workspace = true, optional = true }
 delaunator = { workspace = true, optional = true }
-jpeg-encoder.workspace = true
 image-webp.workspace = true
 webp-rust.workspace = true
 # JPEG 2000, in WebAssembly builds too (see `drivers::jp2` for the allocator it links against).
@@ -148,7 +148,7 @@ pointcloud = ["dep:laz", "dep:e57", "dep:delaunator"]
 ## Raster and vector tiles: MBTiles, PMTiles and MVT (the `tiles` module).
 tiles = ["sqlite"]
 ## Zarr v2 and v3.
-zarr = ["dep:lz4_flex"]
+zarr = ["dep:lz4_flex", "dep:bytemuck"]
 ## GeoPackage (vector and raster tiles), SQLite/SpatiaLite and the SQLite store of MBTiles.
 sqlite = ["dep:memmap2"]
 ## Zstandard (GeoTIFF chunks and EPT tiles) with the zstd C library, natively: it writes levels
@@ -192,21 +192,35 @@ tempfile.workspace = true
 rustls-graviola = { workspace = true, optional = true }
 
 # Elsewhere (no release is built for these), HTTPS with `ring`, which needs a C compiler.
+# `ureq` already inherits `rustls-no-provider` and `rustls-webpki-roots` from the workspace;
+# do not enable ureq's `rustls` feature here, which pulls in `aws-lc-rs`/`aws-lc-sys` (CMake).
 [target.'cfg(all(not(target_family = "wasm"), not(any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
-ureq = { workspace = true, optional = true, features = ["rustls"] }
 rustls = { workspace = true, optional = true, features = ["ring"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    # The memory the process can use (`usable_memory`): physical memory and job object limits.
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 # Windows file identity (including hard links) for dataset destination guards.
 same-file.workspace = true
 
 [dev-dependencies]
+jpeg-encoder.workspace = true
 tempfile.workspace = true
 webpki-root-certs.workspace = true
+
+# Windows tests create a job object for memory limits and mark large test files sparse on NTFS.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Ioctl", "Win32_System_SystemServices"] }
 
 # The bounded-memory test of compressed XLSX workbooks maps its input.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
@@ -404,6 +418,10 @@ path = "tests/remote_vector_response.rs"
 [[test]]
 name = "remote_zarr"
 path = "tests/remote_zarr.rs"
+
+[[test]]
+name = "shapefile_remote"
+path = "tests/shapefile_remote.rs"
 
 [[test]]
 name = "shapefile_archive"

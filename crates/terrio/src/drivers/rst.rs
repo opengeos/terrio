@@ -35,13 +35,15 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
     }
     let (cols, rows) = (int("columns").ok_or_else(|| bad("columns"))?, int("rows").ok_or_else(|| bad("rows"))?);
     let layout = Layout { cols, rows, bands, data_type, little_endian: true, interleave: Interleave::Bip, offset: 0, bottom_up: false };
-    let (x0, x1, y0, y1) = (
-        num("min. x").unwrap_or(0.0),
-        num("max. x").unwrap_or(cols as f64),
-        num("min. y").unwrap_or(0.0),
-        num("max. y").unwrap_or(rows as f64),
-    );
-    let gt = [x0, (x1 - x0) / cols as f64, 0.0, y1, 0.0, -(y1 - y0) / rows as f64];
+    let bounds = match (num("min. x"), num("max. x"), num("min. y"), num("max. y")) {
+        (Some(x0), Some(x1), Some(y0), Some(y1)) => Some((x0, x1, y0, y1)),
+        _ => None,
+    };
+    let has_gt = bounds.is_some();
+    let gt = match bounds {
+        Some((x0, x1, y0, y1)) => [x0, (x1 - x0) / cols as f64, 0.0, y1, 0.0, -(y1 - y0) / rows as f64],
+        None => common::NO_GEOTRANSFORM,
+    };
     let flag_def = get("flag def'n").unwrap_or_default().to_ascii_lowercase();
     let nodata = (flag_def == "missing data" || flag_def == "background").then(|| num("flag value")).flatten();
     let refsys = get("ref. system").unwrap_or_default();
@@ -54,7 +56,9 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
         })
         .unwrap_or_default();
     let raster = common::raster_header(cols, rows, bands, data_type, gt, crs, nodata)?;
-    let raw = RawRaster::open(RasterDataset::with_driver(raster, RasterDriver::RST, nodata.is_some()), &data, layout, &[&rdc])?;
+    let mut ds = RasterDataset::with_driver(raster, RasterDriver::RST, nodata.is_some());
+    ds.geotransform_present = Some(has_gt);
+    let raw = RawRaster::open(ds, &data, layout, &[&rdc])?;
     // RGB24 is stored blue, green, red by pixel.
     Ok(if bands == 3 { raw.with_stored_bands(vec![2, 1, 0]) } else { raw })
 }

@@ -16,7 +16,7 @@
 //! types, bounds and CRS.
 
 use super::datetime::{format_date, format_datetime, parse_date, parse_datetime};
-use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher};
+use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows};
 use super::geoparquet_zstd::{self, SharedInput};
 use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
@@ -44,7 +44,7 @@ use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Geomet
 #[path = "geoparquet_predicate.rs"]
 mod predicate;
 
-type ReadColumns = Box<dyn Fn(usize, ProjectionMask) -> Result<ParquetRecordBatchReader> + Send>;
+type ReadColumns = Arc<dyn Fn(usize, ProjectionMask) -> Result<ParquetRecordBatchReader> + Send + Sync>;
 
 /// An attribute column: the path from a top-level column through struct members.
 #[derive(Clone)]
@@ -291,8 +291,22 @@ pub(crate) fn read_sparse_epsg_only(
     bbox: Option<(f64, f64, f64, f64)>,
     columns: Option<&[String]>,
 ) -> Result<Layer> {
+    open_sparse_epsg_only(file, name, row_groups, bbox, 65536, columns)?.read_all()
+}
+
+/// As [`read_sparse_epsg_only`], without reading the rows: the stream gives them a record batch
+/// at a time (`ParquetStream::next_batch`), once the bytes of every column chunk it reads are
+/// fetched, which opening it announces. A batch has `batch_size` rows at most.
+pub(crate) fn open_sparse_epsg_only(
+    file: &crate::sparse::SparseFile,
+    name: &str,
+    row_groups: Option<&[usize]>,
+    bbox: Option<(f64, f64, f64, f64)>,
+    batch_size: usize,
+    columns: Option<&[String]>,
+) -> Result<ParquetStream> {
     let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(file.prefetch(ranges)?) };
-    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, 65536, Some(&prefetch), columns)?.read_all()
+    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns)
 }
 
 /// Announces the byte ranges about to be read, to readers whose bytes the caller fetches.
@@ -310,18 +324,58 @@ fn parse_source<R: parquet::file::reader::ChunkReader + 'static>(
     ParquetStream::open(open, name, row_groups, bbox, 65536, prefetch, None)?.read_all()
 }
 
-/// Opens a remote file to be read by range requests, and the prefetcher that announces the byte
-/// ranges of the row groups to its block cache ahead of the windows that decode them, at most
-/// half the cache at a time (see [`GroupWindows::next`]).
+/// The most bytes at the end of a remote file its open fetches in one request once it knows the
+/// file's length: 512 KiB, DataFusion's default `metadata_size_hint`, or 8 blocks when blocks are
+/// smaller than 64 KiB, and at most half the cache. They hold the footer's last 8 bytes, its
+/// metadata and, before them, the page index, which would otherwise take a request each, one
+/// after another. The read is rounded in to whole blocks, its last block always read: up to
+/// 512 KiB of the default 64 KiB blocks, the last block alone with blocks of 512 KiB or more.
+#[cfg(remote)]
+const REMOTE_FOOTER_BYTES: u64 = 512 << 10;
+
+/// Opens a remote file to be read by range requests, its footer fetched with the open (see
+/// [`REMOTE_FOOTER_BYTES`]), and the prefetcher that announces the byte ranges of the row groups
+/// to its block cache ahead of the windows that decode them, at most half the cache at a time
+/// (see [`GroupWindows::next`]). The ranges are the column chunks a read decodes, so the bytes
+/// between them are not fetched with them ([`crate::http::RangeReader::prefetch_only`]), except
+/// over a link whose round trip is [`UNSPLIT_ROUNDS_FROM`] or more: there each run is fetched in
+/// one request, those bytes with it. Any other bytes are fetched as it reads them.
 #[cfg(remote)]
 pub(crate) fn open_remote_file(remote: &crate::http::Remote) -> Result<(crate::http::RangeReader, Prefetcher)> {
     let options = crate::http::HttpOptions::from_env();
     let budget = (options.cache_size / 2).max(1);
+    let block = options.block_size.max(1);
+    let footer = REMOTE_FOOTER_BYTES.min(block.saturating_mul(8)).min(budget);
+    // `TERRIO_HTTP_MULTIRANGE` (or GDAL's option) set to a value it knows: its choice, whatever
+    // the link.
+    let multirange_set = crate::http::HttpOptions::multirange().is_some();
     let file = crate::http::RangeReader::open_with(remote, options)?;
+    if !multirange_set {
+        file.unsplit_from(UNSPLIT_ROUNDS_FROM);
+    }
+    let len = file.len();
+    if len > 0 {
+        let start = len.saturating_sub(footer).div_ceil(block).saturating_mul(block).min((len - 1) / block * block);
+        // The footer's own reads fetch what a failed read would have, and report any error.
+        let _ = file.prefetch(&[(start, len - start)]);
+    }
     let prefetcher = file.clone();
-    let prefetch: Prefetcher = (Box::new(move |ranges: &[(u64, u64)]| Ok(prefetcher.prefetch(ranges)?)), budget);
+    let prefetch: Prefetcher = (Box::new(move |ranges: &[(u64, u64)]| Ok(prefetcher.prefetch_only(ranges)?)), budget);
     Ok((file, prefetch))
 }
+
+/// The round trip from which a remote file's read-ahead rounds are fetched a request a run rather
+/// than split into up to 8 pieces fetched in parallel (see [`open_remote_file`]), unless
+/// `TERRIO_HTTP_MULTIRANGE` chooses. On a slow link a round waits for its slowest piece, and a
+/// piece stalled with many connections in flight costs seconds: from AWS S3 (shortest response
+/// 191 ms), a whole read of a 98 MB file took 17% less time unsplit. On a link whose bandwidth
+/// bounds the read, the bytes between the column chunks a request a run fetches cost more than
+/// the round trips the split pieces save: unsplit, a simulated 120 ms, 50 Mbit/s link read the
+/// file 4% slower, and the matrix's 20 ms link 4% slower read as `SERIAL`. The round trip is taken
+/// as the shortest time to a response's headers for the file
+/// ([`crate::http::RangeReader::unsplit_from`]).
+#[cfg(remote)]
+const UNSPLIT_ROUNDS_FROM: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// A remote GeoParquet file (a URL whose file name ends in `.parquet` or `.geoparquet`) opened to
 /// be read by range requests: its footer, the covering column of the row groups a filter keeps,
@@ -494,7 +548,7 @@ impl ParquetStream {
         let (window_meta, mask) = (meta.clone(), Arc::new(std::sync::Mutex::new(ProjectionMask::all())));
         let decode_mask = mask.clone();
         let (filter_input, filter_meta, filter_schema) = (input.clone(), meta.clone(), file_schema.clone());
-        let read_columns: ReadColumns = Box::new(move |g, mask| {
+        let read_columns: ReadColumns = Arc::new(move |g, mask| {
             geoparquet_zstd::reader(filter_input.clone(), &filter_meta, &filter_schema, mask, vec![g], None, batch_size)
                 .map_err(|e| perr(&e))
         });
@@ -524,8 +578,11 @@ impl ParquetStream {
             Some(crs) => layer.set_crs_epsg(epsg_only_crs(crs)),
         }
         if let Some(types) = col["geometry_types"].as_array() {
-            let types: Vec<&str> =
-                types.iter().filter_map(Value::as_str).map(|t| t.trim_end_matches(" Z").trim_end_matches(" M")).collect();
+            let types: Vec<&str> = types
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|t| t.strip_suffix(" ZM").or_else(|| t.strip_suffix(" Z")).or_else(|| t.strip_suffix(" M")).unwrap_or(t))
+                .collect();
             layer.geom_type = declared_type(&types);
         }
         let mut stream = Self {
@@ -544,6 +601,13 @@ impl ParquetStream {
         };
         if let Some(names) = columns {
             stream.select_columns(&crate::stream::field_indices(&stream.layer.schema, names)?)?;
+        } else {
+            // A column that is no output (the covering column, another geometry column) is
+            // neither announced nor decoded: only the fields' and the geometry's are.
+            let outputs: std::collections::BTreeSet<usize> = stream.columns.iter().map(|c| c.path[0]).chain(stream.geom_index).collect();
+            if outputs.len() < stream.file_schema.fields().len() {
+                stream.select_columns(&(0..stream.columns.len()).collect::<Vec<_>>())?;
+            }
         }
         if let Some(p) = prefetch {
             p(&stream.windows.ranges_left())?;
@@ -639,6 +703,9 @@ impl ParquetStream {
     /// The features of the next record batch, decoded in parallel; `None` at the end.
     pub(crate) fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         let Some(batch) = self.windows.next()? else { return Ok(None) };
+        if let Some(fids) = &mut self.fids {
+            fids.extend(self.windows.take_fids());
+        }
         // the position in the batch of a top-level column of the file
         let at = |root: usize| self.roots.as_ref().map_or(root, |r| r.binary_search(&root).unwrap_or_default());
         let geoms = self.geom_index.map(|i| batch.column(at(i)).clone());
@@ -2119,9 +2186,214 @@ mod tests {
         }
     }
 
+    /// A stream opened without columns reads the fields and the geometry, not the covering bbox
+    /// column that is no output: its schema, values and ids are those of the file's rows, with and
+    /// without a bbox filter, and a later `skip_geometry` or `select_columns` still works.
+    #[test]
+    fn default_stream_skips_the_covering_column() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        for name in ["a", "b"] {
+            l.add_field(FieldDef::new(name, FieldType::Integer));
+        }
+        for i in 0..20 {
+            let attributes = (0..2).map(|k| FieldValue::Integer(i * 10 + k)).collect();
+            l.push(Feature { fid: i as u64, geometry: Some(Geometry::point(i as f64, 0.0)), attributes });
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&l, path).unwrap();
+        let meta = ParquetRecordBatchReaderBuilder::try_new(open_file(path).unwrap()).unwrap().metadata().clone();
+        let covering = "geometry_bbox";
+        assert!(meta.row_groups()[0].columns().iter().any(|c| c.column_descr().path().parts()[0] == covering));
+        let roots = |names: &[&str]| -> Vec<(u64, u64)> {
+            let mut r: Vec<_> = meta.row_groups()[0]
+                .columns()
+                .iter()
+                .filter(|c| names.contains(&c.column_descr().path().parts()[0].as_str()))
+                .map(|c| c.byte_range())
+                .collect();
+            r.sort_unstable();
+            r
+        };
+        // The ranges a stream announces while its first batch is read.
+        let announced = |s: ParquetStream| {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let record = seen.clone();
+            let record = move |r: &[(u64, u64)]| {
+                record.lock().unwrap().extend_from_slice(r);
+                Ok(())
+            };
+            let mut s = s.with_prefetcher((Box::new(record), u64::MAX));
+            let features = s.next_batch().unwrap().unwrap();
+            let mut ranges = std::mem::take(&mut *seen.lock().unwrap());
+            ranges.sort_unstable();
+            (features, ranges, s.layer.schema.fields().iter().map(|f| f.name.clone()).collect::<Vec<_>>())
+        };
+        for bbox in [None, Some((4.5, -1.0, 7.5, 1.0))] {
+            let ids: Vec<usize> = if bbox.is_some() { (5..8).collect() } else { (0..20).collect() };
+            let open = || ParquetStream::open(|| open_file(path), "t", None, bbox, 64, None, None).unwrap();
+            // The file's rows, ids included.
+            let (features, ranges, names) = announced(open());
+            assert_eq!(names, ["a", "b"], "bbox {bbox:?}");
+            assert_eq!(features.len(), ids.len());
+            for (f, &i) in features.iter().zip(&ids) {
+                assert_eq!(
+                    (f.fid, &f.geometry, &f.attributes),
+                    (i as u64, &l.features[i].geometry, &l.features[i].attributes),
+                    "bbox {bbox:?}"
+                );
+            }
+            assert_eq!(ranges, roots(&["a", "b", "geometry"]), "bbox {bbox:?}");
+            // No geometry: the fields' chunks alone count the rows, not the covering column.
+            let mut s = open();
+            assert!(s.skip_geometry().unwrap());
+            let (features, ranges, _) = announced(s);
+            assert_eq!(features.iter().map(|f| f.fid).collect::<Vec<_>>(), ids.iter().map(|&i| i as u64).collect::<Vec<_>>());
+            assert!(features.iter().all(|f| f.geometry.is_none()));
+            assert_eq!(ranges, roots(&["a", "b"]), "bbox {bbox:?}");
+            // A selection after the open.
+            let mut s = open();
+            assert!(s.select_columns(&[1]).unwrap());
+            let (features, ranges, names) = announced(s);
+            assert_eq!(names, ["b"]);
+            assert_eq!(ranges, roots(&["b", "geometry"]), "bbox {bbox:?}");
+            assert_eq!(features[0].attributes, [FieldValue::Integer(ids[0] as i64 * 10 + 1)]);
+        }
+        // A file without fields: the rows are counted by a chunk that is no geometry.
+        let mut bare = Layer::new("t").with_epsg(4326);
+        for i in 0..20 {
+            bare.push(Feature { fid: i, geometry: Some(Geometry::point(i as f64, 0.0)), attributes: vec![] });
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&bare, path).unwrap();
+        let mut s = ParquetStream::open(|| open_file(path), "t", None, None, 64, None, None).unwrap();
+        assert_eq!(
+            s.next_batch().unwrap().unwrap().iter().map(|f| f.geometry.clone()).collect::<Vec<_>>(),
+            bare.features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>()
+        );
+        let mut s = ParquetStream::open(|| open_file(path), "t", None, None, 64, None, None).unwrap();
+        assert!(s.skip_geometry().unwrap());
+        assert_eq!(s.next_batch().unwrap().unwrap().len(), 20);
+    }
+
+    /// Over a link whose round trip is `UNSPLIT_ROUNDS_FROM` or more, a remote file's read-ahead
+    /// rounds are fetched a request a run, in as many requests as `TERRIO_HTTP_MULTIRANGE=SERIAL`
+    /// sends; over a faster link they are split into pieces fetched in parallel; a
+    /// `TERRIO_HTTP_MULTIRANGE` set to a value it knows decides on either link, another value is
+    /// as unset.
+    #[cfg(remote)]
+    #[test]
+    fn read_ahead_rounds_go_unsplit_over_a_slow_link() {
+        // The reopen takes the first bytes and footer from the process-wide cache: other tests'
+        // stores must not evict them.
+        let _serial = crate::http::cache_test_guard();
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("payload", FieldType::Text));
+        // Hex digits of a pseudo-random sequence: ~8 MB that compression cannot shrink much, a
+        // round of several 1 MiB pieces when split.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..100_000u64 {
+            let payload: String = (0..4)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    format!("{x:016x}")
+                })
+                .collect();
+            l.push(Feature { fid: i, geometry: Some(Geometry::point(i as f64, 0.0)), attributes: vec![FieldValue::Text(payload)] });
+        }
+        let bytes = to_bytes(&l).unwrap();
+        let slow = UNSPLIT_ROUNDS_FROM + std::time::Duration::from_millis(20);
+        // The requests a whole read sends over a link of round trip `delay`. The file is opened
+        // once before, as Python's `read_arrow` does: the reader that reads it sends its first
+        // request (the whole file, one round) without one of its own having measured the link.
+        let requests = |delay: std::time::Duration, multirange: Option<&str>| -> usize {
+            let (base, seen) = crate::http::test_server_delayed(bytes.clone(), delay);
+            // A name of its own: the round trip measured is kept by URL, and another test's server
+            // may have had this port.
+            let url = format!("{base}/read-ahead-over-a-{}-ms-link.parquet", delay.as_millis());
+            let options: Vec<(&str, &str)> = multirange.map(|m| ("TERRIO_HTTP_MULTIRANGE", m)).into_iter().collect();
+            crate::config::with_options(&options, || {
+                drop(open_remote(&url, None, 65536).unwrap().unwrap());
+                let mut s = open_remote(&url, None, 65536).unwrap().unwrap();
+                let mut rows = 0;
+                while let Some(batch) = s.next_batch().unwrap() {
+                    rows += batch.len();
+                }
+                assert_eq!(rows, 100_000);
+            });
+            seen.lock().unwrap().len()
+        };
+        let split = requests(std::time::Duration::ZERO, None);
+        let serial = requests(std::time::Duration::ZERO, Some("SERIAL"));
+        assert!(split > serial, "split rounds send more requests: {split} against {serial}");
+        assert_eq!(requests(slow, None), serial, "a slow link fetches rounds whole");
+        assert_eq!(requests(slow, Some("PARALLEL")), split, "a set TERRIO_HTTP_MULTIRANGE decides");
+        assert_eq!(requests(slow, Some("yes")), serial, "a value it does not know is as unset");
+    }
+
+    /// Over a slow link with a small cache, a read of some columns fetches its batches unsplit,
+    /// the small chunks between the column chunks with them, and the cache holds each batch: no
+    /// byte is requested again that the split read does not request again.
+    #[cfg(remote)]
+    #[test]
+    fn unsplit_rounds_fit_a_small_cache() {
+        // The reopen takes the first bytes and footer from the process-wide cache: other tests'
+        // stores must not evict them.
+        let _serial = crate::http::cache_test_guard();
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("a", FieldType::Text));
+        l.add_field(FieldDef::new("tiny", FieldType::Integer));
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..150_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            l.push(Feature {
+                fid: i,
+                geometry: Some(Geometry::point(0.0, 0.0)),
+                attributes: vec![
+                    FieldValue::Text((0..8).map(|k| format!("{:016x}", x.rotate_left(8 * k))).collect()),
+                    FieldValue::Integer((i % 3) as i64),
+                ],
+            });
+        }
+        let bytes = to_bytes(&l).unwrap();
+        // The ranges a read of column `a` requests over a link of round trip `delay`, through an
+        // 8 MiB cache, smaller than the ~9.5 MB file: batches of up to half the cache, split in
+        // pieces over a fast link.
+        let ranges = |delay: std::time::Duration| -> Vec<(u64, u64)> {
+            let (base, seen) = crate::http::test_server_delayed(bytes.clone(), delay);
+            let url = format!("{base}/unsplit-in-a-small-cache-{}.parquet", delay.as_millis());
+            crate::config::with_options(&[("TERRIO_HTTP_CACHE_SIZE", "8388608")], || {
+                let options = crate::arrow::GeoParquetReadOptions { columns: Some(vec!["a".into()]), ..Default::default() };
+                let rows: usize = crate::arrow::open_geoparquet(&url, &options).unwrap().map(|b| b.unwrap().num_rows()).sum();
+                assert_eq!(rows, 150_000);
+            });
+            let seen = seen.lock().unwrap();
+            let ranges = seen.iter().flatten().map(|r| r.trim_start_matches("bytes=").split_once('-').unwrap());
+            ranges.map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).collect()
+        };
+        // The bytes requested more than once.
+        let again = |ranges: &[(u64, u64)]| -> u64 {
+            let mut bytes: Vec<u64> = ranges.iter().flat_map(|&(a, b)| a..=b).collect();
+            let n = bytes.len();
+            bytes.sort_unstable();
+            bytes.dedup();
+            (n - bytes.len()) as u64
+        };
+        let split = ranges(std::time::Duration::ZERO);
+        let unsplit = ranges(UNSPLIT_ROUNDS_FROM + std::time::Duration::from_millis(20));
+        assert!(unsplit.len() < split.len(), "fewer requests unsplit: {unsplit:?} against {split:?}");
+        assert_eq!(again(&unsplit), again(&split), "no byte fetched again for the unsplit batches: {unsplit:?} against {split:?}");
+    }
+
     /// `-nlt NONE` on a remote GeoParquet file, in a conversion and in an SQL query, fetches no
-    /// geometry column chunk, and the outputs have no geometry. Without it, a query keeps the
-    /// geometry it does not name, as GDAL's OGR SQL does, and fetches only the columns it names.
+    /// geometry column chunk, except bytes the open's footer read covers, and the outputs have no
+    /// geometry. Without it, a query keeps the geometry it does not name, as GDAL's OGR SQL does,
+    /// and fetches only the columns it names.
     #[cfg(remote)]
     #[test]
     fn dropped_geometry_is_not_fetched_remotely() {
@@ -2157,8 +2429,13 @@ mod tests {
         let geometry_bytes: u64 = geometry.iter().map(|r| r.1).sum();
         assert!(geometry_bytes * 2 > size, "the geometry is most of the file: {geometry_bytes} of {size}");
         let (base, seen) = crate::http::test_server(bytes);
+        // The `TERRIO_HTTP_BLOCK_SIZE` the reads below set.
         let block = 4096;
-        // The bytes requests since `before` read, and those of them in geometry column chunks.
+        // The open fetches the whole blocks of the file's last 8 with its footer, whatever they
+        // hold.
+        let footer_read = size.saturating_sub(8 * block).div_ceil(block) * block;
+        // The bytes requests since `before` read, and those of them in geometry column chunks
+        // before the open's footer read.
         let fetched = |before: usize| -> (u64, u64) {
             let requests = seen.lock().unwrap();
             let ranges: Vec<(u64, u64)> = requests[before..]
@@ -2171,7 +2448,9 @@ mod tests {
             let total = ranges.iter().map(|&(a, b)| b - a + 1).sum();
             let in_geometry = ranges
                 .iter()
-                .flat_map(|&(a, b)| geometry.iter().map(move |&(start, len)| (b + 1).min(start + len).saturating_sub(a.max(start))))
+                .flat_map(|&(a, b)| {
+                    geometry.iter().map(move |&(start, len)| (b + 1).min(start + len).min(footer_read).saturating_sub(a.max(start)))
+                })
                 .sum();
             (total, in_geometry)
         };

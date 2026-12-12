@@ -2,7 +2,7 @@
 # image with a shell for scripts. The binary carries its own TLS roots, so the image needs no CA
 # certificates for remote data. Published to ghcr.io/opengeos/terrio by docker.yml. Dependabot
 # updates the base image digests.
-FROM rust:1-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
+FROM rust:1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
 RUN apk add --no-cache build-base
 WORKDIR /src
 COPY . .
@@ -10,7 +10,7 @@ COPY . .
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols
 RUN cargo build --release --locked -p terrio-cli
 
-FROM alpine:3@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 COPY --from=build /src/target/release/terrio /usr/local/bin/terrio
 COPY LICENSE NOTICE LICENSE-THIRD-PARTY.md /usr/share/licenses/terrio/
 RUN mkdir /data && chown 65532:65532 /data

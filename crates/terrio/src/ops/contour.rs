@@ -172,9 +172,15 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
     let header = src.header();
     super::sample::check_raster(&header)?;
     super::sample::check_band(&header, options.band)?;
-    let size = src.band_data_type(options.band).size_bytes();
-    let strip = contour_strip_rows(src.width(), size, src.block_size().map(|b| b.1));
+    let strip = lazy_strip_rows(src, options.band);
     contour_in_strips(src, &header, options, strip)
+}
+
+/// The rows of each strip [`contour_lazy`] reads of `band` of `src`, aligned to the rows of the
+/// blocks its reads decode (a Zarr store's chunks, a VRT's sources' blocks).
+fn lazy_strip_rows(src: &mut crate::LazyRaster, band: usize) -> usize {
+    let size = src.band_data_type(band).size_bytes();
+    contour_strip_rows(src.width(), size, src.row_alignment())
 }
 
 /// The rows of each strip [`contour_lazy`] reads from a raster `width` pixels wide, of values of
@@ -1129,6 +1135,58 @@ mod tests {
             }
             assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
         }
+    }
+
+    /// A Zarr store is contoured a strip of rows at a time, as its windows are read alone, with
+    /// the output of its whole read.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn strips_of_a_zarr_store_give_the_in_memory_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.zarr");
+        let path = path.to_str().unwrap();
+        let mut ds = dem();
+        // The Zarr writer stores north-up grids only.
+        ds.set_geo_transform([500., 2., 0., 900., 0., -2.]);
+        crate::write_raster_dataset(&ds, path, &crate::RasterWriteOptions { tile_size: Some(8), ..Default::default() }).unwrap();
+        let mut src = crate::open_raster_lazy(path).unwrap();
+        assert!(src.shared_dataset().is_none() && src.reads_by_window());
+        let header = src.header();
+        let whole = crate::open_raster(path).unwrap();
+        for options in [
+            ContourOptions { interval: Some(2.5), with_z: true, ..Default::default() },
+            ContourOptions { interval: Some(4.), offset: 1., polygons: true, ..Default::default() },
+        ] {
+            let expected = contour(&whole, &options).unwrap();
+            assert!(!expected.features.is_empty());
+            assert_eq!(format!("{:?}", expected.features), format!("{:?}", contour(&ds, &options).unwrap().features));
+            for strip in [1, 5, 8, 100] {
+                let out = contour_in_strips(&mut src, &header, &options, strip).unwrap();
+                assert_eq!(format!("{:?}", out.features), format!("{:?}", expected.features), "{options:?} in strips of {strip} rows");
+            }
+            assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
+        }
+    }
+
+    /// Strips of a Zarr store follow its rows of chunks (it has no blocks), so that each chunk is
+    /// decoded once: 8 MiB strips of a store 1 MiB wide in 64-row chunks would decode each eight
+    /// times.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn strips_of_a_zarr_store_follow_its_rows_of_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.zarr");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [256, 1048576], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 1048576]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes"}], "dimension_names": ["y", "x"]}"#,
+        )
+        .unwrap();
+        let mut src = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        assert_eq!(lazy_strip_rows(&mut src, 1), 64);
     }
 
     #[test]

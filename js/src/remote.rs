@@ -23,7 +23,7 @@ use terrio::vector::FlatGeobufInfo;
 #[cfg(feature = "parquet")]
 use terrio::vector::RowGroupInfo;
 use terrio::{LazyRaster, Window, WindowOptions};
-use terrio_js_fetch::{Fetcher, MAX_PARALLEL, Remote, call, get, server_runtime};
+use terrio_js_fetch::{Fetcher, Remote, call, get};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -273,11 +273,6 @@ fn open_reader(format: &'static str, file: &SparseFile, name: &str) -> terrio::R
 #[cfg(feature = "zarr")]
 async fn open_zarr(url: String, fetcher: Fetcher, o: OpenUrlOptions) -> Result<RemoteDataset, JsError> {
     let objects = std::sync::Arc::new(SparseObjects::new());
-    // Shard reads split into requests that fill those in flight: worth it where they are not
-    // queued (Node.js, Deno, Bun), not in browsers (see `SparseObjects::set_parallel_requests`).
-    if server_runtime() {
-        objects.set_parallel_requests(MAX_PARALLEL);
-    }
     let state = Rc::new(State {
         remote: Remote::new(SparseFile::new(0), Some(objects.clone()), fetcher, o.cache_size),
         name: url.clone(),

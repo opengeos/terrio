@@ -29,6 +29,7 @@ __all__ = [
     "__version__",
     "gpkg_repack",
     "gpkg_repack_bytes",
+    "import_interlis_gpkg",
     "Raster",
     "GeoTiffWriter",
     "Layer",
@@ -142,9 +143,11 @@ __all__ = [
     "crs_to_proj4",
     "crs_to_proj4_gdal",
     "crs_to_wkt1_strict",
+    "crs_equals",
     "suggested_grid",
     "warped_vrt_type",
     "gcp_transform",
+    "write_copy_vrt",
     "RpcTransformer",
     "FeatureStream",
     "open_stream",
@@ -223,6 +226,8 @@ __all__ = [
     "resampled_region",
     "resampled_read",
     "crs_projjson",
+    "CancelToken",
+    "_CancelScope",
 ]
 
 __version__: str
@@ -282,7 +287,17 @@ class GeoTiffWriter:
     ) -> GeoTiffWriter: ...
     @property
     def rows_written(self) -> int: ...
+    @property
+    def block_shape(self) -> tuple[int, int]: ...
+    @property
+    def planes(self) -> int: ...
     def write(self, array: NDArray[Any], mask: NDArray[Any] | None = None) -> None: ...
+    def write_fill(self, rows: int, mask: NDArray[Any] | None = None) -> None: ...
+    def write_block_row(
+        self,
+        blocks: Sequence[tuple[int, int, NDArray[Any]]],
+        mask: NDArray[Any] | None = None,
+    ) -> None: ...
     def close(self) -> None: ...
 
 @final
@@ -357,7 +372,9 @@ class Raster:
     @property
     def transform(self) -> tuple[float, float, float, float, float, float]: ...
     @property
-    def has_transform(self) -> bool | None: ...
+    def has_transform(self) -> bool: ...
+    @property
+    def gcps(self) -> list[tuple[float, float, float, float, float]]: ...
     @property
     def res(self) -> tuple[float, float]: ...
     @property
@@ -969,6 +986,7 @@ def pyogrio_read(
     max_features: int | None = None,
     read_geometry: bool = True,
     layer: str | None = None,
+    encoding: str | None = None,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False
@@ -1038,6 +1056,7 @@ def open_stream(
     batch_size: int = 65536,
     bbox: _Bounds | None = None,
     columns: Sequence[str] | None = None,
+    options: Mapping[str, str] | None = None,
 ) -> FeatureStream: ...
 def convert(
     src: str,
@@ -1840,6 +1859,7 @@ def crs_to_projjson(crs: str) -> str: ...
 def crs_to_proj4(crs: str) -> str | None: ...
 def crs_to_proj4_gdal(crs: str) -> str | None: ...
 def crs_to_wkt1_strict(crs: str) -> str | None: ...
+def crs_equals(a: str, b: str, ignore_axis_order: bool = False) -> bool: ...
 def crs_projjson(crs: str, database: bool) -> str: ...
 def gcp_transform(
     gcps: Sequence[tuple[float, float, float, float, float]],
@@ -1849,6 +1869,7 @@ def gcp_transform(
     method: str = "polynomial",
     order: int = 0,
 ) -> tuple[list[float], list[float]]: ...
+def write_copy_vrt(dst_path: str, spec: Mapping[str, Any]) -> None: ...
 def suggested_grid(
     width: int,
     height: int,
@@ -1869,6 +1890,24 @@ def warped_vrt_type(
 ) -> tuple[str, list[float | None]]: ...
 def _check_sum_window(pixels: int, pixel_bytes: int) -> None: ...
 def _window_converts(src: str, work: str) -> bool: ...
+@final
+class CancelToken:
+    def __new__(cls) -> CancelToken: ...
+    def cancel(self) -> None: ...
+    @property
+    def cancelled(self) -> bool: ...
+
+@final
+class _CancelScope:
+    def __new__(
+        cls,
+        token: CancelToken,
+        timeout_secs: float | None = None,
+        deadline: float | None = None,
+        parent: _CancelScope | None = None,
+    ) -> _CancelScope: ...
+    def is_cancelled(self) -> bool: ...
+
 @final
 class RegionWarp:
     def __new__(
@@ -1892,6 +1931,9 @@ class RegionWarp:
         sum_scale: float = 1.0,
         grid_invariant: bool | None = None,
         periodic_longitude: bool | None = None,
+        source_extra: int | None = None,
+        sample_steps_all: bool = False,
+        resolve_working_type: bool = False,
     ) -> RegionWarp: ...
     def source_window(self, region: _Window) -> _Window | None: ...
     def warp(
@@ -1902,6 +1944,9 @@ class RegionWarp:
         mask: NDArray[Any] | None = None,
         init: float = 0.0,
         padded_scale: bool = False,
+        src_nodata: Sequence[float | None] | None = None,
+        *,
+        progress: Callable[[float], object] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
     def _warp_from(
         self,
@@ -1915,6 +1960,9 @@ class RegionWarp:
         dtype: str | None = None,
         alpha: int | None = None,
         dataset_mask: bool = False,
+        src_nodata: Sequence[float | None] | None = None,
+        *,
+        progress: Callable[[float], object] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
 
 @final
@@ -2436,6 +2484,11 @@ def blend(
 
 def gpkg_repack(path: str | os.PathLike[str]) -> dict[str, Any]: ...
 def gpkg_repack_bytes(data: bytes) -> bytes: ...
+def import_interlis_gpkg(
+    src: str | os.PathLike[str], dst: str | os.PathLike[str], *, epsg: int | None = None
+) -> dict[str, Any]:
+    """Import an INTERLIS 2.3 (XTF) file as a GeoPackage with Related Tables relations."""
+
 def mosaic_multidim(
     sources: Sequence[MultidimDataset | str | os.PathLike[str] | bytes | dict[str, bytes]],
     dst: str | os.PathLike[str] | None = None,
@@ -2971,7 +3024,12 @@ def unpack_emit_band_mask(packed: NDArray[np.uint8], out_bands: int = 285) -> ND
 def build_emit_quality_mask(
     mask: NDArray[np.float32], quality_bands: Sequence[int]
 ) -> NDArray[np.bool_]:
-    """Build a boolean quality mask from an EMIT L2A mask cube."""
+    """Build a boolean quality mask from an EMIT L2A mask cube.
+
+    Flags a pixel (``True``) when any selected band is strictly positive (``> 0.0``); fill values
+    (such as ``-9999.0`` or ``NaN``) neither set nor clear other selected flags,
+    and pixels whose selected bands are all ``0.0`` or fill return ``False``.
+    """
     ...
 @final
 class NetcdfWriter:

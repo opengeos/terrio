@@ -165,8 +165,20 @@ pub fn read(path: &str) -> Result<Layer> {
 
 /// Parses GeoJSON. `default_name` names a layer whose collection has no `name`.
 pub fn parse(bytes: &[u8], default_name: &str) -> Result<Layer> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    reserve_parse_memory(bytes.len(), "GeoJSON")?;
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    reserve_parse_memory(text.len(), "GeoJSON")?;
+    // A FeatureCollection is read feature by feature, so that memory holds the layer and a batch of
+    // features rather than the document's tree; anything else, and any document the scan cannot take
+    // as the whole parse would, is parsed whole, errors included. The scan skips a byte order mark
+    // itself.
+    if let Ok(Some(layer)) = crate::stream::read_geojson_collection(|| Ok(bytes), default_name) {
+        return Ok(layer);
+    }
+    parse_tree(text, default_name)
+}
+
+/// [`parse`] of a document read whole into a tree of values.
+fn parse_tree(bytes: &[u8], default_name: &str) -> Result<Layer> {
     let doc: Value = serde_json::from_slice(bytes).map_err(|e| Error::InvalidData(format!("GeoJSON: {e}")))?;
     check_integers(&doc)?;
     let features: Vec<&Value> = match doc["type"].as_str() {
@@ -249,6 +261,9 @@ pub(crate) struct SchemaScan {
     /// Integers at the ends of the 64-bit range are integers, as GDAL's TopoJSON reader reads
     /// them, rather than the clamped reals of its GeoJSON reader.
     exact_int64_ends: bool,
+    /// Some record is not of type `Feature`: its root is typed as a geometry, which [`parse`]
+    /// does not do for a member of a collection's `features`.
+    pub(crate) non_feature: bool,
 }
 
 /// What the schema scan needs of a feature, without building its geometry: its id, properties,
@@ -538,6 +553,13 @@ pub(crate) fn declare_lists(layer: &Layer, scan: &SchemaScan) {
     }
 }
 
+/// Records what a layer read from a whole document declares (see [`with_declared_geometry_types`]
+/// and [`with_list_types`]).
+pub(crate) fn declare_read(layer: &Layer, scan: &SchemaScan) {
+    declare(scan.geom);
+    declare_lists(layer, scan);
+}
+
 /// Records the OGR types of the list fields of a layer read by any driver (see
 /// [`with_list_types`]).
 pub(crate) fn declare_list_types(layer: &str, types: Vec<(String, OgrType)>) {
@@ -804,6 +826,7 @@ impl SchemaScan {
 
     /// Infers a root geometry by the same declared-type rules at every record position.
     fn observe_root_geometry(&mut self, raw: &[u8]) -> Result<()> {
+        self.non_feature = true;
         let root: GeomField = serde_json::from_slice(raw).map_err(|error| Error::InvalidData(format!("GeoJSON: {error}")))?;
         if let Some(geometry) = root.0 {
             self.geom = self.geom.add(geometry.geom_type(false));
@@ -818,12 +841,20 @@ impl SchemaScan {
 
     /// An empty scan that decodes features as this one does (STAC items or not).
     pub(crate) fn empty_like(&self) -> Self {
-        Self { string_ids: false, stac: self.stac, kinds: Vec::new(), geom: LayerGeom::Empty, exact_int64_ends: self.exact_int64_ends }
+        Self {
+            string_ids: false,
+            stac: self.stac,
+            kinds: Vec::new(),
+            geom: LayerGeom::Empty,
+            exact_int64_ends: self.exact_int64_ends,
+            non_feature: false,
+        }
     }
 
     /// Adds the scan of the features that follow those of this scan.
     pub(crate) fn merge(&mut self, other: SchemaScan) {
         self.string_ids |= other.string_ids;
+        self.non_feature |= other.non_feature;
         self.geom = self.geom.merge(other.geom);
         if self.stac.is_none() {
             self.stac = other.stac;
@@ -1202,7 +1233,7 @@ fn value(v: &Value, t: FieldType) -> FieldValue {
 
 /// Fails on integers beyond the 64-bit signed range anywhere in a document, which GDAL's JSON
 /// parser refuses ("Unrecognized number").
-fn check_integers(v: &Value) -> Result<()> {
+pub(crate) fn check_integers(v: &Value) -> Result<()> {
     match v {
         Value::Number(n) if n.is_u64() && !n.is_i64() => Err(Error::InvalidData(format!("GeoJSON: unrecognized number {n}"))),
         Value::Array(a) => a.iter().try_for_each(check_integers),
@@ -1485,6 +1516,120 @@ fn encode(g: &Geometry, ccw: bool) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// A file read feature by feature is the layer [`parse`] makes of its text, with the geometry
+    /// type and list types it declares, or the error it gives: for feature collections of every
+    /// shape of feature, and for the files that are read whole.
+    #[test]
+    fn a_collection_file_reads_as_the_document_parsed_whole() {
+        let feature = |id: &str, geometry: &str, properties: &str| {
+            format!(r#"{{"type":"Feature"{id},"geometry":{geometry},"properties":{properties}}}"#)
+        };
+        let point = |x: f64| format!(r#"{{"type":"Point","coordinates":[{x},2.5]}}"#);
+        let wrap =
+            |features: &[String], members: &str| format!(r#"{{"type":"FeatureCollection",{members}"features":[{}]}}"#, features.join(","));
+        let mixed = [
+            feature(
+                r#","id":1"#,
+                &point(1.0),
+                r#"{"n":1,"x":1.5,"s":"a","b":true,"d":"2024-01-02","dt":"2024-01-02T03:04:05Z","l":[1,2],"o":{"k":1}}"#,
+            ),
+            feature(
+                r#","id":"two""#,
+                r#"{"type":"LineString","coordinates":[[0,0,5],[1,1,6]]}"#,
+                r#"{"n":5000000000,"x":2,"s":null,"l":["a"],"t":"10:20:30"}"#,
+            ),
+            feature("", "null", r#"{"n":"text","x":1e3,"l":[1.5]}"#),
+            feature(r#","id":3"#, r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}"#, "null"),
+            feature(r#","id":12345678901"#, &point(3.0), "{}"),
+        ];
+        let stac = |id: &str| {
+            format!(
+                r#"{{"type":"Feature","stac_version":"1.0.0","id":"{id}","geometry":{},"bbox":[1,2,1,2],"properties":{{"datetime":"2024-01-01T00:00:00Z"}},"links":[],"assets":{{"a":{{"href":"x.tif"}}}}}}"#,
+                point(1.0)
+            )
+        };
+        let docs = vec![
+            wrap(&mixed, ""),
+            format!("\u{feff}{}", wrap(&mixed, "")),
+            wrap(&mixed[..2], r#""name":"first","#),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],"name":"late","crs":{{"type":"name","properties":{{"name":"urn:ogc:def:crs:EPSG::3857"}}}},"bbox":[0,0,1,1]}}"#, mixed.join(",")),
+            format!(r#"{{"type":"FeatureCollection","crs":null,"features":[{}]}}"#, mixed[4]),
+            wrap(&[stac("a"), stac("b")], ""),
+            wrap(&[], ""),
+            r#"{"type":"FeatureCollection"}"#.to_string(),
+            r#"{"type":"FeatureCollection","features":null}"#.to_string(),
+            feature("", &point(1.0), r#"{"a":1}"#),
+            point(4.0),
+            wrap(&[point(1.0)], ""),
+            wrap(&[mixed[0].clone(), r#"{"type":"feature","geometry":null,"properties":{"z":1}}"#.into()], ""),
+            wrap(&[feature("", "null", r#"{"big":18446744073709551615}"#)], ""),
+            wrap(&[feature("", "null", r#"{"a":1}"#)], r#""extra":18446744073709551615,"#),
+            wrap(&[feature("", "null", r#"{"a":-9223372036854775808,"b":9223372036854775807}"#)], ""),
+            format!("{} trailing", wrap(&mixed, "")),
+            format!("{}\n\n  ", wrap(&mixed, "")),
+            format!("{} {}", wrap(&mixed[..1], ""), wrap(&mixed[..1], "")),
+            wrap(&mixed, "").replace("\"Point\"", "\"Pont\""),
+            wrap(&mixed, "")[..120].to_string(),
+            r#"{"type":"FeatureCollection","features":[null]}"#.to_string(),
+            r#"{"type":"FeatureCollection","features":[1,2]}"#.to_string(),
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"a":1},"geometry":null}"#.to_string(),
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"a":1}}, {"type":"Feature","properties":{"a":2.5},"geometry":null}]}"#.to_string(),
+            String::new(),
+            "[]".to_string(),
+            r#"{"type":"FeatureCollection" "features":[]}"#.to_string(),
+            format!(r#"{{"type":"FeatureCollection","features":[{} {}]}}"#, mixed[0], mixed[1]),
+            format!(r#"{{"type":"FeatureCollection","features":[{},]}}"#, mixed[0]),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],}}"#, mixed[0]),
+            format!(r#"{{"type":"FeatureCollection","features":[,{}]}}"#, mixed[0]),
+            format!(r#"{{,"type":"FeatureCollection","features":[{}]}}"#, mixed[0]),
+            format!("{}\u{c}", wrap(&mixed, "")),
+            format!("{}\u{feff}", wrap(&mixed, "")),
+            format!("{{\"type\":\"FeatureCollection\",\"features\":[{},\u{feff}{}]}}", mixed[0], mixed[1]),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],"features":[{}]}}"#, mixed[0], mixed[1]),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],"features":null}}"#, mixed[0]),
+            format!(r#"{{"type":"FeatureCollection","features":null,"features":[{}]}}"#, mixed[1]),
+            format!("\u{feff}\u{feff}{}", wrap(&mixed, "")),
+        ];
+        // Several batches of features, fields first met late and a type that widens.
+        let many: Vec<String> = (0..40_000)
+            .map(|i| match i {
+                17_000 => feature("", &point(1.0), r#"{"i":1,"late":"x"}"#),
+                30_000 => feature("", &point(2.0), r#"{"i":1.5,"s":"y"}"#),
+                39_999 => feature(r#","id":"last""#, "null", r#"{"i":2}"#),
+                _ => feature("", &point(i as f64), &format!(r#"{{"i":{i},"s":"x"}}"#)),
+            })
+            .collect();
+        let mut docs = docs;
+        docs.push(wrap(&many, r#""name":"many","#));
+        let dir = tempfile::tempdir().unwrap();
+        let mut streamed = Vec::new();
+        for (k, doc) in docs.iter().enumerate() {
+            let path = dir.path().join(format!("doc{k}.geojson"));
+            std::fs::write(&path, doc).unwrap();
+            let name = format!("doc{k}");
+            let record = |open: &dyn Fn() -> Result<Layer>| {
+                let ((layer, lists), geoms) = with_declared_geometry_types(|| with_list_types(open));
+                let layer = layer
+                    .map(|l| format!("{:?} {:?} {:?} {:?} {:?} {:?}", l.name, l.geom_type, l.crs, l.schema.fields(), l.features, l.extent));
+                (layer.map_err(|e| e.to_string()), lists, geoms)
+            };
+            let text = doc.as_bytes();
+            let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+            let want = record(&|| parse_tree(text, &name));
+            for got in [record(&|| parse(doc.as_bytes(), &name)), record(&|| read(path.to_str().unwrap()))] {
+                assert_eq!(got, want, "document {k}: {doc:.200}");
+            }
+            let open = || Ok(std::fs::File::open(&path)?);
+            streamed.push(matches!(crate::stream::read_geojson_collection(open, &name), Ok(Some(_))));
+        }
+        // The collections that stream as they parse are read as streams; a document of another
+        // shape, a number past the 64-bit range, a member that is no feature, an invalid or
+        // truncated document, a missing or extra comma, text after the document (a form feed or a
+        // byte order mark included) and a repeated `features` member are read whole.
+        let expected = "TTTTTTTFFFFFFFFTFTFTFFFFTFFFFFFFFFFFFFFFT";
+        assert_eq!(streamed.iter().map(|&s| if s { 'T' } else { 'F' }).collect::<String>(), expected);
+    }
+
     #[test]
     fn retained_unresolvable_authority_is_not_a_writable_crs_name() {
         let mut layer = Layer::new("points");

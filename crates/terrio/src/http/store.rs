@@ -89,6 +89,7 @@ fn list_pages_api(api: Api, recursive: bool, max: Option<u32>, allow_partial: bo
                 let mut client = Client::new(&remote, HttpOptions::from_env());
                 client.missing_ok = true;
                 client.refused_ok = true;
+                client.use_learned_region();
                 client.query = format!("?{}", api.query_limited(token.as_deref(), recursive, max));
                 client.url = format!("{}{}", client.url, client.query);
                 let fetched = client.fetch_range_limited(None, Some(super::MAX_LISTING_PAGE_BYTES as usize))?;
@@ -201,6 +202,7 @@ pub(crate) fn list_html(url: &str) -> Result<Option<Vec<ObjectEntry>>> {
 pub(crate) fn stat(remote: &Remote) -> Result<Option<ObjectStat>> {
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.missing_ok = true;
+    client.use_learned_region();
     let response = client.send_range(Some("bytes=0-0".to_string()))?;
     let status = response.status().as_u16();
     let header = |n: &str| response.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -414,7 +416,25 @@ fn write_request(
     write_request_with(method, remote, query, headers, payload, accept, auth)
 }
 
-/// [`write_request`] with the S3 credentials and region given.
+/// Drops cached entries for the original remote and any followed write-redirect destinations when
+/// a write request exits, regardless of outcome.
+struct ForgetOnDrop<'a> {
+    remote: &'a Remote,
+    destinations: Vec<String>,
+}
+
+impl Drop for ForgetOnDrop<'_> {
+    fn drop(&mut self) {
+        super::forget_object(self.remote);
+        for url in self.destinations.drain(..) {
+            super::forget_object(&Remote::Url(url));
+        }
+    }
+}
+
+/// [`write_request`] with the S3 credentials and region given. Whatever its outcome, what the
+/// process-wide cache held of the object and any followed redirect destinations is dropped
+/// ([`super::forget_object`]).
 fn write_request_with(
     method: &str,
     remote: &Remote,
@@ -424,6 +444,7 @@ fn write_request_with(
     accept: Accept,
     (creds, mut region): (Option<Credentials>, Option<String>),
 ) -> Result<Reply> {
+    let mut forget = ForgetOnDrop { remote, destinations: Vec::new() };
     let options = HttpOptions::from_env();
     let agent = agent(&options);
     let (raw_url, azure_bearer) = match remote {
@@ -551,6 +572,13 @@ fn write_request_with(
                 Err(e) => eprintln!("terrio: {method} {} -> {e}", redact(&url)),
             }
         }
+        // A request that failed once it may have been sent is counted, as the reads count theirs,
+        // with no bytes sent: how much of its body left is not known.
+        if let Err(e) = &result
+            && super::may_have_been_sent(e)
+        {
+            super::record_request(&counted, &name, 0, 0);
+        }
         let response = match result {
             Ok(r) => r,
             Err(e) if attempt < options.max_retry && transient(&e) => {
@@ -587,6 +615,7 @@ fn write_request_with(
             if origin.is_none() || origin != crate::vfs::url_origin(&next) {
                 return Err(Error::Http(format!("{}: refusing a cross-origin write redirect", redact(&url))));
             }
+            forget.destinations.push(next.clone());
             url = next;
             continue;
         }
@@ -754,7 +783,11 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
     md5.update(&body);
     let headers = [("content-md5".to_string(), base64(&md5.finish())), ("content-type".to_string(), "application/xml".to_string())];
     let bucket_url = Remote::S3(S3Object { bucket: bucket.to_string(), key: String::new() });
-    let reply = write_request("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented)?;
+    let reply = write_request("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented);
+    for (key, _) in keys {
+        super::forget_object(&Remote::S3(S3Object { bucket: bucket.to_string(), key: key.to_string() }));
+    }
+    let reply = reply?;
     let text = String::from_utf8_lossy(&reply.body);
     let code = crate::vsi::listing::xml_elements(&text, "Code").first().map(|c| c.trim().to_string()).unwrap_or_default();
     let unimplemented = match reply.status {
@@ -1346,6 +1379,95 @@ mod tests {
         let name = format!("/vsis3/{bucket}/{key}");
         let by_file = crate::http::fetch_stats_by_file().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s);
         assert_eq!(by_file, expected, "per file");
+    }
+
+    #[test]
+    fn an_upload_whose_connection_closes_unanswered_is_counted() {
+        // The server reads the PUT and its body, then closes: the request counts, with nothing
+        // sent or received, as how much of a failed request's body left is not known.
+        let _serial = crate::http::stats_test_guard();
+        let (base, served) = crate::http::tests::serve_raw(b"");
+        let url = format!("{base}/w/a.bin");
+        crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+            assert!(write_request("PUT", &Remote::Url(url.clone()), "", &[], Payload::Bytes(vec![7; 32]), Accept::Success).is_err());
+        });
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        let name = format!("/vsicurl/{url}");
+        let stats =
+            crate::http::fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes, s.sent_bytes));
+        assert_eq!(stats, Some((1, 0, 0)));
+    }
+
+    #[test]
+    fn writes_drop_what_the_cache_holds_of_the_object() {
+        let _serial = crate::http::cache_test_guard();
+        let (base, seen) = crate::http::test_routes(vec![("/w/zarr.json".into(), 200, Vec::new(), b"{}".to_vec())]);
+        let document = Remote::Url(format!("{base}/w/zarr.json"));
+        let missing = Remote::Url(format!("{base}/w/.zmetadata"));
+        let read = || {
+            let fetcher = crate::http::ObjectFetcher::new();
+            (fetcher.get_document(&document).unwrap(), fetcher.get_document(&missing).unwrap())
+        };
+        read();
+        read();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // Written with another query string (a signed URL), and written where nothing was: both
+        // documents are requested again, as GDAL forgets what it kept of a file it writes.
+        let signed = Remote::Url(format!("{base}/w/zarr.json?sig=1"));
+        write_request("PUT", &signed, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success).unwrap();
+        let _ = write_request("PUT", &missing, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success);
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        assert_eq!(read(), (Some(b"{}".to_vec()), None));
+        assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn writes_drop_followed_redirect_destinations_even_on_failure() {
+        let _serial = crate::http::cache_test_guard();
+        let (base, seen) = crate::http::test_routes(vec![
+            ("/container/zarr.json".into(), 200, Vec::new(), b"{}".to_vec()),
+            ("/container/alias".into(), 307, vec![("Location".into(), "/container/zarr.json".into())], Vec::new()),
+            ("/container/fail.json".into(), 200, Vec::new(), b"{}".to_vec()),
+            ("/container/fail-alias".into(), 307, vec![("Location".into(), "/container/fail.json".into())], Vec::new()),
+        ]);
+        let target = Remote::Url(format!("{base}/container/zarr.json"));
+        let alias = Remote::Url(format!("{base}/container/alias"));
+        let fetcher = crate::http::ObjectFetcher::new();
+        // Warm cache for the redirect target.
+        assert_eq!(fetcher.get_document(&target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(fetcher.get_document(&target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // PUT to the alias redirects 307 -> /container/zarr.json (200); target must be forgotten.
+        write_request("PUT", &alias, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert_eq!(fetcher.get_document(&target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(seen.lock().unwrap().len(), 4);
+
+        // Now verify a write that fails after following a 307 redirect still invalidates the target.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fail_base = format!("http://{}", listener.local_addr().unwrap());
+        let fail_target = Remote::Url(format!("{fail_base}/container/fail.json"));
+        let fail_alias = Remote::Url(format!("{fail_base}/container/fail-alias"));
+        let server = std::thread::spawn(move || {
+            // 1. Initial GET /container/fail.json -> 200 (cached)
+            let mut s1 = listener.accept().unwrap().0;
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut s1, &mut buf);
+            std::io::Write::write_all(&mut s1, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            // 2. PUT /container/fail-alias -> 307 /container/fail.json
+            let _ = reply(listener.accept().unwrap().0, 307, "/container/fail.json");
+            // 3. PUT /container/fail.json -> 409 Conflict (fails after following redirect)
+            let _ = reply(listener.accept().unwrap().0, 409, "");
+            // 4. Subsequent GET /container/fail.json must hit the server again (not served from cache)
+            let mut s4 = listener.accept().unwrap().0;
+            let _ = std::io::Read::read(&mut s4, &mut buf);
+            std::io::Write::write_all(&mut s4, b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"v\":2}").unwrap();
+        });
+        assert_eq!(fetcher.get_document(&fail_target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(fetcher.get_document(&fail_target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert!(write_request("PUT", &fail_alias, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success).is_err());
+        assert_eq!(fetcher.get_document(&fail_target).unwrap().as_deref(), Some(&b"{\"v\":2}"[..]));
+        server.join().unwrap();
     }
 
     #[test]

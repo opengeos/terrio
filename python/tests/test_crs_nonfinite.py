@@ -5,6 +5,7 @@ import math
 import pytest
 
 import terrio
+from terrio.rio.errors import TransformError
 from terrio.rio.warp import transform
 
 POLAR = [
@@ -26,7 +27,7 @@ POLAR = [
     ],
 )
 def test_nonfinite_inverse_remains_a_failure(crs, x, y):
-    """Native failures raise and the rasterio-compatible wrapper returns infinity.
+    """Native strict mode and rio raise; permissive native mode returns infinity.
 
     Args:
         crs: Polar projection definition.
@@ -35,8 +36,10 @@ def test_nonfinite_inverse_remains_a_failure(crs, x, y):
     """
     with pytest.raises(ValueError):
         terrio.transform_points([x], [y], crs, "EPSG:4326")
-    lons, lats = transform(crs, "EPSG:4326", [x], [y])
-    assert lons == [math.inf] and lats == [math.inf]
+    lons, lats = terrio.transform_points([x], [y], crs, "EPSG:4326", errcheck=False)
+    assert lons.tolist() == [math.inf] and lats.tolist() == [math.inf]
+    with pytest.raises(TransformError, match="Point outside of projection domain"):
+        transform(crs, "EPSG:4326", [x], [y])
 
 
 @pytest.mark.parametrize("crs,pole", [("EPSG:3413", -90), ("EPSG:3031", 90)])
@@ -47,10 +50,14 @@ def test_failed_forward_transform_stays_failed_after_inverse(crs, pole):
         crs: Destination polar stereographic CRS.
         pole: Pole opposite the projection's center.
     """
-    xs, ys = transform("EPSG:4326", crs, [10], [pole])
-    assert xs == [math.inf] and ys == [math.inf]
-    lons, lats = transform(crs, "EPSG:4326", xs, ys)
-    assert lons == [math.inf] and lats == [math.inf]
+    xs, ys = terrio.transform_points([10], [pole], "EPSG:4326", crs, errcheck=False)
+    assert xs.tolist() == [math.inf] and ys.tolist() == [math.inf]
+    lons, lats = terrio.transform_points(xs, ys, crs, "EPSG:4326", errcheck=False)
+    assert lons.tolist() == [math.inf] and lats.tolist() == [math.inf]
+    with pytest.raises(TransformError, match="Point outside of projection domain"):
+        transform("EPSG:4326", crs, [10], [pole])
+    with pytest.raises(TransformError, match="Point outside of projection domain"):
+        transform(crs, "EPSG:4326", xs, ys)
 
 
 def test_finite_kilometre_coordinates_keep_their_direction_after_normalization():

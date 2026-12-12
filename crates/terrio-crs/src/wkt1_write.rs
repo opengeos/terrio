@@ -24,25 +24,27 @@ const DESCRIBED: &[&str] = &[
     "to_meter", "axis", "no_defs", "wktext", "type", "nadgrids",
 ];
 
-/// `(PROJ name, EPSG name, EPSG code, inverse flattening)` of the ellipsoids GDAL names. The
-/// inverse flattening is the defining one, as PROJ writes it; `None` for an ellipsoid defined by
-/// its semi-minor axis, whose inverse flattening PROJ computes.
-const ELLIPSOIDS: &[(&str, &str, u32, Option<f64>)] = &[
-    ("WGS84", "WGS 84", 7030, Some(298.257223563)),
-    ("GRS80", "GRS 1980", 7019, Some(298.257222101)),
-    ("WGS72", "WGS 72", 7043, Some(298.26)),
-    ("bessel", "Bessel 1841", 7004, Some(299.1528128)),
-    ("intl", "International 1924", 7022, Some(297.0)),
-    ("clrk66", "Clarke 1866", 7008, None),
-    ("clrk80", "Clarke 1880 (RGS)", 7012, Some(293.4663)),
-    ("clrk80ign", "Clarke 1880 (IGN)", 7011, Some(293.4660212936269)),
-    ("airy", "Airy 1830", 7001, Some(299.3249646)),
-    ("mod_airy", "Airy Modified 1849", 7002, None),
-    ("krass", "Krassowsky 1940", 7024, Some(298.3)),
-    ("aust_SA", "Australian National Spheroid", 7003, Some(298.25)),
-    ("helmert", "Helmert 1906", 7020, Some(298.3)),
-    ("GRS67", "GRS 1967", 7036, Some(298.247167427)),
-    ("evrst30", "Everest 1830 (1937 Adjustment)", 7015, Some(300.8017)),
+/// `(PROJ name, PROJ WKT name, EPSG code, inverse flattening)` of the ellipsoids GDAL names. The
+/// WKT name matches PROJ 9.8.1 (`src/ellps.cpp`), so GDAL reads `Unknown based on <name> ellipsoid`
+/// datums equal to the PROJ string. The inverse flattening is the defining one, as PROJ writes it;
+/// `None` for an ellipsoid defined by its semi-minor axis, whose inverse flattening PROJ computes.
+const ELLIPSOIDS: &[(&str, &str, Option<u32>, Option<f64>)] = &[
+    ("WGS84", "WGS 84", Some(7030), Some(298.257223563)),
+    ("GRS80", "GRS 1980", Some(7019), Some(298.257222101)),
+    ("WGS72", "WGS 72", Some(7043), Some(298.26)),
+    ("bessel", "Bessel 1841", Some(7004), Some(299.1528128)),
+    ("intl", "International 1924 (Hayford 1909, 1910)", Some(7022), Some(297.0)),
+    ("clrk66", "Clarke 1866", Some(7008), None),
+    ("clrk80", "Clarke 1880 mod.", Some(7012), Some(293.4663)),
+    ("clrk80ign", "Clarke 1880 (IGN).", Some(7011), Some(293.4660212936269)),
+    ("airy", "Airy 1830", Some(7001), Some(299.3249646)),
+    ("mod_airy", "Modified Airy", Some(7002), None),
+    ("krass", "Krassovsky, 1942", Some(7024), Some(298.3)),
+    ("aust_SA", "Australian Natl & S. Amer. 1969", Some(7003), Some(298.25)),
+    ("helmert", "Helmert 1906", Some(7020), Some(298.3)),
+    ("GRS67", "GRS 67(IUGG 1967)", Some(7036), Some(298.247167427)),
+    ("evrst30", "Everest 1830", Some(7015), Some(300.8017)),
+    ("sphere", "Normal Sphere (r=6370997)", None, None),
 ];
 
 /// The axes of an east-north projected CS.
@@ -436,6 +438,10 @@ pub fn describe(s: &str) -> Option<Described> {
     let ell = own.ell;
     let named = p.str("ellps").or_else(|| p.str("datum").and_then(super::def::datum_ellps));
     let ellipsoid = named.and_then(|n| ELLIPSOIDS.iter().find(|e| e.0 == n)).filter(|e| Ell::named(e.0).is_some_and(|n| n == ell));
+    // As PROJ 9.8.1 / GDAL 3.12.1 write them: WGS 84 (7030) and GRS 1980 (7019), or an ellipsoid
+    // from a named `+datum=`, carry an EPSG ellipsoid code; other `+ellps=` names are written as
+    // user-defined with the ellipsoid named in `GeogCitationGeoKey`.
+    let ellipsoid_code = ellipsoid.and_then(|e| e.2).filter(|c| matches!(*c, 7019 | 7030) || p.str("datum").is_some());
     // The units GDAL reads in GeoKeys, by size.
     let to_meter = own.to_meter();
     const UNITS: [(f64, u32); 4] = [(1.0, 9001), (0.3048, 9002), (1200.0 / 3937.0, 9003), (1000.0, 9036)];
@@ -446,7 +452,7 @@ pub fn describe(s: &str) -> Option<Described> {
         to_meter: own.to_meter(),
         unit_code,
         geog: epsg_geographic(&p).and(p.str("datum")).and_then(datum_geog),
-        ellipsoid: ellipsoid.map(|e| e.2),
+        ellipsoid: ellipsoid_code,
         a: ell.a,
         rf: num(inverse_flattening(&p, &ell, ellipsoid.and_then(|e| e.3))).parse().unwrap_or(0.0),
         pm: p
@@ -604,10 +610,13 @@ fn geogcs(p: &Params, own: &Def) -> (String, bool) {
     let known = named.and_then(|n| ELLIPSOIDS.iter().find(|e| e.0 == n)).filter(|e| Ell::named(e.0).is_some_and(|n| n == ell));
     let rf = inverse_flattening(p, &ell, known.and_then(|e| e.3));
     let (spheroid, datum) = match known {
-        Some((_, name, code, _)) => (
-            format!("SPHEROID[\"{name}\",{},{},AUTHORITY[\"EPSG\",\"{code}\"]]", num(ell.a), num(rf)),
-            format!("Unknown based on {name} ellipsoid"),
-        ),
+        Some((_, name, code, _)) => {
+            let auth = code
+                .filter(|c| matches!(*c, 7019 | 7030) || p.str("datum").is_some())
+                .map(|c| format!(",AUTHORITY[\"EPSG\",\"{c}\"]"))
+                .unwrap_or_default();
+            (format!("SPHEROID[\"{name}\",{},{}{auth}]", num(ell.a), num(rf)), format!("Unknown based on {name} ellipsoid"))
+        }
         None => (format!("SPHEROID[\"unknown\",{},{}]", num(ell.a), num(rf)), "unknown".to_string()),
     };
     let (datum, shift) = match &towgs84 {

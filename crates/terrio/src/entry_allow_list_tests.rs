@@ -704,6 +704,23 @@ fn parquet_metadata_reads_footers_only_with_parquet_allowed() {
     assert_eq!(under(Some("GeoJSON,Parquet"), create), Ok(()));
 }
 
+/// INTERLIS files are imported, from disk and from bytes, only with INTERLIS allowed.
+#[cfg(all(feature = "sqlite", not(target_family = "wasm")))]
+#[test]
+fn interlis_files_are_imported_only_with_interlis_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let (xtf, gpkg) = (path("x.xtf"), path("x.gpkg"));
+    let text = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b1"><M.T.A TID="a1"/></M.T></DATASECTION></TRANSFER>"#;
+    std::fs::write(&xtf, text).unwrap();
+    let file = || outcome(crate::import_interlis_gpkg(&xtf, &gpkg, None));
+    let bytes = || outcome(crate::import_interlis_gpkg_bytes(text.as_bytes(), None));
+    for import in [&file as Opener, &bytes] {
+        assert!(under(Some("GeoJSON"), import).unwrap_err().contains("not allowed"));
+        assert_eq!(under(Some("INTERLIS,GPKG"), import), Ok(()));
+    }
+}
+
 /// GeoPackages are repacked, on disk and as bytes, only with GPKG allowed.
 #[cfg(feature = "sqlite")]
 #[test]

@@ -12,7 +12,7 @@ js/crs/LICENSE-THIRD-PARTY.md`, from `about.toml`.
 ## Overview
 
 - Apache License 2.0 (47)
-- MIT License (15)
+- MIT License (16)
 - BSD Zero Clause License (1)
 - Unicode License v3 (1)
 
@@ -467,7 +467,7 @@ Used by:
 
 Used by:
 
-- [zune-core 0.5.3](https://github.com/etemesi254/zune-image)
+- [zune-core 0.5.4](https://github.com/etemesi254/zune-image)
 - [zune-jpeg 0.5.15](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg)
 
 ```text
@@ -1614,10 +1614,10 @@ Used by:
 
 - [fearless_simd 1.2.0](https://github.com/linebender/fearless_simd)
 - [half 2.7.1](https://github.com/VoidStarKat/half-rs)
-- [image-webp 0.2.4](https://github.com/image-rs/image-webp)
+- [image-webp 0.2.5](https://github.com/image-rs/image-webp)
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
 - [miniz_oxide 0.9.1](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
-- [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
+- [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [serde 1.0.229](https://github.com/serde-rs/serde)
@@ -1828,10 +1828,10 @@ SOFTWARE.
 
 Used by:
 
-- [zrip-core 0.14.6](https://github.com/paddor/zrip)
-- [zrip-decode 0.8.24](https://github.com/paddor/zrip)
-- [zrip-encode 0.10.9](https://github.com/paddor/zrip)
-- [zrip 0.8.32](https://github.com/paddor/zrip)
+- [zrip-core 0.14.7](https://github.com/paddor/zrip)
+- [zrip-decode 0.8.25](https://github.com/paddor/zrip)
+- [zrip-encode 0.10.11](https://github.com/paddor/zrip)
+- [zrip 0.8.35](https://github.com/paddor/zrip)
 
 ```text
 MIT License
@@ -1901,6 +1901,7 @@ licenses of the Rust crates terrio is built with.
 Used by:
 
 - terrio-crs-js (terrio's own crate)
+- terrio-crs-js-bindings (terrio's own crate)
 - [libm 0.2.16](https://github.com/rust-lang/compiler-builtins)
 
 ```text
