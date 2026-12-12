@@ -659,11 +659,12 @@ impl ParquetStream {
         Ok(true)
     }
 
-    /// Reads no geometry from now on: the features have none, and the geometry column (and the
-    /// covering column) is neither fetched nor decoded, only the fields' columns. With no field
+    /// Reads no geometry from now on: the features have none. Without a bounding-box filter the
+    /// geometry column (and the covering column) is neither fetched nor decoded, only the fields'
+    /// columns; with one, the geometry is read to test the rows and then dropped. With no field
     /// to read, the smallest other column is read to count the rows (the geometry only in a file
     /// that has no other). `false`, changing nothing, when batches decoded with other columns are
-    /// held. With a bounding-box filter the geometry is read to test the rows, and dropped.
+    /// held.
     pub(crate) fn skip_geometry(&mut self) -> Result<bool> {
         if self.geom_index.is_none() {
             return Ok(true);
