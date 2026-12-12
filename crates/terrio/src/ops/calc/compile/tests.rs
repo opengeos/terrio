@@ -610,6 +610,18 @@ fn nans_pass_through_with_their_bits() {
     }
 }
 
+/// Inputs of a type that is not loaded from a slice (`float16`, `bool`) are left to the
+/// interpreter.
+#[test]
+fn inputs_of_types_without_slices_are_interpreted() {
+    use super::super::expr::Expr;
+    let e = Expr::parse("A + 1").unwrap();
+    for (dt, compiled) in [(super::DType::F16, false), (super::DType::Bool, false), (super::DType::F32, true)] {
+        let inputs = [super::Input { name: "A".into(), dt, nodata: Some(0.0) }];
+        assert_eq!(super::compile(&e, &inputs, Some(&super::Val::Float(-1.0))).is_some(), compiled, "{dt:?}");
+    }
+}
+
 /// Common subexpressions are computed once.
 #[test]
 fn common_subexpressions_are_shared() {
@@ -689,7 +701,8 @@ fn large_expressions_are_left_to_the_interpreter() {
         super::compile(&e, &[super::Input { name: "A".into(), dt: super::DType::U8, nodata: None }], None).is_some()
     };
     assert!(compiled(super::MAX_NODES - 1) && !compiled(super::MAX_NODES));
-    // 120 nested additions (241 nodes) compile; the 2016 additions of the 64-deep expression do not.
+    // 120 nested additions (241 nodes) compile; the 2016 additions of the 64-deep expression do
+    // not.
     let nested = |outer: usize| (64 - outer..64).rev().fold("A".to_string(), |s, d| format!("({s}{})", "+A".repeat(63 - d)));
     let run = move || {
         let mut rng = Rng(17);

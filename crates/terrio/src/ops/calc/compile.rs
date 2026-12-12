@@ -25,14 +25,14 @@
 //! arithmetic wraps, integer division and modulo by zero give 0, floating-point operations are
 //! never fused (Rust does not contract `a * b + c`).
 //!
-//! It declines (and [`calc`](super::calc) runs the interpreter) when the interpreter would fail
-//! or would depend on the data: an expression that is an error (an unknown name or function, a
-//! Python integer out of range, a boolean `-`...), an integer power with a signed array exponent
-//! (negative exponents are an error), `round` with negative decimals of integers (which can
-//! overflow), a Python integer outside `int64` converted to `int64` (which the interpreter keeps
-//! out of range). It does not compile the unary operators on a constant, which never reach it
-//! (constants are folded). It also declines expressions of more than [`MAX_NODES`] nodes, and programs of more than
-//! [`MAX_INSTRUCTIONS`] instructions (masks of many inputs with nodata included).
+//! It declines (and [`calc`](super::calc) runs the interpreter) when the interpreter would fail or
+//! would depend on the data: an expression that is an error (an unknown name or function, a Python
+//! integer out of range, a boolean `-`...), an integer power with a signed array exponent (negative
+//! exponents are an error), `round` with negative decimals of integers (which can overflow), a
+//! Python integer outside `int64` converted to `int64` (which the interpreter keeps out of range).
+//! It does not compile the unary operators on a constant, which never reach it (constants are
+//! folded). It also declines expressions of more than [`MAX_NODES`] nodes, and programs of more
+//! than [`MAX_INSTRUCTIONS`] instructions (masks of many inputs with nodata included).
 
 use super::eval::{self, Arr, DType, Data, Evaluator, Fbin, Fl, Val};
 use super::expr::{BinOp, CmpOp, Expr, UnaryOp};
@@ -43,8 +43,8 @@ use std::collections::HashMap;
 pub(crate) const BLOCK: usize = 4096;
 
 /// The most nodes of an expression that is compiled. It bounds the recursion of the compiler, which
-/// runs on the caller's stack, and the registers of a program (a block of values per instruction and
-/// thread).
+/// runs on the caller's stack, and the registers of a program (a block of values per instruction
+/// and thread).
 const MAX_NODES: usize = 256;
 
 /// The most instructions of a compiled program, nodata masks included: each instruction has a
@@ -621,9 +621,9 @@ impl Builder<'_> {
     }
 
     /// Whether the sign of a NaN in `v` is the stored one: `v` is an input as loaded, a constant,
-    /// or not floating-point (no NaN). Rust does not specify the sign of a NaN that arithmetic makes, and the engines
-    /// may make it in different precisions: `signbit` and `copysign`, which turn that sign into a
-    /// finite value, are left to the interpreter over other values.
+    /// or not floating-point (no NaN). Rust does not specify the sign of a NaN that arithmetic
+    /// makes, and the engines may make it in different precisions: `signbit` and `copysign`, which
+    /// turn that sign into a finite value, are left to the interpreter over other values.
     fn nan_sign_is_stored(&self, v: &V) -> bool {
         match v {
             V::R(dt, r) => !dt.is_float() || matches!(self.nodes[*r].instr, Instr::Load(_)),
@@ -686,8 +686,8 @@ impl Builder<'_> {
                 let a = self.strong(&vals[0])?;
                 let dt = a.dt()?.float_of();
                 let (_, r) = Self::reg_of(&self.to(&a, dt, false)?)?;
-                // A name the interpreter's functions lack (were the lists to drift) is declined here
-                // rather than failing when the program runs.
+                // A name the interpreter's functions lack (were the lists to drift) is declined
+                // here rather than failing when the program runs.
                 let known = |name: &str| {
                     <f32 as Fl>::map_unary(name, &[0f32], |x| x, |r| r, &mut Vec::new()).is_some()
                         && <f64 as Fl>::map_unary(name, &[0f64], |x| x, |r| r, &mut Vec::new()).is_some()
@@ -923,6 +923,11 @@ const FUNCTIONS: &[&str] = &[
 /// evaluate it (see the module's documentation).
 pub(crate) fn compile(expr: &Expr, inputs: &[Input], out_nodata: Option<&Val>) -> Option<Program> {
     if expr.has_more_nodes_than(MAX_NODES) {
+        return None;
+    }
+    // Inputs are loaded from the slices of [`Slice`]: an input of another type (`float16` or
+    // `bool`, which `calc` does not read) is left to the interpreter.
+    if inputs.iter().any(|i| matches!(i.dt, DType::F16 | DType::Bool)) {
         return None;
     }
     let mut b = Builder { nodes: Vec::new(), cse: HashMap::new(), inputs };

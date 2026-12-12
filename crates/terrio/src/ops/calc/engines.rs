@@ -5,8 +5,8 @@
 //! times both engines.
 //!
 //! The files live outside the repository: set `TERRIO_TEST_DATA` to their directory (see
-//! `scripts/fetch_test_data.sh`). Without it, [`compiled_calc_matches_the_interpreter_on_real_data`]
-//! passes without checking anything.
+//! `scripts/fetch_test_data.sh`). Without it,
+//! [`compiled_calc_matches_the_interpreter_on_real_data`] passes without checking anything.
 //!
 //! The timing harness is ignored by default. Run it with
 //! `cargo test -p terrio --release --lib ops::calc::engines::timings -- --ignored --nocapture`,
@@ -23,11 +23,11 @@
 //!   files (Sentinel-2 bands);
 //! - `TERRIO_CALC_DEM=PATH`: thresholds and conditionals over a DEM.
 //!
-//! The synthetic inputs are a smooth Float32 DEM with a nodata block, the same DEM with noise,
-//! and two UInt16 bands with nodata 0. Each line prints the case, the medians of both engines,
-//! the speedup and `matches`: the same type, nodata value and pixels, the bits of every pixel
-//! equal except that any NaN equals any other (the harness stops on any difference). Every case is checked to
-//! run the compiled engine, so `compiled` is the compiled engine's time.
+//! The synthetic inputs are a smooth Float32 DEM with a nodata block, the same DEM with noise, and
+//! two UInt16 bands with nodata 0. Each line prints the case, the medians of both engines, the
+//! speedup and `matches`: the same type, nodata value and pixels, the bits of every pixel equal
+//! except that any NaN equals any other (the harness stops on any difference). Every case is
+//! checked to run the compiled engine, so `compiled` is the compiled engine's time.
 
 use super::compile::tests::check;
 use super::{CalcInput, CalcOptions};
