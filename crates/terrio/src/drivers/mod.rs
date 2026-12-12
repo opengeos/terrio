@@ -388,8 +388,8 @@ pub(crate) fn write_netcdf_groups(rasters: &[(&str, &RasterDataset)], path: &str
 /// `options` (`FORMAT`, `COMPRESS`, `ZLEVEL`, `CHUNKING`).
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn netcdf_groups_to_bytes(rasters: &[(&str, &RasterDataset)], options: &crate::RasterWriteOptions) -> Result<Vec<u8>> {
-    // The first of an option given twice, as in `write`.
-    let co = |key: &str| options.creation_options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    // The last of an option given twice, as in `CreationOptions::get`.
+    let co = |key: &str| options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
     let o = netcdf_write::Options {
         format: co("FORMAT"),
         compress: co("COMPRESS").or(options.compression.as_deref()),
@@ -498,9 +498,7 @@ pub(crate) fn write(
         }
         #[cfg(feature = "grib")]
         RasterDriver::GRIB => {
-            co.allow(&[
-                "APPEND_SUBDATASET",
-                "WRITE_SUBGRIDS",
+            const GRIB_BAND_OPTIONS: &[&str] = &[
                 "DATA_ENCODING",
                 "NBITS",
                 "DECIMAL_SCALE_FACTOR",
@@ -509,7 +507,6 @@ pub(crate) fn write(
                 "IDS_CENTER",
                 "IDS_SUBCENTER",
                 "IDS_MASTER_TABLE",
-                "IDS_LOCAL_TABLE",
                 "IDS_SIGNF_REF_TIME",
                 "IDS_REF_TIME",
                 "IDS_PROD_STATUS",
@@ -519,9 +516,11 @@ pub(crate) fn write(
                 "PDS_PDTN",
                 "PDS_TEMPLATE_NUMBERS",
                 "PDS_TEMPLATE_ASSEMBLED_VALUES",
-            ]);
-            // Per-band overrides (`BAND_<n>_<KEY>`) parsed dynamically by `grib::write`.
-            co.allow_prefix("BAND_");
+            ];
+            co.allow(&["APPEND_SUBDATASET", "WRITE_SUBGRIDS"]);
+            co.allow(GRIB_BAND_OPTIONS);
+            // Per-band overrides (`BAND_<n>_<KEY>`) parsed by `grib::write::Options::band`.
+            co.allow_band_options(GRIB_BAND_OPTIONS);
             co.warn_unknown(driver.name());
             grib::write::write(r, nodata, p, options)
         }

@@ -3,8 +3,8 @@
 
 //! Consumed-key creation-option parser for raster and vector drivers.
 //!
-//! Tracks which keys a driver inspects or explicitly allows, then emits GDAL-style
-//! warnings for any unrecognized options instead of silently ignoring them.
+//! Tracks which keys a native writer inspects or explicitly allows, then emits
+//! GDAL 3.13-style warnings for any unrecognized options instead of silently ignoring them.
 
 /// Case-insensitive view over `(KEY, VALUE)` creation options that records which keys
 /// were consumed by the driver.
@@ -42,11 +42,17 @@ impl<'a> CreationOptions<'a> {
         }
     }
 
-    /// Marks all keys starting with `prefix` (case-insensitive) as consumed.
-    pub(crate) fn allow_prefix(&mut self, prefix: &str) {
-        let plen = prefix.len();
+    /// Marks `BAND_<n>_<SUFFIX>` keys (case-insensitive, 1-based positive integer `<n>`)
+    /// as consumed only when `<SUFFIX>` is in `suffixes`.
+    pub(crate) fn allow_band_options(&mut self, suffixes: &[&str]) {
         for (i, (k, _)) in self.pairs.iter().enumerate() {
-            if k.len() >= plen && k.is_char_boundary(plen) && k[..plen].eq_ignore_ascii_case(prefix) {
+            if let Some(rest) = strip_ascii_prefix(k, "BAND_")
+                && let Some((band_num, suffix)) = rest.split_once('_')
+                && !band_num.is_empty()
+                && band_num.bytes().all(|b| b.is_ascii_digit())
+                && band_num.parse::<usize>().is_ok_and(|n| n >= 1)
+                && suffixes.iter().any(|allowed| suffix.eq_ignore_ascii_case(allowed))
+            {
                 self.consumed[i] = true;
             }
         }
@@ -63,12 +69,17 @@ impl<'a> CreationOptions<'a> {
         out
     }
 
-    /// Emits a GDAL-style warning for each unconsumed creation option.
+    /// Emits a GDAL 3.13-style warning for each creation option ignored by the native writer.
     pub(crate) fn warn_unknown(&self, driver_name: &str) {
         for key in self.unconsumed_keys() {
-            crate::warnings::warn(format!("driver {driver_name} does not support creation option {key}"));
+            crate::warnings::warn(format!("native {driver_name} writer ignores unsupported creation option {key}"));
         }
     }
+}
+
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let plen = prefix.len();
+    if s.len() >= plen && s.is_char_boundary(plen) && s[..plen].eq_ignore_ascii_case(prefix) { Some(&s[plen..]) } else { None }
 }
 
 #[cfg(test)]
@@ -94,11 +105,19 @@ mod tests {
     }
 
     #[test]
-    fn allow_prefix_handles_multibyte_keys_safely() {
-        let pairs = vec![("GRIB_UNIT".into(), "K".into()), ("é".into(), "1".into())];
+    fn allow_band_options_validates_suffixes_and_multibyte_boundaries() {
+        let pairs = vec![
+            ("BAND_1_NBITS".into(), "8".into()),
+            ("band_2_data_encoding".into(), "SIMPLE_PACKING".into()),
+            ("BAND_1_BOGUS".into(), "YES".into()),
+            ("BAND_0_NBITS".into(), "8".into()),
+            ("BAND_abc_NBITS".into(), "8".into()),
+            // 6 bytes; byte offset 5 ("BAND_".len()) lands inside the 2-byte UTF-8 'é'.
+            ("BANDé".into(), "1".into()),
+        ];
         let mut opts = CreationOptions::new(&pairs);
-        opts.allow_prefix("GRIB_");
-        assert_eq!(opts.unconsumed_keys(), vec!["é"]);
+        opts.allow_band_options(&["NBITS", "DATA_ENCODING"]);
+        assert_eq!(opts.unconsumed_keys(), vec!["BAND_1_BOGUS", "BAND_0_NBITS", "BAND_abc_NBITS", "BANDé"]);
     }
 
     #[test]
@@ -134,7 +153,9 @@ mod tests {
             crate::write_raster(src, path.to_str().unwrap(), &write_opts).unwrap();
             let warned = crate::warnings::take();
             assert!(
-                warned.iter().any(|w| w.contains(&format!("driver {expected_name} does not support creation option UNSUPPORTED_FOO"))),
+                warned
+                    .iter()
+                    .any(|w| w.contains(&format!("native {expected_name} writer ignores unsupported creation option UNSUPPORTED_FOO"))),
                 "{expected_name}: expected unknown creation option warning, got {warned:?}"
             );
         }
@@ -183,7 +204,7 @@ mod tests {
             crate::write_raster(src, dir.path().join(filename).to_str().unwrap(), &write_opts).unwrap();
             let warned = crate::warnings::take();
             assert!(
-                !warned.iter().any(|w| w.contains("does not support creation option")),
+                !warned.iter().any(|w| w.contains("ignores unsupported creation option")),
                 "{filename}: unexpected unknown-option warning: {warned:?}"
             );
         }
@@ -199,6 +220,9 @@ mod tests {
         )
         .unwrap();
         let warned = crate::warnings::take();
-        assert!(!warned.iter().any(|w| w.contains("does not support creation option")), "ops::create emitted spurious warning: {warned:?}");
+        assert!(
+            !warned.iter().any(|w| w.contains("ignores unsupported creation option")),
+            "ops::create emitted spurious warning: {warned:?}"
+        );
     }
 }

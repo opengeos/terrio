@@ -235,6 +235,35 @@ impl RasterProfile {
         Self { band_nodata, band_metadata, gcps: self.gcps.clone(), complex: false, metadata_domains, color_table }
     }
 
+    /// Derives metadata for a 1-based real/imaginary band subset of a complex dataset.
+    ///
+    /// Preserves `complex = true` only when `out_type` is a valid complex component type
+    /// (`I16`, `I32`, `F32`, or `F64`) and `bands` consists exclusively of contiguous
+    /// `(2k - 1, 2k)` real/imaginary pairs; maps each complex pair (or individual selected
+    /// component when split) back to its source complex band's metadata, and retains only
+    /// matching per-band `IMAGE_STRUCTURE/NBITS` entries.
+    pub(crate) fn derive_for_complex_subset(&self, bands: &[usize], out_type: crate::raster::DataType) -> Self {
+        let complex = matches!(
+            out_type,
+            crate::raster::DataType::I16 | crate::raster::DataType::I32 | crate::raster::DataType::F32 | crate::raster::DataType::F64
+        ) && bands.len().is_multiple_of(2)
+            && bands.as_chunks::<2>().0.iter().all(|pair| pair[0] % 2 == 1 && pair[1] == pair[0] + 1);
+        let band_metadata = if complex {
+            bands.as_chunks::<2>().0.iter().map(|pair| self.band_metadata.get((pair[0] - 1) / 2).cloned().unwrap_or_default()).collect()
+        } else {
+            bands.iter().map(|&b| self.band_metadata.get((b - 1) / 2).cloned().unwrap_or_default()).collect()
+        };
+        let metadata_domains = selected_nbits(&self.metadata_domains, bands);
+        Self {
+            band_nodata: self.band_nodata.clone(),
+            band_metadata,
+            gcps: self.gcps.clone(),
+            complex,
+            metadata_domains,
+            color_table: self.color_table.clone(),
+        }
+    }
+
     /// Strips stale `STATISTICS_*` items from per-band metadata.
     pub(crate) fn strip_band_statistics(&mut self) {
         strip_band_statistics(&mut self.band_metadata);
@@ -4259,5 +4288,30 @@ mod raster_profile_tests {
         assert_eq!(target.band_metadata[0].description.as_deref(), Some("band_one"));
         assert!(target.color_table.is_empty());
         assert_eq!(target.band_nodata, vec![Some(0.0), Some(255.0)]);
+    }
+
+    #[test]
+    fn complex_subset_preserves_intact_pairs_and_clears_split_or_retyped() {
+        let mut ds = sample_dataset();
+        ds.complex = true;
+        let profile = ds.profile();
+
+        let intact = profile.derive_for_complex_subset(&[3, 4, 1, 2], DataType::F32);
+        assert!(intact.complex);
+        assert_eq!(intact.band_metadata.len(), 2);
+        assert_eq!(intact.band_metadata[0].description.as_deref(), Some("band_two"));
+        assert_eq!(intact.band_metadata[1].description.as_deref(), Some("band_one"));
+
+        let split = profile.derive_for_complex_subset(&[1, 3], DataType::F32);
+        assert!(!split.complex);
+        assert_eq!(split.band_metadata.len(), 2);
+        assert_eq!(split.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert_eq!(split.band_metadata[1].description.as_deref(), Some("band_two"));
+
+        let retyped = profile.derive_for_complex_subset(&[1, 2], DataType::U8);
+        assert!(!retyped.complex);
+        assert_eq!(retyped.band_metadata.len(), 2);
+        assert_eq!(retyped.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert_eq!(retyped.band_metadata[1].description.as_deref(), Some("band_one"));
     }
 }

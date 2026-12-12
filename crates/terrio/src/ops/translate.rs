@@ -584,17 +584,7 @@ fn translate_pixels(
         }
         p
     } else {
-        let mut p = ds.profile();
-        p.complex = matches!(out_type, DataType::I16 | DataType::I32 | DataType::F32 | DataType::F64)
-            && bands.len().is_multiple_of(2)
-            && bands.as_chunks::<2>().0.iter().all(|pair| pair[0] % 2 == 1 && pair[1] == pair[0] + 1);
-        p.band_metadata = if p.complex {
-            bands.as_chunks::<2>().0.iter().map(|pair| ds.band_metadata.get((pair[0] - 1) / 2).cloned().unwrap_or_default()).collect()
-        } else {
-            bands.iter().map(|&b| ds.band_metadata.get((b - 1) / 2).cloned().unwrap_or_default()).collect()
-        };
-        p.metadata_domains = crate::dataset::selected_nbits(&ds.metadata_domains, &bands);
-        p
+        ds.profile().derive_for_complex_subset(&bands, out_type)
     };
     let retain_color_tables = retains_color_tables(r.data_type, out_type, o.scale.is_some(), o.exponent.is_some(), nearest, ds.complex);
     if !retain_color_tables {

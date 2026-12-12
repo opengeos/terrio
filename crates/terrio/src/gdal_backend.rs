@@ -523,10 +523,10 @@ fn promote(g: &Geometry, layer_type: Option<GeometryType>) -> Option<Geometry> {
 }
 
 /// The OGR geometry type of a layer: its declared type (else the type its features share), with Z
-/// when its geometries have heights.
+/// and/or M when its geometries carry heights or measures (GDAL 3.13 `OGR_GT_SetZ` / `OGR_GT_SetM`).
 fn ogr_geometry_type(layer: &Layer) -> OGRwkbGeometryType::Type {
     use OGRwkbGeometryType as W;
-    let base = match layer.geom_type.or_else(|| common_geometry_type(layer)) {
+    let mut ty = match layer.geom_type.or_else(|| common_geometry_type(layer)) {
         Some(GeometryType::Point) => W::wkbPoint,
         Some(GeometryType::LineString) => W::wkbLineString,
         Some(GeometryType::Polygon) => W::wkbPolygon,
@@ -536,9 +536,23 @@ fn ogr_geometry_type(layer: &Layer) -> OGRwkbGeometryType::Type {
         Some(GeometryType::GeometryCollection) => W::wkbGeometryCollection,
         None => return W::wkbUnknown,
     };
-    let has_z = layer.features.iter().any(|f| f.geometry.as_ref().is_some_and(Geometry::has_z));
-    // SAFETY: a pure function of its arguments.
-    if has_z { unsafe { gdal_sys::OGR_GT_SetZ(base) } } else { base }
+    let (mut has_z, mut has_m) = (false, false);
+    for g in layer.features.iter().filter_map(|f| f.geometry.as_ref()) {
+        let (z, m) = crate::vector::geometry_dims(g);
+        has_z |= z;
+        has_m |= m;
+        if has_z && has_m {
+            break;
+        }
+    }
+    // SAFETY: pure functions of their arguments.
+    if has_z {
+        ty = unsafe { gdal_sys::OGR_GT_SetZ(ty) };
+    }
+    if has_m {
+        ty = unsafe { gdal_sys::OGR_GT_SetM(ty) };
+    }
+    ty
 }
 
 fn write_layer(ds: &mut GdalDataset, layer: &Layer, lco: &[&str]) -> Result<()> {
@@ -1563,12 +1577,36 @@ mod tests {
 
     #[test]
     fn write_vector_preserves_m_coordinates() {
+        use gdal::vector::LayerAccess;
+
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("zm.gpkg");
-        let path_str = path.to_str().unwrap();
-        let mut layer = crate::Layer::new("tracks");
-        layer.geom_type = Some(wbvector::GeometryType::LineString);
-        layer.push(crate::Feature {
+
+        let check_gpkg_zm = |path_str: &str, expected_z: i32, expected_m: i32| {
+            let ds = gdal::Dataset::open_ex(
+                path_str,
+                gdal::DatasetOptions { open_flags: gdal::GdalOpenFlags::GDAL_OF_VECTOR, ..Default::default() },
+            )
+            .unwrap();
+            let mut result = ds
+                .execute_sql(
+                    "SELECT z, m FROM gpkg_geometry_columns WHERE table_name = 'tracks'",
+                    None,
+                    gdal::vector::sql::Dialect::DEFAULT,
+                )
+                .unwrap()
+                .unwrap();
+            let row = result.features().next().expect("gpkg_geometry_columns row");
+            let z = row.field_as_integer(0).unwrap().unwrap();
+            let m = row.field_as_integer(1).unwrap().unwrap();
+            assert_eq!((z, m), (expected_z, expected_m), "{path_str}: gpkg_geometry_columns (z, m)");
+        };
+
+        // Case 1: ZM LineString declares z=1, m=1 in GeoPackage metadata and preserves both ordinates.
+        let zm_path = dir.path().join("zm.gpkg");
+        let zm_str = zm_path.to_str().unwrap();
+        let mut zm_layer = crate::Layer::new("tracks");
+        zm_layer.geom_type = Some(wbvector::GeometryType::LineString);
+        zm_layer.push(crate::Feature {
             fid: 1,
             geometry: Some(wbvector::Geometry::LineString(vec![
                 wbvector::Coord { x: 1.0, y: 2.0, z: Some(10.0), m: Some(100.5) },
@@ -1576,15 +1614,41 @@ mod tests {
             ])),
             attributes: Vec::new(),
         });
-        super::write_vector(&[layer], path_str, "GPKG", &[], &[]).unwrap();
-        let back = super::open_vector(path_str, &crate::VectorOpenOptions::default()).unwrap();
-        match back.layers[0].features[0].geometry.as_ref() {
+        super::write_vector(&[zm_layer], zm_str, "GPKG", &[], &[]).unwrap();
+        check_gpkg_zm(zm_str, 1, 1);
+        let back_zm = super::open_vector(zm_str, &crate::VectorOpenOptions::default()).unwrap();
+        match back_zm.layers[0].features[0].geometry.as_ref() {
             Some(wbvector::Geometry::LineString(coords)) => {
                 assert_eq!(coords.len(), 2);
                 assert_eq!((coords[0].z, coords[0].m), (Some(10.0), Some(100.5)));
                 assert_eq!((coords[1].z, coords[1].m), (Some(20.0), Some(200.25)));
             }
             other => panic!("expected LineString ZM, got {other:?}"),
+        }
+
+        // Case 2: M-only LineString (no Z) declares z=0, m=1 and preserves M without synthesizing Z.
+        let m_path = dir.path().join("m_only.gpkg");
+        let m_str = m_path.to_str().unwrap();
+        let mut m_layer = crate::Layer::new("tracks");
+        m_layer.geom_type = Some(wbvector::GeometryType::LineString);
+        m_layer.push(crate::Feature {
+            fid: 1,
+            geometry: Some(wbvector::Geometry::LineString(vec![
+                wbvector::Coord { x: 1.0, y: 2.0, z: None, m: Some(42.5) },
+                wbvector::Coord { x: 3.0, y: 4.0, z: None, m: Some(84.75) },
+            ])),
+            attributes: Vec::new(),
+        });
+        super::write_vector(&[m_layer], m_str, "GPKG", &[], &[]).unwrap();
+        check_gpkg_zm(m_str, 0, 1);
+        let back_m = super::open_vector(m_str, &crate::VectorOpenOptions::default()).unwrap();
+        match back_m.layers[0].features[0].geometry.as_ref() {
+            Some(wbvector::Geometry::LineString(coords)) => {
+                assert_eq!(coords.len(), 2);
+                assert_eq!((coords[0].z, coords[0].m), (None, Some(42.5)));
+                assert_eq!((coords[1].z, coords[1].m), (None, Some(84.75)));
+            }
+            other => panic!("expected LineString M, got {other:?}"),
         }
     }
 }
