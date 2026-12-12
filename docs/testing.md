@@ -5070,6 +5070,12 @@ permissions and child-process umasks 022, 027, 077, 0200 and 0700, and check pri
 and MCP discovery/write annotations. Python checks the same APIs, dtype mismatches, inconsistent
 record counts, fill, exact integers and byte-order normalization with
 `python -m pytest python/tests/test_netcdf_incremental.py python/tests/test_multidim.py`.
+`cargo test -p terrio --lib writers_refuse_remote_outputs` writes snapshots (`.nc`, `.zarr`), an
+incremental netCDF file, an XYZ file, a dataset index, a tile directory and a partitioned dataset
+to `s3://`, `gs://`, `https://` and `/vsis3/` names, most with a signed query or a password: each
+writer refuses them as outputs that are not local before creating anything, naming them without
+their credentials, and no `s3:`, `gs:` or `https:` directory appears in the working directory. A
+local output named as an archive (`parts.zip`) is still written.
 
 Existing multidimensional snapshot and NetCDF reader tests remain required: they cover native
 numeric and compound attribute snapshots (the latter use the compatible buffered encoder),

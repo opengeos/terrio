@@ -431,6 +431,7 @@ pub fn partition_to_dir(
     mode: PartitionWriteMode,
 ) -> Result<Vec<String>> {
     use std::path::Path;
+    crate::dataset::ensure_local_output(dir)?;
     let driver = options.driver.ok_or_else(|| Error::InvalidArgument("partitioning needs an output format".into()))?;
     driver.ensure_built()?;
     if !driver.info().write {

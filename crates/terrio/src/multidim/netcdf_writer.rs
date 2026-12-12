@@ -89,6 +89,10 @@ impl NetcdfWriter {
     /// # Ok::<(), terrio::Error>(())
     /// ```
     pub fn create_with_options(destination: impl AsRef<Path>, schema: &Dataset, options: NetcdfOptions) -> Result<Self> {
+        let destination = destination.as_ref();
+        if let Some(name) = destination.to_str() {
+            crate::dataset::ensure_local_output(name)?;
+        }
         write::validate(schema)?;
         if !can_stream(schema) {
             return Err(Error::Unsupported("incremental netCDF writes do not support compound attributes".into()));
@@ -97,7 +101,6 @@ impl NetcdfWriter {
             return Err(bad("DEFLATE level must be between 0 and 9"));
         }
         let metadata = write::netcdf_metadata(schema)?;
-        let destination = destination.as_ref();
         if destination.try_exists()? {
             return Err(bad("destination already exists"));
         }

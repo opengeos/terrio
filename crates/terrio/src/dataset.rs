@@ -2579,6 +2579,14 @@ pub(crate) fn color_options(ds: &RasterDataset, path: &str, options: &RasterWrit
     })
 }
 
+/// Refuses an output that is not on the local file system (a URL, an object, or an archive or
+/// byte range of one) as [`ensure_writable_location`] refuses it, for the writers that create
+/// their output's directory or stage the output beside it. A local file or directory is
+/// accepted whatever its name, an archive's (`index.shp.zip`) included.
+pub(crate) fn ensure_local_output(path: &str) -> Result<()> {
+    if vfs::Location::parse(path).is_local_backed() { Ok(()) } else { ensure_writable_location(path) }
+}
+
 /// Writes `raster`, declaring `nodata`. `sidecar`: the band nodata the caller then writes to a
 /// GeoTIFF's `.aux.xml`; `None` when the sidecar already there is kept (see
 /// `TiffOptions::sparse_unless_sidecar_differs`).

@@ -950,6 +950,106 @@ mod tests {
         let (c, r) = apply_gt(&inv, x, y);
         assert!((c - 3.0).abs() < 1e-12 && (r - 4.0).abs() < 1e-12);
     }
+
+    /// The writers that stage their output beside it or create its directory refuse an output that
+    /// is not a local file before creating anything, and name it without its credentials: an
+    /// `s3://`, `gs://` or `https://` name is not written under the working directory, which would
+    /// read it as `s3:/bucket/...`, `gs:/...` or `https:/...`.
+    #[cfg(all(feature = "netcdf-hdf5", feature = "zarr"))]
+    #[test]
+    fn writers_refuse_remote_outputs_before_creating_anything() {
+        use std::path::Path;
+        const ROOTS: [&str; 3] = ["s3:", "gs:", "https:"];
+        for root in ROOTS {
+            assert!(!Path::new(root).exists(), "'{root}' exists in the working directory");
+        }
+        // Removes what a writer that reads such a name as a local path creates.
+        struct RemoveRoots;
+        impl Drop for RemoveRoots {
+            fn drop(&mut self) {
+                for root in ROOTS {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+            }
+        }
+        let _remove = RemoveRoots;
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("in.tif");
+        let tif = tif.to_str().unwrap();
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![1; 4]),
+        )
+        .unwrap();
+        crate::write_raster(&raster, tif, &Default::default()).unwrap();
+        // A dataset with values, which `main` writes as a Zarr store under the working directory.
+        let x = crate::multidim::Dimension { name: "x".into(), path: "/x".into(), size: 2, unlimited: false, indexing_variable: None };
+        let info = crate::multidim::ArrayInfo {
+            name: "value".into(),
+            path: "/value".into(),
+            data_type: DataType::U8,
+            dimensions: vec![x.clone()],
+            chunks: None,
+            attributes: serde_json::json!({}),
+            coordinates: Vec::new(),
+        };
+        let mut root = crate::multidim::Group::new("/");
+        root.dimensions.push(x);
+        root.arrays.push(crate::multidim::Array::from_bytes(info, vec![1, 2]).unwrap());
+        let cube = crate::multidim::Dataset { driver: "Memory".into(), root };
+        let mut lazy = crate::open_raster_lazy(tif).unwrap();
+        let index = tile_index::raster_index(&[tile_index::RasterIndexSource::open_path(tif, tif).unwrap()], &Default::default()).unwrap();
+        let geojson = crate::VectorWriteOptions { driver: Some(crate::formats::VectorDriver::GeoJSON), ..Default::default() };
+        let parts = partition::PartitionOptions { feature_limit: Some(10), ..Default::default() };
+        // The snapshot and index names end with their extension, which a query would hide, so that
+        // the writers reach their Zarr, netCDF and GeoPackage branches.
+        let https_zarr = "https://user:FAKE-TOKEN@example.com/dir/out.zarr";
+        let https_nc = "https://user:FAKE-TOKEN@example.com/dir/out.nc";
+        let https_new = "https://example.com/dir/new.nc?sig=FAKE-TOKEN";
+        let vsis3_xyz = "/vsis3/bucket/dir/out.xyz?X-Amz-Signature=FAKE-TOKEN";
+        let gs_index = "gs://bucket/dir/index.gpkg";
+        let https_tiles = "https://user:FAKE-TOKEN@example.com/dir/tiles";
+        let s3_parts = "s3://bucket/dir/parts?X-Amz-Signature=FAKE-TOKEN";
+        let errors = [
+            ("Dataset::write(.zarr)", "https://example.com/dir/out.zarr", cube.write(https_zarr).err()),
+            ("Dataset::write(.nc)", "https://example.com/dir/out.nc", cube.write(https_nc).err()),
+            (
+                "NetcdfWriter::create",
+                "https://example.com/dir/new.nc?<redacted>",
+                crate::multidim::NetcdfWriter::create(https_new, &cube).err(),
+            ),
+            (
+                "write_xyz_file",
+                "/vsis3/bucket/dir/out.xyz?<redacted>",
+                xyz::write_xyz_file(&mut lazy, Path::new(vsis3_xyz), &Default::default()).err(),
+            ),
+            ("DatasetIndex::write", "gs://bucket/dir/index.gpkg", index.write(gs_index, &Default::default(), false).err()),
+            (
+                "DirectorySink::new",
+                "https://example.com/dir/tiles",
+                raster_tile::folder::DirectorySink::new(Path::new(https_tiles), false).err(),
+            ),
+            (
+                "partition_to_dir",
+                "s3://bucket/dir/parts?<redacted>",
+                partition::partition_to_dir(&[], s3_parts, &parts, &geojson, Default::default()).err(),
+            ),
+        ];
+        for (writer, shown, error) in errors {
+            let error = error.unwrap_or_else(|| panic!("{writer} wrote an output that is not local"));
+            assert!(matches!(error, crate::Error::Unsupported(_)), "{writer}: {error}");
+            assert_eq!(error.to_string(), format!("cannot write to '{shown}': only local outputs are supported"), "{writer}");
+        }
+        for root in ROOTS {
+            assert!(!Path::new(root).exists(), "a writer created '{root}' in the working directory");
+        }
+        // A local output named as an archive is written.
+        let mut layer = crate::Layer::new("points");
+        layer.push(crate::Feature { fid: 0, geometry: Some(crate::Geometry::point(0.0, 0.0)), attributes: vec![] });
+        let local = dir.path().join("parts.zip");
+        partition::partition_to_dir(&[layer], local.to_str().unwrap(), &parts, &geojson, Default::default()).unwrap();
+        assert!(local.join(".terrio-partition").is_file());
+    }
 }
 
 /// Attribute-preserving polygon, line and point layer algebra.
