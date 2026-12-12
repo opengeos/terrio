@@ -570,6 +570,30 @@ impl Node {
         self.store.get(&join_key(&self.key, rel), range)
     }
 
+    /// A number that changes when the local file at `rel` below the node does (its identity, size
+    /// and times; never 0), or 0 for a store that is not a local directory, a file that is missing
+    /// and one whose metadata cannot be read: a decoded chunk is kept with the stamp of its file
+    /// taken before the file was read, and is served only while the stamp is the same.
+    pub(crate) fn stamp(&self, rel: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let Backend::Local(root) = &self.store.backend else { return 0 };
+        let key = join_key(&self.key, rel);
+        if crate::memfs::is_virtual(root) || !safe_key(&key, true, false) {
+            return 0;
+        }
+        let Ok(m) = std::fs::metadata(root.join(key)) else { return 0 };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        m.len().hash(&mut h);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()).hash(&mut h);
+        }
+        #[cfg(not(unix))]
+        m.modified().ok().hash(&mut h);
+        h.finish() | 1
+    }
+
     /// The names of the child nodes: the subdirectories of a local store, the nodes the
     /// consolidated metadata lists, or else the "subdirectories" an object store lists (Amazon
     /// S3, Google Cloud Storage, Azure Blob Storage; none for a plain HTTP server).

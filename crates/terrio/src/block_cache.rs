@@ -38,7 +38,9 @@
 //! tile of a grid shares, or along a band dimension), and none of those it covers whole, even when a
 //! later window overlapping it reads them again. A read whose decoded values take more than a
 //! quarter of that share (or of the cache, when smaller) keeps none (a decimated read: the values of
-//! the window it samples).
+//! the window it samples). The arrays open at once of one array in a local directory share that
+//! share and what is kept in it (a dataset per thread decodes each chunk once between them): a
+//! chunk whose file changed since it was kept is read anew. Arrays of other stores keep their own.
 //!
 //! The cache holds at most [`max_bytes`] bytes of decoded samples (and a small fixed overhead per
 //! chunk), dropping the least recently used chunks first. A chunk larger than the cache is not

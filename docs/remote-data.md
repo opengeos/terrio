@@ -581,9 +581,13 @@ first: under the default 64 MiB, 16 MiB; under 512 MiB, 128 MiB. A cache size of
 read keeps none of the chunks it covers whole (a later window overlapping such chunks reads them
 again), and a read whose decoded values take more than a quarter of the array's share (or of the
 cache, when smaller) keeps none at all (a decimated read: the values of the window it
-samples): the largest reads, such as that of a whole array, add nothing to the cache. An open
-array's kept chunks are those it read: chunks rewritten in the store meanwhile are read anew by an
-array opened after the change.
+samples): the largest reads, such as that of a whole array, add nothing to the cache. The arrays
+open at once of one array in a local directory (a dataset per thread) share what they keep, and
+that share: a chunk one decoded is placed from memory by the others, and the chunks go with the last
+of them. A chunk whose file changed since it was kept (its identity, size or times) is read anew by
+every one of them; a chunk rewritten with the same size within a tick of the file system's clock
+(a few milliseconds) of being read is not noticed. Arrays of a store in memory or a remote store
+keep their own.
 
 Lazy GRIB reads keep the bands they decode in the same cache, alongside the decoded chunks of other
 formats and files: they all make room for one another, the least recently used first. A read shares
