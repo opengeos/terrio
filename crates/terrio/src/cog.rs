@@ -7497,11 +7497,8 @@ mod tests {
         let config = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
         let ds =
             RasterDataset::with_driver(crate::raster::Raster::from_data_native(config, data.clone()).unwrap(), RasterDriver::GTiff, false);
-        let mut codecs = vec!["JPEG"];
-        if cfg!(feature = "jxl") {
-            codecs.push("JXL");
-        }
-        for codec in codecs {
+        let codecs: &[&str] = if cfg!(feature = "jxl") { &["JXL"] } else { &[] };
+        for &codec in codecs {
             let path = dir.path().join(format!("{codec}.tif"));
             let options = crate::RasterWriteOptions {
                 driver: Some(RasterDriver::GTiff),
@@ -7522,6 +7519,47 @@ mod tests {
             assert_eq!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed), 0, "pool codec {codec} has no scoped decoders or copiers");
         }
         true
+    }
+
+    /// A thread limit of `cap` decodes JPEG tiles on `cap - 1` workers and the caller, as
+    /// `RAYON_NUM_THREADS=cap` does, and not on the calling thread alone.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_thread_limit_decodes_jpeg_tiles_in_parallel() {
+        crate::par::alone(60, || {
+            use std::sync::atomic::Ordering::Relaxed;
+            let cap = 4;
+            crate::set_max_threads(cap).unwrap();
+            let _serial = crate::block_cache::tests::cache_test_guard(0);
+            let dir = tempfile::tempdir().unwrap();
+            let (cols, rows, bands) = (160, 160, 3);
+            let data = sequence(DataType::U8, cols * rows * bands, 7);
+            let config = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+            let ds = RasterDataset::with_driver(crate::raster::Raster::from_data_native(config, data).unwrap(), RasterDriver::GTiff, false);
+            let path = dir.path().join("jpeg.tif");
+            let options = crate::RasterWriteOptions {
+                driver: Some(RasterDriver::GTiff),
+                compression: Some("JPEG".into()),
+                tile_size: Some(16),
+                creation_options: vec![("INTERLEAVE".into(), "PIXEL".into())],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+            let path = path.to_str().unwrap();
+            let read = || LazyRaster::open(path).unwrap().read_window(Window::full(cols, rows), &Default::default()).unwrap();
+            let serial = crate::with_thread_limit(1, read).raster.data.to_f64_vec();
+            crate::geotiff::PEAK_WORKERS.store(0, Relaxed);
+            crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+            assert_eq!(read().raster.data.to_f64_vec(), serial);
+            assert_eq!(crate::geotiff::PEAK_WORKERS.load(Relaxed), cap - 1);
+            assert!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed) < cap);
+            assert_eq!(crate::geotiff::LIVE_WORKERS.load(Relaxed), 0);
+            // The whole read decodes in parallel too.
+            crate::geotiff::PEAK_WORKERS.store(0, Relaxed);
+            assert_eq!(crate::open_raster(path).unwrap().raster.data.to_f64_vec(), serial);
+            assert_eq!(crate::geotiff::PEAK_WORKERS.load(Relaxed), cap - 1);
+            true
+        });
     }
 
     #[cfg(not(target_family = "wasm"))]
