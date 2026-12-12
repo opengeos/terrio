@@ -1213,8 +1213,10 @@ Liechtenstein's 24,070 geometries with their rings in another order or orientati
 normalized), so those cases match by sum and count only. terrio decodes what the layer read needs:
 the nodes for `points`, the nodes and ways for `lines`, and for the other layers all nodes and ways,
 plus their relations. On Luxembourg, in one sample, its `points` read took 0.5 times GDAL's time and
-0.8 times its peak memory, and read the file once; `multipolygons` also reads back the candidate
-areas it spills to a temporary file (95 MB). Not measured: unsorted PBF
+0.8 times its peak memory, and read the file once. The layers built from relations
+(`multilinestrings`, `multipolygons`, `other_relations`) are handed out through `open_stream` as
+their relations are built, not held whole; `multipolygons` also reads back the candidate areas it
+spills to a temporary file (43 MB). `eager` (`open_vector`) still holds the layer whole. Not measured: unsorted PBF
 files (terrio reads them by another path), OSM XML, LZ4 or Zstandard blobs, and other `osmconf.ini`
 configurations.
 

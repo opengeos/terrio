@@ -603,6 +603,10 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
             Err(e) => return Err(e),
         }
     }
+    #[cfg(all(feature = "osm", not(target_family = "wasm")))]
+    if local && let Some(reader) = open_osm_relations(path, options)? {
+        return Ok(vec![reader]);
+    }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
         let ds = crate::open_vector(path, options)?;
         return Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect());
@@ -643,6 +647,122 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
     let layer = crate::dataset::fix_layer(layer, path, driver);
     Ok(vec![FeatureReader::new(layer, source).with_range(options)])
+}
+
+// OpenStreetMap
+
+/// What the thread reading a PBF file sends: features, then how the read ended.
+#[cfg(all(feature = "osm", not(target_family = "wasm")))]
+enum OsmMessage {
+    Features(Vec<Feature>),
+    End(Result<bool>),
+}
+
+#[cfg(all(feature = "osm", not(target_family = "wasm")))]
+enum OsmState {
+    /// Not started: the thread starts with the first batch.
+    Idle,
+    Running(std::sync::mpsc::Receiver<OsmMessage>),
+    /// The file was read whole (it is not sorted as its header says).
+    Whole(std::vec::IntoIter<Feature>),
+    Done,
+}
+
+/// The features of a layer of a sorted OpenStreetMap PBF file built from its relations
+/// (`multilinestrings`, `multipolygons`, `other_relations`), handed out as a thread reading the
+/// file produces them, a chunk of relations at a time: the layer is not held whole.
+#[cfg(all(feature = "osm", not(target_family = "wasm")))]
+struct OsmSource {
+    path: String,
+    layer: usize,
+    state: OsmState,
+    batch: usize,
+    sent: bool,
+}
+
+#[cfg(all(feature = "osm", not(target_family = "wasm")))]
+impl FeatureSource for OsmSource {
+    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        use crate::drivers::vector::osm;
+        loop {
+            match &mut self.state {
+                OsmState::Idle => {
+                    // Bounded: the thread reads on while one chunk is converted, not further.
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    let (path, mut wanted) = (self.path.clone(), [false; 5]);
+                    wanted[self.layer] = true;
+                    std::thread::spawn(move || {
+                        let read = File::open(&path).map_err(Error::from).and_then(|mut file| {
+                            osm::read_sorted_pbf(&mut file, wanted, &mut |_, features| {
+                                // The reader is gone: the stream was dropped.
+                                tx.send(OsmMessage::Features(features)).map_err(|_| Error::InvalidData("the stream was closed".into()))
+                            })
+                        });
+                        let _ = tx.send(OsmMessage::End(read));
+                    });
+                    self.state = OsmState::Running(rx);
+                }
+                OsmState::Running(rx) => match rx.recv() {
+                    Ok(OsmMessage::Features(features)) => {
+                        self.sent = true;
+                        return Ok(Some(features));
+                    }
+                    Ok(OsmMessage::End(Ok(true))) => self.state = OsmState::Done,
+                    // A file not sorted as its header says, found before its first relation is
+                    // built, is read whole.
+                    Ok(OsmMessage::End(Ok(false))) => self.state = OsmState::Whole(self.read_whole()?),
+                    Ok(OsmMessage::End(Err(e))) if osm::is_unsorted(&e) && !self.sent => self.state = OsmState::Whole(self.read_whole()?),
+                    Ok(OsmMessage::End(Err(e))) => {
+                        self.state = OsmState::Done;
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        self.state = OsmState::Done;
+                        return Err(Error::InvalidData("OSM PBF: the reading thread stopped".into()));
+                    }
+                },
+                OsmState::Whole(features) => {
+                    let batch: Vec<Feature> = features.by_ref().take(self.batch).collect();
+                    return Ok((!batch.is_empty()).then_some(batch));
+                }
+                OsmState::Done => return Ok(None),
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "osm", not(target_family = "wasm")))]
+impl OsmSource {
+    fn read_whole(&self) -> Result<std::vec::IntoIter<Feature>> {
+        let layers =
+            crate::drivers::vector::osm::read(&self.path, &[crate::drivers::vector::osm::layer_schemas()[self.layer].name.clone()])?;
+        Ok(layers.into_iter().nth(self.layer).map(|l| l.features).unwrap_or_default().into_iter())
+    }
+}
+
+/// The reader of the one layer `options` selects of a local OpenStreetMap PBF file sorted by type
+/// then id, when it is built from relations; `None` for other files and layers, which are read
+/// whole (the layers of nodes and ways emit features before the file is known to be sorted).
+#[cfg(all(feature = "osm", not(target_family = "wasm")))]
+fn open_osm_relations(path: &str, options: &VectorOpenOptions) -> Result<Option<FeatureReader>> {
+    use crate::drivers::vector::osm;
+    if !path.to_ascii_lowercase().ends_with(".osm.pbf")
+        || options.layers.len() != 1
+        || !File::open(path).is_ok_and(|mut f| osm::is_sorted_pbf(&mut f))
+    {
+        return Ok(None);
+    }
+    let schemas = osm::layer_schemas();
+    let names: Vec<&str> = schemas.iter().map(|l| l.name.as_str()).collect();
+    let selected = crate::dataset::layer_selection(&options.layers, &names, None, false)?;
+    let Some(layer) = selected.iter().position(|&s| s) else { return Ok(None) };
+    if layer < 2 {
+        return Ok(None);
+    }
+    crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
+    let source = OsmSource { path: path.to_string(), layer, state: OsmState::Idle, batch: DEFAULT_CHUNK, sent: false };
+    let schema = crate::dataset::fix_layer(schemas[layer].clone(), path, VectorDriver::OSM);
+    Ok(Some(FeatureReader::new(schema, Box::new(source)).with_range(options)))
 }
 
 // GML
