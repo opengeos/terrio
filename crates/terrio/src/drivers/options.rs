@@ -20,7 +20,8 @@ impl<'a> CreationOptions<'a> {
     }
 
     /// Marks every occurrence of `key` (case-insensitive) as consumed and returns the
-    /// last supplied value, matching GDAL's last-wins creation option semantics.
+    /// last supplied value, matching terrio's other last-wins creation option readers
+    /// (such as `gtiff_write` and `common::georeferenced`).
     pub(crate) fn get(&mut self, key: &str) -> Option<&'a str> {
         let mut last = None;
         for (i, (k, v)) in self.pairs.iter().enumerate() {
@@ -142,19 +143,62 @@ mod tests {
     #[test]
     fn valid_driver_creation_options_emit_no_unknown_warning() {
         let dir = tempfile::tempdir().unwrap();
-        let raster = Raster::from_data_native(
+        let raster_1b = Raster::from_data_native(
             RasterConfig { rows: 2, cols: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
             RasterData::U8(vec![10, 20, 30, 40]),
         )
         .unwrap();
+        let raster_3b = Raster::from_data_native(
+            RasterConfig { rows: 2, cols: 2, bands: 3, data_type: DataType::U8, ..Default::default() },
+            RasterData::U8(vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]),
+        )
+        .unwrap();
+
+        type DriverCase<'a> = (&'a str, RasterDriver, bool, &'a [(&'a str, &'a str)]);
+        let cases: &[DriverCase<'_>] = &[
+            ("valid.png", RasterDriver::PNG, false, &[("ZLEVEL", "6"), ("WORLDFILE", "YES"), ("GEOREFERENCED", "NO")]),
+            ("valid.jpg", RasterDriver::JPEG, false, &[("QUALITY", "85"), ("WORLDFILE", "YES"), ("GEOREFERENCED", "NO")]),
+            ("valid.webp", RasterDriver::WEBP, true, &[("QUALITY", "80"), ("LOSSLESS", "NO"), ("EXACT", "NO")]),
+            ("valid.envi", RasterDriver::ENVI, false, &[("GEOREFERENCED", "NO")]),
+            ("valid.asc", RasterDriver::AAIGrid, false, &[("GEOREFERENCED", "NO")]),
+            #[cfg(feature = "zarr")]
+            (
+                "valid.zarr",
+                RasterDriver::Zarr,
+                false,
+                &[("FORMAT", "ZARR_V3"), ("COMPRESS", "NONE"), ("BLOCKSIZE", "2"), ("GEOREFERENCING_CONVENTION", "GDAL")],
+            ),
+            #[cfg(feature = "netcdf-hdf5")]
+            ("valid.nc", RasterDriver::NetCDF, false, &[("FORMAT", "NC4"), ("COMPRESS", "DEFLATE"), ("ZLEVEL", "4")]),
+        ];
+
+        for &(filename, driver, rgb, opts) in cases {
+            let _ = crate::warnings::take();
+            let write_opts = crate::RasterWriteOptions {
+                driver: Some(driver),
+                creation_options: opts.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+                ..Default::default()
+            };
+            let src = if rgb { &raster_3b } else { &raster_1b };
+            crate::write_raster(src, dir.path().join(filename).to_str().unwrap(), &write_opts).unwrap();
+            let warned = crate::warnings::take();
+            assert!(
+                !warned.iter().any(|w| w.contains("does not support creation option")),
+                "{filename}: unexpected unknown-option warning: {warned:?}"
+            );
+        }
+
+        // Unreferenced `ops::create` injects `GEOREFERENCED=NO` internally and must not warn.
         let _ = crate::warnings::take();
-        let write_opts = crate::RasterWriteOptions {
-            driver: Some(RasterDriver::PNG),
-            creation_options: vec![("ZLEVEL".into(), "6".into()), ("GEOREFERENCED".into(), "NO".into())],
-            ..Default::default()
-        };
-        crate::write_raster(&raster, dir.path().join("valid.png").to_str().unwrap(), &write_opts).unwrap();
+        let created_path = dir.path().join("created.envi");
+        crate::ops::create::create_raster_file(
+            created_path.to_str().unwrap(),
+            None,
+            &crate::ops::create::CreateOptions { size: Some((2, 2)), ..Default::default() },
+            &crate::RasterWriteOptions { driver: Some(RasterDriver::ENVI), ..Default::default() },
+        )
+        .unwrap();
         let warned = crate::warnings::take();
-        assert!(!warned.iter().any(|w| w.contains("does not support creation option")), "unexpected unknown-option warning: {warned:?}");
+        assert!(!warned.iter().any(|w| w.contains("does not support creation option")), "ops::create emitted spurious warning: {warned:?}");
     }
 }

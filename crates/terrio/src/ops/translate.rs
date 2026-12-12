@@ -649,15 +649,11 @@ fn translate_pixels(
     } else {
         Vec::new()
     };
-    res.complex = profile.complex;
+    profile.band_nodata = out_nodata;
     // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
     // selected.
     res.raster.metadata = translated_items(&ds.raster.metadata, o, win, (r.cols, r.rows), &bands, r.bands, overview);
-    res.band_metadata = profile.band_metadata;
-    res.color_table = profile.color_table;
-    res.metadata_domains = profile.metadata_domains;
-    res.gcps = profile.gcps;
-    res.band_nodata = out_nodata;
+    profile.apply_to(&mut res);
     res.driver = ds.driver;
     Ok(res)
 }

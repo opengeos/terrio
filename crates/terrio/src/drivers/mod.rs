@@ -437,6 +437,9 @@ pub(crate) fn write(
     #[cfg_attr(not(any(feature = "netcdf-hdf5", feature = "sqlite", feature = "zarr")), allow(unused_variables))]
     let compression = options.compression.as_deref();
     let mut co = options::CreationOptions::new(&options.creation_options);
+    // `common::georeferenced` inspects `GEOREFERENCED` (which `ops::create` and `keep_unreferenced`
+    // also inject internally for unreferenced rasters), so mark it consumed across drivers.
+    co.allow(&["GEOREFERENCED"]);
     let georeferenced = common::georeferenced(&options.creation_options);
     let pam_color_table = if r.bands == 1 && common::pam_supports_color_table(driver, 1) { options.color_table.as_slice() } else { &[] };
     let png_color_table = if r.bands == 1 { options.color_table.as_slice() } else { &[] };
@@ -480,50 +483,53 @@ pub(crate) fn write(
         }
         RasterDriver::PNG => {
             let zlevel = co.get("ZLEVEL");
-            co.allow(&["GEOREFERENCED", "WORLDFILE"]);
+            co.allow(&["WORLDFILE"]);
             co.warn_unknown(driver.name());
             png::write(r, nodata, p, zlevel, georeferenced, &options.band_metadata, png_color_table)
         }
         RasterDriver::JPEG => {
             let quality = co.get("QUALITY");
-            co.allow(&["GEOREFERENCED", "WORLDFILE"]);
+            co.allow(&["WORLDFILE"]);
             co.warn_unknown(driver.name());
             jpeg::write(r, p, quality, georeferenced, &options.band_metadata)
         }
         RasterDriver::WEBP => {
-            co.allow(&["QUALITY", "LOSSLESS", "EXACT", "GEOREFERENCED", "WORLDFILE"]);
+            co.allow(&["QUALITY", "LOSSLESS", "EXACT", "WORLDFILE"]);
             co.warn_unknown(driver.name());
             webp::write(r, nodata, p, &options.creation_options, &options.band_metadata)
         }
         #[cfg(feature = "grib")]
         RasterDriver::GRIB => {
             co.allow(&[
+                "APPEND_SUBDATASET",
+                "WRITE_SUBGRIDS",
                 "DATA_ENCODING",
                 "NBITS",
                 "DECIMAL_SCALE_FACTOR",
                 "DISCIPLINE",
-                "PARAMETER",
-                "CENTER",
-                "SUBCENTER",
-                "MASTER_TABLE",
                 "IDS",
-                "REF_TIME",
-                "SIGNF_REF_TIME",
-                "PROD_STATUS",
-                "TYPE",
+                "IDS_CENTER",
+                "IDS_SUBCENTER",
+                "IDS_MASTER_TABLE",
+                "IDS_LOCAL_TABLE",
+                "IDS_SIGNF_REF_TIME",
+                "IDS_REF_TIME",
+                "IDS_PROD_STATUS",
+                "IDS_TYPE",
                 "INPUT_UNIT",
-                "APPEND_SUBDATASET",
-                "WRITE_SUBGRIDS",
                 "SPATIAL_DIFFERENCING_ORDER",
+                "PDS_PDTN",
+                "PDS_TEMPLATE_NUMBERS",
+                "PDS_TEMPLATE_ASSEMBLED_VALUES",
             ]);
-            co.allow_prefix("PDS_");
-            co.allow_prefix("GRIB_");
+            // Per-band overrides (`BAND_<n>_<KEY>`) parsed dynamically by `grib::write`.
+            co.allow_prefix("BAND_");
             co.warn_unknown(driver.name());
             grib::write::write(r, nodata, p, options)
         }
         #[cfg(feature = "jp2")]
         RasterDriver::JP2 => {
-            co.allow(&["QUALITY", "REVERSIBLE", "WRITE_METADATA", "GEOREFERENCED", "NBITS", "BLOCKXSIZE", "BLOCKYSIZE"]);
+            co.allow(&["QUALITY", "REVERSIBLE", "WRITE_METADATA", "NBITS", "BLOCKXSIZE", "BLOCKYSIZE"]);
             co.warn_unknown(driver.name());
             jp2::write(
                 r,
@@ -548,7 +554,6 @@ pub(crate) fn write(
                 "GEOREFERENCING_CONVENTION",
                 "OVERVIEW_LEVELS",
                 "OVERVIEW_RESAMPLING",
-                "GEOREFERENCED",
             ]);
             co.warn_unknown(driver.name());
             zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata)

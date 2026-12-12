@@ -1560,4 +1560,31 @@ mod tests {
             assert_eq!(ds.layers[0].features[0].attributes[0], crate::FieldValue::Text("€uro".into()), "encoding={enc}");
         }
     }
+
+    #[test]
+    fn write_vector_preserves_m_coordinates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zm.gpkg");
+        let path_str = path.to_str().unwrap();
+        let mut layer = crate::Layer::new("tracks");
+        layer.geom_type = Some(wbvector::GeometryType::LineString);
+        layer.push(crate::Feature {
+            fid: 1,
+            geometry: Some(wbvector::Geometry::LineString(vec![
+                wbvector::Coord { x: 1.0, y: 2.0, z: Some(10.0), m: Some(100.5) },
+                wbvector::Coord { x: 3.0, y: 4.0, z: Some(20.0), m: Some(200.25) },
+            ])),
+            attributes: Vec::new(),
+        });
+        super::write_vector(&[layer], path_str, "GPKG", &[], &[]).unwrap();
+        let back = super::open_vector(path_str, &crate::VectorOpenOptions::default()).unwrap();
+        match back.layers[0].features[0].geometry.as_ref() {
+            Some(wbvector::Geometry::LineString(coords)) => {
+                assert_eq!(coords.len(), 2);
+                assert_eq!((coords[0].z, coords[0].m), (Some(10.0), Some(100.5)));
+                assert_eq!((coords[1].z, coords[1].m), (Some(20.0), Some(200.25)));
+            }
+            other => panic!("expected LineString ZM, got {other:?}"),
+        }
+    }
 }
