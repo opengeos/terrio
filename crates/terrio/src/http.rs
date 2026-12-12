@@ -1905,7 +1905,7 @@ impl ObjectFetcher {
 
     /// Records that the file changed since its open ([`ObjectFetcher::changed`]), and drops its
     /// entry in the process-wide cache. Returns the error a read of the change fails with.
-    pub(crate) fn record_change(&self, remote: &Remote, url: &str) -> Error {
+    pub(crate) fn record_change(&self, remote: &Remote, url: &str, response_url: &str) -> Error {
         self.changed.store(true, Ordering::Relaxed);
         let mut cache = file_cache();
         let keys: Vec<String> = [self.expected_key.get(), self.evict_key.get()].into_iter().flatten().cloned().collect();
@@ -1913,10 +1913,14 @@ impl ObjectFetcher {
             cache.forget(key);
         }
         // The reads in flight of this file under any key (another query string, credentials or S3
-        // region), and at the URL it was fetched from.
+        // region), at the URL it was requested from, and at the final response URL after redirects.
         let (object, fetched_from) = (written_matcher(remote), written_matcher(&Remote::Url(url.to_string())));
+        let answered_from =
+            (response_url != url && !response_url.is_empty()).then(|| written_matcher(&Remote::Url(response_url.to_string())));
         let hashes: Vec<u64> = keys.iter().map(|key| key_hash(key)).collect();
-        cache.record_forgotten(Box::new(move |k| hashes.contains(&key_hash(k)) || object(k) || fetched_from(k)));
+        cache.record_forgotten(Box::new(move |k| {
+            hashes.contains(&key_hash(k)) || object(k) || fetched_from(k) || answered_from.as_ref().is_some_and(|m| m(k))
+        }));
         drop(cache);
         file_changed(url)
     }
@@ -2044,7 +2048,7 @@ impl ObjectFetcher {
             self.crossed_origin.store(true, Ordering::Relaxed);
         }
         if client.changed {
-            return Err(self.record_change(remote, &client.url));
+            return Err(self.record_change(remote, &client.url, &client.response_url));
         }
         let fetched = fetched?;
         if let Some((key, epoch, writes)) = &shared
@@ -3716,6 +3720,12 @@ impl RangeReader {
         self.lock().map(|s| s.client.url.clone()).unwrap_or_default()
     }
 
+    /// The final response URL the reader last received (after any redirect or S3 region discovery).
+    #[cfg(feature = "grib")]
+    pub(crate) fn response_url(&self) -> String {
+        self.lock().map(|s| s.client.response_url.clone()).unwrap_or_default()
+    }
+
     /// The most blocks a prefetch plans (64 GiB of the default 64 KiB blocks; the ordered set
     /// holding them takes a few times their 8 MiB of indices). Past it, the plan keeps the first
     /// distinct blocks in the order of the ranges given, and the others are fetched as reads
@@ -5108,6 +5118,26 @@ pub(crate) mod tests {
         assert!(cache.read_written_since(since, key, std::slice::from_ref(&regional)));
         let other = "https://bucket.s3.eu-west-1.amazonaws.com/b/zarr.json".to_string();
         assert!(!cache.read_written_since(since, key, &[other]));
+    }
+
+    /// A validator change detected after a redirect records the final response URL too, so an
+    /// overlapping document read of the redirect target is not stored in the cache.
+    #[test]
+    fn record_change_after_redirect_keeps_target_document_read_out_of_cache() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let since = file_cache().writes;
+        let source = "https://example.test/source.grib2";
+        let target = "https://example.test/target.grib2";
+        let other = "https://example.test/other.grib2";
+        let fetcher = ObjectFetcher::new();
+        let _ = fetcher.record_change(&Remote::Url(source.into()), source, target);
+        let cache = file_cache();
+        assert!(cache.read_written_since(since, &format!("{source} k"), &[source.into()]));
+        assert!(cache.read_written_since(since, &format!("{target} k"), &[target.into()]));
+        assert!(!cache.read_written_since(since, &format!("{other} k"), &[other.into()]));
+        drop(cache);
+        clear_cache();
     }
 
     #[test]
