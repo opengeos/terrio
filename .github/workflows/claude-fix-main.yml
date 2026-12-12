@@ -1,9 +1,11 @@
 name: Claude fix main CI
 
-# When a CI workflow fails on a push to main, Claude diagnoses the failure and either:
+# When a CI workflow fails on a push to main or a daily scheduled run on main, Claude diagnoses
+# the failure and either:
 #   - fix:   writes a fix with a regression test, opened as a pull request labelled `ci-fix`
 #            (plus the ci:* labels that make the pull request rerun the label-gated jobs that
-#            failed);
+#            failed). For daily (`schedule`) failures, it also files a tracking issue linked to
+#            the pull request (`Closes #<issue>`).
 #   - rerun: judges the failure transient (runner outage, network, a flaky test) and the failed
 #            jobs are rerun once;
 #   - human: judges that the fix needs a maintainer's decision, and files an issue.
@@ -13,8 +15,9 @@ name: Claude fix main CI
 # land a platform fix before the job it fixes has run. Otherwise a maintainer merges it.
 #
 # Guards:
-#   - Only failures of a push to main in this repository, on the commit main still points at:
-#     a failure a newer commit superseded is left to that commit's own runs.
+#   - Only failures of a push or daily schedule run on main in this repository. For `push` runs,
+#     a failure a newer commit superseded is left to that commit's own runs; `schedule` runs are
+#     always diagnosed even if main moved while the daily run was executing.
 #   - One attempt per commit, whatever the verdict: the commit status `claude-fix-main` on the
 #     failed commit marks it. The fix waits for every CI workflow on the commit to finish first,
 #     so one diagnosis covers all of their failures; later failure events on the commit only
@@ -37,7 +40,7 @@ name: Claude fix main CI
 
 on:
   workflow_run:
-    workflows: ["CI", "CI (macOS and Windows)", "CI (npm and conformance)"]
+    workflows: ["CI", "CI (macOS and Windows)", "CI (npm and conformance)", "bench"]
     types: [completed]
     branches: [main]
 
@@ -56,7 +59,7 @@ jobs:
     name: Check the failure
     if: >-
       github.event.workflow_run.conclusion == 'failure'
-      && github.event.workflow_run.event == 'push'
+      && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule')
       && github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -72,6 +75,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.AUTOFIX_TOKEN }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           RUN_NAME: ${{ github.event.workflow_run.name }}
         run: |
@@ -82,7 +86,7 @@ jobs:
           fi
           gh api user --jq '"login=\(.login)\nid=\(.id)"' >> "$GITHUB_OUTPUT"
           main=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
-          if [ "$main" != "$SHA" ]; then
+          if [ "$RUN_EVENT" = push ] && [ "$main" != "$SHA" ]; then
             echo "Main has moved past $SHA; its newer runs decide."
             echo "action=skip" >> "$GITHUB_OUTPUT"
             exit 0
@@ -128,11 +132,19 @@ jobs:
       - env:
           GH_TOKEN: ${{ secrets.AUTOFIX_TOKEN }}
           REASON: ${{ needs.gate.outputs.reason }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
         run: |
           set -euo pipefail
           short=${SHA:0:12}
+          prefix="CI fails on main"
+          extra_labels=()
+          if [ "$RUN_EVENT" = schedule ]; then
+            prefix="Daily CI fails on main"
+            gh label create daily-ci --repo "$GITHUB_REPOSITORY" --color D93F0B --description "Failure reported by a daily scheduled CI run on main" 2> /dev/null || true
+            extra_labels=(--label "daily-ci,bug")
+          fi
           if [ -z "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$short in:title" --json number --jq '.[0].number // empty')" ]; then
-            url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "CI fails on main ($short)" --body "CI fails on main at $SHA, and $REASON. This needs a maintainer.")
+            url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$prefix ($short)" "${extra_labels[@]}" --body "$prefix at $SHA, and $REASON. This needs a maintainer.")
             gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=failure -f context="$MARKER" -f description="Needs a maintainer" -f target_url="$url" --silent
           fi
 
@@ -169,8 +181,8 @@ jobs:
         run: |
           set -euo pipefail
           for _ in $(seq 45); do
-            pending=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&event=push&per_page=50" \
-              --jq '[.workflow_runs[] | select(.name == "CI" or .name == "CI (macOS and Windows)" or .name == "CI (npm and conformance)") | select(.status != "completed")] | length')
+            pending=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=50" \
+              --jq '[.workflow_runs[] | select(.event == "push" or .event == "schedule") | select(.name == "CI" or .name == "CI (macOS and Windows)" or .name == "CI (npm and conformance)" or .name == "bench") | select(.status != "completed")] | length')
             [ "$pending" = 0 ] && exit 0
             sleep 60
           done
@@ -185,8 +197,8 @@ jobs:
           set -euo pipefail
           mkdir -p .cifix/logs
           echo .cifix >> .git/info/exclude
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&event=push&per_page=50" \
-            --jq '.workflow_runs[] | select(.name == "CI" or .name == "CI (macOS and Windows)" or .name == "CI (npm and conformance)") | select(.conclusion == "failure" or .conclusion == "timed_out") | "\(.id)\t\(.name)\t\(.html_url)"' > .cifix/runs.tsv
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=50" \
+            --jq '.workflow_runs[] | select(.event == "push" or .event == "schedule") | select(.name == "CI" or .name == "CI (macOS and Windows)" or .name == "CI (npm and conformance)" or .name == "bench") | select(.conclusion == "failure" or .conclusion == "timed_out") | "\(.id)\t\(.name)\t\(.html_url)"' > .cifix/runs.tsv
           : > .cifix/jobs.tsv
           while IFS=$'\t' read -r id name url; do
             gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" < /dev/null \
@@ -233,7 +245,7 @@ jobs:
           github_token: ${{ github.token }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           prompt: |
-            CI failed on a push to main of ${{ github.repository }} at commit ${{ github.event.workflow_run.head_sha }}. `.cifix/jobs.tsv` lists every failed job (run id, workflow, job, run URL), and `.cifix/logs/<job id>.txt` holds each job's step states (`=== Steps ===`), check-run annotations (`=== Annotations ===`), and matched failure lines (`=== Log matches ===`). The working directory is main at that commit. Read `AGENTS.md` first: the repository's rules.
+            CI failed on main (${{ github.event.workflow_run.event }} run) of ${{ github.repository }} at commit ${{ github.event.workflow_run.head_sha }}. `.cifix/jobs.tsv` lists every failed job (run id, workflow, job, run URL), and `.cifix/logs/<job id>.txt` holds each job's step states (`=== Steps ===`), check-run annotations (`=== Annotations ===`), and matched failure lines (`=== Log matches ===`). The working directory is main at that commit. Read `AGENTS.md` first: the repository's rules.
 
             You have no shell and no git: you read the logs and the code and edit files. The pull request's CI runs the tests, on every platform that failed.
 
@@ -391,10 +403,12 @@ jobs:
           GH_TOKEN: ${{ secrets.AUTOFIX_TOKEN }}
           AUTOMERGE: ${{ vars.CI_FIX_AUTOMERGE }}
           NEW: ${{ steps.check.outputs.new }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
         run: |
           set -euo pipefail
           DIR=$RUNNER_TEMP/cifix
-          branch="ci-fix/${SHA:0:12}"
+          short=${SHA:0:12}
+          branch="ci-fix/$short"
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
           git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $auth" push origin "$NEW:refs/heads/$branch"
@@ -406,10 +420,38 @@ jobs:
           grep -q '^macos-latest$\|(macos-latest)$' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:macos"
           grep -q '^npm package$' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:npm"
           grep -q 'conformance vs GDAL$' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:conformance"
-          gh label create ci-fix --repo "$GITHUB_REPOSITORY" --color B60205 --description "Automatic fix for a CI failure on main" 2> /dev/null || true
+          grep -q '^HEC-RAS 7\.0\.1 corpus vs h5py$' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:hecras"
+          grep -q '^real data vs GDAL$' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:real-data"
+          grep -q '^GDAL backend (feature build)$' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:gdal"
+          grep -q '^Cargo features$' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:features"
+          grep -q '^MSRV (Rust 1\.90)$' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:msrv"
+          grep -q '^wasm$' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:wasm"
+          grep -q '^bench ' "$RUNNER_TEMP/jobs.txt" && labels="$labels,ci:bench"
+          # Ensure every requested label exists before creating the PR or issue.
+          IFS=',' read -ra label_list <<< "$labels"
+          for lbl in "${label_list[@]}"; do
+            gh label create "$lbl" --repo "$GITHUB_REPOSITORY" --color 1D76DB --description "CI opt-in / autofix label" 2> /dev/null || true
+          done
           cat "$DIR/report.md" "$RUNNER_TEMP/jobs.md" > "$RUNNER_TEMP/body.md"
+          issue_num=""
+          if [ "$RUN_EVENT" = schedule ]; then
+            gh label create daily-ci --repo "$GITHUB_REPOSITORY" --color D93F0B --description "Failure reported by a daily scheduled CI run on main" 2> /dev/null || true
+            issue_num=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$short in:title" --json number --jq '.[0].number // empty')
+            if [ -z "$issue_num" ]; then
+              issue_url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
+                --title "Daily CI fails on main: $(cat "$RUNNER_TEMP/title.txt") ($short)" \
+                --label "daily-ci,bug" \
+                --body-file "$RUNNER_TEMP/body.md")
+              issue_num="${issue_url##*/}"
+              echo "Tracking issue: $issue_url"
+            fi
+            printf '\nCloses #%s\n' "$issue_num" >> "$RUNNER_TEMP/body.md"
+          fi
           url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$(cat "$RUNNER_TEMP/title.txt")" --body-file "$RUNNER_TEMP/body.md" --label "$labels")
           echo "$url"
+          if [ -n "$issue_num" ]; then
+            gh issue comment "$issue_num" --repo "$GITHUB_REPOSITORY" --body "Automatic fix pull request opened: $url" || true
+          fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=success -f context="$MARKER" -f description="Fix proposed" -f target_url="$url" --silent
           # Auto-merge waits only for the required checks (the ruleset's list, kept here in step), so
           # it is used only when every failed job is one of them. A refused auto-merge leaves the pull
@@ -438,11 +480,19 @@ jobs:
         if: env.VERDICT == 'human'
         env:
           GH_TOKEN: ${{ secrets.AUTOFIX_TOKEN }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
         run: |
           set -euo pipefail
           DIR=$RUNNER_TEMP/cifix
           cat "$DIR/report.md" "$RUNNER_TEMP/jobs.md" > "$RUNNER_TEMP/body.md"
-          url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "CI fails on main: $(jq -r .title "$DIR/verdict.json") (${SHA:0:12})" --body-file "$RUNNER_TEMP/body.md")
+          prefix="CI fails on main"
+          extra_labels=()
+          if [ "$RUN_EVENT" = schedule ]; then
+            prefix="Daily CI fails on main"
+            gh label create daily-ci --repo "$GITHUB_REPOSITORY" --color D93F0B --description "Failure reported by a daily scheduled CI run on main" 2> /dev/null || true
+            extra_labels=(--label "daily-ci,bug")
+          fi
+          url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$prefix: $(jq -r .title "$DIR/verdict.json") (${SHA:0:12})" "${extra_labels[@]}" --body-file "$RUNNER_TEMP/body.md")
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=failure -f context="$MARKER" -f description="Needs a maintainer" -f target_url="$url" --silent
 
   # A fix or publish that fails (timeout, no verdict, the leak check, a refused push) must not
@@ -457,9 +507,18 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ secrets.AUTOFIX_TOKEN }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
         run: |
           set -euo pipefail
           run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "CI fails on main, and the automatic fix failed (${SHA:0:12})" \
-            --body "CI fails on main at $SHA. The automatic fixer's run failed before it could publish a result: $run. This needs a maintainer.")
+          prefix="CI fails on main"
+          extra_labels=()
+          if [ "$RUN_EVENT" = schedule ]; then
+            prefix="Daily CI fails on main"
+            gh label create daily-ci --repo "$GITHUB_REPOSITORY" --color D93F0B --description "Failure reported by a daily scheduled CI run on main" 2> /dev/null || true
+            extra_labels=(--label "daily-ci,bug")
+          fi
+          url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$prefix, and the automatic fix failed (${SHA:0:12})" \
+            "${extra_labels[@]}" \
+            --body "$prefix at $SHA. The automatic fixer's run failed before it could publish a result: $run. This needs a maintainer.")
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=error -f context="$MARKER" -f description="Automatic fix failed" -f target_url="$url" --silent

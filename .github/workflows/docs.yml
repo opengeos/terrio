@@ -3,8 +3,12 @@ name: docs
 on:
   push:
     branches: [main]
+    paths: ["docs/**", "ROADMAP.md", "zensical.toml", "requirements_docs.txt", "lite/**", "web/**", "scripts/test_jupyterlite.py", ".github/workflows/docs.yml"]
   pull_request:
     paths: ["docs/**", "ROADMAP.md", "zensical.toml", "requirements_docs.txt", "lite/**", "web/**", "scripts/test_jupyterlite.py", ".github/workflows/docs.yml"]
+  schedule:
+    # Daily rebuild so terrio.dev/web picks up CLI changes without running on every Rust push.
+    - cron: "30 6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -15,7 +19,7 @@ permissions:
 concurrency:
   # PR checks must not replace a queued main deployment. Only a newer check on
   # the same PR may cancel an active build; main publishing remains serialized.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'daily' || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
