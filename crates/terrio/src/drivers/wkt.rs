@@ -29,16 +29,41 @@ fn num(v: f64) -> String {
     format!("{v}")
 }
 
-/// The CRS as GDAL-style OGC WKT1. For a CRS without an EPSG code, the stored WKT is returned
-/// unchanged (it usually came from GDAL); `None` when nothing is known.
+/// The CRS as GDAL-style WKT for writers (ENVI, SAGA, ERS, Zarr, netCDF, GeoPackage, vector,
+/// Arrow, and `.prj` sidecars), matching GDAL 3.13 WKT conventions.
+///
+/// For EPSG-identified CRSs, emits GDAL-style OGC WKT1 from terrio's EPSG table. For non-EPSG
+/// CRSs with a stored WKT, returns WKT1 verbatim (preserving custom datum, ellipsoid, and
+/// projection names rather than rebuilding a synthetic `"Custom"` datum through `wbprojection`),
+/// and converts WKT2 inputs to WKT1 via [`SpatialRef::to_wkt1_strict`] when representable.
+/// When a non-EPSG WKT2 CRS has no lossless WKT1 representation, falls through to `wbprojection`
+/// WKT1 synthesis if supported and otherwise returns the stored WKT2 verbatim (matching previous
+/// behavior for CRSs such as `ENGCRS`). Returns `None` when nothing is known.
 pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
     // EPSG codes: the WKT GDAL writes, from terrio's EPSG table.
     if let Some(w) = crs.epsg.and_then(crate::crs::epsg_wkt) {
         return Some(w.to_string());
     }
-    // A PROJ string: GDAL's WKT 1 of it, which terrio stores; or a WKT with its PROJ4 extension.
-    if crs.epsg.is_none() && (crs.proj4.is_some() || crs.wkt.as_deref().is_some_and(terrio_crs::has_proj4_extension)) {
-        return crs.to_file_wkt();
+    // A CRS without an EPSG code: preserve custom datum, ellipsoid and projection names rather
+    // than rebuilding a lossy "Custom" datum through wbprojection. Convert WKT2 to WKT1 when
+    // representable so `.prj` sidecars receive WKT1.
+    if crs.epsg.is_none()
+        && let Some(w) = crs.to_file_wkt()
+    {
+        let t = w.trim_start();
+        let is_wkt1 = t.starts_with("PROJCS")
+            || t.starts_with("GEOGCS")
+            || t.starts_with("COMPD_CS")
+            || t.starts_with("LOCAL_CS")
+            || t.starts_with("VERT_CS")
+            || t.starts_with("GEOCCS")
+            || t.starts_with("FITTED_CS");
+        if is_wkt1 {
+            return Some(w);
+        }
+        if let Some(wkt1) = crs.to_wkt1_strict() {
+            return Some(wkt1);
+        }
     }
     let built = match crs.epsg {
         Some(code) => wbprojection::Crs::from_epsg(code).ok().and_then(|c| build(&c, Some(code))),
@@ -256,5 +281,59 @@ mod tests {
         assert_eq!(gdal_wkt(&crs).as_deref(), Some(wkt));
         let raster = SpatialRef::from_raster_crs(&crate::raster::CrsInfo { epsg: None, wkt: Some(wkt.into()), proj4: None });
         assert_eq!((raster.epsg, raster.wkt.as_deref()), (None, Some(wkt)));
+    }
+
+    #[test]
+    fn custom_wkt_preserves_datum_and_ellipsoid_names() {
+        let wkt = r#"PROJCS["custom_laea_grs80",GEOGCS["unknown",DATUM["Unknown based on GRS 1980 ellipsoid",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Azimuthal_Equal_Area"],PARAMETER["latitude_of_center",45],PARAMETER["longitude_of_center",-100],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let crs = SpatialRef::from_wkt(wkt);
+        let out = gdal_wkt(&crs).unwrap();
+        assert!(out.contains("Unknown based on GRS 1980 ellipsoid"), "{out}");
+        assert!(out.contains("GRS 1980"), "{out}");
+        assert!(!out.contains(r#"DATUM["Custom""#), "{out}");
+    }
+
+    #[test]
+    fn custom_wkt2_converts_to_wkt1_preserving_datum_and_ellipsoid_names() {
+        let wkt2 = concat!(
+            r#"PROJCRS["Custom LAEA GRS80","#,
+            r#"BASEGEOGCRS["unknown",DATUM["Unknown based on GRS 1980 ellipsoid","#,
+            r#"ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]]],"#,
+            r#"CONVERSION["unnamed",METHOD["Lambert Azimuthal Equal Area",ID["EPSG",9820]],"#,
+            r#"PARAMETER["Latitude of natural origin",45,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"PARAMETER["Longitude of natural origin",-100,ANGLEUNIT["degree",0.0174532925199433]]],"#,
+            r#"CS[Cartesian,2],AXIS["easting",east,ORDER[1],LENGTHUNIT["metre",1]],"#,
+            r#"AXIS["northing",north,ORDER[2],LENGTHUNIT["metre",1]]]"#,
+        );
+        let crs = SpatialRef::from_wkt(wkt2);
+        let out = gdal_wkt(&crs).unwrap();
+        assert!(out.starts_with("PROJCS["), "expected WKT1 PROJCS for .prj compatibility, got: {out}");
+        assert!(out.contains("GRS 1980"), "{out}");
+        assert!(!out.contains(r#"DATUM["Custom""#), "{out}");
+
+        // `.prj` writer receives the same WKT1 output.
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("sample.asc");
+        let info = crate::raster::CrsInfo { epsg: None, wkt: Some(wkt2.into()), proj4: None };
+        crate::drivers::common::write_prj(&data_path, &info).unwrap();
+        let prj = std::fs::read_to_string(data_path.with_extension("prj")).unwrap();
+        assert!(prj.starts_with("PROJCS["), "expected WKT1 in .prj, got: {prj}");
+        assert!(prj.contains("GRS 1980"), "{prj}");
+    }
+
+    #[test]
+    fn non_wkt1_representable_wkt2_falls_through_verbatim() {
+        // Engineering WKT2 CRSs cannot be represented in strict OGC WKT1; `gdal_wkt` preserves
+        // the WKT2 verbatim rather than dropping the CRS or synthesizing a lossy "Custom" datum.
+        let eng_wkt2 = concat!(
+            r#"ENGCRS["Local site grid","#,
+            r#"EDATUM["Local origin"],"#,
+            r#"CS[Cartesian,2],"#,
+            r#"AXIS["x",east,ORDER[1],LENGTHUNIT["metre",1]],"#,
+            r#"AXIS["y",north,ORDER[2],LENGTHUNIT["metre",1]]]"#,
+        );
+        let crs = SpatialRef::from_wkt(eng_wkt2);
+        assert!(crs.to_wkt1_strict().is_none(), "expected ENGCRS to have no strict WKT1 form");
+        assert_eq!(gdal_wkt(&crs).as_deref(), Some(eng_wkt2));
     }
 }

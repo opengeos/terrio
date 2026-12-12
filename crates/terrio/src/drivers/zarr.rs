@@ -3407,7 +3407,11 @@ fn convention(name: &str, uuid: &str, what: &str) -> Value {
 fn proj_attrs(s: &crate::crs::SpatialRef, attrs: &mut Value) {
     if let Some(code) = s.authority_code() {
         attrs["proj:code"] = json!(code);
-    } else if let Some(pj) = super::wkt::gdal_wkt(s).and_then(|w| crate::drivers::vector::projjson::from_wkt1(&w, None)) {
+    } else if let Some(pj) = super::wkt::gdal_wkt(s)
+        .and_then(|w| crate::drivers::vector::projjson::from_wkt1(&w, None))
+        .or_else(|| s.to_gdal_projjson(false).ok())
+        .or_else(|| s.to_projjson().ok().and_then(|j| serde_json::from_str(&j).ok()))
+    {
         attrs["proj:projjson"] = pj;
     }
 }
@@ -3505,9 +3509,16 @@ fn write_level(
     }
 
     // Coordinates of the pixel centres.
-    let geographic =
-        s.epsg.and_then(|c| crate::crs::SpatialRef::from_epsg(c).ok()).and_then(|c| c.to_wkt()).is_some_and(|w| w.starts_with("GEOGCS"))
-            || super::wkt::gdal_wkt(&s).is_some_and(|w| w.starts_with("GEOGCS"));
+    let is_geog_wkt = |w: String| {
+        let t = w.trim_start();
+        t.starts_with("GEOGCS")
+            || t.starts_with("GEOGCRS")
+            || t.starts_with("GEOGRAPHICCRS")
+            || t.starts_with("GEODCRS")
+            || t.starts_with("GEODETICCRS")
+    };
+    let geographic = s.epsg.and_then(|c| crate::crs::SpatialRef::from_epsg(c).ok()).and_then(|c| c.to_wkt()).is_some_and(is_geog_wkt)
+        || super::wkt::gdal_wkt(&s).is_some_and(is_geog_wkt);
     let xs: Vec<u8> = (0..r.cols).flat_map(|c| (r.x_min + (c as f64 + 0.5) * r.cell_size_x).to_le_bytes()).collect();
     let ys: Vec<u8> = (0..r.rows).flat_map(|row| (r.y_max() - (row as f64 + 0.5) * r.cell_size_y).to_le_bytes()).collect();
     for (dim, n, data, axis) in [(xname, r.cols, xs, "X"), (yname, r.rows, ys, "Y")] {
@@ -5356,5 +5367,44 @@ mod tests {
         // Uncancelled sampled read still succeeds and preserves sparse chunk selection.
         let ok = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), None).unwrap();
         assert!(ok.is_some());
+    }
+
+    #[test]
+    fn custom_wkt2_geographic_crs_preserves_geozarr_projjson_and_cf_axes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wkt2 = concat!(
+            r#"GEOGCRS["Custom Sphere","#,
+            r#"DATUM["Custom Sphere Datum",ELLIPSOID["Sphere",6371000,0,LENGTHUNIT["metre",1]]],"#,
+            r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"CS[ellipsoidal,2],"#,
+            r#"AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]"#,
+        );
+        let cfg = crate::raster::RasterConfig {
+            cols: 4,
+            rows: 4,
+            bands: 1,
+            data_type: DataType::F32,
+            crs: crate::raster::CrsInfo { epsg: None, wkt: Some(wkt2.into()), proj4: None },
+            ..Default::default()
+        };
+        let ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::F32(vec![1.0; 16])).unwrap(), false);
+
+        let sp_path = dir.path().join("sp.zarr");
+        let mut sp_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
+        sp_opts.creation_options.push(("FORMAT".into(), "ZARR_V3".into()));
+        sp_opts.creation_options.push(("GEOREFERENCING_CONVENTION".into(), "SPATIAL_PROJ".into()));
+        crate::write_raster_dataset(&ds, sp_path.to_str().unwrap(), &sp_opts).unwrap();
+        let sp_meta: Value = serde_json::from_str(&std::fs::read_to_string(sp_path.join("sp/zarr.json")).unwrap()).unwrap();
+        assert!(sp_meta["attributes"].get("proj:projjson").is_some(), "expected proj:projjson in {sp_meta}");
+
+        let cf_path = dir.path().join("cf.zarr");
+        let mut cf_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
+        cf_opts.creation_options.push(("FORMAT".into(), "ZARR_V3".into()));
+        cf_opts.creation_options.push(("GEOREFERENCING_CONVENTION".into(), "CF".into()));
+        crate::write_raster_dataset(&ds, cf_path.to_str().unwrap(), &cf_opts).unwrap();
+        let x_meta: Value = serde_json::from_str(&std::fs::read_to_string(cf_path.join("x/zarr.json")).unwrap()).unwrap();
+        assert_eq!(x_meta["attributes"]["standard_name"], "longitude", "{x_meta}");
+        assert_eq!(x_meta["attributes"]["units"], "degrees_east", "{x_meta}");
     }
 }

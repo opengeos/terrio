@@ -24,6 +24,8 @@ import tempfile
 import numpy as np
 from osgeo import gdal, osr
 
+import gdal_oracle
+
 gdal.UseExceptions()
 
 
@@ -112,15 +114,33 @@ def compare(gdal_path, terrio_path, tol):
     }
     px = abs(g["gt"][1]) or 1.0
     res["gt_diff_px"] = max(abs(a - b) for a, b in zip(g["gt"], t["gt"])) / px
-    if g["srs"] is None or t["srs"] is None:
-        res["same_crs"] = g["srs"] is None and t["srs"] is None
-    else:
-        res["same_crs"] = bool(g["srs"].IsSame(t["srs"], ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES", "CRITERION=EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS"]))
+    crs_diffs = gdal_oracle.compare_srs(g["srs"], t["srs"])
+    res["same_crs"] = not crs_diffs
     if gdal_path.endswith(".nc"):
         # netCDF attributes, as GDAL reads them from both files.
         res["same_metadata"] = g["metadata"] == t["metadata"]
     if not res["same_size"]:
         return res
+    # Check band color tables and color interpretation on formats that preserve them.
+    lower_path = gdal_path.lower()
+    check_ct = lower_path.endswith((".tif", ".tiff", ".vrt", ".png"))
+    check_ci = lower_path.endswith((".tif", ".tiff", ".vrt"))
+    if check_ct or check_ci:
+        g_ds, t_ds = gdal.Open(gdal_path), gdal.Open(terrio_path)
+        extra_diffs = gdal_oracle.compare_raster_datasets(
+            g_ds,
+            t_ds,
+            check_geotransform=False,
+            check_pixels=False,
+            check_crs=False,
+            check_nodata=False,
+            check_type=False,
+            check_masks=False,
+            check_color_table=check_ct,
+            check_color_interp=check_ci,
+        )
+        if extra_diffs:
+            res["extra_diffs"] = extra_diffs
     gd, td = g["data"], t["data"]
     gnd = g["nodata"][0]
     tnd = t["nodata"][0]
@@ -512,11 +532,13 @@ def format_row(r):
         return f"{r['name']:<42} ERROR {r['error']}"
     if not r["same_size"]:
         return f"{r['name']:<42} size differs (GDAL {r['size']})"
+    extra = r.get("extra_diffs") or []
     return (
         f"{r['name']:<42} {r['size']:>14} type={'ok' if r['same_type'] else 'DIFF'} crs={'ok' if r['same_crs'] else 'DIFF'} "
         f"gt={r['gt_diff_px']:.1e}px valid_mismatch={r['valid_mismatch']} exact={100 * r['exact']:.3f}% ({r['differing']} differ) "
         f"tol={100 * r['within_tol']:.2f}% max={r['max_diff']:.3g}"
         + ("" if r.get("same_metadata", True) else " metadata=DIFF")
+        + (f" extra={'; '.join(extra)}" if extra else "")
     )
 
 
