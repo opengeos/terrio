@@ -38,8 +38,8 @@
 //! tile of a grid shares, or along a band dimension), and none of those it covers whole, even when a
 //! later window overlapping it reads them again. A read whose decoded values take more than a
 //! quarter of that share (or of the cache, when smaller) keeps none (a decimated read: the values of
-//! the window it samples). The arrays open at once of one array in a local directory share that
-//! share and what is kept in it (a dataset per thread decodes each chunk once between them): a
+//! the window it samples). The arrays open at once on one local array share that budget and
+//! the chunks kept in it (a dataset per thread decodes each chunk once between them): a
 //! chunk another array kept is placed only while its file is as it was and was settled (changed at
 //! least 2 seconds before it was read), and an array always places the chunks it kept itself. Arrays
 //! of other stores keep their own.

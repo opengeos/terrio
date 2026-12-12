@@ -1711,10 +1711,11 @@ fn decode_chunk(
     let slot = chunk_slot(a, idx);
     let cache_key = |inner: usize| Some((slot?, u32::try_from(inner).ok()?));
     // The chunk's file as it is now ([`Node::stamp`]), taken once and before the file is read, and
-    // only when a chunk may be placed from the cache or kept (a read that does neither, such as a
-    // whole array's, asks the file system nothing): a kept chunk is placed only if its file is
-    // still as it was, which another reader of the array's chunks ([`CacheHandle::of`]) may have
-    // kept long ago. `None`: the chunk is neither kept nor placed.
+    // only when a chunk may be placed from the cache or kept (an unsharded chunk of a read that
+    // does neither, such as a whole array's, asks the file system nothing; a shard is asked once,
+    // for its index): a kept chunk is placed only if its file is still
+    // as it was, which another reader of the array's chunks ([`CacheHandle::of`]) may have kept long
+    // ago. `None`: the chunk is neither kept nor placed.
     let stamped = std::sync::OnceLock::new();
     let stamp_now = || *stamped.get_or_init(|| a.node.stamp(&key));
     // Places the chunk from the cache into the output through `put`, if it is there: whether it was.
