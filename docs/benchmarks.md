@@ -1358,18 +1358,23 @@ whole 2 GiB array), and GDAL copies the chunks in 11.8 s at 130 MB and is killed
 under 256 MiB GDAL is killed on both.
 
 `geoparquet-large`'s reads return about as many rows as GeoParquet's: 3,941 polygons in a bbox,
-64,694 in 16, and 3,996 rows for `where`, which reads every row group of the 1.9 GB file. Uncapped,
-terrio peaks at 151–242 MB locally and 186–423 MB over HTTP (423 at `threads8`), GDAL at 438–6,146
-MB and 526–6,281 MB (`where` the highest). Under a 256 MiB cap GDAL is killed in every case. terrio
-completes every local case (152–243 MB under the cap) and, over HTTP, `bbox`, `where`, the 16
-bboxes through one handle and `threads1` (188–316 MB); it is killed over HTTP on `threads2`,
-`threads4` and `threads8` (329–423 MB uncapped, against the local reads' 227–243). A bbox read fetches the data pages
-that hold its rows, as the local read reads them, not whole column chunks: the 16 bboxes read 262 MB
-over HTTP (207 requests) and 304 MB locally, whereas whole chunks read 490 MB (258 requests) over
-HTTP, where the build before was killed on all of them (344–694 MB uncapped); the decoded row
-groups' memory goes back to the system after each row group and window. terrio's 16 bboxes return
-one polygon more than GDAL's: its covering bbox (float32, rounded outward) meets the box, its
-geometry does not, and GDAL tests the geometry.
+64,694 in 16, and 3,996 rows for `where`, which reads every row group of the 1.9 GB file. Peak
+memory is the worker's peak resident set (MiB, `VmHWM`), which includes about 60-80 MiB of mapped
+libraries that a cgroup reclaims; bytes read are MB. Uncapped, terrio peaks at 150-253 MiB locally
+and 186-437 MiB over HTTP (437 at `threads8`), GDAL at 434-6,155 MiB and 544-6,281 MiB (`where`
+the highest). Under a 256 MiB cap GDAL is killed in every case. terrio completes every local case
+(149-253 MiB) and, over HTTP, `bbox`, `where`, the 16 bboxes through one handle and `threads1`
+(186-323 MiB, which is below the cap as the cgroup counts it); it is killed over HTTP on
+`threads2`, `threads4` and `threads8` (342-437 MiB uncapped, against the local reads' 236-252).
+The build before was killed on all five 16-bbox cases over HTTP (344-702 MiB uncapped). A bbox
+read of a file larger than the HTTP cache (64 MiB by default) fetches the data pages that hold its
+rows, as the local read reads them, not whole column chunks: the 16 bboxes read 262 MB over HTTP
+(207 requests) and 323 MB locally, where whole chunks read 490 MB (258 requests) over HTTP. A file
+the cache holds is read by whole chunks as before, which later bboxes of its row groups find in the
+cache: fetching their pages instead took 1.0 s instead of 0.57 s for the 16 bboxes of a 54 MB
+file. The memory of each decoded window goes back to the system when it is done. terrio's 16
+bboxes return one polygon more than GDAL's: its covering bbox (float32, rounded outward) meets
+the box, its geometry does not, and GDAL tests the geometry.
 
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install

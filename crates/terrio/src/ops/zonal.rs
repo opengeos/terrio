@@ -749,7 +749,7 @@ pub fn zonal_stats_with(
 /// Hands the memory freed by a reduced source back to the system. glibc keeps freed strips in the
 /// arena of the thread that freed them, for that thread to reuse: with sources on many threads,
 /// every arena holds its own (100 Sentinel-2 bands on 32 threads peak at 2.7 GB instead of 3.9,
-/// as fast). A GeoParquet read calls it after each window of row groups it decodes.
+/// as fast). A remote GeoParquet read calls it after each window of row groups it decodes.
 pub(crate) fn release_freed_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: `malloc_trim` only returns free pages of glibc's heaps to the system.

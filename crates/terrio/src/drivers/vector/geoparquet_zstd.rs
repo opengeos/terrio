@@ -70,7 +70,7 @@ pub(super) fn reader<R: ChunkReader + 'static>(
     let levels = parquet_to_arrow_field_levels(meta.file_metadata().schema_descr(), mask, Some(fields))?;
     // As `ParquetRecordBatchReaderBuilder` does, to avoid allocating a large buffer.
     let batch_size = batch_size.min(meta.file_metadata().num_rows() as usize).max(1);
-    let row_groups = ZstdRowGroups { input: Arc::new(input), meta: meta.clone(), groups };
+    let row_groups = ZstdRowGroups { input: Arc::new(input), meta: meta.clone(), groups, indexed: selection.is_some() };
     ParquetRecordBatchReader::try_new_with_row_groups(&levels, &row_groups, batch_size, selection)
 }
 
@@ -78,6 +78,8 @@ struct ZstdRowGroups<R> {
     input: Arc<R>,
     meta: Arc<ParquetMetaData>,
     groups: Vec<usize>,
+    /// Whether rows are selected: pages are then found from the offset index where it is sound.
+    indexed: bool,
 }
 
 impl<R: ChunkReader + 'static> RowGroups for ZstdRowGroups<R> {
@@ -86,7 +88,13 @@ impl<R: ChunkReader + 'static> RowGroups for ZstdRowGroups<R> {
     }
 
     fn column_chunks(&self, i: usize) -> Result<Box<dyn PageIterator>> {
-        Ok(Box::new(Chunks { input: self.input.clone(), meta: self.meta.clone(), column: i, groups: self.groups.clone().into_iter() }))
+        Ok(Box::new(Chunks {
+            input: self.input.clone(),
+            meta: self.meta.clone(),
+            column: i,
+            groups: self.groups.clone().into_iter(),
+            indexed: self.indexed,
+        }))
     }
 
     fn row_groups(&self) -> Box<dyn Iterator<Item = &RowGroupMetaData> + '_> {
@@ -98,13 +106,14 @@ impl<R: ChunkReader + 'static> RowGroups for ZstdRowGroups<R> {
     }
 }
 
-/// The page readers of a column's chunks. Metadata read without its page index leaves the pages to
-/// be found from their headers.
+/// The page readers of a column's chunks. Pages are found from their headers, except in a read
+/// of selected rows (`indexed`) of a chunk whose offset index is sound ([`super::geoparquet_arrow::pages_fill_chunk`]).
 struct Chunks<R> {
     input: Arc<R>,
     meta: Arc<ParquetMetaData>,
     column: usize,
     groups: std::vec::IntoIter<usize>,
+    indexed: bool,
 }
 
 impl<R: ChunkReader + 'static> Chunks<R> {
@@ -114,7 +123,12 @@ impl<R: ChunkReader + 'static> Chunks<R> {
         let rows = rg.num_rows() as usize;
         // With the offset index, a page is found without reading the headers before it, so a
         // remote read that fetched only the pages it needs does not request the others' headers.
-        let locations = || self.meta.page_index_for_row_group(group).offset_index(self.column).map(|o| o.page_locations().clone());
+        let locations = || {
+            let (start, len) = chunk.byte_range();
+            let index = self.meta.page_index_for_row_group(group);
+            let pages = index.offset_index(self.column)?.page_locations();
+            (self.indexed && super::geoparquet_arrow::pages_fill_chunk(pages, start, len)).then(|| pages.clone())
+        };
         if !matches!(chunk.compression(), Compression::ZSTD(_)) {
             return Ok(Box::new(SerializedPageReader::new(self.input.clone(), chunk, rows, locations())?));
         }
