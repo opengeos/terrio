@@ -1577,6 +1577,22 @@ mod tests {
         write(std::slice::from_ref(&layer), "/dev/null").unwrap();
     }
 
+    /// An existing file that can be written but not read is overwritten, as `fs::write` does.
+    #[cfg(unix)]
+    #[test]
+    fn write_overwrites_a_write_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut layer = Layer::new("points").with_epsg(4326);
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![] });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.gpkg");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        write(std::slice::from_ref(&layer), path.to_str().unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(wbvector::geopackage::read_layer(path.to_str().unwrap(), "points").unwrap().len(), 1);
+    }
+
     /// A write that fails leaves an existing file as it was, as when the whole file is built
     /// before it is written: here a layer named as the table that a JSON field adds, which only
     /// shows once the layers' tables are written.

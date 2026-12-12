@@ -196,6 +196,33 @@ def test_write_vector_of_a_dataset_or_layer_reads_back_the_same(tmp_path, ext):
     assert ds[0].to_geojson() == before
 
 
+def test_write_vector_warnings_are_issued_after_the_layer_is_released(tmp_path):
+    """A warning handler may change the layer being written, as when the layer was copied first."""
+    import warnings
+
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {"geom": "a"}, "geometry": {"type": "Point", "coordinates": [1, 2]}}
+            ],
+        },
+        name="points",
+    )
+    seen = []
+
+    def show(message, *args, **kwargs):
+        seen.append(str(message))
+        layer.name = "renamed"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = show
+        terrio.write_vector(layer, str(tmp_path / "out.gpkg"))
+    assert seen, "writing the field named as the geometry column warns"
+    assert layer.name == "renamed"
+
+
 def test_vector_dataset_access(tmp_path):
     a = terrio.Layer.from_geojson(POLYGONS, name="a")
     b = terrio.Layer.from_geojson(POLYGONS, name="b")

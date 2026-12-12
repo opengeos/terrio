@@ -488,7 +488,13 @@ fn write_vector(
         Some(layer) => std::slice::from_ref(&**layer),
         None => &layers,
     };
-    crate::with_warnings(py, || terrio::ops::vector_filter::write_vector_with_mode(to_write, path, &options, mode))
+    let _ = terrio::warnings::take();
+    let written = py.detach_result(|| terrio::ops::vector_filter::write_vector_with_mode(to_write, path, &options, mode)).py();
+    // The layer is released before the warnings are issued: a handler may change it.
+    drop(resolved);
+    drop(layer);
+    let warned = crate::issue_warnings(py, terrio::warnings::take());
+    written.and(warned)
 }
 
 /// Converts a dataset to another format, optionally reprojecting, subsetting and filtering it,
