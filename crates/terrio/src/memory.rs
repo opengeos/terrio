@@ -1615,10 +1615,15 @@ mod tests {
     #[test]
     fn memory_codec_preserves_color_overrides() {
         let mut ds = raster(1, DataType::U8);
+        ds.band_metadata = vec![crate::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() }];
+        let bytes = codec::write_raster(&ds, RasterDriver::GTiff, &RasterWriteOptions::default(), "raster").unwrap();
+        let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
+        assert_eq!(back.band_color_interp(1), "Alpha");
+        // GDAL 3.13.3 writes a gray band 1 given as Undefined as Gray.
         ds.band_metadata = vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }];
         let bytes = codec::write_raster(&ds, RasterDriver::GTiff, &RasterWriteOptions::default(), "raster").unwrap();
         let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
-        assert_eq!(back.band_color_interp(1), "Undefined");
+        assert_eq!(back.band_color_interp(1), "Gray");
     }
 
     #[test]

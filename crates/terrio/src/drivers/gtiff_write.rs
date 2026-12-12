@@ -1619,9 +1619,12 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
     let implied: Vec<&str> = (0..samples).map(|i| implied_color_interp(photometric, &extra, base_samples, i)).collect();
     // GDAL 3.13.3's `GTiffDataset::CreateCopy` ignores the first three bands' colour
     // interpretations under PHOTOMETRIC=RGB given, and their Undefined ones in YCbCr: those read
-    // as red, green and blue. Others, such as Gray or Blue first, are kept in YCbCr.
+    // as red, green and blue. Others, such as Gray or Blue first, are kept in YCbCr. A gray first
+    // band given as Undefined (a source without colour interpretations, as a Zarr array) reads as
+    // Gray: GDAL 3.13.3's `SetColorInterpretation` takes Undefined for the photometric's own.
     let ignored = |i: usize, c: &str| {
         implied.get(i).is_some_and(|m| m.eq_ignore_ascii_case(c))
+            || (i == 0 && c.eq_ignore_ascii_case("Undefined") && implied.first() == Some(&"Gray"))
             || (i < 3 && (opts.photometric == Some(2) || (photometric == 6 && c.eq_ignore_ascii_case("Undefined"))))
     };
     let layout = Layout {
