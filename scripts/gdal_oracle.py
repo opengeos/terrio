@@ -143,6 +143,7 @@ def compare_raster_datasets(
     *,
     lossy: float = 0.0,
     gt_tol: float = 1e-9,
+    check_geotransform: bool = True,
     check_pixels: bool = True,
     check_crs: bool = True,
     check_crs_details: bool = False,
@@ -167,6 +168,7 @@ def compare_raster_datasets(
         actual: Dataset under test.
         lossy: Maximum allowed per-pixel absolute difference for lossy codecs (0 for exact).
         gt_tol: Relative/absolute tolerance for geotransform coefficients.
+        check_geotransform: Compare dataset geotransforms against ``gt_tol``.
         check_pixels: Compare raster sample arrays.
         check_crs: Compare spatial reference equivalence.
         check_crs_details: Also verify datum/ellipsoid names and PROJ4 export.
@@ -193,9 +195,10 @@ def compare_raster_datasets(
     if expected.RasterCount != actual.RasterCount:
         return [f"bands {actual.RasterCount} vs {expected.RasterCount}"]
 
-    ge, ga = expected.GetGeoTransform(), actual.GetGeoTransform()
-    if not all(math.isclose(x, y, rel_tol=gt_tol, abs_tol=gt_tol) for x, y in zip(ge, ga)):
-        diffs.append(f"geotransform {list(ga)} vs {list(ge)}")
+    if check_geotransform:
+        ge, ga = expected.GetGeoTransform(), actual.GetGeoTransform()
+        if not all(math.isclose(x, y, rel_tol=gt_tol, abs_tol=gt_tol) for x, y in zip(ge, ga)):
+            diffs.append(f"geotransform {list(ga)} vs {list(ge)}")
 
     if check_crs and expected.GetProjection():
         exp_srs = expected.GetSpatialRef()

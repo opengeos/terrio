@@ -126,6 +126,7 @@ def compare(gdal_path, terrio_path, tol):
     extra_diffs = gdal_oracle.compare_raster_datasets(
         g_ds,
         t_ds,
+        check_geotransform=False,
         check_pixels=False,
         check_crs=False,
         check_nodata=False,

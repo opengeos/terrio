@@ -30,13 +30,15 @@ fn num(v: f64) -> String {
 }
 
 /// The CRS as GDAL-style WKT for raster writers (ENVI, SAGA, ERS, Zarr, netCDF, and `.prj`
-/// sidecars).
+/// sidecars), matching GDAL 3.13 WKT conventions.
 ///
 /// For EPSG-identified CRSs, emits GDAL-style OGC WKT1 from terrio's EPSG table. For non-EPSG
 /// CRSs with a stored WKT, returns WKT1 verbatim (preserving custom datum, ellipsoid, and
 /// projection names rather than rebuilding a synthetic `"Custom"` datum through `wbprojection`),
-/// and converts WKT2 inputs to WKT1 via [`SpatialRef::to_wkt1_strict`] when representable
-/// (passing WKT2 through only when WKT1 cannot describe the CRS). Returns `None` when nothing
+/// and converts WKT2 inputs to WKT1 via [`SpatialRef::to_wkt1_strict`] when representable.
+/// When a non-EPSG WKT2 CRS has no lossless WKT1 representation (such as an `ENGCRS`), the WKT2
+/// string is passed through verbatim rather than dropping the CRS or synthesizing a lossy
+/// `"Custom"` datum, matching GDAL 3.13 readers that accept WKT2. Returns `None` when nothing
 /// is known.
 pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
     // EPSG codes: the WKT GDAL writes, from terrio's EPSG table.
@@ -316,5 +318,21 @@ mod tests {
         let prj = std::fs::read_to_string(data_path.with_extension("prj")).unwrap();
         assert!(prj.starts_with("PROJCS["), "expected WKT1 in .prj, got: {prj}");
         assert!(prj.contains("GRS 1980"), "{prj}");
+    }
+
+    #[test]
+    fn non_wkt1_representable_wkt2_falls_through_verbatim() {
+        // Engineering WKT2 CRSs cannot be represented in strict OGC WKT1; `gdal_wkt` preserves
+        // the WKT2 verbatim rather than dropping the CRS or synthesizing a lossy "Custom" datum.
+        let eng_wkt2 = concat!(
+            r#"ENGCRS["Local site grid","#,
+            r#"EDATUM["Local origin"],"#,
+            r#"CS[Cartesian,2],"#,
+            r#"AXIS["x",east,ORDER[1],LENGTHUNIT["metre",1]],"#,
+            r#"AXIS["y",north,ORDER[2],LENGTHUNIT["metre",1]]]"#,
+        );
+        let crs = SpatialRef::from_wkt(eng_wkt2);
+        assert!(crs.to_wkt1_strict().is_none(), "expected ENGCRS to have no strict WKT1 form");
+        assert_eq!(gdal_wkt(&crs).as_deref(), Some(eng_wkt2));
     }
 }
