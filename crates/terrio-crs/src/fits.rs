@@ -113,7 +113,7 @@ fn declared_datum(wkt: &str, code: u32, theirs: &Def) -> Match {
     let own = Datums::of(wkt);
     let named_datums = &own.codes;
     let mut own_datums = named_datums.clone();
-    own_datums.retain(|d| !epsg::geographic_on(*d).is_empty());
+    own_datums.retain(|d| epsg::has_geographic_on(*d));
     let registered = SpatialRef { epsg: Some(code), ..Default::default() }.to_wkt();
     let registered = registered.as_deref().map(|w| def::split_compound(w).map(|(h, _)| h).unwrap_or_else(|| w.to_string()));
     let their = registered.as_deref().map(Datums::of).unwrap_or_default();

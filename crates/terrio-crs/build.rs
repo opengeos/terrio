@@ -17,10 +17,63 @@ fn main() {
     // src/catalog.rs `catalog_text`); WebAssembly modules keep the catalog compressed.
     if !wasm {
         std::fs::write(out_dir.join("epsg.tsv"), &epsg).expect("the EPSG table is written to OUT_DIR");
+        std::fs::write(out_dir.join("epsg_index.bin"), line_index(&epsg)).expect("the EPSG line index is written to OUT_DIR");
         let catalog = zrip::decompress(include_bytes!("data/crs_catalog.tsv.zst")).expect("data/crs_catalog.tsv.zst is a Zstandard frame");
         assert!(std::str::from_utf8(&catalog).is_ok(), "data/crs_catalog.tsv.zst holds UTF-8 text");
         std::fs::write(out_dir.join("crs_catalog.tsv"), catalog).expect("the CRS catalog is written to OUT_DIR");
     }
+}
+
+/// An index of the lines of the embedded EPSG table that a lookup of a CRS needs, so that it reads
+/// them without indexing the whole text (src/epsg.rs `direct`). For each of the kinds `C`, `O`,
+/// `X`, `K` and `V`, in this order: the number m of its lines (u32), their keys in ascending order
+/// (u32) and the offsets of the lines in the text (u32), all little-endian. Then the number of
+/// datums with a geographic 2D CRS of their own (a `C` line whose geographic CRS is its own code,
+/// without the 3D flag, on a `+proj=longlat` string: src/epsg.rs `geographic_on`) and their
+/// codes in ascending order.
+fn line_index(text: &[u8]) -> Vec<u8> {
+    let mut index: [Vec<(u32, u32)>; 5] = Default::default();
+    let mut at = 0;
+    for line in text.split_inclusive(|b| *b == b'\n') {
+        if let Some(slot) = b"COXKV".iter().position(|k| line.first() == Some(k)).filter(|_| line.get(1) == Some(&b'\t')) {
+            let key =
+                line[2..].split(|b| *b == b'\t').next().and_then(|k| std::str::from_utf8(k).ok()?.parse().ok()).expect("a numeric key");
+            index[slot].push((key, u32::try_from(at).expect("the table is smaller than 4 GiB")));
+        }
+        at += line.len();
+    }
+    let mut blob = Vec::new();
+    for lines in &mut index {
+        lines.sort_unstable();
+        assert!(lines.windows(2).all(|w| w[0].0 != w[1].0), "a key is on one line");
+        blob.extend((lines.len() as u32).to_le_bytes());
+        blob.extend(lines.iter().flat_map(|(k, _)| k.to_le_bytes()));
+        blob.extend(lines.iter().flat_map(|(_, o)| o.to_le_bytes()));
+    }
+    let mut datums: Vec<u32> = Vec::new();
+    for line in text.split(|b| *b == b'\n').filter(|l| l.starts_with(b"C\t")) {
+        let line = std::str::from_utf8(line).expect("the table is UTF-8").trim_end_matches('\r');
+        let mut f = line.splitn(11, '\t').skip(1);
+        let (Some(code), Some(_name), Some(datum), Some(geog)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
+        let (Some(_ops), Some(_grid_ops), Some(flags), Some(_area), Some(proj), Some(_wkt)) =
+            (f.next(), f.next(), f.next(), f.next(), f.next(), f.next())
+        else {
+            continue;
+        };
+        // As `geographic_on` reads the fields: the geographic CRS's code is the line's, numerically.
+        if let (Ok(code), Ok(geog)) = (code.parse::<u32>(), geog.parse::<u32>())
+            && geog == code
+            && !flags.contains('3')
+            && proj.starts_with("+proj=longlat")
+        {
+            datums.extend(datum.parse::<u32>());
+        }
+    }
+    datums.sort_unstable();
+    datums.dedup();
+    blob.extend((datums.len() as u32).to_le_bytes());
+    blob.extend(datums.iter().flat_map(|d| d.to_le_bytes()));
+    blob
 }
 
 /// The text of the EPSG table (lines `kind<TAB>key<TAB>...`) cut into chunks of about 128 KiB on

@@ -129,10 +129,12 @@ fi
 usgs_3dep=https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1/TIFF/historical
 usgs_edition=20260708
 if [ "$(cat usgs_3dep_edition 2>/dev/null || true)" != "$usgs_edition" ]; then
-  rm -f usgs_dem.tif USGS_1_n40w107.tif USGS_1_n41w106.tif USGS_1_n41w107.tif
+  rm -f usgs_dem.tif USGS_1_n40w106.tif USGS_1_n40w107.tif USGS_1_n41w106.tif USGS_1_n41w107.tif
   rm -f wasm_refs/translate_srcwin.tif wasm_refs/translate_scale.tif wasm_refs/warp_3857.tif wasm_refs/done
 fi
 [ -e usgs_dem.tif ] || curl -sSfL -o usgs_dem.tif "$usgs_3dep/n40w106/USGS_1_n40w106_$usgs_edition.tif"
+# Several comparison scripts reference the n40w106 tile by its USGS tile name.
+[ -e USGS_1_n40w106.tif ] || ln -s usgs_dem.tif USGS_1_n40w106.tif 2>/dev/null || cp usgs_dem.tif USGS_1_n40w106.tif
 # Adjacent tiles, for mosaics.
 for t in n40w107 n41w106 n41w107; do
   [ -e "USGS_1_$t.tif" ] || curl -sSfL -o "USGS_1_$t.tif" "$usgs_3dep/$t/USGS_1_${t}_$usgs_edition.tif"

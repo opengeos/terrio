@@ -1186,6 +1186,7 @@ c-blosc (https://github.com/Blosc/c-blosc)
 
 Terrio files derived from c-blosc source files (each file's header names them):
   crates/terrio/src/drivers/zarr.rs
+  crates/terrio/src/drivers/zarr/encode.rs
 
 The copyright notices of those source files:
   Copyright (c) 2021  The Blosc Developers <blosc@blosc.org>

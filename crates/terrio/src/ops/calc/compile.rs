@@ -338,6 +338,15 @@ impl V {
     }
 }
 
+#[inline(never)]
+fn eval_const(e: &Expr) -> Option<V> {
+    let lookup = |_: &str| None;
+    Some(match (Evaluator { lookup: &lookup }).eval(e).ok()? {
+        Val::Arr(a) => V::S(Scalar::of_arr(&a)?),
+        w => V::W(w),
+    })
+}
+
 struct Builder<'a> {
     nodes: Vec<Node>,
     cse: HashMap<(Instr, DType), Reg>,
@@ -381,29 +390,36 @@ impl Builder<'_> {
     /// Whether `e` reads an input. The type of `astype` (its second argument or `dtype=`) is a type
     /// name even where an input has the same name, as the interpreter reads it.
     fn reads_input(&self, e: &Expr) -> bool {
-        match e {
-            Expr::Name(n) => self.inputs.iter().any(|i| &i.name == n),
-            Expr::Unary(_, e) | Expr::Not(e) => self.reads_input(e),
-            Expr::Binary(_, a, b) => self.reads_input(a) || self.reads_input(b),
-            Expr::Compare(a, rest) => self.reads_input(a) || rest.iter().any(|(_, e)| self.reads_input(e)),
-            Expr::And(v) | Expr::Or(v) => v.iter().any(|e| self.reads_input(e)),
-            Expr::Call(name, args, kwargs) => {
-                let astype = name == "astype";
-                args.iter().enumerate().any(|(i, e)| !(astype && i == 1) && self.reads_input(e))
-                    || kwargs.iter().any(|(k, e)| !(astype && k == "dtype") && self.reads_input(e))
+        let mut stack = vec![e];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Expr::Name(n) => {
+                    if self.inputs.iter().any(|i| &i.name == n) {
+                        return true;
+                    }
+                }
+                Expr::Unary(_, x) | Expr::Not(x) => stack.push(x),
+                Expr::Binary(_, a, b) => stack.extend([&**a, &**b]),
+                Expr::Compare(a, rest) => {
+                    stack.push(a);
+                    stack.extend(rest.iter().map(|(_, x)| x));
+                }
+                Expr::And(v) | Expr::Or(v) => stack.extend(v),
+                Expr::Call(name, args, kwargs) => {
+                    let astype = name == "astype";
+                    stack.extend(args.iter().enumerate().filter(|(i, _)| !(astype && *i == 1)).map(|(_, x)| x));
+                    stack.extend(kwargs.iter().filter(|(k, _)| !(astype && k == "dtype")).map(|(_, x)| x));
+                }
+                Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) => {}
             }
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) => false,
         }
+        false
     }
 
     fn eval(&mut self, e: &Expr) -> Option<V> {
         // Parts reading no input are evaluated by the interpreter.
         if !self.reads_input(e) {
-            let lookup = |_: &str| None;
-            return Some(match (Evaluator { lookup: &lookup }).eval(e).ok()? {
-                Val::Arr(a) => V::S(Scalar::of_arr(&a)?),
-                w => V::W(w),
-            });
+            return eval_const(e);
         }
         match e {
             Expr::Name(n) => {
@@ -414,28 +430,10 @@ impl Builder<'_> {
                 let x = self.eval(x)?;
                 self.unary_op(*op, &x)
             }
-            Expr::Binary(op, a, b) => {
-                let (a, b) = (self.eval(a)?, self.eval(b)?);
-                self.binary(*op, &a, &b)
-            }
-            Expr::Compare(first, rest) => {
-                let mut left = self.eval(first)?;
-                let mut acc: Option<V> = None;
-                for (op, r) in rest {
-                    let right = self.eval(r)?;
-                    let c = self.compare(*op, &left, &right)?;
-                    acc = Some(match acc {
-                        None => c,
-                        Some(prev) => self.logical(&[prev, c], Op::And)?,
-                    });
-                    left = right;
-                }
-                acc
-            }
-            Expr::And(items) | Expr::Or(items) => {
-                let vals = items.iter().map(|x| self.eval(x)).collect::<Option<Vec<_>>>()?;
-                self.logical(&vals, if matches!(e, Expr::And(_)) { Op::And } else { Op::Or })
-            }
+            Expr::Binary(op, a, b) => self.eval_binary(*op, a, b),
+            Expr::Compare(first, rest) => self.eval_compare(first, rest),
+            Expr::And(items) => self.eval_logical(items, Op::And),
+            Expr::Or(items) => self.eval_logical(items, Op::Or),
             Expr::Not(x) => {
                 let x = self.eval(x)?;
                 self.not(&x)
@@ -443,6 +441,48 @@ impl Builder<'_> {
             Expr::Call(name, args, kwargs) => self.call(name, args, kwargs),
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) => unreachable!("folded"),
         }
+    }
+
+    /// Unwinds left-associative binary chains iteratively while the prefix still reads an input,
+    /// preserving constant folding of input-free subtrees without O(N) call-stack depth.
+    #[inline(never)]
+    fn eval_binary(&mut self, op: BinOp, a: &Expr, b: &Expr) -> Option<V> {
+        let mut chain = vec![(op, b)];
+        let mut cur = a;
+        while let Expr::Binary(op2, a2, b2) = cur
+            && self.reads_input(cur)
+        {
+            chain.push((*op2, b2));
+            cur = a2;
+        }
+        let mut acc = self.eval(cur)?;
+        for (op, rhs) in chain.into_iter().rev() {
+            let r = self.eval(rhs)?;
+            acc = self.binary(op, &acc, &r)?;
+        }
+        Some(acc)
+    }
+
+    #[inline(never)]
+    fn eval_compare(&mut self, first: &Expr, rest: &[(CmpOp, Expr)]) -> Option<V> {
+        let mut left = self.eval(first)?;
+        let mut acc: Option<V> = None;
+        for (op, r) in rest {
+            let right = self.eval(r)?;
+            let c = self.compare(*op, &left, &right)?;
+            acc = Some(match acc {
+                None => c,
+                Some(prev) => self.logical(&[prev, c], Op::And)?,
+            });
+            left = right;
+        }
+        acc
+    }
+
+    #[inline(never)]
+    fn eval_logical(&mut self, items: &[Expr], op: Op) -> Option<V> {
+        let vals = items.iter().map(|x| self.eval(x)).collect::<Option<Vec<_>>>()?;
+        self.logical(&vals, op)
     }
 
     fn unary_op(&mut self, op: UnaryOp, v: &V) -> Option<V> {

@@ -293,14 +293,123 @@ fn decodes_subsampled_and_restarted_streams() {
     assert_eq!((ours.width, ours.height, ours.components), (w, h, 1));
 }
 
+/// The wide refill reads the same bits as a byte-by-byte reader whatever its alignment: stuffed
+/// `0xFF 0x00` pairs at every offset of an eight-byte window, then the marker that ends the
+/// segment and the zero bits after it.
+#[test]
+fn wide_refill_reads_stuffed_streams_bit_for_bit() {
+    for seed in 0..96u64 {
+        let spacing = 1 + seed as usize % 11;
+        let raw: Vec<u8> =
+            noise(150 + seed as usize, seed).into_iter().enumerate().map(|(i, b)| if i % spacing == 0 { 0xff } else { b }).collect();
+        let mut data: Vec<u8> = raw.iter().flat_map(|&b| if b == 0xff { vec![0xff, 0x00] } else { vec![b] }).collect();
+        data.extend_from_slice(&[0xff, 0xd9]);
+        let expected_bits: Vec<u8> =
+            raw.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i & 1)).chain(std::iter::repeat_n(0, 128)).collect();
+        let widths = [1u32, 7, 3, 16, 5, 13, 8, 2, 11, 9, 24, 4];
+        let mut bits = Bits::new(&data, 0);
+        let mut at = 0usize;
+        for n in widths.iter().cycle() {
+            if at > raw.len() * 8 + 64 {
+                break;
+            }
+            let want = expected_bits[at..at + *n as usize].iter().fold(0u32, |v, &b| v << 1 | b as u32);
+            assert_eq!(bits.bits(*n), want, "seed {seed}, bit {at}");
+            at += *n as usize;
+        }
+        assert!(bits.marker, "seed {seed}");
+    }
+}
+
+/// Streams full of stuffed bytes (noise at quality 100) decode alike with the combined-lookup
+/// block decoder of the whole-image reader and the streaming reader's per-symbol one, with and
+/// without restart intervals, optimized Huffman tables (codes past the lookup) and subsampling.
+#[test]
+fn combined_lookup_decoder_matches_the_streaming_reader_on_noisy_streams() {
+    use jpeg_encoder::SamplingFactor as F;
+    let (w, h) = (61usize, 45usize);
+    let rgb = noise(w * h * 3, 7);
+    let (mut checked, mut stuffed) = (0, 0);
+    for (sampling, restart, optimized, quality) in
+        [(F::F_1_1, 0, false, 100), (F::F_1_1, 0, true, 100), (F::F_2_2, 5, false, 95), (F::F_2_1, 3, false, 60), (F::F_1_2, 0, false, 100)]
+    {
+        let mut bytes = Vec::new();
+        let mut enc = jpeg_encoder::Encoder::new(&mut bytes, quality);
+        enc.set_sampling_factor(sampling);
+        enc.set_optimized_huffman_tables(optimized);
+        if restart > 0 {
+            enc.set_restart_interval(restart);
+        }
+        enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+        stuffed += bytes.windows(2).filter(|p| *p == [0xff, 0x00]).count();
+        for color in [Color::Raw, Color::Rgb] {
+            let eager = decode(&bytes, color).unwrap();
+            let streaming = decode_streaming_bytes(&bytes, color).unwrap();
+            assert!(eager.data == streaming.data, "{sampling:?}, restart {restart}, optimized {optimized}");
+            checked += 1;
+        }
+        // Cut anywhere in the entropy-coded data, as libjpeg continues with zero bits: the two
+        // readers still agree, errors included.
+        for cut in (bytes.len() - 12..bytes.len()).chain((600..bytes.len()).step_by(37)) {
+            let (eager, streaming) = (decode(&bytes[..cut], Color::Raw), decode_streaming_bytes(&bytes[..cut], Color::Raw));
+            let what = format!("{sampling:?}, restart {restart}, cut {cut}");
+            assert_eq!(eager.is_err(), streaming.is_err(), "{what}");
+            if let (Ok(eager), Ok(streaming)) = (eager, streaming) {
+                assert!(eager.data == streaming.data, "{what}");
+            }
+        }
+    }
+    assert_eq!(checked, 10);
+    assert!(stuffed > 20, "{stuffed} stuffed bytes");
+}
+
+/// The block decoder's table entries and its fallbacks, on hand-built bits: a ZRL symbol (three
+/// of them skip 48 coefficients), a code longer than the lookup (11 ones then a zero is 12 bits),
+/// and a DC symbol above 11 (an error as before).
+#[test]
+fn combined_lookup_handles_zrl_long_codes_and_invalid_dc_sizes() {
+    // DC: one 1-bit code for size 0. AC: three 2-bit codes, 00 = EOB, 01 = ZRL, 10 = run 0 size 1.
+    let dc = Huffman::new(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vec![0], false).unwrap();
+    let ac = Huffman::new(&[0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vec![0x00, 0xf0, 0x01], true).unwrap();
+    // 0 (DC) 01 01 01 (ZRL x3) 10 1 (coefficient 1 at zigzag 49) 00 (EOB).
+    let data = [0b0010_1011, 0b0100_0000, 0xff, 0xd9];
+    let mut block = [0i32; 64];
+    let mut pred = 5;
+    Bits::new(&data, 0).decode_block(&dc, &ac, &mut pred, &mut block).unwrap();
+    let mut expected = [0i32; 64];
+    expected[0] = 5;
+    expected[ZIGZAG[49]] = 1;
+    assert_eq!(block, expected);
+
+    // AC codes of 1 to 12 bits, one each: 0, 10, 110, ... The 12-bit code 111111111110 is symbol
+    // 0x03 (size 3) and is not in the lookup; it reads the extra bits 101 = 5.
+    let mut counts = [1u8; 16];
+    counts[12..].fill(0);
+    let values = vec![0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x03];
+    let ac = Huffman::new(&counts, values, true).unwrap();
+    assert!(ac.combined.contains(&0), "a code past the lookup has no entry");
+    // 0 (DC) 111111111110 101 0 (EOB).
+    let data = [0b0111_1111, 0b1111_0101, 0b0100_0000, 0xff, 0xd9];
+    let mut block = [0i32; 64];
+    Bits::new(&data, 0).decode_block(&dc, &ac, &mut 0, &mut block).unwrap();
+    let mut expected = [0i32; 64];
+    expected[ZIGZAG[1]] = 5;
+    assert_eq!(block, expected);
+
+    // A DC symbol above 11 is an error.
+    let dc_bad = Huffman::new(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vec![12], false).unwrap();
+    let data = [0u8; 8];
+    assert!(Bits::new(&data, 0).decode_block(&dc_bad, &ac, &mut 0, &mut [0i32; 64]).is_err());
+}
+
 /// A table with more codes of one length than fit in that many bits is an error, not a panic.
 #[test]
 fn overfull_huffman_table_is_an_error() {
     let mut counts = [0u8; 16];
     counts[0] = 2;
-    assert!(Huffman::new(&counts, vec![0, 1]).is_ok());
+    assert!(Huffman::new(&counts, vec![0, 1], true).is_ok());
     counts[0] = 3;
-    assert!(Huffman::new(&counts, vec![0, 1, 2]).is_err());
+    assert!(Huffman::new(&counts, vec![0, 1, 2], true).is_err());
 }
 
 /// A scan naming a Huffman table beyond JPEG's four is an error, not a panic.

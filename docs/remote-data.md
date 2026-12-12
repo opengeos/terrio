@@ -52,8 +52,8 @@ members of seek-optimized ZIP archives, SOZip, over `/vsizip//vsicurl/`). PMTile
 Zarr stores, JPEG 2000, GRIB, SRTM HGT, STAC tiled assets, COPC and EPT are read in place too
 (below), and WFS (`WFS:`), OGC API Features (`OAPIF:`) and ArcGIS feature-service queries
 (`ESRIJSON`, `ESRIPBF`) are read page by page (see [Formats](formats.md#vectors)). Other formats are downloaded to a temporary
-directory first; a remote shapefile's `.shx`, `.dbf`, `.prj` and `.cpg`
-come with it, except in a bbox read (below).
+directory first; a remote shapefile is read in place (below), and downloaded with its `.shx`,
+`.dbf`, `.prj` and `.cpg` only when it cannot be.
 
 A reader that knows the ranges it will read (a COG window's tiles, a GeoParquet filter's columns,
 PMTiles tiles, FlatGeobuf features) prefetches them: when they fit in the block cache
@@ -97,20 +97,31 @@ at a time; each round of requests asks for at most a quarter of the cache, as a 
 for the table's pages. The overflow pages of rows longer than a page come with the pages holding
 them, a quarter of the cache at a time for longer rows; past a jump in a chain of them, a page,
 then runs twice as long each time it goes on in order. A `-wal` file beside a remote GeoPackage is
-not read. `terrio.open_vector`, `terrio.sql` and a GeoPackage's tiles download the file first.
+not read. `terrio.open_vector` and `terrio.sql` download the file first.
+
+A GeoPackage tile pyramid at a URL (a file name ending in `.gpkg`, a query string aside, or a
+`GPKG:<URL>:<table>` name) opened as a raster, and `terrio info` of one, are read by window and
+overview through the same page reader and block cache. Opening fetches the header and the tables
+the raster is described by (`gpkg_contents`, `gpkg_tile_matrix_set`, `gpkg_tile_matrix`,
+`gpkg_spatial_ref_sys` and the metadata) and the first page of the index on the tiles' keys; a
+window then fetches the index pages that name the tiles it covers and the pages of those tiles
+together (a level of the tiles' b-tree at a time, then their overflow pages), and an overview is
+a lower zoom level read the same way. The values equal the file's on disk. A gridded coverage
+and a tile table without an index of exactly its keys (zoom level, column, row) are still downloaded whole; a `.aux.xml`
+beside the file is not looked for.
 
 A shapefile at a URL or in S3 (a file name ending in `.shp`) read with a bbox (`terrio.open_vector`
 and `terrio.open_stream` with `bbox`, `terrio convert --spat`) is read in place when it has an
 `.shx` and a `.qix` quadtree, as GDAL reads it through `/vsicurl/`. Opening requests the first
-bytes of the `.qix` (a shapefile without one is downloaded as before, after that one request),
+bytes of the `.qix` (a shapefile without one is streamed, below, after that one request),
 then those of the `.shp`, `.shx` and `.dbf` and the whole `.prj` and `.cpg`, in one round. The
 `.qix` nodes the box intersects are then read (a subtree of at most 2 MiB that the search enters
 is fetched whole), the `.shx` entries of the records they list are fetched together, then those
 records of the `.shp` and their `.dbf` rows together, each in as few requests as the files'
 layout allows, in blocks of 8 KiB unless `TERRIO_HTTP_BLOCK_SIZE` (or `CPL_VSIL_CURL_CHUNK_SIZE`)
-sets them. Values, feature ids, `skip` and `max` are those of the local file. The files are
-downloaded as before when the shapefile has no usable `.shx` or `.qix` (missing, malformed, or for
-another number of shapes), when there is no bbox, and, without `max`, when the records and rows
+sets them. Values, feature ids, `skip` and `max` are those of the local file. The `.shp` and `.dbf`
+are streamed instead (below) when the shapefile has no usable `.shx` or `.qix` (missing, malformed,
+or for another number of shapes), when there is no bbox, and, without `max`, when the records and rows
 would cost as much as half of the `.shp` and `.dbf`, counting each request as 16 KiB and the blocks around each
 record (a box over a large share of an unsorted shapefile). `terrio.list_layers` of such a URL
 requests the first bytes of the `.shp` only, and `terrio info` (and `terrio.info`, without layers or
@@ -122,8 +133,20 @@ and `.qix` (requested in the case of the `.shp`'s extension: `FOO.SHP` takes `FO
 the `.prj` and `.cpg` when they are there (a 404 or 403 for either reads as absent, as a download
 does). When any of the four is missing, any other request for a sidecar fails (a 403 or 410 as well
 as a 404 or a 503 for the four, any status but 404 and 403 for the `.prj` and `.cpg`) or any request
-of the read fails, the files are downloaded exactly as for any shapefile, whatever the read had
-fetched.
+of the read fails, the `.shp` and `.dbf` are streamed, whatever the read had fetched.
+
+A shapefile at a URL not read so, with or without a bbox, is read as GDAL reads one through
+`/vsicurl/` without a `.qix`: after the first bytes of the `.shp`, `.shx` and `.dbf` and the whole
+`.prj` and `.cpg`, in one round, the rest of the `.shp` and of the `.dbf` is requested once each, the
+two at once, and decoded as it arrives, without a copy on disk and without the rest of the `.shx`.
+`terrio.open_stream` holds about 3.5 MiB of each file besides its batches (2.5 MiB of transfer
+queue, a transfer waiting while it is full, and a 1 MiB read buffer); a dropped stream stops each
+transfer when it next hands on 256 KiB. The files are downloaded as before when opening fails: the
+`.shx` or `.dbf` is missing or a request for the first bytes of a file or for a sidecar fails (a
+404 or 403 for the `.prj` or `.cpg` reads as absent). Once the transfers have started, a failure or
+a response cut short fails the read. A bbox read of the whole `.shp` and `.dbf` transfers
+the bytes GDAL does; fetching only the `.dbf` rows of the records in the box would save bytes, but
+their scattered requests cost more than the bytes they save on a fast link.
 
 A FlatGeobuf file at a URL whose file name ends in `.fgb` (not a feature service's request),
 converted by `terrio convert` or `terrio.convert` to an output written as a stream, or opened by

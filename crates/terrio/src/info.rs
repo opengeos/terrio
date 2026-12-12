@@ -584,6 +584,18 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     if let Some(v) = osm_vector_info(path)? {
         return Ok(Info::Vector(v));
     }
+    // A GeoPackage of rasters only, local or at a URL: its first raster table by its header, as a
+    // window read opens it, the others listed.
+    #[cfg(feature = "sqlite")]
+    if let Some(result) = crate::drivers::gpkg::info_lazy(path) {
+        let (mut lazy, subdatasets) = result?;
+        lazy.find_sidecar_ovr(path)?;
+        let mut info = lazy_raster_info_at(&mut lazy, options, Some(path))?;
+        if subdatasets.len() > 1 {
+            info.subdatasets = subdatasets.into_iter().map(|(name, description)| Subdataset { name, description }).collect();
+        }
+        return Ok(Info::Raster(Box::new(info)));
+    }
     #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
     let mut summary = match crate::open(path)? {
         Dataset::Raster(r) => {

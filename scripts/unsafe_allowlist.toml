@@ -141,3 +141,8 @@ reason = "Runtime-dispatched AVX2 baseline JPEG decoder kernels (islow IDCT, fan
 count = 60
 origin = "added"
 reason = "Runtime-dispatched SSE2, AVX2 and NEON baseline JPEG encoder kernels (RGB-to-YCbCr conversion, 4:2:0 downsampling, forward DCT and quantization); all raw-pointer loads and stores are guarded by slice length assertions at the safe dispatch boundaries"
+
+[files."crates/terrio/src/tiff_codecs.rs"]
+count = 4
+origin = "added"
+reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointer without per-code bounds checks, and its two calls: ROOM bytes of output are kept past the write position (more than the longest string, 4096 bytes, and a 16-byte copy past it), and each table entry's string ends at or before the write position (an entry is at most the previous string plus one byte); debug assertions check both and tests compare every stream with weezl"

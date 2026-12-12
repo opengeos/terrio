@@ -1022,6 +1022,12 @@ fn constant(name: &str) -> Option<Val> {
     })
 }
 
+#[cold]
+#[inline(never)]
+fn undefined_name(name: &str) -> Error {
+    Error::InvalidArgument(format!("name '{name}' is not defined"))
+}
+
 /// Evaluates expressions over named arrays.
 pub struct Evaluator<'a> {
     /// Looks up a name, returning `None` for names that are not inputs.
@@ -1037,29 +1043,56 @@ impl Evaluator<'_> {
             Expr::Bool(b) => Val::scalar(DType::Bool, Data::B(vec![*b])),
             Expr::Name(n) => match (self.lookup)(n).or_else(|| constant(n)) {
                 Some(v) => v,
-                None => return Err(Error::InvalidArgument(format!("name '{n}' is not defined"))),
+                None => return Err(undefined_name(n)),
             },
             Expr::Unary(op, x) => unary_op(*op, &self.eval(x)?)?,
-            Expr::Binary(op, a, b) => binary(*op, &self.eval(a)?, &self.eval(b)?)?,
-            Expr::Compare(first, rest) => {
-                let mut left = self.eval(first)?;
-                let mut acc: Option<Val> = None;
-                for (op, r) in rest {
-                    let right = self.eval(r)?;
-                    let c = Val::Arr(compare(*op, &left, &right)?);
-                    acc = Some(match acc {
-                        None => c,
-                        Some(prev) => logical(&[prev, c], |t| t[0] && t[1])?,
-                    });
-                    left = right;
-                }
-                acc.expect("at least one comparison")
-            }
-            Expr::And(items) => logical(&items.iter().map(|x| self.eval(x)).collect::<Result<Vec<_>>>()?, |t| t.iter().all(|b| *b))?,
-            Expr::Or(items) => logical(&items.iter().map(|x| self.eval(x)).collect::<Result<Vec<_>>>()?, |t| t.iter().any(|b| *b))?,
+            Expr::Binary(op, a, b) => self.eval_binary(*op, a, b)?,
+            Expr::Compare(first, rest) => self.eval_compare(first, rest)?,
+            Expr::And(items) => self.eval_logical(items, |t| t.iter().all(|b| *b))?,
+            Expr::Or(items) => self.eval_logical(items, |t| t.iter().any(|b| *b))?,
             Expr::Not(x) => logical(&[self.eval(x)?], |t| !t[0])?,
             Expr::Call(name, args, kwargs) => self.call(name, args, kwargs)?,
         })
+    }
+
+    /// Unwinds left-associative binary chains iteratively so long chains do not recurse O(N) deep
+    /// on the call stack.
+    #[inline(never)]
+    fn eval_binary(&self, op: BinOp, a: &Expr, b: &Expr) -> Result<Val> {
+        let mut chain = vec![(op, b)];
+        let mut cur = a;
+        while let Expr::Binary(op2, a2, b2) = cur {
+            chain.push((*op2, b2));
+            cur = a2;
+        }
+        let mut acc = self.eval(cur)?;
+        for (op, rhs) in chain.into_iter().rev() {
+            let r = self.eval(rhs)?;
+            acc = binary(op, &acc, &r)?;
+        }
+        Ok(acc)
+    }
+
+    #[inline(never)]
+    fn eval_compare(&self, first: &Expr, rest: &[(CmpOp, Expr)]) -> Result<Val> {
+        let mut left = self.eval(first)?;
+        let mut acc: Option<Val> = None;
+        for (op, r) in rest {
+            let right = self.eval(r)?;
+            let c = Val::Arr(compare(*op, &left, &right)?);
+            acc = Some(match acc {
+                None => c,
+                Some(prev) => logical(&[prev, c], |t| t[0] && t[1])?,
+            });
+            left = right;
+        }
+        Ok(acc.expect("at least one comparison"))
+    }
+
+    #[inline(never)]
+    fn eval_logical(&self, items: &[Expr], reduce: fn(&[bool]) -> bool) -> Result<Val> {
+        let vals = items.iter().map(|x| self.eval(x)).collect::<Result<Vec<_>>>()?;
+        logical(&vals, reduce)
     }
 
     fn call(&self, name: &str, args: &[Expr], kwargs: &[(String, Expr)]) -> Result<Val> {

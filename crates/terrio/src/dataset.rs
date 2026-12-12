@@ -166,7 +166,150 @@ impl Geolocation {
     }
 }
 
+/// Unified metadata carrier for a [`RasterDataset`]'s band/domain/GCP/palette properties.
+///
+/// Centralizes per-band nodata, band metadata, color tables, metadata domains, GCPs,
+/// and complex-band layout so operations derive and apply output metadata explicitly
+/// rather than rebuilding fields piecemeal. Every field stored here is written back by
+/// [`RasterProfile::apply_to`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RasterProfile {
+    /// Per-band nodata values in band order (empty when shared nodata applies).
+    pub(crate) band_nodata: Vec<Option<f64>>,
+    /// Per-band descriptive metadata (description, metadata items, color interpretation, color table).
+    pub(crate) band_metadata: Vec<BandMetadata>,
+    /// Ground control points in the raster CRS.
+    pub(crate) gcps: Vec<Gcp>,
+    /// Whether the raster stores complex bands as real/imaginary pairs.
+    pub(crate) complex: bool,
+    /// Non-default metadata domains (such as per-band `IMAGE_STRUCTURE/NBITS`).
+    pub(crate) metadata_domains: Vec<MetadataDomain>,
+    /// Band 1 RGBA color table entries from index 0.
+    pub(crate) color_table: Vec<[u8; 4]>,
+}
+
+impl RasterProfile {
+    /// Derives metadata for a 1-based band subset `bands` (such as `translate -b`).
+    ///
+    /// Renumbers per-band nodata, band metadata, color tables, and per-band
+    /// `IMAGE_STRUCTURE/NBITS` (dropping unrelated source domains), preserving the invariant
+    /// that band 1's color table lives in [`Self::color_table`] and bands 2+ live in
+    /// [`BandMetadata::color_table`], and clears `complex` because band selection can split
+    /// real/imaginary pairs.
+    pub(crate) fn derive_for_band_subset(&self, bands: &[usize]) -> Self {
+        let band_nodata = if self.band_nodata.is_empty() {
+            Vec::new()
+        } else {
+            bands.iter().map(|&b| b.checked_sub(1).and_then(|i| self.band_nodata.get(i).copied().flatten())).collect()
+        };
+        let mut band_metadata = if self.band_metadata.is_empty() {
+            Vec::new()
+        } else {
+            bands.iter().map(|&b| b.checked_sub(1).and_then(|i| self.band_metadata.get(i).cloned()).unwrap_or_default()).collect()
+        };
+        let src_table = |src_band: usize| -> Vec<[u8; 4]> {
+            if src_band == 1 {
+                self.color_table.clone()
+            } else {
+                src_band.checked_sub(1).and_then(|i| self.band_metadata.get(i)).map(|m| m.color_table.clone()).unwrap_or_default()
+            }
+        };
+        let mut color_table = Vec::new();
+        for (out_idx, &src_band) in bands.iter().enumerate() {
+            let table = src_table(src_band);
+            if out_idx == 0 {
+                color_table = table;
+                if let Some(first) = band_metadata.first_mut() {
+                    first.color_table.clear();
+                }
+            } else if !table.is_empty() {
+                if band_metadata.len() <= out_idx {
+                    band_metadata.resize_with(out_idx + 1, BandMetadata::default);
+                }
+                band_metadata[out_idx].color_table = table;
+            } else if let Some(md) = band_metadata.get_mut(out_idx) {
+                md.color_table.clear();
+            }
+        }
+        let metadata_domains = selected_nbits(&self.metadata_domains, bands);
+        Self { band_nodata, band_metadata, gcps: self.gcps.clone(), complex: false, metadata_domains, color_table }
+    }
+
+    /// Derives metadata for a 1-based real/imaginary band subset of a complex dataset.
+    ///
+    /// Preserves `complex = true` only when `out_type` is a valid complex component type
+    /// (`I16`, `I32`, `F32`, or `F64`) and `bands` consists exclusively of contiguous
+    /// `(2k - 1, 2k)` real/imaginary pairs; maps each complex pair (or individual selected
+    /// component when split) back to its source complex band's metadata, and retains only
+    /// matching per-band `IMAGE_STRUCTURE/NBITS` entries.
+    pub(crate) fn derive_for_complex_subset(&self, bands: &[usize], out_type: crate::raster::DataType) -> Self {
+        let complex = matches!(
+            out_type,
+            crate::raster::DataType::I16 | crate::raster::DataType::I32 | crate::raster::DataType::F32 | crate::raster::DataType::F64
+        ) && bands.len().is_multiple_of(2)
+            && bands.as_chunks::<2>().0.iter().all(|pair| pair[0] % 2 == 1 && pair[1] == pair[0] + 1);
+        let band_metadata = if complex {
+            bands.as_chunks::<2>().0.iter().map(|pair| self.band_metadata.get((pair[0] - 1) / 2).cloned().unwrap_or_default()).collect()
+        } else {
+            bands.iter().map(|&b| self.band_metadata.get((b - 1) / 2).cloned().unwrap_or_default()).collect()
+        };
+        let metadata_domains = selected_nbits(&self.metadata_domains, bands);
+        Self {
+            band_nodata: self.band_nodata.clone(),
+            band_metadata,
+            gcps: self.gcps.clone(),
+            complex,
+            metadata_domains,
+            color_table: self.color_table.clone(),
+        }
+    }
+
+    /// Strips stale `STATISTICS_*` items from per-band metadata.
+    pub(crate) fn strip_band_statistics(&mut self) {
+        strip_band_statistics(&mut self.band_metadata);
+    }
+
+    /// Clears band color tables and converts `Palette` band color interpretations to `Gray`.
+    pub(crate) fn clear_color_tables(&mut self) {
+        self.color_table.clear();
+        for band in &mut self.band_metadata {
+            band.color_table.clear();
+            if band.color_interp.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("Palette")) {
+                band.color_interp = Some("Gray".into());
+            }
+        }
+    }
+
+    /// Applies derived band/domain/GCP/color-table metadata onto an output [`RasterDataset`].
+    pub(crate) fn apply_to(self, ds: &mut RasterDataset) {
+        ds.complex = self.complex;
+        ds.band_metadata = self.band_metadata;
+        ds.color_table = self.color_table;
+        ds.metadata_domains = self.metadata_domains;
+        ds.gcps = self.gcps;
+        ds.band_nodata = self.band_nodata;
+    }
+}
+
+fn strip_band_statistics(bands: &mut [BandMetadata]) {
+    for b in bands {
+        b.items.retain(|(k, _)| !k.starts_with("STATISTICS_"));
+    }
+}
+
 impl RasterDataset {
+    /// Extracts this dataset's band/domain/GCP/palette metadata into a [`RasterProfile`].
+    pub(crate) fn profile(&self) -> RasterProfile {
+        RasterProfile {
+            band_nodata: self.band_nodata.clone(),
+            band_metadata: self.band_metadata.clone(),
+            gcps: self.gcps.clone(),
+            complex: self.complex,
+            metadata_domains: self.metadata_domains.clone(),
+            color_table: self.color_table.clone(),
+        }
+    }
+
     /// A band's declared stored width, from IMAGE_STRUCTURE (band from zero; GDAL 3.13.3).
     pub(crate) fn band_sample_bits(&self, band: usize) -> Option<u16> {
         self.metadata_domains
@@ -806,6 +949,22 @@ pub(crate) fn naming_resolved_dataset(e: Error, path: &str, local: &vfs::LocalPa
     naming_dataset_copy(e, path, local.as_str(), local.temporary_directory().and_then(Path::to_str))
 }
 
+/// `e`, an error of the remote file at `path` read in place, naming it without its query. A
+/// failed request a reader passed on as an I/O error is the request's error again (its message
+/// names the file without its query), as a download gives it.
+pub(crate) fn naming_remote_dataset(e: Error, path: &str) -> Error {
+    match e {
+        Error::Io(io) if crate::error::is_http_io(&io) => match io.into_inner().map(|inner| inner.downcast::<Error>()) {
+            Some(Ok(error)) => *error,
+            _ => Error::Http(format!(
+                "a request for '{}' failed",
+                crate::vsi::redact_diagnostic_location(path.trim().split(['?', '#']).next().unwrap_or(path))
+            )),
+        },
+        e => naming_dataset_copy(e, path, path, None),
+    }
+}
+
 fn naming_dataset_copy(e: Error, path: &str, local: &str, directory: Option<&str>) -> Error {
     let loc = vfs::Location::parse(path);
     if loc.is_local() {
@@ -1210,6 +1369,13 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
         let layers = select_layers(vec![layer], shown, options)?;
         return Ok(finish_vector(layers, shown, VectorDriver::Shapefile));
+    }
+    // Any other remote shapefile is read as its `.shp` and `.dbf` arrive, as GDAL 3.13.3 reads one
+    // without a `.qix`, rather than from a download of its files.
+    #[cfg(remote)]
+    if let Some(reader) = crate::stream::open_remote_shapefile(path, options, 65536)? {
+        let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+        return Ok(finish_vector(vec![reader.read_all()?], shown, VectorDriver::Shapefile));
     }
     let local = vfs::resolve(path)?;
     match open_local(local.as_str(), options).map_err(|e| naming_resolved_dataset(e, path, &local))? {
@@ -4076,5 +4242,106 @@ mod query_allow_list_tests {
         crate::config::pop_scope();
         assert!(result.is_none(), "{:?}", result.map(|r| r.map(|_| ())));
         assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod raster_profile_tests {
+    use super::*;
+    use crate::raster::{DataType, Raster, RasterConfig, RasterData};
+
+    fn sample_dataset() -> RasterDataset {
+        let raster = Raster::from_data_native(
+            RasterConfig { rows: 2, cols: 2, bands: 2, data_type: DataType::U8, nodata: 0.0, ..Default::default() },
+            RasterData::U8(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        )
+        .unwrap();
+        let mut ds = RasterDataset::with_driver(raster, RasterDriver::GTiff, true);
+        ds.band_nodata = vec![Some(0.0), Some(255.0)];
+        ds.band_metadata = vec![
+            BandMetadata {
+                description: Some("band_one".into()),
+                color_interp: Some("Palette".into()),
+                items: vec![("UNIT".into(), "class".into()), ("STATISTICS_MEAN".into(), "2.5".into())],
+                ..Default::default()
+            },
+            BandMetadata {
+                description: Some("band_two".into()),
+                color_interp: Some("Alpha".into()),
+                items: vec![("STATISTICS_MAXIMUM".into(), "8".into())],
+                ..Default::default()
+            },
+        ];
+        ds.metadata_domains = vec![
+            (None, "IMAGE_STRUCTURE".into(), vec![("COMPRESSION".into(), "DEFLATE".into())]),
+            (Some(0), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "4".into())]),
+            (Some(1), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "6".into())]),
+        ];
+        ds.color_table = vec![[0, 0, 0, 255], [255, 0, 0, 255]];
+        ds
+    }
+
+    #[test]
+    fn band_subset_renumbers_metadata_nodata_nbits_and_palette() {
+        let ds = sample_dataset();
+        let profile = ds.profile();
+
+        let reordered = profile.derive_for_band_subset(&[2, 1]);
+        assert_eq!(reordered.band_nodata, vec![Some(255.0), Some(0.0)]);
+        assert_eq!(reordered.band_metadata[0].description.as_deref(), Some("band_two"));
+        assert_eq!(reordered.band_metadata[1].description.as_deref(), Some("band_one"));
+        assert!(reordered.color_table.is_empty());
+        assert_eq!(reordered.band_metadata[1].color_table, ds.color_table);
+        assert!(reordered.metadata_domains.contains(&(Some(0), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "6".into())])));
+        assert!(reordered.metadata_domains.contains(&(Some(1), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "4".into())])));
+
+        let band1_only = profile.derive_for_band_subset(&[1]);
+        assert_eq!(band1_only.color_table, ds.color_table);
+        assert!(band1_only.band_metadata[0].color_table.is_empty());
+    }
+
+    #[test]
+    fn strip_statistics_clear_palettes_and_apply_to_output_dataset() {
+        let ds = sample_dataset();
+        let mut profile = ds.profile().derive_for_band_subset(&[1, 2]);
+        profile.strip_band_statistics();
+        assert_eq!(profile.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert_eq!(profile.band_metadata[0].items, vec![("UNIT".into(), "class".into())]);
+        assert!(profile.band_metadata[1].items.is_empty());
+
+        profile.clear_color_tables();
+        assert!(profile.color_table.is_empty());
+        assert_eq!(profile.band_metadata[0].color_interp.as_deref(), Some("Gray"));
+
+        let mut target = RasterDataset::with_driver(ds.raster.clone(), RasterDriver::GTiff, true);
+        profile.apply_to(&mut target);
+        assert_eq!(target.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert!(target.color_table.is_empty());
+        assert_eq!(target.band_nodata, vec![Some(0.0), Some(255.0)]);
+    }
+
+    #[test]
+    fn complex_subset_preserves_intact_pairs_and_clears_split_or_retyped() {
+        let mut ds = sample_dataset();
+        ds.complex = true;
+        let profile = ds.profile();
+
+        let intact = profile.derive_for_complex_subset(&[3, 4, 1, 2], DataType::F32);
+        assert!(intact.complex);
+        assert_eq!(intact.band_metadata.len(), 2);
+        assert_eq!(intact.band_metadata[0].description.as_deref(), Some("band_two"));
+        assert_eq!(intact.band_metadata[1].description.as_deref(), Some("band_one"));
+
+        let split = profile.derive_for_complex_subset(&[1, 3], DataType::F32);
+        assert!(!split.complex);
+        assert_eq!(split.band_metadata.len(), 2);
+        assert_eq!(split.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert_eq!(split.band_metadata[1].description.as_deref(), Some("band_two"));
+
+        let retyped = profile.derive_for_complex_subset(&[1, 2], DataType::U8);
+        assert!(!retyped.complex);
+        assert_eq!(retyped.band_metadata.len(), 2);
+        assert_eq!(retyped.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert_eq!(retyped.band_metadata[1].description.as_deref(), Some("band_one"));
     }
 }
