@@ -32,7 +32,8 @@ pub(super) struct Encoder {
     pairs: Vec<u32>,
     epoch: u32,
     // Packed `(20-bit prefix/symbol key << 12) | 12-bit code` for `prefix >= 256`.
-    // `key` is at least `256 << 8`, so zero uniquely marks an empty slot.
+    // `key` is at least `258 << 8` (prefixes of the hash path are codes), so zero uniquely marks
+    // an empty slot.
     table: Vec<u32>,
     successors: Vec<u8>,
     // The witness of each code, for jumps: where its string occurs in the chunk (`starts`) and its
@@ -350,6 +351,8 @@ impl Bits {
 
     #[inline(always)]
     fn put(&mut self, code: u16, width: u8) {
+        // `pending` is not masked: the shift drops bits already written off its top, and `as u32`
+        // below keeps only the 32 bits being written (`count` stays under 44).
         self.pending = (self.pending << width) | u64::from(code);
         self.count += u32::from(width);
         if self.count >= 32 {
