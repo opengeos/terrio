@@ -209,16 +209,11 @@ fn explicit_shift(s: &SpatialRef) -> Option<ExplicitShift> {
     }
     if let Some(mut vals) = parsed.list("towgs84").filter(|v| v.len() == 3 || v.len() == 7) {
         // `wkt_proj` always serializes WKT1 `TOWGS84` and WKT2 `ABRIDGEDTRANSFORMATION` as 7
-        // numbers. GDAL 3.12.1 treats WKT1 `TOWGS84[dx,dy,dz,0,0,0,0]` and WKT2 Geocentric
-        // translations (`EPSG:9603`) as a 3-parameter shift, while WKT2 7-parameter Helmert
-        // methods (Position Vector / Coordinate Frame, `EPSG:9606`/`9607`) stay 7-parameter even
-        // when rotation and scale are zero.
-        let is_wkt2_seven_param = upper.contains("ABRIDGEDTRANSFORMATION")
-            && (upper.contains("POSITION VECTOR")
-                || upper.contains("COORDINATE FRAME")
-                || upper.contains("9606")
-                || upper.contains("9607"));
-        if vals.len() == 7 && !is_wkt2_seven_param && vals[3..].iter().all(|&v| v == 0.0) {
+        // numbers. GDAL 3.12.1 treats WKT1 `TOWGS84[dx,dy,dz,0,0,0,0]` and WKT2 3-parameter
+        // Geocentric translations as a 3-parameter shift, while WKT2 7-parameter Helmert methods
+        // (classified from the parsed `ABRIDGEDTRANSFORMATION` node) stay 7-parameter even when
+        // rotation and scale are zero.
+        if vals.len() == 7 && !crate::wkt2::is_seven_param_bound_crs(wkt) && vals[3..].iter().all(|&v| v == 0.0) {
             vals.truncate(3);
         }
         return Some(ExplicitShift::Towgs84(vals));
@@ -625,8 +620,18 @@ mod tests {
         let proj3 = "+proj=laea +lat_0=52 +lon_0=10 +ellps=intl +towgs84=10,20,30 +units=m +no_defs";
         let proj7 = "+proj=laea +lat_0=52 +lon_0=10 +ellps=intl +towgs84=10,20,30,0,0,0,0 +units=m +no_defs";
         let wkt1 = r#"PROJCS["unknown",GEOGCS["unknown",DATUM["Unknown based on International 1924 (Hayford 1909, 1910) ellipsoid using towgs84=10,20,30",SPHEROID["International 1924 (Hayford 1909, 1910)",6378388,297],TOWGS84[10,20,30,0,0,0,0]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]]],PROJECTION["Lambert_Azimuthal_Equal_Area"],PARAMETER["latitude_of_center",52],PARAMETER["longitude_of_center",10],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AXIS["Northing",NORTH]]"#;
+        // A quoted WKT1 CRS name containing WKT2 keywords must not suppress WKT1 normalization.
+        let wkt1_quoted = wkt1.replacen(r#"PROJCS["unknown""#, r#"PROJCS["ABRIDGEDTRANSFORMATION 9606""#, 1);
         assert!(SpatialRef::is_same_definitions(wkt1, proj3, false).unwrap());
+        assert!(SpatialRef::is_same_definitions(&wkt1_quoted, wkt1, false).unwrap());
+        assert!(SpatialRef::is_same_definitions(&wkt1_quoted, proj3, false).unwrap());
         assert!(!SpatialRef::is_same_definitions(wkt1, proj7, false).unwrap());
         assert!(!SpatialRef::is_same_definitions(proj3, proj7, false).unwrap());
+
+        // WKT2 7-parameter methods (including EPSG:1033) stay 7-parameter even with zero
+        // rotation and unity scale, matching proj7 and not proj3.
+        let wkt2_1033 = r#"BOUNDCRS[SOURCECRS[PROJCRS["unknown",BASEGEOGCRS["unknown",DATUM["Unknown based on International 1924 (Hayford 1909, 1910) ellipsoid using towgs84=10,20,30,0,0,0,0",ELLIPSOID["International 1924 (Hayford 1909, 1910)",6378388,297,LENGTHUNIT["metre",1,ID["EPSG",9001]]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8901]]],CONVERSION["unknown",METHOD["Lambert Azimuthal Equal Area",ID["EPSG",9820]],PARAMETER["Latitude of natural origin",52,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",10,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1,ID["EPSG",9001]]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1,ID["EPSG",9001]]]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["Transformation from unknown to WGS84",METHOD["custom",ID["EPSG",1033]],PARAMETER["X-axis translation",10,ID["EPSG",8605]],PARAMETER["Y-axis translation",20,ID["EPSG",8606]],PARAMETER["Z-axis translation",30,ID["EPSG",8607]],PARAMETER["X-axis rotation",0,ID["EPSG",8608]],PARAMETER["Y-axis rotation",0,ID["EPSG",8609]],PARAMETER["Z-axis rotation",0,ID["EPSG",8610]],PARAMETER["Scale difference",1,ID["EPSG",8611]]]]"#;
+        assert!(SpatialRef::is_same_definitions(wkt2_1033, proj7, false).unwrap());
+        assert!(!SpatialRef::is_same_definitions(wkt2_1033, proj3, false).unwrap());
     }
 }

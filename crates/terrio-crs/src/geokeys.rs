@@ -467,27 +467,57 @@ fn user_defined_projected_crs(k: &GeoKeys, proj4: &str) -> Option<SpatialRef> {
         return Some(SpatialRef { epsg: None, wkt: Some(esri), proj4: None, esri: None });
     }
     let mut out = wkt.clone();
-    let mut math_changed = false;
+    let mut drop_proj4 = false;
     if let Some(unit) = linear_unit_wkt(k) {
         out = with_unit(&out, &unit)?;
-        math_changed = true;
+        drop_proj4 = true;
     }
     if let Some(rf) = computed_inverse_flattening(k)
-        && let Some(i) = out.find("SPHEROID[")
         && !geogcs_has_code(&out)
     {
-        // SPHEROID["name",a,rf...]: the third field.
-        let body = &out[i..];
-        let first = body.find(',')? + 1;
-        let second = first + body[first..].find(',')? + 1;
-        let end = second + body[second..].find([',', ']'])?;
-        out = format!("{}{}{}", &out[..i + second], wkt_number(rf), &out[i + end..]);
-        math_changed = true;
+        out = replace_spheroid_rf(&out, rf)?;
+        drop_proj4 = true;
     }
     if let Some(cited) = apply_citations(k, &out) {
+        if cited != out {
+            // Citations can restore datum identity omitted from the numeric PROJ string; drop
+            // `proj4` so equality inspects the enriched WKT rather than an ellipsoid-only PROJ4.
+            drop_proj4 = true;
+        }
         out = cited;
     }
-    (out != wkt).then_some(SpatialRef { epsg: None, wkt: Some(out), proj4: (!math_changed).then(|| proj4.to_string()), esri: None })
+    (out != wkt).then_some(SpatialRef { epsg: None, wkt: Some(out), proj4: (!drop_proj4).then(|| proj4.to_string()), esri: None })
+}
+
+/// Replaces the inverse-flattening field (third argument) of `SPHEROID["name",a,rf...]` in `wkt`
+/// while skipping over the quoted spheroid name (which may contain commas, e.g.
+/// `"International 1924 (Hayford 1909, 1910)"`, or `""` escaped quotes).
+fn replace_spheroid_rf(wkt: &str, rf: f64) -> Option<String> {
+    let i = wkt.find("SPHEROID[")?;
+    let body = &wkt[i..];
+    let bytes = body.as_bytes();
+    let mut pos = "SPHEROID[".len();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b'"') {
+        pos += 1;
+        while pos < bytes.len() {
+            if bytes[pos] == b'"' {
+                if bytes.get(pos + 1) == Some(&b'"') {
+                    pos += 2;
+                    continue;
+                }
+                pos += 1;
+                break;
+            }
+            pos += 1;
+        }
+    }
+    let first = pos + body[pos..].find(',')? + 1;
+    let second = first + body[first..].find(',')? + 1;
+    let end = second + body[second..].find([',', ']'])?;
+    Some(format!("{}{}{}", &wkt[..i + second], wkt_number(rf), &wkt[i + end..]))
 }
 
 /// Applies `GeogCitationGeoKey` (2049) and, for a user-defined projected CRS, `GTCitationGeoKey`
@@ -688,22 +718,20 @@ fn user_defined_crs(k: &GeoKeys) -> Option<SpatialRef> {
     // GeogCitationGeoKey names so the CRS reads back as GDAL reads it.
     let own_enriched = own.as_deref().and_then(|w| {
         let mut out = w.to_string();
-        let mut math_changed = false;
+        let mut drop_proj4 = false;
         if let Some(rf) = computed_inverse_flattening(k)
-            && let Some(i) = out.find("SPHEROID[")
             && !geogcs_has_code(&out)
         {
-            let body = &out[i..];
-            let first = body.find(',')? + 1;
-            let second = first + body[first..].find(',')? + 1;
-            let end = second + body[second..].find([',', ']'])?;
-            out = format!("{}{}{}", &out[..i + second], wkt_number(rf), &out[i + end..]);
-            math_changed = true;
+            out = replace_spheroid_rf(&out, rf)?;
+            drop_proj4 = true;
         }
         if let Some(cited) = apply_citations(k, &out) {
+            if cited != out {
+                drop_proj4 = true;
+            }
             out = cited;
         }
-        (out != w).then_some((out, math_changed))
+        (out != w).then_some((out, drop_proj4))
     });
     let own_wkt = own_enriched.as_ref().map(|(w, _)| w.as_str()).or(own.as_deref());
     // wbprojection's code, when terrio reads the PROJ string, only if terrio identifies the CRS
@@ -715,9 +743,9 @@ fn user_defined_crs(k: &GeoKeys) -> Option<SpatialRef> {
         None => guess,
     };
     if epsg.is_none()
-        && let Some((w, math_changed)) = own_enriched
+        && let Some((w, drop_proj4)) = own_enriched
     {
-        return Some(SpatialRef { epsg: None, wkt: Some(w), proj4: (!math_changed).then(|| proj.trim().to_string()), esri: None });
+        return Some(SpatialRef { epsg: None, wkt: Some(w), proj4: (!drop_proj4).then(|| proj.trim().to_string()), esri: None });
     }
     let wkt = own.or(guess_wkt);
     #[cfg(feature = "wbprojection-fallback")]
@@ -2199,5 +2227,69 @@ mod tests {
         {
             assert!(back_wkt.contains(expected), "missing {expected} in {back_wkt}");
         }
+        // Restored datum identity must match the reparsed WKT under semantic equality.
+        assert!(back.is_same(&SpatialRef::from_wkt(&back_wkt), false));
+
+        // Coded International 1924 (7022) without a geographic citation uses a comma-bearing
+        // SPHEROID name ("International 1924 (Hayford 1909, 1910)"): inverse-flattening
+        // replacement must skip the quoted name and preserve semi-major axis 6378388.
+        let intl_dir = [
+            1,
+            1,
+            0,
+            12,
+            1024,
+            0,
+            1,
+            1,
+            2048,
+            0,
+            1,
+            USER_DEFINED,
+            2050,
+            0,
+            1,
+            USER_DEFINED,
+            2056,
+            0,
+            1,
+            7022,
+            2057,
+            34736,
+            1,
+            0,
+            2059,
+            34736,
+            1,
+            1,
+            3072,
+            0,
+            1,
+            USER_DEFINED,
+            3074,
+            0,
+            1,
+            USER_DEFINED,
+            3075,
+            0,
+            1,
+            10,
+            3076,
+            0,
+            1,
+            9001,
+            3088,
+            34736,
+            1,
+            2,
+            3089,
+            34736,
+            1,
+            3,
+        ];
+        let intl_doubles = [6378388.0, 297.0, 10.0, 52.0];
+        let intl_back = SpatialRef::from_geokeys(&intl_dir, &intl_doubles, b"").unwrap();
+        let intl_wkt = intl_back.to_wkt().unwrap();
+        assert!(intl_wkt.contains(r#"SPHEROID["International 1924 (Hayford 1909, 1910)",6378388,297"#), "corrupted SPHEROID in {intl_wkt}");
     }
 }
