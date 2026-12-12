@@ -242,8 +242,12 @@ pub fn parse(text: &str, name: &str, options: &CsvOptions) -> Result<Layer> {
     Ok(layer)
 }
 
+/// The records the first pass hands to the threads at a time.
+const SCAN_BATCH: usize = 16384;
+
 /// The rows of a CSV file, read as a stream: a first pass infers the field types, geometry
-/// columns and CRS (as [`parse`] does over the whole text), the second decodes the rows.
+/// columns and CRS (as [`parse`] does over the whole text; the threads each scan a share of the
+/// records read, and the shares are merged in order), the second decodes the rows.
 pub(crate) struct CsvStream {
     /// The layer, without its features.
     pub layer: Layer,
@@ -280,9 +284,18 @@ impl CsvStream {
         let header_bytes = header;
         // Decoded once the encoding is known.
         scan.start(&header_bytes.iter().map(|f| String::from_utf8_lossy(f).into_owned()).collect::<Vec<_>>(), &options);
-        while let Some(r) = rows.next_record()? {
-            utf8 &= r.iter().all(|f| std::str::from_utf8(f).is_ok());
-            scan.add(&r);
+        let mut batch = Vec::with_capacity(SCAN_BATCH);
+        loop {
+            let next = rows.next_record()?;
+            let done = next.is_none();
+            batch.extend(next);
+            if batch.len() == SCAN_BATCH || done {
+                utf8 &= scan.add_batch(&batch);
+                batch.clear();
+            }
+            if done {
+                break;
+            }
         }
         let header: Vec<String> = header_bytes.iter().map(|f| decode_field(f, utf8)).collect();
         let decoder = scan.finish(header, name, &options, utf8);
@@ -365,6 +378,31 @@ impl TypeInference {
         });
     }
 
+    /// Adds the values another `TypeInference` saw: the join of the two, as if its values had been
+    /// added to this one.
+    fn merge(&mut self, other: &Self) {
+        if other.text {
+            self.text = true;
+        }
+        if self.text {
+            return;
+        }
+        self.t = match (self.t, other.t) {
+            (None, t) | (t, None) => t,
+            (Some(a), Some(b)) if a == b => Some(a),
+            (Some(FieldType::Integer), Some(FieldType::Float)) | (Some(FieldType::Float), Some(FieldType::Integer)) => {
+                Some(FieldType::Float)
+            }
+            (Some(FieldType::Date), Some(FieldType::DateTime)) | (Some(FieldType::DateTime), Some(FieldType::Date)) => {
+                Some(FieldType::DateTime)
+            }
+            _ => {
+                self.text = true;
+                return;
+            }
+        };
+    }
+
     /// Makes the column text, whatever its other values are.
     pub(crate) fn set_text(&mut self) {
         self.text = true;
@@ -411,6 +449,18 @@ enum SridScan {
 }
 
 impl SridScan {
+    /// The state after the geometries of `other` followed this one's.
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unseen, o) => o,
+            (s, Self::Unseen) => s,
+            (Self::Invalid, _) | (_, Self::Invalid) => Self::Invalid,
+            (Self::Plain, Self::Plain) => Self::Plain,
+            (Self::Same(a), Self::Same(b)) if a == b => self,
+            _ => Self::Mixed,
+        }
+    }
+
     /// The state after a geometry with this SRID prefix.
     fn add(self, prefix: SridPrefix) -> Self {
         match (self, prefix) {
@@ -545,6 +595,47 @@ impl CsvScan {
         (self.x_col, self.y_col) = (x_col, y_col);
         if x_col.is_none() && self.wkt.is_empty() {
             self.wkt = wkt_candidates();
+        }
+    }
+
+    /// Adds records in order, spread over the threads: each takes a share, from `self`'s state
+    /// before the batch, and the shares are merged in order. Returns whether every field is UTF-8.
+    fn add_batch(&mut self, records: &[Vec<Vec<u8>>]) -> bool {
+        let size = crate::par::chunk_len(records.len(), 256);
+        let blank = self.blank();
+        let parts = crate::par::map_range_coarse(records.len().div_ceil(size), |i| {
+            let mut part = blank.clone();
+            let share = &records[i * size..records.len().min((i + 1) * size)];
+            let utf8 = share.iter().all(|r| r.iter().all(|f| std::str::from_utf8(f).is_ok()));
+            share.iter().for_each(|r| part.add(r));
+            (part, utf8)
+        });
+        let mut utf8 = true;
+        for (part, ok) in &parts {
+            utf8 &= ok;
+            self.merge(part);
+        }
+        utf8
+    }
+
+    /// This scan's columns, before any row.
+    fn blank(&self) -> Self {
+        let wkt = self.wkt.iter().map(|c| WktCandidate { column: c.column, lonlat: true, ..Default::default() }).collect();
+        Self { types: vec![TypeInference::default(); self.types.len()], wkt, lonlat_xy: true, any_xy: false, ..self.clone() }
+    }
+
+    /// Adds what `later`, a scan of rows after this one's, found.
+    fn merge(&mut self, later: &Self) {
+        for (t, o) in self.types.iter_mut().zip(&later.types) {
+            t.merge(o);
+        }
+        self.any_xy |= later.any_xy;
+        self.lonlat_xy &= later.lonlat_xy;
+        for (c, o) in self.wkt.iter_mut().zip(&later.wkt) {
+            c.is_wkt = c.is_wkt.or(o.is_wkt);
+            c.any |= o.any;
+            c.lonlat &= o.lonlat;
+            c.srid = c.srid.merge(o.srid);
         }
     }
 
@@ -744,15 +835,6 @@ impl<R: std::io::Read> Records<R> {
         Ok(!self.eof)
     }
 
-    fn next_byte(&mut self) -> Result<Option<u8>> {
-        if !self.fill()? {
-            return Ok(None);
-        }
-        let b = self.buf[self.pos];
-        self.pos += 1;
-        Ok(Some(b))
-    }
-
     fn peek(&mut self) -> Result<Option<u8>> {
         Ok(if self.fill()? { Some(self.buf[self.pos]) } else { None })
     }
@@ -764,31 +846,62 @@ impl<R: std::io::Read> Records<R> {
         }
         let mut fields = Vec::new();
         let mut field = Vec::new();
+        // Whether `field` holds nothing but whitespace: only then does a quote open a quoted
+        // field (anywhere else in a field it is a literal character).
+        let mut blank = true;
         let mut quoted = false;
-        while let Some(b) = self.next_byte()? {
+        let add = |field: &mut Vec<u8>, blank: &mut bool, bytes: &[u8]| {
+            *blank = *blank && bytes.iter().all(u8::is_ascii_whitespace);
+            field.extend_from_slice(bytes);
+        };
+        // Whole runs of ordinary bytes are copied at a time.
+        loop {
+            if !self.fill()? {
+                break;
+            }
+            let rest = &self.buf[self.pos..self.len];
             if quoted {
-                if b == b'"' {
-                    if self.peek()? == Some(b'"') {
-                        field.push(b'"');
-                        self.pos += 1;
-                    } else {
-                        quoted = false;
-                    }
+                let Some(q) = memchr::memchr(b'"', rest) else {
+                    add(&mut field, &mut blank, rest);
+                    self.pos = self.len;
+                    continue;
+                };
+                add(&mut field, &mut blank, &rest[..q]);
+                self.pos += q + 1;
+                if self.peek()? == Some(b'"') {
+                    add(&mut field, &mut blank, b"\"");
+                    self.pos += 1;
                 } else {
-                    field.push(b);
+                    quoted = false;
                 }
-            } else if b == b'"' && field.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let end = memchr::memchr3(self.sep, b'\n', b'\r', rest).unwrap_or(rest.len());
+            let run = &rest[..end];
+            if blank
+                && let Some(i) = run.iter().position(|b| !b.is_ascii_whitespace())
+                && run[i] == b'"'
+            {
                 field.clear();
                 quoted = true;
-            } else if b == self.sep {
+                self.pos += i + 1;
+                continue;
+            }
+            add(&mut field, &mut blank, run);
+            self.pos += end;
+            if end == rest.len() {
+                continue;
+            }
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            if b == self.sep {
                 fields.push(std::mem::take(&mut field));
-            } else if b == b'\n' || b == b'\r' {
+                blank = true;
+            } else {
                 if b == b'\r' && self.peek()? == Some(b'\n') {
                     self.pos += 1;
                 }
                 break;
-            } else {
-                field.push(b);
             }
         }
         fields.push(field);
@@ -1271,5 +1384,176 @@ mod tests {
         // Without geometries, no CRS.
         std::fs::write(&csv, "id\n1\n").unwrap();
         assert_eq!(read(path, &CsvOptions::default()).unwrap().crs_epsg(), None);
+    }
+
+    /// The records of `data`, one byte at a time: the reference of [`Records::next_record`].
+    fn records_by_byte(data: &[u8], sep: u8) -> Vec<Vec<Vec<u8>>> {
+        let (mut i, mut records) = (0, Vec::new());
+        while i < data.len() {
+            let (mut fields, mut field, mut quoted) = (Vec::new(), Vec::new(), false);
+            while i < data.len() {
+                let b = data[i];
+                i += 1;
+                if quoted {
+                    if b != b'"' {
+                        field.push(b);
+                    } else if data.get(i) == Some(&b'"') {
+                        field.push(b'"');
+                        i += 1;
+                    } else {
+                        quoted = false;
+                    }
+                } else if b == b'"' && field.iter().all(u8::is_ascii_whitespace) {
+                    field.clear();
+                    quoted = true;
+                } else if b == sep {
+                    fields.push(std::mem::take(&mut field));
+                } else if b == b'\n' || b == b'\r' {
+                    if b == b'\r' && data.get(i) == Some(&b'\n') {
+                        i += 1;
+                    }
+                    break;
+                } else {
+                    field.push(b);
+                }
+            }
+            fields.push(field);
+            records.push(fields);
+        }
+        records
+    }
+
+    /// Records are cut as a byte-by-byte reading cuts them, whatever the buffer's size.
+    #[test]
+    fn records_match_a_byte_by_byte_reading() {
+        let alphabet = *b"ab ,;\t\"\"\n\r\n\xc3\xa9";
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for round in 0..4000 {
+            let len = round % 48;
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    alphabet[(seed >> 33) as usize % alphabet.len()]
+                })
+                .collect();
+            for sep in *b",\t" {
+                let expected = records_by_byte(&data, sep);
+                for buffer in [1, 2, 3, 5, 64] {
+                    let mut rows = Records::new(&data[..], sep);
+                    rows.buf = vec![0; buffer];
+                    let mut got = Vec::new();
+                    while let Some(r) = rows.next_record().unwrap() {
+                        got.push(r);
+                    }
+                    assert_eq!(got, expected, "{:?}, separator {:?}, buffer {buffer}", String::from_utf8_lossy(&data), sep as char);
+                }
+            }
+        }
+    }
+
+    /// Merging the types two parts of a column's values give is adding the values in order.
+    #[test]
+    fn merged_type_inference_is_sequential() {
+        let values = ["", "1", "1.5", "2020-01-01", "2020-01-01 10:00:00", "x"];
+        let mut sequences: Vec<Vec<&str>> = vec![vec![]];
+        for _ in 0..4 {
+            let longer: Vec<_> = sequences.iter().flat_map(|s| values.iter().map(move |v| [s.clone(), vec![*v]].concat())).collect();
+            sequences.extend(longer);
+        }
+        let infer = |values: &[&str]| {
+            let mut t = TypeInference::default();
+            values.iter().for_each(|v| t.add(v));
+            t
+        };
+        for all in &sequences {
+            for cut in 0..=all.len() {
+                let mut merged = infer(&all[..cut]);
+                merged.merge(&infer(&all[cut..]));
+                assert_eq!(merged.field_type(), infer(all).field_type(), "{all:?} cut at {cut}");
+            }
+        }
+    }
+
+    /// Merging the SRIDs two parts of a column's geometries give is adding them in order.
+    #[test]
+    fn merged_srid_scan_is_sequential() {
+        let prefixes = [SridPrefix::Absent, SridPrefix::Srid(4326), SridPrefix::Srid(3857), SridPrefix::Malformed];
+        let mut sequences: Vec<Vec<SridPrefix>> = vec![vec![]];
+        for _ in 0..4 {
+            let longer: Vec<_> = sequences.iter().flat_map(|s| prefixes.iter().map(move |p| [s.clone(), vec![*p]].concat())).collect();
+            sequences.extend(longer);
+        }
+        let scan = |prefixes: &[SridPrefix]| prefixes.iter().fold(SridScan::Unseen, |s, p| s.add(*p));
+        for all in &sequences {
+            for cut in 0..=all.len() {
+                assert_eq!(scan(&all[..cut]).merge(scan(&all[cut..])), scan(all), "{all:?} cut at {cut}");
+            }
+        }
+    }
+
+    /// The first pass hands rows to the threads in batches, but what a row far into the file holds
+    /// still decides the layer: a value that contradicts the type, a coordinate outside longitudes
+    /// and latitudes, a different SRID, a byte that is not UTF-8. The layer is as the whole text
+    /// read in order gives it.
+    #[test]
+    fn a_late_row_decides_the_layer_as_in_a_serial_read() {
+        let rows = 3 * SCAN_BATCH + 5;
+        let dir = tempfile::tempdir().unwrap();
+        let read_file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let mut stream = CsvStream::open(path.to_str().unwrap(), &CsvOptions::default()).unwrap();
+            let mut layer = stream.layer.clone();
+            while let Some(features) = stream.next_rows(100_000).unwrap() {
+                layer.features.extend(features);
+            }
+            layer
+        };
+        let types = |l: &Layer| l.schema.fields().iter().map(|f| f.field_type).collect::<Vec<_>>();
+        let build = |header: &str, row: &dyn Fn(usize) -> String, last: &str| {
+            let mut text = format!("{header}\n");
+            (0..rows).for_each(|i| text.push_str(&format!("{}\n", row(i))));
+            text.push_str(last);
+            text.push('\n');
+            text
+        };
+        let check = |name: &str, text: &str| {
+            let streamed = read_file(name, text.as_bytes());
+            let serial = parse(text, name, &CsvOptions::default()).unwrap();
+            assert_eq!(
+                streamed.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect::<Vec<_>>(),
+                serial.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect::<Vec<_>>(),
+                "{name}"
+            );
+            assert_eq!(streamed.crs_epsg(), serial.crs_epsg(), "{name}");
+            assert_eq!(format!("{:?}", streamed.features), format!("{:?}", serial.features), "{name}");
+            streamed
+        };
+
+        let text = build("id,when,note", &|i| format!("{i},2024-01-02,n{i}"), "x,2024-01-02 10:00:00,last");
+        let layer = check("late_text.csv", &text);
+        assert_eq!(types(&layer), [FieldType::Text, FieldType::DateTime, FieldType::Text]);
+        assert_eq!(layer.features[0].attributes[0], FieldValue::Text("0".into()));
+
+        let text = build("id,value", &|i| format!("{i},{i}"), "1,2.5");
+        assert_eq!(types(&check("late_real.csv", &text)), [FieldType::Integer, FieldType::Float]);
+
+        let text = build("lon,lat", &|i| format!("{},{}", i % 90, i % 45), "200,10");
+        assert_eq!(check("late_projected.csv", &text).crs_epsg(), None);
+        let text = build("lon,lat", &|i| format!("{},{}", i % 90, i % 45), "90,45");
+        assert_eq!(check("lonlat.csv", &text).crs_epsg(), Some(4326));
+
+        let text = build("WKT,id", &|i| format!("\"POINT ({} {})\",{i}", i % 90, i % 45), "\"POINT (5000 10)\",last");
+        assert_eq!(check("late_wkt.csv", &text).crs_epsg(), None);
+        let text = build("WKT,id", &|i| format!("\"SRID=4326;POINT ({} {})\",{i}", i % 90, i % 45), "\"SRID=3857;POINT (1 2)\",last");
+        assert_eq!(check("late_srid.csv", &text).crs_epsg(), None);
+        let text = build("WKT,id", &|i| format!("\"SRID=4326;POINT ({} {})\",{i}", i % 90, i % 45), "\"SRID=4326;POINT (1 2)\",last");
+        assert_eq!(check("same_srid.csv", &text).crs_epsg(), Some(4326));
+
+        let mut bytes = build("id,name", &|i| format!("{i},plain"), "").into_bytes();
+        bytes.pop();
+        bytes.extend_from_slice(b"1,caf\xe9\n");
+        let layer = read_file("late_latin1.csv", &bytes);
+        assert_eq!(layer.features.last().unwrap().attributes[1], FieldValue::Text("caf\u{e9}".into()));
     }
 }
