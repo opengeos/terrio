@@ -2,10 +2,23 @@
 
 The writer specializes whole independent chunks for TIFF's MSB, eight-bit alphabet,
 early-change LZW. Its public writer API and ordered parallel strip/tile collection
-are unchanged. A reusable 8192-slot packed-key hash table (32 KiB) and successor
-counts (4 KiB) replace the general-purpose weezl encoder's tree. Linear probing
-always has space: at most 3838 dictionary entries are live. Every chunk starts
-with clear code 256, ends with EOI 257, and resets its dictionary independently.
+are unchanged. Three reusable tables replace the general-purpose weezl encoder's tree:
+
+- a direct table of two-byte strings (65536 entries, 256 KiB), whose entries carry the dictionary's
+  number (epoch), so that clearing it is adding one;
+- a 16384-slot packed-key hash table (64 KiB) of longer strings, with successor counts (4 KiB).
+  Linear probing always has space: at most 3838 dictionary entries are live;
+- a 1024-entry table (16 KiB) that finds a string of eight bytes or more from its first eight. The
+  match is compared with the input a word at a time, and a string that matches only in part leads
+  to its longest matching prefix, through each code's parent. The code reached is the one that the
+  byte-by-byte search reaches, since every prefix of a stored string is stored.
+
+An encoder keeps about 380 KiB (364 KiB on 32-bit targets), one per Rayon work piece, and takes
+about 6 us to create, against 0.6 us for the 36 KiB of the earlier encoder. Clearing the larger hash
+table also costs each chunk about 0.5 us: chunks under 4 to 8 KiB of varied values encode a little
+more slowly than before (0.4 to 1.4 us each), larger ones faster.
+
+Every chunk starts with clear code 256, ends with EOI 257, and resets its dictionary independently.
 No unsafe code or new dependency is needed.
 Compressed outputs start with at most 4 KiB capacity and grow as needed: ordered
 collection must not retain a raw-sized buffer for every sparse strip.
@@ -68,29 +81,16 @@ The crate disables automatic integration-test discovery. The LZW writer golden
 suite is an explicit `[[test]]` target, retaining its fresh-process one/three-thread
 checks rather than becoming a silently unbuilt test file.
 
-## Adaptive selection and memory
-
-Two sampled period-four hits, separated by min(chunk length / 4, 4096)
-bytes (at least 32), enable the verified long-match path. A single 32-byte
-NoData border or isolated periodic island no longer enables it. False negatives
-only affect speed; sampling and all dictionary decisions depend only on bytes.
-
-Witness arrays allocate on the first selected chunk and remain reusable. Heap
-state excluding output and Vec headers is initially 36 KiB on both targets.
-First skip use adds
-48 KiB (64-bit) or 32 KiB (32-bit). Rayon `map_init` initializes per split
-leaf, not strictly once per thread, so savings apply to each unused leaf.
-
 ## Bounded hash work
 
 CLI and MCP callers can supply untrusted raster values. The fixed multiplicative
 hash is not collision-resistant: the [original contribution's review](https://github.com/opengeos/terrio/pull/1285)
 reported a hash-cluster input 60 to 80 times slower than weezl before mitigation.
-Both specialized loops now allow at most `8 * input_bytes + 256` additional
+The specialized loop allows at most `8 * input_bytes + 256` additional
 linear-probe collisions per chunk, using saturating arithmetic. Dictionary clears
 do not reset this budget. Direct hits and empty slots do not consume it.
-The retained `hash-collision-input.bin` regression exhausts the normal budget
-in both specialized paths; `lzw_collision_input` reproduces its raw bytes.
+The retained `hash-collision-input.bin` regression exhausts the normal budget;
+`lzw_collision_input` reproduces its raw bytes.
 
 Exhausting the budget drops the partial output and re-encodes the entire chunk
 with weezl 0.2.1's MSB eight-bit TIFF encoder. Restarting preserves exact bytes,
@@ -104,7 +104,7 @@ and boxed state. Its 4 KiB output growth fits the existing compressed-buffer
 estimate. No partial specialized output remains live during fallback.
 
 `lzw_reused_streams_match_fresh_tiff_size_switch` compares reused specialized
-scratch with a fresh weezl encoder. Both specialized paths also assert their
+scratch with a fresh weezl encoder. The specialized loop also asserts its
 independent weezl oracle in the library's `cfg(test)` checks.
 Integration tests compile the library without that oracle; `lzw_write_reuse`
 uses the 48 retained complete baseline TIFF fixtures instead.
