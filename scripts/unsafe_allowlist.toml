@@ -140,4 +140,4 @@ reason = "Runtime-dispatched SSE2, AVX2 and NEON baseline JPEG encoder kernels (
 [files."crates/terrio/src/tiff_codecs.rs"]
 count = 4
 origin = "added"
-reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointer without per-code bounds checks, and its two calls: the output keeps room past the write position and every table string ends before it (checked by debug assertions and differential tests against weezl)"
+reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointer without per-code bounds checks, and its two calls: ROOM bytes of output are kept past the write position (more than the longest string, 4096 bytes, and a 16-byte copy past it), and each table entry's string ends at or before the write position (an entry is at most the previous string plus one byte); debug assertions check both and tests compare every stream with weezl"

@@ -224,8 +224,7 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
 /// such a copy too: one path for every code (a code for 1.4 bytes on Float32 tiles with the
 /// floating-point predictor). A code with no string (a clear, the end, one not added yet) is told
 /// by the length loaded with the entry: no test of the code against a clear, the end and the next
-/// code added. 1.6x as fast as the loop it replaced on Float32 tiles (1.2x of it from the unchecked
-/// copy, see `copy_earlier`).
+/// code added.
 fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     const CLEAR: usize = 256;
     const EOI: usize = 257;
@@ -327,13 +326,17 @@ fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
             let entry = table[code & 4095];
             let mut len = (entry >> 32) as usize;
             if len != 0 {
-                // SAFETY: a string ends before `pos` (a byte in the head, or output, or the previous
-                // string and the byte now at `pos` once this one is written), and `room` left
-                // `ROOM` bytes past `pos`, more than the longest string and a 16-byte copy.
+                // A string is a code's: at most 4096 bytes, as the table has 4096 codes.
+                debug_assert!(len + 16 <= ROOM && entry as u32 as usize + len <= pos);
+                // SAFETY: each entry's string ends at or before `pos` (a byte of the head, earlier
+                // output, or the previous string and the byte after it, written when it was added),
+                // and `room` left `ROOM` bytes past `pos`, more than the longest string and a 16-byte
+                // copy.
                 unsafe { copy_earlier(&mut out, entry as u32 as usize, len, pos) };
             } else if code == next {
                 // The previous string and its own first byte.
                 let (start, prev_len) = (prev as u32 as usize, (prev >> 32) as usize);
+                debug_assert!(prev_len + 16 <= ROOM);
                 // SAFETY: the previous string ends at `pos`; the room is as above.
                 unsafe { copy_earlier(&mut out, start, prev_len, pos) };
                 out[pos + prev_len] = out[start];
@@ -1517,6 +1520,23 @@ mod tests {
         (written == limit).then_some(out)
     }
 
+    /// The first `limit` bytes `weezl` decodes before it fails, if it gets that far: it reads a
+    /// code ahead, so it can refuse a stream whose bytes it has already given.
+    fn weezl_prefix(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let mut dec = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+        let (mut out, mut consumed, mut written) = (vec![0; limit], 0, 0);
+        while written < limit {
+            let r = dec.decode_bytes(&raw[consumed..], &mut out[written..]);
+            (consumed, written) = (consumed + r.consumed_in, written + r.consumed_out);
+            match r.status {
+                Ok(weezl::LzwStatus::NoProgress) if r.consumed_in == 0 && r.consumed_out == 0 => break,
+                Ok(weezl::LzwStatus::Done) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        (written == limit).then_some(out)
+    }
+
     fn lzw_encode(bytes: &[u8]) -> Vec<u8> {
         weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(bytes).unwrap()
     }
@@ -1783,8 +1803,9 @@ mod tests {
                     }
                 }
                 let limit = data.len() - (rand() as usize % (data.len().min(100) + 1));
-                if let (Some(ours), Some(theirs)) = (lzw_bytes(&bad, limit), weezl_first(&bad, limit)) {
-                    assert_eq!(ours, theirs, "round {round}");
+                // Bytes given here are the bytes weezl gives (it may decline more streams, not fewer).
+                if let Some(ours) = lzw_bytes(&bad, limit) {
+                    assert_eq!(Some(ours), weezl_prefix(&bad, limit), "round {round}");
                     agreed += 1;
                 }
             }
