@@ -130,10 +130,11 @@ pub(crate) fn parse_header(buf: &[u8]) -> Result<(Layer, FgbHeader)> {
         }
         let source = format!("FlatGeobuf layer '{}'", layer.name);
         if let Some(wkt) = crs.wkt().and_then(|w| super::stored_crs::definition(w, (!declared_epsg).then_some(source.as_str()))) {
-            let s = SpatialRef::from_wkt(wkt);
             layer.set_crs_wkt(Some(wkt.to_string()));
+            // A declared EPSG code is kept: identifying the WKT (which indexes the whole EPSG
+            // table) only fills in a missing one.
             if layer.crs_epsg().is_none() {
-                layer.set_crs_epsg(s.epsg);
+                layer.set_crs_epsg(SpatialRef::from_wkt(wkt).epsg);
             }
         }
     }
