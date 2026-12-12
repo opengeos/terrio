@@ -136,3 +136,8 @@ reason = "avx2_rows!: a row loop's AVX2 copy called after is_x86_feature_detecte
 count = 60
 origin = "added"
 reason = "Runtime-dispatched SSE2, AVX2 and NEON baseline JPEG encoder kernels (RGB-to-YCbCr conversion, 4:2:0 downsampling, forward DCT and quantization); all raw-pointer loads and stores are guarded by slice length assertions at the safe dispatch boundaries"
+
+[files."crates/terrio/src/tiff_codecs.rs"]
+count = 4
+origin = "added"
+reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointer without per-code bounds checks, and its two calls: the output keeps room past the write position and every table string ends before it (checked by debug assertions and differential tests against weezl)"

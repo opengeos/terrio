@@ -220,9 +220,12 @@ fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8
 /// does anything unusual (a code past the table, a table filled without a clear): `weezl` then
 /// decodes it, and reports what is wrong. Every string is a copy of earlier output, so the table
 /// holds where each one starts in the output and its length, and a short one is copied as 16
-/// bytes: about 1.3x faster than `weezl` on Float32 elevation tiles. The output starts with the
-/// 256 single bytes, removed at the end, so that a literal is such a copy too: one path for every
-/// code, 12% faster on Float32 tiles with the floating-point predictor (a code for 1.4 bytes).
+/// bytes. The output starts with the 256 single bytes, removed at the end, so that a literal is
+/// such a copy too: one path for every code (a code for 1.4 bytes on Float32 tiles with the
+/// floating-point predictor). A code with no string (a clear, the end, one not added yet) is told
+/// by the length loaded with the entry: no test of the code against a clear, the end and the next
+/// code added. 1.6x as fast as the loop it replaced on Float32 tiles (1.2x of it from the unchecked
+/// copy, see `copy_earlier`).
 fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     const CLEAR: usize = 256;
     const EOI: usize = 257;
@@ -230,77 +233,142 @@ fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     const ROOM: usize = 4096 + 16;
     // The single bytes, and room for a 16-byte copy of the last.
     const HEAD: usize = 256 + 16;
+    // A string's length is in the upper half of its table entry, its start in the lower.
+    const LEN: u64 = 1 << 32;
     // The table's offsets are 32-bit: larger chunks are left to `weezl`.
     if limit > u32::MAX as usize - ROOM - HEAD {
         return None;
     }
     let end = HEAD + limit;
     let mut out: Vec<u8> = (0..=255).chain([0; 16]).collect();
-    // Codes up to 255 and from 258: (start, length) in `out`.
-    let mut table: Vec<(u32, u32)> = (0..4096).map(|c| (c.min(255), 1)).collect();
+    // Each code's string, as its length and start in `out`. Length 0 is no string: a clear, the
+    // end, or a code not added yet.
+    let mut table = [0u64; 4096];
+    for (c, entry) in table.iter_mut().enumerate().take(256) {
+        *entry = LEN | c as u64;
+    }
     let (mut bits, mut nbits, mut i) = (0u64, 0u32, 0usize);
-    let (mut width, mut next) = (9u32, 258usize);
-    // The previous string: (start, length) in `out`, of no length after a clear.
-    let (mut prev, mut prev_len) = (0usize, 0usize);
+    // The code width, 64 minus it, the next code added, and the next at which the width grows (the
+    // table's end at twelve bits, where only a clear or the end may follow).
+    let (mut width, mut shift, mut next, mut grow) = (9u32, 55u32, 258usize, 511usize);
+    // The previous string, as a table entry for its place in `out`.
+    let mut prev: u64;
     let mut pos = HEAD;
-    while pos < end {
-        if nbits < width {
-            if let Some(word) = raw.get(i..i + 8) {
-                // Eight bytes at once, the whole ones counted: the bits past them are the next
-                // bytes' own, ORed again unchanged by the next refill.
-                bits |= u64::from_be_bytes(word.try_into().unwrap()) >> nbits;
-                let whole = (63 - nbits) / 8;
-                (i, nbits) = (i + whole as usize, nbits + whole * 8);
-            } else {
-                while nbits <= 56 && i < raw.len() {
-                    bits |= u64::from(raw[i]) << (56 - nbits);
-                    nbits += 8;
-                    i += 1;
-                }
-                if nbits < width {
-                    return None;
+    // Below this, a string and its copy fit in `out` and the chunk is not complete.
+    let mut room = 0;
+    // The code at the stream's current place, or `None` when the stream gives too few bits.
+    macro_rules! code {
+        () => {{
+            if nbits < width {
+                if let Some(word) = raw.get(i..i + 8) {
+                    // Eight bytes at once, the whole ones counted: the bits past them are the next
+                    // bytes' own, ORed again unchanged by the next refill.
+                    bits |= u64::from_be_bytes(word.try_into().unwrap()) >> nbits;
+                    let whole = (63 - nbits) / 8;
+                    (i, nbits) = (i + whole as usize, nbits + whole * 8);
+                } else {
+                    while nbits <= 56 && i < raw.len() {
+                        bits |= u64::from(raw[i]) << (56 - nbits);
+                        nbits += 8;
+                        i += 1;
+                    }
+                    if nbits < width {
+                        return None;
+                    }
                 }
             }
+            let code = (bits >> shift) as usize;
+            (bits, nbits) = (bits << width, nbits - width);
+            code
+        }};
+    }
+    // Ends the chunk when complete. The output grows as the stream backs it, from eight times the
+    // stream (LZW rarely packs more): a chunk size from the header is not allocated up front.
+    macro_rules! room {
+        ($chunk:lifetime) => {{
+            if pos >= room {
+                if pos >= end {
+                    break $chunk;
+                }
+                let len = (end + ROOM).min(out.len().saturating_mul(2).max(pos + ROOM).max(raw.len().saturating_mul(8)));
+                let extra = len - out.len();
+                crate::dataset::fallible::reserve(&mut out, extra, "a TIFF chunk").ok()?;
+                out.resize(len, 0);
+                room = (out.len() - ROOM).min(end);
+            }
+        }};
+    }
+    // A clear: the codes added are forgotten, and the width goes back to nine bits.
+    macro_rules! clear {
+        () => {{
+            table[CLEAR + 2..next].fill(0);
+            (width, shift, next, grow) = (9, 55, 258, 511);
+        }};
+    }
+    'chunk: loop {
+        // At the start and after a clear nothing precedes: the first code is a byte.
+        loop {
+            room!('chunk);
+            match code!() {
+                CLEAR => {}
+                EOI => break 'chunk,
+                byte if byte < CLEAR => {
+                    out[pos] = byte as u8;
+                    prev = LEN | pos as u64;
+                    pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
         }
-        let code = (bits >> (64 - width)) as usize;
-        (bits, nbits) = (bits << width, nbits - width);
-        if code.wrapping_sub(CLEAR) < 2 {
-            if code == EOI {
+        loop {
+            room!('chunk);
+            let code = code!();
+            let entry = table[code & 4095];
+            let mut len = (entry >> 32) as usize;
+            if len != 0 {
+                // SAFETY: a string ends before `pos` (a byte in the head, or output, or the previous
+                // string and the byte now at `pos` once this one is written), and `room` left
+                // `ROOM` bytes past `pos`, more than the longest string and a 16-byte copy.
+                unsafe { copy_earlier(&mut out, entry as u32 as usize, len, pos) };
+            } else if code == next {
+                // The previous string and its own first byte.
+                let (start, prev_len) = (prev as u32 as usize, (prev >> 32) as usize);
+                // SAFETY: the previous string ends at `pos`; the room is as above.
+                unsafe { copy_earlier(&mut out, start, prev_len, pos) };
+                out[pos + prev_len] = out[start];
+                len = prev_len + 1;
+            } else if code == CLEAR {
+                clear!();
                 break;
+            } else if code == EOI {
+                break 'chunk;
+            } else {
+                return None;
             }
-            (width, next, prev_len) = (9, 258, 0);
-            continue;
-        }
-        // The output grows as the stream backs it, from eight times the stream (LZW rarely packs
-        // more): a chunk size from the header is not allocated up front.
-        if out.len() < pos + ROOM {
-            let len = (end + ROOM).min(out.len().saturating_mul(2).max(pos + ROOM).max(raw.len().saturating_mul(8)));
-            let extra = len - out.len();
-            crate::dataset::fallible::reserve(&mut out, extra, "a TIFF chunk").ok()?;
-            out.resize(len, 0);
-        }
-        let len = if code < next {
-            let (start, len) = table[code];
-            copy_earlier(&mut out, start as usize, len as usize, pos);
-            len as usize
-        } else if code == next && prev_len > 0 {
-            // The previous string and its own first byte.
-            copy_earlier(&mut out, prev, prev_len, pos);
-            out[pos + prev_len] = out[prev];
-            prev_len + 1
-        } else {
-            return None;
-        };
-        if prev_len > 0 {
             // The previous string and the first byte of this one, which follows it in `out`.
-            *table.get_mut(next)? = (prev as u32, prev_len as u32 + 1);
+            table[next & 4095] = prev + LEN;
             next += 1;
-            if next + 1 >= 1 << width && width < 12 {
-                width += 1;
+            prev = (len as u64) << 32 | pos as u64;
+            pos += len;
+            if next == grow {
+                if width < 12 {
+                    (width, shift) = (width + 1, shift - 1);
+                    grow = if width < 12 { (1 << width) - 1 } else { 4096 };
+                } else {
+                    // The table is full: only a clear or the end can follow.
+                    room!('chunk);
+                    match code!() {
+                        CLEAR => {
+                            clear!();
+                            break;
+                        }
+                        EOI => break 'chunk,
+                        _ => return None,
+                    }
+                }
             }
         }
-        (prev, prev_len) = (pos, len);
-        pos += len;
     }
     (pos >= end).then(|| {
         out.truncate(end);
@@ -309,16 +377,25 @@ fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     })
 }
 
-/// Copies `len` bytes of `out` from `src` to `dst`, past the end of the copied ones (`src + len <=
-/// dst`). Up to 16 bytes are copied as 16, the bytes past `len` to be overwritten.
+/// Copies `len` bytes of `out` from `src` to `dst`, past the end of the copied ones. Up to 16
+/// bytes are copied as 16, the bytes past `len` to be overwritten.
+///
+/// # Safety
+///
+/// `src + len <= dst` and `dst + len.max(16) <= out.len()`.
 #[inline(always)]
-fn copy_earlier(out: &mut [u8], src: usize, len: usize, dst: usize) {
+unsafe fn copy_earlier(out: &mut [u8], src: usize, len: usize, dst: usize) {
     debug_assert!(src + len <= dst && dst + len.max(16) <= out.len());
-    if len <= 16 {
-        let b: [u8; 16] = out[src..src + 16].try_into().unwrap();
-        out[dst..dst + 16].copy_from_slice(&b);
-    } else {
-        out.copy_within(src..src + len, dst);
+    let base = out.as_mut_ptr();
+    // SAFETY: a short copy reads 16 bytes from `src` (`src + 16 <= dst + 16 <= out.len()`) and
+    // writes 16 at `dst`, unaligned; a long one's ranges are within `out` and do not overlap.
+    unsafe {
+        if len <= 16 {
+            let bytes = base.add(src).cast::<[u8; 16]>().read_unaligned();
+            base.add(dst).cast::<[u8; 16]>().write_unaligned(bytes);
+        } else {
+            std::ptr::copy_nonoverlapping(base.add(src), base.add(dst), len);
+        }
     }
 }
 
@@ -1424,6 +1501,22 @@ mod tests {
         }
     }
 
+    /// The first `limit` bytes `weezl` decodes, as `decompress` read them before.
+    fn weezl_first(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let mut dec = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+        let (mut out, mut consumed, mut written) = (vec![0; limit], 0, 0);
+        while written < limit {
+            let r = dec.decode_bytes(&raw[consumed..], &mut out[written..]);
+            (consumed, written) = (consumed + r.consumed_in, written + r.consumed_out);
+            match r.status.ok()? {
+                weezl::LzwStatus::Done => break,
+                weezl::LzwStatus::NoProgress if r.consumed_in == 0 && r.consumed_out == 0 => break,
+                _ => {}
+            }
+        }
+        (written == limit).then_some(out)
+    }
+
     fn lzw_encode(bytes: &[u8]) -> Vec<u8> {
         weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(bytes).unwrap()
     }
@@ -1527,21 +1620,6 @@ mod tests {
             state ^= state << 17;
             state
         };
-        // The first `limit` bytes `weezl` decodes, as `decompress` read them before.
-        let weezl_first = |raw: &[u8], limit: usize| {
-            let mut dec = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
-            let (mut out, mut consumed, mut written) = (vec![0; limit], 0, 0);
-            while written < limit {
-                let r = dec.decode_bytes(&raw[consumed..], &mut out[written..]);
-                (consumed, written) = (consumed + r.consumed_in, written + r.consumed_out);
-                match r.status.ok()? {
-                    weezl::LzwStatus::Done => break,
-                    weezl::LzwStatus::NoProgress if r.consumed_in == 0 && r.consumed_out == 0 => break,
-                    _ => {}
-                }
-            }
-            (written == limit).then_some(out)
-        };
         // Random bytes (the table fills and clears), runs (codes read before they are in the
         // table), a smooth Float32 surface and a short image of each.
         let surface: Vec<u8> = (0..200_000).flat_map(|i| ((i as f32 * 0.01).sin() * 900.0).to_le_bytes()).collect();
@@ -1580,6 +1658,138 @@ mod tests {
             }
         }
         assert!(agreed > 100, "{agreed} random streams compared with a nonzero length");
+    }
+
+    /// The table's end: streams of literals fill the table to every width change and to its last
+    /// code, then a clear, the end, or something else follows (only a clear or the end may).
+    #[test]
+    fn lzw_table_filling_exactly_then_clear_end_or_more() {
+        // Codes packed most significant bit first, each with its width.
+        let pack = |codes: &[(u32, u32)]| {
+            let (mut out, mut acc, mut n) = (Vec::new(), 0u64, 0u32);
+            for &(code, width) in codes {
+                (acc, n) = ((acc << width) | u64::from(code), n + width);
+                while n >= 8 {
+                    out.push((acc >> (n - 8)) as u8);
+                    n -= 8;
+                }
+            }
+            if n > 0 {
+                out.push((acc << (8 - n)) as u8);
+            }
+            out
+        };
+        let mut state = 77u64;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for total in [1usize, 250, 253, 254, 255, 256, 600, 1100, 1790, 1791, 1792, 3836, 3837, 3838, 3839, 3840, 3841, 3842, 4000, 8000] {
+            // A clear every 3839 literals at the latest, as libtiff does; here whatever the width asks.
+            for tail in 0..5 {
+                let (mut codes, mut data) = (vec![(256u32, 9u32)], Vec::new());
+                let (mut next, mut width) = (258usize, 9u32);
+                for n in 0..total {
+                    let byte = (rand() % 256) as u32;
+                    codes.push((byte, width));
+                    data.push(byte as u8);
+                    if n > 0 {
+                        next += 1;
+                        if next + 1 >= 1 << width && width < 12 {
+                            width += 1;
+                        }
+                    }
+                    if next == 4096 {
+                        // The table is full: this is where a clear can follow.
+                        break;
+                    }
+                }
+                let full = next == 4096;
+                let mut expected = Some(data.clone());
+                match tail {
+                    0 => codes.push((257, width)),
+                    1 => {
+                        codes.extend([(256, width), (65, 9), (257, 9)]);
+                        expected = Some([&data[..], &[65]].concat());
+                    }
+                    // A literal, or a code past the table, where only a clear or the end may follow
+                    // when the table is full; the stream ends there otherwise.
+                    2 => {
+                        codes.extend([(66, width), (257, width)]);
+                        expected = (!full).then(|| [&data[..], &[66]].concat());
+                    }
+                    3 => {
+                        // A code past the table (any code, when it is full).
+                        if next + 1 > 4095 && !full {
+                            continue;
+                        }
+                        codes.extend([((next as u32 + 1).min(4095), width), (257, width)]);
+                        expected = None;
+                    }
+                    _ => {
+                        codes.extend([(256, width), (256, 9), (7, 9)]);
+                        expected = Some([&data[..], &[7]].concat());
+                    }
+                }
+                let raw = pack(&codes);
+                if let Some(want) = &expected {
+                    assert_eq!(lzw_bytes(&raw, want.len()).as_deref(), Some(&want[..]), "{total} literals, tail {tail}");
+                    // Past the stream's end is no result.
+                    assert_eq!(lzw_bytes(&raw, want.len() + 1), None, "{total} literals, tail {tail}");
+                } else {
+                    // Only the bytes before the bad code, which are not read when enough are asked for.
+                    assert_eq!(lzw_bytes(&raw, data.len() + 1), None, "{total} literals, tail {tail}");
+                    assert_eq!(lzw_bytes(&raw, data.len()).as_deref(), Some(&data[..]), "{total} literals, tail {tail}");
+                }
+            }
+        }
+    }
+
+    /// Random data of every shape through the encoder and back, and the same streams corrupted
+    /// (bits flipped, cut short): no panic, and a result is the bytes `weezl` gives.
+    #[test]
+    fn lzw_random_round_trips_and_corrupt_streams_decode_as_weezl_does() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut agreed = 0;
+        for round in 0..300 {
+            let len = (rand() % 40_000) as usize;
+            // An alphabet of 1 to 256 symbols, in runs or not, repeated stretches or not.
+            let alphabet = 1 + rand() % 256;
+            let run = 1 + rand() % 40;
+            let mut data: Vec<u8> =
+                (0..len).map(|i| ((if rand() % 4 == 0 { rand() } else { (i as u64 / run) * 7 }) % alphabet) as u8).collect();
+            if round % 3 == 0 && len > 2000 {
+                let (from, to) = (rand() as usize % (len / 2), len / 2 + rand() as usize % (len / 2));
+                let copy = data[from..from + 1000].to_vec();
+                data[to - 1000..to].copy_from_slice(&copy);
+            }
+            let raw = lzw_encode(&data);
+            assert_eq!(lzw_bytes(&raw, data.len()).as_deref(), Some(&data[..]), "round {round}");
+            for _ in 0..4 {
+                let cut = if rand() % 4 == 0 { rand() as usize % (raw.len().min(50) + 1) } else { 0 };
+                let mut bad = raw[..raw.len() - cut].to_vec();
+                for _ in 0..rand() % 3 {
+                    if !bad.is_empty() {
+                        let at = rand() as usize % bad.len();
+                        bad[at] ^= 1 << (rand() % 8);
+                    }
+                }
+                let limit = data.len() - (rand() as usize % (data.len().min(100) + 1));
+                if let (Some(ours), Some(theirs)) = (lzw_bytes(&bad, limit), weezl_first(&bad, limit)) {
+                    assert_eq!(ours, theirs, "round {round}");
+                    agreed += 1;
+                }
+            }
+        }
+        assert!(agreed > 100, "{agreed} corrupt streams compared");
     }
 
     /// A truncated LZW chunk is an error, and a header's chunk size overflowing is refused.
