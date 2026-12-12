@@ -89,7 +89,8 @@ reported a hash-cluster input 60 to 80 times slower than weezl before mitigation
 The specialized loop allows at most `8 * input_bytes + 256` additional
 linear-probe collisions per chunk, using saturating arithmetic. Dictionary clears
 do not reset this budget. Direct hits and empty slots do not consume it.
-The retained `hash-collision-input.bin` regression exhausts the normal budget; `lzw_collision_input` reproduces its raw bytes.
+The retained `hash-collision-input.bin` regression exhausts the normal budget;
+`lzw_collision_input` reproduces its raw bytes.
 
 Exhausting the budget drops the partial output and re-encodes the entire chunk
 with weezl 0.2.1's MSB eight-bit TIFF encoder. Restarting preserves exact bytes,

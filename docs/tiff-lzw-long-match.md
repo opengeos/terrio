@@ -21,8 +21,9 @@ The dictionary is append-only between clears. Every stored string has its
 stored prefix, so all ancestors exist and have identical assignments in the
 ordinary loop. Skipping only hits cannot emit a code, add an entry, change width
 or clear the dictionary. The next miss therefore sees exactly the same prefix,
-next code, width and mappings. Candidates carry the number of their dictionary, which every
-clear and every chunk changes, so stale witness slots are unreachable. Packing and final EOI adjustment are unchanged.
+next code, width and mappings. Candidates carry the number of their dictionary,
+which every clear and every chunk changes, so stale witness slots are
+unreachable. Packing and final EOI adjustment are unchanged.
 
 ## Work bound
 

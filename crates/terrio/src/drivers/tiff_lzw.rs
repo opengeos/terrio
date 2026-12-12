@@ -300,7 +300,11 @@ fn try_jump(
     }
     let limit = clen.min(data.len() - start);
     let witness = starts[usize::from(e.code)];
-    let matched = JUMP_MIN_LEN + common_prefix(&data[start + JUMP_MIN_LEN..start + limit], &data[witness + JUMP_MIN_LEN..witness + limit]);
+    // The witness is an earlier occurrence of the code's string (it may overlap this one, in a
+    // run): `witness < start` and `limit <= data.len() - start`, so both slices are in `data`.
+    let rest = &data[start + JUMP_MIN_LEN..start + limit];
+    let earlier = &data[witness + JUMP_MIN_LEN..witness + limit];
+    let matched = JUMP_MIN_LEN + common_prefix(rest, earlier);
     if matched == clen {
         *prefix = e.code;
         *cursor = start + clen;
