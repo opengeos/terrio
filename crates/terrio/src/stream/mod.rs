@@ -1643,13 +1643,17 @@ fn select_early(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Resul
 
 /// Whether the writer of a driver needs a [`LayerProfile`] of the features of `layer` (its
 /// fields) to write them as a stream. GeoParquet needs one only for integer, date and date-time
-/// fields, whose column types depend on the values.
+/// fields, whose column types depend on the values. GeoPackage needs one only for a layer with
+/// neither a geometry type nor a CRS, a spatial table only if a feature has a geometry; the
+/// declarations of the others (geometry type, Z, M, `MEDIUMINT`), which show only in the table
+/// definitions written last, are gathered as the rows are written.
 #[cfg_attr(not(feature = "parquet"), allow(unused_variables))]
 pub fn needs_profile(driver: VectorDriver, layer: &Layer) -> bool {
     match driver {
         #[cfg(feature = "parquet")]
         VectorDriver::Parquet => geoparquet::ParquetEncoder::needs_profile(layer),
-        _ => matches!(driver, VectorDriver::CSV | VectorDriver::Shapefile | VectorDriver::GPKG),
+        VectorDriver::GPKG => layer.geom_type.is_none() && crate::crs::SpatialRef::from_layer(layer).is_unknown(),
+        _ => matches!(driver, VectorDriver::CSV | VectorDriver::Shapefile),
     }
 }
 
@@ -1702,7 +1706,7 @@ impl FeatureWriter {
             #[cfg(feature = "flatgeobuf")]
             (true, VectorDriver::FlatGeobuf, _) => Box::new(FgbSink::create(path, &schema)?),
             #[cfg(feature = "sqlite")]
-            (true, VectorDriver::GPKG, Some(p)) => {
+            (true, VectorDriver::GPKG, p) => {
                 match GpkgSink::create(path, &schema, p, options.preserve_declared_geometry_type, gpkg_fid(options))? {
                     Some(sink) => Box::new(sink),
                     // A field named fid would give the rowids, which must then be checked unique over
@@ -1823,16 +1827,41 @@ impl FeatureSink for VectorTileSink {
 /// ([`StreamTable`](crate::drivers::vector::sqlite::StreamTable)), its rows encoded a chunk at a
 /// time, keeping only each geometry's bounds for the R-tree; the metadata tables, R-tree and
 /// schema are written after it. The tables and values are those of the whole-layer writer,
-/// whose schema decisions (geometry type, Z, MEDIUMINT) are taken from the profile.
+/// whose schema decisions (geometry type, Z, MEDIUMINT) are taken from the profile given, or
+/// else from the one gathered as the rows are written: once a layer is known to be spatial or
+/// not (see [`needs_profile`]), its rows are encoded alike whatever the profile.
 #[cfg(feature = "sqlite")]
 struct GpkgSink {
     preserve: bool,
     table: crate::drivers::vector::sqlite::StreamTable<BufWriter<File>>,
     builder: crate::drivers::vector::geopackage::Builder,
     cols: crate::drivers::vector::geopackage::LayerColumns,
+    /// The profile gathered from the rows, when none was given.
+    gathered: Option<LayerProfile>,
     layer: Layer,
     extent: crate::drivers::vector::geopackage::LayerExtent,
     count: usize,
+}
+
+/// A layer's columns as the whole-layer writer declares them, from the profile of its features.
+#[cfg(feature = "sqlite")]
+fn settled_columns(
+    builder: &mut crate::drivers::vector::geopackage::Builder,
+    schema: &Layer,
+    profile: &LayerProfile,
+    preserve: bool,
+) -> Result<crate::drivers::vector::geopackage::LayerColumns> {
+    let g = &profile.geometry;
+    let all_none = g.count == 0;
+    let declared = if preserve || all_none { schema.geom_type } else { profile.uniform_type() };
+    let small = |i: usize| profile.fields.get(i).is_none_or(|f| f.no_int_beyond_int32);
+    let mut cols = builder.layer_columns(schema, all_none, declared, g.any_z, None, small)?;
+    cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
+    cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
+    if preserve && declared.is_none() && g.any_z {
+        cols.z_hint = 2;
+    }
+    Ok(cols)
 }
 
 /// The name of the GeoPackage key column the options give, `fid` by default.
@@ -1844,10 +1873,11 @@ fn gpkg_fid(options: &VectorWriteOptions) -> &str {
 #[cfg(feature = "sqlite")]
 impl GpkgSink {
     /// `None` when the layer has an integer field named as the key column `fid` (see
-    /// `FeatureWriter::create`).
-    fn create(path: &str, schema: &Layer, profile: &LayerProfile, preserve: bool, fid: &str) -> Result<Option<Self>> {
+    /// `FeatureWriter::create`). Without a `profile`, the layer must be known to be spatial or
+    /// not ([`needs_profile`]).
+    fn create(path: &str, schema: &Layer, profile: Option<&LayerProfile>, preserve: bool, fid: &str) -> Result<Option<Self>> {
         use wbvector::FieldType;
-        if preserve {
+        if preserve && let Some(profile) = profile {
             crate::drivers::vector::profile::validate_geometry_profile(schema, profile)?;
         }
         let fields = schema.schema.fields();
@@ -1857,22 +1887,19 @@ impl GpkgSink {
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
         builder.set_fid_column(fid);
         builder.claim(&schema.name)?;
-        let g = &profile.geometry;
-        let all_none = g.count == 0;
-        let declared = if preserve || all_none { schema.geom_type } else { g.first.filter(|(_, same)| *same).map(|(t, _)| t) };
-        let small = |i: usize| profile.fields.get(i).is_none_or(|f| f.no_int_beyond_int32);
-        let mut cols = builder.layer_columns(schema, all_none, declared, g.any_z, None, small)?;
-        cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
-        cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
-        if preserve && declared.is_none() && g.any_z {
-            cols.z_hint = 2;
-        }
+        // Without a profile, the columns the rows are encoded with; they are declared once all
+        // the rows are in.
+        let cols = match profile {
+            Some(profile) => settled_columns(&mut builder, schema, profile, preserve)?,
+            None => builder.layer_columns(schema, false, None, false, None, |_| true)?,
+        };
         // The file is created anew: pages left over from a larger file would remain at its end.
         let out = BufWriter::with_capacity(1 << 20, File::create(path)?);
         Ok(Some(Self {
             table: crate::drivers::vector::sqlite::StreamTable::new(out),
             builder,
             cols,
+            gathered: profile.is_none().then(|| LayerProfile::new(schema)),
             layer: schema.clone(),
             preserve,
             extent: Default::default(),
@@ -1886,6 +1913,9 @@ impl FeatureSink for GpkgSink {
     fn write(&mut self, chunk: &Layer) -> Result<()> {
         if self.preserve {
             crate::drivers::vector::profile::validate_geometry_type(self.layer.geom_type, &chunk.features)?;
+        }
+        if let Some(p) = &mut self.gathered {
+            p.add(&chunk.features);
         }
         let fields = self.layer.schema.fields();
         let first = self.count as i64 + 1;
@@ -1903,7 +1933,11 @@ impl FeatureSink for GpkgSink {
     }
 
     fn finish(self: Box<Self>) -> Result<()> {
-        let Self { table, mut builder, cols, layer, extent, count, .. } = *self;
+        let Self { table, mut builder, cols, gathered, layer, extent, count, preserve } = *self;
+        let cols = match gathered {
+            Some(p) => settled_columns(&mut builder, &layer, &p, preserve)?,
+            None => cols,
+        };
         let (root, mut next, mut out) = table.finish_with_output()?;
         let built = crate::drivers::vector::sqlite::BuiltTable { name: layer.name.clone(), sql: cols.sql.clone(), root };
         // The R-tree's tables follow the layer's.
@@ -2134,16 +2168,7 @@ impl GpkgLayersSink {
             rows.seek(SeekFrom::Start(0))?;
             let mut rows = BufReader::with_capacity(1 << 20, rows);
             // The schema decisions of the whole-layer writer, from the profile.
-            let g = &l.profile.geometry;
-            let all_none = g.count == 0;
-            let declared = if preserve || all_none { l.schema.geom_type } else { l.profile.uniform_type() };
-            let small = |i: usize| l.profile.fields.get(i).is_none_or(|f| f.no_int_beyond_int32);
-            let mut cols = builder.layer_columns(&l.schema, all_none, declared, g.any_z, None, small)?;
-            cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
-            cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
-            if preserve && declared.is_none() && g.any_z {
-                cols.z_hint = 2;
-            }
+            let cols = settled_columns(&mut builder, &l.schema, &l.profile, preserve)?;
             let mut table = StreamTable::starting_at_spilled(&mut out, next)?;
             let mut extent = crate::drivers::vector::geopackage::spilled::Extent::new()?;
             let mut head = [0u8; 9];
