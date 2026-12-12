@@ -973,6 +973,7 @@ pub fn register_grid(name: &str, bytes: Vec<u8>) {
         s.retain(|(k, _), _| !names.iter().any(|n| n == k));
     }
     REGISTRATIONS.fetch_add(1, Ordering::SeqCst);
+    step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner).clear();
     crate::def::forget_definitions();
 }
 
@@ -1466,9 +1467,9 @@ fn availability() -> &'static Mutex<HashMap<String, (u64, bool)>> {
 }
 
 /// Holds the grids' process-wide locks (settings, grids registered in memory, files read, failed
-/// fetches, availability, grid sets built) across a fork, for [`crate::host::hold_for_fork`]: the forking thread
-/// takes them before the process is copied and lets them go after, so that the child never starts
-/// with one held by a thread it does not have.
+/// fetches, availability, grid sets built, step grid snapshots) across a fork, for
+/// [`crate::host::hold_for_fork`]: the forking thread takes them before the process is copied and
+/// lets them go after, so that the child never starts with one held by a thread it does not have.
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(config().lock().unwrap_or_else(PoisonError::into_inner)));
@@ -1477,6 +1478,7 @@ pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(fetch_failures().lock().unwrap_or_else(PoisonError::into_inner)));
     held.push(Box::new(availability().lock().unwrap_or_else(PoisonError::into_inner)));
     held.push(Box::new(sets_cache().lock().unwrap_or_else(PoisonError::into_inner)));
+    held.push(Box::new(step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner)));
 }
 
 thread_local! {
@@ -1559,6 +1561,7 @@ pub fn reset_grid_cache() {
     }
     fetch_failures().lock().unwrap_or_else(PoisonError::into_inner).clear();
     sets_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner).clear();
     crate::def::forget_definitions();
 }
 
@@ -1802,6 +1805,53 @@ fn sets_cache() -> &'static SetsCache {
     crate::host::before_lock();
     static CACHE: OnceLock<SetsCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Shared snapshot of a step's loaded grid sets and (for `Step::GridShift`) matching
+/// `GridShiftKinds`, cached together per grid epoch so both refresh in lockstep.
+#[derive(Debug)]
+pub(crate) struct StepGrids {
+    pub(crate) sets: Arc<[Arc<GridSet>]>,
+    pub(crate) kinds: Option<GridShiftKinds>,
+}
+
+/// Step grid snapshots keyed by load kind (`'h'`, `'v'`, `'g'`, `'k'`) and full `grids=` spec.
+type StepGridsCache = Mutex<HashMap<char, HashMap<String, ((u64, u64), Arc<StepGrids>)>>>;
+
+fn step_grids_cache() -> &'static StepGridsCache {
+    crate::host::before_lock();
+    static CACHE: OnceLock<StepGridsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the cached `(sets, kinds)` snapshot for a step's `grids=` spec, reloading when the grid
+/// epoch advances (cache reset or `register_grid`) and bypassing the cache under `without_grids`.
+/// Missing required grids (`None`) are never cached so grids registered later are found.
+pub(crate) fn step_grids(spec: &str, kind: char, load: fn(&str) -> Option<Vec<Arc<GridSet>>>, with_kinds: bool) -> Option<Arc<StepGrids>> {
+    if without_grids_active() {
+        let sets: Arc<[Arc<GridSet>]> = Arc::from(load(spec)?);
+        let kinds = if with_kinds { gridshift_kinds(&sets) } else { None };
+        return Some(Arc::new(StepGrids { sets, kinds }));
+    }
+    let current = epoch();
+    {
+        let cache = step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((saved, snap)) = cache.get(&kind).and_then(|by_spec| by_spec.get(spec))
+            && *saved == current
+        {
+            return Some(Arc::clone(snap));
+        }
+    }
+    let sets: Arc<[Arc<GridSet>]> = Arc::from(load(spec)?);
+    let kinds = if with_kinds { gridshift_kinds(&sets) } else { None };
+    let snap = Arc::new(StepGrids { sets, kinds });
+    {
+        let mut cache = step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        if epoch() == current {
+            cache.entry(kind).or_default().insert(spec.to_string(), (current, Arc::clone(&snap)));
+        }
+    }
+    Some(snap)
 }
 
 fn sets<F>(spec: &str, kind: char, build: F) -> Option<Vec<Arc<GridSet>>>
@@ -2740,6 +2790,10 @@ mod tests {
         });
         held("grid sets", |wait| {
             let _g = sets_cache().lock().unwrap_or_else(PoisonError::into_inner);
+            wait();
+        });
+        held("step grids", |wait| {
+            let _g = step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner);
             wait();
         });
     }
