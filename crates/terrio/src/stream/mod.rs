@@ -1521,7 +1521,7 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
 /// (named so by its URL's file name, a query string aside, and not a feature service's request):
 /// not with a spatial filter, which the whole read answers from the file's index, fetching only its
 /// nodes on the way and the features found.
-fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
+pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
     {
         let location = crate::vfs::Location::parse(src);
@@ -1543,7 +1543,7 @@ fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
 /// declares the index, so only the scanning reader ([`open_fgb`], which skips it) may read the copy.
 /// Checked as the download it replaces is: by name here, then by its first bytes in the download.
 #[cfg(all(remote, feature = "flatgeobuf"))]
-fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
+pub(crate) fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
     let _scope = crate::stac::AssetReadPolicy::enter_nested(src)?;
     crate::vfs::download_without(&crate::vfs::Location::parse(src), |r| {
