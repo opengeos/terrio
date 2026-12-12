@@ -534,6 +534,9 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     if let Some(result) = crate::stac::info(path, options) {
         return result;
     }
+    if let Some(v) = shapefile_vector_info(path) {
+        return Ok(Info::Vector(v));
+    }
     // A feature-service query's server may ignore the ranges the probes below ask for.
     #[cfg(remote)]
     if let Some(result) = crate::dataset::open_remote_vector(path, &Default::default()) {
@@ -731,6 +734,32 @@ fn layer_info(l: &wbvector::Layer, feature_count: usize, geometry_type: String, 
             .map(|f| FieldInfo { name: f.name.clone(), field_type: f.field_type.as_str().to_string() })
             .collect(),
     }
+}
+
+/// Summarizes a shapefile, local or at a URL, from the headers of its files, as GDAL 3.13.3's
+/// `ogrinfo -so` does (see [`crate::drivers::vector::shapefile::Summary`]). `None` for another
+/// path, and for a shapefile that is read whole instead, whatever stopped its summary: the read
+/// reports it.
+fn shapefile_vector_info(path: &str) -> Option<VectorInfo> {
+    use crate::drivers::vector::shapefile;
+    use crate::formats::VectorDriver;
+    let summary = if matches!(crate::vfs::Location::parse(path), crate::vfs::Location::Local(_)) {
+        if VectorDriver::for_extension(path) != Some(VectorDriver::Shapefile) || !std::path::Path::new(path).is_file() {
+            return None;
+        }
+        shapefile::summary(path)
+    } else {
+        // `shapefile_remote::target` judges a URL by its file name (without its query), before
+        // any request.
+        #[cfg(remote)]
+        let summary = crate::drivers::vector::shapefile_remote::summary(path);
+        #[cfg(not(remote))]
+        let summary = Ok(None);
+        summary
+    };
+    let s = summary.ok().flatten()?;
+    let layers = vec![layer_info(&s.layer, s.feature_count, s.geometry_type, s.extent)];
+    Some(VectorInfo { driver: VectorDriver::Shapefile.name().to_string(), layers, subdatasets: Vec::new() })
 }
 
 /// Summarizes the vector layers of a local GeoPackage without reading their attributes. `None`
