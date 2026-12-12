@@ -370,10 +370,19 @@ impl Parser<'_> {
 
     #[inline(never)]
     fn binary_tail(&mut self, mut left: Expr, min_prec: u8) -> Result<Expr> {
+        let saved = self.depth;
+        let mut active_prec = u8::MAX;
         self.with_chain(|p| {
             while let Some((prec, op)) = Self::binary_op(p.peek()) {
                 if prec < min_prec {
                     break;
+                }
+                // `binary(prec + 1)` consumes all higher-precedence operators, so `prec` is
+                // non-increasing here; dropping to a lower tier restores `saved`, matching
+                // per-tier `with_chain` scoping.
+                if prec < active_prec {
+                    p.depth = saved;
+                    active_prec = prec;
                 }
                 p.step_depth()?;
                 p.next();
@@ -677,6 +686,12 @@ mod tests {
         assert_eq!(Expr::parse("A - B - C").unwrap(), b(BinOp::Sub, b(BinOp::Sub, n("A"), n("B")), n("C")));
         assert_eq!(Expr::parse("A * B + C").unwrap(), b(BinOp::Add, b(BinOp::Mul, n("A"), n("B")), n("C")));
         assert_eq!(Expr::parse("A / B * C // D % E").unwrap().names(), vec!["A", "B", "C", "D", "E"]);
+        // Depth accounting is scoped per precedence tier: 63 parens around `A*A` and `A*A+A` fit
+        // within MAX_DEPTH (64), while two same-tier operators `A*A*A` at depth 63 exceed it.
+        let wrap = |inner: &str| format!("{}{inner}{}", "(".repeat(63), ")".repeat(63));
+        assert!(Expr::parse(&wrap("A*A")).is_ok());
+        assert!(Expr::parse(&wrap("A*A+A")).is_ok());
+        assert!(Expr::parse(&wrap("A*A*A")).unwrap_err().to_string().contains("depth"));
     }
 
     #[test]

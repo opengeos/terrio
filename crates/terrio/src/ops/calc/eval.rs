@@ -1048,8 +1048,8 @@ impl Evaluator<'_> {
             Expr::Unary(op, x) => unary_op(*op, &self.eval(x)?)?,
             Expr::Binary(op, a, b) => self.eval_binary(*op, a, b)?,
             Expr::Compare(first, rest) => self.eval_compare(first, rest)?,
-            Expr::And(items) => self.eval_logical(items, true)?,
-            Expr::Or(items) => self.eval_logical(items, false)?,
+            Expr::And(items) => self.eval_logical(items, |t| t.iter().all(|b| *b))?,
+            Expr::Or(items) => self.eval_logical(items, |t| t.iter().any(|b| *b))?,
             Expr::Not(x) => logical(&[self.eval(x)?], |t| !t[0])?,
             Expr::Call(name, args, kwargs) => self.call(name, args, kwargs)?,
         })
@@ -1090,9 +1090,9 @@ impl Evaluator<'_> {
     }
 
     #[inline(never)]
-    fn eval_logical(&self, items: &[Expr], all: bool) -> Result<Val> {
+    fn eval_logical(&self, items: &[Expr], reduce: fn(&[bool]) -> bool) -> Result<Val> {
         let vals = items.iter().map(|x| self.eval(x)).collect::<Result<Vec<_>>>()?;
-        if all { logical(&vals, |t| t.iter().all(|b| *b)) } else { logical(&vals, |t| t.iter().any(|b| *b)) }
+        logical(&vals, reduce)
     }
 
     fn call(&self, name: &str, args: &[Expr], kwargs: &[(String, Expr)]) -> Result<Val> {
