@@ -286,6 +286,54 @@ def test_a_remote_geopackage_streams_by_range(tmp_path, serve):
     assert got == want
 
 
+def test_a_remote_geopackage_tile_pyramid_is_read_by_window_and_overview(tmp_path, serve):
+    """A GeoPackage tile pyramid at a URL is read by range requests: opening it, a window and a
+    decimated read (from an overview) fetch part of the file, and the values are those of the
+    file on disk (and of GDAL's ``/vsicurl/`` read, when GDAL is installed)."""
+    size = 1024
+    noise = np.random.default_rng(7).integers(0, 256, (3, size, size), dtype="uint8")
+    source = tmp_path / "noise.tif"
+    with rio.open(
+        source,
+        "w",
+        driver="GTiff",
+        width=size,
+        height=size,
+        count=3,
+        dtype="uint8",
+        crs="EPSG:3857",
+        transform=rio.transform.from_origin(0, 10240, 10, 10),
+    ) as dst:
+        dst.write(noise)
+    path = tmp_path / "pyramid.gpkg"
+    terrio.write_raster(terrio.open_raster(str(source)), str(path), driver="GPKG")
+    file_size = path.stat().st_size
+    assert file_size > 1_000_000, file_size
+    server = serve()
+    url = f"{server.url}/pyramid.gpkg"
+    shape = (3, size // 4, size // 4)
+    with rio.open(path) as local, rio.open(url) as remote:
+        assert (remote.width, remote.height, remote.count) == (size, size, 3)
+        assert remote.overviews(1) == local.overviews(1) and remote.overviews(1)
+        assert remote.crs == local.crs and remote.transform == local.transform
+        assert server.bytes_sent() * 8 < file_size, (server.bytes_sent(), file_size)
+        # A window at full resolution across tiles, and the whole raster decimated (an overview).
+        for window, out_shape in [(Window(300, 200, 150, 90), None), (None, shape)]:
+            server.log.clear()
+            got = remote.read(window=window, out_shape=out_shape)
+            np.testing.assert_array_equal(got, local.read(window=window, out_shape=out_shape))
+            assert all(row[1] is not None for row in server.log), server.log
+            assert server.bytes_sent() * 2 < file_size, (window, server.bytes_sent(), file_size)
+        remote_window = remote.read(window=Window(300, 200, 150, 90))
+        remote_decimated = remote.read(out_shape=shape)
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    reference = gdal.Open(f"/vsicurl/{url}")
+    np.testing.assert_array_equal(remote_window, reference.ReadAsArray(300, 200, 150, 90))
+    decimated = gdal.Translate("", reference, format="MEM", width=shape[2], height=shape[1])
+    np.testing.assert_array_equal(remote_decimated, decimated.ReadAsArray())
+
+
 def _qix(points):
     """A little-endian `.qix` quadtree of points whose ids run along x (16 children a node)."""
     import struct
