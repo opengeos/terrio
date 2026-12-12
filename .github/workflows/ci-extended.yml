@@ -83,7 +83,7 @@ jobs:
             fi
             pr_suites=$(printf '%s\n' "$files" | python3 "$selector")
             if [ -n "$pr_suites" ]; then
-              if ! printf '%s' "$pr_suites" | grep -Eq '^[a-z0-9,-]+$'; then
+              if ! [[ "$pr_suites" =~ ^[a-z0-9,-]+$ ]]; then
                 echo "Invalid pr_suites output: $pr_suites" >&2
                 exit 1
               fi

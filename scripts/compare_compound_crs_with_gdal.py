@@ -90,7 +90,8 @@ def compare(executable):
                 text=True,
             )
             cli_components = components(json.loads(cli.stdout))
-            if actual == cli_components == expected:
+            has_ids = all(auth is not None and code is not None for auth, code, _ in expected)
+            if has_ids and actual == cli_components == expected:
                 results.append(
                     dict(
                         name=f"compound {horizontal}+{vertical} CRS",
@@ -103,7 +104,7 @@ def compare(executable):
                     dict(
                         name=f"compound {horizontal}+{vertical} CRS",
                         status="differs",
-                        detail=f"components differ: python={actual}, cli={cli_components}, gdal={expected}",
+                        detail=f"components differ or lack IDs: python={actual}, cli={cli_components}, gdal={expected}",
                     )
                 )
             text = f'''<g:FeatureCollection xmlns:g="http://www.opengis.net/gml/3.2" xmlns:ex="urn:example">

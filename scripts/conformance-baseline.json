@@ -250,7 +250,7 @@
       "VRT shared::VRT shared materialized warper nodata ignore": "4 pixels differ (0.0372 %), max difference 0.000244"
     },
     "webp-writer": {
-      "WEBP GDAL decoding::path/memory options and Landsat decoding": "Exact decoding/alpha comparisons and creation-option assertions; GDAL encoder parity is not asserted. 75 of 75 collected tests reported.         ],     )     def test_webp_refuses_what_gdal_refuses(sh"
+      "WEBP GDAL decoding::path/memory options and Landsat decoding": "Known WebP writer conformance note: exact decoding, alpha, and creation-option assertions pass; GDAL lossy encoder bit-parity is intentionally not asserted."
     },
     "wfs": {
       "GML::GML open options: known differences (GDAL drops leading spaces; GDAL keeps schema types under GML_FIELDTYPES=ALWAYS_STRING)": "Documented GML open options known differences."

@@ -3754,8 +3754,8 @@ def suite_gpkg_paging(ctx):
         suite.cases.append(Case("GeoPackage page", row["name"], status, row.get("detail", "missing comparison detail")))
     if code:
         errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
-        if err.strip() or errors or not any(c.status == DIFFERS for c in suite.cases):
-            suite.error = tail(err) or "; ".join(errors) or "GeoPackage paging comparisons failed"
+        if code != 1 or err.strip() or errors or not any(c.status == DIFFERS for c in suite.cases):
+            suite.error = tail(err) or "; ".join(errors) or f"GeoPackage paging comparisons failed (exit {code})"
     return suite
 
 
@@ -4900,8 +4900,8 @@ def suite_coverage_simplify(ctx):
     except (ValueError, KeyError, TypeError) as error:
         suite.error = f"{error}: {tail(err or out)}"
         return suite
-    if code and (err.strip() or not any(c.status == DIFFERS for c in suite.cases)):
-        suite.error = tail(err or "coverage simplification comparison process failed")
+    if code and (code != 1 or err.strip() or not any(c.status == DIFFERS for c in suite.cases)):
+        suite.error = tail(err or f"coverage simplification comparison process failed (exit {code})")
     return suite
 
 
@@ -5655,7 +5655,6 @@ def write_baseline(suites, path, existing=None):
             continue
         if s.skipped:
             allowed_skips.setdefault(s.key, s.skipped)
-            allowed_diffs.pop(s.key, None)
             continue
         allowed_skips.pop(s.key, None)
         prior = allowed_diffs.get(s.key, {})
@@ -5797,6 +5796,8 @@ def main():
     if a.write_baseline:
         existing = load_baseline(a.write_baseline) if Path(a.write_baseline).is_file() else baseline
         write_baseline(suites, a.write_baseline, existing=existing)
+        if a.baseline and Path(a.write_baseline).resolve() == Path(a.baseline).resolve():
+            baseline = load_baseline(a.baseline)
 
     baseline_check = evaluate_baseline(suites, baseline) if baseline is not None else None
     report = markdown(suites, ctx, versions(ctx))

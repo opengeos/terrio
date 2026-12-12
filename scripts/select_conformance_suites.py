@@ -111,8 +111,6 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
             "scripts/conformance-baseline.json",
             "scripts/select_conformance_suites.py",
             "scripts/gdal_oracle.py",
-            "scripts/compare_with_gdal.py",
-            "scripts/compare_ops_with_gdal.py",
             "scripts/raster_roundtrip.py",
             "scripts/compare_analysis_output_with_gdal.py",
             "scripts/compare_raster_analysis_with_gdal.py",
@@ -127,6 +125,14 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
             "transform-batches",
             "crs-parameters",
         ),
+    ),
+    (
+        ("scripts/compare_ops_with_gdal.py",),
+        ("ops",),
+    ),
+    (
+        ("scripts/compare_with_gdal.py",),
+        ("summaries", "subdatasets", "vector-roundtrip"),
     ),
     (
         ("scripts/compare_compound_crs_with_gdal.py",),

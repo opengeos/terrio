@@ -179,6 +179,15 @@ class ConformanceBaselineTests(unittest.TestCase):
             self.assertEqual(loaded["allowed_diffs"]["ops"]["warp::known case"], "documented #703")
             self.assertEqual(loaded["allowed_diffs"]["ops"]["warp::added case"], "added detail")
 
+    def test_write_baseline_preserves_diffs_when_suite_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "baseline.json"
+            suites = [conformance.Suite("ops", "Ops", "GDAL", "", skipped="missing osgeo")]
+            conformance.write_baseline(suites, path, existing=self.sample_baseline())
+            loaded = conformance.load_baseline(path)
+            self.assertEqual(loaded["allowed_skips"]["ops"], "missing osgeo")
+            self.assertEqual(loaded["allowed_diffs"]["ops"]["warp::known case"], "documented #703")
+
     def test_invalid_baseline_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             bad = Path(tmp) / "bad.json"
@@ -226,6 +235,11 @@ class PrSuiteSelectorTests(unittest.TestCase):
     def test_comparison_script_changes_select_their_suites(self):
         self.assertIn("compound-crs", selector.select_suites(["scripts/compare_compound_crs_with_gdal.py"]))
         self.assertIn("analysis-output", selector.select_suites(["scripts/compare_raster_analysis_with_gdal.py"]))
+        self.assertIn("ops", selector.select_suites(["scripts/compare_ops_with_gdal.py"]))
+        self.assertEqual(
+            selector.select_suites(["scripts/compare_with_gdal.py"]),
+            ["summaries", "subdatasets", "vector-roundtrip"],
+        )
 
 
 if __name__ == "__main__":
