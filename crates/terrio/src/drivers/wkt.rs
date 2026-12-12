@@ -29,17 +29,16 @@ fn num(v: f64) -> String {
     format!("{v}")
 }
 
-/// The CRS as GDAL-style WKT for raster writers (ENVI, SAGA, ERS, Zarr, netCDF, and `.prj`
-/// sidecars), matching GDAL 3.13 WKT conventions.
+/// The CRS as GDAL-style WKT for writers (ENVI, SAGA, ERS, Zarr, netCDF, GeoPackage, vector,
+/// Arrow, and `.prj` sidecars), matching GDAL 3.13 WKT conventions.
 ///
 /// For EPSG-identified CRSs, emits GDAL-style OGC WKT1 from terrio's EPSG table. For non-EPSG
 /// CRSs with a stored WKT, returns WKT1 verbatim (preserving custom datum, ellipsoid, and
 /// projection names rather than rebuilding a synthetic `"Custom"` datum through `wbprojection`),
 /// and converts WKT2 inputs to WKT1 via [`SpatialRef::to_wkt1_strict`] when representable.
-/// When a non-EPSG WKT2 CRS has no lossless WKT1 representation (such as an `ENGCRS`), the WKT2
-/// string is passed through verbatim rather than dropping the CRS or synthesizing a lossy
-/// `"Custom"` datum, matching GDAL 3.13 readers that accept WKT2. Returns `None` when nothing
-/// is known.
+/// When a non-EPSG WKT2 CRS has no lossless WKT1 representation, falls through to `wbprojection`
+/// WKT1 synthesis if supported and otherwise returns the stored WKT2 verbatim (matching previous
+/// behavior for CRSs such as `ENGCRS`). Returns `None` when nothing is known.
 pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
     // EPSG codes: the WKT GDAL writes, from terrio's EPSG table.
     if let Some(w) = crs.epsg.and_then(crate::crs::epsg_wkt) {
@@ -62,7 +61,9 @@ pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
         if is_wkt1 {
             return Some(w);
         }
-        return crs.to_wkt1_strict().or(Some(w));
+        if let Some(wkt1) = crs.to_wkt1_strict() {
+            return Some(wkt1);
+        }
     }
     let built = match crs.epsg {
         Some(code) => wbprojection::Crs::from_epsg(code).ok().and_then(|c| build(&c, Some(code))),

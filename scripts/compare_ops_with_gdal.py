@@ -121,22 +121,26 @@ def compare(gdal_path, terrio_path, tol):
         res["same_metadata"] = g["metadata"] == t["metadata"]
     if not res["same_size"]:
         return res
-    # Check band color tables and color interpretation via the shared oracle.
-    g_ds, t_ds = gdal.Open(gdal_path), gdal.Open(terrio_path)
-    extra_diffs = gdal_oracle.compare_raster_datasets(
-        g_ds,
-        t_ds,
-        check_geotransform=False,
-        check_pixels=False,
-        check_crs=False,
-        check_nodata=False,
-        check_type=False,
-        check_masks=False,
-        check_color_table=True,
-        check_color_interp=True,
-    )
-    if extra_diffs:
-        res["extra_diffs"] = extra_diffs
+    # Check band color tables and color interpretation on formats that preserve them.
+    lower_path = gdal_path.lower()
+    check_ct = lower_path.endswith((".tif", ".tiff", ".vrt", ".png"))
+    check_ci = lower_path.endswith((".tif", ".tiff", ".vrt"))
+    if check_ct or check_ci:
+        g_ds, t_ds = gdal.Open(gdal_path), gdal.Open(terrio_path)
+        extra_diffs = gdal_oracle.compare_raster_datasets(
+            g_ds,
+            t_ds,
+            check_geotransform=False,
+            check_pixels=False,
+            check_crs=False,
+            check_nodata=False,
+            check_type=False,
+            check_masks=False,
+            check_color_table=check_ct,
+            check_color_interp=check_ci,
+        )
+        if extra_diffs:
+            res["extra_diffs"] = extra_diffs
     gd, td = g["data"], t["data"]
     gnd = g["nodata"][0]
     tnd = t["nodata"][0]

@@ -77,7 +77,7 @@ def compare_srs(
     *,
     strict_axis_order: bool = False,
     check_datum_ellipsoid_names: bool = False,
-    check_proj4: bool = False,
+    check_proj4_present: bool = False,
 ) -> list[str]:
     """Compare two GDAL ``osr.SpatialReference`` objects.
 
@@ -86,7 +86,7 @@ def compare_srs(
         actual: Actual spatial reference (or None).
         strict_axis_order: When False, ignore geographic axis order differences.
         check_datum_ellipsoid_names: Require matching non-unnamed datum and ellipsoid names.
-        check_proj4: Require ``ExportToProj4()`` non-empty agreement when GDAL produces one.
+        check_proj4_present: Require ``actual.ExportToProj4()`` to be non-empty when GDAL produces one.
 
     Returns:
         List of difference descriptions (empty when equivalent).
@@ -115,7 +115,7 @@ def compare_srs(
                     diffs.append(f"CRS {attr.lower()} name dropped ({act_name!r} vs {exp_name!r})")
                 elif _norm_crs_label(act_name) != _norm_crs_label(exp_name):
                     diffs.append(f"CRS {attr.lower()} name differs ({act_name!r} vs {exp_name!r})")
-    if check_proj4:
+    if check_proj4_present:
         exp_p4 = (expected.ExportToProj4() or "").strip()
         act_p4 = (actual.ExportToProj4() or "").strip()
         if exp_p4 and not act_p4:
@@ -171,7 +171,7 @@ def compare_raster_datasets(
         check_geotransform: Compare dataset geotransforms against ``gt_tol``.
         check_pixels: Compare raster sample arrays.
         check_crs: Compare spatial reference equivalence.
-        check_crs_details: Also verify datum/ellipsoid names and PROJ4 export.
+        check_crs_details: Also verify datum/ellipsoid names and non-empty PROJ4 export.
         check_nodata: Compare per-band nodata values.
         check_type: Compare per-band GDAL data types.
         check_masks: Compare per-band effective validity masks (``GetMaskBand``).
@@ -208,7 +208,7 @@ def compare_raster_datasets(
                 exp_srs,
                 act_srs,
                 check_datum_ellipsoid_names=check_crs_details,
-                check_proj4=check_crs_details,
+                check_proj4_present=check_crs_details,
             )
         )
 

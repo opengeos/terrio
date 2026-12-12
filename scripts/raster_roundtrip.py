@@ -302,22 +302,6 @@ def same_srs(a, b):
     return bool(a.IsSame(b, ["CRITERION=EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS"]))
 
 
-def same_crs(a, b):
-    """Whether two GDAL datasets have the same CRS (both empty counts as the same).
-
-    Args:
-        a: A GDAL dataset.
-        b: Another GDAL dataset.
-
-    Returns:
-        True when the CRSs match.
-    """
-    wa, wb = a.GetProjection(), b.GetProjection()
-    if not wa or not wb:
-        return not wa and not wb
-    return same_srs(osr.SpatialReference(wkt=wa), osr.SpatialReference(wkt=wb))
-
-
 def compare(
     expected,
     actual,
