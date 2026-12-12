@@ -415,7 +415,8 @@ fn date(s: &str) -> bool {
     (1582..=2999).contains(&year) && (1..=days).contains(&day)
 }
 
-/// `hh:mm:ss` with optional decimals of the second (`INTERLIS.XMLDateTime`, manual 2.8.7).
+/// `hh:mm:ss` with optional decimals of the second. `INTERLIS.XMLDateTime` is `YYYY-MM-DD"T"hh:mm:ss` (manual
+/// 2.8.7: `Hours/2 ":" Minutes ":" Seconds`, hours in UTC): it has no zone designator, so `Z` or `+hh:mm` is not a value.
 fn time(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() < 8 || b[2] != b':' || b[5] != b':' {

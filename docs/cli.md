@@ -4028,7 +4028,8 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   geometry column when the model gives it one (`empty_tables`). Abstract classes get none.
 - No value is changed or dropped, except that an empty element is undefined (manual 2.8.1): NULL in
   a typed column, and the empty text in a text column, as without `--models`. A number is stored as a
-  number: `+1` is `1` and `1e2` is `100.0`. If one value does not fit the column's type, the whole column is
+  number: `+1` is `1`, and `1e2` is `100.0` in a real column (in an integer column an exponent does not fit, so
+  the column is text). If one value does not fit the column's type, the whole column is
   text and the report lists it with an example (`text_columns`): integers must fit 64 bits, a real
   must come back digit for digit from a double, a boolean is `true` or `false`, a date is a valid
   `YYYY-MM-DD` of the years 1582 to 2999 of the manual.
