@@ -45,6 +45,7 @@ pub(crate) mod netcdf;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod netcdf_write;
 pub(crate) mod nodata;
+pub(crate) mod options;
 pub(crate) mod pcraster;
 pub(crate) mod png;
 mod rst;
@@ -387,8 +388,8 @@ pub(crate) fn write_netcdf_groups(rasters: &[(&str, &RasterDataset)], path: &str
 /// `options` (`FORMAT`, `COMPRESS`, `ZLEVEL`, `CHUNKING`).
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn netcdf_groups_to_bytes(rasters: &[(&str, &RasterDataset)], options: &crate::RasterWriteOptions) -> Result<Vec<u8>> {
-    // The first of an option given twice, as in `write`.
-    let co = |key: &str| options.creation_options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    // The last of an option given twice, as in `CreationOptions::get`.
+    let co = |key: &str| options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
     let o = netcdf_write::Options {
         format: co("FORMAT"),
         compress: co("COMPRESS").or(options.compression.as_deref()),
@@ -435,49 +436,136 @@ pub(crate) fn write(
     let p = Path::new(path);
     #[cfg_attr(not(any(feature = "netcdf-hdf5", feature = "sqlite", feature = "zarr")), allow(unused_variables))]
     let compression = options.compression.as_deref();
-    let co = |key: &str| options.creation_options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    let mut co = options::CreationOptions::new(&options.creation_options);
+    // `common::georeferenced` inspects `GEOREFERENCED` (which `ops::create` and `keep_unreferenced`
+    // also inject internally for unreferenced rasters), so mark it consumed across drivers.
+    co.allow(&["GEOREFERENCED"]);
     let georeferenced = common::georeferenced(&options.creation_options);
     let pam_color_table = if r.bands == 1 && common::pam_supports_color_table(driver, 1) { options.color_table.as_slice() } else { &[] };
     let png_color_table = if r.bands == 1 { options.color_table.as_slice() } else { &[] };
-    Some(match driver {
-        RasterDriver::ENVI => envi::write(r, nodata, p),
-        RasterDriver::EHdr => ehdr::write(r, nodata, p),
-        RasterDriver::AAIGrid => aaigrid::write(r, nodata, p)
-            .and_then(|()| common::write_pam_with_bands(p, None, None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)),
-        RasterDriver::ERS => ers::write(r, nodata, p, &options.band_metadata, pam_color_table),
-        RasterDriver::GSBG => gsbg::write(r, nodata, p, &options.band_metadata, pam_color_table),
-        RasterDriver::SRTMHGT => hgt::write(r, nodata, p),
-        RasterDriver::SAGA => saga::write(r, nodata, p),
-        RasterDriver::XYZ => xyz::write(r, p, &options.band_metadata, pam_color_table),
-        RasterDriver::RST => rst::write(r, nodata, p, &options.band_metadata, pam_color_table),
-        RasterDriver::PNG => png::write(r, nodata, p, co("ZLEVEL"), georeferenced, &options.band_metadata, png_color_table),
-        RasterDriver::JPEG => jpeg::write(r, p, co("QUALITY"), georeferenced, &options.band_metadata),
-        RasterDriver::WEBP => webp::write(r, nodata, p, &options.creation_options, &options.band_metadata),
+    let result = match driver {
+        RasterDriver::ENVI => {
+            co.warn_unknown(driver.name());
+            envi::write(r, nodata, p)
+        }
+        RasterDriver::EHdr => {
+            co.warn_unknown(driver.name());
+            ehdr::write(r, nodata, p)
+        }
+        RasterDriver::AAIGrid => {
+            co.warn_unknown(driver.name());
+            aaigrid::write(r, nodata, p)
+                .and_then(|()| common::write_pam_with_bands(p, None, None, r.bands, &r.metadata, &options.band_metadata, pam_color_table))
+        }
+        RasterDriver::ERS => {
+            co.warn_unknown(driver.name());
+            ers::write(r, nodata, p, &options.band_metadata, pam_color_table)
+        }
+        RasterDriver::GSBG => {
+            co.warn_unknown(driver.name());
+            gsbg::write(r, nodata, p, &options.band_metadata, pam_color_table)
+        }
+        RasterDriver::SRTMHGT => {
+            co.warn_unknown(driver.name());
+            hgt::write(r, nodata, p)
+        }
+        RasterDriver::SAGA => {
+            co.warn_unknown(driver.name());
+            saga::write(r, nodata, p)
+        }
+        RasterDriver::XYZ => {
+            co.warn_unknown(driver.name());
+            xyz::write(r, p, &options.band_metadata, pam_color_table)
+        }
+        RasterDriver::RST => {
+            co.warn_unknown(driver.name());
+            rst::write(r, nodata, p, &options.band_metadata, pam_color_table)
+        }
+        RasterDriver::PNG => {
+            let zlevel = co.get("ZLEVEL");
+            co.warn_unknown(driver.name());
+            png::write(r, nodata, p, zlevel, georeferenced, &options.band_metadata, png_color_table)
+        }
+        RasterDriver::JPEG => {
+            let quality = co.get("QUALITY");
+            co.warn_unknown(driver.name());
+            jpeg::write(r, p, quality, georeferenced, &options.band_metadata)
+        }
+        RasterDriver::WEBP => {
+            co.allow(&["QUALITY", "LOSSLESS", "EXACT"]);
+            co.warn_unknown(driver.name());
+            webp::write(r, nodata, p, &options.creation_options, &options.band_metadata)
+        }
         #[cfg(feature = "grib")]
-        RasterDriver::GRIB => grib::write::write(r, nodata, p, options),
+        RasterDriver::GRIB => {
+            const GRIB_BAND_OPTIONS: &[&str] = &[
+                "DATA_ENCODING",
+                "NBITS",
+                "DECIMAL_SCALE_FACTOR",
+                "DISCIPLINE",
+                "IDS",
+                "IDS_CENTER",
+                "IDS_SUBCENTER",
+                "IDS_MASTER_TABLE",
+                "IDS_SIGNF_REF_TIME",
+                "IDS_REF_TIME",
+                "IDS_PROD_STATUS",
+                "IDS_TYPE",
+                "INPUT_UNIT",
+                "SPATIAL_DIFFERENCING_ORDER",
+                "PDS_PDTN",
+                "PDS_TEMPLATE_NUMBERS",
+                "PDS_TEMPLATE_ASSEMBLED_VALUES",
+            ];
+            co.allow(&["APPEND_SUBDATASET", "WRITE_SUBGRIDS"]);
+            co.allow(GRIB_BAND_OPTIONS);
+            // Per-band overrides (`BAND_<n>_<KEY>`) parsed by `grib::write::Options::band`.
+            co.allow_band_options(GRIB_BAND_OPTIONS);
+            co.warn_unknown(driver.name());
+            grib::write::write(r, nodata, p, options)
+        }
         #[cfg(feature = "jp2")]
-        RasterDriver::JP2 => jp2::write(
-            r,
-            nodata,
-            p,
-            georeferenced,
-            options.geo_transform,
-            &options.band_metadata,
-            pam_color_table,
-            &options.creation_options,
-        ),
+        RasterDriver::JP2 => {
+            co.allow(&["QUALITY", "REVERSIBLE", "WRITE_METADATA"]);
+            co.warn_unknown(driver.name());
+            jp2::write(
+                r,
+                nodata,
+                p,
+                georeferenced,
+                options.geo_transform,
+                &options.band_metadata,
+                pam_color_table,
+                &options.creation_options,
+            )
+        }
         #[cfg(feature = "zarr")]
-        RasterDriver::Zarr => zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata),
+        RasterDriver::Zarr => {
+            co.allow(&[
+                "FORMAT",
+                "COMPRESS",
+                "ZLIB_LEVEL",
+                "GZIP_LEVEL",
+                "ZSTD_LEVEL",
+                "GEOREFERENCING_CONVENTION",
+                "OVERVIEW_LEVELS",
+                "OVERVIEW_RESAMPLING",
+            ]);
+            co.warn_unknown(driver.name());
+            zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata)
+        }
         #[cfg(feature = "netcdf-hdf5")]
         RasterDriver::NetCDF => {
             let o = netcdf_write::Options {
-                format: co("FORMAT"),
-                compress: co("COMPRESS").or(compression),
-                zlevel: co("ZLEVEL"),
-                chunking: co("CHUNKING"),
-                group: co("GROUP"),
+                format: co.get("FORMAT"),
+                compress: co.get("COMPRESS").or(compression),
+                zlevel: co.get("ZLEVEL"),
+                chunking: co.get("CHUNKING"),
+                group: co.get("GROUP"),
             };
-            let append = co("APPEND_SUBDATASET").is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"));
+            let append =
+                co.get("APPEND_SUBDATASET").is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"));
+            co.warn_unknown(driver.name());
             if append && p.exists() {
                 // The file's rasters, then this one in its group: the file written again.
                 (|| {
@@ -499,24 +587,42 @@ pub(crate) fn write(
             }
         }
         #[cfg(feature = "sqlite")]
-        RasterDriver::GPKG => gpkg::write(r, nodata, p, compression.or(co("TILE_FORMAT")), co("RASTER_TABLE")),
+        RasterDriver::GPKG => {
+            let tile_format = compression.or(co.get("TILE_FORMAT"));
+            let raster_table = co.get("RASTER_TABLE");
+            co.warn_unknown(driver.name());
+            gpkg::write(r, nodata, p, tile_format, raster_table)
+        }
         #[cfg(feature = "tiles")]
         RasterDriver::MBTiles | RasterDriver::PMTiles => {
             let ds = RasterDataset::with_driver(r.clone(), driver, nodata.is_some());
             crate::tiles::write_raster(&ds, path, driver, options)
         }
         // Legacy writers ported from wbraster read the nodata sentinel directly from `r.nodata`.
-        RasterDriver::AIG => aig::write(r, path).map_err(Into::into),
-        RasterDriver::DTED => dted::write(r, path).map_err(Into::into),
+        RasterDriver::AIG => {
+            co.warn_unknown(driver.name());
+            aig::write(r, path).map_err(Into::into)
+        }
+        RasterDriver::DTED => {
+            co.warn_unknown(driver.name());
+            dted::write(r, path).map_err(Into::into)
+        }
         // Formats without a CRS of their own: GDAL's sidecar holds it.
-        RasterDriver::PCRaster => pcraster::write(r, path).map_err(Into::into).and_then(|()| {
-            common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
-        }),
-        RasterDriver::GRASSASCIIGrid => grass_ascii::write(r, path).map_err(Into::into).and_then(|()| {
-            common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
-        }),
+        RasterDriver::PCRaster => {
+            co.warn_unknown(driver.name());
+            pcraster::write(r, path).map_err(Into::into).and_then(|()| {
+                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
+            })
+        }
+        RasterDriver::GRASSASCIIGrid => {
+            co.warn_unknown(driver.name());
+            grass_ascii::write(r, path).map_err(Into::into).and_then(|()| {
+                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
+            })
+        }
         _ => return None,
-    })
+    };
+    Some(result)
 }
 
 #[cfg(all(test, remote))]
