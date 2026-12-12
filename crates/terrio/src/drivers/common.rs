@@ -2031,6 +2031,7 @@ mod tests {
     /// process can use: a header whose grid holds more (a 64 GiB sparse data file here) is refused
     /// with an error naming the buffer, where an infallible allocation ends the process.
     #[test]
+    #[cfg_attr(windows, ignore = "NTFS does not create sparse files with set_len, so the 64 GiB data file fills the runner's disk")]
     fn raw_samples_larger_than_the_usable_memory_are_refused() {
         let (cols, rows) = (1usize << 18, 1usize << 18);
         let usable = crate::dataset::fallible::usable_memory().unwrap_or(u64::MAX);
