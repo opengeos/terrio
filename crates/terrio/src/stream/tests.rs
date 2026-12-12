@@ -1083,10 +1083,12 @@ fn geopackage_streams_without_a_profile_declare_as_with_one() {
     }
 }
 
-/// A GeoPackage that preserves its declared geometry type is profiled before it is created, so
-/// that a feature of another type leaves an existing output as it was.
+/// A GeoPackage that preserves its declared geometry type is profiled before it is created (as
+/// `convert` does), so that a feature of another type leaves an existing output as it was:
+/// refused by the streamed writer when it is created with the profile, and by the whole-layer
+/// writer it falls back to without one.
 #[test]
-fn geopackage_streams_preserving_declared_types_keep_an_existing_output_on_a_mismatch() {
+fn geopackage_writes_preserving_declared_types_keep_an_existing_output_on_a_mismatch() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kept.gpkg").to_string_lossy().into_owned();
     std::fs::write(&path, b"existing").unwrap();
@@ -1094,6 +1096,9 @@ fn geopackage_streams_preserving_declared_types_keep_an_existing_output_on_a_mis
     layer.geom_type = Some(wbvector::GeometryType::Point);
     let options = VectorWriteOptions { preserve_declared_geometry_type: true, ..Default::default() };
     assert!(profile_first(VectorDriver::GPKG, &layer, &options));
+    let profile = LayerProfile::of(&layer);
+    assert!(FeatureWriter::create(&path, &layer, Some(&profile), &options).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     let written = FeatureWriter::create(&path, &layer, None, &options).and_then(|mut w| {
         w.write(&layer)?;
         w.finish()
