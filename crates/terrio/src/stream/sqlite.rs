@@ -55,6 +55,10 @@ pub(crate) struct FileDb {
     misses: Mutex<Vec<u32>>,
 }
 
+/// The most children of an interior index page fetched together.
+#[cfg(remote)]
+const INDEX_CHILDREN: usize = 4;
+
 impl FileDb {
     /// Opens a database file, reading its header and schema.
     pub(crate) fn open(path: &str) -> Result<Self> {
@@ -549,7 +553,9 @@ impl FileDb {
             if end >= cells {
                 children.push(right);
             }
-            children.truncate(budget);
+            // Not all of them: a walk that stops early (one record of a zoom level, a column's
+            // rows) reads the first ones alone, and the others are fetched as it reaches them.
+            children.truncate(budget.min(INDEX_CHILDREN));
             self.prefetch(children)?;
         }
         for c in lo..cells {

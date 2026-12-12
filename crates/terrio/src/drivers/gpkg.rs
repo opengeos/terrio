@@ -567,6 +567,9 @@ impl TileRows {
     }
 }
 
+/// The most tiles of a window placed together (their pages prefetched together over the network).
+const TILE_BATCH: usize = 512;
+
 /// A tile pyramid (8-bit PNG, JPEG or WebP tiles) read by window: the full resolution and the
 /// lower zoom levels that have tiles, as overviews, down to the first smaller than a tile both
 /// ways, as GDAL 3.13.3 reads them. Only the tiles a window covers are read and decoded.
@@ -625,45 +628,56 @@ impl Pyramid {
         let (gx1, gy1) = (gx0 + w as i128, gy0 + h as i128);
         let to_i64 = |v: i128| i64::try_from(v.clamp(i64::MIN.into(), i64::MAX.into())).unwrap_or_default();
         let (r0, r1) = (to_i64(gy0.div_euclid(th)), to_i64((gy1 - 1).div_euclid(th)));
-        let mut found = Vec::new();
-        for c in to_i64(gx0.div_euclid(tw))..=to_i64((gx1 - 1).div_euclid(tw)) {
-            found.extend(self.tiles.column(db, l.zoom, c, r0, r1)?.into_iter().map(|(r, rowid)| (rowid, c, r)));
-        }
-        // In the order the tiles are stored in, so that a database at a URL fetches the pages of
-        // many of them together.
-        found.sort_unstable();
-        let mut rest = &found[..];
-        while !rest.is_empty() {
-            let ids: Vec<i64> = rest.iter().map(|t| t.0).collect();
-            let covered = db.prefetch_rows(self.tiles.root, &ids)?.clamp(1, rest.len());
-            for &(rowid, c, r) in &rest[..covered] {
-                let Some(blob) = self.tiles.tile(db, rowid)? else { continue };
-                let (tile_w, tile_h, tile_bands, values) = decode_tile(&blob, |tile| {
-                    // The tile's decoding buffers, its samples mapped to the raster's bands, and the window.
-                    let mapped = if tile.bands == nb { Some(0) } else { buffer_bytes(&[tile.width, tile.height, nb], 8) };
-                    check_working_set(tile.peak.zip(mapped).and_then(|(a, b)| a.checked_add(b)?.checked_add(len)))
-                })?;
-                let values = select_bands(tile_bands, values, nb)?;
-                let (x_base, y_base) = (i128::from(c) * tw - gx0, i128::from(r) * th - gy0);
-                for y in 0..tile_h.min(l.th) {
-                    let oy = y_base + y as i128;
-                    if oy < 0 || oy >= h as i128 {
-                        continue;
-                    }
-                    for x in 0..tile_w.min(l.tw) {
-                        let ox = x_base + x as i128;
-                        if ox < 0 || ox >= w as i128 {
+        // The tiles a window covers are placed a batch at a time, so that a window of many tiles
+        // holds neither a list of them all nor, over the network, more of their pages than a
+        // prefetch asks for at once.
+        let mut place = |found: &mut Vec<(i64, i64, i64)>| -> Result<()> {
+            // In the order the tiles are stored in, so that a database at a URL fetches the pages
+            // of many of them together.
+            found.sort_unstable();
+            let mut rest = &found[..];
+            while !rest.is_empty() {
+                let ids: Vec<i64> = rest.iter().map(|t| t.0).collect();
+                let covered = db.prefetch_rows(self.tiles.root, &ids)?.clamp(1, rest.len());
+                for &(rowid, c, r) in &rest[..covered] {
+                    let Some(blob) = self.tiles.tile(db, rowid)? else { continue };
+                    let (tile_w, tile_h, tile_bands, values) = decode_tile(&blob, |tile| {
+                        // The tile's decoding buffers, its samples mapped to the raster's bands, and the window.
+                        let mapped = if tile.bands == nb { Some(0) } else { buffer_bytes(&[tile.width, tile.height, nb], 8) };
+                        check_working_set(tile.peak.zip(mapped).and_then(|(a, b)| a.checked_add(b)?.checked_add(len)))
+                    })?;
+                    let values = select_bands(tile_bands, values, nb)?;
+                    let (x_base, y_base) = (i128::from(c) * tw - gx0, i128::from(r) * th - gy0);
+                    for y in 0..tile_h.min(l.th) {
+                        let oy = y_base + y as i128;
+                        if oy < 0 || oy >= h as i128 {
                             continue;
                         }
-                        let px = &values[(y * tile_w + x) * nb..][..nb];
-                        for (k, &b) in bands.iter().enumerate() {
-                            out[(k * h + oy as usize) * w + ox as usize] = px[b - 1] as u8;
+                        for x in 0..tile_w.min(l.tw) {
+                            let ox = x_base + x as i128;
+                            if ox < 0 || ox >= w as i128 {
+                                continue;
+                            }
+                            let px = &values[(y * tile_w + x) * nb..][..nb];
+                            for (k, &b) in bands.iter().enumerate() {
+                                out[(k * h + oy as usize) * w + ox as usize] = px[b - 1] as u8;
+                            }
                         }
                     }
                 }
+                rest = &rest[covered..];
             }
-            rest = &rest[covered..];
+            found.clear();
+            Ok(())
+        };
+        let mut found = Vec::new();
+        for c in to_i64(gx0.div_euclid(tw))..=to_i64((gx1 - 1).div_euclid(tw)) {
+            found.extend(self.tiles.column(db, l.zoom, c, r0, r1)?.into_iter().map(|(r, rowid)| (rowid, c, r)));
+            if found.len() >= TILE_BATCH {
+                place(&mut found)?;
+            }
         }
+        place(&mut found)?;
         Ok(out)
     }
 }
@@ -777,7 +791,7 @@ fn open_lazy_listing(path: &str, list: bool) -> Option<Result<Listed>> {
 fn open_lazy_table(file: &str, local: &Path, table: Option<&str>, list: bool) -> Result<Option<Listed>> {
     let db = super::sqlite_edit::open_consistent(local)?;
     let tables = if list {
-        let Some(tables) = raster_tables(&db, file)? else { return Ok(None) };
+        let Some(tables) = raster_tables(&db, file, true).ok().flatten() else { return Ok(None) };
         tables
     } else {
         Vec::new()
@@ -808,7 +822,11 @@ const WHOLE_DOWNLOAD: u64 = 256 * 1024;
 fn open_remote_table(file: &str, remote: &crate::http::Remote, table: Option<&str>, list: bool) -> Result<Option<Listed>> {
     // What the open of a file read whole takes: from the cache it shares, a file that is not
     // opened here goes on without a request more.
-    let (head, len) = crate::http::read_prefix(remote, 16)?;
+    // A server that ignores ranges is refused for a file much larger than the first request: the
+    // whole download, which accepts it, goes on (and reports a failure of the network as before).
+    let Ok((head, len)) = crate::http::read_prefix(remote, 16) else { return Ok(None) };
+    // Named without its query, where a signed URL carries its credentials.
+    let shown = crate::vsi::redact_diagnostic_location(file);
     if (table.is_none() && head != *b"SQLite format 3\0") || len.is_some_and(|len| len <= WHOLE_DOWNLOAD) {
         return Ok(None);
     }
@@ -823,13 +841,9 @@ fn open_remote_table(file: &str, remote: &crate::http::Remote, table: Option<&st
     let reader = crate::http::RangeReader::open_with(remote, http.clone())?;
     let opened = (|| {
         let db = crate::stream::sqlite::FileDb::open_remote(reader, &http)?;
-        let tables = if list {
-            let Some(tables) = raster_tables(&db, file)? else { return Ok(None) };
-            tables
-        } else {
-            Vec::new()
-        };
-        let matrix = Matrix::open(&db, table, Path::new(file))?;
+        // A GeoPackage with no raster table (or, for `info`, with vector layers) is read as it was.
+        let Some(tables) = raster_tables(&db, &shown, list).ok().flatten() else { return Ok(None) };
+        let matrix = Matrix::open(&db, table, Path::new(&*shown))?;
         if matrix.gridded {
             return Ok(None);
         }
@@ -853,11 +867,15 @@ fn tile_source<D: TileDb + Send + Sync + 'static>(
     crate::LazyRaster::from_source(header, Box::new(source))
 }
 
-/// The `(name, description)` of the raster tables of a database, as GDAL's subdatasets name them;
-/// `None` when it has vector layers.
-fn raster_tables(db: &impl Tables, file: &str) -> Result<Option<Vec<(String, String)>>> {
+/// The `(name, description)` of the raster tables of a database, as GDAL's subdatasets name them
+/// (none unless `list` says so); `None` when it has no raster table, or, when `list` says so,
+/// has vector layers: it is read as it was before the raster was opened by window.
+fn raster_tables(db: &impl Tables, file: &str, list: bool) -> Result<Option<Vec<(String, String)>>> {
     let (layers, rasters) = crate::drivers::vector::gpkg_read::contents(db)?;
-    Ok(layers.is_empty().then(|| named_tables(file, rasters)))
+    if rasters.is_empty() || (list && !layers.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(if list { named_tables(file, rasters) } else { Vec::new() }))
 }
 
 fn named_tables(file: &str, rasters: Vec<crate::drivers::vector::gpkg_read::Content>) -> Vec<(String, String)> {
@@ -1420,6 +1438,62 @@ mod tests {
         assert_eq!(lazy.overviews(), vec![(16, 16)]);
     }
 
+    /// A GeoPackage of 3-band noise tile pyramids named `names`, each of 32 x 32 tiles of 16 x 16
+    /// pixels at zoom level 1 and 16 x 16 at zoom level 0: the index on a table's tile keys has
+    /// interior pages, and the file is larger than the size a remote file is read whole up to.
+    #[cfg(remote)]
+    fn noise_pyramids(names: &[&str]) -> Vec<u8> {
+        let noise = |z: i64, x: i64, y: i64, b: i64| ((x * 7919 + y * 104_729 + b * 31 + z * 977) ^ (x * y)) as u8;
+        let mut builder = super::super::vector::geopackage::Builder::new();
+        let extent = [0., 0., 512., 512.];
+        for name in names {
+            let mut tiles = Vec::new();
+            for (z, n) in [(0, 16), (1, 32)] {
+                for r in 0..n {
+                    for c in 0..n {
+                        let rgb: Vec<u8> =
+                            (0..16 * 16).flat_map(|i| (0..3).map(move |b| noise(z, c * 16 + i % 16, r * 16 + i / 16, b))).collect();
+                        tiles.push((z, c, r, encode_png(16, 16, 3, false, &rgb).unwrap()));
+                    }
+                }
+            }
+            builder
+                .add_tiles(name, "tiles", 0, extent, extent, &[(0, 16, 16, 16, 16, 2., 2.), (1, 32, 32, 16, 16, 1., 1.)], tiles)
+                .unwrap();
+            builder.add_metadata(
+                name,
+                r#"<GDALMultiDomainMetadata><Metadata domain="IMAGE_STRUCTURE"><MDI key="BAND_COUNT">3</MDI></Metadata></GDALMultiDomainMetadata>"#
+                    .to_string(),
+            );
+        }
+        builder.finish().unwrap()
+    }
+
+    /// A remote GeoPackage names itself without its query (a signed URL carries credentials) in
+    /// what `info` lists and in errors, and one from a server that ignores ranges is left to the whole
+    /// download, which refuses it for a file this large as before.
+    #[cfg(remote)]
+    #[test]
+    fn a_remote_geopackage_hides_its_query_and_takes_a_server_without_ranges() {
+        let _serial = crate::http::cache_test_guard();
+        let bytes = noise_pyramids(&["rgb", "other"]);
+        let (base, _) = crate::http::test_server(bytes.clone());
+        let url = format!("{base}/pyramid.gpkg?sig=SECRET");
+        let info = crate::info::info_path(&url, &Default::default()).unwrap();
+        let crate::info::Info::Raster(info) = info else { panic!("a raster") };
+        assert_eq!(info.subdatasets.len(), 2);
+        let listed = format!("{:?}", info.subdatasets);
+        assert!(!listed.contains("SECRET"), "{listed}");
+        let e = LazyRaster::open(&format!("GPKG:{url}:missing")).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("no raster table 'missing'") && !e.contains("SECRET"), "{e}");
+        let (served, _) = crate::http::tests::serve(bytes, crate::http::tests::Mode::NoRanges);
+        let url = served.replace("/data", "/pyramid.gpkg");
+        // Left to the whole download, which refuses such a server for a file this large as it did.
+        assert!(open_lazy(&url).is_none());
+        let e = LazyRaster::open(&url).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("range downloading not supported"), "{e}");
+    }
+
     /// A tile pyramid at a URL is read by range requests, with the pixels of the same file on disk:
     /// a window, an overview, a whole level and `info` fetch part of the file, in few requests, and
     /// never the file whole.
@@ -1428,26 +1502,7 @@ mod tests {
     fn remote_tile_pyramids_are_read_by_range() {
         // Its requests and the process-wide cache are its own for the test's length.
         let _serial = crate::http::cache_test_guard();
-        let noise = |z: i64, x: i64, y: i64, b: i64| ((x * 7919 + y * 104_729 + b * 31 + z * 977) ^ (x * y)) as u8;
-        let mut tiles = Vec::new();
-        for (z, n) in [(0, 16), (1, 32)] {
-            for r in 0..n {
-                for c in 0..n {
-                    let rgb: Vec<u8> =
-                        (0..16 * 16).flat_map(|i| (0..3).map(move |b| noise(z, c * 16 + i % 16, r * 16 + i / 16, b))).collect();
-                    tiles.push((z, c, r, encode_png(16, 16, 3, false, &rgb).unwrap()));
-                }
-            }
-        }
-        let mut builder = super::super::vector::geopackage::Builder::new();
-        let extent = [0., 0., 512., 512.];
-        builder.add_tiles("rgb", "tiles", 0, extent, extent, &[(0, 16, 16, 16, 16, 2., 2.), (1, 32, 32, 16, 16, 1., 1.)], tiles).unwrap();
-        builder.add_metadata(
-            "rgb",
-            r#"<GDALMultiDomainMetadata><Metadata domain="IMAGE_STRUCTURE"><MDI key="BAND_COUNT">3</MDI></Metadata></GDALMultiDomainMetadata>"#
-                .to_string(),
-        );
-        let bytes = builder.finish().unwrap();
+        let bytes = noise_pyramids(&["rgb"]);
         let size = bytes.len();
         // The index on the tiles' keys has interior pages, which the walks of its descents cross.
         let db = Db::new(bytes.clone()).unwrap();
@@ -1504,6 +1559,39 @@ mod tests {
         assert_eq!(got_info.overviews, want_info.overviews);
         let (requests, bytes) = fetched();
         assert!(requests <= 3 && bytes * 8 < size, "info took {requests} requests and {bytes} of {size} bytes");
+    }
+
+    /// A GeoPackage with no raster table is not opened as a raster by `info` (an empty one is
+    /// summarized as it was), and one at a URL, of more than the size read whole, is left to the
+    /// whole download after its tables are read: no layer or table of it is an error here.
+    #[test]
+    fn a_geopackage_without_raster_tables_is_left_to_the_readers_it_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.gpkg");
+        std::fs::write(&empty, crate::drivers::vector::geopackage::to_bytes(&[]).unwrap()).unwrap();
+        let empty = empty.to_str().unwrap();
+        assert!(info_lazy(empty).is_none(), "an empty file has no raster to describe");
+        let info = crate::info::info_path(empty, &Default::default());
+        assert!(matches!(info, Ok(crate::info::Info::Vector(_))), "{:?}", info.err());
+        #[cfg(remote)]
+        {
+            let _serial = crate::http::cache_test_guard();
+            let mut layer = wbvector::Layer::new("points");
+            layer.add_field(wbvector::FieldDef::new("name", wbvector::FieldType::Text));
+            for i in 0..5000 {
+                layer.push(wbvector::Feature {
+                    fid: i,
+                    geometry: Some(wbvector::Geometry::point(i as f64, 0.0)),
+                    attributes: vec![wbvector::FieldValue::Text(format!("row {i} {}", "x".repeat(100)))],
+                });
+            }
+            let bytes = crate::drivers::vector::geopackage::to_bytes(&[layer]).unwrap();
+            assert!(bytes.len() as u64 > WHOLE_DOWNLOAD);
+            let (base, _) = crate::http::test_server(bytes);
+            let url = format!("{base}/points.gpkg");
+            assert!(open_lazy(&url).is_none(), "no raster table: read whole as before");
+            assert!(info_lazy(&url).is_none(), "vector layers: summarized as vectors");
+        }
     }
 
     /// Tiles are found alike by the index on their keys and by the keys listed without one.
