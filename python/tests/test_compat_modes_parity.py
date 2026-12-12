@@ -106,14 +106,29 @@ def test_gdal_compat_312_and_313_modes_are_selectable(tmp_path, monkeypatch):
     # GDAL 3.12 propagates NaN in masked bilinear resampling; 3.13 skips NaN with valid neighbors.
     assert np.isnan(arr_312).sum() > np.isnan(arr_313).sum()
 
-    if HAS_GDAL and osgeo_gdal.VersionInfo("RELEASE_NAME").startswith("3.13"):
-        g_ds = osgeo_gdal.Open(str(src))
-        g_arr = g_ds.GetRasterBand(1).ReadAsArray(
-            buf_xsize=7,
-            buf_ysize=7,
-            resample_alg=osgeo_gdal.GRIORA_Bilinear,
-        )
-        np.testing.assert_allclose(arr_313, g_arr, rtol=1e-5, atol=1e-5)
+
+def test_gdal_compat_313_matches_live_gdal_313(tmp_path):
+    """TERRIO_GDAL_COMPAT=3.13 masked bilinear output matches live GDAL 3.13."""
+    if not HAS_GDAL or not osgeo_gdal.VersionInfo("RELEASE_NAME").startswith("3.13"):
+        pytest.skip("requires live GDAL 3.13 Python bindings")
+    src = tmp_path / "src_nan_313.tif"
+    _make_sample_geotiff(src, nodata=float("nan"))
+
+    with Env(TERRIO_GDAL_COMPAT="3.13"):
+        with trio.open(src) as ds:
+            arr_313 = ds.read(
+                1,
+                out_shape=(7, 7),
+                resampling=trio.enums.Resampling.bilinear,
+            )
+
+    g_ds = osgeo_gdal.Open(str(src))
+    g_arr = g_ds.GetRasterBand(1).ReadAsArray(
+        buf_xsize=7,
+        buf_ysize=7,
+        resample_alg=osgeo_gdal.GRIORA_Bilinear,
+    )
+    np.testing.assert_allclose(arr_313, g_arr, rtol=1e-5, atol=1e-5)
 
 
 def test_invalid_warp_grid_and_gdal_compat_emit_warnings(tmp_path, monkeypatch):

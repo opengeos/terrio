@@ -3181,7 +3181,17 @@ mod tests {
 
     #[test]
     fn late_negative_cache_writes_do_not_hide_a_registered_grid() {
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                // Remove the synthetic test key even if an assertion panics.
+                registered().lock().unwrap_or_else(PoisonError::into_inner).remove(self.0);
+                files().lock().unwrap_or_else(PoisonError::into_inner).remove(self.0);
+                availability().lock().unwrap_or_else(PoisonError::into_inner).remove(self.0);
+            }
+        }
         let name = "terrio_test_late_cache_race_grid.gtx";
+        let _cleanup = Cleanup(name);
         let generation = cache_generation();
         // Simulate a grid being registered after another lookup captured `generation`.
         register_grid(name, Vec::new());
@@ -3190,9 +3200,5 @@ mod tests {
         assert!(!files().lock().unwrap_or_else(PoisonError::into_inner).contains_key(name));
         // Availability must report true once registered and never cache false.
         assert!(available(name));
-        // Clean up only this synthetic key so parallel unit tests stay isolated.
-        registered().lock().unwrap_or_else(PoisonError::into_inner).remove(name);
-        files().lock().unwrap_or_else(PoisonError::into_inner).remove(name);
-        availability().lock().unwrap_or_else(PoisonError::into_inner).remove(name);
     }
 }

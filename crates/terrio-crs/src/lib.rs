@@ -3607,8 +3607,11 @@ impl Transformer {
     /// Returns `Ok(None)` when no vertical operation applies.
     fn vertical_height(&self, x: f64, y: f64, p: datum::Point) -> Result<Option<f64>> {
         // Check `network_failed()` only after `run_op` returns `None`, matching `datum::transform_with`:
-        // an operation whose grid is already retained still succeeds even if another call recorded
-        // a fetch failure, while a failed download/range read stops instead of falling back.
+        // an operation whose grid is already retained still succeeds for in-coverage points even if
+        // another call recorded a fetch failure, while a failed download or remote pixel-block I/O
+        // error stops instead of falling back. Note that `fetch_failed` is tracked per grid name
+        // (as in `datum::transform_with`), so a point outside a grid's extent after a recorded fetch
+        // failure on that grid also stops until the cache is reset or the grid is registered.
         let failed = |i: usize| {
             self.vertical_ops[i].0.network_failed()
                 || self.vertical_ops[i]
