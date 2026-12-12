@@ -9,9 +9,10 @@ usize so large chunks cannot truncate them. Witness storage adds 56 KiB per
 encoder on 64-bit hosts (40 KiB on 32-bit hosts).
 
 On each new phrase, the encoder looks up the phrase's first eight bytes in a
-direct-mapped table of 1024 entries, which holds for each such head the longest
-latest code of at least eight bytes. A slot of another head, or of a dictionary
-since cleared, is no candidate. Safe eight-byte comparisons verify the rest.
+direct-mapped table of 1024 entries. Each slot holds, for one head, its longest
+code of at least eight bytes (the latest, of codes of equal length); a code of
+another head that falls in the slot replaces it. A slot of another head, or of a
+dictionary since cleared, is no candidate. Safe eight-byte comparisons verify the rest.
 A full match reaches the same dictionary code as successive byte lookups. A
 partial match can reach its ancestor only when the parent walk is no longer
 than the verified prefix. Otherwise the ordinary lookup loop resumes.

@@ -390,7 +390,7 @@ mod tests {
         let mut encoder = Encoder::new();
         let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(input).unwrap();
         assert_eq!(encoder.encode(input).unwrap(), expected);
-        // It exhausts the normal budget, and a budget of zero.
+        // It exhausts the normal budget.
         assert!(encoder.encode_chunk(input, input.len() * 8 + 256).is_none());
         // Zero collision budget forces fallback to weezl on the same input.
         assert!(encoder.encode_chunk(input, 0).is_none());

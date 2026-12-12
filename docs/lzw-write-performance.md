@@ -7,7 +7,7 @@ stream; no dictionary codes cross chunk boundaries. The pool helper preserves
 ordered output and the existing serial fallback for overlapping external callers.
 
 The implementation and byte-compatibility rules are described in
-[lzw-encoder.md](lzw-encoder.md). Long-match selection and its limitations
+[lzw-encoder.md](lzw-encoder.md). Long-match jumps and their limitations
 are described in [tiff-lzw-long-match.md](tiff-lzw-long-match.md). Retained encoder
 heap storage is 380 KiB on 64-bit targets and 364 KiB on 32-bit targets.
 The writer's memory estimate includes that storage plus a conservative 512 KiB
