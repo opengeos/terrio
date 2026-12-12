@@ -1480,6 +1480,20 @@ mod tests {
         builder.finish().unwrap()
     }
 
+    /// `info` refuses a tile pyramid whose declared size an open refuses (`TERRIO_MAX_BANDS`), as it
+    /// refuses the other rasters it opens by window.
+    #[test]
+    fn info_refuses_a_pyramid_beyond_the_declared_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rgb.gpkg");
+        std::fs::write(&path, noise_pyramids(&["rgb"])).unwrap();
+        let path = path.to_str().unwrap();
+        assert!(crate::info::info_path(path, &Default::default()).is_ok());
+        let refused =
+            crate::config::with_options(&[(crate::declared::MAX_BANDS_OPTION, "1")], || crate::info::info_path(path, &Default::default()));
+        assert!(refused.is_err_and(|e| e.to_string().contains("TERRIO_MAX_BANDS")));
+    }
+
     /// A tile table whose only index goes on past the keys (a covering index that holds the tile
     /// data) is read at a URL as a table without one: the descent of such an index reads the tiles'
     /// pages with the keys. The same file on disk is read through it as before.
