@@ -253,9 +253,11 @@ fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     // The previous string, as a table entry for its place in `out`.
     let mut prev: u64;
     let mut pos = HEAD;
-    // Below this, a string and its copy fit in `out` and the chunk is not complete.
+    // The lesser of `end` and what `out` holds less `ROOM`: below it, the output is short of the
+    // chunk's end and a string and its 16-byte copy fit in `out`.
     let mut room = 0;
-    // The code at the stream's current place, or `None` when the stream gives too few bits.
+    // The code at the stream's current place; returns `None` from `lzw_bytes` when the stream gives
+    // too few bits.
     macro_rules! code {
         () => {{
             if nbits < width {
@@ -1707,7 +1709,7 @@ mod tests {
             state
         };
         for total in [1usize, 250, 253, 254, 255, 256, 600, 1100, 1790, 1791, 1792, 3836, 3837, 3838, 3839, 3840, 3841, 3842, 4000, 8000] {
-            // A clear every 3839 literals at the latest, as libtiff does; here whatever the width asks.
+            // Literals only, at the width the decoder reads them (early change); no clear mid-stream.
             for tail in 0..5 {
                 let (mut codes, mut data) = (vec![(256u32, 9u32)], Vec::new());
                 let (mut next, mut width) = (258usize, 9u32);
