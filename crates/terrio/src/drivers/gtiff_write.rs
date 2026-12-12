@@ -2411,7 +2411,8 @@ fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: u
                 1 => diff!(u8),
                 2 => diff!(u16),
                 4 => diff!(u32),
-                _ => diff!(u64),
+                8 => diff!(u64),
+                _ => unreachable!("a sample of {size} bytes"),
             }
         } else {
             // Little-endian bytes: byte `b` goes to plane `size - 1 - b`, most significant first.
@@ -2430,7 +2431,8 @@ fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: u
                 1 => src.copy_from_slice(row),
                 2 => planes!(u16),
                 4 => planes!(u32),
-                _ => planes!(u64),
+                8 => planes!(u64),
+                _ => unreachable!("a sample of {size} bytes"),
             }
             // `src[at + k]` is paired with `src[k]`: `at` is `stride` whenever the loop runs.
             let at = stride.min(row_len);
@@ -5496,10 +5498,15 @@ fn directories(mut images: Vec<Directory>, big: bool, cog: bool) -> Vec<u8> {
 mod tests {
     #[test]
     fn lzw_scratch_estimate_covers_retained_witness_allocations() {
-        let mut encoder = super::super::tiff_lzw::Encoder::new();
+        use super::super::tiff_lzw::Encoder;
+        let mut encoder = Encoder::new();
+        // The witnesses of long matches are allocated by the first chunk; once they are, the
+        // encoder holds all it retains.
+        let retained = Encoder::SCRATCH_BYTES - Encoder::FALLBACK_SCRATCH_BYTES;
+        assert!(encoder.allocated_scratch_bytes() < retained);
         for raw in [64, 256, 4096, 16_384] {
             encoder.encode(&vec![0; raw]).unwrap();
-            assert!(encoder.allocated_scratch_bytes() > 64 << 10);
+            assert!(encoder.allocated_scratch_bytes() >= retained, "{raw}");
             let peak = encoder.allocated_scratch_bytes() + super::super::tiff_lzw::Encoder::FALLBACK_SCRATCH_BYTES;
             assert!(super::super::tiff_lzw::Encoder::SCRATCH_BYTES >= peak);
             let (_, scratch) = encoder_bytes(Compression::Lzw, raw);
