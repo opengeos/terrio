@@ -342,8 +342,12 @@ impl Default for CacheHandle {
     }
 }
 
+/// What [`CacheHandle::of`] shares a handle by: the store's directory (as the path, not its lossy
+/// name), the node's key and its metadata document.
+type SharedKey = (std::path::PathBuf, String, String);
+
 /// The handles of the arrays open now whose chunks are shared, by [`CacheHandle::of`]'s key.
-static SHARED_HANDLES: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Weak<CacheOwner>>>> =
+static SHARED_HANDLES: std::sync::Mutex<Option<std::collections::HashMap<SharedKey, std::sync::Weak<CacheOwner>>>> =
     std::sync::Mutex::new(None);
 
 /// Holds the lock of [`SHARED_HANDLES`] across a fork, for [`crate::par`]: the forking thread takes
@@ -364,7 +368,7 @@ impl CacheHandle {
     /// A chunk another reader kept is checked against its file ([`Node::stamp`]).
     fn of(node: &Node, meta: &Value) -> Self {
         let Some(root) = node.local_root().filter(|r| !crate::memfs::is_virtual(r)) else { return Self::default() };
-        let key = format!("{}\0{}\0{meta}", root.display(), node.store_and_key().1);
+        let key = (root.to_path_buf(), node.store_and_key().1.to_string(), meta.to_string());
         crate::par::fork_safe();
         let mut shared = SHARED_HANDLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let shared = shared.get_or_insert_with(Default::default);
@@ -5044,7 +5048,7 @@ mod tests {
         .unwrap();
         std::fs::write(p.join("c/0/0"), [3u8; 64]).unwrap();
         std::fs::write(p.join("c/0/1"), [4u8; 64]).unwrap();
-        // Files count as settled in tests unless a node is opened to need them 2 seconds old.
+        // The node settles files after 2 seconds, so the files just written are not settled yet.
         let node = Node::local_with_settle(&p, std::time::Duration::from_secs(2));
         let (a, b) = (read_array(&node).unwrap(), read_array(&node).unwrap());
         let window = (&[2usize, 4][..], &[4usize, 8][..]);
@@ -5057,6 +5061,32 @@ mod tests {
         std::fs::write(p.join("c/0/0"), [6u8; 64]).unwrap();
         assert_eq!(read_region(&b, window.0, window.1).unwrap(), row(6, 4));
         assert_eq!(node.stamp("c/0/0"), None);
+    }
+
+    /// Two directories whose names differ only in bytes that are not UTF-8 are two stores: their
+    /// arrays do not share a handle (nor chunks) whatever their names look like in a message.
+    #[cfg(unix)]
+    #[test]
+    fn directories_named_with_different_invalid_utf8_do_not_share_chunks() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let meta = r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#;
+        let store = |byte: u8| {
+            let p = dir.path().join(std::ffi::OsStr::from_bytes(&[b's', byte, b'.', b'z']));
+            std::fs::create_dir_all(p.join("c/0")).unwrap();
+            std::fs::write(p.join("zarr.json"), meta).unwrap();
+            std::fs::write(p.join("c/0/0"), [byte; 64]).unwrap();
+            p
+        };
+        let (p1, p2) = (store(0x80), store(0x81));
+        assert_eq!(p1.display().to_string(), p2.display().to_string(), "the names look alike");
+        let (a, b) = (read_array(&Node::local(&p1)).unwrap(), read_array(&Node::local(&p2)).unwrap());
+        assert_ne!(a.cache.0, b.cache.0, "one handle for two stores");
+        assert_eq!(read_region(&a, &[2, 2], &[2, 2]).unwrap(), [0x80u8; 4]);
+        assert_eq!(read_region(&b, &[2, 2], &[2, 2]).unwrap(), [0x81u8; 4]);
     }
 
     /// A dataset per thread over one local array reads what one reader does, the chunks being
