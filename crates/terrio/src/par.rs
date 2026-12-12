@@ -443,9 +443,9 @@ mod native {
 /// Takes the process-wide locks of terrio's modules, for a fork (`native::prepare`): the decoded
 /// chunks' cache, the spare TIFF decoders, the remote files' cache, the requests in flight, the
 /// request statistics, path options and retry warnings, the process's HTTP agent, the STAC
-/// tokens, the allow-list, the files in memory, the grids' caches and the warper's nodata
-/// warnings. Each is held for map operations (the agent while one is built) only, never while
-/// another is taken, so any order is free of deadlocks.
+/// tokens, the allow-list, the files in memory, the grids' caches, the warper's nodata warnings
+/// and the open Zarr arrays' shared chunk handles. Each is held for map operations (the agent while
+/// one is built) only, never while another is taken, so any order is free of deadlocks.
 #[cfg(all(unix, not(target_family = "wasm")))]
 fn hold_locks(held: &mut Vec<Box<dyn std::any::Any>>) {
     crate::block_cache::hold_for_fork(held);
@@ -454,6 +454,8 @@ fn hold_locks(held: &mut Vec<Box<dyn std::any::Any>>) {
     crate::memfs::hold_for_fork(held);
     crate::crs::hold_for_fork(held);
     crate::ops::warp::hold_for_fork(held);
+    #[cfg(feature = "zarr")]
+    crate::drivers::zarr::hold_for_fork(held);
     native::hold_for_fork(held);
     #[cfg(remote)]
     {
