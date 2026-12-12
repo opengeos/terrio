@@ -11,7 +11,8 @@
 //! quadtree the records in a box, and only those records and their `.dbf` rows are requested.
 //! The `.prj` and `.cpg` are small and fetched whole. A shapefile without a usable `.shx` or
 //! `.qix`, and a box whose records and rows cost as much as half of the files to fetch, are not
-//! read here: [`read_filtered`] returns `None` and the caller downloads the files, as before.
+//! read so: [`read_filtered`] returns `None`, and the caller reads the `.shp` and `.dbf` from
+//! their start as they arrive ([`streamed`]), as GDAL reads them without a `.qix`.
 
 use super::shapefile::{self, ShapefileOptions, Sidecar};
 use crate::formats::VectorDriver;
@@ -20,6 +21,11 @@ use crate::vfs::Location;
 use crate::{Error, Result};
 use std::io::Read;
 use wbvector::{Feature, Layer};
+
+/// The bytes a streamed file hands from its transfer to its reader at a time, and how many of
+/// them wait at most: the most a stream holds is their product.
+const PIECE: usize = 256 << 10;
+const PIECES: usize = 8;
 
 /// The most bytes of a `.prj` or `.cpg` fetched: a larger one is not read.
 const SIDECAR_CAP: u64 = 16 << 20;
@@ -275,6 +281,135 @@ pub(crate) fn summary(path: &str) -> Result<Option<shapefile::Summary>> {
     });
     // Whatever goes wrong is the download's to report, as for any other read of the shapefile.
     Ok(summarized.ok().flatten())
+}
+
+/// A file at a URL read from its start as it arrives, in one request (after the bytes its reader
+/// already holds), as GDAL's `/vsicurl/` reads a file front to back. A thread copies the response
+/// into a bounded queue; a read that reaches the end reports the transfer's error, if it failed,
+/// rather than the end of the file. Seeks go forward only, past bytes read and dropped.
+pub(crate) struct Streamed {
+    pieces: std::sync::mpsc::Receiver<Vec<u8>>,
+    piece: Vec<u8>,
+    at: usize,
+    pos: u64,
+    transfer: Option<std::thread::JoinHandle<Result<()>>>,
+    /// Why the transfer failed, given again to every read after it.
+    failed: Option<String>,
+}
+
+/// The transfer's end of a [`Streamed`] file.
+struct Queue {
+    pieces: std::sync::mpsc::SyncSender<Vec<u8>>,
+    piece: Vec<u8>,
+}
+
+impl std::io::Write for Queue {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.piece.extend_from_slice(bytes);
+        if self.piece.len() >= PIECE {
+            self.flush()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.piece.is_empty() {
+            let piece = std::mem::replace(&mut self.piece, Vec::with_capacity(PIECE));
+            // The reader is gone: the transfer stops.
+            self.pieces.send(piece).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the read stopped"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Streamed {
+    fn open(file: RangeReader) -> Result<Self> {
+        let (sender, pieces) = std::sync::mpsc::sync_channel(PIECES);
+        let transfer = std::thread::Builder::new().name("terrio-shapefile".into()).spawn(move || {
+            let mut queue = Queue { pieces: sender, piece: Vec::with_capacity(PIECE) };
+            file.copy_to(&mut queue)?;
+            std::io::Write::flush(&mut queue).map_err(Error::from)
+        })?;
+        Ok(Self { pieces, piece: Vec::new(), at: 0, pos: 0, transfer: Some(transfer), failed: None })
+    }
+}
+
+impl Read for Streamed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.piece.len() && !buf.is_empty() {
+            match self.pieces.recv() {
+                Ok(piece) => (self.piece, self.at) = (piece, 0),
+                // The transfer ended: the end of the file, unless it failed (a response cut short
+                // fails it too).
+                Err(_) => {
+                    if let Some(transfer) = self.transfer.take()
+                        && let Err(error) = transfer.join().unwrap_or_else(|_| Err(Error::Http("a file's transfer stopped".into())))
+                    {
+                        self.failed = Some(error.to_string());
+                        return Err(std::io::Error::other(error));
+                    }
+                    return match &self.failed {
+                        Some(failed) => Err(std::io::Error::other(failed.clone())),
+                        None => Ok(0),
+                    };
+                }
+            }
+        }
+        let n = buf.len().min(self.piece.len() - self.at);
+        buf[..n].copy_from_slice(&self.piece[self.at..self.at + n]);
+        self.at += n;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Streamed {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let target = match to {
+            std::io::SeekFrom::Start(at) => Some(at),
+            std::io::SeekFrom::Current(by) => self.pos.checked_add_signed(by),
+            std::io::SeekFrom::End(_) => None,
+        };
+        let Some(target) = target.filter(|&t| t >= self.pos) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "a streamed file is read forward only"));
+        };
+        let skip = target - self.pos;
+        std::io::copy(&mut self.by_ref().take(skip), &mut std::io::sink())?;
+        if self.pos < target {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "a seek past the end of a streamed file"));
+        }
+        Ok(target)
+    }
+}
+
+/// The `.shp` and `.dbf` of a shapefile at a URL, read from their start as they arrive, and what
+/// is known of it before: see [`streamed`].
+pub(crate) struct StreamedFiles {
+    pub(crate) name: String,
+    /// The `.shp`'s first 100 bytes, which [`Self::shp`] is past.
+    pub(crate) head: [u8; 100],
+    pub(crate) shp: Streamed,
+    pub(crate) shp_len: u64,
+    pub(crate) dbf: Streamed,
+    pub(crate) dbf_len: u64,
+    pub(crate) prj: Option<Vec<u8>>,
+    pub(crate) cpg: Option<String>,
+}
+
+/// The `.shp` and `.dbf` of the shapefile at `path`, when it is a URL of one, each read from its
+/// start in one request as the reader takes its bytes, the two at once: as GDAL reads them through
+/// `/vsicurl/` when no `.qix` finds the records, and as a local shapefile is read, without a copy
+/// of the files on disk. `None` for another path, and for a shapefile without an `.shx` and
+/// `.dbf`, which the caller downloads, as before.
+pub(crate) fn streamed(path: &str) -> Result<Option<StreamedFiles>> {
+    let Some((location, remote, file_name, name)) = target(path)? else { return Ok(None) };
+    let Ok(files) = Files::open_files(&location, &remote, &file_name, name, false) else { return Ok(None) };
+    let Files { name, shp, dbf, prj, cpg, head, .. } = files;
+    let (shp_len, dbf_len) = (shp.len(), dbf.len());
+    let (mut shp, dbf) = (Streamed::open(shp)?, Streamed::open(dbf)?);
+    // Past the header, which `head` holds.
+    std::io::Seek::seek(&mut shp, std::io::SeekFrom::Start(100))?;
+    Ok(Some(StreamedFiles { name, head, shp, shp_len, dbf, dbf_len, prj, cpg }))
 }
 
 fn read_with(

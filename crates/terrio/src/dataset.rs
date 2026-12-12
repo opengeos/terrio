@@ -799,6 +799,11 @@ pub(crate) fn naming_resolved_dataset(e: Error, path: &str, local: &vfs::LocalPa
     naming_dataset_copy(e, path, local.as_str(), local.temporary_directory().and_then(Path::to_str))
 }
 
+/// `e`, an error of the remote file at `path` read in place, naming it without its query.
+pub(crate) fn naming_remote_dataset(e: Error, path: &str) -> Error {
+    naming_dataset_copy(e, path, path, None)
+}
+
 fn naming_dataset_copy(e: Error, path: &str, local: &str, directory: Option<&str>) -> Error {
     let loc = vfs::Location::parse(path);
     if loc.is_local() {
@@ -1203,6 +1208,13 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
         let layers = select_layers(vec![layer], shown, options)?;
         return Ok(finish_vector(layers, shown, VectorDriver::Shapefile));
+    }
+    // Any other remote shapefile is read as its `.shp` and `.dbf` arrive, as GDAL reads one
+    // without a `.qix`, rather than from a download of its files.
+    #[cfg(remote)]
+    if let Some(reader) = crate::stream::open_remote_shapefile(path, options, 65536)? {
+        let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+        return Ok(finish_vector(vec![reader.read_all()?], shown, VectorDriver::Shapefile));
     }
     let local = vfs::resolve(path)?;
     match open_local(local.as_str(), options).map_err(|e| naming_resolved_dataset(e, path, &local))? {

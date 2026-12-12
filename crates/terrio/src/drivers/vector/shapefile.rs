@@ -732,7 +732,7 @@ pub(crate) fn read_indexed_shape_if_intersects(
 /// bounding box intersects `rect`, skipping non-overlapping record payloads without decoding.
 /// Returns `Ok(Some((fid, geometry)))` for the next match or `Ok(None)` at EOF.
 pub(crate) fn scan_next_shape_if_intersects(
-    shp: &mut std::io::BufReader<std::fs::File>,
+    shp: &mut std::io::BufReader<impl std::io::Read + std::io::Seek>,
     shp_len: u64,
     pos: &mut u64,
     fid: &mut usize,
