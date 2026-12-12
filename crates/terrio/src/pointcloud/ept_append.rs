@@ -532,7 +532,8 @@ impl EptAppender {
     /// are split to) and `copc_memory_points` (the most points held in memory) apply.
     pub fn open(path: &str, options: &PointWriteOptions) -> Result<Self> {
         if !crate::vfs::Location::parse(path).is_local() {
-            return Err(Error::Unsupported(format!("cannot append to '{path}': only local EPT datasets are updated in place")));
+            let shown = crate::vfs::shown_local_path(path);
+            return Err(Error::Unsupported(format!("cannot append to '{shown}': only local EPT datasets are updated in place")));
         }
         let dir = super::ept_write::dataset_dir(path);
         if !dir.join("ept.json").exists() {

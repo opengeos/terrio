@@ -2260,7 +2260,8 @@ fn write_raster_with_nodata(
                 }
                 return crate::gdal_backend::write_raster_gt(raster, nodata, complex, options.geo_transform, path, &d, &co);
             }
-            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{path}': give it explicitly")));
+            let shown = vfs::shown_local_path(path);
+            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
     };
     driver.ensure_built()?;
@@ -2523,7 +2524,8 @@ pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) 
                 ensure_vector_options_apply(options, None)?;
                 return crate::gdal_backend::write_vector(layers, path, &d, &[], &[]);
             }
-            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{path}': give it explicitly")));
+            let shown = vfs::shown_local_path(path);
+            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
     };
     ensure_vector_options_apply(options, Some(driver))?;
@@ -2624,9 +2626,12 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     Err(Error::InvalidArgument("kmz_resources applies to KMZ output".into()))
 }
 
+/// Refuses an output that is not a local file, named as [`vfs::shown_local_path`] shows a name: a
+/// location without its userinfo, query and fragment.
 pub(crate) fn ensure_writable_location(path: &str) -> Result<()> {
     if !vfs::Location::parse(path).is_local() {
-        return Err(Error::Unsupported(format!("cannot write to '{path}': only local outputs are supported")));
+        let shown = vfs::shown_local_path(path);
+        return Err(Error::Unsupported(format!("cannot write to '{shown}': only local outputs are supported")));
     }
     Ok(())
 }
@@ -3080,6 +3085,90 @@ mod tests {
             assert!(matches!(error, crate::Error::InvalidArgument(_)), "{name}: {error}");
             assert!(error.to_string().contains("unknown compression"), "{name}: {error}");
             assert!(!path.exists(), "{name}: no file is published");
+        }
+    }
+
+    /// The errors of writers name their output as `vfs::shown_local_path` shows it: a location
+    /// without its userinfo, query and fragment, and a local name, `?` included, as given. These
+    /// are the refusal of an output that is not local, an output whose format the name does not
+    /// tell (a query hides its extension), and a point cloud file that cannot be created.
+    #[test]
+    fn write_errors_name_outputs_without_their_credentials() {
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![0; 4]),
+        )
+        .unwrap();
+        let dataset = super::RasterDataset::new(raster.clone(), false);
+        let layer = wbvector::geojson::parse_str(r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let layers = std::slice::from_ref(&layer);
+        let dir = tempfile::tempdir().unwrap();
+        let local = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut errors: Vec<(String, String, crate::Error)> = Vec::new();
+        let mut check = |entry: &str, name: &str, shown: &str, result: crate::Result<()>| {
+            errors.push((format!("{entry}('{name}')"), shown.to_string(), result.expect_err(entry)));
+        };
+        // Outputs that are not local, which are refused, and names whose query hides the extension:
+        // names terrio reads as local paths, and the names of in-memory writes.
+        let literal = local("cut.tif?token=literal");
+        for (name, shown) in [
+            ("https://example.com/out.tif?sig=FAKE-TOKEN", "https://example.com/out.tif?<redacted>"),
+            ("https://user:FAKE-TOKEN@example.com/out.tif", "https://example.com/out.tif"),
+            ("/vsis3/bucket/out.tif?X-Amz-Signature=FAKE-TOKEN", "/vsis3/bucket/out.tif?<redacted>"),
+            ("gcs://bucket/out.tif?X-Goog-Signature=FAKE-TOKEN", "gcs://bucket/out.tif?<redacted>"),
+            (literal.as_str(), literal.as_str()),
+        ] {
+            check("write_raster", name, shown, super::write_raster(&raster, name, &Default::default()));
+        }
+        for (name, shown) in [
+            ("https://example.com/out.tif?sig=FAKE-TOKEN", "https://example.com/out.tif?<redacted>"),
+            ("/vsis3/bucket/out.tif?X-Amz-Signature=FAKE-TOKEN", "/vsis3/bucket/out.tif?<redacted>"),
+            (literal.as_str(), literal.as_str()),
+        ] {
+            check("write_raster_bytes", name, shown, crate::memory::write_raster_bytes(&dataset, name, &Default::default()).map(drop));
+        }
+        for (name, shown) in [
+            ("https://example.com/out.geojson?sig=FAKE-TOKEN", "https://example.com/out.geojson?<redacted>"),
+            ("gcs://bucket/out.geojson?X-Goog-Signature=FAKE-TOKEN", "gcs://bucket/out.geojson?<redacted>"),
+        ] {
+            check("write_vector", name, shown, super::write_vector(layers, name, &Default::default()));
+            check("write_vector_bytes", name, shown, crate::memory::write_vector_bytes(layers, name, &Default::default()).map(drop));
+            let writer = crate::stream::FeatureWriter::create(name, &layer, None, &Default::default());
+            check("FeatureWriter::create", name, shown, writer.map(drop));
+        }
+        #[cfg(feature = "pointcloud")]
+        {
+            use crate::pointcloud::{self, ConvertOptions, Dimension, PointCloud, PointWriteOptions, PointWriter, Values};
+            let xyz = ["x", "y", "z"].map(|axis| Dimension::new(axis, Values::F64(vec![0.0])));
+            let cloud = PointCloud::new(xyz.into(), Default::default());
+            let ftp = "ftp://user:FAKE-TOKEN@example.com/missing/out.las";
+            let literal = local("missing/cut?token=literal.las");
+            for (name, shown) in [
+                ("https://example.com/out.las?sig=FAKE-TOKEN", "https://example.com/out.las?<redacted>"),
+                ("gcs://bucket/out.las?X-Goog-Signature=FAKE-TOKEN", "gcs://bucket/out.las?<redacted>"),
+                // A local path, whose directory does not exist: the file cannot be created.
+                (ftp, "ftp://example.com/missing/out.las"),
+                (literal.as_str(), literal.as_str()),
+            ] {
+                check("write_points", name, shown, pointcloud::write_points(&cloud, name, &PointWriteOptions::default()));
+                check("PointWriter::create", name, shown, PointWriter::create(name, &cloud, &PointWriteOptions::default()).map(drop));
+            }
+            let append = ConvertOptions { append: true, ..Default::default() };
+            let las = "gcs://bucket/out.las?X-Goog-Signature=FAKE-TOKEN";
+            check("convert(append)", las, "gcs://bucket/out.las?<redacted>", pointcloud::convert("in.las", las, &append));
+            let tif = "gcs://bucket/out.tif?X-Goog-Signature=FAKE-TOKEN";
+            check("convert", tif, "gcs://bucket/out.tif?<redacted>", pointcloud::convert("in.las", tif, &Default::default()));
+            let ept = "https://example.com/ept.json?sig=FAKE-TOKEN";
+            check("append_points", ept, "https://example.com/ept.json?<redacted>", pointcloud::append_points(ept, &[], &append));
+            let bounded = PointWriteOptions { ept_bounds: Some([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), ..Default::default() };
+            let _ = crate::warnings::take();
+            check("write_points(ept_bounds)", ftp, "ftp://example.com/missing/out.las", pointcloud::write_points(&cloud, ftp, &bounded));
+            let warning = "'ftp://example.com/missing/out.las': the EPT bounds apply to EPT datasets only, and are ignored";
+            assert_eq!(crate::warnings::take(), [warning]);
+        }
+        for (call, shown, error) in errors {
+            let message = error.to_string();
+            assert!(message.contains(&format!("'{shown}'")) && !message.contains("FAKE-TOKEN"), "{call}: {message}");
         }
     }
 

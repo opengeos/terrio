@@ -312,7 +312,9 @@ def driver_from_extension(path: Any) -> str:
     try:
         return _EXTENSIONS[ext]
     except KeyError:
-        raise ValueError(f"Unable to detect driver. Extension {ext} is not known.") from None
+        # Named from the redacted path, so that a query hiding the extension is not repeated.
+        shown = os.path.splitext(_redact(str(path)))[1].lower()
+        raise ValueError(f"Unable to detect driver. Extension {shown} is not known.") from None
 
 
 def _to_error(err: Exception, path: str) -> RasterioIOError:

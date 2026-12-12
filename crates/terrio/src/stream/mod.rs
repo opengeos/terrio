@@ -1644,13 +1644,13 @@ impl FeatureWriter {
     /// the writer finishes. GeoPackage FID preservation also buffers the features before
     /// writing, since IDs must be validated and may arrive out of order.
     pub fn create(path: &str, layer: &Layer, profile: Option<&LayerProfile>, options: &VectorWriteOptions) -> Result<Self> {
-        if !crate::vfs::Location::parse(path).is_local() {
-            return Err(Error::Unsupported(format!("cannot write to '{path}': only local outputs are supported")));
-        }
+        crate::dataset::ensure_writable_location(path)?;
         let driver = match options.driver {
             Some(d) => d,
-            None => VectorDriver::for_extension(path)
-                .ok_or_else(|| Error::InvalidArgument(format!("cannot tell the output format of '{path}': give it explicitly")))?,
+            None => VectorDriver::for_extension(path).ok_or_else(|| {
+                let shown = crate::vfs::shown_local_path(path);
+                Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly"))
+            })?,
         };
         crate::dataset::ensure_vector_options_apply(options, Some(driver))?;
         let schema = schema_of(layer);

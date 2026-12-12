@@ -523,7 +523,8 @@ pub fn write_raster_bytes(ds: &RasterDataset, name: &str, options: &RasterWriteO
             if let Some(d) = crate::gdal_backend::driver_for_path(name, false) {
                 return crate::gdal_backend::write_raster_bytes(ds, name, &d, &options.creation_options);
             }
-            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{name}': give it explicitly")));
+            let shown = crate::vfs::shown_local_path(name);
+            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
     };
     // JP2 byte exports, including WASM, retain the source's absent transform just as
@@ -581,7 +582,8 @@ pub fn write_vector_bytes(layers: &[Layer], name: &str, options: &VectorWriteOpt
                 crate::dataset::ensure_vector_options_apply(options, None)?;
                 return crate::gdal_backend::write_vector_bytes(layers, name, &d, &[], &[]);
             }
-            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{name}': give it explicitly")));
+            let shown = crate::vfs::shown_local_path(name);
+            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
     };
     crate::dataset::ensure_vector_options_apply(options, Some(driver))?;
