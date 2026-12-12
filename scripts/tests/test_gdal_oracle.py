@@ -168,12 +168,10 @@ class RasterOracleTests(unittest.TestCase):
         self.assertIn("extra=band 1 color table differs", compare_ops_with_gdal.format_row(row))
 
     def test_check_geotransform_false_defers_gt_to_caller(self):
-        import numpy as np
         import gdal_oracle
 
-        arr = np.zeros((1, 4, 4), dtype=np.uint8)
-        ds1 = self._make_raster(arr, gt=(0.0, 1.0, 0.0, 4.0, 0.0, -1.0))
-        ds2 = self._make_raster(arr, gt=(0.01, 1.0, 0.0, 4.0, 0.0, -1.0))
+        ds1 = self._make_mem_raster(gt=(0.0, 1.0, 0.0, 4.0, 0.0, -1.0))
+        ds2 = self._make_mem_raster(gt=(0.01, 1.0, 0.0, 4.0, 0.0, -1.0))
         self.assertTrue(any("geotransform" in d for d in gdal_oracle.compare_raster_datasets(ds1, ds2)))
         self.assertEqual(
             gdal_oracle.compare_raster_datasets(ds1, ds2, check_geotransform=False, check_pixels=False),
