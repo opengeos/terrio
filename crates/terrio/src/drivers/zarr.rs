@@ -4205,6 +4205,40 @@ mod tests {
         }
     }
 
+    /// A Zarr array reads with Undefined bands, as in GDAL 3.13.3, and a GeoTIFF or COG converted
+    /// from it, streamed or whole, has its first band Gray and the others Undefined, as GDAL's
+    /// `gdal_translate` writes it (GDAL 3.13.3: `Gray` first, for one band and for 3 UInt16
+    /// bands). Values are unchanged.
+    #[test]
+    fn a_converted_zarr_first_band_is_gray() {
+        let dir = tempfile::tempdir().unwrap();
+        for (bands, tile) in [(1usize, None), (1, Some(16u32)), (3, None), (3, Some(16))] {
+            let samples: Vec<u16> = (0..bands * 20 * 20).map(|i| i as u16).collect();
+            let r = common::make_raster(20, 20, bands, RasterData::U16(samples.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None)
+                .unwrap();
+            let store = dir.path().join(format!("{bands}-{tile:?}.zarr"));
+            // As GDAL's stores, which have no COLOR_INTERPRETATION unless given.
+            let colors = vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }; bands];
+            write_with(&r, None, &store, None, &[("FORMAT".into(), "ZARR_V3".into())], &colors).unwrap();
+            let store = store.to_str().unwrap();
+            let header = crate::open_raster_by_window(store).unwrap().header();
+            assert_eq!((1..=bands).map(|b| header.band_color_interp(b)).collect::<Vec<_>>(), vec!["Undefined"; bands]);
+            let expected: Vec<&str> = (0..bands).map(|b| if b == 0 { "Gray" } else { "Undefined" }).collect();
+            for (name, driver) in [("GTiff", RasterDriver::GTiff), ("COG", RasterDriver::Cog)] {
+                let options = crate::RasterWriteOptions { driver: Some(driver), tile_size: tile, ..Default::default() };
+                let streamed = dir.path().join(format!("{bands}-{tile:?}-{name}.tif"));
+                crate::open_raster_by_window(store).unwrap().write(streamed.to_str().unwrap(), &options).unwrap();
+                let whole = dir.path().join(format!("{bands}-{tile:?}-{name}-whole.tif"));
+                crate::write_raster_dataset(&crate::open_raster(store).unwrap(), whole.to_str().unwrap(), &options).unwrap();
+                for path in [&streamed, &whole] {
+                    let back = crate::open_raster(path.to_str().unwrap()).unwrap();
+                    assert_eq!((1..=bands).map(|b| back.band_color_interp(b)).collect::<Vec<_>>(), expected, "{path:?}");
+                    assert_eq!(back.raster.data_u16().unwrap(), samples.as_slice(), "{path:?}");
+                }
+            }
+        }
+    }
+
     /// GDAL's `COMPRESS` creation option chooses the codec, its name and value in any case, unless
     /// the compression is given apart; an unknown codec is refused before anything is written.
     #[test]

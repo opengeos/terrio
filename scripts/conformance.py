@@ -1362,7 +1362,9 @@ def suite_benchmark_metadata(ctx):
         "GDAL Zarr, gdalbuildvrt and ogr2ogr",
         "GCP-only COGs retain 1,599 points and their CRS without an invented affine. "
         "Real SRTM Zarr, four-tile USGS base-resolution VRT and Natural Earth places "
-        "GeoPackage: exact color interpretation, schemas, pixels, masks and normalized features.",
+        "GeoPackage: exact color interpretation, schemas, pixels, masks and normalized features. "
+        "Zarr stores without color interpretations copied to GeoTIFF and COG (1, 3 and 4 bands): "
+        "exact band color interpretations, as gdal_translate writes them.",
         1,
     )
 

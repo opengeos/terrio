@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+import numpy as np
 from osgeo import gdal, ogr, osr
 
 from benchmark_validation import compare_rasters, compare_vectors
@@ -63,12 +64,33 @@ def main():
         unreferenced = tmp / "plain.zarr"
         gdal.Translate(str(unreferenced), plain, format="Zarr", creationOptions=["FORMAT=ZARR_V3"])
         srtm = plain = None
+        # Zarr stores without color interpretations (every band Undefined, as GDAL reads them):
+        # GDAL's GeoTIFF and COG have a gray first band Gray, but three or four Byte bands, which
+        # it writes as RGB samples, keep every Undefined.
+        for name, bands, data_type in (("gray-u16", 1, gdal.GDT_UInt16), ("three-u16", 3, gdal.GDT_UInt16), ("three-u8", 3, gdal.GDT_Byte), ("four-u8", 4, gdal.GDT_Byte)):
+            plain = gdal.GetDriverByName("MEM").Create("", 40, 30, bands, data_type)
+            for band in range(bands):
+                plain.GetRasterBand(band + 1).WriteArray(
+                    (np.arange(1200).reshape(30, 40) * (band + 1) % 251).astype("uint8" if data_type == gdal.GDT_Byte else "uint16")
+                )
+            gdal.Translate(str(tmp / f"{name}.zarr"), plain, format="Zarr", creationOptions=["FORMAT=ZARR_V3"])
+            plain = None
         cases = [
             (
                 "Zarr without georeferencing to GeoTIFF: no geotransform, every pixel",
                 "unreferenced",
                 ["convert", unreferenced, tmp / "t-plain.tif"],
                 ["gdal_translate", "-q", unreferenced, tmp / "g-plain.tif"],
+            ),
+            *(
+                (
+                    f"Zarr {name} color interpretation to {driver}: each band, every pixel",
+                    "colors",
+                    ["convert", "-f", driver, tmp / f"{name}.zarr", tmp / f"t-{name}-{driver}.tif"],
+                    ["gdal_translate", "-q", "-of", driver, tmp / f"{name}.zarr", tmp / f"g-{name}-{driver}.tif"],
+                )
+                for name in ("gray-u16", "three-u16", "three-u8", "four-u8")
+                for driver in ("GTiff", "COG")
             ),
             (
                 "COG GCP-only georeferencing and every pixel",
@@ -172,8 +194,6 @@ def main():
                     continue
                 tpath, gpath = terrio[-1], reference[-1]
                 if kind == "unreferenced":
-                    # Known difference, not compared: terrio leaves the band's color
-                    # interpretation Undefined, as the store has it, where GDAL writes Gray.
                     t, g = (gdal.Open(str(path)) for path in (tpath, gpath))
                     differences = [
                         "a geotransform is written"
@@ -194,8 +214,12 @@ def main():
 
                     if shape(t) != shape(g):
                         differences.append("grid, type, nodata or CRS differs")
+                    elif t.GetRasterBand(1).GetColorInterpretation() != g.GetRasterBand(1).GetColorInterpretation():
+                        differences.append("color interpretation differs")
                     elif (t.ReadAsArray() != g.ReadAsArray()).any():
                         differences.append("pixels differ")
+                elif kind == "colors":
+                    differences = compare_rasters(gdal.Open(str(tpath)), gdal.Open(str(gpath)))
                 elif kind == "vector":
                     gpath = tmp / "g.gpkg"
                     differences = compare_vectors(
