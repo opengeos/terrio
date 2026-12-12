@@ -1230,6 +1230,11 @@ impl LazyRaster {
         if let Some(result) = crate::drivers::open_lazy(path) {
             return result.map(Some);
         }
+        // netCDF variables and HDF5 datasets open here too, which `info` reads whole.
+        #[cfg(feature = "netcdf-hdf5")]
+        if let Some(result) = crate::drivers::open_lazy_netcdf_hdf5(path) {
+            return result.map(Some);
+        }
         // GeoPackage rasters open here rather than in `drivers::open_lazy`, which `info` uses for a
         // file's whole dataset: `info` lists a GeoPackage's vector layers and raster tables.
         #[cfg(feature = "sqlite")]

@@ -376,6 +376,57 @@ pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
     None
 }
 
+/// Opens a netCDF variable or an HDF5 dataset of a local file (or of a remote one, downloaded
+/// whole once) to be read by window: a window is read from the chunks (or the rows of a
+/// contiguous variable) it covers alone. A subdataset name (`NETCDF:"file.nc":variable`,
+/// `HDF5:"file.h5"://dataset`), or the name of a local file with a netCDF or HDF5 extension (its
+/// first variable or dataset). `None` for anything else, which the whole read opens. A variable
+/// that cannot be read by window is read whole, as the whole read does.
+#[cfg(feature = "netcdf-hdf5")]
+pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRaster>> {
+    enum Kind {
+        Hdf5,
+        NetCdf,
+    }
+    let (kind, file, selected) = if let Some((file, dataset)) = hdf5::parse_subdataset(path) {
+        (Kind::Hdf5, file, Some(dataset))
+    } else if let Some((file, variable)) = netcdf::parse_subdataset(path) {
+        (Kind::NetCdf, file, Some(variable))
+    } else {
+        let kind = match RasterDriver::for_extension(path) {
+            Some(RasterDriver::HDF5) => Kind::Hdf5,
+            Some(RasterDriver::NetCDF) => Kind::NetCdf,
+            _ => return None,
+        };
+        if !Path::new(path).is_file() {
+            return None;
+        }
+        (kind, path.to_string(), None)
+    };
+    Some(crate::vfs::resolve(&file).and_then(|local| {
+        let driver = if matches!(kind, Kind::Hdf5) { RasterDriver::HDF5 } else { RasterDriver::NetCDF };
+        driver.ensure_built()?;
+        let p = local.path().to_path_buf();
+        let keep = Box::new(local);
+        let opened = match kind {
+            Kind::Hdf5 => hdf5::open_lazy(&p, &file, selected.as_deref(), keep).map(|o| match o {
+                hdf5::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
+                hdf5::Opened::Whole(ds) => (ds, None),
+            }),
+            Kind::NetCdf => netcdf::open_lazy(&p, selected.as_deref(), keep).map(|o| match o {
+                netcdf::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
+                netcdf::Opened::Whole(ds) => (ds, None),
+            }),
+        };
+        let (mut ds, source) = opened?;
+        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
+        Ok(match source {
+            Some(source) => crate::LazyRaster::from_source(*ds, source),
+            None => (*ds).into(),
+        })
+    }))
+}
+
 /// Writes rasters into one netCDF-4 file, each in its group (see `netcdf_write::groups_to_bytes`).
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn write_netcdf_groups(rasters: &[(&str, &RasterDataset)], path: &str, options: &crate::RasterWriteOptions) -> Result<()> {

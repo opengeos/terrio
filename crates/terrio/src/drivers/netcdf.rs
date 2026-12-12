@@ -470,6 +470,69 @@ pub(crate) fn read_bytes(bytes: &[u8], name: &str, variable: Option<&str>) -> Re
 }
 
 fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>, variable: Option<&str>) -> Result<RasterDataset> {
+    let (mut ds, plan) = parse(f, path, hdf5, variable)?;
+    ds.raster.data = plan.read(f, path, None)?;
+    Ok(ds)
+}
+
+/// A variable of a local file opened to be read by window: see [`open_lazy`].
+pub(crate) enum Opened {
+    /// The dataset without pixels, and the reader of the windows of its variable.
+    Window(Box<RasterDataset>, Box<NcWindow>),
+    /// The dataset read whole: a variable that cannot be read by window (complex values, pixel-
+    /// interleaved bands, fewer than two dimensions, geolocation arrays).
+    Whole(Box<RasterDataset>),
+}
+
+/// Opens a variable of a local file (by default the first data variable) to be read by window: the
+/// dataset's header is read, and the pixels of a window are read from the chunks (or the rows of
+/// a contiguous variable) it covers alone. `keep` is held as long as the reader, for the file a
+/// remote one was downloaded to.
+pub(crate) fn open_lazy(path: &Path, variable: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
+    let f = NcFile::open(path).map_err(|e| err(path, e))?;
+    let (mut ds, plan) = parse(&f, path, &|| super::hdf5::open_file(path).ok(), variable)?;
+    // Geolocation arrays are kept by a raster read whole, which the windows of a source do not
+    // carry.
+    if !plan.by_window() || ds.geolocation.is_some() {
+        ds.raster.data = plan.read(&f, path, None)?;
+        return Ok(Opened::Whole(Box::new(ds)));
+    }
+    let window = NcWindow { file: f, path: path.to_path_buf(), plan, inputs: vec![path.display().to_string()], _keep: keep };
+    Ok(Opened::Window(Box::new(ds), Box::new(window)))
+}
+
+/// How the pixels of a variable are read and what is done to them: the dataset's header says the
+/// rest.
+struct Plan {
+    /// The path `netcdf-reader` reads the variable by.
+    name: String,
+    dtype: NcType,
+    /// A signed type flagged `_Unsigned`, which keeps its bits.
+    unsigned: bool,
+    /// Pixel-interleaved bands (a trailing `bands` dimension).
+    interleaved: bool,
+    /// The type of the parts of a complex variable.
+    complex: Option<crate::raster::DataType>,
+    dimensions: usize,
+    cols: usize,
+    rows: usize,
+    /// The bands of the variable (a complex band is two bands of the raster).
+    bands: usize,
+    /// The sizes of the dimensions before the rows and columns (of a variable that has no
+    /// trailing `bands`): their product is the number of bands.
+    leading: Vec<usize>,
+    /// Whether the file's rows are south-up, read bottom row first.
+    south_up: bool,
+    /// The values outside `[lo, hi]` become the third value.
+    valid: Option<(f64, f64, f64)>,
+}
+
+fn parse(
+    f: &NcFile,
+    path: &Path,
+    hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>,
+    variable: Option<&str>,
+) -> Result<(RasterDataset, Plan)> {
     let h5 = LazyHdf5::new(hdf5);
     let vars = all_variables(f, path, &h5, variable.is_none())?;
     let candidates = data_variables(&vars);
@@ -527,24 +590,6 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
     let unsigned = matches!(var.dtype(), NcType::Byte | NcType::Short | NcType::Int)
         && attr_str(var, "_Unsigned").is_some_and(|s| s.eq_ignore_ascii_case("true"));
     let name = read_path;
-    // The values band by band: pixel-interleaved ones are read through their bands axis first.
-    macro_rules! values {
-        ($t:ty) => {{
-            let a = f.read_variable::<$t>(&name).map_err(|e| err(path, e))?;
-            if interleaved { a.permuted_axes(vec![2, 0, 1]) } else { a }
-        }};
-    }
-    macro_rules! typed {
-        ($t:ty, $variant:ident) => {
-            RasterData::$variant(values!($t).iter().copied().collect())
-        };
-    }
-    // Signed types flagged `_Unsigned` keep their bits.
-    macro_rules! reinterpret {
-        ($t:ty, $u:ty, $variant:ident) => {
-            RasterData::$variant(values!($t).iter().map(|v| *v as $u).collect())
-        };
-    }
     // A compound of two members of the same numeric type: GDAL's complex bands (`CInt16`,
     // `CInt32`, `CFloat32`, `CFloat64`), read as pairs of real and imaginary bands.
     let complex = complex_part(var.dtype());
@@ -577,26 +622,10 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
     };
     let default_fill = fill_attribute.is_none() && !unsigned && complex.is_none() && !no_fill();
     drop(h5);
-    let data = match (var.dtype(), unsigned) {
-        _ if complex.is_some() => {
-            let part = complex.unwrap_or(crate::raster::DataType::F32);
-            let raw = f.read_variable_native_bytes(&name).map_err(|e| err(path, e))?;
-            complex_bands(&raw, part, cols * rows, bands, interleaved)?
-        }
-        (NcType::Byte, false) => typed!(i8, I8),
-        (NcType::Byte, true) => reinterpret!(i8, u8, U8),
-        (NcType::UByte, _) | (NcType::Char, _) => typed!(u8, U8),
-        (NcType::Short, false) => typed!(i16, I16),
-        (NcType::Short, true) => reinterpret!(i16, u16, U16),
-        (NcType::UShort, _) => typed!(u16, U16),
-        (NcType::Int, false) => typed!(i32, I32),
-        (NcType::Int, true) => reinterpret!(i32, u32, U32),
-        (NcType::UInt, _) => typed!(u32, U32),
-        (NcType::Int64, _) => typed!(i64, I64),
-        (NcType::UInt64, _) => typed!(u64, U64),
-        (NcType::Float, _) => typed!(f32, F32),
-        (NcType::Double, _) => typed!(f64, F64),
-        (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", path.display()))),
+    let data_type = match complex {
+        Some(part) => part,
+        None => pixel_type(var.dtype(), unsigned)
+            .ok_or_else(|| Error::Unsupported(format!("{}: NetCDF type {:?} is not supported", path.display(), var.dtype())))?,
     };
 
     // Coordinates: the variables named after the dimensions of the rows and columns.
@@ -745,7 +774,7 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
         nodata = None;
     }
     // Values outside the variable's valid range are nodata, as GDAL reads them.
-    let mut data = data;
+    let mut valid = None;
     if let (Some(nd), None) = (nodata, complex) {
         let range = match attr(var, "valid_range").and_then(|v| v.as_f64_vec()) {
             Some(r) if r.len() == 2 => Some((r[0], r[1])),
@@ -759,16 +788,13 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
             let (lo, hi) = if unsigned { (as_unsigned(lo, var.dtype()), as_unsigned(hi, var.dtype())) } else { (lo, hi) };
             // GDAL ignores an inverted range.
             if lo <= hi {
-                mask_outside(&mut data, lo, hi, nd);
+                valid = Some((lo, hi, nd));
             }
         }
     }
     let has_gt = gt.is_some();
     let mut raster =
-        common::make_raster(cols, rows, raster_bands, data, gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default(), nodata)?;
-    if south_up {
-        flip(&mut raster);
-    }
+        common::raster_header(cols, rows, raster_bands, data_type, gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default(), nodata)?;
     for a in f.global_attributes().map_err(|e| err(path, e))? {
         raster.metadata.push((format!("NC_GLOBAL#{}", a.name), attr_text(a)));
     }
@@ -800,7 +826,211 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
         line_step: 1.0,
         pixel_center: true,
     });
-    Ok(out)
+    let leading = if interleaved || nd < 2 { Vec::new() } else { dims[..nd - 2].iter().map(|d| d.size as usize).collect() };
+    let plan = Plan {
+        name,
+        dtype: var.dtype().clone(),
+        unsigned,
+        interleaved,
+        complex,
+        dimensions: nd,
+        cols,
+        rows,
+        bands,
+        leading,
+        south_up,
+        valid,
+    };
+    Ok((out, plan))
+}
+
+/// The type of the pixels of a numeric variable.
+fn pixel_type(t: &NcType, unsigned: bool) -> Option<crate::raster::DataType> {
+    use crate::raster::DataType as D;
+    Some(match (t, unsigned) {
+        (NcType::Byte, false) => D::I8,
+        (NcType::Byte, true) | (NcType::UByte, _) | (NcType::Char, _) => D::U8,
+        (NcType::Short, false) => D::I16,
+        (NcType::Short, true) | (NcType::UShort, _) => D::U16,
+        (NcType::Int, false) => D::I32,
+        (NcType::Int, true) | (NcType::UInt, _) => D::U32,
+        (NcType::Int64, _) => D::I64,
+        (NcType::UInt64, _) => D::U64,
+        (NcType::Float, _) => D::F32,
+        (NcType::Double, _) => D::F64,
+        _ => return None,
+    })
+}
+
+impl Plan {
+    /// Whether windows are read from the variable's chunks or rows: not pixel-interleaved or
+    /// complex variables, nor those of fewer than two dimensions.
+    fn by_window(&self) -> bool {
+        !self.interleaved && self.complex.is_none() && self.dimensions >= 2
+    }
+
+    /// The samples of the variable (`None`) or of a window of some bands (numbered from 1), band
+    /// after band, row 0 at the top.
+    fn read(&self, f: &NcFile, path: &Path, window: Option<(crate::Window, &[usize])>) -> Result<RasterData> {
+        let (mut data, width, height) = match window {
+            None => (self.read_whole(f, path)?, self.cols, self.rows),
+            Some((w, bands)) => (self.read_window(f, path, w, bands)?, w.width, w.height),
+        };
+        if let Some((lo, hi, nodata)) = self.valid {
+            mask_outside(&mut data, lo, hi, nodata);
+        }
+        if self.south_up {
+            flip_rows(&mut data, width, height);
+        }
+        Ok(data)
+    }
+
+    fn read_whole(&self, f: &NcFile, path: &Path) -> Result<RasterData> {
+        let name = &self.name;
+        // The values band by band: pixel-interleaved ones are read through their bands axis first.
+        macro_rules! values {
+            ($t:ty) => {{
+                let a = f.read_variable::<$t>(name).map_err(|e| err(path, e))?;
+                if self.interleaved { a.permuted_axes(vec![2, 0, 1]) } else { a }
+            }};
+        }
+        macro_rules! typed {
+            ($t:ty, $variant:ident) => {
+                RasterData::$variant(values!($t).iter().copied().collect())
+            };
+        }
+        // Signed types flagged `_Unsigned` keep their bits.
+        macro_rules! reinterpret {
+            ($t:ty, $u:ty, $variant:ident) => {
+                RasterData::$variant(values!($t).iter().map(|v| *v as $u).collect())
+            };
+        }
+        Ok(match (&self.dtype, self.unsigned) {
+            _ if self.complex.is_some() => {
+                let part = self.complex.unwrap_or(crate::raster::DataType::F32);
+                let raw = f.read_variable_native_bytes(name).map_err(|e| err(path, e))?;
+                complex_bands(&raw, part, self.cols * self.rows, self.bands, self.interleaved)?
+            }
+            (NcType::Byte, false) => typed!(i8, I8),
+            (NcType::Byte, true) => reinterpret!(i8, u8, U8),
+            (NcType::UByte, _) | (NcType::Char, _) => typed!(u8, U8),
+            (NcType::Short, false) => typed!(i16, I16),
+            (NcType::Short, true) => reinterpret!(i16, u16, U16),
+            (NcType::UShort, _) => typed!(u16, U16),
+            (NcType::Int, false) => typed!(i32, I32),
+            (NcType::Int, true) => reinterpret!(i32, u32, U32),
+            (NcType::UInt, _) => typed!(u32, U32),
+            (NcType::Int64, _) => typed!(i64, I64),
+            (NcType::UInt64, _) => typed!(u64, U64),
+            (NcType::Float, _) => typed!(f32, F32),
+            (NcType::Double, _) => typed!(f64, F64),
+            (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", path.display()))),
+        })
+    }
+}
+
+impl Plan {
+    /// A window of some bands (numbered from 1), band after band, in the file's row order
+    /// within the window: each run of bands that follow one another in a variable of one leading
+    /// dimension is one slice, so that a chunk holding several of them is decoded once.
+    fn read_window(&self, f: &NcFile, path: &Path, w: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        macro_rules! slices {
+            ($t:ty) => {
+                self.slices::<$t>(f, path, w, bands)?
+            };
+        }
+        // Signed types flagged `_Unsigned` keep their bits.
+        macro_rules! reinterpret {
+            ($t:ty, $u:ty, $variant:ident) => {
+                RasterData::$variant(slices!($t).into_iter().map(|v| v as $u).collect())
+            };
+        }
+        Ok(match (&self.dtype, self.unsigned) {
+            (NcType::Byte, false) => RasterData::I8(slices!(i8)),
+            (NcType::Byte, true) => reinterpret!(i8, u8, U8),
+            (NcType::UByte, _) | (NcType::Char, _) => RasterData::U8(slices!(u8)),
+            (NcType::Short, false) => RasterData::I16(slices!(i16)),
+            (NcType::Short, true) => reinterpret!(i16, u16, U16),
+            (NcType::UShort, _) => RasterData::U16(slices!(u16)),
+            (NcType::Int, false) => RasterData::I32(slices!(i32)),
+            (NcType::Int, true) => reinterpret!(i32, u32, U32),
+            (NcType::UInt, _) => RasterData::U32(slices!(u32)),
+            (NcType::Int64, _) => RasterData::I64(slices!(i64)),
+            (NcType::UInt64, _) => RasterData::U64(slices!(u64)),
+            (NcType::Float, _) => RasterData::F32(slices!(f32)),
+            (NcType::Double, _) => RasterData::F64(slices!(f64)),
+            (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", path.display()))),
+        })
+    }
+
+    fn slices<T: netcdf_reader::NcReadable + Copy>(&self, f: &NcFile, path: &Path, w: crate::Window, bands: &[usize]) -> Result<Vec<T>> {
+        use netcdf_reader::{NcSliceInfo, NcSliceInfoElem::Slice};
+        let first_row = if self.south_up { self.rows - w.y - w.height } else { w.y };
+        let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
+        let mut out = Vec::with_capacity(w.width * w.height * bands.len());
+        let mut i = 0;
+        while i < bands.len() {
+            let mut j = i + 1;
+            if self.leading.len() == 1 {
+                while j < bands.len() && bands[j] == bands[j - 1] + 1 {
+                    j += 1;
+                }
+            }
+            // The indices of band `bands[i]` along the leading dimensions.
+            let mut rest = bands[i] - 1;
+            let mut at = vec![0; self.leading.len()];
+            for (k, size) in self.leading.iter().enumerate().rev() {
+                at[k] = rest % size;
+                rest /= size;
+            }
+            let mut selections: Vec<_> = at.iter().enumerate().map(|(k, &a)| range(a, if k == 0 { j - i } else { 1 })).collect();
+            selections.push(range(first_row, w.height));
+            selections.push(range(w.x, w.width));
+            let a = f.read_variable_slice::<T>(&self.name, &NcSliceInfo { selections }).map_err(|e| err(path, e))?;
+            // The first slice's values are taken as they are, not copied.
+            if out.is_empty() && a.is_standard_layout() {
+                out = a.into_raw_vec_and_offset().0;
+            } else {
+                out.extend(a.iter().copied());
+            }
+            i = j;
+        }
+        Ok(out)
+    }
+}
+
+/// The reader of the windows of a variable of a local file.
+pub(crate) struct NcWindow {
+    file: NcFile,
+    path: std::path::PathBuf,
+    plan: Plan,
+    inputs: Vec<String>,
+    /// What the file is read from, for a copy of a remote one.
+    _keep: Box<dyn Send + Sync>,
+}
+
+impl crate::cog::WindowSource for NcWindow {
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
+    }
+
+    fn overviews(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(self.inputs.clone())
+    }
+
+    fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        if level != 0 {
+            return Err(Error::InvalidArgument("netCDF variables have no overviews".into()));
+        }
+        window.check(self.plan.cols, self.plan.rows)?;
+        let whole = window == crate::Window::full(self.plan.cols, self.plan.rows) && bands.iter().copied().eq(1..=self.plan.bands);
+        let selection = if whole { None } else { Some((window, bands)) };
+        self.plan.read(&self.file, &self.path, selection)
+    }
 }
 
 /// Whether a variable is laid out as EMIT's radiance and reflectance, `(downtrack, crosstrack,
@@ -1002,9 +1232,8 @@ fn unwrap_longitudes(x: &mut [f64]) {
     }
 }
 
-/// Reverses the row order of every band.
-fn flip(r: &mut crate::raster::Raster) {
-    let (cols, rows) = (r.cols, r.rows);
+/// Reverses the row order of every band of band-major samples `cols` wide and `rows` high.
+fn flip_rows(data: &mut RasterData, cols: usize, rows: usize) {
     macro_rules! go {
         ($v:expr) => {
             if cols > 0 && rows > 0 {
@@ -1017,7 +1246,7 @@ fn flip(r: &mut crate::raster::Raster) {
             }
         };
     }
-    match &mut r.data {
+    match data {
         RasterData::U8(v) => go!(v),
         RasterData::I8(v) => go!(v),
         RasterData::U16(v) => go!(v),

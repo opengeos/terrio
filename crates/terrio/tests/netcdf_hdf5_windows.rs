@@ -1,0 +1,256 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! A netCDF variable or an HDF5 dataset opened to be read by window decodes the chunks (or the
+//! rows of a contiguous variable) a window covers, not the whole variable, and gives the values,
+//! nodata, type, georeferencing and metadata that reading it whole gives.
+
+use std::path::{Path, PathBuf};
+use terrio::formats::RasterDriver;
+use terrio::raster::RasterData;
+use terrio::{DataType, LazyRaster, RasterConfig, RasterDataset, RasterWriteOptions, Window, WindowOptions};
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The tests share the allocator's measure.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+const COLS: usize = 37;
+const ROWS: usize = 29;
+const BANDS: usize = 3;
+
+fn dataset(data_type: DataType, bands: usize) -> RasterDataset {
+    let cfg = RasterConfig {
+        cols: COLS,
+        rows: ROWS,
+        bands,
+        x_min: 500_000.0,
+        y_min: 4_000_000.0,
+        cell_size: 30.0,
+        nodata: 7.0,
+        data_type,
+        crs: terrio::crs::SpatialRef::from_epsg(32631).unwrap().to_crs_info(),
+        ..Default::default()
+    };
+    let values = (0..COLS * ROWS * bands).map(|i| ((i * 31 + i / COLS) % 120) as f64).collect();
+    RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::from_f64_vec(data_type, values)).unwrap(), true)
+}
+
+fn write(dir: &Path, name: &str, ds: &RasterDataset, options: &[(&str, &str)], compression: Option<&str>) -> String {
+    let path = dir.join(name).to_str().unwrap().to_string();
+    let options = RasterWriteOptions {
+        driver: Some(RasterDriver::NetCDF),
+        compression: compression.map(Into::into),
+        creation_options: options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        ..Default::default()
+    };
+    terrio::write_raster_dataset(ds, &path, &options).unwrap();
+    path
+}
+
+/// The files written by terrio: classic, 64-bit offset, netCDF-4, netCDF-4 deflated (chunked), as
+/// netCDF files and, for the netCDF-4 ones, as HDF5 files.
+fn files(dir: &Path, data_type: DataType, bands: usize) -> Vec<String> {
+    let ds = dataset(data_type, bands);
+    let mut out = vec![
+        write(dir, &format!("classic-{data_type:?}-{bands}.nc"), &ds, &[], None),
+        write(dir, &format!("offset-{data_type:?}-{bands}.nc"), &ds, &[("FORMAT", "NC2")], None),
+        write(dir, &format!("nc4-{data_type:?}-{bands}.nc"), &ds, &[("FORMAT", "NC4")], None),
+        write(dir, &format!("deflate-{data_type:?}-{bands}.nc"), &ds, &[("FORMAT", "NC4C")], Some("DEFLATE")),
+    ];
+    for name in ["nc4", "deflate"] {
+        let source = PathBuf::from(&out[if name == "nc4" { 2 } else { 3 }]);
+        let h5 = dir.join(format!("{name}-{data_type:?}-{bands}.h5"));
+        std::fs::copy(source, &h5).unwrap();
+        out.push(h5.to_str().unwrap().to_string());
+    }
+    out
+}
+
+/// The fixtures of the repository that are rasters.
+fn repository_files() -> Vec<String> {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut out = Vec::new();
+    for dir in ["netcdf_bands", "netcdf_filters", "float_reads", "hecras", ""] {
+        let Ok(entries) = std::fs::read_dir(data.join(dir)) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if matches!(p.extension().and_then(|e| e.to_str()), Some("nc" | "h5")) {
+                out.push(p.to_str().unwrap().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Everything about a dataset but its pixels. The nodata value of each band is the one `band_nodata`
+/// reports, and default band properties are left out, as a window source gives them for every band
+/// where the whole read gives none.
+fn description(ds: &RasterDataset) -> String {
+    let mut d = ds.clone();
+    d.raster.data = RasterData::new_filled(d.raster.data_type, 0, 0.0);
+    d.band_nodata = (1..=d.raster.bands).map(|b| ds.band_nodata(b)).collect();
+    d.band_metadata.clear();
+    format!("{d:?}")
+}
+
+/// The values of a window of some bands of the whole dataset, band after band.
+fn cut(ds: &RasterDataset, w: Window, bands: &[usize]) -> Vec<f64> {
+    let all = ds.raster.data.to_f64_vec();
+    let (cols, rows) = (ds.raster.cols, ds.raster.rows);
+    let mut out = Vec::new();
+    for &b in bands {
+        for y in w.y..w.y + w.height {
+            out.extend_from_slice(&all[(b - 1) * cols * rows + y * cols + w.x..][..w.width]);
+        }
+    }
+    out
+}
+
+fn same(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// Every name a file is opened by: the file's, and each of its subdatasets.
+fn names(path: &str) -> Vec<String> {
+    let mut out = vec![path.to_string()];
+    if let Ok(ds) = terrio::open_raster(path) {
+        for (k, v) in &ds.raster.metadata {
+            if k.starts_with("SUBDATASET_") && k.ends_with("_NAME") {
+                out.push(v.clone());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_variable_opened_by_window_reads_as_it_reads_whole() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = repository_files();
+    for (t, b) in [(DataType::F32, BANDS), (DataType::I16, 1), (DataType::U8, BANDS), (DataType::F64, 2)] {
+        paths.extend(files(dir.path(), t, b));
+    }
+    let mut by_window = 0;
+    for name in paths.iter().flat_map(|p| names(p)) {
+        let Ok(eager) = terrio::open_raster(&name) else { continue };
+        if eager.raster.cols * eager.raster.rows == 0 {
+            continue;
+        }
+        let mut lazy = LazyRaster::open(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let whole = lazy.read().unwrap_or_else(|e| panic!("{name}: {e}"));
+        // A variable read whole at open (complex, pixel-interleaved) is a raster in memory, whose
+        // windows carry no dataset metadata, as before.
+        if lazy.is_lazy() {
+            assert_eq!(description(&whole), description(&eager), "{name}");
+        }
+        assert_eq!(whole.raster.data.data_type(), eager.raster.data.data_type(), "{name}");
+        assert!(same(&whole.raster.data.to_f64_vec(), &eager.raster.data.to_f64_vec()), "{name}: the whole variable");
+        by_window += usize::from(lazy.is_lazy());
+        let (cols, rows, bands) = (eager.raster.cols, eager.raster.rows, eager.raster.bands);
+        let mut windows = vec![
+            Window { x: 0, y: 0, width: cols, height: rows },
+            Window { x: cols - 1, y: rows - 1, width: 1, height: 1 },
+            Window { x: 0, y: rows - 1, width: cols, height: 1 },
+        ];
+        if cols > 3 && rows > 3 {
+            windows.push(Window { x: 1, y: 1, width: cols - 2, height: rows - 2 });
+            windows.push(Window { x: cols - 3, y: 2, width: 3, height: rows - 3 });
+        }
+        let mut band_lists = vec![(1..=bands).collect::<Vec<_>>(), vec![bands], vec![bands, 1], vec![1, 1]];
+        if bands > 2 {
+            band_lists.push(vec![2, 3]);
+        }
+        for w in windows {
+            for list in &band_lists {
+                let read = lazy.read_window(w, &WindowOptions { bands: list.clone(), overview: None }).unwrap();
+                assert!(same(&read.raster.data.to_f64_vec(), &cut(&eager, w, list)), "{name}: window {w:?} of bands {list:?}");
+                assert_eq!(read.raster.data.data_type(), eager.raster.data.data_type(), "{name}");
+            }
+        }
+    }
+    assert!(by_window >= 10, "{by_window} of the variables were opened to be read by window");
+}
+
+/// The largest allocation made while `f` runs, on any thread.
+fn largest_allocation_during(f: impl FnOnce()) -> usize {
+    LARGEST.store(0, Ordering::SeqCst);
+    f();
+    LARGEST.load(Ordering::SeqCst)
+}
+
+static LARGEST: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+// SAFETY: every call is forwarded to the system allocator unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        LARGEST.fetch_max(new_size, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// A window is read from the chunks or rows it covers alone: opening a 4 MB variable and reading a
+/// few rows of it asks for no allocation of the variable's size.
+#[test]
+fn a_window_reads_only_what_it_covers() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let size = 1024;
+    let cfg = RasterConfig {
+        cols: size,
+        rows: size,
+        bands: 1,
+        x_min: 0.0,
+        y_min: 0.0,
+        cell_size: 1.0,
+        nodata: -9999.0,
+        data_type: DataType::F32,
+        crs: terrio::crs::SpatialRef::from_epsg(32631).unwrap().to_crs_info(),
+        ..Default::default()
+    };
+    let values = (0..size * size).map(|i| (i % 1000) as f64).collect();
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::F32, values)).unwrap(), false);
+    let mut paths = vec![
+        write(dir.path(), "classic.nc", &ds, &[], None),
+        write(dir.path(), "nc4.nc", &ds, &[("FORMAT", "NC4")], None),
+        write(dir.path(), "deflate.nc", &ds, &[("FORMAT", "NC4C")], Some("DEFLATE")),
+    ];
+    for (from, to) in [(1, "nc4.h5"), (2, "deflate.h5")] {
+        let h5 = dir.path().join(to);
+        std::fs::copy(&paths[from], &h5).unwrap();
+        paths.push(h5.to_str().unwrap().to_string());
+    }
+    let whole_bytes = size * size * 4;
+    for path in &paths {
+        let window = Window { x: 100, y: 500, width: 200, height: 4 };
+        let eager = terrio::open_raster(path).unwrap();
+        let mut values = Vec::new();
+        let largest = largest_allocation_during(|| {
+            let mut lazy = LazyRaster::open(path).unwrap();
+            values = lazy.read_window(window, &WindowOptions::default()).unwrap().raster.data.to_f64_vec();
+        });
+        assert!(largest < whole_bytes / 2, "{path}: a window of 800 samples asked for {largest} bytes at once");
+        assert!(same(&values, &cut(&eager, window, &[1])), "{path}");
+        // Reading the whole variable allocates it: the measure sees what it is meant to.
+        let largest = largest_allocation_during(|| {
+            terrio::open_raster(path).unwrap();
+        });
+        assert!(largest >= whole_bytes, "{path}: the whole variable asked for {largest} bytes at once");
+    }
+}
