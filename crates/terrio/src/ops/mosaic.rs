@@ -348,8 +348,10 @@ fn reprojected(sources: &[MosaicSource], o: &MosaicOptions) -> bool {
 /// reprojected, the sources are read by windows and a GeoTIFF output written a strip of rows at a
 /// time, neither the sources nor the output held whole: sources copied pixel for pixel (same
 /// resolution, whole-pixel offsets) by the rows each strip covers, and resampled ones by the
-/// source rows each strip uses, each pixel computed as the whole mosaic computes it. Otherwise
-/// (and when `path` is one of the sources) the sources are read whole.
+/// source rows each strip uses, each pixel computed as the whole mosaic computes it. Strips are
+/// sized by the output, so a source reduced by a factor `r` is read about `r * r` times as many
+/// values per strip as the strip holds. Otherwise (and when `path` is one of the sources) the
+/// sources are read whole.
 ///
 /// ```no_run
 /// use terrio::ops::mosaic::{MosaicOptions, mosaic_to_path};
