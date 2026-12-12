@@ -183,7 +183,7 @@ def make_sources(tmp):
         ("int16_ftus", gdal.GDT_Int16, 1, None, "EPSG:2263", (19, 13)),
         ("float32_nan", gdal.GDT_Float32, 2, float("nan"), "EPSG:4326", (45, 35)),
         ("float64_custom", gdal.GDT_Float64, 1, -3.4e38, CUSTOM_WKT, (40, 30)),
-        ("float64_custom_wkt2", gdal.GDT_Float64, 1, -9999.0, CUSTOM_WKT2, (36, 28)),
+        ("float64_custom_laea", gdal.GDT_Float64, 1, -9999.0, CUSTOM_WKT2, (36, 28)),
         ("float32_big", gdal.GDT_Float32, 1, -9999.0, "EPSG:32610", (1100, 700)),
         ("byte_palette", gdal.GDT_Byte, 1, None, "EPSG:4326", (48, 36)),
         ("byte_masked", gdal.GDT_Byte, 3, None, "EPSG:32611", (48, 36)),
@@ -200,7 +200,7 @@ def make_sources(tmp):
         ds = gdal.GetDriverByName("GTiff").Create(path, w, h, bands, dt)
         srs = osr.SpatialReference()
         srs.SetFromUserInput(crs)
-        ds.SetProjection(srs.ExportToWkt())
+        ds.SetSpatialRef(srs)
         if name == "f32_nonsquare":
             ds.SetGeoTransform([500000.0, 30.0, 0.0, 4100000.0, 0.0, -15.0])
         elif name == "f32_rotated":

@@ -29,23 +29,38 @@ fn num(v: f64) -> String {
     format!("{v}")
 }
 
-/// The CRS as GDAL-style WKT for raster writers (ENVI, SAGA, ERS, Zarr, netCDF).
+/// The CRS as GDAL-style WKT for raster writers (ENVI, SAGA, ERS, Zarr, netCDF, and `.prj`
+/// sidecars).
 ///
 /// For EPSG-identified CRSs, emits GDAL-style OGC WKT1 from terrio's EPSG table. For non-EPSG
-/// CRSs with a stored WKT (WKT1 or WKT2), returns that WKT verbatim via [`SpatialRef::to_file_wkt`]
-/// so custom datum, ellipsoid, and projection names are preserved rather than replaced by a
-/// synthetic `"Custom"` datum. Returns `None` when nothing is known.
+/// CRSs with a stored WKT, returns WKT1 verbatim (preserving custom datum, ellipsoid, and
+/// projection names rather than rebuilding a synthetic `"Custom"` datum through `wbprojection`),
+/// and converts WKT2 inputs to WKT1 via [`SpatialRef::to_wkt1_strict`] when representable
+/// (passing WKT2 through only when WKT1 cannot describe the CRS). Returns `None` when nothing
+/// is known.
 pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
     // EPSG codes: the WKT GDAL writes, from terrio's EPSG table.
     if let Some(w) = crs.epsg.and_then(crate::crs::epsg_wkt) {
         return Some(w.to_string());
     }
-    // A CRS without an EPSG code: preserve its WKT (datum, ellipsoid and projection names)
-    // rather than rebuilding a lossy "Custom" datum through wbprojection.
+    // A CRS without an EPSG code: preserve custom datum, ellipsoid and projection names rather
+    // than rebuilding a lossy "Custom" datum through wbprojection. Convert WKT2 to WKT1 when
+    // representable so `.prj` sidecars receive WKT1.
     if crs.epsg.is_none()
         && let Some(w) = crs.to_file_wkt()
     {
-        return Some(w);
+        let t = w.trim_start();
+        let is_wkt1 = t.starts_with("PROJCS")
+            || t.starts_with("GEOGCS")
+            || t.starts_with("COMPD_CS")
+            || t.starts_with("LOCAL_CS")
+            || t.starts_with("VERT_CS")
+            || t.starts_with("GEOCCS")
+            || t.starts_with("FITTED_CS");
+        if is_wkt1 {
+            return Some(w);
+        }
+        return crs.to_wkt1_strict().or(Some(w));
     }
     let built = match crs.epsg {
         Some(code) => wbprojection::Crs::from_epsg(code).ok().and_then(|c| build(&c, Some(code))),
@@ -276,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_wkt2_passes_through_without_custom_datum_substitution() {
+    fn custom_wkt2_converts_to_wkt1_preserving_datum_and_ellipsoid_names() {
         let wkt2 = concat!(
             r#"PROJCRS["Custom LAEA GRS80","#,
             r#"BASEGEOGCRS["unknown",DATUM["Unknown based on GRS 1980 ellipsoid","#,
@@ -289,8 +304,17 @@ mod tests {
         );
         let crs = SpatialRef::from_wkt(wkt2);
         let out = gdal_wkt(&crs).unwrap();
-        assert_eq!(out, wkt2);
-        assert!(out.starts_with("PROJCRS["), "{out}");
+        assert!(out.starts_with("PROJCS["), "expected WKT1 PROJCS for .prj compatibility, got: {out}");
         assert!(out.contains("GRS 1980"), "{out}");
+        assert!(!out.contains(r#"DATUM["Custom""#), "{out}");
+
+        // `.prj` writer receives the same WKT1 output.
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("sample.asc");
+        let info = crate::raster::CrsInfo { epsg: None, wkt: Some(wkt2.into()), proj4: None };
+        crate::drivers::common::write_prj(&data_path, &info).unwrap();
+        let prj = std::fs::read_to_string(data_path.with_extension("prj")).unwrap();
+        assert!(prj.starts_with("PROJCS["), "expected WKT1 in .prj, got: {prj}");
+        assert!(prj.contains("GRS 1980"), "{prj}");
     }
 }

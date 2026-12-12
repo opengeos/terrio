@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
 """Unit tests for scripts/gdal_oracle.py against real in-memory GDAL/OGR datasets."""
 
 from __future__ import annotations

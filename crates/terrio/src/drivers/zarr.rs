@@ -3367,6 +3367,7 @@ fn proj_attrs(s: &crate::crs::SpatialRef, attrs: &mut Value) {
         attrs["proj:code"] = json!(code);
     } else if let Some(pj) = super::wkt::gdal_wkt(s)
         .and_then(|w| crate::drivers::vector::projjson::from_wkt1(&w, None))
+        .or_else(|| s.to_gdal_projjson(false).ok())
         .or_else(|| s.to_projjson().ok().and_then(|j| serde_json::from_str(&j).ok()))
     {
         attrs["proj:projjson"] = pj;

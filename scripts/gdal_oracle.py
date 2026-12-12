@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
 """Shared full-property GDAL/OGR comparison oracle for conformance scripts.
 
 Provides reusable raster and vector equality checks used by
