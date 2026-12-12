@@ -1,0 +1,182 @@
+"""Tests for the ratcheted conformance baseline and PR suite selector."""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import conformance
+import select_conformance_suites as selector
+
+
+class ConformanceBaselineTests(unittest.TestCase):
+    def sample_baseline(self):
+        return {
+            "schema_version": 1,
+            "description": "test baseline",
+            "allowed_skips": {"hecras": "separate job"},
+            "allowed_diffs": {"ops": {"known case": "documented #703"}},
+        }
+
+    def test_repo_baseline_file_is_valid_and_references_known_suites(self):
+        baseline_path = Path(__file__).resolve().parents[1] / "conformance-baseline.json"
+        baseline = conformance.load_baseline(baseline_path)
+        self.assertEqual(baseline["schema_version"], 1)
+        for suite_key in baseline["allowed_skips"]:
+            self.assertIn(suite_key, conformance.SUITES)
+        for suite_key in baseline["allowed_diffs"]:
+            self.assertIn(suite_key, conformance.SUITES)
+
+    def test_clean_run_with_allowed_diff_and_skip_passes(self):
+        suites = [
+            conformance.Suite("hecras", "HEC-RAS", "h5py", "", skipped="no corpus"),
+            conformance.Suite(
+                "ops",
+                "Ops",
+                "GDAL",
+                "",
+                cases=[
+                    conformance.Case("warp", "ok case", conformance.IDENTICAL),
+                    conformance.Case("warp", "known case", conformance.DIFFERS, "known"),
+                ],
+            ),
+        ]
+        result = conformance.evaluate_baseline(suites, self.sample_baseline())
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["unexpected_skips"], [])
+        self.assertEqual(result["unexpected_diffs"], [])
+        self.assertEqual(result["resolved_skips"], [])
+        self.assertEqual(result["resolved_diffs"], [])
+
+    def test_new_diff_and_unexpected_skip_and_error_fail(self):
+        suites = [
+            conformance.Suite("deflate", "Deflate", "GDAL", "", error="No module named affine"),
+            conformance.Suite("blend", "Blend", "GDAL", "", skipped="needs GDAL 3.13"),
+            conformance.Suite(
+                "ops",
+                "Ops",
+                "GDAL",
+                "",
+                cases=[
+                    conformance.Case("warp", "known case", conformance.DIFFERS, "known"),
+                    conformance.Case("warp", "new regression", conformance.DIFFERS, "42 pixels differ"),
+                ],
+            ),
+        ]
+        result = conformance.evaluate_baseline(suites, self.sample_baseline())
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertEqual(result["unexpected_skips"], [("blend", "needs GDAL 3.13")])
+        self.assertEqual(
+            result["unexpected_diffs"],
+            [("ops", "warp", "new regression", "42 pixels differ")],
+        )
+        md = conformance.baseline_markdown(result)
+        self.assertIn("Baseline check failed", md)
+        self.assertIn("new regression", md)
+        self.assertIn("`blend`", md)
+
+    def test_resolved_entries_are_reported_as_improvements(self):
+        suites = [
+            conformance.Suite(
+                "ops",
+                "Ops",
+                "GDAL",
+                "",
+                cases=[conformance.Case("warp", "known case", conformance.IDENTICAL)],
+            ),
+            conformance.Suite(
+                "hecras",
+                "HEC-RAS",
+                "h5py",
+                "",
+                cases=[conformance.Case("hecras", "mesh", conformance.IDENTICAL)],
+            ),
+        ]
+        result = conformance.evaluate_baseline(suites, self.sample_baseline())
+        self.assertEqual(result["unexpected_diffs"], [])
+        self.assertEqual(result["resolved_skips"], ["hecras"])
+        self.assertEqual(result["resolved_diffs"], [("ops", "known case")])
+        md = conformance.baseline_markdown(result)
+        self.assertIn("Baseline check passed", md)
+        self.assertIn("Difference resolved: `ops` / `known case`", md)
+
+    def test_subset_run_ignores_unexecuted_baseline_suites(self):
+        suites = [
+            conformance.Suite(
+                "windows",
+                "Windows",
+                "GDAL",
+                "",
+                cases=[conformance.Case("GTiff", "win1", conformance.IDENTICAL)],
+            )
+        ]
+        result = conformance.evaluate_baseline(suites, self.sample_baseline())
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["unexpected_skips"], [])
+        self.assertEqual(result["unexpected_diffs"], [])
+        self.assertEqual(result["resolved_skips"], [])
+        self.assertEqual(result["resolved_diffs"], [])
+
+    def test_write_baseline_preserves_unexecuted_suites_and_reasons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "baseline.json"
+            suites = [
+                conformance.Suite(
+                    "ops",
+                    "Ops",
+                    "GDAL",
+                    "",
+                    cases=[
+                        conformance.Case("warp", "known case", conformance.DIFFERS, "new detail"),
+                        conformance.Case("warp", "added case", conformance.DIFFERS, "added detail"),
+                    ],
+                )
+            ]
+            conformance.write_baseline(suites, path, existing=self.sample_baseline())
+            loaded = conformance.load_baseline(path)
+            self.assertEqual(loaded["allowed_skips"], {"hecras": "separate job"})
+            self.assertEqual(loaded["allowed_diffs"]["ops"]["known case"], "documented #703")
+            self.assertEqual(loaded["allowed_diffs"]["ops"]["added case"], "added detail")
+
+    def test_invalid_baseline_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text(json.dumps({"schema_version": 99}))
+            with self.assertRaises(ValueError):
+                conformance.load_baseline(bad)
+
+
+class PrSuiteSelectorTests(unittest.TestCase):
+    def test_all_configured_suites_exist(self):
+        for _, suites in selector.RULES:
+            for suite in suites:
+                self.assertIn(suite, conformance.SUITES)
+
+    def test_docs_only_selects_nothing(self):
+        self.assertEqual(selector.select_suites(["docs/testing.md", "README.md"]), [])
+
+    def test_crs_changes_select_crs_suites(self):
+        suites = selector.select_suites(["crates/terrio-crs/src/geokeys.rs"])
+        self.assertIn("crs-list", suites)
+        self.assertIn("projjson-export", suites)
+        self.assertIn("transform-bounds", suites)
+
+    def test_warp_and_driver_changes_deduplicate_suites(self):
+        suites = selector.select_suites(
+            [
+                "crates/terrio/src/ops/warp.rs",
+                "crates/terrio/src/drivers/gtiff_write.rs",
+                "python/python/terrio/rio/warp.py",
+            ]
+        )
+        self.assertEqual(len(suites), len(set(suites)))
+        self.assertIn("ops", suites)
+        self.assertIn("raster-roundtrip", suites)
+        self.assertIn("raster-masks", suites)
+        self.assertIn("tiff-block-tags", suites)
+
+
+if __name__ == "__main__":
+    unittest.main()

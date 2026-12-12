@@ -32,14 +32,22 @@ jobs:
   # The jobs the labels or the manual run ask for.
   pick:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       npm: ${{ steps.pick.outputs.npm }}
       conformance: ${{ steps.pick.outputs.conformance }}
+      pr_conformance: ${{ steps.pick.outputs.pr_conformance }}
+      pr_suites: ${{ steps.pick.outputs.pr_suites }}
       hecras: ${{ steps.pick.outputs.hecras }}
     steps:
+      - uses: actions/checkout@v7
       - id: pick
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
           CHOICE: ${{ inputs.jobs }}
           ACTION: ${{ github.event.action }}
           ADDED: ${{ github.event.label.name }}
@@ -60,6 +68,18 @@ jobs:
           for job in npm conformance hecras; do
             if want "$job"; then echo "$job=true"; else echo "$job=false"; fi >> "$GITHUB_OUTPUT"
           done
+          pr_suites=""
+          pr_conformance=false
+          if [ "$EVENT" = pull_request ] && [ "$ACTION" != labeled ] && ! want conformance; then
+            if files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
+              pr_suites=$(printf '%s\n' "$files" | python3 scripts/select_conformance_suites.py)
+              if [ -n "$pr_suites" ]; then
+                pr_conformance=true
+              fi
+            fi
+          fi
+          echo "pr_conformance=$pr_conformance" >> "$GITHUB_OUTPUT"
+          echo "pr_suites=$pr_suites" >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
 
   # The npm package as the release builds it: both modules, optimized for size.
@@ -154,59 +174,123 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Reclaim runner disk
+        run: |
+          echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          echo "::notice title=Free disk after reclaiming::$(df -h --output=size,used,avail . | tail -1)"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: mamba-org/setup-micromamba@v3
         with:
-          environment-name: gdal
-          # As in ci.yml's real-data job: the two share the cached environment.
-          create-args: gdal=3.12.2 libgdal-core=3.12.2 proj=9.8.1 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest maturin pyproj pdal laspy lazrs-python pyarrow geopandas shapely
+          environment-name: gdal-3.13
+          # GDAL 3.13.3 on PROJ 9.9.0 matches terrio-crs's EPSG tables and enables GDAL 3.13 suites.
+          create-args: gdal=3.13.3 libgdal-core=3.13.3 proj=9.9.0 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest maturin pyproj pdal laspy lazrs-python pyarrow geopandas shapely
           cache-environment: true
-      # Restores ci.yml's real-data job's data; only that job saves it.
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache@v6
         with:
           path: terrio-data
-          key: terrio-data-gdal3.12.2-proj9.8.1-points-gdal3.13.3-proj9.9.0-${{ hashFiles('scripts/fetch_test_data.sh', 'scripts/gen_epsg_points.py', 'scripts/proj_grids.txt') }}
+          key: terrio-data-gdal3.13.3-proj9.9.0-${{ hashFiles('scripts/fetch_test_data.sh', 'scripts/gen_epsg_points.py', 'scripts/proj_grids.txt') }}
+          restore-keys: |
+            terrio-data-gdal3.13.3-proj9.9.0-
+            terrio-data-gdal3.12.2-proj9.8.1-points-gdal3.13.3-proj9.9.0-
       - name: Fetch test data
         shell: micromamba-shell {0}
-        env:
-          # The EPSG reference points come from ci.yml's real-data job, which saves the cache this
-          # job restores; on a cache miss they are not computed here (the crs and crs-grids
-          # conformance suites then skip).
-          TERRIO_EPSG_POINTS_PYTHON: "false"
         run: scripts/fetch_test_data.sh terrio-data
       - name: Build
         run: |
           cargo build --release
-          cargo build --release -p terrio --example xlsx_workbook
+          cargo build --release -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output
       - name: Build and install the Python bindings
         shell: micromamba-shell {0}
         run: |
           maturin build --release -m python/Cargo.toml -o python/dist
           python -m pip install --no-deps python/dist/*.whl
-      - name: Install multidimensional and workbook reference packages
+      - name: Install reference packages
         shell: micromamba-shell {0}
-        run: python -m pip install xarray h5netcdf h5py zarr openpyxl
+        run: python -m pip install affine rasterio xarray h5netcdf h5py zarr openpyxl jsonschema referencing lxml netCDF4 exactextract pillow scipy
       - name: Compare point clouds with laspy and PDAL
         shell: micromamba-shell {0}
         # Kept for the conformance report below, which reads it instead of comparing again. Pull
         # requests compare the filters on autzen_trim.las only; pushes to main on the Madison
         # lidar (4 million points) too, which takes about 20 minutes more.
         run: |
-          set -o pipefail
+          set -euo pipefail
           python -u scripts/compare_pointclouds.py terrio-data ${{ github.event_name == 'pull_request' && '--quick' || '' }} | tee pointclouds.log
-      - name: Conformance suite (every comparison with GDAL, laspy and PDAL)
-        # Informational: differences are listed in the report, not failures. The step fails when
-        # a suite cannot run.
+      - name: Conformance suite (ratcheted baseline vs GDAL, laspy and PDAL)
         shell: micromamba-shell {0}
         run: |
-          python -m pip install h5py
-          TERRIO_POINTCLOUDS_LOG=pointclouds.log python scripts/conformance.py terrio-data --output conformance.md --json conformance.json --jobs 4
-          cat conformance.md >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          TERRIO_POINTCLOUDS_LOG=pointclouds.log python scripts/conformance.py terrio-data --baseline scripts/conformance-baseline.json --output conformance.md --json conformance.json --jobs 4
+      - name: Publish conformance summary
+        if: always() && hashFiles('conformance.md') != ''
+        run: cat conformance.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: conformance-report
+          path: |
+            conformance.md
+            conformance.json
+
+  pr-conformance:
+    name: PR conformance subset vs GDAL
+    needs: pick
+    if: needs.pick.outputs.pr_conformance == 'true'
+    concurrency:
+      group: ci-extended-pr-conformance-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Reclaim runner disk
+        run: |
+          echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          echo "::notice title=Free disk after reclaiming::$(df -h --output=size,used,avail . | tail -1)"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: gdal-3.13
+          create-args: gdal=3.13.3 libgdal-core=3.13.3 proj=9.9.0 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest maturin pyproj pyarrow geopandas shapely
+          cache-environment: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: terrio-data
+          key: terrio-data-gdal3.13.3-proj9.9.0-${{ hashFiles('scripts/fetch_test_data.sh', 'scripts/gen_epsg_points.py', 'scripts/proj_grids.txt') }}
+          restore-keys: |
+            terrio-data-gdal3.13.3-proj9.9.0-
+            terrio-data-gdal3.12.2-proj9.8.1-points-gdal3.13.3-proj9.9.0-
+      - name: Fetch test data
+        shell: micromamba-shell {0}
+        env:
+          TERRIO_EPSG_POINTS_PYTHON: "false"
+        run: scripts/fetch_test_data.sh terrio-data
+      - name: Build
+        run: |
+          cargo build --release
+          cargo build --release -p terrio --example flatgeobuf_output
+      - name: Build and install the Python bindings
+        shell: micromamba-shell {0}
+        run: |
+          maturin build --release -m python/Cargo.toml -o python/dist
+          python -m pip install --no-deps python/dist/*.whl
+      - name: Install reference packages
+        shell: micromamba-shell {0}
+        run: python -m pip install affine rasterio xarray h5netcdf h5py zarr openpyxl jsonschema referencing lxml netCDF4 exactextract pillow scipy
+      - name: Run PR conformance subset
+        shell: micromamba-shell {0}
+        run: |
+          set -euo pipefail
+          python scripts/conformance.py terrio-data --only "${{ needs.pick.outputs.pr_suites }}" --baseline scripts/conformance-baseline.json --output conformance.md --json conformance.json --jobs 4
+      - name: Publish PR conformance summary
+        if: always() && hashFiles('conformance.md') != ''
+        run: cat conformance.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pr-conformance-report
           path: |
             conformance.md
             conformance.json
