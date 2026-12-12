@@ -1901,13 +1901,13 @@ impl ObjectFetcher {
     pub(crate) fn record_change(&self, url: &str) -> Error {
         self.changed.store(true, Ordering::Relaxed);
         let mut cache = file_cache();
-        if let Some(key) = self.expected_key.get() {
+        let keys: Vec<String> = [self.expected_key.get(), self.evict_key.get()].into_iter().flatten().cloned().collect();
+        for key in &keys {
             cache.forget(key);
         }
-        if let Some(key) = self.evict_key.get() {
-            cache.forget(key);
-        }
-        cache.document_epoch = cache.document_epoch.wrapping_add(1);
+        // The reads in flight of this file under any key (another query string or credentials).
+        let changed = written_matcher(&Remote::Url(url.to_string()));
+        cache.record_forgotten(Box::new(move |k| keys.iter().any(|key| key == k) || changed(k)));
         drop(cache);
         file_changed(url)
     }
@@ -1954,7 +1954,8 @@ impl ObjectFetcher {
             let key = self.client(remote).cache_key();
             let mut cache = file_cache();
             cache.forget(&key);
-            cache.document_epoch = cache.document_epoch.wrapping_add(1);
+            let object = written_matcher(remote);
+            cache.record_forgotten(Box::new(move |k| k == key || object(k)));
         });
     }
 
@@ -2024,7 +2025,7 @@ impl ObjectFetcher {
             if let Some(hit) = cache.document(&key, &client.url) {
                 return Ok(hit.map(|bytes| bytes.to_vec()));
             }
-            Some((key, cache.document_epoch))
+            Some((key, cache.document_epoch, cache.writes))
         } else {
             None
         };
@@ -2037,13 +2038,13 @@ impl ObjectFetcher {
             return Err(self.record_change(&client.url));
         }
         let fetched = fetched?;
-        if let Some((key, epoch)) = &shared
+        if let Some((key, epoch, writes)) = &shared
             && !client.crossed_origin.load(Ordering::Relaxed)
         {
             // Decided before the lock is taken, from the settings the key was made of.
             let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
             let mut cache = file_cache();
-            if cache.document_epoch == *epoch {
+            if cache.document_epoch == *epoch && !cache.written_since(*writes, key) {
                 match fetched.status {
                     200 => {
                         let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
@@ -2967,7 +2968,21 @@ pub fn clear_cache() {
 /// segment (`/{bucket}/{key}`) so custom endpoints and regions are covered without over-evicting
 /// unrelated hosts.
 pub(crate) fn forget_object(remote: &Remote) {
-    let (s3_tail, s3_path_tail) = match remote {
+    let written = written_matcher(remote);
+    let mut cache = file_cache();
+    let keys: Vec<String> = cache.files.keys().filter(|key| written(key)).cloned().collect();
+    for key in keys {
+        cache.forget(&key);
+    }
+    cache.missing.retain(|key| !written(key));
+    cache.record_forgotten(written);
+}
+
+/// Whether a key of the process-wide cache is one of `remote`, the object written: see
+/// [`forget_object`].
+fn written_matcher(remote: &Remote) -> WrittenMatcher {
+    let remote = remote.clone();
+    let (s3_tail, s3_path_tail) = match &remote {
         Remote::S3(o) => {
             let encoded_key = crate::s3::uri_encode(&o.key, false);
             let encoded_bucket = if crate::s3::valid_bucket(&o.bucket) {
@@ -2979,10 +2994,10 @@ pub(crate) fn forget_object(remote: &Remote) {
         }
         Remote::Url(_) => (String::new(), String::new()),
     };
-    let written = |key: &str| {
+    Box::new(move |key: &str| {
         let url = key.rsplit_once(' ').map_or(key, |(url, _)| url);
         let url = url.split('?').next().unwrap_or(url);
-        match remote {
+        match &remote {
             Remote::Url(u) => {
                 let u = u.strip_prefix(azure_bearer_prefix()).unwrap_or(u);
                 url == u.split('?').next().unwrap_or(u)
@@ -2998,15 +3013,15 @@ pub(crate) fn forget_object(remote: &Remote) {
                 virtual_hosted || path.ends_with(&s3_path_tail)
             }
         }
-    };
-    let mut cache = file_cache();
-    let keys: Vec<String> = cache.files.keys().filter(|key| written(key)).cloned().collect();
-    for key in keys {
-        cache.forget(&key);
-    }
-    cache.missing.retain(|key| !written(key));
-    cache.document_epoch = cache.document_epoch.wrapping_add(1);
+    })
 }
+
+/// See [`written_matcher`].
+type WrittenMatcher = Box<dyn Fn(&str) -> bool + Send>;
+
+/// The most objects forgotten that [`FileCache`] remembers for the document reads in flight: a
+/// read that started before the oldest remembered one is not stored.
+const WRITES_MAX: usize = 256;
 
 /// The regions of S3 buckets learned from their endpoints' redirects (`x-amz-bucket-region`) by
 /// the reads of this module, by the bucket's URL at the default endpoint ([`s3_bucket_key`]): a
@@ -3084,16 +3099,49 @@ struct FileCache {
     /// The parts stored, oldest first, for eviction.
     order: VecDeque<(String, Slot)>,
     bytes: u64,
-    /// Bumped on every explicit invalidation ([`clear_cache`], [`forget_object`],
-    /// [`ObjectFetcher::forget_document`], [`ObjectFetcher::record_change`]) under the cache lock
-    /// so an in-flight document read that started before an invalidation never populates the cache
-    /// with stale bytes or misses after it.
+    /// Bumped on every invalidation of the whole cache ([`clear_cache`]) under the cache lock so an in-flight document read that started before an invalidation
+    /// never populates the cache with stale bytes or misses after it.
     document_epoch: u64,
+    /// The number of objects forgotten ([`FileCache::record_forgotten`]: written, changed or found
+    /// unreadable), and the keys of the last [`WRITES_MAX`] of them by number: an in-flight
+    /// document read is not stored if one forgotten since it started is its own, so that what
+    /// happens to other objects does not keep it out of the cache.
+    writes: u64,
+    written: VecDeque<(u64, WrittenMatcher)>,
 }
 
 impl FileCache {
     const fn new() -> Self {
-        Self { files: BTreeMap::new(), missing: VecDeque::new(), order: VecDeque::new(), bytes: 0, document_epoch: 0 }
+        Self {
+            files: BTreeMap::new(),
+            missing: VecDeque::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            document_epoch: 0,
+            writes: 0,
+            written: VecDeque::new(),
+        }
+    }
+
+    /// Remembers the keys of an object forgotten ([`forget_object`],
+    /// [`ObjectFetcher::forget_document`], [`ObjectFetcher::record_change`]), for the document
+    /// reads in flight.
+    fn record_forgotten(&mut self, written: WrittenMatcher) {
+        self.writes += 1;
+        self.written.push_back((self.writes, written));
+        if self.written.len() > WRITES_MAX {
+            self.written.pop_front();
+        }
+    }
+
+    /// Whether the object of `key` may have been written since [`FileCache::writes`] was
+    /// `since`: one remembered as written since then is its own, or some written since then are
+    /// no longer remembered.
+    fn written_since(&self, since: u64, key: &str) -> bool {
+        if self.writes == since {
+            return false;
+        }
+        self.written.front().is_none_or(|(n, _)| *n > since + 1) || self.written.iter().any(|(n, written)| *n > since && written(key))
     }
 
     /// What the cache holds of a metadata document at `url`, for [`ObjectFetcher::get_document`]:
@@ -4912,6 +4960,31 @@ pub(crate) mod tests {
             server.join().unwrap();
         }
         clear_cache();
+    }
+
+    /// A document read in flight is kept out of the cache by a write of its own object, under any
+    /// query string, and by writes it can no longer tell apart, not by a write of another object.
+    #[test]
+    fn only_writes_of_its_object_keep_a_read_in_flight_out_of_the_cache() {
+        let key = "http://h/a/zarr.json ";
+        let url = |u: &str| Remote::Url(u.into());
+        let mut cache = FileCache::new();
+        let since = cache.writes;
+        assert!(!cache.written_since(since, key));
+        cache.record_forgotten(written_matcher(&url("http://h/b/zarr.json")));
+        assert!(!cache.written_since(since, key));
+        cache.record_forgotten(written_matcher(&url("http://h/a/zarr.json?sig=1")));
+        assert!(cache.written_since(since, key));
+        // Started after that write: only later ones count.
+        let since = cache.writes;
+        assert!(!cache.written_since(since, key));
+        for i in 0..WRITES_MAX {
+            cache.record_forgotten(written_matcher(&url(&format!("http://h/other/{i}"))));
+        }
+        assert!(!cache.written_since(since, key));
+        // One more, and the first write since `since` is forgotten: it might have been this one.
+        cache.record_forgotten(written_matcher(&url("http://h/other/last")));
+        assert!(cache.written_since(since, key));
     }
 
     #[test]
