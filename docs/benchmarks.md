@@ -273,7 +273,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | netCDF, HDF5 (`netcdf`, `hdf5`) | classic or netCDF-4 file; contiguous, or chunks of 512 or 256 pixels, of one row, or of 512 pixels spanning the three time steps; DEFLATE with shuffle or none; float32 or int16. `hdf5`: three of the netCDF-4 files named `.h5` | of variable `b` (three 2048 x 2048 time steps as bands): as GeoTIFF's, with one time step (`band`) in place of an overview |
 | JPEG 2000 | reversible 5/3 (lossless) or irreversible 9/7 (`QUALITY=25`), tiles of 512 or 1024 pixels or one tile, 6, 3 or 1 resolution levels, 1 or 3 bands, uint16 or uint8 | as GeoTIFF's; the 8x decimated read decodes a resolution level |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
-| Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD), data type, 1 or 12 bands | Zarr v2, Zarr v3, v2 with one thread |
+| Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD, Blosc with lz4 or zstd and byte or bit shuffle, LZ4), data type, 1 or 12 bands, chunk size (256 or 512) | Zarr v2, Zarr v3, v2 with one thread |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
 | FlatGeobuf and GeoPackage writes (`flatgeobuf-write`, `geopackage-write`) | geometry type, as GeoParquet writes | with a spatial index (FlatGeobuf's packed R-tree, GeoPackage's R-tree) |
 | GeoTIFF, real data (`geotiff-real`) | public files: a Sentinel-2 band with nodata, a sparse COG and a COG with a mask band made from it, a big-endian DEM in strips | as GeoTIFF's, and every band's mask |
@@ -356,13 +356,15 @@ Each output is deleted after its sample, and the run's output directory when it 
 Zarr writes load a GeoTIFF fixture as GeoTIFF writes do and write it with
 `terrio.write_raster(driver="Zarr", compress=..., options={"FORMAT": ...})` and GDAL's Zarr driver
 (`FORMAT`, `COMPRESS`), each in 256 x 256 chunks, their default; outputs are compared the same way,
-and so are the codecs of the raster array (names and levels), which equal pixels do not show.
+and so are the codecs of the raster array (names, levels and chunk shape), which equal pixels do not show.
 Output sizes are the whole stores', X and Y coordinate arrays and metadata included (GDAL's
 12-band store also holds a PAM sidecar).
 terrio writes ZSTD at level 1, so GDAL is given `ZSTD_LEVEL=1` (its default is 13); ZLIB and GZIP
-are level 6 in both, and ZLIB is Zarr v2 only in both. terrio's Zarr writer also reads its codec
-from `options={"COMPRESS": ...}`, but not GDAL's `*_LEVEL` options. Sharding, Blosc and other chunk
-sizes are not measured: terrio cannot write them.
+are level 6 in both, and ZLIB and LZ4 are Zarr v2 only in both. The Blosc cases (`BLOSC_CNAME`,
+`BLOSC_SHUFFLE`), LZ4 and a 512 x 512 `BLOCKSIZE` are given to both writers as GDAL's creation
+options, and the chunk shape and Blosc parameters are compared with the codecs. Sharding is not
+measured: GDAL 3.13.3 has no creation option to write it. terrio's Blosc chunks are written by its
+own encoders: they decode as GDAL's, with sizes within about 10% of GDAL's.
 GDAL's Zarr writer runs on one thread whatever `GDAL_NUM_THREADS` is, so `v2_threads1` also
 compares terrio on one thread. GDAL 3.13.3 keeps a multi-band array's CRS in a PAM sidecar it does
 not read back: the 12-band reference is compared through a VRT carrying the source's CRS. In Zarr

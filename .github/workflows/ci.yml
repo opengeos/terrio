@@ -4,12 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # The merge queue's commit: main's ruleset requires this workflow's checks on it.
   merge_group:
+  schedule:
+    # Daily full CI run (real-data vs GDAL, GDAL backend, Cargo features, MSRV,
+    # fuzz targets, crate publish dry-run, and release-mode WASM sub-bundles).
+    - cron: "0 3 * * *"
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'daily' || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -22,47 +28,189 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # Whether the real-data job runs: on every push to main and merge queue commit, and for pull
-  # requests unless they change only documentation, the npm package's JavaScript (js/, tested by
-  # the wasm job) or other workflows. When the file list is unavailable, it runs.
+  # Which jobs a run needs, from the event, PR labels, and changed files.
+  # - Daily (`schedule`) and manual (`workflow_dispatch`) runs execute the full matrix:
+  #   real-data vs GDAL, GDAL backend, Cargo features, MSRV, fuzz targets, crate publish
+  #   dry-run, and release-mode WebAssembly sub-bundles.
+  # - Pull requests, merge queue commits (`merge_group`), and pushes to `main` run the fast
+  #   Linux suite (ubuntu-latest, python, fast wasm, API docs, reuse, audit) so PR feedback
+  #   and queue throughput stay fast. Heavy jobs run on a PR when opted in via `ci:*` labels
+  #   (`ci:real-data`, `ci:gdal`, `ci:features`, `ci:msrv`, `ci:wasm`, `ci:npm`, `ci:all`)
+  #   or when the PR edits files they directly depend on (e.g. `Cargo.toml`, `gdal_backend`,
+  #   `fuzz/`, `js/`).
+  # - A job skipped by its `if` counts as passed for the required checks, so it must not use
+  #   a matrix: a skipped matrix job reports under its unexpanded name, and the required check
+  #   would never report.
   changes:
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
     outputs:
+      code: ${{ steps.pick.outputs.code }}
+      python: ${{ steps.pick.outputs.python }}
+      wasm: ${{ steps.pick.outputs.wasm }}
+      wasm_variants: ${{ steps.pick.outputs.wasm_variants }}
+      wasm_release: ${{ steps.pick.outputs.wasm_release }}
+      publish_dry_run: ${{ steps.pick.outputs.publish_dry_run }}
       real-data: ${{ steps.pick.outputs.real-data }}
+      gdal: ${{ steps.pick.outputs.gdal }}
+      features: ${{ steps.pick.outputs.features }}
+      msrv: ${{ steps.pick.outputs.msrv }}
+      fuzz: ${{ steps.pick.outputs.fuzz }}
     steps:
       - id: pick
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
+          EVENT_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
+          emit() {
+            printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+          }
+          LABELS="$EVENT_LABELS"
+          if [ "$EVENT" = pull_request ] && [ -n "$PR" ]; then
+            # Fetch live PR labels so labels applied right after creation are never missed.
+            if live_labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" -q '[.labels[].name]'); then
+              LABELS="$live_labels"
+            fi
+          fi
+          has_label() {
+            echo "$LABELS" | jq -e --arg l "$1" 'index($l) != null or index("ci:all") != null' > /dev/null 2>&1
+          }
+          if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then
+            for k in code python wasm wasm_variants wasm_release publish_dry_run real-data gdal features msrv fuzz; do
+              emit "$k" true
+            done
+            cat "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$EVENT" != pull_request ]; then
-            echo "real-data=true" >> "$GITHUB_OUTPUT"
+            # push to main and merge_group: fast core suite (keeps main caches warm and merge
+            # queue fast; full exhaustive checks run daily via schedule).
+            emit code true
+            emit python true
+            emit wasm true
+            emit wasm_variants false
+            emit wasm_release false
+            emit publish_dry_run false
+            emit real-data false
+            emit gdal false
+            emit features false
+            emit msrv false
+            emit fuzz false
+            cat "$GITHUB_OUTPUT"
             exit 0
           fi
           # The paths a file was renamed from count too.
           if ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
-            echo "real-data=true" >> "$GITHUB_OUTPUT"
+            for k in code python wasm wasm_variants wasm_release publish_dry_run real-data gdal features msrv fuzz; do
+              emit "$k" true
+            done
+            cat "$GITHUB_OUTPUT"
             exit 0
           fi
           # The files API lists at most 3000 files: a longer list may be incomplete.
           if [ "$(echo "$files" | wc -l)" -ge 3000 ]; then
-            echo "real-data=true" >> "$GITHUB_OUTPUT"
+            for k in code python wasm wasm_variants wasm_release publish_dry_run real-data gdal features msrv fuzz; do
+              emit "$k" true
+            done
+            cat "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "$files"
-          # The files that cannot change its results. ci.yml can, and so can the js crate's Rust
-          # code: js is a workspace member, built and tested natively by cargo test --workspace.
-          skip='^(docs/|site/|js/|packaging/|\.github/|[^/]+\.md$|zensical\.toml$|requirements_docs\.txt$|CITATION\.cff$|about\.(hbs|toml)$)'
-          keep='^(\.github/workflows/ci\.yml|js/.*\.rs|js/Cargo\.toml)$'
-          if echo "$files" | grep -Evq "$skip" || echo "$files" | grep -Eq "$keep"; then
-            echo "real-data=true" >> "$GITHUB_OUTPUT"
+          # The documentation, which no job of this workflow reads, except: docs/cli.md (the
+          # terrio-cli test json_usage checks its command table), README.md (the readme of the
+          # crates, packaged by the api-docs job) and LICENSE-THIRD-PARTY.md (which api-docs
+          # regenerates and compares). The site is built by docs.yml.
+          docs='^(docs/|site/|[^/]+\.md$|zensical\.toml$|requirements_docs\.txt$|CITATION\.cff$)'
+          read_by_jobs='^(docs/cli\.md|README\.md|LICENSE-THIRD-PARTY\.md)$'
+          if echo "$files" | grep -Evq "$docs" || echo "$files" | grep -Eq "$read_by_jobs"; then
+            code=true
           else
-            echo "real-data=false" >> "$GITHUB_OUTPUT"
-            echo "Real-data job skipped: no file it depends on changed."
+            code=false
+            echo "Rust, WebAssembly, Python and packaging jobs skipped: only documentation changed."
           fi
+
+          # Label-gated daily suites: real-data runs daily or on ci:real-data / ci:all.
+          real_data=false
+          if has_label ci:real-data; then
+            real_data=true
+            code=true
+          fi
+
+          # Python bindings depend on crates/ and python/, not on js/ or web/.
+          python=false
+          if [ "$real_data" = true ]; then
+            python=true
+          elif [ "$code" = true ]; then
+            py_skip='^(docs/|site/|js/|web/|lite/|packaging/|fuzz/|[^/]+\.md$|zensical\.toml$|requirements_docs\.txt$|CITATION\.cff$|about\.(hbs|toml)$)'
+            if echo "$files" | grep -Evq "$py_skip"; then
+              python=true
+            else
+              echo "Python job skipped: no file it depends on changed."
+            fi
+          fi
+
+          # WASM / WASI depends on crates/, js/, web/, not on python/ or scripts/.
+          wasm=false
+          wasm_variants=false
+          wasm_release=false
+          if has_label ci:wasm || has_label ci:npm; then
+            wasm=true
+            wasm_variants=true
+            wasm_release=true
+          elif [ "$code" = true ]; then
+            wasm_skip='^(docs/|site/|python/|lite/|packaging/|fuzz/|scripts/|[^/]+\.md$|zensical\.toml$|requirements_docs\.txt$|CITATION\.cff$|about\.(hbs|toml)$)'
+            if echo "$files" | grep -Evq "$wasm_skip"; then
+              wasm=true
+            else
+              echo "WASM job skipped: no file it depends on changed."
+            fi
+            if echo "$files" | grep -Eq '^(js/.*|Cargo\.(toml|lock)|crates/terrio/Cargo\.toml|crates/terrio-crs/Cargo\.toml|\.github/workflows/ci\.yml)$'; then
+              wasm_variants=true
+            fi
+          fi
+
+          # Heavy verification jobs: run daily on main, on opt-in ci:* labels, or when files
+          # they directly validate change.
+          gdal=false
+          if has_label ci:gdal || echo "$files" | grep -Eq '(gdal_backend|gdal_redirect_policy|^(Cargo\.(toml|lock)|crates/(terrio|terrio-cli)/Cargo\.toml|\.github/workflows/ci\.yml)$)'; then
+            gdal=true
+          fi
+
+          features=false
+          if has_label ci:features || echo "$files" | grep -Eq '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml|crates/terrio-crs/.*|js/([^/]+/)?Cargo\.toml|\.github/workflows/ci\.yml)$'; then
+            features=true
+          fi
+
+          msrv=false
+          if has_label ci:msrv || echo "$files" | grep -Eq '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml|crates/terrio-crs/.*|\.github/workflows/ci\.yml)$'; then
+            msrv=true
+          fi
+
+          fuzz=false
+          if has_label ci:fuzz || echo "$files" | grep -Eq '^(fuzz/.*|Cargo\.lock|\.github/workflows/ci\.yml)$'; then
+            fuzz=true
+          fi
+
+          publish_dry_run=false
+          if has_label ci:packaging || echo "$files" | grep -Eq '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml|LICENSE.*|NOTICE|README\.md|\.github/workflows/ci\.yml)$'; then
+            publish_dry_run=true
+          fi
+
+          emit code "$code"
+          emit python "$python"
+          emit wasm "$wasm"
+          emit wasm_variants "$wasm_variants"
+          emit wasm_release "$wasm_release"
+          emit publish_dry_run "$publish_dry_run"
+          emit real-data "$real_data"
+          emit gdal "$gdal"
+          emit features "$features"
+          emit msrv "$msrv"
+          emit fuzz "$fuzz"
+          cat "$GITHUB_OUTPUT"
 
   # REUSE (https://reuse.software): every file states its copyright and licence, in an SPDX
   # header (files derived from other projects) or in REUSE.toml.
@@ -97,6 +245,8 @@ jobs:
   # cargo update --manifest-path fuzz/Cargo.toml --workspace.
   fuzz:
     name: Fuzz targets
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -106,48 +256,14 @@ jobs:
           workspaces: fuzz
       - run: cargo check --manifest-path fuzz/Cargo.toml --locked --bins
 
-  # Linux only: macOS and Windows run in ci-platforms.yml, on every push to main and, for pull
-  # requests, by hand or with the label ci:macos, ci:windows or ci:all.
-  # The npm package and the conformance report run in ci-extended.yml, on the same terms (labels
-  # ci:npm, ci:conformance or ci:all).
+  # Linux only: macOS and Windows run daily in ci-platforms.yml and, for pull requests,
+  # by hand or with the label ci:macos, ci:windows or ci:all.
+  # The npm package, HEC-RAS corpus and conformance report run daily in ci-extended.yml, on
+  # the same terms (labels ci:npm, ci:conformance, ci:conformance-subset, ci:hecras or ci:all).
   check:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-    steps:
-      - uses: actions/checkout@v7
-      # Jobs have died of a full disk while compiling (especially on AWS-hosted runners, which
-      # start with less free space than Azure-hosted runners), losing their logs: a notice records
-      # the space they started with. The toolchains removed are ones these jobs do not use.
-      - name: Reclaim runner disk
-        run: |
-          echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          echo "::notice title=Free disk after reclaiming::$(df -h --output=size,used,avail . | tail -1)"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-        env:
-          TERRIO_SQLITE_REFERENCE_PYTHON: python3
-      # The `ndarray` feature, off by default: its module and its tests (floating-point reads as
-      # arrays, against GDAL's, in `float_reads`).
-      - run: cargo clippy -p terrio --features ndarray --lib --test ndarray --test float_reads -- -D warnings
-      - run: cargo test -p terrio --features ndarray --test ndarray --test float_reads
-      - name: Disk use of the build
-        if: always()
-        run: |
-          df -h .
-          if [ -d target ]; then du -sh target; else echo "no target directory"; fi
-
-  gdal:
-    name: GDAL backend (feature build)
+    name: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -157,12 +273,60 @@ jobs:
       - name: Reclaim runner disk
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc /usr/local/.ghcup &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
+          echo "::notice title=Free disk after reclaiming::$(df -h --output=size,used,avail . | tail -1)"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo nextest run --workspace --no-fail-fast
+        env:
+          TERRIO_SQLITE_REFERENCE_PYTHON: python3
+      # The `ndarray` feature, off by default: its module and its tests (floating-point reads as
+      # arrays, against GDAL's, in `float_reads`).
+      - run: cargo clippy -p terrio --features ndarray --lib --test ndarray --test float_reads -- -D warnings
+      - run: cargo nextest run -p terrio --features ndarray --test ndarray --test float_reads --no-fail-fast
+      - name: Disk use of the build
+        if: always()
+        run: |
+          df -h .
+          if [ -d target ]; then du -sh target; else echo "no target directory"; fi
+
+  gdal:
+    name: GDAL backend (feature build)
+    needs: changes
+    if: needs.changes.outputs.gdal == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Jobs have died of a full disk while compiling (especially on AWS-hosted runners, which
+      # start with less free space than Azure-hosted runners), losing their logs: a notice records
+      # the space they started with. The toolchains removed are ones these jobs do not use.
+      - name: Reclaim runner disk
+        run: |
+          echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc /usr/local/.ghcup &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
           echo "::notice title=Free disk after reclaiming::$(df -h --output=size,used,avail . | tail -1)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: gdal-backend
@@ -183,11 +347,13 @@ jobs:
       # The `gdal` feature without the default features: the features job checks each of the
       # others on its own, and has no GDAL. The backend's tests run in that build too.
       - run: cargo clippy -p terrio --no-default-features --features gdal -- -D warnings
-      - run: cargo test -p terrio --no-default-features --features gdal --test gdal_backend
-      - run: cargo test -p terrio -p terrio-cli --features gdal
+      - run: cargo nextest run -p terrio --no-default-features --features gdal --test gdal_backend --no-fail-fast
+      - run: cargo nextest run -p terrio -p terrio-cli --features gdal --no-fail-fast
 
   msrv:
     name: MSRV (Rust 1.90)
+    needs: changes
+    if: needs.changes.outputs.msrv == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -212,6 +378,8 @@ jobs:
 
   api-docs:
     name: API docs and packaging
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -236,6 +404,7 @@ jobs:
           cargo test -p terrio -p terrio-crs --doc
           cargo test -p terrio --doc --features ndarray
       - name: The crate packages and verifies
+        if: needs.changes.outputs.publish_dry_run == 'true'
         run: cargo publish -p terrio-crs -p terrio -p terrio-cli --dry-run --locked
       - uses: taiki-e/install-action@v2
         with:
@@ -280,18 +449,24 @@ jobs:
           grep -qx data/esri.tsv.zst terrio-crs.list
 
   wasm:
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
+    env:
+      # Use --dev on regular PRs to skip full LLVM release opts and wasm-opt; daily runs and
+      # ci:wasm/ci:npm/ci:all labeled PRs build with --release.
+      WASM_PACK_MODE: ${{ needs.changes.outputs.wasm_release == 'true' && '--release' || '--dev' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown,wasm32-wasip1
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p terrio --target wasm32-unknown-unknown
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
       - name: Install checksum-pinned wasm-opt
+        if: needs.changes.outputs.wasm_release == 'true' || needs.changes.outputs.wasm_variants == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/install_binaryen_ci.sh
@@ -308,30 +483,34 @@ jobs:
       - name: Build and test the npm package (Node.js)
         run: |
           node --test js/tests/build.test.mjs
-          wasm-pack build js --release --target nodejs --out-dir pkg-node --out-name terrio
+          wasm-pack build js "$WASM_PACK_MODE" --target nodejs --out-dir pkg-node --out-name terrio
           node --test js/tests/node.test.mjs
       # The lighter module, `terrio-js/core`: the tests of the formats it leaves out are skipped.
       - name: Build and test terrio-js/core (Node.js)
+        if: needs.changes.outputs.wasm_variants == 'true'
         run: |
-          wasm-pack build js --release --target nodejs --out-dir pkg-node/core --out-name terrio --no-pack -- --no-default-features --features core
+          wasm-pack build js "$WASM_PACK_MODE" --target nodejs --out-dir pkg-node/core --out-name terrio --no-pack -- --no-default-features --features core
           TERRIO_JS_PKG=../pkg-node/core/terrio.js node --test js/tests/node.test.mjs
       # The Zarr-only module, `terrio-js/zarr` (its own crate, js/zarr).
       - name: Build and test terrio-js/zarr (Node.js)
+        if: needs.changes.outputs.wasm_variants == 'true'
         run: |
-          wasm-pack build js/zarr --release --target nodejs --out-dir ../pkg-node/zarr --out-name terrio --no-pack
+          wasm-pack build js/zarr "$WASM_PACK_MODE" --target nodejs --out-dir ../pkg-node/zarr --out-name terrio --no-pack
           node --test js/tests/zarr.test.mjs
       # The GeoTIFF-only module, `terrio-js/cog` (its own crate, js/cog).
       - name: Build and test terrio-js/cog (Node.js)
+        if: needs.changes.outputs.wasm_variants == 'true'
         run: |
-          wasm-pack build js/cog --release --target nodejs --out-dir ../pkg-node/cog --out-name terrio --no-pack
+          wasm-pack build js/cog "$WASM_PACK_MODE" --target nodejs --out-dir ../pkg-node/cog --out-name terrio --no-pack
           node --test js/tests/cog.test.mjs
           # Without the CRS engine: none of its EPSG names (Pulkovo, which the full module's tables hold).
           grep -qaF Pulkovo js/pkg-node/terrio_bg.wasm || { echo "::error::the full module lacks the EPSG name the guard looks for"; exit 1; }
           if grep -qaF Pulkovo js/pkg-node/cog/terrio_bg.wasm; then echo "::error::terrio-js/cog links the CRS engine"; exit 1; fi
       # The GeoParquet-only module, `terrio-js/geoparquet` (its own crate, js/geoparquet).
       - name: Build and test terrio-js/geoparquet (Node.js)
+        if: needs.changes.outputs.wasm_variants == 'true'
         run: |
-          wasm-pack build js/geoparquet --release --target nodejs --out-dir ../pkg-node/geoparquet --out-name terrio --no-pack
+          wasm-pack build js/geoparquet "$WASM_PACK_MODE" --target nodejs --out-dir ../pkg-node/geoparquet --out-name terrio --no-pack
           node --test js/tests/geoparquet.test.mjs
           # Its GeoJSON glue is a wasm-bindgen snippet, which the package must ship (js/build.mjs).
           test -d js/pkg-node/geoparquet/snippets || { echo "::error::terrio-js/geoparquet has no snippets/"; exit 1; }
@@ -343,12 +522,13 @@ jobs:
       # in a directory laid out as scripts/fetch_test_data.sh fills TERRIO_TEST_DATA.
       - name: Build and test terrio-crs (Node.js)
         run: |
-          wasm-pack build js/crs --release --target nodejs --out-dir ../pkg-crs-node --out-name terrio_crs
+          wasm-pack build js/crs "$WASM_PACK_MODE" --target nodejs --out-dir ../pkg-crs-node --out-name terrio_crs
           grid=us_noaa_nadcon5_nad27_nad83_1986_conus.tif
           mkdir -p "$RUNNER_TEMP/crs-data/grids"
           curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/crs-data/grids/$grid" "https://cdn.proj.org/$grid"
           TERRIO_TEST_DATA="$RUNNER_TEMP/crs-data" TERRIO_CRS_REQUIRE_GRID=1 node --test js/tests/crs.test.mjs
       - name: Build the npm package terrio-crs as the release does, and test it
+        if: needs.changes.outputs.wasm_variants == 'true'
         run: |
           node js/crs/build.mjs
           node --test js/tests/crs-package.test.mjs
@@ -357,6 +537,8 @@ jobs:
   # core without them, natively and for WebAssembly.
   features:
     name: Cargo features
+    needs: changes
+    if: needs.changes.outputs.features == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -436,12 +618,10 @@ jobs:
           echo "$(echo "$crates" | wc -l) crates"
 
   python:
-    name: python (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
+    name: python (ubuntu-latest)
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -462,20 +642,18 @@ jobs:
         shell: bash
         # rasterio (with its bundled GDAL) and shapely: terrio.rio is compared with rasterio.
         # xarray, dask, rioxarray, zarr and scipy: terrio.xarray is compared with rioxarray.
-        run: python -m pip install pytest "jsonschema>=4.18" rasterio shapely xarray "dask[array]" rioxarray zarr scipy python/dist/*.whl
+        run: python -m pip install pytest pytest-xdist mypy "jsonschema>=4.18" rasterio shapely xarray "dask[array]" rioxarray zarr scipy python/dist/*.whl
       - name: Test
         working-directory: python
-        run: python -m pytest -v
+        run: python -m pytest -v -n auto --dist loadfile
       - name: Type stubs (mypy --strict, stubtest)
-        if: matrix.os == 'ubuntu-latest'
         working-directory: python
         run: |
-          python -m pip install mypy
           python -m mypy --strict tests/typing/usage.py
           cd "$RUNNER_TEMP" && python -m mypy.stubtest terrio
       - uses: actions/upload-artifact@v7
         with:
-          name: wheel-${{ matrix.os }}
+          name: wheel-ubuntu-latest
           path: python/dist/*.whl
 
   cog-sidecar-parity:
@@ -501,22 +679,34 @@ jobs:
           python -m pytest -v tests/test_cog_validate.py::test_external_overviews_agree_with_rio_cogeo \
             tests/test_cog_validate.py::test_agrees_with_rio_cogeo tests/test_cog_validate.py::test_non_square_blocks_agree_with_rio_cogeo
 
-  # The Rust and Python tests on real data. The comparison scripts (point clouds, conformance) are
-  # in ci-extended.yml, with the same GDAL environment and data; this job saves the data cache.
+  # The Rust and Python tests on real data. Runs daily (schedule), on workflow_dispatch, or on
+  # pull requests labeled `ci:real-data` or `ci:all`. Reuses the wheel uploaded by `python` when
+  # available instead of rebuilding it from scratch. The comparison scripts (point clouds,
+  # conformance) are in ci-extended.yml, with the same GDAL environment and data; this job saves
+  # the data cache.
   real-data:
     name: real data vs GDAL
-    needs: changes
+    needs: [changes, python]
     if: needs.changes.outputs.real-data == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # This job builds the full workspace in debug mode, builds the Python wheel in release mode,
-      # and installs a micromamba GDAL environment plus test data (~38 GB total). Reclaim unused
-      # pre-installed toolchains so AWS-hosted runners do not run out of disk space.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: wheel-ubuntu-latest
+          path: python/dist
+      # This job builds the full workspace in debug mode and installs a micromamba GDAL
+      # environment plus test data. Reclaim unused pre-installed toolchains so AWS-hosted runners
+      # do not run out of disk space.
       - name: Reclaim runner disk
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc /usr/local/.ghcup &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
           echo "::notice title=Free disk after reclaiming::$(df -h --output=size,used,avail . | tail -1)"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -568,14 +758,14 @@ jobs:
           TERRIO_TEST_DATA: ${{ github.workspace }}/terrio-data
         run: |
           cargo nextest run --workspace --no-fail-fast
-          cargo test --workspace --doc
-          cargo test -p terrio-crs
-          cargo test -p terrio-crs --all-features
+          # Only the terrio-crs integration targets that consume TERRIO_TEST_DATA (doctests and
+          # unit tests run in api-docs and features).
+          cargo nextest run -p terrio-crs --test crs_grids --test epsg_accuracy --test epsg_accuracy_grids --test operations_grids --no-fail-fast
+          cargo nextest run -p terrio-crs --all-features --test crs_grids --test epsg_accuracy --test epsg_accuracy_grids --test operations_grids --no-fail-fast
       - name: XLSX workbook interoperability
         shell: micromamba-shell {0}
         run: |
-          cargo build -p terrio-cli
-          cargo build -p terrio --example xlsx_workbook
+          cargo build -p terrio-cli --bin terrio -p terrio --example xlsx_workbook
           python scripts/conformance.py terrio-data --terrio target/debug/terrio --only xlsx-workbook --strict --output xlsx-workbook.md
       - name: XLSX workbook summary
         if: ${{ always() && hashFiles('xlsx-workbook.md') != '' }}
@@ -585,8 +775,11 @@ jobs:
         env:
           TERRIO_TEST_DATA: ${{ github.workspace }}/terrio-data
         run: |
-          maturin build --release -m python/Cargo.toml -o python/dist
-          python -m pip install --no-deps python/dist/*.whl
+          if ! ls python/dist/*.whl > /dev/null 2>&1 || ! python -m pip install --no-deps python/dist/*.whl; then
+            rm -rf python/dist
+            maturin build --release -m python/Cargo.toml -o python/dist
+            python -m pip install --no-deps python/dist/*.whl
+          fi
           cd python && python -m pytest -v -n auto --dist loadfile
       - name: Compare terrio.xarray with rioxarray
         shell: micromamba-shell {0}

@@ -2,14 +2,15 @@ name: CI (npm and conformance)
 
 # The slowest Linux jobs: the npm package as the release builds it and the comparison scripts with
 # GDAL, laspy and PDAL (about half an hour each), and the HEC-RAS files of a public corpus compared
-# with h5py. They run on every push to main and, for pull requests, on demand only, by hand
+# with h5py. They run daily on `main` (schedule) and, for pull requests, on demand only, by hand
 # (Actions > CI (npm and conformance) > Run workflow) or with the label ci:npm, ci:conformance,
-# ci:hecras or ci:all (when the label is added, and on each push while it stays). ci.yml's wasm job
-# builds and tests the Node.js package on every pull request, and its test jobs run the HECRAS
-# driver's tests on synthetic files.
+# ci:conformance-subset, ci:hecras or ci:all (when the label is added, and on each push while it
+# stays). ci.yml's wasm job builds and tests the Node.js package on every pull request, and its
+# test jobs run the HECRAS driver's tests on synthetic files.
 on:
-  push:
-    branches: [main]
+  schedule:
+    # Daily full extended suite on main (staggered after ci.yml and ci-platforms.yml).
+    - cron: "0 5 * * *"
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
@@ -42,9 +43,26 @@ jobs:
       pr_suites: ${{ steps.pick.outputs.pr_suites }}
       hecras: ${{ steps.pick.outputs.hecras }}
     steps:
+      - id: need_checkout
+        env:
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          ADDED: ${{ github.event.label.name }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          need=false
+          if [ "$EVENT" = pull_request ]; then
+            if [ "$ACTION" = labeled ]; then
+              [ "$ADDED" = ci:conformance-subset ] && need=true
+            elif echo "$LABELS" | jq -e 'index("ci:conformance-subset") != null' > /dev/null 2>&1; then
+              need=true
+            fi
+          fi
+          echo "need=$need" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
+        if: steps.need_checkout.outputs.need == 'true'
       - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
+        if: steps.need_checkout.outputs.need == 'true'
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base
@@ -62,7 +80,7 @@ jobs:
             if [ "$ACTION" = labeled ]; then
               # Only the label just added starts a job: the others already run on each push.
               [ "$ADDED" = "ci:$1" ] || [ "$ADDED" = ci:all ]
-            elif [ "$EVENT" = push ]; then
+            elif [ "$EVENT" = schedule ]; then
               true
             elif [ "$EVENT" = workflow_dispatch ]; then
               [ "$CHOICE" = all ] || [ "$CHOICE" = "$1" ]
@@ -75,7 +93,15 @@ jobs:
           done
           pr_suites=""
           pr_conformance=false
-          if [ "$EVENT" = pull_request ] && [ "$ACTION" != labeled ] && ! want conformance; then
+          want_subset=false
+          if [ "$EVENT" = pull_request ] && ! want conformance; then
+            if [ "$ACTION" = labeled ]; then
+              [ "$ADDED" = ci:conformance-subset ] && want_subset=true
+            elif echo "$LABELS" | jq -e 'index("ci:conformance-subset") != null' > /dev/null 2>&1; then
+              want_subset=true
+            fi
+          fi
+          if [ "$want_subset" = true ]; then
             files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)')
             selector="scripts/select_conformance_suites.py"
             if [ -f base/scripts/select_conformance_suites.py ]; then
@@ -189,7 +215,11 @@ jobs:
       - name: Reclaim runner disk
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc /usr/local/.ghcup &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
           echo "::notice title=Free disk after reclaiming::$(df -h --output=size,used,avail . | tail -1)"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -210,9 +240,7 @@ jobs:
         shell: micromamba-shell {0}
         run: scripts/fetch_test_data.sh terrio-data
       - name: Build
-        run: |
-          cargo build --release
-          cargo build --release -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output
+        run: cargo build --release -p terrio-cli --bin terrio -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output
       - name: Build and install the Python bindings
         shell: micromamba-shell {0}
         run: |
@@ -258,7 +286,11 @@ jobs:
       - name: Reclaim runner disk
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc /usr/local/.ghcup &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          wait
           echo "::notice title=Free disk after reclaiming::$(df -h --output=size,used,avail . | tail -1)"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -282,9 +314,7 @@ jobs:
           TERRIO_EPSG_POINTS_PYTHON: "false"
         run: scripts/fetch_test_data.sh terrio-data
       - name: Build
-        run: |
-          cargo build --release
-          cargo build --release -p terrio --example flatgeobuf_output
+        run: cargo build --release -p terrio-cli --bin terrio -p terrio --example flatgeobuf_output
       - name: Build and install the Python bindings
         shell: micromamba-shell {0}
         run: |
