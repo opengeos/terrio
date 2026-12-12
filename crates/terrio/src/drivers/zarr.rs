@@ -2501,8 +2501,8 @@ impl crate::cog::WindowSource for ZarrSource {
         self.levels[1..].iter().map(Level::size).collect()
     }
 
-    /// A window reads the chunks it covers alone. A group of several arrays, opened by its name,
-    /// is left to the whole read (as it was), which lists none of them.
+    /// A window reads the chunks it covers alone. A group that lists arrays (it holds more than
+    /// one), opened by its name, is left to the whole read (as it was), which lists none of them.
     fn reads_by_window(&self) -> bool {
         !self.lists_subdatasets
     }
