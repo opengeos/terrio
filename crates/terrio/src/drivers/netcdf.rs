@@ -29,7 +29,7 @@ use netcdf_reader::{NcAttrValue, NcAttribute, NcFile, NcFormat, NcGroup, NcType,
 use std::path::Path;
 
 fn err(path: &Path, e: impl std::fmt::Display) -> Error {
-    Error::InvalidData(format!("{}: {e}", path.display()))
+    Error::InvalidData(format!("{}: {e}", crate::vfs::shown_local_path(&path.to_string_lossy())))
 }
 
 /// Parses GDAL's subdataset syntax, `NETCDF:"file.nc":var` (or unquoted): `(file, variable)`.

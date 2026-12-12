@@ -113,21 +113,44 @@ fn invalid_azure_location(name: &str) -> Option<String> {
 }
 
 /// How an error names `path`, which [`Location::parse`] reads as a local path: as given, unless it
-/// is written as a location, a URL (`ftp://...`, whose scheme has two characters or more, unlike a
-/// drive letter) or a `/vsi<name>/` virtual file system prefix (`/vsis3_streaming/...`). Such a
-/// name is shown as [`crate::vsi::redact_diagnostic_location`] shows locations, without the
-/// userinfo, query or fragment that may hold its credentials.
+/// is written as a location ([`written_as_location`]) or is a subdataset name whose file is
+/// (`NETCDF:"gcs://...":var`, [`wraps_location`]). Such a name is shown as
+/// [`crate::vsi::redact_diagnostic_location`] shows locations, without the userinfo, query or
+/// fragment that may hold its credentials.
 pub(crate) fn shown_local_path(path: &str) -> std::borrow::Cow<'_, str> {
-    let url = path.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.len() > 1
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    if written_as_location(path) || wraps_location(path) { crate::vsi::redact_diagnostic_location(path) } else { path.into() }
+}
+
+/// Whether `name` is written as a location: it starts with a URL scheme of two characters or more
+/// (unlike a drive letter) and `://` (`ftp://...`), or with a `/vsi<name>/` virtual file system
+/// prefix (`/vsis3_streaming/...`).
+fn written_as_location(name: &str) -> bool {
+    let scheme = name.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')).count();
+    let url = scheme > 1 && name.starts_with(|c: char| c.is_ascii_alphabetic()) && name[scheme..].starts_with("://");
+    let vsi = name.strip_prefix("/vsi").is_some_and(|rest| {
+        let handler = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        handler > 0 && rest[handler..].starts_with('/')
     });
-    let vsi = path
-        .strip_prefix("/vsi")
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    if url || vsi { crate::vsi::redact_diagnostic_location(path) } else { path.into() }
+    url || vsi
+}
+
+/// Whether `name` is a subdataset name whose file is written as a location: `PREFIX:` parts of
+/// letters, digits and `_` (the first of two characters or more, unlike a drive letter), then,
+/// after an optional `"`, a name [`written_as_location`] (`NETCDF:"gcs://...":var`,
+/// `HDF5:"ftp://...":/path`, `ZARR:"/vsis3_streaming/..."`, `GTIFF_DIR:1:ftp://...`).
+fn wraps_location(name: &str) -> bool {
+    let mut rest = name;
+    let mut shortest = 2;
+    while let Some((prefix, after)) = rest.split_once(':') {
+        if prefix.len() < shortest || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return false;
+        }
+        if written_as_location(after.strip_prefix('"').unwrap_or(after)) {
+            return true;
+        }
+        (rest, shortest) = (after, 1);
+    }
+    false
 }
 
 /// Maximum nesting depth for `/vsisubfile/` layers, preventing stack overflow on adversarial
@@ -2080,8 +2103,9 @@ mod tests {
     }
 
     /// Catches a name written as a location that terrio reads as a local path (a URL whose scheme
-    /// it does not read, a `/vsi` name, an `az://` location it refuses) shown with its credentials,
-    /// and a local file name shown other than as given, `?` and `#` included.
+    /// it does not read, a `/vsi` name, an `az://` location it refuses), bare or in a subdataset
+    /// name, shown with its credentials, and a local file name shown other than as given, `?` and
+    /// `#` included.
     #[test]
     fn local_paths_are_shown_as_given_and_locations_without_credentials() {
         for (path, shown) in [
@@ -2103,6 +2127,13 @@ mod tests {
             ("C://data/cut#sig=literal.tif", "C://data/cut#sig=literal.tif"),
             (".a://b?sig=literal.tif", ".a://b?sig=literal.tif"),
             ("data/a://b?sig=literal.tif", "data/a://b?sig=literal.tif"),
+            ("NETCDF:\"gcs://bucket/a.nc?X-Goog-Signature=FAKE\":var", "NETCDF:\"gcs://bucket/a.nc?<redacted>"),
+            ("HDF5:\"ftp://user:FAKE@127.0.0.1/a.h5\"://var", "HDF5:\"ftp://127.0.0.1/a.h5\"://var"),
+            ("ZARR:\"/vsis3_streaming/bucket/a.zarr?X-Amz-Signature=FAKE\"", "ZARR:\"/vsis3_streaming/bucket/a.zarr?<redacted>"),
+            ("GTIFF_DIR:1:gcs://bucket/a.tif?X-Goog-Signature=FAKE", "GTIFF_DIR:1:gcs://bucket/a.tif?<redacted>"),
+            ("NETCDF:\"data/cut?token=literal.nc\":var", "NETCDF:\"data/cut?token=literal.nc\":var"),
+            ("C:/vsis3_streaming/cut?sig=literal.tif", "C:/vsis3_streaming/cut?sig=literal.tif"),
+            ("data/cut:gcs://b/cut?sig=literal.tif", "data/cut:gcs://b/cut?sig=literal.tif"),
         ] {
             assert_eq!(shown_local_path(path), shown, "{path}");
         }

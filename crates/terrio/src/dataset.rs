@@ -3684,6 +3684,43 @@ mod tests {
             }
         }
     }
+
+    /// Catches the format readers that word their own error about the file they open (JPEG 2000,
+    /// netCDF, HDF5, Arc/Info grid, SRTM tile, Zarr store), and the errors of a subdataset name
+    /// wrapping a location, repeating the credentials of a name written as a location that terrio
+    /// reads as a local path; and a local file name, `?` included, named other than as given.
+    #[cfg(all(unix, not(feature = "gdal"), feature = "jp2", feature = "netcdf-hdf5", feature = "zarr"))]
+    #[test]
+    fn reader_errors_name_unread_locations_without_their_credentials() {
+        let locations = [
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.jp2", "ftp://127.0.0.1/dem.jp2"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.nc", "ftp://127.0.0.1/dem.nc"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.h5", "ftp://127.0.0.1/dem.h5"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.adf", "ftp://127.0.0.1/dem.adf"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.hgt", "ftp://127.0.0.1/dem.hgt"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.zarr", "ftp://127.0.0.1/dem.zarr"),
+            ("NETCDF:\"gcs://bucket/dem.nc?X-Goog-Signature=FAKE-TOKEN\":elevation", "gcs://bucket/dem.nc?<redacted>"),
+            ("HDF5:\"ftp://user:FAKE-TOKEN@127.0.0.1/dem.h5\"://elevation", "ftp://127.0.0.1/dem.h5"),
+            ("ZARR:\"gcs://bucket/dem.zarr?X-Goog-Signature=FAKE-TOKEN\"", "gcs://bucket/dem.zarr?<redacted>"),
+            ("GTIFF_DIR:1:/vsis3_streaming/bucket/dem.tif?X-Amz-Signature=FAKE-TOKEN", "/vsis3_streaming/bucket/dem.tif?<redacted>"),
+        ];
+        let local = ["jp2", "nc", "h5", "adf", "hgt", "zarr"].map(|ext| format!("cut?token=literal.{ext}"));
+        let local = local.iter().map(|name| (name.as_str(), name.as_str()));
+        let wrapped = ("NETCDF:\"cut?token=literal.nc\":elevation", "cut?token=literal.nc");
+        for (name, shown) in locations.into_iter().chain(local).chain([wrapped]) {
+            let errors = [
+                ("open", crate::open(name).err()),
+                ("open_raster", crate::open_raster(name).err()),
+                ("open_raster_lazy", crate::open_raster_lazy(name).err()),
+                ("open_vector", crate::open_vector(name, &crate::VectorOpenOptions::default()).err()),
+                ("info_path", crate::info::info_path(name, &crate::info::InfoOptions::default()).err()),
+            ];
+            for (entry, error) in errors {
+                let error = error.unwrap_or_else(|| panic!("{entry}('{name}') succeeded")).to_string();
+                assert!(error.contains(shown) && !error.contains("FAKE-TOKEN"), "{entry}('{name}'): {error}");
+            }
+        }
+    }
 }
 
 /// The allow-lists and the vector and tile formats terrio finds by their content or by a file

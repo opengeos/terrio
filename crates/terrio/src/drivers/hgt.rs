@@ -123,7 +123,7 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
 /// Opens an SRTM tile as [`read`] reads it, reading nothing of it now (the file's name and size
 /// make its header): its pixels are read by window.
 pub(crate) fn open(path: &Path) -> Result<RawRaster> {
-    let bad = || Error::InvalidData(format!("{}: not an SRTM HGT tile", path.display()));
+    let bad = || Error::InvalidData(format!("{}: not an SRTM HGT tile", crate::vfs::shown_local_path(&path.to_string_lossy())));
     let (name, ext) = name_and_extension(path).ok_or_else(bad)?;
     let origin = tile_origin(name).ok_or_else(bad)?;
     let grid = grid(std::fs::metadata(path)?.len()).ok_or_else(bad)?;
