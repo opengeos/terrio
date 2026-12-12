@@ -716,7 +716,10 @@ fn large_expressions_are_left_to_the_interpreter() {
         let o = CalcOptions { calc: vec![spine(128)], ..Default::default() };
         assert!(!check(&[input("A", &a)], &o));
         let deep = Expr::parse(&nested(64)).unwrap();
+        assert_eq!(deep.names(), vec!["A"]);
         assert!(super::compile(&deep, &[super::Input { name: "A".into(), dt: super::DType::U8, nodata: None }], None).is_none());
+        let lookup = |_: &str| Some(super::super::eval::Val::Int(1));
+        assert!(matches!(super::super::eval::Evaluator { lookup: &lookup }.eval(&deep).unwrap(), super::super::eval::Val::Int(2017)));
     };
     std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap();
 }

@@ -276,6 +276,11 @@ impl Parser<'_> {
         if !self.is_keyword("or") {
             return Ok(first);
         }
+        self.or_tail(first)
+    }
+
+    #[inline(never)]
+    fn or_tail(&mut self, first: Expr) -> Result<Expr> {
         let mut items = vec![first];
         while self.is_keyword("or") {
             self.next();
@@ -289,6 +294,11 @@ impl Parser<'_> {
         if !self.is_keyword("and") {
             return Ok(first);
         }
+        self.and_tail(first)
+    }
+
+    #[inline(never)]
+    fn and_tail(&mut self, first: Expr) -> Result<Expr> {
         let mut items = vec![first];
         while self.is_keyword("and") {
             self.next();
@@ -305,56 +315,73 @@ impl Parser<'_> {
         self.comparison()
     }
 
-    fn comparison(&mut self) -> Result<Expr> {
-        let first = self.bit_or()?;
-        let mut rest = Vec::new();
-        loop {
-            let op = match self.peek() {
-                Tok::Op("<") => CmpOp::Lt,
-                Tok::Op("<=") => CmpOp::Le,
-                Tok::Op(">") => CmpOp::Gt,
-                Tok::Op(">=") => CmpOp::Ge,
-                Tok::Op("==") => CmpOp::Eq,
-                Tok::Op("!=") => CmpOp::Ne,
-                _ => break,
-            };
-            self.next();
-            rest.push((op, self.bit_or()?));
-        }
-        Ok(if rest.is_empty() { first } else { Expr::Compare(Box::new(first), rest) })
+    fn cmp_op(tok: &Tok) -> Option<CmpOp> {
+        Some(match tok {
+            Tok::Op("<") => CmpOp::Lt,
+            Tok::Op("<=") => CmpOp::Le,
+            Tok::Op(">") => CmpOp::Gt,
+            Tok::Op(">=") => CmpOp::Ge,
+            Tok::Op("==") => CmpOp::Eq,
+            Tok::Op("!=") => CmpOp::Ne,
+            _ => return None,
+        })
     }
 
-    fn binary_level(&mut self, ops: &[(&'static str, BinOp)], next: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
-        let mut left = next(self)?;
+    fn comparison(&mut self) -> Result<Expr> {
+        let first = self.binary(1)?;
+        if Self::cmp_op(self.peek()).is_none() {
+            return Ok(first);
+        }
+        self.comparison_tail(first)
+    }
+
+    #[inline(never)]
+    fn comparison_tail(&mut self, first: Expr) -> Result<Expr> {
+        let mut rest = Vec::new();
+        while let Some(op) = Self::cmp_op(self.peek()) {
+            self.next();
+            rest.push((op, self.binary(1)?));
+        }
+        Ok(Expr::Compare(Box::new(first), rest))
+    }
+
+    fn binary_op(tok: &Tok) -> Option<(u8, BinOp)> {
+        Some(match tok {
+            Tok::Op("|") => (1, BinOp::BitOr),
+            Tok::Op("^") => (2, BinOp::BitXor),
+            Tok::Op("&") => (3, BinOp::BitAnd),
+            Tok::Op("+") => (4, BinOp::Add),
+            Tok::Op("-") => (4, BinOp::Sub),
+            Tok::Op("*") => (5, BinOp::Mul),
+            Tok::Op("/") => (5, BinOp::Div),
+            Tok::Op("//") => (5, BinOp::FloorDiv),
+            Tok::Op("%") => (5, BinOp::Mod),
+            _ => return None,
+        })
+    }
+
+    fn binary(&mut self, min_prec: u8) -> Result<Expr> {
+        let left = self.unary()?;
+        if !Self::binary_op(self.peek()).is_some_and(|(p, _)| p >= min_prec) {
+            return Ok(left);
+        }
+        self.binary_tail(left, min_prec)
+    }
+
+    #[inline(never)]
+    fn binary_tail(&mut self, mut left: Expr, min_prec: u8) -> Result<Expr> {
         self.with_chain(|p| {
-            while let Some(op) = ops.iter().find(|(s, _)| *p.peek() == Tok::Op(s)).map(|(_, o)| *o) {
+            while let Some((prec, op)) = Self::binary_op(p.peek()) {
+                if prec < min_prec {
+                    break;
+                }
                 p.step_depth()?;
                 p.next();
-                let right = next(p)?;
+                let right = if prec < 5 { p.binary(prec + 1)? } else { p.unary()? };
                 left = Expr::Binary(op, Box::new(left), Box::new(right));
             }
             Ok(left)
         })
-    }
-
-    fn bit_or(&mut self) -> Result<Expr> {
-        self.binary_level(&[("|", BinOp::BitOr)], Self::bit_xor)
-    }
-
-    fn bit_xor(&mut self) -> Result<Expr> {
-        self.binary_level(&[("^", BinOp::BitXor)], Self::bit_and)
-    }
-
-    fn bit_and(&mut self) -> Result<Expr> {
-        self.binary_level(&[("&", BinOp::BitAnd)], Self::additive)
-    }
-
-    fn additive(&mut self) -> Result<Expr> {
-        self.binary_level(&[("+", BinOp::Add), ("-", BinOp::Sub)], Self::term)
-    }
-
-    fn term(&mut self) -> Result<Expr> {
-        self.binary_level(&[("*", BinOp::Mul), ("/", BinOp::Div), ("//", BinOp::FloorDiv), ("%", BinOp::Mod)], Self::unary)
     }
 
     fn unary(&mut self) -> Result<Expr> {
@@ -370,12 +397,17 @@ impl Parser<'_> {
 
     fn power(&mut self) -> Result<Expr> {
         let base = self.postfix()?;
-        if *self.peek() == Tok::Op("**") {
-            self.next();
-            let exp = self.with_depth(Self::unary)?;
-            return Ok(Expr::Binary(BinOp::Pow, Box::new(base), Box::new(exp)));
+        if *self.peek() != Tok::Op("**") {
+            return Ok(base);
         }
-        Ok(base)
+        self.power_tail(base)
+    }
+
+    #[inline(never)]
+    fn power_tail(&mut self, base: Expr) -> Result<Expr> {
+        self.next();
+        let exp = self.with_depth(Self::unary)?;
+        Ok(Expr::Binary(BinOp::Pow, Box::new(base), Box::new(exp)))
     }
 
     fn args(&mut self) -> Result<Args> {
@@ -410,7 +442,15 @@ impl Parser<'_> {
     }
 
     fn postfix(&mut self) -> Result<Expr> {
-        let mut e = self.atom()?;
+        let e = self.atom()?;
+        if *self.peek() != Tok::Dot {
+            return Ok(e);
+        }
+        self.postfix_tail(e)
+    }
+
+    #[inline(never)]
+    fn postfix_tail(&mut self, mut e: Expr) -> Result<Expr> {
         self.with_chain(|p| {
             while *p.peek() == Tok::Dot {
                 p.step_depth()?;
@@ -434,31 +474,41 @@ impl Parser<'_> {
                 self.expect(Tok::RParen, "')'")?;
                 Ok(e)
             }
-            Tok::Ident(name) => {
-                // Module qualifiers: `numpy.where`, `np.sqrt`.
-                let mut name = name;
-                while matches!(name.as_str(), "numpy" | "np" | "math") && *self.peek() == Tok::Dot {
-                    self.next();
-                    let Tok::Ident(n) = self.next() else { return Err(self.err("expected a name after '.'")) };
-                    name = n;
-                }
-                match name.as_str() {
-                    "True" => return Ok(Expr::Bool(true)),
-                    "False" => return Ok(Expr::Bool(false)),
-                    "and" | "or" | "not" | "if" | "else" | "lambda" | "import" => {
-                        return Err(self.err(format!("unexpected keyword '{name}'")));
-                    }
-                    _ => {}
-                }
-                if *self.peek() == Tok::LParen {
-                    self.next();
-                    let (args, kwargs) = self.with_depth(Self::args)?;
-                    return Ok(Expr::Call(name, args, kwargs));
-                }
-                Ok(Expr::Name(name))
+            Tok::Ident(name) => self.atom_ident(name),
+            t => Err(self.atom_unexpected(t)),
+        }
+    }
+
+    #[inline(never)]
+    fn atom_ident(&mut self, mut name: String) -> Result<Expr> {
+        // Module qualifiers: `numpy.where`, `np.sqrt`.
+        while matches!(name.as_str(), "numpy" | "np" | "math") && *self.peek() == Tok::Dot {
+            self.next();
+            let Tok::Ident(n) = self.next() else { return Err(self.err("expected a name after '.'")) };
+            name = n;
+        }
+        match name.as_str() {
+            "True" => return Ok(Expr::Bool(true)),
+            "False" => return Ok(Expr::Bool(false)),
+            "and" | "or" | "not" | "if" | "else" | "lambda" | "import" => {
+                return Err(self.err(format!("unexpected keyword '{name}'")));
             }
-            Tok::End => Err(self.err("unexpected end")),
-            t => Err(self.err(format!("unexpected {t:?}"))),
+            _ => {}
+        }
+        if *self.peek() == Tok::LParen {
+            self.next();
+            let (args, kwargs) = self.with_depth(Self::args)?;
+            return Ok(Expr::Call(name, args, kwargs));
+        }
+        Ok(Expr::Name(name))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn atom_unexpected(&self, tok: Tok) -> Error {
+        match tok {
+            Tok::End => self.err("unexpected end"),
+            t => self.err(format!("unexpected {t:?}")),
         }
     }
 }
@@ -520,27 +570,73 @@ impl Expr {
     }
 
     fn collect_names(&self, out: &mut Vec<String>) {
-        match self {
-            Expr::Name(n) => {
-                if !out.contains(n) {
-                    out.push(n.clone());
+        // Traverse iteratively in left-to-right order so deep binary spines do not recurse O(N) deep.
+        let mut stack = vec![self];
+        while let Some(e) = stack.pop() {
+            match e {
+                Expr::Name(n) => {
+                    if !out.contains(n) {
+                        out.push(n.clone());
+                    }
                 }
+                Expr::Unary(_, x) | Expr::Not(x) => stack.push(x),
+                Expr::Binary(_, a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                Expr::Compare(a, rest) => {
+                    for (_, x) in rest.iter().rev() {
+                        stack.push(x);
+                    }
+                    stack.push(a);
+                }
+                Expr::And(v) | Expr::Or(v) => {
+                    for x in v.iter().rev() {
+                        stack.push(x);
+                    }
+                }
+                Expr::Call(_, args, kwargs) => {
+                    for (_, x) in kwargs.iter().rev() {
+                        stack.push(x);
+                    }
+                    for x in args.iter().rev() {
+                        stack.push(x);
+                    }
+                }
+                Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) => {}
             }
-            Expr::Unary(_, e) | Expr::Not(e) => e.collect_names(out),
-            Expr::Binary(_, a, b) => {
-                a.collect_names(out);
-                b.collect_names(out);
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        // Drop nested subexpressions iteratively so deep operator chains cannot overflow small stacks.
+        fn detach(e: &mut Expr, stack: &mut Vec<Expr>) {
+            match e {
+                Expr::Unary(_, x) | Expr::Not(x) => {
+                    stack.push(std::mem::replace(x.as_mut(), Expr::Bool(false)));
+                }
+                Expr::Binary(_, a, b) => {
+                    stack.push(std::mem::replace(a.as_mut(), Expr::Bool(false)));
+                    stack.push(std::mem::replace(b.as_mut(), Expr::Bool(false)));
+                }
+                Expr::Compare(a, rest) => {
+                    stack.push(std::mem::replace(a.as_mut(), Expr::Bool(false)));
+                    stack.extend(std::mem::take(rest).into_iter().map(|(_, x)| x));
+                }
+                Expr::And(v) | Expr::Or(v) => stack.extend(std::mem::take(v)),
+                Expr::Call(_, args, kwargs) => {
+                    stack.extend(std::mem::take(args));
+                    stack.extend(std::mem::take(kwargs).into_iter().map(|(_, x)| x));
+                }
+                Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Name(_) => {}
             }
-            Expr::Compare(a, rest) => {
-                a.collect_names(out);
-                rest.iter().for_each(|(_, e)| e.collect_names(out));
-            }
-            Expr::And(v) | Expr::Or(v) => v.iter().for_each(|e| e.collect_names(out)),
-            Expr::Call(_, args, kwargs) => {
-                args.iter().for_each(|e| e.collect_names(out));
-                kwargs.iter().for_each(|(_, e)| e.collect_names(out));
-            }
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) => {}
+        }
+        let mut stack = Vec::new();
+        detach(self, &mut stack);
+        while let Some(mut child) = stack.pop() {
+            detach(&mut child, &mut stack);
         }
     }
 }
@@ -570,6 +666,17 @@ mod tests {
         assert!(matches!(Expr::parse("not A > 1 and B").unwrap(), Expr::And(_)));
         assert_eq!(Expr::parse("1e3").unwrap(), Expr::Float(1000.0));
         assert_eq!(Expr::parse(".5").unwrap(), Expr::Float(0.5));
+        assert_eq!(
+            Expr::parse("A | B ^ C & D + E * F").unwrap(),
+            b(
+                BinOp::BitOr,
+                n("A"),
+                b(BinOp::BitXor, n("B"), b(BinOp::BitAnd, n("C"), b(BinOp::Add, n("D"), b(BinOp::Mul, n("E"), n("F"))))),
+            )
+        );
+        assert_eq!(Expr::parse("A - B - C").unwrap(), b(BinOp::Sub, b(BinOp::Sub, n("A"), n("B")), n("C")));
+        assert_eq!(Expr::parse("A * B + C").unwrap(), b(BinOp::Add, b(BinOp::Mul, n("A"), n("B")), n("C")));
+        assert_eq!(Expr::parse("A / B * C // D % E").unwrap().names(), vec!["A", "B", "C", "D", "E"]);
     }
 
     #[test]
