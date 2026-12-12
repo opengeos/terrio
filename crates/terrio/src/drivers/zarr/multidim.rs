@@ -73,7 +73,7 @@ impl MdSource {
 pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mount>>) -> Result<crate::multidim::Dataset> {
     use crate::multidim::{ArrayInfo, Dimension, Group, Source};
     let (store, selected) = parse_name(name).unwrap_or_else(|| (name.to_string(), None));
-    let node = open_name(&store, selected.as_deref())?;
+    let (node, local) = open_name(&store, selected.as_deref())?;
     fn unsupported(node: &Node, path: String, reason: Error) -> Result<crate::multidim::UnsupportedArray> {
         let metadata = node.json(".zarray")?.or(node.json("zarr.json")?).unwrap_or(Value::Null);
         let dtype = metadata.get("dtype").or(metadata.get("data_type")).cloned().unwrap_or(Value::Null);
@@ -231,7 +231,10 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
     fn dimension_scope_exists(g: &Group, d: &Dimension) -> bool {
         d.path == format!("{}/{}", g.path.trim_end_matches('/'), d.name) || g.groups.iter().any(|g| dimension_scope_exists(g, d))
     }
-    let mut root = visit(&node, "/", &mount, 0)?;
+    let mut root = visit(&node, "/", &mount, 0).map_err(|e| match &local {
+        Some(p) => redact_local_error(&node, p, e),
+        None => e,
+    })?;
     crate::multidim::resolve_coordinates(&mut root);
     // A selected subgroup/array may legitimately refer to dimensions and indexing
     // variables outside that subset. Full stores must resolve every declaration.

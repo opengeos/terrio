@@ -2824,16 +2824,26 @@ fn axes(a: &Array, attrs: &[&Value]) -> (usize, usize) {
 
 fn redact_local_error(node: &Node, path: &Path, err: Error) -> Error {
     // Errors name the node by its absolute store path and/or key; a name written as a location is
-    // named as shown instead, without its credentials.
+    // named as shown instead, without its credentials. Replace in a single left-to-right pass
+    // (longest match first) so text inserted by an earlier replacement is never re-matched.
     let given = path.to_string_lossy();
     let shown = crate::vfs::shown_local_path(&given);
     match err {
         Error::InvalidData(m) if shown != given => {
             let full = node.display();
             let (store, key) = node.store_and_key();
-            let mut out = m.replace(&full, &shown).replace(store, &shown);
-            if !key.is_empty() {
-                out = out.replace(key, &shown);
+            let mut patterns: Vec<&str> = [full.as_str(), store, key].into_iter().filter(|p| !p.is_empty()).collect();
+            patterns.sort_unstable_by_key(|p| std::cmp::Reverse(p.len()));
+            let mut out = String::with_capacity(m.len());
+            let mut rest = m.as_str();
+            while !rest.is_empty() {
+                if let Some(pat) = patterns.iter().find(|&&p| rest.starts_with(p)) {
+                    out.push_str(&shown);
+                    rest = &rest[pat.len()..];
+                } else if let Some(ch) = rest.chars().next() {
+                    out.push(ch);
+                    rest = &rest[ch.len_utf8()..];
+                }
             }
             Error::InvalidData(out)
         }
@@ -2886,25 +2896,27 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Opens the node a dataset name designates (see [`parse_name`]).
-fn open_name(store: &str, array: Option<&str>) -> Result<Node> {
+/// Opens the node a dataset name designates (see [`parse_name`]), returning the local path when
+/// opened from the local filesystem so error messages can redact location-written names.
+fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::path::PathBuf>)> {
     let loc = crate::vfs::Location::parse(store);
-    let node = match &loc {
+    let (node, local) = match &loc {
         crate::vfs::Location::Local(p) => {
             if !is_zarr(p) {
                 return Err(bad(format!("{} is not a Zarr store", crate::vfs::shown_path(p))));
             }
-            Node::local(p)
+            (Node::local(p), Some(p.clone()))
         }
         // Named as given (`az://`, `s3://`...), so that its subdatasets' names open the same way.
         #[cfg(remote)]
-        crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => Node::remote_named(&loc, store)?,
+        crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => (Node::remote_named(&loc, store)?, None),
         _ => return Err(Error::Unsupported(format!("Zarr stores at '{}' are not supported", crate::vfs::shown_local_path(store)))),
     };
-    Ok(match array {
+    let node = match array {
         Some(a) => node.join(a.trim_start_matches('/')),
         None => node,
-    })
+    };
+    Ok((node, local))
 }
 
 /// Opens a Zarr store, group or array read by window, chunks read when a window needs them:
@@ -2913,8 +2925,11 @@ fn open_name(store: &str, array: Option<&str>) -> Result<Node> {
 pub(crate) fn open_lazy(name: &str) -> Option<Result<crate::LazyRaster>> {
     let (store, array) = parse_name(name)?;
     // A local store is found by its layout whatever its name: read only if Zarr is allowed.
-    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(|node| {
-        let (header, source) = open_node(&node, true)?;
+    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(|(node, local)| {
+        let (header, source) = open_node(&node, true).map_err(|e| match &local {
+            Some(p) => redact_local_error(&node, p, e),
+            None => e,
+        })?;
         Ok(crate::LazyRaster::from_source(header, Box::new(source)))
     }))
 }
@@ -2934,11 +2949,12 @@ pub(crate) fn open_objects(objects: std::sync::Arc<crate::sparse::SparseObjects>
 /// Zarr dataset name.
 pub(crate) fn open_named(name: &str) -> Option<Result<RasterDataset>> {
     let (store, array) = parse_name(name)?;
-    Some(
-        super::check_recognised(RasterDriver::Zarr, name)
-            .and_then(|()| open_name(&store, array.as_deref()))
-            .and_then(|node| read_node(&node)),
-    )
+    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(|(node, local)| {
+        read_node(&node).map_err(|e| match &local {
+            Some(p) => redact_local_error(&node, p, e),
+            None => e,
+        })
+    }))
 }
 
 /// The CRS of a GDAL `_CRS` attribute: its stored WKT, then its URL or PROJJSON identifier.
@@ -5389,6 +5405,7 @@ mod tests {
         assert!(ok.is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_error_redacts_complete_node_path_when_root_is_an_ancestor_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -5410,6 +5427,17 @@ mod tests {
         let redacted = redact_local_error(&node, Path::new("ftp://user:FAKE-TOKEN@127.0.0.1/missing.zarr"), err);
         let msg = redacted.to_string();
         assert!(msg.contains("ftp://127.0.0.1/missing.zarr"), "expected redacted location: {msg}");
+        assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
+
+        // Replacing `full` must not re-match `key` ("a.zarr") inside the inserted `shown` string.
+        let host_group = dir.path().join("host_only/ftp:/user:FAKE-TOKEN@h");
+        std::fs::create_dir_all(&host_group).unwrap();
+        std::fs::write(host_group.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let leaf_node = Node::local(&host_group).join("a.zarr");
+        let err = read_node(&leaf_node).unwrap_err();
+        let redacted = redact_local_error(&leaf_node, Path::new("ftp://user:FAKE-TOKEN@h/a.zarr"), err);
+        let msg = redacted.to_string();
+        assert!(msg.starts_with("Zarr: ftp://h/a.zarr:"), "unexpected double replacement: {msg}");
         assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
     }
 
