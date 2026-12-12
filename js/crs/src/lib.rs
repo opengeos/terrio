@@ -92,7 +92,7 @@ pub fn crs_to_wkt1_strict(crs: &str) -> Result<Option<String>, JsError> {
     terrio_crs_js_bindings::crs_to_wkt1_strict::<Standalone>(crs)
 }
 
-/// Whether two CRS definitions describe the same coordinate reference system, matching GDAL 3.13's
+/// Whether two CRS definitions describe the same coordinate reference system, matching GDAL 3.12.1's
 /// `OSRIsSameEx` (`ignoreAxisOrder` defaults to `false`).
 #[wasm_bindgen(js_name = crsEquals)]
 pub fn crs_equals(a: &str, b: &str, ignore_axis_order: Option<bool>) -> Result<bool, JsError> {

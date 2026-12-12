@@ -72,7 +72,8 @@ impl GridTransport for FailOnPixelTransport {
     }
 }
 
-/// Minimal 2x2 GeoTIFF height shift grid covering [-105, -95] x [35, 45] with a +1.5 m shift.
+/// Minimal 2x2 GeoTIFF height shift grid with 5-degree pixels from (-105, 45), covering
+/// [-105, -95] x [35, 45] with a +1.5 m shift.
 fn constant_shift_tif(shift_m: f32) -> Vec<u8> {
     use tiff::{
         encoder::{TiffEncoder, colortype::Gray32Float},
@@ -82,7 +83,7 @@ fn constant_shift_tif(shift_m: f32) -> Vec<u8> {
     {
         let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
         let mut image = encoder.new_image::<Gray32Float>(2, 2).unwrap();
-        image.encoder().write_tag(Tag::ModelPixelScaleTag, &[10.0_f64, 10.0, 0.0][..]).unwrap();
+        image.encoder().write_tag(Tag::ModelPixelScaleTag, &[5.0_f64, 5.0, 0.0][..]).unwrap();
         image.encoder().write_tag(Tag::ModelTiepointTag, &[0.0_f64, 0.0, 0.0, -105.0, 45.0, 0.0][..]).unwrap();
         image.write_data(&[shift_m; 4]).unwrap();
     }
@@ -134,10 +135,13 @@ fn a_vertical_grid_that_fails_to_download_fails_the_point_as_proj_does() {
     assert!(pixel_errors.load(Ordering::SeqCst) > 0);
 
     // 2b. Because `fetch_failed` is tracked per grid name until cache reset or grid registration,
-    // a subsequent point outside the synthetic [-105, -95] grid extent (still inside VERTCON's
-    // area of use) also returns an error rather than silently falling through to ballpark.
-    let out_of_coverage = t.transform_3d(-90.0, 40.0, 100.0).unwrap_err();
+    // a subsequent point outside the synthetic [-105, -95] x [35, 45] grid extent (still inside
+    // VERTCON central's area of use) also returns an error without triggering another remote
+    // pixel read, rather than silently falling through to ballpark.
+    let errors_before = pixel_errors.load(Ordering::SeqCst);
+    let out_of_coverage = t.transform_3d(-92.0, 40.0, 100.0).unwrap_err();
     assert!(matches!(out_of_coverage, Error::Crs(_)), "expected sticky per-grid error on out-of-coverage point, got: {out_of_coverage:?}");
+    assert_eq!(pixel_errors.load(Ordering::SeqCst), errors_before, "out-of-coverage point should not trigger a pixel read");
 
     // 3. Once the grid is registered in memory, the prior failed download no longer counts and
     // the vertical shift applies cleanly on the same `Transformer` (testing in-place epoch refresh).

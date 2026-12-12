@@ -37,7 +37,7 @@ In Node.js the module is `node_modules/terrio-crs/terrio_crs_bg.wasm`
 | `crsToProj4(crs)` | The PROJ string PROJ 9.9.0 writes, or `undefined` |
 | `crsToProj4Gdal(crs)` | The PROJ string GDAL 3.13.3 writes (`+towgs84`, `+geoidgrids`), or `undefined` |
 | `crsToWkt1Strict(crs)` | WKT 1 without GDAL's `EXTENSION["PROJ4", ...]`, for a `.prj` file, or `undefined` |
-| `crsEquals(a, b, ignoreAxisOrder?)` | Whether `a` and `b` describe the same CRS (GDAL 3.13 `OSRIsSameEx`) |
+| `crsEquals(a, b, ignoreAxisOrder?)` | Whether `a` and `b` describe the same CRS (GDAL 3.12.1 `OSRIsSameEx`) |
 | `registerGrid(name, bytes)` | Makes a datum shift or geoid grid available to transformations |
 | `takeWarnings()` | The warnings recorded since the last call |
 | `version()`, `epsgVersion()` | The package's version; the EPSG registry's |
