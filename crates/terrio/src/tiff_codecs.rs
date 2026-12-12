@@ -283,9 +283,12 @@ fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
             code
         }};
     }
-    // Ends the chunk when complete. The output grows as the stream backs it, from eight times the
-    // stream (LZW rarely packs more): a chunk size from the header is not allocated up front.
-    macro_rules! room {
+    // Ends the chunk (breaks to `$chunk`) when `pos` reaches `end`, and otherwise grows `out` when
+    // `pos` has reached `room`, so that `pos + ROOM <= out.len()` holds afterwards. The copies below
+    // rely on it, unchecked: nothing else grows `pos` before the next call. The output grows as the
+    // stream backs it, from eight times the stream (LZW rarely packs more): a chunk size from the
+    // header is not allocated up front.
+    macro_rules! ensure_room {
         ($chunk:lifetime) => {{
             if pos >= room {
                 if pos >= end {
@@ -296,6 +299,7 @@ fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
                 crate::dataset::fallible::reserve(&mut out, extra, "a TIFF chunk").ok()?;
                 out.resize(len, 0);
                 room = (out.len() - ROOM).min(end);
+                assert!(room + ROOM <= out.len());
             }
         }};
     }
@@ -309,7 +313,7 @@ fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
     'chunk: loop {
         // At the start and after a clear nothing precedes: the first code is a byte.
         loop {
-            room!('chunk);
+            ensure_room!('chunk);
             match code!() {
                 CLEAR => {}
                 EOI => break 'chunk,
@@ -323,12 +327,14 @@ fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
             }
         }
         loop {
-            room!('chunk);
+            ensure_room!('chunk);
             let code = code!();
             let entry = table[code & 4095];
             let mut len = (entry >> 32) as usize;
             if len != 0 {
-                // A string is a code's: at most 4096 bytes, as the table has 4096 codes.
+                // `ensure_room!` above kept `pos + ROOM <= out.len()` (a per-code release assertion
+                // costs 4 to 10% of the decode). A string is a code's: at most 4096 bytes, as the
+                // table has 4096 codes.
                 debug_assert!(len + 16 <= ROOM && entry as u32 as usize + len <= pos);
                 // SAFETY: each entry's string ends at or before `pos` (a byte of the head, earlier
                 // output, or the previous string and the byte after it, written when it was added),
@@ -362,7 +368,7 @@ fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
                     grow = if width < 12 { (1 << width) - 1 } else { 4096 };
                 } else {
                     // The table is full: only a clear or the end can follow.
-                    room!('chunk);
+                    ensure_room!('chunk);
                     match code!() {
                         CLEAR => {
                             clear!();
