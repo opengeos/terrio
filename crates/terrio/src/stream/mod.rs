@@ -592,8 +592,15 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         // As `open_vector` checks the read it replaces.
         let _scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
         crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
-        if let Some(reader) = open_remote_shapefile(path, options, batch)? {
-            return Ok(vec![reader]);
+        match open_remote_shapefile(path, options, batch) {
+            Ok(Some(reader)) => return Ok(vec![reader]),
+            Ok(None) => {}
+            // A shapefile the native reader refuses is read by `open_vector`, which may hand it to
+            // GDAL, as before.
+            #[cfg(feature = "gdal")]
+            Err(_) => {}
+            #[cfg(not(feature = "gdal"))]
+            Err(e) => return Err(e),
         }
     }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
