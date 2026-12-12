@@ -479,9 +479,10 @@ fn user_defined_projected_crs(k: &GeoKeys, proj4: &str) -> Option<SpatialRef> {
         drop_proj4 = true;
     }
     if let Some(cited) = apply_citations(k, &out) {
-        if cited != out {
-            // Citations can restore datum identity omitted from the numeric PROJ string; drop
-            // `proj4` so equality inspects the enriched WKT rather than an ellipsoid-only PROJ4.
+        if cited != out && restores_datum_citation(k, &out) {
+            // Datum citations restore datum identity omitted from the numeric PROJ string; drop
+            // `proj4` so equality inspects the enriched WKT rather than an ellipsoid-only PROJ4,
+            // while keeping exact PROJ parameters when only the projected CRS name changed.
             drop_proj4 = true;
         }
         out = cited;
@@ -518,6 +519,14 @@ fn replace_spheroid_rf(wkt: &str, rf: f64) -> Option<String> {
     let second = first + body[first..].find(',')? + 1;
     let end = second + body[second..].find([',', ']'])?;
     Some(format!("{}{}{}", &wkt[..i + second], wkt_number(rf), &wkt[i + end..]))
+}
+
+/// Whether `apply_citations` restores a `Datum = ...` name from `GeogCitationGeoKey` (2049) on a
+/// user-defined geographic CRS without an authority code.
+fn restores_datum_citation(k: &GeoKeys, wkt: &str) -> bool {
+    let user_geog =
+        k.short(2048).is_none_or(|c| c == USER_DEFINED) && k.short(2050).is_none_or(|c| c == USER_DEFINED) && !geogcs_has_code(wkt);
+    user_geog && k.text(2049).is_some_and(|c| c.split('|').any(|p| p.trim().strip_prefix("Datum = ").is_some_and(|v| !v.trim().is_empty())))
 }
 
 /// Applies `GeogCitationGeoKey` (2049) and, for a user-defined projected CRS, `GTCitationGeoKey`
@@ -726,7 +735,7 @@ fn user_defined_crs(k: &GeoKeys) -> Option<SpatialRef> {
             drop_proj4 = true;
         }
         if let Some(cited) = apply_citations(k, &out) {
-            if cited != out {
+            if cited != out && restores_datum_citation(k, &out) {
                 drop_proj4 = true;
             }
             out = cited;
