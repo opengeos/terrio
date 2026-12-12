@@ -21,7 +21,7 @@ use half::f16;
 use std::borrow::Cow;
 
 /// A NumPy data type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DType {
     /// `bool`.
     Bool,
@@ -54,15 +54,15 @@ impl DType {
         matches!(self, Self::F16 | Self::F32 | Self::F64)
     }
 
-    fn is_int(self) -> bool {
+    pub(super) fn is_int(self) -> bool {
         !self.is_float() && self != Self::Bool
     }
 
-    fn is_signed(self) -> bool {
+    pub(super) fn is_signed(self) -> bool {
         matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
     }
 
-    fn bits(self) -> u32 {
+    pub(super) fn bits(self) -> u32 {
         match self {
             Self::Bool | Self::U8 | Self::I8 => 8,
             Self::U16 | Self::I16 | Self::F16 => 16,
@@ -85,7 +85,7 @@ impl DType {
     }
 
     /// The range of an integer type.
-    fn range(self) -> (i128, i128) {
+    pub(super) fn range(self) -> (i128, i128) {
         match self {
             Self::Bool => (0, 1),
             Self::U8 => (0, u8::MAX as i128),
@@ -137,7 +137,7 @@ impl DType {
     }
 
     /// The floating-point type NumPy's float functions use for this type.
-    fn float_of(self) -> Self {
+    pub(super) fn float_of(self) -> Self {
         match self {
             Self::Bool | Self::U8 | Self::I8 => Self::F16,
             Self::U16 | Self::I16 => Self::F32,
@@ -282,7 +282,7 @@ fn wrap(v: i128, dt: DType) -> i128 {
 
 /// C's conversion of a double to an integer type as compiled on x86-64: truncation, with
 /// out-of-range values and NaN giving the "integer indefinite" value.
-fn float_to_int(f: f64, dt: DType) -> i128 {
+pub(super) fn float_to_int(f: f64, dt: DType) -> i128 {
     let t = f.trunc();
     if dt.bits() <= 32 && dt != DType::U32 {
         if t.is_finite() && t >= i32::MIN as f64 && t <= i32::MAX as f64 { t as i128 } else { i32::MIN as i128 }
@@ -294,7 +294,7 @@ fn float_to_int(f: f64, dt: DType) -> i128 {
 }
 
 /// Rounds a float to a float type's precision.
-fn round_float(v: f64, dt: DType) -> f64 {
+pub(super) fn round_float(v: f64, dt: DType) -> f64 {
     match dt {
         DType::F16 => f16::from_f64(v).to_f64(),
         DType::F32 => v as f32 as f64,
@@ -323,7 +323,7 @@ impl Val {
     }
 
     /// The value as an array, weak scalars taking NumPy's default types.
-    fn strong(&self) -> Result<Cow<'_, Arr>> {
+    pub(super) fn strong(&self) -> Result<Cow<'_, Arr>> {
         let a = match self {
             Val::Arr(a) => return Ok(Cow::Borrowed(a)),
             Val::Int(i) => {
@@ -342,7 +342,7 @@ impl Val {
 
     /// The value converted to `dt`. Weak integers outside the type's range are an error when
     /// `strict`, and wrap around otherwise.
-    fn to(&self, dt: DType, strict: bool) -> Result<Cow<'_, Arr>> {
+    pub(super) fn to(&self, dt: DType, strict: bool) -> Result<Cow<'_, Arr>> {
         let a = match self {
             Val::Arr(a) => return Ok(a.cast_ref(dt)),
             Val::Int(i) if dt.is_int() || dt == DType::Bool => {
@@ -360,7 +360,7 @@ impl Val {
 }
 
 /// The result type of an operation on these values, with NEP 50's weak Python scalars.
-fn result_type(vals: &[&Val]) -> Result<DType> {
+pub(super) fn result_type(vals: &[&Val]) -> Result<DType> {
     let strong: Vec<DType> = vals
         .iter()
         .filter_map(|v| match v {
@@ -414,7 +414,7 @@ fn map2<T: Copy, U: Copy, R>(a: &[T], b: &[U], f: impl Fn(T, U) -> R) -> Result<
 }
 
 /// Floating-point arithmetic in a given precision.
-trait Fl:
+pub(super) trait Fl:
     Copy
     + PartialOrd
     + std::ops::Add<Output = Self>
@@ -432,16 +432,17 @@ trait Fl:
     fn powf(self, o: Self) -> Self;
     fn atan2(self, o: Self) -> Self;
     fn hypot(self, o: Self) -> Self;
-    /// The function named `f` applied to each value of `a` in this precision, each result converted
-    /// back by `out`; `None` for an unknown name. Each function has a loop of its own, without a call
-    /// through a pointer per element.
-    fn map_unary(f: &str, a: &[f64], out: impl Fn(Self) -> f64) -> Option<Vec<f64>>;
+    /// The function named `f` applied to each value of `a` in this precision, converted with `to`
+    /// and back by `out`, into `results`; `None` for an unknown name. Each function has a loop of its
+    /// own, without a call through a pointer per element.
+    fn map_unary<S: Copy, R>(f: &str, a: &[S], to: impl Fn(S) -> Self, out: impl Fn(Self) -> R, results: &mut impl Extend<R>)
+    -> Option<()>;
 }
 
-/// `g` on each value of `a`, converted with `to` and back with `out`.
+/// `g` on each value of `a`, converted with `to` and back with `out`, into `results`.
 #[inline(always)]
-fn each_unary<T>(a: &[f64], to: impl Fn(f64) -> T, g: impl Fn(T) -> T, out: impl Fn(T) -> f64) -> Vec<f64> {
-    a.iter().map(|v| out(g(to(*v)))).collect()
+fn each_unary<S: Copy, T, R>(a: &[S], to: impl Fn(S) -> T, g: impl Fn(T) -> T, out: impl Fn(T) -> R, results: &mut impl Extend<R>) {
+    results.extend(a.iter().map(|v| out(g(to(*v)))));
 }
 
 macro_rules! impl_fl {
@@ -471,36 +472,41 @@ macro_rules! impl_fl {
             fn hypot(self, o: Self) -> Self {
                 <$t>::hypot(self, o)
             }
-            fn map_unary(f: &str, a: &[f64], out: impl Fn(Self) -> f64) -> Option<Vec<f64>> {
+            fn map_unary<S: Copy, R>(
+                f: &str,
+                a: &[S],
+                to: impl Fn(S) -> Self,
+                out: impl Fn(Self) -> R,
+                results: &mut impl Extend<R>,
+            ) -> Option<()> {
                 const PI: $t = $pi;
-                let to = |v: f64| v as $t;
                 Some(match f {
-                    "sqrt" => each_unary(a, to, |x: $t| x.sqrt(), &out),
-                    "exp" => each_unary(a, to, |x: $t| x.exp(), &out),
-                    "exp2" => each_unary(a, to, |x: $t| x.exp2(), &out),
-                    "expm1" => each_unary(a, to, |x: $t| x.exp_m1(), &out),
-                    "log" => each_unary(a, to, |x: $t| x.ln(), &out),
-                    "log10" => each_unary(a, to, |x: $t| x.log10(), &out),
-                    "log2" => each_unary(a, to, |x: $t| x.log2(), &out),
-                    "log1p" => each_unary(a, to, |x: $t| x.ln_1p(), &out),
-                    "sin" => each_unary(a, to, |x: $t| x.sin(), &out),
-                    "cos" => each_unary(a, to, |x: $t| x.cos(), &out),
-                    "tan" => each_unary(a, to, |x: $t| x.tan(), &out),
-                    "arcsin" => each_unary(a, to, |x: $t| x.asin(), &out),
-                    "arccos" => each_unary(a, to, |x: $t| x.acos(), &out),
-                    "arctan" => each_unary(a, to, |x: $t| x.atan(), &out),
-                    "sinh" => each_unary(a, to, |x: $t| x.sinh(), &out),
-                    "cosh" => each_unary(a, to, |x: $t| x.cosh(), &out),
-                    "tanh" => each_unary(a, to, |x: $t| x.tanh(), &out),
-                    "arcsinh" => each_unary(a, to, |x: $t| x.asinh(), &out),
-                    "arccosh" => each_unary(a, to, |x: $t| x.acosh(), &out),
-                    "arctanh" => each_unary(a, to, |x: $t| x.atanh(), &out),
-                    "cbrt" => each_unary(a, to, |x: $t| x.cbrt(), &out),
-                    "degrees" => each_unary(a, to, |x: $t| x * (180.0 / PI), &out),
-                    "radians" => each_unary(a, to, |x: $t| x * (PI / 180.0), &out),
-                    "rint" => each_unary(a, to, |x: $t| x.round_ties_even(), &out),
-                    "fabs" => each_unary(a, to, |x: $t| x.abs(), &out),
-                    "reciprocal" => each_unary(a, to, |x: $t| 1.0 / x, &out),
+                    "sqrt" => each_unary(a, to, |x: $t| x.sqrt(), out, results),
+                    "exp" => each_unary(a, to, |x: $t| x.exp(), out, results),
+                    "exp2" => each_unary(a, to, |x: $t| x.exp2(), out, results),
+                    "expm1" => each_unary(a, to, |x: $t| x.exp_m1(), out, results),
+                    "log" => each_unary(a, to, |x: $t| x.ln(), out, results),
+                    "log10" => each_unary(a, to, |x: $t| x.log10(), out, results),
+                    "log2" => each_unary(a, to, |x: $t| x.log2(), out, results),
+                    "log1p" => each_unary(a, to, |x: $t| x.ln_1p(), out, results),
+                    "sin" => each_unary(a, to, |x: $t| x.sin(), out, results),
+                    "cos" => each_unary(a, to, |x: $t| x.cos(), out, results),
+                    "tan" => each_unary(a, to, |x: $t| x.tan(), out, results),
+                    "arcsin" => each_unary(a, to, |x: $t| x.asin(), out, results),
+                    "arccos" => each_unary(a, to, |x: $t| x.acos(), out, results),
+                    "arctan" => each_unary(a, to, |x: $t| x.atan(), out, results),
+                    "sinh" => each_unary(a, to, |x: $t| x.sinh(), out, results),
+                    "cosh" => each_unary(a, to, |x: $t| x.cosh(), out, results),
+                    "tanh" => each_unary(a, to, |x: $t| x.tanh(), out, results),
+                    "arcsinh" => each_unary(a, to, |x: $t| x.asinh(), out, results),
+                    "arccosh" => each_unary(a, to, |x: $t| x.acosh(), out, results),
+                    "arctanh" => each_unary(a, to, |x: $t| x.atanh(), out, results),
+                    "cbrt" => each_unary(a, to, |x: $t| x.cbrt(), out, results),
+                    "degrees" => each_unary(a, to, |x: $t| x * (180.0 / PI), out, results),
+                    "radians" => each_unary(a, to, |x: $t| x * (PI / 180.0), out, results),
+                    "rint" => each_unary(a, to, |x: $t| x.round_ties_even(), out, results),
+                    "fabs" => each_unary(a, to, |x: $t| x.abs(), out, results),
+                    "reciprocal" => each_unary(a, to, |x: $t| 1.0 / x, out, results),
                     _ => return None,
                 })
             }
@@ -548,7 +554,7 @@ fn fbin(dt: DType, a: f64, b: f64, f: fn(Fbin, f64, f64) -> f64, f32op: fn(Fbin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fbin {
+pub(super) enum Fbin {
     Add,
     Sub,
     Mul,
@@ -566,7 +572,7 @@ enum Fbin {
     Copysign,
 }
 
-fn fbin_t<T: Fl>(op: Fbin, a: T, b: T) -> T {
+pub(super) fn fbin_t<T: Fl>(op: Fbin, a: T, b: T) -> T {
     match op {
         Fbin::Add => a + b,
         Fbin::Sub => a - b,
@@ -1112,10 +1118,11 @@ impl Evaluator<'_> {
                 let dt = a.dt.float_of();
                 let a = a.cast_ref(dt);
                 let a = a.floats();
-                let v = match dt {
-                    DType::F64 => f64::map_unary(canonical, &a, |r| r),
-                    DType::F32 => f32::map_unary(canonical, &a, |r| r as f64),
-                    _ => f32::map_unary(canonical, &a, |r| f16::from_f32(r).to_f64()),
+                let mut v = Vec::with_capacity(a.len());
+                match dt {
+                    DType::F64 => f64::map_unary(canonical, &a, |x| x, |r| r, &mut v),
+                    DType::F32 => f32::map_unary(canonical, &a, |x| x as f32, |r| r as f64, &mut v),
+                    _ => f32::map_unary(canonical, &a, |x| x as f32, |r| f16::from_f32(r).to_f64(), &mut v),
                 }
                 .expect("known function");
                 Ok(Val::scalar(dt, Data::F(v)))
@@ -1151,54 +1158,8 @@ impl Evaluator<'_> {
                 let a = vals[0].strong()?;
                 Ok(Val::Arr(match &a.data {
                     Data::F(v) => {
-                        let dt = a.dt;
-                        let r = |x: f64| -> f64 {
-                            if !x.is_finite() || decimals == 0 {
-                                return x.round_ties_even();
-                            }
-                            let abs = decimals.unsigned_abs();
-                            if decimals > 0 {
-                                if abs > 325 {
-                                    return x;
-                                }
-                                if abs > 308 {
-                                    let f1 = 1e300;
-                                    let f2 = 10f64.powi((abs - 300) as i32);
-                                    let y = (x * f1) * f2;
-                                    if !y.is_finite() {
-                                        return x;
-                                    }
-                                    return (y.round_ties_even() / f2) / f1;
-                                }
-                                let f_dt = round_float(10f64.powi(abs as i32), dt);
-                                if f_dt.is_finite() {
-                                    let y = round_float(x * f_dt, dt);
-                                    if !y.is_finite() {
-                                        return x;
-                                    }
-                                    y.round_ties_even() / f_dt
-                                } else {
-                                    let f = 10f64.powi(abs as i32);
-                                    let y = x * f;
-                                    if !y.is_finite() {
-                                        return x;
-                                    }
-                                    y.round_ties_even() / f
-                                }
-                            } else {
-                                if abs > 308 {
-                                    return 0.0_f64.copysign(x);
-                                }
-                                let f_dt = round_float(10f64.powi(abs as i32), dt);
-                                if f_dt.is_finite() {
-                                    round_float(x / f_dt, dt).round_ties_even() * f_dt
-                                } else {
-                                    let f = 10f64.powi(abs as i32);
-                                    (x / f).round_ties_even() * f
-                                }
-                            }
-                        };
-                        Arr { dt, data: Data::F(v.iter().map(|x| round_float(r(*x), dt)).collect()) }
+                        let r = Round::new(decimals, a.dt);
+                        Arr { dt: a.dt, data: Data::F(v.iter().map(|x| r.apply(*x)).collect()) }
                     }
                     _ if decimals >= 0 => a.into_owned(),
                     _ => {
@@ -1221,7 +1182,9 @@ impl Evaluator<'_> {
                         } else {
                             vec![0; a.ints().len()]
                         };
-                        Arr { dt: a.dt, data: Data::I(v) }
+                        // Booleans stay booleans (`wrap` gave each as 0 or 1).
+                        let data = if a.dt == DType::Bool { Data::B(v.iter().map(|x| *x != 0).collect()) } else { Data::I(v) };
+                        Arr { dt: a.dt, data }
                     }
                 }))
             }
@@ -1410,14 +1373,94 @@ impl Evaluator<'_> {
     }
 }
 
+/// NumPy's `round(x, decimals)` of floats of type `dt` (`npy_round` with its scaling), rounded to
+/// the type's precision; the powers of 10 are computed once.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Round {
+    decimals: i128,
+    dt: DType,
+    /// `10^(|decimals| - 300)`, for the decimals above 308.
+    f2: f64,
+    /// `10^|decimals|` in `f64`, and rounded to `dt`.
+    f: f64,
+    f_dt: f64,
+}
+
+impl Round {
+    pub(super) fn new(decimals: i128, dt: DType) -> Self {
+        let abs = decimals.unsigned_abs();
+        let (mut f2, mut f, mut f_dt) = (1.0, 1.0, 1.0);
+        if decimals > 308 && abs <= 325 {
+            f2 = 10f64.powi((abs - 300) as i32);
+        } else if decimals != 0 && abs <= 308 {
+            f = 10f64.powi(abs as i32);
+            f_dt = round_float(f, dt);
+        }
+        Self { decimals, dt, f2, f, f_dt }
+    }
+
+    /// `x` rounded.
+    #[inline]
+    pub(super) fn apply(&self, x: f64) -> f64 {
+        let (decimals, dt) = (self.decimals, self.dt);
+        let r = |x: f64| -> f64 {
+            if !x.is_finite() || decimals == 0 {
+                return x.round_ties_even();
+            }
+            let abs = decimals.unsigned_abs();
+            if decimals > 0 {
+                if abs > 325 {
+                    return x;
+                }
+                if abs > 308 {
+                    let f1 = 1e300;
+                    let f2 = self.f2;
+                    let y = (x * f1) * f2;
+                    if !y.is_finite() {
+                        return x;
+                    }
+                    return (y.round_ties_even() / f2) / f1;
+                }
+                let f_dt = self.f_dt;
+                if f_dt.is_finite() {
+                    let y = round_float(x * f_dt, dt);
+                    if !y.is_finite() {
+                        return x;
+                    }
+                    y.round_ties_even() / f_dt
+                } else {
+                    let f = self.f;
+                    let y = x * f;
+                    if !y.is_finite() {
+                        return x;
+                    }
+                    y.round_ties_even() / f
+                }
+            } else {
+                if abs > 308 {
+                    return 0.0_f64.copysign(x);
+                }
+                let f_dt = self.f_dt;
+                if f_dt.is_finite() {
+                    round_float(x / f_dt, dt).round_ties_even() * f_dt
+                } else {
+                    let f = self.f;
+                    (x / f).round_ties_even() * f
+                }
+            }
+        };
+        round_float(r(x), dt)
+    }
+}
+
 /// The type of a NumPy function's operands, Python numbers taking default types when all
 /// operands are Python numbers.
-fn function_type(a: &Val, b: &Val) -> Result<DType> {
+pub(super) fn function_type(a: &Val, b: &Val) -> Result<DType> {
     if a.is_weak() && b.is_weak() { Ok(promote(a.strong()?.dt, b.strong()?.dt)) } else { result_type(&[a, b]) }
 }
 
 /// A type named in an expression (`float32`, `np.uint8`, `"int16"`).
-fn type_name(e: &Expr) -> Result<DType> {
+pub(super) fn type_name(e: &Expr) -> Result<DType> {
     match e {
         Expr::Name(n) => DType::parse(n).ok_or_else(|| Error::InvalidArgument(format!("unknown data type '{n}'"))),
         _ => Err(Error::InvalidArgument("astype() needs a type name such as float32".into())),
@@ -1494,6 +1537,17 @@ mod tests {
         assert!(eval("C + 1", &u8a, &u8a).is_err());
         assert_eq!(eval("2 ** -1", &u8a, &u8a).unwrap(), Val::Float(0.5));
         assert_eq!(eval("7 // 2 + pi * 0", &u8a, &u8a).unwrap(), Val::Float(3.0));
+    }
+
+    /// `round` of booleans with negative decimals gives booleans held as booleans, which `where`
+    /// can select between (it panicked when they were held as integers).
+    #[test]
+    fn round_of_booleans_with_negative_decimals_stays_boolean() {
+        let a = arr(DType::U8, &[0.0, 7.0]);
+        let Val::Arr(r) = eval("round(A > 0, -1)", &a, &a).unwrap() else { panic!() };
+        assert_eq!(r, Arr { dt: DType::Bool, data: Data::B(vec![false, false]) });
+        let Val::Arr(r) = eval("where(A > 0, round(A > 0, -1), True)", &a, &a).unwrap() else { panic!() };
+        assert_eq!(r, Arr { dt: DType::Bool, data: Data::B(vec![true, false]) });
     }
 
     /// Each floating-point function applies its own function, in the precision NumPy uses:
