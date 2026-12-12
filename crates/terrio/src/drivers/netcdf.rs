@@ -967,7 +967,9 @@ impl Plan {
         use netcdf_reader::{NcSliceInfo, NcSliceInfoElem::Slice};
         let first_row = if self.south_up { self.rows - w.y - w.height } else { w.y };
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
-        let mut out = Vec::with_capacity(w.width * w.height * bands.len());
+        let mut out = Vec::new();
+        let n = crate::dataset::fallible::len(&[w.width, w.height, bands.len()], "a netCDF window")?;
+        crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;
         let mut i = 0;
         while i < bands.len() {
             let mut j = i + 1;
@@ -1026,10 +1028,15 @@ impl crate::cog::WindowSource for NcWindow {
         if level != 0 {
             return Err(Error::InvalidArgument("netCDF variables have no overviews".into()));
         }
-        window.check(self.plan.cols, self.plan.rows)?;
-        let whole = window == crate::Window::full(self.plan.cols, self.plan.rows) && bands.iter().copied().eq(1..=self.plan.bands);
-        let selection = if whole { None } else { Some((window, bands)) };
-        self.plan.read(&self.file, &self.path, selection)
+        let p = &self.plan;
+        window.check(p.cols, p.rows)?;
+        let bands = crate::cog::read_bands(bands, p.bands)?;
+        if let Some(data_type) = pixel_type(&p.dtype, p.unsigned) {
+            crate::dataset::fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), data_type)?;
+        }
+        let whole = window == crate::Window::full(p.cols, p.rows) && bands.iter().copied().eq(1..=p.bands);
+        let selection = if whole { None } else { Some((window, bands.as_slice())) };
+        p.read(&self.file, &self.path, selection)
     }
 }
 
@@ -1268,6 +1275,39 @@ fn grid_mapping_crs(g: &NcVariable) -> Option<CrsInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window source refuses bands the variable does not have, and a window of more samples
+    /// than the process can hold, before it allocates or indexes anything.
+    #[test]
+    fn a_window_refuses_bands_that_do_not_exist_and_buffers_that_cannot_be_held() {
+        use crate::cog::WindowSource;
+        use crate::raster::{CrsInfo, DataType, RasterData};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nc");
+        let (cols, rows, bands) = (40, 30, 3);
+        let data = RasterData::from_f64_vec(DataType::F32, (0..cols * rows * bands).map(|i| (i % 100) as f64).collect());
+        let r =
+            common::make_raster(cols, rows, bands, data, [10.0, 0.5, 0.0, 50.0, 0.0, -0.25], CrsInfo::from_epsg(4326), Some(-1.0)).unwrap();
+        super::super::netcdf_write::write(
+            &r,
+            None,
+            &path,
+            &super::super::netcdf_write::Options { format: Some("NC4"), ..Default::default() },
+        )
+        .unwrap();
+        let Opened::Window(_, mut source) = open_lazy(&path, None, Box::new(())).unwrap() else { panic!("not read by window") };
+        let window = crate::Window { x: 0, y: 0, width: 4, height: 4 };
+        for bad in [vec![0], vec![4], vec![1, 0]] {
+            assert!(matches!(source.read(0, window, &bad), Err(Error::InvalidArgument(_))), "bands {bad:?}");
+        }
+        assert_eq!(source.read(0, window, &[3, 1]).unwrap().len(), 32);
+        if let Some(usable) = crate::dataset::fallible::usable_memory() {
+            let repeats = usable as usize / (cols * rows * 4) + 2;
+            let many = vec![1; repeats];
+            let full = crate::Window::full(cols, rows);
+            assert!(matches!(source.read(0, full, &many), Err(Error::ResourceLimit(_))));
+        }
+    }
 
     /// Explicit selection does not reopen HDF5 (or clone a byte-backed file); an unavailable
     /// auxiliary header on a listing retains the netCDF reader's order rather than guessing.

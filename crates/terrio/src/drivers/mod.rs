@@ -376,12 +376,12 @@ pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
     None
 }
 
-/// Opens a netCDF variable or an HDF5 dataset of a local file (or of a remote one, downloaded
-/// whole once) to be read by window: a window is read from the chunks (or the rows of a
-/// contiguous variable) it covers alone. A subdataset name (`NETCDF:"file.nc":variable`,
-/// `HDF5:"file.h5"://dataset`), or the name of a local file with a netCDF or HDF5 extension (its
-/// first variable or dataset). `None` for anything else, which the whole read opens. A variable
-/// that cannot be read by window is read whole, as the whole read does.
+/// Opens a netCDF variable or an HDF5 dataset to be read by window: a window is read from the
+/// chunks (or the rows of a contiguous variable) it covers alone. A subdataset name
+/// (`NETCDF:"file.nc":variable`, `HDF5:"file.h5"://dataset`, whose file, if remote, is downloaded
+/// whole once), or the name of a local file with a netCDF or HDF5 extension (its first variable or dataset). `None` for anything else, and when the file
+/// cannot be opened for windows, which the whole read opens (or refuses). A variable that cannot
+/// be read by window is read whole, as the whole read does.
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRaster>> {
     enum Kind {
@@ -403,27 +403,28 @@ pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRast
         }
         (kind, path.to_string(), None)
     };
-    Some(crate::vfs::resolve(&file).and_then(|local| {
-        let driver = if matches!(kind, Kind::Hdf5) { RasterDriver::HDF5 } else { RasterDriver::NetCDF };
-        driver.ensure_built()?;
-        let p = local.path().to_path_buf();
-        let keep = Box::new(local);
-        let opened = match kind {
-            Kind::Hdf5 => hdf5::open_lazy(&p, &file, selected.as_deref(), keep).map(|o| match o {
-                hdf5::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
-                hdf5::Opened::Whole(ds) => (ds, None),
-            }),
-            Kind::NetCdf => netcdf::open_lazy(&p, selected.as_deref(), keep).map(|o| match o {
-                netcdf::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
-                netcdf::Opened::Whole(ds) => (ds, None),
-            }),
-        };
-        let (mut ds, source) = opened?;
-        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
-        Ok(match source {
-            Some(source) => crate::LazyRaster::from_source(*ds, source),
-            None => (*ds).into(),
-        })
+    // A failure to open for windows (a file the pure reader refuses, a driver that is not built or
+    // not allowed, a download that fails) leaves the file to the whole read, as before: its own
+    // fallbacks (GDAL's, when built) and its errors apply.
+    let local = crate::vfs::resolve(&file).ok()?;
+    let driver = if matches!(kind, Kind::Hdf5) { RasterDriver::HDF5 } else { RasterDriver::NetCDF };
+    driver.ensure_built().ok()?;
+    let p = local.path().to_path_buf();
+    let keep = Box::new(local);
+    let (mut ds, source) = match kind {
+        Kind::Hdf5 => match hdf5::open_lazy(&p, &file, selected.as_deref(), keep).ok()? {
+            hdf5::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
+            hdf5::Opened::Whole(ds) => (ds, None),
+        },
+        Kind::NetCdf => match netcdf::open_lazy(&p, selected.as_deref(), keep).ok()? {
+            netcdf::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
+            netcdf::Opened::Whole(ds) => (ds, None),
+        },
+    };
+    nodata::apply_pam(&p.to_string_lossy(), &mut ds);
+    Some(Ok(match source {
+        Some(source) => crate::LazyRaster::from_source(*ds, source),
+        None => (*ds).into(),
     }))
 }
 

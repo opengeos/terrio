@@ -69,6 +69,66 @@ fn files(dir: &Path, data_type: DataType, bands: usize) -> Vec<String> {
     out
 }
 
+/// A netCDF-4 file written with the multidimensional writer: a float variable `b` of `leading`
+/// dimensions, then 7 rows and 5 columns on coordinates that increase (as GDAL writes them, so
+/// that the rows are stored south-up), a fill value, and a valid range that masks some values.
+fn grid_variable(dir: &Path, name: &str, leading: &[usize], deflate: Option<u8>) -> String {
+    use serde_json::json;
+    use terrio::multidim::{Array, ArrayInfo, Buffer, Dataset, Dimension, Group, NetcdfOptions, NetcdfWriter};
+    let dim = |name: &str, size: usize, coordinate: bool| Dimension {
+        name: name.into(),
+        path: format!("/{name}"),
+        size,
+        unlimited: false,
+        indexing_variable: coordinate.then(|| format!("/{name}")),
+    };
+    let declare = |name: &str, dimensions: Vec<Dimension>, chunks: Option<Vec<usize>>, attributes: serde_json::Value| {
+        Array::declare(ArrayInfo {
+            name: name.into(),
+            path: format!("/{name}"),
+            data_type: DataType::F32,
+            dimensions,
+            chunks,
+            attributes,
+            coordinates: vec![],
+        })
+        .unwrap()
+    };
+    let (rows, cols) = (7, 5);
+    let (y, x) = (dim("y", rows, true), dim("x", cols, true));
+    let mut dims: Vec<Dimension> = leading.iter().enumerate().map(|(i, n)| dim(&format!("lead{i}"), *n, false)).collect();
+    dims.push(y.clone());
+    dims.push(x.clone());
+    let mut chunks = vec![1; leading.len()];
+    chunks.extend([3, 3]);
+    let mut root = Group::new("/");
+    root.dimensions = dims.clone();
+    root.arrays = vec![
+        declare("y", vec![y.clone()], Some(vec![rows]), json!({"units": "m", "standard_name": "projection_y_coordinate"})),
+        declare("x", vec![x.clone()], Some(vec![cols]), json!({"units": "m", "standard_name": "projection_x_coordinate"})),
+        declare("b", dims, Some(chunks), json!({"_FillValue": -9999.0, "valid_range": [5.0, 150.0]})),
+    ];
+    root.arrays[2].set_attribute_type("_FillValue", DataType::F32).unwrap();
+    root.arrays[2].set_attribute_type("valid_range", DataType::F32).unwrap();
+    let path = dir.join(name);
+    let floats = |values: Vec<f32>, shape: Vec<usize>| Buffer {
+        data_type: DataType::F32,
+        shape,
+        bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    };
+    let mut writer =
+        NetcdfWriter::create_with_options(&path, &Dataset { driver: "Memory".into(), root }, NetcdfOptions { deflate }).unwrap();
+    writer.write_window("y", &[0], &floats((0..rows).map(|i| 1000.0 + 30.0 * i as f32).collect(), vec![rows])).unwrap();
+    writer.write_window("x", &[0], &floats((0..cols).map(|i| 500.0 + 30.0 * i as f32).collect(), vec![cols])).unwrap();
+    let n: usize = leading.iter().product::<usize>() * rows * cols;
+    let mut shape = leading.to_vec();
+    shape.extend([rows, cols]);
+    let values = (0..n).map(|i| ((i * 7) % 200) as f32).collect();
+    writer.write_window("b", &vec![0; shape.len()], &floats(values, shape)).unwrap();
+    writer.close().unwrap();
+    path.to_str().unwrap().to_string()
+}
+
 /// The fixtures of the repository that are rasters.
 fn repository_files() -> Vec<String> {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
@@ -135,6 +195,13 @@ fn a_variable_opened_by_window_reads_as_it_reads_whole() {
     for (t, b) in [(DataType::F32, BANDS), (DataType::I16, 1), (DataType::U8, BANDS), (DataType::F64, 2)] {
         paths.extend(files(dir.path(), t, b));
     }
+    // South-up rows (increasing y), with one, two and three leading dimensions (the bands are
+    // their product, the last varying fastest), chunked and not.
+    for (i, (leading, deflate)) in
+        [(vec![3], Some(1)), (vec![3], None), (vec![2, 3], Some(1)), (vec![2, 2, 2], None)].into_iter().enumerate()
+    {
+        paths.push(grid_variable(dir.path(), &format!("grid{i}.nc"), &leading, deflate));
+    }
     let mut by_window = 0;
     for name in paths.iter().flat_map(|p| names(p)) {
         let Ok(eager) = terrio::open_raster(&name) else { continue };
@@ -173,7 +240,7 @@ fn a_variable_opened_by_window_reads_as_it_reads_whole() {
             }
         }
     }
-    assert!(by_window >= 10, "{by_window} of the variables were opened to be read by window");
+    assert!(by_window >= 14, "{by_window} of the variables were opened to be read by window");
 }
 
 /// The largest allocation made while `f` runs, on any thread.
@@ -252,5 +319,56 @@ fn a_window_reads_only_what_it_covers() {
             terrio::open_raster(path).unwrap();
         });
         assert!(largest >= whole_bytes, "{path}: the whole variable asked for {largest} bytes at once");
+    }
+}
+
+/// The rows of a variable on increasing y are stored bottom first and read top first, with values
+/// outside the valid range masked, as a whole read gives them: the lazy read does the same for
+/// each window and for the bands of several leading dimensions.
+#[test]
+fn south_up_rows_and_leading_dimensions_are_read_in_order() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = grid_variable(dir.path(), "grid.nc", &[2, 3], Some(1));
+    let mut lazy = LazyRaster::open(&path).unwrap();
+    assert!(lazy.is_lazy());
+    assert_eq!((lazy.width(), lazy.height(), lazy.band_count()), (5, 7, 6));
+    // The file's value at (band, row, column), masked by the valid range.
+    let stored = |band: usize, row: usize, col: usize| {
+        let v = (((band * 7 + row) * 5 + col) * 7 % 200) as f64;
+        if (5.0..=150.0).contains(&v) { v } else { -9999.0 }
+    };
+    for (w, bands) in [
+        (Window { x: 0, y: 0, width: 5, height: 7 }, vec![1, 2, 3, 4, 5, 6]),
+        (Window { x: 1, y: 0, width: 3, height: 2 }, vec![5, 2]),
+        (Window { x: 4, y: 5, width: 1, height: 2 }, vec![6]),
+        (Window { x: 0, y: 3, width: 5, height: 1 }, vec![4, 4, 1]),
+    ] {
+        let read = lazy.read_window(w, &WindowOptions { bands: bands.clone(), overview: None }).unwrap().raster.data.to_f64_vec();
+        let mut expected = Vec::new();
+        for &b in &bands {
+            for y in w.y..w.y + w.height {
+                // Raster row `y` from the top is the file's row `6 - y`.
+                expected.extend((w.x..w.x + w.width).map(|x| stored(b - 1, 6 - y, x)));
+            }
+        }
+        assert!(same(&read, &expected), "window {w:?} of bands {bands:?}: {read:?} against {expected:?}");
+    }
+}
+
+/// A file the window reader cannot open is left to the whole read: `LazyRaster::open` gives what
+/// `open_raster` gives, here its refusal.
+#[test]
+fn a_file_the_window_reader_refuses_is_left_to_the_whole_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["not.nc", "not.h5", "NETCDF:\"missing.nc\":b"] {
+        let path = if name.contains(':') { name.to_string() } else { dir.path().join(name).to_str().unwrap().to_string() };
+        if !name.contains(':') {
+            std::fs::write(&path, b"this is not a scientific data file").unwrap();
+        }
+        let whole = terrio::open_raster(&path).err().map(|e| e.to_string());
+        let lazy = LazyRaster::open(&path).err().map(|e| e.to_string());
+        assert!(whole.is_some(), "{name}");
+        assert_eq!(lazy, whole, "{name}");
     }
 }
