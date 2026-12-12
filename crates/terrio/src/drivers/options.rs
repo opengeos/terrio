@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! Consumed-key creation-option parser for raster and vector drivers.
+//!
+//! Tracks which keys a driver inspects or explicitly allows, then emits GDAL-style
+//! warnings for any unrecognized options instead of silently ignoring them.
+
+/// Case-insensitive view over `(KEY, VALUE)` creation options that records which keys
+/// were consumed by the driver.
+pub(crate) struct CreationOptions<'a> {
+    pairs: &'a [(String, String)],
+    consumed: Vec<bool>,
+}
+
+impl<'a> CreationOptions<'a> {
+    /// Creates a new tracker over `pairs` with all keys initially unconsumed.
+    pub(crate) fn new(pairs: &'a [(String, String)]) -> Self {
+        Self { pairs, consumed: vec![false; pairs.len()] }
+    }
+
+    /// Marks every occurrence of `key` (case-insensitive) as consumed and returns the
+    /// last supplied value, matching GDAL's last-wins creation option semantics.
+    pub(crate) fn get(&mut self, key: &str) -> Option<&'a str> {
+        let mut last = None;
+        for (i, (k, v)) in self.pairs.iter().enumerate() {
+            if k.eq_ignore_ascii_case(key) {
+                self.consumed[i] = true;
+                last = Some(v.as_str());
+            }
+        }
+        last
+    }
+
+    /// Marks all keys listed in `keys` as consumed (for options parsed by downstream helpers).
+    pub(crate) fn allow(&mut self, keys: &[&str]) {
+        for (i, (k, _)) in self.pairs.iter().enumerate() {
+            if keys.iter().any(|allowed| k.eq_ignore_ascii_case(allowed)) {
+                self.consumed[i] = true;
+            }
+        }
+    }
+
+    /// Marks all keys starting with `prefix` (case-insensitive) as consumed.
+    pub(crate) fn allow_prefix(&mut self, prefix: &str) {
+        let plen = prefix.len();
+        for (i, (k, _)) in self.pairs.iter().enumerate() {
+            if k.len() >= plen && k.is_char_boundary(plen) && k[..plen].eq_ignore_ascii_case(prefix) {
+                self.consumed[i] = true;
+            }
+        }
+    }
+
+    /// Returns deduplicated unconsumed option keys, excluding internal `@`-prefixed keys.
+    pub(crate) fn unconsumed_keys(&self) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
+        for (i, (k, _)) in self.pairs.iter().enumerate() {
+            if !self.consumed[i] && !k.starts_with('@') && !out.iter().any(|seen| seen.eq_ignore_ascii_case(k)) {
+                out.push(k.as_str());
+            }
+        }
+        out
+    }
+
+    /// Emits a GDAL-style warning for each unconsumed creation option.
+    pub(crate) fn warn_unknown(&self, driver_name: &str) {
+        for key in self.unconsumed_keys() {
+            crate::warnings::warn(format!("driver {driver_name} does not support creation option {key}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::RasterDriver;
+    use crate::raster::{DataType, Raster, RasterConfig, RasterData};
+
+    #[test]
+    fn consumed_keys_and_internal_keys_are_not_warned() {
+        let pairs = vec![
+            ("QUALITY".into(), "90".into()),
+            ("quality".into(), "95".into()),
+            ("GEOREFERENCED".into(), "NO".into()),
+            ("@INTERNAL".into(), "1".into()),
+            ("BOGUS".into(), "YES".into()),
+            ("bogus".into(), "NO".into()),
+        ];
+        let mut opts = CreationOptions::new(&pairs);
+        assert_eq!(opts.get("QUALITY"), Some("95"));
+        opts.allow(&["GEOREFERENCED"]);
+        assert_eq!(opts.unconsumed_keys(), vec!["BOGUS"]);
+    }
+
+    #[test]
+    fn allow_prefix_handles_multibyte_keys_safely() {
+        let pairs = vec![("GRIB_UNIT".into(), "K".into()), ("é".into(), "1".into())];
+        let mut opts = CreationOptions::new(&pairs);
+        opts.allow_prefix("GRIB_");
+        assert_eq!(opts.unconsumed_keys(), vec!["é"]);
+    }
+
+    #[test]
+    fn native_drivers_warn_on_unknown_creation_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let raster_1b = Raster::from_data_native(
+            RasterConfig { rows: 2, cols: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
+            RasterData::U8(vec![10, 20, 30, 40]),
+        )
+        .unwrap();
+        let raster_3b = Raster::from_data_native(
+            RasterConfig { rows: 2, cols: 2, bands: 3, data_type: DataType::U8, ..Default::default() },
+            RasterData::U8(vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]),
+        )
+        .unwrap();
+
+        let cases: &[(&str, RasterDriver, &str, bool)] = &[
+            ("out.png", RasterDriver::PNG, "PNG", false),
+            ("out.jpg", RasterDriver::JPEG, "JPEG", false),
+            ("out.webp", RasterDriver::WEBP, "WEBP", true),
+            ("out.asc", RasterDriver::AAIGrid, "AAIGrid", false),
+            ("out.envi", RasterDriver::ENVI, "ENVI", false),
+        ];
+        for (filename, driver, expected_name, rgb) in cases {
+            let path = dir.path().join(filename);
+            let _ = crate::warnings::take();
+            let write_opts = crate::RasterWriteOptions {
+                driver: Some(*driver),
+                creation_options: vec![("UNSUPPORTED_FOO".into(), "BAR".into())],
+                ..Default::default()
+            };
+            let src = if *rgb { &raster_3b } else { &raster_1b };
+            crate::write_raster(src, path.to_str().unwrap(), &write_opts).unwrap();
+            let warned = crate::warnings::take();
+            assert!(
+                warned.iter().any(|w| w.contains(&format!("driver {expected_name} does not support creation option UNSUPPORTED_FOO"))),
+                "{expected_name}: expected unknown creation option warning, got {warned:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_driver_creation_options_emit_no_unknown_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let raster = Raster::from_data_native(
+            RasterConfig { rows: 2, cols: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
+            RasterData::U8(vec![10, 20, 30, 40]),
+        )
+        .unwrap();
+        let _ = crate::warnings::take();
+        let write_opts = crate::RasterWriteOptions {
+            driver: Some(RasterDriver::PNG),
+            creation_options: vec![("ZLEVEL".into(), "6".into()), ("GEOREFERENCED".into(), "NO".into())],
+            ..Default::default()
+        };
+        crate::write_raster(&raster, dir.path().join("valid.png").to_str().unwrap(), &write_opts).unwrap();
+        let warned = crate::warnings::take();
+        assert!(!warned.iter().any(|w| w.contains("does not support creation option")), "unexpected unknown-option warning: {warned:?}");
+    }
+}
