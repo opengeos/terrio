@@ -445,6 +445,7 @@ impl GeoParquetBatches {
             Some((c, members)) => (rect, Filter::Covering(c, members)),
             None => (rect, geom_index.map_or(Filter::None, |g| Filter::Geometry(file_schema.field(g).name().clone()))),
         });
+        let geometry_filter = geom_index.map(|g| Filter::Geometry(file_schema.field(g).name().clone()));
         let mut read: Vec<usize> = wanted.clone();
         if let Some((_, Filter::Covering(c, _) | Filter::Geometry(c))) = &filter {
             read.extend(index(c));
@@ -588,8 +589,12 @@ impl GeoParquetBatches {
             let mut batches = Vec::new();
             for batch in read_group(g, &main_mask, selection)? {
                 let batch = batch.map_err(|e| err(&e))?;
-                let keep = match &filter {
-                    Some((rect, f)) if !selected => Some(f.rows(&batch, *rect, &encoding)?),
+                // Rows picked by their covering bounding box must also meet the rectangle by
+                // their geometry's own, as GDAL tests it: a Float32 covering can touch a
+                // rectangle that its geometry does not.
+                let keep = match (&filter, &geometry_filter) {
+                    (Some((rect, f)), _) if !selected => Some(f.rows(&batch, *rect, &encoding)?),
+                    (Some((rect, Filter::Covering(..))), Some(g)) => Some(g.rows(&batch, *rect, &encoding)?),
                     _ => None,
                 };
                 let columns: Vec<ArrayRef> = output_indices
@@ -665,20 +670,30 @@ impl Filter {
             Filter::Geometry(g) => {
                 let a = batch.column_by_name(g).ok_or_else(|| perr(&"no geometry column"))?;
                 let a = a.as_ref();
-                let inside = |b: [f64; 4]| b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0;
+                // As GDAL's filter: a geometry whose bounding box meets the rectangle without
+                // lying inside it must itself intersect it.
+                let filter = crate::ops::vector_filter::SpatialFilter::rect((x0, y0, x1, y1));
+                let meets = |b: Option<[f64; 4]>, i: usize, decoded: Option<&wbvector::Geometry>| match b {
+                    Some(b) if b[0] >= x0 && b[2] <= x1 && b[1] >= y0 && b[3] <= y1 => true,
+                    Some(b) if b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0 => match decoded {
+                        Some(g) => filter.intersects(g),
+                        None => super::geoparquet::geometry(a, i, encoding).is_some_and(|g| filter.intersects(&g)),
+                    },
+                    _ => false,
+                };
                 let keep: Vec<bool> = match (encoding, a.data_type()) {
                     ("wkb", DataType::Binary) => {
                         let a = a.as_binary::<i32>();
-                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_bbox(a.value(i)).is_some_and(inside))
+                        crate::par::map_range(a.len(), |i| !a.is_null(i) && meets(wkb_bbox(a.value(i)), i, None))
                     }
                     ("wkb", DataType::LargeBinary) => {
                         let a = a.as_binary::<i64>();
-                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_bbox(a.value(i)).is_some_and(inside))
+                        crate::par::map_range(a.len(), |i| !a.is_null(i) && meets(wkb_bbox(a.value(i)), i, None))
                     }
                     _ => crate::par::map_range(a.len(), |i| {
-                        super::geoparquet::geometry(a, i, encoding)
-                            .and_then(|g| g.bbox())
-                            .is_some_and(|b| inside([b.min_x, b.min_y, b.max_x, b.max_y]))
+                        let g = super::geoparquet::geometry(a, i, encoding);
+                        let b = g.as_ref().and_then(|g| g.bbox()).map(|b| [b.min_x, b.min_y, b.max_x, b.max_y]);
+                        meets(b, i, g.as_ref())
                     }),
                 };
                 Ok(keep.into_iter().map(Some).collect())

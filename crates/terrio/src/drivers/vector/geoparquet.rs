@@ -417,6 +417,9 @@ pub(crate) struct ParquetStream {
     encoding: String,
     fids: Option<Vec<u64>>,
     fid: u64,
+    /// A filter whose rows were picked by bounding box: the features kept must also intersect it
+    /// by their geometry, as GDAL tests it.
+    geometry_rect: Option<(f64, f64, f64, f64)>,
     meta: Arc<parquet::file::metadata::ParquetMetaData>,
     /// The columns decoded (all by default; see [`Self::select_columns`]), and the file's
     /// top-level columns a decoded batch holds, in order, when not all.
@@ -593,6 +596,7 @@ impl ParquetStream {
             encoding,
             fids,
             fid: 0,
+            geometry_rect: bbox,
             meta: window_meta,
             mask,
             roots: None,
@@ -702,6 +706,22 @@ impl ParquetStream {
 
     /// The features of the next record batch, decoded in parallel; `None` at the end.
     pub(crate) fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        loop {
+            let Some(mut features) = self.next_decoded()? else { return Ok(None) };
+            // As GDAL's filter: a Float32 covering can touch a rectangle that its geometry does
+            // not, and a bounding box one that the geometry does not intersect.
+            if let Some((x0, y0, x1, y1)) = self.geometry_rect.filter(|_| self.geom_index.is_some()) {
+                let filter = crate::ops::vector_filter::SpatialFilter::rect((x0, y0, x1, y1));
+                features.retain(|f| f.geometry.as_ref().is_some_and(|g| filter.intersects(g)));
+                if features.is_empty() {
+                    continue;
+                }
+            }
+            return Ok(Some(features));
+        }
+    }
+
+    fn next_decoded(&mut self) -> Result<Option<Vec<Feature>>> {
         let Some(batch) = self.windows.next()? else { return Ok(None) };
         if let Some(fids) = &mut self.fids {
             fids.extend(self.windows.take_fids());
