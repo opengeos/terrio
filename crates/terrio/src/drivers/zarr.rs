@@ -400,8 +400,9 @@ impl Array {
     /// The index of the shard `key`, of `count` entries read from `range`, read once while the
     /// array is open, as zarrita keeps them: a later window, or a strip of a window, in the same
     /// shard fetches only its inner chunks. It is read again when the shard has changed since
-    /// (`stamp`, [`Node::stamp`]); with no stamp (a shard changed less than 2 seconds ago) the
-    /// index the array has is used as it is. `None` when the shard is missing.
+    /// (`stamp`, [`Node::stamp`]); with no stamp (a shard changed less than the store's settle
+    /// time ago) the index the array has is used as it is: indexes are each array's own, never
+    /// shared. `None` when the shard is missing.
     fn shard_index(&self, key: &str, count: usize, range: Range, stamp: Option<u64>) -> Result<Option<ShardIndex>> {
         let want = stamp.unwrap_or(0);
         if let Some(index) =
@@ -1726,7 +1727,7 @@ fn decode_chunk(
     let keeps = |origin: &[usize], cshape: &[usize]| region.is_some_and(|r| partly_covered(a, r, origin, cshape));
     let keep = |inner: usize, origin: &[usize], cshape: &[usize], buf: Decoded| {
         // Kept with the stamp taken before the read; none taken, or `None` (a file changed less than
-        // 2 seconds ago), leaves 0, which no other array places.
+        // the store's settle time ago), leaves 0, which no other array places.
         if let Some((s, i)) = cache_key(inner)
             && keeps(origin, cshape)
         {
@@ -4957,8 +4958,9 @@ mod tests {
         assert_eq!(read_region(&a, start, shape).unwrap(), row(7, 9).repeat(4));
         assert!(crate::block_cache::contains(b.cache.0, 0, 0) && crate::block_cache::contains(b.cache.0, 1, 0));
         assert_eq!(read_region(&b, start, shape).unwrap(), row(7, 9).repeat(4));
-        // A chunk rewritten since (modified later) is read anew by every array, one kept before
-        // the change or after it alike.
+        // A chunk rewritten since (modified later) does not match the stamp it was kept with: the
+        // second array reads it anew and replaces the shared entry, which the first then places,
+        // its stamp being the file's.
         write(1, 5, 10);
         assert_eq!(read_region(&b, start, shape).unwrap(), row(7, 5).repeat(4));
         assert_eq!(read_region(&a, start, shape).unwrap(), row(7, 5).repeat(4));
