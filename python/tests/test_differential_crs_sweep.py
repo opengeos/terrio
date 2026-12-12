@@ -170,7 +170,7 @@ def test_registry_esri_and_iau_sweep():
         "+proj=longlat +ellps=GRS80 +no_defs",
     ],
 )
-def test_custom_wkt2_proj4_equality_and_geokeys_roundtrip(proj_str: str):
+def test_custom_wkt2_proj4_equality_and_geotiff_roundtrip(proj_str: str):
     """WKT2 without EPSG code keeps non-empty to_proj4(), semantic equality, and GeoKeys parity."""
     ref = osr.SpatialReference()
     ref.ImportFromProj4(proj_str)
@@ -229,8 +229,9 @@ def test_transform_bounds_matrix_matches_rasterio(
     """Polar, antimeridian-adjacent, and regional transform_bounds match rasterio/GDAL."""
     got = rio.warp.transform_bounds(src_crs, dst_crs, *bounds, densify_pts=densify_pts)
     expected = rio_transform_bounds(src_crs, dst_crs, *bounds, densify_pts=densify_pts)
+    # Explicit absolute tolerances: 1e-6 deg for geographic targets, 1e-3 m for projected targets.
     tol = 1e-6 if dst_crs == "EPSG:4326" else 1e-3
     for a, b in zip(got, expected, strict=True):
-        assert math.isclose(a, b, rel_tol=1e-7, abs_tol=tol), (
-            f"{src_crs}->{dst_crs}: {got} vs {expected}"
+        assert math.isclose(a, b, rel_tol=0.0, abs_tol=tol), (
+            f"{src_crs}->{dst_crs}: {got} vs {expected} (abs_tol={tol})"
         )

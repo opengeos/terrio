@@ -954,7 +954,10 @@ pub(crate) struct FgbEncoder {
 
 impl FgbEncoder {
     /// An encoder for the features of `layer` (its fields; its features are not read), whose
-    /// features `profile` describes.
+    /// features `profile` describes. FlatGeobuf carries a single layer-wide `has_z` / `has_m`
+    /// flag in its header, so in an inferred mixed-dimension layer coordinates without Z or M are
+    /// zero-filled (`0.0`) when any feature carries that dimension (unlike the declared-schema
+    /// writer, which enforces per-coordinate dimension presence).
     pub(crate) fn new(layer: &Layer, profile: &LayerProfile) -> Self {
         let fields = layer.schema.fields();
         Self {

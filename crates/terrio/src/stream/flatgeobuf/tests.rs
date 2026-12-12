@@ -441,16 +441,19 @@ fn inferred_stream_writer_preserves_m_across_schema_upgrade_chunks() {
     assert!(h.has_m());
     let parsed = fgb::parse(&data).unwrap();
     assert_eq!(parsed.features.len(), 2);
-    let mut saw_m = false;
+    let (mut saw_upgraded_xy, mut saw_xyzm) = (false, false);
     for feat in &parsed.features {
-        if let Some(Geometry::Point(c)) = &feat.geometry
-            && (c.x - 3.0).abs() < 1e-9
-            && (c.y - 4.0).abs() < 1e-9
-        {
-            assert_eq!(c.z, Some(5.0));
-            assert_eq!(c.m, Some(42.5));
-            saw_m = true;
+        if let Some(Geometry::Point(c)) = &feat.geometry {
+            if (c.x - 1.0).abs() < 1e-9 && (c.y - 2.0).abs() < 1e-9 {
+                // Inferred FlatGeobuf writes a single header-level `has_z`/`has_m`, zero-filling
+                // earlier XY coordinates when a later chunk upgrades the layer to XYZM.
+                assert_eq!((c.z, c.m), (Some(0.0), Some(0.0)));
+                saw_upgraded_xy = true;
+            } else if (c.x - 3.0).abs() < 1e-9 && (c.y - 4.0).abs() < 1e-9 {
+                assert_eq!((c.z, c.m), (Some(5.0), Some(42.5)));
+                saw_xyzm = true;
+            }
         }
     }
-    assert!(saw_m, "expected streamed XYZM feature in {:?}", parsed.features);
+    assert!(saw_upgraded_xy && saw_xyzm, "expected both streamed features in {:?}", parsed.features);
 }

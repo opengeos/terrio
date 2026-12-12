@@ -298,6 +298,8 @@ def test_warp_with_internal_mask_and_rgb_color_interp_matches_gdal(tmp_path: Pat
     ta = t_ds.ReadAsArray().astype(np.int16)
     assert ga.shape == ta.shape
     # Alpha band masks out the masked corner identically, and RGB bands agree on opaque pixels.
+    np.testing.assert_array_equal(ga[3] == 255, ta[3] == 255)
     opaque = (ga[3] == 255) & (ta[3] == 255)
     assert opaque.any()
+    assert not opaque.all(), "expected masked corner to produce transparent output pixels"
     assert int(np.max(np.abs(ga[:3, opaque] - ta[:3, opaque]))) <= 1
