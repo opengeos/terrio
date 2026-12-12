@@ -15,7 +15,8 @@ const JUMP_LEN: usize = 1 << JUMP_BITS;
 const JUMP_SHIFT: u32 = 64 - JUMP_BITS;
 const JUMP_MIN_LEN: usize = 8;
 
-/// Direct-mapped eight-byte prefix witness for skipping repeated multi-byte matches.
+/// An entry of the jump table, which is direct-mapped by a string's first eight bytes (its head):
+/// the longest code of at least eight bytes with that head.
 #[derive(Clone, Copy, Default)]
 struct JumpEntry {
     head: u64,
@@ -33,8 +34,8 @@ pub(super) struct Encoder {
     // `key` is at least `256 << 8`, so zero uniquely marks an empty slot.
     table: Vec<u32>,
     successors: Vec<u8>,
-    // Witness metadata for multi-byte prefix jumps (`length >= 8`).
-    // Offsets use `usize` so chunks above 4 GiB remain valid.
+    // The witness of each code, for jumps: where its string occurs in the chunk (`starts`) and its
+    // prefix code (`parents`). Offsets use `usize` so chunks above 4 GiB remain valid.
     starts: Vec<usize>,
     parents: Vec<u16>,
     jump: Vec<JumpEntry>,
@@ -270,6 +271,7 @@ fn advance_epoch(epoch: u32, pairs: &mut [u32], jump: &mut [JumpEntry]) -> u32 {
 /// seventeenth successors are never stored, so they have no descendants), so jumping to a
 /// matching code or ancestor reaches the exact same `(prefix, cursor)` state as byte-by-byte
 /// lookup.
+// The tables are arguments: a struct of them made whole LZW writes 1-2% slower.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn try_jump(
@@ -445,6 +447,17 @@ mod tests {
         let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(&data[1..]).unwrap();
         assert_eq!(encoder.encode(&data[1..]).unwrap(), expected);
         assert_eq!(encoder.epoch, 1);
+
+        // The jump table too: a run makes strings of eight bytes and more, whose entries carry
+        // dictionary 1. An empty chunk across the wrap, which writes no entry, must clear them.
+        let mut encoder = Encoder::new();
+        encoder.encode(&[7; 200]).unwrap();
+        assert_eq!(encoder.epoch, 1);
+        assert!(encoder.jump.iter().any(|e| e.epoch == 1));
+        encoder.epoch = 0xFFFFF;
+        encoder.encode(&[]).unwrap();
+        assert_eq!(encoder.epoch, 1);
+        assert!(encoder.jump.iter().all(|e| e.epoch != 1));
     }
 
     #[test]
