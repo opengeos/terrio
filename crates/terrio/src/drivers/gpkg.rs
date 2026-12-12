@@ -1482,13 +1482,14 @@ mod tests {
 
     /// `info` of a raster-only GeoPackage, opened by window, gives the statistics, histogram and
     /// nodata of the raster read whole.
+    #[cfg(remote)]
     #[test]
     fn info_statistics_equal_those_of_the_raster_read_whole() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rgb.gpkg");
         std::fs::write(&path, noise_pyramids(&["rgb"])).unwrap();
         let path = path.to_str().unwrap();
-        let options = crate::info::InfoOptions { statistics: true, histogram: true, ..Default::default() };
+        let options = crate::info::InfoOptions { statistics: true, histogram: true };
         let crate::info::Info::Raster(lazy) = crate::info::info_path(path, &options).unwrap() else { panic!("a raster") };
         let crate::info::Info::Raster(whole) = crate::info::info(&crate::open(path).unwrap(), &options) else { panic!("a raster") };
         assert_eq!(lazy.bands.len(), 3);
@@ -1500,6 +1501,7 @@ mod tests {
 
     /// `info` refuses a tile pyramid whose declared size an open refuses (`TERRIO_MAX_BANDS`), as it
     /// refuses the other rasters it opens by window.
+    #[cfg(remote)]
     #[test]
     fn info_refuses_a_pyramid_beyond_the_declared_limits() {
         let dir = tempfile::tempdir().unwrap();

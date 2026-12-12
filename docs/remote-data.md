@@ -107,7 +107,7 @@ the raster is described by (`gpkg_contents`, `gpkg_tile_matrix_set`, `gpkg_tile_
 window then fetches the index pages that name the tiles it covers and the pages of those tiles
 together (a level of the tiles' b-tree at a time, then their overflow pages), and an overview is
 a lower zoom level read the same way. The values equal the file's on disk. A gridded coverage
-and a tile table without a unique index on its keys are still downloaded whole; a `.aux.xml`
+and a tile table without an index of exactly its keys (zoom level, column, row) are still downloaded whole; a `.aux.xml`
 beside the file is not looked for.
 
 A shapefile at a URL or in S3 (a file name ending in `.shp`) read with a bbox (`terrio.open_vector`
