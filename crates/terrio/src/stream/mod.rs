@@ -120,7 +120,7 @@ trait FeatureSource: Send {
 
 /// The features of a source that reads a local copy of a remote file, which lives as long as the
 /// source does.
-struct CopiedSource {
+struct UrlSource {
     inner: Box<dyn FeatureSource>,
     /// `None` for a remote file read in place.
     copy: Option<std::sync::Arc<crate::vfs::LocalPath>>,
@@ -128,7 +128,7 @@ struct CopiedSource {
     url: std::sync::Arc<str>,
 }
 
-impl FeatureSource for CopiedSource {
+impl FeatureSource for UrlSource {
     fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
         self.inner.filter_attributes(expression)
     }
@@ -154,7 +154,7 @@ impl FeatureSource for CopiedSource {
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
         let (copy, url) = (self.copy.clone(), self.url.clone());
-        Some(self.inner.reopen()?.map(|inner| Box::new(CopiedSource { inner, copy, url }) as Box<dyn FeatureSource>))
+        Some(self.inner.reopen()?.map(|inner| Box::new(UrlSource { inner, copy, url }) as Box<dyn FeatureSource>))
     }
 }
 
@@ -343,14 +343,14 @@ impl FeatureReader {
     /// Keeps the local copy of a remote file this reader reads until the reader is dropped; its
     /// errors name `url`.
     fn keeping(mut self, copy: &std::sync::Arc<crate::vfs::LocalPath>, url: &std::sync::Arc<str>) -> Self {
-        self.source = Box::new(CopiedSource { inner: self.source, copy: Some(copy.clone()), url: url.clone() });
+        self.source = Box::new(UrlSource { inner: self.source, copy: Some(copy.clone()), url: url.clone() });
         self
     }
 
     /// Names `url` in this reader's errors, of a remote file read in place.
     #[cfg(remote)]
     fn naming(mut self, url: &str) -> Self {
-        self.source = Box::new(CopiedSource { inner: self.source, copy: None, url: url.into() });
+        self.source = Box::new(UrlSource { inner: self.source, copy: None, url: url.into() });
         self
     }
 

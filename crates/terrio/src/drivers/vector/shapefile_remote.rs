@@ -284,7 +284,7 @@ pub(crate) fn summary(path: &str) -> Result<Option<shapefile::Summary>> {
 }
 
 /// A file at a URL read from its start as it arrives, in one request (after the bytes its reader
-/// already holds), as GDAL's `/vsicurl/` reads a file front to back. A thread copies the response
+/// already holds), as GDAL 3.13.3's `/vsicurl/` reads a file front to back. A thread copies the response
 /// into a queue of [`QUEUE_PIECES`] pieces of [`QUEUE_PIECE_BYTES`] bytes (2.5 MiB with the one it fills and the one being read);
 /// a read that reaches the end reports the transfer's error, if it failed, rather than the end of
 /// the file, and the read fails (the files are not downloaded then). Dropped, it stops the transfer
@@ -307,12 +307,15 @@ struct Queue {
 }
 
 impl std::io::Write for Queue {
+    /// Takes what fits in the piece being filled: a file held whole, written at once, is queued a
+    /// piece at a time.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.piece.extend_from_slice(bytes);
+        let n = bytes.len().min(QUEUE_PIECE_BYTES - self.piece.len());
+        self.piece.extend_from_slice(&bytes[..n]);
         if self.piece.len() >= QUEUE_PIECE_BYTES {
             self.flush()?;
         }
-        Ok(bytes.len())
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -328,7 +331,10 @@ impl std::io::Write for Queue {
 impl Streamed {
     fn open(file: RangeReader) -> Result<Self> {
         let (sender, pieces) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
+        // The transfer stops with the caller's reads.
+        let cancellation = crate::http::ReadCancellation::current();
         let transfer = std::thread::Builder::new().name("terrio-shapefile".into()).spawn(move || {
+            let _cancellation = cancellation.as_ref().map(crate::http::ReadCancellation::enter);
             let mut queue = Queue { pieces: sender, piece: Vec::with_capacity(QUEUE_PIECE_BYTES) };
             file.copy_to(&mut queue)?;
             std::io::Write::flush(&mut queue).map_err(Error::from)
@@ -400,7 +406,7 @@ pub(crate) struct StreamedFiles {
 }
 
 /// The `.shp` and `.dbf` of the shapefile at `path`, when it is a URL of one, each read from its
-/// start in one request as the reader takes its bytes, the two at once: as GDAL reads them through
+/// start in one request as the reader takes its bytes, the two at once: as GDAL 3.13.3 reads them through
 /// `/vsicurl/` when no `.qix` finds the records, and as a local shapefile is read, without a copy
 /// of the files on disk. `None` for another path, and for a shapefile without an `.shx` and
 /// `.dbf`, which the caller downloads, as before.
@@ -532,6 +538,17 @@ mod tests {
         assert_eq!(cost(8192, shuffled.iter().copied(), 1 << 20), in_order);
         // Three requests (the first two blocks together, the two ranges of block 6, block 24).
         assert_eq!(in_order, 3 * REQUEST_BYTES + 4 * 8192);
+    }
+
+    #[test]
+    fn a_file_written_at_once_is_queued_a_piece_at_a_time() {
+        let (pieces, received) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
+        let sizes = std::thread::spawn(move || received.iter().map(|p: Vec<u8>| p.len()).collect::<Vec<_>>());
+        let mut queue = Queue { pieces, piece: Vec::new() };
+        std::io::Write::write_all(&mut queue, &vec![7u8; 3 * QUEUE_PIECE_BYTES + 5]).unwrap();
+        std::io::Write::flush(&mut queue).unwrap();
+        drop(queue);
+        assert_eq!(sizes.join().unwrap(), [QUEUE_PIECE_BYTES, QUEUE_PIECE_BYTES, QUEUE_PIECE_BYTES, 5]);
     }
 
     #[test]

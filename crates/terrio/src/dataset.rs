@@ -1209,7 +1209,7 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let layers = select_layers(vec![layer], shown, options)?;
         return Ok(finish_vector(layers, shown, VectorDriver::Shapefile));
     }
-    // Any other remote shapefile is read as its `.shp` and `.dbf` arrive, as GDAL reads one
+    // Any other remote shapefile is read as its `.shp` and `.dbf` arrive, as GDAL 3.13.3 reads one
     // without a `.qix`, rather than from a download of its files.
     #[cfg(remote)]
     if let Some(reader) = crate::stream::open_remote_shapefile(path, options, 65536)? {
