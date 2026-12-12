@@ -18,8 +18,9 @@ active edges with the scalar scanline loop, including randomized rings and
 large absolute stripe origins.
 
 GDAL is terrio's reference: drivers and operations are compared with GDAL on real-world files.
-The conformance suites run against GDAL 3.12.2 and PROJ 9.8.1 in `ci-extended.yml`, on every push
-to `main` and on pull requests on demand (Run workflow, or a `ci:conformance` or `ci:all` label).
+The conformance suites run against GDAL 3.13.3 and PROJ 9.9.0 in `ci-extended.yml`, daily on
+`main` and on pull requests on demand (Run workflow, or a `ci:conformance`, `ci:conformance-subset`
+or `ci:all` label).
 Suites that require GDAL 3.13 run only in a local environment with that version. The Python
 tests set `TERRIO_GDAL_COMPAT=3.13` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.13, so that
 terrio reproduces the GDAL they compare with (see [warp](cli.md#warp)). Pull requests
@@ -1634,22 +1635,38 @@ CI saves dependency caches for PR updates as well as main, disables incremental
 compilation, and cancels obsolete runs when a PR receives a newer push. Release
 profiles and the full validation matrix are unchanged.
 
-Every push to main runs every job. Pull requests skip the slowest ones unless
-asked for them:
+Pull requests, merge queue commits and pushes to `main` run the fast Linux suite (`ubuntu-latest`,
+`python (ubuntu-latest)`, `external COG overview parity`, `wasm` in `--dev` mode, `API docs and
+packaging`, `reuse`, and `RustSec advisories`). Heavy cross-platform, real-data, feature-matrix,
+conformance, and benchmark suites run **daily on `main`** via scheduled workflows (staggered between
+03:00 and 06:30 UTC), and on pull requests when requested by label or when directly relevant files
+change:
 
-| Job | Pull requests |
-| --- | --- |
-| real data vs GDAL (`ci.yml`) | Skipped only when every changed path (renamed-from paths included) is under `docs/` or `site/`, a root-level Markdown file, `js/` (except its Rust code and `Cargo.toml`), `packaging/`, or `.github/` (except `ci.yml`), or is one of `zensical.toml`, `requirements_docs.txt`, `CITATION.cff`, `about.hbs` or `about.toml`; a PR listing 3000 or more paths always runs |
-| The other Rust, WebAssembly, Python and packaging jobs of `ci.yml` (`ubuntu-latest`, `GDAL backend (feature build)`, `MSRV`, `API docs and packaging`, `wasm`, `Cargo features`, `python (ubuntu-latest)`, external COG overview parity, fuzz targets) | Skipped only when every changed path is documentation: under `docs/` or `site/`, a root-level Markdown file, `zensical.toml`, `requirements_docs.txt` or `CITATION.cff`. They still run when the PR changes `docs/cli.md` (a `terrio-cli` test checks its command table), `README.md` (the crates' readme) or `LICENSE-THIRD-PARTY.md`. `reuse` and the RustSec audit always run; `docs.yml` builds the site |
-| npm package (`ci-extended.yml`) | Label `ci:npm` or `ci:all`; the `wasm` job tests the Node.js package on every PR |
-| point clouds and conformance vs GDAL (`ci-extended.yml`) | Label `ci:conformance` or `ci:all` |
-| macOS and Windows (`ci-platforms.yml`) | Label `ci:macos`, `ci:windows` or `ci:all` |
+| Job | Pull requests | Daily (`main`) |
+| --- | --- | --- |
+| Core Linux (`ubuntu-latest`, `API docs and packaging` without `cargo publish --dry-run`) | Every non-doc PR (skipped when only documentation changed, except `docs/cli.md`, `README.md`, `LICENSE-THIRD-PARTY.md`) | 03:00 UTC (`ci.yml`) |
+| `python (ubuntu-latest)` & `external COG overview parity` (`ci.yml`) | Every non-doc PR except `js/`/`web/`-only changes; tests run in parallel with `pytest-xdist` | 03:00 UTC (`ci.yml`) |
+| `wasm` (`ci.yml`) | Every non-doc PR except `python/`/`scripts/`-only changes, using `--dev`; sub-bundles (`core`, `zarr`, `cog`, `geoparquet`, `terrio-crs` package) also run when `js/` or `Cargo.toml`/`Cargo.lock` changes; `--release` with `ci:wasm`, `ci:npm` or `ci:all` | 03:00 UTC (`ci.yml`, `--release` + all sub-bundles) |
+| `real data vs GDAL` (`ci.yml`) | Label `ci:real-data` or `ci:all` (on open/push/reopen, or Run workflow) | 03:00 UTC (`ci.yml`) |
+| `GDAL backend (feature build)` (`ci.yml`) | Label `ci:gdal` or `ci:all`, or changes to GDAL backend files or `Cargo.toml`/`Cargo.lock` | 03:00 UTC (`ci.yml`) |
+| `Cargo features` (`ci.yml`) | Label `ci:features` or `ci:all`, or changes to `Cargo.toml`/`Cargo.lock` or `crates/terrio-crs/` | 03:00 UTC (`ci.yml`) |
+| `MSRV (Rust 1.90)` (`ci.yml`) | Label `ci:msrv` or `ci:all`, or changes to `Cargo.toml`/`Cargo.lock` or `crates/terrio-crs/` | 03:00 UTC (`ci.yml`) |
+| `Fuzz targets` (`ci.yml`) | Label `ci:fuzz` or `ci:all`, or changes to `fuzz/` or `Cargo.lock` | 03:00 UTC (`ci.yml`) |
+| `cargo publish --dry-run` (`API docs and packaging` in `ci.yml`) | Label `ci:packaging` or `ci:all`, or changes to manifests, `LICENSE*`, `NOTICE` or `README.md` | 03:00 UTC (`ci.yml`) |
+| macOS and Windows (`ci-platforms.yml`) | Label `ci:macos`, `ci:windows` or `ci:all` | 04:00 UTC |
+| `npm package`, `HEC-RAS corpus`, `point clouds and conformance vs GDAL` (`ci-extended.yml`) | Label `ci:npm`, `ci:hecras`, `ci:conformance` (or `ci:conformance-subset` for changed-file suites only) or `ci:all` | 05:00 UTC |
+| Instruction-count benchmarks (`bench.yml`) | Label `ci:bench` or `ci:all` (when Rust sources/manifests change) | 06:00 UTC |
+| Docs & `terrio.dev/web` (`docs.yml`) | Changes to `docs/`, `lite/`, `web/`, `ROADMAP.md`, `zensical.toml` (also on `push` to `main` for those paths) | 06:30 UTC |
 
-A label starts its jobs when added and reruns them on each push while it stays.
-`ci-extended.yml` and `ci-platforms.yml` can also be run by hand from GitHub
-Actions. Add
-`ci:npm` to PRs that change the npm build or WebAssembly-sensitive code, and
-`ci:conformance` to GDAL-parity work.
+For `ci-extended.yml`, `ci-platforms.yml`, and `bench.yml`, adding a `ci:*` label starts its jobs
+immediately and reruns them on each push while it stays. For `ci.yml`, `ci:*` labels apply on PR
+open, push, or reopen (or manual workflow re-run). All scheduled workflows can also be started by
+hand from GitHub Actions (`Run workflow`). Add `ci:npm` to PRs that change the npm build or
+WebAssembly-sensitive code, `ci:conformance` (or `ci:conformance-subset`) to GDAL-parity work,
+`ci:real-data` for real-data regression checks, and `ci:bench` for performance-sensitive PRs.
+When a daily scheduled run on `main` fails, `claude-fix-main.yml` automatically diagnoses it,
+files a `daily-ci` tracking issue, and opens a linked fix pull request with the matching `ci:*`
+labels when an automated source/test fix applies.
 
 The RustSec advisories job (`audit` in `ci.yml`) runs on every pull request and
 on pushes to `main`: advisories are published without the code changing. It runs
