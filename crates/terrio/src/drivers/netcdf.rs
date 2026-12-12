@@ -1008,9 +1008,13 @@ impl Plan {
             selections.push(range(first_row, w.height));
             selections.push(range(w.x, w.width));
             let a = f.read_variable_slice::<T>(&self.name, &NcSliceInfo { selections }).map_err(|e| err(path, e))?;
-            // The first slice's values are taken as they are, not copied.
+            // The first slice's values are taken as they are, not copied, when they are all of the
+            // array's buffer (as `ndarray_ext`'s `into_buffer` checks, which needs the `ndarray` feature).
+            let (first, len) = (a.as_ptr(), a.len());
             if out.is_empty() && a.is_standard_layout() {
-                out = a.into_raw_vec_and_offset().0;
+                let (values, _) = a.into_raw_vec_and_offset();
+                let at = (first as usize - values.as_ptr() as usize) / size_of::<T>();
+                out = if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() };
             } else {
                 out.extend(a.iter().copied());
             }

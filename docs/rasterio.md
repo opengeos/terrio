@@ -38,7 +38,7 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   Reads using PAM nodata overrides, explicitly opened overview levels, subclass hooks or
   other fallback conditions still resample palette indices numerically. Out-of-range integer
   conversions of palette nodata are unsupported for Average/RMS. Other formats
-  terrio reads (ASCII grids...) are read whole when opened; a netCDF variable or HDF5 dataset
+  terrio reads (ASCII grids, ERDAS Imagine, ENVI, Zarr...) are read whole when opened; a netCDF variable or HDF5 dataset
   named by a local file or by a `NETCDF:`/`HDF5:` subdataset name (a remote file is downloaded once) is
   read by window, from the chunks or rows a window covers.
 - **Georeferencing.** Rotated and south-up transforms are read and written (a GeoTIFF

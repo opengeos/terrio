@@ -907,9 +907,13 @@ impl Hdf5Window {
                     selections.push(range(w.y, w.height));
                     selections.push(range(w.x, w.width));
                     let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
-                    // The first slice's values are taken as they are, not copied.
+                    // The first slice's values are taken as they are, not copied, when they are all of the
+                    // array's buffer (as `ndarray_ext`'s `into_buffer` checks, which needs the `ndarray` feature).
+                    let (first, len) = (a.as_ptr(), a.len());
                     if out.is_empty() && a.is_standard_layout() {
-                        out = a.into_raw_vec_and_offset().0;
+                        let (values, _) = a.into_raw_vec_and_offset();
+                        let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
+                        out = if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() };
                     } else {
                         out.extend(a.iter().copied());
                     }
