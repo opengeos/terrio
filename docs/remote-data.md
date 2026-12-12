@@ -97,7 +97,18 @@ at a time; each round of requests asks for at most a quarter of the cache, as a 
 for the table's pages. The overflow pages of rows longer than a page come with the pages holding
 them, a quarter of the cache at a time for longer rows; past a jump in a chain of them, a page,
 then runs twice as long each time it goes on in order. A `-wal` file beside a remote GeoPackage is
-not read. `terrio.open_vector`, `terrio.sql` and a GeoPackage's tiles download the file first.
+not read. `terrio.open_vector` and `terrio.sql` download the file first.
+
+A GeoPackage tile pyramid at a URL (a file name ending in `.gpkg`, a query string aside, or a
+`GPKG:<URL>:<table>` name) opened as a raster, and `terrio info` of one, are read by window and
+overview through the same page reader and block cache. Opening fetches the header and the tables
+the raster is described by (`gpkg_contents`, `gpkg_tile_matrix_set`, `gpkg_tile_matrix`,
+`gpkg_spatial_ref_sys` and the metadata) and the first page of the index on the tiles' keys; a
+window then fetches the index pages that name the tiles it covers and the pages of those tiles
+together (a level of the tiles' b-tree at a time, then their overflow pages), and an overview is
+a lower zoom level read the same way. The values equal the file's on disk. A gridded coverage
+and a tile table without a unique index on its keys are still downloaded whole; a `.aux.xml`
+beside the file is not looked for.
 
 A shapefile at a URL or in S3 (a file name ending in `.shp`) read with a bbox (`terrio.open_vector`
 and `terrio.open_stream` with `bbox`, `terrio convert --spat`) is read in place when it has an

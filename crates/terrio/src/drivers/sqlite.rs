@@ -353,7 +353,7 @@ fn compare_int_real(i: i64, r: f64) -> std::cmp::Ordering {
 }
 
 /// Orders an index record's leading values against `prefix`.
-fn compare_prefix(record: &[Value], prefix: &[Value], encoding: u32) -> std::cmp::Ordering {
+pub(crate) fn compare_prefix(record: &[Value], prefix: &[Value], encoding: u32) -> std::cmp::Ordering {
     prefix
         .iter()
         .enumerate()

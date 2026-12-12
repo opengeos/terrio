@@ -475,6 +475,99 @@ impl FileDb {
         crate::drivers::sqlite_repack::decode_record_lossy(payload, self.encoding)
     }
 
+    /// Calls `visit` with each record of the index b-tree rooted at `root` that starts with
+    /// `prefix`, in order, until it returns `false`, as [`crate::drivers::sqlite::Db::index_prefix`]
+    /// does for a database in memory. Over the network, the children of an interior page that can
+    /// hold the prefix are fetched together, so a descent costs a round trip a level.
+    #[cfg(remote)]
+    pub(crate) fn index_prefix(&self, root: u32, prefix: &[Value], visit: &mut dyn FnMut(Vec<Value>) -> bool) -> Result<()> {
+        self.index_walk(root, prefix, visit, &mut std::collections::HashSet::new(), 0).map(drop)
+    }
+
+    /// The decoded record of the index cell at `off` of `page`. A key that has overflow pages (one
+    /// longer than the index leaves hold) is refused: an index of tile keys has none.
+    #[cfg(remote)]
+    fn index_cell(&self, page: &[u8], off: usize, interior: bool) -> Result<Vec<Value>> {
+        let start = if interior { off + 4 } else { off };
+        let (size, n) = varint(page, start).ok_or_else(|| bad("cell"))?;
+        let size = usize::try_from(size).map_err(|_| bad("cell"))?;
+        let end = (start + n).checked_add(size).filter(|&end| size <= (self.usable - 12) * 64 / 255 - 23 && end <= page.len());
+        let payload = end.map(|end| &page[start + n..end]).ok_or_else(|| Error::Unsupported("an index key with overflow pages".into()))?;
+        self.decode_record(payload)
+    }
+
+    /// [`FileDb::index_prefix`] from page `n`: `false` once the walk is over (past the prefix, or
+    /// stopped by `visit`). `visited` holds the pages already read: a page reached twice is corrupt.
+    #[cfg(remote)]
+    fn index_walk(
+        &self,
+        n: u32,
+        prefix: &[Value],
+        visit: &mut dyn FnMut(Vec<Value>) -> bool,
+        visited: &mut std::collections::HashSet<u32>,
+        depth: usize,
+    ) -> Result<bool> {
+        use std::cmp::Ordering;
+        if depth > 64 {
+            return Err(bad("b-tree too deep"));
+        }
+        if !visited.insert(n) {
+            return Err(bad("b-tree page reached twice"));
+        }
+        let page = self.page(n)?;
+        let h = if n == 1 { 100 } else { 0 };
+        let interior = match page[h] {
+            0x02 => true,
+            0x0a => false,
+            _ => return Err(bad("unsupported page type")),
+        };
+        let cells = u16::from_be_bytes([page[h + 3], page[h + 4]]) as usize;
+        let header = if interior { 12 } else { 8 };
+        let offset = |c: usize| cell_pointer(&page, h + header + 2 * c);
+        // The first cell not ordered before the prefix, and the first ordered after it: the
+        // children from the first cell's through the second's can hold the prefix.
+        let order = |c: usize| -> Result<Ordering> {
+            Ok(sqlite::compare_prefix(&self.index_cell(&page, offset(c)?, interior)?, prefix, self.encoding))
+        };
+        let (mut lo, mut hi) = (0, cells);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if order(mid)? == Ordering::Less { lo = mid + 1 } else { hi = mid }
+        }
+        let (mut end, mut top) = (lo, cells);
+        while end < top {
+            let mid = (end + top) / 2;
+            if order(mid)? == Ordering::Greater { top = mid } else { end = mid + 1 }
+        }
+        let child = |c: usize| -> Result<u32> {
+            let off = offset(c)?;
+            Ok(u32::from_be_bytes(page.get(off..off + 4).and_then(|b| b.try_into().ok()).ok_or_else(|| bad("cell"))?))
+        };
+        let right = if interior { u32::from_be_bytes(page[h + 8..h + 12].try_into().map_err(|_| bad("page"))?) } else { 0 };
+        if interior && let Some(budget) = self.prefetch_budget() {
+            let mut children = (lo..cells.min(end + 1)).map(&child).collect::<Result<Vec<_>>>()?;
+            if end >= cells {
+                children.push(right);
+            }
+            children.truncate(budget);
+            self.prefetch(children)?;
+        }
+        for c in lo..cells {
+            let off = offset(c)?;
+            if interior && !self.index_walk(child(c)?, prefix, visit, visited, depth + 1)? {
+                return Ok(false);
+            }
+            let record = self.index_cell(&page, off, interior)?;
+            if sqlite::compare_prefix(&record, prefix, self.encoding) != Ordering::Equal || !visit(record) {
+                return Ok(false);
+            }
+        }
+        if interior {
+            return self.index_walk(right, prefix, visit, visited, depth + 1);
+        }
+        Ok(true)
+    }
+
     /// The root page and `CREATE TABLE` statement of a rowid table.
     pub(crate) fn table_root(&self, name: &str) -> Result<(u32, String)> {
         for (kind, table, _, root, sql) in &self.schema {

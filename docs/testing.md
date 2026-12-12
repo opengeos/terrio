@@ -4443,7 +4443,9 @@ partial tiles, each overview and a nearest read decimated by 8 are identical to 
 JPEG and WebP tiles are decoded by each reader's own decoder; they are identical on these
 fixtures, which is not a claim that the decoders agree on every stream. Native tests count the
 tiles a window decodes and check that a table without an index on its tile keys finds the same
-tiles:
+tiles, and fetch a tile pyramid served from a loopback server by range requests: a window, an
+overview, a whole level and `info` equal the file on disk's, in a few requests that fetch part
+of the file (`remote_tile_pyramids_are_read_by_range`):
 
 ```sh
 cargo test -p terrio --lib drivers::gpkg::tests
