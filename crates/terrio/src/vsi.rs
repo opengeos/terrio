@@ -844,7 +844,7 @@ fn display_node(node: &Node) -> String {
     match node {
         Node::Local(p) => p.display().to_string(),
         Node::Mem(k) => k.clone(),
-        Node::S3 { bucket, key } => format!("s3://{bucket}/{key}"),
+        Node::S3 { bucket, key } => listing::redact_url(&format!("s3://{bucket}/{key}")).into_owned(),
         Node::Url { base, .. } => base.clone(),
         Node::Archive { archive, kind, inner } => {
             let prefix = if *kind == ArchiveKind::Zip { "/vsizip/" } else { "/vsitar/" };
