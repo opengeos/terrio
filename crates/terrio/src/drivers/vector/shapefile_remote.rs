@@ -283,8 +283,8 @@ pub(crate) fn summary(path: &str) -> Result<Option<shapefile::Summary>> {
     Ok(summarized.ok().flatten())
 }
 
-/// A file at a URL read from its start as it arrives, in one request (after the bytes its reader
-/// already holds), as GDAL 3.13.3's `/vsicurl/` reads a file front to back. A thread copies the response
+/// A file at a URL read from its first byte as it arrives: the first bytes its reader holds from
+/// its open, then the rest in one request, as GDAL 3.13.3's `/vsicurl/` reads a file front to back. A thread copies the response
 /// into a queue of [`QUEUE_PIECES`] pieces of [`QUEUE_PIECE_BYTES`] bytes (2.5 MiB with the one it fills and the one being read);
 /// a read that reaches the end reports the transfer's error, if it failed, rather than the end of
 /// the file, and the read fails (the files are not downloaded then). Dropped, it stops the transfer
@@ -333,8 +333,11 @@ impl Streamed {
         let (sender, pieces) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
         // The transfer stops with the caller's reads.
         let cancellation = crate::http::ReadCancellation::current();
+        // And with the caller's scoped options and STAC asset read policy.
+        let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
         let transfer = std::thread::Builder::new().name("terrio-shapefile".into()).spawn(move || {
             let _cancellation = cancellation.as_ref().map(crate::http::ReadCancellation::enter);
+            let _context = context.enter()?;
             let mut queue = Queue { pieces: sender, piece: Vec::with_capacity(QUEUE_PIECE_BYTES) };
             file.copy_to(&mut queue)?;
             std::io::Write::flush(&mut queue).map_err(Error::from)
