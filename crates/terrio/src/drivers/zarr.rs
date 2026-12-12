@@ -30,11 +30,16 @@
 //! in `ovr_<N>x` groups described by a `multiscales` layout, as GDAL's overview builder lays
 //! them out, resampled with `OVERVIEW_RESAMPLING` (`NEAREST` by default; any `terrio translate`
 //! method).
+//!
+//! `COMPRESS` takes `NONE`, `ZLIB` (v2), `GZIP`, `ZSTD`, `LZ4` (v2) and `BLOSC`, with GDAL's `*_LEVEL`,
+//! `LZ4_ACCELERATION` and `BLOSC_*` options, and `BLOCKSIZE` sets the chunk size (the `encode`
+//! module). GDAL 3.13.3 has no creation option for sharding, which terrio does not write.
 
 use super::common;
 use super::zarr_store::{Node, Range};
 
 mod cube;
+mod encode;
 mod multidim;
 use crate::formats::RasterDriver;
 use crate::memfs;
@@ -3110,13 +3115,13 @@ enum Version {
     V3,
 }
 
-/// A compressor terrio writes: the codec and its level, and its metadata.
-type Compressor = (Option<(Codec, u32)>, Value);
+/// A compressor terrio writes: the codec and its level, its metadata, and its Blosc parameters.
+type Compressor = (Option<(Codec, u32)>, Value, Option<encode::Blosc>);
 
 /// The compressor `name` (GDAL's `COMPRESS`) at the level of the creation options `co`'s
 /// `ZLIB_LEVEL` (1 to 9, default 6), `GZIP_LEVEL` (1 to 9, default 6) or `ZSTD_LEVEL` (1 to 22,
-/// default 1). As GDAL 3.13.3 does, every level given is checked, and the levels of other codecs
-/// are ignored.
+/// default 1). Every level given is checked (GDAL 3.13.3 fails only for the codec it compresses
+/// with), and the levels of other codecs are not used.
 fn compressor(name: Option<&str>, co: &[(String, String)], version: Version) -> Result<Compressor> {
     let level = |key: &str, max: u32, default: u32| match co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
         None => Ok(default),
@@ -3128,8 +3133,12 @@ fn compressor(name: Option<&str>, co: &[(String, String)], version: Version) -> 
             .ok_or_else(|| Error::InvalidArgument(format!("invalid {key} '{v}' (1 to {max})"))),
     };
     let (zlib, gzip, zstd) = (level("ZLIB_LEVEL", 9, 6)?, level("GZIP_LEVEL", 9, 6)?, level("ZSTD_LEVEL", 22, 1)?);
+    // Blosc and LZ4 and their options, after the levels above are checked: they are, whatever the codec.
+    if let Some(c) = encode::compressor(name, co, version)? {
+        return Ok(c);
+    }
     let v3 = version == Version::V3;
-    Ok(match name.map(str::to_ascii_uppercase).as_deref() {
+    let (codec, meta) = match name.map(str::to_ascii_uppercase).as_deref() {
         None | Some("NONE") => (None, Value::Null),
         Some("ZLIB") | Some("DEFLATE") if !v3 => (Some((Codec::Zlib, zlib)), json!({"id": "zlib", "level": zlib})),
         Some("GZIP") if v3 => (Some((Codec::Gzip, gzip)), json!({"name": "gzip", "configuration": {"level": gzip}})),
@@ -3137,15 +3146,19 @@ fn compressor(name: Option<&str>, co: &[(String, String)], version: Version) -> 
         Some("ZSTD") if v3 => (Some((Codec::Zstd, zstd)), json!({"name": "zstd", "configuration": {"level": zstd, "checksum": false}})),
         Some("ZSTD") => (Some((Codec::Zstd, zstd)), json!({"id": "zstd", "level": zstd})),
         Some(other) => {
-            let names = if v3 { "NONE, GZIP, ZSTD" } else { "NONE, ZLIB, GZIP, ZSTD" };
+            let names = if v3 { "NONE, GZIP, ZSTD, BLOSC" } else { "NONE, ZLIB, GZIP, ZSTD, LZ4, BLOSC" };
             return Err(Error::InvalidArgument(format!("Zarr compression '{other}' is not supported ({names})")));
         }
-    })
+    };
+    Ok((codec, meta, None))
 }
 
-/// `data` compressed by `codec` at its level (Zstandard above level 4 needs the `libzstd`
-/// feature; without it, `zrip` writes level 4).
-fn compress(codec: &Option<(Codec, u32)>, data: Vec<u8>) -> Result<Vec<u8>> {
+/// `data`, elements of `typesize` bytes, compressed by `codec` at its level (Zstandard above level 4
+/// needs the `libzstd` feature; without it, `zrip` writes level 4) or, for Blosc, by `blosc`.
+fn compress(codec: &Option<(Codec, u32)>, blosc: &Option<encode::Blosc>, data: Vec<u8>, typesize: usize) -> Result<Vec<u8>> {
+    if let Some(b) = blosc {
+        return b.compress(&data, typesize);
+    }
     use crate::deflate_compress::{Level, zlib_compress};
     // ZLIB and GZIP levels are checked to be 1 to 9 ([`compressor`]).
     let deflate = |level: u32| Level::new(level).map(|l| zlib_compress(&data, l)).ok_or_else(|| bad(format!("Deflate level {level}")));
@@ -3165,6 +3178,9 @@ fn compress(codec: &Option<(Codec, u32)>, data: Vec<u8>) -> Result<Vec<u8>> {
             out
         }
         Some((Codec::Zstd, level)) => crate::zstandard::compress(&data, level as i32).map_err(|e| bad(format!("zstd: {e}")))?,
+        // numcodecs' LZ4: the size of the data (u32, little-endian), then an LZ4 block. The acceleration
+        // is recorded; the encoder has one speed.
+        Some((Codec::Lz4, _)) => lz4_flex::block::compress_prepend_size(&data),
         _ => data,
     })
 }
@@ -3274,10 +3290,20 @@ fn put_le(data: Samples, size: usize, start: usize, dst: &mut [u8]) {
     put!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
+/// The most bytes that the chunks written in parallel at once hold, with their compressed copies.
+const CHUNK_BATCH_BYTES: usize = 1 << 30;
+
+/// How many chunks that each hold `peak_bytes` while they are written (the chunk and what its
+/// compression holds) are written in parallel at once: all that [`CHUNK_BATCH_BYTES`] holds, and at
+/// least one.
+fn chunks_in_flight(peak_bytes: usize) -> usize {
+    (CHUNK_BATCH_BYTES / peak_bytes.max(1)).max(1)
+}
+
 /// Writes one array (metadata and chunks), returning its metadata documents by file name.
 fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
     memfs::create_dir_all(dir)?;
-    let (codec, compressor_meta) = compressor;
+    let (codec, compressor_meta, blosc) = compressor;
     let (size, nd) = (a.data_type.size_bytes(), a.shape.len());
     let grid: Vec<usize> = a.shape.iter().zip(a.chunks).map(|(s, c)| s.div_ceil(*c)).collect();
     let chunk_len: usize = a.chunks.iter().product();
@@ -3287,8 +3313,14 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
         super::gtiff_write::encode_sample_le(a.data_type, f, &mut one);
         fill = one;
     }
-    // Chunks are built, compressed and written in parallel.
-    let results = crate::par::map_range_coarse(grid.iter().product::<usize>(), |k| -> Result<()> {
+    // Chunks are built, compressed and written in parallel, in batches that hold at most
+    // [`CHUNK_BATCH_BYTES`] of chunks and their compressed copies at once (a `BLOCKSIZE` makes chunks
+    // of up to 1 GiB): one batch is all the chunks, except for large ones.
+    let total = grid.iter().product::<usize>();
+    let chunk_bytes = chunk_len * size;
+    // A chunk, and its compressed copy (Blosc: its buffer, a block and a stream).
+    let batch = chunks_in_flight(chunk_bytes.saturating_add(blosc.as_ref().map_or(chunk_bytes, |b| b.peak_bytes(chunk_bytes, size))));
+    let write_chunk = |k: usize| -> Result<()> {
         // The chunk's index along each dimension (C order).
         let mut idx = vec![0usize; nd];
         let mut rest = k;
@@ -3296,7 +3328,8 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
             idx[d] = rest % grid[d];
             rest /= grid[d];
         }
-        let mut chunk = vec![0u8; chunk_len * size];
+        // Fallibly: a `BLOCKSIZE` allows chunks of up to 1 GiB, which the machine may not hold.
+        let mut chunk = crate::dataset::fallible::filled(chunk_len * size, 0u8, "a Zarr chunk")?;
         // Only a chunk past the array's edge keeps samples of its fill value.
         let partial = (0..nd).any(|d| (idx[d] + 1) * a.chunks[d] > a.shape[d]);
         if a.fill.is_some() && partial {
@@ -3326,10 +3359,13 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
                 p
             }
         };
-        memfs::write(&file, compress(codec, chunk)?)?;
+        memfs::write(&file, compress(codec, blosc, chunk, size)?)?;
         Ok(())
-    });
-    results.into_iter().collect::<Result<Vec<()>>>()?;
+    };
+    for start in (0..total).step_by(batch) {
+        let results = crate::par::map_range_coarse(batch.min(total - start), |i| write_chunk(start + i));
+        results.into_iter().collect::<Result<Vec<()>>>()?;
+    }
     let docs = match version {
         Version::V2 => {
             let zarray = json!({
@@ -3348,7 +3384,9 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
         }
         Version::V3 => {
             let mut codecs = vec![json!({"name": "bytes", "configuration": {"endian": "little"}})];
-            if !compressor_meta.is_null() {
+            if let Some(b) = blosc {
+                codecs.push(b.meta_v3(Some(size)));
+            } else if !compressor_meta.is_null() {
                 codecs.push(compressor_meta.clone());
             }
             // Zarr v3 needs a fill value: GDAL uses NaN for floats and 0 for integers.
@@ -3407,7 +3445,11 @@ fn convention(name: &str, uuid: &str, what: &str) -> Value {
 fn proj_attrs(s: &crate::crs::SpatialRef, attrs: &mut Value) {
     if let Some(code) = s.authority_code() {
         attrs["proj:code"] = json!(code);
-    } else if let Some(pj) = super::wkt::gdal_wkt(s).and_then(|w| crate::drivers::vector::projjson::from_wkt1(&w, None)) {
+    } else if let Some(pj) = super::wkt::gdal_wkt(s)
+        .and_then(|w| crate::drivers::vector::projjson::from_wkt1(&w, None))
+        .or_else(|| s.to_gdal_projjson(false).ok())
+        .or_else(|| s.to_projjson().ok().and_then(|j| serde_json::from_str(&j).ok()))
+    {
         attrs["proj:projjson"] = pj;
     }
 }
@@ -3451,6 +3493,7 @@ fn write_level(
     r: &Raster,
     nodata: Option<f64>,
     compressor: &Compressor,
+    block: Option<&[usize]>,
     band_metadata: &[crate::BandMetadata],
     version: Version,
     conv: Convention,
@@ -3462,6 +3505,11 @@ fn write_level(
         (vec![r.rows, r.cols], vec![r.rows.min(256), r.cols.min(256)], json!([yname, xname]))
     } else {
         (vec![r.bands, r.rows, r.cols], vec![1, r.rows.min(256), r.cols.min(256)], json!(["Band", yname, xname]))
+    };
+    // GDAL's `BLOCKSIZE`, a 0 keeping the default of its dimension.
+    let chunks = match block {
+        Some(b) => b.iter().zip(&chunks).map(|(&n, &d)| if n == 0 { d } else { n }).collect(),
+        None => chunks,
     };
     let colors: Vec<_> = (0..r.bands)
         .map(|i| band_metadata.get(i).and_then(|b| b.color_interp.as_deref()).unwrap_or(if r.bands == 1 { "Gray" } else { "Undefined" }))
@@ -3505,9 +3553,16 @@ fn write_level(
     }
 
     // Coordinates of the pixel centres.
-    let geographic =
-        s.epsg.and_then(|c| crate::crs::SpatialRef::from_epsg(c).ok()).and_then(|c| c.to_wkt()).is_some_and(|w| w.starts_with("GEOGCS"))
-            || super::wkt::gdal_wkt(&s).is_some_and(|w| w.starts_with("GEOGCS"));
+    let is_geog_wkt = |w: String| {
+        let t = w.trim_start();
+        t.starts_with("GEOGCS")
+            || t.starts_with("GEOGCRS")
+            || t.starts_with("GEOGRAPHICCRS")
+            || t.starts_with("GEODCRS")
+            || t.starts_with("GEODETICCRS")
+    };
+    let geographic = s.epsg.and_then(|c| crate::crs::SpatialRef::from_epsg(c).ok()).and_then(|c| c.to_wkt()).is_some_and(is_geog_wkt)
+        || super::wkt::gdal_wkt(&s).is_some_and(is_geog_wkt);
     let xs: Vec<u8> = (0..r.cols).flat_map(|c| (r.x_min + (c as f64 + 0.5) * r.cell_size_x).to_le_bytes()).collect();
     let ys: Vec<u8> = (0..r.rows).flat_map(|row| (r.y_max() - (row as f64 + 0.5) * r.cell_size_y).to_le_bytes()).collect();
     for (dim, n, data, axis) in [(xname, r.cols, xs, "X"), (yname, r.rows, ys, "Y")] {
@@ -3528,7 +3583,7 @@ fn write_level(
         };
         let coord =
             NewArray { shape: &[n], chunks: &[n], data_type: DataType::F64, data: Samples::Le(&data), fill, dims: json!([dim]), attrs };
-        for (file, doc) in write_array(&dir.join(dim), &coord, &(None, Value::Null), version)? {
+        for (file, doc) in write_array(&dir.join(dim), &coord, &(None, Value::Null, None), version)? {
             meta.insert(format!("{prefix}{dim}/{file}"), doc);
         }
     }
@@ -3551,7 +3606,7 @@ fn write_level(
             dims: json!([]),
             attrs: gm,
         };
-        for (file, doc) in write_array(&dir.join("spatial_ref"), &var, &(None, Value::Null), version)? {
+        for (file, doc) in write_array(&dir.join("spatial_ref"), &var, &(None, Value::Null, None), version)? {
             meta.insert(format!("{prefix}spatial_ref/{file}"), doc);
         }
     }
@@ -3634,7 +3689,8 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
 /// Writes a raster as a Zarr group (see the module's documentation), with GDAL's creation options
 /// `FORMAT` (`ZARR_V2`, the default, or `ZARR_V3`), `COMPRESS` (`NONE`, `GZIP`, `ZSTD`, and `ZLIB`
 /// in v2; the `compression` argument takes precedence over it) at `ZLIB_LEVEL`, `GZIP_LEVEL` or
-/// `ZSTD_LEVEL` (see [`compressor`]), `GEOREFERENCING_CONVENTION`
+/// `ZSTD_LEVEL` (see [`compressor`]); `BLOSC` and `LZ4` (v2) with their options, and `BLOCKSIZE`
+/// (the chunk size; see the `encode` module); `GEOREFERENCING_CONVENTION`
 /// (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's `OVERVIEW_LEVELS` and `OVERVIEW_RESAMPLING`.
 pub(crate) fn write_with(
     r: &Raster,
@@ -3670,6 +3726,12 @@ pub(crate) fn write_with(
     let compression = compression.or(opt("COMPRESS"));
     // Fail on an unknown compression or level before creating anything.
     let compressor = compressor(compression, co, version)?;
+    let mut defaults = vec![r.rows.min(256), r.cols.min(256)];
+    if r.bands > 1 {
+        defaults.insert(0, 1);
+    }
+    let block = encode::block_shape(opt("BLOCKSIZE"), &defaults, r.data_type.size_bytes())?;
+    let block = block.as_deref();
     if memfs::exists(path) {
         return Err(Error::InvalidArgument(format!("{} already exists", path.display())));
     }
@@ -3738,12 +3800,12 @@ pub(crate) fn write_with(
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
     }
     write_group(path, &root, version, &mut meta, "")?;
-    write_level(path, &name, r, nodata, &compressor, band_metadata, version, conv, &mut meta, "")?;
+    write_level(path, &name, r, nodata, &compressor, block, band_metadata, version, conv, &mut meta, "")?;
     for (f, l) in &levels {
         let group = format!("ovr_{f}x");
         let dir = path.join(&group);
         write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
-        write_level(&dir, &name, &l.raster, nodata, &compressor, band_metadata, version, conv, &mut meta, &format!("{group}/"))?;
+        write_level(&dir, &name, &l.raster, nodata, &compressor, block, band_metadata, version, conv, &mut meta, &format!("{group}/"))?;
     }
     if version == Version::V2 {
         let consolidated = json!({"metadata": meta, "zarr_consolidated_format": 1});
@@ -4282,6 +4344,109 @@ mod tests {
             assert_eq!(e.to_string(), format!("invalid {key} '{value}' ({range})"));
             assert!(!dir.path().join("bad.zarr").exists());
         }
+    }
+
+    /// `COMPRESS=BLOSC` (with `BLOSC_CNAME`, `BLOSC_CLEVEL`, `BLOSC_SHUFFLE`, `BLOSC_BLOCKSIZE`), `COMPRESS=LZ4`
+    /// and `BLOCKSIZE` write stores that read back as the raster, with the metadata GDAL 3.13.3 writes (the
+    /// shuffle of Zarr v2 as numcodecs' number); a bad value is refused before anything is written.
+    #[test]
+    fn blosc_lz4_and_blocksize_options_write_readable_stores() {
+        let values: Vec<u16> = (0..3 * 90 * 70).map(|i| ((i / 3) % 500) as u16).collect();
+        let r = common::make_raster(70, 90, 3, RasterData::U16(values.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(&r, None, &p, None, &co, &[]).map(|()| p)
+        };
+        let meta = |p: &Path, file: &str| -> Value {
+            let name = p.file_stem().unwrap().to_str().unwrap();
+            serde_json::from_slice(&std::fs::read(p.join(name).join(file)).unwrap()).unwrap()
+        };
+        let same = |p: &Path| assert_eq!(read(p).unwrap().raster.data_u16().unwrap(), &values[..], "{}", p.display());
+        let blosc = [("COMPRESS", "BLOSC")];
+        let p = write("default", &blosc).unwrap();
+        assert_eq!(meta(&p, ".zarray")["compressor"], json!({"id": "blosc", "cname": "lz4", "clevel": 5, "shuffle": 1, "blocksize": 0}));
+        assert_eq!(meta(&p, ".zarray")["chunks"], json!([1, 90, 70]));
+        same(&p);
+        for cname in ["blosclz", "lz4", "lz4hc", "zlib", "zstd"] {
+            for shuffle in ["NONE", "BYTE", "BIT"] {
+                for version in ["ZARR_V2", "ZARR_V3"] {
+                    let p = write(
+                        &format!("{cname}{shuffle}{version}"),
+                        &[
+                            ("FORMAT", version),
+                            ("COMPRESS", "blosc"),
+                            ("BLOSC_CNAME", cname),
+                            ("BLOSC_SHUFFLE", shuffle),
+                            ("BLOSC_CLEVEL", "3"),
+                            ("BLOSC_BLOCKSIZE", "4096"),
+                        ],
+                    )
+                    .unwrap();
+                    same(&p);
+                }
+            }
+        }
+        let p = write("v2bit", &[("COMPRESS", "BLOSC"), ("BLOSC_CNAME", "zlib"), ("BLOSC_SHUFFLE", "BIT"), ("BLOSC_CLEVEL", "3")]).unwrap();
+        assert_eq!(meta(&p, ".zarray")["compressor"], json!({"id": "blosc", "cname": "zlib", "clevel": 3, "shuffle": 2, "blocksize": 0}));
+        let p =
+            write("v3", &[("FORMAT", "ZARR_V3"), ("COMPRESS", "BLOSC"), ("BLOSC_SHUFFLE", "NONE"), ("BLOSC_BLOCKSIZE", "8192")]).unwrap();
+        assert_eq!(
+            meta(&p, "zarr.json")["codecs"][1],
+            json!({"name": "blosc", "configuration": {"cname": "lz4", "clevel": 5, "shuffle": "noshuffle", "blocksize": 8192}})
+        );
+        let p = write("v3shuffled", &[("FORMAT", "ZARR_V3"), ("COMPRESS", "BLOSC"), ("BLOSC_SHUFFLE", "BIT")]).unwrap();
+        assert_eq!(meta(&p, "zarr.json")["codecs"][1]["configuration"]["typesize"], 2);
+        // Blosc chunks shrink this raster.
+        let size = |p: &Path| std::fs::read(p.join(p.file_stem().unwrap()).join("0.0.0")).unwrap().len();
+        assert!(size(&write("small", &blosc).unwrap()) < 90 * 70 * 2 / 2);
+        // LZ4 (Zarr v2): numcodecs' LZ4 chunks, the acceleration recorded.
+        let p = write("lz4", &[("COMPRESS", "LZ4"), ("LZ4_ACCELERATION", "4")]).unwrap();
+        assert_eq!(meta(&p, ".zarray")["compressor"], json!({"id": "lz4", "acceleration": 4}));
+        let chunk = std::fs::read(p.join("lz4").join("0.0.0")).unwrap();
+        assert_eq!(u32::from_le_bytes(chunk[..4].try_into().unwrap()) as usize, 90 * 70 * 2);
+        same(&p);
+        // BLOCKSIZE: [Band, Y, X] with several bands, a 0 the default; its overviews take it too.
+        let p = write("chunks", &[("BLOCKSIZE", "2, 40, 0")]).unwrap();
+        assert_eq!(meta(&p, ".zarray")["chunks"], json!([2, 40, 70]));
+        same(&p);
+        let p = write("chunks3", &[("FORMAT", "ZARR_V3"), ("BLOCKSIZE", "3,100,64"), ("OVERVIEW_LEVELS", "2")]).unwrap();
+        assert_eq!(meta(&p, "zarr.json")["chunk_grid"]["configuration"]["chunk_shape"], json!([3, 100, 64]));
+        same(&p);
+        // A 0 is the array's size: on one row, `0,5000000` is a chunk of one row, as in GDAL.
+        let row = common::make_raster(40, 1, 1, RasterData::U8(vec![7; 40]), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let p = dir.path().join("row.zarr");
+        write_with(&row, None, &p, None, &[("BLOCKSIZE".into(), "0,5000000".into())], &[]).unwrap();
+        assert_eq!(meta(&p, ".zarray")["chunks"], json!([1, 5_000_000]));
+        assert_eq!(read(&p).unwrap().raster.data_u8().unwrap(), &[7u8; 40][..]);
+        // Refused before anything is written.
+        for co in [
+            vec![("COMPRESS", "BLOSC"), ("BLOSC_CNAME", "snappy")],
+            vec![("COMPRESS", "BLOSC"), ("BLOSC_CLEVEL", "10")],
+            vec![("COMPRESS", "BLOSC"), ("BLOSC_SHUFFLE", "x")],
+            // The levels of the other codecs are checked too.
+            vec![("COMPRESS", "BLOSC"), ("ZSTD_LEVEL", "99")],
+            vec![("COMPRESS", "LZ4"), ("ZLIB_LEVEL", "x")],
+            vec![("COMPRESS", "LZ4"), ("LZ4_ACCELERATION", "0")],
+            vec![("COMPRESS", "LZ4"), ("FORMAT", "ZARR_V3")],
+            vec![("COMPRESS", "LZMA")],
+            vec![("BLOCKSIZE", "100,70")],
+            vec![("BLOCKSIZE", "1,100,x")],
+        ] {
+            assert!(write("bad", &co).is_err(), "{co:?}");
+            assert!(!dir.path().join("bad.zarr").exists());
+        }
+    }
+
+    /// Chunks written at once are bounded by their bytes: a chunk of 1 GiB (the most `BLOCKSIZE` gives) goes alone.
+    #[test]
+    fn large_chunks_are_written_in_small_batches() {
+        assert_eq!(chunks_in_flight(2 << 30), 1);
+        assert_eq!(chunks_in_flight(512 << 20), 2);
+        assert_eq!(chunks_in_flight(2 * 128 * 1024), 4096);
+        assert_eq!(chunks_in_flight(0), 1 << 30);
+        assert_eq!(chunks_in_flight(usize::MAX), 1);
     }
 
     /// ZLIB and GZIP chunks are standard zlib streams and gzip members (read here by flate2, not
@@ -5331,7 +5496,7 @@ mod tests {
         );
         let mut opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
         opts.creation_options.push(("FORMAT".into(), "ZARR_V3".into()));
-        opts.creation_options.push(("BLOCKSIZE".into(), "16".into()));
+        opts.creation_options.push(("BLOCKSIZE".into(), "16,16".into()));
         crate::write_raster_dataset(&ds, zarr_path.to_str().unwrap(), &opts).unwrap();
 
         let mut lazy = crate::LazyRaster::open(zarr_path.to_str().unwrap()).unwrap();
@@ -5356,5 +5521,44 @@ mod tests {
         // Uncancelled sampled read still succeeds and preserves sparse chunk selection.
         let ok = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), None).unwrap();
         assert!(ok.is_some());
+    }
+
+    #[test]
+    fn custom_wkt2_geographic_crs_preserves_geozarr_projjson_and_cf_axes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wkt2 = concat!(
+            r#"GEOGCRS["Custom Sphere","#,
+            r#"DATUM["Custom Sphere Datum",ELLIPSOID["Sphere",6371000,0,LENGTHUNIT["metre",1]]],"#,
+            r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"CS[ellipsoidal,2],"#,
+            r#"AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]"#,
+        );
+        let cfg = crate::raster::RasterConfig {
+            cols: 4,
+            rows: 4,
+            bands: 1,
+            data_type: DataType::F32,
+            crs: crate::raster::CrsInfo { epsg: None, wkt: Some(wkt2.into()), proj4: None },
+            ..Default::default()
+        };
+        let ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::F32(vec![1.0; 16])).unwrap(), false);
+
+        let sp_path = dir.path().join("sp.zarr");
+        let mut sp_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
+        sp_opts.creation_options.push(("FORMAT".into(), "ZARR_V3".into()));
+        sp_opts.creation_options.push(("GEOREFERENCING_CONVENTION".into(), "SPATIAL_PROJ".into()));
+        crate::write_raster_dataset(&ds, sp_path.to_str().unwrap(), &sp_opts).unwrap();
+        let sp_meta: Value = serde_json::from_str(&std::fs::read_to_string(sp_path.join("sp/zarr.json")).unwrap()).unwrap();
+        assert!(sp_meta["attributes"].get("proj:projjson").is_some(), "expected proj:projjson in {sp_meta}");
+
+        let cf_path = dir.path().join("cf.zarr");
+        let mut cf_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
+        cf_opts.creation_options.push(("FORMAT".into(), "ZARR_V3".into()));
+        cf_opts.creation_options.push(("GEOREFERENCING_CONVENTION".into(), "CF".into()));
+        crate::write_raster_dataset(&ds, cf_path.to_str().unwrap(), &cf_opts).unwrap();
+        let x_meta: Value = serde_json::from_str(&std::fs::read_to_string(cf_path.join("x/zarr.json")).unwrap()).unwrap();
+        assert_eq!(x_meta["attributes"]["standard_name"], "longitude", "{x_meta}");
+        assert_eq!(x_meta["attributes"]["units"], "degrees_east", "{x_meta}");
     }
 }

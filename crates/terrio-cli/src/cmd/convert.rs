@@ -34,7 +34,7 @@ pub struct Args {
     #[arg(long = "t-srs", value_name = "CRS")]
     t_srs: Option<String>,
     /// Compression: GeoTIFF/COG NONE, LZW, DEFLATE, ZSTD, PACKBITS, LERC, LERC_DEFLATE, LERC_ZSTD, JXL, JPEG, WEBP; Zarr NONE, ZLIB (v2),
-    /// GZIP, ZSTD; GeoPackage tiles PNG, JPEG.
+    /// GZIP, ZSTD, BLOSC, LZ4 (v2); GeoPackage tiles PNG, JPEG.
     #[arg(long)]
     compress: Option<String>,
     /// GeoTIFF/COG tile size.
@@ -79,7 +79,7 @@ pub struct Args {
     /// with the GDAL backend only; GDAL drivers also take `--lco` as GDAL defines it.
     #[arg(long = "dsco", value_name = "KEY=VALUE")]
     dataset_options: Vec<String>,
-    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3;
+    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3, BLOCKSIZE=Y,X (Band,Y,X with several bands), BLOSC_CNAME, BLOSC_CLEVEL, BLOSC_SHUFFLE, BLOSC_BLOCKSIZE, LZ4_ACCELERATION;
     /// netCDF: FORMAT=NC|NC2|NC5; PMTiles and MBTiles: TILE_FORMAT, RESAMPLING,
     /// ZOOM_LEVEL_STRATEGY, MINZOOM, MAXZOOM, QUALITY, NAME, DESCRIPTION, TYPE).
     #[arg(long = "co", value_name = "KEY=VALUE")]

@@ -25,17 +25,15 @@
 //! steps `hgridshift`, `vgridshift`, `gridshift`, `xyzgridshift` and `deformation`), run as PROJ
 //! runs them.
 
-use super::grid::{self, GridSet, GridShiftKinds};
+use super::grid::{self, GridSet, StepGrids};
 use super::math::Ell;
 use super::params::Params;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// The grids of a step, by their `grids=` list, loaded when first used.
 #[derive(Debug)]
 pub(crate) struct Grids {
     spec: String,
-    sets: OnceLock<Vec<Arc<GridSet>>>,
-    kinds: OnceLock<Option<GridShiftKinds>>,
 }
 
 impl Clone for Grids {
@@ -58,21 +56,16 @@ impl std::fmt::Debug for GridSet {
 
 impl Grids {
     fn new(spec: &str) -> Self {
-        Self { spec: spec.to_string(), sets: OnceLock::new(), kinds: OnceLock::new() }
+        Self { spec: spec.to_string() }
     }
 
     /// The grids, loaded with `load` (`None` when a required one is missing, which is not
     /// remembered so that a grid installed later is found).
-    /// Under `grid::without_grids`, they are loaded anew (as missing) and not kept.
-    fn get(&self, load: fn(&str) -> Option<Vec<Arc<GridSet>>>) -> Option<std::borrow::Cow<'_, [Arc<GridSet>]>> {
-        if grid::without_grids_active() {
-            return load(&self.spec).map(std::borrow::Cow::Owned);
-        }
-        if let Some(s) = self.sets.get() {
-            return Some(std::borrow::Cow::Borrowed(s));
-        }
-        let s = load(&self.spec)?;
-        Some(std::borrow::Cow::Borrowed(self.sets.get_or_init(|| s)))
+    /// Stored under `grid`'s fork-safe process-wide step-grid cache so `hold_for_fork` covers
+    /// warm lookups and both `sets` and `GridShiftKinds` refresh together when `grid::epoch()`
+    /// advances. Under `grid::without_grids`, they are loaded uncached.
+    fn get(&self, kind: char, load: fn(&str) -> Option<Vec<Arc<GridSet>>>, with_kinds: bool) -> Option<Arc<StepGrids>> {
+        grid::step_grids(&self.spec, kind, load, with_kinds)
     }
 }
 
@@ -523,49 +516,43 @@ impl Step {
                 if !in_time(*epoch, *final_epoch, t) {
                     return Some(v);
                 }
-                let sets = grids.get(grid::hgrids)?;
-                if sets.is_empty() {
+                let snap = grids.get('h', grid::hgrids, false)?;
+                if snap.sets.is_empty() {
                     return Some(v);
                 }
-                let (lon, lat) = grid::hgrid_apply(&sets, v[0], v[1], *inv != reverse)?;
+                let (lon, lat) = grid::hgrid_apply(&snap.sets, v[0], v[1], *inv != reverse)?;
                 Some([lon, lat, v[2]])
             }
             Step::VGridShift { grids, multiplier, inv, epoch, final_epoch } => {
                 if !in_time(*epoch, *final_epoch, t) {
                     return Some(v);
                 }
-                let sets = grids.get(grid::vgrids)?;
-                if sets.is_empty() {
+                let snap = grids.get('v', grid::vgrids, false)?;
+                if snap.sets.is_empty() {
                     return Some(v);
                 }
-                let d = grid::vgrid_value(&sets, v[0], v[1], *multiplier)?;
+                let d = grid::vgrid_value(&snap.sets, v[0], v[1], *multiplier)?;
                 Some([v[0], v[1], if *inv != reverse { v[2] - d } else { v[2] + d }])
             }
             Step::GridShift { grids, interpolation, no_z, inv } => {
-                let sets = grids.get(grid::generic_grids)?;
-                // Not kept for grids loaded under `grid::without_grids`.
-                let local;
-                let kinds = if grid::without_grids_active() {
-                    local = grid::gridshift_kinds(&sets);
-                    local.as_ref()?
-                } else {
-                    grids.kinds.get_or_init(|| grid::gridshift_kinds(&sets)).as_ref()?
-                };
-                grid::gridshift_apply(&sets, kinds, v, *inv != reverse, interpolation.as_deref(), *no_z)
+                let snap = grids.get('k', grid::generic_grids, true)?;
+                let kinds = snap.kinds.as_ref()?;
+                grid::gridshift_apply(&snap.sets, kinds, v, *inv != reverse, interpolation.as_deref(), *no_z)
             }
             Step::XyzGridShift { grids, ell, input_ref, multiplier, inv } => {
-                let sets = grids.get(grid::generic_grids)?;
+                let snap = grids.get('g', grid::generic_grids, false)?;
+                let sets = &snap.sets;
                 let forward = *inv == reverse;
                 let factor = if forward { 1.0 } else { -1.0 };
                 // The grid is referenced to the input CRS: forward applies it directly, the
                 // inverse iterates (and the other way round for the output CRS).
                 if forward == *input_ref {
-                    let d = xyz_values(&sets, ell, v, *multiplier)?;
+                    let d = xyz_values(sets, ell, v, *multiplier)?;
                     Some([v[0] + factor * d[0], v[1] + factor * d[1], v[2] + factor * d[2]])
                 } else {
                     let mut p = v;
                     for _ in 0..10 {
-                        let d = xyz_values(&sets, ell, p, *multiplier)?;
+                        let d = xyz_values(sets, ell, p, *multiplier)?;
                         let d = [d[0] * factor, d[1] * factor, d[2] * factor];
                         let err = ((p[0] - v[0]) - d[0]).powi(2) + ((p[1] - v[1]) - d[1]).powi(2) + ((p[2] - v[2]) - d[2]).powi(2);
                         p = [v[0] + d[0], v[1] + d[1], v[2] + d[2]];
@@ -577,21 +564,22 @@ impl Step {
                 }
             }
             Step::Deformation { grids, ell, dt, epoch, inv } => {
-                let sets = grids.get(grid::generic_grids)?;
+                let snap = grids.get('g', grid::generic_grids, false)?;
+                let sets = &snap.sets;
                 let dt = match dt {
                     Some(d) => *d,
                     None => t? - epoch,
                 };
                 if *inv == reverse {
-                    let s = deformation_shift(&sets, ell, v)?;
+                    let s = deformation_shift(sets, ell, v)?;
                     Some([v[0] + dt * s[0], v[1] + dt * s[1], v[2] + dt * s[2]])
                 } else {
                     // PROJ's pj_deformation_reverse_shift.
-                    let d0 = deformation_shift(&sets, ell, v)?;
+                    let d0 = deformation_shift(sets, ell, v)?;
                     let z0 = d0[2];
                     let mut out = [v[0] - dt * d0[0], v[1] - dt * d0[1], v[2] + dt * d0[2]];
                     for _ in 0..10 {
-                        let Some(d) = deformation_shift(&sets, ell, out) else { break };
+                        let Some(d) = deformation_shift(sets, ell, out) else { break };
                         let dif = [out[0] + dt * d[0] - v[0], out[1] + dt * d[1] - v[1], out[2] - dt * d[2] - v[2]];
                         out = [out[0] + dif[0], out[1] + dif[1], out[2] + dif[2]];
                         if dif[0].hypot(dif[1]) <= 1e-8 {
@@ -889,7 +877,7 @@ mod tests {
         }
         std::fs::write(&path, bytes).unwrap();
         let spec = format!("@{}", path.to_str().unwrap());
-        let count = |g: &Grids| g.get(grid::vgrids).map(|s| s.len());
+        let count = |g: &Grids| g.get('v', grid::vgrids, false).map(|s| s.sets.len());
         // Loaded first, then not used under the override.
         let loaded = Grids::new(&spec);
         assert_eq!(count(&loaded), Some(1));
@@ -920,5 +908,52 @@ mod tests {
         let q = run(&steps, p, false, false).unwrap();
         let r = run(&steps, q, true, false).unwrap();
         assert!((r.lon - 0.09).abs() < 1e-10 && (r.lat - 0.91).abs() < 1e-10);
+    }
+
+    /// Re-registering a `HORIZONTAL_OFFSET` grid refreshes both the cached grid sets and its
+    /// `GridShiftKinds` (`constant_offset`) in lockstep for an already-warmed `Step::GridShift`.
+    #[test]
+    fn gridshift_refreshes_kinds_when_grid_is_reregistered() {
+        use std::io::Cursor;
+        use tiff::{
+            encoder::{TiffEncoder, colortype::RGB32Float},
+            tags::Tag,
+        };
+
+        fn horizontal_offset_tif(const_offset_x: f64) -> Vec<u8> {
+            let meta = format!(
+                "<GDALMetadata>\
+                 <Item name=\"TYPE\">HORIZONTAL_OFFSET</Item>\
+                 <Item name=\"DESCRIPTION\" sample=\"0\" role=\"description\">latitude_offset</Item>\
+                 <Item name=\"UNITTYPE\" sample=\"0\" role=\"unittype\">arc-second</Item>\
+                 <Item name=\"constant_offset\" sample=\"0\">{const_offset_x}</Item>\
+                 <Item name=\"DESCRIPTION\" sample=\"1\" role=\"description\">longitude_offset</Item>\
+                 <Item name=\"UNITTYPE\" sample=\"1\" role=\"unittype\">arc-second</Item>\
+                 <Item name=\"constant_offset\" sample=\"1\">0</Item>\
+                 </GDALMetadata>"
+            );
+            let mut bytes = Cursor::new(Vec::new());
+            {
+                let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+                let mut image = encoder.new_image::<RGB32Float>(2, 2).unwrap();
+                image.encoder().write_tag(Tag::ModelPixelScaleTag, &[5.0_f64, 5.0, 0.0][..]).unwrap();
+                image.encoder().write_tag(Tag::ModelTiepointTag, &[0.0_f64, 0.0, 0.0, 0.0, 10.0, 0.0][..]).unwrap();
+                image.encoder().write_tag(Tag::Unknown(42112), meta.as_str()).unwrap();
+                image.write_data(&[0.0_f32; 12]).unwrap();
+            }
+            bytes.into_inner()
+        }
+
+        let name = "terrio_test_gridshift_reregister_kinds.tif";
+        let step = Step::GridShift { grids: Grids::new(name), interpolation: None, no_z: false, inv: false };
+        let input = [5.0_f64.to_radians(), 5.0_f64.to_radians(), 0.0];
+
+        grid::register_grid(name, horizontal_offset_tif(0.000001));
+        let first = step.apply(input, None, false).expect("first gridshift should succeed");
+        assert!((first[0] - (input[0] + 0.000001)).abs() < 1e-12, "first={first:?}");
+
+        grid::register_grid(name, horizontal_offset_tif(0.000002));
+        let second = step.apply(input, None, false).expect("second gridshift should succeed");
+        assert!((second[0] - (input[0] + 0.000002)).abs() < 1e-12, "second={second:?}");
     }
 }

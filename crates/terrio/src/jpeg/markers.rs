@@ -211,7 +211,7 @@ fn parse_dht(seg: &[u8], dc: &mut [Option<Arc<Huffman>>; 4], ac: &mut [Option<Ar
         let counts: [u8; 16] = s[1..17].try_into().unwrap_or_default();
         let n: usize = counts.iter().map(|c| *c as usize).sum();
         let values = s.get(17..17 + n).ok_or("truncated Huffman table")?.to_vec();
-        let t = Arc::new(Huffman::new(&counts, values)?);
+        let t = Arc::new(Huffman::new(&counts, values, class != 0)?);
         let slot = if class == 0 { dc.get_mut(th) } else { ac.get_mut(th) };
         *slot.ok_or("invalid Huffman table")? = Some(t);
         s = &s[17 + n..];
