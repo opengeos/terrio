@@ -692,10 +692,7 @@ pub(super) fn decode_streaming_bytes(b: &[u8], color: Color) -> Result<Image> {
         if n == 1 {
             row_out.copy_from_slice(&reader.row_bufs[0]);
         } else if n == 3 && resolved_color == Color::Rgb {
-            let (cy, cb, cr) = (&reader.row_bufs[0], &reader.row_bufs[1], &reader.row_bufs[2]);
-            for (px, ((&yv, &cbv), &crv)) in row_out.as_chunks_mut::<3>().0.iter_mut().zip(cy.iter().zip(cb).zip(cr)) {
-                *px = ycc(yv, cbv, crv);
-            }
+            ycc_row(&reader.row_bufs[0], &reader.row_bufs[1], &reader.row_bufs[2], row_out);
         } else {
             for (ci, row) in reader.row_bufs.iter().enumerate() {
                 for (o, &v) in row_out[ci..].iter_mut().step_by(n).zip(row.iter()) {

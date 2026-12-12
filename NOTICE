@@ -909,6 +909,7 @@ libjpeg-turbo (https://github.com/libjpeg-turbo/libjpeg-turbo)
 
 Terrio files derived from libjpeg-turbo source files (each file's header names them):
   crates/terrio/src/jpeg/color.rs
+  crates/terrio/src/jpeg/decode_simd.rs
   crates/terrio/src/jpeg/encode.rs
   crates/terrio/src/jpeg/encode_simd.rs
   crates/terrio/src/jpeg/entropy.rs

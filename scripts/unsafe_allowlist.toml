@@ -132,6 +132,11 @@ count = 1
 origin = "added"
 reason = "avx2_rows!: a row loop's AVX2 copy called after is_x86_feature_detected!; the macro gives four row loops of ops/dem.rs and ops/neighbors.rs"
 
+[files."crates/terrio/src/jpeg/decode_simd.rs"]
+count = 11
+origin = "added"
+reason = "Runtime-dispatched AVX2 baseline JPEG decoder kernels (islow IDCT, fancy 2x1 and 2x2 upsampling, YCbCr to RGB): the 4 calls of target_feature functions after AVX2 detection, and unaligned loads and stores of fixed-size slices or arrays"
+
 [files."crates/terrio/src/jpeg/encode_simd.rs"]
 count = 60
 origin = "added"

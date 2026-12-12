@@ -44,11 +44,7 @@ pub(super) fn output(width: usize, height: usize, comps: &[Component], color: Co
         let out = &mut data[start..];
         match rows[..] {
             [grey] => out.copy_from_slice(grey),
-            [a, b, c] if color == Color::Rgb => {
-                for (px, ((&y, &cb), &cr)) in out.as_chunks_mut::<3>().0.iter_mut().zip(a.iter().zip(b).zip(c)) {
-                    *px = ycc(y, cb, cr);
-                }
-            }
+            [a, b, c] if color == Color::Rgb => ycc_row(a, b, c, out),
             [y_row, cb_row, cr_row, k_row] if color == Color::Cmyk => {
                 for (px, (((&y, &cb), &cr), &k)) in
                     out.as_chunks_mut::<4>().0.iter_mut().zip(y_row.iter().zip(cb_row).zip(cr_row).zip(k_row))
@@ -108,12 +104,7 @@ pub(super) fn upsample_row<'a>(c: &'a Component, hs: usize, vs: usize, y: usize,
             let i = row(r as isize);
             o[0] = i[0];
             o[1] = ((i[0] as u32 * 3 + i[1] as u32 + 2) >> 2) as u8;
-            // Pairs 1 to w - 2, from each sample and its neighbours: iterated, without bounds checks.
-            let neighbours = i.iter().zip(&i[1..]).zip(&i[2..]);
-            for (o, ((&a, &b), &c)) in o[2..2 * w - 2].as_chunks_mut::<2>().0.iter_mut().zip(neighbours) {
-                let v = b as u32 * 3;
-                *o = [((v + a as u32 + 1) >> 2) as u8, ((v + c as u32 + 2) >> 2) as u8];
-            }
+            h2v1_pairs(i, &mut o[2..2 * w - 2]);
             o[2 * w - 2] = ((i[w - 1] as u32 * 3 + i[w - 2] as u32 + 1) >> 2) as u8;
             o[2 * w - 1] = i[w - 1];
         }
@@ -121,16 +112,10 @@ pub(super) fn upsample_row<'a>(c: &'a Component, hs: usize, vs: usize, y: usize,
             let i0 = row(r as isize);
             let i1 = row(if y.is_multiple_of(2) { r as isize - 1 } else { r as isize + 1 });
             let sum = |x: usize| i0[x] as u32 * 3 + i1[x] as u32;
-            let first = sum(0);
-            let (mut last, mut this) = (first, sum(1));
+            let (first, (last, this)) = (sum(0), (sum(w - 2), sum(w - 1)));
             o[0] = ((first * 4 + 8) >> 4) as u8;
-            o[1] = ((first * 3 + this + 7) >> 4) as u8;
-            // Pairs 1 to w - 2, each from the column sums before, at and after it.
-            for (o, (&a, &b)) in o[2..2 * w - 2].as_chunks_mut::<2>().0.iter_mut().zip(i0[2..].iter().zip(&i1[2..])) {
-                let next = a as u32 * 3 + b as u32;
-                *o = [((this * 3 + last + 8) >> 4) as u8, ((this * 3 + next + 7) >> 4) as u8];
-                (last, this) = (this, next);
-            }
+            o[1] = ((first * 3 + sum(1) + 7) >> 4) as u8;
+            h2v2_pairs(i0, i1, &mut o[2..2 * w - 2]);
             o[2 * w - 2] = ((this * 3 + last + 8) >> 4) as u8;
             o[2 * w - 1] = ((this * 4 + 7) >> 4) as u8;
         }
@@ -152,6 +137,41 @@ pub(super) fn upsample_row<'a>(c: &'a Component, hs: usize, vs: usize, y: usize,
         buf[..n].copy_from_slice(&scratch[..n]);
     }
     buf
+}
+
+/// The pairs between a row's first and last samples (`2 * (i.len() - 2)` samples of `o`) of
+/// libjpeg's fancy 2x1 upsampling: each sample's, from it and its neighbours.
+fn h2v1_pairs(i: &[u8], o: &mut [u8]) {
+    let done = super::decode_simd::h2v1_prefix(i, o);
+    // Iterated, without bounds checks.
+    let neighbours = i[done..].iter().zip(&i[done + 1..]).zip(&i[done + 2..]);
+    for (o, ((&a, &b), &c)) in o[2 * done..].as_chunks_mut::<2>().0.iter_mut().zip(neighbours) {
+        let v = b as u32 * 3;
+        *o = [((v + a as u32 + 1) >> 2) as u8, ((v + c as u32 + 2) >> 2) as u8];
+    }
+}
+
+/// The pairs between a row's first and last samples of libjpeg's fancy 2x2 upsampling, from the
+/// nearer row `i0` and the farther `i1`: each column's, from the column sums before, at and after
+/// it.
+fn h2v2_pairs(i0: &[u8], i1: &[u8], o: &mut [u8]) {
+    let done = super::decode_simd::h2v2_prefix(i0, i1, o);
+    let sum = |x: usize| i0[x] as u32 * 3 + i1[x] as u32;
+    let (mut last, mut this) = (sum(done), sum(done + 1));
+    for (o, (&a, &b)) in o[2 * done..].as_chunks_mut::<2>().0.iter_mut().zip(i0[done + 2..].iter().zip(&i1[done + 2..])) {
+        let next = a as u32 * 3 + b as u32;
+        *o = [((this * 3 + last + 8) >> 4) as u8, ((this * 3 + next + 7) >> 4) as u8];
+        (last, this) = (this, next);
+    }
+}
+
+/// A row of YCbCr samples converted to interleaved RGB, as [`ycc`].
+pub(super) fn ycc_row(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+    let done = super::decode_simd::ycc_rgb_prefix(y, cb, cr, out);
+    for (px, ((&y, &cb), &cr)) in out[3 * done..].as_chunks_mut::<3>().0.iter_mut().zip(y[done..].iter().zip(&cb[done..]).zip(&cr[done..]))
+    {
+        *px = ycc(y, cb, cr);
+    }
 }
 
 /// A YCbCr sample converted to RGB, with libjpeg's fixed-point tables (`jdcolor.c`).
@@ -182,20 +202,25 @@ pub(super) struct YccTables {
     pub(super) cb_g: [i32; 256],
 }
 
+const SCALEBITS: i32 = 16;
+pub(super) const ONE_HALF: i32 = 1 << (SCALEBITS - 1);
+const fn fix(x: f64) -> i32 {
+    (x * (1i64 << SCALEBITS) as f64 + 0.5) as i32
+}
+pub(super) const FIX_1_40200: i32 = fix(1.40200);
+pub(super) const FIX_1_77200: i32 = fix(1.77200);
+pub(super) const FIX_0_71414: i32 = fix(0.71414);
+pub(super) const FIX_0_34414: i32 = fix(0.34414);
+
 pub(super) static YCC: YccTables = {
-    const SCALEBITS: i32 = 16;
-    const ONE_HALF: i32 = 1 << (SCALEBITS - 1);
-    const fn fix(x: f64) -> i32 {
-        (x * (1i64 << SCALEBITS) as f64 + 0.5) as i32
-    }
     let mut t = YccTables { cr_r: [0; 256], cb_b: [0; 256], cr_g: [0; 256], cb_g: [0; 256] };
     let mut i = 0;
     while i < 256 {
         let x = i as i32 - 128;
-        t.cr_r[i] = (fix(1.40200) * x + ONE_HALF) >> SCALEBITS;
-        t.cb_b[i] = (fix(1.77200) * x + ONE_HALF) >> SCALEBITS;
-        t.cr_g[i] = -fix(0.71414) * x;
-        t.cb_g[i] = -fix(0.34414) * x + ONE_HALF;
+        t.cr_r[i] = (FIX_1_40200 * x + ONE_HALF) >> SCALEBITS;
+        t.cb_b[i] = (FIX_1_77200 * x + ONE_HALF) >> SCALEBITS;
+        t.cr_g[i] = -FIX_0_71414 * x;
+        t.cb_g[i] = -FIX_0_34414 * x + ONE_HALF;
         i += 1;
     }
     t
@@ -256,11 +281,7 @@ pub(super) fn upsample_mcu_row(
             let i = row(r as isize);
             o[0] = i[0];
             o[1] = ((i[0] as u32 * 3 + i[1] as u32 + 2) >> 2) as u8;
-            let neighbours = i.iter().zip(&i[1..]).zip(&i[2..]);
-            for (o, ((&a, &b), &c)) in o[2..2 * w - 2].as_chunks_mut::<2>().0.iter_mut().zip(neighbours) {
-                let v = b as u32 * 3;
-                *o = [((v + a as u32 + 1) >> 2) as u8, ((v + c as u32 + 2) >> 2) as u8];
-            }
+            h2v1_pairs(i, &mut o[2..2 * w - 2]);
             o[2 * w - 2] = ((i[w - 1] as u32 * 3 + i[w - 2] as u32 + 1) >> 2) as u8;
             o[2 * w - 1] = i[w - 1];
         }
@@ -268,15 +289,10 @@ pub(super) fn upsample_mcu_row(
             let i0 = row(r as isize);
             let i1 = row(if gy.is_multiple_of(2) { r as isize - 1 } else { r as isize + 1 });
             let sum = |x: usize| i0[x] as u32 * 3 + i1[x] as u32;
-            let first = sum(0);
-            let (mut last, mut this) = (first, sum(1));
+            let (first, (last, this)) = (sum(0), (sum(w - 2), sum(w - 1)));
             o[0] = ((first * 4 + 8) >> 4) as u8;
-            o[1] = ((first * 3 + this + 7) >> 4) as u8;
-            for (o, (&a, &b)) in o[2..2 * w - 2].as_chunks_mut::<2>().0.iter_mut().zip(i0[2..].iter().zip(&i1[2..])) {
-                let next_s = a as u32 * 3 + b as u32;
-                *o = [((this * 3 + last + 8) >> 4) as u8, ((this * 3 + next_s + 7) >> 4) as u8];
-                (last, this) = (this, next_s);
-            }
+            o[1] = ((first * 3 + sum(1) + 7) >> 4) as u8;
+            h2v2_pairs(i0, i1, &mut o[2..2 * w - 2]);
             o[2 * w - 2] = ((this * 3 + last + 8) >> 4) as u8;
             o[2 * w - 1] = ((this * 4 + 7) >> 4) as u8;
         }
