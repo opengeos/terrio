@@ -20,6 +20,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 mod color;
+mod decode_simd;
 mod eager;
 pub(crate) mod encode;
 mod encode_simd;
