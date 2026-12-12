@@ -296,10 +296,14 @@ pub(crate) struct Streamed {
     at: usize,
     pos: u64,
     transfer: Option<std::thread::JoinHandle<Result<()>>>,
-    /// Why the transfer failed, given again to every read after it (as an HTTP error when it was
-    /// one, which a caller tells apart from a read that may be tried another way).
-    failed: Option<(String, bool)>,
+    /// Why the transfer failed, given again to every read after it: the error's variant and its
+    /// message, so that an HTTP or TLS error stays one (a caller tells it apart from a read that
+    /// may be tried another way).
+    failed: Option<(ErrorVariant, String)>,
 }
+
+/// A constructor of an [`Error`] from its message.
+type ErrorVariant = fn(String) -> Error;
 
 /// The transfer's end of a [`Streamed`] file.
 struct Queue {
@@ -358,12 +362,15 @@ impl Read for Streamed {
                     if let Some(transfer) = self.transfer.take()
                         && let Err(error) = transfer.join().unwrap_or_else(|_| Err(Error::Http("a file's transfer stopped".into())))
                     {
-                        self.failed = Some((error.to_string(), matches!(error, Error::Http(_) | Error::Tls(_))));
+                        self.failed = Some(match &error {
+                            Error::Http(m) => (Error::Http as ErrorVariant, m.clone()),
+                            Error::Tls(m) => (Error::Tls, m.clone()),
+                            other => (|m| Error::Io(std::io::Error::other(m)), other.to_string()),
+                        });
                         return Err(std::io::Error::other(error));
                     }
                     return match &self.failed {
-                        Some((failed, true)) => Err(std::io::Error::other(Error::Http(failed.clone()))),
-                        Some((failed, false)) => Err(std::io::Error::other(failed.clone())),
+                        Some((variant, message)) => Err(std::io::Error::other(variant(message.clone()))),
                         None => Ok(0),
                     };
                 }
@@ -543,6 +550,22 @@ mod tests {
         assert_eq!(cost(8192, shuffled.iter().copied(), 1 << 20), in_order);
         // Three requests (the first two blocks together, the two ranges of block 6, block 24).
         assert_eq!(in_order, 3 * REQUEST_BYTES + 4 * 8192);
+    }
+
+    #[test]
+    fn a_failed_transfer_gives_its_error_to_every_read_after_it() {
+        for failure in [Error::Http("http://host/f.dbf: status 403".into()), Error::Tls("handshake".into())] {
+            let expected = format!("{failure:?}");
+            let (sender, pieces) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
+            drop(sender);
+            let transfer = std::thread::spawn(move || Err(failure));
+            let mut file = Streamed { pieces, piece: Vec::new(), at: 0, pos: 0, transfer: Some(transfer), failed: None };
+            for _ in 0..2 {
+                let error = file.read(&mut [0u8; 8]).unwrap_err();
+                let inner = error.get_ref().and_then(|e| e.downcast_ref::<Error>()).map(|e| format!("{e:?}"));
+                assert_eq!(inner.as_deref(), Some(expected.as_str()));
+            }
+        }
     }
 
     #[test]

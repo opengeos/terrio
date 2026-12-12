@@ -801,10 +801,10 @@ pub(crate) fn read_dbf_slot<R: std::io::Read + std::io::Seek>(
     Ok(Some(layout.record(record)))
 }
 
-/// The error of a `.dbf` header read short: the failed request of a `.dbf` read at a URL, else a
-/// truncated file.
+/// The error of a `.dbf` header read: a truncated file at its end, else the read's own error (the
+/// failed request of a `.dbf` read at a URL).
 fn truncated_dbf(e: std::io::Error) -> Error {
-    if crate::error::is_http_io(&e) { Error::Io(e) } else { Error::InvalidData("truncated .dbf file".into()) }
+    if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::InvalidData("truncated .dbf file".into()) } else { Error::Io(e) }
 }
 
 /// Opens a shapefile's `.dbf` sidecar for random-access slot reads, returning its layout and

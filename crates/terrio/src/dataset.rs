@@ -806,7 +806,10 @@ pub(crate) fn naming_remote_dataset(e: Error, path: &str) -> Error {
     match e {
         Error::Io(io) if crate::error::is_http_io(&io) => match io.into_inner().map(|inner| inner.downcast::<Error>()) {
             Some(Ok(error)) => *error,
-            _ => Error::Http(format!("a request for '{path}' failed")),
+            _ => Error::Http(format!(
+                "a request for '{}' failed",
+                crate::vsi::redact_diagnostic_location(path.trim().split(['?', '#']).next().unwrap_or(path))
+            )),
         },
         e => naming_dataset_copy(e, path, path, None),
     }
