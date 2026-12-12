@@ -393,3 +393,29 @@ fn write_geotiff(dir: &Path) -> String {
     terrio::write_raster_dataset(&dataset(DataType::U8, 1), &path, &options).unwrap();
     path
 }
+
+/// Big-endian HDF5 datasets (written by h5py as `>f4`, `>i2` and `>u2`, contiguous and chunked) read
+/// by window as they read whole, which GDAL 3.13.3 checked to give the same values.
+#[test]
+fn big_endian_windows_equal_the_whole_read() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf5_big_endian.h5");
+    let expected: Vec<f64> = (0..3 * 8 * 10).map(|i| ((i * 37 + 3) % 1000) as f64).collect();
+    for name in ["f4", "i2", "u2"] {
+        for layout in ["contiguous", "chunked"] {
+            let subdataset = format!("HDF5:\"{}\"://{name}_{layout}", file.display());
+            let whole = terrio::open_raster(&subdataset).unwrap();
+            assert!(same(&whole.raster.data.to_f64_vec(), &expected), "{subdataset}");
+            let mut lazy = LazyRaster::open(&subdataset).unwrap();
+            assert!(lazy.is_lazy(), "{subdataset}");
+            for (w, bands) in [
+                (Window { x: 0, y: 0, width: 10, height: 8 }, vec![1, 2, 3]),
+                (Window { x: 3, y: 2, width: 5, height: 4 }, vec![3, 1]),
+                (Window { x: 9, y: 7, width: 1, height: 1 }, vec![2]),
+            ] {
+                let read = lazy.read_window(w, &WindowOptions { bands: bands.clone(), overview: None }).unwrap();
+                assert!(same(&read.raster.data.to_f64_vec(), &cut(&whole, w, &bands)), "{subdataset}: {w:?} of {bands:?}");
+            }
+        }
+    }
+}
