@@ -607,7 +607,7 @@ class CRS(Mapping[str, Any]):
                         wkt1 = crs.to_wkt("WKT1_GDAL", output_axis_rule=True) or ""
                     except Exception:  # noqa: BLE001 - PROJ cannot write it as WKT1
                         wkt1 = ""
-                if not wkt1:
+                else:
                     try:
                         wkt1 = _terrio.crs_to_wkt1_strict(self.wkt) or ""
                     except Exception:  # noqa: BLE001 - native WKT1 export unavailable

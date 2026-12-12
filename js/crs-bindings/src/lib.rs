@@ -33,6 +33,8 @@ pub trait CrsBackend {
     fn register_grid(name: &str, bytes: Vec<u8>);
     /// Lists registry CRSs matching `query`.
     fn list_crs(query: &CrsQuery) -> Vec<CrsEntry>;
+    /// Compares two literal CRS definitions for semantic equivalence.
+    fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool, Self::Error>;
     /// Takes and clears recorded warnings, oldest first.
     fn take_warnings() -> Vec<String>;
     /// Maps a backend error into a JavaScript `Error`.
@@ -70,6 +72,10 @@ impl CrsBackend for Standalone {
 
     fn list_crs(query: &CrsQuery) -> Vec<CrsEntry> {
         terrio_crs::list_crs(query)
+    }
+
+    fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool, Self::Error> {
+        terrio_crs::SpatialRef::is_same_definitions(a, b, ignore_axis_order)
     }
 
     fn take_warnings() -> Vec<String> {
@@ -249,8 +255,8 @@ pub fn crs_to_wkt1_strict<B: CrsBackend>(crs: &str) -> Result<Option<String>, Js
 }
 
 /// Returns whether two CRS definitions describe the same CRS, matching GDAL's `OSRIsSameEx`.
-pub fn crs_equals(a: &str, b: &str, ignore_axis_order: Option<bool>) -> Result<bool, JsError> {
-    terrio_crs::SpatialRef::is_same_definitions(a, b, ignore_axis_order.unwrap_or(false)).map_err(js_err)
+pub fn crs_equals<B: CrsBackend>(a: &str, b: &str, ignore_axis_order: Option<bool>) -> Result<bool, JsError> {
+    B::is_same_definitions(a, b, ignore_axis_order.unwrap_or(false)).map_err(B::map_error)
 }
 
 /// Takes the warnings recorded since the previous call, oldest first.

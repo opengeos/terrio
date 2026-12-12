@@ -148,6 +148,9 @@ type TiffDecoder = tiff::decoder::Decoder<GridReader>;
 struct TiffFile {
     /// The decoder and the image it is on.
     decoder: Mutex<(TiffDecoder, usize)>,
+    /// Name of a remote grid so lazy pixel-block I/O errors record `fetch_failed`.
+    #[cfg(remote)]
+    remote_name: Option<String>,
 }
 
 /// One grid with its metadata.
@@ -226,15 +229,34 @@ impl TiffImage {
         if let Some(b) = slot.get() {
             return Some(b);
         }
+        let record_io = |err: &tiff::TiffError| {
+            #[cfg(remote)]
+            if matches!(err, tiff::TiffError::IoError(_))
+                && let Some(name) = self.file.remote_name.as_deref()
+            {
+                record_fetch_failure(name);
+            }
+            let _ = err;
+        };
         let decoded = {
             let mut guard = self.file.decoder.lock().unwrap_or_else(PoisonError::into_inner);
             let (dec, current) = &mut *guard;
             if *current != self.ifd {
-                dec.seek_to_image(self.ifd).ok()?;
+                if let Err(err) = dec.seek_to_image(self.ifd) {
+                    record_io(&err);
+                    return None;
+                }
                 *current = self.ifd;
             }
             let (w, _) = dec.chunk_data_dimensions(id);
-            let values = match dec.read_chunk(id).ok()? {
+            let chunk = match dec.read_chunk(id) {
+                Ok(c) => c,
+                Err(err) => {
+                    record_io(&err);
+                    return None;
+                }
+            };
+            let values = match chunk {
                 tiff::decoder::DecodingResult::F32(v) => v.into_iter().map(f64::from).collect(),
                 tiff::decoder::DecodingResult::F64(v) => v,
                 tiff::decoder::DecodingResult::I16(v) => v.into_iter().map(f64::from).collect(),
@@ -561,6 +583,12 @@ const MAX_GRID_SAMPLES: usize = 64;
 
 /// Reads the images of a PROJ GeoTIFF grid, as PROJ's `GTiffDataset::nextGrid`.
 fn read_tiff(reader: GridReader) -> Option<GridFile> {
+    read_tiff_named(reader, None)
+}
+
+fn read_tiff_named(reader: GridReader, remote_name: Option<String>) -> Option<GridFile> {
+    #[cfg(not(remote))]
+    let _ = remote_name;
     use tiff::decoder::Decoder;
     use tiff::tags::Tag;
     let mut dec = Decoder::new(reader).ok()?.with_limits(grid_tiff_limits());
@@ -683,7 +711,11 @@ fn read_tiff(reader: GridReader) -> Option<GridFile> {
             break;
         }
     }
-    let file = Arc::new(TiffFile { decoder: Mutex::new((dec, ifd.saturating_sub(1))) });
+    let file = Arc::new(TiffFile {
+        decoder: Mutex::new((dec, ifd.saturating_sub(1))),
+        #[cfg(remote)]
+        remote_name,
+    });
     let mut first: Option<Arc<Source>> = None;
     for (
         ext,
@@ -935,6 +967,10 @@ pub fn register_grid(name: &str, bytes: Vec<u8>) {
         for n in &names {
             failures.remove(n);
         }
+    }
+    {
+        let mut s = sets_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        s.retain(|(k, _), _| !names.iter().any(|n| n == k));
     }
     REGISTRATIONS.fetch_add(1, Ordering::SeqCst);
     crate::def::forget_definitions();
@@ -1249,7 +1285,7 @@ fn download_whole() -> bool {
 fn open_remote(name: &str) -> Result<GridFile, bool> {
     let url = cdn_url(name).ok_or(true)?;
     let reader = crate::network::open(&url).map_err(|e| e.kind() == std::io::ErrorKind::NotFound)?;
-    read_tiff(GridReader::Remote(reader)).ok_or(false)
+    read_tiff_named(GridReader::Remote(reader), Some(name.to_string())).ok_or(false)
 }
 
 /// Downloads a grid whole into the cache directory and reads it. The download goes to a scratch
@@ -3052,7 +3088,11 @@ mod tests {
             image.write_data(&[1.0f32; 4]).unwrap();
         }
         let dec = Decoder::new(GridReader::Bytes(Cursor::new(bytes.into_inner().into()))).unwrap();
-        let file = Arc::new(TiffFile { decoder: Mutex::new((dec, 0)) });
+        let file = Arc::new(TiffFile {
+            decoder: Mutex::new((dec, 0)),
+            #[cfg(remote)]
+            remote_name: None,
+        });
 
         let make_cache = |w: usize| {
             let lock = OnceLock::new();

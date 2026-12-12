@@ -96,7 +96,7 @@ pub fn crs_to_wkt1_strict(crs: &str) -> Result<Option<String>, JsError> {
 /// `OSRIsSameEx` (`ignoreAxisOrder` defaults to `false`).
 #[wasm_bindgen(js_name = crsEquals)]
 pub fn crs_equals(a: &str, b: &str, ignore_axis_order: Option<bool>) -> Result<bool, JsError> {
-    terrio_crs_js_bindings::crs_equals(a, b, ignore_axis_order)
+    terrio_crs_js_bindings::crs_equals::<Standalone>(a, b, ignore_axis_order)
 }
 
 /// Takes the warnings recorded since the previous call, oldest first: a datum grid a

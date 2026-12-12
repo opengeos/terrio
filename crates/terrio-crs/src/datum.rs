@@ -30,11 +30,13 @@ use super::math::Ell;
 use super::params::Params;
 use std::sync::{Arc, OnceLock};
 
+type CachedGridSets = ((u64, u64), Vec<Arc<GridSet>>);
+
 /// The grids of a step, by their `grids=` list, loaded when first used.
 #[derive(Debug)]
 pub(crate) struct Grids {
     spec: String,
-    sets: OnceLock<Vec<Arc<GridSet>>>,
+    sets: OnceLock<CachedGridSets>,
     kinds: OnceLock<Option<GridShiftKinds>>,
 }
 
@@ -63,16 +65,26 @@ impl Grids {
 
     /// The grids, loaded with `load` (`None` when a required one is missing, which is not
     /// remembered so that a grid installed later is found).
-    /// Under `grid::without_grids`, they are loaded anew (as missing) and not kept.
+    /// Under `grid::without_grids`, or after a cache reset / grid registration changes
+    /// `grid::epoch()`, they are loaded anew from the grid cache rather than keeping a stale
+    /// grid set from an earlier epoch.
     fn get(&self, load: fn(&str) -> Option<Vec<Arc<GridSet>>>) -> Option<std::borrow::Cow<'_, [Arc<GridSet>]>> {
         if grid::without_grids_active() {
             return load(&self.spec).map(std::borrow::Cow::Owned);
         }
-        if let Some(s) = self.sets.get() {
-            return Some(std::borrow::Cow::Borrowed(s));
+        let epoch = grid::epoch();
+        if let Some((saved_epoch, s)) = self.sets.get() {
+            if *saved_epoch == epoch {
+                return Some(std::borrow::Cow::Borrowed(s));
+            }
+            return load(&self.spec).map(std::borrow::Cow::Owned);
         }
         let s = load(&self.spec)?;
-        Some(std::borrow::Cow::Borrowed(self.sets.get_or_init(|| s)))
+        if grid::epoch() != epoch {
+            return load(&self.spec).map(std::borrow::Cow::Owned);
+        }
+        let (saved_epoch, stored) = self.sets.get_or_init(|| (epoch, s));
+        if *saved_epoch == epoch { Some(std::borrow::Cow::Borrowed(stored)) } else { load(&self.spec).map(std::borrow::Cow::Owned) }
     }
 }
 

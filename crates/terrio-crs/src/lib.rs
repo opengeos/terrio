@@ -3412,7 +3412,7 @@ impl Transformer {
                 lacks(&all[i].0)
                     || all[i].1.as_ref().is_some_and(|r| r.grid_operations_at(&self.src_horizontal, x, y, p).into_iter().any(lacks))
             };
-            if let Some((i, _)) = self.vertical_pick(all, x, y, p, missing) {
+            if let Some((i, _)) = self.vertical_pick(all, x, y, p, missing, missing) {
                 names.extend(all[i].0.grids());
                 // The horizontal transformation to the CRS it interpolates in (NZGD49 to NZGD2000
                 // for the Auckland 1946 height grid), as PROJ chains it.
@@ -3606,6 +3606,9 @@ impl Transformer {
     /// to a failed grid download, matching PROJ 9.9.0's `proj_trans` network-error behavior.
     /// Returns `Ok(None)` when no vertical operation applies.
     fn vertical_height(&self, x: f64, y: f64, p: datum::Point) -> Result<Option<f64>> {
+        // Check `network_failed()` only after `run_op` returns `None`, matching `datum::transform_with`:
+        // an operation whose grid is already retained still succeeds even if another call recorded
+        // a fetch failure, while a failed download/range read stops instead of falling back.
         let failed = |i: usize| {
             self.vertical_ops[i].0.network_failed()
                 || self.vertical_ops[i]
@@ -3613,7 +3616,7 @@ impl Transformer {
                     .as_ref()
                     .is_some_and(|r| r.grid_operations_at(&self.src_horizontal, x, y, p).into_iter().any(|op| op.network_failed()))
         };
-        match self.vertical_pick(&self.vertical_ops, x, y, p, failed) {
+        match self.vertical_pick(&self.vertical_ops, x, y, p, |_| false, failed) {
             Some((i, Some(h))) => {
                 route::note(Some(&self.vertical_ops[i].0), false, route::OpKind::Vertical);
                 Ok(Some(h))
@@ -3624,15 +3627,16 @@ impl Transformer {
     }
 
     /// The transformation between the vertical CRSs [`Transformer::vertical_height`] picks for a
-    /// point among `ops`, with the height it gives; or, the first `stop` holds for (by its index:
-    /// one whose grid is missing), with none.
+    /// point among `ops`, with the height it gives; or, the first `stop_before` (before running
+    /// the op) or `stop_after` (after `run_op` fails) holds for, with none.
     fn vertical_pick(
         &self,
         ops: &[(std::sync::Arc<datum::Op>, Option<route::Route>)],
         x: f64,
         y: f64,
         p: datum::Point,
-        stop: impl Fn(usize) -> bool,
+        stop_before: impl Fn(usize) -> bool,
+        stop_after: impl Fn(usize) -> bool,
     ) -> Option<(usize, Option<f64>)> {
         let horizontal = &self.src_horizontal;
         let (dlon, dlat) = (p.lon.to_degrees(), p.lat.to_degrees());
@@ -3673,7 +3677,7 @@ impl Transformer {
             }
             let (i, _) = best?;
             let (op, route) = &ops[i];
-            if stop(i) {
+            if stop_before(i) {
                 return Some((i, None));
             }
             // The point's position in the interpolation CRS; its height stays as it is.
@@ -3684,8 +3688,8 @@ impl Transformer {
             if let Some(h) = q.and_then(|q| datum::run_op(op, q, false, true)).map(|r| r.h) {
                 return Some((i, Some(h)));
             }
-            // A grid it failed for by this run (a failed download).
-            if stop(i) {
+            // A grid it failed for by this run (a failed download or range read).
+            if stop_after(i) {
                 return Some((i, None));
             }
             excluded.push(i);
