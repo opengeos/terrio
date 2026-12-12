@@ -2384,6 +2384,9 @@ fn structural_tags(
 /// each sample with the previous pixel's (as unsigned integers of the sample size, wrapping); 3
 /// splits each row's samples into byte planes, most significant first, then differences each
 /// byte with the one `stride` bytes before.
+///
+/// `size` is the sample size in bytes: 1, 2, 4 or 8, as [`DataType::size_bytes`] gives for the
+/// types that take a predictor. Other sizes panic.
 fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize) {
     let row_len = row_samples * size;
     if predictor < 2 || row_len == 0 {
