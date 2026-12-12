@@ -48,7 +48,8 @@ impl Huffman {
     /// the coefficient a sign-extended `i16`: `total_bits` is the code's length plus the `SSSS`
     /// extra bits that follow it. The run field is 16 for a ZRL symbol (`0xF0`) and 0 for any
     /// other symbol without extra bits (end of block, as a sequential scan reads them: the
-    /// progressive decoders do not use this table); DC entries leave it 0.
+    /// progressive decoders do not use this table). DC entries carry 1 there for a size above 0
+    /// and 0 for size 0; the DC decoder reads only the coefficient.
     pub(super) fn new(counts: &[u8; 16], values: Vec<u8>, ac: bool) -> Result<Self> {
         let mut maxcode = [-1i32; 18];
         let mut valptr = [0i32; 17];
@@ -233,6 +234,8 @@ impl<'a> Bits<'a> {
     /// are written back before a refill or a bit-by-bit decode and at the end, where `insufficient`
     /// is set as [`Self::skip`] would (the buffer only runs out of real bits in the block's last
     /// symbols, and the bits consumed past a marker stay consumed).
+    /// After an `Err` the reader is not used again: the scan is abandoned without writing the
+    /// locals back.
     pub(super) fn decode_block(&mut self, dct: &Huffman, act: &Huffman, pred: &mut i32, block: &mut [i32; 64]) -> Result<()> {
         let (mut acc, mut count) = (self.acc, self.count);
         // At least 32 bits are buffered before each symbol: a code and its extra bits are at

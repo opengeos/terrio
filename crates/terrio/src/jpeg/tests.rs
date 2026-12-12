@@ -352,11 +352,54 @@ fn combined_lookup_decoder_matches_the_streaming_reader_on_noisy_streams() {
         // readers still agree, errors included.
         for cut in (bytes.len() - 12..bytes.len()).chain((600..bytes.len()).step_by(37)) {
             let (eager, streaming) = (decode(&bytes[..cut], Color::Raw), decode_streaming_bytes(&bytes[..cut], Color::Raw));
-            assert_eq!(eager.map(|i| i.data).ok(), streaming.map(|i| i.data).ok(), "{sampling:?}, restart {restart}, cut {cut}");
+            let what = format!("{sampling:?}, restart {restart}, cut {cut}");
+            assert_eq!(eager.is_err(), streaming.is_err(), "{what}");
+            if let (Ok(eager), Ok(streaming)) = (eager, streaming) {
+                assert!(eager.data == streaming.data, "{what}");
+            }
         }
     }
     assert_eq!(checked, 10);
     assert!(stuffed > 20, "{stuffed} stuffed bytes");
+}
+
+/// The block decoder's table entries and its fallbacks, on hand-built bits: a ZRL symbol (three
+/// of them skip 48 coefficients), a code longer than the lookup (11 ones then a zero is 12 bits),
+/// and a DC symbol above 11 (an error as before).
+#[test]
+fn combined_lookup_handles_zrl_long_codes_and_invalid_dc_sizes() {
+    // DC: one 1-bit code for size 0. AC: three 2-bit codes, 00 = EOB, 01 = ZRL, 10 = run 0 size 1.
+    let dc = Huffman::new(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vec![0], false).unwrap();
+    let ac = Huffman::new(&[0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vec![0x00, 0xf0, 0x01], true).unwrap();
+    // 0 (DC) 01 01 01 (ZRL x3) 10 1 (coefficient 1 at zigzag 49) 00 (EOB).
+    let data = [0b0010_1011, 0b0100_0000, 0xff, 0xd9];
+    let mut block = [0i32; 64];
+    let mut pred = 5;
+    Bits::new(&data, 0).decode_block(&dc, &ac, &mut pred, &mut block).unwrap();
+    let mut expected = [0i32; 64];
+    expected[0] = 5;
+    expected[ZIGZAG[49]] = 1;
+    assert_eq!(block, expected);
+
+    // AC codes of 1 to 12 bits, one each: 0, 10, 110, ... The 12-bit code 111111111110 is symbol
+    // 0x03 (size 3) and is not in the lookup; it reads the extra bits 101 = 5.
+    let mut counts = [1u8; 16];
+    counts[12..].fill(0);
+    let values = vec![0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x03];
+    let ac = Huffman::new(&counts, values, true).unwrap();
+    assert!(ac.combined.contains(&0), "a code past the lookup has no entry");
+    // 0 (DC) 111111111110 101 0 (EOB).
+    let data = [0b0111_1111, 0b1111_0101, 0b0100_0000, 0xff, 0xd9];
+    let mut block = [0i32; 64];
+    Bits::new(&data, 0).decode_block(&dc, &ac, &mut 0, &mut block).unwrap();
+    let mut expected = [0i32; 64];
+    expected[ZIGZAG[1]] = 5;
+    assert_eq!(block, expected);
+
+    // A DC symbol above 11 is an error.
+    let dc_bad = Huffman::new(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vec![12], false).unwrap();
+    let data = [0u8; 8];
+    assert!(Bits::new(&data, 0).decode_block(&dc_bad, &ac, &mut 0, &mut [0i32; 64]).is_err());
 }
 
 /// A table with more codes of one length than fit in that many bits is an error, not a panic.
