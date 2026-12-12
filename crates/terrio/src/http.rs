@@ -2278,9 +2278,17 @@ fn resolve_redirect(from: &str, location: &str) -> String {
 }
 
 /// A URL for messages: without its query when the query holds a signature (such as an Azure SAS
-/// token or a presigned URL's).
+/// token or a presigned URL's), and without what follows a `?` or `#` held percent-encoded in its
+/// path (`%3F`, `%23`), as the request for an object key holding one sends it: the key is shown
+/// up to there, as its name is (`s3://bucket/key?<redacted>`).
 fn redact(url: &str) -> std::borrow::Cow<'_, str> {
-    crate::vsi::listing::redact_url(url)
+    let url = crate::vsi::listing::redact_url(url);
+    let encoded =
+        url.as_bytes().windows(3).position(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"3F") || w[1..].eq_ignore_ascii_case(b"23")));
+    match encoded {
+        Some(at) => format!("{}<redacted>", &url[..at + 3]).into(),
+        None => url,
+    }
 }
 
 /// The first byte and the length of a `bytes=first-last` range.
@@ -4686,6 +4694,34 @@ pub(crate) mod tests {
             assert!(matches!(&error, Error::Tls(message) if message.contains("https://example.test/data") && !message.contains("secret")));
         }
         assert!(matches!(http_io_error("https://example.test/data", io::Error::other("connection reset")), Error::Http(_)));
+    }
+
+    /// Catches the request URL of an object whose key holds a `?` or `#`, which the request sends
+    /// percent-encoded (`%3F`, `%23`), named with what follows it: terrio shows the key's name up
+    /// to there (`s3://bucket/key?<redacted>`), and the HTTP layer's messages show its URL so.
+    #[test]
+    fn messages_name_an_object_url_without_what_follows_an_encoded_query_or_fragment() {
+        for (url, shown) in [
+            ("http://127.0.0.1:9/bucket/dem.tif%3FX-Amz-Signature%3DFAKE", "http://127.0.0.1:9/bucket/dem.tif%3F<redacted>"),
+            ("http://127.0.0.1:9/bucket/dem.tif%3fsig%3dFAKE", "http://127.0.0.1:9/bucket/dem.tif%3f<redacted>"),
+            ("http://127.0.0.1:9/bucket/dem.tif%23sig%3DFAKE", "http://127.0.0.1:9/bucket/dem.tif%23<redacted>"),
+            ("http://127.0.0.1:9/bucket/dir%3Fsig%3DFAKE/a.tif?uploadId=FAKE", "http://127.0.0.1:9/bucket/dir%3F<redacted>"),
+            ("http://127.0.0.1:9/bucket/dem.tif?X-Amz-Signature=FAKE", "http://127.0.0.1:9/bucket/dem.tif?<redacted>"),
+            ("http://127.0.0.1:9/bucket/a%20b%253F.tif", "http://127.0.0.1:9/bucket/a%20b%253F.tif"),
+        ] {
+            assert_eq!(redact(url), shown, "{url}");
+        }
+        let (base, _) = test_routes(Vec::new());
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", base.trim_start_matches("http://")),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_NO_SIGN_REQUEST", "YES"),
+        ]));
+        let error = crate::open_raster("s3://bucket/dem.tif?X-Amz-Signature=FAKE").unwrap_err().to_string();
+        crate::config::pop_scope();
+        assert!(error.contains("/bucket/dem.tif%3F<redacted>") && !error.contains("FAKE"), "{error}");
     }
 
     #[test]
