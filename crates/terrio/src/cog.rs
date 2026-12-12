@@ -831,8 +831,8 @@ pub fn open_raster_lazy(path: &str) -> Result<LazyRaster> {
 /// directory by its layout, a remote `.zarr` location). A `GDAL:` path, or a file the lazy reader
 /// cannot open (one only GDAL's fallback reads), is left to the whole read, which reports any
 /// error; so is a VRT it cannot read by window (its sources resampled, or read whole themselves),
-/// and a Zarr group of more than one array named by the group. A file its lazy reader reads whole at open (an interlaced PNG) is returned, read, and written
-/// whole.
+/// and a Zarr group of more than one array named by the group. A file its lazy reader reads
+/// whole at open (an interlaced PNG) is returned, read, and written whole.
 pub fn open_raster_by_window(path: &str) -> Option<LazyRaster> {
     use crate::formats::RasterDriver;
     let driver = window_driver(path);
@@ -5869,6 +5869,7 @@ mod tests {
         assert_eq!(window_driver("s3://b/x.zarr/group/array"), Some(RasterDriver::Zarr));
         assert_eq!(window_driver("ZARR:\"/data/x\""), Some(RasterDriver::Zarr));
     }
+
     /// A GeoTIFF is opened to be copied by window; a format read whole, or a file the lazy reader
     /// cannot open (which the whole read may still read, through GDAL, or report), is left to
     /// the whole read.
