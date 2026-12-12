@@ -498,9 +498,9 @@ pub(crate) struct ChunkCodec {
 
 impl ChunkCodec {
     /// These codecs enter terrio's CPU pool from inside a chunk decode, so a thread limit is spent
-    /// by the pool and no chunk decoders run beside it. A JPEG does not: terrio's decoder runs on
-    /// the calling thread, and the rare stream it leaves to `jpeg-decoder` waits on the pool while
-    /// the pool works, so the limit still bounds the busy threads.
+    /// by the pool and no chunk decoders run beside it. A JPEG chunk does not: terrio's decoder
+    /// runs on the calling thread, and the `jpeg-decoder` fallback of `jpeg::decode_file` is not
+    /// reached from a TIFF.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn uses_cpu_pool(&self) -> bool {
         matches!(self.codec, Codec::Jxl)
