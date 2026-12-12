@@ -1088,7 +1088,13 @@ the process had 32 threads, and with `OMP_NUM_THREADS=1` or `OPENBLAS_NUM_THREAD
 a fresh worker's first window read took 3 ms instead of 3 to 20. With both set to 1 in the run's
 environment, local GeoTIFF reads took the Rust time (x0.98 over 24 cases), the Rust times did not
 change, and GDAL's, whose bindings import NumPy too, fell (terrio over GDAL x1.41 before, x1.26
-after): set them for local timings. In one process, a repeated window read through `terrio.rio`
+after): `run` now sets both to 1 for its workers. A value exported in the environment
+overrides that default. Anyone timing outside `run`, with an ad hoc script, should set
+`OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1` too. The four Zarr Zstandard stores' single
+`window` reads took x1.03 to x2.56 GDAL's time before and x0.58 to x0.81 after, and their whole
+reads x0.81 to x1.44 before and x0.64 to x0.82 after (load 18 to 21, 7 samples; provisional).
+Results from before this change are not comparable with later ones for local multi-thread reads:
+it changes both tools' baselines. In one process, a repeated window read through `terrio.rio`
 or `terrio.open_raster` costs 0.02 to 0.2 ms besides the reader. GeoParquet's `where` took 1.2 to
 2.6 times the Rust time, but the first `pyarrow.table()` of a process imports pandas (about 110 ms
 here); a second `pyarrow.table(terrio.sql(...))` took 57 ms against the Rust read's 68. Whole Zarr
