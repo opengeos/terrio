@@ -207,7 +207,20 @@ fn explicit_shift(s: &SpatialRef) -> Option<ExplicitShift> {
     {
         return Some(ExplicitShift::Nadgrids(grids.to_string()));
     }
-    if let Some(vals) = parsed.list("towgs84").filter(|v| v.len() == 3 || v.len() == 7) {
+    if let Some(mut vals) = parsed.list("towgs84").filter(|v| v.len() == 3 || v.len() == 7) {
+        // `wkt_proj` always serializes WKT1 `TOWGS84` and WKT2 `ABRIDGEDTRANSFORMATION` as 7
+        // numbers. GDAL 3.12.1 treats WKT1 `TOWGS84[dx,dy,dz,0,0,0,0]` and WKT2 Geocentric
+        // translations (`EPSG:9603`) as a 3-parameter shift, while WKT2 7-parameter Helmert
+        // methods (Position Vector / Coordinate Frame, `EPSG:9606`/`9607`) stay 7-parameter even
+        // when rotation and scale are zero.
+        let is_wkt2_seven_param = upper.contains("ABRIDGEDTRANSFORMATION")
+            && (upper.contains("POSITION VECTOR")
+                || upper.contains("COORDINATE FRAME")
+                || upper.contains("9606")
+                || upper.contains("9607"));
+        if vals.len() == 7 && !is_wkt2_seven_param && vals[3..].iter().all(|&v| v == 0.0) {
+            vals.truncate(3);
+        }
         return Some(ExplicitShift::Towgs84(vals));
     }
     None
@@ -605,5 +618,15 @@ mod tests {
         let lower_a = r#"GEOGCS["test",DATUM["D_test",SPHEROID["Bessel 1841",6377397.155,299.1528128],towgs84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
         let lower_b = r#"GEOGCS["test",DATUM["D_test",SPHEROID["Bessel 1841",6377397.155,299.1528128],towgs84[4,5,6,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
         assert!(!SpatialRef::is_same_definitions(lower_a, lower_b, false).unwrap());
+    }
+
+    #[test]
+    fn wkt1_padded_towgs84_matches_three_param_proj_like_gdal() {
+        let proj3 = "+proj=laea +lat_0=52 +lon_0=10 +ellps=intl +towgs84=10,20,30 +units=m +no_defs";
+        let proj7 = "+proj=laea +lat_0=52 +lon_0=10 +ellps=intl +towgs84=10,20,30,0,0,0,0 +units=m +no_defs";
+        let wkt1 = r#"PROJCS["unknown",GEOGCS["unknown",DATUM["Unknown based on International 1924 (Hayford 1909, 1910) ellipsoid using towgs84=10,20,30",SPHEROID["International 1924 (Hayford 1909, 1910)",6378388,297],TOWGS84[10,20,30,0,0,0,0]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]]],PROJECTION["Lambert_Azimuthal_Equal_Area"],PARAMETER["latitude_of_center",52],PARAMETER["longitude_of_center",10],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AXIS["Northing",NORTH]]"#;
+        assert!(SpatialRef::is_same_definitions(wkt1, proj3, false).unwrap());
+        assert!(!SpatialRef::is_same_definitions(wkt1, proj7, false).unwrap());
+        assert!(!SpatialRef::is_same_definitions(proj3, proj7, false).unwrap());
     }
 }
