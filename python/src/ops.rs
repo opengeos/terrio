@@ -465,7 +465,17 @@ fn write_vector(
     options: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<()> {
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
-    let layers = layers_from_object(data, Some(layer_name.unwrap_or(&stem)), crs)?;
+    // A layer is written where it is, as a copy of a large one would double its memory.
+    let held = match data.cast::<PyLayer>() {
+        Ok(l) => Some(l.clone().unbind()),
+        Err(_) => data.cast::<PyVectorDataset>().ok().and_then(|ds| ds.borrow().sole_layer(py)),
+    };
+    let layer = held.as_ref().map(|l| l.borrow(py));
+    let resolved = layer.as_ref().map(|l| l.resolved());
+    let layers = match &resolved {
+        Some(_) => Vec::new(),
+        None => layers_from_object(data, Some(layer_name.unwrap_or(&stem)), crs)?,
+    };
     let mut options = layer_write_options(driver, path, options)?;
     options.preserve_declared_geometry_type = preserve_declared_geometry_type;
     options.preserve_fid = preserve_fid;
@@ -473,7 +483,11 @@ fn write_vector(
     options.citygml_version = parse_citygml_version(citygml_version)?;
     options.citygml_lod0_surface = parse_citygml_lod0_surface(citygml_lod0_surface)?;
     let mode = write_mode(append, overwrite)?;
-    crate::with_warnings(py, || terrio::ops::vector_filter::write_vector_with_mode(&layers, path, &options, mode))
+    let layers = match &resolved {
+        Some(layer) => std::slice::from_ref(&**layer),
+        None => &layers,
+    };
+    crate::with_warnings(py, || terrio::ops::vector_filter::write_vector_with_mode(layers, path, &options, mode))
 }
 
 /// Converts a dataset to another format, optionally reprojecting, subsetting and filtering it,

@@ -127,6 +127,14 @@ impl PyVectorDataset {
         apply(&borrowed.inner)
     }
 
+    /// The layer of a dataset of one, to be used where it is rather than copied.
+    pub(crate) fn sole_layer(&self, py: Python<'_>) -> Option<Py<PyLayer>> {
+        match self.layers.as_slice() {
+            [layer] => Some(layer.clone_ref(py)),
+            _ => None,
+        }
+    }
+
     /// The name of the driver that read the dataset.
     pub(crate) fn driver_name(&self) -> String {
         self.driver.clone()

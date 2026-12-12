@@ -181,6 +181,21 @@ def test_write_vector_formats(tmp_path, ext):
     assert terrio.list_layers(str(path)) == ["squares"]
 
 
+@pytest.mark.parametrize("ext", ["gpkg", "fgb"])
+def test_write_vector_of_a_dataset_or_layer_in_place(tmp_path, ext):
+    """A layer and a dataset of one layer are written as they are, and keep their content."""
+    src = tmp_path / f"squares.{ext}"
+    terrio.write_vector(POLYGONS, str(src))
+    ds = terrio.open_vector(str(src))
+    before = ds[0].to_geojson()
+    for name, data in (("dataset", ds), ("layer", ds[0]), ("list", [ds[0]])):
+        out = tmp_path / f"{name}.{ext}"
+        terrio.write_vector(data, str(out))
+        back = terrio.open_vector(str(out))
+        assert back[0].to_geojson() == before
+    assert ds[0].to_geojson() == before
+
+
 def test_vector_dataset_access(tmp_path):
     a = terrio.Layer.from_geojson(POLYGONS, name="a")
     b = terrio.Layer.from_geojson(POLYGONS, name="b")

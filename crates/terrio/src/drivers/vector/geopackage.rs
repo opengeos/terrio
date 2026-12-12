@@ -33,8 +33,52 @@ const WGS84_WKT: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",63
 
 /// Writes layers as a GeoPackage.
 pub fn write(layers: &[Layer], path: &str) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(staged) = write_staged(layers, path)? {
+        return staged.persist();
+    }
     std::fs::write(path, to_bytes(layers)?)?;
     Ok(())
+}
+
+/// The most features and the most coordinate bytes (about) of a chunk written at once.
+#[cfg(not(target_family = "wasm"))]
+const CHUNK_FEATURES: usize = 65_536;
+#[cfg(not(target_family = "wasm"))]
+const CHUNK_BYTES: usize = 8 << 20;
+
+/// [`write`], through the multi-layer sink: the rows are encoded a chunk at a time into temporary
+/// files and copied into the database, so that the file is not held whole beside the rows (the
+/// tables and values are those of [`to_bytes`]). The file is staged beside `path`. `None` where
+/// the sink cannot write the layers (see [`crate::stream::GpkgLayersWriter`]): they are then
+/// written whole.
+#[cfg(not(target_family = "wasm"))]
+fn write_staged(layers: &[Layer], path: &str) -> Result<Option<crate::drivers::gtiff_update::Staged>> {
+    use crate::stream::{GpkgLayersSink, schema_of};
+    let schemas: Vec<Layer> = layers.iter().map(schema_of).collect();
+    let (written, staged) = crate::drivers::gtiff_update::stage_replace(std::path::Path::new(path), |file| {
+        let Some(mut sink) = GpkgLayersSink::create_with(|| file.try_clone(), &schemas, false, "fid", &[])? else {
+            return Ok(false);
+        };
+        for (i, layer) in layers.iter().enumerate() {
+            let mut start = 0;
+            while start < layer.features.len() {
+                let (mut end, mut bytes) = (start, 0usize);
+                while end < layer.features.len() && end - start < CHUNK_FEATURES && (end == start || bytes < CHUNK_BYTES) {
+                    let coords = layer.features[end].geometry.as_ref().map_or(0, crate::vector::coord_count);
+                    bytes = bytes.saturating_add(coords.saturating_mul(std::mem::size_of::<wbvector::Coord>()));
+                    end += 1;
+                }
+                let mut chunk = schemas[i].clone();
+                chunk.features = layer.features[start..end].to_vec();
+                sink.write(i, &chunk)?;
+                start = end;
+            }
+        }
+        sink.finish()?;
+        Ok(true)
+    })?;
+    Ok(written.then_some(staged))
 }
 
 fn quote(name: &str) -> String {
@@ -1416,5 +1460,77 @@ mod tests {
         assert_eq!(back.len(), 3000);
         assert_eq!(back.crs_epsg(), Some(32633));
         assert_eq!(back.features[2999].geometry, l.features[2999].geometry);
+    }
+
+    /// Every object of a file (its schema entry and, for a table, its rows) but for the time of
+    /// writing (`gpkg_contents.last_change`) and the page the object is on.
+    fn contents(path: &str) -> Vec<(String, String, String, String)> {
+        let db = crate::drivers::sqlite::Db::new(std::fs::read(path).unwrap()).unwrap();
+        let mut out: Vec<_> = db
+            .schema()
+            .unwrap()
+            .into_iter()
+            .map(|(kind, name, table, root, sql)| {
+                let mut rows = String::new();
+                if kind == "table" && root != 0 {
+                    let mut t = db.table(&name).unwrap();
+                    if let Some(c) = t.column("last_change") {
+                        t.rows.iter_mut().for_each(|r| r[c] = crate::drivers::sqlite::Value::Null);
+                    }
+                    rows = format!("{:?}", t.rows);
+                }
+                (kind, name, format!("{table} {sql}"), rows)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// [`write`] makes the tables and rows [`to_bytes`] makes: layers of every kind (several chunks of
+    /// points, wide integers and Z, mixed geometry types, an attribute table, an empty layer, a
+    /// `fid` field that the sink cannot stream), but for the time of writing and the order of the pages.
+    #[test]
+    fn write_makes_the_whole_layer_writers_file() {
+        let mut points = Layer::new("points").with_epsg(4326);
+        points.add_field(FieldDef::new("name", FieldType::Text));
+        points.add_field(FieldDef::new("n", FieldType::Integer));
+        points.add_field(FieldDef::new("x", FieldType::Float));
+        for i in 0..70_000i64 {
+            let g = if i % 5 == 0 { None } else { Some(Geometry::point(i as f64 * 0.001, -(i as f64) * 0.0005)) };
+            let n = if i == 3 { 1 << 40 } else { i };
+            let attributes = vec![
+                if i % 7 == 0 { FieldValue::Null } else { FieldValue::Text(format!("p{i}")) },
+                FieldValue::Integer(n),
+                FieldValue::Float(i as f64 / 3.0),
+            ];
+            points.push(Feature { fid: i as u64, geometry: g, attributes });
+        }
+        let mut mixed = Layer::new("mixed").with_epsg(32633);
+        mixed.add_field(FieldDef::new("k", FieldType::Integer));
+        let line = Geometry::line_string(vec![Coord::xyz(0.0, 0.0, 1.0), Coord::xyz(5.0, 5.0, 2.0)]);
+        let ring = vec![Coord::xy(0.0, 0.0), Coord::xy(4.0, 0.0), Coord::xy(0.0, 4.0)];
+        for (i, g) in [Geometry::point(1.0, 2.0), line, Geometry::polygon(ring, vec![])].into_iter().enumerate() {
+            mixed.push(Feature { fid: i as u64, geometry: Some(g), attributes: vec![FieldValue::Integer(i as i64)] });
+        }
+        let mut table = Layer::new("table");
+        table.add_field(FieldDef::new("label", FieldType::Text));
+        table.push(Feature { fid: 0, geometry: None, attributes: vec![FieldValue::Text("a".into())] });
+        let empty = Layer::new("empty").with_epsg(4326);
+        let mut keyed = Layer::new("keyed").with_epsg(4326);
+        keyed.add_field(FieldDef::new("fid", FieldType::Integer));
+        keyed.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 1.0)), attributes: vec![FieldValue::Integer(7)] });
+
+        let dir = tempfile::tempdir().unwrap();
+        for layers in [vec![points], vec![mixed.clone(), table.clone(), empty.clone()], vec![keyed], vec![mixed, table, empty]] {
+            let path = dir.path().join("t.gpkg");
+            let path = path.to_str().unwrap();
+            write(&layers, path).unwrap();
+            let whole = dir.path().join("whole.gpkg");
+            let whole = whole.to_str().unwrap();
+            std::fs::write(whole, to_bytes(&layers).unwrap()).unwrap();
+            assert_eq!(contents(path), contents(whole));
+        }
+        let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(leftovers, 2, "only the two outputs are left in their directory");
     }
 }
