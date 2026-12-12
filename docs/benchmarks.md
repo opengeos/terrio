@@ -809,10 +809,15 @@ other than `id` are not compared. A missing `id`, no `id` field or another CRS m
 `DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (each buffer sample and its
 comparison take a minute or more): request it by name.
 
-`clip` differs from GDAL in a known way: a line inside the box that crosses itself is split at the
-crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio. In the author's run the
-105 clipped `id`s (of 105,480 features) that differ were such lines, with the same length as GDAL's
-parts; the harness does not check the length, so the case is labeled `DIFFER` and not ranked.
+`clip` matches GDAL's parts `id` for `id` within 1e-9, relative, on this fixture: in the author's run
+of the case 0 of the 105,480 clipped features differed (`values: exact`), and `terrio.clip_vector`
+against `gdal vector clip` on the 384 self-crossing lines of the fixture and 3,000 others, compared in
+the order of the parts, differed on none. A line that crosses itself is split at the crossing, as GDAL's
+GEOS overlay splits it; terrio's clip splits it likewise, and so does a line that touches itself or the
+box edge at a vertex. It is not a claim of parity on every input. Known differences: where a line ends
+exactly on the box edge from outside, GDAL keeps a lone point in a single-type layer and terrio drops it
+(2 of 36,000 ids of random float lines); and degenerate lines may differ, such as three or more segments
+through one point (the node can land a last bit apart) and collinear overlaps (the order of the pieces).
 `clip_polygons` matches GDAL's parts `id` for `id` after GEOS's normalization (all 104,923 clipped
 `id`s, checked with `terrio vector-clip` against `gdal vector clip`).
 

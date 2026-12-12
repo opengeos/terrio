@@ -3811,8 +3811,8 @@ class VectorOps(_Operation):
     multi-geometry. Outputs are compared by `id` (`compare_by_id`). Some of the synthetic polygons
     self-intersect, which terrio's clip and buffer refuse, so those two run on the lines and on
     `poly_valid_noindex`: the valid polygons of `poly_noindex` (GEOS's `ST_IsValid`). A line
-    inside the box that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes
-    it) and kept whole by terrio, so `clip` differs on those lines. Reference: GDAL 3.13.3.
+    that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes it), and by
+    terrio's clip likewise. Reference: GDAL 3.13.3.
     """
 
     DIR, EXT = "flatgeobuf", ".fgb"
@@ -3827,8 +3827,7 @@ class VectorOps(_Operation):
     CASES = {
         "reproject": ("poly_noindex", "reproject", "EPSG:4326", 0.0),
         "simplify": ("poly_noindex", "simplify", 10.0, 0.0),  # metres, topology-preserving: ogr2ogr -simplify
-        # The middle half of the extent on each axis. Known to differ: 105 ids (of GDAL's 105,480
-        # features) are self-crossing lines GDAL splits; a report with another count is a change.
+        # The middle half of the extent on each axis.
         "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
         "clip_polygons": ("poly_valid_noindex", "clip", 0.5, 1e-9),
