@@ -891,6 +891,18 @@ END M.
     }
 
     #[test]
+    fn xtf_import_with_models_reads_an_empty_element_as_undefined_in_a_typed_column() {
+        // A string of length zero is undefined (manual 2.8.1): it does not make the column text.
+        let body = r#"<M.T BID="b"><M.T.Person TID="a"><Name></Name><Age></Age></M.T.Person><M.T.Person TID="b"><Name>Bo</Name><Age>7</Age></M.T.Person></M.T>"#;
+        let (data, report) = typed(&transfer(body));
+        assert!(report.text_columns.is_empty(), "{:?}", report.text_columns);
+        assert_eq!(value(&data, "T.Person", "Age", 0), wbvector::FieldValue::Null);
+        assert_eq!(value(&data, "T.Person", "Age", 1), wbvector::FieldValue::Integer(7));
+        // A text column keeps what the file has.
+        assert_eq!(value(&data, "T.Person", "Name", 0), wbvector::FieldValue::Text(String::new()));
+    }
+
+    #[test]
     fn xtf_import_with_models_names_an_inherited_class_after_the_topic_that_defines_it() {
         let model = r#"INTERLIS 2.3;
 MODEL M (en) AT "u" VERSION "1" =

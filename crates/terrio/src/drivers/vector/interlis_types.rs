@@ -166,6 +166,9 @@ impl Typing {
         for column in &mut self.columns {
             for feature in features {
                 match column.source.and_then(|i| feature.attributes.get(i)) {
+                    // A string of length zero is undefined (manual 2.8.1, 3.3.11.1), as an attribute that is not transferred: it
+                    // is missing, and not a value that fails to fit the type.
+                    Some(FieldValue::Text(s)) if s.is_empty() => column.missing += usize::from(column.mandatory),
                     Some(FieldValue::Text(s)) => {
                         if column.misfit.is_none() && !fits(column.wanted, column.json, s) {
                             column.misfit = Some(s.clone());
@@ -219,6 +222,10 @@ impl Typing {
             .columns
             .iter()
             .map(|c| match c.source.and_then(|i| old.get_mut(i)) {
+                // Undefined in a typed column; a text column keeps the empty text of the file.
+                Some(FieldValue::Text(s)) if s.is_empty() && !matches!(c.kind(), Kind::Text | Kind::Json | Kind::Geometry) => {
+                    FieldValue::Null
+                }
                 Some(FieldValue::Text(s)) => value(c.kind(), std::mem::take(s)),
                 _ => FieldValue::Null,
             })
@@ -368,6 +375,42 @@ fn time(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_text_makes_a_fit_rule_crash() {
+        let long = "9".repeat(10_000);
+        let odd = [
+            "",
+            " ",
+            "+",
+            "-",
+            "e",
+            "1e",
+            "e1",
+            ".",
+            "1.",
+            ".1",
+            "1..2",
+            "\u{0661}",
+            "2020-0\u{e9}-01",
+            "2020-01-01T",
+            "T",
+            "2020-01-01T\u{e9}:00:00",
+            "1e+",
+            "--1",
+            &long,
+            "9223372036854775808",
+            "-9223372036854775809",
+        ];
+        for s in odd {
+            for kind in [Kind::Integer, Kind::Float, Kind::Boolean, Kind::Date, Kind::DateTime, Kind::Text, Kind::Json] {
+                for json in [false, true] {
+                    let _ = fits(kind, json, s);
+                }
+            }
+        }
+        assert!(!fits(Kind::Integer, false, "9223372036854775808") && fits(Kind::Integer, false, "-9223372036854775808"));
+    }
 
     #[test]
     fn a_number_with_an_exponent_beyond_i64_is_text_and_never_a_crash() {
