@@ -799,9 +799,17 @@ pub(crate) fn naming_resolved_dataset(e: Error, path: &str, local: &vfs::LocalPa
     naming_dataset_copy(e, path, local.as_str(), local.temporary_directory().and_then(Path::to_str))
 }
 
-/// `e`, an error of the remote file at `path` read in place, naming it without its query.
+/// `e`, an error of the remote file at `path` read in place, naming it without its query. A
+/// failed request a reader passed on as an I/O error is the request's error again (its message
+/// names the file without its query), as a download gives it.
 pub(crate) fn naming_remote_dataset(e: Error, path: &str) -> Error {
-    naming_dataset_copy(e, path, path, None)
+    match e {
+        Error::Io(io) if crate::error::is_http_io(&io) => match io.into_inner().map(|inner| inner.downcast::<Error>()) {
+            Some(Ok(error)) => *error,
+            _ => Error::Http(format!("a request for '{path}' failed")),
+        },
+        e => naming_dataset_copy(e, path, path, None),
+    }
 }
 
 fn naming_dataset_copy(e: Error, path: &str, local: &str, directory: Option<&str>) -> Error {

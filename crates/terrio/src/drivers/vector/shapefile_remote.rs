@@ -296,8 +296,9 @@ pub(crate) struct Streamed {
     at: usize,
     pos: u64,
     transfer: Option<std::thread::JoinHandle<Result<()>>>,
-    /// Why the transfer failed, given again to every read after it.
-    failed: Option<String>,
+    /// Why the transfer failed, given again to every read after it (as an HTTP error when it was
+    /// one, which a caller tells apart from a read that may be tried another way).
+    failed: Option<(String, bool)>,
 }
 
 /// The transfer's end of a [`Streamed`] file.
@@ -357,11 +358,12 @@ impl Read for Streamed {
                     if let Some(transfer) = self.transfer.take()
                         && let Err(error) = transfer.join().unwrap_or_else(|_| Err(Error::Http("a file's transfer stopped".into())))
                     {
-                        self.failed = Some(error.to_string());
+                        self.failed = Some((error.to_string(), matches!(error, Error::Http(_) | Error::Tls(_))));
                         return Err(std::io::Error::other(error));
                     }
                     return match &self.failed {
-                        Some(failed) => Err(std::io::Error::other(failed.clone())),
+                        Some((failed, true)) => Err(std::io::Error::other(Error::Http(failed.clone()))),
+                        Some((failed, false)) => Err(std::io::Error::other(failed.clone())),
                         None => Ok(0),
                     };
                 }

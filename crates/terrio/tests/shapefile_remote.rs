@@ -999,7 +999,10 @@ fn a_remote_read_that_fails_part_way_does_not_show_the_query_of_any_file() {
         counter.failing_ranges.lock().unwrap().push((format!("points.{ext}"), 403, 1));
         let url = format!("{base}/points.shp?sig=SECRET");
         for options in [VectorOpenOptions::default(), VectorOpenOptions { spatial_filter: Some(BOXES[2]), ..Default::default() }] {
-            let error = whole_reads(&url, &options).map(|_| ()).unwrap_err().to_string();
+            let error = whole_reads(&url, &options).map(|_| ()).unwrap_err();
+            // An HTTP error, as the download gave: not one a GDAL fallback reads again.
+            assert!(matches!(error, terrio::Error::Http(_)), "{ext}: {error:?}");
+            let error = error.to_string();
             assert!(!error.contains("SECRET"), "{ext}: {error}");
             assert!(error.contains("points."), "{ext}: {error}");
         }
