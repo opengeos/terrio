@@ -22,15 +22,21 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # Whether the real-data job runs: on every push to main and merge queue commit, and for pull
-  # requests unless they change only documentation, the npm package's JavaScript (js/, tested by
-  # the wasm job) or other workflows. When the file list is unavailable, it runs.
+  # Which jobs a pull request needs, from the files it changes. Everything runs on every push to
+  # main and merge queue commit, and when the file list is unavailable.
+  # - real-data: unless the pull request changes only documentation, the npm package's JavaScript
+  #   (js/, tested by the wasm job) or other workflows.
+  # - code (the Rust, WebAssembly, Python and packaging jobs): unless it changes only
+  #   documentation. reuse and the RustSec audit always run. A job skipped by its `if` counts as
+  #   passed for the required checks, so it must not use a matrix: a skipped matrix job reports
+  #   under its unexpanded name, and the required check would never report.
   changes:
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
     outputs:
       real-data: ${{ steps.pick.outputs.real-data }}
+      code: ${{ steps.pick.outputs.code }}
     steps:
       - id: pick
         env:
@@ -39,20 +45,32 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           if [ "$EVENT" != pull_request ]; then
-            echo "real-data=true" >> "$GITHUB_OUTPUT"
+            printf 'real-data=true\ncode=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # The paths a file was renamed from count too.
           if ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
-            echo "real-data=true" >> "$GITHUB_OUTPUT"
+            printf 'real-data=true\ncode=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # The files API lists at most 3000 files: a longer list may be incomplete.
           if [ "$(echo "$files" | wc -l)" -ge 3000 ]; then
-            echo "real-data=true" >> "$GITHUB_OUTPUT"
+            printf 'real-data=true\ncode=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "$files"
+          # The documentation, which no job of this workflow reads, except: docs/cli.md (the
+          # terrio-cli test json_usage checks its command table), README.md (the readme of the
+          # crates, packaged by the api-docs job) and LICENSE-THIRD-PARTY.md (which api-docs
+          # regenerates and compares). The site is built by docs.yml.
+          docs='^(docs/|site/|[^/]+\.md$|zensical\.toml$|requirements_docs\.txt$|CITATION\.cff$)'
+          read_by_jobs='^(docs/cli\.md|README\.md|LICENSE-THIRD-PARTY\.md)$'
+          if echo "$files" | grep -Evq "$docs" || echo "$files" | grep -Eq "$read_by_jobs"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            echo "Rust, WebAssembly, Python and packaging jobs skipped: only documentation changed."
+          fi
           # The files that cannot change its results. ci.yml can, and so can the js crate's Rust
           # code: js is a workspace member, built and tested natively by cargo test --workspace.
           skip='^(docs/|site/|js/|packaging/|\.github/|[^/]+\.md$|zensical\.toml$|requirements_docs\.txt$|CITATION\.cff$|about\.(hbs|toml)$)'
@@ -97,6 +115,8 @@ jobs:
   # cargo update --manifest-path fuzz/Cargo.toml --workspace.
   fuzz:
     name: Fuzz targets
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -111,12 +131,10 @@ jobs:
   # The npm package and the conformance report run in ci-extended.yml, on the same terms (labels
   # ci:npm, ci:conformance or ci:all).
   check:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
+    name: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       # Jobs have died of a full disk while compiling (especially on AWS-hosted runners, which
@@ -148,6 +166,8 @@ jobs:
 
   gdal:
     name: GDAL backend (feature build)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -188,6 +208,8 @@ jobs:
 
   msrv:
     name: MSRV (Rust 1.90)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -212,6 +234,8 @@ jobs:
 
   api-docs:
     name: API docs and packaging
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -280,6 +304,8 @@ jobs:
           grep -qx data/esri.tsv.zst terrio-crs.list
 
   wasm:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -357,6 +383,8 @@ jobs:
   # core without them, natively and for WebAssembly.
   features:
     name: Cargo features
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -436,12 +464,10 @@ jobs:
           echo "$(echo "$crates" | wc -l) crates"
 
   python:
-    name: python (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
+    name: python (ubuntu-latest)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -467,7 +493,6 @@ jobs:
         working-directory: python
         run: python -m pytest -v
       - name: Type stubs (mypy --strict, stubtest)
-        if: matrix.os == 'ubuntu-latest'
         working-directory: python
         run: |
           python -m pip install mypy
@@ -475,7 +500,7 @@ jobs:
           cd "$RUNNER_TEMP" && python -m mypy.stubtest terrio
       - uses: actions/upload-artifact@v7
         with:
-          name: wheel-${{ matrix.os }}
+          name: wheel-ubuntu-latest
           path: python/dist/*.whl
 
   cog-sidecar-parity:
