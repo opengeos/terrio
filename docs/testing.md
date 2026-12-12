@@ -5042,3 +5042,5 @@ four frames in 512-row stripes with alternating zero/xorshift-generated samples.
 The source was generated in memory, with no source-file I/O; the counted-storage copy above
 measures read traffic separately. This is one shared-host measurement, with no cross-library
 speed or compression comparison. Index memory remains dependent on the file's chunk layout.
+
+<!-- Test of the documentation-only CI skip (#1777): not to be merged. -->
