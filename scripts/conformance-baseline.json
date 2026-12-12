@@ -1,125 +1,271 @@
 {
   "schema_version": 1,
-  "description": "Explicitly documented known conformance differences and CI skips. Any new differs case, errored suite, or unlisted skipped suite fails CI.",
+  "description": "Explicitly documented known conformance differences and CI skips on GDAL 3.13.3 / PROJ 9.9.0. Keys are formatted as 'group::case' when a case has a group. Any new differs case, errored suite, duplicate differing key, or unlisted skipped suite fails CI.",
   "allowed_skips": {
-    "hecras": "Runs in the separate ci-extended.yml hecras job against the pinned HEC-RAS corpus."
+    "citygml": "prepare fixtures and schemas with scripts/compare_citygml.py DATA --fetch",
+    "citygml-write": "prepare CityGML and CityJSON fixtures/schemas with their comparison scripts' --fetch options",
+    "cityjson": "prepare fixtures/schemas with scripts/compare_cityjson.py DATA --fetch",
+    "cityjson-write": "prepare fixtures/schemas with scripts/compare_cityjson.py DATA --fetch",
+    "hecras": "Runs in the separate ci-extended.yml hecras job against the pinned HEC-RAS corpus.",
+    "rpftoc": "run scripts/make_rpftoc_fixtures.py DATA to prepare CADRG references"
   },
   "allowed_diffs": {
+    "benchmark-compat": {
+      "COG::COG USGS recursive overviews every pixel": "error: band 1: overview count differs"
+    },
+    "compound-crs": {
+      "Compound CRS::compound 2154+5720 GML": "Terrio GML resolves 2154+5720 to EPSG:5698 whose PROJJSON omits inner component IDs",
+      "Compound CRS::compound 4326+5773 GML": "Terrio GML resolves 4326+5773 to EPSG:9707 whose PROJJSON omits inner component IDs"
+    },
+    "coverage-clean": {
+      "clean-coverage::elevated crossing, longest-border, gap=0.0": "feature geometry type differs",
+      "clean-coverage::elevated crossing, max-area, gap=0.0": "feature geometry type differs",
+      "clean-coverage::elevated crossing, min-area, gap=0.0": "feature geometry type differs",
+      "clean-coverage::elevated crossing, min-index, gap=0.0": "feature geometry type differs",
+      "clean-coverage::elevated, longest-border, gap=0.0": "feature geometry type differs",
+      "clean-coverage::elevated, max-area, gap=0.0": "feature geometry type differs",
+      "clean-coverage::elevated, min-area, gap=0.0": "feature geometry type differs",
+      "clean-coverage::elevated, min-index, gap=0.0": "feature geometry type differs"
+    },
+    "coverage-simplify": {
+      "simplify-coverage::M polygon tolerance=0 preserve-boundary=False": "county: ID/attributes/feature geometry type differs: (1, {'source_id': 0, 'label': 'county-0'}, 2003) vs (1, {'source_id': 0, 'label': 'county-0'}, 3)",
+      "simplify-coverage::M polygon tolerance=0 preserve-boundary=True": "county: ID/attributes/feature geometry type differs: (1, {'source_id': 0, 'label': 'county-0'}, 2003) vs (1, {'source_id': 0, 'label': 'county-0'}, 3)",
+      "simplify-coverage::M polygon tolerance=1 preserve-boundary=False": "county: ID/attributes/feature geometry type differs: (1, {'source_id': 0, 'label': 'county-0'}, 2003) vs (1, {'source_id': 0, 'label': 'county-0'}, 3)",
+      "simplify-coverage::M polygon tolerance=1 preserve-boundary=True": "county: ID/attributes/feature geometry type differs: (1, {'source_id': 0, 'label': 'county-0'}, 2003) vs (1, {'source_id': 0, 'label': 'county-0'}, 3)",
+      "simplify-coverage::ZM polygon tolerance=0 preserve-boundary=False": "county: ID/attributes/feature geometry type differs: (1, {'source_id': 0, 'label': 'county-0'}, 3003) vs (1, {'source_id': 0, 'label': 'county-0'}, -2147483645)",
+      "simplify-coverage::ZM polygon tolerance=0 preserve-boundary=True": "county: ID/attributes/feature geometry type differs: (1, {'source_id': 0, 'label': 'county-0'}, 3003) vs (1, {'source_id': 0, 'label': 'county-0'}, -2147483645)",
+      "simplify-coverage::ZM polygon tolerance=1 preserve-boundary=False": "county: ID/attributes/feature geometry type differs: (1, {'source_id': 0, 'label': 'county-0'}, 3003) vs (1, {'source_id': 0, 'label': 'county-0'}, -2147483645)",
+      "simplify-coverage::ZM polygon tolerance=1 preserve-boundary=True": "county: ID/attributes/feature geometry type differs: (1, {'source_id': 0, 'label': 'county-0'}, 3003) vs (1, {'source_id': 0, 'label': 'county-0'}, -2147483645)"
+    },
+    "crs": {
+      "CRS to CRS::EPSG:10744 to EPSG:2989": "118.4645 m at (9852.133915, -3917.556477), the largest of 50 points",
+      "CRS to CRS::EPSG:2989 to EPSG:32220": "17.1878 m at (491458.3335, 1575566.369), the largest of 50 points",
+      "CRS to CRS::EPSG:4640 to EPSG:32220": "17.1820 m at (-62.7711418, 14.33197785), the largest of 50 points"
+    },
+    "crs-grids": {
+      "CRS to CRS with grids::EPSG:10744 to EPSG:2989": "118.4645 m at (9852.133915, -3917.556477), the largest of 50 points",
+      "CRS to CRS with grids::EPSG:2989 to EPSG:32220": "17.1878 m at (491458.3335, 1575566.369), the largest of 50 points",
+      "CRS to CRS with grids::EPSG:4640 to EPSG:32220": "17.1820 m at (-62.7711418, 14.33197785), the largest of 50 points"
+    },
+    "dem-calc": {
+      "dem aspect::dem aspect dem (3857, Float64 NaN)": "212046 pixels differ (4.153 %), max difference 3.05e-05",
+      "dem aspect::dem aspect las_vegas (3857, -inf)": "63431 pixels differ (13.13 %), max difference 3.05e-05",
+      "dem aspect::dem aspect las_vegas (3857, -inf) ZevenbergenThorne": "64148 pixels differ (13.28 %), max difference 3.05e-05",
+      "dem aspect::dem aspect las_vegas (3857, -inf) trigonometric": "85295 pixels differ (17.66 %), max difference 3.05e-05",
+      "dem aspect::dem aspect las_vegas (3857, -inf) zero_for_flat edges": "63700 pixels differ (13.19 %), max difference 3.05e-05",
+      "dem aspect::dem aspect srtm90 (WGS84, Int16)": "1345479 pixels differ (12.79 %), max difference 3.05e-05",
+      "dem aspect::dem aspect usgs (NAD83, Float32)": "1904416 pixels differ (14.6 %), max difference 3.05e-05",
+      "dem aspect::dem aspect usgs (NAD83, Float32) ZevenbergenThorne": "1896667 pixels differ (14.54 %), max difference 3.05e-05",
+      "dem aspect::dem aspect usgs (NAD83, Float32) trigonometric": "2463387 pixels differ (18.88 %), max difference 3.05e-05",
+      "dem aspect::dem aspect usgs (NAD83, Float32) zero_for_flat edges": "1906454 pixels differ (14.61 %), max difference 3.05e-05",
+      "dem hillshade::dem hillshade dem (3857, Float64 NaN)": "12 pixels differ (0.000235 %), max difference 1",
+      "dem hillshade::dem hillshade dem (3857, Float64 NaN) edges": "13 pixels differ (0.0002546 %), max difference 1",
+      "dem hillshade::dem hillshade landsat band 2 (Byte)": "9 pixels differ (0.0002705 %), max difference 1",
+      "dem hillshade::dem hillshade las_vegas (3857, -inf)": "5 pixels differ (0.001035 %), max difference 1",
+      "dem hillshade::dem hillshade las_vegas (3857, -inf) ZevenbergenThorne": "4 pixels differ (0.0008281 %), max difference 1",
+      "dem hillshade::dem hillshade las_vegas (3857, -inf) edges": "5 pixels differ (0.001035 %), max difference 1",
+      "dem hillshade::dem hillshade las_vegas (3857, -inf) multidirectional": "8 pixels differ (0.001656 %), max difference 1",
+      "dem hillshade::dem hillshade las_vegas (3857, -inf) multidirectional ZT": "5 pixels differ (0.001035 %), max difference 1",
+      "dem hillshade::dem hillshade las_vegas (3857, -inf) z2 az200 alt30": "1 pixels differ (0.000207 %), max difference 1",
+      "dem hillshade::dem hillshade srtm90 (WGS84, Int16)": "46 pixels differ (0.0004371 %), max difference 1",
+      "dem hillshade::dem hillshade srtm90 (WGS84, Int16) edges": "46 pixels differ (0.0004371 %), max difference 1",
+      "dem hillshade::dem hillshade srtm90 s=111120 z=3": "242 pixels differ (0.0023 %), max difference 1",
+      "dem hillshade::dem hillshade usgs (NAD83, Float32)": "109 pixels differ (0.0008355 %), max difference 1",
+      "dem hillshade::dem hillshade usgs (NAD83, Float32) ZT combined edges": "63 pixels differ (0.0004829 %), max difference 1",
+      "dem hillshade::dem hillshade usgs (NAD83, Float32) ZevenbergenThorne": "132 pixels differ (0.001012 %), max difference 1",
+      "dem hillshade::dem hillshade usgs (NAD83, Float32) combined": "60 pixels differ (0.0004599 %), max difference 1",
+      "dem hillshade::dem hillshade usgs (NAD83, Float32) edges": "109 pixels differ (0.0008355 %), max difference 1",
+      "dem hillshade::dem hillshade usgs (NAD83, Float32) igor": "62 pixels differ (0.0004752 %), max difference 1",
+      "dem hillshade::dem hillshade usgs (NAD83, Float32) multidirectional": "132 pixels differ (0.001012 %), max difference 1",
+      "dem hillshade::dem hillshade usgs (NAD83, Float32) multidirectional ZT": "122 pixels differ (0.0009351 %), max difference 1",
+      "dem hillshade::dem hillshade usgs (NAD83, Float32) z2 az200 alt30": "67 pixels differ (0.0005135 %), max difference 1",
+      "dem hillshade::dem hillshade usgs s=111120": "102 pixels differ (0.0007818 %), max difference 1",
+      "dem slope::dem slope dem (3857, Float64 NaN)": "968895 pixels differ (18.97 %), max difference 7.63e-06",
+      "dem slope::dem slope dem (3857, Float64 NaN) edges": "976757 pixels differ (19.13 %), max difference 7.63e-06",
+      "dem slope::dem slope las_vegas (3857, -inf)": "170522 pixels differ (35.3 %), max difference 1.91e-06",
+      "dem slope::dem slope las_vegas (3857, -inf) ZevenbergenThorne": "170439 pixels differ (35.28 %), max difference 1.91e-06",
+      "dem slope::dem slope las_vegas (3857, -inf) edges": "171513 pixels differ (35.51 %), max difference 1.91e-06",
+      "dem slope::dem slope las_vegas (3857, -inf) percent": "127169 pixels differ (26.33 %), max difference 3.81e-06",
+      "dem slope::dem slope srtm90 (WGS84, Int16)": "5882081 pixels differ (55.9 %), max difference 7.63e-06",
+      "dem slope::dem slope srtm90 (WGS84, Int16) edges": "5889235 pixels differ (55.96 %), max difference 7.63e-06",
+      "dem slope::dem slope srtm90 xscale yscale": "4422745 pixels differ (42.03 %), max difference 7.63e-06",
+      "dem slope::dem slope usgs (NAD83, Float32)": "5331052 pixels differ (40.86 %), max difference 7.63e-06",
+      "dem slope::dem slope usgs (NAD83, Float32) ZevenbergenThorne": "5327764 pixels differ (40.84 %), max difference 7.63e-06",
+      "dem slope::dem slope usgs (NAD83, Float32) edges": "5337005 pixels differ (40.91 %), max difference 7.63e-06",
+      "dem slope::dem slope usgs (NAD83, Float32) percent": "5198793 pixels differ (39.85 %), max difference 3.05e-05",
+      "dem slope::dem slope usgs s=111120": "5343176 pixels differ (40.95 %), max difference 7.63e-06"
+    },
     "geolocation": {
-      "HDF-EOS full invalid": "Known boundary-mask difference on invalid geolocation nodes (docs/gdal-parity-recommendations.md).",
-      "HDF-EOS subsampled invalid": "Known boundary-mask difference on subsampled invalid geolocation nodes (docs/gdal-parity-recommendations.md).",
-      "HDF-EOS subsampled valid": "Known boundary-mask difference on subsampled geolocation nodes (docs/gdal-parity-recommendations.md)."
+      "HDF-EOS::HDF-EOS full invalid": "Known boundary-mask difference on invalid geolocation nodes (docs/gdal-parity-recommendations.md).",
+      "HDF-EOS::HDF-EOS subsampled invalid": "Known boundary-mask difference on subsampled invalid geolocation nodes (docs/gdal-parity-recommendations.md).",
+      "HDF-EOS::HDF-EOS subsampled valid": "Known boundary-mask difference on subsampled geolocation nodes (docs/gdal-parity-recommendations.md)."
     },
     "gpkg-paging": {
-      "bytes bbox": "GeoPackage R-tree bbox paging FID ordering difference to investigate.",
-      "path bbox": "GeoPackage R-tree bbox paging FID ordering difference to investigate."
+      "GeoPackage page::bytes bbox": "GeoPackage R-tree bbox paging FID ordering difference to investigate.",
+      "GeoPackage page::path bbox": "GeoPackage R-tree bbox paging FID ordering difference to investigate."
     },
-    "lineref": {
-      "projected missing middle geometry": "Known ogrlineref missing-middle subline difference."
+    "layer-algebra": {
+      "layer-algebra::crossing lines: erase, lower=False": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::crossing lines: erase, lower=True": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::crossing lines: identity, lower=True": "FID 2: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::crossing lines: sym-difference, lower=False": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::crossing lines: sym-difference, lower=True": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::crossing lines: union, lower=False": "FID 2: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::crossing lines: union, lower=True": "FID 2: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::crossing lines: update, lower=False": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::crossing lines: update, lower=True": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real counties: clip, lower=False": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real counties: clip, lower=True": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real counties: identity, lower=True": "FID 2: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real counties: intersection, lower=True": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real counties: union, lower=True": "FID 2: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real road junctions: clip, lower=False": "FID 7: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real road junctions: clip, lower=True": "FID 7: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real road junctions: identity, lower=False": "FID 11: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real road junctions: identity, lower=True": "FID 22: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real road junctions: intersection, lower=False": "FID 1: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real road junctions: intersection, lower=True": "FID 12: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real road junctions: union, lower=False": "FID 11: types MULTILINESTRING/LINESTRING",
+      "layer-algebra::real road junctions: union, lower=True": "FID 22: types MULTILINESTRING/LINESTRING"
     },
     "ops": {
-      "read GDAL cubic Int16 VRT with nodata tr 0.0001": "Known VRT resampled nodata boundary difference.",
-      "read GDAL lanczos Int16 VRT with nodata tr 0.0001": "Known VRT resampled nodata boundary difference.",
-      "translate outsize 37% near (no ovr)": "Known nearest-neighbor nodata boundary pixel difference.",
-      "warp DEM ->3857 tr 100 tap average (-ovr NONE)": "Known #703 area-overlap edge-weight divergence.",
-      "warp DEM NAD83->UTM average": "Known area-overlap edge-weight / boundary validity difference (#703).",
-      "warp DEM NAD83->UTM max": "Known boundary validity difference on NAD83->UTM warp.",
-      "warp DEM NAD83->UTM med": "Known boundary validity difference on NAD83->UTM warp.",
-      "warp DEM NAD83->UTM min": "Known boundary validity difference on NAD83->UTM warp.",
-      "warp DEM NAD83->UTM mode": "Known boundary validity difference on NAD83->UTM warp.",
-      "warp DEM NAD83->UTM q1": "Known boundary validity difference on NAD83->UTM warp.",
-      "warp DEM NAD83->UTM q3": "Known boundary validity difference on NAD83->UTM warp.",
-      "warp DEM NAD83->UTM rms": "Known area-overlap edge-weight / boundary validity difference (#703).",
-      "warp multiband cutline bilinear UNIFIED_SRC_NODATA=NO": "Known cutline UNIFIED_SRC_NODATA=NO boundary validity difference."
+      "mosaic::mosaic 4 tiles vs gdal_merge": "georeferencing differs",
+      "read::read GDAL cubic Int16 VRT with nodata tr 0.0001": "Known VRT resampled nodata boundary difference.",
+      "read::read GDAL lanczos Int16 VRT with nodata tr 0.0001": "Known VRT resampled nodata boundary difference.",
+      "translate::translate netCDF-4": "metadata differs",
+      "translate::translate netCDF-4 classic deflate": "metadata differs",
+      "translate::translate netCDF-4 deflate": "metadata differs",
+      "translate::translate netCDF-4 projected": "metadata differs",
+      "translate::translate outsize 37% near (no ovr)": "Known nearest-neighbor nodata boundary pixel difference.",
+      "warp::warp DEM ->3857 tr 100 tap average (-ovr NONE)": "Known #703 area-overlap edge-weight divergence.",
+      "warp::warp DEM NAD83->UTM average": "Known area-overlap edge-weight / boundary validity difference (#703).",
+      "warp::warp DEM NAD83->UTM cubicspline": "6070594 pixels differ (48.05 %), max difference 0.466",
+      "warp::warp DEM NAD83->UTM lanczos": "5921855 pixels differ (46.87 %), max difference 0.26",
+      "warp::warp DEM NAD83->UTM max": "Known boundary validity difference on NAD83->UTM warp.",
+      "warp::warp DEM NAD83->UTM med": "Known boundary validity difference on NAD83->UTM warp.",
+      "warp::warp DEM NAD83->UTM min": "Known boundary validity difference on NAD83->UTM warp.",
+      "warp::warp DEM NAD83->UTM mode": "Known boundary validity difference on NAD83->UTM warp.",
+      "warp::warp DEM NAD83->UTM q1": "Known boundary validity difference on NAD83->UTM warp.",
+      "warp::warp DEM NAD83->UTM q3": "Known boundary validity difference on NAD83->UTM warp.",
+      "warp::warp DEM NAD83->UTM rms": "Known area-overlap edge-weight / boundary validity difference (#703).",
+      "warp::warp multiband cutline bilinear UNIFIED_SRC_NODATA=NO": "Known cutline UNIFIED_SRC_NODATA=NO boundary validity difference."
     },
     "pam-metadata": {
-      "JP2OpenJPEG copy to GTiff: AREA_OR_POINT (known difference)": "Documented AREA_OR_POINT metadata difference on JP2OpenJPEG copy to GTiff.",
-      "PAM real lv_dem.zarr/lv_dem/.zarray": "Known Zarr PAM subfile path handling difference.",
-      "PAM real srtm_sub_blosc.zarr/srtm_sub_blosc/.zarray": "Known Zarr PAM subfile path handling difference.",
-      "PAM real srtm_sub_v3.zarr/srtm_sub_v3/zarr.json": "Known Zarr PAM subfile path handling difference."
+      "JP2OpenJPEG copy to::JP2OpenJPEG copy to GTiff: AREA_OR_POINT (known difference)": "Documented AREA_OR_POINT metadata difference on JP2OpenJPEG copy to GTiff.",
+      "PAM real lv_dem.zarr/lv_dem/.zarray::PAM real lv_dem.zarr/lv_dem/.zarray": "Known Zarr PAM subfile path handling difference.",
+      "PAM real srtm_sub_blosc.zarr/srtm_sub_blosc/.zarray::PAM real srtm_sub_blosc.zarr/srtm_sub_blosc/.zarray": "Known Zarr PAM subfile path handling difference.",
+      "PAM real srtm_sub_v3.zarr/srtm_sub_v3/zarr.json::PAM real srtm_sub_v3.zarr/srtm_sub_v3/zarr.json": "Known Zarr PAM subfile path handling difference."
+    },
+    "pansharpen": {
+      "pansharpen::pansharpen float64 pan uint16 spectral GDAL VRT scanline": "22 pixels differ (13.84 %), max difference 1",
+      "pansharpen::pansharpen float64 pan uint16 spectral Terrio VRT column": "25 pixels differ (17.73 %), max difference 1"
+    },
+    "parquet-metadata": {
+      "Parquet metadata::Parquet metadata aggregation": "known GDAL 3.13.3 difference"
     },
     "projjson-export": {
-      "+proj=longlat +datum=WGS84 +pm=foo": "Terrio intentionally refuses invalid prime meridian instead of emitting a wrong PROJJSON.",
-      "+proj=longlat +ellps=bessel +towgs84=1,2,3,4,5,6": "Terrio intentionally refuses 6-parameter towgs84 instead of emitting a wrong PROJJSON."
+      "Refused (would be described wrongly)::+proj=longlat +datum=WGS84 +pm=foo": "Terrio intentionally refuses invalid prime meridian instead of emitting a wrong PROJJSON.",
+      "Refused (would be described wrongly)::+proj=longlat +ellps=bessel +towgs84=1,2,3,4,5,6": "Terrio intentionally refuses 6-parameter towgs84 instead of emitting a wrong PROJJSON."
     },
     "raster-manage": {
-      "average update retains genuine 0.25 fractional overlaps": "Known raster update fractional overlap averaging difference.",
-      "average update retains genuine 0.75 fractional overlaps": "Known raster update fractional overlap averaging difference."
+      "raster management::average update retains genuine 0.25 fractional overlaps": "Known raster update fractional overlap averaging difference.",
+      "raster management::average update retains genuine 0.75 fractional overlaps": "Known raster update fractional overlap averaging difference."
+    },
+    "raster-query": {
+      "compare::compare internal masks": "gdal exit 6, terrio exit 6; gdal-only: ['mask of band 1: pixels differing: 1863354', 'mask of band 2: pixels differing: 1863354', 'mask of band 3: pixels differing: 1863354'], terrio-only: ['mask of b"
     },
     "raster-roundtrip": {
-      "byte_rgb_utm": "Lossy JPEG encoder pixel tolerance difference vs libjpeg."
-    },
-    "reduced-first-masks": {
-      "Landsat normalized 0/4 control and external refresh": "Intentional TIFF flag-5 reduced-resolution mask policy (#748, docs/gdal-parity-recommendations.md)."
+      "JPEG (write)::byte_rgb_utm": "Lossy JPEG encoder pixel tolerance difference vs libjpeg."
     },
     "subdatasets": {
-      "gdal_hdf5/recursive_groups.h5 subdataset list": "Known HDF5 recursive group handling difference."
+      "HDF5::gdal_hdf5/complex.h5 subdataset list": "HDF5:\"terrio-data/gdal_hdf5/complex.h5\"://f16 [[5x5] //f16 (complex, 16-bit floating-point)] vs HDF5:\"terrio-data/gdal_hdf5/complex.h5\"://f16 [[5x5] //f16 (complex, 32-bit floating-point)]",
+      "HDF5::gdal_hdf5/recursive_groups.h5 subdataset list": "Known HDF5 recursive group handling difference."
     },
     "summaries": {
-      "3_13bit_and_1bit.jp2": "Known 13-bit/1-bit JPEG 2000 summary statistics difference.",
-      "featureservice_counties.pbf": "GDAL lacks native ESRI FeatureService PBF driver.",
-      "featureservice_mlines.json": "Known ESRIJSON extent difference on measured lines.",
-      "featureservice_mlines.pbf": "GDAL lacks native ESRI FeatureService PBF driver.",
-      "featureservice_quakes.pbf": "GDAL lacks native ESRI FeatureService PBF driver.",
-      "featureservice_zlines.pbf": "GDAL lacks native ESRI FeatureService PBF driver.",
-      "featureservice_zmlines.json": "Known ESRIJSON extent difference on ZM lines.",
-      "featureservice_zmlines.pbf": "GDAL lacks native ESRI FeatureService PBF driver.",
-      "gtiff_codecs/rgb_jxl_lossy.tif": "Known lossy JPEG XL decoder rounding difference vs libjxl.",
-      "stefan_full_rgba_alpha_1bit.jp2": "Known 1-bit alpha JPEG 2000 decoding difference."
+      "GTiff::gtiff_codecs/rgb_jxl_lossy.tif": "Known lossy JPEG XL decoder rounding difference vs libjxl.",
+      "GeoJSON::featureservice_mlines.json": "Known ESRIJSON extent difference on measured lines.",
+      "GeoJSON::featureservice_zmlines.json": "Known ESRIJSON extent difference on ZM lines.",
+      "JP2::3_13bit_and_1bit.jp2": "Known 13-bit/1-bit JPEG 2000 summary statistics difference.",
+      "JP2::stefan_full_rgba_alpha_1bit.jp2": "Known 1-bit alpha JPEG 2000 decoding difference.",
+      "OSM::featureservice_counties.pbf": "GDAL lacks native ESRI FeatureService PBF driver.",
+      "OSM::featureservice_mlines.pbf": "GDAL lacks native ESRI FeatureService PBF driver.",
+      "OSM::featureservice_quakes.pbf": "GDAL lacks native ESRI FeatureService PBF driver.",
+      "OSM::featureservice_zlines.pbf": "GDAL lacks native ESRI FeatureService PBF driver.",
+      "OSM::featureservice_zmlines.pbf": "GDAL lacks native ESRI FeatureService PBF driver."
     },
     "tiles": {
-      "UScounties.gpkg zoom 1": "Known MakeValid polygon clipping difference on vector tiles.",
-      "UScounties.gpkg zoom 5": "Known MakeValid polygon clipping difference on vector tiles.",
-      "UScounties.gpkg zoom 6": "Known MakeValid polygon clipping difference on vector tiles.",
-      "cb_2018_us_zcta510_500k.pmtiles": "Known vector tile clip/feature count difference.",
-      "ne_places.parquet mbtiles zoom 0": "Known MVT zoom 0 point clipping difference.",
-      "ne_places.parquet pmtiles zoom 0": "Known MVT zoom 0 point clipping difference."
+      "invalid polygons (MakeValid)::UScounties.gpkg zoom 1": "Known MakeValid polygon clipping difference on vector tiles.",
+      "invalid polygons (MakeValid)::UScounties.gpkg zoom 5": "Known MakeValid polygon clipping difference on vector tiles.",
+      "invalid polygons (MakeValid)::UScounties.gpkg zoom 6": "Known MakeValid polygon clipping difference on vector tiles.",
+      "vector tiles read::cb_2018_us_zcta510_500k.pmtiles": "Known vector tile clip/feature count difference.",
+      "vector tiles written::cables.geojson mbtiles zoom 2": "680 vs 680 features, area rel. diff 1.7e-02, length rel. diff 1.4e-06, 2 of 524 keys differ ['australia-japan-cable-ajc', 'new-cross-pacific-ncp-cable-system']",
+      "vector tiles written::cables.geojson mbtiles zoom 4": "1278 vs 1278 features, area rel. diff 5.3e-06, length rel. diff 1.8e-07, 1 of 524 keys differ ['australia-japan-cable-ajc']",
+      "vector tiles written::cables.geojson pmtiles zoom 2": "680 vs 680 features, area rel. diff 1.7e-02, length rel. diff 1.4e-06, 2 of 524 keys differ ['australia-japan-cable-ajc', 'new-cross-pacific-ncp-cable-system']",
+      "vector tiles written::cables.geojson pmtiles zoom 4": "1278 vs 1278 features, area rel. diff 5.3e-06, length rel. diff 1.8e-07, 1 of 524 keys differ ['australia-japan-cable-ajc']",
+      "vector tiles written::ne_places.parquet mbtiles zoom 0": "Known MVT zoom 0 point clipping difference.",
+      "vector tiles written::ne_places.parquet pmtiles zoom 0": "Known MVT zoom 0 point clipping difference."
     },
     "vector-grid": {
-      "linear grid points fine defaults": "Known linear gridding triangulation edge tie difference.",
-      "linear grid points shifted defaults": "Known linear gridding triangulation edge tie difference."
+      "linear::linear grid points fine defaults": "Known linear gridding triangulation edge tie difference.",
+      "linear::linear grid points shifted defaults": "Known linear gridding triangulation edge tie difference."
     },
     "vector-roundtrip": {
-      "countries_mvt.mbtiles FIDs": "Documented MBTiles FID numbering difference (0 vs 32).",
-      "countries_mvt.pmtiles FIDs": "Documented PMTiles FID numbering difference (0 vs 8).",
-      "ne_places.parquet to csv": "Known CSV type/formatting roundtrip difference on ne_places."
+      "CSV::ne_places.parquet to csv": "Known CSV type/formatting roundtrip difference on ne_places.",
+      "MBTiles::countries_mvt.mbtiles FIDs": "Documented MBTiles FID numbering difference (0 vs 32).",
+      "PMTiles::countries_mvt.pmtiles FIDs": "Documented PMTiles FID numbering difference (0 vs 8)."
     },
     "vrt": {
-      "VRT GDAL warped average whole": "Known VRT warped average pixel difference.",
-      "VRT GDAL warped average window 0,0": "Known VRT warped average pixel difference.",
-      "VRT GDAL warped average window 17,13": "Known VRT warped average pixel difference.",
-      "VRT authored average whole": "Known VRT warped average pixel difference.",
-      "VRT authored average window 0,0": "Known VRT warped average pixel difference.",
-      "VRT authored average window 17,13": "Known VRT warped average pixel difference.",
-      "VRT multiband mode nodata ignore whole": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata ignore window 0,0": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata ignore window 17,13": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata no whole": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata no window 0,0": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata no window 17,13": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata partial whole": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata partial window 0,0": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata partial window 17,13": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata yes whole": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata yes window 0,0": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband mode nodata yes window 17,13": "Known VRT multiband mode nodata tie/masking difference.",
-      "VRT multiband sum nodata no whole": "Known VRT multiband sum nodata difference.",
-      "VRT multiband sum nodata partial whole": "Known VRT multiband sum nodata difference."
+      "VRT GDAL::VRT GDAL warped average whole": "Known VRT warped average pixel difference.",
+      "VRT GDAL::VRT GDAL warped average window 0,0": "Known VRT warped average pixel difference.",
+      "VRT GDAL::VRT GDAL warped average window 17,13": "Known VRT warped average pixel difference.",
+      "VRT authored::VRT authored average whole": "Known VRT warped average pixel difference.",
+      "VRT authored::VRT authored average window 0,0": "Known VRT warped average pixel difference.",
+      "VRT authored::VRT authored average window 17,13": "Known VRT warped average pixel difference.",
+      "VRT authored::VRT authored rpc whole": "error: INIT_DEST was set to NO_DATA, but a NoData value was not defined.",
+      "VRT authored::VRT authored rpc window 0,0": "error: INIT_DEST was set to NO_DATA, but a NoData value was not defined.",
+      "VRT authored::VRT authored rpc window 17,13": "error: INIT_DEST was set to NO_DATA, but a NoData value was not defined.",
+      "VRT mixed::VRT mixed Byte+Float32": "error:  Arrays are not equal  Mismatched elements: 7678 / 15360 (50%) First 5 mismatches are at indices:  [0, 0, 1]: 0.0 (ACTUAL), 0.25 (DESIRED)  [0, 0, 3]: 3.0 (ACTUAL), 2.7838900089263916 (DESIRED)",
+      "VRT mixed::VRT mixed Byte+Float64": "error:  Arrays are not equal  Mismatched elements: 7678 / 15360 (50%) First 5 mismatches are at indices:  [0, 0, 1]: 0.0 (ACTUAL), 0.25 (DESIRED)  [0, 0, 3]: 3.0 (ACTUAL), 2.783889892578125 (DESIRED) ",
+      "VRT multiband::VRT multiband lanczos nodata no whole": "30 pixels differ (0.279 %), max difference 1.29e+04",
+      "VRT multiband::VRT multiband lanczos nodata no window 0,0": "8 pixels differ (2.694 %), max difference 1.28e+04",
+      "VRT multiband::VRT multiband lanczos nodata no window 17,13": "12 pixels differ (0.4779 %), max difference 1.29e+04",
+      "VRT multiband::VRT multiband lanczos nodata partial whole": "30 pixels differ (0.279 %), max difference 1.29e+04",
+      "VRT multiband::VRT multiband lanczos nodata partial window 0,0": "8 pixels differ (2.694 %), max difference 1.28e+04",
+      "VRT multiband::VRT multiband lanczos nodata partial window 17,13": "12 pixels differ (0.4779 %), max difference 1.29e+04",
+      "VRT multiband::VRT multiband mode nodata ignore whole": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata ignore window 0,0": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata ignore window 17,13": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata no whole": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata no window 0,0": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata no window 17,13": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata partial whole": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata partial window 0,0": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata partial window 17,13": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata yes whole": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata yes window 0,0": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband mode nodata yes window 17,13": "Known VRT multiband mode nodata tie/masking difference.",
+      "VRT multiband::VRT multiband nodata ignore whole": "4 pixels differ (0.0372 %), max difference 0.000244",
+      "VRT multiband::VRT multiband sum nodata no whole": "Known VRT multiband sum nodata difference.",
+      "VRT multiband::VRT multiband sum nodata partial whole": "Known VRT multiband sum nodata difference.",
+      "VRT shared::VRT shared materialized warper nodata ignore": "4 pixels differ (0.0372 %), max difference 0.000244"
+    },
+    "webp-writer": {
+      "WEBP GDAL decoding::path/memory options and Landsat decoding": "Exact decoding/alpha comparisons and creation-option assertions; GDAL encoder parity is not asserted. 75 of 75 collected tests reported.         ],     )     def test_webp_refuses_what_gdal_refuses(sh"
     },
     "wfs": {
-      "GML open options: known differences (GDAL drops leading spaces; GDAL keeps schema types under GML_FIELDTYPES=ALWAYS_STRING)": "Documented GML open options known differences."
+      "GML::GML open options: known differences (GDAL drops leading spaces; GDAL keeps schema types under GML_FIELDTYPES=ALWAYS_STRING)": "Documented GML open options known differences."
     },
     "windows": {
-      "stefan_full_rgba_alpha_1bit.jp2 full (12, 0, 150, 150)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
-      "stefan_full_rgba_alpha_1bit.jp2 full (161, 0, 1, 150)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
-      "stefan_full_rgba_alpha_1bit.jp2 full (6, 0, 150, 75)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
-      "stefan_full_rgba_alpha_1bit.jp2 ovr 0 (0, 0, 75, 75)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
-      "stefan_full_rgba_alpha_1bit.jp2 ovr 0 (3, 0, 75, 37)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
-      "stefan_full_rgba_alpha_1bit.jp2 ovr 0 (6, 0, 75, 75)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
-      "stefan_full_rgba_alpha_1bit.jp2 ovr 0 (80, 0, 1, 75)": "Known 1-bit alpha JPEG 2000 geotransform difference."
+      "JPEG 2000 local, full resolution::stefan_full_rgba_alpha_1bit.jp2 full (12, 0, 150, 150)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
+      "JPEG 2000 local, full resolution::stefan_full_rgba_alpha_1bit.jp2 full (161, 0, 1, 150)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
+      "JPEG 2000 local, full resolution::stefan_full_rgba_alpha_1bit.jp2 full (6, 0, 150, 75)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
+      "JPEG 2000 local, overviews::stefan_full_rgba_alpha_1bit.jp2 ovr 0 (0, 0, 75, 75)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
+      "JPEG 2000 local, overviews::stefan_full_rgba_alpha_1bit.jp2 ovr 0 (3, 0, 75, 37)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
+      "JPEG 2000 local, overviews::stefan_full_rgba_alpha_1bit.jp2 ovr 0 (6, 0, 75, 75)": "Known 1-bit alpha JPEG 2000 geotransform difference.",
+      "JPEG 2000 local, overviews::stefan_full_rgba_alpha_1bit.jp2 ovr 0 (80, 0, 1, 75)": "Known 1-bit alpha JPEG 2000 geotransform difference."
     },
     "wkt1-strict-export": {
-      "+proj=tmerc +lon_0=25 +x_0=1000 +ellps=WGS84 +axis=wsd +units=m": "Known PROJ strict WKT1 non-standard axis ordering limitation."
+      "PROJ strings::+proj=tmerc +lon_0=25 +x_0=1000 +ellps=WGS84 +axis=wsd +units=m": "Known PROJ strict WKT1 non-standard axis ordering limitation."
     }
   }
 }

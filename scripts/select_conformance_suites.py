@@ -141,7 +141,7 @@ def select_suites(paths: Iterable[str]) -> list[str]:
     """
     selected: list[str] = []
     seen: set[str] = set()
-    normalized = [p.strip().lstrip("./") for p in paths if p and p.strip()]
+    normalized = [p.strip().removeprefix("./") for p in paths if p and p.strip()]
     for path in normalized:
         for prefixes, suites in RULES:
             if any(path == pref or path.startswith(pref) for pref in prefixes):

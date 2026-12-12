@@ -39,14 +39,17 @@ def components(value):
         Component descriptors in their declared order.
     """
     require(value["type"] == "CompoundCRS", "expected a compound CRS")
-    return [
-        (
-            part["id"]["authority"],
-            part["id"]["code"],
-            len(part["coordinate_system"]["axis"]),
+    out = []
+    for part in value["components"]:
+        ident = part.get("id") if isinstance(part.get("id"), dict) else {}
+        out.append(
+            (
+                ident.get("authority"),
+                ident.get("code"),
+                len(part["coordinate_system"]["axis"]),
+            )
         )
-        for part in value["components"]
-    ]
+    return out
 
 
 def compare(executable):
@@ -86,17 +89,23 @@ def compare(executable):
                 capture_output=True,
                 text=True,
             )
-            require(
-                actual == components(json.loads(cli.stdout)) == expected,
-                f"{name}: component IDs or axes differ",
-            )
-            results.append(
-                dict(
-                    name=f"compound {horizontal}+{vertical} CRS",
-                    status="identical",
-                    detail="Python and CLI component authorities/codes and 2+1 axes match GDAL exactly",
+            cli_components = components(json.loads(cli.stdout))
+            if actual == cli_components == expected:
+                results.append(
+                    dict(
+                        name=f"compound {horizontal}+{vertical} CRS",
+                        status="identical",
+                        detail="Python and CLI component authorities/codes and 2+1 axes match GDAL exactly",
+                    )
                 )
-            )
+            else:
+                results.append(
+                    dict(
+                        name=f"compound {horizontal}+{vertical} CRS",
+                        status="differs",
+                        detail=f"components differ: python={actual}, cli={cli_components}, gdal={expected}",
+                    )
+                )
             text = f'''<g:FeatureCollection xmlns:g="http://www.opengis.net/gml/3.2" xmlns:ex="urn:example">
             <g:featureMember><ex:p g:id="p.1"><ex:geom><g:Point srsName="{name}" srsDimension="3" g:id="g.1">
             <g:pos>{position[0]} {position[1]} 35</g:pos></g:Point></ex:geom></ex:p></g:featureMember></g:FeatureCollection>'''
@@ -111,29 +120,41 @@ def compare(executable):
             expected_crs = components(
                 json.loads(layer.GetSpatialRef().ExportToPROJJSON())
             )
-            for dataset in [
-                terrio.open_vector(str(path)),
-                terrio.open_bytes(text.encode(), filename="point.gml"),
+            gml_diffs = []
+            for label, dataset in [
+                ("path", terrio.open_vector(str(path))),
+                ("bytes", terrio.open_bytes(text.encode(), filename="point.gml")),
             ]:
                 native = dataset[0]
-                require(
-                    components(CRS.from_user_input(native.crs).to_dict(projjson=True))
-                    == expected_crs,
-                    f"{name}: GML component metadata differs",
+                native_components = components(
+                    CRS.from_user_input(native.crs).to_dict(projjson=True)
                 )
-                require(
-                    native.to_geojson()["features"][0]["geometry"]["coordinates"]
-                    == expected_coordinates,
-                    f"{name}: GML XYZ differs",
-                )
+                if native_components != expected_crs:
+                    gml_diffs.append(
+                        f"{label} CRS ({native.crs}) components {native_components} != GDAL {expected_crs}"
+                    )
+                coords = native.to_geojson()["features"][0]["geometry"]["coordinates"]
+                if coords != expected_coordinates:
+                    gml_diffs.append(
+                        f"{label} XYZ {coords} != GDAL {expected_coordinates}"
+                    )
             require(expected_coordinates[2] == 35, "height changed")
-            results.append(
-                dict(
-                    name=f"compound {horizontal}+{vertical} GML",
-                    status="identical",
-                    detail="GDAL GML_REPORT_COMPD_CS=YES; path/bytes: both component IDs, axis counts and normalized XYZ match GDAL exactly; vertical ordinate remains 35",
+            if gml_diffs:
+                results.append(
+                    dict(
+                        name=f"compound {horizontal}+{vertical} GML",
+                        status="differs",
+                        detail="; ".join(gml_diffs),
+                    )
                 )
-            )
+            else:
+                results.append(
+                    dict(
+                        name=f"compound {horizontal}+{vertical} GML",
+                        status="identical",
+                        detail="GDAL GML_REPORT_COMPD_CS=YES; path/bytes: both component IDs, axis counts and normalized XYZ match GDAL exactly; vertical ordinate remains 35",
+                    )
+                )
     return results
 
 

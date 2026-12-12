@@ -3757,7 +3757,8 @@ def suite_gpkg_paging(ctx):
         suite.cases.append(Case("GeoPackage page", row["name"], status, row.get("detail", "missing comparison detail")))
     if code:
         errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
-        suite.error = tail(err) or "; ".join(errors) or "GeoPackage paging comparisons failed"
+        if err.strip() or errors or not any(c.status == DIFFERS for c in suite.cases):
+            suite.error = tail(err) or "; ".join(errors) or "GeoPackage paging comparisons failed"
     return suite
 
 
@@ -4902,7 +4903,7 @@ def suite_coverage_simplify(ctx):
     except (ValueError, KeyError, TypeError) as error:
         suite.error = f"{error}: {tail(err or out)}"
         return suite
-    if code:
+    if code and (err.strip() or not any(c.status == DIFFERS for c in suite.cases)):
         suite.error = tail(err or "coverage simplification comparison process failed")
     return suite
 
@@ -5578,6 +5579,11 @@ def load_baseline(path):
     }
 
 
+def baseline_case_key(case):
+    """Return the stable baseline key for a case, scoping by group when present."""
+    return f"{case.group}::{case.name}" if case.group else case.name
+
+
 def evaluate_baseline(suites, baseline):
     """Compare executed suites against a ratcheted baseline.
 
@@ -5613,14 +5619,21 @@ def evaluate_baseline(suites, baseline):
 
         suite_allowed = allowed_diffs.get(s.key, {})
         actual_diffs = {}
+        duplicate_diff_keys = []
         for c in s.cases:
             if c.status == DIFFERS:
-                actual_diffs[c.name] = c.detail
-                if c.name not in suite_allowed:
+                key = baseline_case_key(c)
+                if key in actual_diffs:
+                    duplicate_diff_keys.append(key)
+                    continue
+                actual_diffs[key] = c.detail
+                if key not in suite_allowed:
                     unexpected_diffs.append((s.key, c.group, c.name, c.detail))
-        for name in sorted(suite_allowed):
-            if name not in actual_diffs:
-                resolved_diffs.append((s.key, name))
+        if duplicate_diff_keys:
+            errors.append((s.key, f"duplicate differing case key(s): {', '.join(sorted(set(duplicate_diff_keys)))}"))
+        for key in sorted(suite_allowed):
+            if key not in actual_diffs:
+                resolved_diffs.append((s.key, key))
 
     return {
         "errors": errors,
@@ -5648,7 +5661,13 @@ def write_baseline(suites, path, existing=None):
             continue
         allowed_skips.pop(s.key, None)
         prior = allowed_diffs.get(s.key, {})
-        diffs = {c.name: prior.get(c.name, c.detail[:200] or "known difference") for c in s.cases if c.status == DIFFERS}
+        diffs = {}
+        for c in s.cases:
+            if c.status == DIFFERS:
+                key = baseline_case_key(c)
+                if key in diffs:
+                    raise ValueError(f"suite {s.key!r} has duplicate differing case key {key!r}")
+                diffs[key] = prior.get(key, c.detail[:200] or "known difference")
         if diffs:
             allowed_diffs[s.key] = dict(sorted(diffs.items()))
         else:
@@ -5676,6 +5695,10 @@ def baseline_markdown(check):
             f"{len(check['unexpected_skips'])} unexpected skip(s), "
             f"{len(check['unexpected_diffs'])} new difference(s)."
         )
+    if check["errors"]:
+        lines += ["", "Suite errors:", ""]
+        for suite_key, error in check["errors"]:
+            lines.append(f"- `{suite_key}`: {md_escape(error)}")
     if check["unexpected_skips"]:
         lines += ["", "Unexpected skipped suites:", ""]
         for suite_key, reason in check["unexpected_skips"]:

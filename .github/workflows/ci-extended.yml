@@ -43,6 +43,11 @@ jobs:
       hecras: ${{ steps.pick.outputs.hecras }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
       - id: pick
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,11 +76,14 @@ jobs:
           pr_suites=""
           pr_conformance=false
           if [ "$EVENT" = pull_request ] && [ "$ACTION" != labeled ] && ! want conformance; then
-            if files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
-              pr_suites=$(printf '%s\n' "$files" | python3 scripts/select_conformance_suites.py)
-              if [ -n "$pr_suites" ]; then
-                pr_conformance=true
-              fi
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)')
+            selector="scripts/select_conformance_suites.py"
+            if [ -f base/scripts/select_conformance_suites.py ]; then
+              selector="base/scripts/select_conformance_suites.py"
+            fi
+            pr_suites=$(printf '%s\n' "$files" | python3 "$selector")
+            if [ -n "$pr_suites" ]; then
+              pr_conformance=true
             fi
           fi
           echo "pr_conformance=$pr_conformance" >> "$GITHUB_OUTPUT"
@@ -281,9 +289,11 @@ jobs:
         run: python -m pip install affine rasterio xarray h5netcdf h5py zarr openpyxl jsonschema referencing lxml netCDF4 exactextract pillow scipy
       - name: Run PR conformance subset
         shell: micromamba-shell {0}
+        env:
+          PR_SUITES: ${{ needs.pick.outputs.pr_suites }}
         run: |
           set -euo pipefail
-          python scripts/conformance.py terrio-data --only "${{ needs.pick.outputs.pr_suites }}" --baseline scripts/conformance-baseline.json --output conformance.md --json conformance.json --jobs 4
+          python scripts/conformance.py terrio-data --only "$PR_SUITES" --baseline scripts/conformance-baseline.json --output conformance.md --json conformance.json --jobs 4
       - name: Publish PR conformance summary
         if: always() && hashFiles('conformance.md') != ''
         run: cat conformance.md >> "$GITHUB_STEP_SUMMARY"

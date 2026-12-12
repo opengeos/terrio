@@ -17,7 +17,7 @@ class ConformanceBaselineTests(unittest.TestCase):
             "schema_version": 1,
             "description": "test baseline",
             "allowed_skips": {"hecras": "separate job"},
-            "allowed_diffs": {"ops": {"known case": "documented #703"}},
+            "allowed_diffs": {"ops": {"warp::known case": "documented #703"}},
         }
 
     def test_repo_baseline_file_is_valid_and_references_known_suites(self):
@@ -97,10 +97,49 @@ class ConformanceBaselineTests(unittest.TestCase):
         result = conformance.evaluate_baseline(suites, self.sample_baseline())
         self.assertEqual(result["unexpected_diffs"], [])
         self.assertEqual(result["resolved_skips"], ["hecras"])
-        self.assertEqual(result["resolved_diffs"], [("ops", "known case")])
+        self.assertEqual(result["resolved_diffs"], [("ops", "warp::known case")])
         md = conformance.baseline_markdown(result)
         self.assertIn("Baseline check passed", md)
-        self.assertIn("Difference resolved: `ops` / `known case`", md)
+        self.assertIn("Difference resolved: `ops` / `warp::known case`", md)
+
+    def test_same_case_name_in_different_group_is_not_masked(self):
+        suites = [
+            conformance.Suite(
+                "ops",
+                "Ops",
+                "GDAL",
+                "",
+                cases=[
+                    conformance.Case("warp", "known case", conformance.DIFFERS, "known"),
+                    conformance.Case("translate", "known case", conformance.DIFFERS, "new group diff"),
+                ],
+            )
+        ]
+        result = conformance.evaluate_baseline(suites, self.sample_baseline())
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(
+            result["unexpected_diffs"],
+            [("ops", "translate", "known case", "new group diff")],
+        )
+
+    def test_duplicate_group_and_name_diff_fails_as_error(self):
+        suites = [
+            conformance.Suite(
+                "ops",
+                "Ops",
+                "GDAL",
+                "",
+                cases=[
+                    conformance.Case("warp", "known case", conformance.DIFFERS, "first"),
+                    conformance.Case("warp", "known case", conformance.DIFFERS, "duplicate"),
+                ],
+            )
+        ]
+        result = conformance.evaluate_baseline(suites, self.sample_baseline())
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("duplicate differing case key(s): warp::known case", result["errors"][0][1])
+        md = conformance.baseline_markdown(result)
+        self.assertIn("Suite errors:", md)
 
     def test_subset_run_ignores_unexecuted_baseline_suites(self):
         suites = [
@@ -137,8 +176,8 @@ class ConformanceBaselineTests(unittest.TestCase):
             conformance.write_baseline(suites, path, existing=self.sample_baseline())
             loaded = conformance.load_baseline(path)
             self.assertEqual(loaded["allowed_skips"], {"hecras": "separate job"})
-            self.assertEqual(loaded["allowed_diffs"]["ops"]["known case"], "documented #703")
-            self.assertEqual(loaded["allowed_diffs"]["ops"]["added case"], "added detail")
+            self.assertEqual(loaded["allowed_diffs"]["ops"]["warp::known case"], "documented #703")
+            self.assertEqual(loaded["allowed_diffs"]["ops"]["warp::added case"], "added detail")
 
     def test_invalid_baseline_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -156,6 +195,13 @@ class PrSuiteSelectorTests(unittest.TestCase):
 
     def test_docs_only_selects_nothing(self):
         self.assertEqual(selector.select_suites(["docs/testing.md", "README.md"]), [])
+
+    def test_dot_prefixed_paths_preserve_leading_dot(self):
+        self.assertEqual(selector.select_suites([".github/workflows/ci-extended.yml"]), [])
+        self.assertEqual(
+            selector.select_suites(["./crates/terrio-crs/src/geokeys.rs"]),
+            selector.select_suites(["crates/terrio-crs/src/geokeys.rs"]),
+        )
 
     def test_crs_changes_select_crs_suites(self):
         suites = selector.select_suites(["crates/terrio-crs/src/geokeys.rs"])
