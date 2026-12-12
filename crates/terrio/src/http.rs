@@ -1915,8 +1915,8 @@ impl ObjectFetcher {
         // The reads in flight of this file under any key (another query string, credentials or S3
         // region), and at the URL it was fetched from.
         let (object, fetched_from) = (written_matcher(remote), written_matcher(&Remote::Url(url.to_string())));
-        let keys: Vec<u64> = keys.iter().map(|key| key_hash(key)).collect();
-        cache.record_forgotten(Box::new(move |k| keys.contains(&key_hash(k)) || object(k) || fetched_from(k)));
+        let hashes: Vec<u64> = keys.iter().map(|key| key_hash(key)).collect();
+        cache.record_forgotten(Box::new(move |k| hashes.contains(&key_hash(k)) || object(k) || fetched_from(k)));
         drop(cache);
         file_changed(url)
     }
@@ -5054,10 +5054,8 @@ pub(crate) mod tests {
                 let mut target_reads = 0;
                 for _ in 0..requests {
                     let (mut stream, _) = listener.accept().unwrap();
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap();
+                    let request = read_head(&mut BufReader::new(stream.try_clone().unwrap())).join("\n");
                     hits_srv.fetch_add(1, Ordering::SeqCst);
-                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
                     let to = if request.starts_with("GET /old/") {
                         Some("/mid/zarr.json")
                     } else if request.starts_with("GET /mid/") {
@@ -5084,7 +5082,7 @@ pub(crate) mod tests {
             let remote = Remote::Url(format!("{base}/old/zarr.json"));
             let remote_bg = remote.clone();
             let reader = std::thread::spawn(move || ObjectFetcher::new().get_document(&remote_bg).unwrap());
-            arrived_rx.recv().unwrap();
+            arrived_rx.recv_timeout(Duration::from_secs(30)).expect("the read reaches its target");
             forget_object(&Remote::Url(format!("{base}/{written}/zarr.json")));
             release_tx.send(()).unwrap();
             assert_eq!(reader.join().unwrap().as_deref(), Some(&b"{\"v\":1}"[..]), "{name}: first read");
