@@ -419,3 +419,88 @@ fn big_endian_windows_equal_the_whole_read() {
         }
     }
 }
+
+/// Serves `file` at `/<name>` and counts the body bytes it sends.
+#[cfg(all(feature = "remote", not(target_family = "wasm")))]
+fn serve(file: PathBuf) -> (String, std::sync::Arc<AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let sent = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = sent.clone();
+    let name = file.file_name().unwrap().to_str().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (file, counter, name) = (file.clone(), counter.clone(), name.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap_or(0);
+                let mut range = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let (a, b) = v.trim().split_once('-').unwrap();
+                        range = Some((a.parse::<usize>().unwrap_or(0), b.parse::<usize>().ok()));
+                    }
+                }
+                let head_only = first.starts_with("HEAD");
+                if !first.contains(&format!("/{name}")) {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
+                let data = std::fs::read(&file).unwrap();
+                let len = data.len();
+                let (status, a, b) = match range {
+                    Some((a, b)) if a < len => ("206 Partial Content", a, b.unwrap_or(len - 1).min(len - 1)),
+                    _ => ("200 OK", 0, len - 1),
+                };
+                let body = if head_only { Vec::new() } else { data[a..=b].to_vec() };
+                counter.fetch_add(body.len(), Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{len}\r\nConnection: close\r\n\r\n",
+                    if head_only { len } else { body.len() }
+                );
+                let _ = stream.write_all(&[head.into_bytes(), body].concat());
+            });
+        }
+    });
+    (url, sent)
+}
+
+/// A remote file named by `NETCDF:"url":variable` is downloaded once, whether it is opened by
+/// window, or refused for a variable it has not: the failure is not a second download.
+#[cfg(all(feature = "remote", not(target_family = "wasm")))]
+#[test]
+fn a_remote_file_is_downloaded_once_when_it_fails_to_open() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // Without the block cache, which would answer a second download of this small file.
+    let cache = terrio::block_cache::max_bytes();
+    terrio::block_cache::set_max_bytes(0);
+    let dir = tempfile::tempdir().unwrap();
+    let big = {
+        let cfg = RasterConfig { cols: 700, rows: 700, bands: 1, nodata: -1.0, data_type: DataType::F32, ..Default::default() };
+        let values = (0..700 * 700).map(|i| (i % 997) as f64).collect();
+        RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::F32, values)).unwrap(), false)
+    };
+    let path = write(dir.path(), "remote.nc", &big, &[("FORMAT", "NC4")], None);
+    let size = std::fs::metadata(&path).unwrap().len() as usize;
+    let h5 = dir.path().join("remote.h5");
+    std::fs::copy(&path, &h5).unwrap();
+    for (file, prefix, variable, ok) in [
+        ("remote.nc", "NETCDF", "Band1", true),
+        ("remote.nc", "NETCDF", "nosuchvariable", false),
+        ("remote.h5", "HDF5", "//nosuchdataset", false),
+    ] {
+        let (url, sent) = serve(dir.path().join(file));
+        let name = format!("{prefix}:\"{url}/{file}\":{variable}");
+        let result = LazyRaster::open(&name);
+        assert_eq!(result.is_ok(), ok, "{name}: {:?}", result.as_ref().err());
+        assert!(sent.load(Ordering::SeqCst) <= size + size / 2, "{name}: {} bytes sent for a file of {size}", sent.load(Ordering::SeqCst));
+    }
+    terrio::block_cache::set_max_bytes(cache);
+}
