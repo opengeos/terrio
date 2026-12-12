@@ -4932,30 +4932,20 @@ configured band axis in `(bands, height, width)` output arrays. The Rust regress
 `empty_regions_return_typed_empty_outputs_even_with_nonempty_source_windows`
 checks the public API directly. These are API invariants, not GDAL comparisons.
 
-## TIFF LZW adaptive long matches
+## TIFF LZW long matches
 
-The private writer encoder chooses its lookup loop from chunk bytes alone. It
-checks 32-byte period-four windows every four bytes within the first 256 bytes,
-then backs off to one window every 4096 bytes, starting at byte 256. Two hits
-separated by at least min(chunk length / 4, 4096) bytes (minimum 32) enable the
-verified long-match loop for that chunk; otherwise the
-original iterator-based hash loop runs without witness writes or candidate
-checks. Its two-vector dictionary retains the original hash encoder layout;
-`inline(never)` keeps LLVM from merging that hot loop with the larger skip path.
-This hint favors long Float32 NoData runs; missing a run affects speed
-only. Metadata is rebuilt per chunk and dictionary clear, never shared between
-workers. It is not an entropy test or a universal performance guarantee: a
-pair of separated repetitive islands can enable skips for an otherwise noisy chunk.
+The private writer encoder finds a string of eight bytes or more from its first eight bytes in a
+1024-entry table, then compares the match with the input a word at a time. A string that matches
+only in part leads to its longest matching prefix through each code's parent. Every prefix of a
+stored string is stored, so the code reached is the one the byte-by-byte search reaches: the jump
+inserts nothing and emits nothing, and code assignment, width changes, clears, packing and EOI do
+not depend on it. Its tables are reset per chunk and per dictionary clear (by an epoch number), and
+are never shared between workers. `docs/lzw-encoder.md` describes the encoder's three tables and
+`docs/tiff-lzw-long-match.md` the jump.
 
-Both loops use identical stored dictionary edges, including the omitted
-seventeenth successor and the unstored saturation code. A skip verifies input
-bytes against a stored phrase witness and reaches exactly the code reached by
-ordinary successful lookups. It inserts nothing and emits nothing while
-jumping. Code assignment, width changes, clears, packing and EOI therefore
-remain independent of the hint. Never use timing or worker state to select it.
-
-`cargo test -p terrio` covers immediate enabling, complete backoff, successful
-late re-probing, short chunks and forced loop equivalence against weezl 0.2.1,
+`cargo test -p terrio --lib tiff_lzw` compares every encode with weezl 0.2.1's bytes, including
+mixed runs and copies, adversarial prefixes, the omitted seventeenth successor, the collision budget
+and its fallback, and the wrap of the epoch number (`epoch_wraparound_clears_tables_and_matches_weezl`),
 alongside the existing differential/property and writer golden suites.
 
 ## STAC mosaic band metadata
