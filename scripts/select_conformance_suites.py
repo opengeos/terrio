@@ -115,6 +115,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
             "scripts/compare_ops_with_gdal.py",
             "scripts/raster_roundtrip.py",
             "scripts/compare_analysis_output_with_gdal.py",
+            "scripts/compare_raster_analysis_with_gdal.py",
         ),
         (
             "raster-roundtrip",
@@ -126,6 +127,10 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
             "transform-batches",
             "crs-parameters",
         ),
+    ),
+    (
+        ("scripts/compare_compound_crs_with_gdal.py",),
+        ("compound-crs",),
     ),
 ]
 

@@ -95,8 +95,9 @@ Usage:
 Needs a release build of the command-line tool (``cargo build --release``), GDAL's command-line
 tools and Python bindings (``osgeo``) with NumPy; the point cloud suite needs the terrio Python
 package, laspy (with lazrs) and PDAL; the Arrow suite pyarrow, GeoPandas and Shapely; the CRS
-suite needs cargo. The XLSX workbook suite needs openpyxl and
-``cargo build --release -p terrio --example xlsx_workbook``. Missing Python dependencies
+suite needs cargo. The XLSX workbook, shapefile and FlatGeobuf suites need
+``cargo build --release -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output``
+(with openpyxl for XLSX). Missing Python dependencies
 are reported as skipped; a missing workbook example is an error. Exits non-zero when a suite
 cannot run, and with ``--strict`` when any case differs.
 """
@@ -107,6 +108,7 @@ import argparse
 import concurrent.futures
 import dataclasses
 import datetime
+import functools
 import importlib.util
 import json
 import math
@@ -198,23 +200,18 @@ class Suite:
     seconds: float = 0.0
 
 
-_GDAL_COMPAT_CACHE: list[str | None] = []
-
-
+@functools.cache
 def default_gdal_compat():
     """Return ``"3.13"`` when installed ``osgeo.gdal`` is 3.13+ and unset in env."""
-    if not _GDAL_COMPAT_CACHE:
-        compat = None
-        try:
-            from osgeo import gdal
+    try:
+        from osgeo import gdal
 
-            parts = [int(p) for p in re.findall(r"\d+", gdal.__version__)[:2]]
-            if len(parts) == 2 and tuple(parts) >= (3, 13):
-                compat = "3.13"
-        except Exception:  # noqa: BLE001 - optional reference binding
-            compat = None
-        _GDAL_COMPAT_CACHE.append(compat)
-    return _GDAL_COMPAT_CACHE[0]
+        parts = [int(p) for p in re.findall(r"\d+", gdal.__version__)[:2]]
+        if len(parts) == 2 and tuple(parts) >= (3, 13):
+            return "3.13"
+    except Exception:  # noqa: BLE001 - optional reference binding
+        return None
+    return None
 
 
 def run(cmd, env=None, timeout=7200):
@@ -5652,6 +5649,7 @@ def write_baseline(suites, path, existing=None):
     """
     allowed_skips = dict(existing["allowed_skips"]) if existing else {}
     allowed_diffs = {k: dict(v) for k, v in existing["allowed_diffs"].items()} if existing else {}
+    added_diffs = []
     for s in suites:
         if s.error:
             continue
@@ -5667,11 +5665,20 @@ def write_baseline(suites, path, existing=None):
                 key = baseline_case_key(c)
                 if key in diffs:
                     raise ValueError(f"suite {s.key!r} has duplicate differing case key {key!r}")
+                if key not in prior:
+                    added_diffs.append((s.key, key))
                 diffs[key] = prior.get(key, c.detail[:200] or "known difference")
         if diffs:
             allowed_diffs[s.key] = dict(sorted(diffs.items()))
         else:
             allowed_diffs.pop(s.key, None)
+    if added_diffs:
+        print(
+            f"Note: --write-baseline recorded {len(added_diffs)} new differing case(s); review each reason before committing:",
+            file=sys.stderr,
+        )
+        for suite_key, case_key in sorted(added_diffs):
+            print(f"  + {suite_key} / {case_key}", file=sys.stderr)
     payload = {
         "schema_version": 1,
         "description": (
@@ -5815,7 +5822,7 @@ def main():
     if any(s.error for s in suites):
         return 2
     if baseline_check is not None:
-        if baseline_check["unexpected_skips"] or baseline_check["unexpected_diffs"]:
+        if baseline_check["errors"] or baseline_check["unexpected_skips"] or baseline_check["unexpected_diffs"]:
             print(baseline_markdown(baseline_check), file=sys.stderr)
             return 1
         if baseline_check["resolved_skips"] or baseline_check["resolved_diffs"]:

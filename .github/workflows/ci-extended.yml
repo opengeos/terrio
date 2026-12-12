@@ -83,6 +83,10 @@ jobs:
             fi
             pr_suites=$(printf '%s\n' "$files" | python3 "$selector")
             if [ -n "$pr_suites" ]; then
+              if ! printf '%s' "$pr_suites" | grep -Eq '^[a-z0-9,-]+$'; then
+                echo "Invalid pr_suites output: $pr_suites" >&2
+                exit 1
+              fi
               pr_conformance=true
             fi
           fi
@@ -273,6 +277,8 @@ jobs:
       - name: Fetch test data
         shell: micromamba-shell {0}
         env:
+          # PR subset rules intentionally omit `crs` and `crs-grids`, which read epsg_points.tsv;
+          # drop this override if either suite is ever added to select_conformance_suites.py.
           TERRIO_EPSG_POINTS_PYTHON: "false"
         run: scripts/fetch_test_data.sh terrio-data
       - name: Build

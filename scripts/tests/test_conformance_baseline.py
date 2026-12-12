@@ -223,6 +223,10 @@ class PrSuiteSelectorTests(unittest.TestCase):
         self.assertIn("raster-masks", suites)
         self.assertIn("tiff-block-tags", suites)
 
+    def test_comparison_script_changes_select_their_suites(self):
+        self.assertIn("compound-crs", selector.select_suites(["scripts/compare_compound_crs_with_gdal.py"]))
+        self.assertIn("analysis-output", selector.select_suites(["scripts/compare_raster_analysis_with_gdal.py"]))
+
 
 if __name__ == "__main__":
     unittest.main()
