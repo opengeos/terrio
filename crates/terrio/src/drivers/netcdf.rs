@@ -471,8 +471,27 @@ pub(crate) fn read_bytes(bytes: &[u8], name: &str, variable: Option<&str>) -> Re
 
 fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>, variable: Option<&str>) -> Result<RasterDataset> {
     let (mut ds, plan) = parse(f, path, hdf5, variable)?;
-    ds.raster.data = plan.read(f, path, None)?;
+    set_pixels(&mut ds, plan.read(f, path, None)?)?;
     Ok(ds)
+}
+
+/// Gives a header its pixels, as [`common::make_raster`] checks them: `cols x rows x bands`
+/// samples of the header's type.
+fn set_pixels(ds: &mut RasterDataset, data: RasterData) -> Result<()> {
+    let r = &ds.raster;
+    if r.cols.checked_mul(r.rows).and_then(|n| n.checked_mul(r.bands)) != Some(data.len()) || data.data_type() != r.data_type {
+        return Err(Error::InvalidData(format!(
+            "{} samples of {:?} for {} x {} pixels in {} band(s) of {:?}",
+            data.len(),
+            data.data_type(),
+            r.cols,
+            r.rows,
+            r.bands,
+            r.data_type
+        )));
+    }
+    ds.raster.data = data;
+    Ok(())
 }
 
 /// A variable of a local file opened to be read by window: see [`open_lazy`].
@@ -494,7 +513,7 @@ pub(crate) fn open_lazy(path: &Path, variable: Option<&str>, keep: Box<dyn Send 
     // Geolocation arrays are kept by a raster read whole, which the windows of a source do not
     // carry.
     if !plan.by_window() || ds.geolocation.is_some() {
-        ds.raster.data = plan.read(&f, path, None)?;
+        set_pixels(&mut ds, plan.read(&f, path, None)?)?;
         return Ok(Opened::Whole(Box::new(ds)));
     }
     let window = NcWindow { file: f, path: path.to_path_buf(), plan, inputs: vec![path.display().to_string()], _keep: keep };
@@ -1275,6 +1294,43 @@ fn grid_mapping_crs(g: &NcVariable) -> Option<CrsInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_takes_only_the_pixels_it_declares() {
+        use crate::raster::{CrsInfo, DataType};
+        let header = common::raster_header(4, 3, 2, DataType::F32, [0.0, 1.0, 0.0, 3.0, 0.0, -1.0], CrsInfo::default(), None).unwrap();
+        let mut ds = RasterDataset::with_driver(header, RasterDriver::NetCDF, false);
+        for wrong in [RasterData::F32(vec![0.0; 23]), RasterData::F64(vec![0.0; 24])] {
+            assert!(matches!(set_pixels(&mut ds, wrong), Err(Error::InvalidData(_))));
+        }
+        set_pixels(&mut ds, RasterData::F32(vec![0.0; 24])).unwrap();
+        assert_eq!(ds.raster.data.len(), 24);
+    }
+
+    /// Under an eager budget a variable is opened by the whole read, which the budget bounds, as
+    /// before; without one it is read by window.
+    #[test]
+    fn an_eager_budget_leaves_the_variable_to_the_whole_read() {
+        use crate::raster::{CrsInfo, DataType, RasterData};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nc");
+        let data = RasterData::from_f64_vec(DataType::F32, (0..40 * 30).map(|i| (i % 100) as f64).collect());
+        let r = common::make_raster(40, 30, 1, data, [10.0, 0.5, 0.0, 50.0, 0.0, -0.25], CrsInfo::from_epsg(4326), Some(-1.0)).unwrap();
+        super::super::netcdf_write::write(
+            &r,
+            None,
+            &path,
+            &super::super::netcdf_write::Options { format: Some("NC4"), ..Default::default() },
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        assert!(crate::LazyRaster::open(path).unwrap().is_lazy());
+        let budget = crate::declared::EagerBudget::new(1 << 30, "TERRIO_MAX_DECLARED_BYTES");
+        assert!(!crate::LazyRaster::open_with_eager_budget(path, &budget).unwrap().is_lazy());
+        // A budget the variable exceeds refuses it, as the whole read does.
+        let small = crate::declared::EagerBudget::new(100, "TERRIO_MAX_DECLARED_BYTES");
+        assert!(matches!(crate::LazyRaster::open_with_eager_budget(path, &small), Err(Error::ResourceLimit(_))));
+    }
 
     /// A window source refuses bands the variable does not have, and a window of more samples
     /// than the process can hold, before it allocates or indexes anything.

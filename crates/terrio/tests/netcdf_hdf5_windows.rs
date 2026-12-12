@@ -372,3 +372,24 @@ fn a_file_the_window_reader_refuses_is_left_to_the_whole_read() {
         assert_eq!(lazy, whole, "{name}");
     }
 }
+
+/// A GeoTIFF named `.h5` or `.nc` is opened by its content, as before: the window reader's refusal
+/// leaves it to the readers that sniff.
+#[test]
+fn a_geotiff_with_a_netcdf_or_hdf5_name_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let tif = write_geotiff(dir.path());
+    for name in ["x.h5", "x.nc"] {
+        let path = dir.path().join(name);
+        std::fs::copy(&tif, &path).unwrap();
+        let lazy = LazyRaster::open(path.to_str().unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((lazy.width(), lazy.height(), lazy.band_count()), (COLS, ROWS, 1), "{name}");
+    }
+}
+
+fn write_geotiff(dir: &Path) -> String {
+    let path = dir.join("a.tif").to_str().unwrap().to_string();
+    let options = RasterWriteOptions { driver: Some(RasterDriver::GTiff), ..Default::default() };
+    terrio::write_raster_dataset(&dataset(DataType::U8, 1), &path, &options).unwrap();
+    path
+}
