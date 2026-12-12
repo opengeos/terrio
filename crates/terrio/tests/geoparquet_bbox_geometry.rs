@@ -30,12 +30,24 @@ fn triangle(a: f64) -> Vec<u8> {
     b
 }
 
-/// Six rows in three row groups: the covering of row 0 touches the box at its corner while its
+/// A point inside `depth` geometry collections.
+fn nested(depth: usize, x: f64, y: f64) -> Vec<u8> {
+    let mut b = point(x, y);
+    for _ in 0..depth {
+        let mut outer = vec![1, 7, 0, 0, 0, 1, 0, 0, 0];
+        outer.extend(b);
+        b = outer;
+    }
+    b
+}
+
+/// Seven rows in four row groups: the covering of row 0 touches the box at its corner while its
 /// point does not; row 1's point lies on the box's corner; row 2 is far from the box; row 3 has
 /// a covering that holds the box and a point inside it; the bounding box of row 4's triangle
-/// overlaps the box but the triangle does not reach it; row 5's triangle touches the box's corner.
+/// overlaps the box but the triangle does not reach it; row 5's triangle touches the box's corner;
+/// row 6 is a point in the box, inside 40 geometry collections.
 fn file() -> tempfile::NamedTempFile {
-    let points = [point(0.5, 0.5), point(1.0, 1.0), point(9.0, 9.0), point(1.5, 1.5), triangle(1.5), triangle(2.0)];
+    let points = [point(0.5, 0.5), point(1.0, 1.0), point(9.0, 9.0), point(1.5, 1.5), triangle(1.5), triangle(2.0), nested(40, 1.5, 1.5)];
     let covering = [
         [0.0f32, 0.0, 1.0, 1.0],
         [1.0, 1.0, 1.0, 1.0],
@@ -43,6 +55,7 @@ fn file() -> tempfile::NamedTempFile {
         [0.0, 0.0, 3.0, 3.0],
         [0.0, 0.0, 1.5, 1.5],
         [0.0, 0.0, 2.0, 2.0],
+        [1.5, 1.5, 1.5, 1.5],
     ];
     let member = |i: usize| -> (Arc<Field>, ArrayRef) {
         let name = ["xmin", "ymin", "xmax", "ymax"][i];
@@ -55,9 +68,11 @@ fn file() -> tempfile::NamedTempFile {
         Field::new("geometry", DataType::Binary, true),
         Field::new("geometry_bbox", bbox.data_type().clone(), true),
     ]));
-    let batch =
-        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5])), Arc::new(geometry), Arc::new(bbox)])
-            .unwrap();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5, 6])), Arc::new(geometry), Arc::new(bbox)],
+    )
+    .unwrap();
     let geo = serde_json::json!({
         "version": "1.1.0", "primary_column": "geometry",
         "columns": {"geometry": {
@@ -87,7 +102,7 @@ fn arrow_bbox_read_keeps_the_rows_whose_geometry_meets_the_box() {
     let ids: Vec<i64> =
         batches.iter().flat_map(|b| b.column_by_name("id").unwrap().as_primitive::<Int64Type>().values().to_vec()).collect();
     // row 1's point lies exactly on the box's corner, row 5's triangle touches it: kept
-    assert_eq!(ids, [1, 3, 5]);
+    assert_eq!(ids, [1, 3, 5, 6]);
 }
 
 #[test]
@@ -97,7 +112,7 @@ fn feature_bbox_read_keeps_the_rows_whose_geometry_meets_the_box() {
     let layer = terrio::open_vector(file.path().to_str().unwrap(), &options).unwrap().layers.remove(0);
     let id = layer.schema.fields().iter().position(|f| f.name == "id").unwrap();
     let ids: Vec<_> = layer.features.iter().map(|f| f.attributes[id].clone()).collect();
-    assert_eq!(ids, [FieldValue::Integer(1), FieldValue::Integer(3), FieldValue::Integer(5)]);
+    assert_eq!(ids, [FieldValue::Integer(1), FieldValue::Integer(3), FieldValue::Integer(5), FieldValue::Integer(6)]);
 }
 
 /// A query that reads no geometry leaves it undecoded, but the rows are those of the same read
@@ -116,5 +131,40 @@ fn feature_bbox_read_without_geometry_keeps_the_same_rows() {
     )
     .unwrap();
     let ids: Vec<_> = layer.features.iter().map(|f| f.attributes[0].clone()).collect();
-    assert_eq!(ids, [FieldValue::Integer(1), FieldValue::Integer(3), FieldValue::Integer(5)]);
+    assert_eq!(ids, [FieldValue::Integer(1), FieldValue::Integer(3), FieldValue::Integer(5), FieldValue::Integer(6)]);
+}
+
+/// A box with infinite sides holds every geometry, in both readers.
+#[test]
+fn an_infinite_box_keeps_every_row() {
+    let file = file();
+    let path = file.path().to_str().unwrap();
+    let everything = (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+    let options = GeoParquetReadOptions { bbox: Some(everything), ..Default::default() };
+    let batches = open_geoparquet(path, &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let ids: Vec<i64> =
+        batches.iter().flat_map(|b| b.column_by_name("id").unwrap().as_primitive::<Int64Type>().values().to_vec()).collect();
+    let features = |rect| {
+        let options = VectorOpenOptions { spatial_filter: Some(rect), ..Default::default() };
+        let layer = terrio::open_vector(path, &options).unwrap().layers.remove(0);
+        let id = layer.schema.fields().iter().position(|f| f.name == "id").unwrap();
+        layer
+            .features
+            .iter()
+            .map(|f| match f.attributes[id] {
+                FieldValue::Integer(i) => i,
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(features(everything), [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6]);
+    // half of the plane: the triangles reach across x = 0.2 and y = 0.2
+    let half = (0.2, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+    let options = GeoParquetReadOptions { bbox: Some(half), ..Default::default() };
+    let batches = open_geoparquet(path, &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let arrow: Vec<i64> =
+        batches.iter().flat_map(|b| b.column_by_name("id").unwrap().as_primitive::<Int64Type>().values().to_vec()).collect();
+    assert_eq!(arrow, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(features(half), arrow);
 }

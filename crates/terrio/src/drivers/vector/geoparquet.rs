@@ -54,7 +54,7 @@ pub(crate) struct Column {
 }
 
 /// Reads a GeoParquet file, keeping the features whose geometry intersects `bbox`
-/// `(min_x, min_y, max_x, max_y)`, as GDAL's filter does: whole row groups are skipped by the
+/// `(min_x, min_y, max_x, max_y)`, as GDAL 3.13.3's filter does: whole row groups are skipped by the
 /// statistics of the bounding-box covering column or native geometry bounds, then rows by covering
 /// values (or by their geometries without one), and the features read are kept when their geometry
 /// intersects the box. Feature ids stay the row numbers in the file, as in GDAL.
@@ -419,7 +419,7 @@ pub(crate) struct ParquetStream {
     fids: Option<Vec<u64>>,
     fid: u64,
     /// A filter whose rows were picked by bounding box: the features kept must also intersect it
-    /// by their geometry, as GDAL tests it.
+    /// by their geometry, as GDAL 3.13.3 tests it.
     geometry_rect: Option<(f64, f64, f64, f64)>,
     /// The features are handed out without the geometry that `geometry_rect` tested.
     drop_geometry: bool,
@@ -718,11 +718,10 @@ impl ParquetStream {
     pub(crate) fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         loop {
             let Some(mut features) = self.next_decoded()? else { return Ok(None) };
-            // As GDAL's filter: a Float32 covering can touch a rectangle that its geometry does
+            // As GDAL 3.13.3's filter: a Float32 covering can touch a rectangle that its geometry does
             // not, and a bounding box one that the geometry does not intersect.
             if let Some((x0, y0, x1, y1)) = self.geometry_rect.filter(|_| self.geom_index.is_some()) {
-                let filter = crate::ops::vector_filter::SpatialFilter::rect((x0, y0, x1, y1));
-                features.retain(|f| f.geometry.as_ref().is_some_and(|g| filter.intersects(g)));
+                features.retain(|f| f.geometry.as_ref().is_some_and(|g| geometry_meets(g, (x0, y0, x1, y1))));
                 if features.is_empty() {
                     continue;
                 }
@@ -791,11 +790,28 @@ pub(crate) fn apply_crs(layer: &mut Layer, crs: &Value) {
     }
 }
 
+/// Whether a geometry meets the rectangle, as GDAL 3.13.3's spatial filter tests it: a geometry
+/// whose bounding box lies inside the rectangle does, one whose box does not meet it does not,
+/// and one whose box crosses the rectangle's edge does when it intersects it. The exact test
+/// takes the rectangle's infinite sides at the geometry's own box, which a ring cannot hold.
+pub(super) fn geometry_meets(g: &Geometry, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> bool {
+    let Some(b) = g.bbox() else { return false };
+    if b.max_x < x0 || b.min_x > x1 || b.max_y < y0 || b.min_y > y1 {
+        return false;
+    }
+    if b.min_x >= x0 && b.max_x <= x1 && b.min_y >= y0 && b.max_y <= y1 {
+        return true;
+    }
+    let finite = |v: f64, at: f64| if v.is_finite() { v } else { at };
+    crate::ops::vector_filter::SpatialFilter::rect((finite(x0, b.min_x), finite(y0, b.min_y), finite(x1, b.max_x), finite(y1, b.max_y)))
+        .intersects(g)
+}
+
 /// The row groups and rows a bounding-box filter keeps, with the file row numbers of the kept
 /// rows. Row groups are kept when the statistics of the covering column overlap the rectangle
 /// (or are missing); rows when their covering bounding box (or else their geometry's) does. This
 /// is the first pass: [`ParquetStream::next_batch`] then keeps the features whose geometry
-/// intersects the rectangle.
+/// intersects the rectangle, as GDAL 3.13.3's filter does.
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
 fn select_rows<T: parquet::file::reader::ChunkReader + 'static>(

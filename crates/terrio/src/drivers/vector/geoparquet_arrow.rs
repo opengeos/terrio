@@ -670,16 +670,18 @@ impl Filter {
             Filter::Geometry(g) => {
                 let a = batch.column_by_name(g).ok_or_else(|| perr(&"no geometry column"))?;
                 let a = a.as_ref();
-                // As GDAL's filter: a geometry whose bounding box meets the rectangle without
-                // lying inside it must itself intersect it.
-                let filter = crate::ops::vector_filter::SpatialFilter::rect((x0, y0, x1, y1));
+                // As GDAL 3.13.3's filter (see `geometry_meets`): a geometry whose bounding box
+                // meets the rectangle without lying inside it must itself intersect it, and one
+                // whose bounding box cannot be read without decoding (`wkb_bbox` gives up on
+                // deep collections) is decoded.
+                let rect = (x0, y0, x1, y1);
                 let meets = |b: Option<[f64; 4]>, i: usize, decoded: Option<&wbvector::Geometry>| match b {
                     Some(b) if b[0] >= x0 && b[2] <= x1 && b[1] >= y0 && b[3] <= y1 => true,
-                    Some(b) if b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0 => match decoded {
-                        Some(g) => filter.intersects(g),
-                        None => super::geoparquet::geometry(a, i, encoding).is_some_and(|g| filter.intersects(&g)),
+                    Some(b) if b[0] > x1 || b[2] < x0 || b[1] > y1 || b[3] < y0 => false,
+                    _ => match decoded {
+                        Some(g) => super::geoparquet::geometry_meets(g, rect),
+                        None => super::geoparquet::geometry(a, i, encoding).is_some_and(|g| super::geoparquet::geometry_meets(&g, rect)),
                     },
-                    _ => false,
                 };
                 let keep: Vec<bool> = match (encoding, a.data_type()) {
                     ("wkb", DataType::Binary) => {
