@@ -1905,7 +1905,7 @@ impl ObjectFetcher {
 
     /// Records that the file changed since its open ([`ObjectFetcher::changed`]), and drops its
     /// entry in the process-wide cache. Returns the error a read of the change fails with.
-    pub(crate) fn record_change(&self, remote: &Remote, url: &str, response_url: &str) -> Error {
+    pub(crate) fn record_change<S: AsRef<str>>(&self, remote: &Remote, url: &str, response_urls: &[S]) -> Error {
         self.changed.store(true, Ordering::Relaxed);
         let mut cache = file_cache();
         let keys: Vec<String> = [self.expected_key.get(), self.evict_key.get()].into_iter().flatten().cloned().collect();
@@ -1913,13 +1913,19 @@ impl ObjectFetcher {
             cache.forget(key);
         }
         // The reads in flight of this file under any key (another query string, credentials or S3
-        // region), at the URL it was requested from, and at the final response URL after redirects.
+        // region), at the URL it was requested from, and at every response URL where a change was
+        // observed or that answered after redirects.
         let (object, fetched_from) = (written_matcher(remote), written_matcher(&Remote::Url(url.to_string())));
-        let answered_from =
-            (response_url != url && !response_url.is_empty()).then(|| written_matcher(&Remote::Url(response_url.to_string())));
+        let mut answered_from = Vec::new();
+        for response_url in response_urls {
+            let response_url = response_url.as_ref();
+            if response_url != url && !response_url.is_empty() {
+                answered_from.push(written_matcher(&Remote::Url(response_url.to_string())));
+            }
+        }
         let hashes: Vec<u64> = keys.iter().map(|key| key_hash(key)).collect();
         cache.record_forgotten(Box::new(move |k| {
-            hashes.contains(&key_hash(k)) || object(k) || fetched_from(k) || answered_from.as_ref().is_some_and(|m| m(k))
+            hashes.contains(&key_hash(k)) || object(k) || fetched_from(k) || answered_from.iter().any(|m| m(k))
         }));
         drop(cache);
         file_changed(url)
@@ -2048,7 +2054,7 @@ impl ObjectFetcher {
             self.crossed_origin.store(true, Ordering::Relaxed);
         }
         if client.changed {
-            return Err(self.record_change(remote, &client.url, &client.response_url));
+            return Err(self.record_change(remote, &client.url, &[client.response_url.as_str()]));
         }
         let fetched = fetched?;
         if let Some((key, epoch, writes)) = &shared
@@ -3441,6 +3447,9 @@ struct Shared {
     response_validator: Option<String>,
     /// Set once a response showed another validator than the open's: the file changed.
     changed: bool,
+    /// Distinct response URLs where a validator change was detected (retained even if a later
+    /// range request in the same read redirects elsewhere).
+    changed_urls: Vec<String>,
 }
 
 impl RangeReader {
@@ -3539,6 +3548,7 @@ impl RangeReader {
             validator: None,
             response_validator: None,
             changed: false,
+            changed_urls: Vec::new(),
             generation,
         };
         if limit == Some(0) {
@@ -3720,10 +3730,19 @@ impl RangeReader {
         self.lock().map(|s| s.client.url.clone()).unwrap_or_default()
     }
 
-    /// The final response URL the reader last received (after any redirect or S3 region discovery).
-    #[cfg(feature = "grib")]
-    pub(crate) fn response_url(&self) -> String {
-        self.lock().map(|s| s.client.response_url.clone()).unwrap_or_default()
+    /// The response URLs where a validator change was detected (plus the reader's last response
+    /// URL after redirects or S3 region discovery, when distinct).
+    #[cfg(any(feature = "grib", test))]
+    pub(crate) fn changed_urls(&self) -> Vec<String> {
+        self.lock()
+            .map(|s| {
+                let mut urls = s.changed_urls.clone();
+                if !s.client.response_url.is_empty() && !urls.contains(&s.client.response_url) {
+                    urls.push(s.client.response_url.clone());
+                }
+                urls
+            })
+            .unwrap_or_default()
     }
 
     /// The most blocks a prefetch plans (64 GiB of the default 64 KiB blocks; the ordered set
@@ -3903,11 +3922,17 @@ impl Shared {
         if origin(&self.client.response_url) != origin(&self.client.url) {
             return;
         }
-        // When the change is first seen, what the cache holds of the file is of the older version,
-        // or of both: dropped.
-        if !self.changed && validators_differ(self.validator.as_deref(), validator.as_deref()) {
-            self.changed = true;
-            file_cache().forget(&self.key);
+        // When a change is seen, what the cache holds of the file is of the older version,
+        // or of both: dropped, and the response URL is retained for invalidation even if a later
+        // request in the same read redirects elsewhere.
+        if validators_differ(self.validator.as_deref(), validator.as_deref()) {
+            if !self.changed {
+                self.changed = true;
+                file_cache().forget(&self.key);
+            }
+            if !self.client.response_url.is_empty() && !self.changed_urls.contains(&self.client.response_url) {
+                self.changed_urls.push(self.client.response_url.clone());
+            }
         }
         // A response without a validator stores its bytes with none, which drops parts cached
         // with one: they may be of another version.
@@ -4535,6 +4560,9 @@ impl Shared {
             self.observe_source();
             if self.client.changed {
                 self.changed = true;
+                if !self.client.response_url.is_empty() && !self.changed_urls.contains(&self.client.response_url) {
+                    self.changed_urls.push(self.client.response_url.clone());
+                }
                 file_cache().forget(&self.key);
             }
             res?;
@@ -5131,12 +5159,120 @@ pub(crate) mod tests {
         let target = "https://example.test/target.grib2";
         let other = "https://example.test/other.grib2";
         let fetcher = ObjectFetcher::new();
-        let _ = fetcher.record_change(&Remote::Url(source.into()), source, target);
+        let _ = fetcher.record_change(&Remote::Url(source.into()), source, &[target]);
         let cache = file_cache();
         assert!(cache.read_written_since(since, &format!("{source} k"), &[source.into()]));
         assert!(cache.read_written_since(since, &format!("{target} k"), &[target.into()]));
         assert!(!cache.read_written_since(since, &format!("{other} k"), &[other.into()]));
         drop(cache);
+        clear_cache();
+    }
+
+    /// When a multi-run read fetches two missing blocks that redirect to B and C, and only B
+    /// reports a validator change while C advances `response_url`, `RangeReader::changed_urls`
+    /// retains B so `record_change` still keeps overlapping document reads of B out of the cache.
+    #[test]
+    fn two_run_redirect_validator_change_retains_changed_response_url() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let block = 16 * 1024usize;
+        let total = 4 * block;
+        let server = std::thread::spawn(move || {
+            let mut a_count = 0usize;
+            // Expect: open block 0 (/a), pre-read block 2 (/a),
+            // run 1 block 1 (/a -> 302 /b -> 206 v2), run 2 block 3 (/a -> 302 /c -> 206 v1).
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                let req = read_head(&mut reader);
+                let line = req.first().map(String::as_str).unwrap_or_default();
+                let path = line.split_whitespace().nth(1).unwrap_or_default();
+                let range = req
+                    .iter()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim())
+                    })
+                    .unwrap_or("bytes=0-16383");
+                let (s, e) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                let (s, e): (usize, usize) = (s.parse().unwrap(), e.parse().unwrap());
+                let body = vec![0x5Au8; e - s + 1];
+                match path {
+                    "/a" => {
+                        a_count += 1;
+                        if a_count <= 2 {
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            stream.write_all(hdr.as_bytes()).unwrap();
+                            stream.write_all(&body).unwrap();
+                        } else if a_count == 3 {
+                            let hdr = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://{addr}/b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            stream.write_all(hdr.as_bytes()).unwrap();
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://{addr}/c\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            stream.write_all(hdr.as_bytes()).unwrap();
+                        }
+                    }
+                    "/b" => {
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).unwrap();
+                        stream.write_all(&body).unwrap();
+                    }
+                    "/c" => {
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).unwrap();
+                        stream.write_all(&body).unwrap();
+                    }
+                    other => panic!("unexpected path: {other}"),
+                }
+            }
+        });
+
+        let a_url = format!("http://{addr}/a");
+        let b_url = format!("http://{addr}/b");
+        let c_url = format!("http://{addr}/c");
+        let other_url = format!("http://{addr}/other");
+        let opts = HttpOptions { block_size: block as u64, ..HttpOptions::default() };
+        let mut reader = RangeReader::open_with(&Remote::Url(a_url.clone()), opts).unwrap();
+        // Populate block 2 so blocks 0 and 2 are cached, leaving two disjoint missing runs: 1 and 3.
+        reader.seek(SeekFrom::Start((2 * block) as u64)).unwrap();
+        let mut blk2 = vec![0u8; block];
+        reader.read_exact(&mut blk2).unwrap();
+        assert!(!reader.changed());
+
+        let since = file_cache().writes;
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut all = vec![0u8; total];
+        reader.read_exact(&mut all).unwrap();
+        assert!(reader.changed());
+
+        let urls = reader.changed_urls();
+        assert!(urls.contains(&b_url), "expected {b_url} in {urls:?}");
+        assert!(urls.contains(&c_url), "expected {c_url} in {urls:?}");
+
+        let fetcher = ObjectFetcher::new();
+        let _ = fetcher.record_change(&Remote::Url(a_url.clone()), &reader.url(), &urls);
+        let cache = file_cache();
+        assert!(cache.read_written_since(since, &format!("{a_url} k"), &[a_url]));
+        assert!(cache.read_written_since(since, &format!("{b_url} k"), &[b_url]));
+        assert!(cache.read_written_since(since, &format!("{c_url} k"), &[c_url]));
+        assert!(!cache.read_written_since(since, &format!("{other_url} k"), &[other_url]));
+        drop(cache);
+        server.join().unwrap();
         clear_cache();
     }
 
