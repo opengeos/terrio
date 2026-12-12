@@ -55,27 +55,17 @@ pub(crate) struct Store {
     /// The root of a remote store is a Zarr v3 node: v2 documents (`.zarray`, `.zattrs`,
     /// `.zgroup`) are missing without being requested, as a v3 hierarchy holds v3 nodes.
     v3: bool,
+    /// How long before a read a local file's newest time must be for [`Node::stamp`] to give one.
+    settle: std::time::Duration,
     /// The child names listed so far of remote keys.
     #[cfg(remote)]
     listings: Mutex<HashMap<String, Vec<String>>>,
 }
 
-/// How long before a read a local chunk file's newest time must be for the chunk to be kept
-/// ([`Node::stamp`]).
-#[cfg_attr(test, allow(dead_code))]
-const STAMP_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// [`STAMP_SETTLE`]; in tests, in milliseconds as set by [`SETTLE_MILLIS`] (0: every file is
-/// settled, as tests write files and read them at once).
-fn stamp_settle() -> std::time::Duration {
-    #[cfg(test)]
-    return std::time::Duration::from_millis(SETTLE_MILLIS.load(std::sync::atomic::Ordering::Relaxed));
-    #[cfg(not(test))]
-    STAMP_SETTLE
-}
-
-#[cfg(test)]
-pub(crate) static SETTLE_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long before a read a local chunk file's newest time must be for another array to place the
+/// chunk it kept ([`Node::stamp`]). In tests, 0 (files written and read at once count as settled)
+/// unless a test opens its node with [`Node::local_settling`].
+const STAMP_SETTLE: std::time::Duration = if cfg!(test) { std::time::Duration::ZERO } else { std::time::Duration::from_secs(2) };
 
 /// A node (group, array or object) of a store: its key, `""` for the store's root.
 #[derive(Clone)]
@@ -164,6 +154,7 @@ impl Store {
             consolidated: None,
             cache: Mutex::new(HashMap::new()),
             v3: false,
+            settle: STAMP_SETTLE,
             #[cfg(remote)]
             listings: Mutex::new(HashMap::new()),
         }
@@ -441,6 +432,16 @@ impl Node {
     /// Opens a local directory: the store is rooted at its outermost ancestor that is a Zarr node,
     /// so that the groups above it are found.
     pub(crate) fn local(path: &Path) -> Node {
+        Self::local_settling(path, STAMP_SETTLE)
+    }
+
+    /// [`Node::local`] whose chunk files must be `settle` old for [`Node::stamp`] to give one.
+    #[cfg(test)]
+    pub(crate) fn local_with_settle(path: &Path, settle: std::time::Duration) -> Node {
+        Self::local_settling(path, settle)
+    }
+
+    fn local_settling(path: &Path, settle: std::time::Duration) -> Node {
         // Paths in memory stay as they are: on Windows, `absolute` would prefix the drive.
         let path = if crate::memfs::is_virtual(path) {
             path.to_path_buf()
@@ -457,6 +458,7 @@ impl Node {
         let mut store = Store::new(Backend::Local(root.clone()), root.display().to_string());
         // Local files are read as they are found: unreadable metadata is reported when used.
         let _ = store.load_consolidated("");
+        store.settle = settle;
         Node { store: Arc::new(store), key }
     }
 
@@ -592,7 +594,7 @@ impl Node {
     /// where the system tells them: its length and modification time elsewhere than on Unix), or
     /// `Some(0)` for a store that is not a local directory on the disk (nothing tells that a
     /// chunk changed there). `None` for a local file that is missing, whose metadata cannot be
-    /// read, or whose newest time is less than [`STAMP_SETTLE`] before now: a later rewrite of the
+    /// read, or whose newest time is less than the store's settle time (2 seconds) before now: a later rewrite of the
     /// same size within a tick of the file system's clock (a few milliseconds on some, up to 2
     /// seconds on others) could leave its times as they are. A chunk is kept with the stamp of
     /// its file taken before the file was read, and is served only while the stamp is the same.
@@ -619,7 +621,7 @@ impl Node {
                 newest = newest.max(std::time::UNIX_EPOCH + std::time::Duration::new(after, m.ctime_nsec() as u32));
             }
         }
-        let settled = newest.checked_add(stamp_settle()).is_some_and(|t| t <= std::time::SystemTime::now());
+        let settled = newest.checked_add(self.store.settle).is_some_and(|t| t <= std::time::SystemTime::now());
         settled.then(|| h.finish() | 1)
     }
 

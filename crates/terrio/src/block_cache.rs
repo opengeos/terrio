@@ -40,8 +40,9 @@
 //! quarter of that share (or of the cache, when smaller) keeps none (a decimated read: the values of
 //! the window it samples). The arrays open at once of one array in a local directory share that
 //! share and what is kept in it (a dataset per thread decodes each chunk once between them): a
-//! chunk whose file changed since it was kept is read anew, and none of a file changed less than 2 seconds
-//! before is kept. Arrays of other stores keep their own.
+//! chunk another array kept is placed only while its file is as it was and was settled (changed at
+//! least 2 seconds before it was read), and an array always places the chunks it kept itself. Arrays
+//! of other stores keep their own.
 //!
 //! The cache holds at most [`max_bytes`] bytes of decoded samples (and a small fixed overhead per
 //! chunk), dropping the least recently used chunks first. A chunk larger than the cache is not
@@ -276,8 +277,10 @@ pub fn clear() {
 pub(crate) struct CachedChunk {
     pub samples: DecodingResult,
     pub dims: (usize, usize),
-    /// What identifies the file a Zarr chunk was decoded from as it was then (0: nothing does).
+    /// What identifies the file a Zarr chunk was decoded from as it was then (0: nothing does),
+    /// and the open array that kept it.
     pub stamp: u64,
+    pub owner: u64,
     /// The first of a GRIB band's rows the chunk holds: 0 for a band kept whole.
     #[cfg(feature = "grib")]
     pub first_row: usize,
@@ -290,6 +293,7 @@ impl CachedChunk {
             samples,
             dims,
             stamp: 0,
+            owner: 0,
             #[cfg(feature = "grib")]
             first_row: 0,
         }
@@ -852,15 +856,15 @@ pub(crate) fn insert_within(handle: u64, ifd: usize, chunk: u32, samples: Decodi
     drop(evicted);
 }
 
-/// [`insert_within`] for a Zarr chunk of `len` bytes decoded from a file with `stamp`.
-pub(crate) fn insert_stamped(handle: u64, ifd: usize, chunk: u32, samples: DecodingResult, stamp: u64, most: u64) {
+/// [`insert_within`] for a Zarr chunk decoded from a file with `stamp` by the array `owner`.
+pub(crate) fn insert_stamped(handle: u64, ifd: usize, chunk: u32, samples: DecodingResult, (owner, stamp): (u64, u64), most: u64) {
     if max_bytes() == 0 {
         return;
     }
     let len = samples_bytes(&samples);
     let mut evicted = Vec::new();
     {
-        let value = CachedChunk { stamp, ..CachedChunk::new(samples, (len, 1)) };
+        let value = CachedChunk { stamp, owner, ..CachedChunk::new(samples, (len, 1)) };
         cache().insert_within_evicting(handle, ifd, chunk, value, most, &mut evicted);
     }
     drop(evicted);
