@@ -64,7 +64,7 @@ pub(crate) struct Store {
 
 /// How long before a read a local chunk file's newest time must be for another array to place the
 /// chunk it kept ([`Node::stamp`]). In tests, 0 (files written and read at once count as settled)
-/// unless a test opens its node with [`Node::local_settling`].
+/// unless a test opens its node with `Node::local_with_settle`.
 const STAMP_SETTLE: std::time::Duration = if cfg!(test) { std::time::Duration::ZERO } else { std::time::Duration::from_secs(2) };
 
 /// A node (group, array or object) of a store: its key, `""` for the store's root.

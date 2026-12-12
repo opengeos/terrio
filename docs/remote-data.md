@@ -586,11 +586,13 @@ open at once of one array in a local directory (a dataset per thread) share what
 that share: a chunk one decoded is placed from memory by the others, and the chunks go with the last
 of them. A chunk is kept with the identity, size and change and modification times of its file
 (its length and modification time elsewhere than on Unix) and placed only while the file has them:
-a chunk rewritten since is read anew by every one of them, as is a shard's index. A file whose
-newest time is less than 2 seconds before the read keeps none of its chunks (nor its shard's
-index), so that a rewrite of the same size within a tick of the file system's clock (a few
-milliseconds on the common ones, up to 2 seconds on others) cannot leave a chunk served from memory: a store written less than 2 seconds ago is read without keeping its edge chunks.
-A file system whose clock differs from the reader's by more than that (a network share) weakens the
+a chunk rewritten since is read anew by the others, as is a shard's index. An array places the
+chunks it kept itself as it read them, as when it is the only one open. A chunk kept from a file
+whose newest time is less than 2 seconds before the read is not shared: the others read it from the
+file, so that a rewrite of the same size within a tick of the file system's
+clock (a few milliseconds on the common ones, up to 2 seconds on others) cannot leave them a chunk
+served from memory. A file system whose clock differs from the reader's by more than that (a
+network share) weakens the
 guarantee by the difference. Arrays of a store in memory or a remote store keep their own, as
 before.
 

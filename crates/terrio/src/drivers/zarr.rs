@@ -4998,10 +4998,9 @@ mod tests {
         let write = |rows: [(u8, u64); 2], secs: u64| {
             let mut shard: Vec<u8> = Vec::new();
             let mut index = [(0u64, 0u64); 2];
-            for (i, (value, row)) in rows.iter().enumerate() {
+            for (value, row) in rows.iter() {
                 index[*row as usize] = (shard.len() as u64, 8);
                 shard.extend_from_slice(&[*value; 8]);
-                let _ = i;
             }
             for (o, l) in index {
                 shard.extend_from_slice(&o.to_le_bytes());
