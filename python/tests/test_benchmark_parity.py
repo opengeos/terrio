@@ -71,3 +71,22 @@ def test_versioned_terrain_and_webp_options(tmp_path):
     assert not np.array_equal(
         terrio.open_raster(str(low)).read(), terrio.open_raster(str(high)).read()
     )
+
+
+def test_zarr_convert_writes_no_geotransform_the_store_lacks(gdal, tmp_path):
+    """A Zarr store without georeferencing gives a GeoTIFF without a geotransform, as GDAL
+    3.13.3's `gdal_translate` writes, whether copied by strips or read whole (a window)."""
+    values = (np.arange(70 * 40) % 65521).astype(np.uint16).reshape(70, 40)
+    mem = gdal.GetDriverByName("MEM").Create("", 40, 70, 1, gdal.GDT_UInt16)
+    mem.GetRasterBand(1).WriteArray(values)
+    store = tmp_path / "plain.zarr"
+    gdal.Translate(str(store), mem, format="Zarr", creationOptions=["FORMAT=ZARR_V3", "BLOCKSIZE=16,16"])
+    reference = tmp_path / "gdal.tif"
+    gdal.Translate(str(reference), str(store))
+    assert gdal.Open(str(reference)).GetGeoTransform(can_return_null=True) is None
+    for i, (name, srcwin) in enumerate([(str(store), None), (f'ZARR:"{store}"', None), (str(store), [0, 0, 40, 70])]):
+        out = tmp_path / f"copy-{i}.tif"
+        terrio.convert(name, str(out), compress="DEFLATE", tile_size=16, srcwin=srcwin)
+        copy = gdal.Open(str(out))
+        assert copy.GetGeoTransform(can_return_null=True) is None, name
+        np.testing.assert_array_equal(copy.ReadAsArray(), values)

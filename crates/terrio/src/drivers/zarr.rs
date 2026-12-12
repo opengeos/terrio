@@ -2498,6 +2498,35 @@ impl crate::cog::WindowSource for ZarrSource {
         self.levels[1..].iter().map(Level::size).collect()
     }
 
+    /// A window reads the chunks it covers alone.
+    fn reads_by_window(&self) -> bool {
+        true
+    }
+
+    /// The whole read ([`read_node`]) gives the header's metadata items.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
+    }
+
+    /// The height of the chunks read alone (a shard's inner chunks, when it is read by parts).
+    /// A south-up array aligns its strips to them only when its height is a whole number of them.
+    fn row_alignment(&mut self) -> Option<usize> {
+        let l = &self.levels[0];
+        let p = &l.array.pipeline;
+        let h = match &p.shard {
+            Some(shard) if p.codecs.is_empty() => shard.chunks[l.yd],
+            _ => l.array.chunks[l.yd],
+        };
+        let rows = l.array.shape[l.yd];
+        (h > 0 && (!l.south_up || rows.is_multiple_of(h))).then_some(h)
+    }
+
+    /// The directory of a local store, which an output inside it would replace; remote stores
+    /// have none.
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(self.levels[0].array.node.local_root().map(|p| p.to_string_lossy().into_owned()).into_iter().collect())
+    }
+
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
         self.read_with_cancel(level, window, bands, None)
     }
@@ -2660,7 +2689,9 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         rows,
         bands,
         x_min: gt[0],
-        y_min: if south_up { gt[3] } else { gt[3] + gt[5] * rows as f64 },
+        // A south-up grid keeps its origin at the top, and a raster without a geotransform spans
+        // (0, 0) to (cols, rows), as `common::make_raster` builds them.
+        y_min: if gt[5] > 0.0 { gt[3] } else { gt[3] + gt[5] * rows as f64 },
         cell_size_x: gt[1],
         cell_size_y: gt[5].abs(),
         nodata: array.fill.unwrap_or(-9999.0),
@@ -4601,6 +4632,75 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A store without georeferencing spans `(0, 0)` to `(width, height)`, as an ungeoreferenced
+    /// GeoTIFF does, and is copied to a GeoTIFF a strip of rows at a time, strips aligned to its
+    /// chunk rows, without a geotransform (GDAL 3.13.3's `gdal_translate` writes none); an output
+    /// inside the store counts as replacing it.
+    #[test]
+    fn an_ungeoreferenced_store_is_copied_by_strips_without_a_geotransform() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("plain.zarr");
+        std::fs::create_dir_all(&p).unwrap();
+        let (cols, rows) = (40usize, 70usize);
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [70, 40], "data_type": "uint16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "dimension_names": ["y", "x"]}"#,
+        )
+        .unwrap();
+        let value = |y: usize, x: usize| (y * cols + x) as u16;
+        for cy in 0..rows.div_ceil(16) {
+            std::fs::create_dir_all(p.join(format!("c/{cy}"))).unwrap();
+            for cx in 0..cols.div_ceil(16) {
+                let chunk: Vec<u8> = (0..16 * 16)
+                    .flat_map(|i| {
+                        let (y, x) = (cy * 16 + i / 16, cx * 16 + i % 16);
+                        (if y < rows && x < cols { value(y, x) } else { 0 }).to_le_bytes()
+                    })
+                    .collect();
+                std::fs::write(p.join(format!("c/{cy}/{cx}")), chunk).unwrap();
+            }
+        }
+        let name = p.to_str().unwrap();
+        let expected: Vec<u16> = (0..rows).flat_map(|y| (0..cols).map(move |x| value(y, x))).collect();
+
+        // Named as GDAL names stores, too.
+        assert!(crate::open_raster_by_window(&format!("ZARR:\"{name}\"")).is_some_and(|r| r.reads_by_window()));
+        let mut r = crate::open_raster_by_window(name).expect("a Zarr store is read by window");
+        assert!(r.reads_by_window() && !r.geotransform_present());
+        assert_eq!(r.row_alignment(), Some(16));
+        let h = r.header();
+        assert_eq!((h.raster.x_min, h.raster.y_min, h.raster.cell_size_x, h.raster.cell_size_y), (0.0, 0.0, 1.0, 1.0));
+
+        let out = dir.path().join("copy.tif");
+        let mut options = crate::RasterWriteOptions { compression: Some("DEFLATE".into()), tile_size: Some(16), ..Default::default() };
+        r.keep_unreferenced(&mut options, out.to_str().unwrap());
+        r.write(out.to_str().unwrap(), &options).unwrap();
+        let copy = crate::open_raster(out.to_str().unwrap()).unwrap();
+        assert_eq!(copy.geotransform_present, Some(false));
+        assert_eq!(copy.raster.data_u16().unwrap(), expected.as_slice());
+
+        // An output inside the store counts as replacing it.
+        assert!(crate::ops::strips::overwrites(&p.join("inside.tif").to_string_lossy(), &r.input_paths().unwrap()));
+
+        // Strips of a sharded store are aligned to the inner chunks it reads alone, not its shards.
+        let sharded = dir.path().join("sharded.zarr");
+        std::fs::create_dir_all(&sharded).unwrap();
+        std::fs::write(
+            sharded.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [16, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 8],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_location": "end"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(crate::open_raster_by_window(sharded.to_str().unwrap()).unwrap().row_alignment(), Some(2));
     }
 
     /// A read keeps the chunks it covers in part while its elements take at most a quarter of the

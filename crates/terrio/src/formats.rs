@@ -187,8 +187,8 @@ pub struct DriverInfo {
 impl RasterDriver {
     /// Whether this driver supports reading rasters by window, in place, rather than whole:
     /// GeoTIFF, JPEG 2000, PNG, JPEG, ERDAS Imagine (for local files and in-memory buffers; remote
-    /// `.img` sources are not read in place), VRT and the raw layouts (SRTM HGT, EHdr, ENVI, SAGA,
-    /// ERS, Idrisi and Surfer 6 binary grids).
+    /// `.img` sources are not read in place), VRT, Zarr (by chunk) and the raw layouts (SRTM HGT,
+    /// EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6 binary grids).
     ///
     /// This reports a driver capability, not a guarantee for every file: some variants (such as
     /// interlaced Adam7 PNGs, or 4-component, fractional-sampling, 12-bit, lossless or
@@ -204,6 +204,7 @@ impl RasterDriver {
                 | Self::JPEG
                 | Self::HFA
                 | Self::VRT
+                | Self::Zarr
                 | Self::SRTMHGT
                 | Self::EHdr
                 | Self::ENVI
