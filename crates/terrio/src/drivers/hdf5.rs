@@ -577,7 +577,10 @@ pub(crate) enum Opened {
 /// is held as long as the reader, for the file a remote one was downloaded to.
 pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
     let f = open_file(path)?;
-    match read_selected(&f, path, name, subdataset, true)? {
+    // A file with a user block is held whole in memory (its addresses are relative to the
+    // superblock, which the reader does not account for): read whole, and the copy dropped.
+    let by_window = signature_offset(path) == Some(0);
+    match read_selected(&f, path, name, subdataset, by_window)? {
         Read::Window(ds, plan) => {
             let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
             let inputs = vec![path.display().to_string()];
@@ -883,7 +886,7 @@ pub(crate) struct Hdf5Window {
 
 impl Hdf5Window {
     /// The samples of a window of some bands (numbered from 1), band after band.
-    fn read_window(&self, w: crate::Window, bands: &[usize]) -> Result<RasterData> {
+    fn read_window(&self, w: crate::Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
         use hdf5_reader::dataset::{SliceInfo, SliceInfoElem::Slice};
         let p = &self.plan;
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
@@ -891,9 +894,11 @@ impl Hdf5Window {
             ($t:ty) => {{
                 let mut out: Vec<$t> = Vec::new();
                 let n = fallible::len(&[w.width, w.height, bands.len()], "an HDF5 window")?;
-                fallible::reserve(&mut out, n, "an HDF5 window")?;
                 let mut i = 0;
                 while i < bands.len() {
+                    if let Some(c) = cancel {
+                        c.check()?;
+                    }
                     // Bands that follow one another are one slice, so that a chunk holding several
                     // of them is decoded once.
                     let mut j = i + 1;
@@ -915,9 +920,19 @@ impl Hdf5Window {
                         let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
                         out = if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() };
                     } else {
+                        // Room for the other slices, reserved once the first slice's buffer is
+                        // held (or here, for a first slice that is copied): a window of one slice
+                        // holds its values once besides what the reader decodes them from.
+                        if out.capacity() < n {
+                            let extra = n - out.len();
+                            fallible::reserve(&mut out, extra, "an HDF5 window")?;
+                        }
                         out.extend(a.iter().copied());
                     }
                     i = j;
+                }
+                if let Some(c) = cancel {
+                    c.check()?;
                 }
                 out
             }};
@@ -959,8 +974,21 @@ impl crate::cog::WindowSource for Hdf5Window {
     }
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_with_cancel(level, window, bands, None)
+    }
+
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
         if level != 0 {
             return Err(Error::InvalidArgument("HDF5 datasets have no overviews".into()));
+        }
+        if let Some(c) = cancel {
+            c.check()?;
         }
         let p = &self.plan;
         window.check(p.cols, p.rows)?;
@@ -976,7 +1004,7 @@ impl crate::cog::WindowSource for Hdf5Window {
             let used = raw.get(..n * p.t.element_size()).ok_or_else(|| err(&self.path, "dataset shorter than its shape"))?;
             return decode_parts(used, p.t, p.cols, p.rows, bands_of_dataset);
         }
-        self.read_window(window, &bands)
+        self.read_window(window, &bands, cancel)
     }
 }
 
@@ -1185,6 +1213,10 @@ mod tests {
             assert!(matches!(source.read(0, window, &bad), Err(Error::InvalidArgument(_))), "bands {bad:?}");
         }
         assert_eq!(source.read(0, window, &[3, 1]).unwrap().len(), 32);
+        // A cancelled read stops, and an uncancelled one reads.
+        let cancelled = crate::cancel::Cancellation::cancelled();
+        assert!(source.read_with_cancel(0, window, &[1], Some(&cancelled)).is_err());
+        assert!(source.read_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
         if let Some(usable) = crate::dataset::fallible::usable_memory() {
             let repeats = usable as usize / (cols * rows * 4) + 2;
             let many = vec![1; repeats];

@@ -251,6 +251,23 @@ fn largest_allocation_during(f: impl FnOnce()) -> usize {
 }
 
 static LARGEST: AtomicUsize = AtomicUsize::new(0);
+/// The bytes allocated and not yet freed, and the most there were since the last reset.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn grow(bytes: usize) {
+    let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    PEAK.fetch_max(live, Ordering::Relaxed);
+}
+
+/// The most bytes that were allocated at once while `f` runs, on any thread, above what was live
+/// when it started.
+fn peak_allocation_during(f: impl FnOnce()) -> usize {
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    f();
+    PEAK.load(Ordering::SeqCst) - before
+}
 
 struct Counting;
 
@@ -258,13 +275,17 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        grow(layout.size());
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         LARGEST.fetch_max(new_size, Ordering::Relaxed);
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        grow(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -314,6 +335,24 @@ fn a_window_reads_only_what_it_covers() {
         });
         assert!(largest < whole_bytes / 2, "{path}: a window of 800 samples asked for {largest} bytes at once");
         assert!(same(&values, &cut(&eager, window, &[1])), "{path}");
+        // One slice: no reservation of the window's size comes before the reader decodes it, so
+        // the peak is what the reader holds (a classic variable's values are read in place; a
+        // netCDF-4 one's raw bytes and decoded values coexist, a deflated one's chunk besides),
+        // which a reservation would have raised by the window's size.
+        let wide = Window { x: 0, y: 100, width: size, height: 64 };
+        let bytes = wide.width * wide.height * 4;
+        let mut lazy = LazyRaster::open(path).unwrap();
+        let peak = peak_allocation_during(|| {
+            lazy.read_window(wide, &WindowOptions::default()).unwrap();
+        });
+        let most = if path.ends_with("classic.nc") {
+            bytes + bytes / 4
+        } else if path.contains("deflate") {
+            2 * bytes + bytes / 2
+        } else {
+            3 * bytes + bytes / 4
+        };
+        assert!(peak <= most, "{path}: a window of {bytes} bytes held {peak} bytes at once");
         // Reading the whole variable allocates it: the measure sees what it is meant to.
         let largest = largest_allocation_during(|| {
             terrio::open_raster(path).unwrap();
@@ -503,4 +542,32 @@ fn a_remote_file_is_downloaded_once_when_it_fails_to_open() {
         assert!(sent.load(Ordering::SeqCst) <= size + size / 2, "{name}: {} bytes sent for a file of {size}", sent.load(Ordering::SeqCst));
     }
     terrio::block_cache::set_max_bytes(cache);
+}
+
+/// A character variable of a netCDF-4 file (an HDF5 fixed-length string, written by h5py) is refused
+/// when the file is opened, as the whole read refuses it, not at the first window.
+#[test]
+fn a_netcdf4_character_variable_is_refused_at_open() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/netcdf_char_in_hdf5.nc");
+    for name in [format!("NETCDF:\"{}\":c", file.display()), file.display().to_string()] {
+        let whole = terrio::open_raster(&name).err().map(|e| e.to_string());
+        assert!(whole.is_some(), "{name}");
+        assert_eq!(LazyRaster::open(&name).err().map(|e| e.to_string()), whole, "{name}");
+    }
+}
+
+/// An HDF5 file with a user block (512 bytes before the superblock, written by h5py) is read whole
+/// at open, its copy in memory dropped, as before; its values are the whole read's.
+#[test]
+fn a_file_with_a_user_block_is_read_whole() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf5_user_block.h5");
+    for name in ["d", "chunked"] {
+        let subdataset = format!("HDF5:\"{}\"://{name}", file.display());
+        let eager = terrio::open_raster(&subdataset).unwrap();
+        let mut lazy = LazyRaster::open(&subdataset).unwrap();
+        assert!(!lazy.is_lazy(), "{subdataset}");
+        assert!(same(&lazy.read().unwrap().raster.data.to_f64_vec(), &eager.raster.data.to_f64_vec()), "{subdataset}");
+        let expected: Vec<f64> = (0..2 * 6 * 8).map(|i| ((i * 13 + 1) % 100) as f64).collect();
+        assert!(same(&eager.raster.data.to_f64_vec(), &expected), "{subdataset}");
+    }
 }

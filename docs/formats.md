@@ -678,8 +678,9 @@ A window of a netCDF variable or HDF5 dataset named by a local file or by a `NET
 variable: the lazy openers (`terrio.rio.open`, `LazyRaster::open`) do so for a plain numeric
 variable in the standard layout (the last two dimensions as rows and columns). Complex, pixel-interleaved,
 half-float and geolocated variables, HDF-EOS fields with their own dimension order, HDF5 datasets that
-are not two- or three-dimensional (zero-, one- or more than three-dimensional) and netCDF variables of
-fewer than two dimensions are decoded whole, as `terrio::open_raster` decodes every variable. Under an
+are not two- or three-dimensional (zero-, one- or more than three-dimensional), HDF5 files with a user
+block, character variables of netCDF-4 files (refused at open) and netCDF variables of fewer than two
+dimensions are decoded whole, as `terrio::open_raster` decodes every variable. Under an
 eager budget (VRT and STAC sources) all of them are.
 
 HDF5 raster datasets are decoded whole by `terrio::open_raster`. Before decoding, the declared raw and expanded

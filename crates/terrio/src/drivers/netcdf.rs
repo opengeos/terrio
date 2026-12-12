@@ -471,7 +471,7 @@ pub(crate) fn read_bytes(bytes: &[u8], name: &str, variable: Option<&str>) -> Re
 
 fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>, variable: Option<&str>) -> Result<RasterDataset> {
     let (mut ds, plan) = parse(f, path, hdf5, variable)?;
-    set_pixels(&mut ds, plan.read(f, path, None)?)?;
+    set_pixels(&mut ds, plan.read(f, path, None, None)?)?;
     Ok(ds)
 }
 
@@ -513,7 +513,7 @@ pub(crate) fn open_lazy(path: &Path, variable: Option<&str>, keep: Box<dyn Send 
     // Geolocation arrays are kept by a raster read whole, which the windows of a source do not
     // carry.
     if !plan.by_window() || ds.geolocation.is_some() {
-        set_pixels(&mut ds, plan.read(&f, path, None)?)?;
+        set_pixels(&mut ds, plan.read(&f, path, None, None)?)?;
         return Ok(Opened::Whole(Box::new(ds)));
     }
     let window = NcWindow { file: f, path: path.to_path_buf(), plan, inputs: vec![path.display().to_string()], _keep: keep };
@@ -540,6 +540,9 @@ struct Plan {
     /// The sizes of the dimensions before the rows and columns (of a variable that has no
     /// trailing `bands`): their product is the number of bands.
     leading: Vec<usize>,
+    /// A character variable of a netCDF-4 file (an HDF5 string), which the HDF5 reader refuses as
+    /// bytes: it is left to the whole read, which refuses it at open.
+    hdf5_char: bool,
     /// Whether the file's rows are south-up, read bottom row first.
     south_up: bool,
     /// The values outside `[lo, hi]` become the third value.
@@ -857,6 +860,7 @@ fn parse(
         rows,
         bands,
         leading,
+        hdf5_char: matches!(var.dtype(), NcType::Char) && !matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5),
         south_up,
         valid,
     };
@@ -885,15 +889,21 @@ impl Plan {
     /// Whether windows are read from the variable's chunks or rows: not pixel-interleaved or
     /// complex variables, nor those of fewer than two dimensions.
     fn by_window(&self) -> bool {
-        !self.interleaved && self.complex.is_none() && self.dimensions >= 2
+        !self.interleaved && self.complex.is_none() && self.dimensions >= 2 && !self.hdf5_char
     }
 
     /// The samples of the variable (`None`) or of a window of some bands (numbered from 1), band
     /// after band, row 0 at the top.
-    fn read(&self, f: &NcFile, path: &Path, window: Option<(crate::Window, &[usize])>) -> Result<RasterData> {
+    fn read(
+        &self,
+        f: &NcFile,
+        path: &Path,
+        window: Option<(crate::Window, &[usize])>,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
         let (mut data, width, height) = match window {
             None => (self.read_whole(f, path)?, self.cols, self.rows),
-            Some((w, bands)) => (self.read_window(f, path, w, bands)?, w.width, w.height),
+            Some((w, bands)) => (self.read_window(f, path, w, bands, cancel)?, w.width, w.height),
         };
         if let Some((lo, hi, nodata)) = self.valid {
             mask_outside(&mut data, lo, hi, nodata);
@@ -952,10 +962,17 @@ impl Plan {
     /// A window of some bands (numbered from 1), band after band, in the file's row order
     /// within the window: each run of bands that follow one another in a variable of one leading
     /// dimension is one slice, so that a chunk holding several of them is decoded once.
-    fn read_window(&self, f: &NcFile, path: &Path, w: crate::Window, bands: &[usize]) -> Result<RasterData> {
+    fn read_window(
+        &self,
+        f: &NcFile,
+        path: &Path,
+        w: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
         macro_rules! slices {
             ($t:ty) => {
-                self.slices::<$t>(f, path, w, bands)?
+                self.slices::<$t>(f, path, w, bands, cancel)?
             };
         }
         // Signed types flagged `_Unsigned` keep their bits.
@@ -982,15 +999,24 @@ impl Plan {
         })
     }
 
-    fn slices<T: netcdf_reader::NcReadable + Copy>(&self, f: &NcFile, path: &Path, w: crate::Window, bands: &[usize]) -> Result<Vec<T>> {
+    fn slices<T: netcdf_reader::NcReadable + Copy>(
+        &self,
+        f: &NcFile,
+        path: &Path,
+        w: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<Vec<T>> {
         use netcdf_reader::{NcSliceInfo, NcSliceInfoElem::Slice};
         let first_row = if self.south_up { self.rows - w.y - w.height } else { w.y };
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
         let mut out = Vec::new();
         let n = crate::dataset::fallible::len(&[w.width, w.height, bands.len()], "a netCDF window")?;
-        crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;
         let mut i = 0;
         while i < bands.len() {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             let mut j = i + 1;
             if self.leading.len() == 1 {
                 while j < bands.len() && bands[j] == bands[j - 1] + 1 {
@@ -1016,9 +1042,19 @@ impl Plan {
                 let at = (first as usize - values.as_ptr() as usize) / size_of::<T>();
                 out = if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() };
             } else {
+                // Room for the other slices, reserved once the first slice's buffer is held (or
+                // here, for a first slice that is copied): a window of one slice holds its values
+                // once besides what the reader decodes them from.
+                if out.capacity() < n {
+                    let extra = n - out.len();
+                    crate::dataset::fallible::reserve(&mut out, extra, "a netCDF window")?;
+                }
                 out.extend(a.iter().copied());
             }
             i = j;
+        }
+        if let Some(c) = cancel {
+            c.check()?;
         }
         Ok(out)
     }
@@ -1048,8 +1084,21 @@ impl crate::cog::WindowSource for NcWindow {
     }
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_with_cancel(level, window, bands, None)
+    }
+
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
         if level != 0 {
             return Err(Error::InvalidArgument("netCDF variables have no overviews".into()));
+        }
+        if let Some(c) = cancel {
+            c.check()?;
         }
         let p = &self.plan;
         window.check(p.cols, p.rows)?;
@@ -1059,7 +1108,7 @@ impl crate::cog::WindowSource for NcWindow {
         }
         let whole = window == crate::Window::full(p.cols, p.rows) && bands.iter().copied().eq(1..=p.bands);
         let selection = if whole { None } else { Some((window, bands.as_slice())) };
-        p.read(&self.file, &self.path, selection)
+        p.read(&self.file, &self.path, selection, cancel)
     }
 }
 
@@ -1361,6 +1410,10 @@ mod tests {
             assert!(matches!(source.read(0, window, &bad), Err(Error::InvalidArgument(_))), "bands {bad:?}");
         }
         assert_eq!(source.read(0, window, &[3, 1]).unwrap().len(), 32);
+        // A cancelled read stops, and an uncancelled one reads.
+        let cancelled = crate::cancel::Cancellation::cancelled();
+        assert!(source.read_with_cancel(0, window, &[1], Some(&cancelled)).is_err());
+        assert!(source.read_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
         if let Some(usable) = crate::dataset::fallible::usable_memory() {
             let repeats = usable as usize / (cols * rows * 4) + 2;
             let many = vec![1; repeats];
