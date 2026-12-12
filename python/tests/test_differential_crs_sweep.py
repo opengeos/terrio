@@ -49,6 +49,24 @@ def _safe_proj4(srs: osr.SpatialReference) -> str:
         return ""
 
 
+def _norm_proj4_params(proj4: str) -> dict[str, str]:
+    """Parse PROJ4 tokens into a dict, ignoring no-op zero towgs84 and +no_defs/+type=crs."""
+    out: dict[str, str] = {}
+    for tok in proj4.split():
+        if tok in ("+no_defs", "+type=crs", "+towgs84=0,0,0,0,0,0,0", "+towgs84=0,0,0"):
+            continue
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+        else:
+            out[tok] = ""
+    return out
+
+
+def _proj_version() -> tuple[int, int]:
+    return (int(osr.GetPROJVersionMajor()), int(osr.GetPROJVersionMinor()))
+
+
 def test_registry_epsg_proj4_and_wkt_sweep():
     """Verify a broad stratified sweep of EPSG CRSs produces valid WKT and PROJ4 matching GDAL."""
     entries = terrio.list_crs(authority="EPSG")
@@ -82,6 +100,9 @@ def test_registry_epsg_proj4_and_wkt_sweep():
     sampled = [e for e in candidates if int(e["code"]) in must_check]
     sampled.extend(candidates[::15])
 
+    # Terrio embeds EPSG v13.102 (PROJ 9.9.0); older PROJ releases (e.g. 9.7 in GDAL 3.12) use
+    # earlier datum names (ETRS89 vs ETRS89-AUT_2002 / EUREF89, JGD2011 vs JGD2024).
+    proj_matches_epsg13 = _proj_version() >= (9, 8)
     empty_proj4_regressions: list[tuple[int, str]] = []
     wkt_mismatches: list[tuple[int, str]] = []
     seen: set[int] = set()
@@ -104,12 +125,12 @@ def test_registry_epsg_proj4_and_wkt_sweep():
             empty_proj4_regressions.append((code, ref_p4))
 
         got_wkt = tcrs.to_wkt()
-        # Skip WKT1 comparison for methods GDAL itself cannot represent in WKT1 (e.g. tmerczoned).
+        # Skip WKT1 comparison for methods GDAL cannot represent in WKT1/PROJ4 (e.g. tmerczoned).
         try:
             ref_wkt1 = ref.ExportToWkt(["FORMAT=WKT1_GDAL"])
         except RuntimeError:
             ref_wkt1 = ""
-        if not ref_wkt1:
+        if not ref_wkt1 or not ref_p4 or "+proj=tmerczoned" in ref_p4:
             continue
         parsed = osr.SpatialReference()
         try:
@@ -118,7 +139,14 @@ def test_registry_epsg_proj4_and_wkt_sweep():
             wkt_mismatches.append((code, f"unparseable WKT: {exc}"))
             continue
         if not _same_srs(ref, parsed):
-            wkt_mismatches.append((code, f"WKT not IsSame ({_safe_proj4(parsed)} vs {ref_p4})"))
+            parsed_p4 = _safe_proj4(parsed)
+            if (
+                not proj_matches_epsg13
+                and parsed_p4
+                and _norm_proj4_params(parsed_p4) == _norm_proj4_params(ref_p4)
+            ):
+                continue
+            wkt_mismatches.append((code, f"WKT not IsSame ({parsed_p4} vs {ref_p4})"))
 
     assert not empty_proj4_regressions, (
         f"Empty to_proj4() for EPSG codes: {empty_proj4_regressions[:10]}"
