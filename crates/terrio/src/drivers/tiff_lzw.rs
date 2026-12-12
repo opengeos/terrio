@@ -16,7 +16,8 @@ const JUMP_SHIFT: u32 = 64 - JUMP_BITS;
 const JUMP_MIN_LEN: usize = 8;
 
 /// An entry of the jump table, which is direct-mapped by a string's first eight bytes (its head):
-/// the longest code of at least eight bytes with that head.
+/// the longest code of at least eight bytes with that head since a code of another head last took
+/// the slot. A jump is correct with any code of the head; the longest only skips the most.
 #[derive(Clone, Copy, Default)]
 struct JumpEntry {
     head: u64,
