@@ -1622,8 +1622,9 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
     // as red, green and blue. Others, such as Gray or Blue first, are kept in YCbCr. A gray first
     // band given as Undefined (a source without colour interpretations, as a Zarr array) reads as
     // Gray: GDAL 3.13.3's `SetColorInterpretation` takes Undefined for the photometric's own. Not
-    // on four Byte bands, which GDAL writes as RGB samples whatever their interpretations: its
-    // Undefined ones are kept, as on three.
+    // on four Byte bands without PHOTOMETRIC, which GDAL writes as RGB samples whatever their
+    // interpretations: its Undefined ones are kept. Three are written as RGB here (their first
+    // band is Red, not Gray), so the rule does not reach them either.
     let gdal_rgb_default = opts.photometric.is_none() && samples == 4 && raster.data_type == DataType::U8;
     let ignored = |i: usize, c: &str| {
         implied.get(i).is_some_and(|m| m.eq_ignore_ascii_case(c))
@@ -2711,8 +2712,9 @@ fn implied_color_interp(photometric: u16, extra: &[u16], base: usize, i: usize) 
 /// samples give the band, as GDAL's `GTiffDataset::WriteMetadata` writes only the bands' other
 /// colour interpretations to GDAL_METADATA (GDAL 3.12.1 copies a gray or RGB file without it, and
 /// three gray Byte bands, written as RGB, with theirs), one the photometric given overrides, or a
-/// gray band 1 given as Undefined, which GDAL 3.13.3 writes as Gray (`Create` and `CreateCopy`;
-/// not on three or four Byte bands, written as RGB).
+/// gray band 1 given as Undefined, which GDAL 3.13.3 writes as Gray (`Create` and `CreateCopy`; not
+/// on four Byte bands without PHOTOMETRIC, which GDAL writes as RGB samples, and not on three,
+/// whose first band the written RGB photometric makes Red).
 fn geo_tags(
     r: &Raster,
     opts: &TiffOptions,

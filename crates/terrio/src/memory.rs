@@ -1640,6 +1640,18 @@ mod tests {
                 ds.band_metadata = vec![crate::BandMetadata { color_interp: Some(u.into()), ..Default::default() }; bands];
                 assert_eq!(read(&ds, driver), expected, "{driver:?} {bands} {dt:?}");
             }
+            // With PHOTOMETRIC=MINISBLACK given, three and four Byte bands read Gray first, as GDAL.
+            for bands in [3, 4] {
+                let mut ds = raster(bands, DataType::U8);
+                ds.band_metadata = vec![crate::BandMetadata { color_interp: Some(u.into()), ..Default::default() }; bands];
+                let options =
+                    RasterWriteOptions { creation_options: vec![("PHOTOMETRIC".into(), "MINISBLACK".into())], ..Default::default() };
+                let bytes = codec::write_raster(&ds, driver, &options, "raster").unwrap();
+                let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
+                let colors: Vec<_> = (1..=bands).map(|b| back.band_color_interp(b).to_string()).collect();
+                assert_eq!(colors[0], g, "{driver:?} {bands} Byte bands, PHOTOMETRIC=MINISBLACK");
+                assert!(colors[1..].iter().all(|c| c == u), "{driver:?} {bands} Byte bands, PHOTOMETRIC=MINISBLACK: {colors:?}");
+            }
             let mut ds = raster(2, DataType::U8);
             ds.band_metadata =
                 ["Gray", "Alpha"].map(|c| crate::BandMetadata { color_interp: Some(c.into()), ..Default::default() }).to_vec();
