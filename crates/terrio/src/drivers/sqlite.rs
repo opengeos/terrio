@@ -1187,6 +1187,12 @@ impl Db {
 /// The root of an index on `table` whose leading columns are `want`, as written (an automatic
 /// index of a `UNIQUE` constraint, or a `CREATE INDEX` on plain columns).
 pub(crate) fn find_index(schema: &[SchemaEntry], table: &str, table_sql: &str, want: &[usize]) -> Option<u32> {
+    find_index_exact(schema, table, table_sql, want, false)
+}
+
+/// [`find_index`], with `exact` asking for an index of the `want` columns alone, not one that goes
+/// on with others (a covering index holds whole rows, so a descent of it reads their overflow pages).
+pub(crate) fn find_index_exact(schema: &[SchemaEntry], table: &str, table_sql: &str, want: &[usize], exact: bool) -> Option<u32> {
     // An index ordered otherwise than the search compares (a column's own collation) is not used.
     if want.iter().any(|&c| column_has_collation(table_sql, c)) {
         return None;
@@ -1214,7 +1220,7 @@ pub(crate) fn find_index(schema: &[SchemaEntry], table: &str, table_sql: &str, w
         } else {
             index_columns(sql, table_sql)?
         };
-        columns.starts_with(want).then_some(*root)
+        (columns.starts_with(want) && (!exact || columns.len() == want.len())).then_some(*root)
     })
 }
 

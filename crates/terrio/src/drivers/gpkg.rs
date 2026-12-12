@@ -48,6 +48,10 @@ pub(crate) trait TileDb: Tables {
     fn index_prefix(&self, root: u32, prefix: &[Value], visit: &mut dyn FnMut(Vec<Value>) -> bool) -> Result<()>;
     /// The rowid and `columns` of each row of a table b-tree, in rowid order.
     fn scan_columns(&self, root: u32, columns: &[usize], f: &mut dyn FnMut(i64, Vec<Value>)) -> Result<()>;
+    /// Whether the pages are fetched as they are read (over the network).
+    fn paged(&self) -> bool {
+        false
+    }
 }
 
 impl TileDb for Db {
@@ -71,6 +75,9 @@ impl TileDb for crate::stream::sqlite::FileDb {
     }
     fn index_prefix(&self, root: u32, prefix: &[Value], visit: &mut dyn FnMut(Vec<Value>) -> bool) -> Result<()> {
         crate::stream::sqlite::FileDb::index_prefix(self, root, prefix, visit)
+    }
+    fn paged(&self) -> bool {
+        true
     }
     fn scan_columns(&self, _: u32, _: &[usize], _: &mut dyn FnMut(i64, Vec<Value>)) -> Result<()> {
         Err(Error::Unsupported("a tile table without an index of its keys, read by range requests".into()))
@@ -502,7 +509,8 @@ impl TileRows {
         };
         let key = [column("zoom_level")?, column("tile_column")?, column("tile_row")?];
         let data = column("tile_data")?;
-        let keys = match super::sqlite::find_index(&db.schema()?, table, &sql, &key) {
+        // Over the network, only an index of the keys alone: a covering one would be read with the tiles.
+        let keys = match super::sqlite::find_index_exact(&db.schema()?, table, &sql, &key, db.paged()) {
             Some(index) => TileKeys::Index(index),
             None => Self::scan(db, root, &sql, key)?,
         };
@@ -635,11 +643,11 @@ impl Pyramid {
             // In the order the tiles are stored in, so that a database at a URL fetches the pages
             // of many of them together.
             found.sort_unstable();
-            let mut rest = &found[..];
-            while !rest.is_empty() {
-                let ids: Vec<i64> = rest.iter().map(|t| t.0).collect();
-                let covered = db.prefetch_rows(self.tiles.root, &ids)?.clamp(1, rest.len());
-                for &(rowid, c, r) in &rest[..covered] {
+            let ids: Vec<i64> = found.iter().map(|t| t.0).collect();
+            let mut done = 0;
+            while done < found.len() {
+                let covered = db.prefetch_rows(self.tiles.root, &ids[done..])?.clamp(1, found.len() - done);
+                for &(rowid, c, r) in &found[done..done + covered] {
                     let Some(blob) = self.tiles.tile(db, rowid)? else { continue };
                     let (tile_w, tile_h, tile_bands, values) = decode_tile(&blob, |tile| {
                         // The tile's decoding buffers, its samples mapped to the raster's bands, and the window.
@@ -665,7 +673,7 @@ impl Pyramid {
                         }
                     }
                 }
-                rest = &rest[covered..];
+                done += covered;
             }
             found.clear();
             Ok(())
@@ -780,7 +788,11 @@ fn open_lazy_listing(path: &str, list: bool) -> Option<Result<Listed>> {
     };
     #[cfg(feature = "gdal")]
     let opened = crate::dataset::gdal_fallback(path, opened, |p| {
-        crate::gdal_backend::open_raster(p).map(|r| Some((crate::LazyRaster::from(r), Vec::new())))
+        let raster = crate::LazyRaster::from(crate::gdal_backend::open_raster(p)?);
+        // The raster tables listed from the file read whole, as `info` listed them before.
+        let tables =
+            if list { crate::vfs::resolve(&file).map(|local| subdatasets(local.as_str())).unwrap_or_default() } else { Vec::new() };
+        Ok(Some((raster, tables)))
     });
     opened.transpose()
 }
@@ -820,10 +832,9 @@ const WHOLE_DOWNLOAD: u64 = 256 * 1024;
 /// [`WHOLE_DOWNLOAD`] bytes, a gridded coverage, a tile table without an index of its keys.
 #[cfg(remote)]
 fn open_remote_table(file: &str, remote: &crate::http::Remote, table: Option<&str>, list: bool) -> Result<Option<Listed>> {
-    // What the open of a file read whole takes: from the cache it shares, a file that is not
-    // opened here goes on without a request more.
-    // A server that ignores ranges is refused for a file much larger than the first request: the
-    // whole download, which accepts it, goes on (and reports a failure of the network as before).
+    // The first 16 bytes and the file's length, from the request that the whole download shares.
+    // Any failure here (a server that ignores ranges, for one) leaves the file to the whole
+    // download, which reads it or reports the failure as before.
     let Ok((head, len)) = crate::http::read_prefix(remote, 16) else { return Ok(None) };
     // Named without its query, where a signed URL carries its credentials.
     let shown = crate::vsi::redact_diagnostic_location(file);
@@ -1467,6 +1478,58 @@ mod tests {
             );
         }
         builder.finish().unwrap()
+    }
+
+    /// A tile table whose only index goes on past the keys (a covering index that holds the tile
+    /// data) is read at a URL as a table without one: the descent of such an index reads the tiles'
+    /// pages with the keys. The same file on disk is read through it as before.
+    #[cfg(remote)]
+    #[test]
+    fn a_covering_index_is_not_descended_over_the_network() {
+        use super::super::vector::sqlite as writer;
+        let _serial = crate::http::cache_test_guard();
+        let bytes = noise_pyramids(&["rgb"]);
+        let db = Db::new(bytes).unwrap();
+        let convert = |v: Value| match v {
+            Value::Null => writer::Value::Null,
+            Value::Int(v) => writer::Value::Int(v),
+            Value::Real(v) => writer::Value::Real(v),
+            Value::Text(v) => writer::Value::Text(v),
+            Value::Blob(v) => writer::Value::Blob(v),
+        };
+        let tables: Vec<_> = db
+            .schema()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.0 == "table")
+            .map(|e| {
+                let tiles = e.1 == "rgb";
+                let sql = if tiles { e.4.replace(",UNIQUE (zoom_level, tile_column, tile_row)", "") } else { e.4.clone() };
+                assert!(!tiles || sql != e.4, "the tile table's constraint is dropped");
+                writer::Table {
+                    rows: db.stored_rows(e.3).unwrap().into_iter().map(|(id, row)| (id, row.into_iter().map(convert).collect())).collect(),
+                    autoindexes: if tiles { Vec::new() } else { super::super::sqlite::autoindex_columns(&e.4) },
+                    name: e.1,
+                    sql,
+                }
+            })
+            .collect();
+        let cover = writer::Index {
+            name: "rgb_cover".into(),
+            table: "rgb".into(),
+            sql: "CREATE UNIQUE INDEX rgb_cover ON rgb (zoom_level, tile_column, tile_row, tile_data)".into(),
+            columns: vec![1, 2, 3, 4],
+        };
+        let bytes = writer::write_database_with_indexes(&tables, &[cover], &[], 10400, 0x47504b47).unwrap();
+        assert!(bytes.len() as u64 > WHOLE_DOWNLOAD);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("cover.gpkg");
+        std::fs::write(&local, &bytes).unwrap();
+        let mut lazy = LazyRaster::open(local.to_str().unwrap()).unwrap();
+        let window = Window::new(100, 130, 150, 90);
+        assert_eq!(lazy.read_window(window, &WindowOptions::default()).unwrap().raster.bands, 3);
+        let (base, _) = crate::http::test_server(bytes);
+        assert!(open_lazy(&format!("{base}/cover.gpkg")).is_none(), "read whole, as before");
     }
 
     /// A remote GeoPackage names itself without its query (a signed URL carries credentials) in

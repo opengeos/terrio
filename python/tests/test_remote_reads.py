@@ -326,10 +326,7 @@ def test_a_remote_geopackage_tile_pyramid_is_read_by_window_and_overview(tmp_pat
             assert server.bytes_sent() * 2 < file_size, (window, server.bytes_sent(), file_size)
         remote_window = remote.read(window=Window(300, 200, 150, 90))
         remote_decimated = remote.read(out_shape=shape)
-    try:
-        from osgeo import gdal
-    except ImportError:
-        return
+    gdal = pytest.importorskip("osgeo.gdal")
     gdal.UseExceptions()
     reference = gdal.Open(f"/vsicurl/{url}")
     np.testing.assert_array_equal(remote_window, reference.ReadAsArray(300, 200, 150, 90))
