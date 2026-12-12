@@ -1021,6 +1021,109 @@ fn geopackage_streams_register_optional_heights_across_chunks() {
     check(&multi);
 }
 
+/// A layer whose spatiality is known (a geometry type or a CRS) streams to a GeoPackage without a
+/// profile, its declarations gathered as it is written: the same tables, declarations and
+/// features as with the profile given, which a second read of the input gave.
+#[test]
+fn geopackage_streams_without_a_profile_declare_as_with_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mixed = Layer::new("mixed").with_epsg(4326);
+    mixed.add_field(FieldDef::new("n", FieldType::Integer));
+    for k in 0..23u64 {
+        let geometry = match k % 3 {
+            0 => Some(Geometry::Point(wbvector::Coord { m: Some(3.), ..wbvector::Coord::xy(k as f64, 2.) })),
+            1 => Some(Geometry::LineString(vec![wbvector::Coord::xy(0., 0.), wbvector::Coord::xy(1., k as f64)])),
+            _ => None,
+        };
+        mixed.push(Feature { fid: k, geometry, attributes: vec![FieldValue::Integer(k as i64)] });
+    }
+    let mut no_geometry = Layer::new("declared");
+    no_geometry.geom_type = Some(wbvector::GeometryType::Polygon);
+    no_geometry.add_field(FieldDef::new("n", FieldType::Integer));
+    for k in 0..4 {
+        no_geometry.push(Feature { fid: k, geometry: None, attributes: vec![FieldValue::Integer(1 << 40)] });
+    }
+    let mut late_z = Layer::new("late_z").with_epsg(4326);
+    for k in 0..12u64 {
+        let z = (k >= 10).then_some(k as f64);
+        late_z.push(Feature {
+            fid: k,
+            geometry: Some(Geometry::Point(wbvector::Coord { z, ..wbvector::Coord::xy(k as f64, 1.) })),
+            attributes: vec![],
+        });
+    }
+    let mut no_geometries = Layer::new("no_geometries").with_epsg(3857);
+    no_geometries.push(Feature { fid: 1, geometry: None, attributes: vec![] });
+    for layer in [sample(53), polygons(41), mixed, no_geometry, late_z, no_geometries] {
+        assert!(!needs_profile(VectorDriver::GPKG, &layer), "{}", layer.name);
+        let write = |name: &str, profile: Option<&LayerProfile>| {
+            let path = dir.path().join(format!("{name}-{}.gpkg", layer.name)).to_string_lossy().into_owned();
+            let mut w = FeatureWriter::create(&path, &layer, profile, &Default::default()).unwrap();
+            for c in layer.features.chunks(5) {
+                let mut chunk = schema_of(&layer);
+                chunk.features = c.to_vec();
+                w.write(&chunk).unwrap();
+            }
+            w.finish().unwrap();
+            path
+        };
+        let (given, gathered) = (write("given", Some(&LayerProfile::of(&layer))), write("gathered", None));
+        assert_eq!(std::fs::metadata(&given).unwrap().len(), std::fs::metadata(&gathered).unwrap().len(), "{}", layer.name);
+        let [a, b] = [&given, &gathered].map(|p| crate::drivers::sqlite::Db::new(std::fs::read(p).unwrap()).unwrap());
+        assert_eq!(a.table_sql(&layer.name), b.table_sql(&layer.name), "{}", layer.name);
+        for name in ["gpkg_geometry_columns", "gpkg_ogr_contents", "gpkg_contents", "gpkg_spatial_ref_sys", "gpkg_extensions"] {
+            let (mut x, mut y) = (a.table(name).unwrap(), b.table(name).unwrap());
+            if let Some(c) = x.column("last_change") {
+                x.rows.iter_mut().chain(y.rows.iter_mut()).for_each(|r| r[c] = crate::drivers::sqlite::Value::Null);
+            }
+            assert_eq!(x.rows, y.rows, "{} {name}", layer.name);
+        }
+        let [x, y] = [&given, &gathered].map(|p| crate::open_vector(p, &Default::default()).unwrap().layers.remove(0));
+        same_content(&x, &y);
+    }
+}
+
+/// A GeoPackage that preserves its declared geometry type is profiled before it is created (as
+/// `convert` does), so that a feature of another type leaves an existing output as it was:
+/// refused by the streamed writer when it is created with the profile, and by the whole-layer
+/// writer it falls back to without one.
+#[test]
+fn geopackage_writes_preserving_declared_types_keep_an_existing_output_on_a_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kept.gpkg").to_string_lossy().into_owned();
+    std::fs::write(&path, b"existing").unwrap();
+    let mut layer = polygons(3);
+    layer.geom_type = Some(wbvector::GeometryType::Point);
+    let options = VectorWriteOptions { preserve_declared_geometry_type: true, ..Default::default() };
+    assert!(profile_first(VectorDriver::GPKG, &layer, &options));
+    let profile = LayerProfile::of(&layer);
+    assert!(FeatureWriter::create(&path, &layer, Some(&profile), &options).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    let written = FeatureWriter::create(&path, &layer, None, &options).and_then(|mut w| {
+        w.write(&layer)?;
+        w.finish()
+    });
+    assert!(written.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+}
+
+/// A field renamed in a GeoPackage written without a profile is reported once.
+#[test]
+fn geopackage_streams_without_a_profile_report_a_renamed_field_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("renamed.gpkg").to_string_lossy().into_owned();
+    let mut layer = Layer::new("renamed").with_epsg(4326);
+    layer.add_field(FieldDef::new("a", FieldType::Text));
+    layer.add_field(FieldDef::new("A", FieldType::Text));
+    layer.push(Feature { fid: 1, geometry: Some(Geometry::point(1., 2.)), attributes: vec![FieldValue::Null, FieldValue::Null] });
+    let _ = crate::warnings::take();
+    let mut w = FeatureWriter::create(&path, &layer, None, &Default::default()).unwrap();
+    w.write(&layer).unwrap();
+    w.finish().unwrap();
+    let warnings = crate::warnings::take();
+    assert_eq!(warnings.iter().filter(|w| w.contains("is written as 'A_1'")).count(), 1, "{warnings:?}");
+}
+
 #[test]
 fn geopackage_streams_register_z_found_after_the_first_coordinate() {
     let dir = tempfile::tempdir().unwrap();
