@@ -2491,6 +2491,9 @@ impl Level {
 /// its multiscales layout.
 struct ZarrSource {
     levels: Vec<Level>,
+    /// Whether its header lists the arrays of the group it was opened by (`SUBDATASET_*` items),
+    /// which the whole read ([`read_node`]) does not give.
+    lists_subdatasets: bool,
 }
 
 impl crate::cog::WindowSource for ZarrSource {
@@ -2498,14 +2501,16 @@ impl crate::cog::WindowSource for ZarrSource {
         self.levels[1..].iter().map(Level::size).collect()
     }
 
-    /// A window reads the chunks it covers alone.
+    /// A window reads the chunks it covers alone. A group of several arrays, opened by its name,
+    /// is left to the whole read (as it was), which lists none of them.
     fn reads_by_window(&self) -> bool {
-        true
+        !self.lists_subdatasets
     }
 
-    /// The whole read ([`read_node`]) gives the header's metadata items.
+    /// The whole read ([`read_node`]) gives the header's metadata items, but for a group's list
+    /// of its arrays.
     fn whole_read_keeps_metadata(&self) -> bool {
-        true
+        !self.lists_subdatasets
     }
 
     /// The height of the chunks read alone (a shard's inner chunks, when it is read by parts).
@@ -2711,8 +2716,11 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         })
         .collect();
     // A group opened: its arrays, as GDAL lists them (for its header: not to read its pixels).
+    let mut lists_subdatasets = false;
     if list_subdatasets && array.node != *node {
-        header.raster.metadata.extend(subdatasets(node));
+        let items = subdatasets(node);
+        lists_subdatasets = !items.is_empty();
+        header.raster.metadata.extend(items);
     }
 
     // The lower-resolution levels of the multiscales layout, largest first.
@@ -2735,7 +2743,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
     levels.insert(0, Level { array, xd, yd, bds, south_up });
-    Ok((header, ZarrSource { levels }))
+    Ok((header, ZarrSource { levels, lists_subdatasets }))
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
@@ -4708,6 +4716,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(crate::open_raster_by_window(sharded.to_str().unwrap()).unwrap().row_alignment(), Some(2));
+
+        // A group of two arrays named by the group is left to the whole read, as it was: a copy
+        // by strips would write the list of its arrays its whole read does not give. Each of its
+        // arrays is copied by strips.
+        let group = dir.path().join("group.zarr");
+        for array in ["a", "b"] {
+            std::fs::create_dir_all(group.join(array)).unwrap();
+            std::fs::copy(p.join("zarr.json"), group.join(array).join("zarr.json")).unwrap();
+        }
+        std::fs::write(group.join("zarr.json"), r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#).unwrap();
+        assert!(crate::open_raster_by_window(group.to_str().unwrap()).is_none());
+        let mut a = crate::open_raster_by_window(group.join("a").to_str().unwrap()).unwrap();
+        assert!(a.reads_by_window());
+        let out = dir.path().join("a.tif");
+        a.write(out.to_str().unwrap(), &Default::default()).unwrap();
+        let copy = crate::open_raster(out.to_str().unwrap()).unwrap();
+        assert!(!copy.raster.metadata.iter().any(|(k, _)| k.starts_with("SUBDATASET_")), "{:?}", copy.raster.metadata);
     }
 
     /// A read keeps the chunks it covers in part while its elements take at most a quarter of the

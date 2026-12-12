@@ -183,7 +183,14 @@ def main():
 
                     def shape(d):
                         band = d.GetRasterBand(1)
-                        return (d.RasterXSize, d.RasterYSize, d.RasterCount, band.DataType, band.GetNoDataValue(), d.GetProjection())
+                        return (
+                            d.RasterXSize,
+                            d.RasterYSize,
+                            d.RasterCount,
+                            band.DataType,
+                            band.GetNoDataValue(),
+                            d.GetProjection(),
+                        )
 
                     if shape(t) != shape(g):
                         differences.append("grid, type, nodata or CRS differs")

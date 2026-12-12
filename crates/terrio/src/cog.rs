@@ -830,8 +830,8 @@ pub fn open_raster_lazy(path: &str) -> Result<LazyRaster> {
 /// grids) are not; a Zarr store is known by any name the Zarr reader takes (`ZARR:"store"`, a
 /// directory by its layout, a remote `.zarr` location). A `GDAL:` path, or a file the lazy reader
 /// cannot open (one only GDAL's fallback reads), is left to the whole read, which reports any
-/// error; so is a VRT it cannot read by window (its sources resampled, or read whole themselves).
-/// A file its lazy reader reads whole at open (an interlaced PNG) is returned, read, and written
+/// error; so is a VRT it cannot read by window (its sources resampled, or read whole themselves),
+/// and a Zarr group of several arrays named by the group. A file its lazy reader reads whole at open (an interlaced PNG) is returned, read, and written
 /// whole.
 pub fn open_raster_by_window(path: &str) -> Option<LazyRaster> {
     use crate::formats::RasterDriver;
@@ -839,7 +839,7 @@ pub fn open_raster_by_window(path: &str) -> Option<LazyRaster> {
     if !driver.is_some_and(RasterDriver::reads_by_window) || path.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("GDAL:")) {
         return None;
     }
-    LazyRaster::open(path).ok().filter(|r| driver != Some(RasterDriver::VRT) || r.reads_by_window())
+    LazyRaster::open(path).ok().filter(|r| !matches!(driver, Some(RasterDriver::VRT | RasterDriver::Zarr)) || r.reads_by_window())
 }
 
 /// The driver [`open_raster_by_window`] takes `path` for: its extension's (a file in a remote
