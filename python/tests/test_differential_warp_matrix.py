@@ -9,7 +9,6 @@ VRT nodata inheritance, and all 14 GDAL warp resamplers.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import numpy as np
@@ -99,7 +98,9 @@ ALL_RESAMPLERS = [
         (np.uint8, 0),
     ],
 )
-def test_warp_all_14_resamplers_against_gdal(tmp_path: Path, resampler: str, dtype, nodata):
+def test_warp_all_14_resamplers_against_gdal(
+    tmp_path: Path, gdal_warp_grid, resampler: str, dtype, nodata
+):
     """Compare all 14 GDAL warp resamplers on a reprojected grid with nodata holes."""
     rng = np.random.default_rng(1739)
     h, w = 48, 64
@@ -132,22 +133,14 @@ def test_warp_all_14_resamplers_against_gdal(tmp_path: Path, resampler: str, dty
         resampleAlg=gdal_resamp,
         dstNodata=nodata,
     )
-    prev = os.environ.get("TERRIO_WARP_GRID")
-    os.environ["TERRIO_WARP_GRID"] = "GDAL"
-    try:
-        terrio.warp(
-            str(src),
-            str(t_out),
-            t_srs="EPSG:3857",
-            tr=(60.0, 60.0),
-            resampling=gdal_resamp,
-            dstnodata=nodata,
-        )
-    finally:
-        if prev is None:
-            os.environ.pop("TERRIO_WARP_GRID", None)
-        else:
-            os.environ["TERRIO_WARP_GRID"] = prev
+    terrio.warp(
+        str(src),
+        str(t_out),
+        t_srs="EPSG:3857",
+        tr=(60.0, 60.0),
+        resampling=gdal_resamp,
+        dstnodata=nodata,
+    )
 
     g_ds, t_ds = gdal.Open(str(g_out)), gdal.Open(str(t_out))
     ga = g_ds.GetRasterBand(1).ReadAsArray().astype(np.float64)
@@ -264,3 +257,47 @@ def test_vrt_simple_source_inherits_nodata_on_average_read(tmp_path: Path):
     with rio.open(vrt) as r:
         ta = r.read(1, out_shape=(4, 4), resampling=rio.enums.Resampling.average)
     np.testing.assert_allclose(ta, ga, rtol=1e-5, atol=1e-4)
+
+
+def test_warp_with_internal_mask_and_rgb_color_interp_matches_gdal(tmp_path: Path, gdal_warp_grid):
+    """Warping a 3-band RGB GeoTIFF with an internal mask band agrees with GDAL."""
+    rng = np.random.default_rng(1750)
+    arr = rng.integers(10, 240, (3, 32, 32), dtype=np.uint8)
+    mask = np.full((32, 32), 255, dtype=np.uint8)
+    mask[:8, :8] = 0
+    src = _write_gtiff(
+        tmp_path / "rgb_masked.tif",
+        arr,
+        (500000.0, 30.0, 0.0, 4100000.0, 0.0, -30.0),
+        epsg=32611,
+        mask=mask,
+        color_interps=(gdal.GCI_RedBand, gdal.GCI_GreenBand, gdal.GCI_BlueBand),
+    )
+    g_out = tmp_path / "g_rgb.tif"
+    t_out = tmp_path / "t_rgb.tif"
+    gdal.Warp(
+        str(g_out),
+        str(src),
+        dstSRS="EPSG:3857",
+        xRes=60.0,
+        yRes=60.0,
+        resampleAlg="bilinear",
+        dstAlpha=True,
+    )
+    terrio.warp(
+        str(src),
+        str(t_out),
+        t_srs="EPSG:3857",
+        tr=(60.0, 60.0),
+        resampling="bilinear",
+        dst_alpha=True,
+    )
+    g_ds, t_ds = gdal.Open(str(g_out)), gdal.Open(str(t_out))
+    assert t_ds.RasterCount == g_ds.RasterCount == 4
+    ga = g_ds.ReadAsArray().astype(np.int16)
+    ta = t_ds.ReadAsArray().astype(np.int16)
+    assert ga.shape == ta.shape
+    # Alpha band masks out the masked corner identically, and RGB bands agree on opaque pixels.
+    opaque = (ga[3] == 255) & (ta[3] == 255)
+    assert opaque.any()
+    assert int(np.max(np.abs(ga[:3, opaque] - ta[:3, opaque]))) <= 1

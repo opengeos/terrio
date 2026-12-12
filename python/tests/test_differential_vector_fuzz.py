@@ -13,6 +13,7 @@ suite runs cleanly in environments without Hypothesis.
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import random
 from pathlib import Path
@@ -135,15 +136,36 @@ def _features_by_key(layer: ogr.Layer) -> dict[int, tuple[dict, ogr.Geometry | N
     return out
 
 
-def _open_ogr_or_skip(path: Path):
+@functools.lru_cache(maxsize=1)
+def _has_working_parquet_driver() -> bool:
+    drv = ogr.GetDriverByName("Parquet")
+    if drv is None:
+        return False
+    probe = "/vsimem/_terrio_parquet_probe.parquet"
     try:
-        ds = ogr.Open(str(path))
-    except RuntimeError as exc:
-        if path.suffix == ".parquet":
-            pytest.skip(f"GDAL Parquet driver unavailable in this environment: {exc}")
-        raise
-    if ds is None and path.suffix == ".parquet":
+        ds = drv.CreateDataSource(probe)
+        if ds is None:
+            return False
+        ds.CreateLayer("probe", None, ogr.wkbPoint)
+        ds = None
+        rd = ogr.Open(probe)
+        ok = rd is not None
+        rd = None
+        return ok
+    except RuntimeError:
+        return False
+    finally:
+        try:
+            gdal.Unlink(probe)
+        except RuntimeError:
+            pass
+
+
+def _open_ogr_or_skip(path: Path):
+    if path.suffix == ".parquet" and not _has_working_parquet_driver():
         pytest.skip("GDAL Parquet driver unavailable in this environment")
+    ds = ogr.Open(str(path))
+    assert ds is not None, f"GDAL failed to open {path}"
     return ds
 
 
