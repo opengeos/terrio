@@ -95,8 +95,9 @@ Usage:
 Needs a release build of the command-line tool (``cargo build --release``), GDAL's command-line
 tools and Python bindings (``osgeo``) with NumPy; the point cloud suite needs the terrio Python
 package, laspy (with lazrs) and PDAL; the Arrow suite pyarrow, GeoPandas and Shapely; the CRS
-suite needs cargo. The XLSX workbook suite needs openpyxl and
-``cargo build --release -p terrio --example xlsx_workbook``. Missing Python dependencies
+suite needs cargo. The XLSX workbook, shapefile and FlatGeobuf suites need
+``cargo build --release -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output``
+(with openpyxl for XLSX). Missing Python dependencies
 are reported as skipped; a missing workbook example is an error. Exits non-zero when a suite
 cannot run, and with ``--strict`` when any case differs.
 """
@@ -107,6 +108,7 @@ import argparse
 import concurrent.futures
 import dataclasses
 import datetime
+import functools
 import importlib.util
 import json
 import math
@@ -198,6 +200,20 @@ class Suite:
     seconds: float = 0.0
 
 
+@functools.cache
+def default_gdal_compat():
+    """Return ``"3.13"`` when installed ``osgeo.gdal`` is 3.13+ and unset in env."""
+    try:
+        from osgeo import gdal
+
+        parts = [int(p) for p in re.findall(r"\d+", gdal.__version__)[:2]]
+        if len(parts) == 2 and tuple(parts) >= (3, 13):
+            return "3.13"
+    except Exception:  # noqa: BLE001 - optional reference binding
+        return None
+    return None
+
+
 def run(cmd, env=None, timeout=7200):
     """Runs a command and returns its exit code and output.
 
@@ -210,6 +226,10 @@ def run(cmd, env=None, timeout=7200):
         A ``(returncode, stdout, stderr)`` tuple.
     """
     full_env = dict(os.environ)
+    if not full_env.get("TERRIO_GDAL_COMPAT", "").strip():
+        compat = default_gdal_compat()
+        if compat is not None:
+            full_env["TERRIO_GDAL_COMPAT"] = compat
     full_env.update(env or {})
     p = subprocess.run(cmd, check=False, capture_output=True, text=True, env=full_env, timeout=timeout, cwd=ROOT)
     return p.returncode, p.stdout, p.stderr
@@ -3734,7 +3754,8 @@ def suite_gpkg_paging(ctx):
         suite.cases.append(Case("GeoPackage page", row["name"], status, row.get("detail", "missing comparison detail")))
     if code:
         errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
-        suite.error = tail(err) or "; ".join(errors) or "GeoPackage paging comparisons failed"
+        if code != 1 or err.strip() or errors or not any(c.status == DIFFERS for c in suite.cases):
+            suite.error = tail(err) or "; ".join(errors) or f"GeoPackage paging comparisons failed (exit {code})"
     return suite
 
 
@@ -4879,8 +4900,8 @@ def suite_coverage_simplify(ctx):
     except (ValueError, KeyError, TypeError) as error:
         suite.error = f"{error}: {tail(err or out)}"
         return suite
-    if code:
-        suite.error = tail(err or "coverage simplification comparison process failed")
+    if code and (code != 1 or err.strip() or not any(c.status == DIFFERS for c in suite.cases)):
+        suite.error = tail(err or f"coverage simplification comparison process failed (exit {code})")
     return suite
 
 
@@ -5519,6 +5540,188 @@ def markdown(suites, ctx, vers):
     return "\n".join(lines) + "\n"
 
 
+def load_baseline(path):
+    """Load and validate a conformance baseline JSON file.
+
+    Args:
+        path: Path to the baseline JSON document.
+
+    Returns:
+        A normalized dict with ``allowed_skips`` (suite -> reason) and
+        ``allowed_diffs`` (suite -> {case_name: reason}).
+    """
+    raw = json.loads(Path(path).read_text())
+    if not isinstance(raw, dict):
+        raise ValueError("conformance baseline must be a JSON object")
+    if raw.get("schema_version") != 1:
+        raise ValueError(f"unsupported baseline schema_version: {raw.get('schema_version')!r}")
+    allowed_skips = raw.get("allowed_skips", {})
+    allowed_diffs = raw.get("allowed_diffs", {})
+    if not isinstance(allowed_skips, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in allowed_skips.items()):
+        raise ValueError("baseline allowed_skips must map suite names to reason strings")
+    if not isinstance(allowed_diffs, dict):
+        raise ValueError("baseline allowed_diffs must map suite names to case-name dicts")
+    normalized_diffs = {}
+    for suite_key, cases in allowed_diffs.items():
+        if not isinstance(suite_key, str) or not isinstance(cases, dict):
+            raise ValueError(f"baseline allowed_diffs[{suite_key!r}] must be an object")
+        if not all(isinstance(name, str) and isinstance(reason, str) for name, reason in cases.items()):
+            raise ValueError(f"baseline allowed_diffs[{suite_key!r}] entries must map case names to reason strings")
+        normalized_diffs[suite_key] = dict(cases)
+    return {
+        "schema_version": 1,
+        "description": str(raw.get("description", "")),
+        "allowed_skips": dict(allowed_skips),
+        "allowed_diffs": normalized_diffs,
+    }
+
+
+def baseline_case_key(case):
+    """Return the stable baseline key for a case, scoping by group when present."""
+    return f"{case.group}::{case.name}" if case.group else case.name
+
+
+def evaluate_baseline(suites, baseline):
+    """Compare executed suites against a ratcheted baseline.
+
+    Only suites present in ``suites`` are checked, so ``--only`` subsets reuse
+    the repository-wide baseline without flagging unexecuted suites.
+
+    Args:
+        suites: Executed ``Suite`` objects.
+        baseline: Normalized dict from :func:`load_baseline`.
+
+    Returns:
+        A dict with ``errors``, ``unexpected_skips``, ``unexpected_diffs``,
+        ``resolved_skips`` and ``resolved_diffs``.
+    """
+    allowed_skips = baseline["allowed_skips"]
+    allowed_diffs = baseline["allowed_diffs"]
+    errors = []
+    unexpected_skips = []
+    unexpected_diffs = []
+    resolved_skips = []
+    resolved_diffs = []
+
+    for s in suites:
+        if s.error:
+            errors.append((s.key, s.error))
+            continue
+        if s.skipped:
+            if s.key not in allowed_skips:
+                unexpected_skips.append((s.key, s.skipped))
+            continue
+        if s.key in allowed_skips:
+            resolved_skips.append(s.key)
+
+        suite_allowed = allowed_diffs.get(s.key, {})
+        actual_diffs = {}
+        duplicate_diff_keys = []
+        for c in s.cases:
+            if c.status == DIFFERS:
+                key = baseline_case_key(c)
+                if key in actual_diffs:
+                    duplicate_diff_keys.append(key)
+                    continue
+                actual_diffs[key] = c.detail
+                if key not in suite_allowed:
+                    unexpected_diffs.append((s.key, c.group, c.name, c.detail))
+        if duplicate_diff_keys:
+            errors.append((s.key, f"duplicate differing case key(s): {', '.join(sorted(set(duplicate_diff_keys)))}"))
+        for key in sorted(suite_allowed):
+            if key not in actual_diffs:
+                resolved_diffs.append((s.key, key))
+
+    return {
+        "errors": errors,
+        "unexpected_skips": unexpected_skips,
+        "unexpected_diffs": unexpected_diffs,
+        "resolved_skips": resolved_skips,
+        "resolved_diffs": resolved_diffs,
+    }
+
+
+def write_baseline(suites, path, existing=None):
+    """Write a baseline JSON file from executed suites.
+
+    Preserves existing reasons for matching entries and keeps unexecuted suites
+    from ``existing`` so partial ``--only`` updates remain safe.
+    """
+    allowed_skips = dict(existing["allowed_skips"]) if existing else {}
+    allowed_diffs = {k: dict(v) for k, v in existing["allowed_diffs"].items()} if existing else {}
+    added_diffs = []
+    for s in suites:
+        if s.error:
+            continue
+        if s.skipped:
+            allowed_skips.setdefault(s.key, s.skipped)
+            continue
+        allowed_skips.pop(s.key, None)
+        prior = allowed_diffs.get(s.key, {})
+        diffs = {}
+        for c in s.cases:
+            if c.status == DIFFERS:
+                key = baseline_case_key(c)
+                if key in diffs:
+                    raise ValueError(f"suite {s.key!r} has duplicate differing case key {key!r}")
+                if key not in prior:
+                    added_diffs.append((s.key, key))
+                diffs[key] = prior.get(key, c.detail[:200] or "known difference")
+        if diffs:
+            allowed_diffs[s.key] = dict(sorted(diffs.items()))
+        else:
+            allowed_diffs.pop(s.key, None)
+    if added_diffs:
+        print(
+            f"Note: --write-baseline recorded {len(added_diffs)} new differing case(s); review each reason before committing:",
+            file=sys.stderr,
+        )
+        for suite_key, case_key in sorted(added_diffs):
+            print(f"  + {suite_key} / {case_key}", file=sys.stderr)
+    payload = {
+        "schema_version": 1,
+        "description": (
+            "Explicitly documented known conformance differences and CI skips. "
+            "Any new differs case, errored suite, or unlisted skipped suite fails CI."
+        ),
+        "allowed_skips": dict(sorted(allowed_skips.items())),
+        "allowed_diffs": dict(sorted(allowed_diffs.items())),
+    }
+    Path(path).write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def baseline_markdown(check):
+    """Render baseline check results as a Markdown section."""
+    lines = ["", "## Baseline check", ""]
+    if not (check["errors"] or check["unexpected_skips"] or check["unexpected_diffs"]):
+        lines.append("Baseline check passed: zero suite errors, zero unexpected skips, zero new differences.")
+    else:
+        lines.append(
+            f"Baseline check failed: {len(check['errors'])} suite error(s), "
+            f"{len(check['unexpected_skips'])} unexpected skip(s), "
+            f"{len(check['unexpected_diffs'])} new difference(s)."
+        )
+    if check["errors"]:
+        lines += ["", "Suite errors:", ""]
+        for suite_key, error in check["errors"]:
+            lines.append(f"- `{suite_key}`: {md_escape(error)}")
+    if check["unexpected_skips"]:
+        lines += ["", "Unexpected skipped suites:", ""]
+        for suite_key, reason in check["unexpected_skips"]:
+            lines.append(f"- `{suite_key}`: {md_escape(reason)}")
+    if check["unexpected_diffs"]:
+        lines += ["", "New differences not in baseline:", "", "| Suite | Group | Case | Details |", "|---|---|---|---|"]
+        for suite_key, group, name, detail in check["unexpected_diffs"]:
+            lines.append(f"| `{suite_key}` | {md_escape(group)} | {md_escape(name)} | {md_escape(detail)[:300]} |")
+    if check["resolved_skips"] or check["resolved_diffs"]:
+        lines += ["", "Improvements (baseline entries now passing that can be removed):", ""]
+        for suite_key in check["resolved_skips"]:
+            lines.append(f"- Skip resolved: `{suite_key}`")
+        for suite_key, name in check["resolved_diffs"]:
+            lines.append(f"- Difference resolved: `{suite_key}` / `{name}`")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     """Runs the suites and writes the report.
 
@@ -5538,6 +5741,8 @@ def main():
     ap.add_argument("--remote", action="store_true", help="also compare windowed reads of public COGs over HTTP")
     ap.add_argument("--max-details", type=int, default=60, help="non-identical cases listed per suite (default 60)")
     ap.add_argument("--strict", action="store_true", help="exit non-zero when any case differs")
+    ap.add_argument("--baseline", help="JSON baseline of allowed skips/diffs; fail on any new difference, skip or error")
+    ap.add_argument("--write-baseline", help="write/update a baseline JSON file from this run's results")
     ap.add_argument("--hecras-data", help="the HEC-RAS corpus directory (default: hecras/ in the test data)")
     a = ap.parse_args()
 
@@ -5551,6 +5756,7 @@ def main():
         ap.error(f"unknown suite(s) {', '.join(unknown)} (suites: {', '.join(SUITES)})")
     if not os.path.isdir(a.data):
         ap.error(f"{a.data} is not a directory")
+    baseline = load_baseline(a.baseline) if a.baseline else None
     # The HEC-RAS suite runs the library's tests through Cargo, not the CLI.
     hecras_only = names == ["hecras"]
     if not hecras_only and not os.path.exists(a.terrio):
@@ -5587,7 +5793,16 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
         suites = list(pool.map(go, names))
 
+    if a.write_baseline:
+        existing = load_baseline(a.write_baseline) if Path(a.write_baseline).is_file() else baseline
+        write_baseline(suites, a.write_baseline, existing=existing)
+        if a.baseline and Path(a.write_baseline).resolve() == Path(a.baseline).resolve():
+            baseline = load_baseline(a.baseline)
+
+    baseline_check = evaluate_baseline(suites, baseline) if baseline is not None else None
     report = markdown(suites, ctx, versions(ctx))
+    if baseline_check is not None:
+        report += baseline_markdown(baseline_check)
     if a.output:
         Path(a.output).write_text(report)
     else:
@@ -5607,6 +5822,12 @@ def main():
         Path(a.json).write_text(json.dumps(data, indent=1))
     if any(s.error for s in suites):
         return 2
+    if baseline_check is not None:
+        if baseline_check["errors"] or baseline_check["unexpected_skips"] or baseline_check["unexpected_diffs"]:
+            print(baseline_markdown(baseline_check), file=sys.stderr)
+            return 1
+        if baseline_check["resolved_skips"] or baseline_check["resolved_diffs"]:
+            print(baseline_markdown(baseline_check), file=sys.stderr)
     if a.strict and any(c.status == DIFFERS for s in suites for c in s.cases):
         return 1
     return 0

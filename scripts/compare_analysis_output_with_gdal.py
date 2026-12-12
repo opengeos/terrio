@@ -14,7 +14,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 from compare_processing_with_gdal import compare_sample
-from compare_raster_analysis_with_gdal import compare_zonal, run, traditional
+from compare_raster_analysis_with_gdal import ZONAL_STATS, compare_zonal, run, traditional
 from osgeo import ogr, osr
 from shapely import from_wkb, hausdorff_distance
 
@@ -30,7 +30,7 @@ def check_output(terrio, command, source, baseline, rasters, work):
         for i, raster in enumerate(rasters):
             args.extend(["--raster", raster, "--prefix", f"r{i}"])
         if command == "zonal-stats":
-            args.extend(["--stats", "count,min,max,mean,sum,stddev,median"])
+            args.extend(["--stats", ",".join(ZONAL_STATS)])
         if target:
             args.extend(["--t-srs", target])
         run(terrio, command, source, output, *args)
