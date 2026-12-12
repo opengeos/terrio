@@ -527,11 +527,13 @@ def format_row(r):
         return f"{r['name']:<42} ERROR {r['error']}"
     if not r["same_size"]:
         return f"{r['name']:<42} size differs (GDAL {r['size']})"
+    extra = r.get("extra_diffs") or []
     return (
         f"{r['name']:<42} {r['size']:>14} type={'ok' if r['same_type'] else 'DIFF'} crs={'ok' if r['same_crs'] else 'DIFF'} "
         f"gt={r['gt_diff_px']:.1e}px valid_mismatch={r['valid_mismatch']} exact={100 * r['exact']:.3f}% ({r['differing']} differ) "
         f"tol={100 * r['within_tol']:.2f}% max={r['max_diff']:.3g}"
         + ("" if r.get("same_metadata", True) else " metadata=DIFF")
+        + (f" extra={'; '.join(extra)}" if extra else "")
     )
 
 

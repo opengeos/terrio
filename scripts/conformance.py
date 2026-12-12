@@ -612,6 +612,9 @@ def classify_raster(r):
     same = [k for k in ("same_type", "same_crs", "same_nodata", "same_metadata") if r.get(k) is False]
     if same:
         return DIFFERS, ", ".join(k.replace("same_", "") + " differs" for k in same)
+    extra_diffs = r.get("extra_diffs") or []
+    if extra_diffs:
+        return DIFFERS, "; ".join(extra_diffs)
     if r.get("same_georeferencing") is False and not r.get("accepted_georeferencing_difference"):
         return DIFFERS, "georeferencing differs"
     georeferencing_detail = r.get("accepted_georeferencing_difference") if r.get("same_georeferencing") is False else ""

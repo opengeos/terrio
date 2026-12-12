@@ -225,7 +225,7 @@ def compare_pixels(path, gdal_path):
                 diffs.append(f"band {i} pixels differ ({int((~same).sum())} of {a.size}, up to {np.nanmax(err)})")
             if is_tiff:
                 # Verify per-band color tables survive round-trip reads.
-                if gdal_oracle._extract_color_table(gb) != gdal_oracle._extract_color_table(tb):
+                if gdal_oracle.extract_color_table(gb) != gdal_oracle.extract_color_table(tb):
                     diffs.append(f"band {i} color table differs")
         return diffs
 
@@ -443,7 +443,7 @@ def normalize_text(v):
 
 
 def same_geometry(a, b):
-    """Whether two geometries match: closed rings, matching area, length and bounds within tolerance.
+    """Whether two geometries match: matching area, length and bounds within tolerance.
 
     Args:
         a: The source GDAL geometry, or None.
@@ -454,8 +454,6 @@ def same_geometry(a, b):
     """
     if a is None or b is None or a.IsEmpty() or b.IsEmpty():
         return (a is None or a.IsEmpty()) == (b is None or b.IsEmpty())
-    if gdal_oracle._rings_closed(b):
-        return False
     if not all(close(x, y, 1e-7) for x, y in zip(a.GetEnvelope(), b.GetEnvelope())):
         return False
     return close(a.GetArea(), b.GetArea(), 1e-6) and close(a.Length(), b.Length(), 1e-6)
@@ -505,16 +503,25 @@ def compare_roundtrip(src, out, limit=200, missing_fields=None):
         sb = layer_features(lb, 10**9 if lb.GetFeatureCount() < 100000 else limit)
         common = [f for f in fa if f in fb]
         bad = 0
+        unclosed = 0
         for j, (attrs, geom) in enumerate(sa):
             cands = [sb[j]] if j < len(sb) else []
             cands += [c for c in sb if all(same_value(attrs[f], c[0].get(f)) for f in common)]
-            ok = any(all(same_value(attrs[f], c[0].get(f)) for f in common) and same_geometry(geom, c[1]) for c in cands)
-            if not ok:
+            match = next((c for c in cands if all(same_value(attrs[f], c[0].get(f)) for f in common) and same_geometry(geom, c[1])), None)
+            if match is None:
                 bad += 1
                 if bad == 1:
                     diffs.append(f"{name}: feature {j} differs ({ {f: attrs[f] for f in common[:3]} })")
+            else:
+                ring_issues = gdal_oracle.rings_closed(match[1])
+                if ring_issues:
+                    unclosed += 1
+                    if unclosed == 1:
+                        diffs.append(f"{name}: feature {j} unclosed polygon ring ({', '.join(ring_issues)})")
         if bad > 1:
             diffs.append(f"{name}: {bad} of {len(sa)} sampled features differ")
+        if unclosed > 1:
+            diffs.append(f"{name}: {unclosed} of {len(sa)} sampled features have unclosed polygon rings")
     if a.GetLayerCount() != b.GetLayerCount():
         diffs.append(f"layer count {b.GetLayerCount()} vs {a.GetLayerCount()}")
     return diffs

@@ -29,8 +29,12 @@ fn num(v: f64) -> String {
     format!("{v}")
 }
 
-/// The CRS as GDAL-style OGC WKT1. For a CRS without an EPSG code, the stored WKT is returned
-/// unchanged (it usually came from GDAL); `None` when nothing is known.
+/// The CRS as GDAL-style WKT for raster writers (ENVI, SAGA, ERS, Zarr, netCDF).
+///
+/// For EPSG-identified CRSs, emits GDAL-style OGC WKT1 from terrio's EPSG table. For non-EPSG
+/// CRSs with a stored WKT (WKT1 or WKT2), returns that WKT verbatim via [`SpatialRef::to_file_wkt`]
+/// so custom datum, ellipsoid, and projection names are preserved rather than replaced by a
+/// synthetic `"Custom"` datum. Returns `None` when nothing is known.
 pub(crate) fn gdal_wkt(crs: &SpatialRef) -> Option<String> {
     // EPSG codes: the WKT GDAL writes, from terrio's EPSG table.
     if let Some(w) = crs.epsg.and_then(crate::crs::epsg_wkt) {
@@ -269,5 +273,24 @@ mod tests {
         assert!(out.contains("Unknown based on GRS 1980 ellipsoid"), "{out}");
         assert!(out.contains("GRS 1980"), "{out}");
         assert!(!out.contains(r#"DATUM["Custom""#), "{out}");
+    }
+
+    #[test]
+    fn custom_wkt2_passes_through_without_custom_datum_substitution() {
+        let wkt2 = concat!(
+            r#"PROJCRS["Custom LAEA GRS80","#,
+            r#"BASEGEOGCRS["unknown",DATUM["Unknown based on GRS 1980 ellipsoid","#,
+            r#"ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]]],"#,
+            r#"CONVERSION["unnamed",METHOD["Lambert Azimuthal Equal Area",ID["EPSG",9820]],"#,
+            r#"PARAMETER["Latitude of natural origin",45,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"PARAMETER["Longitude of natural origin",-100,ANGLEUNIT["degree",0.0174532925199433]]],"#,
+            r#"CS[Cartesian,2],AXIS["easting",east,ORDER[1],LENGTHUNIT["metre",1]],"#,
+            r#"AXIS["northing",north,ORDER[2],LENGTHUNIT["metre",1]]]"#,
+        );
+        let crs = SpatialRef::from_wkt(wkt2);
+        let out = gdal_wkt(&crs).unwrap();
+        assert_eq!(out, wkt2);
+        assert!(out.starts_with("PROJCRS["), "{out}");
+        assert!(out.contains("GRS 1980"), "{out}");
     }
 }

@@ -111,6 +111,8 @@ def compare_srs(
             if exp_name and _norm_crs_label(exp_name) not in ("unknown", "unnamed"):
                 if _norm_crs_label(act_name) in ("", "unknown", "unnamed"):
                     diffs.append(f"CRS {attr.lower()} name dropped ({act_name!r} vs {exp_name!r})")
+                elif _norm_crs_label(act_name) != _norm_crs_label(exp_name):
+                    diffs.append(f"CRS {attr.lower()} name differs ({act_name!r} vs {exp_name!r})")
     if check_proj4:
         exp_p4 = (expected.ExportToProj4() or "").strip()
         act_p4 = (actual.ExportToProj4() or "").strip()
@@ -119,7 +121,7 @@ def compare_srs(
     return diffs
 
 
-def _extract_color_table(band: gdal.Band) -> list[tuple[int, int, int, int]] | None:
+def extract_color_table(band: gdal.Band) -> list[tuple[int, int, int, int]] | None:
     ct = band.GetColorTable()
     if ct is None:
         return None
@@ -234,7 +236,7 @@ def compare_raster_datasets(
             diffs.append(f"band {i} nodata {na} vs {ne}")
 
         if check_color_table:
-            cte, cta = _extract_color_table(be), _extract_color_table(ba)
+            cte, cta = extract_color_table(be), extract_color_table(ba)
             if cte != cta:
                 diffs.append(
                     f"band {i} color table differs ({0 if cta is None else len(cta)} entries vs {0 if cte is None else len(cte)})"
@@ -312,13 +314,19 @@ def compare_raster_datasets(
 
 
 def _geometry_coords(geom: ogr.Geometry | None) -> Any:
-    """Recursively extract exact coordinate tuples (including Z and M) from an OGR geometry."""
-    if geom is None or geom.IsEmpty():
+    """Recursively extract exact coordinate tuples (including Z and M) from an OGR geometry.
+
+    Returns ``None`` only for a missing geometry. Empty geometries preserve their
+    flattened geometry type and Z/M dimension flags with an empty sequence.
+    """
+    if geom is None:
         return None
     gtype = geom.GetGeometryType()
     has_z = bool(ogr.GT_HasZ(gtype))
     has_m = bool(ogr.GT_HasM(gtype))
     flat = ogr.GT_Flatten(gtype)
+    if geom.IsEmpty():
+        return (flat, has_z, has_m, [])
     sub_count = geom.GetGeometryCount()
     if sub_count > 0:
         return (flat, has_z, has_m, [_geometry_coords(geom.GetGeometryRef(i)) for i in range(sub_count)])
@@ -350,7 +358,7 @@ def _coords_equal(a: Any, b: Any, tol: float) -> bool:
     return a == b
 
 
-def _rings_closed(geom: ogr.Geometry | None) -> list[str]:
+def rings_closed(geom: ogr.Geometry | None) -> list[str]:
     """Check that every polygon ring has >= 4 points and identical start/end XYZ coordinates."""
     if geom is None or geom.IsEmpty():
         return []
@@ -370,7 +378,7 @@ def _rings_closed(geom: ogr.Geometry | None) -> list[str]:
                 issues.append(f"ring {r} is unclosed ({p0} != {pn})")
     elif geom.GetGeometryCount() > 0:
         for i in range(geom.GetGeometryCount()):
-            issues.extend(_rings_closed(geom.GetGeometryRef(i)))
+            issues.extend(rings_closed(geom.GetGeometryRef(i)))
     return issues
 
 
@@ -381,7 +389,11 @@ def _attr_equal(a: Any, b: Any, *, tol: float = 1e-9) -> bool:
         na = json.dumps(a, separators=(",", ":")) if isinstance(a, list) else str(a).replace(" ", "")
         nb = json.dumps(b, separators=(",", ":")) if isinstance(b, list) else str(b).replace(" ", "")
         return na == nb
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         return _close_scalar(a, b, rel_tol=tol, abs_tol=tol)
     return a == b
 
@@ -465,7 +477,7 @@ def compare_vector_layers(
                 break
         eg, ag = ef.GetGeometryRef(), af.GetGeometryRef()
         if check_ring_closure:
-            ring_issues = _rings_closed(ag)
+            ring_issues = rings_closed(ag)
             if ring_issues:
                 diffs.append(f"feature {checked - 1} {ring_issues[0]}")
                 break

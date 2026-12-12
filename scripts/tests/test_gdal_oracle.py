@@ -114,7 +114,7 @@ class RasterOracleTests(unittest.TestCase):
 
         named = osr.SpatialReference()
         named.ImportFromWkt(
-            'PROJCS["custom",GEOGCS["GRS80",DATUM["North_American_Datum_1983",'
+            'PROJCS["custom",GEOGCS["GRS80",DATUM["unknown",'
             'SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],'
             'UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Azimuthal_Equal_Area"],'
             'PARAMETER["latitude_of_center",45],PARAMETER["longitude_of_center",-100],'
@@ -122,14 +122,48 @@ class RasterOracleTests(unittest.TestCase):
         )
         unnamed = osr.SpatialReference()
         unnamed.ImportFromWkt(
-            'PROJCS["custom",GEOGCS["unknown",DATUM["unnamed",'
+            'PROJCS["custom",GEOGCS["unknown",DATUM["unknown",'
             'SPHEROID["unnamed",6378137,298.257222101]],PRIMEM["Greenwich",0],'
             'UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Azimuthal_Equal_Area"],'
             'PARAMETER["latitude_of_center",45],PARAMETER["longitude_of_center",-100],'
             'PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]'
         )
         diffs = gdal_oracle.compare_srs(named, unnamed, check_datum_ellipsoid_names=True)
-        self.assertTrue(diffs, "expected unnamed datum/spheroid to be flagged")
+        self.assertTrue(any("name dropped" in d for d in diffs), diffs)
+
+        renamed = osr.SpatialReference()
+        renamed.ImportFromWkt(
+            'PROJCS["custom",GEOGCS["GRS80",DATUM["unknown",'
+            'SPHEROID["Custom_Ellipsoid",6378137,298.257222101]],PRIMEM["Greenwich",0],'
+            'UNIT["degree",0.0174532925199433]],PROJECTION["Lambert_Azimuthal_Equal_Area"],'
+            'PARAMETER["latitude_of_center",45],PARAMETER["longitude_of_center",-100],'
+            'PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]'
+        )
+        diffs_renamed = gdal_oracle.compare_srs(named, renamed, check_datum_ellipsoid_names=True)
+        self.assertTrue(any("name differs" in d for d in diffs_renamed), diffs_renamed)
+
+    def test_ops_classifier_and_row_report_extra_diffs(self):
+        import compare_ops_with_gdal
+        import conformance
+
+        row = {
+            "name": "palette case",
+            "size": "4x4x1",
+            "same_size": True,
+            "same_type": True,
+            "same_crs": True,
+            "gt_diff_px": 0.0,
+            "valid_mismatch": 0,
+            "exact": 1.0,
+            "differing": 0,
+            "within_tol": 1.0,
+            "max_diff": 0.0,
+            "extra_diffs": ["band 1 color table differs"],
+        }
+        status, detail = conformance.classify_raster(row)
+        self.assertEqual(status, conformance.DIFFERS)
+        self.assertIn("color table differs", detail)
+        self.assertIn("extra=band 1 color table differs", compare_ops_with_gdal.format_row(row))
 
 
 @unittest.skipUnless(HAS_GDAL, "GDAL Python bindings and NumPy are unavailable")
@@ -187,6 +221,25 @@ class VectorOracleTests(unittest.TestCase):
         _ds1, l1 = self._make_layer([wkt], subtype=ogr.OFSTJSON, fids=[42])
         _ds2, l2 = self._make_layer([wkt], subtype=ogr.OFSTJSON, fids=[42])
         self.assertEqual(gdal_oracle.compare_vector_layers(l1, l2), [])
+
+    def test_empty_geometry_type_and_dimensions_are_distinguished(self):
+        import gdal_oracle
+
+        _ds1, l1 = self._make_layer(["POINT EMPTY"])
+        _ds2, l2 = self._make_layer(["LINESTRING EMPTY"])
+        diffs = gdal_oracle.compare_vector_layers(l1, l2)
+        self.assertTrue(any("geometry/dimensions differ" in d for d in diffs), diffs)
+
+        _ds3, l3 = self._make_layer(["POINT Z EMPTY"])
+        diffs_z = gdal_oracle.compare_vector_layers(l1, l3)
+        self.assertTrue(any("geometry/dimensions differ" in d for d in diffs_z), diffs_z)
+
+    def test_large_integers_compare_exactly(self):
+        import gdal_oracle
+
+        self.assertFalse(gdal_oracle._attr_equal(1_000_000_000, 1_000_000_001))
+        self.assertTrue(gdal_oracle._attr_equal(1_000_000_000, 1_000_000_000))
+        self.assertFalse(gdal_oracle._attr_equal(True, 1))
 
 
 if __name__ == "__main__":
