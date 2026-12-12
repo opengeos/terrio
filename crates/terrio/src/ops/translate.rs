@@ -593,6 +593,7 @@ fn translate_pixels(
         } else {
             bands.iter().map(|&b| ds.band_metadata.get((b - 1) / 2).cloned().unwrap_or_default()).collect()
         };
+        p.metadata_domains = crate::dataset::selected_nbits(&ds.metadata_domains, &bands);
         p
     };
     let retain_color_tables = retains_color_tables(r.data_type, out_type, o.scale.is_some(), o.exponent.is_some(), nearest, ds.complex);
@@ -600,7 +601,6 @@ fn translate_pixels(
         profile.clear_color_tables();
     }
     if out_type == r.data_type && o.scale.is_none() && o.exponent.is_none() {
-        profile.metadata_domains = crate::dataset::selected_nbits(&ds.metadata_domains, &bands);
         // Aggregations such as SUM can leave the source's packed domain.
         // Inherit a width only when every output sample in that band still fits.
         profile.metadata_domains.retain(|(band, _, items)| {

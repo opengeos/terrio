@@ -156,8 +156,8 @@ mod tests {
 
         type DriverCase<'a> = (&'a str, RasterDriver, bool, &'a [(&'a str, &'a str)]);
         let cases: &[DriverCase<'_>] = &[
-            ("valid.png", RasterDriver::PNG, false, &[("ZLEVEL", "6"), ("WORLDFILE", "YES"), ("GEOREFERENCED", "NO")]),
-            ("valid.jpg", RasterDriver::JPEG, false, &[("QUALITY", "85"), ("WORLDFILE", "YES"), ("GEOREFERENCED", "NO")]),
+            ("valid.png", RasterDriver::PNG, false, &[("ZLEVEL", "6"), ("GEOREFERENCED", "NO")]),
+            ("valid.jpg", RasterDriver::JPEG, false, &[("QUALITY", "85"), ("GEOREFERENCED", "NO")]),
             ("valid.webp", RasterDriver::WEBP, true, &[("QUALITY", "80"), ("LOSSLESS", "NO"), ("EXACT", "NO")]),
             ("valid.envi", RasterDriver::ENVI, false, &[("GEOREFERENCED", "NO")]),
             ("valid.asc", RasterDriver::AAIGrid, false, &[("GEOREFERENCED", "NO")]),
@@ -166,7 +166,7 @@ mod tests {
                 "valid.zarr",
                 RasterDriver::Zarr,
                 false,
-                &[("FORMAT", "ZARR_V3"), ("COMPRESS", "NONE"), ("BLOCKSIZE", "2"), ("GEOREFERENCING_CONVENTION", "GDAL")],
+                &[("FORMAT", "ZARR_V3"), ("COMPRESS", "NONE"), ("GEOREFERENCING_CONVENTION", "GDAL")],
             ),
             #[cfg(feature = "netcdf-hdf5")]
             ("valid.nc", RasterDriver::NetCDF, false, &[("FORMAT", "NC4"), ("COMPRESS", "DEFLATE"), ("ZLEVEL", "4")]),

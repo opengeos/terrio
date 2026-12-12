@@ -166,31 +166,23 @@ impl Geolocation {
     }
 }
 
-/// Unified metadata carrier for a [`RasterDataset`]'s non-pixel properties.
+/// Unified metadata carrier for a [`RasterDataset`]'s band/domain/GCP/palette properties.
 ///
-/// Centralizes nodata, per-band metadata, color tables, metadata domains,
-/// georeferencing sidecars (affine, GCPs, geolocation), and complex-band layout
-/// so operations derive output metadata explicitly rather than rebuilding fields
-/// piecemeal.
+/// Centralizes per-band nodata, band metadata, color tables, metadata domains, GCPs,
+/// and complex-band layout so operations derive and apply output metadata explicitly
+/// rather than rebuilding fields piecemeal. Every field stored here is written back by
+/// [`RasterProfile::apply_to`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RasterProfile {
-    /// Whether the dataset declares a shared nodata value.
-    pub(crate) has_nodata: bool,
     /// Per-band nodata values in band order (empty when shared nodata applies).
     pub(crate) band_nodata: Vec<Option<f64>>,
     /// Per-band descriptive metadata (description, metadata items, color interpretation, color table).
     pub(crate) band_metadata: Vec<BandMetadata>,
     /// Ground control points in the raster CRS.
     pub(crate) gcps: Vec<Gcp>,
-    /// Explicit affine geotransform when rotated or south-up.
-    pub(crate) affine: Option<[f64; 6]>,
-    /// Whether the source explicitly declared a geotransform.
-    pub(crate) geotransform_present: Option<bool>,
     /// Whether the raster stores complex bands as real/imaginary pairs.
     pub(crate) complex: bool,
-    /// Geolocation arrays for swath datasets.
-    pub(crate) geolocation: Option<Geolocation>,
-    /// Non-default metadata domains (such as `IMAGE_STRUCTURE`).
+    /// Non-default metadata domains (such as per-band `IMAGE_STRUCTURE/NBITS`).
     pub(crate) metadata_domains: Vec<MetadataDomain>,
     /// Band 1 RGBA color table entries from index 0.
     pub(crate) color_table: Vec<[u8; 4]>,
@@ -199,10 +191,11 @@ pub(crate) struct RasterProfile {
 impl RasterProfile {
     /// Derives metadata for a 1-based band subset `bands` (such as `translate -b`).
     ///
-    /// Renumbers per-band nodata, band metadata, color tables, and `IMAGE_STRUCTURE/NBITS`,
-    /// preserving the invariant that band 1's color table lives in [`Self::color_table`] and
-    /// bands 2+ live in [`BandMetadata::color_table`], and clears `complex` because band
-    /// selection can split real/imaginary pairs.
+    /// Renumbers per-band nodata, band metadata, color tables, and per-band
+    /// `IMAGE_STRUCTURE/NBITS` (dropping unrelated source domains), preserving the invariant
+    /// that band 1's color table lives in [`Self::color_table`] and bands 2+ live in
+    /// [`BandMetadata::color_table`], and clears `complex` because band selection can split
+    /// real/imaginary pairs.
     pub(crate) fn derive_for_band_subset(&self, bands: &[usize]) -> Self {
         let band_nodata = if self.band_nodata.is_empty() {
             Vec::new()
@@ -238,20 +231,8 @@ impl RasterProfile {
                 md.color_table.clear();
             }
         }
-        let mut metadata_domains: Vec<MetadataDomain> = self.metadata_domains.iter().filter(|(b, _, _)| b.is_none()).cloned().collect();
-        metadata_domains.extend(selected_nbits(&self.metadata_domains, bands));
-        Self {
-            has_nodata: self.has_nodata,
-            band_nodata,
-            band_metadata,
-            gcps: self.gcps.clone(),
-            affine: self.affine,
-            geotransform_present: self.geotransform_present,
-            complex: false,
-            geolocation: self.geolocation.clone(),
-            metadata_domains,
-            color_table,
-        }
+        let metadata_domains = selected_nbits(&self.metadata_domains, bands);
+        Self { band_nodata, band_metadata, gcps: self.gcps.clone(), complex: false, metadata_domains, color_table }
     }
 
     /// Strips stale `STATISTICS_*` items from per-band metadata.
@@ -288,17 +269,13 @@ fn strip_band_statistics(bands: &mut [BandMetadata]) {
 }
 
 impl RasterDataset {
-    /// Extracts this dataset's non-pixel metadata into a unified [`RasterProfile`].
+    /// Extracts this dataset's band/domain/GCP/palette metadata into a [`RasterProfile`].
     pub(crate) fn profile(&self) -> RasterProfile {
         RasterProfile {
-            has_nodata: self.has_nodata,
             band_nodata: self.band_nodata.clone(),
             band_metadata: self.band_metadata.clone(),
             gcps: self.gcps.clone(),
-            affine: self.affine,
-            geotransform_present: self.geotransform_present,
             complex: self.complex,
-            geolocation: self.geolocation.clone(),
             metadata_domains: self.metadata_domains.clone(),
             color_table: self.color_table.clone(),
         }

@@ -483,18 +483,16 @@ pub(crate) fn write(
         }
         RasterDriver::PNG => {
             let zlevel = co.get("ZLEVEL");
-            co.allow(&["WORLDFILE"]);
             co.warn_unknown(driver.name());
             png::write(r, nodata, p, zlevel, georeferenced, &options.band_metadata, png_color_table)
         }
         RasterDriver::JPEG => {
             let quality = co.get("QUALITY");
-            co.allow(&["WORLDFILE"]);
             co.warn_unknown(driver.name());
             jpeg::write(r, p, quality, georeferenced, &options.band_metadata)
         }
         RasterDriver::WEBP => {
-            co.allow(&["QUALITY", "LOSSLESS", "EXACT", "WORLDFILE"]);
+            co.allow(&["QUALITY", "LOSSLESS", "EXACT"]);
             co.warn_unknown(driver.name());
             webp::write(r, nodata, p, &options.creation_options, &options.band_metadata)
         }
@@ -529,7 +527,7 @@ pub(crate) fn write(
         }
         #[cfg(feature = "jp2")]
         RasterDriver::JP2 => {
-            co.allow(&["QUALITY", "REVERSIBLE", "WRITE_METADATA", "NBITS", "BLOCKXSIZE", "BLOCKYSIZE"]);
+            co.allow(&["QUALITY", "REVERSIBLE", "WRITE_METADATA"]);
             co.warn_unknown(driver.name());
             jp2::write(
                 r,
@@ -550,7 +548,6 @@ pub(crate) fn write(
                 "ZLIB_LEVEL",
                 "GZIP_LEVEL",
                 "ZSTD_LEVEL",
-                "BLOCKSIZE",
                 "GEOREFERENCING_CONVENTION",
                 "OVERVIEW_LEVELS",
                 "OVERVIEW_RESAMPLING",
