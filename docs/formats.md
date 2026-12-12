@@ -170,8 +170,9 @@ A GeoTIFF read whole (`terrio::open_raster`, a lazy raster's `read`) or by windo
 with a resource error (Python's `ResourceLimitError`) before its buffer is allocated when the
 buffer is more than the memory the process can use (`terrio::usable_memory`: the physical memory,
 or less under the memory limit of the process's cgroup or its address-space or resident-set
-limit); the message gives both sizes. This usable-memory estimate currently reads Linux
-`/proc` files. On macOS, Windows and other systems without those files, there is no
+limit on Linux; under the process and job memory limits of its innermost job object, and its
+virtual address space, on Windows; under its address-space limit on macOS); the message gives both
+sizes. On other systems, and in WebAssembly, the usable memory is unknown and there is no
 physical-memory refusal; allocation arithmetic, address-space checks and explicitly
 configured limits still apply. A window that fits is read. The GeoTIFF and COG writers that
 `translate`, `convert` and other operations stream their output to keep a row of their blocks of
@@ -675,10 +676,9 @@ CRS, and NISAR's coordinates its geotransform, as GDAL 3.13 reads them.
 HDF5 raster datasets are decoded whole. Before decoding, the declared raw and expanded
 pixel buffers are each checked against the address space and the process's usable-memory
 limit, when known. Their combined peak (raw, reordered, complex-component and decoded
-pixel buffers) is also checked before decoding. Hosts without memory discovery use a
-512 MiB combined pixel-buffer budget, including WASM, macOS and Windows (memory discovery
-currently reads Linux `/proc` files). This intentionally refuses larger desktop HDF5
-reads too, even with the GDAL backend enabled. This budget excludes metadata,
+pixel buffers) is also checked before decoding. Hosts without memory discovery (WASM, and
+systems other than Linux, Windows and macOS) use a 512 MiB combined pixel-buffer budget,
+even with the GDAL backend enabled. This budget excludes metadata,
 input bytes and decoder scratch allocations; it is not a process-wide memory guarantee.
 For ordinary standard-layout pixels, raw and decoded buffers coexist, so a 512 MiB combined
 budget permits about 256 MiB of raw pixels. Reordering and complex components can add buffers.
@@ -1171,7 +1171,8 @@ MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection
 when kinds mix); without the model, layers have no declared geometry type
 (features in one layer may mix types) and no CRS. `ARC`
 segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
-errors. Model validation is not done.
+errors. Model validation is not done. To keep the references as GeoPackage
+relations, use [`terrio interlis-import`](cli.md#interlis-import).
 
 `terrio convert` and `open_layers` read a local file as a stream: one pass spools
 the objects of each class to a temporary file, from which each layer is read in

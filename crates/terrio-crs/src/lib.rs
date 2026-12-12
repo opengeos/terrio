@@ -76,6 +76,7 @@ mod catalog;
 mod datum;
 mod def;
 mod epsg;
+mod equality;
 mod fits;
 use fits::{Datums, declared_fits, esri_fits, esri_same_datum, same_content, same_ellipsoid};
 pub(crate) use fits::{declared_fits_but_meridian, identify_by_shared_name};
@@ -352,7 +353,8 @@ pub fn epsg_reference_code(s: &str) -> Option<u32> {
 /// Whether an upper-cased definition names WGS 84's longitude/latitude CRS (EPSG:4326) by an
 /// alias: `WGS84`, `OGC:CRS84`, `CRS84`, or their URN and URL forms.
 fn is_wgs84_alias(upper: &str) -> bool {
-    matches!(upper, "WGS84" | "WGS 84" | "OGC:CRS84" | "CRS84" | "URN:OGC:DEF:CRS:OGC:1.3:CRS84") || upper.ends_with("/OGC/1.3/CRS84")
+    matches!(upper, "WGS84" | "WGS 84" | "OGC:CRS84" | "CRS84" | "URN:OGC:DEF:CRS:OGC:1.3:CRS84" | "URN:OGC:DEF:CRS:OGC::CRS84")
+        || upper.ends_with("/OGC/1.3/CRS84")
 }
 
 /// Canonical authority forms are independent of the optional projection engine.
@@ -1269,7 +1271,7 @@ impl SpatialRef {
     }
 
     /// Whether `Def::new` reads the CRS from the EPSG or ESRI table.
-    fn registry_entry(&self) -> bool {
+    pub(crate) fn registry_entry(&self) -> bool {
         match self.epsg {
             Some(code) => epsg::get(code).is_some() || epsg::compound(code).is_some(),
             None => self.esri.is_some_and(|c| !ESRI_UNLIKE_PROJ.contains(&c) && epsg::esri(c).is_some()),
@@ -1346,6 +1348,25 @@ impl SpatialRef {
                 self.to_wkt().is_some() && self.to_wkt() == other.to_wkt()
             }
         }
+    }
+
+    /// Whether this CRS is semantically equivalent to `other`, matching GDAL 3.12.1
+    /// (`OSRIsSameEx` with `IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=NO` when `ignore_axis_order` is
+    /// `false`, or `=YES` when `true`).
+    ///
+    /// Compares ellipsoid, datum, prime meridian, units, conversion parameters (within PROJ's
+    /// `1e-10` relative tolerance), explicit datum shifts, and axis order.
+    pub fn is_same(&self, other: &SpatialRef, ignore_axis_order: bool) -> bool {
+        equality::is_same(None, self, None, other, ignore_axis_order)
+    }
+
+    /// Whether two literal CRS definition strings describe semantically equivalent CRSs, matching
+    /// GDAL 3.12.1 (`OSRIsSameEx`). Preserves axis-order distinctions of aliases such as
+    /// `OGC:CRS84` (east-north) versus `EPSG:4326` (north-east).
+    pub fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool> {
+        let sa = Self::parse_literal(a)?;
+        let sb = Self::parse_literal(b)?;
+        Ok(equality::is_same(Some(a), &sa, Some(b), &sb, ignore_axis_order))
     }
 
     /// Converts to the projection engine's CRS.
@@ -1976,7 +1997,7 @@ pub(crate) fn is_registry_extension(wkt: &str, code: u32) -> bool {
 
 /// The node of a WKT whose axes are its horizontal axes, as PROJ 9.9.0 reads them: a compound
 /// CRS's horizontal CRS, and a bound CRS's source CRS (#1012 item 60); else its root.
-fn horizontal_root(wkt: &str) -> Option<wkt1::Node> {
+pub(crate) fn horizontal_root(wkt: &str) -> Option<wkt1::Node> {
     let horizontal = def::split_compound(wkt).map(|(horizontal, _)| horizontal);
     let root = crate::parsed::tree(horizontal.as_deref().unwrap_or(wkt))?;
     let source = root.key.eq_ignore_ascii_case("BOUNDCRS").then(|| root.child("SOURCECRS")).flatten().and_then(|s| {

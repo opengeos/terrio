@@ -530,6 +530,27 @@ def test_proximity_and_sieve():
     assert terrio.sieve(r, threshold=1).read(1)[2, 2] == 1
 
 
+def test_proximity_geo_non_square_pixels():
+    """GEO proximity on non-square pixels returns exact Euclidean distances and honors maxdist."""
+    dx, dy = 10.0, 20.0
+    data = np.zeros((1, 5, 5), dtype=np.uint8)
+    data[0, 2, 2] = 1
+    r = terrio.Raster.from_array(data, (0.0, dx, 0.0, 100.0, 0.0, -dy), crs="EPSG:32633")
+
+    got = terrio.proximity(r, values=[1], distunits="GEO").read(1)
+    rows, cols = np.mgrid[0:5, 0:5]
+    want = np.hypot((rows - 2) * dy, (cols - 2) * dx).astype(np.float32)
+    np.testing.assert_allclose(got, want, rtol=1e-6, atol=0)
+
+    clipped = terrio.proximity(r, values=[1], distunits="GEO", maxdist=15.0, nodata=-1.0).read(1)
+    assert clipped[2, 2] == 0.0
+    assert clipped[2, 3] == 10.0
+    assert clipped[3, 2] == -1.0
+
+    px = terrio.proximity(r, values=[1], distunits="PIXEL").read(1)
+    assert px[3, 2] == 1.0 and px[2, 3] == 1.0
+
+
 def test_sql_expressions_distinct_summary():
     src = {
         "type": "FeatureCollection",

@@ -94,23 +94,25 @@ def test_exported_projections_match_gdal(code, point):
 
 
 @pytest.mark.parametrize(
-    "code,name,point",
+    "code,key,expected_value,point",
     [
-        (27700, "OSGB36", (-0.1276, 51.5072)),
-        (31467, "potsdam", (9, 50)),
-        (2100, "GGRS87", (23.73, 37.98)),
+        (32633, "datum", "WGS84", (15, 30)),
+        (5070, "datum", "NAD83", (-95, 40)),
+        (31467, "towgs84", "598.1,73.7,418.2,0.202,0.045,-2.455,6.7", (9, 50)),
+        (2100, "towgs84", "-199.87,74.79,246.62,0,0,0,0", (23.73, 37.98)),
     ],
 )
-def test_named_datums_keep_coordinate_operations(code, name, point):
-    """Named datums retain area-based operation selection, including grid availability.
+def test_named_datums_keep_coordinate_operations(code, key, expected_value, point):
+    """GDAL PROJ exports preserve named datums and single-area Helmert shifts.
 
     Args:
         code: EPSG CRS code.
-        name: PROJ datum name.
+        key: Expected datum or shift key in ``to_dict()``.
+        expected_value: Expected parameter value matching GDAL 3.13.3.
         point: Longitude and latitude in the CRS area.
     """
     original = CRS.from_epsg(code)
-    assert original.to_dict()["datum"] == name
+    assert original.to_dict()[key] == expected_value
     back = CRS.from_proj4(original.to_proj4())
     np.testing.assert_allclose(
         coordinates(back, point), coordinates(original, point), rtol=0, atol=1e-6
@@ -121,17 +123,19 @@ def test_named_datums_keep_coordinate_operations(code, name, point):
     np.testing.assert_allclose((x[0], y[0]), coordinates(original, point), rtol=0, atol=1e-6)
 
 
-@pytest.mark.parametrize("code", [23031, 28992, 4258])
+@pytest.mark.parametrize("code", [23031, 27700, 3035])
 def test_unrepresentable_datum_export_warns(code):
-    """A datum without a PROJ name or explicit shift is not silently reduced to an ellipsoid.
+    """A datum without a PROJ name or GDAL shift is not silently reduced to an ellipsoid.
 
     Args:
-        code: CRS whose datum cannot be represented by a PROJ datum name.
+        code: CRS whose GDAL PROJ export retains only its ellipsoid.
     """
     crs = CRS.from_epsg(code)
     with pytest.warns(UserWarning, match="omit datum.*to_wkt"):
         params = crs.to_dict()
-    assert "a" in params and "datum" not in params
+    assert (
+        ("ellps" in params or "a" in params) and "datum" not in params and "towgs84" not in params
+    )
     with pytest.warns(UserWarning, match="omit datum.*to_wkt"):
         assert crs.to_proj4()
 
@@ -455,38 +459,37 @@ def test_mapping_datum_warning_points_at_public_caller(access):
     assert all(warning.filename == __file__ for warning in caught)
 
 
-def test_registry_parameter_exports_reuse_native_lookup(monkeypatch):
-    """Repeated parameter exports reuse their parsed registry definition.
+def test_repeated_parameter_exports_reuse_native_gdal_export(monkeypatch):
+    """Repeated parameter exports reuse their cached native GDAL PROJ string.
 
     Args:
-        monkeypatch: Scoped native metadata lookup replacement.
+        monkeypatch: Scoped native PROJ export replacement.
     """
     from terrio import _terrio
 
     crs = CRS.from_wkt(CRS.from_epsg(32633).to_wkt())
-    original = _terrio.crs_info
+    original = _terrio.crs_to_proj4_gdal
     calls = []
 
     def observed(definition):
-        """Record only the registry lookup used for parameter export.
+        """Record native GDAL PROJ export calls.
 
         Args:
             definition: Native CRS input.
 
         Returns:
-            dict: Native metadata.
+            str | None: Exported PROJ string.
         """
-        if definition == "EPSG:32633":
-            calls.append(definition)
+        calls.append(definition)
         return original(definition)
 
-    monkeypatch.setattr(_terrio, "crs_info", observed)
+    monkeypatch.setattr(_terrio, "crs_to_proj4_gdal", observed)
     root = crs._root
     for _ in range(100):
         assert crs.to_dict()["zone"] == 33
         assert "+zone=33" in crs.to_proj4()
         assert crs._root is root
-    assert calls == ["EPSG:32633"]
+    assert calls == [crs.wkt]
 
 
 def test_unknown_declared_authority_has_safe_parameter_exports():
@@ -554,13 +557,20 @@ def test_non_epsg_authority_transforms_match_their_wkt(authority, point):
 
 
 def test_etrs89_export_reports_loss_of_datum_identity():
-    """An ellipsoid-only ETRS89 export explicitly reports its omitted datum identity."""
-    crs = CRS.from_epsg(25832)
+    """An ellipsoid-only ETRS89 export warns, while GDAL's zero-shift ETRS89 UTM keeps towgs84."""
+    ellipsoid_only = CRS.from_epsg(3035)
     with pytest.warns(UserWarning, match="omit datum") as caught:
-        parameters = crs.to_dict()
+        parameters = ellipsoid_only.to_dict()
     assert len(caught) == 1
-    assert "datum" not in parameters
-    assert parameters["a"] == 6378137
+    assert "datum" not in parameters and "towgs84" not in parameters
+    assert parameters["ellps"] == "GRS80"
+
+    utm = CRS.from_epsg(25832)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        utm_params = utm.to_dict()
+    assert utm_params["ellps"] == "GRS80"
+    assert utm_params["towgs84"] == "0,0,0,0,0,0,0"
 
 
 def test_distinct_unrepresentable_datums_are_not_equal():
@@ -573,6 +583,39 @@ def test_distinct_unrepresentable_datums_are_not_equal():
     first = CRS.from_wkt(wkt)
     second = CRS.from_wkt(wkt.replace("First_unknown_datum", "Second_unknown_datum"))
     assert first != second
+
+
+def test_distinct_wkt2_projected_and_ensemble_datums_are_not_equal():
+    """WKT2 PROJCRS and ENSEMBLE datum names distinguish otherwise identical CRSs."""
+    projcrs = (
+        'PROJCRS["Custom",BASEGEOGCRS["Base",DATUM["First_custom_datum",'
+        'ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]],'
+        'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],'
+        'CONVERSION["TM",METHOD["Transverse Mercator"],'
+        'PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],'
+        'PARAMETER["Longitude of natural origin",9,ANGLEUNIT["degree",0.0174532925199433]],'
+        'PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1]],'
+        'PARAMETER["False easting",500000,LENGTHUNIT["metre",1]],'
+        'PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],'
+        'CS[Cartesian,2],AXIS["easting",east,LENGTHUNIT["metre",1]],'
+        'AXIS["northing",north,LENGTHUNIT["metre",1]]]'
+    )
+    assert CRS.from_wkt(projcrs) != CRS.from_wkt(
+        projcrs.replace("First_custom_datum", "Second_custom_datum")
+    )
+
+    ensemble = (
+        'GEOGCRS["Custom",ENSEMBLE["First_custom_ensemble",'
+        'MEMBER["Member A"],'
+        'ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]],'
+        "ENSEMBLEACCURACY[2]],"
+        'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],'
+        'CS[ellipsoidal,2],AXIS["lat",north,ANGLEUNIT["degree",0.0174532925199433]],'
+        'AXIS["lon",east,ANGLEUNIT["degree",0.0174532925199433]]]'
+    )
+    assert CRS.from_wkt(ensemble) != CRS.from_wkt(
+        ensemble.replace("First_custom_ensemble", "Second_custom_ensemble")
+    )
 
 
 def test_authority_transform_does_not_export_wkt(monkeypatch):
@@ -649,8 +692,8 @@ def test_gdal_serialized_synthetic_shift_keeps_the_explicit_operation(code, poin
     np.testing.assert_allclose(coordinates(crs, point), expected, rtol=0, atol=1e-3)
 
 
-def test_validated_extension_is_cached_without_changing_identity(monkeypatch):
-    """Repeated exports validate one captured WKT once and keep identity metadata intact.
+def test_repeated_exports_resolve_web_mercator_once(monkeypatch):
+    """Repeated exports resolve Web Mercator once and keep identity metadata intact.
 
     Args:
         monkeypatch: Scoped native call replacement.
@@ -659,25 +702,25 @@ def test_validated_extension_is_cached_without_changing_identity(monkeypatch):
 
     crs = CRS.from_epsg(3857)
     before = dict(crs._info)
-    original = _terrio.crs_info
+    original = _terrio.crs_to_proj4_gdal
     calls = []
 
     def record(definition):
-        """Record native validation calls.
+        """Record native GDAL PROJ export calls.
 
         Args:
-            definition: The CRS being validated.
+            definition: The CRS being exported.
 
         Returns:
-            dict: Native CRS metadata.
+            str | None: Exported PROJ string.
         """
         calls.append(definition)
         return original(definition)
 
-    monkeypatch.setattr(_terrio, "crs_info", record)
+    monkeypatch.setattr(_terrio, "crs_to_proj4_gdal", record)
     assert crs.to_dict() == crs.to_dict()
     assert crs.to_proj4()
-    assert calls == [crs.wkt]
+    assert calls == ["EPSG:3857"]
     assert crs._info == before
 
 
@@ -727,3 +770,110 @@ def test_crs_info_reads_a_proj4_extension_in_either_wkt_delimiter():
     for wkt in (bracketed, parenthesized):
         assert _terrio.crs_info(wkt)["proj4"] == extension
     assert _terrio.crs_info("EPSG:3857")["proj4"] is None
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m +no_defs",
+        "+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R=6371007.181 +units=m +no_defs",
+        (
+            "+proj=lcc +lat_0=39 +lon_0=-96 +lat_1=33 +lat_2=45 +x_0=0 +y_0=0 "
+            "+datum=WGS84 +units=m +no_defs"
+        ),
+        "+proj=longlat +ellps=GRS80 +no_defs",
+    ],
+)
+def test_custom_wkt2_crs_exports_proj_parameters_and_matches_other_encodings(spec):
+    """Custom WKT2 CRSs without an EPSG code export PROJ parameters and match WKT1/PROJ/pyproj."""
+    pyproj = pytest.importorskip("pyproj")
+    p = pyproj.CRS(spec)
+    wkt2, wkt1 = p.to_wkt(), p.to_wkt("WKT1_GDAL")
+
+    from_wkt2 = CRS.from_wkt(wkt2)
+    from_wkt1 = CRS.from_wkt(wkt1)
+    from_proj = CRS.from_proj4(spec)
+    from_pyproj = CRS.from_user_input(p)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        exported = from_wkt2.to_proj4()
+        params = from_wkt2.to_dict()
+
+    assert exported == spec
+    assert params == from_proj.to_dict()
+    assert from_wkt2 == from_wkt1
+    assert from_wkt2 == from_proj
+    assert from_pyproj == from_proj
+
+    try:
+        import rasterio.crs as rasterio_crs
+    except ImportError:
+        rasterio_crs = None
+    if rasterio_crs is not None:
+        r_proj4 = rasterio_crs.CRS.from_wkt(wkt2).to_proj4().replace("=True", "")
+        assert exported == r_proj4
+
+
+def test_wkt2_with_epsg_id_preserves_code_and_parameters():
+    """WKT2 definitions carrying an EPSG ID retain their authority code and PROJ export."""
+    pyproj = pytest.importorskip("pyproj")
+    for code in (32633, 2263, 4326):
+        wkt2 = pyproj.CRS.from_epsg(code).to_wkt()
+        from_wkt2 = CRS.from_wkt(wkt2)
+        from_epsg = CRS.from_epsg(code)
+        assert from_wkt2.to_epsg() == code
+        assert from_wkt2.to_proj4() == from_epsg.to_proj4()
+        assert from_wkt2.to_dict() == from_epsg.to_dict()
+        assert from_wkt2 == from_epsg
+
+
+def test_wkt2_boundcrs_with_towgs84_exports_parameters_and_units():
+    """A custom WKT2 BOUNDCRS with a Helmert shift exports +towgs84, units and projected status."""
+    pyproj = pytest.importorskip("pyproj")
+    spec = (
+        "+proj=tmerc +lat_0=0 +lon_0=11 +k=1 +x_0=3500000 +y_0=0 "
+        "+ellps=bessel +towgs84=598.1,73.7,418.2,0.202,0.045,-2.455,6.7 +units=m +no_defs"
+    )
+    p = pyproj.CRS(spec)
+    wkt2, wkt1 = p.to_wkt(), p.to_wkt("WKT1_GDAL")
+    assert wkt2.startswith("BOUNDCRS[")
+
+    crs = CRS.from_wkt(wkt2)
+    assert crs.is_projected
+    assert crs.linear_units_factor == ("metre", 1.0)
+    assert crs.to_proj4() == spec
+    assert crs.to_dict()["towgs84"] == "598.1,73.7,418.2,0.202,0.045,-2.455,6.7"
+    assert crs == CRS.from_wkt(wkt1)
+    assert crs == CRS.from_proj4(spec)
+    assert CRS.from_user_input(p) == CRS.from_proj4(spec)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        (
+            "+proj=lcc +lat_0=37.6666666666667 +lon_0=-122 +lat_1=38.4333333333333 "
+            "+lat_2=37.0666666666667 +x_0=2000000.0001016 +y_0=500000.0001016 "
+            "+ellps=GRS80 +units=us-ft +no_defs"
+        ),
+        (
+            "+proj=tmerc +lat_0=40 +lon_0=-74.5 +k=0.9999 +x_0=150000 +y_0=0 "
+            "+datum=NAD83 +units=us-ft +no_defs"
+        ),
+    ],
+)
+def test_wkt2_us_survey_feet_exports_units_and_matches_encodings(spec):
+    """Custom WKT2 projected CRSs in US survey feet export +units=us-ft and match WKT1/PROJ."""
+    pyproj = pytest.importorskip("pyproj")
+    p = pyproj.CRS(spec)
+    wkt2, wkt1 = p.to_wkt(), p.to_wkt("WKT1_GDAL")
+
+    crs = CRS.from_wkt(wkt2)
+    assert crs.is_projected
+    assert crs.linear_units_factor == ("US survey foot", 0.30480060960121924)
+    assert crs.to_dict()["units"] == "us-ft"
+    assert crs.to_proj4() == spec
+    assert crs == CRS.from_wkt(wkt1)
+    assert crs == CRS.from_proj4(spec)
+    assert CRS.from_user_input(p) == CRS.from_proj4(spec)

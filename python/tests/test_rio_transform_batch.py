@@ -1,4 +1,4 @@
-"""Point failures stay in one native batch without changing successful results."""
+"""Point failures stay in one native batch and match rasterio's raising contract."""
 
 from unittest.mock import patch
 
@@ -7,12 +7,13 @@ import pytest
 
 import terrio
 from terrio.rio import warp
+from terrio.rio.errors import TransformError
 
 
 @pytest.mark.parametrize("index", [0, 500, 999])
 @pytest.mark.parametrize("invalid", ["nan-x", "inf-x", "nan-y", "latitude"])
 def test_failed_point_uses_one_batch(index, invalid):
-    """Keep valid points exact and failed points infinite with one native call.
+    """Raise on failed rio points in one native call; permissive native mode keeps valid points.
 
     Args:
         index: Position of the failing point.
@@ -32,8 +33,10 @@ def test_failed_point_uses_one_batch(index, invalid):
     with patch.object(
         warp._terrio, "transform_points", wraps=warp._terrio.transform_points
     ) as calls:
-        actual = warp.transform("EPSG:4326", "EPSG:3857", xs, ys)
+        with pytest.raises(TransformError, match="Point outside of projection domain"):
+            warp.transform("EPSG:4326", "EPSG:3857", xs, ys)
     assert calls.call_count == 1
+    actual = terrio.transform_points(xs, ys, "EPSG:4326", "EPSG:3857", errcheck=False)
     keep = np.arange(1000) != index
     for before, after in zip(expected, actual, strict=True):
         np.testing.assert_array_equal(np.asarray(before)[keep], np.asarray(after)[keep])
@@ -79,24 +82,23 @@ def test_geometry_point_failure_uses_one_batch():
     with patch.object(
         warp._terrio, "transform_points", wraps=warp._terrio.transform_points
     ) as calls:
-        result = warp.transform_geom("EPSG:4326", "EPSG:3857", geometry)
+        with pytest.raises(TransformError, match="Point outside of projection domain"):
+            warp.transform_geom("EPSG:4326", "EPSG:3857", geometry)
     assert calls.call_count == 1
-    assert all(np.isposinf(v) for v in result["coordinates"][1])
-    assert result["coordinates"][0] == (0, 0)
 
 
 def test_batch_setup_failure_is_not_retried_per_point():
-    """Retain the helper's infinite result for a shared setup error without retries."""
+    """Raise on a shared setup error in one native call without per-point retries."""
     with patch.object(
         warp._terrio, "transform_points", wraps=warp._terrio.transform_points
     ) as calls:
-        result = warp._transform_arrays("invalid CRS", "EPSG:3857", np.zeros(10), np.zeros(10))
+        with pytest.raises(TransformError, match="invalid CRS"):
+            warp._transform_arrays("invalid CRS", "EPSG:3857", np.zeros(10), np.zeros(10))
     assert calls.call_count == 1
-    assert all(np.isposinf(axis).all() for axis in result)
 
 
 def test_unrelated_batch_errors_are_not_hidden():
-    """Propagate programming errors rather than silently returning infinity."""
+    """Propagate programming errors rather than masking them as transform errors."""
     with patch.object(warp._terrio, "transform_points", side_effect=TypeError("unexpected error")):
         with pytest.raises(TypeError, match="unexpected error"):
             warp._transform_arrays("EPSG:4326", "EPSG:3857", np.zeros(10), np.zeros(10))
@@ -118,7 +120,7 @@ def test_empty_permissive_batch(with_z):
 
 @pytest.mark.parametrize("target", ["EPSG:3857", "EPSG:3395"])
 def test_real_places_batch_keeps_gdal_coordinates(data_dir, target):
-    """Compare real successful coordinates to GDAL and preserve them after a failure.
+    """Compare real successful coordinates to GDAL and match rasterio's failure raising.
 
     Args:
         data_dir: Real-data directory with Natural Earth populated places.
@@ -126,6 +128,8 @@ def test_real_places_batch_keeps_gdal_coordinates(data_dir, target):
     """
     ogr = pytest.importorskip("osgeo.ogr")
     ogr.UseExceptions()
+    rasterio_err = pytest.importorskip("rasterio._err")
+    reference_errors = pytest.importorskip("rasterio.errors")
     reference_warp = pytest.importorskip("rasterio.warp")
     path = data_dir / "ne_places/ne_10m_populated_places_simple.shp"
     if not path.exists():
@@ -135,12 +139,23 @@ def test_real_places_batch_keeps_gdal_coordinates(data_dir, target):
     assert len(points) >= 1000
     xs, ys = np.asarray(points[:1000]).T.copy()
     reference = reference_warp.transform("EPSG:4326", target, xs, ys)
+    rio_valid = warp.transform("EPSG:4326", target, xs, ys)
+    for before, after in zip(reference, rio_valid, strict=True):
+        np.testing.assert_allclose(after, before, rtol=0, atol=1e-7)
+    ys_out_of_domain = ys.copy()
+    ys_out_of_domain[500] = 95.0
+    with pytest.raises((rasterio_err.CPLE_BaseError, reference_errors.RasterioError)):
+        reference_warp.transform("EPSG:4326", target, xs, ys_out_of_domain)
+    with pytest.raises(TransformError, match="Point outside of projection domain"):
+        warp.transform("EPSG:4326", target, xs, ys_out_of_domain)
     xs[500] = np.nan
     with patch.object(
         warp._terrio, "transform_points", wraps=warp._terrio.transform_points
     ) as calls:
-        actual = warp.transform("EPSG:4326", target, xs, ys)
+        with pytest.raises(TransformError, match="Point outside of projection domain"):
+            warp.transform("EPSG:4326", target, xs, ys)
     assert calls.call_count == 1
+    actual = terrio.transform_points(xs, ys, "EPSG:4326", target, errcheck=False)
     keep = np.arange(len(xs)) != 500
     for before, after in zip(reference, actual, strict=True):
         np.testing.assert_allclose(

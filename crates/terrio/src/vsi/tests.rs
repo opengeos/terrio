@@ -1261,7 +1261,7 @@ fn zip64_holding(declared: u64, data: &[u8]) -> Vec<u8> {
 #[test]
 fn a_member_larger_than_the_memory_is_refused_unallocated() {
     if crate::usable_memory().is_none() {
-        return; // Nothing to refuse against: `usable_memory` reads `/proc`.
+        return; // Nothing to refuse against: `usable_memory` is unknown here.
     }
     let tmp = tempfile::tempdir().unwrap();
     let zip_path = tmp.path().join("big.zip");
@@ -1384,7 +1384,7 @@ fn declaring_server(len: u64) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(S
 #[test]
 fn a_remote_file_larger_than_the_memory_is_refused_after_its_first_response() {
     if crate::usable_memory().is_none() {
-        return; // Nothing to refuse against: `usable_memory` reads `/proc`.
+        return; // Nothing to refuse against: `usable_memory` is unknown here.
     }
     let declared = 1u64 << 50;
     let local = Memory::default().expect(declared).unwrap_err().to_string();

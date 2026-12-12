@@ -636,17 +636,19 @@ An explicit `TOWGS84` operation takes precedence over a named datum and exports
 as the ellipsoid plus that shift. A recognized datum name with a custom spheroid
 and no effective registry identity exports the supplied ellipsoid with a warning.
 An ordinary WKT retaining an outer EPSG identity uses the registry definition
-for both transformations and parameter exports, even if its nodes were edited.
-Parameter exports warn when they detect WKT1 projection or datum parameters conflicting with that
-registry definition. Remove that identity when defining a custom CRS. Mapping constructors with
-`init` retain the authority and ignore non-switch parameters for compatibility;
-recognized boolean overrides are still validated and refused as described above.
+for transformations, while `to_proj4()` and `to_dict()` delegate to GDAL 3.13.3's
+`OSRExportToProj4` writer (`terrio._terrio.crs_to_proj4_gdal`) on the CRS
+definition as constructed (so edited WKT parameters export as written, and
+custom definitions that the native exporter cannot parse fall back to the WKT1
+adapter). Remove that outer authority when defining a custom CRS so transforms
+do not resolve through the registry. Mapping constructors with `init` retain the
+authority and ignore non-switch parameters for compatibility; recognized boolean
+overrides are still validated and refused as described above.
 
-Python's existing WKT-to-parameter adapter handles these rasterio-compatible
-dictionary exports. Its canonical datum spheroids come from the shared native
-CRS reader and are cached in Python; projection and datum transformations remain
-in Rust. The adapter preserves WKT standard-parallel conventions when producing
-PROJ's parameter names, including negative southern polar standard parallels.
+The native `crs_to_proj4_gdal` exporter handles all EPSG/ESRI/custom projection
+methods, prime meridians, and angular units (grads) directly in Rust, with
+result caching in Python; `_wkt_to_proj` remains only as a fallback when the
+native exporter raises `CRSError`.
 
 Transforms retain authority-based operation selection for unbound WKT and dataset
 CRSs. WKT containing an explicit `TOWGS84`, `BOUNDCRS` or bound transformation keeps
@@ -1220,10 +1222,11 @@ This prevents silent loss of datum, axis, unit or operation information.
 
 `SpatialRef::to_proj4` writes the PROJ string PROJ 9.9.0 writes (`projinfo -o PROJ`, pyproj's
 `CRS.to_proj4()`): `terrio crs CRS --proj4`, Python `terrio._terrio.crs_to_proj4(crs)`,
-JavaScript `crsToProj4(crs)`. (Python's `rio.CRS.to_proj4()` keeps writing rasterio's parameter
-string.) It is `None` for a CRS PROJ has none for (an engineering CRS, Polar
-Stereographic variant C, an EPSG code read only through the wbprojection fallback). Like PROJ's,
-the string leaves out what a PROJ string cannot hold, so keep the code or WKT to keep a CRS:
+JavaScript `crsToProj4(crs)`. (Python's `terrio.rio.CRS.to_proj4()` and `to_dict()` use
+`crs_to_proj4_gdal` below, formatting enabled boolean flags without `=True`.) It is `None` for
+a CRS PROJ has none for (an engineering CRS, Polar Stereographic variant C, an EPSG code read
+only through the wbprojection fallback). Like PROJ's, the string leaves out what a PROJ string
+cannot hold, so keep the code or WKT to keep a CRS:
 
 - the datum transformation of an EPSG or ESRI CRS: `+datum=` names only WGS 84, NAD83 and NAD27,
   and `+towgs84` comes only from a definition that gives it (a WKT's `TOWGS84` or `BOUNDCRS`,

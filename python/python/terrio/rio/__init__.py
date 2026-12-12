@@ -255,9 +255,9 @@ def open(
     if mode in ("w", "w+"):
         if not driver:
             driver = driver_from_extension(path)
-        get_writer_for_driver(driver)
+        writer_cls = get_writer_for_driver(driver)
         write_args["driver"] = driver
-        return DatasetWriter(path, mode, **write_args, **kwargs)
+        return writer_cls(path, mode, **write_args, **kwargs)
     raise DriverCapabilityError(f"mode must be one of 'r', 'r+', or 'w', not {mode}")
 
 

@@ -500,16 +500,22 @@ A remote Zarr store's metadata documents (`zarr.json`, `.zmetadata`, `.zarray`, 
 until `clear_http_cache()` runs or the cache's size drops the document. As with GDAL, a store whose
 metadata changed on its server (a consolidated `.zmetadata` rewritten, an array resized) is opened
 as it was until the cache is cleared; a document found missing stays missing the same way, except
-that a store with neither root document (`.zmetadata`, `zarr.json`), as one not written yet, is
-looked for again at the next open. An object written or deleted through terrio is dropped from the
-cache, as GDAL does. An S3 store whose bucket region terrio learns from a redirect (`AWS_REGION` not
-set to it) requests its first document again at each open. A 403 is kept as missing only for a
-request that sends no credentials; a failed request, and a document whose body is not JSON, are not
-kept. Documents are not kept under a STAC asset read policy, nor when a response came from another
-origin than the store's URL. Unlike a GeoTIFF's cached header, which a later range request to the
-same URL checks against its validator, a store's metadata is never requested again to compare: its
-chunks are read as they are on the server, whatever the cached metadata says, until
-`clear_http_cache()` runs.
+that an open that finds no Zarr metadata (a store not written yet), or whose lookup fails, keeps
+none of its misses, so that the next open looks for the store again. A v2 store without consolidated
+metadata keeps its misses as any other store, but for its `.zmetadata`, looked for again at each
+open in case the store was being written; an array added later to such a store is found once a
+`.zmetadata` lists it, or after the cache is cleared. An object written or deleted through terrio is
+dropped from the cache, as GDAL does. The region of an S3 bucket that a Zarr store or a STAC object
+learned from a redirect (when `AWS_REGION` names another region, or none) is kept too, as GDAL keeps
+it, and used over `AWS_REGION` by the bucket's stores and STAC objects opened later: they send their
+requests to the regional endpoint from the first, unless `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN` keeps
+their reads on their origin. Single files (GeoTIFF and other range reads) learn a bucket's region
+again at each open. A 403 is kept as missing only for a request that sends no credentials; a failed
+request, and a document whose body is not JSON, are not kept. Documents are not kept under a STAC
+asset read policy, nor when a response came from another origin than the store's URL. Unlike a
+GeoTIFF's cached header, which a later range request to the same URL checks against its validator, a
+store's metadata is never requested again to compare: its chunks are read as they are on the server,
+whatever the cached metadata says, until `clear_http_cache()` runs.
 
 Bodies fetched whole are capped: a JSON document at `CPL_JSON_MAX_SIZE` (GDAL's 100 MB), a page of
 an object store's listing (remote Zarr groups) at 64 MiB, a STAC signing token response at 64 KiB.
@@ -548,11 +554,12 @@ Lazy Zarr reads keep, in the same cache, the decoded chunks (or inner chunks of 
 window covers only in part: those along its edges, which an adjacent tile of a grid shares (and,
 when a chunk holds several bands and the read asks for some of them, every chunk it reads). A later
 window of the same open array places them from memory, without fetching or decoding them again. An
-open array (each level of a multiscale store is one) keeps at most 16 MiB of chunks, whatever the
-cache's size (`TERRIO_CACHEMAX` or `GDAL_CACHEMAX`), dropping its least recently used first; a cache
-size of 0 keeps none. A read keeps none of the chunks it covers whole (a later window overlapping
-such chunks reads them again), and a read whose decoded values take more than a quarter of those 16
-MiB (or of the cache, when smaller) keeps none at all (a decimated read: the values of the window it
+open array (each level of a multiscale store is one) keeps at most 16 MiB of chunks, or a quarter of
+the cache (`TERRIO_CACHEMAX` or `GDAL_CACHEMAX`) when that is more, dropping its least recently used
+first: under the default 64 MiB, 16 MiB; under 512 MiB, 128 MiB. A cache size of 0 keeps none. A
+read keeps none of the chunks it covers whole (a later window overlapping such chunks reads them
+again), and a read whose decoded values take more than a quarter of the array's share (or of the
+cache, when smaller) keeps none at all (a decimated read: the values of the window it
 samples): the largest reads, such as that of a whole array, add nothing to the cache. An open
 array's kept chunks are those it read: chunks rewritten in the store meanwhile are read anew by an
 array opened after the change.

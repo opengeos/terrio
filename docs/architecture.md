@@ -101,10 +101,13 @@ decoding/band-copy workers to at most `n` threads (composing nested scopes and a
 by taking the minimum), while leaving other threads unaffected. Native GeoTIFF reads count the
 caller when decoding chunks alongside placement. Band-copy workers share the explicit or scoped
 decode budget and join before a fork. With a limit of two, one thread decodes while the caller
-places the chunks. Codecs that use the pool (`jpeg-decoder`, `jxl-oxide`) run from the primary
+places the chunks. The COG writer compresses tiles on the pool while the next rows are read; inside
+a limit of one, or of fewer threads than the pool, it compresses them within the limit instead,
+before it takes more rows. Codecs that use the pool (`jpeg-decoder`, `jxl-oxide`) run from the primary
 reader under a cap and follow the process-wide pool size. Concurrent readers still fall back to
 their own calling threads when the shared decode budget is in use. Network request workers,
-streaming pipelines and external backends have separate thread policies.
+streaming pipelines (whose reader and writer threads each take the caller's limit) and external
+backends have separate thread policies.
 
 ## Pure Rust
 
