@@ -1657,6 +1657,13 @@ pub fn needs_profile(driver: VectorDriver, layer: &Layer) -> bool {
     }
 }
 
+/// Whether the input is profiled before the output is created: when the writer
+/// [`needs_profile`], and for a GeoPackage whose declared geometry type is preserved, so that a
+/// feature of another type is refused before an existing output is replaced.
+fn profile_first(driver: VectorDriver, layer: &Layer, options: &VectorWriteOptions) -> bool {
+    needs_profile(driver, layer) || driver == VectorDriver::GPKG && options.preserve_declared_geometry_type
+}
+
 /// A vector layer written as a stream of features.
 pub struct FeatureWriter {
     sink: Box<dyn FeatureSink>,
@@ -1679,7 +1686,7 @@ impl FeatureWriter {
         };
         crate::dataset::ensure_vector_options_apply(options, Some(driver))?;
         let schema = schema_of(layer);
-        let streamed = !options.preserve_fid && can_write_stream(driver) && (profile.is_some() || !needs_profile(driver, &schema));
+        let streamed = !options.preserve_fid && can_write_stream(driver) && (profile.is_some() || !profile_first(driver, &schema, options));
         let sink: Box<dyn FeatureSink> = match (streamed, driver, profile) {
             (false, ..) => Box::new(WholeSink {
                 layer: schema,
@@ -1874,10 +1881,12 @@ fn gpkg_fid(options: &VectorWriteOptions) -> &str {
 impl GpkgSink {
     /// `None` when the layer has an integer field named as the key column `fid` (see
     /// `FeatureWriter::create`). Without a `profile`, the layer must be known to be spatial or
-    /// not ([`needs_profile`]).
+    /// not ([`needs_profile`]) and its declared geometry type not preserved.
     fn create(path: &str, schema: &Layer, profile: Option<&LayerProfile>, preserve: bool, fid: &str) -> Result<Option<Self>> {
         use wbvector::FieldType;
-        if preserve && let Some(profile) = profile {
+        // Without a profile, the rows are encoded before the table is known to be spatial.
+        debug_assert!(profile.is_some() || !(preserve || needs_profile(VectorDriver::GPKG, schema)));
+        if let Some(profile) = profile.filter(|_| preserve) {
             crate::drivers::vector::profile::validate_geometry_profile(schema, profile)?;
         }
         let fields = schema.schema.fields();
@@ -1934,6 +1943,7 @@ impl FeatureSink for GpkgSink {
 
     fn finish(self: Box<Self>) -> Result<()> {
         let Self { table, mut builder, cols, gathered, layer, extent, count, preserve } = *self;
+        // Without a profile given, the columns are declared from the one gathered.
         let cols = match gathered {
             Some(p) => settled_columns(&mut builder, &layer, &p, preserve)?,
             None => cols,
@@ -2845,7 +2855,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     reader.set_chunk_bytes(chunk_bytes);
     select_early(&mut reader, &options.translate)?;
     let mut translator = Translator::new(reader.layer(), &options.translate)?;
-    let profile = if needs_profile(driver, translator.schema()) {
+    let profile = if profile_first(driver, translator.schema(), &options.write) {
         let mut first = match again {
             Some(again) => again,
             None => open_layers(src, &options.open, chunk)?.remove(0),
@@ -3055,7 +3065,7 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         return written;
     }
     let [l] = selected[..] else { return Err(one_layer_only(driver)) };
-    let profile = if needs_profile(driver, translators[0].schema()) {
+    let profile = if profile_first(driver, translators[0].schema(), &options.write) {
         let mut t = Translator::new(&schemas[l], &options.translate)?;
         let mut p = LayerProfile::new(t.schema());
         osm::read_sorted_pbf(data, wanted, &mut |_, features| {
