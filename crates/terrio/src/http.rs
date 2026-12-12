@@ -676,8 +676,8 @@ struct Client {
     url: String,
     /// The final response location, kept separately so redirect auth stays tied to `url`.
     response_url: String,
-    /// Every URL requests were sent to (the first, those of S3 regions and of redirects, the
-    /// last): a document read in flight is not stored if one of them was written meanwhile.
+    /// Every URL requests were sent to: the first, each S3 region's URL and each redirect target.
+    /// A document read in flight is not stored if one of them was written meanwhile.
     visited: Vec<String>,
     asset_policy: Option<crate::stac::AssetReadPolicy>,
     /// Redirect history for a caller-selected document. This observes its transport only;
@@ -1914,8 +1914,8 @@ impl ObjectFetcher {
         }
         // The reads in flight of this file under any key (another query string, credentials or S3
         // region), and at the URL it was fetched from.
-        let (object, fetched) = (written_matcher(remote), written_matcher(&Remote::Url(url.to_string())));
-        cache.record_forgotten(Box::new(move |k| keys.iter().any(|key| key == k) || object(k) || fetched(k)));
+        let (object, fetched_from) = (written_matcher(remote), written_matcher(&Remote::Url(url.to_string())));
+        cache.record_forgotten(Box::new(move |k| keys.iter().any(|key| key == k) || object(k) || fetched_from(k)));
         drop(cache);
         file_changed(url)
     }
@@ -2052,12 +2052,7 @@ impl ObjectFetcher {
             // Decided before the lock is taken, from the settings the key was made of.
             let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
             let mut cache = file_cache();
-            // A read is also each object it was sent to: the S3 region's URL, and every one a
-            // redirect passed through.
-            if cache.document_epoch == *epoch
-                && !cache.written_since(*writes, key)
-                && !client.visited.iter().any(|url| cache.written_since(*writes, url))
-            {
+            if cache.document_epoch == *epoch && !cache.read_written_since(*writes, key, &client.visited) {
                 match fetched.status {
                     200 => {
                         let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
@@ -2995,39 +2990,42 @@ pub(crate) fn forget_object(remote: &Remote) {
 /// Whether a key of the process-wide cache is one of `remote`, the object written: see
 /// [`forget_object`].
 fn written_matcher(remote: &Remote) -> WrittenMatcher {
-    let remote = remote.clone();
-    let (s3_tail, s3_path_tail) = match &remote {
+    // Only what is compared is kept (the matchers outlive the write): never a URL's query string,
+    // which may hold a signature.
+    match remote {
+        Remote::Url(u) => {
+            let u = u.strip_prefix(azure_bearer_prefix()).unwrap_or(u);
+            let written = u.split('?').next().unwrap_or(u).to_string();
+            Box::new(move |key: &str| key_url(key) == written)
+        }
         Remote::S3(o) => {
+            let bucket = o.bucket.clone();
             let encoded_key = crate::s3::uri_encode(&o.key, false);
             let encoded_bucket = if crate::s3::valid_bucket(&o.bucket) {
                 std::borrow::Cow::Borrowed(o.bucket.as_str())
             } else {
                 std::borrow::Cow::Owned(crate::s3::uri_encode(&o.bucket, true))
             };
-            (format!("/{encoded_key}"), format!("/{encoded_bucket}/{encoded_key}"))
-        }
-        Remote::Url(_) => (String::new(), String::new()),
-    };
-    Box::new(move |key: &str| {
-        let url = key.rsplit_once(' ').map_or(key, |(url, _)| url);
-        let url = url.split('?').next().unwrap_or(url);
-        match &remote {
-            Remote::Url(u) => {
-                let u = u.strip_prefix(azure_bearer_prefix()).unwrap_or(u);
-                url == u.split('?').next().unwrap_or(u)
-            }
-            Remote::S3(o) => {
+            let (s3_tail, s3_path_tail) = (format!("/{encoded_key}"), format!("/{encoded_bucket}/{encoded_key}"));
+            Box::new(move |key: &str| {
+                let url = key_url(key);
                 let Some((_, rest)) = url.split_once("://") else { return false };
                 let Some(slash) = rest.find('/') else { return false };
                 let (authority, path) = (&rest[..slash], &rest[slash..]);
-                let virtual_hosted = authority.len() > o.bucket.len()
-                    && authority.get(..o.bucket.len()).is_some_and(|b| b.eq_ignore_ascii_case(&o.bucket))
-                    && authority.as_bytes()[o.bucket.len()] == b'.'
+                let virtual_hosted = authority.len() > bucket.len()
+                    && authority.get(..bucket.len()).is_some_and(|b| b.eq_ignore_ascii_case(&bucket))
+                    && authority.as_bytes()[bucket.len()] == b'.'
                     && path.ends_with(&s3_tail);
                 virtual_hosted || path.ends_with(&s3_path_tail)
-            }
+            })
         }
-    })
+    }
+}
+
+/// A cache key's (or a URL's) URL without its settings digest and query string.
+fn key_url(key: &str) -> &str {
+    let url = key.rsplit_once(' ').map_or(key, |(url, _)| url);
+    url.split('?').next().unwrap_or(url)
 }
 
 /// See [`written_matcher`].
@@ -3152,6 +3150,12 @@ impl FileCache {
     /// Whether the object of `key` may have been written since [`FileCache::writes`] was
     /// `since`: one remembered as written since then is its own, or some written since then are
     /// no longer remembered.
+    /// Whether a document read that started at `since` is of an object written since: its key's,
+    /// or that of a URL its requests went to (the S3 region's URL, each redirect's target).
+    fn read_written_since(&self, since: u64, key: &str, visited: &[String]) -> bool {
+        self.written_since(since, key) || visited.iter().any(|url| self.written_since(since, url))
+    }
+
     fn written_since(&self, since: u64, key: &str) -> bool {
         if self.writes == since {
             return false;
@@ -5080,6 +5084,22 @@ pub(crate) mod tests {
             assert_eq!(hits.load(Ordering::SeqCst), requests, "{name}: requests served");
         }
         clear_cache();
+    }
+
+    /// A read of an S3 object sent to its bucket's regional URL (its key is at the default
+    /// endpoint, and it was not redirected) is kept out by a write that names the regional URL, as
+    /// a write redirected there from another key does.
+    #[test]
+    fn reads_sent_to_a_regional_url_are_kept_out_by_writes_of_it() {
+        let mut cache = FileCache::new();
+        let since = cache.writes;
+        let key = "https://bucket.s3.amazonaws.com/a/zarr.json k";
+        let regional = "https://bucket.s3.eu-west-1.amazonaws.com/a/zarr.json".to_string();
+        cache.record_forgotten(written_matcher(&Remote::Url(format!("{regional}?X-Amz-Signature=s"))));
+        assert!(!cache.written_since(since, key));
+        assert!(cache.read_written_since(since, key, std::slice::from_ref(&regional)));
+        let other = "https://bucket.s3.eu-west-1.amazonaws.com/b/zarr.json".to_string();
+        assert!(!cache.read_written_since(since, key, &[other]));
     }
 
     #[test]
