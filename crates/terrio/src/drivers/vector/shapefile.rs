@@ -732,7 +732,7 @@ pub(crate) fn read_indexed_shape_if_intersects(
 /// bounding box intersects `rect`, skipping non-overlapping record payloads without decoding.
 /// Returns `Ok(Some((fid, geometry)))` for the next match or `Ok(None)` at EOF.
 pub(crate) fn scan_next_shape_if_intersects(
-    shp: &mut std::io::BufReader<std::fs::File>,
+    shp: &mut std::io::BufReader<impl std::io::Read + std::io::Seek>,
     shp_len: u64,
     pos: &mut u64,
     fid: &mut usize,
@@ -801,6 +801,12 @@ pub(crate) fn read_dbf_slot<R: std::io::Read + std::io::Seek>(
     Ok(Some(layout.record(record)))
 }
 
+/// The error of a `.dbf` header read: a truncated file at its end, else the read's own error (the
+/// failed request of a `.dbf` read at a URL).
+fn truncated_dbf(e: std::io::Error) -> Error {
+    if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::InvalidData("truncated .dbf file".into()) } else { Error::Io(e) }
+}
+
 /// Opens a shapefile's `.dbf` sidecar for random-access slot reads, returning its layout and
 /// record count (bounded by actual file size).
 pub(crate) fn open_dbf_random(
@@ -825,11 +831,11 @@ pub(crate) fn dbf_random<R: std::io::Read + std::io::Seek>(
 ) -> Result<(R, DbfLayout, usize)> {
     f.seek(std::io::SeekFrom::Start(0))?;
     let mut first = [0u8; 32];
-    f.read_exact(&mut first).map_err(|_| Error::InvalidData("truncated .dbf file".into()))?;
+    f.read_exact(&mut first).map_err(truncated_dbf)?;
     let header_len = dbf_header_len(&first)?;
     let mut header = first.to_vec();
     header.resize(header_len.max(32).min(len as usize), 0);
-    f.read_exact(&mut header[32..]).map_err(|_| Error::InvalidData("truncated .dbf file".into()))?;
+    f.read_exact(&mut header[32..]).map_err(truncated_dbf)?;
     let layout = dbf_layout(&header, cpg, encoding_override)?;
     let held = (len as usize).saturating_sub(layout.header_len) / layout.record_len.max(1);
     let total = if layout.record_len == 0 { 0 } else { layout.count.min(held) };

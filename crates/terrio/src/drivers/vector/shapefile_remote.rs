@@ -11,7 +11,8 @@
 //! quadtree the records in a box, and only those records and their `.dbf` rows are requested.
 //! The `.prj` and `.cpg` are small and fetched whole. A shapefile without a usable `.shx` or
 //! `.qix`, and a box whose records and rows cost as much as half of the files to fetch, are not
-//! read here: [`read_filtered`] returns `None` and the caller downloads the files, as before.
+//! read so: [`read_filtered`] returns `None`, and the caller reads the `.shp` and `.dbf` from
+//! their start as they arrive ([`streamed`]), as GDAL reads them without a `.qix`.
 
 use super::shapefile::{self, ShapefileOptions, Sidecar};
 use crate::formats::VectorDriver;
@@ -20,6 +21,11 @@ use crate::vfs::Location;
 use crate::{Error, Result};
 use std::io::Read;
 use wbvector::{Feature, Layer};
+
+/// The bytes a streamed file hands from its transfer to its reader at a time, and how many of
+/// them wait at most: the most a stream holds is their product.
+const QUEUE_PIECE_BYTES: usize = 256 << 10;
+const QUEUE_PIECES: usize = 8;
 
 /// The most bytes of a `.prj` or `.cpg` fetched: a larger one is not read.
 const SIDECAR_CAP: u64 = 16 << 20;
@@ -277,6 +283,156 @@ pub(crate) fn summary(path: &str) -> Result<Option<shapefile::Summary>> {
     Ok(summarized.ok().flatten())
 }
 
+/// A file at a URL read from its first byte as it arrives: the first bytes its reader holds from
+/// its open, then the rest in one request, as GDAL 3.13.3's `/vsicurl/` reads a file front to back. A thread copies the response
+/// into a queue of [`QUEUE_PIECES`] pieces of [`QUEUE_PIECE_BYTES`] bytes (2.5 MiB with the one it fills and the one being read);
+/// a read that reaches the end reports the transfer's error, if it failed, rather than the end of
+/// the file, and the read fails (the files are not downloaded then). Dropped, it stops the transfer
+/// at the transfer's next piece. Seeks go forward only, past bytes read and dropped: a seek back
+/// fails.
+pub(crate) struct Streamed {
+    pieces: std::sync::mpsc::Receiver<Vec<u8>>,
+    piece: Vec<u8>,
+    at: usize,
+    pos: u64,
+    transfer: Option<std::thread::JoinHandle<Result<()>>>,
+    /// Why the transfer failed, given again to every read after it: the error's variant and its
+    /// message, so that an HTTP or TLS error stays one (a caller tells it apart from a read that
+    /// may be tried another way).
+    failed: Option<(ErrorVariant, String)>,
+}
+
+/// A constructor of an [`Error`] from its message.
+type ErrorVariant = fn(String) -> Error;
+
+/// The transfer's end of a [`Streamed`] file.
+struct Queue {
+    pieces: std::sync::mpsc::SyncSender<Vec<u8>>,
+    piece: Vec<u8>,
+}
+
+impl std::io::Write for Queue {
+    /// Takes what fits in the piece being filled: a file held whole, written at once, is queued a
+    /// piece at a time.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = bytes.len().min(QUEUE_PIECE_BYTES - self.piece.len());
+        self.piece.extend_from_slice(&bytes[..n]);
+        if self.piece.len() >= QUEUE_PIECE_BYTES {
+            self.flush()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.piece.is_empty() {
+            let piece = std::mem::replace(&mut self.piece, Vec::with_capacity(QUEUE_PIECE_BYTES));
+            // The reader is gone: the transfer stops.
+            self.pieces.send(piece).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the read stopped"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Streamed {
+    fn open(file: RangeReader) -> Result<Self> {
+        let (sender, pieces) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
+        // The transfer stops with the caller's reads.
+        let cancellation = crate::http::ReadCancellation::current();
+        // And with the caller's scoped options and STAC asset read policy.
+        let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
+        let transfer = std::thread::Builder::new().name("terrio-shapefile".into()).spawn(move || {
+            let _cancellation = cancellation.as_ref().map(crate::http::ReadCancellation::enter);
+            let _context = context.enter()?;
+            let mut queue = Queue { pieces: sender, piece: Vec::with_capacity(QUEUE_PIECE_BYTES) };
+            file.copy_to(&mut queue)?;
+            std::io::Write::flush(&mut queue).map_err(Error::from)
+        })?;
+        Ok(Self { pieces, piece: Vec::new(), at: 0, pos: 0, transfer: Some(transfer), failed: None })
+    }
+}
+
+impl Read for Streamed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.piece.len() && !buf.is_empty() {
+            match self.pieces.recv() {
+                Ok(piece) => (self.piece, self.at) = (piece, 0),
+                // The transfer ended: the end of the file, unless it failed (a response cut short
+                // fails it too).
+                Err(_) => {
+                    if let Some(transfer) = self.transfer.take()
+                        && let Err(error) = transfer.join().unwrap_or_else(|_| Err(Error::Http("a file's transfer stopped".into())))
+                    {
+                        self.failed = Some(match &error {
+                            Error::Http(m) => (Error::Http as ErrorVariant, m.clone()),
+                            Error::Tls(m) => (Error::Tls, m.clone()),
+                            other => (|m| Error::Io(std::io::Error::other(m)), other.to_string()),
+                        });
+                        return Err(std::io::Error::other(error));
+                    }
+                    return match &self.failed {
+                        Some((variant, message)) => Err(std::io::Error::other(variant(message.clone()))),
+                        None => Ok(0),
+                    };
+                }
+            }
+        }
+        let n = buf.len().min(self.piece.len() - self.at);
+        buf[..n].copy_from_slice(&self.piece[self.at..self.at + n]);
+        self.at += n;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Streamed {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let target = match to {
+            std::io::SeekFrom::Start(at) => Some(at),
+            std::io::SeekFrom::Current(by) => self.pos.checked_add_signed(by),
+            std::io::SeekFrom::End(_) => None,
+        };
+        let Some(target) = target.filter(|&t| t >= self.pos) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "a streamed file is read forward only"));
+        };
+        let skip = target - self.pos;
+        std::io::copy(&mut self.by_ref().take(skip), &mut std::io::sink())?;
+        if self.pos < target {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "a seek past the end of a streamed file"));
+        }
+        Ok(target)
+    }
+}
+
+/// The `.shp` and `.dbf` of a shapefile at a URL, read from their start as they arrive, and what
+/// is known of it before: see [`streamed`].
+pub(crate) struct StreamedFiles {
+    pub(crate) name: String,
+    /// The `.shp`'s first 100 bytes, which [`Self::shp`] is past.
+    pub(crate) head: [u8; 100],
+    pub(crate) shp: Streamed,
+    pub(crate) shp_len: u64,
+    pub(crate) dbf: Streamed,
+    pub(crate) dbf_len: u64,
+    pub(crate) prj: Option<Vec<u8>>,
+    pub(crate) cpg: Option<String>,
+}
+
+/// The `.shp` and `.dbf` of the shapefile at `path`, when it is a URL of one, each read from its
+/// start in one request as the reader takes its bytes, the two at once: as GDAL 3.13.3 reads them through
+/// `/vsicurl/` when no `.qix` finds the records, and as a local shapefile is read, without a copy
+/// of the files on disk. `None` for another path, and for a shapefile without an `.shx` and
+/// `.dbf`, which the caller downloads, as before.
+pub(crate) fn streamed(path: &str) -> Result<Option<StreamedFiles>> {
+    let Some((location, remote, file_name, name)) = target(path)? else { return Ok(None) };
+    let Ok(files) = Files::open_files(&location, &remote, &file_name, name, false) else { return Ok(None) };
+    let Files { name, shp, dbf, prj, cpg, head, .. } = files;
+    let (shp_len, dbf_len) = (shp.len(), dbf.len());
+    let (mut shp, dbf) = (Streamed::open(shp)?, Streamed::open(dbf)?);
+    // Past the header, which `head` holds.
+    std::io::Seek::seek(&mut shp, std::io::SeekFrom::Start(100))?;
+    Ok(Some(StreamedFiles { name, head, shp, shp_len, dbf, dbf_len, prj, cpg }))
+}
+
 fn read_with(
     files: &Files,
     bbox: (f64, f64, f64, f64),
@@ -394,6 +550,33 @@ mod tests {
         assert_eq!(cost(8192, shuffled.iter().copied(), 1 << 20), in_order);
         // Three requests (the first two blocks together, the two ranges of block 6, block 24).
         assert_eq!(in_order, 3 * REQUEST_BYTES + 4 * 8192);
+    }
+
+    #[test]
+    fn a_failed_transfer_gives_its_error_to_every_read_after_it() {
+        for failure in [Error::Http("http://host/f.dbf: status 403".into()), Error::Tls("handshake".into())] {
+            let expected = format!("{failure:?}");
+            let (sender, pieces) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
+            drop(sender);
+            let transfer = std::thread::spawn(move || Err(failure));
+            let mut file = Streamed { pieces, piece: Vec::new(), at: 0, pos: 0, transfer: Some(transfer), failed: None };
+            for _ in 0..2 {
+                let error = file.read(&mut [0u8; 8]).unwrap_err();
+                let inner = error.get_ref().and_then(|e| e.downcast_ref::<Error>()).map(|e| format!("{e:?}"));
+                assert_eq!(inner.as_deref(), Some(expected.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_written_at_once_is_queued_a_piece_at_a_time() {
+        let (pieces, received) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
+        let sizes = std::thread::spawn(move || received.iter().map(|p: Vec<u8>| p.len()).collect::<Vec<_>>());
+        let mut queue = Queue { pieces, piece: Vec::new() };
+        std::io::Write::write_all(&mut queue, &vec![7u8; 3 * QUEUE_PIECE_BYTES + 5]).unwrap();
+        std::io::Write::flush(&mut queue).unwrap();
+        drop(queue);
+        assert_eq!(sizes.join().unwrap(), [QUEUE_PIECE_BYTES, QUEUE_PIECE_BYTES, QUEUE_PIECE_BYTES, 5]);
     }
 
     #[test]

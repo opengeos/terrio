@@ -120,20 +120,24 @@ trait FeatureSource: Send {
 
 /// The features of a source that reads a local copy of a remote file, which lives as long as the
 /// source does.
-struct CopiedSource {
+struct UrlSource {
     inner: Box<dyn FeatureSource>,
-    copy: std::sync::Arc<crate::vfs::LocalPath>,
+    /// `None` for a remote file read in place.
+    copy: Option<std::sync::Arc<crate::vfs::LocalPath>>,
     /// The URL the copy was made from, which errors name in place of the copy.
     url: std::sync::Arc<str>,
 }
 
-impl FeatureSource for CopiedSource {
+impl FeatureSource for UrlSource {
     fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
         self.inner.filter_attributes(expression)
     }
 
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
-        self.inner.next_batch().map_err(|e| crate::dataset::naming_resolved_dataset(e, &self.url, &self.copy))
+        self.inner.next_batch().map_err(|e| match &self.copy {
+            Some(copy) => crate::dataset::naming_resolved_dataset(e, &self.url, copy),
+            None => crate::dataset::naming_remote_dataset(e, &self.url),
+        })
     }
 
     fn set_batch_bytes(&mut self, bytes: usize) {
@@ -150,7 +154,7 @@ impl FeatureSource for CopiedSource {
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
         let (copy, url) = (self.copy.clone(), self.url.clone());
-        Some(self.inner.reopen()?.map(|inner| Box::new(CopiedSource { inner, copy, url }) as Box<dyn FeatureSource>))
+        Some(self.inner.reopen()?.map(|inner| Box::new(UrlSource { inner, copy, url }) as Box<dyn FeatureSource>))
     }
 }
 
@@ -339,7 +343,14 @@ impl FeatureReader {
     /// Keeps the local copy of a remote file this reader reads until the reader is dropped; its
     /// errors name `url`.
     fn keeping(mut self, copy: &std::sync::Arc<crate::vfs::LocalPath>, url: &std::sync::Arc<str>) -> Self {
-        self.source = Box::new(CopiedSource { inner: self.source, copy: copy.clone(), url: url.clone() });
+        self.source = Box::new(UrlSource { inner: self.source, copy: Some(copy.clone()), url: url.clone() });
+        self
+    }
+
+    /// Names `url` in this reader's errors, of a remote file read in place.
+    #[cfg(remote)]
+    fn naming(mut self, url: &str) -> Self {
+        self.source = Box::new(UrlSource { inner: self.source, copy: None, url: url.into() });
         self
     }
 
@@ -573,6 +584,24 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
         let (reader, http) = open_remote_gpkg(&remote)?;
         return open_gpkg(path, options, batch, || sqlite::FileDb::open_remote(reader.clone(), &http));
+    }
+    // A remote shapefile read without a box streams its `.shp` and `.dbf`; with one, its `.qix`
+    // comes first (see `open_vector`).
+    #[cfg(remote)]
+    if !local && options.spatial_filter.is_none() && crate::drivers::vector::shapefile_remote::is_remote_shapefile(path) {
+        // As `open_vector` checks the read it replaces.
+        let _scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
+        crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
+        match open_remote_shapefile(path, options, batch) {
+            Ok(Some(reader)) => return Ok(vec![reader]),
+            Ok(None) => {}
+            // A shapefile the native reader refuses is read by `open_vector`, which may hand it to
+            // GDAL, as before.
+            #[cfg(feature = "gdal")]
+            Err(_) => {}
+            #[cfg(not(feature = "gdal"))]
+            Err(e) => return Err(e),
+        }
     }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
         let ds = crate::open_vector(path, options)?;
@@ -925,9 +954,16 @@ impl FeatureSource for CsvSource {
 
 // Shapefile
 
+/// A shapefile's `.shp` or `.dbf`: a local file, or a file at a URL read as it arrives (seeking
+/// forward only, see [`crate::drivers::vector::shapefile_remote::Streamed`]): a streamed `.dbf`
+/// is read by ascending record, as a scan finds them, and a seek back fails rather than misreads.
+type ShpFile = Box<dyn ReadSeek>;
+trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
 struct ShpSource {
-    shp: BufReader<File>,
-    dbf: Option<(BufReader<File>, shapefile::DbfLayout, usize)>,
+    shp: BufReader<ShpFile>,
+    dbf: Option<(BufReader<ShpFile>, shapefile::DbfLayout, usize)>,
     fields: usize,
     fid: u64,
     shp_done: bool,
@@ -1027,13 +1063,13 @@ impl FeatureSource for ShpSource {
 
 enum ShpFilteredMode {
     Empty,
-    Indexed { shp: File, shp_len: u64, candidates: std::vec::IntoIter<(usize, u64)> },
-    Scan { shp: BufReader<File>, shp_len: u64, pos: u64, fid: usize },
+    Indexed { shp: ShpFile, shp_len: u64, candidates: std::vec::IntoIter<(usize, u64)> },
+    Scan { shp: BufReader<ShpFile>, shp_len: u64, pos: u64, fid: usize },
 }
 
 struct ShpFilteredSource {
     mode: ShpFilteredMode,
-    dbf: Option<(File, shapefile::DbfLayout, usize)>,
+    dbf: Option<(ShpFile, shapefile::DbfLayout, usize)>,
     fields: usize,
     rect: (f64, f64, f64, f64),
     organize: shapefile::OrganizePolygons,
@@ -1098,9 +1134,43 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
     let shp_len = shp_file.metadata()?.len();
     let mut head = [0u8; 100];
     let n = read_full(&mut shp_file, &mut head)?;
-    let mut layer = shapefile::header_layer(&head[..n], name).map_err(|_| Error::InvalidData(format!("'{path}' is not a shapefile")))?;
-    let cpg = shapefile::read_cpg(base);
+    let layer = shapefile::header_layer(&head[..n], name).map_err(|_| Error::InvalidData(format!("'{path}' is not a shapefile")))?;
     let prj = sidecar("prj").as_deref().and_then(shapefile::read_prj);
+    let dbf = match sidecar("dbf") {
+        Some(p) => {
+            let f = File::open(p)?;
+            let len = f.metadata()?.len();
+            Some((Box::new(f) as ShpFile, len))
+        }
+        None => None,
+    };
+    let rect = options.spatial_filter.map(crate::drivers::vector::corners_extent).filter(|r| r.0 <= r.2 && r.1 <= r.3);
+    let candidates = match rect {
+        Some(rect) => shapefile::open_qix_candidates(base, rect, shp_len)?,
+        None => None,
+    };
+    let files = ShpFiles { layer, prj, cpg: shapefile::read_cpg(base), shp: Box::new(shp_file), shp_len, dbf, candidates };
+    shapefile_source(files, options, batch)
+}
+
+/// A shapefile's files, opened, its `.shp` past its header: what [`shapefile_source`] reads.
+struct ShpFiles {
+    /// The layer its `.shp` header gives.
+    layer: Layer,
+    prj: Option<String>,
+    cpg: Option<String>,
+    shp: ShpFile,
+    shp_len: u64,
+    /// The `.dbf`, with its length.
+    dbf: Option<(ShpFile, u64)>,
+    /// The records its `.qix` finds in the box read, when it has one.
+    candidates: Option<Vec<(usize, u64)>>,
+}
+
+/// The stream of the features of a shapefile whose files are open, those in the box of `options`
+/// when it has one.
+fn shapefile_source(files: ShpFiles, options: &crate::VectorOpenOptions, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
+    let ShpFiles { mut layer, prj, cpg, shp, shp_len, dbf, candidates } = files;
     if prj.is_some() {
         crate::crs::prefetch();
     }
@@ -1108,8 +1178,9 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
 
     if let Some(bbox) = options.spatial_filter {
         let rect = crate::drivers::vector::corners_extent(bbox);
-        let dbf = shapefile::open_dbf_random(base, cpg.as_deref(), options.shapefile.encoding.as_deref())?;
+        let dbf = dbf.map(|(f, len)| shapefile::dbf_random(f, len, cpg.as_deref(), options.shapefile.encoding.as_deref())).transpose()?;
         if let Some((_, l, _)) = &dbf {
+            shapefile::declare_encoding(&layer.name, l.encoding);
             for f in &l.fields {
                 layer.add_field(f.clone());
             }
@@ -1117,10 +1188,10 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
         let fields = layer.schema.len();
         let mode = if rect.0 > rect.2 || rect.1 > rect.3 {
             ShpFilteredMode::Empty
-        } else if let Some(candidates) = shapefile::open_qix_candidates(base, rect, shp_len)? {
-            ShpFilteredMode::Indexed { shp: shp_file, shp_len, candidates: candidates.into_iter() }
+        } else if let Some(candidates) = candidates {
+            ShpFilteredMode::Indexed { shp, shp_len, candidates: candidates.into_iter() }
         } else {
-            ShpFilteredMode::Scan { shp: BufReader::with_capacity(1 << 20, shp_file), shp_len, pos: 100, fid: 0 }
+            ShpFilteredMode::Scan { shp: BufReader::with_capacity(1 << 20, shp), shp_len, pos: 100, fid: 0 }
         };
         return Ok((
             layer,
@@ -1138,10 +1209,10 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
         ));
     }
 
-    let shp = BufReader::with_capacity(1 << 20, shp_file);
-    let dbf = match sidecar("dbf") {
-        Some(p) => {
-            let mut r = BufReader::with_capacity(1 << 20, File::open(p)?);
+    let shp = BufReader::with_capacity(1 << 20, shp);
+    let dbf = match dbf {
+        Some((f, _)) => {
+            let mut r = BufReader::with_capacity(1 << 20, f);
             let mut start = [0u8; 32];
             let n = read_full(&mut r, &mut start)?;
             let len = shapefile::dbf_header_len(&start[..n])?;
@@ -1150,8 +1221,10 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
             let k = read_full(&mut r, &mut header[n..])?;
             header.truncate(n + k);
             let layout = shapefile::dbf_layout(&header, cpg.as_deref(), options.shapefile.encoding.as_deref())?;
-            // Records start at the header length (past any padding).
-            r.seek(SeekFrom::Start(layout.header_len as u64))?;
+            // Records start at the header length (past any padding); a streamed `.dbf` seeks
+            // forward only.
+            r.seek_relative(layout.header_len as i64 - (n + k) as i64)?;
+            shapefile::declare_encoding(&layer.name, layout.encoding);
             for f in &layout.fields {
                 layer.add_field(f.clone());
             }
@@ -1173,6 +1246,41 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
             organize: options.shapefile.method(),
         }),
     ))
+}
+
+/// The stream of the features of the shapefile at `path`, when it is a URL of one: its `.shp` and
+/// `.dbf` read from their start as they arrive (see
+/// [`crate::drivers::vector::shapefile_remote::streamed`]). `None` for another path, and for a
+/// shapefile without an `.shx` and `.dbf`, which is downloaded.
+#[cfg(remote)]
+pub(crate) fn open_remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Option<FeatureReader>> {
+    if !crate::drivers::vector::shapefile_remote::is_remote_shapefile(path) {
+        return Ok(None);
+    }
+    options.shapefile.encoding()?;
+    let opened = remote_shapefile(path, options, batch).map_err(|e| crate::dataset::naming_remote_dataset(e, path))?;
+    Ok(opened.map(|reader| reader.naming(path)))
+}
+
+#[cfg(remote)]
+fn remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Option<FeatureReader>> {
+    let Some(remote) = crate::drivers::vector::shapefile_remote::streamed(path)? else { return Ok(None) };
+    let layer = shapefile::header_layer(&remote.head, &remote.name)?;
+    let prj = remote.prj.and_then(|bytes| shapefile::decode_prj(bytes, &format!("{}.prj", remote.name)));
+    let files = ShpFiles {
+        layer,
+        prj,
+        cpg: remote.cpg,
+        shp: Box::new(remote.shp),
+        shp_len: remote.shp_len,
+        dbf: Some((Box::new(remote.dbf), remote.dbf_len)),
+        candidates: None,
+    };
+    let (layer, source) = shapefile_source(files, options, batch.max(1))?;
+    let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+    crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(shown), false)?;
+    let layer = crate::dataset::fix_layer(layer, shown, VectorDriver::Shapefile);
+    Ok(Some(FeatureReader::new(layer, source).with_range(options)))
 }
 
 // FlatGeobuf
