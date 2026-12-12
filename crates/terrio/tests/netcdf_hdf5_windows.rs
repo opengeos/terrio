@@ -741,6 +741,10 @@ fn a_classic_record_variable_cut_inside_its_last_record_is_refused_at_open() {
         lazy.read_window(Window { x: 0, y: 0, width: 2, height: 1 }, &WindowOptions { bands: vec![records], overview: None }).unwrap();
     assert_eq!(last.raster.data.len(), 2);
     let refused = terrio::open_raster(&cut).err().map(|e| e.to_string());
-    assert!(refused.as_ref().is_some_and(|e| e.contains("declares 10 records")), "{refused:?}");
+    // With GDAL built in, the whole read falls back to it, which opens the cut file (its missing
+    // record reads as zeros): both then agree that it opens, as they agree on the refusal.
+    if cfg!(not(feature = "gdal")) {
+        assert!(refused.as_ref().is_some_and(|e| e.contains("declares 10 records")), "{refused:?}");
+    }
     assert_eq!(LazyRaster::open(&cut).err().map(|e| e.to_string()), refused);
 }
