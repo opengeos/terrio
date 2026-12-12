@@ -100,9 +100,9 @@ def test_registry_epsg_proj4_and_wkt_sweep():
     sampled = [e for e in candidates if int(e["code"]) in must_check]
     sampled.extend(candidates[::15])
 
-    # Terrio embeds EPSG v13.102 (PROJ 9.9.0); older PROJ releases (e.g. 9.7 in GDAL 3.12) use
-    # earlier datum names (ETRS89 vs ETRS89-AUT_2002 / EUREF89, JGD2011 vs JGD2024).
-    proj_matches_epsg13 = _proj_version() >= (9, 8)
+    # Terrio embeds EPSG v13.102 (PROJ 9.9.0); earlier PROJ releases (e.g. 9.8.1 in GDAL 3.12.2)
+    # ship EPSG v12 datum names (ETRS89 vs ETRS89-AUT_2002 / EUREF89, JGD2011 vs JGD2024).
+    proj_matches_epsg13 = _proj_version() >= (9, 9)
     empty_proj4_regressions: list[tuple[int, str]] = []
     wkt_mismatches: list[tuple[int, str]] = []
     seen: set[int] = set()
