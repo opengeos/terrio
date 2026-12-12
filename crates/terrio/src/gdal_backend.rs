@@ -546,11 +546,13 @@ fn ogr_geometry_type(layer: &Layer) -> OGRwkbGeometryType::Type {
         }
     }
     // SAFETY: pure functions of their arguments.
-    if has_z {
-        ty = unsafe { gdal_sys::OGR_GT_SetZ(ty) };
-    }
-    if has_m {
-        ty = unsafe { gdal_sys::OGR_GT_SetM(ty) };
+    unsafe {
+        if has_z {
+            ty = gdal_sys::OGR_GT_SetZ(ty);
+        }
+        if has_m {
+            ty = gdal_sys::OGR_GT_SetM(ty);
+        }
     }
     ty
 }
