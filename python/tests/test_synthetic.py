@@ -182,8 +182,8 @@ def test_write_vector_formats(tmp_path, ext):
 
 
 @pytest.mark.parametrize("ext", ["gpkg", "fgb"])
-def test_write_vector_of_a_dataset_or_layer_in_place(tmp_path, ext):
-    """A layer and a dataset of one layer are written as they are, and keep their content."""
+def test_write_vector_of_a_dataset_or_layer_reads_back_the_same(tmp_path, ext):
+    """A layer, a dataset of one layer and a list of one layer write the same, and leave the source as it was."""
     src = tmp_path / f"squares.{ext}"
     terrio.write_vector(POLYGONS, str(src))
     ds = terrio.open_vector(str(src))

@@ -51,8 +51,9 @@ const CHUNK_BYTES: usize = 8 << 20;
 /// [`write`], through the multi-layer sink: the rows are encoded a chunk at a time into temporary
 /// files and copied into the database, so that the file is not held whole beside the rows (the
 /// tables and values are those of [`to_bytes`]). The file is written in place, as
-/// [`std::fs::write`] writes it. `false`, with the file untouched, where the sink cannot write the
-/// layers (see [`crate::stream::GpkgLayersWriter`]) or `path` is not a regular file (a device or
+/// [`std::fs::write`] writes it, so that only an I/O error leaves a partial file (the layers the
+/// whole-layer writer refuses are left to it). `false`, with the file untouched, where the sink
+/// cannot write the layers (see [`crate::stream::GpkgLayersWriter`]) or `path` is not a regular file (a device or
 /// pipe, which the sink would have to seek): they are then written whole.
 #[cfg(not(target_family = "wasm"))]
 fn write_streamed(layers: &[Layer], path: &str) -> Result<bool> {
@@ -60,8 +61,17 @@ fn write_streamed(layers: &[Layer], path: &str) -> Result<bool> {
     if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
         return Ok(false);
     }
+    // A JSON field adds the `gpkg_data_columns` tables, and a layer named as one is refused only
+    // when the tables are written, after the file is opened: the whole-layer writer refuses it
+    // before the file is touched, and so is left to.
+    let json = layers.iter().any(|l| l.schema.fields().iter().any(|f| f.field_type == wbvector::FieldType::Json));
+    let taken = |l: &Layer| ["gpkg_data_columns", "gpkg_data_column_constraints"].iter().any(|n| l.name.eq_ignore_ascii_case(n));
+    if json && layers.iter().any(taken) {
+        return Ok(false);
+    }
     let schemas: Vec<Layer> = layers.iter().map(schema_of).collect();
-    let open = || std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path);
+    // The sink only writes and seeks the file.
+    let open = || std::fs::File::create(path);
     let Some(mut sink) = GpkgLayersSink::create_with(open, &schemas, false, "fid", &[])? else {
         return Ok(false);
     };
@@ -1565,5 +1575,24 @@ mod tests {
         assert_eq!(std::fs::read(&link).unwrap(), std::fs::read(&target).unwrap());
         assert_eq!(wbvector::geopackage::read_layer(link.to_str().unwrap(), "points").unwrap().len(), 1);
         write(std::slice::from_ref(&layer), "/dev/null").unwrap();
+    }
+
+    /// A write that fails leaves an existing file as it was, as when the whole file is built
+    /// before it is written: here a layer named as the table that a JSON field adds, which only
+    /// shows once the layers' tables are written.
+    #[test]
+    fn a_failed_write_leaves_the_existing_file() {
+        let mut json = Layer::new("data").with_epsg(4326);
+        json.add_field(FieldDef::new("doc", FieldType::Json));
+        json.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Text("{}".into())] });
+        let mut taken = Layer::new("gpkg_data_columns").with_epsg(4326);
+        taken.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![] });
+        let layers = [taken, json];
+        assert!(to_bytes(&layers).is_err(), "the whole-layer writer refuses the layers");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.gpkg");
+        std::fs::write(&path, b"existing").unwrap();
+        assert!(write(&layers, path.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     }
 }
