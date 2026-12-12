@@ -99,6 +99,26 @@ DXF exports use the native CAD writer when the `cad` feature is enabled, includi
 with `gdal`. Use the Rust `gdal_backend` API explicitly to select GDAL's DXF writer.
 See [CAD drawings](formats.md#cad-drawings-dwg-and-dxf) for the native subset.
 
+## Intentional divergences from GDAL
+
+Terrio aims for GDAL/PROJ parity by default, verified against GDAL 3.13.3 and PROJ 9.9.0 in
+CI conformance suites. The table below is the central registry of cases where terrio
+deliberately differs from GDAL, why, and how to select GDAL's behavior where an opt-in exists.
+
+| Area | Terrio default | GDAL behavior | Opt-in / control | Rationale & reference |
+|---|---|---|---|---|
+| Warp chunk-grid invariance | `TERRIO_WARP_GRID=STABLE` (resampling results do not vary with output tiling/chunking) | Chunk-dependent edge sampling in `gdalwarp` | Set `TERRIO_WARP_GRID=GDAL` or pass `--grid-invariant false` | Deterministic outputs across memory limits and streaming chunks ([CLI docs](cli.md)) |
+| GDAL release arithmetic profile | `TERRIO_GDAL_COMPAT=3.12` (GDAL 3.12.x resampling, NaN handling, and packed `NBITS` rules) | GDAL 3.13.x changes in cubic/lanczos/average/RMS kernels and `NBITS` handling | Set `TERRIO_GDAL_COMPAT=3.13` (or `--kernel-version 3.13` on `warp`) | Preserves backwards compatibility with GDAL 3.12 baselines while allowing 3.13 parity ([CLI docs](cli.md)) |
+| GeoTIFF first-image mask flags (`1/5`) | Honors a reduced-resolution first image/mask pair marked `NewSubfileType` `1` and `5` (including external `.ovr` files) | GDAL 3.13.3 ignores a mask marked `5` on the first image | Normalize flags to `0/4` for identical reads in GDAL | Requested in [#748](https://github.com/opengeos/terrio/issues/748); see [Deliberate TIFF mask difference](gdal-parity-recommendations.md#deliberate-tiff-mask-difference) |
+| Antimeridian `transform_bounds` | Expands wrapping geographic longitude bounds to full `[-180, 180]` (in target angular units) | Can produce wrapped or split intervals depending on densification | Densify manually if an inverted `min_x > max_x` box is wanted | Guarantees valid `min_x <= max_x` bounding boxes for spatial queries and clipping |
+| `translate` whole-image `average`/`rms`/`mode` | Reads the translated window whole before aggregating | `gdal_translate` reads swaths/blocks independently, which can shift edge pixels | N/A (matches rasterio) | Avoids block-boundary artifacts in downsampled outputs |
+| Invalid or lossy PROJJSON export/import | Refuses CRSs it would misdescribe (auxiliary spheres `+R_A`/`+R_C`, non-finite parameters, dynamic CRSs without epoch, unsupported parameters) | PROJ may drop unknown parameters or approximate lossy forms | Use WKT or an authority code when round-tripping full definitions | Prevents silent coordinate corruption during serialization |
+| Legacy GeoKey fallbacks | Reads `ProjScaleAtCenterGeoKey` on Stereographic when `ProjScaleAtNatOriginGeoKey` is absent, and `ProjStdParallel1GeoKey` on Polar Stereographic without an origin latitude | libgeotiff uses `k=1` for Stereographic and `lat_ts=0` at north pole for Polar Stereographic | Write standard `ProjScaleAtNatOriginGeoKey` and `ProjNatOriginLatGeoKey` | Preserves compatibility with files written by earlier terrio releases and third-party writers |
+| Vector tile (MBTiles / PMTiles) omitted FIDs | Assigns deterministic sequential feature IDs when MVT features omit `id` | OGR assigns 0-based or driver-specific synthetic FIDs | Include explicit feature IDs in source tiles | Deterministic feature iteration across streaming reads |
+| Native CAD (DWG/DXF) driver priority | Native `cad` driver takes priority over the optional GDAL backend for DXF/DWG | GDAL uses its own DXF driver | Use `GDAL:` prefix for reads, or `gdal_backend::write_vector` explicitly for DXF writes | Keeps pure-Rust behavior consistent whether `--features gdal` is enabled or not |
+| Resource limit refusals with `--features gdal` | `ResourceLimit` / `DecodedLimitExceeded` errors are terminal and never fall back to GDAL | GDAL has no equivalent unified native memory/expansion budget | Raise the relevant budget option (for example `TERRIO_GDAL_MAX_VECTOR_BYTES`) | Prevents untrusted inputs from bypassing native safety limits via fallback |
+| Remote grid fetch-failure tracking | Records network fetch failures per grid name until `reset_grid_cache()` or `register_grid()`, so subsequent points falling back out of that grid also error, and batch 3D callers (such as vector reprojection) propagate `transform_3d` errors for the call | PROJ 9.9.0 tracks network errors per call and reports per-point `HUGE_VAL` in batch transforms | Call `reset_grid_cache()` or register the grid locally via `register_grid()` | Matches horizontal datum `transform_with` failure tracking and avoids silent fallback to ballpark after a network failure |
+
 ## The optional GDAL backend
 
 For the long tail of formats (HDF4, NITF, KEA, PCIDSK, SQLite, ODS and XLS spreadsheets...),

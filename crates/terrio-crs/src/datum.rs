@@ -28,13 +28,15 @@
 use super::grid::{self, GridSet, GridShiftKinds};
 use super::math::Ell;
 use super::params::Params;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type CachedGridSets = ((u64, u64), Arc<[Arc<GridSet>]>);
 
 /// The grids of a step, by their `grids=` list, loaded when first used.
 #[derive(Debug)]
 pub(crate) struct Grids {
     spec: String,
-    sets: OnceLock<Vec<Arc<GridSet>>>,
+    sets: Mutex<Option<CachedGridSets>>,
     kinds: OnceLock<Option<GridShiftKinds>>,
 }
 
@@ -58,21 +60,30 @@ impl std::fmt::Debug for GridSet {
 
 impl Grids {
     fn new(spec: &str) -> Self {
-        Self { spec: spec.to_string(), sets: OnceLock::new(), kinds: OnceLock::new() }
+        Self { spec: spec.to_string(), sets: Mutex::new(None), kinds: OnceLock::new() }
     }
 
     /// The grids, loaded with `load` (`None` when a required one is missing, which is not
     /// remembered so that a grid installed later is found).
-    /// Under `grid::without_grids`, they are loaded anew (as missing) and not kept.
-    fn get(&self, load: fn(&str) -> Option<Vec<Arc<GridSet>>>) -> Option<std::borrow::Cow<'_, [Arc<GridSet>]>> {
+    /// Under `grid::without_grids`, they are loaded uncached. When a cache reset or grid
+    /// registration advances `grid::epoch()`, the cached entry is refreshed in place for the
+    /// new epoch rather than staying disabled or returning stale grids.
+    fn get(&self, load: fn(&str) -> Option<Vec<Arc<GridSet>>>) -> Option<Arc<[Arc<GridSet>]>> {
         if grid::without_grids_active() {
-            return load(&self.spec).map(std::borrow::Cow::Owned);
+            return load(&self.spec).map(Arc::from);
         }
-        if let Some(s) = self.sets.get() {
-            return Some(std::borrow::Cow::Borrowed(s));
+        let epoch = grid::epoch();
+        if let Some((saved_epoch, s)) = self.sets.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && *saved_epoch == epoch
+        {
+            return Some(Arc::clone(s));
         }
-        let s = load(&self.spec)?;
-        Some(std::borrow::Cow::Borrowed(self.sets.get_or_init(|| s)))
+        let loaded: Arc<[Arc<GridSet>]> = Arc::from(load(&self.spec)?);
+        let mut guard = self.sets.lock().unwrap_or_else(|e| e.into_inner());
+        if grid::epoch() == epoch {
+            *guard = Some((epoch, Arc::clone(&loaded)));
+        }
+        Some(loaded)
     }
 }
 

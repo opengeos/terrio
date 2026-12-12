@@ -28,6 +28,8 @@ The frozen masked-external cubic 26×41 reference pins 488 differing values out 
 3,198 against unmodified GDAL output. Terrio is checked against a second GDAL control
 whose first image/mask flags are normalized to 0/4 without changing stored samples.
 Both references remain checked; this behavior is not described as GDAL pixel parity.
+For the full list of deliberate differences from GDAL (including `TERRIO_WARP_GRID` and
+`TERRIO_GDAL_COMPAT`), see [Intentional divergences from GDAL](gdal.md#intentional-divergences-from-gdal).
 
 ## Prioritized additions
 

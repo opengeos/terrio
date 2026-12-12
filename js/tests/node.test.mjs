@@ -803,6 +803,11 @@ test("CRS transforms", () => {
   assert.match(terrio.crsToWkt1Strict("EPSG:32633"), /^PROJCS\["WGS 84 \/ UTM zone 33N",.*AUTHORITY\["EPSG","32633"\]\]$/);
   assert.equal(terrio.crsToWkt1Strict("+proj=longlat +ellps=clrk66 +nadgrids=conus +no_defs"), undefined);
   assert.equal(terrio.crsToWkt1Strict("EPSG:4979"), undefined);
+  const wgs84LonLat = 'GEOGCRS["WGS 84 (lon/lat)",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["longitude",east,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["latitude",north,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]';
+  assert.equal(terrio.crsEquals("EPSG:4326", terrio.crsToProjjson("EPSG:4326")), true);
+  assert.equal(terrio.crsEquals("EPSG:4326", "EPSG:3857"), false);
+  assert.equal(terrio.crsEquals("EPSG:4326", wgs84LonLat), false);
+  assert.equal(terrio.crsEquals("EPSG:4326", wgs84LonLat, true), true);
   assert.match(crs.name, /UTM zone 33N/);
   assert.equal(crs.geographic, false);
   // PROJ 9.9.0 resolves the authority version separately from the EPSG code.

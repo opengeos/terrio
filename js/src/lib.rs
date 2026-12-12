@@ -1261,6 +1261,10 @@ impl terrio_crs_js_bindings::CrsBackend for TerrioCrs {
         terrio::crs::list_crs(query)
     }
 
+    fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool, Self::Error> {
+        SpatialRef::is_same_definitions(a, b, ignore_axis_order)
+    }
+
     fn take_warnings() -> Vec<String> {
         terrio::warnings::take()
     }
@@ -1403,6 +1407,13 @@ pub fn crs_to_proj4_gdal(crs: &str) -> Result<Option<String>, JsError> {
 #[wasm_bindgen(js_name = crsToWkt1Strict)]
 pub fn crs_to_wkt1_strict(crs: &str) -> Result<Option<String>, JsError> {
     terrio_crs_js_bindings::crs_to_wkt1_strict::<TerrioCrs>(crs)
+}
+
+/// Whether two CRS definitions describe the same coordinate reference system, matching GDAL 3.12.1's
+/// `OSRIsSameEx` (`ignoreAxisOrder` defaults to `false`).
+#[wasm_bindgen(js_name = crsEquals)]
+pub fn crs_equals(a: &str, b: &str, ignore_axis_order: Option<bool>) -> Result<bool, JsError> {
+    terrio_crs_js_bindings::crs_equals::<TerrioCrs>(a, b, ignore_axis_order)
 }
 
 /// The formats terrio reads and writes: `[{ name, long_name, kind, extensions, read, write }]`.

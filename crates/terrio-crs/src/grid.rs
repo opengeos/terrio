@@ -148,6 +148,9 @@ type TiffDecoder = tiff::decoder::Decoder<GridReader>;
 struct TiffFile {
     /// The decoder and the image it is on.
     decoder: Mutex<(TiffDecoder, usize)>,
+    /// Name of a remote grid so lazy pixel-block I/O errors record `fetch_failed`.
+    #[cfg(remote)]
+    remote_name: Option<String>,
 }
 
 /// One grid with its metadata.
@@ -226,15 +229,34 @@ impl TiffImage {
         if let Some(b) = slot.get() {
             return Some(b);
         }
+        let record_io = |err: &tiff::TiffError| {
+            #[cfg(remote)]
+            if matches!(err, tiff::TiffError::IoError(_))
+                && let Some(name) = self.file.remote_name.as_deref()
+            {
+                record_fetch_failure(name);
+            }
+            let _ = err;
+        };
         let decoded = {
             let mut guard = self.file.decoder.lock().unwrap_or_else(PoisonError::into_inner);
             let (dec, current) = &mut *guard;
             if *current != self.ifd {
-                dec.seek_to_image(self.ifd).ok()?;
+                if let Err(err) = dec.seek_to_image(self.ifd) {
+                    record_io(&err);
+                    return None;
+                }
                 *current = self.ifd;
             }
             let (w, _) = dec.chunk_data_dimensions(id);
-            let values = match dec.read_chunk(id).ok()? {
+            let chunk = match dec.read_chunk(id) {
+                Ok(c) => c,
+                Err(err) => {
+                    record_io(&err);
+                    return None;
+                }
+            };
+            let values = match chunk {
                 tiff::decoder::DecodingResult::F32(v) => v.into_iter().map(f64::from).collect(),
                 tiff::decoder::DecodingResult::F64(v) => v,
                 tiff::decoder::DecodingResult::I16(v) => v.into_iter().map(f64::from).collect(),
@@ -561,6 +583,12 @@ const MAX_GRID_SAMPLES: usize = 64;
 
 /// Reads the images of a PROJ GeoTIFF grid, as PROJ's `GTiffDataset::nextGrid`.
 fn read_tiff(reader: GridReader) -> Option<GridFile> {
+    read_tiff_named(reader, None)
+}
+
+fn read_tiff_named(reader: GridReader, remote_name: Option<String>) -> Option<GridFile> {
+    #[cfg(not(remote))]
+    let _ = remote_name;
     use tiff::decoder::Decoder;
     use tiff::tags::Tag;
     let mut dec = Decoder::new(reader).ok()?.with_limits(grid_tiff_limits());
@@ -683,7 +711,11 @@ fn read_tiff(reader: GridReader) -> Option<GridFile> {
             break;
         }
     }
-    let file = Arc::new(TiffFile { decoder: Mutex::new((dec, ifd.saturating_sub(1))) });
+    let file = Arc::new(TiffFile {
+        decoder: Mutex::new((dec, ifd.saturating_sub(1))),
+        #[cfg(remote)]
+        remote_name,
+    });
     let mut first: Option<Arc<Source>> = None;
     for (
         ext,
@@ -886,9 +918,22 @@ fn files() -> &'static FileCache {
     F.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A late lookup must not overwrite a result cached after a reset. Check while
-/// holding the cache lock so reset either invalidates this write or clears it.
+/// A late lookup must not overwrite a result cached after a reset or hide a grid registered
+/// meanwhile (`register_grid` stores into `registered` before clearing `files`, and locks are
+/// taken in [`hold_for_fork`]'s order: `registered` before `files`).
 fn cache_file_result(name: &str, generation: u64, file: Option<Arc<GridFile>>, warnings: Vec<String>) {
+    if file.is_none() {
+        let names = linked_names(name);
+        let reg = registered().lock().unwrap_or_else(PoisonError::into_inner);
+        if names.iter().any(|n| reg.contains_key(n.as_str())) {
+            return;
+        }
+        let mut cache = files().lock().unwrap_or_else(PoisonError::into_inner);
+        if generation == cache_generation() {
+            cache.insert(name.to_string(), (generation, None, warnings));
+        }
+        return;
+    }
     let mut cache = files().lock().unwrap_or_else(PoisonError::into_inner);
     if generation == cache_generation() {
         cache.insert(name.to_string(), (generation, file, warnings));
@@ -922,6 +967,10 @@ pub fn register_grid(name: &str, bytes: Vec<u8>) {
         for n in &names {
             failures.remove(n);
         }
+    }
+    {
+        let mut s = sets_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        s.retain(|(k, _), _| !names.iter().any(|n| n == k));
     }
     REGISTRATIONS.fetch_add(1, Ordering::SeqCst);
     crate::def::forget_definitions();
@@ -1236,7 +1285,7 @@ fn download_whole() -> bool {
 fn open_remote(name: &str) -> Result<GridFile, bool> {
     let url = cdn_url(name).ok_or(true)?;
     let reader = crate::network::open(&url).map_err(|e| e.kind() == std::io::ErrorKind::NotFound)?;
-    read_tiff(GridReader::Remote(reader)).ok_or(false)
+    read_tiff_named(GridReader::Remote(reader), Some(name.to_string())).ok_or(false)
 }
 
 /// Downloads a grid whole into the cache directory and reads it. The download goes to a scratch
@@ -1471,13 +1520,28 @@ pub(crate) fn available(name: &str) -> bool {
         return a;
     }
     let a = present_locally(name) || (network_enabled() && cdn_name(name).is_some());
+    if !a {
+        // Hold `registered` before `availability` (matching `hold_for_fork`) so a lookup that
+        // started before `register_grid` cannot cache `false` after `register_grid` cleared the
+        // cache.
+        let names = linked_names(name);
+        let reg = registered().lock().unwrap_or_else(PoisonError::into_inner);
+        if names.iter().any(|n| reg.contains_key(n.as_str())) {
+            return true;
+        }
+        let mut m = availability().lock().unwrap_or_else(PoisonError::into_inner);
+        if generation == cache_generation() {
+            m.insert(name.to_string(), (generation, false));
+        }
+        return false;
+    }
     {
         let mut m = availability().lock().unwrap_or_else(PoisonError::into_inner);
         if generation == cache_generation() {
-            m.insert(name.to_string(), (generation, a));
+            m.insert(name.to_string(), (generation, true));
         }
     }
-    a
+    true
 }
 
 /// Forgets which grids were found, so that the next lookups search again (after the grid
@@ -3024,7 +3088,11 @@ mod tests {
             image.write_data(&[1.0f32; 4]).unwrap();
         }
         let dec = Decoder::new(GridReader::Bytes(Cursor::new(bytes.into_inner().into()))).unwrap();
-        let file = Arc::new(TiffFile { decoder: Mutex::new((dec, 0)) });
+        let file = Arc::new(TiffFile {
+            decoder: Mutex::new((dec, 0)),
+            #[cfg(remote)]
+            remote_name: None,
+        });
 
         let make_cache = |w: usize| {
             let lock = OnceLock::new();
@@ -3109,5 +3177,28 @@ mod tests {
             };
             assert_eq!(truncating.value(0, 0, 1), None);
         }
+    }
+
+    #[test]
+    fn late_negative_cache_writes_do_not_hide_a_registered_grid() {
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                // Remove the synthetic test key even if an assertion panics.
+                registered().lock().unwrap_or_else(PoisonError::into_inner).remove(self.0);
+                files().lock().unwrap_or_else(PoisonError::into_inner).remove(self.0);
+                availability().lock().unwrap_or_else(PoisonError::into_inner).remove(self.0);
+            }
+        }
+        let name = "terrio_test_late_cache_race_grid.gtx";
+        let _cleanup = Cleanup(name);
+        let generation = cache_generation();
+        // Simulate a grid being registered after another lookup captured `generation`.
+        register_grid(name, Vec::new());
+        // A late `None` file result from before registration must not poison `files()`.
+        cache_file_result(name, generation, None, Vec::new());
+        assert!(!files().lock().unwrap_or_else(PoisonError::into_inner).contains_key(name));
+        // Availability must report true once registered and never cache false.
+        assert!(available(name));
     }
 }
