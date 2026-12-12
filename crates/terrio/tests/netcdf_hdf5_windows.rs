@@ -706,3 +706,41 @@ fn a_netcdf4_file_with_a_user_block_reads_by_window_as_it_reads_whole() {
         assert!(same(&eager.raster.data.to_f64_vec(), &expected), "{subdataset}");
     }
 }
+
+/// A classic file with a record dimension (10 records of one 6 x 8 Float32 variable, written by
+/// hand) and the same cut off inside its last record, as an interrupted download is: the reader
+/// refuses the cut file when it is opened, as it does the whole read, not at the last band.
+#[test]
+fn a_classic_record_variable_cut_inside_its_last_record_is_refused_at_open() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let name = |s: &str| [&(s.len() as i32).to_be_bytes()[..], s.as_bytes(), &vec![0; (4 - s.len() % 4) % 4]].concat();
+    let (records, rows, cols) = (10usize, 6usize, 8usize);
+    let mut header = b"CDF\x01".to_vec();
+    header.extend((records as i32).to_be_bytes());
+    header.extend([0x0A_i32, 3].iter().flat_map(|v| v.to_be_bytes()));
+    for (dimension, size) in [("time", 0), ("y", rows as i32), ("x", cols as i32)] {
+        header.extend(name(dimension));
+        header.extend(size.to_be_bytes());
+    }
+    header.extend([0_i32, 0].iter().flat_map(|v| v.to_be_bytes()));
+    header.extend([0x0B_i32, 1].iter().flat_map(|v| v.to_be_bytes()));
+    header.extend(name("b"));
+    header.extend([3_i32, 0, 1, 2, 0, 0, 5, (rows * cols * 4) as i32].iter().flat_map(|v| v.to_be_bytes()));
+    header.extend(((header.len() + 4) as i32).to_be_bytes());
+    let mut file = header;
+    file.extend((0..records * rows * cols).flat_map(|i| ((i * 7 % 100) as f32).to_be_bytes()));
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("records.nc");
+    let cut = dir.path().join("cut.nc");
+    std::fs::write(&whole, &file).unwrap();
+    std::fs::write(&cut, &file[..file.len() - rows * cols * 2]).unwrap();
+    let (whole, cut) = (format!("NETCDF:\"{}\":b", whole.display()), format!("NETCDF:\"{}\":b", cut.display()));
+    let mut lazy = LazyRaster::open(&whole).unwrap();
+    assert_eq!(lazy.band_count(), records);
+    let last =
+        lazy.read_window(Window { x: 0, y: 0, width: 2, height: 1 }, &WindowOptions { bands: vec![records], overview: None }).unwrap();
+    assert_eq!(last.raster.data.len(), 2);
+    let refused = terrio::open_raster(&cut).err().map(|e| e.to_string());
+    assert!(refused.as_ref().is_some_and(|e| e.contains("declares 10 records")), "{refused:?}");
+    assert_eq!(LazyRaster::open(&cut).err().map(|e| e.to_string()), refused);
+}
