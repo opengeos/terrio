@@ -158,7 +158,8 @@ than WKB, or date fields) opens the URL twice, once to profile the layer, each t
 of its own. A read given a spatial filter
 (`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
 reads the index by range requests and fetches only the features found; without one,
-`terrio.open_vector` of a FlatGeobuf URL downloads the whole file first.
+`terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
+and reads every feature of the copy into memory, the bytes GDAL reads.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is
