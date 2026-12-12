@@ -835,14 +835,22 @@ pub fn open_raster_lazy(path: &str) -> Result<LazyRaster> {
 /// whole.
 pub fn open_raster_by_window(path: &str) -> Option<LazyRaster> {
     use crate::formats::RasterDriver;
-    #[cfg(feature = "zarr")]
-    let driver = crate::drivers::zarr::parse_name(path).map(|_| RasterDriver::Zarr).or_else(|| RasterDriver::for_extension(path));
-    #[cfg(not(feature = "zarr"))]
-    let driver = RasterDriver::for_extension(path);
+    let driver = window_driver(path);
     if !driver.is_some_and(RasterDriver::reads_by_window) || path.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("GDAL:")) {
         return None;
     }
     LazyRaster::open(path).ok().filter(|r| driver != Some(RasterDriver::VRT) || r.reads_by_window())
+}
+
+/// The driver [`open_raster_by_window`] takes `path` for: its extension's (a file in a remote
+/// store's tree, `s3://b/x.zarr/m.vrt`, is a VRT), else Zarr for a name the Zarr reader takes.
+fn window_driver(path: &str) -> Option<crate::formats::RasterDriver> {
+    let driver = crate::formats::RasterDriver::for_extension(path);
+    #[cfg(feature = "zarr")]
+    if driver.is_none() && crate::drivers::zarr::parse_name(path).is_some() {
+        return Some(crate::formats::RasterDriver::Zarr);
+    }
+    driver
 }
 
 /// A raster a public constructor opened (callers may hand them untrusted files), unless it
@@ -5849,6 +5857,18 @@ fn check_max_threads(max_threads: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A file in a remote Zarr store's tree is taken for its own format (a VRT stays a VRT, and
+    /// is opened only when it reads by window); a store's names are Zarr.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn window_reads_take_files_in_a_zarr_tree_for_their_own_format() {
+        use crate::formats::RasterDriver;
+        assert_eq!(window_driver("s3://b/x.zarr/m.vrt"), Some(RasterDriver::VRT));
+        assert_eq!(window_driver("https://h/x.zarr/m.tif"), Some(RasterDriver::GTiff));
+        assert_eq!(window_driver("s3://b/x.zarr"), Some(RasterDriver::Zarr));
+        assert_eq!(window_driver("s3://b/x.zarr/group/array"), Some(RasterDriver::Zarr));
+        assert_eq!(window_driver("ZARR:\"/data/x\""), Some(RasterDriver::Zarr));
+    }
     /// A GeoTIFF is opened to be copied by window; a format read whole, or a file the lazy reader
     /// cannot open (which the whole read may still read, through GDAL, or report), is left to
     /// the whole read.

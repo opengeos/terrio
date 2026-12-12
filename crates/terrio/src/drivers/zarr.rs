@@ -2689,9 +2689,10 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         rows,
         bands,
         x_min: gt[0],
-        // A south-up grid keeps its origin at the top, and a raster without a geotransform spans
-        // (0, 0) to (cols, rows), as `common::make_raster` builds them.
-        y_min: if gt[5] > 0.0 { gt[3] } else { gt[3] + gt[5] * rows as f64 },
+        // A north-up grid's origin is its top; a south-up grid's, and that of a raster without
+        // a geotransform (which spans (0, 0) to (cols, rows), as `common::make_raster` builds
+        // them), is its bottom.
+        y_min: if has_gt && gt[5] < 0.0 { gt[3] + gt[5] * rows as f64 } else { gt[3] },
         cell_size_x: gt[1],
         cell_size_y: gt[5].abs(),
         nodata: array.fill.unwrap_or(-9999.0),
@@ -4675,6 +4676,12 @@ mod tests {
         assert_eq!(r.row_alignment(), Some(16));
         let h = r.header();
         assert_eq!((h.raster.x_min, h.raster.y_min, h.raster.cell_size_x, h.raster.cell_size_y), (0.0, 0.0, 1.0, 1.0));
+        // Read whole, too.
+        let whole = crate::open_raster(name).unwrap();
+        assert_eq!(
+            (whole.raster.x_min, whole.raster.y_min, whole.raster.y_max(), whole.geotransform_present),
+            (0.0, 0.0, rows as f64, Some(false))
+        );
 
         let out = dir.path().join("copy.tif");
         let mut options = crate::RasterWriteOptions { compression: Some("DEFLATE".into()), tile_size: Some(16), ..Default::default() };

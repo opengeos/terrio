@@ -1131,6 +1131,37 @@ mod tests {
         }
     }
 
+    /// A Zarr store is contoured a strip of rows at a time, as its windows are read alone, with
+    /// the output of its whole read.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn strips_of_a_zarr_store_give_the_in_memory_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.zarr");
+        let path = path.to_str().unwrap();
+        let mut ds = dem();
+        // The Zarr writer stores north-up grids only.
+        ds.set_geo_transform([500., 2., 0., 900., 0., -2.]);
+        crate::write_raster_dataset(&ds, path, &crate::RasterWriteOptions { tile_size: Some(8), ..Default::default() }).unwrap();
+        let mut src = crate::open_raster_lazy(path).unwrap();
+        assert!(src.shared_dataset().is_none() && src.reads_by_window());
+        let header = src.header();
+        let whole = crate::open_raster(path).unwrap();
+        for options in [
+            ContourOptions { interval: Some(2.5), with_z: true, ..Default::default() },
+            ContourOptions { interval: Some(4.), offset: 1., polygons: true, ..Default::default() },
+        ] {
+            let expected = contour(&whole, &options).unwrap();
+            assert!(!expected.features.is_empty());
+            assert_eq!(format!("{:?}", expected.features), format!("{:?}", contour(&ds, &options).unwrap().features));
+            for strip in [1, 5, 8, 100] {
+                let out = contour_in_strips(&mut src, &header, &options, strip).unwrap();
+                assert_eq!(format!("{:?}", out.features), format!("{:?}", expected.features), "{options:?} in strips of {strip} rows");
+            }
+            assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
+        }
+    }
+
     #[test]
     fn strips_follow_rows_of_blocks_up_to_64_mib() {
         // A row of 256-row Float32 blocks 1000 wide holds 1 MB: strips hold whole rows of blocks,
