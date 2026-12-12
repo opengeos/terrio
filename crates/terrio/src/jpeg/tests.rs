@@ -235,18 +235,18 @@ fn ycc_converts_as_libjpeg() {
     // Grey stays grey; saturated chroma, worked out with libjpeg's tables.
     assert_eq!([ycc(128, 128, 128), ycc(0, 0, 255), ycc(255, 255, 0)], [[128, 128, 128], [178, 0, 0], [76, 255, 255]]);
     // Every sample, as the arithmetic gives it.
+    let (cb, cr): (Vec<u8>, Vec<u8>) = (0..1u32 << 16).map(|i| ((i >> 8) as u8, i as u8)).unzip();
+    let mut row = vec![0; 3 << 16];
     for y in 0..=255u8 {
         let mut theirs: Vec<u8> = (0..1 << 16).flat_map(|i: u32| [y, (i >> 8) as u8, i as u8]).collect();
         let ours: Vec<u8> = theirs.as_chunks::<3>().0.iter().flat_map(|p| ycc(p[0], p[1], p[2])).collect();
         reference::ycc_to_rgb(&mut theirs);
         assert_eq!(ours, theirs, "Y {y}");
         // A row at a time, as the SIMD kernel converts it where the CPU has one.
-        let (cb, cr): (Vec<u8>, Vec<u8>) = (0..1u32 << 16).map(|i| ((i >> 8) as u8, i as u8)).unzip();
-        let mut row = vec![0; 3 << 16];
         let ys = vec![y; 1 << 16];
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            assert_eq!(super::decode_simd::ycc_rgb(&ys, &cb, &cr, &mut row), 1 << 16);
+            assert_eq!(super::decode_simd::ycc_rgb_prefix(&ys, &cb, &cr, &mut row), 1 << 16);
             assert_eq!(row, theirs, "Y {y}, AVX2");
         }
         ycc_row(&ys, &cb, &cr, &mut row);
@@ -373,7 +373,9 @@ fn idct_shortcuts_give_the_full_transform() {
 /// The SIMD kernels, where the CPU has them, give the scalar code's samples: the IDCT of blocks of
 /// every sparsity with dequantized coefficients up to `LANES_MAX` in magnitude (all of them at
 /// that bound on a quarter of the blocks), refused beyond it without a sample written; the
-/// upsampled pairs of rows of every width up to several vectors, extremes included.
+/// upsampled pairs of rows of every width up to several vectors, extremes included. Without AVX2
+/// it checks only that the kernels decline; the x86-64 runners of the `ubuntu-latest` CI jobs have
+/// it (AMD EPYC 7763, 9V45 and 9V74, Intel Xeon 6973P and 6975P, as the bench workflow records).
 #[test]
 fn simd_kernels_give_the_scalar_samples() {
     use super::decode_simd::{self, LANES_MAX};
@@ -397,7 +399,7 @@ fn simd_kernels_give_the_scalar_samples() {
             }
         }
         let (mut ours, mut theirs) = ([0u8; 64], [0u8; 64]);
-        assert_eq!(decode_simd::idct_islow(&coef, &q, &mut ours, 8), simd, "seed {seed}");
+        assert_eq!(decode_simd::try_idct_islow(&coef, &q, &mut ours, 8), simd, "seed {seed}");
         idct_islow_scalar(&coef, &q, &mut theirs, 8);
         if simd {
             assert_eq!(ours, theirs, "seed {seed}: {coef:?} {q:?}");
@@ -409,19 +411,20 @@ fn simd_kernels_give_the_scalar_samples() {
     for (r, c, s) in (0..64).flat_map(|i| [(i / 8, i % 8, 1), (i / 8, i % 8, -1)]) {
         let coef: [i32; 64] = std::array::from_fn(|k| s * LANES_MAX * sign(k / 8, r) * sign(k % 8, c));
         let (mut ours, mut theirs) = ([0u8; 64], [0u8; 64]);
-        assert_eq!(decode_simd::idct_islow(&coef, &[1; 64], &mut ours, 8), simd);
+        assert_eq!(decode_simd::try_idct_islow(&coef, &[1; 64], &mut ours, 8), simd);
         idct_islow_scalar(&coef, &[1; 64], &mut theirs, 8);
         if simd {
             assert_eq!(ours, theirs, "sample ({r}, {c}), sign {s}");
         }
     }
-    // Beyond the bound, as a coefficient or dequantized: refused.
-    for (k, qk) in [(LANES_MAX + 1, 1), (-LANES_MAX - 1, 1), (i32::MIN, 1), (i32::MAX, 0), (LANES_MAX, 2), (600, 2)] {
+    // Beyond the bound, as a coefficient or dequantized, or with a 16-bit table's quantizer above
+    // 255 (even one it does not dequantize past): refused.
+    for (k, qk) in [(LANES_MAX + 1, 1), (-LANES_MAX - 1, 1), (i32::MIN, 1), (i32::MAX, 0), (LANES_MAX, 2), (600, 2), (1, 256), (0, 65535)] {
         for at in [0, 9, 63] {
             let (mut coef, mut q) = ([0i32; 64], [1u16; 64]);
             (coef[at], q[at]) = (k, qk);
             let mut out = [7u8; 64];
-            assert!(!decode_simd::idct_islow(&coef, &q, &mut out, 8), "{k} x {qk} at {at}");
+            assert!(!decode_simd::try_idct_islow(&coef, &q, &mut out, 8), "{k} x {qk} at {at}");
             assert_eq!(out, [7; 64]);
         }
     }
@@ -430,12 +433,12 @@ fn simd_kernels_give_the_scalar_samples() {
             let pairs = w - 2;
             let expected = if simd { pairs / 16 * 16 } else { 0 };
             let mut o = vec![0u8; 2 * pairs];
-            assert_eq!(decode_simd::h2v1_pairs(&i0, &mut o), expected, "width {w}");
+            assert_eq!(decode_simd::h2v1_prefix(&i0, &mut o), expected, "width {w}");
             for k in 0..expected {
                 let (a, b, c) = (i0[k] as u32, i0[k + 1] as u32, i0[k + 2] as u32);
                 assert_eq!(o[2 * k..2 * k + 2], [((3 * b + a + 1) >> 2) as u8, ((3 * b + c + 2) >> 2) as u8], "h2v1, width {w}, {k}");
             }
-            assert_eq!(decode_simd::h2v2_pairs(&i0, &i1, &mut o), expected, "width {w}");
+            assert_eq!(decode_simd::h2v2_prefix(&i0, &i1, &mut o), expected, "width {w}");
             let sum = |x: usize| i0[x] as u32 * 3 + i1[x] as u32;
             for k in 0..expected {
                 let (last, this, next) = (sum(k), sum(k + 1), sum(k + 2));

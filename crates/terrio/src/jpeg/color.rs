@@ -142,7 +142,7 @@ pub(super) fn upsample_row<'a>(c: &'a Component, hs: usize, vs: usize, y: usize,
 /// The pairs between a row's first and last samples (`2 * (i.len() - 2)` samples of `o`) of
 /// libjpeg's fancy 2x1 upsampling: each sample's, from it and its neighbours.
 fn h2v1_pairs(i: &[u8], o: &mut [u8]) {
-    let done = super::decode_simd::h2v1_pairs(i, o);
+    let done = super::decode_simd::h2v1_prefix(i, o);
     // Iterated, without bounds checks.
     let neighbours = i[done..].iter().zip(&i[done + 1..]).zip(&i[done + 2..]);
     for (o, ((&a, &b), &c)) in o[2 * done..].as_chunks_mut::<2>().0.iter_mut().zip(neighbours) {
@@ -155,7 +155,7 @@ fn h2v1_pairs(i: &[u8], o: &mut [u8]) {
 /// nearer row `i0` and the farther `i1`: each column's, from the column sums before, at and after
 /// it.
 fn h2v2_pairs(i0: &[u8], i1: &[u8], o: &mut [u8]) {
-    let done = super::decode_simd::h2v2_pairs(i0, i1, o);
+    let done = super::decode_simd::h2v2_prefix(i0, i1, o);
     let sum = |x: usize| i0[x] as u32 * 3 + i1[x] as u32;
     let (mut last, mut this) = (sum(done), sum(done + 1));
     for (o, (&a, &b)) in o[2 * done..].as_chunks_mut::<2>().0.iter_mut().zip(i0[done + 2..].iter().zip(&i1[done + 2..])) {
@@ -167,7 +167,7 @@ fn h2v2_pairs(i0: &[u8], i1: &[u8], o: &mut [u8]) {
 
 /// A row of YCbCr samples converted to interleaved RGB, as [`ycc`].
 pub(super) fn ycc_row(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
-    let done = super::decode_simd::ycc_rgb(y, cb, cr, out);
+    let done = super::decode_simd::ycc_rgb_prefix(y, cb, cr, out);
     for (px, ((&y, &cb), &cr)) in out[3 * done..].as_chunks_mut::<3>().0.iter_mut().zip(y[done..].iter().zip(&cb[done..]).zip(&cr[done..]))
     {
         *px = ycc(y, cb, cr);

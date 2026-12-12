@@ -30,20 +30,24 @@ fn avx2() -> bool {
     super::encode_simd::SimdBackend::detect() == super::encode_simd::SimdBackend::Avx2
 }
 
-/// The largest dequantized coefficient, in magnitude, that [`idct_islow`] transforms in 32-bit
+/// The largest dequantized coefficient, in magnitude, that [`try_idct_islow`] transforms in 32-bit
 /// lanes. Each value of a pass of the butterfly is linear in its eight inputs, so at most 61,214
 /// times the largest of them (the outputs are the largest; found at the corners of the inputs'
 /// range): the first pass of coefficients up to 1,173 stays within 32 bits, its outputs are then
 /// at most 61,214 x 1,173 / 2^11 + 1 = 35,061, and the values of the second pass at most
 /// 61,214 x 35,061 + 2^17 < 2^31. The transform of 8-bit samples has coefficients of at most 1,024
-/// in magnitude, dequantized to at most 1,024 + 255 / 2 with 8-bit quantizers.
+/// in magnitude, dequantized to at most 1,024 + 255 / 2 with 8-bit quantizers. Blocks of a 16-bit
+/// quantization table with an entry above 255 are refused whatever their coefficients, before any
+/// other work: such tables can dequantize past the bound, and the scalar transform is then the
+/// faster one.
 #[cfg(any(target_arch = "x86_64", test))]
 pub(super) const LANES_MAX: i32 = 1173;
 
-/// [`super::idct::idct_islow`] of eight columns, then eight rows, at once, when the CPU has AVX2
-/// and every coefficient and its dequantized value is within [`LANES_MAX`] in magnitude; false,
-/// writing nothing, otherwise.
-pub(super) fn idct_islow(coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stride: usize) -> bool {
+/// [`super::idct::idct_islow`] of eight columns, then eight rows, at once, when the CPU has AVX2,
+/// every quantizer is at most 255 and every coefficient and its dequantized value is within
+/// [`LANES_MAX`] in magnitude; false, writing nothing, otherwise.
+#[inline]
+pub(super) fn try_idct_islow(coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stride: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     if avx2() {
         // SAFETY: the CPU has AVX2.
@@ -55,7 +59,8 @@ pub(super) fn idct_islow(coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stride
 
 /// libjpeg's fancy 2x1 upsampling of the samples between a row's first and last (`h2v1`): the
 /// pairs of `o` (`2 * (i.len() - 2)` samples) that it fills, from the first, with AVX2.
-pub(super) fn h2v1_pairs(i: &[u8], o: &mut [u8]) -> usize {
+#[inline]
+pub(super) fn h2v1_prefix(i: &[u8], o: &mut [u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     if avx2() {
         // SAFETY: the CPU has AVX2.
@@ -68,7 +73,8 @@ pub(super) fn h2v1_pairs(i: &[u8], o: &mut [u8]) -> usize {
 /// libjpeg's fancy 2x2 upsampling of the samples between a row's first and last (`h2v2`), from
 /// the nearer row `i0` and the farther `i1`: the pairs of `o` that it fills, from the first, with
 /// AVX2.
-pub(super) fn h2v2_pairs(i0: &[u8], i1: &[u8], o: &mut [u8]) -> usize {
+#[inline]
+pub(super) fn h2v2_prefix(i0: &[u8], i1: &[u8], o: &mut [u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     if avx2() {
         // SAFETY: the CPU has AVX2.
@@ -80,7 +86,8 @@ pub(super) fn h2v2_pairs(i0: &[u8], i1: &[u8], o: &mut [u8]) -> usize {
 
 /// The YCbCr samples converted to interleaved RGB (`out` three samples a pixel): how many pixels,
 /// from the first, it converted with AVX2.
-pub(super) fn ycc_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) -> usize {
+#[inline]
+pub(super) fn ycc_rgb_prefix(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     if avx2() {
         // SAFETY: the CPU has AVX2.
@@ -179,6 +186,12 @@ fn within(a: __m256i, lim: __m256i) -> __m256i {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn idct_islow_avx2(coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stride: usize) -> bool {
+    // SAFETY: the 4 loads of 16 values are within `q`.
+    let qs: [__m256i; 4] = std::array::from_fn(|k| unsafe { _mm256_loadu_si256(q.as_ptr().add(16 * k).cast()) });
+    let any = _mm256_or_si256(_mm256_or_si256(qs[0], qs[1]), _mm256_or_si256(qs[2], qs[3]));
+    if _mm256_testz_si256(any, _mm256_set1_epi16(0xff00u16 as i16)) == 0 {
+        return false;
+    }
     let lim = _mm256_set1_epi32(LANES_MAX);
     let mut x = [_mm256_setzero_si256(); 8];
     let mut fits = _mm256_set1_epi32(-1);
