@@ -444,6 +444,7 @@ impl Tiff {
             opts.geo_transform = header.affine;
         }
         opts.complex = header.complex;
+        opts.band_nodata = header.resolved_band_nodata();
         if let Some(copy) = copy {
             opts.copied_levels = copy.sizes.clone();
             opts.copied_resampling = copy.resampling.clone();
