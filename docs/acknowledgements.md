@@ -39,8 +39,9 @@ terrio began on the pure-Rust format libraries of
 [`wbprojection`](https://crates.io/crates/wbprojection). They made a C-free geospatial library in
 Rust a realistic goal. terrio's in-memory raster model (`crates/terrio/src/raster/`), legacy
 AIG/DTED/GRASS ASCII/PCRaster/Esri ASCII codecs and declaration preflight reader are adapted from
-`wbraster 0.2.1` under the MIT license (see `NOTICE`), while `wbvector` and `wbprojection` remain
-direct dependencies.
+`wbraster 0.2.1`, and its in-memory vector model (`crates/terrio/src/vector/`) is adapted from
+`wbvector 0.1.6`, both under the MIT license (see `NOTICE`); `wbprojection` remains a direct
+dependency.
 
 ## GDAL
 
