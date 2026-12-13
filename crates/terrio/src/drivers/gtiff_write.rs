@@ -6416,6 +6416,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("spooled.tif");
             let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+            // Three rows of tiles queued, whatever memory this host has.
+            cog.queued_most = COG_IN_FLIGHT;
             let n = slab * cols;
             let give = |k: usize| (RasterData::U8(values[k * n..(k + 1) * n].to_vec()), Some(mask[k * n..(k + 1) * n].to_vec()));
             // The first three slabs, taken as calls take them once admitted; their rows of tiles are
@@ -6511,6 +6513,8 @@ mod tests {
             let opts = TiffOptions { cog: true, tile_size: Some(512), overview_count: Some(0), ..Default::default() };
             let dir = tempfile::tempdir().unwrap();
             let mut cog = CogWriter::create(dir.path().join("queued.tif").to_str().unwrap(), &raster, &opts).unwrap();
+            // Three rows of tiles queued, whatever memory this host has.
+            cog.queued_most = COG_IN_FLIGHT;
             let n = slab * cols;
             for k in 0..3 {
                 cog.take_admitted(RasterData::U8(values[k * n..(k + 1) * n].to_vec()), slab, None).unwrap();
