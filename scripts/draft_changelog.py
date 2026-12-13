@@ -157,7 +157,8 @@ def first_paragraph(body: str | None) -> str:
     Returns:
         The first paragraph, or an empty string when there is none.
     """
-    text = re.sub(r"<!--.*?-->|```.*?```", "", body or "", flags=re.DOTALL)
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"<!--.*?-->|```.*?```", "", text, flags=re.DOTALL)
     text = TEMPLATE_SECTION.split(text, maxsplit=1)[0]
     text = re.sub(r"(?m)^[ \t]*#{1,6}[ \t].*$", "", text)
     for paragraph in re.split(r"\n\s*\n", text):

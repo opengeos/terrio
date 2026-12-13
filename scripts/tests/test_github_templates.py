@@ -48,6 +48,10 @@ class TestGitHubTemplates(unittest.TestCase):
         template = TEMPLATE.read_text()
         body = template.replace("## Validation\n", "## Validation\n\nRan pytest.\n")
         self.assertEqual(draft_changelog().first_paragraph(body), "")
+        # CRLF line endings (from the GitHub web editor) must also split at template sections.
+        self.assertEqual(draft_changelog().first_paragraph(body.replace("\n", "\r\n")), "")
+        legacy_changes = "## Changes\n\n- Adds a flag.\n"
+        self.assertEqual(draft_changelog().first_paragraph(legacy_changes), "")
         legacy = "## Summary\n\nAdds a flag.\n\n## Validation\n\nRan pytest.\n"
         self.assertEqual(draft_changelog().first_paragraph(legacy), "Adds a flag.")
 
@@ -63,10 +67,20 @@ class TestGitHubTemplates(unittest.TestCase):
             for item in fields:
                 self.assertIn(item["type"], {"input", "textarea", "dropdown", "checkboxes"}, name)
                 options = item["attributes"].get("options", [])
-                texts = [o["label"] if isinstance(o, dict) else o for o in options]
-                self.assertEqual(len(texts), len(set(texts)), (name, item["id"]))
-                if item["type"] in {"dropdown", "checkboxes"}:
+                if item["type"] == "dropdown":
                     self.assertTrue(options, (name, item["id"]))
+                    self.assertTrue(all(isinstance(o, str) for o in options), (name, item["id"]))
+                    texts = options
+                elif item["type"] == "checkboxes":
+                    self.assertTrue(options, (name, item["id"]))
+                    self.assertTrue(
+                        all(isinstance(o, dict) and isinstance(o.get("label"), str) for o in options),
+                        (name, item["id"]),
+                    )
+                    texts = [o["label"] for o in options]
+                else:
+                    texts = []
+                self.assertEqual(len(texts), len(set(texts)), (name, item["id"]))
 
     def test_issue_forms_list_the_same_surfaces(self):
         surfaces = {
