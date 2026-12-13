@@ -10,7 +10,7 @@ LICENSE-THIRD-PARTY.md`, from `about.toml`.
 
 ## Overview
 
-- Apache License 2.0 (257)
+- Apache License 2.0 (256)
 - MIT License (73)
 - ISC License (20)
 - BSD 3-Clause "New" or "Revised" License (18)
@@ -6338,7 +6338,6 @@ Used by:
 - [utf8parse 0.2.2](https://github.com/alacritty/vte)
 - [wasm_sync 0.1.2](https://github.com/DouglasDwyer/wasm_sync)
 - [wbprojection 0.3.3](https://github.com/jblindsay/whitebox_next_gen)
-- [wbvector 0.1.6](https://github.com/jblindsay/whitebox_next_gen)
 - [whichever-macros 0.7.3](https://github.com/shergin/whichever)
 - [winapi-i686-pc-windows-gnu 0.4.0](https://github.com/retep998/winapi-rs)
 - [winapi-x86_64-pc-windows-gnu 0.4.0](https://github.com/retep998/winapi-rs)

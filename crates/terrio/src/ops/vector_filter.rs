@@ -9,9 +9,9 @@
 
 use crate::crs::{SpatialRef, Transformer};
 use crate::ops::sql::{Expression, Select, field_index};
+use crate::vector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result, VectorWriteOptions};
 use std::borrow::Cow;
-use wbvector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// Select named layers without silently dropping requests for missing names.
 /// Retains source order and moves the layers instead of cloning their features.
@@ -445,6 +445,9 @@ impl SpatialFilter {
         if b.max_x < self.bbox.0 || b.min_x > self.bbox.2 || b.max_y < self.bbox.1 || b.min_y > self.bbox.3 {
             return false;
         }
+        if g.is_curved() {
+            return self.intersects(&g.to_linear());
+        }
         match g {
             Geometry::Point(c) => self.contains(c.x, c.y),
             Geometry::MultiPoint(cs) => cs.iter().any(|c| self.contains(c.x, c.y)),
@@ -453,6 +456,11 @@ impl SpatialFilter {
             Geometry::Polygon { exterior, interiors } => self.polygon_intersects(exterior, interiors),
             Geometry::MultiPolygon(ps) => ps.iter().any(|(e, h)| self.polygon_intersects(e, h)),
             Geometry::GeometryCollection(gs) => gs.iter().any(|g| self.intersects(g)),
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
     }
 
@@ -597,6 +605,8 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
         Geometry::MultiPoint(cs) => cs.iter().map(|c| Geometry::Point(c.clone())).collect(),
         Geometry::MultiLineString(ls) => ls.iter().map(|l| Geometry::LineString(l.clone())).collect(),
         Geometry::MultiPolygon(ps) => ps.iter().map(|(e, h)| Geometry::Polygon { exterior: e.clone(), interiors: h.clone() }).collect(),
+        Geometry::MultiCurve(cs) => cs.iter().cloned().map(crate::vector::Curve::into_geometry).collect(),
+        Geometry::MultiSurface(ss) => ss.iter().cloned().map(crate::vector::Surface::into_geometry).collect(),
         Geometry::GeometryCollection(gs) => gs.iter().flat_map(explode).collect(),
         g => vec![g.clone()],
     }
@@ -607,6 +617,8 @@ fn promote_type(t: GeometryType) -> GeometryType {
         GeometryType::Point => GeometryType::MultiPoint,
         GeometryType::LineString => GeometryType::MultiLineString,
         GeometryType::Polygon => GeometryType::MultiPolygon,
+        GeometryType::CircularString | GeometryType::CompoundCurve => GeometryType::MultiCurve,
+        GeometryType::CurvePolygon => GeometryType::MultiSurface,
         t => t,
     }
 }
@@ -616,6 +628,8 @@ fn single_type(t: GeometryType) -> GeometryType {
         GeometryType::MultiPoint => GeometryType::Point,
         GeometryType::MultiLineString => GeometryType::LineString,
         GeometryType::MultiPolygon => GeometryType::Polygon,
+        GeometryType::MultiCurve => GeometryType::CompoundCurve,
+        GeometryType::MultiSurface => GeometryType::CurvePolygon,
         t => t,
     }
 }
@@ -631,13 +645,21 @@ pub fn convert_geometry(g: Geometry, conv: GeometryConversion) -> Geometry {
         // `translate` removes the geometries before converting: one geometry is left as it is.
         GeometryConversion::NoGeometry => return g,
         GeometryConversion::PromoteToMulti => match g.geom_type() {
-            T::Point | T::LineString | T::Polygon => promote_type(g.geom_type()),
+            T::Point | T::LineString | T::Polygon | T::CircularString | T::CompoundCurve | T::CurvePolygon => promote_type(g.geom_type()),
             _ => return g,
         },
         GeometryConversion::To(t) => t,
     };
     if g.geom_type() == target {
         return g;
+    }
+    if target.is_curved() || g.is_curved() {
+        let spec = crate::ops::vector_geom::GeometryTypeSpec {
+            base: Some(target),
+            z: crate::vector::geometry_dims(&g).0,
+            m: crate::vector::geometry_dims(&g).1,
+        };
+        return crate::ops::vector_geom::force_to(g, spec);
     }
     match (target, g) {
         (T::MultiPoint, Geometry::Point(c)) => Geometry::MultiPoint(vec![c]),
@@ -823,7 +845,7 @@ fn append_features(target: &mut Layer, src: &Layer) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{FieldDef, FieldType};
+    use crate::vector::{FieldDef, FieldType};
 
     #[cfg(feature = "xlsx")]
     #[test]

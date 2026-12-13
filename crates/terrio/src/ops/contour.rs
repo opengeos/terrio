@@ -26,9 +26,9 @@
 //! GDAL's `alg/marching_squares` and `GDALContourGenerateEx` (MIT, Copyright 2018 Oslandia and
 //! the GDAL authors; see `NOTICE`).
 
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, RasterDataset, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use wbvector::{Coord, Ring};
 
 /// Options for [`contour`]. Bands start at 1. Supply an interval, an exponential base, fixed
 /// levels, or fixed levels with one of the other two.

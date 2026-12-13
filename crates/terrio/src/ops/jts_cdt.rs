@@ -30,13 +30,13 @@
 //! Active joined vertices retain JTS lexicographic candidate order.
 //! Every topology walk is bounded.
 use super::simplify::{conflicts, orient};
+use crate::vector::Coord;
 use crate::{Error, Result};
 use rstar::{
     AABB, RTree,
     primitives::{GeomWithData, Rectangle},
 };
 use std::collections::{BTreeSet, HashMap};
-use wbvector::Coord;
 
 type P = (f64, f64);
 fn xy(c: &Coord) -> P {

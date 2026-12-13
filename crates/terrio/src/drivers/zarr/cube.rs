@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::ops::zonal_cube::{CubeValues, ZonalCube};
-use wbvector::{Coord, FieldType, FieldValue, Geometry, Ring};
+use crate::vector::{Coord, FieldType, FieldValue, Geometry, Ring};
 
 /// Arrays of the CF encoding, and the dimensions they use; a field of the same name is suffixed.
 const RESERVED: [&str; 14] = [

@@ -6,10 +6,10 @@
 
 use super::super::xml::Element;
 use super::lists::ListRule;
+use crate::vector::{FieldType, GeometryType};
 use crate::{Error, Result};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use wbvector::{FieldType, GeometryType};
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema";
 const MAX_CHAIN: usize = 256;

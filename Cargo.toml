@@ -19,10 +19,7 @@ terrio-crs = { path = "crates/terrio-crs", version = "0.3.3", default-features =
 # For the Python package (not published to crates.io), so without a version to keep in step.
 terrio-cli = { path = "crates/terrio-cli" }
 
-# Format drivers, coordinate reference systems
-# Without its optional readers (KMZ, with its zip 0.6; GeoParquet; OSM PBF): terrio's own drivers
-# read those formats.
-wbvector = "0.1.6"
+# Coordinate reference systems
 wbprojection = "0.3.3"
 # Karney's geodesics, for the ellipsoidal gnomonic projection (pure Rust).
 geographiclib-rs = { version = "0.2.7", default-features = false }

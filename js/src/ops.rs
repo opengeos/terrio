@@ -1504,6 +1504,7 @@ struct SetGeomTypeArgs {
     multi: bool,
     single: bool,
     linear: bool,
+    curve: bool,
     dim: Option<String>,
     layer_only: bool,
     feature_only: bool,
@@ -1511,8 +1512,9 @@ struct SetGeomTypeArgs {
 }
 
 /// Changes geometry types and dimensions, as `gdal vector set-geom-type`. Options:
-/// `geometryType` (`"MULTIPOLYGON"`, `"POINTZ"`...), `multi`, `single`, `linear`, `dim`
-/// (`"XY"`, `"XYZ"`, `"XYM"`, `"XYZM"`), `layerOnly`, `featureOnly`, `skip`.
+/// `geometryType` (`"MULTIPOLYGON"`, `"CURVEPOLYGON"`, `"POINTZ"`...), `multi`, `single`,
+/// `linear`, `curve`, `dim` (`"XY"`, `"XYZ"`, `"XYM"`, `"XYZM"`), `layerOnly`, `featureOnly`,
+/// `skip`.
 #[wasm_bindgen(js_name = setGeomType)]
 pub fn set_geom_type(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     use terrio::ops::vector_geom::{Dimension, GeometryOp, GeometryTypeSpec, SetGeomTypeOptions};
@@ -1522,7 +1524,7 @@ pub fn set_geom_type(src: JsValue, options: JsValue) -> Result<Dataset, JsError>
         multi: a.multi,
         single: a.single,
         linear: a.linear,
-        curve: false,
+        curve: a.curve,
         dim: a.dim.as_deref().map(Dimension::parse).transpose().map_err(js_err)?,
         layer_only: a.layer_only,
         feature_only: a.feature_only,

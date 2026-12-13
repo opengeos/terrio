@@ -14,8 +14,8 @@ use super::DimRange;
 use super::expr::{Assignment, Condition};
 use crate::crs::{SpatialRef, Transformer};
 use crate::pointcloud::{Dimension, PointCloud, Values};
+use crate::vector::Geometry;
 use crate::{Error, Result};
-use wbvector::Geometry;
 
 /// A box to crop to, as PDAL writes them: `([xmin, xmax], [ymin, ymax])`, with
 /// `[zmin, zmax]` for a 3D box. Bounds are included.
@@ -154,7 +154,7 @@ fn polygons(text: &str) -> Result<Vec<Poly>> {
 
 /// The polygons of a polygon or multipolygon, `None` for other geometries.
 pub(super) fn polys_of(geometry: &Geometry) -> Option<Vec<Poly>> {
-    let ring = |r: &wbvector::Ring| r.coords().iter().map(|c| [c.x, c.y]).collect::<Vec<_>>();
+    let ring = |r: &crate::vector::Ring| r.coords().iter().map(|c| [c.x, c.y]).collect::<Vec<_>>();
     match geometry {
         Geometry::Polygon { exterior, interiors } => {
             Some(vec![Poly { exterior: ring(exterior), holes: interiors.iter().map(ring).collect() }])
@@ -169,19 +169,19 @@ pub(super) fn polys_of(geometry: &Geometry) -> Option<Vec<Poly>> {
 /// A Polygon or MultiPolygon GeoJSON geometry.
 fn geojson_geometry(g: &serde_json::Value) -> Result<Geometry> {
     let err = || Error::InvalidArgument("invalid GeoJSON polygon".into());
-    let ring = |r: &serde_json::Value| -> Result<wbvector::Ring> {
+    let ring = |r: &serde_json::Value| -> Result<crate::vector::Ring> {
         let coords = r
             .as_array()
             .ok_or_else(err)?
             .iter()
             .map(|p| {
                 let p = p.as_array().filter(|p| p.len() >= 2).ok_or_else(err)?;
-                Ok(wbvector::Coord::xy(p[0].as_f64().ok_or_else(err)?, p[1].as_f64().ok_or_else(err)?))
+                Ok(crate::vector::Coord::xy(p[0].as_f64().ok_or_else(err)?, p[1].as_f64().ok_or_else(err)?))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(wbvector::Ring::new(coords))
+        Ok(crate::vector::Ring::new(coords))
     };
-    let poly = |p: &serde_json::Value| -> Result<(wbvector::Ring, Vec<wbvector::Ring>)> {
+    let poly = |p: &serde_json::Value| -> Result<(crate::vector::Ring, Vec<crate::vector::Ring>)> {
         let rings = p.as_array().filter(|r| !r.is_empty()).ok_or_else(err)?;
         Ok((ring(&rings[0])?, rings[1..].iter().map(ring).collect::<Result<_>>()?))
     };

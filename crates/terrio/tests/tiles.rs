@@ -239,7 +239,7 @@ fn single_tiles_and_layers_of_gdal_archives() {
 
 /// The area of a polygonal geometry (planar).
 fn area_of(g: &terrio::Geometry) -> f64 {
-    let ring = |r: &wbvector::Ring| r.signed_area().abs();
+    let ring = |r: &terrio::vector::Ring| r.signed_area().abs();
     match g {
         terrio::Geometry::Polygon { exterior, interiors } => ring(exterior) - interiors.iter().map(ring).sum::<f64>(),
         terrio::Geometry::MultiPolygon(ps) => ps.iter().map(|(e, h)| ring(e) - h.iter().map(ring).sum::<f64>()).sum(),
@@ -322,7 +322,7 @@ fn remote_webp_tiles() {
 #[test]
 fn invalid_polygons_are_made_valid_as_gdal_does() {
     use terrio::Geometry;
-    use wbvector::{Coord, Ring};
+    use terrio::vector::{Coord, Ring};
     let ring = |pts: &[(f64, f64)]| Ring(pts.iter().map(|&(x, y)| Coord::xy(x, y)).collect());
     let sq = |x0: f64, y0: f64, x1: f64, y1: f64| ring(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]);
     let polygon = |rings: Vec<Ring>| {

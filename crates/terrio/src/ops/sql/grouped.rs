@@ -27,7 +27,7 @@ pub(super) fn execute(layer: &Layer, s: &Select, limit: Option<usize>) -> Result
                 let i = keys.iter().position(|k| *k == e).ok_or_else(|| syntax("non-summary columns must be GROUP BY fields".into()))?;
                 let mut def = match e {
                     Expr::Index(j) => layer.schema.fields()[j].clone(),
-                    _ => wbvector::FieldDef::new(name.clone(), wbvector::FieldType::Integer),
+                    _ => crate::vector::FieldDef::new(name.clone(), crate::vector::FieldType::Integer),
                 };
                 def.name = alias.clone().unwrap_or_else(|| name.clone());
                 add_output_field(&mut out.schema, def, true)?;

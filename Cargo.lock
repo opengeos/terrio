@@ -2692,7 +2692,6 @@ dependencies = [
  "tiff",
  "ureq",
  "wbprojection",
- "wbvector",
  "webp-rust",
  "webpki-root-certs",
  "webpki-roots",
@@ -2774,7 +2773,6 @@ dependencies = [
  "terrio-js-fetch",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wbvector",
 ]
 
 [[package]]
@@ -2809,7 +2807,6 @@ dependencies = [
  "terrio-js-fetch",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wbvector",
 ]
 
 [[package]]
@@ -2834,7 +2831,6 @@ dependencies = [
  "serde_json",
  "terrio",
  "terrio-cli",
- "wbvector",
 ]
 
 [[package]]
@@ -3110,17 +3106,6 @@ dependencies = [
  "rayon",
  "thiserror 1.0.69",
  "wide",
-]
-
-[[package]]
-name = "wbvector"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "622581e510df4500d3173fc3cb1323476f843d74ff4d52073f518b9e1c0188d5"
-dependencies = [
- "flatbuffers 24.12.23",
- "thiserror 1.0.69",
- "wbprojection",
 ]
 
 [[package]]

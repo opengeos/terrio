@@ -358,7 +358,7 @@ impl PyLayer {
     /// Returns:
     ///     dict: The FeatureCollection.
     fn to_geojson<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let text = wbvector::geojson::to_string(self.resolved().as_ref());
+        let text = terrio::vector::to_geojson_string(self.resolved().as_ref());
         py.import("json")?.call_method1("loads", (text,))
     }
 

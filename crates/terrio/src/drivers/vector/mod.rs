@@ -107,7 +107,7 @@ pub mod xml;
 use crate::Result;
 use crate::dataset::{VectorOpenOptions, VectorWriteOptions};
 use crate::formats::VectorDriver;
-use wbvector::{GeometryType, Layer};
+use crate::vector::{GeometryType, Layer};
 
 /// Gives declared columns distinct names without taking another original column's name.
 /// Case remains significant; blank names use the `field_N` convention.
@@ -135,7 +135,7 @@ pub(crate) fn unique_column_names(header: Vec<String>) -> Vec<String> {
 }
 
 /// Preserves declared field order and metadata while making every name distinct.
-pub(crate) fn unique_field_defs(fields: Vec<wbvector::FieldDef>) -> impl Iterator<Item = wbvector::FieldDef> {
+pub(crate) fn unique_field_defs(fields: Vec<crate::vector::FieldDef>) -> impl Iterator<Item = crate::vector::FieldDef> {
     let names = unique_column_names(fields.iter().map(|field| field.name.clone()).collect());
     fields.into_iter().zip(names).map(|(mut field, name)| {
         field.name = name;
@@ -458,8 +458,8 @@ pub(crate) fn uniform_type(layer: &Layer) -> Option<GeometryType> {
 /// `organizePolygons` does: a ring inside an odd number of others is a hole of the smallest ring
 /// containing it. Rings of fewer than three points are dropped; several polygons make a
 /// multipolygon.
-pub(crate) fn polygons_from_rings(rings: Vec<Vec<wbvector::Coord>>) -> Option<wbvector::Geometry> {
-    use wbvector::{Geometry, Ring};
+pub(crate) fn polygons_from_rings(rings: Vec<Vec<crate::vector::Coord>>) -> Option<crate::vector::Geometry> {
+    use crate::vector::{Geometry, Ring};
     let rings: Vec<Ring> = rings
         .into_iter()
         .map(crate::vector::open_ring)
@@ -506,7 +506,7 @@ pub(crate) fn polygons_from_rings(rings: Vec<Vec<wbvector::Coord>>) -> Option<wb
 }
 
 /// Whether a point lies on a ring's boundary.
-fn on_boundary(r: &wbvector::Ring, x: f64, y: f64) -> bool {
+fn on_boundary(r: &crate::vector::Ring, x: f64, y: f64) -> bool {
     let cs = &r.0;
     (0..cs.len()).any(|i| {
         let (a, b) = (&cs[i], &cs[(i + 1) % cs.len()]);
@@ -525,14 +525,14 @@ mod byte_writer_layer_tests {
         let names = unique_column_names(names.into_iter().map(str::to_string).collect());
         assert_eq!(names, ["count", "count_3", "count_2", "total", "field_5_2", "field_5", "Count"]);
         let fields = vec![
-            wbvector::FieldDef::new("value", wbvector::FieldType::Integer).width(12),
-            wbvector::FieldDef::new("value", wbvector::FieldType::Float).width(24).precision(5),
+            crate::vector::FieldDef::new("value", crate::vector::FieldType::Integer).width(12),
+            crate::vector::FieldDef::new("value", crate::vector::FieldType::Float).width(24).precision(5),
         ];
         let fields: Vec<_> = unique_field_defs(fields).collect();
         assert_eq!(fields[0].name, "value");
         assert_eq!(fields[1].name, "value_2");
-        assert_eq!(fields[0].field_type, wbvector::FieldType::Integer);
-        assert_eq!(fields[1].field_type, wbvector::FieldType::Float);
+        assert_eq!(fields[0].field_type, crate::vector::FieldType::Integer);
+        assert_eq!(fields[1].field_type, crate::vector::FieldType::Float);
         assert_eq!((fields[0].width, fields[1].width, fields[1].precision), (12, 24, 5));
     }
 
@@ -563,10 +563,12 @@ mod byte_writer_layer_tests {
 
     #[test]
     fn polygons_from_rings_drops_two_vertex_ring_with_distinct_closing_m() {
-        let zm = |x, y, z, m| wbvector::Coord { x, y, z: Some(z), m: Some(m) };
+        let zm = |x, y, z, m| crate::vector::Coord { x, y, z: Some(z), m: Some(m) };
         let degenerate = vec![zm(0.0, 0.0, 1.0, 0.0), zm(1.0, 1.0, 1.0, 1.0), zm(0.0, 0.0, 1.0, 2.0)];
         assert_eq!(polygons_from_rings(vec![degenerate]), None);
         let vertical = vec![zm(0.0, 0.0, 1.0, 0.0), zm(1.0, 1.0, 1.0, 1.0), zm(0.0, 0.0, 0.0, 2.0)];
-        assert!(matches!(polygons_from_rings(vec![vertical]), Some(wbvector::Geometry::Polygon { exterior, .. }) if exterior.0.len() == 3));
+        assert!(
+            matches!(polygons_from_rings(vec![vertical]), Some(crate::vector::Geometry::Polygon { exterior, .. }) if exterior.0.len() == 3)
+        );
     }
 }

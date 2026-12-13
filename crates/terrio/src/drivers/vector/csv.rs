@@ -18,9 +18,9 @@
 
 use super::unique_column_names;
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result};
 use std::collections::HashSet;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// How [`CsvOptions`] writes geometries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

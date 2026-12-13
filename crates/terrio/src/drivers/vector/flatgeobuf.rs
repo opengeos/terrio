@@ -13,6 +13,7 @@ pub(crate) mod cursor;
 use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
 use crate::vector::cursor::{DecodeBudget, GeometryRead};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
 pub(crate) use flatgeobuf::packed_r_tree::{NodeItem, PackedRTree, calc_extent, hilbert_sort};
@@ -20,7 +21,6 @@ use flatgeobuf::{
     Column, ColumnArgs, ColumnType, Crs, CrsArgs, Feature as FgbFeature, FeatureArgs, Geometry as FgbGeometry, GeometryArgs,
     GeometryType as FgbType, Header, HeaderArgs,
 };
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 mod output;
 pub(crate) use output::DeclaredEncoder;
@@ -1105,7 +1105,7 @@ fn layer_type(layer: &Layer, profile: &LayerProfile) -> FgbType {
 }
 
 fn geometry_type(kind: Option<GeometryType>) -> FgbType {
-    match kind {
+    match kind.map(GeometryType::to_linear) {
         Some(GeometryType::Point) => FgbType::Point,
         Some(GeometryType::LineString) => FgbType::LineString,
         Some(GeometryType::Polygon) => FgbType::Polygon,
@@ -1113,7 +1113,7 @@ fn geometry_type(kind: Option<GeometryType>) -> FgbType {
         Some(GeometryType::MultiLineString) => FgbType::MultiLineString,
         Some(GeometryType::MultiPolygon) => FgbType::MultiPolygon,
         Some(GeometryType::GeometryCollection) => FgbType::GeometryCollection,
-        None => FgbType::Unknown,
+        _ => FgbType::Unknown,
     }
 }
 
@@ -1158,20 +1158,15 @@ fn write_property(out: &mut Vec<u8>, i: u16, v: &FieldValue, t: ColumnType) {
 }
 
 fn fgb_type(g: &Geometry) -> FgbType {
-    match g {
-        Geometry::Point(_) => FgbType::Point,
-        Geometry::LineString(_) => FgbType::LineString,
-        Geometry::Polygon { .. } => FgbType::Polygon,
-        Geometry::MultiPoint(_) => FgbType::MultiPoint,
-        Geometry::MultiLineString(_) => FgbType::MultiLineString,
-        Geometry::MultiPolygon(_) => FgbType::MultiPolygon,
-        Geometry::GeometryCollection(_) => FgbType::GeometryCollection,
-    }
+    geometry_type(Some(g.geom_type()))
 }
 
 /// Builds a geometry table. `typed` stores the type in the geometry (layers of mixed types and
 /// collection parts).
 fn build_geometry<'a>(fbb: &mut FlatBufferBuilder<'a>, g: &Geometry, typed: bool, dims: (bool, bool)) -> WIPOffset<FgbGeometry<'a>> {
+    if g.is_curved() {
+        return build_geometry(fbb, &g.to_linear(), typed, dims);
+    }
     let mut coords = GeometryBuffer::default();
     let mut parts = Vec::new();
     match g {
@@ -1196,6 +1191,11 @@ fn build_geometry<'a>(fbb: &mut FlatBufferBuilder<'a>, g: &Geometry, typed: bool
                 parts.push(build_geometry(fbb, part, true, dims));
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
     coords.build(fbb, if typed { fgb_type(g) } else { FgbType::Unknown }, &parts)
 }

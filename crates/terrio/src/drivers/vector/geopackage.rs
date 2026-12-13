@@ -23,8 +23,8 @@ pub(crate) mod spilled;
 
 use super::sqlite::{self, BuiltTable, SchemaObject, Table, Value};
 use crate::crs::SpatialRef;
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result, VectorWriteOptions, signed_fid};
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 pub(super) const SRS_SQL: &str = "CREATE TABLE gpkg_spatial_ref_sys (srs_name TEXT NOT NULL, srs_id INTEGER PRIMARY KEY, organization TEXT NOT NULL, organization_coordsys_id INTEGER NOT NULL, definition  TEXT NOT NULL, description TEXT)";
 pub(super) const CONTENTS_SQL: &str = "CREATE TABLE gpkg_contents (table_name TEXT NOT NULL PRIMARY KEY, data_type TEXT NOT NULL, identifier TEXT UNIQUE, description TEXT DEFAULT '', last_change DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), min_x DOUBLE, min_y DOUBLE, max_x DOUBLE, max_y DOUBLE, srs_id INTEGER, CONSTRAINT fk_gc_r_srs_id FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys(srs_id))";
@@ -64,7 +64,7 @@ fn write_streamed(layers: &[Layer], path: &str) -> Result<bool> {
     // A JSON field adds the `gpkg_data_columns` tables, and a layer named as one is refused only
     // when the tables are written, after the file is opened: the whole-layer writer refuses it
     // before the file is touched, and so is left to.
-    let json = layers.iter().any(|l| l.schema.fields().iter().any(|f| f.field_type == wbvector::FieldType::Json));
+    let json = layers.iter().any(|l| l.schema.fields().iter().any(|f| f.field_type == crate::vector::FieldType::Json));
     let taken = |l: &Layer| ["gpkg_data_columns", "gpkg_data_column_constraints"].iter().any(|n| l.name.eq_ignore_ascii_case(n));
     if json && layers.iter().any(taken) {
         return Ok(false);
@@ -81,7 +81,7 @@ fn write_streamed(layers: &[Layer], path: &str) -> Result<bool> {
             let (mut end, mut bytes) = (start, 0usize);
             while end < layer.features.len() && end - start < CHUNK_FEATURES && (end == start || bytes < CHUNK_BYTES) {
                 let coords = layer.features[end].geometry.as_ref().map_or(0, crate::vector::coord_count);
-                bytes = bytes.saturating_add(coords.saturating_mul(std::mem::size_of::<wbvector::Coord>()));
+                bytes = bytes.saturating_add(coords.saturating_mul(std::mem::size_of::<crate::vector::Coord>()));
                 end += 1;
             }
             let mut chunk = schemas[i].clone();
@@ -140,6 +140,7 @@ const COVERAGE_SQL: &str = "CREATE TABLE gpkg_2d_gridded_coverage_ancillary (id 
 const TILE_ANCILLARY_SQL: &str = "CREATE TABLE gpkg_2d_gridded_tile_ancillary (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,tpudt_name TEXT NOT NULL,tpudt_id INTEGER NOT NULL,scale REAL NOT NULL DEFAULT 1.0,offset REAL NOT NULL DEFAULT 0.0,min REAL DEFAULT NULL,max REAL DEFAULT NULL,mean REAL DEFAULT NULL,std_dev REAL DEFAULT NULL,CONSTRAINT fk_g2dgtat_name FOREIGN KEY (tpudt_name) REFERENCES gpkg_contents(table_name),UNIQUE (tpudt_name, tpudt_id))";
 const COVERAGE_EXTENSION: &str = "http://docs.opengeospatial.org/is/17-066r1/17-066r1.html";
 pub(super) const METADATA_EXTENSION: &str = "http://www.geopackage.org/spec120/#extension_metadata";
+pub(super) const GEOM_TYPES_EXTENSION: &str = "http://www.geopackage.org/spec120/#extension_geometry_types";
 pub(super) const DATA_COLUMNS_SQL: &str = "CREATE TABLE gpkg_data_columns (table_name TEXT NOT NULL,column_name TEXT NOT NULL,name TEXT,title TEXT,description TEXT,mime_type TEXT,constraint_name TEXT,PRIMARY KEY (table_name,column_name),UNIQUE (table_name,name))";
 pub(super) const DATA_COLUMN_CONSTRAINTS_SQL: &str = "CREATE TABLE gpkg_data_column_constraints (constraint_name TEXT NOT NULL,constraint_type TEXT NOT NULL,value TEXT,min NUMERIC,min_is_inclusive BOOLEAN,max NUMERIC,max_is_inclusive BOOLEAN,description TEXT,UNIQUE (constraint_name,constraint_type,value))";
 pub(super) const JSON_MIME_TYPE: &str = "application/json";
@@ -471,6 +472,7 @@ pub(crate) struct LayerColumns {
     pub type_name: String,
     pub z_hint: i64,
     pub m_hint: i64,
+    pub extended_types: u8,
     fid_field: Option<usize>,
     kept: Vec<usize>,
     json_columns: Vec<String>,
@@ -480,7 +482,7 @@ impl LayerColumns {
     /// A feature's row: its rowid (the `fid` field's value, or `default_rowid`), values, and the
     /// geometry's bounds. In preservation mode the caller validates the field and supplies
     /// the source ID as `default_rowid`.
-    pub(crate) fn row(&self, f: &Feature, default_rowid: i64, fields: &[FieldDef]) -> (i64, Vec<Value>, Option<wbvector::BBox>) {
+    pub(crate) fn row(&self, f: &Feature, default_rowid: i64, fields: &[FieldDef]) -> (i64, Vec<Value>, Option<crate::vector::BBox>) {
         let rowid = self.fid_field.and_then(|i| f.attributes.get(i)?.as_i64()).unwrap_or(default_rowid);
         let mut bbox = None;
         let geom = match &f.geometry {
@@ -516,7 +518,7 @@ pub(crate) struct LayerExtent {
 }
 
 impl LayerExtent {
-    pub(crate) fn add(&mut self, rowid: i64, bbox: Option<wbvector::BBox>) {
+    pub(crate) fn add(&mut self, rowid: i64, bbox: Option<crate::vector::BBox>) {
         if let Some(b) = bbox {
             self.bounds = Some(match self.bounds {
                 None => [b.min_x, b.min_y, b.max_x, b.max_y],
@@ -816,6 +818,8 @@ impl Builder {
             cols.z_hint = 2;
         }
         cols.m_hint = super::profile::dimension_hint(has_m, missing_m);
+        cols.extended_types =
+            layer.features.iter().filter_map(|f| f.geometry.as_ref()).fold(0u8, |mask, g| mask | super::profile::extended_geom_mask(g));
 
         // Rows (with each geometry's bounds) are encoded in parallel, then combined in order.
         let encoded = crate::par::map_range(layer.len(), |n| {
@@ -931,7 +935,18 @@ impl Builder {
             kept.push(i);
         }
         sql.push(')');
-        Ok(LayerColumns { sql, spatial, srs_id, type_name, z_hint: i64::from(has_z), m_hint: 0, fid_field, kept, json_columns })
+        Ok(LayerColumns {
+            sql,
+            spatial,
+            srs_id,
+            type_name,
+            z_hint: i64::from(has_z),
+            m_hint: 0,
+            extended_types: 0,
+            fid_field,
+            kept,
+            json_columns,
+        })
     }
 
     /// Records a layer's table and its metadata: `gpkg_contents` with the extent,
@@ -992,6 +1007,16 @@ impl Builder {
                 Value::Int(cols.z_hint),
                 Value::Int(cols.m_hint),
             ]);
+            const EXTENDED_DECLS: &[&str] =
+                &["CIRCULARSTRING", "COMPOUNDCURVE", "CURVEPOLYGON", "MULTICURVE", "MULTISURFACE", "CURVE", "SURFACE"];
+            if EXTENDED_DECLS.contains(&cols.type_name.as_str()) {
+                let ext = format!("gpkg_geom_{}", cols.type_name);
+                self.extension(Some(name), Some("geom"), &ext, GEOM_TYPES_EXTENSION, "read-write");
+            }
+            for ext_name in super::profile::extended_geom_names(cols.extended_types) {
+                let ext = format!("gpkg_geom_{ext_name}");
+                self.extension(Some(name), Some("geom"), &ext, GEOM_TYPES_EXTENSION, "read-write");
+            }
         }
         self.ogr_contents.push(vec![Value::Text(name.into()), Value::Int(count as i64)]);
         self.objects.extend(feature_count_triggers(name));
@@ -1305,7 +1330,7 @@ pub(crate) fn to_bytes_with_options(layers: &[Layer], options: &VectorWriteOptio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Coord, Feature, FieldDef};
+    use crate::vector::{Coord, Feature, FieldDef};
 
     /// The R-tree as it was built whole, before its rows were made as they are read.
     fn old_str_pack(mut entries: Vec<RtreeEntry>) -> Vec<Vec<RtreeEntry>> {
@@ -1395,7 +1420,7 @@ mod tests {
             .into_iter()
             .map(|(x, y, z, m)| Coord { x, y, z: Some(z), m: Some(m) })
             .collect();
-        let geometry = Geometry::Polygon { exterior: wbvector::Ring(coords), interiors: vec![] };
+        let geometry = Geometry::Polygon { exterior: crate::vector::Ring(coords), interiors: vec![] };
         let mut bytes = Vec::new();
         super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
@@ -1406,7 +1431,7 @@ mod tests {
     #[test]
     fn vertical_closing_edge_appends_closing_vertex_in_wkb() {
         let coords = [(0., 0., 1.), (1., 1., 1.), (0., 0., 0.)].into_iter().map(|(x, y, z)| Coord::xyz(x, y, z)).collect();
-        let geometry = Geometry::Polygon { exterior: wbvector::Ring(coords), interiors: vec![] };
+        let geometry = Geometry::Polygon { exterior: crate::vector::Ring(coords), interiors: vec![] };
         let mut bytes = Vec::new();
         super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
@@ -1417,7 +1442,7 @@ mod tests {
             .into_iter()
             .map(|(x, y, z, m)| Coord { x, y, z: Some(z), m: Some(m) })
             .collect();
-        let geometry = Geometry::Polygon { exterior: wbvector::Ring(zm_coords), interiors: vec![] };
+        let geometry = Geometry::Polygon { exterior: crate::vector::Ring(zm_coords), interiors: vec![] };
         bytes.clear();
         super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 5);
@@ -1468,8 +1493,11 @@ mod tests {
         let path = dir.path().join("t.gpkg");
         let path = path.to_str().unwrap();
         write(&[l.clone()], path).unwrap();
-        assert_eq!(wbvector::geopackage::list_layers(path).unwrap(), ["my layer"]);
-        let back = wbvector::geopackage::read_layer(path, "my layer").unwrap();
+        assert_eq!(crate::list_layers(path).unwrap(), ["my layer"]);
+        let back = crate::open_vector(path, &crate::VectorOpenOptions { layers: vec!["my layer".into()], ..Default::default() })
+            .unwrap()
+            .layers
+            .remove(0);
         assert_eq!(back.len(), 3000);
         assert_eq!(back.crs_epsg(), Some(32633));
         assert_eq!(back.features[2999].geometry, l.features[2999].geometry);
@@ -1573,7 +1601,13 @@ mod tests {
         written.unwrap();
         // The hard link sees it: the file was not replaced by another.
         assert_eq!(std::fs::read(&link).unwrap(), std::fs::read(&target).unwrap());
-        assert_eq!(wbvector::geopackage::read_layer(link.to_str().unwrap(), "points").unwrap().len(), 1);
+        assert_eq!(
+            crate::open_vector(link.to_str().unwrap(), &crate::VectorOpenOptions { layers: vec!["points".into()], ..Default::default() })
+                .unwrap()
+                .layers[0]
+                .len(),
+            1
+        );
         write(std::slice::from_ref(&layer), "/dev/null").unwrap();
     }
 
@@ -1590,7 +1624,13 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
         write(std::slice::from_ref(&layer), path.to_str().unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(wbvector::geopackage::read_layer(path.to_str().unwrap(), "points").unwrap().len(), 1);
+        assert_eq!(
+            crate::open_vector(path.to_str().unwrap(), &crate::VectorOpenOptions { layers: vec!["points".into()], ..Default::default() })
+                .unwrap()
+                .layers[0]
+                .len(),
+            1
+        );
     }
 
     /// A write that fails leaves an existing file as it was, as when the whole file is built
@@ -1610,5 +1650,62 @@ mod tests {
         std::fs::write(&path, b"existing").unwrap();
         assert!(write(&layers, path.to_str().unwrap()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn curved_geometries_roundtrip_and_pass_gpkg_validation() {
+        use crate::drivers::vector::wkt;
+        let cases = [
+            ("circ", GeometryType::CircularString, "CIRCULARSTRING (1 0, 0 1, 0 -1)"),
+            ("circ_z", GeometryType::CircularString, "CIRCULARSTRING Z (0 0 10, 1 1 20, 2 0 30)"),
+            ("comp", GeometryType::CompoundCurve, "COMPOUNDCURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0))"),
+            (
+                "cpoly",
+                GeometryType::CurvePolygon,
+                "CURVEPOLYGON (COMPOUNDCURVE ((0 0, 4 0), CIRCULARSTRING (4 0, 5 1, 4 2), (4 2, 0 2, 0 0)), (1 0.5, 2 0.5, 2 1.5, 1 1.5, 1 0.5))",
+            ),
+            ("mcurve", GeometryType::MultiCurve, "MULTICURVE ((0 0, 1 1), CIRCULARSTRING (1 1, 2 2, 3 1))"),
+            (
+                "msurf",
+                GeometryType::MultiSurface,
+                "MULTISURFACE (((0 0, 1 0, 1 1, 0 0)), CURVEPOLYGON (CIRCULARSTRING (10 0, 12 0, 10 0)))",
+            ),
+        ];
+        let mut layers = Vec::new();
+        for (name, gt, text) in cases {
+            let mut l = Layer::new(name).with_geom_type(gt).with_epsg(32632);
+            l.add_field(FieldDef::new("label", FieldType::Text));
+            let g = wkt::parse(text).unwrap();
+            l.add_feature(Some(g), &[("label", FieldValue::Text(name.into()))]).unwrap();
+            layers.push(l);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("curves.gpkg");
+        let path_str = path.to_str().unwrap();
+        write(&layers, path_str).unwrap();
+
+        // Streamed and whole-layer writers must produce identical schema, extensions, and rows.
+        let whole_path = dir.path().join("curves_whole.gpkg");
+        std::fs::write(&whole_path, to_bytes(&layers).unwrap()).unwrap();
+        assert_eq!(contents(path_str), contents(whole_path.to_str().unwrap()));
+
+        // OGC GeoPackage validation must pass with zero violations.
+        let report = crate::validate_gpkg(path_str, &Default::default()).unwrap();
+        assert!(report.is_valid, "GPKG violations: {:?}", report.errors);
+
+        // Read back and verify exact geometry types, control points, and spatial filter on arc bulge.
+        let ds = crate::open_vector(path_str, &Default::default()).unwrap();
+        assert_eq!(ds.layers.len(), cases.len());
+        for (got, expected) in ds.layers.iter().zip(&layers) {
+            assert_eq!(got.geom_type, expected.geom_type, "layer {}", expected.name);
+            assert_eq!(got.features[0].geometry, expected.features[0].geometry, "layer {}", expected.name);
+        }
+        // Spatial filter hitting only the (-1, 0) bulge of the 3/4 circle (control points are (1,0), (0,1), (0,-1)).
+        let filtered = crate::open_vector(
+            path_str,
+            &crate::VectorOpenOptions { layers: vec!["circ".into()], spatial_filter: Some((-1.05, -0.1, -0.9, 0.1)), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(filtered.layers[0].len(), 1, "R-tree must include exact circular arc envelope at (-1, 0)");
     }
 }

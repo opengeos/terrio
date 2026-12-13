@@ -21,6 +21,7 @@ use super::geoparquet_zstd::{self, SharedInput};
 use super::parquet_options::{ParquetCompression, ParquetOptions};
 use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use arrow_array::builder::{BinaryBuilder, Float64Builder, StringBuilder};
 use arrow_array::cast::AsArray;
@@ -41,7 +42,6 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 #[path = "geoparquet_predicate.rs"]
 mod predicate;
@@ -654,7 +654,7 @@ impl ParquetStream {
             return Ok(false);
         }
         self.columns = keep.iter().map(|&i| self.columns[i].clone()).collect();
-        let fields = std::mem::replace(&mut self.layer.schema, wbvector::Schema::new());
+        let fields = std::mem::replace(&mut self.layer.schema, crate::vector::Schema::new());
         for &i in keep {
             self.layer.schema.add_field(fields.fields()[i].clone());
         }
@@ -1261,6 +1261,11 @@ pub(crate) fn declared_type(types: &[&str]) -> Option<GeometryType> {
         "MultiLineString" => Some(GeometryType::MultiLineString),
         "MultiPolygon" => Some(GeometryType::MultiPolygon),
         "GeometryCollection" => Some(GeometryType::GeometryCollection),
+        "CircularString" => Some(GeometryType::CircularString),
+        "CompoundCurve" => Some(GeometryType::CompoundCurve),
+        "CurvePolygon" => Some(GeometryType::CurvePolygon),
+        "MultiCurve" => Some(GeometryType::MultiCurve),
+        "MultiSurface" => Some(GeometryType::MultiSurface),
         _ => None,
     };
     let mut parsed: Vec<GeometryType> = types.iter().map(|t| parse(t)).collect::<Option<_>>()?;
@@ -1272,6 +1277,8 @@ pub(crate) fn declared_type(types: &[&str]) -> Option<GeometryType> {
         [T::Point, T::MultiPoint] => Some(T::MultiPoint),
         [T::LineString, T::MultiLineString] => Some(T::MultiLineString),
         [T::Polygon, T::MultiPolygon] => Some(T::MultiPolygon),
+        [T::LineString | T::CircularString | T::CompoundCurve, T::MultiCurve] => Some(T::MultiCurve),
+        [T::Polygon | T::CurvePolygon, T::MultiSurface] => Some(T::MultiSurface),
         _ => None,
     }
 }
@@ -1650,7 +1657,7 @@ impl Kind {
         }
     }
 
-    fn build(self, features: &[wbvector::Feature], i: usize) -> ArrayRef {
+    fn build(self, features: &[crate::vector::Feature], i: usize) -> ArrayRef {
         let values = features.iter().map(|f| f.attributes.get(i).filter(|v| !v.is_null()));
         match self {
             Kind::Int32 => Arc::new(values.map(|v| v.and_then(FieldValue::as_i64).map(|x| x as i32)).collect::<Int32Array>()),
@@ -2739,14 +2746,14 @@ mod tests {
         layer.push(Feature {
             fid: 1,
             geometry: Some(Geometry::LineString(vec![
-                wbvector::Coord { x: 0.0, y: 0.0, z: Some(1.0), m: Some(10.0) },
-                wbvector::Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(20.0) },
+                crate::vector::Coord { x: 0.0, y: 0.0, z: Some(1.0), m: Some(10.0) },
+                crate::vector::Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(20.0) },
             ])),
             attributes: Vec::new(),
         });
         layer.push(Feature {
             fid: 2,
-            geometry: Some(Geometry::Point(wbvector::Coord { x: 5.0, y: 6.0, z: None, m: Some(42.5) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { x: 5.0, y: 6.0, z: None, m: Some(42.5) })),
             attributes: Vec::new(),
         });
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -2888,5 +2895,19 @@ mod tests {
             assert!(matches!(err, Error::Unsupported(_)), "{err}");
             assert_eq!(std::fs::read(&dst).unwrap(), b"existing output");
         }
+    }
+
+    #[test]
+    fn curved_geometries_roundtrip_in_geoparquet_wkb() {
+        use crate::drivers::vector::wkt;
+        let mut layer = Layer::new("curves").with_geom_type(GeometryType::CurvePolygon).with_epsg(25832);
+        let g = wkt::parse("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 4 0), CIRCULARSTRING (4 0, 5 1, 4 2), (4 2, 0 2, 0 0)))").unwrap();
+        layer.add_feature(Some(g.clone()), &[]).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&layer, path).unwrap();
+        let back = read_filtered(path, None).unwrap();
+        assert_eq!(back.geom_type, Some(GeometryType::CurvePolygon));
+        assert_eq!(back.features[0].geometry, Some(g));
     }
 }

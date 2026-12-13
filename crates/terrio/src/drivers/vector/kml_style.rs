@@ -477,7 +477,7 @@ pub fn definitions(table: &[(String, String)], wanted: impl Fn(&str) -> bool) ->
 
 /// Replaces each `@id` of the layers' `OGR_STYLE` fields, in any letter case as the writer takes
 /// them, with its definition in a style table.
-pub fn resolve_references(layers: &mut [wbvector::Layer], table: &[(String, String)]) {
+pub fn resolve_references(layers: &mut [crate::vector::Layer], table: &[(String, String)]) {
     if table.is_empty() {
         return;
     }
@@ -485,7 +485,7 @@ pub fn resolve_references(layers: &mut [wbvector::Layer], table: &[(String, Stri
     for layer in layers {
         let Some(i) = layer.schema.fields().iter().position(|d| d.name.eq_ignore_ascii_case(FIELD)) else { continue };
         for feature in &mut layer.features {
-            let Some(wbvector::FieldValue::Text(value)) = feature.attributes.get_mut(i) else { continue };
+            let Some(crate::vector::FieldValue::Text(value)) = feature.attributes.get_mut(i) else { continue };
             if let Some(style) = value.strip_prefix('@').and_then(|id| definitions.get(id)) {
                 *value = (*style).to_string();
             }

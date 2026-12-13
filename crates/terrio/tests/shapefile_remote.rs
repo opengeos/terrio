@@ -931,18 +931,18 @@ fn a_remote_read_without_a_box_of_awkward_files_is_the_local_read() {
     let directory = tempfile::tempdir().unwrap();
     let ring = |x: f64, z: f64| {
         vec![
-            wbvector::Coord::xyz(x, 0.0, z),
-            wbvector::Coord::xyz(x + 4.0, 0.0, z),
-            wbvector::Coord::xyz(x + 4.0, 4.0, z),
-            wbvector::Coord::xyz(x, 0.0, z),
+            terrio::vector::Coord::xyz(x, 0.0, z),
+            terrio::vector::Coord::xyz(x + 4.0, 0.0, z),
+            terrio::vector::Coord::xyz(x + 4.0, 4.0, z),
+            terrio::vector::Coord::xyz(x, 0.0, z),
         ]
     };
     let hole = |x: f64| {
         vec![
-            wbvector::Coord::xyz(x + 1.0, 0.5, 1.0),
-            wbvector::Coord::xyz(x + 2.0, 0.5, 1.0),
-            wbvector::Coord::xyz(x + 2.0, 1.5, 1.0),
-            wbvector::Coord::xyz(x + 1.0, 0.5, 1.0),
+            terrio::vector::Coord::xyz(x + 1.0, 0.5, 1.0),
+            terrio::vector::Coord::xyz(x + 2.0, 0.5, 1.0),
+            terrio::vector::Coord::xyz(x + 2.0, 1.5, 1.0),
+            terrio::vector::Coord::xyz(x + 1.0, 0.5, 1.0),
         ]
     };
     let mut layer = Layer::new("shapes");

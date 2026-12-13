@@ -998,7 +998,7 @@ mod tests {
     /// scan of the table returns, in any order, and nothing for a rowid the table lacks.
     #[test]
     fn rtree_lookups_read_each_page_once() {
-        use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
+        use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
         let mut layer = Layer::new("points");
         layer.add_field(FieldDef::new("name", FieldType::Text));
         for i in 0..3000 {

@@ -11,7 +11,7 @@
 use super::in_wgs84;
 use super::xml::{self, Element};
 use crate::Result;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 const LINKS: &[&str] = &["link1_href", "link1_text", "link1_type", "link2_href", "link2_text", "link2_type"];
 

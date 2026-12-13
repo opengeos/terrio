@@ -23,9 +23,9 @@
 //! lists.
 
 use crate::crs::SpatialRef;
+use crate::vector::{FieldDef, FieldType, FieldValue, GeometryType, Layer};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use wbvector::{FieldDef, FieldType, FieldValue, GeometryType, Layer};
 
 /// The width an `Integer64` field declares when it has none of its own: DBF's width of GDAL's
 /// 64-bit integer fields. Integer fields at least 10 wide are 64-bit, as in GDAL's DBF reader.
@@ -692,7 +692,7 @@ pub fn set_field_type(layer: &Layer, selector: &FieldSelector, to: OgrType) -> R
     }
     let from: Vec<OgrType> = targets.iter().map(|&i| ogr_type(layer, i)).collect();
     let mut out = layer.clone();
-    out.schema = wbvector::Schema::new();
+    out.schema = crate::vector::Schema::new();
     for (i, f) in fields.iter().enumerate() {
         if targets.contains(&i) {
             let mut def = field_def(&f.name, to, f.width, f.precision);
@@ -900,9 +900,13 @@ pub fn parse_geometry_type(s: &str) -> Result<(Option<GeometryType>, bool, bool)
         "MULTILINESTRING" => Some(GeometryType::MultiLineString),
         "MULTIPOLYGON" => Some(GeometryType::MultiPolygon),
         "GEOMETRYCOLLECTION" => Some(GeometryType::GeometryCollection),
-        "CURVE" | "CIRCULARSTRING" | "COMPOUNDCURVE" | "SURFACE" | "CURVEPOLYGON" | "MULTICURVE" | "MULTISURFACE" | "POLYHEDRALSURFACE"
-        | "TIN" | "TRIANGLE" => {
-            return Err(Error::Unsupported(format!("geometry type '{s}': curve and surface types are not supported")));
+        "CIRCULARSTRING" => Some(GeometryType::CircularString),
+        "COMPOUNDCURVE" | "CURVE" => Some(GeometryType::CompoundCurve),
+        "CURVEPOLYGON" | "SURFACE" => Some(GeometryType::CurvePolygon),
+        "MULTICURVE" => Some(GeometryType::MultiCurve),
+        "MULTISURFACE" => Some(GeometryType::MultiSurface),
+        "POLYHEDRALSURFACE" | "TIN" | "TRIANGLE" => {
+            return Err(Error::Unsupported(format!("geometry type '{s}': TIN and polyhedral surface types are not supported")));
         }
         _ => return Err(Error::InvalidArgument(format!("unknown geometry type '{s}'"))),
     };
@@ -1344,7 +1348,7 @@ pub fn parse_field_spec(spec: &str) -> Result<FieldDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Feature, Geometry};
+    use crate::vector::{Feature, Geometry};
 
     fn layer(defs: &[(&str, FieldType)], rows: Vec<Vec<FieldValue>>) -> Layer {
         let mut l = Layer::new("t");
@@ -1455,7 +1459,7 @@ mod tests {
     #[test]
     fn schema_round_trips() {
         let mut l = layer(&[("name", FieldType::Text), ("n", FieldType::Integer)], vec![]);
-        l.schema = wbvector::Schema::new();
+        l.schema = crate::vector::Schema::new();
         l.add_field(FieldDef::new("name", FieldType::Text).width(20));
         l.add_field(field_def("n", OgrType::parse("Integer64").unwrap(), 0, 0));
         l.add_field(field_def("ok", OgrType::parse("Boolean").unwrap(), 0, 0));

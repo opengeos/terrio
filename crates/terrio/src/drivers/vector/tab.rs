@@ -23,9 +23,9 @@
 //! header, for the projections and datums the MIF reader knows.
 
 use super::mapinfo;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("MapInfo TAB: {msg}"))
