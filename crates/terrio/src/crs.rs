@@ -483,7 +483,7 @@ impl SpatialRef {
     /// NULs is the text before them. WKT terrio wrote, by [`SpatialRef::apply_to_layer`] or to
     /// any file, has no NUL (a name with one, from a PROJJSON name, is cut there, as PROJ 9.8.1
     /// gives the name), so it reads back as the CRS. A raster's CRS is read so too.
-    pub fn from_layer(layer: &wbvector::Layer) -> Self {
+    pub fn from_layer(layer: &crate::vector::Layer) -> Self {
         let wkt = layer.crs_wkt().and_then(file_wkt);
         let mut s = Self { epsg: layer.crs_epsg(), wkt, ..Default::default() };
         if s.epsg.is_none()
@@ -498,7 +498,7 @@ impl SpatialRef {
     /// (see [`SpatialRef::to_crs_info`]): a name with a NUL (from a PROJJSON name) is cut there,
     /// as PROJ 9.8.1 gives the name, so that [`SpatialRef::from_layer`] and a file written from
     /// the layer read back as this CRS.
-    pub fn apply_to_layer(&self, layer: &mut wbvector::Layer) {
+    pub fn apply_to_layer(&self, layer: &mut crate::vector::Layer) {
         layer.set_crs_epsg(self.epsg);
         layer.set_crs_wkt(self.to_file_wkt());
     }
@@ -949,7 +949,7 @@ mod nul_tests {
             None
         );
         assert_eq!(super::file_wkt("A[\"a\"\"b\0c\"]"), None);
-        let mut layer = wbvector::Layer::new("p");
+        let mut layer = crate::vector::Layer::new("p");
         layer.set_crs_wkt(Some(format!("{derived}\0\0")));
         assert_eq!(super::SpatialRef::from_layer(&layer).wkt.as_deref(), Some(derived));
     }

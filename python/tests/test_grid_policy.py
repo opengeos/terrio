@@ -104,12 +104,14 @@ def test_refusal_warns_when_failed_points_are_returned(tmp_path):
         assert height(str(tmp_path / "missing.gtx"), errcheck=False) == float("inf")
 
 
-def test_grid_refusal_escapes_terminal_controls(tmp_path):
+def test_grid_refusal_escapes_terminal_controls():
     """Keep terminal controls in untrusted grid names out of emitted warnings."""
     terrio.set_grid_search_paths([])
+    # Use a short relative path rather than tmp_path so long runner temp paths (e.g. macOS)
+    # do not push the escaped filename past the diagnostic's 120-char truncation cap.
     with pytest.warns(UserWarning, match="named by a path is not read") as caught:
         with pytest.raises(terrio.CRSError):
-            height(str(tmp_path / "\x1b[31m.gtx"))
+            height("./\x1b[31m.gtx")
     assert len(caught) == 1
     assert "\x1b" not in str(caught[0].message)
     assert r"\u{1b}" in str(caught[0].message)

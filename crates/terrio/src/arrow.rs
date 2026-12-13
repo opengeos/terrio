@@ -39,6 +39,7 @@ use crate::drivers::vector::datetime;
 use crate::drivers::vector::geoparquet as gp;
 use crate::drivers::vector::profile::LayerProfile;
 use crate::vector::open_ring;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use arrow_array::builder::{BinaryBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
@@ -50,7 +51,6 @@ use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 pub use arrow_array;
 pub use arrow_schema;
@@ -171,7 +171,12 @@ impl Native {
             GeometryType::MultiPoint => Self::MultiPoint,
             GeometryType::MultiLineString => Self::MultiLineString,
             GeometryType::MultiPolygon => Self::MultiPolygon,
-            GeometryType::GeometryCollection => return None,
+            GeometryType::GeometryCollection
+            | GeometryType::CircularString
+            | GeometryType::CompoundCurve
+            | GeometryType::CurvePolygon
+            | GeometryType::MultiCurve
+            | GeometryType::MultiSurface => return None,
         })
     }
 

@@ -1948,7 +1948,7 @@ mod tests {
     #[test]
     fn catalog_reads_original_index_during_a_hot_journal() {
         use crate::drivers::sqlite::{Db, Value};
-        use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
+        use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("index.gti.gpkg");
         let mut layer = Layer::new("tiles");

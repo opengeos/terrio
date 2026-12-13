@@ -2126,6 +2126,7 @@ def set_geom_type(
     multi: bool = False,
     single: bool = False,
     linear: bool = False,
+    curve: bool = False,
     dim: str | None = None,
     layer_only: bool = False,
     feature_only: bool = False,

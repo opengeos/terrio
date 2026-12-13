@@ -5,6 +5,7 @@
 //! CRSs and polygon geometries. Newly constructed topology is two-dimensional; validity reports
 //! and already-valid geometries returned by repair retain their original Z/M coordinates.
 
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Result};
 use geo::algorithm::buffer::{BufferStyle, LineCap, LineJoin};
 use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
@@ -12,7 +13,6 @@ use geo::{BooleanOps, BoundingRect, Buffer, MakeValid, Orient, Validation};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::collections::HashMap;
-use wbvector::{Coord, Ring};
 
 use super::geometry::{header, unique_field};
 
@@ -472,6 +472,9 @@ fn clean_line(cs: &[Coord], grid: f64, ring: bool) -> Result<Vec<Coord>> {
 }
 
 fn clean_geometry(g: &Geometry, grid: f64) -> Result<Geometry> {
+    if g.is_curved() {
+        return clean_geometry(&g.to_linear(), grid);
+    }
     Ok(match g {
         Geometry::Point(c) => Geometry::Point(clean_coord(c, grid)?),
         Geometry::LineString(cs) => Geometry::LineString(clean_line(cs, grid, false)?),
@@ -524,10 +527,18 @@ fn clean_geometry(g: &Geometry, grid: f64) -> Result<Geometry> {
                 .filter(|g| !g.all_coords().is_empty())
                 .collect(),
         ),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     })
 }
 
 pub(super) fn to_geo(g: &Geometry) -> geo::Geometry<f64> {
+    if g.is_curved() {
+        return to_geo(&g.to_linear());
+    }
     let coord = |c: &Coord| geo::Coord { x: c.x, y: c.y };
     let line = |cs: &[Coord]| geo::LineString(cs.iter().map(coord).collect());
     let poly = |e: &Ring, i: &[Ring]| geo::Polygon::new(line(&e.0), i.iter().map(|r| line(&r.0)).collect());
@@ -539,6 +550,11 @@ pub(super) fn to_geo(g: &Geometry) -> geo::Geometry<f64> {
         Geometry::MultiLineString(ls) => geo::MultiLineString(ls.iter().map(|cs| line(cs)).collect()).into(),
         Geometry::MultiPolygon(ps) => geo::MultiPolygon(ps.iter().map(|(e, i)| poly(e, i)).collect()).into(),
         Geometry::GeometryCollection(gs) => geo::Geometry::GeometryCollection(geo::GeometryCollection(gs.iter().map(to_geo).collect())),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

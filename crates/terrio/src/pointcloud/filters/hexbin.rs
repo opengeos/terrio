@@ -44,9 +44,9 @@
 
 use crate::crs::SpatialRef;
 use crate::pointcloud::PointCloud;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// hexer's √3, with which it computes its columns' width.
 const HEXER_SQRT_3: f64 = 1.732050808;

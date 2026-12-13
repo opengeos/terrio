@@ -130,6 +130,7 @@ Terrio files derived from GDAL source files (each file's header names them):
   crates/terrio/src/ops/vrt.rs
   crates/terrio/src/ops/vrt/virtual_raster.rs
   crates/terrio/src/ops/warp.rs
+  crates/terrio/src/ops/warp/lookup.rs
   crates/terrio/src/ops/xyz.rs
   crates/terrio/src/pointcloud/filters/overlay.rs
   crates/terrio/src/pointcloud/grid.rs
@@ -1992,6 +1993,18 @@ Terrio files adapted from wbraster 0.2.1:
   crates/terrio/src/drivers/declared_header.rs (header layouts from
     src/formats/dted.rs, pcraster.rs, esri_binary.rs and grass_ascii.rs;
     ASCII format detection from src/formats/mod.rs)
+
+Copyright (c) 2024 Whitebox Geospatial Inc.
+Licensed under the MIT License (see LICENSES/MIT.txt).
+
+-------------------------------------------------------------------------------
+wbvector 0.1.6 (https://github.com/jblindsay/whitebox_next_gen)
+-------------------------------------------------------------------------------
+
+Terrio files adapted from wbvector 0.1.6:
+  crates/terrio/src/vector/geometry.rs (from src/geometry.rs)
+  crates/terrio/src/vector/feature.rs (from src/feature.rs)
+  crates/terrio/src/vector/error.rs (from src/error.rs)
 
 Copyright (c) 2024 Whitebox Geospatial Inc.
 Licensed under the MIT License (see LICENSES/MIT.txt).

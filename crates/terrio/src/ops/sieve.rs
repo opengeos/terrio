@@ -247,7 +247,15 @@ pub(crate) fn nodata_mask(values: &[f64], nd: f64, dt: DataType) -> Vec<bool> {
 
 /// Typed mask without allocating a widened f64 copy of the band.
 pub(crate) fn nodata_mask_view(view: super::BandView<'_>, nd: f64, dt: DataType) -> Vec<bool> {
-    crate::par::map_range(view.len(), |i| super::gdal_nodata_valid(view.get(i), nd, dt))
+    let mut out = vec![false; view.len()];
+    let len = crate::par::chunk_len(out.len(), 1 << 16);
+    crate::par::chunks_mut(&mut out, len, |i, chunk| {
+        let base = i * len;
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            *slot = super::gdal_nodata_valid(view.get(base + k), nd, dt);
+        }
+    });
+    out
 }
 
 #[cfg(test)]

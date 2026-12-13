@@ -20,9 +20,9 @@ use super::geopackage::Builder;
 use super::ili::Catalog;
 use super::interlis::{self, Index};
 use super::interlis_types::Typing;
+use crate::vector::Layer;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use wbvector::Layer;
 
 /// What an import wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -285,7 +285,7 @@ fn begin(mut index: Index, schemas: &[Layer], models: bool) -> Result<Begun> {
 fn declared(table: &Layer, spatial: bool) -> Layer {
     let mut table = table.clone();
     if spatial {
-        table.geom_type = Some(wbvector::GeometryType::GeometryCollection);
+        table.geom_type = Some(crate::vector::GeometryType::GeometryCollection);
     }
     table
 }
@@ -795,12 +795,12 @@ END M.
         (crate::open_vector(file.path().to_str().unwrap(), &Default::default()).unwrap(), report)
     }
 
-    fn column(dataset: &crate::VectorDataset, table: &str) -> Vec<(String, wbvector::FieldType)> {
+    fn column(dataset: &crate::VectorDataset, table: &str) -> Vec<(String, crate::vector::FieldType)> {
         let layer = dataset.layers.iter().find(|l| l.name == table).unwrap_or_else(|| panic!("no table {table}"));
         layer.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect()
     }
 
-    fn value(dataset: &crate::VectorDataset, table: &str, field: &str, row: usize) -> wbvector::FieldValue {
+    fn value(dataset: &crate::VectorDataset, table: &str, field: &str, row: usize) -> crate::vector::FieldValue {
         let layer = dataset.layers.iter().find(|l| l.name == table).unwrap();
         let at = layer.schema.fields().iter().position(|f| f.name == field).unwrap();
         layer.features[row].attributes[at].clone()
@@ -814,7 +814,7 @@ END M.
     #[test]
     fn xtf_import_with_models_types_the_columns_and_adds_empty_tables_for_the_other_classes() {
         let (data, report) = typed(&transfer(PEOPLE));
-        use wbvector::FieldType::{Boolean, Date, DateTime, Float, Integer, Json, Text};
+        use crate::vector::FieldType::{Boolean, Date, DateTime, Float, Integer, Json, Text};
         let person: Vec<_> = column(&data, "T.Person");
         let expected = [
             ("TID", Text),
@@ -830,12 +830,12 @@ END M.
             ("parcel", Text),
         ];
         assert_eq!(person, expected.iter().map(|(n, t)| (n.to_string(), *t)).collect::<Vec<_>>());
-        assert_eq!(value(&data, "T.Person", "Age", 0), wbvector::FieldValue::Integer(31));
-        assert_eq!(value(&data, "T.Person", "Mass", 0), wbvector::FieldValue::Float(12.5));
-        assert_eq!(value(&data, "T.Person", "Alive", 0), wbvector::FieldValue::Boolean(true));
-        assert_eq!(value(&data, "T.Person", "Born", 0), wbvector::FieldValue::Date("1990-02-28".into()));
-        assert_eq!(value(&data, "T.Person", "Age", 1), wbvector::FieldValue::Integer(7));
-        assert_eq!(value(&data, "T.Person", "Mass", 1), wbvector::FieldValue::Null, "a value the file lacks stays absent");
+        assert_eq!(value(&data, "T.Person", "Age", 0), crate::vector::FieldValue::Integer(31));
+        assert_eq!(value(&data, "T.Person", "Mass", 0), crate::vector::FieldValue::Float(12.5));
+        assert_eq!(value(&data, "T.Person", "Alive", 0), crate::vector::FieldValue::Boolean(true));
+        assert_eq!(value(&data, "T.Person", "Born", 0), crate::vector::FieldValue::Date("1990-02-28".into()));
+        assert_eq!(value(&data, "T.Person", "Age", 1), crate::vector::FieldValue::Integer(7));
+        assert_eq!(value(&data, "T.Person", "Mass", 1), crate::vector::FieldValue::Null, "a value the file lacks stays absent");
         // The geometry of a class is not a column; the class without objects is an empty table, spatial.
         assert!(!column(&data, "T.Person").iter().any(|(n, _)| n == "Where"));
         let empty = data.layers.iter().find(|l| l.name == "T.Empty").unwrap();
@@ -861,13 +861,13 @@ END M.
         let body = r#"<M.T BID="b"><M.T.Person TID="a"><Name>Ana</Name><Age>31</Age><Mass>1</Mass><Alive>true</Alive><Born>2020-02-30</Born></M.T.Person>
             <M.T.Person TID="b"><Age>x</Age><Mass>0.1234567890123456789</Mass><Alive>yes</Alive><Born>2020-02-29</Born></M.T.Person></M.T>"#;
         let (data, report) = typed(&transfer(body));
-        use wbvector::FieldType::Text;
+        use crate::vector::FieldType::Text;
         for field in ["Age", "Mass", "Alive", "Born"] {
             assert!(column(&data, "T.Person").contains(&(field.to_string(), Text)), "{field} is text");
         }
         // Nothing is dropped or changed: the values are as written.
-        assert_eq!(value(&data, "T.Person", "Age", 0), wbvector::FieldValue::Text("31".into()));
-        assert_eq!(value(&data, "T.Person", "Mass", 1), wbvector::FieldValue::Text("0.1234567890123456789".into()));
+        assert_eq!(value(&data, "T.Person", "Age", 0), crate::vector::FieldValue::Text("31".into()));
+        assert_eq!(value(&data, "T.Person", "Mass", 1), crate::vector::FieldValue::Text("0.1234567890123456789".into()));
         assert!(report.text_columns.iter().all(|c| c.written == ColumnType::Text));
         let listed: Vec<_> = report.text_columns.iter().map(|c| (c.column.as_str(), c.expected.name(), c.example.as_str())).collect();
         assert_eq!(
@@ -888,14 +888,14 @@ END M.
             <Z.U BID="c"><Z.U.Other TID="o"><V>2</V></Z.U.Other></Z.U>"#;
         let (data, report) = typed(&transfer(body));
         assert_eq!(report.unknown_fields.iter().map(ToString::to_string).collect::<Vec<_>>(), ["T.Person.Extra"]);
-        assert_eq!(value(&data, "T.Person", "Extra", 0), wbvector::FieldValue::Text("1".into()));
+        assert_eq!(value(&data, "T.Person", "Extra", 0), crate::vector::FieldValue::Text("1".into()));
         assert_eq!(report.unknown_classes, ["T.Stranger"]);
         assert_eq!(
             column(&data, "T.Stranger"),
-            [("TID".to_string(), wbvector::FieldType::Text), ("V".to_string(), wbvector::FieldType::Text)]
+            [("TID".to_string(), crate::vector::FieldType::Text), ("V".to_string(), crate::vector::FieldType::Text)]
         );
         assert!(report.missing_models.contains(&"Z".to_string()));
-        assert_eq!(value(&data, "U.Other", "V", 0), wbvector::FieldValue::Text("2".into()));
+        assert_eq!(value(&data, "U.Other", "V", 0), crate::vector::FieldValue::Text("2".into()));
     }
 
     #[test]
@@ -918,8 +918,8 @@ END M.
         let body = r#"<M.T BID="b"><M.T.Parcel TID="p1"/><M.T.Person TID="a"><Age>3</Age><parcel REF="p1" BID="b"/></M.T.Person>
             <M.T.Person TID="c"><parcel REF="p1"/></M.T.Person></M.T>"#;
         let (data, report) = typed(&transfer(body));
-        assert!(column(&data, "T.Person").contains(&("parcel".to_string(), wbvector::FieldType::Json)));
-        assert_eq!(value(&data, "T.Person", "parcel", 1), wbvector::FieldValue::Text(r#""p1""#.into()));
+        assert!(column(&data, "T.Person").contains(&("parcel".to_string(), crate::vector::FieldType::Json)));
+        assert_eq!(value(&data, "T.Person", "parcel", 1), crate::vector::FieldValue::Text(r#""p1""#.into()));
         assert!(report.text_columns.is_empty(), "a JSON column is not listed as text");
     }
 
@@ -936,13 +936,9 @@ END M.
         let with = import_interlis_gpkg(&path("a.xtf"), &path("with.gpkg"), None, &[path("m.ili")]).unwrap();
         assert_eq!(with.empty_tables, 1);
         let open = |name: &str| crate::open_vector(&path(name), &Default::default()).unwrap();
-        assert!(
-            open("plain.gpkg").layers.iter().filter(|l| !l.name.contains("__")).all(|l| l
-                .schema
-                .fields()
-                .iter()
-                .all(|f| matches!(f.field_type, wbvector::FieldType::Text | wbvector::FieldType::Json)))
-        );
+        assert!(open("plain.gpkg").layers.iter().filter(|l| !l.name.contains("__")).all(|l| {
+            l.schema.fields().iter().all(|f| matches!(f.field_type, crate::vector::FieldType::Text | crate::vector::FieldType::Json))
+        }));
         assert_eq!(open("with.gpkg").layers.len(), open("plain.gpkg").layers.len() + 1);
         // A directory of models gives the same as the file; one that is not there is an error and writes nothing.
         let from_directory =
@@ -961,10 +957,14 @@ END M.
         let file = tempfile::Builder::new().suffix(".gpkg").tempfile().unwrap();
         std::fs::write(file.path(), bytes).unwrap();
         let data = crate::open_vector(file.path().to_str().unwrap(), &Default::default()).unwrap();
-        assert_eq!(value(&data, "T.Parcel", "Code", 0), wbvector::FieldValue::Text("x".into()), "the value after it is not shifted away");
+        assert_eq!(
+            value(&data, "T.Parcel", "Code", 0),
+            crate::vector::FieldValue::Text("x".into()),
+            "the value after it is not shifted away"
+        );
         // The identifier of the object stays in `TID`; the attribute of that name gets its own column.
-        assert_eq!(value(&data, "T.Parcel", "TID", 0), wbvector::FieldValue::Text("abc".into()));
-        assert_eq!(value(&data, "T.Parcel", "TID_1", 0), wbvector::FieldValue::Integer(42));
+        assert_eq!(value(&data, "T.Parcel", "TID", 0), crate::vector::FieldValue::Text("abc".into()));
+        assert_eq!(value(&data, "T.Parcel", "TID_1", 0), crate::vector::FieldValue::Integer(42));
     }
 
     #[test]
@@ -991,10 +991,10 @@ END M.
         let body = r#"<M.T BID="b"><M.T.Person TID="a"><Name></Name><Age></Age></M.T.Person><M.T.Person TID="b"><Name>Bo</Name><Age>7</Age></M.T.Person></M.T>"#;
         let (data, report) = typed(&transfer(body));
         assert!(report.text_columns.is_empty(), "{:?}", report.text_columns);
-        assert_eq!(value(&data, "T.Person", "Age", 0), wbvector::FieldValue::Null);
-        assert_eq!(value(&data, "T.Person", "Age", 1), wbvector::FieldValue::Integer(7));
+        assert_eq!(value(&data, "T.Person", "Age", 0), crate::vector::FieldValue::Null);
+        assert_eq!(value(&data, "T.Person", "Age", 1), crate::vector::FieldValue::Integer(7));
         // A text column keeps what the file has.
-        assert_eq!(value(&data, "T.Person", "Name", 0), wbvector::FieldValue::Text(String::new()));
+        assert_eq!(value(&data, "T.Person", "Name", 0), crate::vector::FieldValue::Text(String::new()));
     }
 
     #[test]
@@ -1048,7 +1048,7 @@ END M.
         // The reference reaches the relation table, and the association attribute is typed.
         let names: Vec<_> = data.layers.iter().map(|l| l.name.as_str()).collect();
         assert!(names.contains(&"T.A__tid_1"), "{names:?}");
-        assert_eq!(value(&data, "T.L", "tid_1", 0), wbvector::FieldValue::Integer(7));
+        assert_eq!(value(&data, "T.L", "tid_1", 0), crate::vector::FieldValue::Integer(7));
     }
 
     #[test]
@@ -1090,7 +1090,7 @@ END M.
         let body = r#"<M.T BID="b"><M.T.P TID="1"/><M.T.A TID="a"/><M.T.L2><x REF="1"/><y REF="a"/><n>7</n></M.T.L2></M.T>"#;
         let (data, report) = import_with(ili, body).unwrap();
         assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
-        assert_eq!(value(&data, "T.L2", "n", 0), wbvector::FieldValue::Integer(7));
+        assert_eq!(value(&data, "T.L2", "n", 0), crate::vector::FieldValue::Integer(7));
     }
 
     #[test]
@@ -1122,7 +1122,7 @@ END M.
         // `<G/>` is an undefined geometry: no column, nothing unknown. An empty list is NULL.
         assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
         assert!(column(&data, "T.A").iter().all(|(name, _)| name != "G"));
-        assert_eq!(value(&data, "T.A", "Notes", 1), wbvector::FieldValue::Null);
+        assert_eq!(value(&data, "T.A", "Notes", 1), crate::vector::FieldValue::Null);
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1254,7 +1254,7 @@ END M.
             import_with(ili, r#"<M.T BID="b"><M.T.A TID="a"><G/><N>x</N></M.T.A><M.T.A TID="b"><G/></M.T.A></M.T>"#).unwrap();
         assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
         assert!(column(&data, "T.A").iter().all(|(name, _)| name != "G"));
-        assert_eq!(value(&data, "T.A", "N", 0), wbvector::FieldValue::Text("x".into()));
+        assert_eq!(value(&data, "T.A", "N", 0), crate::vector::FieldValue::Text("x".into()));
     }
 
     #[test]
@@ -1276,10 +1276,10 @@ END M.
             "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = Name : 0 .. 99; name : TEXT; END A; END T; END M.";
         let (data, report) = import_with(ili, r#"<M.T BID="b"><M.T.A TID="a"><Name>7</Name><name>x</name></M.T.A></M.T>"#).unwrap();
         assert!(report.unknown_fields.is_empty() && report.text_columns.is_empty(), "{report:?}");
-        use wbvector::FieldType::{Integer, Text};
+        use crate::vector::FieldType::{Integer, Text};
         let types: Vec<_> = column(&data, "T.A").into_iter().map(|(_, t)| t).collect();
         assert_eq!(types, [Text, Integer, Text]);
-        assert_eq!(value(&data, "T.A", "Name", 0), wbvector::FieldValue::Integer(7));
+        assert_eq!(value(&data, "T.A", "Name", 0), crate::vector::FieldValue::Integer(7));
     }
 
     #[test]
@@ -1288,7 +1288,7 @@ END M.
         let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = X : 0 .. 99; END A; \
                    CLASS B EXTENDS A = X (EXTENDED) : MANDATORY; END B; END T; END M.";
         let (data, report) = import_with(ili, r#"<M.T BID="b"><M.T.B TID="a"><X>5</X></M.T.B><M.T.B TID="b"/></M.T>"#).unwrap();
-        assert_eq!(column(&data, "T.B")[1], ("X".to_string(), wbvector::FieldType::Integer));
+        assert_eq!(column(&data, "T.B")[1], ("X".to_string(), crate::vector::FieldType::Integer));
         assert_eq!(report.missing_mandatory, 1);
     }
 
@@ -1316,7 +1316,7 @@ END M.
         assert_eq!(report.text_columns.len(), 1, "{:?}", report.text_columns);
         assert_eq!((report.text_columns[0].expected, report.text_columns[0].written), (ColumnType::Text, ColumnType::Structure));
         // Every value of the column is JSON, the text too.
-        assert_eq!(value(&data, "T.A", "N", 0), wbvector::FieldValue::Text("\"hi\"".into()));
+        assert_eq!(value(&data, "T.A", "N", 0), crate::vector::FieldValue::Text("\"hi\"".into()));
     }
 
     #[test]
@@ -1327,8 +1327,8 @@ END M.
         let body = r#"<M.T BID="b"><M.T.A TID="a"><G1><COORD><C1>1</C1><C2>2</C2></COORD></G1><G2><COORD><C1>3</C1><C2>4</C2></COORD></G2></M.T.A></M.T>"#;
         let (data, report) = import_with(ili, body).unwrap();
         assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
-        assert!(column(&data, "T.A").contains(&("G2".to_string(), wbvector::FieldType::Json)));
-        assert_ne!(value(&data, "T.A", "G2", 0), wbvector::FieldValue::Null);
+        assert!(column(&data, "T.A").contains(&("G2".to_string(), crate::vector::FieldType::Json)));
+        assert_ne!(value(&data, "T.A", "G2", 0), crate::vector::FieldValue::Null);
         let layer = data.layers.iter().find(|l| l.name == "T.A").unwrap();
         assert!(layer.features[0].geometry.is_some());
     }
@@ -1350,7 +1350,7 @@ END M.
         std::fs::write(file.path(), bytes).unwrap();
         let data = crate::open_vector(file.path().to_str().unwrap(), &Default::default()).unwrap();
         // The model of the objects types them, and its other class gets its empty table.
-        assert_eq!(value(&data, "T.A", "N", 0), wbvector::FieldValue::Integer(7));
+        assert_eq!(value(&data, "T.A", "N", 0), crate::vector::FieldValue::Integer(7));
         assert!(data.layers.iter().any(|l| l.name == "T.E") && report.empty_tables == 1 && report.missing_models.is_empty());
     }
 

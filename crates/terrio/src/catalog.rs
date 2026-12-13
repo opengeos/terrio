@@ -13,10 +13,10 @@ use crate::ops::warp::{Nodata, WarpOptions};
 use crate::ops::{Resampling, apply_gt, invert_gt};
 use crate::raster::RasterData;
 use crate::raster::{DataType, Raster, RasterConfig};
+use crate::vector::{FieldValue, Layer};
 use crate::{Error, RasterDataset, Result, VectorOpenOptions};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use wbvector::{FieldValue, Layer};
 
 // At most 1 MiB retained after a read; larger coverage results belong only to the caller.
 const MASK_CACHE_PIXELS: usize = 1024 * 1024;
@@ -256,7 +256,7 @@ fn limited(message: impl std::fmt::Display) -> Error {
 }
 fn extent(layer: &Layer) -> Option<(f64, f64, f64, f64)> {
     let b = layer.extent.clone().or_else(|| {
-        layer.features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()).reduce(|a, b| wbvector::BBox {
+        layer.features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()).reduce(|a, b| crate::vector::BBox {
             min_x: a.min_x.min(b.min_x),
             min_y: a.min_y.min(b.min_y),
             max_x: a.max_x.max(b.max_x),
@@ -485,7 +485,7 @@ impl RasterCatalog {
         let location = self.schema.schema.field_index(self.options.location_field.as_deref().unwrap_or("location")).unwrap();
         let sort = self.options.sort_field.as_ref().and_then(|name| self.schema.schema.field_index(name));
         let mut rows = Vec::new();
-        let mut add = |feature: &wbvector::Feature| -> Result<()> {
+        let mut add = |feature: &crate::vector::Feature| -> Result<()> {
             // Raster footprints are half-open: touching edges and degenerate bounds
             // contribute no output pixels, for both native and in-memory indexes.
             if let Some(bounds) = bounds
@@ -1202,7 +1202,7 @@ mod lazy_source_tests {
     #[test]
     fn supplied_lazy_sources_read_only_selected_windows_and_outlive_handles() {
         let mut layer = Layer::new("tiles");
-        layer.add_field(wbvector::FieldDef::new("location", wbvector::FieldType::Text));
+        layer.add_field(crate::vector::FieldDef::new("location", crate::vector::FieldType::Text));
         let mut sources = HashMap::new();
         let reads = Arc::new(AtomicUsize::new(0));
         for (i, x) in [0., 10.].into_iter().enumerate() {
@@ -1218,15 +1218,18 @@ mod lazy_source_tests {
             let mut original = LazyRaster::from_source(header, Box::new(Count(reads.clone())));
             sources.insert(name.clone(), original.shared());
             drop(original);
-            let ring = wbvector::geometry::Ring(vec![
-                wbvector::Coord::xy(x, 0.),
-                wbvector::Coord::xy(x + 4., 0.),
-                wbvector::Coord::xy(x + 4., 4.),
-                wbvector::Coord::xy(x, 4.),
-                wbvector::Coord::xy(x, 0.),
+            let ring = crate::vector::geometry::Ring(vec![
+                crate::vector::Coord::xy(x, 0.),
+                crate::vector::Coord::xy(x + 4., 0.),
+                crate::vector::Coord::xy(x + 4., 4.),
+                crate::vector::Coord::xy(x, 4.),
+                crate::vector::Coord::xy(x, 0.),
             ]);
-            let mut feature =
-                wbvector::Feature::with_geometry(i as u64, wbvector::Geometry::Polygon { exterior: ring, interiors: Vec::new() }, 1);
+            let mut feature = crate::vector::Feature::with_geometry(
+                i as u64,
+                crate::vector::Geometry::Polygon { exterior: ring, interiors: Vec::new() },
+                1,
+            );
             feature.attributes[0] = FieldValue::Text(name);
             layer.push(feature);
         }
@@ -1263,7 +1266,7 @@ mod lazy_source_tests {
 #[cfg(all(test, feature = "sqlite"))]
 mod allow_list_tests {
     use super::*;
-    use wbvector::{Coord, Feature, FieldDef, FieldType, Geometry, Ring};
+    use crate::vector::{Coord, Feature, FieldDef, FieldType, Geometry, Ring};
 
     #[test]
     fn a_catalog_opens_only_with_gti_and_its_index_driver_allowed() {

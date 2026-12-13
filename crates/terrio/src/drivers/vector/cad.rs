@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::io::Cursor;
 
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, PolylineEdge};
 use acadrust::entities::{EntityType, Hatch, Line, Point, Polyline3D, Text};
 use acadrust::types::{Handle, Matrix3, Vector2, Vector3};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 use crate::formats::VectorDriver;
 use crate::{Error, Result};
@@ -685,6 +685,9 @@ fn validate_symbol_name(name: &str, field: &str) -> Result<()> {
 }
 
 fn encode_geometry(g: &Geometry, text: Option<&str>, entity_type: Option<&str>, out: &mut Vec<EntityType>) -> Result<()> {
+    if g.is_curved() {
+        return encode_geometry(&g.to_linear(), text, entity_type, out);
+    }
     match g {
         Geometry::Point(c) => {
             let location = vector(c)?;
@@ -768,6 +771,11 @@ fn encode_geometry(g: &Geometry, text: Option<&str>, entity_type: Option<&str>, 
                 encode_geometry(g, text, entity_type, out)?;
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
     Ok(())
 }

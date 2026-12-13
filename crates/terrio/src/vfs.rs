@@ -112,22 +112,90 @@ fn invalid_azure_location(name: &str) -> Option<String> {
     name.starts_with("azure+").then(|| format!("'{}...' is not a dataset name: `azure+` marks terrio's own URLs", &name[..6]))
 }
 
+fn has_url_scheme(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'-' | b'.')) {
+        i += 1;
+    }
+    i > 1 && bytes.get(i..i + 3) == Some(b"://")
+}
+
+fn has_vsi_prefix(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/vsi") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i > 0 && bytes.get(i) == Some(&b'/')
+}
+
+/// Whether `path` names a local file directly or through local `/vsizip/`, `/vsisubfile/`, or
+/// `ept:///` wrappers (as opposed to a remote URL or other `/vsi` location). Exhausting `depth`
+/// conservatively returns `false` so deeply nested adversarial inputs still go through redaction.
+fn is_local_name(path: &str, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    if let Some(rest) = path.strip_prefix("ept://") {
+        return rest.starts_with('/') && is_local_name(rest, depth - 1);
+    }
+    if let Some(rest) = path.strip_prefix("/vsizip/") {
+        if let Some(after_open) = rest.strip_prefix('{') {
+            return after_open.split_once('}').is_some_and(|(archive, _)| is_local_name(archive, depth - 1));
+        }
+        return find_archive_end(rest).is_some_and(|end| is_local_name(&rest[..end], depth - 1));
+    }
+    if let Some(rest) = path.strip_prefix("/vsisubfile/") {
+        return parse_subfile_spec(rest).is_ok_and(|(_, _, target)| is_local_name(target, depth - 1));
+    }
+    !has_url_scheme(path) && !has_vsi_prefix(path)
+}
+
 /// How an error names `path`, which [`Location::parse`] reads as a local path: as given, unless it
 /// is written as a location, a URL (`ftp://...`, whose scheme has two characters or more, unlike a
-/// drive letter) or a `/vsi<name>/` virtual file system prefix (`/vsis3_streaming/...`). Such a
-/// name is shown as [`crate::vsi::redact_diagnostic_location`] shows locations, without the
-/// userinfo, query or fragment that may hold its credentials.
+/// drive letter), a `/vsi<name>/` virtual file system prefix (`/vsis3_streaming/...`), or a
+/// subdataset name whose file is (`NETCDF:"gcs://...":var`, [`wraps_location`]). Such a name is
+/// shown as [`crate::vsi::redact_diagnostic_location`] shows locations, without the userinfo,
+/// query or fragment that may hold its credentials. Local archive and subfile wrappers
+/// (`/vsizip/{/tmp/a.zip}/member?q`, `/vsisubfile/...`, `ept:///...`) keep literal local archive
+/// and member names while remote archive locations are redacted whole.
 pub(crate) fn shown_local_path(path: &str) -> std::borrow::Cow<'_, str> {
-    let url = path.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.len() > 1
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    });
-    let vsi = path
-        .strip_prefix("/vsi")
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    if url || vsi { crate::vsi::redact_diagnostic_location(path) } else { path.into() }
+    if is_local_name(path, MAX_SUBFILE_DEPTH) && !wraps_location(path) { path.into() } else { crate::vsi::redact_diagnostic_location(path) }
+}
+
+/// [`shown_local_path`] for a [`Path`].
+pub(crate) fn shown_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    match path.to_str() {
+        Some(s) => shown_local_path(s),
+        None => std::borrow::Cow::Owned(shown_local_path(&path.to_string_lossy()).into_owned()),
+    }
+}
+
+/// Whether `name` is a subdataset name whose file is written as a location: `PREFIX:` parts of
+/// letters, digits and `_` (the first of two characters or more, unlike a drive letter), then,
+/// after an optional `"`, a non-local name (`NETCDF:"gcs://...":var`, `HDF5:"ftp://...":/path`,
+/// `ZARR:"/vsis3_streaming/..."`, `GTIFF_DIR:1:ftp://...`).
+fn wraps_location(name: &str) -> bool {
+    let mut rest = name;
+    let mut shortest = 2;
+    while let Some((prefix, after)) = rest.split_once(':') {
+        if prefix.len() < shortest || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return false;
+        }
+        let target = after.strip_prefix('"').map_or(after, |q| q.split_once('"').map_or(q, |(inner, _)| inner));
+        if !is_local_name(target, MAX_SUBFILE_DEPTH) {
+            return true;
+        }
+        (rest, shortest) = (after, 1);
+    }
+    false
 }
 
 /// Maximum nesting depth for `/vsisubfile/` layers, preventing stack overflow on adversarial
@@ -779,19 +847,25 @@ pub(crate) fn download_file_name(name: &str) -> String {
 
 #[cfg(remote)]
 fn download(loc: &Location) -> Result<LocalPath> {
-    download_without(loc, |_| Ok(0..0))
+    download_without(loc, None, |_| Ok(0..0))
 }
 
 /// [`download`], leaving out of the copy the bytes `skip` names: see
-/// [`crate::http::download_checked_without`].
+/// [`crate::http::download_checked_without`]. A copy of a file that is not named for `extension` is
+/// named with it appended, so that the readers that choose a driver by name take it as they take a
+/// file named so.
 #[cfg(remote)]
 pub(crate) fn download_without(
     loc: &Location,
+    extension: Option<&str>,
     skip: impl FnOnce(&mut crate::http::RangeReader) -> Result<std::ops::Range<u64>>,
 ) -> Result<LocalPath> {
     let remote = loc.remote().ok_or_else(|| Error::InvalidArgument("not a remote location".into()))?;
     let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
-    let name = download_file_name(&loc.file_name());
+    let mut name = download_file_name(&loc.file_name());
+    if let Some(extension) = extension.filter(|e| extension_of(&name).as_deref() != Some(e)) {
+        name = Path::new(&name).with_extension(extension).to_string_lossy().into_owned();
+    }
     let path = temp.path().join(&name);
     // By range, and refused after its first bytes when they, or its size, are not what its name
     // says (see `formats::check_remote_head`).
@@ -2080,8 +2154,9 @@ mod tests {
     }
 
     /// Catches a name written as a location that terrio reads as a local path (a URL whose scheme
-    /// it does not read, a `/vsi` name, an `az://` location it refuses) shown with its credentials,
-    /// and a local file name shown other than as given, `?` and `#` included.
+    /// it does not read, a `/vsi` name, an `az://` location it refuses), bare or in a subdataset
+    /// name, shown with its credentials, and a local file name shown other than as given, `?` and
+    /// `#` included.
     #[test]
     fn local_paths_are_shown_as_given_and_locations_without_credentials() {
         for (path, shown) in [
@@ -2091,6 +2166,16 @@ mod tests {
             ("/vsicurl_streaming/https://example.com/a.tif?x=FAKE", "/vsicurl_streaming/https://example.com/a.tif?<redacted>"),
             ("/vsicurl/https://user:FAKE@example.com/a.tif", "/vsicurl/https://example.com/a.tif"),
             ("/vsizip/archive.zip?sig=FAKE/a.tif", "/vsizip/archive.zip?<redacted>"),
+            ("/vsizip/data/archive.zip/cut?token=literal.tif", "/vsizip/data/archive.zip/cut?token=literal.tif"),
+            ("ept:///vsizip/{/tmp/a.zip}/cut?token=literal/ept.json", "ept:///vsizip/{/tmp/a.zip}/cut?token=literal/ept.json"),
+            ("ept:///vsizip/{/tmp/a{b.zip}/cut?token=literal/ept.json", "ept:///vsizip/{/tmp/a{b.zip}/cut?token=literal/ept.json"),
+            (
+                "ept:///vsizip/{https://user:FAKE@example.com/a.zip?sig=FAKE}/cut?token=literal/ept.json",
+                "ept:///vsizip/{https://example.com/a.zip?<redacted>",
+            ),
+            ("/vsizip/https://user:FAKE@example.com/a.zip/member.tif?sig=FAKE", "/vsizip/https://example.com/a.zip/member.tif?<redacted>"),
+            ("ept://user:FAKE@example.com/ept.json?sig=FAKE", "ept://example.com/ept.json?<redacted>"),
+            ("/vsisubfile/0_10,/tmp/cut?token=literal.tif", "/vsisubfile/0_10,/tmp/cut?token=literal.tif"),
             (
                 "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?sig=FAKE",
                 "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?<redacted>",
@@ -2103,6 +2188,13 @@ mod tests {
             ("C://data/cut#sig=literal.tif", "C://data/cut#sig=literal.tif"),
             (".a://b?sig=literal.tif", ".a://b?sig=literal.tif"),
             ("data/a://b?sig=literal.tif", "data/a://b?sig=literal.tif"),
+            ("NETCDF:\"gcs://bucket/a.nc?X-Goog-Signature=FAKE\":var", "NETCDF:\"gcs://bucket/a.nc?<redacted>"),
+            ("HDF5:\"ftp://user:FAKE@127.0.0.1/a.h5\"://var", "HDF5:\"ftp://127.0.0.1/a.h5\"://var"),
+            ("ZARR:\"/vsis3_streaming/bucket/a.zarr?X-Amz-Signature=FAKE\"", "ZARR:\"/vsis3_streaming/bucket/a.zarr?<redacted>"),
+            ("GTIFF_DIR:1:gcs://bucket/a.tif?X-Goog-Signature=FAKE", "GTIFF_DIR:1:gcs://bucket/a.tif?<redacted>"),
+            ("NETCDF:\"data/cut?token=literal.nc\":var", "NETCDF:\"data/cut?token=literal.nc\":var"),
+            ("C:/vsis3_streaming/cut?sig=literal.tif", "C:/vsis3_streaming/cut?sig=literal.tif"),
+            ("data/cut:gcs://b/cut?sig=literal.tif", "data/cut:gcs://b/cut?sig=literal.tif"),
         ] {
             assert_eq!(shown_local_path(path), shown, "{path}");
         }
@@ -2728,5 +2820,17 @@ mod tests {
             assert_eq!(subfile_head_and_len(&loc, 4), Some((b"GRIB".to_vec(), 8)));
             assert_eq!(std::fs::read(resolve(&spec).unwrap().path()).unwrap(), b"GRIBabcd");
         }
+    }
+
+    #[test]
+    fn shown_local_path_handles_long_colon_chains_without_quadratic_scan() {
+        let mut chain = String::from("AA:");
+        for _ in 0..50_000 {
+            chain.push_str("a:");
+        }
+        chain.push('x');
+        assert_eq!(shown_local_path(&chain), chain);
+        assert!(wraps_location("AA:a:b:ftp://user:SECRET@host/file.tif"));
+        assert!(!wraps_location("C:\\data\\file.tif"));
     }
 }

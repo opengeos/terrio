@@ -55,11 +55,11 @@ use crate::drivers::vector::{csv, geojson, gml, interlis, shapefile};
 use crate::formats::VectorDriver;
 use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
 use crate::ops::vector_schema::OgrType;
+use crate::vector::{Feature, FieldValue, Layer};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use wbvector::{Feature, FieldValue, Layer};
 
 /// The default number of features in a chunk.
 pub const DEFAULT_CHUNK: usize = 65536;
@@ -85,7 +85,7 @@ fn source_bytes(chunk_bytes: usize) -> usize {
 fn feature_size(f: &Feature) -> usize {
     let coords = f.geometry.as_ref().map_or(0, crate::vector::coord_count);
     std::mem::size_of::<Feature>()
-        + coords * std::mem::size_of::<wbvector::Coord>()
+        + coords * std::mem::size_of::<crate::vector::Coord>()
         + f.attributes.len() * std::mem::size_of::<FieldValue>()
 }
 
@@ -161,6 +161,8 @@ impl FeatureSource for UrlSource {
 /// A range over live features emitted by a source, after its candidate filtering.
 struct RangedSource {
     inner: Box<dyn FeatureSource>,
+    initial_skip: usize,
+    initial_remaining: Option<usize>,
     skip: usize,
     remaining: Option<usize>,
 }
@@ -198,8 +200,10 @@ impl FeatureSource for RangedSource {
     }
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
-        let (skip, remaining) = (self.skip, self.remaining);
-        Some(self.inner.reopen()?.map(|inner| Box::new(RangedSource { inner, skip, remaining }) as Box<dyn FeatureSource>))
+        let (skip, remaining) = (self.initial_skip, self.initial_remaining);
+        Some(self.inner.reopen()?.map(|inner| {
+            Box::new(RangedSource { inner, initial_skip: skip, initial_remaining: remaining, skip, remaining }) as Box<dyn FeatureSource>
+        }))
     }
 
     /// Not forwarded: `skip` and `max` count the source's rows before any WHERE clause, so a
@@ -218,6 +222,11 @@ struct SelectedFields {
 }
 
 impl FeatureSource for SelectedFields {
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        let (keep, batch) = (self.keep.clone(), self.batch);
+        Some(self.inner.reopen()?.map(|inner| Box::new(SelectedFields { inner, keep, batch }) as Box<dyn FeatureSource>))
+    }
+
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         let Some(chunk) = self.inner.read_chunk(self.batch)? else { return Ok(None) };
         let keep = &self.keep;
@@ -247,7 +256,7 @@ pub(crate) fn is_or_under(path: &str, parent: &str) -> bool {
 
 /// The indices of the fields of `schema` that `columns` names, in the schema's order (see
 /// [`FeatureReader::select_fields`]).
-pub(crate) fn field_indices(schema: &wbvector::Schema, columns: &[String]) -> Result<Vec<usize>> {
+pub(crate) fn field_indices(schema: &crate::vector::Schema, columns: &[String]) -> Result<Vec<usize>> {
     let fields = schema.fields();
     if let Some(c) = columns.iter().find(|c| !fields.iter().any(|f| is_or_under(&f.name, c))) {
         let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
@@ -330,8 +339,8 @@ impl FeatureReader {
     }
 
     /// The layer read again from its first feature, without opening the dataset again, when its
-    /// source can (see [`FeatureSource::reopen`]). Called before any feature is read.
-    fn reopen(&self) -> Option<Result<Self>> {
+    /// source can (see `FeatureSource::reopen`).
+    pub fn reopen(&self) -> Option<Result<Self>> {
         let source = self.source.reopen()?;
         Some(source.map(|source| Self {
             list_types: self.list_types.clone(),
@@ -357,7 +366,13 @@ impl FeatureReader {
     /// Limits raw streamed sources once; whole-read fallbacks already kept their range.
     fn with_range(mut self, options: &VectorOpenOptions) -> Self {
         if options.has_range() {
-            self.source = Box::new(RangedSource { inner: self.source, skip: options.skip_features, remaining: options.max_features });
+            self.source = Box::new(RangedSource {
+                inner: self.source,
+                initial_skip: options.skip_features,
+                initial_remaining: options.max_features,
+                skip: options.skip_features,
+                remaining: options.max_features,
+            });
         }
         self
     }
@@ -388,7 +403,7 @@ impl FeatureReader {
         }
         let fields = self.layer.schema.fields();
         let mut layer = self.layer.clone();
-        layer.schema = wbvector::Schema::new();
+        layer.schema = crate::vector::Schema::new();
         for &i in &keep {
             layer.schema.add_field(fields[i].clone());
         }
@@ -421,7 +436,7 @@ impl FeatureReader {
         if !self.buffer.is_empty() || self.done || !self.source.select_columns(keep)? {
             return Ok(false);
         }
-        let fields = std::mem::replace(&mut self.layer.schema, wbvector::Schema::new());
+        let fields = std::mem::replace(&mut self.layer.schema, crate::vector::Schema::new());
         for &i in keep {
             self.layer.schema.add_field(fields.fields()[i].clone());
         }
@@ -1196,7 +1211,7 @@ impl FeatureSource for ShpSource {
                 return None;
             }
             let geometry = shapes.get(i).and_then(|rec| shapefile::decode_shape(rec, organize));
-            let attributes = record.map_or_else(|| vec![wbvector::FieldValue::Null; fields], |(bytes, l)| l.record(bytes));
+            let attributes = record.map_or_else(|| vec![crate::vector::FieldValue::Null; fields], |(bytes, l)| l.record(bytes));
             Some(Feature { fid: first + i as u64, geometry, attributes })
         });
         // Advance over physical slots, even when this entire batch was deleted. An empty live
@@ -1432,6 +1447,7 @@ fn remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Re
 
 #[cfg(feature = "flatgeobuf")]
 struct FgbSource {
+    path: String,
     r: BufReader<File>,
     header: fgb::FgbHeader,
     fid: u64,
@@ -1444,6 +1460,10 @@ struct FgbSource {
 impl FeatureSource for FgbSource {
     fn set_batch_bytes(&mut self, bytes: usize) {
         self.batch_bytes = bytes;
+    }
+
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        Some(FgbSource::open(&self.path, self.batch, self.bbox).map(|(_, source)| Box::new(source) as Box<dyn FeatureSource>))
     }
 
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
@@ -1485,14 +1505,21 @@ impl FeatureSource for FgbSource {
 
 #[cfg(feature = "flatgeobuf")]
 fn open_fgb(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Result<(Layer, Box<dyn FeatureSource>)> {
-    let bbox = bbox.map(crate::drivers::vector::corners_extent);
-    let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
-    let file_len = r.get_ref().metadata()?.len();
-    let (_, layer, header) = read_fgb_header(&mut r, file_len)?;
-    r.seek_relative(header.index_size as i64)?;
-    // The features whose bounding box intersects the bbox, as the eager reader keeps them (through
-    // the index when there is one): found while scanning, without the index.
-    Ok((layer, Box::new(FgbSource { r, header, fid: 0, batch, batch_bytes: source_bytes(CHUNK_BYTES), bbox })))
+    let (layer, source) = FgbSource::open(path, batch, bbox.map(crate::drivers::vector::corners_extent))?;
+    Ok((layer, Box::new(source)))
+}
+
+#[cfg(feature = "flatgeobuf")]
+impl FgbSource {
+    /// The features whose bounding box intersects `bbox`, as the eager reader keeps them (through
+    /// the index when there is one): found while scanning, without the index.
+    fn open(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Result<(Layer, Self)> {
+        let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
+        let file_len = r.get_ref().metadata()?.len();
+        let (_, layer, header) = read_fgb_header(&mut r, file_len)?;
+        r.seek_relative(header.index_size as i64)?;
+        Ok((layer, Self { path: path.to_string(), r, header, fid: 0, batch, batch_bytes: source_bytes(CHUNK_BYTES), bbox }))
+    }
 }
 
 /// The header of a FlatGeobuf file of `file_len` bytes, read from its start: its length, layer and
@@ -1518,17 +1545,14 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
 }
 
 /// Whether [`convert`] and [`open_layers`] read `src` from a local copy of a remote FlatGeobuf file
-/// (named so by its URL's file name, a query string aside, and not a feature service's request):
+/// (named so by its URL's file name, a query string aside, or named for no driver and showing
+/// FlatGeobuf's magic number, and not a feature service's request):
 /// not with a spatial filter, which the whole read answers from the file's index, fetching only its
 /// nodes on the way and the features found.
 pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
     {
-        let location = crate::vfs::Location::parse(src);
-        options.spatial_filter.is_none()
-            && !feature_service(src)
-            && location.remote().is_some()
-            && VectorDriver::for_extension(&location.file_name()) == Some(VectorDriver::FlatGeobuf)
+        options.spatial_filter.is_none() && !feature_service(src) && crate::drivers::vector::flatgeobuf::is_remote(src)
     }
     #[cfg(not(all(remote, feature = "flatgeobuf")))]
     {
@@ -1545,8 +1569,9 @@ pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool 
 #[cfg(all(remote, feature = "flatgeobuf"))]
 pub(crate) fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
+    crate::formats::check_driver_allowed("FlatGeobuf", src, crate::formats::Kind::Vector)?;
     let _scope = crate::stac::AssetReadPolicy::enter_nested(src)?;
-    crate::vfs::download_without(&crate::vfs::Location::parse(src), |r| {
+    crate::vfs::download_without(&crate::vfs::Location::parse(src), Some("fgb"), |r| {
         let (len, _, header) = read_fgb_header(r, r.len())?;
         Ok(len..len + header.index_size)
     })
@@ -1576,7 +1601,7 @@ fn remote_text_driver(path: &str) -> Option<VectorDriver> {
 /// Whether `path` is an OGC API - Features, WFS or ArcGIS feature service request, which its
 /// service driver reads whatever its URL's file name.
 #[cfg(remote)]
-fn feature_service(path: &str) -> bool {
+pub(crate) fn feature_service(path: &str) -> bool {
     use crate::drivers::vector::{featureservice, oapif, wfs};
     oapif::service_target(path).is_some()
         || wfs::service_target(path).is_some()
@@ -1929,13 +1954,13 @@ impl FeatureWriter {
     /// the writer finishes. GeoPackage FID preservation also buffers the features before
     /// writing, since IDs must be validated and may arrive out of order.
     pub fn create(path: &str, layer: &Layer, profile: Option<&LayerProfile>, options: &VectorWriteOptions) -> Result<Self> {
-        if !crate::vfs::Location::parse(path).is_local() {
-            return Err(Error::Unsupported(format!("cannot write to '{path}': only local outputs are supported")));
-        }
+        crate::dataset::ensure_writable_location(path)?;
         let driver = match options.driver {
             Some(d) => d,
-            None => VectorDriver::for_extension(path)
-                .ok_or_else(|| Error::InvalidArgument(format!("cannot tell the output format of '{path}': give it explicitly")))?,
+            None => VectorDriver::for_extension(path).ok_or_else(|| {
+                let shown = crate::vfs::shown_local_path(path);
+                Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly"))
+            })?,
         };
         crate::dataset::ensure_vector_options_apply(options, Some(driver))?;
         let schema = schema_of(layer);
@@ -1980,7 +2005,8 @@ impl FeatureWriter {
             }
             #[cfg(feature = "parquet")]
             (true, VectorDriver::Parquet, p) => {
-                let enc = geoparquet::ParquetEncoder::new(&schema, p.unwrap_or(&LayerProfile::new(&schema)));
+                let enc =
+                    geoparquet::ParquetEncoder::new(&schema, p.unwrap_or(&LayerProfile::new(&schema))).with_options(&options.parquet)?;
                 let writer = enc.writer(BufWriter::with_capacity(1 << 20, File::create(path)?))?;
                 Box::new(ParquetSink::new(writer, enc))
             }
@@ -2118,6 +2144,7 @@ fn settled_columns(
     let mut cols = builder.layer_columns(schema, all_none, declared, g.any_z, None, small)?;
     cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
     cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
+    cols.extended_types = g.extended_geom_types;
     if preserve && declared.is_none() && g.any_z {
         cols.z_hint = 2;
     }
@@ -2136,7 +2163,7 @@ impl GpkgSink {
     /// `FeatureWriter::create`). Without a `profile`, the layer must be known to be spatial or
     /// not ([`needs_profile`]) and its declared geometry type not preserved.
     fn create(path: &str, schema: &Layer, profile: Option<&LayerProfile>, preserve: bool, fid: &str) -> Result<Option<Self>> {
-        use wbvector::FieldType;
+        use crate::vector::FieldType;
         // Without a profile, the rows are encoded before the table is known to be spatial.
         debug_assert!(profile.is_some() || !(preserve || needs_profile(VectorDriver::GPKG, schema)));
         if let Some(profile) = profile.filter(|_| preserve) {
@@ -2337,7 +2364,7 @@ impl GpkgLayersSink {
         fid: &str,
         aspatial: &[bool],
     ) -> Result<Option<Self>> {
-        use wbvector::FieldType;
+        use crate::vector::FieldType;
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
         builder.set_fid_column(fid);
         let mut layers = Vec::with_capacity(schemas.len());
@@ -2365,7 +2392,7 @@ impl GpkgLayersSink {
                 if aspatial.get(i).is_some_and(|a| *a) {
                     columns = Layer::new(&schema.name);
                     for (k, field) in schema.schema.fields().iter().enumerate() {
-                        columns.add_field(wbvector::FieldDef { name: format!("f{k}"), ..field.clone() });
+                        columns.add_field(crate::vector::FieldDef { name: format!("f{k}"), ..field.clone() });
                     }
                 }
                 scratch.layer_columns(&columns, false, None, false, None, |_| true)?
@@ -2443,7 +2470,7 @@ impl GpkgLayersSink {
                     let mut b = [0u8; 32];
                     rows.read_exact(&mut b)?;
                     let v = |k: usize| f64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap_or_default());
-                    Some(wbvector::BBox::new(v(0), v(1), v(2), v(3)))
+                    Some(crate::vector::BBox::new(v(0), v(1), v(2), v(3)))
                 } else {
                     None
                 };
@@ -2789,7 +2816,8 @@ impl ArrowStream {
     }
 
     /// Opens the layer `layer` (or the first) of a dataset as record batches, reading it twice
-    /// when the schema depends on the values (once for the profile).
+    /// when the schema depends on the values (once for the profile; a remote FlatGeobuf file read
+    /// without a spatial filter is downloaded once).
     pub fn open(path: &str, layer: Option<&str>, options: &VectorOpenOptions, arrow: &crate::arrow::ArrowWriteOptions) -> Result<Self> {
         let pick = |mut readers: Vec<FeatureReader>| -> Result<FeatureReader> {
             let i = match layer {
@@ -2805,7 +2833,11 @@ impl ArrowStream {
         let batch = arrow.batch_size.max(1);
         let reader = pick(open_layers(path, options, batch)?)?;
         let profile = if crate::arrow::ArrowEncoder::needs_profile(reader.layer(), arrow) {
-            let mut first = pick(open_layers(path, options, batch)?)?;
+            // A reader reopens on the copy of a remote file it holds: the URL is downloaded once.
+            let mut first = match reader.reopen() {
+                Some(first) => first?,
+                None => pick(open_layers(path, options, batch)?)?,
+            };
             let mut p = LayerProfile::new(first.layer());
             while let Some(c) = first.read_chunk(batch)? {
                 p.add(&c.features);
@@ -3032,9 +3064,21 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         return convert_whole(src, dst, options);
     }
     // A remote FlatGeobuf is downloaded once without its index, then read from the copy (twice for
-    // outputs that need a profile).
+    // outputs that need a profile), unless the conversion is filtered by a rectangle in the layer's
+    // CRS that selects a small part of a file with an index: then the features are those
+    // `open_vector` reads through it (the index nodes on the way and the features found), translated
+    // and written as it does.
     #[cfg(all(remote, feature = "flatgeobuf"))]
     if remote_flatgeobuf(src, &options.open) {
+        let t = &options.translate;
+        if let Some(bbox) = t.spatial_filter.filter(|_| t.spatial_filter_srs.is_none() && t.src_srs.is_none())
+            && !options.open.has_range()
+            && crate::drivers::vector::flatgeobuf::remote_index_selects(src, bbox)
+        {
+            debug_assert!(options.open.spatial_filter.is_none(), "remote_flatgeobuf routes only unfiltered reads");
+            let open = VectorOpenOptions { spatial_filter: Some(bbox), ..options.open.clone() };
+            return convert_whole(src, dst, &ConvertOptions { open, ..options.clone() });
+        }
         let copy = flatgeobuf_copy(src)?;
         return convert(copy.as_str(), dst, options).map_err(|e| crate::dataset::naming_resolved_dataset(e, src, &copy));
     }
@@ -3103,8 +3147,12 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         matches!(driver, VectorDriver::GPKG | VectorDriver::FlatGeobuf | VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT);
     let chunk_bytes = if ahead { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES };
     let mut reader = readers.remove(0);
-    // A GML layer is read again without the first pass that found its fields.
-    let again = reader.reopen().transpose()?;
+    // A layer that needs a profile is read again from the source it was opened from (a GML layer
+    // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
+    // before the selection below narrows it; one that cannot is opened again. A layer that needs no
+    // profile is not reopened.
+    let profiled = Translator::new(reader.layer(), &options.translate).is_ok_and(|t| profile_first(driver, t.schema(), &options.write));
+    let again = if profiled { reader.reopen().and_then(Result::ok) } else { None };
     reader.set_chunk_bytes(chunk_bytes);
     select_early(&mut reader, &options.translate)?;
     let mut translator = Translator::new(reader.layer(), &options.translate)?;

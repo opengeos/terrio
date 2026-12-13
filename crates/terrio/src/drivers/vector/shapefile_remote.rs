@@ -17,10 +17,10 @@
 use super::shapefile::{self, ShapefileOptions, Sidecar};
 use crate::formats::VectorDriver;
 use crate::http::{HttpOptions, RangeReader, Remote};
+use crate::vector::{Feature, Layer};
 use crate::vfs::Location;
 use crate::{Error, Result};
 use std::io::Read;
-use wbvector::{Feature, Layer};
 
 /// The bytes a streamed file hands from its transfer to its reader at a time, and how many of
 /// them wait at most: the most a stream holds is their product.

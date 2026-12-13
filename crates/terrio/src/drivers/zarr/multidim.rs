@@ -6,9 +6,14 @@ use std::collections::HashMap;
 pub(crate) struct MdSource {
     array: Array,
     _mount: Option<std::sync::Arc<crate::memfs::Mount>>,
+    redaction: Option<std::sync::Arc<LocalRedaction>>,
 }
 impl MdSource {
     pub(crate) fn read(&self, selection: &[crate::multidim::Selection]) -> Result<Vec<u8>> {
+        self.read_inner(selection).map_err(|e| redact_local_error(&self.redaction, e))
+    }
+
+    fn read_inner(&self, selection: &[crate::multidim::Selection]) -> Result<Vec<u8>> {
         let start: Vec<_> = selection.iter().map(|s| s.start).collect();
         let counts: Vec<_> = selection.iter().map(|s| s.count).collect();
         if selection.iter().all(|s| s.step == 1) {
@@ -73,7 +78,7 @@ impl MdSource {
 pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mount>>) -> Result<crate::multidim::Dataset> {
     use crate::multidim::{ArrayInfo, Dimension, Group, Source};
     let (store, selected) = parse_name(name).unwrap_or_else(|| (name.to_string(), None));
-    let node = open_name(&store, selected.as_deref())?;
+    let (node, redaction) = open_name(&store, selected.as_deref())?;
     fn unsupported(node: &Node, path: String, reason: Error) -> Result<crate::multidim::UnsupportedArray> {
         let metadata = node.json(".zarray")?.or(node.json("zarr.json")?).unwrap_or(Value::Null);
         let dtype = metadata.get("dtype").or(metadata.get("data_type")).cloned().unwrap_or(Value::Null);
@@ -89,7 +94,13 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
             .unwrap_or_default();
         Ok(crate::multidim::UnsupportedArray { path, data_type: format!("{dtype}: {reason}"), shape })
     }
-    fn visit(node: &Node, p: &str, mount: &Option<std::sync::Arc<crate::memfs::Mount>>, depth: usize) -> Result<Group> {
+    fn visit(
+        node: &Node,
+        p: &str,
+        mount: &Option<std::sync::Arc<crate::memfs::Mount>>,
+        redaction: &Option<std::sync::Arc<LocalRedaction>>,
+        depth: usize,
+    ) -> Result<Group> {
         if depth > 64 {
             return Err(bad("multidimensional group nesting exceeds 64"));
         }
@@ -116,7 +127,7 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
                 match read_array_opt(&child) {
                     Ok(Some(array)) => arrays.push((name, array)),
                     Ok(None) if is_group(&child) => {
-                        group.groups.push(visit(&child, &format!("{}/{}", p.trim_end_matches('/'), name), mount, depth + 1)?)
+                        group.groups.push(visit(&child, &format!("{}/{}", p.trim_end_matches('/'), name), mount, redaction, depth + 1)?)
                     }
                     Ok(None) => {}
                     Err(e @ Error::Unsupported(_)) => {
@@ -184,7 +195,7 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
             };
             group.arrays.push(crate::multidim::Array {
                 info,
-                source: Source::Zarr(std::sync::Arc::new(MdSource { array: a, _mount: mount.clone() })),
+                source: Source::Zarr(std::sync::Arc::new(MdSource { array: a, _mount: mount.clone(), redaction: redaction.clone() })),
                 attribute_types,
             });
         }
@@ -231,7 +242,7 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
     fn dimension_scope_exists(g: &Group, d: &Dimension) -> bool {
         d.path == format!("{}/{}", g.path.trim_end_matches('/'), d.name) || g.groups.iter().any(|g| dimension_scope_exists(g, d))
     }
-    let mut root = visit(&node, "/", &mount, 0)?;
+    let mut root = visit(&node, "/", &mount, &redaction, 0).map_err(|e| redact_local_error(&redaction, e))?;
     crate::multidim::resolve_coordinates(&mut root);
     // A selected subgroup/array may legitimately refer to dimensions and indexing
     // variables outside that subset. Full stores must resolve every declaration.

@@ -26,7 +26,7 @@ println!("{}", terrio::info::info(&ds, &Default::default()).to_text());
 - `terrio::open(path)` detects the format and returns a raster or a vector dataset.
 - `terrio::open_raster(path)` returns a `RasterDataset`: a `terrio::Raster` (band-major typed
   pixels, georeferencing, CRS) with its driver and whether nodata is declared.
-- `terrio::open_vector(path, &VectorOpenOptions)` returns a `VectorDataset` of `wbvector::Layer`s.
+- `terrio::open_vector(path, &VectorOpenOptions)` returns a `VectorDataset` of `terrio::Layer`s.
 - `terrio::list_layers(path)` lists layers without reading features where the format allows.
 - `terrio::open_raster_lazy(path)` opens a GeoTIFF or COG by its header; `read_window` decodes only
   the tiles a window touches, from full resolution or an overview. The decoded tiles are cached
@@ -826,7 +826,7 @@ operations and the streams. The other drivers are features:
 | `gdal` | off | The optional GDAL backend: formats terrio has no driver for, through GDAL (needs GDAL installed). See [the GDAL backend](gdal.md#the-optional-gdal-backend). |
 | `ndarray` | off | Raster pixels as `ndarray` arrays, without copying them: views, owned transfers and the masks of lazy reads, with the crate re-exported as `terrio::ndarray`; floating-point windows as owned arrays, bands first or last. See [ndarray](#ndarray). |
 | `cad` | on | DWG and DXF, read and written, through acadrust. See [CAD drawings](formats.md#cad-drawings-dwg-and-dxf). |
-| `libzstd` | off | Zstandard through the zstd C library, natively: levels above 4, which the default `zrip` writes at level 4. |
+| `libzstd` | off | Zstandard through the zstd C library, natively: levels above 4, which the default `zrip` writes at level 4; GeoParquet `COMPRESSION=ZSTD`. |
 | `ring-fallback` | off | HTTPS with `ring` (needs a C compiler) on x86-64 and AArch64 CPUs without the features `rustls-graviola` needs; without it, HTTPS on such a CPU fails naming them. See [the architecture notes](architecture.md). Implies `remote`. |
 
 The drivers stay in the API whatever the features (`formats::RasterDriver`,
@@ -840,13 +840,10 @@ only with it.
 
 terrio is heading for a stable 1.0 API. What to rely on, and the decisions behind it:
 
-- **The data model is `terrio::Raster` and `wbvector::Layer`.** Rasters are `terrio::Raster`s
-  (adapted from `wbraster`, owned in `terrio`) and vector layers are `wbvector::Layer`s,
-  re-exported by terrio (`terrio::Raster`, `terrio::Layer`, `terrio::raster::RasterData`,
-  `terrio::vector::Coord`...). Wrapping vector layers in terrio types would copy every coordinate
-  through the bindings and operations for no gain, so terrio exposes `wbvector` types as they are:
-  use them through terrio's re-exports rather than depending on `wbvector` yourself, so that the
-  versions always match.
+- **The data model is `terrio::Raster` and `terrio::Layer`.** Rasters are `terrio::Raster`s
+  (adapted from `wbraster`, owned in `terrio`) and vector layers are `terrio::Layer`s (adapted from
+  `wbvector`, owned in `terrio`), re-exported by terrio (`terrio::Raster`, `terrio::Layer`,
+  `terrio::raster::RasterData`, `terrio::vector::Coord`, `terrio::vector::Curve`...).
 - **Options structs** (`RasterWriteOptions`, `WarpOptions`, `PointReadOptions`...) all implement
   `Default`: build them with `..Default::default()`. New options are added as new fields with a
   default that keeps the old behaviour, which is not considered a breaking change.

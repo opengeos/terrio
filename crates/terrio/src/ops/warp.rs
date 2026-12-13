@@ -53,7 +53,10 @@ use crate::{Error, RasterDataset, Result};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod lookup;
 pub mod window;
+
+pub use lookup::{NearestWarpOptions, NearestWarpPlan};
 
 /// Source or destination alpha band selection for [`WarpOptions`].
 ///
@@ -176,10 +179,10 @@ impl Cutline {
     }
 }
 
-fn collect_polygons(g: &wbvector::Geometry, out: &mut Polygons) {
-    use wbvector::Geometry as G;
-    let ring = |r: &wbvector::geometry::Ring| r.0.iter().map(|c| (c.x, c.y)).collect::<Vec<_>>();
-    let mut push_poly = |exterior: &wbvector::geometry::Ring, interiors: &[wbvector::geometry::Ring]| {
+fn collect_polygons(g: &crate::vector::Geometry, out: &mut Polygons) {
+    use crate::vector::Geometry as G;
+    let ring = |r: &crate::vector::geometry::Ring| r.0.iter().map(|c| (c.x, c.y)).collect::<Vec<_>>();
+    let mut push_poly = |exterior: &crate::vector::geometry::Ring, interiors: &[crate::vector::geometry::Ring]| {
         if exterior.0.is_empty() {
             return;
         }

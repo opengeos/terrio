@@ -756,6 +756,20 @@ impl Pool {
         without_stealing(|| self.0.install(f))
     }
 
+    /// Whether an outside call now would not work on the pool: another holds it, or the outside
+    /// callers and decode workers leave it fewer than two threads (as [`pool_for`] counts them).
+    fn contended(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let busy = other_outside_callers().saturating_add(crate::geotiff::active_decode_workers());
+            busy.saturating_add(1) >= self.0.current_num_threads() || OUTSIDE_ON_POOL.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
+    }
+
     /// Applies placement; a call on the pool keeps its outside guard until it returns or unwinds.
     fn run<R: Send>(&self, f: impl FnOnce(bool) -> R + Send) -> R {
         #[cfg(not(target_family = "wasm"))]
@@ -1312,22 +1326,56 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
 }
 
 /// Maps a coarse range in order with scratch owned by each Rayon work piece.
-/// The serial fallback reuses one scratch value; no state outlives this call.
+/// The serial fallback reuses one scratch value per serial stretch; no state outlives this call.
 pub(crate) fn map_range_init_coarse<S, R: Send>(
     n: usize,
     init: impl Fn() -> S + Sync + Send,
     f: impl Fn(&mut S, usize) -> R + Sync + Send,
 ) -> Vec<R> {
+    // The pool is asked for again after each piece done serially, not once for the call: another
+    // outside call, or a read's decode workers, may hold it when this call starts and let go soon
+    // after, and a call of many pieces should not stay on its thread to the end.
     #[cfg(threads)]
-    if let Some((p, cap)) = pool_for(true, n, 2) {
-        return p.run(|parallel| match (parallel, cap) {
-            (true, None) => (0..n).into_par_iter().map_init(&init, &f).collect(),
-            (true, Some(limit)) if n > 1 => map_range_init_bounded(n, limit, &init, &f),
-            _ => {
-                let mut scratch = init();
-                (0..n).map(|i| f(&mut scratch, i)).collect()
+    if n > 1 {
+        let mut done: Vec<R> = Vec::new();
+        let mut scratch = None;
+        while done.len() < n {
+            let (start, rest) = (done.len(), n - done.len());
+            let Some((p, cap)) = pool_for(true, rest, 2) else {
+                let scratch = scratch.get_or_insert_with(&init);
+                done.push(f(scratch, start));
+                continue;
+            };
+            // The serial stretch's scratch is dropped before the pool's threads make theirs.
+            scratch = None;
+            let part = p.run(|parallel| match (parallel, cap) {
+                (true, None) => (start..n).into_par_iter().map_init(&init, &f).collect(),
+                (true, Some(limit)) if rest > 1 => map_range_init_bounded(rest, limit, &init, &|s, i| f(s, start + i)),
+                (true, _) => {
+                    let mut scratch = init();
+                    (start..n).map(|i| f(&mut scratch, i)).collect()
+                }
+                // Another outside caller holds the pool: work serially until it lets go.
+                (false, _) => {
+                    let mut scratch = init();
+                    let mut part = Vec::new();
+                    for i in start..n {
+                        part.push(f(&mut scratch, i));
+                        if !p.contended() {
+                            break;
+                        }
+                    }
+                    part
+                }
+            });
+            // The first pool result is the accumulator, as it was the whole result before.
+            if done.is_empty() {
+                done = part;
+            } else {
+                done.extend(part);
             }
-        });
+        }
+        return done;
     }
     let mut scratch = init();
     (0..n).map(|i| f(&mut scratch, i)).collect()
@@ -1951,6 +1999,59 @@ mod tests {
             release.store(true, Ordering::SeqCst);
             h.join().unwrap() && serial
         });
+    }
+
+    /// A long coarse call that starts while another outside call holds the pool works serially only
+    /// until the pool is free: the pieces after it run on the pool's threads, in order. (Compressing
+    /// a strip's tiles in a writer thread, while the reader's call held the pool, took the whole
+    /// strip on the writer's thread.) With a pool of 4 threads the call enters it serially; with 2,
+    /// the holder leaves it no second thread and the call does not enter it at all.
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_coarse_call_that_began_serially_goes_on_the_pool_when_it_is_free(threads: usize) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        crate::set_max_threads(threads).unwrap();
+        let (busy, release) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)));
+        let (b, done) = (busy.clone(), release.clone());
+        let holder = std::thread::spawn(move || {
+            Pool(native::pool()).run(|_| {
+                b.store(true, Ordering::SeqCst);
+                assert!(wait_for(&done, 10), "the first call was not released");
+            })
+        });
+        assert!(wait_for(&busy, 10), "the first outside call did not start");
+        let caller = std::thread::current().id();
+        let ran = map_range_init_coarse(
+            64,
+            || (),
+            |_, i| {
+                if i == 0 {
+                    // The pool is held: this piece runs serially, then the holder ends.
+                    release.store(true, Ordering::SeqCst);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    // The holder's whole call has ended: its pool flag is clear and its guard has left
+                    // the count of outside callers (which this thread is in, when inside a call).
+                    while (OUTSIDE_ON_POOL.load(Ordering::Acquire) || other_outside_callers() > 0) && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                (i, std::thread::current().id())
+            },
+        );
+        holder.join().unwrap();
+        ran.iter().enumerate().all(|(k, (i, _))| *i == k) && ran[0].1 == caller && ran[1..].iter().any(|(_, id)| *id != caller)
+    }
+
+    /// Alone, so that no other test's call holds the pool.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_coarse_call_that_began_serially_goes_on_the_pool_when_it_is_free_of_four_threads() {
+        alone(30, || a_coarse_call_that_began_serially_goes_on_the_pool_when_it_is_free(4));
+    }
+
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_coarse_call_that_did_not_enter_the_pool_goes_on_it_when_it_is_free_of_two_threads() {
+        alone(30, || a_coarse_call_that_began_serially_goes_on_the_pool_when_it_is_free(2));
     }
 
     /// An outside call that enters while only a serial outside call is still in flight (the

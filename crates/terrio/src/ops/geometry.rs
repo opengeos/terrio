@@ -1,9 +1,9 @@
 //! Planar centroids, multipart splitting and vertex extraction. Coordinates stay in the input
 //! CRS; reproject geographic data first when a centroid in linear units is needed.
 
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Result};
 use std::borrow::Cow;
-use wbvector::{Coord, Ring};
 
 /// One planar, two-dimensional centroid per input feature. Polygon centroids are weighted by
 /// area (subtracting holes), line centroids by length, and point centroids equally. Collections
@@ -54,6 +54,8 @@ pub fn singleparts(layer: &Layer) -> Layer {
         T::MultiPoint => Some(T::Point),
         T::MultiLineString => Some(T::LineString),
         T::MultiPolygon => Some(T::Polygon),
+        T::MultiCurve => None,
+        T::MultiSurface => Some(T::CurvePolygon),
         T::GeometryCollection => None,
         t => Some(t),
     });
@@ -63,6 +65,22 @@ pub fn singleparts(layer: &Layer) -> Layer {
         for geometry in parts {
             out.features.push(Feature { fid: out.features.len() as u64 + 1, geometry, attributes: f.attributes.clone() });
         }
+    }
+    if layer.geom_type == Some(T::MultiCurve) {
+        let mut uniform: Option<T> = None;
+        let mut mixed = false;
+        for g in out.features.iter().filter_map(|f| f.geometry.as_ref()) {
+            let gt = g.geom_type();
+            match uniform {
+                None => uniform = Some(gt),
+                Some(prev) if prev != gt => {
+                    mixed = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        out.geom_type = if mixed { None } else { uniform };
     }
     out
 }
@@ -124,10 +142,20 @@ pub fn vertices(layer: &Layer) -> Layer {
             };
             match g {
                 Geometry::Point(c) => emit(std::slice::from_ref(c), None),
-                Geometry::LineString(cs) => emit(cs, None),
+                Geometry::LineString(cs) | Geometry::CircularString(cs) => emit(cs, None),
+                Geometry::CompoundCurve(segs) => {
+                    let pts: Vec<Coord> = segs.iter().flat_map(|s| s.coords().iter().cloned()).collect();
+                    emit(&pts, None);
+                }
                 Geometry::Polygon { exterior, interiors } => {
                     for (ring, r) in std::iter::once(exterior).chain(interiors).enumerate() {
                         emit(&r.0, Some(ring));
+                    }
+                }
+                Geometry::CurvePolygon { exterior, interiors } => {
+                    for (ring, c) in std::iter::once(exterior).chain(interiors).enumerate() {
+                        let pts: Vec<Coord> = c.all_coords().into_iter().cloned().collect();
+                        emit(&pts, Some(ring));
                     }
                 }
                 _ => unreachable!("explode returns simple geometries"),
@@ -197,6 +225,9 @@ impl Centroid {
     }
 
     fn geometry(&mut self, g: &Geometry) {
+        if g.is_curved() {
+            return self.geometry(&g.to_linear());
+        }
         match g {
             Geometry::Point(c) => self.add(0, c.x - self.origin.0, c.y - self.origin.1, 1.0),
             Geometry::MultiPoint(cs) => cs.iter().for_each(|c| self.add(0, c.x - self.origin.0, c.y - self.origin.1, 1.0)),
@@ -213,6 +244,11 @@ impl Centroid {
                 }
             }
             Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| self.geometry(g)),
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
     }
 

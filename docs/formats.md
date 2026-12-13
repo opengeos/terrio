@@ -1028,6 +1028,25 @@ The [CityJSON 1.1](https://www.cityjson.org/specs/1.1.3/) and
 [2.0 specifications](https://www.cityjson.org/specs/2.0.2/) and their published JSON
 Schemas define conformance. GDAL 3.13.3 has no CityJSON driver.
 
+### Curved geometries
+
+Terrio represents the five ISO SQL/MM (GDAL RFC 49) circular-arc curve geometry types in its
+native vector model (`CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, and
+`MultiSurface`, with XY/XYZ/XYM/XYZM coordinates) and preserves exact circular-arc envelopes and
+control-point reprojection.
+
+- **Lossless curve I/O**: GeoPackage (ISO WKB with automatic `gpkg_geom_*` registration in
+  `gpkg_extensions` and exact arc R-tree envelopes), GML 3.2 / XPlanGML (`gml:Curve`,
+  `gml:CompositeCurve`, `gml:Arc`, `gml:ArcString`, `gml:Circle`, `gml:ArcByCenterPoint`,
+  `gml:CircleByCenterPoint`, `gml:Polygon`/`gml:Surface`/`gml:PolygonPatch` with `gml:Ring`,
+  `gml:MultiCurve`, `gml:MultiSurface`), GeoParquet WKB, ISO WKB / EWKB, ISO WKT / EWKT,
+  and INTERLIS 2.3 `ARC` segments (read).
+- **Linear-only formats** (GeoJSON, Shapefile, FlatGeobuf, KML, GPX, MapInfo, TopoJSON, MVT, etc.):
+  curves are approximated on write at GDAL's default 4° arc step. Use
+  `terrio set-geom-type --linear` or `--curve` (and `--geometry-type`) to convert explicitly.
+- **Explicitly refused**: CityGML/CityJSON writers refuse non-linear curves rather than
+  silently approximating city-model geometry.
+
 ### GML axis order
 
 The simple-feature GML reader normalizes authority-order identifiers (URNs and
@@ -1171,13 +1190,14 @@ Simple values are text; a reference is the identifier, or an object when it has 
 `BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
 are always a JSON array of `{"Model.Struct": {...}}`. The first geometry
 attribute of a class supplies the layer's geometry (Point for one `COORD`,
-MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection
-when kinds mix); without the model, layers have no declared geometry type
-(features in one layer may mix types) and no CRS. `ARC`
-segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
-errors. Model validation is not done. To keep the references as GeoPackage
-relations, or to type the columns with the `.ili` models, use
-[`terrio interlis-import`](cli.md#interlis-import).
+MultiPoint for several, MultiLineString/MultiCurve, MultiPolygon/MultiSurface,
+or GeometryCollection when kinds mix); `ARC` segments (`C1`/`C2`, `A1`/`A2`,
+optional `C3`) are preserved as circular-arc curve geometries. Without the
+model, layers have no declared geometry type (features in one layer may mix
+types) and no CRS. Unknown line forms, `XMLBLBOX`, one-dimensional coordinates
+and incremental transfers are errors. Model validation is not done. To keep the
+references as GeoPackage relations, or to type the columns with the `.ili` models,
+use [`terrio interlis-import`](cli.md#interlis-import).
 
 `terrio convert` and `open_layers` read a local file as a stream: one pass spools
 the objects of each class to a temporary file, from which each layer is read in
@@ -1707,7 +1727,9 @@ geometry-column options to distinguish it from coordinate-like attributes.
   remains valid and contains zero features.
 - **GeoParquet** is written as GeoParquet 1.1: the CRS as PROJJSON (none for EPSG:4326, which
   the specification makes the default), a `geometry_bbox` covering column, and row groups of
-  65536 rows with statistics. Reading with a bounding box (`terrio convert --spat` on a Parquet
+  65536 rows with statistics, Snappy-compressed; the `COMPRESSION` (`ZSTD` needs the `libzstd`
+  feature), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
+  GDAL's do. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every

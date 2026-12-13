@@ -148,14 +148,25 @@ a response cut short fails the read. A bbox read of the whole `.shp` and `.dbf` 
 the bytes GDAL does; fetching only the `.dbf` rows of the records in the box would save bytes, but
 their scattered requests cost more than the bytes they save on a fast link.
 
-A FlatGeobuf file at a URL whose file name ends in `.fgb` (not a feature service's request),
+A FlatGeobuf file at a URL whose file name ends in `.fgb`, or names no format and whose first bytes
+are FlatGeobuf's (an object key without an extension; not a feature service's request),
 converted by `terrio convert` or `terrio.convert` to an output written as a stream, or opened by
 `terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
 then its features in one request) to a temporary file, which the conversion or the stream reads a
-chunk of features at a time; `--spat` filters the features as they are read. A conversion
-downloads it once. A stream whose Arrow schema depends on the values (a geometry encoding other
-than WKB, or date fields) opens the URL twice, once to profile the layer, each time from a copy
-of its own. A read given a spatial filter
+chunk of features at a time; `--spat` filters the features as they are read. A `convert` of a file
+with an index whose `--spat` rectangle is in the layer's CRS and finds at most 16 MiB of features
+(their sizes in the file, from a search of the index) reads the index by range requests and fetches
+only the features found, as a bbox read does, and holds them in memory; the search's requests are
+served from the cache to that read. The streamed copy is read instead when the file has no index,
+when the filter has a CRS of its own (`--spat-srs`, `--s-srs`), when the reader has a feature
+range, when the search finds more than 16 MiB of features or would read more than 4 MiB of the
+index (or over 65,536 disjoint runs), when the filter's share of the file's extent estimates over
+32 MiB of feature data (not searched), or when a request of the search fails. This applies to `convert`
+only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox. A conversion
+downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
+(a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
+stream read the same copy. With a bbox, the profile pass reads the file again by range requests. A
+read given a spatial filter
 (`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
 reads the index by range requests and fetches only the features found; without one,
 `terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
@@ -191,7 +202,8 @@ whatever the number of cores (natively; in WebAssembly, as many as the thread po
 when their chunks would take more than half the memory the process can use, and none more once
 one fails. Reads running at once (threads of a Python program, a tile server) each have their
 own. In a sharded v3 array, a window reads each shard's index, then the inner chunks it needs,
-nearby ones in one range request. Missing chunks read as the fill value. A store is recognized by
+nearby ones in one range request; a window covering every inner chunk of a shard asks for the
+first MiB of the shard together with its index, so that a shard under 1 MiB takes one round. Missing chunks read as the fill value. A store is recognized by
 a path component ending in `.zarr`, or named as GDAL names it: `ZARR:"store"` or `ZARR:"store":/group/array`, the store a URL, an `s3://`, `gs://`
 or `az://` object or a `/vsicurl/`, `/vsis3/`, `/vsigs/` or `/vsiaz/` name. A path may also name
 an array or a group inside the store (`.../S2A_....zarr/measurements/reflectance/r10m/b02`); the

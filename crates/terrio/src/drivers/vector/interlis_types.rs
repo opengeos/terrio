@@ -15,8 +15,8 @@
 use super::ili::{Attribute, Catalog, ClassRef, Kind, Scope, Why};
 use super::interlis::ClassName;
 use super::interlis_gpkg::{ColumnType, InterlisImport, TextColumn, UnknownField};
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Layer};
 use crate::{Error, Result};
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Layer};
 
 /// A column of a table.
 struct Column {

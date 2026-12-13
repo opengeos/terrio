@@ -1348,7 +1348,7 @@ impl Workbook {
 
     /// A sheet's table as a layer, read as the XLSX driver reads it with these options. The workbook
     /// is written to memory to be read, so this costs a save.
-    pub fn layer(&self, sheet: &str, options: &crate::XlsxOptions) -> Result<wbvector::Layer> {
+    pub fn layer(&self, sheet: &str, options: &crate::XlsxOptions) -> Result<crate::vector::Layer> {
         let name = self.sheet(sheet)?.name.clone();
         let mut layers = super::super::xlsx::parse(self.to_bytes()?, std::slice::from_ref(&name), options)?;
         layers.drain(..).find(|l| l.name == name).ok_or_else(|| invalid(format!("no sheet named '{name}'")))
@@ -1356,8 +1356,8 @@ impl Workbook {
 
     /// Adds a sheet holding a layer's table: a header row of its field names, then its features, with
     /// geometries as the options' `GEOMETRY` asks. Returns the new sheet to lay out further.
-    pub fn add_layer(&mut self, layer: &wbvector::Layer, options: &crate::XlsxOptions) -> Result<&mut Worksheet> {
-        use wbvector::FieldValue;
+    pub fn add_layer(&mut self, layer: &crate::vector::Layer, options: &crate::XlsxOptions) -> Result<&mut Worksheet> {
+        use crate::vector::FieldValue;
         let extra = super::super::xlsx::geometry_header(layer, options)?;
         if let Some(name) = extra.iter().find(|name| layer.schema.field_index(name).is_some()) {
             return Err(invalid(format!("'{}' has a field named as the geometry column {name}", layer.name)));
@@ -1771,9 +1771,13 @@ mod tests {
 
     #[test]
     fn a_refused_layer_leaves_no_sheet() {
-        let mut layer = wbvector::Layer::new("bad");
-        layer.add_field(wbvector::FieldDef::new("t", wbvector::FieldType::Text));
-        layer.features.push(wbvector::Feature { fid: 0, geometry: None, attributes: vec![wbvector::FieldValue::Text("x".repeat(40_000))] });
+        let mut layer = crate::vector::Layer::new("bad");
+        layer.add_field(crate::vector::FieldDef::new("t", crate::vector::FieldType::Text));
+        layer.features.push(crate::vector::Feature {
+            fid: 0,
+            geometry: None,
+            attributes: vec![crate::vector::FieldValue::Text("x".repeat(40_000))],
+        });
         let mut workbook = Workbook::new();
         assert!(workbook.add_layer(&layer, &Default::default()).is_err());
         assert!(workbook.sheet_names().is_empty());
@@ -2204,22 +2208,22 @@ mod tests {
 
     #[test]
     fn layers_keep_integers_and_refuse_geometry_names() {
-        let mut layer = wbvector::Layer::new("big");
-        layer.add_field(wbvector::FieldDef::new("n", wbvector::FieldType::Integer));
-        layer.features.push(wbvector::Feature {
+        let mut layer = crate::vector::Layer::new("big");
+        layer.add_field(crate::vector::FieldDef::new("n", crate::vector::FieldType::Integer));
+        layer.features.push(crate::vector::Feature {
             fid: 0,
             geometry: None,
-            attributes: vec![wbvector::FieldValue::Integer(9_007_199_254_740_993)],
+            attributes: vec![crate::vector::FieldValue::Integer(9_007_199_254_740_993)],
         });
         let mut workbook = Workbook::new();
         workbook.add_layer(&layer, &Default::default()).unwrap();
         assert!(text_part(&workbook.to_bytes().unwrap(), "xl/worksheets/sheet1.xml").contains("<v>9007199254740993</v>"));
-        let mut points = wbvector::Layer::new("points");
-        points.add_field(wbvector::FieldDef::new("X", wbvector::FieldType::Float));
-        points.features.push(wbvector::Feature {
+        let mut points = crate::vector::Layer::new("points");
+        points.add_field(crate::vector::FieldDef::new("X", crate::vector::FieldType::Float));
+        points.features.push(crate::vector::Feature {
             fid: 0,
-            geometry: Some(wbvector::Geometry::Point(wbvector::Coord { x: 1.0, y: 2.0, z: None, m: None })),
-            attributes: vec![wbvector::FieldValue::Float(1.0)],
+            geometry: Some(crate::vector::Geometry::Point(crate::vector::Coord { x: 1.0, y: 2.0, z: None, m: None })),
+            attributes: vec![crate::vector::FieldValue::Float(1.0)],
         });
         let options = crate::XlsxOptions { geometry: crate::CsvGeometry::AsXy, ..Default::default() };
         assert!(matches!(workbook.add_layer(&points, &options), Err(Error::InvalidArgument(_))));
@@ -2287,18 +2291,18 @@ mod tests {
 
     #[test]
     fn layers_view_sheets_both_ways() {
-        let mut layer = wbvector::Layer::new("points");
-        layer.add_field(wbvector::FieldDef::new("name", wbvector::FieldType::Text));
-        layer.add_field(wbvector::FieldDef::new("n", wbvector::FieldType::Integer));
-        layer.features.push(wbvector::Feature {
+        let mut layer = crate::vector::Layer::new("points");
+        layer.add_field(crate::vector::FieldDef::new("name", crate::vector::FieldType::Text));
+        layer.add_field(crate::vector::FieldDef::new("n", crate::vector::FieldType::Integer));
+        layer.features.push(crate::vector::Feature {
             fid: 0,
             geometry: None,
-            attributes: vec![wbvector::FieldValue::Text("a".into()), wbvector::FieldValue::Integer(3)],
+            attributes: vec![crate::vector::FieldValue::Text("a".into()), crate::vector::FieldValue::Integer(3)],
         });
         let mut workbook = Workbook::new();
         workbook.add_layer(&layer, &Default::default()).unwrap().set_column_width("A", 30.0).unwrap();
         let read = workbook.layer("points", &Default::default()).unwrap();
-        assert_eq!(read.features[0].attributes[1], wbvector::FieldValue::Integer(3));
+        assert_eq!(read.features[0].attributes[1], crate::vector::FieldValue::Integer(3));
         assert_eq!(read.schema.fields()[0].name, "name");
         assert!(workbook.layer("nope", &Default::default()).is_err());
     }

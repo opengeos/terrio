@@ -3904,6 +3904,14 @@ test("vector geometry operations: simplify, segmentize, hulls, swap-xy, set-geom
   const multi = terrio.setGeomType(line, { multi: true }).toGeoJSON();
   assert.equal(multi.features[0].geometry.type, "MultiLineString");
   assert.equal(terrio.setGeomType(line, { geometryType: "POINT", skip: true }).toGeoJSON().features.length, 2);
+  const curved = terrio.setGeomType("CIRCULARSTRING (1 0, 0 1, 0 -1)", {});
+  assert.equal(curved.toGeoJSON().features[0].geometry.type, "LineString");
+  assert.ok(curved.toGeoJSON().features[0].geometry.coordinates.length > 40);
+  const promoted = terrio.setGeomType(line, { curve: true });
+  assert.equal(promoted.toGeoJSON().features[0].geometry.type, "LineString");
+  const linearized = terrio.setGeomType("CIRCULARSTRING (0 0, 1 1, 2 0)", { linear: true }).toGeoJSON();
+  assert.equal(linearized.features[0].geometry.type, "LineString");
+  assert.equal(linearized.features[0].geometry.coordinates.length, 46);
   const groups = terrio.combine(line, { groupBy: ["k"] }).toGeoJSON();
   assert.deepEqual(groups.features.map((f) => f.properties.k), ["a", "b"]);
   assert.equal(groups.features[0].geometry.type, "GeometryCollection");

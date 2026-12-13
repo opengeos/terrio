@@ -200,7 +200,15 @@ impl Store {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                     Err(e) => return Err(e.into()),
                 };
-                let mut out = Vec::new();
+                // Into a buffer this thread kept from an earlier chunk when one is large enough:
+                // see `zarr::spare`.
+                let mut out = match range {
+                    Range::Whole => f.metadata().ok().and_then(|m| usize::try_from(m.len()).ok()),
+                    Range::At(_, len) => usize::try_from(len).ok(),
+                    Range::Suffix(_) => None,
+                }
+                .and_then(super::zarr::spare)
+                .unwrap_or_default();
                 match range {
                     Range::Whole => {
                         f.read_to_end(&mut out)?;
@@ -589,6 +597,25 @@ impl Node {
         self.store.get(&join_key(&self.key, rel), range)
     }
 
+    /// [`Node::get`] of a whole object a reader of the store needs on every open (a coordinate
+    /// array's chunk): on a remote store through the process-wide cache of remote files, as a
+    /// metadata document is, so that a reopen of the store does not fetch it again. An object
+    /// found missing is not kept, as a chunk may be written later: the next read requests it.
+    pub(crate) fn get_document(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        let key = join_key(&self.key, rel);
+        let object = self.store.read(&key, Range::Whole, ReadKind::Document)?;
+        if object.is_none() {
+            self.store.forget(&key);
+        }
+        Ok(object)
+    }
+
+    /// Drops what the process-wide cache kept of an object read by [`Node::get_document`] that
+    /// turned out not to be what it is read as (a truncated chunk, an error page sent with 200).
+    pub(crate) fn forget_document(&self, rel: &str) {
+        self.store.forget(&join_key(&self.key, rel));
+    }
+
     /// What identifies the local file at `rel` below the node as it is now, for the chunks kept
     /// decoded from it: a number that changes when the file does (its identity, size and times,
     /// where the system tells them: its length and modification time elsewhere than on Unix), or
@@ -609,6 +636,7 @@ impl Node {
             return None;
         }
         let m = std::fs::metadata(root.join(key)).ok()?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut newest = m.modified().ok()?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         m.len().hash(&mut h);

@@ -11,10 +11,10 @@ use crate::formats::RasterDriver;
 #[cfg(feature = "pointcloud")]
 use crate::pointcloud::{Dimension, EptDataType, PointCloud, PointWriteOptions, Values};
 use crate::raster::RasterData;
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 use crate::{DataType, RasterDataset, RasterWriteOptions, Result, VectorOpenOptions, VectorWriteOptions};
 use std::collections::HashMap;
 use std::path::Path;
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 /// `Ok(())`, or the error's message.
 type Outcome = std::result::Result<(), String>;

@@ -30,12 +30,12 @@
 
 use super::xlsx_options::{XlsxColumnWidth, XlsxFieldTypes, XlsxHeaders, XlsxOptions};
 use super::{csv, datetime, wkt, xml};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{CsvGeometry, Error, Result};
 use quick_xml::events::{BytesStart, Event};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// Excel's limits on a worksheet.
 pub(super) const MAX_ROWS: usize = 1_048_576;
