@@ -328,3 +328,5 @@ uv venv --python 3.12
 uv pip install -r requirements_docs.txt
 .venv/bin/zensical serve
 ```
+
+On Windows, use `.venv\Scripts\zensical.exe serve` for the last command.

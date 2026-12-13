@@ -1321,10 +1321,17 @@ compared and how many came out identical, within tolerance or different, with th
 cases that are not identical. The [Conformance](conformance.md) page preserves a historical
 snapshot of that report; write fresh local reports to a new file under `target/`:
 
+Run in an isolated Python environment with GDAL 3.13.3 / PROJ 9.9.0 and the reference
+packages used by [extended CI](https://github.com/opengeos/terrio/blob/main/.github/workflows/ci-extended.yml).
+That workflow lists the micromamba environment, reference packages and data-fetch steps.
+Install those prerequisites first, then build and install this checkout's Python bindings in
+the same environment. New reports go under `CARGO_TARGET_DIR` (or ignored `target/`), leaving
+the historical snapshot unchanged.
+
 ```sh
-cargo build --release
-cargo build --release -p terrio --example xlsx_workbook
-python scripts/conformance.py ../terrio-data --output target/conformance-current.md
+cargo build --release -p terrio-cli --bin terrio -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output
+maturin develop --release -m python/Cargo.toml
+python scripts/conformance.py ../terrio-data --terrio "${CARGO_TARGET_DIR:-target}/release/terrio" --baseline scripts/conformance-baseline.json --output "${CARGO_TARGET_DIR:-target}/conformance-current.md" --json "${CARGO_TARGET_DIR:-target}/conformance-current.json"
 python scripts/conformance.py ../terrio-data --only ops,dem-calc   # some suites
 python scripts/conformance.py ../terrio-data --remote --strict     # remote COGs too; fail on a difference
 ```
