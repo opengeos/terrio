@@ -113,17 +113,27 @@ fn invalid_azure_location(name: &str) -> Option<String> {
 }
 
 fn has_url_scheme(path: &str) -> bool {
-    path.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.len() > 1
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    })
+    let bytes = path.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'-' | b'.')) {
+        i += 1;
+    }
+    i > 1 && bytes.get(i..i + 3) == Some(b"://")
 }
 
 fn has_vsi_prefix(path: &str) -> bool {
-    path.strip_prefix("/vsi")
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    let Some(rest) = path.strip_prefix("/vsi") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i > 0 && bytes.get(i) == Some(&b'/')
 }
 
 /// Whether `path` names a local file directly or through local `/vsizip/`, `/vsisubfile/`, or
@@ -2804,5 +2814,17 @@ mod tests {
             assert_eq!(subfile_head_and_len(&loc, 4), Some((b"GRIB".to_vec(), 8)));
             assert_eq!(std::fs::read(resolve(&spec).unwrap().path()).unwrap(), b"GRIBabcd");
         }
+    }
+
+    #[test]
+    fn shown_local_path_handles_long_colon_chains_without_quadratic_scan() {
+        let mut chain = String::from("AA:");
+        for _ in 0..50_000 {
+            chain.push_str("a:");
+        }
+        chain.push('x');
+        assert_eq!(shown_local_path(&chain), chain);
+        assert!(wraps_location("AA:a:b:ftp://user:SECRET@host/file.tif"));
+        assert!(!wraps_location("C:\\data\\file.tif"));
     }
 }
