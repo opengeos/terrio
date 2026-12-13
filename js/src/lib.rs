@@ -1049,8 +1049,9 @@ impl Dataset {
     /// or `NONE` to drop the geometries), `kmzResources` (files packed into a KMZ, such as icon
     /// images: `{ "icons/pin.png": Uint8Array }`) and `creationOptions` (layer creation options, as
     /// `terrio convert --lco` takes them: CSV `GEOMETRY` and `SEPARATOR`, GeoJSON `RFC7946`, XLSX
-    /// `HEADER_STYLE`, vector tile `MAXZOOM`...; a name no writer of the output takes is an error,
-    /// and outputs other than XLSX and vector tiles take both the CSV and the GeoJSON names, each
+    /// `HEADER_STYLE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` (`ZSTD` needs a
+    /// build with the `libzstd` feature), vector tile `MAXZOOM`...; a name no writer of the output takes
+    /// is an error, and outputs other than XLSX, GeoParquet and vector tiles take both the CSV and the GeoJSON names, each
     /// for its own format only), for rasters `srcwin`, `overview`, `bands`, `compress`
     /// (GeoTIFF/COG: `NONE`, `LZW`, `DEFLATE`, `PACKBITS`, `ZSTD`, `LERC`, `LERC_DEFLATE`,
     /// `LERC_ZSTD`, `JXL`, `JPEG`), `tileSize` and `creationOptions` (GDAL's: `MAX_Z_ERROR`,

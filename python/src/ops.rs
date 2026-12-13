@@ -439,11 +439,11 @@ fn write_netcdf_groups(
 ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
 ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes them
 ///         (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`, GeoJSON
-///         `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`.
+///         `RFC7946`, XLSX `HEADER_STYLE`, GeoParquet `COMPRESSION` or vector tile `MAXZOOM`.
 ///
 /// Raises:
 ///     InvalidArgumentError: If several layers go to a single-layer format, or no writer of
-///         the output takes an option (outputs other than XLSX and vector tiles take the CSV
+///         the output takes an option (outputs other than XLSX, GeoParquet and vector tiles take the CSV
 ///         and GeoJSON names, each for its own format).
 #[pyfunction]
 #[pyo3(signature = (data, path, driver=None, layer_name=None, crs=None, append=false, overwrite=false, *, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]

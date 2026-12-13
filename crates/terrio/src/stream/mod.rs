@@ -2005,7 +2005,8 @@ impl FeatureWriter {
             }
             #[cfg(feature = "parquet")]
             (true, VectorDriver::Parquet, p) => {
-                let enc = geoparquet::ParquetEncoder::new(&schema, p.unwrap_or(&LayerProfile::new(&schema)));
+                let enc =
+                    geoparquet::ParquetEncoder::new(&schema, p.unwrap_or(&LayerProfile::new(&schema))).with_options(&options.parquet)?;
                 let writer = enc.writer(BufWriter::with_capacity(1 << 20, File::create(path)?))?;
                 Box::new(ParquetSink::new(writer, enc))
             }

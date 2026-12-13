@@ -1909,6 +1909,7 @@ dependencies = [
  "simdutf8",
  "snap",
  "twox-hash",
+ "zstd 0.14.5",
 ]
 
 [[package]]
