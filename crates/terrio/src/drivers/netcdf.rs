@@ -1118,20 +1118,20 @@ impl Plan {
                 positions.entry(b).or_default().push(pos);
             }
             let unique: Vec<usize> = positions.keys().copied().collect();
-            let plane_len = w.width * w.height;
-            crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;
-            out.resize(n, T::default());
+            let mut unique_runs: Vec<(usize, usize)> = Vec::new();
             let mut i = 0;
             while i < unique.len() {
-                if let Some(c) = cancel {
-                    c.check()?;
-                }
                 let mut j = i + 1;
                 if self.leading.len() == 1 {
                     while j < unique.len() && unique[j] == unique[j - 1] + 1 {
                         j += 1;
                     }
                 }
+                unique_runs.push((i, j));
+                i = j;
+            }
+            let plane_len = w.width * w.height;
+            let read_run = |i: usize, j: usize| -> Result<Vec<T>> {
                 let mut rest = unique[i] - 1;
                 let mut at = vec![0; self.leading.len()];
                 for (k, size) in self.leading.iter().enumerate().rev() {
@@ -1143,20 +1143,54 @@ impl Plan {
                 selections.push(range(w.x, w.width));
                 let a = f.read_variable_slice::<T>(&self.name, &NcSliceInfo { selections }).map_err(|e| err(path, e))?;
                 let (first, len) = (a.as_ptr(), a.len());
-                let vals: Vec<T> = if a.is_standard_layout() {
+                Ok(if a.is_standard_layout() {
                     let (values, _) = a.into_raw_vec_and_offset();
                     let at = (first as usize - values.as_ptr() as usize) / size_of::<T>();
                     if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() }
                 } else {
                     a.iter().copied().collect()
-                };
-                for (k, &band) in unique[i..j].iter().enumerate() {
-                    let src = &vals[k * plane_len..(k + 1) * plane_len];
-                    for &pos in &positions[&band] {
-                        out[pos * plane_len..(pos + 1) * plane_len].copy_from_slice(src);
+                })
+            };
+            if unique_runs.len() == 1 && unique.len() == bands.len() {
+                // A permutation of a single contiguous run: decode the run once into the output
+                // buffer and permute its planes in place with no second buffer.
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let (i, j) = unique_runs[0];
+                out = read_run(i, j)?;
+                let mut target: Vec<usize> = unique.iter().map(|b| positions[b][0]).collect();
+                for s in 0..target.len() {
+                    while target[s] != s {
+                        let d = target[s];
+                        let (lo, hi) = if s < d { (s, d) } else { (d, s) };
+                        let (left, right) = out.split_at_mut(hi * plane_len);
+                        left[lo * plane_len..(lo + 1) * plane_len].swap_with_slice(&mut right[..plane_len]);
+                        target.swap(s, d);
                     }
                 }
-                i = j;
+            } else {
+                // The result buffer and the largest coalesced slice coexist while scattering.
+                let max_run = unique_runs.iter().map(|&(i, j)| j - i).max().unwrap_or(0);
+                let output_bytes = n.checked_mul(size_of::<T>());
+                let slice_bytes = max_run.checked_mul(plane_len).and_then(|v| v.checked_mul(size_of::<T>()));
+                let peak = output_bytes.and_then(|o| slice_bytes.and_then(|s| o.checked_add(s)));
+                crate::dataset::fallible::check_usable(peak, || format!("netCDF variable {}: window band scatter", self.name))
+                    .map_err(Error::ResourceLimit)?;
+                crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;
+                out.resize(n, T::default());
+                for &(i, j) in &unique_runs {
+                    if let Some(c) = cancel {
+                        c.check()?;
+                    }
+                    let vals = read_run(i, j)?;
+                    for (k, &band) in unique[i..j].iter().enumerate() {
+                        let src = &vals[k * plane_len..(k + 1) * plane_len];
+                        for &pos in &positions[&band] {
+                            out[pos * plane_len..(pos + 1) * plane_len].copy_from_slice(src);
+                        }
+                    }
+                }
             }
             if let Some(c) = cancel {
                 c.check()?;
@@ -1707,5 +1741,41 @@ mod tests {
         ] {
             assert_eq!(gdal_attribute_marks_cf_netcdf(version), cf, "{version}");
         }
+    }
+
+    #[test]
+    fn reordered_netcdf_bands_reuse_buffer_and_bound_scatter_peak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cube.nc");
+        // 3 x 1536 x 1024 Float32 = 18 MiB (above `fallible::check_usable`'s 16 MiB floor).
+        let (cols, rows, bands) = (1024, 1536, 3);
+        let plane = cols * rows;
+        let mut data = vec![0.0f32; bands * plane];
+        for b in 0..bands {
+            data[b * plane] = (b + 1) as f32;
+        }
+        let cfg = crate::RasterConfig { cols, rows, bands, data_type: crate::DataType::F32, ..Default::default() };
+        let raster = crate::Raster::from_data_native(cfg, RasterData::F32(data)).unwrap();
+        let opts = crate::RasterWriteOptions {
+            driver: Some(RasterDriver::NetCDF),
+            creation_options: vec![("FORMAT".into(), "NC".into())],
+            ..Default::default()
+        };
+        crate::write_raster(&raster, path.to_str().unwrap(), &opts).unwrap();
+        let Opened::Window(_, mut source) = open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).unwrap() else {
+            panic!("expected netCDF file to open by window");
+        };
+        let w = crate::Window { x: 0, y: 0, width: cols, height: rows };
+        // Single-run permutation [3, 2, 1] (18 MiB) fits under a 24 MiB ceiling in place.
+        let got_rev =
+            crate::dataset::fallible::with_usable_memory(Some(24 << 20), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 2, 1]))
+                .unwrap();
+        let RasterData::F32(vals) = got_rev else { panic!("expected F32") };
+        assert_eq!((vals[0], vals[plane], vals[2 * plane]), (3.0, 2.0, 1.0));
+        // Scatter [3, 1, 2, 3] (24 MiB output + 18 MiB slice = 42 MiB) is refused under 24 MiB.
+        let scatter_err = crate::dataset::fallible::with_usable_memory(Some(24 << 20), || {
+            crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1, 2, 3])
+        });
+        assert!(matches!(scatter_err, Err(Error::ResourceLimit(_))), "{scatter_err:?}");
     }
 }

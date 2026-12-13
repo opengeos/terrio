@@ -54,21 +54,57 @@ pub(crate) struct Readers {
 /// raster.
 const MAX_SPARE_READERS: usize = 4;
 
-impl Readers {
-    /// Readers of `path`. A relative local path is made absolute now, so that a reader opened
-    /// after the working directory changes opens the same file; URLs, `/vsi` paths, archive
-    /// members and other selectors are kept as given.
-    pub(crate) fn new(path: &str) -> Self {
-        let absolute = match terrio::vfs::Location::parse(path) {
-            terrio::vfs::Location::Local(p) if p.is_relative() && p.exists() => std::path::absolute(p).ok(),
+/// Resolves a local path (or the local file inside a `NETCDF:`/`HDF5:` subdataset selector) to an
+/// absolute path so spare readers opened after a working-directory change still target the same
+/// file; remote URLs, `/vsi` paths, archive members, and other selectors are kept as given.
+fn absolutize_reader_path(path: &str) -> String {
+    let absolutize_local = |p: &str| -> Option<String> {
+        match terrio::vfs::Location::parse(p) {
+            terrio::vfs::Location::Local(local) if local.is_relative() && local.exists() => {
+                std::path::absolute(local).ok().and_then(|a| a.to_str().map(str::to_owned))
+            }
             _ => None,
+        }
+    };
+    if let Some(abs) = absolutize_local(path) {
+        return abs;
+    }
+    if let Some(rest) = path.get(..7).filter(|p| p.eq_ignore_ascii_case("NETCDF:")).map(|_| &path[7..]) {
+        let parsed = if let Some(quoted) = rest.strip_prefix('"') { quoted.split_once("\":") } else { rest.rsplit_once(':') };
+        if let Some((file, var)) = parsed
+            && let Some(abs) = absolutize_local(file)
+            && !abs.contains('"')
+        {
+            return format!("{}\"{abs}\":{var}", &path[..7]);
+        }
+    } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("HDF5:")).map(|_| &path[5..]) {
+        let parsed = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.split_once("\":")
+        } else {
+            rest.find(":/").map(|at| (&rest[..at], &rest[at + 1..]))
         };
-        let path = absolute.as_deref().and_then(std::path::Path::to_str).unwrap_or(path);
+        if let Some((file, dataset)) = parsed
+            && let Some(abs) = absolutize_local(file)
+            && !abs.contains('"')
+        {
+            return format!("{}\"{abs}\":{dataset}", &path[..5]);
+        }
+    }
+    path.to_owned()
+}
+
+impl Readers {
+    /// Readers of `path`. A relative local path (including inside a `NETCDF:` or `HDF5:`
+    /// subdataset selector) is made absolute now, so that a reader opened after the working
+    /// directory changes opens the same file; URLs, `/vsi` paths, archive members and other
+    /// selectors are kept as given.
+    pub(crate) fn new(path: &str) -> Self {
+        let path = absolutize_reader_path(path);
         let mut options = terrio::config::ThreadOptions::capture();
         // Freeze the resolved limit, including an unset value, for readers opened later.
         let limit = "TERRIO_TIFF_MAX_CHUNK_BYTES";
         options.insert(limit.to_owned(), terrio::config::get(limit));
-        Self { path: path.to_owned(), options, spare: Default::default() }
+        Self { path, options, spare: Default::default() }
     }
 
     /// Opens another reader with the options the raster was opened with, on whatever thread.

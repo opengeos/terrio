@@ -171,17 +171,54 @@ fn description(ds: &RasterDataset) -> String {
     format!("{d:?}")
 }
 
+/// The values of a window of some bands of the whole dataset, band after band, in native storage.
+fn cut_data(ds: &RasterDataset, w: Window, bands: &[usize]) -> RasterData {
+    let (cols, rows) = (ds.raster.cols, ds.raster.rows);
+    macro_rules! slice_buf {
+        ($variant:ident, $src:expr) => {{
+            let mut out = Vec::with_capacity(bands.len() * w.width * w.height);
+            for &b in bands {
+                for y in w.y..w.y + w.height {
+                    out.extend_from_slice(&$src[(b - 1) * cols * rows + y * cols + w.x..][..w.width]);
+                }
+            }
+            RasterData::$variant(out)
+        }};
+    }
+    match &ds.raster.data {
+        RasterData::U8(v) => slice_buf!(U8, v),
+        RasterData::I8(v) => slice_buf!(I8, v),
+        RasterData::U16(v) => slice_buf!(U16, v),
+        RasterData::I16(v) => slice_buf!(I16, v),
+        RasterData::U32(v) => slice_buf!(U32, v),
+        RasterData::I32(v) => slice_buf!(I32, v),
+        RasterData::U64(v) => slice_buf!(U64, v),
+        RasterData::I64(v) => slice_buf!(I64, v),
+        RasterData::F32(v) => slice_buf!(F32, v),
+        RasterData::F64(v) => slice_buf!(F64, v),
+    }
+}
+
+/// Compares integer buffers in their native type and floating-point buffers bitwise.
+fn same_data(a: &RasterData, b: &RasterData) -> bool {
+    match (a, b) {
+        (RasterData::U8(x), RasterData::U8(y)) => x == y,
+        (RasterData::I8(x), RasterData::I8(y)) => x == y,
+        (RasterData::U16(x), RasterData::U16(y)) => x == y,
+        (RasterData::I16(x), RasterData::I16(y)) => x == y,
+        (RasterData::U32(x), RasterData::U32(y)) => x == y,
+        (RasterData::I32(x), RasterData::I32(y)) => x == y,
+        (RasterData::U64(x), RasterData::U64(y)) => x == y,
+        (RasterData::I64(x), RasterData::I64(y)) => x == y,
+        (RasterData::F32(x), RasterData::F32(y)) => x.len() == y.len() && x.iter().zip(y).all(|(u, v)| u.to_bits() == v.to_bits()),
+        (RasterData::F64(x), RasterData::F64(y)) => x.len() == y.len() && x.iter().zip(y).all(|(u, v)| u.to_bits() == v.to_bits()),
+        _ => false,
+    }
+}
+
 /// The values of a window of some bands of the whole dataset, band after band.
 fn cut(ds: &RasterDataset, w: Window, bands: &[usize]) -> Vec<f64> {
-    let all = ds.raster.data.to_f64_vec();
-    let (cols, rows) = (ds.raster.cols, ds.raster.rows);
-    let mut out = Vec::new();
-    for &b in bands {
-        for y in w.y..w.y + w.height {
-            out.extend_from_slice(&all[(b - 1) * cols * rows + y * cols + w.x..][..w.width]);
-        }
-    }
-    out
+    cut_data(ds, w, bands).to_f64_vec()
 }
 
 fn same(a: &[f64], b: &[f64]) -> bool {
@@ -230,7 +267,7 @@ fn a_variable_opened_by_window_reads_as_it_reads_whole() {
             assert_eq!(description(&whole), description(&eager), "{name}");
         }
         assert_eq!(whole.raster.data.data_type(), eager.raster.data.data_type(), "{name}");
-        assert!(same(&whole.raster.data.to_f64_vec(), &eager.raster.data.to_f64_vec()), "{name}: the whole variable");
+        assert!(same_data(&whole.raster.data, &eager.raster.data), "{name}: the whole variable");
         by_window += usize::from(lazy.is_lazy());
         let (cols, rows, bands) = (eager.raster.cols, eager.raster.rows, eager.raster.bands);
         let mut windows = vec![
@@ -249,7 +286,7 @@ fn a_variable_opened_by_window_reads_as_it_reads_whole() {
         for w in windows {
             for list in &band_lists {
                 let read = lazy.read_window(w, &WindowOptions { bands: list.clone(), overview: None }).unwrap();
-                assert!(same(&read.raster.data.to_f64_vec(), &cut(&eager, w, list)), "{name}: window {w:?} of bands {list:?}");
+                assert!(same_data(&read.raster.data, &cut_data(&eager, w, list)), "{name}: window {w:?} of bands {list:?}");
                 assert_eq!(read.raster.data.data_type(), eager.raster.data.data_type(), "{name}");
             }
         }
@@ -806,7 +843,7 @@ fn repeated_bands_in_netcdf_and_hdf5_windows_match_whole_read() {
         let mut lazy = LazyRaster::open(p).unwrap();
         assert!(lazy.is_lazy(), "{p}");
         let got = lazy.read_window(w, &WindowOptions { bands: req.clone(), overview: None }).unwrap();
-        assert!(same(&got.raster.data.to_f64_vec(), &cut(&eager, w, &req)), "{p}");
+        assert!(same_data(&got.raster.data, &cut_data(&eager, w, &req)), "{p}");
     }
 }
 
@@ -854,6 +891,6 @@ fn shared_netcdf_or_hdf5_writes_geotiff_identically() {
         alias.write(out_tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
         let written = terrio::open_raster(out_tif.to_str().unwrap()).unwrap();
         let orig = terrio::open_raster(src).unwrap();
-        assert!(same(&written.raster.data.to_f64_vec(), &orig.raster.data.to_f64_vec()), "{src}");
+        assert!(same_data(&written.raster.data, &orig.raster.data), "{src}");
     }
 }

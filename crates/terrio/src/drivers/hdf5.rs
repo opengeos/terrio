@@ -1000,25 +1000,31 @@ impl Hdf5Window {
             }
             positions.keys().copied().collect()
         };
+        let mut unique_runs: Vec<(usize, usize)> = Vec::new();
+        if !in_slice_order {
+            let mut i = 0;
+            while i < unique.len() {
+                let mut j = i + 1;
+                while p.has_band_dimension() && j < unique.len() && unique[j] == unique[j - 1] + 1 {
+                    j += 1;
+                }
+                unique_runs.push((i, j));
+                i = j;
+            }
+        }
         let plane_len = w.width * w.height;
         macro_rules! slices {
             ($t:ty) => {{
                 let mut out: Vec<$t> = Vec::new();
                 let n = fallible::len(&[w.width, w.height, bands.len()], "an HDF5 window")?;
                 if !in_slice_order {
-                    // Decode each distinct band once (still coalescing consecutive bands into one
-                    // slice) and copy its decoded plane into every requested position.
-                    fallible::reserve(&mut out, n, "an HDF5 window")?;
-                    out.resize(n, 0 as $t);
-                    let mut i = 0;
-                    while i < unique.len() {
+                    if unique_runs.len() == 1 && unique.len() == bands.len() {
+                        // A permutation of a single contiguous run: decode the run once into the
+                        // output buffer and permute its planes in place with no second buffer.
                         if let Some(c) = cancel {
                             c.check()?;
                         }
-                        let mut j = i + 1;
-                        while p.has_band_dimension() && j < unique.len() && unique[j] == unique[j - 1] + 1 {
-                            j += 1;
-                        }
+                        let (i, j) = unique_runs[0];
                         let mut selections = Vec::with_capacity(3);
                         if p.has_band_dimension() {
                             selections.push(range(unique[i] - 1, j - i));
@@ -1027,20 +1033,59 @@ impl Hdf5Window {
                         selections.push(range(w.x, w.width));
                         let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
                         let (first, len) = (a.as_ptr(), a.len());
-                        let vals: Vec<$t> = if a.is_standard_layout() {
+                        out = if a.is_standard_layout() {
                             let (values, _) = a.into_raw_vec_and_offset();
                             let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
                             if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() }
                         } else {
                             a.iter().copied().collect()
                         };
-                        for (k, &band) in unique[i..j].iter().enumerate() {
-                            let src = &vals[k * plane_len..(k + 1) * plane_len];
-                            for &pos in &positions[&band] {
-                                out[pos * plane_len..(pos + 1) * plane_len].copy_from_slice(src);
+                        let mut target: Vec<usize> = unique.iter().map(|b| positions[b][0]).collect();
+                        for s in 0..target.len() {
+                            while target[s] != s {
+                                let d = target[s];
+                                let (lo, hi) = if s < d { (s, d) } else { (d, s) };
+                                let (left, right) = out.split_at_mut(hi * plane_len);
+                                left[lo * plane_len..(lo + 1) * plane_len].swap_with_slice(&mut right[..plane_len]);
+                                target.swap(s, d);
                             }
                         }
-                        i = j;
+                    } else {
+                        // Decode each distinct band once (still coalescing consecutive bands into
+                        // one slice) and copy its decoded plane into every requested position.
+                        // The result buffer and the largest coalesced slice coexist while scattering.
+                        let max_run = unique_runs.iter().map(|&(i, j)| j - i).max().unwrap_or(0);
+                        let output_bytes = dataset_bytes(&[n], Some(size_of::<$t>()), &self.plan.path)?;
+                        let slice_bytes = dataset_bytes(&[max_run, plane_len], Some(size_of::<$t>()), &self.plan.path)?;
+                        checked_peak_bytes(&[output_bytes, slice_bytes], fallible::usable_memory(), &self.plan.path)?;
+                        fallible::reserve(&mut out, n, "an HDF5 window")?;
+                        out.resize(n, 0 as $t);
+                        for &(i, j) in &unique_runs {
+                            if let Some(c) = cancel {
+                                c.check()?;
+                            }
+                            let mut selections = Vec::with_capacity(3);
+                            if p.has_band_dimension() {
+                                selections.push(range(unique[i] - 1, j - i));
+                            }
+                            selections.push(range(w.y, w.height));
+                            selections.push(range(w.x, w.width));
+                            let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
+                            let (first, len) = (a.as_ptr(), a.len());
+                            let vals: Vec<$t> = if a.is_standard_layout() {
+                                let (values, _) = a.into_raw_vec_and_offset();
+                                let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
+                                if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() }
+                            } else {
+                                a.iter().copied().collect()
+                            };
+                            for (k, &band) in unique[i..j].iter().enumerate() {
+                                let src = &vals[k * plane_len..(k + 1) * plane_len];
+                                for &pos in &positions[&band] {
+                                    out[pos * plane_len..(pos + 1) * plane_len].copy_from_slice(src);
+                                }
+                            }
+                        }
                     }
                 } else {
                     let mut i = 0;
@@ -1773,11 +1818,16 @@ mod tests {
         let expected: Vec<f64> =
             req.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
         assert_eq!(got, expected);
-        // Descending order without duplicates also coalesces adjacent bands and scatters in order.
+        // Descending order without duplicates reuses the single coalesced buffer in place.
         let rev = [3, 2, 1];
-        let got_rev = crate::cog::WindowSource::read(&mut *source, 0, w, &rev).unwrap().to_f64_vec();
+        let got_rev =
+            fallible::with_usable_memory(Some(64), || crate::cog::WindowSource::read(&mut *source, 0, w, &rev)).unwrap().to_f64_vec();
         let expected_rev: Vec<f64> =
             rev.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
         assert_eq!(got_rev, expected_rev);
+        // Scattering into a separate output buffer (64 B output + 48 B coalesced slice = 112 B)
+        // is refused when usable memory fits the output (80 B) but not both buffers together.
+        let scatter_err = fallible::with_usable_memory(Some(80), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1, 2, 3]));
+        assert!(matches!(scatter_err, Err(Error::ResourceLimit(_))), "{scatter_err:?}");
     }
 }

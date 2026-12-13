@@ -138,3 +138,32 @@ def test_spare_readers_keep_the_environment_chunk_limit(tmp_path, monkeypatch):
             got = raster.read()
         np.testing.assert_array_equal(got, pixels)
         assert len(raster._readers) == 1
+
+
+def test_spare_readers_keep_relative_subdataset_selector_after_chdir(tmp_path, monkeypatch):
+    """A relative NETCDF:/HDF5: subdataset selector stays pinned to the directory it was opened in."""
+    import shutil
+
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    pixels_a = np.full((1, 16, 16), 7, dtype="float32")
+    pixels_b = np.full((1, 16, 16), 99, dtype="float32")
+    terrio.Raster.from_array(pixels_a, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_a / "cube.nc"), options={"FORMAT": "NC4"}
+    )
+    terrio.Raster.from_array(pixels_b, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_b / "cube.nc"), options={"FORMAT": "NC4"}
+    )
+    shutil.copyfile(dir_a / "cube.nc", dir_a / "cube.h5")
+    shutil.copyfile(dir_b / "cube.nc", dir_b / "cube.h5")
+
+    for selector in ('NETCDF:"cube.nc":Band1', 'HDF5:"cube.h5"://Band1'):
+        monkeypatch.chdir(dir_a)
+        raster = terrio.open_raster(selector, lazy=True)
+        monkeypatch.chdir(dir_b)
+        with own_reader_held(raster):
+            got = raster.read(window=(0, 0, 8, 8))
+        np.testing.assert_array_equal(got, np.full((1, 8, 8), 7, dtype="float32"))
+        assert len(raster._readers) == 1
