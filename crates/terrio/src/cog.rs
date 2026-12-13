@@ -2302,10 +2302,7 @@ impl LazyRaster {
         // A COG's writer compresses with a thread's buffers each: under a memory limit, with as
         // many threads as the limit holds (the file is the same, written more slowly).
         let cog = options.driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Cog);
-        match cog.then(|| crate::ops::strips::memory_threads(crate::usable_memory(), crate::par::pool_threads())).flatten() {
-            Some(threads) => crate::par::with_thread_limit(threads, || self.write_to(path, options)),
-            None => self.write_to(path, options),
-        }
+        if cog { crate::ops::strips::with_memory_threads(|| self.write_to(path, options)) } else { self.write_to(path, options) }
     }
 
     fn write_to(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
