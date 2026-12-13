@@ -19,6 +19,7 @@
 use super::xml;
 use crate::{Error, Result};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 /// The deepest nesting of enumerations read, and of definitions followed through domains,
 /// structures and base classes. Real models nest 3 levels.
@@ -27,7 +28,7 @@ pub(crate) const MAX_NESTING: usize = 32;
 /// The longest name (manual 2.2.2).
 const MAX_NAME: usize = 256;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 enum Tok {
     Id(String),
     Num(String),
@@ -44,8 +45,10 @@ pub(crate) struct Model {
     /// Classes and structures outside any topic.
     pub classes: Vec<Class>,
     pub topics: Vec<Topic>,
-    /// What the model says, without comments or layout: two models with the same name are the same when this is.
-    tokens: Vec<Tok>,
+    /// A hash of what the model says, without comments or layout: two models with the same name are the
+    /// same when this is (a collision, 2^-64, would keep the first). The tokens are not kept: they are
+    /// several times the size of the file.
+    digest: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -501,7 +504,9 @@ impl Parser {
     fn model(&mut self) -> Res<Model> {
         let first = self.i;
         let mut model = self.model_body()?;
-        model.tokens = self.t[first..self.i].iter().map(|t| t.0.clone()).collect();
+        let mut hasher = std::hash::DefaultHasher::new();
+        self.t[first..self.i].iter().for_each(|t| t.0.hash(&mut hasher));
+        model.digest = hasher.finish();
         Ok(model)
     }
 
@@ -1443,7 +1448,7 @@ impl Catalog {
             for model in parse(bytes).map_err(|e| Error::InvalidData(format!("{name}: {e}")))? {
                 match catalog.models.iter().position(|m| m.name == model.name) {
                     // The same model twice (copies of one file) is kept once.
-                    Some(at) if catalog.models[at].tokens == model.tokens => {}
+                    Some(at) if catalog.models[at].digest == model.digest => {}
                     Some(at) if sources[at] == name => {
                         return Err(Error::InvalidData(format!("the model {} is twice in {name}, with different contents", model.name)));
                     }

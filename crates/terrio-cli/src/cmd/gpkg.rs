@@ -101,7 +101,7 @@ pub struct InterlisImportArgs {
     json: bool,
 }
 /// Refuses `--models` in a restricted MCP tool call: a model path is read as given, outside the
-/// driver allow-list, and its parse errors would show part of the file.
+/// driver allow-list.
 fn check_mcp_models(models: &[String], restricted: bool) -> terrio::Result<()> {
     if restricted && !models.is_empty() {
         return Err(terrio::Error::InvalidArgument("--models is not accepted in MCP tool calls".into()));
