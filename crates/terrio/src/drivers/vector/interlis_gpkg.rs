@@ -367,8 +367,7 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
     let mut features = Vec::new();
     let mut schemas = Vec::new();
     for stream in streams {
-        let layer = crate::dataset::fix_layer(stream.layer, src, VectorDriver::Interlis);
-        schemas.push(layer);
+        schemas.push(crate::dataset::fix_layer(stream.layer, src, VectorDriver::Interlis));
         features.push(stream.features);
     }
     let mut begun = begin(index, &schemas, catalog.is_some())?;

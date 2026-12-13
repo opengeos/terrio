@@ -355,7 +355,7 @@ impl Parser {
     }
 
     fn fail<T>(&self, what: impl std::fmt::Display) -> Res<T> {
-        // The text found is not echoed: a path that is not a model must not give its content back in an error.
+        // The token found is not echoed: a path that is not a model must not give its content back in an error. (The names of definitions already read are.)
         let at = if self.t.get(self.i).is_none() { " (at the end of the file)" } else { "" };
         Err(format!("line {}: {what}{at}", self.line()))
     }
@@ -474,7 +474,7 @@ impl Parser {
                 let flag = self.ident()?;
                 if !allowed.contains(&flag.as_str()) {
                     self.i -= 1;
-                    return self.fail(format!("`{flag}` is not a property of this definition (it admits {})", allowed.join(", ")));
+                    return self.fail(format!("this property is not admitted here (it admits {})", allowed.join(", ")));
                 }
                 flags.push(flag);
                 if !self.eat_sym(",") {
@@ -887,7 +887,7 @@ impl Parser {
     fn count(&mut self) -> Res<u32> {
         match self.peek() {
             Some(Tok::Num(n)) if n.bytes().all(|b| b.is_ascii_digit()) => {
-                let value = n.parse().or_else(|_| self.fail(format!("{n} is too large for a cardinality")))?;
+                let value = n.parse().or_else(|_| self.fail("a cardinality is too large"))?;
                 self.i += 1;
                 Ok(value)
             }
@@ -2734,11 +2734,9 @@ mod tests {
         assert!(attributes(&class("x (EXTENDED) : MANDATORY;")).is_none());
         // 2.5.3: EXTENDED and EXTENDS exclude one another; 2.2.5: a property that is not one of the construct's is an error.
         assert!(error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = END A; CLASS B (EXTENDED) EXTENDS A = END B; END T; END M.").contains("exclude"));
-        assert!(
-            error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = TOPIC T = CLASS A (ABSTRAKT) = END A; END T; END M.")
-                .contains("ABSTRAKT")
-        );
-        assert!(error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = TOPIC T (EXTENDED) = END T; END M.").contains("EXTENDED"));
+        let e = error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = TOPIC T = CLASS A (ABSTRAKT) = END A; END T; END M.");
+        assert!(e.contains("not admitted here") && !e.contains("ABSTRAKT"), "{e}");
+        assert!(error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = TOPIC T (EXTENDED) = END T; END M.").contains("not admitted here"));
         // 2.8: `MANDATORY` alone is only for an extension of a domain.
         assert!(error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = DOMAIN D = MANDATORY; END M.").contains("MANDATORY"));
         // 2.5.4: a class of the topic with the name of one it inherits says EXTENDED, which needs a class to extend.
