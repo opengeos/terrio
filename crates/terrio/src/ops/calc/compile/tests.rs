@@ -674,6 +674,44 @@ fn integer_results_convert_to_every_output_type_like_the_interpreter() {
     }
 }
 
+/// Integer unary operations and comparisons (whose booleans are written as 0 or 1) of every input
+/// type written to every output type: the same pixels as the interpreter writes.
+#[test]
+fn integer_unary_operations_and_comparisons_match_the_interpreter() {
+    let mut rng = Rng(19);
+    for dt in TYPES.into_iter().filter(|t| !matches!(t, DataType::F32 | DataType::F64)) {
+        let (a, b) = (raster(&mut rng, dt, 67, 70, false), raster(&mut rng, dt, 67, 70, true));
+        let inputs = [input("A", &a), input("B", &b)];
+        for out in TYPES {
+            for calc in ["abs(A)", "-A", "~A", "sign(A)", "abs(A) > 100", "A < B"] {
+                let o = CalcOptions { calc: vec![calc.into()], output_type: Some(out), ..Default::default() };
+                assert!(check(&inputs, &o), "{calc} of {dt:?} to {out:?} did not compile");
+            }
+        }
+    }
+}
+
+/// Boolean results of floating-point inputs holding NaN, with and without nodata, written to
+/// integer and floating-point output types: 0 or 1, never a NaN, as the interpreter writes them.
+#[test]
+fn float_comparisons_with_nan_match_the_interpreter() {
+    let mut rng = Rng(23);
+    for dt in [DataType::F32, DataType::F64] {
+        for with_nodata in [false, true] {
+            let (a, b) = (raster(&mut rng, dt, 67, 70, with_nodata), raster(&mut rng, dt, 67, 70, with_nodata));
+            let inputs = [input("A", &a), input("B", &b)];
+            for out in [DataType::U8, DataType::I16, DataType::F32, DataType::F64] {
+                for hide_nodata in [false, true] {
+                    for calc in ["A < B", "A == A", "A != A", "(A > 0) & (B > 0)", "~(A > 0)", "where(A > 0, A > 1, B > 1)"] {
+                        let o = CalcOptions { calc: vec![calc.into()], output_type: Some(out), hide_nodata, ..Default::default() };
+                        assert!(check(&inputs, &o), "{calc} of {dt:?} to {out:?} did not compile");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Every band of one input, each with its own nodata value, with a band of another.
 #[test]
 fn all_bands_match_the_interpreter() {
