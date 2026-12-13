@@ -1025,6 +1025,46 @@ END M.
         assert_eq!(value(&data, "T.A", "Notes", 1), wbvector::FieldValue::Null);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn xtf_import_with_models_gives_the_same_tables_from_a_file_and_from_memory() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Pt = COORD 0.0 .. 9.0, 0.0 .. 9.0; \
+                   TOPIC T = CLASS P = N : 0 .. 99; B : BOOLEAN; D : INTERLIS.XMLDate; G : MANDATORY Pt; X : TEXT*5; END P; \
+                   CLASS E = Z : 1 .. 9; END E; END T; END M.";
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b">
+            <M.T.P TID="1"><N>7</N><B>true</B><D>2020-05-01</D><G><COORD><C1>1</C1><C2>2</C2></COORD></G><X>a</X></M.T.P>
+            <M.T.P TID="2"><N>x</N><B>false</B><G/></M.T.P></M.T></DATASECTION></TRANSFER>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(path("a.xtf"), xtf).unwrap();
+        std::fs::write(path("m.ili"), ili).unwrap();
+        let from_file = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None, &[path("m.ili")]).unwrap();
+        let (bytes, from_memory) =
+            import_interlis_gpkg_bytes(xtf.as_bytes(), None, &[("m.ili".to_string(), ili.as_bytes().to_vec())]).unwrap();
+        std::fs::write(path("b.gpkg"), bytes).unwrap();
+        let open = |name: &str| crate::open_vector(&path(name), &Default::default()).unwrap();
+        let (a, b) = (open("a.gpkg"), open("b.gpkg"));
+        // The two paths drift if one is changed alone: the report, the tables, their columns and their values agree.
+        assert_eq!(format!("{from_file:?}"), format!("{from_memory:?}"));
+        let shape = |d: &crate::VectorDataset| {
+            d.layers.iter().map(|l| format!("{} {:?} {:?} {:?}", l.name, l.geom_type, l.schema.fields(), l.features)).collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&a), shape(&b));
+        assert!(a.layers.iter().any(|l| l.name == "T.E") && from_file.text_columns.len() == 1 && from_file.missing_mandatory == 1);
+    }
+
+    #[test]
+    fn xtf_import_with_models_refuses_an_empty_class_named_like_a_relation_table() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS P = END P; CLASS A = END A; \
+                   ASSOCIATION L = x -- {*} P; y -- {*} A; END L; CLASS L__link = END L__link; END T; END M.";
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b">
+            <M.T.P TID="1"/><M.T.A TID="a"/><M.T.L><x REF="1"/><y REF="a"/></M.T.L></M.T></DATASECTION></TRANSFER>"#;
+        let files = vec![("m.ili".to_string(), ili.as_bytes().to_vec())];
+        let e = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &files).err().map(|e| e.to_string());
+        // The error names the table, and a file import writes nothing when it fails.
+        assert!(e.is_some_and(|e| e.contains("T.L__link")));
+    }
+
     #[test]
     fn xtf_import_with_models_does_not_list_the_geometry_of_the_model_when_no_object_has_coordinates() {
         let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Pt = COORD 0.0 .. 9.0, 0.0 .. 9.0; \

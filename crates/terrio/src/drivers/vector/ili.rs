@@ -1230,6 +1230,10 @@ impl Parser {
 /// The largest model file read: the models of the cadastral exchange are under 1 MiB.
 pub(crate) const MAX_MODEL_BYTES: u64 = 16 << 20;
 
+/// The largest size of all the model files read together, which are held in memory before they are parsed.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const MAX_MODELS_BYTES: u64 = 128 << 20;
+
 /// Whether a path is a regular file; an error when it cannot be told.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn read_model_is_file(path: &std::path::Path) -> Result<bool> {
@@ -1347,6 +1351,12 @@ impl Catalog {
     /// that two files hold is an error unless both say the same.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn load(paths: &[String]) -> Result<Self> {
+        Self::load_within(paths, MAX_MODELS_BYTES)
+    }
+
+    /// [`Catalog::load`] with a cap on the size of all the files together.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn load_within(paths: &[String], limit: u64) -> Result<Self> {
         let mut files = Vec::new();
         for path in paths {
             let path = std::path::Path::new(path);
@@ -1369,7 +1379,16 @@ impl Catalog {
                 files.push(path.to_path_buf());
             }
         }
-        let named = files.iter().map(|f| read_model(f).map(|b| (f.display().to_string(), b))).collect::<Result<Vec<_>>>()?;
+        let mut named = Vec::new();
+        let mut total = 0u64;
+        for f in &files {
+            let bytes = read_model(f)?;
+            total += bytes.len() as u64;
+            if total > limit {
+                return Err(Error::InvalidData(format!("{}: the model files are over {} MiB in all", f.display(), limit >> 20)));
+            }
+            named.push((f.display().to_string(), bytes));
+        }
         Self::from_files(&named)
     }
 
@@ -2009,6 +2028,22 @@ mod tests {
 
     fn error(text: &str) -> String {
         parse(text.as_bytes()).unwrap_err().to_string()
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn ili_the_model_files_together_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = |name: &str| {
+            let text = format!("INTERLIS 2.3; MODEL {name} (en) AT \"u\" VERSION \"1\" = END {name}.");
+            std::fs::write(dir.path().join(format!("{name}.ili")), text).unwrap();
+        };
+        model("A");
+        model("B");
+        let path = dir.path().to_str().unwrap().to_string();
+        assert!(Catalog::load_within(std::slice::from_ref(&path), 1 << 20).is_ok());
+        let e = Catalog::load_within(&[path], 100).err().unwrap().to_string();
+        assert!(e.contains("in all"), "{e}");
     }
 
     #[test]
