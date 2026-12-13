@@ -4084,9 +4084,12 @@ impl TiffRows {
             if matches!(self.compression, Compression::Deflate | Compression::LercDeflate) { self.flush_chunks(k) } else { Some(0) };
         let mask_deflaters = if self.mask.is_some() { self.across.checked_mul(k) } else { Some(0) };
         let deflate_scratch = if k > 1 {
-            deflaters.zip(mask_deflaters).and_then(|(image, mask)| {
-                image.saturating_add(mask).min(crate::par::threads()).checked_mul(crate::deflate_compress::SCRATCH_BYTES)
-            })
+            // Deflate scratch is thread-local on pool workers and persists after each task, so
+            // under a scoped thread limit any of `pool_threads()` workers may retain a copy.
+            let workers = if crate::par::threads() <= 1 { 1 } else { crate::par::pool_threads() };
+            deflaters
+                .zip(mask_deflaters)
+                .and_then(|(image, mask)| image.saturating_add(mask).min(workers).checked_mul(crate::deflate_compress::SCRATCH_BYTES))
         } else {
             Some(0)
         };
