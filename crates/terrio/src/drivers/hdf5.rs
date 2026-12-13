@@ -89,7 +89,19 @@ fn signature_offset(path: &Path) -> Option<u64> {
 
 /// Opens an HDF5 file. `hdf5-reader` locates the superblock after any user block (as JPSS
 /// products have) and wraps the file handle in an offset-aware storage without copying the file.
+/// On targets without positional file storage (such as WASI), user-block files fall back to
+/// reading bytes after the signature offset.
 pub(crate) fn open_file(path: &Path) -> Result<Hdf5File> {
+    #[cfg(not(any(unix, windows)))]
+    if let Some(offset) = signature_offset(path)
+        && offset > 0
+    {
+        let bytes = std::fs::read(path).map_err(|e| err(path, e))?;
+        let start = usize::try_from(offset).map_err(|_| err(path, "HDF5 user block offset overflows usize"))?;
+        if start <= bytes.len() {
+            return Hdf5File::from_bytes(&bytes[start..]).map_err(|e| err(path, e));
+        }
+    }
     Hdf5File::open(path).map_err(|e| err(path, e))
 }
 
@@ -1000,16 +1012,35 @@ impl Hdf5Window {
             }
             positions.keys().copied().collect()
         };
-        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let band_slice = |first: usize, last: usize, step: usize| Slice { start: (first - 1) as u64, end: last as u64, step: step as u64 };
+        let band_chunk =
+            if p.has_band_dimension() { self.dataset.chunks().and_then(|c| c.first().copied()).unwrap_or(1) as usize } else { 1 };
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
         let src_bands = if in_slice_order { bands } else { unique.as_slice() };
         {
             let mut i = 0;
             while i < src_bands.len() {
                 let mut j = i + 1;
-                while p.has_band_dimension() && j < src_bands.len() && src_bands[j] == src_bands[j - 1] + 1 {
-                    j += 1;
+                let mut step = 1usize;
+                if p.has_band_dimension() && j < src_bands.len() {
+                    let next_step = src_bands[j] - src_bands[i];
+                    if next_step == 1 {
+                        while j < src_bands.len() && src_bands[j] == src_bands[j - 1] + 1 {
+                            j += 1;
+                        }
+                    } else if band_chunk > 1 && (src_bands[i] - 1) / band_chunk == (src_bands[j] - 1) / band_chunk {
+                        // Coalesce uniformly strided bands within the same multi-band chunk so the
+                        // chunk is decoded once rather than once per band.
+                        step = next_step;
+                        let chunk_idx = (src_bands[i] - 1) / band_chunk;
+                        j += 1;
+                        while j < src_bands.len() && src_bands[j] - src_bands[j - 1] == step && (src_bands[j] - 1) / band_chunk == chunk_idx
+                        {
+                            j += 1;
+                        }
+                    }
                 }
-                runs.push((i, j));
+                runs.push((i, j, step));
                 i = j;
             }
         }
@@ -1022,19 +1053,19 @@ impl Hdf5Window {
                 let typed_elem = size_of::<$t>();
                 if !in_slice_order {
                     if runs.len() == 1 && unique.len() == bands.len() {
-                        // A permutation of a single contiguous run: decode the run once into the
-                        // output buffer (raw + typed buffers coexist inside `read_slice`) and
-                        // permute its planes in place with no second output buffer.
+                        // A permutation of a single contiguous/strided run: decode the run once
+                        // into the output buffer (raw + typed buffers coexist inside `read_slice`)
+                        // and permute its planes in place with no second output buffer.
                         let raw_bytes = dataset_bytes(&[n], Some(raw_elem), &self.plan.path)?;
                         let typed_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
                         checked_peak_bytes(&[raw_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
                         if let Some(c) = cancel {
                             c.check()?;
                         }
-                        let (i, j) = runs[0];
+                        let (i, j, step) = runs[0];
                         let mut selections = Vec::with_capacity(3);
                         if p.has_band_dimension() {
-                            selections.push(range(unique[i] - 1, j - i));
+                            selections.push(band_slice(unique[i], unique[j - 1], step));
                         }
                         selections.push(range(w.y, w.height));
                         selections.push(range(w.x, w.width));
@@ -1058,10 +1089,11 @@ impl Hdf5Window {
                             }
                         }
                     } else {
-                        // Decode each distinct band once (still coalescing consecutive bands into
-                        // one slice) and copy its decoded plane into every requested position.
-                        // The result buffer coexists with the decoder's raw and typed slice buffers.
-                        let max_run = runs.iter().map(|&(i, j)| j - i).max().unwrap_or(0);
+                        // Decode each distinct band once (coalescing consecutive or same-chunk
+                        // strided bands into one slice) and copy its decoded plane into every
+                        // requested position. The result buffer coexists with the decoder's raw
+                        // and typed slice buffers.
+                        let max_run = runs.iter().map(|&(i, j, _)| j - i).max().unwrap_or(0);
                         let output_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
                         let slice_raw_bytes = dataset_bytes(&[max_run, plane_len], Some(raw_elem), &self.plan.path)?;
                         let slice_typed_bytes = dataset_bytes(&[max_run, plane_len], Some(typed_elem), &self.plan.path)?;
@@ -1072,13 +1104,13 @@ impl Hdf5Window {
                         )?;
                         fallible::reserve(&mut out, n, "an HDF5 window")?;
                         out.resize(n, 0 as $t);
-                        for &(i, j) in &runs {
+                        for &(i, j, step) in &runs {
                             if let Some(c) = cancel {
                                 c.check()?;
                             }
                             let mut selections = Vec::with_capacity(3);
                             if p.has_band_dimension() {
-                                selections.push(range(unique[i] - 1, j - i));
+                                selections.push(band_slice(unique[i], unique[j - 1], step));
                             }
                             selections.push(range(w.y, w.height));
                             selections.push(range(w.x, w.width));
@@ -1100,27 +1132,29 @@ impl Hdf5Window {
                         }
                     }
                 } else {
-                    // Account for the live output buffer alongside the decoder's raw and typed
-                    // buffers for each coalesced run before decoding.
+                    // Account for the live output buffer (including reallocation overlap when the
+                    // first run's buffer grows to full output size) alongside the decoder's raw
+                    // and typed buffers for each coalesced run before decoding.
                     let output_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
                     let mut cap_bytes = 0usize;
-                    for (idx, &(i, j)) in runs.iter().enumerate() {
+                    for (idx, &(i, j, _)) in runs.iter().enumerate() {
                         let r = j - i;
                         let raw_bytes = dataset_bytes(&[r, plane_len], Some(raw_elem), &self.plan.path)?;
                         let typed_bytes = dataset_bytes(&[r, plane_len], Some(typed_elem), &self.plan.path)?;
                         checked_peak_bytes(&[cap_bytes, raw_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
                         if idx > 0 {
-                            checked_peak_bytes(&[output_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
+                            let old_out = if idx == 1 { cap_bytes } else { 0 };
+                            checked_peak_bytes(&[old_out, output_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
                         }
                         cap_bytes = if idx == 0 { typed_bytes } else { output_bytes };
                     }
-                    for &(i, j) in &runs {
+                    for &(i, j, step) in &runs {
                         if let Some(c) = cancel {
                             c.check()?;
                         }
                         let mut selections = Vec::with_capacity(3);
                         if p.has_band_dimension() {
-                            selections.push(range(bands[i] - 1, j - i));
+                            selections.push(band_slice(bands[i], bands[j - 1], step));
                         }
                         selections.push(range(w.y, w.height));
                         selections.push(range(w.x, w.width));
@@ -1844,18 +1878,48 @@ mod tests {
         let expected_rev: Vec<f64> =
             rev.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
         assert_eq!(got_rev, expected_rev);
-        // Ascending multi-run [1, 3] (32 B output, 16 B per plane) holds 16 B live + 16 B raw +
-        // 16 B typed = 48 B during the second slice.
+        // Ascending multi-run [1, 3] (32 B output, 16 B per plane) can hold 16 B old output +
+        // 32 B grown output + 16 B second slice = 64 B when the output buffer reallocates.
         assert!(matches!(
-            fallible::with_usable_memory(Some(47), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3])),
+            fallible::with_usable_memory(Some(63), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3])),
             Err(Error::ResourceLimit(_))
         ));
-        assert!(fallible::with_usable_memory(Some(48), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3])).is_ok());
+        assert!(fallible::with_usable_memory(Some(64), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3])).is_ok());
         // Scattering [3, 1] preallocates 32 B output + 16 B raw + 16 B typed = 64 B.
         assert!(matches!(
             fallible::with_usable_memory(Some(63), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1])),
             Err(Error::ResourceLimit(_))
         ));
         assert!(fallible::with_usable_memory(Some(64), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1])).is_ok());
+
+        // Non-consecutive strided bands inside a single multi-band chunk coalesce into one slice.
+        let path_multi = dir.path().join("multi_band_chunk.h5");
+        let vals4: Vec<f32> = (0..(4 * 4 * 4)).map(|i| i as f32).collect();
+        let f_multi = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "cube".into(),
+                fill: vec![0; 4],
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![4, 4, 4]),
+                max_shape: None,
+                data: vals4.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                storage: Storage { chunks: Some(vec![4, 4, 4]), deflate: Some(1) },
+                attrs: Vec::new(),
+            }],
+        };
+        std::fs::write(&path_multi, super::super::hdf5_write::encode(&f_multi)).unwrap();
+        let Opened::Window(_, mut multi_src) = open_lazy(&path_multi, path_multi.to_str().unwrap(), None, Box::new(())).unwrap() else {
+            panic!("expected multi-band chunked HDF5 file to open by window");
+        };
+        // With single-slice coalescing, [1, 3] needs only 32 B raw + 32 B typed = 64 B (and
+        // never triggers the multi-run grow peak).
+        let got_odd =
+            fallible::with_usable_memory(Some(64), || crate::cog::WindowSource::read(&mut *multi_src, 0, w, &[1, 3])).unwrap().to_f64_vec();
+        let expected_odd: Vec<f64> =
+            [1usize, 3].iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
+        assert_eq!(got_odd, expected_odd);
     }
 }

@@ -57,7 +57,8 @@ const MAX_SPARE_READERS: usize = 4;
 /// Resolves a local path (or the local file inside a `NETCDF:`/`HDF5:` subdataset selector) to an
 /// absolute path so spare readers opened after a working-directory change still target the same
 /// file; remote URLs, `/vsi` paths, archive members, and other selectors are kept as given.
-fn absolutize_reader_path(path: &str) -> String {
+/// Recognized selectors are checked before an ordinary local file, matching `drivers::open_lazy`.
+pub(crate) fn absolutize_reader_path(path: &str) -> String {
     let absolutize_local = |p: &str| -> Option<String> {
         match terrio::vfs::Location::parse(p) {
             terrio::vfs::Location::Local(local) if local.is_relative() && local.exists() => {
@@ -66,16 +67,18 @@ fn absolutize_reader_path(path: &str) -> String {
             _ => None,
         }
     };
-    if let Some(abs) = absolutize_local(path) {
-        return abs;
-    }
     if let Some(rest) = path.get(..7).filter(|p| p.eq_ignore_ascii_case("NETCDF:")).map(|_| &path[7..]) {
         let parsed = if let Some(quoted) = rest.strip_prefix('"') { quoted.split_once("\":") } else { rest.rsplit_once(':') };
-        if let Some((file, var)) = parsed
-            && let Some(abs) = absolutize_local(file)
-            && !abs.contains("\":")
-        {
-            return format!("{}\"{abs}\":{var}", &path[..7]);
+        if let Some((file, var)) = parsed {
+            if let Some(abs) = absolutize_local(file) {
+                if !abs.contains("\":") {
+                    return format!("{}\"{abs}\":{var}", &path[..7]);
+                }
+                if !abs.starts_with('"') && !var.contains(':') {
+                    return format!("{}{abs}:{var}", &path[..7]);
+                }
+            }
+            return path.to_owned();
         }
     } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("HDF5:")).map(|_| &path[5..]) {
         let parsed = if let Some(quoted) = rest.strip_prefix('"') {
@@ -83,12 +86,20 @@ fn absolutize_reader_path(path: &str) -> String {
         } else {
             rest.find(":/").map(|at| (&rest[..at], &rest[at + 1..]))
         };
-        if let Some((file, dataset)) = parsed
-            && let Some(abs) = absolutize_local(file)
-            && !abs.contains("\":")
-        {
-            return format!("{}\"{abs}\":{dataset}", &path[..5]);
+        if let Some((file, dataset)) = parsed {
+            if let Some(abs) = absolutize_local(file) {
+                if !abs.contains("\":") {
+                    return format!("{}\"{abs}\":{dataset}", &path[..5]);
+                }
+                if !abs.starts_with('"') && !abs.contains(":/") && dataset.starts_with('/') {
+                    return format!("{}{abs}:{dataset}", &path[..5]);
+                }
+            }
+            return path.to_owned();
         }
+    }
+    if let Some(abs) = absolutize_local(path) {
+        return abs;
     }
     path.to_owned()
 }

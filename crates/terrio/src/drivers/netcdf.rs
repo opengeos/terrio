@@ -1227,7 +1227,10 @@ impl Plan {
             crate::dataset::fallible::check_usable(decode_peak, || format!("netCDF variable {}: window slice", self.name))
                 .map_err(Error::ResourceLimit)?;
             if idx > 0 {
-                let extend_peak = output_bytes.and_then(|o| typed_bytes.and_then(|t| o.checked_add(t)));
+                let old_out = if idx == 1 { cap_bytes } else { Some(0) };
+                let extend_peak = old_out
+                    .and_then(|old| output_bytes.and_then(|o| old.checked_add(o)))
+                    .and_then(|s| typed_bytes.and_then(|t| s.checked_add(t)));
                 crate::dataset::fallible::check_usable(extend_peak, || format!("netCDF variable {}: window slice", self.name))
                     .map_err(Error::ResourceLimit)?;
             }
