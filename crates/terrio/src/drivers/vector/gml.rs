@@ -1275,8 +1275,10 @@ fn boundary_curve(e: &Element, dim: usize) -> Option<Curve> {
 fn polygon_or_curve_surface(e: &Element, dim: usize) -> Option<Surface> {
     let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
     let exterior = e.child("exterior").or_else(|| e.child("outerBoundaryIs")).and_then(|x| boundary_curve(x, dim))?;
-    let interiors: Vec<Curve> =
-        e.children.iter().filter(|c| c.name == "interior" || c.name == "innerBoundaryIs").filter_map(|x| boundary_curve(x, dim)).collect();
+    let mut interiors = Vec::new();
+    for x in e.children.iter().filter(|c| c.name == "interior" || c.name == "innerBoundaryIs") {
+        interiors.push(boundary_curve(x, dim)?);
+    }
     let is_linear = matches!(exterior, Curve::LineString(_)) && interiors.iter().all(|r| matches!(r, Curve::LineString(_)));
     if is_linear {
         let Curve::LineString(ext_cs) = exterior else { unreachable!() };
@@ -1321,10 +1323,7 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
             let patches: Vec<&Element> =
                 e.child("patches").map(|p| p.children.iter().filter(|c| c.name == "PolygonPatch").collect()).unwrap_or_default();
             if patches.len() > 1 {
-                let surfaces: Vec<Surface> = patches.into_iter().filter_map(|p| polygon_or_curve_surface(p, dim)).collect();
-                if surfaces.is_empty() {
-                    return None;
-                }
+                let surfaces: Vec<Surface> = patches.into_iter().map(|p| polygon_or_curve_surface(p, dim)).collect::<Option<_>>()?;
                 if surfaces.iter().all(|s| matches!(s, Surface::Polygon { .. })) {
                     Geometry::MultiPolygon(
                         surfaces
@@ -2335,5 +2334,33 @@ mod tests {
         </gml:FeatureCollection>"#;
         let bad_layers = parse(&xml::parse(bad_arc).unwrap(), None).unwrap();
         assert!(bad_layers[0].features[0].geometry.is_none());
+
+        // A Polygon with a malformed curved interior ring must not silently lose its hole.
+        let bad_hole = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="urn:test">
+          <gml:featureMember><app:BadHole gml:id="bh1"><app:geom>
+            <gml:Polygon srsDimension="2">
+              <gml:exterior><gml:LinearRing><gml:posList>0 0 10 0 10 10 0 10 0 0</gml:posList></gml:LinearRing></gml:exterior>
+              <gml:interior><gml:Ring><gml:curveMember>
+                <gml:Curve><gml:segments><gml:Arc><gml:posList>2 2 4 4</gml:posList></gml:Arc></gml:segments></gml:Curve>
+              </gml:curveMember></gml:Ring></gml:interior>
+            </gml:Polygon>
+          </app:geom></app:BadHole></gml:featureMember>
+        </gml:FeatureCollection>"#;
+        let bad_hole_layers = parse(&xml::parse(bad_hole).unwrap(), None).unwrap();
+        assert!(bad_hole_layers[0].features[0].geometry.is_none());
+
+        // A multi-patch Surface with one malformed patch must not silently drop the bad patch.
+        let bad_patch = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="urn:test">
+          <gml:featureMember><app:BadPatch gml:id="bp1"><app:geom>
+            <gml:Surface srsDimension="2"><gml:patches>
+              <gml:PolygonPatch><gml:exterior><gml:LinearRing><gml:posList>0 0 1 0 1 1 0 0</gml:posList></gml:LinearRing></gml:exterior></gml:PolygonPatch>
+              <gml:PolygonPatch><gml:exterior><gml:Ring><gml:curveMember>
+                <gml:Curve><gml:segments><gml:Arc><gml:posList>2 2 4 4</gml:posList></gml:Arc></gml:segments></gml:Curve>
+              </gml:curveMember></gml:Ring></gml:exterior></gml:PolygonPatch>
+            </gml:patches></gml:Surface>
+          </app:geom></app:BadPatch></gml:featureMember>
+        </gml:FeatureCollection>"#;
+        let bad_patch_layers = parse(&xml::parse(bad_patch).unwrap(), None).unwrap();
+        assert!(bad_patch_layers[0].features[0].geometry.is_none());
     }
 }

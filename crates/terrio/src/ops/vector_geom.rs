@@ -323,10 +323,14 @@ impl GeometryOp {
     }
 
     /// The declared geometry type of a layer of type `t` after the operation.
+    /// Operations that linearize curved inputs (`Simplify`, `SimplifyDouglasPeucker`, `Segmentize`)
+    /// demote declared curve types to their linear counterparts (`LineString`, `Polygon`,
+    /// `MultiLineString`, `MultiPolygon`).
     pub fn layer_type(&self, t: Option<GeometryType>) -> Option<GeometryType> {
         match self {
             Self::ConvexHull => None,
             Self::ConcaveHull(_) => t.filter(|t| matches!(t, GeometryType::Polygon | GeometryType::MultiPolygon)),
+            Self::Simplify { .. } | Self::SimplifyDouglasPeucker { .. } | Self::Segmentize { .. } => t.map(GeometryType::to_linear),
             Self::SetGeomType(o) if !o.feature_only => o.convert_type(GeometryTypeSpec { base: t, z: false, m: false }).base,
             _ => t,
         }
@@ -1407,5 +1411,30 @@ mod tests {
             Coord::xyz(0.0, 0.0, 0.0),
         ]);
         assert_eq!(force_to_polygon(unclosed_3d.clone()), unclosed_3d);
+    }
+
+    #[test]
+    fn simplify_and_segmentize_linearize_curved_layers_and_declared_types() {
+        let mut l = layer(&[("arc", Some(Geometry::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 1.0), Coord::xy(2.0, 0.0)])))]);
+        l.geom_type = Some(GeometryType::CircularString);
+        let simp = apply(&l, &GeometryOp::Simplify { tolerance: 0.01 }).unwrap();
+        assert_eq!(simp.geom_type, Some(GeometryType::LineString));
+        assert!(matches!(simp.features[0].geometry, Some(Geometry::LineString(_))));
+
+        let seg = apply(&l, &GeometryOp::Segmentize { max_length: 0.5 }).unwrap();
+        assert_eq!(seg.geom_type, Some(GeometryType::LineString));
+        assert!(matches!(seg.features[0].geometry, Some(Geometry::LineString(_))));
+
+        let mut poly_l = layer(&[(
+            "circle",
+            Some(Geometry::CurvePolygon {
+                exterior: Curve::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(0.0, 0.0)]),
+                interiors: Vec::new(),
+            }),
+        )]);
+        poly_l.geom_type = Some(GeometryType::CurvePolygon);
+        let simp_poly = apply(&poly_l, &GeometryOp::Simplify { tolerance: 0.01 }).unwrap();
+        assert_eq!(simp_poly.geom_type, Some(GeometryType::Polygon));
+        assert!(matches!(simp_poly.features[0].geometry, Some(Geometry::Polygon { .. })));
     }
 }
