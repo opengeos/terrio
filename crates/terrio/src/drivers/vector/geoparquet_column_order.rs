@@ -3,10 +3,11 @@
 //! The `parquet` crate declares these columns with the `IEEE_754_TOTAL_ORDER` column order, and
 //! offers no option to choose another. Arrow C++ (GDAL 3.13.3, pyarrow) does not know that order
 //! and drops the min/max statistics of such columns, so it could not skip row groups by the
-//! covering bounding-box columns. The statistics are written without NaN, so the footer is
-//! rewritten to declare the `TYPE_DEFINED_ORDER` that Arrow C++ reads: it normalises the sign of
-//! zero bounds and ignores NaN bounds (a chunk of only NaN) under that order, and the writer does
-//! neither. The rewrite is in place: both orders encode to three bytes of the footer.
+//! covering bounding-box columns. The crate leaves NaN out of the bounds of a chunk that has other
+//! values, and orders -0.0 below +0.0 in its bounds (a chunk of both signs has -0.0 as its minimum and
+//! +0.0 as its maximum, which is the `TYPE_DEFINED_ORDER` convention), so the footer is rewritten to declare that order, in place: both orders encode to
+//! three bytes of the footer. A chunk of only NaN keeps NaN bounds, and no comparison matches its
+//! rows (checked with pyarrow dataset filters and GDAL spatial filters on such files).
 
 use std::io::{self, Write};
 
@@ -109,7 +110,18 @@ mod tests {
     /// A footer of `orders` (as `columns` unions) and its end.
     fn footer(columns: usize) -> Vec<u8> {
         let mut f = vec![0x19]; // field 7: list
-        f.extend(if columns < 15 { vec![(columns as u8) << 4 | 12] } else { vec![0xfc, columns as u8] });
+        // The list header: the size in the high bits below 15, else 0xfc and the size as a varint.
+        if columns < 15 {
+            f.push((columns as u8) << 4 | 12);
+        } else {
+            f.push(0xfc);
+            let mut n = columns;
+            while n >= 0x80 {
+                f.push((n & 0x7f) as u8 | 0x80);
+                n >>= 7;
+            }
+            f.push(n as u8);
+        }
         for i in 0..columns {
             f.extend(if i % 3 == 1 { IEEE_754_TOTAL_ORDER } else { TYPE_DEFINED });
         }
@@ -120,7 +132,7 @@ mod tests {
 
     #[test]
     fn float_columns_declare_the_type_defined_order() {
-        for columns in [1, 3, 14, 15, 100] {
+        for columns in [1, 3, 14, 15, 100, 127, 128, 130, 300, 16_384] {
             let mut f = footer(columns);
             assert!(declare_type_defined_order(&mut f, columns));
             assert!(!f.windows(3).any(|w| w == IEEE_754_TOTAL_ORDER), "{columns} columns");
