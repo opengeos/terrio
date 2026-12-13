@@ -33,8 +33,8 @@
 //! ```
 
 use crate::formats::{Kind, RasterDriver, VectorDriver, extension};
+use crate::vector::Layer;
 use crate::{Dataset, Error, LazyRaster, RasterDataset, RasterWriteOptions, Result, VectorDataset, VectorOpenOptions, VectorWriteOptions};
-use wbvector::Layer;
 
 pub use crate::drivers::vector::geojson::parse as parse_geojson_layer;
 pub use crate::drivers::vector::shapefile::to_zip_bytes as write_shapefile_zip_bytes;
@@ -86,7 +86,7 @@ pub fn parse_geometries(text: &str, name: &str) -> Result<Layer> {
             .ok_or_else(|| Error::InvalidData("WKT: not a valid or non-empty geometry".into()))?;
         let mut layer = Layer::new(name);
         layer.geom_type = Some(geometry.geom_type());
-        layer.push(wbvector::Feature::with_geometry(0, geometry, 0));
+        layer.push(crate::vector::Feature::with_geometry(0, geometry, 0));
         return Ok(layer);
     }
     parse_geojson_layer(text.as_bytes(), name)
@@ -1216,7 +1216,7 @@ mod tests {
         // Boxes out of order: across the antimeridian for longitudes, else swapped; warned.
         let _ = crate::warnings::take();
         let across = parse_geometries("[170, 0, -170, 2]", "zones").unwrap();
-        assert!(matches!(&across.features[0].geometry, Some(wbvector::Geometry::MultiPolygon(p)) if p.len() == 2));
+        assert!(matches!(&across.features[0].geometry, Some(crate::vector::Geometry::MultiPolygon(p)) if p.len() == 2));
         assert_eq!(parse_geometries("[0, 2, 2, 0]", "zones").unwrap().features[0].geometry, one.features[0].geometry);
         let projected = parse_geometries("[500002, 0, 500000, 2]", "zones").unwrap();
         assert_eq!(projected.features[0].geometry, parse_geometries("[500000, 0, 500002, 2]", "zones").unwrap().features[0].geometry);
@@ -1687,7 +1687,7 @@ mod tests {
         };
         let ds = open_vector_bytes(kml.as_bytes().to_vec(), "a.kml", &Default::default()).unwrap();
         assert_eq!(ds.style_table, [("base".to_string(), style.to_string())]);
-        assert_eq!(field(&ds), wbvector::FieldValue::Text("@base".into()));
+        assert_eq!(field(&ds), crate::vector::FieldValue::Text("@base".into()));
         let options = VectorWriteOptions { style_table: ds.style_table.clone(), ..Default::default() };
         for name in ["o.kml", "o.kmz"] {
             let back = open_vector_bytes(write_vector_bytes(&ds.layers, name, &options).unwrap(), name, &Default::default()).unwrap();
@@ -1698,7 +1698,7 @@ mod tests {
         assert!(matches!(write_vector_bytes(&ds.layers, "o.geojson", &options), Err(Error::InvalidArgument(_))));
         let mut resolved = ds.clone();
         resolved.resolve_styles();
-        assert_eq!(field(&resolved), wbvector::FieldValue::Text(style.into()));
+        assert_eq!(field(&resolved), crate::vector::FieldValue::Text(style.into()));
     }
 
     #[test]
@@ -1813,8 +1813,8 @@ mod tests {
 
     #[test]
     fn geopackage_mixed_measures_are_optional_and_nulls_do_not_change_layout() {
+        use crate::vector::Coord;
         use crate::{Feature, Geometry};
-        use wbvector::Coord;
         for (second, expected) in [(Some(Geometry::point(4., 5.)), 2), (None, 1)] {
             let mut layer = Layer::new("mixed").with_epsg(4326);
             layer.features = vec![
@@ -1845,7 +1845,7 @@ mod tests {
         let mut layer = Layer::new("mixed").with_epsg(4326);
         layer.geom_type = Some(GeometryType::Point);
         layer.features = vec![
-            Feature { fid: 1, attributes: vec![], geometry: Some(Geometry::Point(wbvector::Coord::xyz(1., 2., 3.))) },
+            Feature { fid: 1, attributes: vec![], geometry: Some(Geometry::Point(crate::vector::Coord::xyz(1., 2., 3.))) },
             Feature { fid: 2, attributes: vec![], geometry: Some(Geometry::point(4., 5.)) },
         ];
         for preserve in [false, true] {
@@ -1875,7 +1875,7 @@ mod tests {
         collection.features.push(Feature {
             fid: 1,
             attributes: vec![],
-            geometry: Some(Geometry::MultiPoint(vec![wbvector::Coord::xy(1., 2.)])),
+            geometry: Some(Geometry::MultiPoint(vec![crate::vector::Coord::xy(1., 2.)])),
         });
         let bytes = write_vector_bytes(&[collection], "valid.gpkg", &options).unwrap();
         let report = crate::gpkg_validate::validate_gpkg_bytes(&bytes, &Default::default()).unwrap();
@@ -1884,8 +1884,8 @@ mod tests {
 
     #[test]
     fn geopackage_typed_empty_polygons_have_valid_wkb_in_mixed_z_layers() {
+        use crate::vector::{Coord, Ring};
         use crate::{Feature, Geometry};
-        use wbvector::{Coord, Ring};
         let empty = || Geometry::polygon(vec![], vec![]);
         for geometry in [empty(), Geometry::MultiPolygon(vec![(Ring(vec![]), vec![])]), Geometry::GeometryCollection(vec![empty()])] {
             let mut layer = Layer::new("polygons").with_epsg(4326);
@@ -2188,7 +2188,7 @@ mod tests {
                 assert_eq!(l.crs_epsg(), Some(4326), "{name}");
                 assert_eq!(l.features[0].geometry, v.layers[0].features[0].geometry, "{name}");
                 let i = l.schema.fields().iter().position(|f| f.name == "name").unwrap();
-                assert_eq!(l.features[0].attributes[i], wbvector::FieldValue::Text("Zürich".into()), "{name}");
+                assert_eq!(l.features[0].attributes[i], crate::vector::FieldValue::Text("Zürich".into()), "{name}");
             }
         }
     }

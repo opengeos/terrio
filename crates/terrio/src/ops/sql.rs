@@ -20,9 +20,9 @@
 //! ```
 
 use crate::ops::vector_filter::GeometryConversion;
+use crate::vector::{Feature, FieldValue, Layer, Schema};
 use crate::{Error, Result};
 use std::cmp::Ordering;
-use wbvector::{Feature, FieldValue, Layer, Schema};
 
 mod grouped;
 mod select;
@@ -330,7 +330,7 @@ enum Value {
     Float(f64),
     Text(String),
     Blob(Vec<u8>),
-    Geometry(Box<wbvector::Geometry>),
+    Geometry(Box<crate::vector::Geometry>),
 }
 
 impl Value {
@@ -1351,7 +1351,7 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{FieldDef, FieldType};
+    use crate::vector::{FieldDef, FieldType};
 
     fn schema() -> Schema {
         let mut s = Schema::new();

@@ -32,6 +32,10 @@ struct Counter {
     /// The requests being answered, and the most at once.
     in_flight: Arc<AtomicU64>,
     most_in_flight: Arc<AtomicU64>,
+    /// Milliseconds each request waits before its answer (a distant server).
+    delay_ms: Arc<AtomicU64>,
+    /// Each request's path, start and end, in order of arrival.
+    spans: Arc<std::sync::Mutex<Vec<(String, std::time::Instant, std::time::Instant)>>>,
     /// While not 0, a range request of this many bytes from the start of an object is answered
     /// 401.
     fail_start_len: Arc<AtomicU64>,
@@ -48,6 +52,25 @@ impl Counter {
     /// The paths requested since the last call.
     fn take_paths(&self) -> Vec<String> {
         std::mem::take(&mut *self.paths.lock().unwrap())
+    }
+
+    /// The rounds of requests made since the last call: groups of requests in flight together,
+    /// each starting after the previous group was answered. Needs `delay_ms` for requests to
+    /// overlap.
+    fn take_rounds(&self) -> Vec<Vec<String>> {
+        let mut spans = std::mem::take(&mut *self.spans.lock().unwrap());
+        spans.sort_by_key(|s| s.1);
+        let mut rounds: Vec<(std::time::Instant, Vec<String>)> = Vec::new();
+        for (path, start, end) in spans {
+            match rounds.last_mut() {
+                Some((until, paths)) if start < *until => {
+                    paths.push(path);
+                    *until = (*until).max(end);
+                }
+                _ => rounds.push((end, vec![path])),
+            }
+        }
+        rounds.into_iter().map(|(_, paths)| paths).collect()
     }
 }
 
@@ -80,6 +103,7 @@ fn serve(root: PathBuf) -> (String, Counter) {
                         range = Some((a.parse().ok(), b.parse().ok()));
                     }
                 }
+                let started = std::time::Instant::now();
                 c.requests.fetch_add(1, Ordering::SeqCst);
                 let now = c.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 c.most_in_flight.fetch_max(now, Ordering::SeqCst);
@@ -88,6 +112,8 @@ fn serve(root: PathBuf) -> (String, Counter) {
                 while c.most_in_flight.load(Ordering::SeqCst) < hold && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+                std::thread::sleep(std::time::Duration::from_millis(c.delay_ms.load(Ordering::SeqCst)));
+                let path = first.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap().trim_start_matches('/').to_string();
                 // Answered (or dropped) when this guard goes.
                 struct Done(Arc<AtomicU64>);
                 impl Drop for Done {
@@ -96,7 +122,8 @@ fn serve(root: PathBuf) -> (String, Counter) {
                     }
                 }
                 let _done = Done(c.in_flight.clone());
-                let path = first.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap().trim_start_matches('/').to_string();
+                // Ended when it is answered: a request made after the answer starts later.
+                c.spans.lock().unwrap().push((path.clone(), started, std::time::Instant::now()));
                 c.paths.lock().unwrap().push(path.clone());
                 let start_len = c.fail_start_len.load(Ordering::SeqCst);
                 let start_failed = start_len != 0 && matches!(range, Some((Some(0), Some(e))) if e + 1 == start_len);
@@ -1173,6 +1200,11 @@ fn caller_fetched_node_names_keep_url_delimiters() {
 /// its `.zmetadata`, looked for again in case the store was being written.
 #[test]
 fn reopened_stores_request_no_metadata_again() {
+    // Alone in its process: another test's cache invalidation while a document is in flight
+    // keeps that document out of the cache, and it would be requested again.
+    if !on_two_threads("reopened_stores_request_no_metadata_again") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let ds = raster(700, 500, 3);
     write_zarr(dir.path(), "v2.zarr", &ds, &[]);
@@ -1192,13 +1224,13 @@ fn reopened_stores_request_no_metadata_again() {
         assert!(first_paths.iter().any(|p| p.ends_with("zarr.json") || p.ends_with(".zarray")), "{name}: {first_paths:?}");
         let (again, paths) = read(name);
         assert_eq!(again, first, "{name}");
-        // The coordinate arrays and the chunk are data, requested again; the metadata is not.
+        // The chunk is data, requested again; the metadata and the coordinate arrays are not.
         let metadata: Vec<_> = paths.iter().filter(|p| p.ends_with("zarr.json") || p.contains("/.z")).collect();
         let plain = name.starts_with("plain");
         let expected: &[&str] = if plain { &["plain.zarr/.zmetadata"] } else { &[] };
         assert_eq!(metadata, expected, "{name}: metadata requested again: {paths:?}");
-        // Two coordinate arrays and one chunk.
-        assert_eq!(paths.len(), 3 + usize::from(plain), "{name}: {paths:?}");
+        // One chunk.
+        assert_eq!(paths.len(), 1 + usize::from(plain), "{name}: {paths:?}");
         // Dropped by `clear_cache`, as GDAL's `VSICurlClearCache` drops its file properties.
         terrio::http::clear_cache();
         let (_, mut after_clear) = read(name);
@@ -1208,6 +1240,135 @@ fn reopened_stores_request_no_metadata_again() {
         assert_eq!(after_clear, first_paths, "{name}");
         terrio::http::clear_cache();
     }
+}
+
+/// The X and Y coordinate arrays of a store, which give its geotransform, are fetched together
+/// (one round of requests, after the metadata's) and kept in the process-wide cache: opening the
+/// store again requests nothing, until `terrio::http::clear_cache`. The raster is the same as the
+/// local store's.
+#[test]
+fn coordinate_arrays_are_fetched_together_and_kept_for_reopens() {
+    // Alone in its process, on two threads: other tests' cache invalidations would drop what a
+    // slow request is about to store, and the fetches must overlap without a thread each.
+    if !on_two_threads("coordinate_arrays_are_fetched_together_and_kept_for_reopens") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ds = raster(700, 500, 1);
+    write_zarr(dir.path(), "v2.zarr", &ds, &[]);
+    write_zarr(dir.path(), "v3.zarr", &ds, &[("FORMAT", "ZARR_V3")]);
+    let (url, counter) = serve(dir.path().to_path_buf());
+    counter.delay_ms.store(250, Ordering::SeqCst);
+    let is_coordinate = |p: &String| (p.contains("/X/") || p.contains("/Y/")) && (p.ends_with("/0") || p.ends_with("/c/0"));
+    for name in ["v2.zarr", "v3.zarr"] {
+        let local = terrio::open_raster_lazy(dir.path().join(name).to_str().unwrap()).unwrap();
+        terrio::http::clear_cache();
+        counter.take_rounds();
+        let cold = terrio::open_raster_lazy(&format!("{url}/{name}")).unwrap();
+        let rounds = counter.take_rounds();
+        let coordinates: Vec<usize> = rounds.iter().enumerate().filter(|(_, r)| r.iter().any(is_coordinate)).map(|(i, _)| i).collect();
+        assert_eq!(coordinates.len(), 1, "{name}: the coordinate arrays' requests span rounds: {rounds:?}");
+        let both = rounds[coordinates[0]].iter().filter(|p| is_coordinate(p)).count();
+        assert_eq!(both, 2, "{name}: {rounds:?}");
+        // They come after the metadata's rounds, and nothing after them.
+        assert_eq!(coordinates[0], rounds.len() - 1, "{name}: {rounds:?}");
+
+        let cold_paths = counter.take_paths();
+        let warm = terrio::open_raster_lazy(&format!("{url}/{name}")).unwrap();
+        assert_eq!(counter.take_paths(), Vec::<String>::new(), "{name}: a reopen requested objects (the first open: {cold_paths:?})");
+        for opened in [&cold, &warm] {
+            assert_eq!((opened.width(), opened.height()), (local.width(), local.height()), "{name}");
+            assert_eq!(opened.geo_transform(), local.geo_transform(), "{name}");
+            assert_eq!(opened.crs(), local.crs(), "{name}");
+        }
+        terrio::http::clear_cache();
+        counter.take_paths();
+        terrio::open_raster_lazy(&format!("{url}/{name}")).unwrap();
+        assert!(counter.take_paths().iter().any(is_coordinate), "{name}: clear_cache kept the coordinate arrays");
+        terrio::http::clear_cache();
+    }
+}
+
+/// A coordinate chunk that is missing, or arrives as something else than a chunk (an error page
+/// sent with 200), at one open is requested again by the next: the process-wide cache keeps
+/// neither, so that the store is read with its geotransform once the server answers well.
+#[test]
+fn a_coordinate_chunk_that_was_missing_or_corrupt_is_requested_again() {
+    // Alone in its process (see `coordinate_arrays_are_fetched_together_and_kept_for_reopens`).
+    if !on_two_threads("a_coordinate_chunk_that_was_missing_or_corrupt_is_requested_again") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ds = raster(700, 500, 1);
+    for name in ["v2.zarr", "v3.zarr"] {
+        let store = write_zarr(dir.path(), name, &ds, if name == "v3.zarr" { &[("FORMAT", "ZARR_V3")] } else { &[] });
+        let local = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+        let chunk = store.join("X").join(if name == "v3.zarr" { "c/0" } else { "0" });
+        let good = std::fs::read(&chunk).unwrap();
+        let (url, _counter) = serve(dir.path().to_path_buf());
+        let remote = format!("{url}/{name}");
+        for (what, bad) in [("an error page", Some(b"<html>try later</html>".to_vec())), ("a missing chunk", None)] {
+            terrio::http::clear_cache();
+            match &bad {
+                Some(page) => std::fs::write(&chunk, page).unwrap(),
+                None => std::fs::remove_file(&chunk).unwrap(),
+            }
+            let broken = terrio::open_raster_lazy(&remote).unwrap();
+            assert_ne!(broken.geo_transform(), local.geo_transform(), "{name}: {what}");
+            std::fs::write(&chunk, &good).unwrap();
+            let fixed = terrio::open_raster_lazy(&remote).unwrap();
+            assert_eq!(fixed.geo_transform(), local.geo_transform(), "{name}: {what}: not requested again");
+        }
+        terrio::http::clear_cache();
+    }
+}
+
+/// A coordinate array stored as one shard with an outer codec (`sharding_indexed`, then `gzip`)
+/// is fetched as before, whole each time: only the chunks of unsharded coordinate arrays are kept
+/// in the process-wide cache, so a shard rewritten on the server is read as it is by the next open.
+#[test]
+fn a_sharded_coordinate_array_is_not_kept_for_reopens() {
+    // Alone in its process (see `coordinate_arrays_are_fetched_together_and_kept_for_reopens`).
+    if !on_two_threads("a_sharded_coordinate_array_is_not_kept_for_reopens") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_zarr(dir.path(), "v3.zarr", &raster(700, 500, 1), &[("FORMAT", "ZARR_V3")]);
+    let x = store.join("X");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(x.join("zarr.json")).unwrap()).unwrap();
+    meta["codecs"] = serde_json::json!([
+        {"name": "sharding_indexed", "configuration": {
+            "chunk_shape": [700],
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
+            "index_location": "end"}},
+        {"name": "gzip", "configuration": {"level": 1}}
+    ]);
+    std::fs::write(x.join("zarr.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    // The coordinates 500005 + 10 i, shifted by `shift`.
+    let write_shard = |shift: f64| {
+        let values: Vec<u8> = (0..700).flat_map(|i| (500005.0 + shift + 10.0 * i as f64).to_le_bytes()).collect();
+        let mut index = Vec::new();
+        index.extend(0u64.to_le_bytes());
+        index.extend((values.len() as u64).to_le_bytes());
+        let crc = crc32c(&index);
+        let shard = [values, index, crc.to_vec()].concat();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&shard).unwrap();
+        std::fs::write(x.join("c/0"), gz.finish().unwrap()).unwrap();
+    };
+    write_shard(0.0);
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let local = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+    assert_eq!(local.geo_transform()[0], 500000.0);
+    terrio::http::clear_cache();
+    let remote = format!("{url}/v3.zarr");
+    assert_eq!(terrio::open_raster_lazy(&remote).unwrap().geo_transform(), local.geo_transform());
+    counter.take_paths();
+    write_shard(1000.0);
+    let rewritten = terrio::open_raster_lazy(&remote).unwrap();
+    assert_eq!(rewritten.geo_transform()[0], 501000.0, "the old shard was kept: {:?}", counter.take_paths());
+    terrio::http::clear_cache();
 }
 
 /// A store opened before it exists (a reader polling for a producer's store) is found once it is

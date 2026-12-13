@@ -18,11 +18,11 @@ use crate::crs::SpatialRef;
 use crate::formats::{RasterDriver, VectorDriver, extension};
 use crate::ops::vector_schema::OgrType;
 use crate::raster::Raster;
+use crate::vector::Layer;
 use crate::vfs;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
-use wbvector::Layer;
 
 /// A raster dataset read into memory.
 #[derive(Debug, Clone)]
@@ -521,7 +521,7 @@ pub struct VectorDataset {
     /// `RealList`, `StringList` or `IntegerList` of the `Boolean` subtype, and GML properties
     /// that GDAL's GML reader types so (declared with `maxOccurs` other than 1 in the `.xsd`, or
     /// repeated in a feature without one). Their values are JSON arrays of that type
-    /// ([`wbvector::FieldType::Json`] text, null for a null list): 32-bit or 64-bit integers,
+    /// ([`crate::vector::FieldType::Json`] text, null for a null list): 32-bit or 64-bit integers,
     /// booleans, reals or strings, converted as GDAL converts them (a GeoJSON scalar to a list of
     /// one, a null element to 0; GML text as C's `atoi`, `atoll` and `CPLAtof` read it). Other
     /// fields of JSON text, and the lists of other formats, are not listed. Read a field's type
@@ -1021,7 +1021,7 @@ pub(crate) fn typed_field(lists: Option<&BTreeMap<String, OgrType>>, layer: &Lay
         .schema
         .fields()
         .get(i)
-        .filter(|f| f.field_type == wbvector::FieldType::Json)
+        .filter(|f| f.field_type == crate::vector::FieldType::Json)
         .and_then(|f| lists?.get(&f.name).copied())
         .unwrap_or_else(|| crate::ops::vector_schema::ogr_type(layer, i))
 }
@@ -1377,11 +1377,12 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
         return Ok(finish_vector(vec![reader.read_all()?], shown, VectorDriver::Shapefile));
     }
-    // Any other read of a remote FlatGeobuf needs every feature, not its spatial index, which the
-    // download leaves out (see `stream::flatgeobuf_copy`). The download's parse of the header is
-    // not the open's: the read of the copy declares the layer's Z and M.
+    // Any other read of a remote FlatGeobuf (without a bbox, or an unindexed file whose bbox read
+    // above returned `None`) needs every feature, not its spatial index, which the download leaves
+    // out (see `stream::flatgeobuf_copy`). The download's parse of the header is not the open's:
+    // the read of the copy declares the layer's Z and M.
     #[cfg(all(remote, feature = "flatgeobuf"))]
-    let local = if crate::stream::remote_flatgeobuf(path, options) {
+    let local = if !crate::stream::feature_service(path) && crate::drivers::vector::flatgeobuf::is_remote(path) {
         crate::drivers::vector::flatgeobuf::with_declared_dims(|| crate::stream::flatgeobuf_copy(path)).0?
     } else {
         vfs::resolve(path)?
@@ -1819,22 +1820,28 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
             crate::formats::check_driver_allowed(VectorDriver::KMZ.name(), path, crate::formats::Kind::Vector)?;
             read_vector_local(path, VectorDriver::KMZ, options).map(Dataset::Vector)
         }
-        Err(raster_err) => match wbvector::VectorFormat::detect(path) {
-            Ok(format) => {
+        Err(raster_err) => match detect_fallback_vector_driver(path) {
+            Some((driver, resolved_path)) => {
                 // Found by its content (an XML element anywhere in its first 4 KiB, a SQLite
                 // database as a GeoPackage...): read only if the driver of that format is allowed.
-                let driver = VectorDriver::ALL.iter().find(|d| d.to_wb().as_ref() == Some(&format)).copied();
-                if let Err(refused) =
-                    crate::formats::check_driver_allowed(driver.map_or("unknown", |d| d.name()), path, crate::formats::Kind::Vector)
-                {
+                if let Err(refused) = crate::formats::check_driver_allowed(driver.name(), path, crate::formats::Kind::Vector) {
                     return Err(reader_error.unwrap_or(refused));
                 }
-                match wbvector::read(path) {
-                    Ok(layer) => wbvector_dataset(layer, path, options, driver.unwrap_or(VectorDriver::GeoJSON)),
-                    Err(e) => Err(reader_error.unwrap_or_else(|| e.into())),
+                let result = if driver == VectorDriver::GML && reader_error.is_some() {
+                    crate::drivers::vector::gml::read_permissive_fallback(&resolved_path).and_then(|layers| {
+                        let mut layers = select_layers(layers, &resolved_path, options)?;
+                        layers.iter_mut().for_each(|l| options.keep_range(l));
+                        Ok(VectorDataset::new(layers, VectorDriver::GML))
+                    })
+                } else {
+                    read_vector_local(&resolved_path, driver, options)
+                };
+                match result {
+                    Ok(ds) => Ok(Dataset::Vector(ds)),
+                    Err(e) => Err(reader_error.unwrap_or(e)),
                 }
             }
-            Err(_) => Err(reader_error.unwrap_or_else(|| unrecognized_local_format_error(path, &raster_err, false))),
+            None => Err(reader_error.unwrap_or_else(|| unrecognized_local_format_error(path, &raster_err, false))),
         },
     }
 }
@@ -1846,16 +1853,83 @@ fn unrecognized_local_format_error(path: &str, raster_err: &Error, with_fallback
     let message = raster_err.to_string();
     let already_named = message.contains(&format!("'{shown}': format not recognized"));
     Error::Unsupported(match (with_fallback_hint, already_named) {
-        (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it"),
-        (true, false) => format!("'{shown}': format not recognized ({message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it)"),
+        (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES enables content-based vector fallback detection"),
+        (true, false) => format!(
+            "'{shown}': format not recognized ({message}; TERRIO_WBVECTOR_FALLBACK=YES enables content-based vector fallback detection)"
+        ),
         (false, true) => message,
         (false, false) => format!("'{shown}': format not recognized ({message})"),
     })
 }
 
-/// The dataset of a layer read by the `wbvector` fallback: the range of features `options` asks
+/// Sniffs a local file with an unrecognized extension for the vector formats that
+/// `TERRIO_WBVECTOR_FALLBACK=YES` detects by content (FlatGeobuf, GeoPackage/SQLite, Shapefile,
+/// KML, GPX, GML, MapInfo MIF, GeoJSON, TopoJSON, or an extensionless shapefile base path).
+fn detect_fallback_vector_driver(path: &str) -> Option<(VectorDriver, String)> {
+    use std::io::Read;
+    let p = Path::new(path);
+    if p.extension().is_none() {
+        let shp = p.with_extension("shp");
+        if shp.exists() {
+            return Some((VectorDriver::Shapefile, shp.to_string_lossy().into_owned()));
+        }
+    }
+    if !p.is_file() {
+        return None;
+    }
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if buf.len() >= 8 && buf[..3] == *b"fgb" && buf[4..7] == *b"fgb" {
+        return Some((VectorDriver::FlatGeobuf, path.to_string()));
+    }
+    if buf.starts_with(b"SQLite format 3\0") {
+        return Some((VectorDriver::GPKG, path.to_string()));
+    }
+    if buf.len() >= 4 && buf[..4] == [0x00, 0x00, 0x27, 0x0A] {
+        return Some((VectorDriver::Shapefile, path.to_string()));
+    }
+    let txt = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    if txt.contains("<kml") {
+        return Some((VectorDriver::KML, path.to_string()));
+    }
+    if txt.contains("<gpx") {
+        return Some((VectorDriver::GPX, path.to_string()));
+    }
+    if txt.contains("<gml") || txt.contains("opengis.net/gml") {
+        return Some((VectorDriver::GML, path.to_string()));
+    }
+    let trimmed = txt.trim_start();
+    if trimmed.starts_with("version") && (trimmed.contains("columns") || trimmed.contains("\ndata")) {
+        return Some((VectorDriver::MapInfo, path.to_string()));
+    }
+    if trimmed.starts_with('{') && trimmed.contains("\"type\"") {
+        if trimmed.contains("\"topology\"") {
+            return Some((VectorDriver::TopoJSON, path.to_string()));
+        }
+        const GEOJSON_TYPES: &[&str] = &[
+            "\"featurecollection\"",
+            "\"feature\"",
+            "\"point\"",
+            "\"linestring\"",
+            "\"polygon\"",
+            "\"multipoint\"",
+            "\"multilinestring\"",
+            "\"multipolygon\"",
+            "\"geometrycollection\"",
+        ];
+        if GEOJSON_TYPES.iter().any(|t| trimmed.contains(t)) {
+            return Some((VectorDriver::GeoJSON, path.to_string()));
+        }
+    }
+    None
+}
+
+/// The dataset of a layer read by the optional fallback: the range of features `options` asks
 /// for (`skip_features`, `max_features`), as a driver's read keeps it, and the driver of the format
 /// the fallback found.
+#[cfg(test)]
 fn wbvector_dataset(mut layer: Layer, path: &str, options: &VectorOpenOptions, driver: VectorDriver) -> Result<Dataset> {
     // The optional reader does not assign GeoJSON's default. Keep its established behavior
     // here, without overwriting an explicit null CRS returned by the native JSON readers.
@@ -2033,9 +2107,7 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
     let mut layers = if let Some(layers) = native {
         select_layers(layers, path, options)?
     } else {
-        let format = driver.to_wb().ok_or_else(|| Error::Unsupported(format!("the {} driver cannot read", driver.name())))?;
-        let layer = format.read(path)?;
-        select_layers(vec![layer], path, options)?
+        return Err(Error::Unsupported(format!("the {} driver cannot read", driver.name())));
     };
     // Shapefile reads apply their range directly; other drivers keep the range here.
     if driver != VectorDriver::Shapefile {
@@ -2857,8 +2929,7 @@ pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) 
         }
         (d, [layer]) => {
             if !crate::drivers::vector::write(layer, path, d, options)? {
-                let format = d.to_wb().ok_or_else(|| Error::Unsupported(format!("the {} driver cannot write", d.name())))?;
-                wbvector::write(layer, path, format)?;
+                return Err(Error::Unsupported(format!("the {} driver cannot write", d.name())));
             }
             Ok(())
         }
@@ -3399,7 +3470,7 @@ mod tests {
         )
         .unwrap();
         let dataset = super::RasterDataset::new(raster.clone(), false);
-        let layer = wbvector::geojson::parse_str(r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let layer = crate::Layer::new("layer");
         let layers = std::slice::from_ref(&layer);
         let dir = tempfile::tempdir().unwrap();
         let local = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
@@ -3551,7 +3622,7 @@ mod tests {
     #[test]
     fn optional_geojson_reader_retains_its_default_crs() {
         use super::{Dataset, VectorDriver, wbvector_dataset};
-        let layer = wbvector::geojson::parse_str(r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let layer = crate::Layer::new("layer");
         assert!(layer.crs_epsg().is_none());
         let Dataset::Vector(dataset) = wbvector_dataset(layer, "points.geojson", &Default::default(), VectorDriver::GeoJSON).unwrap()
         else {
@@ -4099,6 +4170,53 @@ mod tests {
             }
         }
     }
+
+    /// Catches the format readers that word their own error about the file they open (JPEG 2000,
+    /// netCDF, HDF5, Arc/Info grid, SRTM tile, Zarr store), and the errors of a subdataset name
+    /// wrapping a location, repeating the credentials of a name written as a location that terrio
+    /// reads as a local path; and a local file name, `?` included, named other than as given.
+    #[cfg(all(unix, not(feature = "gdal"), feature = "jp2", feature = "netcdf-hdf5", feature = "zarr"))]
+    #[test]
+    fn reader_errors_name_unread_locations_without_their_credentials() {
+        let locations = [
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.jp2", "ftp://127.0.0.1/dem.jp2"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.nc", "ftp://127.0.0.1/dem.nc"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.h5", "ftp://127.0.0.1/dem.h5"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.adf", "ftp://127.0.0.1/dem.adf"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.hgt", "ftp://127.0.0.1/dem.hgt"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.zarr", "ftp://127.0.0.1/dem.zarr"),
+            ("ftp://127.0.0.1/dem.jp2#sig=FAKE-TOKEN", "ftp://127.0.0.1/dem.jp2#<redacted>"),
+            ("NETCDF:\"gcs://bucket/dem.nc?X-Goog-Signature=FAKE-TOKEN\":elevation", "gcs://bucket/dem.nc?<redacted>"),
+            ("NETCDF:\"gcs://bucket/dem.nc#sig=FAKE-TOKEN\":elevation", "gcs://bucket/dem.nc#<redacted>"),
+            ("HDF5:\"ftp://user:FAKE-TOKEN@127.0.0.1/dem.h5\"://elevation", "ftp://127.0.0.1/dem.h5"),
+            ("ZARR:\"gcs://bucket/dem.zarr?X-Goog-Signature=FAKE-TOKEN\"", "gcs://bucket/dem.zarr?<redacted>"),
+            (
+                "ZARR:\"/vsizip/https://user:FAKE-TOKEN@127.0.0.1/a.zip?sig=FAKE-TOKEN/dem.zarr\"",
+                "/vsizip/https://127.0.0.1/a.zip?<redacted>",
+            ),
+            ("GTIFF_DIR:1:/vsis3_streaming/bucket/dem.tif?X-Amz-Signature=FAKE-TOKEN", "/vsis3_streaming/bucket/dem.tif?<redacted>"),
+        ];
+        let local_query = ["jp2", "nc", "h5", "adf", "hgt", "zarr"].map(|ext| format!("cut?token=literal.{ext}"));
+        let local_fragment = ["jp2", "nc", "h5", "adf", "hgt", "zarr"].map(|ext| format!("cut#sig=literal.{ext}"));
+        let local = local_query.iter().chain(local_fragment.iter()).map(|name| (name.as_str(), name.as_str()));
+        let wrapped = [
+            ("NETCDF:\"cut?token=literal.nc\":elevation", "cut?token=literal.nc"),
+            ("NETCDF:\"cut#sig=literal.nc\":elevation", "cut#sig=literal.nc"),
+        ];
+        for (name, shown) in locations.into_iter().chain(local).chain(wrapped) {
+            let errors = [
+                ("open", crate::open(name).err()),
+                ("open_raster", crate::open_raster(name).err()),
+                ("open_raster_lazy", crate::open_raster_lazy(name).err()),
+                ("open_vector", crate::open_vector(name, &crate::VectorOpenOptions::default()).err()),
+                ("info_path", crate::info::info_path(name, &crate::info::InfoOptions::default()).err()),
+            ];
+            for (entry, error) in errors {
+                let error = error.unwrap_or_else(|| panic!("{entry}('{name}') succeeded")).to_string();
+                assert!(error.contains(shown) && !error.contains("FAKE-TOKEN"), "{entry}('{name}'): {error}");
+            }
+        }
+    }
 }
 
 /// The allow-lists and the vector and tile formats terrio finds by their content or by a file
@@ -4236,8 +4354,8 @@ mod content_allow_list_tests {
         for (path, bytes) in [(&payload, &stored), (&xml, &stored), (&deflated_xml, &deflated), (&bare, &stored)] {
             std::fs::write(path, bytes).unwrap();
         }
-        let mut beside = Layer::new("places").with_geom_type(wbvector::GeometryType::Point).with_epsg(4326);
-        beside.add_feature(Some(wbvector::Geometry::point(5.0, 6.0)), &[]).unwrap();
+        let mut beside = Layer::new("places").with_geom_type(crate::vector::GeometryType::Point).with_epsg(4326);
+        beside.add_feature(Some(crate::vector::Geometry::point(5.0, 6.0)), &[]).unwrap();
         write_vector(&[beside], dir.path().join("places.shp").to_str().unwrap(), &VectorWriteOptions::default()).unwrap();
         let open_with = |path: &Path, options: &[(&str, &str)]| with(options, || open(path.to_str().unwrap())).map_err(|e| e.to_string());
         let geometries = |v: &VectorDataset| v.layers[0].features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>();
@@ -4247,7 +4365,7 @@ mod content_allow_list_tests {
         for path in [&payload, &xml, &deflated_xml] {
             let read = open_with(path, &fallback);
             let Ok(Dataset::Vector(v)) = read else { panic!("{path:?} not read as KMZ: {read:?}") };
-            let points = [Some(wbvector::Geometry::point(10.5, 47.25)), Some(wbvector::Geometry::point(11.5, 46.5))];
+            let points = [Some(crate::vector::Geometry::point(10.5, 47.25)), Some(crate::vector::Geometry::point(11.5, 46.5))];
             assert_eq!(geometries(&v), points, "{path:?}");
             assert_eq!((v.layers.len(), v.layers[0].name.as_str(), v.driver), (1, "main", VectorDriver::KMZ), "{path:?}");
         }
@@ -4260,7 +4378,7 @@ mod content_allow_list_tests {
         assert_eq!(listed("KMZ"), Ok(()));
         // The shapefile beside a path without an extension is read instead.
         let Ok(Dataset::Vector(v)) = open_with(&bare, &fallback) else { panic!("the shapefile not read") };
-        assert_eq!(geometries(&v), [Some(wbvector::Geometry::point(5.0, 6.0))]);
+        assert_eq!(geometries(&v), [Some(crate::vector::Geometry::point(5.0, 6.0))]);
     }
 
     /// With `TERRIO_WBVECTOR_FALLBACK=YES`, a KMZ archive named for no driver is read by the KMZ
@@ -4271,11 +4389,14 @@ mod content_allow_list_tests {
     #[test]
     fn the_wbvector_fallback_reads_the_layer_documents_a_kmz_links_to() {
         let layer = |name: &str, points: &[(f64, f64)]| {
-            let mut layer = Layer::new(name).with_geom_type(wbvector::GeometryType::Point).with_epsg(4326);
-            layer.add_field(wbvector::FieldDef::new("name", wbvector::FieldType::Text));
+            let mut layer = Layer::new(name).with_geom_type(crate::vector::GeometryType::Point).with_epsg(4326);
+            layer.add_field(crate::vector::FieldDef::new("name", crate::vector::FieldType::Text));
             for (i, &(x, y)) in points.iter().enumerate() {
                 layer
-                    .add_feature(Some(wbvector::Geometry::point(x, y)), &[("name", wbvector::FieldValue::Text(format!("{name}{i}")))])
+                    .add_feature(
+                        Some(crate::vector::Geometry::point(x, y)),
+                        &[("name", crate::vector::FieldValue::Text(format!("{name}{i}")))],
+                    )
                     .unwrap();
             }
             layer
@@ -4577,5 +4698,20 @@ mod raster_profile_tests {
         assert_eq!(retyped.band_metadata.len(), 2);
         assert_eq!(retyped.band_metadata[0].description.as_deref(), Some("band_one"));
         assert_eq!(retyped.band_metadata[1].description.as_deref(), Some("band_one"));
+    }
+
+    #[test]
+    fn fallback_sniffer_ignores_plain_json_and_detects_untyped_geojson() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("config.json");
+        std::fs::write(&plain, r#"{"hello":"world","count":42}"#).unwrap();
+        assert_eq!(detect_fallback_vector_driver(plain.to_str().unwrap()), None);
+
+        let untyped = dir.path().join("payload.dat");
+        std::fs::write(&untyped, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        assert_eq!(
+            detect_fallback_vector_driver(untyped.to_str().unwrap()),
+            Some((VectorDriver::GeoJSON, untyped.to_string_lossy().into_owned()))
+        );
     }
 }

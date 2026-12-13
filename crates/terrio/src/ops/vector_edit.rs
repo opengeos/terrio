@@ -24,8 +24,8 @@
 
 use crate::crs::SpatialRef;
 use crate::formats::VectorDriver;
+use crate::vector::{FieldType, GeometryType, Layer};
 use crate::{Error, Result};
-use wbvector::{FieldType, GeometryType, Layer};
 
 // ------------------------------------------------------------------------------------------------
 // Layer names
@@ -510,7 +510,7 @@ pub fn edit_layers(layers: &mut [Layer], o: &EditOptions) -> Result<()> {
             }
             // A field named fid would give the feature ids of GeoPackage outputs.
             if let Some(i) = l.schema.fields().iter().position(|f| f.name.eq_ignore_ascii_case("fid")) {
-                let mut schema = wbvector::Schema::new();
+                let mut schema = crate::vector::Schema::new();
                 for (k, f) in l.schema.fields().iter().enumerate() {
                     if k != i {
                         schema.add_field(f.clone());
@@ -716,8 +716,8 @@ pub(crate) fn key_field_type(field_type: FieldType) -> FieldType {
 }
 
 /// The key of a field value (`None` for null values and other types).
-pub(crate) fn key_of_field(v: &wbvector::FieldValue) -> Option<KeyValue> {
-    use wbvector::FieldValue as V;
+pub(crate) fn key_of_field(v: &crate::vector::FieldValue) -> Option<KeyValue> {
+    use crate::vector::FieldValue as V;
     Some(match v {
         V::Integer(i) => KeyValue::Int(*i),
         V::Boolean(b) => KeyValue::Int(i64::from(*b)),
@@ -798,14 +798,14 @@ pub fn update_layer(dst: &mut Layer, src: &Layer, o: &UpdateOptions) -> Result<U
                 _ => None,
             }
         };
-        let values = |base: &[wbvector::FieldValue]| -> Vec<wbvector::FieldValue> {
+        let values = |base: &[crate::vector::FieldValue]| -> Vec<crate::vector::FieldValue> {
             let mut v = base.to_vec();
-            v.resize(df.len(), wbvector::FieldValue::Null);
+            v.resize(df.len(), crate::vector::FieldValue::Null);
             for (i, m) in map.iter().enumerate() {
                 if let Some(si) = m {
                     v[i] = match f.attributes.get(*si) {
                         Some(x) => crate::ops::vector_schema::convert_value(x, &sf[*si], src_types[*si], dst_types[i]),
-                        None => wbvector::FieldValue::Null,
+                        None => crate::vector::FieldValue::Null,
                     };
                 }
             }
@@ -824,7 +824,7 @@ pub fn update_layer(dst: &mut Layer, src: &Layer, o: &UpdateOptions) -> Result<U
             }
             None if o.mode != UpdateMode::UpdateOnly => {
                 let attrs = values(&[]);
-                appended.push(wbvector::Feature { fid: next, geometry: f.geometry.clone(), attributes: attrs });
+                appended.push(crate::vector::Feature { fid: next, geometry: f.geometry.clone(), attributes: attrs });
                 next += 1;
                 counts.appended += 1;
             }
@@ -985,7 +985,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn successful_shapefile_replacement_removes_stale_indexes() {
-        use wbvector::{Coord, Feature, Geometry};
+        use crate::vector::{Coord, Feature, Geometry};
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("points.shp");
         let mut layer = Layer::new("points").with_geom_type(GeometryType::Point);
@@ -1038,7 +1038,7 @@ mod tests {
 
     #[test]
     fn updates_layers_in_memory() {
-        use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry};
+        use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry};
         let mut dst = Layer::new("d");
         dst.add_field(FieldDef::new("id", FieldType::Text));
         dst.add_field(FieldDef::new("keep", FieldType::Integer));
@@ -1076,7 +1076,7 @@ mod tests {
 
     #[test]
     fn matches_json_and_text_update_keys_by_their_stored_strings() {
-        use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry};
+        use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry};
 
         let options = UpdateOptions { key: vec!["key".into()], mode: UpdateMode::UpdateOnly, ..Default::default() };
         for (source_type, destination_type) in

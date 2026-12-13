@@ -402,19 +402,42 @@ fn vec_bytes<T>(items: &Vec<T>) -> usize {
 }
 
 fn geometry_bytes(geometry: &Geometry) -> usize {
-    use crate::vector::Ring;
+    use crate::vector::{Curve, CurveSegment, Ring, Surface};
     fn polygon(exterior: &Ring, interiors: &Vec<Ring>) -> usize {
         interiors.iter().fold(vec_bytes(&exterior.0).saturating_add(vec_bytes(interiors)), |n, r| n.saturating_add(vec_bytes(&r.0)))
     }
+    fn seg(s: &CurveSegment) -> usize {
+        match s {
+            CurveSegment::LineString(cs) | CurveSegment::CircularString(cs) => vec_bytes(cs),
+        }
+    }
+    fn curve(c: &Curve) -> usize {
+        match c {
+            Curve::LineString(cs) | Curve::CircularString(cs) => vec_bytes(cs),
+            Curve::CompoundCurve(segs) => segs.iter().fold(vec_bytes(segs), |n, s| n.saturating_add(seg(s))),
+        }
+    }
+    fn curve_polygon(exterior: &Curve, interiors: &Vec<Curve>) -> usize {
+        interiors.iter().fold(curve(exterior).saturating_add(vec_bytes(interiors)), |n, r| n.saturating_add(curve(r)))
+    }
     match geometry {
         Geometry::Point(_) => 0,
-        Geometry::MultiPoint(coords) | Geometry::LineString(coords) => vec_bytes(coords),
+        Geometry::MultiPoint(coords) | Geometry::LineString(coords) | Geometry::CircularString(coords) => vec_bytes(coords),
         Geometry::Polygon { exterior, interiors } => polygon(exterior, interiors),
         Geometry::MultiLineString(lines) => lines.iter().fold(vec_bytes(lines), |n, line| n.saturating_add(vec_bytes(line))),
         Geometry::MultiPolygon(polygons) => polygons.iter().fold(vec_bytes(polygons), |n, (e, i)| n.saturating_add(polygon(e, i))),
         Geometry::GeometryCollection(geometries) => {
             geometries.iter().fold(vec_bytes(geometries), |n, g| n.saturating_add(geometry_bytes(g)))
         }
+        Geometry::CompoundCurve(segs) => segs.iter().fold(vec_bytes(segs), |n, s| n.saturating_add(seg(s))),
+        Geometry::CurvePolygon { exterior, interiors } => curve_polygon(exterior, interiors),
+        Geometry::MultiCurve(curves) => curves.iter().fold(vec_bytes(curves), |n, c| n.saturating_add(curve(c))),
+        Geometry::MultiSurface(surfaces) => surfaces.iter().fold(vec_bytes(surfaces), |n, s| {
+            n.saturating_add(match s {
+                Surface::Polygon { exterior, interiors } => polygon(exterior, interiors),
+                Surface::CurvePolygon { exterior, interiors } => curve_polygon(exterior, interiors),
+            })
+        }),
     }
 }
 

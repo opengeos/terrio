@@ -35,7 +35,7 @@ use std::path::Path;
 const MAX_METADATA_LEN: usize = 32768;
 
 fn err(path: &Path, e: impl std::fmt::Display) -> Error {
-    Error::InvalidData(format!("{}: {e}", path.display()))
+    Error::InvalidData(format!("{}: {e}", crate::vfs::shown_path(path)))
 }
 
 /// Parses GDAL's subdataset syntax, `HDF5:"file.h5"://path/dataset` (or with the file unquoted):
@@ -428,7 +428,7 @@ fn eos_structure(f: &Hdf5File, path: &Path) -> Result<Option<Eos>> {
     // physical-memory limit is unavailable, before the reader expands a fill-only string.
     let within_limit = usize::try_from(*size).is_ok_and(|size| size <= EOS_STRUCT_MAX_BYTES);
     if !within_limit {
-        return Err(Error::ResourceLimit(format!("{}: HDF-EOS5 structure text exceeds 16 MiB", path.display())));
+        return Err(Error::ResourceLimit(format!("{}: HDF-EOS5 structure text exceeds 16 MiB", crate::vfs::shown_path(path))));
     }
     let Ok(raw) = d.read_raw_bytes() else { return Ok(None) };
     let text = raw.split(|b| *b == 0).next().unwrap_or_default();
@@ -645,13 +645,14 @@ fn read_dataset(
     e: &Entry,
     metadata: Option<Vec<(String, String)>>,
 ) -> Result<RasterDataset> {
-    let t = e.num_type.ok_or_else(|| Error::Unsupported(format!("{}: {}: unsupported HDF5 data type", path.display(), e.path)))?;
+    let shown = crate::vfs::shown_path(path);
+    let t = e.num_type.ok_or_else(|| Error::Unsupported(format!("{shown}: {}: unsupported HDF5 data type", e.path)))?;
     let ds = f.dataset(&e.path).map_err(|e| err(path, e))?;
     let element = t.element_size();
     // This must precede read_raw_bytes: a tiny fill-only file can declare terabytes.
     // Also bound the expanded output (Float16 and complex pixels can grow on decode).
     let output_element = t.data_type.size_bytes().checked_mul(if t.complex.is_some() { 2 } else { 1 });
-    let dataset_name = format!("{}: {}", path.display(), e.path);
+    let dataset_name = format!("{shown}: {}", e.path);
     let shape: Vec<usize> = e
         .shape
         .iter()

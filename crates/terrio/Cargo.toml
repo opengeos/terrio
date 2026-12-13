@@ -24,7 +24,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 terrio-crs = { workspace = true, features = ["wbprojection-fallback"] }
-wbvector.workspace = true
 wbprojection.workspace = true
 geo.workspace = true
 rstar.workspace = true
@@ -418,6 +417,10 @@ path = "tests/remote_vector_response.rs"
 [[test]]
 name = "remote_zarr"
 path = "tests/remote_zarr.rs"
+
+[[test]]
+name = "remote_zarr_inflight"
+path = "tests/remote_zarr_inflight.rs"
 
 [[test]]
 name = "shapefile_remote"

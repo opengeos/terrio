@@ -158,7 +158,8 @@ fn swap_xy(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyR
 ///     geometry_type: Force this type (`"MULTIPOLYGON"`, `"POINTZ"`, `"GEOMETRY"`...).
 ///     multi: Make single-part types multi-part.
 ///     single: Make multi-part types single-part.
-///     linear: Make curve types linear (a no-op: terrio's geometries are linear).
+///     linear: Convert curve geometries to linear ones.
+///     curve: Convert linear geometries to curve ones.
 ///     dim: Force the dimensions: `"XY"`, `"XYZ"`, `"XYM"` or `"XYZM"`.
 ///     layer_only: Only change the layer's declared type.
 ///     feature_only: Only change the features' geometries.
@@ -168,7 +169,7 @@ fn swap_xy(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyR
 /// Returns:
 ///     Layer: The converted features.
 #[pyfunction]
-#[pyo3(signature = (src, *, geometry_type=None, multi=false, single=false, linear=false, dim=None, layer_only=false, feature_only=false, skip=false, layer=None))]
+#[pyo3(signature = (src, *, geometry_type=None, multi=false, single=false, linear=false, curve=false, dim=None, layer_only=false, feature_only=false, skip=false, layer=None))]
 #[allow(clippy::too_many_arguments)]
 fn set_geom_type(
     py: Python<'_>,
@@ -177,6 +178,7 @@ fn set_geom_type(
     multi: bool,
     single: bool,
     linear: bool,
+    curve: bool,
     dim: Option<&str>,
     layer_only: bool,
     feature_only: bool,
@@ -188,7 +190,7 @@ fn set_geom_type(
         multi,
         single,
         linear,
-        curve: false,
+        curve,
         dim: dim.map(Dimension::parse).transpose().py()?,
         layer_only,
         feature_only,

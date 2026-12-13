@@ -55,11 +55,11 @@ use crate::drivers::vector::{csv, geojson, gml, interlis, shapefile};
 use crate::formats::VectorDriver;
 use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
 use crate::ops::vector_schema::OgrType;
+use crate::vector::{Feature, FieldValue, Layer};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use wbvector::{Feature, FieldValue, Layer};
 
 /// The default number of features in a chunk.
 pub const DEFAULT_CHUNK: usize = 65536;
@@ -85,7 +85,7 @@ fn source_bytes(chunk_bytes: usize) -> usize {
 fn feature_size(f: &Feature) -> usize {
     let coords = f.geometry.as_ref().map_or(0, crate::vector::coord_count);
     std::mem::size_of::<Feature>()
-        + coords * std::mem::size_of::<wbvector::Coord>()
+        + coords * std::mem::size_of::<crate::vector::Coord>()
         + f.attributes.len() * std::mem::size_of::<FieldValue>()
 }
 
@@ -256,7 +256,7 @@ pub(crate) fn is_or_under(path: &str, parent: &str) -> bool {
 
 /// The indices of the fields of `schema` that `columns` names, in the schema's order (see
 /// [`FeatureReader::select_fields`]).
-pub(crate) fn field_indices(schema: &wbvector::Schema, columns: &[String]) -> Result<Vec<usize>> {
+pub(crate) fn field_indices(schema: &crate::vector::Schema, columns: &[String]) -> Result<Vec<usize>> {
     let fields = schema.fields();
     if let Some(c) = columns.iter().find(|c| !fields.iter().any(|f| is_or_under(&f.name, c))) {
         let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
@@ -403,7 +403,7 @@ impl FeatureReader {
         }
         let fields = self.layer.schema.fields();
         let mut layer = self.layer.clone();
-        layer.schema = wbvector::Schema::new();
+        layer.schema = crate::vector::Schema::new();
         for &i in &keep {
             layer.schema.add_field(fields[i].clone());
         }
@@ -436,7 +436,7 @@ impl FeatureReader {
         if !self.buffer.is_empty() || self.done || !self.source.select_columns(keep)? {
             return Ok(false);
         }
-        let fields = std::mem::replace(&mut self.layer.schema, wbvector::Schema::new());
+        let fields = std::mem::replace(&mut self.layer.schema, crate::vector::Schema::new());
         for &i in keep {
             self.layer.schema.add_field(fields.fields()[i].clone());
         }
@@ -1211,7 +1211,7 @@ impl FeatureSource for ShpSource {
                 return None;
             }
             let geometry = shapes.get(i).and_then(|rec| shapefile::decode_shape(rec, organize));
-            let attributes = record.map_or_else(|| vec![wbvector::FieldValue::Null; fields], |(bytes, l)| l.record(bytes));
+            let attributes = record.map_or_else(|| vec![crate::vector::FieldValue::Null; fields], |(bytes, l)| l.record(bytes));
             Some(Feature { fid: first + i as u64, geometry, attributes })
         });
         // Advance over physical slots, even when this entire batch was deleted. An empty live
@@ -1545,17 +1545,14 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
 }
 
 /// Whether [`convert`] and [`open_layers`] read `src` from a local copy of a remote FlatGeobuf file
-/// (named so by its URL's file name, a query string aside, and not a feature service's request):
+/// (named so by its URL's file name, a query string aside, or named for no driver and showing
+/// FlatGeobuf's magic number, and not a feature service's request):
 /// not with a spatial filter, which the whole read answers from the file's index, fetching only its
 /// nodes on the way and the features found.
 pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
     {
-        let location = crate::vfs::Location::parse(src);
-        options.spatial_filter.is_none()
-            && !feature_service(src)
-            && location.remote().is_some()
-            && VectorDriver::for_extension(&location.file_name()) == Some(VectorDriver::FlatGeobuf)
+        options.spatial_filter.is_none() && !feature_service(src) && crate::drivers::vector::flatgeobuf::is_remote(src)
     }
     #[cfg(not(all(remote, feature = "flatgeobuf")))]
     {
@@ -1572,8 +1569,9 @@ pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool 
 #[cfg(all(remote, feature = "flatgeobuf"))]
 pub(crate) fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
+    crate::formats::check_driver_allowed("FlatGeobuf", src, crate::formats::Kind::Vector)?;
     let _scope = crate::stac::AssetReadPolicy::enter_nested(src)?;
-    crate::vfs::download_without(&crate::vfs::Location::parse(src), |r| {
+    crate::vfs::download_without(&crate::vfs::Location::parse(src), Some("fgb"), |r| {
         let (len, _, header) = read_fgb_header(r, r.len())?;
         Ok(len..len + header.index_size)
     })
@@ -1603,7 +1601,7 @@ fn remote_text_driver(path: &str) -> Option<VectorDriver> {
 /// Whether `path` is an OGC API - Features, WFS or ArcGIS feature service request, which its
 /// service driver reads whatever its URL's file name.
 #[cfg(remote)]
-fn feature_service(path: &str) -> bool {
+pub(crate) fn feature_service(path: &str) -> bool {
     use crate::drivers::vector::{featureservice, oapif, wfs};
     oapif::service_target(path).is_some()
         || wfs::service_target(path).is_some()
@@ -2145,6 +2143,7 @@ fn settled_columns(
     let mut cols = builder.layer_columns(schema, all_none, declared, g.any_z, None, small)?;
     cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
     cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
+    cols.extended_types = g.extended_geom_types;
     if preserve && declared.is_none() && g.any_z {
         cols.z_hint = 2;
     }
@@ -2163,7 +2162,7 @@ impl GpkgSink {
     /// `FeatureWriter::create`). Without a `profile`, the layer must be known to be spatial or
     /// not ([`needs_profile`]) and its declared geometry type not preserved.
     fn create(path: &str, schema: &Layer, profile: Option<&LayerProfile>, preserve: bool, fid: &str) -> Result<Option<Self>> {
-        use wbvector::FieldType;
+        use crate::vector::FieldType;
         // Without a profile, the rows are encoded before the table is known to be spatial.
         debug_assert!(profile.is_some() || !(preserve || needs_profile(VectorDriver::GPKG, schema)));
         if let Some(profile) = profile.filter(|_| preserve) {
@@ -2364,7 +2363,7 @@ impl GpkgLayersSink {
         fid: &str,
         aspatial: &[bool],
     ) -> Result<Option<Self>> {
-        use wbvector::FieldType;
+        use crate::vector::FieldType;
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
         builder.set_fid_column(fid);
         let mut layers = Vec::with_capacity(schemas.len());
@@ -2392,7 +2391,7 @@ impl GpkgLayersSink {
                 if aspatial.get(i).is_some_and(|a| *a) {
                     columns = Layer::new(&schema.name);
                     for (k, field) in schema.schema.fields().iter().enumerate() {
-                        columns.add_field(wbvector::FieldDef { name: format!("f{k}"), ..field.clone() });
+                        columns.add_field(crate::vector::FieldDef { name: format!("f{k}"), ..field.clone() });
                     }
                 }
                 scratch.layer_columns(&columns, false, None, false, None, |_| true)?
@@ -2470,7 +2469,7 @@ impl GpkgLayersSink {
                     let mut b = [0u8; 32];
                     rows.read_exact(&mut b)?;
                     let v = |k: usize| f64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap_or_default());
-                    Some(wbvector::BBox::new(v(0), v(1), v(2), v(3)))
+                    Some(crate::vector::BBox::new(v(0), v(1), v(2), v(3)))
                 } else {
                     None
                 };

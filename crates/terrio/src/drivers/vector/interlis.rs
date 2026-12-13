@@ -14,18 +14,21 @@
 //!   `[{"Model.Struct": {attribute: value}}]`. An element repeated, one structure each, as files in
 //!   use write them, joins into one array.
 //! - A geometry attribute holds a `COORD`, `POLYLINE` or `SURFACE`, directly or wrapped in structures
-//!   that hold nothing else. The first one a class shows supplies the layer's geometry (Point for
-//!   one `COORD`, MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection when
+//!   that hold nothing else. The first one a class shows supplies the layer's geometry (`Point` for
+//!   one `COORD`, `MultiPoint` for several, `LineString`/`MultiLineString`/`CircularString`/`CompoundCurve`/`MultiCurve`,
+//!   `Polygon`/`MultiPolygon`/`CurvePolygon`/`MultiSurface`, or `GeometryCollection` when
 //!   kinds mix); other geometry attributes are kept as JSON, where each child element name holds an
 //!   array. Without the model, `Layer::geom_type` is left unset and features in one layer may mix
 //!   geometry types.
 //!
 //! The file is UTF-8, as the coding requires; another declared encoding is refused.
-//! `CLIPPED` parts are separate lines or polygons, `LINEATTR` is skipped. Refused: `ARC` and other
-//! line forms, one-dimensional coordinates, `XMLBLBOX`, and incremental transfers (`UPDATE` baskets,
-//! `DELETE`, `SETORDERPOS`), which describe changes rather than a state. The `BID` and `CONSISTENCY`
-//! of baskets and objects are not kept, and the alias table is not applied. The file does not
-//! declare its CRS, so the layers have none.
+//! `CLIPPED` parts are separate lines or polygons, `LINEATTR` is skipped, and `ARC` segments
+//! (`C1`/`C2` with `A1`/`A2` intermediate arc point and optional `C3` elevation) are preserved as
+//! circular-arc curve geometries. Refused: unknown line forms, one-dimensional coordinates,
+//! `XMLBLBOX`, and incremental transfers (`UPDATE` baskets, `DELETE`, `SETORDERPOS`), which
+//! describe changes rather than a state. The `BID` and `CONSISTENCY` of baskets and objects are
+//! not kept, and the alias table is not applied. The file does not declare its CRS, so the layers
+//! have none.
 //!
 //! Validation against the model (areas, intersections, types, cardinalities, dangling references)
 //! is not the reader's job. Hostile or broken input is an error, never a crash: nesting is bounded
@@ -43,6 +46,7 @@
 
 use super::xml::{self, Element};
 use crate::vector::open_ring;
+use crate::vector::{Coord, Curve, CurveSegment, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 use crate::{Error, Result};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -50,7 +54,6 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("INTERLIS: {message}"))
@@ -474,6 +477,57 @@ fn read_coords(r: &mut impl Read) -> Result<Vec<Coord>> {
     Ok(out)
 }
 
+fn write_curve(w: &mut impl Write, curve: &Curve) -> Result<()> {
+    match curve {
+        Curve::LineString(coords) => {
+            w.write_all(&[0])?;
+            write_coords(w, coords)
+        }
+        Curve::CircularString(coords) => {
+            w.write_all(&[1])?;
+            write_coords(w, coords)
+        }
+        Curve::CompoundCurve(segments) => {
+            w.write_all(&[2])?;
+            write_len(w, segments.len())?;
+            for seg in segments {
+                match seg {
+                    CurveSegment::LineString(coords) => {
+                        w.write_all(&[0])?;
+                        write_coords(w, coords)?;
+                    }
+                    CurveSegment::CircularString(coords) => {
+                        w.write_all(&[1])?;
+                        write_coords(w, coords)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn read_curve(r: &mut impl Read) -> Result<Curve> {
+    let damaged = || invalid("the temporary file is damaged");
+    match read_byte(r)? {
+        0 => Ok(Curve::LineString(read_coords(r)?)),
+        1 => Ok(Curve::CircularString(read_coords(r)?)),
+        2 => {
+            let n = read_len(r)?;
+            let mut segs = Vec::with_capacity(n);
+            for _ in 0..n {
+                segs.push(match read_byte(r)? {
+                    0 => CurveSegment::LineString(read_coords(r)?),
+                    1 => CurveSegment::CircularString(read_coords(r)?),
+                    _ => return Err(damaged()),
+                });
+            }
+            Ok(Curve::CompoundCurve(segs))
+        }
+        _ => Err(damaged()),
+    }
+}
+
 /// A row as bytes: the values (field index, JSON flag and text), then the geometry parts.
 fn write_row(w: &mut impl Write, (parts, values): &Row) -> Result<()> {
     write_len(w, values.len())?;
@@ -492,13 +546,13 @@ fn write_row(w: &mut impl Write, (parts, values): &Row) -> Result<()> {
             }
             Part::Line(line) => {
                 w.write_all(&[1])?;
-                write_coords(w, line)?;
+                write_curve(w, line)?;
             }
             Part::Surface(rings) => {
                 w.write_all(&[2])?;
                 write_len(w, rings.len())?;
                 for ring in rings {
-                    write_coords(w, ring)?;
+                    write_curve(w, ring)?;
                 }
             }
         }
@@ -520,8 +574,8 @@ fn read_row(r: &mut impl Read) -> Result<Row> {
     for _ in 0..read_len(r)? {
         parts.push(match read_byte(r)? {
             0 => Part::Point(read_coords(r)?.pop().ok_or_else(damaged)?),
-            1 => Part::Line(read_coords(r)?),
-            2 => Part::Surface((0..read_len(r)?).map(|_| read_coords(r)).collect::<Result<_>>()?),
+            1 => Part::Line(read_curve(r)?),
+            2 => Part::Surface((0..read_len(r)?).map(|_| read_curve(r)).collect::<Result<_>>()?),
             _ => return Err(damaged()),
         });
     }
@@ -754,11 +808,11 @@ fn only(e: &Element, names: &[&str]) -> Result<()> {
     }
 }
 
-/// A geometry as the file gives it: a point, a line, or a surface as rings (outer first).
+/// A geometry as the file gives it: a point, a curve, or a surface as rings (outer first).
 enum Part {
     Point(Coord),
-    Line(Vec<Coord>),
-    Surface(Vec<Vec<Coord>>),
+    Line(crate::vector::Curve),
+    Surface(Vec<crate::vector::Curve>),
 }
 
 /// A structure element is named `Model[.Topic].Structure`; attributes and roles have plain names.
@@ -785,7 +839,8 @@ fn collect(attribute: &Element, out: &mut Vec<Part>) -> Result<bool> {
                     if part.name == "CLIPPED" {
                         only(part, &["BOUNDARY"])?;
                     }
-                    let rings: Vec<Vec<Coord>> = part.children.iter().filter(|c| c.name == "BOUNDARY").map(ring).collect::<Result<_>>()?;
+                    let rings: Vec<crate::vector::Curve> =
+                        part.children.iter().filter(|c| c.name == "BOUNDARY").map(ring).collect::<Result<_>>()?;
                     if !rings.is_empty() {
                         out.push(Part::Surface(rings));
                     }
@@ -802,28 +857,85 @@ fn collect(attribute: &Element, out: &mut Vec<Part>) -> Result<bool> {
     Ok(only_geometry)
 }
 
-/// The ring of a `BOUNDARY`, whose polylines are consecutive pieces of it.
-fn ring(boundary: &Element) -> Result<Vec<Coord>> {
-    only(boundary, &["POLYLINE"])?;
-    let mut ring: Vec<Coord> = Vec::new();
-    for line in boundary.children.iter().filter(|c| c.name == "POLYLINE") {
-        for piece in polylines(line)? {
-            if ring.last().is_some_and(|end| !same(end, &piece[0])) {
-                return Err(invalid("the polylines of a BOUNDARY do not connect"));
+fn curve_start_end(c: &crate::vector::Curve) -> Option<(&Coord, &Coord)> {
+    use crate::vector::Curve;
+    match c {
+        Curve::LineString(cs) | Curve::CircularString(cs) => Some((cs.first()?, cs.last()?)),
+        Curve::CompoundCurve(segs) => Some((segs.first()?.coords().first()?, segs.last()?.coords().last()?)),
+    }
+}
+
+fn append_curve_segments(out: &mut Vec<crate::vector::CurveSegment>, c: crate::vector::Curve) {
+    use crate::vector::{Curve, CurveSegment};
+    let push_seg = |out: &mut Vec<CurveSegment>, seg: CurveSegment| match (out.last_mut(), seg) {
+        (Some(CurveSegment::LineString(prev)), CurveSegment::LineString(cs)) => {
+            let skip = usize::from(prev.last().zip(cs.first()).is_some_and(|(a, b)| same(a, b)));
+            prev.extend(cs.into_iter().skip(skip));
+        }
+        (Some(CurveSegment::CircularString(prev)), CurveSegment::CircularString(cs)) => {
+            let skip = usize::from(prev.last().zip(cs.first()).is_some_and(|(a, b)| same(a, b)));
+            prev.extend(cs.into_iter().skip(skip));
+        }
+        (_, seg) => out.push(seg),
+    };
+    match c {
+        Curve::LineString(cs) => push_seg(out, CurveSegment::LineString(cs)),
+        Curve::CircularString(cs) => push_seg(out, CurveSegment::CircularString(cs)),
+        Curve::CompoundCurve(segs) => {
+            for seg in segs {
+                push_seg(out, seg);
             }
-            let skip = usize::from(!ring.is_empty());
-            ring.extend(piece.into_iter().skip(skip));
         }
     }
-    if ring.len() < 4 || !same(&ring[0], &ring[ring.len() - 1]) {
+}
+
+fn collapse_curve(segs: Vec<crate::vector::CurveSegment>) -> Result<crate::vector::Curve> {
+    use crate::vector::{Curve, CurveSegment};
+    match segs.len() {
+        0 => Err(invalid("a POLYLINE needs at least 2 points")),
+        1 => Ok(match segs.into_iter().next().unwrap() {
+            CurveSegment::LineString(cs) => Curve::LineString(cs),
+            CurveSegment::CircularString(cs) => Curve::CircularString(cs),
+        }),
+        _ => Ok(Curve::CompoundCurve(segs)),
+    }
+}
+
+/// The ring of a `BOUNDARY`, whose polylines are consecutive pieces of it.
+fn ring(boundary: &Element) -> Result<crate::vector::Curve> {
+    only(boundary, &["POLYLINE"])?;
+    let mut segs: Vec<crate::vector::CurveSegment> = Vec::new();
+    let mut last_end: Option<Coord> = None;
+    for line in boundary.children.iter().filter(|c| c.name == "POLYLINE") {
+        for piece in polylines(line)? {
+            let Some((start, end)) = curve_start_end(&piece) else {
+                return Err(invalid("a BOUNDARY has an empty polyline"));
+            };
+            if last_end.as_ref().is_some_and(|prev| !same(prev, start)) {
+                return Err(invalid("the polylines of a BOUNDARY do not connect"));
+            }
+            last_end = Some(end.clone());
+            append_curve_segments(&mut segs, piece);
+        }
+    }
+    let curve = collapse_curve(segs)?;
+    let Some((start, end)) = curve_start_end(&curve) else {
+        return Err(invalid("a BOUNDARY does not close into a ring"));
+    };
+    if !same(start, end) {
         return Err(invalid("a BOUNDARY does not close into a ring"));
     }
-    let first = &ring[0];
-    let second = ring.iter().find(|p| !same(p, first));
-    if second.is_none_or(|second| ring.iter().all(|p| same(p, first) || same(p, second))) {
-        return Err(invalid("a BOUNDARY needs at least 3 different positions"));
+    if let crate::vector::Curve::LineString(ref ring) = curve {
+        if ring.len() < 4 {
+            return Err(invalid("a BOUNDARY does not close into a ring"));
+        }
+        let first = &ring[0];
+        let second = ring.iter().find(|p| !same(p, first));
+        if second.is_none_or(|second| ring.iter().all(|p| same(p, first) || same(p, second))) {
+            return Err(invalid("a BOUNDARY needs at least 3 different positions"));
+        }
     }
-    Ok(ring)
+    Ok(curve)
 }
 
 fn same(a: &Coord, b: &Coord) -> bool {
@@ -861,8 +973,41 @@ fn coord(e: &Element) -> Result<Coord> {
     })
 }
 
-/// The lines of a `POLYLINE`: one, or one for each of its `CLIPPED` parts.
-fn polylines(e: &Element) -> Result<Vec<Vec<Coord>>> {
+fn arc(e: &Element, prev_z: Option<f64>) -> Result<(Coord, Coord)> {
+    only(e, &["C1", "C2", "C3", "A1", "A2", "R"])?;
+    let mut seen = [false; 6];
+    for c in &e.children {
+        let slot = match c.name.as_str() {
+            "C1" => 0,
+            "C2" => 1,
+            "C3" => 2,
+            "A1" => 3,
+            "A2" => 4,
+            _ => 5,
+        };
+        if std::mem::replace(&mut seen[slot], true) {
+            return Err(invalid("an ARC repeats a component"));
+        }
+    }
+    let x = number(e, "C1")?.ok_or_else(|| invalid("ARC without C1"))?;
+    let y = number(e, "C2")?.ok_or_else(|| invalid("ARC without C2"))?;
+    let z = number(e, "C3")?;
+    let a1 = number(e, "A1")?.ok_or_else(|| invalid("ARC without A1"))?;
+    let a2 = number(e, "A2")?.ok_or_else(|| invalid("ARC without A2"))?;
+    let _r = number(e, "R")?;
+    let mid_z = match (prev_z, z) {
+        (Some(z0), Some(z1)) => Some(0.5 * (z0 + z1)),
+        (Some(z0), None) => Some(z0),
+        (None, Some(z1)) => Some(z1),
+        (None, None) => None,
+    };
+    let mid = Coord { x: a1, y: a2, z: mid_z, m: None };
+    let end = Coord { x, y, z, m: None };
+    Ok((mid, end))
+}
+
+/// The curves of a `POLYLINE`: one, or one for each of its `CLIPPED` parts.
+fn polylines(e: &Element) -> Result<Vec<crate::vector::Curve>> {
     let clipped: Vec<&Element> = e.children.iter().filter(|c| c.name == "CLIPPED").collect();
     if clipped.is_empty() {
         return Ok(vec![segments(e)?]);
@@ -873,35 +1018,52 @@ fn polylines(e: &Element) -> Result<Vec<Vec<Coord>>> {
     clipped.into_iter().map(segments).collect()
 }
 
-/// The vertices of a segment sequence.
-fn segments(e: &Element) -> Result<Vec<Coord>> {
-    let points: Vec<Coord> = e
-        .children
-        .iter()
-        .filter(|c| c.name != "LINEATTR")
-        .map(|c| match c.name.as_str() {
-            "COORD" => coord(c),
-            "ARC" => Err(invalid("ARC segments are not supported")),
-            other => Err(invalid(format!("unsupported line segment: {other}"))),
-        })
-        .collect::<Result<_>>()?;
-    if points.len() < 2 {
-        return Err(invalid("a POLYLINE needs at least 2 points"));
+/// The curve of a segment sequence (`COORD` and `ARC` segments, SN 612031 §3.3.11.7).
+fn segments(e: &Element) -> Result<crate::vector::Curve> {
+    use crate::vector::CurveSegment;
+    let mut segs: Vec<CurveSegment> = Vec::new();
+    let mut prev: Option<Coord> = None;
+    for c in e.children.iter().filter(|c| c.name != "LINEATTR") {
+        match c.name.as_str() {
+            "COORD" => {
+                let pt = coord(c)?;
+                if let Some(p0) = prev.take() {
+                    match segs.last_mut() {
+                        Some(CurveSegment::LineString(cs)) => cs.push(pt.clone()),
+                        _ => segs.push(CurveSegment::LineString(vec![p0, pt.clone()])),
+                    }
+                }
+                prev = Some(pt);
+            }
+            "ARC" => {
+                let Some(p0) = prev.take() else {
+                    return Err(invalid("an ARC segment needs a preceding vertex"));
+                };
+                let (mid, end) = arc(c, p0.z)?;
+                match segs.last_mut() {
+                    Some(CurveSegment::CircularString(cs)) => {
+                        cs.push(mid);
+                        cs.push(end.clone());
+                    }
+                    _ => segs.push(CurveSegment::CircularString(vec![p0, mid, end.clone()])),
+                }
+                prev = Some(end);
+            }
+            other => return Err(invalid(format!("unsupported line segment: {other}"))),
+        }
     }
-    Ok(points)
+    collapse_curve(segs)
 }
 
 /// The geometry of the parts of one attribute: homogeneous parts as the multi-part type.
 fn combine(parts: Vec<Part>) -> Geometry {
+    use crate::vector::{Curve, Surface};
     let (mut points, mut lines, mut surfaces) = (Vec::new(), Vec::new(), Vec::new());
     for part in parts {
         match part {
             Part::Point(c) => points.push(c),
             Part::Line(l) => lines.push(l),
-            Part::Surface(mut rings) => {
-                let exterior = open_ring(rings.remove(0));
-                surfaces.push((exterior, rings.into_iter().map(open_ring).collect()));
-            }
+            Part::Surface(rings) => surfaces.push(rings),
         }
     }
     let mut geometries = Vec::new();
@@ -911,10 +1073,69 @@ fn combine(parts: Vec<Part>) -> Geometry {
         _ => geometries.push(Geometry::MultiPoint(points)),
     }
     if !lines.is_empty() {
-        geometries.push(Geometry::MultiLineString(lines));
+        if lines.iter().all(|c| matches!(c, Curve::LineString(_))) {
+            geometries.push(Geometry::MultiLineString(
+                lines
+                    .into_iter()
+                    .map(|c| match c {
+                        Curve::LineString(cs) => cs,
+                        _ => unreachable!(),
+                    })
+                    .collect(),
+            ));
+        } else {
+            geometries.push(Geometry::MultiCurve(lines));
+        }
     }
     if !surfaces.is_empty() {
-        geometries.push(Geometry::MultiPolygon(surfaces));
+        let all_linear = surfaces.iter().all(|rs| rs.iter().all(|r| matches!(r, Curve::LineString(_))));
+        if all_linear {
+            geometries.push(Geometry::MultiPolygon(
+                surfaces
+                    .into_iter()
+                    .map(|mut rings| {
+                        let ext = match rings.remove(0) {
+                            Curve::LineString(cs) => open_ring(cs),
+                            _ => unreachable!(),
+                        };
+                        let ints = rings
+                            .into_iter()
+                            .map(|r| match r {
+                                Curve::LineString(cs) => open_ring(cs),
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        (ext, ints)
+                    })
+                    .collect(),
+            ));
+        } else {
+            geometries.push(Geometry::MultiSurface(
+                surfaces
+                    .into_iter()
+                    .map(|mut rings| {
+                        let is_lin = rings.iter().all(|r| matches!(r, Curve::LineString(_)));
+                        if is_lin {
+                            let ext = match rings.remove(0) {
+                                Curve::LineString(cs) => open_ring(cs),
+                                _ => unreachable!(),
+                            };
+                            let ints = rings
+                                .into_iter()
+                                .map(|r| match r {
+                                    Curve::LineString(cs) => open_ring(cs),
+                                    _ => unreachable!(),
+                                })
+                                .collect();
+                            Surface::Polygon { exterior: ext, interiors: ints }
+                        } else {
+                            let exterior = rings.remove(0);
+                            Surface::CurvePolygon { exterior, interiors: rings }
+                        }
+                    })
+                    .collect(),
+            ));
+        }
     }
     if geometries.len() == 1 { geometries.remove(0) } else { Geometry::GeometryCollection(geometries) }
 }
@@ -1372,9 +1593,35 @@ mod tests {
     }
 
     #[test]
-    fn xtf_arc_segments_are_refused() {
-        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T><M.T.A TID="1"><G><SURFACE><BOUNDARY><POLYLINE><ARC/></POLYLINE></BOUNDARY></SURFACE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#;
-        assert!(parse(xtf.as_bytes()).is_err());
+    fn xtf_arc_segments_are_parsed_and_invalid_leading_arc_refused() {
+        let bad = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T><M.T.A TID="1"><G><SURFACE><BOUNDARY><POLYLINE><ARC/></POLYLINE></BOUNDARY></SURFACE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#;
+        assert!(parse(bad.as_bytes()).is_err());
+
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T>
+            <M.T.Line TID="1"><G><POLYLINE>
+                <COORD><C1>0</C1><C2>0</C2></COORD>
+                <COORD><C1>10</C1><C2>0</C2></COORD>
+                <ARC><C1>20</C1><C2>0</C2><A1>15</A1><A2>5</A2></ARC>
+            </POLYLINE></G></M.T.Line>
+            <M.T.Parcel TID="2"><G><SURFACE><BOUNDARY><POLYLINE>
+                <COORD><C1>0</C1><C2>0</C2></COORD>
+                <COORD><C1>4</C1><C2>0</C2></COORD>
+                <ARC><C1>4</C1><C2>2</C2><A1>5</A1><A2>1</A2></ARC>
+                <COORD><C1>0</C1><C2>2</C2></COORD>
+                <COORD><C1>0</C1><C2>0</C2></COORD>
+            </POLYLINE></BOUNDARY></SURFACE></G></M.T.Parcel>
+        </M.T></DATASECTION></TRANSFER>"#;
+        let layers = parse(xtf.as_bytes()).unwrap();
+        let line_layer = layers.iter().find(|l| l.name == "T.Line").unwrap();
+        assert!(matches!(
+            &line_layer.features[0].geometry,
+            Some(Geometry::MultiCurve(cs)) if matches!(&cs[0], crate::vector::Curve::CompoundCurve(segs) if segs.len() == 2)
+        ));
+        let parcel_layer = layers.iter().find(|l| l.name == "T.Parcel").unwrap();
+        assert!(matches!(
+            &parcel_layer.features[0].geometry,
+            Some(Geometry::MultiSurface(ss)) if matches!(&ss[0], crate::vector::Surface::CurvePolygon { exterior: crate::vector::Curve::CompoundCurve(segs), .. } if segs.len() == 3)
+        ));
     }
 
     #[test]

@@ -808,8 +808,8 @@ fn invalid(s: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector::Coord;
     use crate::{Feature, FieldDef, FieldType, FieldValue, Geometry};
-    use wbvector::Coord;
     fn vectors() -> PipelineData {
         let mut layer = Layer::new("places").with_epsg(3857);
         layer.schema.add_field(FieldDef::new("name", FieldType::Text));
@@ -907,7 +907,7 @@ mod tests {
     #[test]
     fn dissolve_is_per_feature_and_unions_nodes_and_merges_components() {
         use crate::Geometry;
-        use wbvector::Coord;
+        use crate::vector::Coord;
         let line = |points: &[(f64, f64)]| points.iter().map(|&(x, y)| Coord::xy(x, y)).collect();
         let mut data = vectors();
         let PipelineData::Vector(layers) = &mut data else { unreachable!() };

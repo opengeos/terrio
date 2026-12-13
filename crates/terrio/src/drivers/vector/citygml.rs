@@ -9,6 +9,7 @@
 
 use super::city::{CITY_ID, GEOMETRY_TYPE, LOD, PARENTS, SURFACE_SEMANTICS};
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
@@ -17,7 +18,6 @@ use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use wbvector::{Coord, FieldValue, Geometry, Layer, Ring};
 
 const XLINK: &str = "http://www.w3.org/1999/xlink";
 const GML: &str = "http://www.opengis.net/gml";
@@ -1485,8 +1485,8 @@ mod tests {
 
     #[test]
     fn anonymous_objects_avoid_declared_logical_ids_in_both_document_orders() {
-        let mut layer = wbvector::Layer::new("ordinary");
-        layer.push(wbvector::Feature { fid: 0, attributes: vec![], geometry: None });
+        let mut layer = crate::vector::Layer::new("ordinary");
+        layer.push(crate::vector::Feature { fid: 0, attributes: vec![], geometry: None });
         let data = super::super::citygml_write::to_bytes(&[layer], crate::CityGmlVersion::V3_0, None).unwrap();
         let base = String::from_utf8(data)
             .unwrap()
@@ -1504,7 +1504,7 @@ mod tests {
                 .features
                 .iter()
                 .map(|f| match &f.attributes[0] {
-                    wbvector::FieldValue::Text(id) => id.as_str(),
+                    crate::vector::FieldValue::Text(id) => id.as_str(),
                     _ => panic!(),
                 })
                 .collect();
@@ -1526,7 +1526,7 @@ mod tests {
                 r#"<c:genericAttribute><gen:GenericAttributeSet xmlns:gen="http://www.opengis.net/citygml/generics/3.0"><gen:name>info</gen:name><gen:codeSpace>urn:example:info</gen:codeSpace><gen:genericAttribute><gen:StringAttribute><gen:name>label</gen:name><gen:value> A &amp; B </gen:value></gen:StringAttribute></gen:genericAttribute><gen:genericAttribute><gen:IntAttribute><gen:name>count</gen:name><gen:value>42</gen:value></gen:IntAttribute></gen:genericAttribute></gen:GenericAttributeSet></c:genericAttribute>"#
             };
             let layers = super::parse(model(version, body, "EPSG:32632").as_bytes()).unwrap();
-            let wbvector::FieldValue::Text(text) = &layers[0].features[0].attributes[4] else { panic!() };
+            let crate::vector::FieldValue::Text(text) = &layers[0].features[0].attributes[4] else { panic!() };
             let attrs: serde_json::Value = serde_json::from_str(text).unwrap();
             assert_eq!(attrs["info"]["value"]["label"], " A & B ");
             assert_eq!(attrs["info"]["value"]["count"], 42);
@@ -1563,10 +1563,10 @@ mod tests {
             };
             let layers = super::parse(text.as_bytes()).unwrap();
             assert_eq!(layers[0].features.len(), 1);
-            let wbvector::FieldValue::Text(text) = &layers[0].features[0].attributes[4] else { panic!() };
+            let crate::vector::FieldValue::Text(text) = &layers[0].features[0].attributes[4] else { panic!() };
             let attrs: serde_json::Value = serde_json::from_str(text).unwrap();
             assert_eq!(attrs, if primitive == "Triangle" { serde_json::json!({"lod":"2"}) } else { serde_json::json!({}) });
-            assert!(matches!(layers[0].features[0].geometry, Some(wbvector::Geometry::Polygon { .. })));
+            assert!(matches!(layers[0].features[0].geometry, Some(crate::vector::Geometry::Polygon { .. })));
         }
     }
 
@@ -1593,7 +1593,7 @@ mod tests {
     fn uppercase_authority_urns_normalize_latitude_first_positions() {
         let text = model("3.0", "<b:lod0Geometry><g:Point><g:pos>52 4 3</g:pos></g:Point></b:lod0Geometry>", "URN:OGC:DEF:CRS:EPSG::4326");
         let layers = super::parse(text.as_bytes()).unwrap();
-        let Some(wbvector::Geometry::Point(point)) = &layers[0].features[0].geometry else { panic!() };
+        let Some(crate::vector::Geometry::Point(point)) = &layers[0].features[0].geometry else { panic!() };
         assert_eq!((point.x, point.y, point.z), (4.0, 52.0, Some(3.0)));
     }
 
@@ -1609,7 +1609,7 @@ mod tests {
                 name(relative)
             );
             let layers = super::parse(model("3.0", &body, "EPSG:4326").as_bytes()).unwrap();
-            let Some(wbvector::Geometry::Point(point)) = &layers[0].features[0].geometry else { panic!() };
+            let Some(crate::vector::Geometry::Point(point)) = &layers[0].features[0].geometry else { panic!() };
             assert_eq!((point.x, point.y, point.z), (5.0, 54.0, Some(7.0)));
         }
     }
@@ -1629,10 +1629,10 @@ mod tests {
     fn coordinate_expansion_is_preflighted_for_the_whole_primitive() {
         let root = super::xml(model("3.0", FACE, "EPSG:32632").as_bytes()).unwrap();
         let face = &root.children.last().unwrap().children[0].children[0];
-        assert!(super::preflight_coordinates(face, 3, 8 * std::mem::size_of::<wbvector::Coord>()).is_err());
+        assert!(super::preflight_coordinates(face, 3, 8 * std::mem::size_of::<crate::vector::Coord>()).is_err());
         assert_eq!(
-            super::preflight_coordinates(face, 3, 9 * std::mem::size_of::<wbvector::Coord>()).unwrap(),
-            9 * std::mem::size_of::<wbvector::Coord>()
+            super::preflight_coordinates(face, 3, 9 * std::mem::size_of::<crate::vector::Coord>()).unwrap(),
+            9 * std::mem::size_of::<crate::vector::Coord>()
         );
     }
 
@@ -1688,7 +1688,7 @@ mod tests {
         for name in ["http://www.opengis.net/def/crs/OGC/1.3/CRS84", "urn:ogc:def:crs:OGC:1.3:CRS84"] {
             let text = model("3.0", "<b:lod1Geometry><g:Point><g:pos>4 52 30</g:pos></g:Point></b:lod1Geometry>", name);
             let layer = super::parse(text.as_bytes()).unwrap().remove(0);
-            let wbvector::Geometry::Point(point) = layer.features[0].geometry.as_ref().unwrap() else { panic!() };
+            let crate::vector::Geometry::Point(point) = layer.features[0].geometry.as_ref().unwrap() else { panic!() };
             assert_eq!((point.x, point.y, point.z), (4.0, 52.0, Some(30.0)));
         }
     }
@@ -1705,7 +1705,7 @@ mod tests {
         let end = text.find("</g:boundedBy>").unwrap() + "</g:boundedBy>".len();
         let unknown = format!("{}{}", &text[..start], &text[end..]);
         let layer = super::parse(unknown.as_bytes()).unwrap().remove(0);
-        let wbvector::Geometry::Point(point) = layer.features[0].geometry.as_ref().unwrap() else { panic!() };
+        let crate::vector::Geometry::Point(point) = layer.features[0].geometry.as_ref().unwrap() else { panic!() };
         assert_eq!((point.x, point.y, point.z), (1.0, 2.0, None));
     }
 
@@ -1743,8 +1743,11 @@ mod tests {
             r##"<b:lod2MultiSurface l:href="#wall"/><b:boundary><b:WallSurface><b:lod2MultiSurface l:href="#wall"/></b:WallSurface></b:boundary><b:lod2MultiSurface>{FACE}</b:lod2MultiSurface>"##
         );
         let layer = super::parse(model("3.0", &body, "EPSG:32632").as_bytes()).unwrap().remove(0);
-        assert_eq!(layer.features[0].attributes[4], wbvector::FieldValue::Text("{}".into()));
-        assert_eq!(layer.features[0].attributes[super::SURFACE_SEMANTICS], wbvector::FieldValue::Text("{\"type\":\"WallSurface\"}".into()));
+        assert_eq!(layer.features[0].attributes[4], crate::vector::FieldValue::Text("{}".into()));
+        assert_eq!(
+            layer.features[0].attributes[super::SURFACE_SEMANTICS],
+            crate::vector::FieldValue::Text("{\"type\":\"WallSurface\"}".into())
+        );
     }
 
     #[test]
@@ -1779,8 +1782,9 @@ mod tests {
         }
         text.push_str("</c:CityModel>");
         let layer = super::parse(text.as_bytes()).unwrap().remove(0);
-        let feature = layer.features.iter().find(|f| f.attributes[super::CITY_ID] == wbvector::FieldValue::Text("shared".into())).unwrap();
-        let wbvector::FieldValue::Text(parents) = &feature.attributes[super::PARENTS] else { panic!() };
+        let feature =
+            layer.features.iter().find(|f| f.attributes[super::CITY_ID] == crate::vector::FieldValue::Text("shared".into())).unwrap();
+        let crate::vector::FieldValue::Text(parents) = &feature.attributes[super::PARENTS] else { panic!() };
         let values: Vec<String> = serde_json::from_str(parents).unwrap();
         assert_eq!(values, (0..1000).map(|i| format!("parent{i}")).collect::<Vec<_>>());
         assert_eq!(layer.features.len(), 1001);
@@ -1792,7 +1796,7 @@ mod tests {
         let (bytes, _, errors) = encoding_rs::WINDOWS_1252.encode(&text);
         assert!(!errors);
         let layer = super::parse(&bytes).unwrap().remove(0);
-        let wbvector::FieldValue::Text(attrs) = &layer.features[0].attributes[4] else { panic!() };
+        let crate::vector::FieldValue::Text(attrs) = &layer.features[0].attributes[4] else { panic!() };
         assert_eq!(serde_json::from_str::<serde_json::Value>(attrs).unwrap()["name"], "€");
         let invalid = text.replace("windows-1252", "unknown-encoding");
         assert!(super::parse(invalid.as_bytes()).unwrap_err().to_string().contains("XML encoding"));
@@ -1847,7 +1851,7 @@ mod tests {
             let body = format!("<b:lod1Geometry><g:Point><g:pos srsName=\"{reference}\">{position}</g:pos></g:Point></b:lod1Geometry>");
             let text = model("3.0", &body, reference).replace("srsDimension=\"3\"", "");
             let layers = super::parse(text.as_bytes()).unwrap();
-            let wbvector::Geometry::Point(point) = layers[0].features[0].geometry.as_ref().unwrap() else { panic!() };
+            let crate::vector::Geometry::Point(point) = layers[0].features[0].geometry.as_ref().unwrap() else { panic!() };
             assert_eq!((point.x, point.y, point.z), wanted);
         }
     }
@@ -1856,7 +1860,7 @@ mod tests {
     fn generic_numeric_attributes_do_not_accept_json_arrays_as_numbers() {
         let body = r#"<b:intAttribute name="bad"><b:value>[1,2]</b:value></b:intAttribute><b:doubleAttribute name="height"><b:value>12.5</b:value></b:doubleAttribute>"#;
         let layers = super::parse(model("3.0", body, "EPSG:32632").as_bytes()).unwrap();
-        let wbvector::FieldValue::Text(attrs) = &layers[0].features[0].attributes[4] else { panic!() };
+        let crate::vector::FieldValue::Text(attrs) = &layers[0].features[0].attributes[4] else { panic!() };
         let attrs: serde_json::Value = serde_json::from_str(attrs).unwrap();
         assert_eq!(attrs["bad"], "[1,2]");
         assert_eq!(attrs["height"], 12.5);

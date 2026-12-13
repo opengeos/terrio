@@ -1835,7 +1835,7 @@ impl PyPointCloud {
         };
         let r = py.detach_result(|| filters::hexbin(&self.inner, &o)).py()?;
         let boundary_layer = r.boundary_layer(None);
-        let geojson = py.import("json")?.call_method1("loads", (wbvector::geojson::to_string(&boundary_layer),))?;
+        let geojson = py.import("json")?.call_method1("loads", (terrio::vector::to_geojson_string(&boundary_layer),))?;
         let d = PyDict::new(py);
         d.set_item("boundary", r.boundary_wkt(precision))?;
         d.set_item("boundary_json", geojson.get_item("features")?.get_item(0)?.get_item("geometry")?)?;

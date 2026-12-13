@@ -28,13 +28,13 @@
 //! Segments retain their input coordinate indices, preserving Z while dropping M.
 //! An explicit work stack replaces JTS's recursion; R-trees replace its quadtree.
 
+use crate::vector::{Coord, Ring};
 use crate::{Error, Geometry, Result};
 use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
 use rstar::{
     AABB, RTree,
     primitives::{GeomWithData, Rectangle},
 };
-use wbvector::{Coord, Ring};
 
 type P = (f64, f64);
 
@@ -306,6 +306,11 @@ fn components(g: &Geometry, out: &mut Vec<(Vec<Coord>, bool)>) {
             }
         }
         Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| components(g, out)),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => components(&g.to_linear(), out),
     }
 }
 
@@ -333,6 +338,11 @@ fn rebuild(g: &Geometry, results: &mut std::vec::IntoIter<Vec<Coord>>) -> Geomet
                 .collect(),
         ),
         Geometry::GeometryCollection(gs) => Geometry::GeometryCollection(gs.iter().map(|g| rebuild(g, results)).collect()),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => rebuild(&g.to_linear(), results),
     }
 }
 
@@ -390,6 +400,9 @@ fn segmentize_ring(r: &Ring, max_length: f64, remaining: &mut usize) -> Result<R
 }
 
 fn segmentize_budget(g: &Geometry, max_length: f64, remaining: &mut usize) -> Result<Geometry> {
+    if g.is_curved() {
+        return segmentize_budget(&g.to_linear(), max_length, remaining);
+    }
     Ok(match g {
         Geometry::Point(_) | Geometry::MultiPoint(_) => {
             let n = match g {
@@ -422,6 +435,11 @@ fn segmentize_budget(g: &Geometry, max_length: f64, remaining: &mut usize) -> Re
         Geometry::GeometryCollection(gs) => {
             Geometry::GeometryCollection(gs.iter().map(|g| segmentize_budget(g, max_length, remaining)).collect::<Result<_>>()?)
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     })
 }
 

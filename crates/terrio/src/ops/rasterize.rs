@@ -24,9 +24,9 @@ use crate::ops::sql::{Expression, field_index};
 use crate::pixel::Pixel;
 use crate::raster::RasterData;
 use crate::raster::{DataType, RasterConfig};
+use crate::vector::{Feature, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, RasterDataset, Result};
 use std::collections::{HashSet, TryReserveError};
-use wbvector::{Feature, FieldValue, Geometry, GeometryType, Layer};
 
 /// How burned values combine with what is already in the raster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -562,7 +562,7 @@ impl Parts {
     }
 
     /// Adds a ring clockwise and closed, as GDAL has them (drivers may drop the closing point).
-    fn push_ring(&mut self, r: &[wbvector::Coord]) {
+    fn push_ring(&mut self, r: &[crate::vector::Coord]) {
         if r.is_empty() {
             return;
         }
@@ -579,6 +579,9 @@ impl Parts {
 /// Collects the geometry's coordinates as GDAL's `GDALCollectRingsFromGeometry` does: lines in
 /// reverse order, rings clockwise.
 fn collect(g: &Geometry, p: &mut Parts) {
+    if g.is_curved() {
+        return collect(&g.to_linear(), p);
+    }
     match g {
         Geometry::Point(c) => p.push(std::iter::once((c.x, c.y))),
         Geometry::MultiPoint(cs) => cs.iter().for_each(|c| p.push(std::iter::once((c.x, c.y)))),
@@ -595,11 +598,16 @@ fn collect(g: &Geometry, p: &mut Parts) {
             }
         }
         Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| collect(g, p)),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 
 /// Whether a ring turns clockwise, by its signed area.
-fn is_clockwise(r: &[wbvector::Coord]) -> bool {
+fn is_clockwise(r: &[crate::vector::Coord]) -> bool {
     let n = r.len();
     if n < 3 {
         return false;
@@ -635,6 +643,8 @@ fn prepare_shape(g: &Geometry, merge: MergeAlg, inv: &[f64; 4], values: usize, o
     if g.is_empty() {
         return;
     }
+    let lin = g.as_linear();
+    let g = lin.as_ref();
     let t = g.geom_type();
     if merge == MergeAlg::Replace
         && matches!(t, GeometryType::MultiLineString | GeometryType::MultiPolygon | GeometryType::GeometryCollection)
@@ -1199,7 +1209,7 @@ fn filled_polygon_active<T: Pixel>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Coord, FieldDef, FieldType};
+    use crate::vector::{Coord, FieldDef, FieldType};
 
     fn layer(geoms: Vec<Geometry>) -> Layer {
         let mut l = Layer::new("t");

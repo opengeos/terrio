@@ -32,8 +32,8 @@ use crate::drivers::common::{xml_escape as escape, xml_unescape as unescape};
 use crate::drivers::sqlite::{self as r, Db};
 pub(crate) use crate::ops::vector_edit::UpdateCounts;
 use crate::ops::vector_edit::{KeyValue, key_field_type, key_of_field};
+use crate::vector::Layer;
 use crate::{Error, Result};
-use wbvector::Layer;
 
 /// Adds layer metadata to an in-memory GeoPackage, keeping its tables and indexes.
 pub(crate) fn with_layer_metadata(bytes: Vec<u8>, layer: &str, values: &[(String, String)]) -> Result<Vec<u8>> {
@@ -258,7 +258,7 @@ pub(crate) fn rename_layer(d: &mut Database, old: &str, new: &str) -> Result<()>
 /// `gpkg_spatial_ref_sys` when the file lacks it.
 fn srs_id(d: &mut Database, srs: Option<&SpatialRef>) -> Result<i64> {
     let mut probe = Layer::new("srs_probe");
-    probe.geom_type = Some(wbvector::GeometryType::Point);
+    probe.geom_type = Some(crate::vector::GeometryType::Point);
     if let Some(s) = srs {
         s.apply_to_layer(&mut probe);
     }
@@ -302,7 +302,7 @@ pub(crate) fn has_geometry(d: &Database, name: &str) -> bool {
 
 /// Sets the declared geometry type of a layer (`None`: any), with its Z and M flags, in
 /// `gpkg_geometry_columns` and the table's declaration. Geometries are not changed.
-pub(crate) fn set_geometry_type(d: &mut Database, name: &str, t: Option<wbvector::GeometryType>, z: bool, m: bool) -> Result<()> {
+pub(crate) fn set_geometry_type(d: &mut Database, name: &str, t: Option<crate::vector::GeometryType>, z: bool, m: bool) -> Result<()> {
     let name = find_layer(d, name)?;
     let (g, ..) = d.geometry_column(&name).ok_or_else(|| Error::InvalidArgument(format!("layer '{name}' has no geometry column")))?;
     let type_name = t.map_or("GEOMETRY".to_string(), |t| t.as_str().to_ascii_uppercase());
@@ -320,9 +320,16 @@ pub(crate) fn set_geometry_type(d: &mut Database, name: &str, t: Option<wbvector
         let replacement = format!("{} {type_name}", &found[..found.len() - decl.len() - 1]);
         table.sql.replace_range(at..at + found.len(), &replacement);
     }
-    d.set("gpkg_geometry_columns", "table_name", &name, "geometry_type_name", w::Value::Text(type_name));
+    let is_extended = matches!(
+        type_name.as_str(),
+        "CIRCULARSTRING" | "COMPOUNDCURVE" | "CURVEPOLYGON" | "MULTICURVE" | "MULTISURFACE" | "CURVE" | "SURFACE"
+    );
+    d.set("gpkg_geometry_columns", "table_name", &name, "geometry_type_name", w::Value::Text(type_name.clone()));
     d.set("gpkg_geometry_columns", "table_name", &name, "z", w::Value::Int(i64::from(z)));
     d.set("gpkg_geometry_columns", "table_name", &name, "m", w::Value::Int(i64::from(m)));
+    if is_extended {
+        add_column_extension(d, &name, &g, &format!("gpkg_geom_{type_name}"), gw::GEOM_TYPES_EXTENSION);
+    }
     d.set("gpkg_contents", "table_name", &name, "last_change", w::Value::Text(gw::now()));
     Ok(())
 }
@@ -545,6 +552,30 @@ pub(crate) fn edit_metadata(d: &mut Database, layer: Option<&str>, set: &[(Strin
     Ok(())
 }
 
+/// Adds a column-scoped `gpkg_extensions` row (`read-write` scope) when the file lacks it.
+pub(super) fn add_column_extension(d: &mut Database, table: &str, column: &str, extension: &str, definition: &str) {
+    let t = d.ensure("gpkg_extensions", gw::EXTENSIONS_SQL);
+    let cols = columns(&t.sql);
+    let pos = |n: &str| cols.iter().position(|c| eq(c, n));
+    let (tc, cc, ec) = (pos("table_name"), pos("column_name"), pos("extension_name"));
+    let exists = t.rows.iter().any(|(_, v)| {
+        tc.and_then(|c| v.get(c)).and_then(text).is_some_and(|x| eq(x, table))
+            && cc.and_then(|c| v.get(c)).and_then(text).is_some_and(|x| eq(x, column))
+            && ec.and_then(|c| v.get(c)).and_then(text) == Some(extension)
+    });
+    if !exists {
+        let values = [
+            ("table_name", w::Value::Text(table.into())),
+            ("column_name", w::Value::Text(column.into())),
+            ("extension_name", w::Value::Text(extension.into())),
+            ("definition", w::Value::Text(definition.into())),
+            ("scope", w::Value::Text("read-write".into())),
+        ]
+        .map(|(k, v)| (k.to_string(), v));
+        Database::insert(t, &values);
+    }
+}
+
 /// Adds a `gpkg_extensions` row (`read-write` scope) when the file lacks it.
 fn add_extension(d: &mut Database, table: &str, extension: &str, definition: &str) {
     let t = d.ensure("gpkg_extensions", gw::EXTENSIONS_SQL);
@@ -625,7 +656,7 @@ pub(crate) fn update_features(d: &mut Database, name: &str, src: &Layer, keys: &
             .position(|f| eq(&f.name, k))
             .ok_or_else(|| Error::InvalidArgument(format!("cannot find field '{k}' in input layer")))?;
         let st = key_field_type(fields[si].field_type);
-        if !matches!(st, wbvector::FieldType::Integer | wbvector::FieldType::Float | wbvector::FieldType::Text) {
+        if !matches!(st, crate::vector::FieldType::Integer | crate::vector::FieldType::Float | crate::vector::FieldType::Text) {
             return Err(Error::Unsupported(format!(
                 "type of field '{k}' is not one of those supported for a key field: String, Integer, Integer64, Real"
             )));
@@ -654,7 +685,7 @@ pub(crate) fn update_features(d: &mut Database, name: &str, src: &Layer, keys: &
             }
         }
     }
-    let encode = |f: &wbvector::Feature, base: Option<&Vec<w::Value>>| -> (Vec<w::Value>, Option<wbvector::BBox>, bool) {
+    let encode = |f: &crate::vector::Feature, base: Option<&Vec<w::Value>>| -> (Vec<w::Value>, Option<crate::vector::BBox>, bool) {
         let mut values = match base {
             Some(b) => b.clone(),
             None => {
@@ -697,6 +728,7 @@ pub(crate) fn update_features(d: &mut Database, name: &str, src: &Layer, keys: &
     let mut missing_z = false;
     let mut has_m = false;
     let mut missing_m = false;
+    let mut extended_types = 0u8;
     let max_rowid = t.rows.iter().map(|(id, _)| *id).max().unwrap_or(0);
     let mut next = d.sequence(&name).max(max_rowid) + 1;
     let existing: HashMap<i64, &Vec<w::Value>> = t.rows.iter().map(|(id, v)| (*id, v)).collect();
@@ -756,6 +788,7 @@ pub(crate) fn update_features(d: &mut Database, name: &str, src: &Layer, keys: &
             missing_z |= !az;
             has_m |= m;
             missing_m |= !m;
+            extended_types |= super::profile::extended_geom_mask(g);
         }
     }
     if changed.is_empty() && added.is_empty() {
@@ -775,7 +808,7 @@ pub(crate) fn update_features(d: &mut Database, name: &str, src: &Layer, keys: &
     if let (Some((g, ..)), Some(gi)) = (&geometry, geom_col) {
         d.rebuild_rtree(&name, g, gi);
     }
-    let enc = gu::Encoded { rows: added, geom_col, bounds, has_z, missing_z, has_m, missing_m };
+    let enc = gu::Encoded { rows: added, geom_col, bounds, has_z, missing_z, has_m, missing_m, extended_types };
     d.appended(&name, &sql, &enc, total as i64);
     Ok(counts)
 }
@@ -783,7 +816,7 @@ pub(crate) fn update_features(d: &mut Database, name: &str, src: &Layer, keys: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry};
+    use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry};
 
     fn layer(name: &str, n: u64) -> Layer {
         let mut l = Layer::new(name).with_epsg(4326);
@@ -882,7 +915,7 @@ mod tests {
             }
             let before = table.sql.clone();
             // This test checks the SQL rewrite; the attribute's physical value stays text.
-            set_geometry_type(d, "a", Some(wbvector::GeometryType::MultiPolygon), false, false)?;
+            set_geometry_type(d, "a", Some(crate::vector::GeometryType::MultiPolygon), false, false)?;
             let after = &d.table("a").unwrap().sql;
             assert!(after.contains("geom MULTIPOLYGON"), "{before} => {after}");
             assert!(!after.contains("mygeom MULTIPOLYGON"), "{after}");
@@ -896,14 +929,14 @@ mod tests {
         let base = gw::to_bytes(&[layer("a", 3)]).unwrap();
         let (out, ()) = modify_bytes(base, |d| {
             set_layer_crs(d, "a", Some(&SpatialRef::from_epsg(32633).unwrap()))?;
-            set_geometry_type(d, "a", Some(wbvector::GeometryType::MultiPolygon), false, false)?;
+            set_geometry_type(d, "a", Some(crate::vector::GeometryType::MultiPolygon), false, false)?;
             edit_metadata(d, None, &[("A".into(), "1 & 2".into())], &[])?;
             edit_metadata(d, Some("a"), &[("K".into(), "v".into()), ("DESCRIPTION".into(), "about".into())], &[])
         })
         .unwrap();
         let layers = read(&out);
         assert_eq!(layers[0].crs_epsg(), Some(32633));
-        assert_eq!(layers[0].geom_type, Some(wbvector::GeometryType::MultiPolygon));
+        assert_eq!(layers[0].geom_type, Some(crate::vector::GeometryType::MultiPolygon));
         let (out, (ds, lyr)) = modify_bytes(out, |d| Ok((metadata(d, None), metadata(d, Some("a"))))).unwrap();
         assert_eq!(ds, [(String::new(), vec![("A".to_string(), "1 & 2".to_string())])]);
         assert_eq!(lyr[0].1, [("K".to_string(), "v".to_string()), ("DESCRIPTION".to_string(), "about".to_string())]);

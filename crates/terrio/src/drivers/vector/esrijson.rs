@@ -17,9 +17,9 @@
 //! geometries (`curvePaths`, `curveRings`) are refused, rather than read without their arcs.
 
 use super::featureservice::{self, Field};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 use crate::{Error, Result};
 use serde_json::{Map, Value};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("ESRIJSON: {message}"))
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(l.features.len(), 2);
         assert_eq!((l.features[0].fid, l.features[1].fid), (7, 8));
         assert_eq!(l.crs_epsg(), Some(3857));
-        assert_eq!(l.geom_type, Some(wbvector::GeometryType::Polygon));
+        assert_eq!(l.geom_type, Some(crate::vector::GeometryType::Polygon));
         assert_eq!(l.schema.fields()[1].width, 20);
         assert_eq!(field(&l, 0, "NAME"), &FieldValue::Text("Lake".into()));
         assert_eq!(field(&l, 0, "POP"), &FieldValue::Integer(12));

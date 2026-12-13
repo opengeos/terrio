@@ -529,6 +529,7 @@ impl GeoParquetBatches {
             Some((c, members)) => (rect, Filter::Covering(c, members)),
             None => (rect, geom_index.map_or(Filter::None, |g| Filter::Geometry(file_schema.field(g).name().clone()))),
         });
+        let geometry_filter = geom_index.map(|g| Filter::Geometry(file_schema.field(g).name().clone()));
         let mut read: Vec<usize> = wanted.clone();
         if let Some((_, Filter::Covering(c, _) | Filter::Geometry(c))) = &filter {
             read.extend(index(c));
@@ -672,8 +673,12 @@ impl GeoParquetBatches {
             let mut batches = Vec::new();
             for batch in read_group(g, &main_mask, selection)? {
                 let batch = batch.map_err(|e| err(&e))?;
-                let keep = match &filter {
-                    Some((rect, f)) if !selected => Some(f.rows(&batch, *rect, &encoding)?),
+                // Rows picked by their covering bounding box must also meet the rectangle by
+                // their geometry's own, as GDAL tests it: a Float32 covering can touch a
+                // rectangle that its geometry does not.
+                let keep = match (&filter, &geometry_filter) {
+                    (Some((rect, f)), _) if !selected => Some(f.rows(&batch, *rect, &encoding)?),
+                    (Some((rect, Filter::Covering(..))), Some(g)) => Some(g.rows(&batch, *rect, &encoding)?),
                     _ => None,
                 };
                 let columns: Vec<ArrayRef> = output_indices
@@ -749,20 +754,23 @@ impl Filter {
             Filter::Geometry(g) => {
                 let a = batch.column_by_name(g).ok_or_else(|| perr(&"no geometry column"))?;
                 let a = a.as_ref();
-                let inside = |b: [f64; 4]| b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0;
+                let rect = (x0, y0, x1, y1);
                 let keep: Vec<bool> = match (encoding, a.data_type()) {
                     ("wkb", DataType::Binary) => {
                         let a = a.as_binary::<i32>();
-                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_bbox(a.value(i)).is_some_and(inside))
+                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_meets(a.value(i), rect))
                     }
                     ("wkb", DataType::LargeBinary) => {
                         let a = a.as_binary::<i64>();
-                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_bbox(a.value(i)).is_some_and(inside))
+                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_meets(a.value(i), rect))
                     }
+                    ("wkb", DataType::BinaryView) => {
+                        let a = a.as_binary_view();
+                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_meets(a.value(i), rect))
+                    }
+                    ("wkb", _) => crate::par::map_range(a.len(), |i| super::geoparquet::blob(a, i).is_some_and(|b| wkb_meets(b, rect))),
                     _ => crate::par::map_range(a.len(), |i| {
-                        super::geoparquet::geometry(a, i, encoding)
-                            .and_then(|g| g.bbox())
-                            .is_some_and(|b| inside([b.min_x, b.min_y, b.max_x, b.max_y]))
+                        super::geoparquet::geometry(a, i, encoding).is_some_and(|g| super::geoparquet::geometry_meets(&g, rect))
                     }),
                 };
                 Ok(keep.into_iter().map(Some).collect())
@@ -822,79 +830,126 @@ fn geoarrow_field(f: &Field, col: &Value) -> Field {
 }
 
 /// The bounding box `[min_x, min_y, max_x, max_y]` of a WKB geometry (ISO or extended), read
-/// without decoding it; `None` when it is empty or malformed.
+/// iteratively without decoding it; `None` when it is empty or malformed.
+#[cfg(test)]
 pub(crate) fn wkb_bbox(b: &[u8]) -> Option<[f64; 4]> {
     let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut at = 0;
-    wkb_extend(b, &mut at, &mut bb, 0)?;
+    wkb_visit(b, |_, leaf_bb| {
+        if let Some(l) = leaf_bb {
+            bb[0] = bb[0].min(l[0]);
+            bb[1] = bb[1].min(l[1]);
+            bb[2] = bb[2].max(l[2]);
+            bb[3] = bb[3].max(l[3]);
+        }
+    })?;
     (bb[0] <= bb[2] && bb[1] <= bb[3]).then_some(bb)
 }
 
-/// Extends `bb` by the geometry at `at`, moving past it.
-fn wkb_extend(b: &[u8], at: &mut usize, bb: &mut [f64; 4], depth: u32) -> Option<()> {
-    if depth > 32 {
-        return None;
-    }
-    let le = match *b.get(*at)? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    *at += 1;
-    let word = |at: &mut usize| -> Option<u32> {
-        let s: [u8; 4] = b.get(*at..*at + 4)?.try_into().ok()?;
-        *at += 4;
-        Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
-    };
-    let raw = word(at)?;
-    if raw & 0x2000_0000 != 0 {
-        *at += 4; // an EWKB SRID
-    }
-    let code = raw & 0x0FFF_FFFF;
-    let (kind, dims) = (code % 1000, code / 1000);
-    let z = raw & 0x8000_0000 != 0 || dims == 1 || dims == 3;
-    let m = raw & 0x4000_0000 != 0 || dims == 2 || dims == 3;
-    let size = 8 * (2 + usize::from(z) + usize::from(m));
-    let points = |at: &mut usize, n: u32, bb: &mut [f64; 4]| -> Option<()> {
-        let end = at.checked_add((n as usize).checked_mul(size)?)?;
-        let coords = b.get(*at..end)?;
-        for p in coords.chunks_exact(size) {
-            let f = |s: &[u8]| -> f64 {
-                let s: [u8; 8] = s.try_into().unwrap_or_default();
-                if le { f64::from_le_bytes(s) } else { f64::from_be_bytes(s) }
-            };
-            let (x, y) = (f(&p[0..8]), f(&p[8..16]));
-            if !x.is_nan() && !y.is_nan() {
-                bb[0] = bb[0].min(x);
-                bb[1] = bb[1].min(y);
-                bb[2] = bb[2].max(x);
-                bb[3] = bb[3].max(y);
-            }
+/// Whether a WKB geometry intersects `rect`, as GDAL 3.13.3's spatial filter tests it. Walks
+/// nested collections iteratively without a recursion depth limit and only decodes individual
+/// leaf geometries (Point, LineString, Polygon) whose bounding box straddles `rect`.
+pub(super) fn wkb_meets(b: &[u8], rect: (f64, f64, f64, f64)) -> bool {
+    let (x0, y0, x1, y1) = rect;
+    let mut hit = false;
+    let ok = wkb_visit(b, |leaf, leaf_bb| {
+        if hit {
+            return;
         }
-        *at = end;
-        Some(())
-    };
-    match kind {
-        1 => points(at, 1, bb),
-        2 => {
-            let n = word(at)?;
-            points(at, n, bb)
+        let Some(lb) = leaf_bb else { return };
+        if lb[0] > x1 || lb[2] < x0 || lb[1] > y1 || lb[3] < y0 {
+            return;
         }
-        3 => {
-            for _ in 0..word(at)? {
-                let n = word(at)?;
-                points(at, n, bb)?;
+        if lb[0] >= x0 && lb[2] <= x1 && lb[1] >= y0 && lb[3] <= y1 {
+            hit = true;
+            return;
+        }
+        if let Some(g) = super::wkb::from_wkb(leaf) {
+            hit = super::geoparquet::geometry_meets(&g, rect);
+        }
+    });
+    ok.is_some() && hit
+}
+
+/// Visits every leaf WKB geometry (Point, LineString, Polygon) inside `b` iteratively, validating
+/// nested Multi* / GeometryCollection headers along the way. Returns `None` if `b` is malformed.
+fn wkb_visit(b: &[u8], mut f: impl FnMut(&[u8], Option<[f64; 4]>)) -> Option<()> {
+    let mut at = 0usize;
+    let mut remaining = 1usize;
+    while remaining > 0 {
+        remaining -= 1;
+        let start = at;
+        let le = match *b.get(at)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        at += 1;
+        let word = |at: &mut usize| -> Option<u32> {
+            let s: [u8; 4] = b.get(*at..*at + 4)?.try_into().ok()?;
+            *at += 4;
+            Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
+        };
+        let raw = word(&mut at)?;
+        if raw & 0x2000_0000 != 0 {
+            b.get(at..at + 4)?;
+            at += 4; // an EWKB SRID
+        }
+        let code = raw & 0x0FFF_FFFF;
+        let (kind, dims) = (code % 1000, code / 1000);
+        let z = raw & 0x8000_0000 != 0 || dims == 1 || dims == 3;
+        let m = raw & 0x4000_0000 != 0 || dims == 2 || dims == 3;
+        let size = 8 * (2 + usize::from(z) + usize::from(m));
+        let points = |at: &mut usize, n: u32, bb: &mut [f64; 4]| -> Option<()> {
+            let end = at.checked_add((n as usize).checked_mul(size)?)?;
+            let coords = b.get(*at..end)?;
+            for p in coords.chunks_exact(size) {
+                let f = |s: &[u8]| -> f64 {
+                    let s: [u8; 8] = s.try_into().unwrap_or_default();
+                    if le { f64::from_le_bytes(s) } else { f64::from_be_bytes(s) }
+                };
+                let (x, y) = (f(&p[0..8]), f(&p[8..16]));
+                if !x.is_nan() && !y.is_nan() {
+                    bb[0] = bb[0].min(x);
+                    bb[1] = bb[1].min(y);
+                    bb[2] = bb[2].max(x);
+                    bb[3] = bb[3].max(y);
+                }
             }
+            *at = end;
             Some(())
-        }
-        4..=7 => {
-            for _ in 0..word(at)? {
-                wkb_extend(b, at, bb, depth + 1)?;
+        };
+        match kind {
+            1..=3 => {
+                let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                match kind {
+                    1 => points(&mut at, 1, &mut bb)?,
+                    2 => {
+                        let n = word(&mut at)?;
+                        points(&mut at, n, &mut bb)?;
+                    }
+                    3 => {
+                        for _ in 0..word(&mut at)? {
+                            let n = word(&mut at)?;
+                            points(&mut at, n, &mut bb)?;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let leaf_bb = (bb[0] <= bb[2] && bb[1] <= bb[3]).then_some(bb);
+                f(&b[start..at], leaf_bb);
             }
-            Some(())
+            4..=7 => {
+                let n = word(&mut at)? as usize;
+                remaining = remaining.checked_add(n)?;
+                // Every nested WKB geometry is at least 5 bytes (byte order + 4-byte type).
+                if remaining > (b.len() - at) / 5 {
+                    return None;
+                }
+            }
+            _ => return None,
         }
-        _ => None,
     }
+    Some(())
 }
 
 #[cfg(test)]
@@ -918,7 +973,7 @@ mod tests {
     }
 
     use super::wkb_bbox;
-    use wbvector::{Coord, Geometry, Ring};
+    use crate::vector::{Coord, Geometry, Ring};
 
     #[test]
     fn repeated_columns_retain_positions_types_and_generated_selection_names() {
@@ -1045,12 +1100,12 @@ mod tests {
 
         // `open_vector` and `open_stream` read a URL in place too, not downloaded whole.
         let url = format!("{base}/points_by_features.parquet");
-        let ids = |layer: &wbvector::Layer| -> Vec<i64> {
+        let ids = |layer: &crate::vector::Layer| -> Vec<i64> {
             layer
                 .features
                 .iter()
                 .map(|f| match f.attributes[0] {
-                    wbvector::FieldValue::Integer(i) => i,
+                    crate::vector::FieldValue::Integer(i) => i,
                     ref v => panic!("{v:?}"),
                 })
                 .collect()

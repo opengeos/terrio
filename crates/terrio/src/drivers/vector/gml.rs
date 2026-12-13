@@ -23,6 +23,7 @@ mod schema;
 #[path = "gml_stream.rs"]
 mod stream;
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Curve, CurveSegment, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring, Surface};
 use crate::{Error, Result};
 use lists::{Inference, State, Sub};
 pub use options::{GmlFieldTypes, GmlOpenOptions, GmlSwapCoordinates};
@@ -31,7 +32,6 @@ use schema::{Scalar, is_gml};
 use std::fmt::Write as _;
 use std::path::Path;
 pub(crate) use stream::{GmlFeatures, GmlLayerStream, open as open_stream};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 pub(crate) const GEOMETRIES: &[&str] = &[
     "Point",
@@ -274,22 +274,37 @@ fn geometry_child(prop: &Element) -> Option<&Element> {
     prop.children.iter().find(|c| GEOMETRIES.contains(&c.name.as_str()))
 }
 
+/// Reads a GML file permissively for `TERRIO_WBVECTOR_FALLBACK=YES`, skipping per-layer CRS
+/// uniformity checks and naming a single layer after the file stem.
+pub(crate) fn read_permissive_fallback(path: &str) -> Result<Vec<Layer>> {
+    let bytes = std::fs::read(path)?;
+    let root = xml::parse(&xml::decode(&bytes))?;
+    let mut layers = parse_impl(&root, None, None, &GmlOpenOptions::default(), false)?;
+    if layers.len() == 1
+        && let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str())
+        && !stem.is_empty()
+    {
+        layers[0].name = stem.to_string();
+    }
+    Ok(layers)
+}
+
 /// Parses a GML document into layers.
 #[cfg(test)]
 pub fn parse(root: &Element, xsd: Option<&Element>) -> Result<Vec<Layer>> {
-    parse_impl(root, xsd, None, &GmlOpenOptions::default())
+    parse_impl(root, xsd, None, &GmlOpenOptions::default(), true)
 }
 
 /// Parses a GML document into layers with open options. `xsd` is the application schema; the
 /// options' `xsd` location is not read here.
 pub fn parse_with_options(root: &Element, xsd: Option<&Element>, options: &GmlOpenOptions) -> Result<Vec<Layer>> {
-    parse_impl(root, xsd, None, options)
+    parse_impl(root, xsd, None, options, true)
 }
 
 /// A WFS page, under the strict schema DescribeFeatureType gave. The WFS driver does not take
 /// the GML open options.
 pub(crate) fn parse_with_schema(root: &Element, schema: &ApplicationSchema<'_>) -> Result<Vec<Layer>> {
-    parse_impl(root, None, Some(schema), &GmlOpenOptions::default())
+    parse_impl(root, None, Some(schema), &GmlOpenOptions::default(), true)
 }
 
 fn parse_impl(
@@ -297,6 +312,7 @@ fn parse_impl(
     xsd: Option<&Element>,
     compiled: Option<&ApplicationSchema<'_>>,
     options: &GmlOpenOptions,
+    strict_crs: bool,
 ) -> Result<Vec<Layer>> {
     let mut groups: Vec<(String, Vec<FeatureRef<'_>>)> = Vec::new();
     for feature in feature_refs(root) {
@@ -322,9 +338,11 @@ fn parse_impl(
         plan.declare_list_types();
         // One layer uses one coordinate convention. Refuse conflicting declarations,
         // including nested geometry members, before applying its shared XY normalization.
-        for raw in &raws {
-            if let Some(node) = raw.geometry {
-                plan.check_geometry(node)?;
+        if strict_crs {
+            for raw in &raws {
+                if let Some(node) = raw.geometry {
+                    plan.check_geometry(node)?;
+                }
             }
         }
         plan.warn_file_order(crate::warnings::warn);
@@ -1045,22 +1063,7 @@ pub(crate) fn authority_axis_order(srs_name: &str) -> bool {
 }
 
 fn swap_xy(g: Geometry) -> Geometry {
-    let sw = |c: Coord| Coord { x: c.y, y: c.x, ..c };
-    let sv = |cs: Vec<Coord>| cs.into_iter().map(sw).collect::<Vec<_>>();
-    let sr = |r: Ring| Ring::new(sv(r.0));
-    match g {
-        Geometry::Point(c) => Geometry::Point(sw(c)),
-        Geometry::LineString(cs) => Geometry::LineString(sv(cs)),
-        Geometry::MultiPoint(cs) => Geometry::MultiPoint(sv(cs)),
-        Geometry::MultiLineString(ls) => Geometry::MultiLineString(ls.into_iter().map(sv).collect()),
-        Geometry::Polygon { exterior, interiors } => {
-            Geometry::Polygon { exterior: sr(exterior), interiors: interiors.into_iter().map(sr).collect() }
-        }
-        Geometry::MultiPolygon(ps) => {
-            Geometry::MultiPolygon(ps.into_iter().map(|(e, hs)| (sr(e), hs.into_iter().map(sr).collect())).collect())
-        }
-        Geometry::GeometryCollection(gs) => Geometry::GeometryCollection(gs.into_iter().map(swap_xy).collect()),
-    }
+    crate::ops::vector_geom::swap_xy(g)
 }
 
 /// Parses a coordinate list: `pos`, `posList`, GML 2 `coordinates` and `coord` elements under an
@@ -1104,16 +1107,190 @@ fn coords(e: &Element, dim: usize) -> Vec<Coord> {
     out
 }
 
-fn ring(e: &Element, dim: usize) -> Ring {
-    crate::vector::open_ring(coords(e, dim))
+fn stitch_linestring(segments: Vec<Vec<Coord>>) -> Vec<Coord> {
+    let mut out: Vec<Coord> = Vec::new();
+    for seg in segments {
+        for (i, c) in seg.into_iter().enumerate() {
+            if i == 0 && out.last().is_some_and(|prev| crate::vector::coord_eq(prev, &c)) {
+                continue;
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
-fn polygon(e: &Element, dim: usize) -> Option<(Ring, Vec<Ring>)> {
-    // A Surface holds PolygonPatch elements: use the first.
-    let e = e.find("PolygonPatch").unwrap_or(e);
-    let exterior = e.child("exterior").or_else(|| e.child("outerBoundaryIs")).map(|x| ring(x, dim))?;
-    let interiors = e.children.iter().filter(|c| c.name == "interior" || c.name == "innerBoundaryIs").map(|x| ring(x, dim)).collect();
-    Some((exterior, interiors))
+fn parse_curve_segment(e: &Element, dim: usize) -> Option<CurveSegment> {
+    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+    match e.name.as_str() {
+        "LineStringSegment" | "LineString" => Some(CurveSegment::LineString(coords(e, dim))),
+        "Arc" => {
+            let cs = coords(e, dim);
+            (cs.len() == 3).then_some(CurveSegment::CircularString(cs))
+        }
+        "ArcString" => {
+            let cs = coords(e, dim);
+            crate::vector::curve::is_valid_circular_string_len(cs.len()).then_some(CurveSegment::CircularString(cs))
+        }
+        "Circle" => {
+            let cs = coords(e, dim);
+            if cs.len() == 3 {
+                Some(CurveSegment::CircularString(crate::vector::curve::circle_from_three_points(&cs[0], &cs[1], &cs[2])))
+            } else {
+                crate::vector::curve::is_valid_circular_string_len(cs.len()).then_some(CurveSegment::CircularString(cs))
+            }
+        }
+        "CircleByCenterPoint" => {
+            let center = coords(e, dim).into_iter().next()?;
+            let radius: f64 = e.child_text("radius")?.trim().parse().ok()?;
+            if !radius.is_finite() || radius <= 0.0 {
+                return None;
+            }
+            Some(CurveSegment::CircularString(crate::vector::curve::circle_by_center_point(&center, radius)))
+        }
+        "ArcByCenterPoint" => {
+            let center = coords(e, dim).into_iter().next()?;
+            let radius: f64 = e.child_text("radius")?.trim().parse().ok()?;
+            let start_deg: f64 = e.child_text("startAngle")?.trim().parse().ok()?;
+            let end_deg: f64 = e.child_text("endAngle")?.trim().parse().ok()?;
+            if !radius.is_finite() || radius <= 0.0 || !start_deg.is_finite() || !end_deg.is_finite() {
+                return None;
+            }
+            Some(CurveSegment::CircularString(crate::vector::curve::arc_by_center_point(
+                &center,
+                radius,
+                start_deg.to_radians(),
+                end_deg.to_radians(),
+            )))
+        }
+        _ => None,
+    }
+}
+
+fn collapse_segments(segs: Vec<CurveSegment>) -> Option<Curve> {
+    if segs.is_empty() {
+        return None;
+    }
+    if segs.iter().all(|s| matches!(s, CurveSegment::LineString(_))) {
+        let lines = segs
+            .into_iter()
+            .map(|s| match s {
+                CurveSegment::LineString(cs) => cs,
+                CurveSegment::CircularString(_) => unreachable!(),
+            })
+            .collect();
+        return Some(Curve::LineString(stitch_linestring(lines)));
+    }
+    if segs.len() == 1 {
+        return Some(match segs.into_iter().next().unwrap() {
+            CurveSegment::LineString(cs) => Curve::LineString(cs),
+            CurveSegment::CircularString(cs) => Curve::CircularString(cs),
+        });
+    }
+    Some(Curve::CompoundCurve(segs))
+}
+
+fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
+    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+    match e.name.as_str() {
+        "LineString" | "LinearRing" => Some(Curve::LineString(coords(e, dim))),
+        "Curve" => {
+            if let Some(segments) = e.child("segments") {
+                let mut segs = Vec::new();
+                for child in &segments.children {
+                    let Some(seg) = parse_curve_segment(child, dim) else {
+                        crate::warnings::warn(format!("GML: ignoring curve with unsupported or invalid {} segment", child.name));
+                        return None;
+                    };
+                    segs.push(seg);
+                }
+                if !segs.is_empty() {
+                    return collapse_segments(segs);
+                }
+                return None;
+            }
+            Some(Curve::LineString(coords(e, dim)))
+        }
+        "CompositeCurve" => {
+            let mut segs = Vec::new();
+            let mut saw_member = false;
+            for m in &e.children {
+                if m.name == "curveMember"
+                    && let Some(child) = m.children.first()
+                {
+                    saw_member = true;
+                    let curve = parse_curve_element(child, dim)?;
+                    match curve {
+                        Curve::LineString(cs) => segs.push(CurveSegment::LineString(cs)),
+                        Curve::CircularString(cs) => segs.push(CurveSegment::CircularString(cs)),
+                        Curve::CompoundCurve(inner) => segs.extend(inner),
+                    }
+                }
+            }
+            if !segs.is_empty() {
+                collapse_segments(segs)
+            } else if saw_member {
+                None
+            } else {
+                Some(Curve::LineString(coords(e, dim)))
+            }
+        }
+        "Arc" | "ArcString" | "Circle" | "ArcByCenterPoint" | "CircleByCenterPoint" | "LineStringSegment" => parse_curve_segment(e, dim)
+            .map(|s| match s {
+                CurveSegment::LineString(cs) => Curve::LineString(cs),
+                CurveSegment::CircularString(cs) => Curve::CircularString(cs),
+            }),
+        _ => None,
+    }
+}
+
+fn boundary_curve(e: &Element, dim: usize) -> Option<Curve> {
+    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+    if let Some(ring_el) = e.child("Ring") {
+        let rdim = ring_el.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+        let mut segs = Vec::new();
+        for m in &ring_el.children {
+            if m.name == "curveMember"
+                && let Some(child) = m.children.first()
+            {
+                let curve = parse_curve_element(child, rdim)?;
+                match curve {
+                    Curve::LineString(cs) => segs.push(CurveSegment::LineString(cs)),
+                    Curve::CircularString(cs) => segs.push(CurveSegment::CircularString(cs)),
+                    Curve::CompoundCurve(inner) => segs.extend(inner),
+                }
+            }
+        }
+        return collapse_segments(segs);
+    }
+    Some(Curve::LineString(coords(e, dim)))
+}
+
+fn polygon_or_curve_surface(e: &Element, dim: usize) -> Option<Surface> {
+    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+    let exterior = e.child("exterior").or_else(|| e.child("outerBoundaryIs")).and_then(|x| boundary_curve(x, dim))?;
+    let mut interiors = Vec::new();
+    for x in e.children.iter().filter(|c| c.name == "interior" || c.name == "innerBoundaryIs") {
+        let Some(ring) = boundary_curve(x, dim) else {
+            crate::warnings::warn("GML: ignoring polygon with invalid interior ring".into());
+            return None;
+        };
+        interiors.push(ring);
+    }
+    let is_linear = matches!(exterior, Curve::LineString(_)) && interiors.iter().all(|r| matches!(r, Curve::LineString(_)));
+    if is_linear {
+        let Curve::LineString(ext_cs) = exterior else { unreachable!() };
+        let int_rings = interiors
+            .into_iter()
+            .map(|r| match r {
+                Curve::LineString(cs) => crate::vector::open_ring(cs),
+                _ => unreachable!(),
+            })
+            .collect();
+        Some(Surface::Polygon { exterior: crate::vector::open_ring(ext_cs), interiors: int_rings })
+    } else {
+        Some(Surface::CurvePolygon { exterior, interiors })
+    }
 }
 
 /// The geometries held by the member properties of a multi-geometry.
@@ -1129,15 +1306,46 @@ fn members(e: &Element, dim: usize) -> Vec<Geometry> {
     out
 }
 
-/// Parses a GML geometry element.
+/// Parses a GML geometry element, preserving circular-arc curves (`CircularString`,
+/// `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`).
 pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
     let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
     Some(match e.name.as_str() {
         "Point" => Geometry::Point(coords(e, dim).into_iter().next()?),
-        "LineString" | "Curve" | "LinearRing" | "CompositeCurve" => Geometry::LineString(coords(e, dim)),
-        "Polygon" | "Surface" => {
-            let (exterior, interiors) = polygon(e, dim)?;
-            Geometry::Polygon { exterior, interiors }
+        "LineString" | "LinearRing" => Geometry::LineString(coords(e, dim)),
+        "Curve" | "CompositeCurve" | "Arc" | "ArcString" | "Circle" | "ArcByCenterPoint" | "CircleByCenterPoint" => {
+            parse_curve_element(e, dim)?.into_geometry()
+        }
+        "Polygon" => polygon_or_curve_surface(e, dim)?.into_geometry(),
+        "Surface" => {
+            let patches: Vec<&Element> =
+                e.child("patches").map(|p| p.children.iter().filter(|c| c.name == "PolygonPatch").collect()).unwrap_or_default();
+            if patches.len() > 1 {
+                let mut surfaces = Vec::with_capacity(patches.len());
+                for p in patches {
+                    let Some(s) = polygon_or_curve_surface(p, dim) else {
+                        crate::warnings::warn("GML: ignoring surface with invalid PolygonPatch".into());
+                        return None;
+                    };
+                    surfaces.push(s);
+                }
+                if surfaces.iter().all(|s| matches!(s, Surface::Polygon { .. })) {
+                    Geometry::MultiPolygon(
+                        surfaces
+                            .into_iter()
+                            .map(|s| match s {
+                                Surface::Polygon { exterior, interiors } => (exterior, interiors),
+                                _ => unreachable!(),
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Geometry::MultiSurface(surfaces)
+                }
+            } else {
+                let target = patches.into_iter().next().or_else(|| e.find("PolygonPatch")).unwrap_or(e);
+                polygon_or_curve_surface(target, dim)?.into_geometry()
+            }
         }
         "OrientableSurface" => geometry(e.find("Polygon").or_else(|| e.find("Surface"))?, dim)?,
         "MultiPoint" => Geometry::MultiPoint(
@@ -1150,26 +1358,65 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
                 })
                 .collect(),
         ),
-        "MultiLineString" | "MultiCurve" => Geometry::MultiLineString(
-            members(e, dim)
-                .into_iter()
-                .flat_map(|g| match g {
-                    Geometry::LineString(cs) => vec![cs],
-                    Geometry::MultiLineString(ls) => ls,
-                    _ => vec![],
-                })
-                .collect(),
-        ),
-        "MultiPolygon" | "MultiSurface" | "CompositeSurface" => Geometry::MultiPolygon(
-            members(e, dim)
-                .into_iter()
-                .flat_map(|g| match g {
-                    Geometry::Polygon { exterior, interiors } => vec![(exterior, interiors)],
-                    Geometry::MultiPolygon(ps) => ps,
-                    _ => vec![],
-                })
-                .collect(),
-        ),
+        "MultiLineString" | "MultiCurve" => {
+            let parts = members(e, dim);
+            let has_curve = parts.iter().any(Geometry::is_curved);
+            if has_curve {
+                let curves = parts
+                    .into_iter()
+                    .flat_map(|g| match g {
+                        Geometry::LineString(cs) => vec![Curve::LineString(cs)],
+                        Geometry::CircularString(cs) => vec![Curve::CircularString(cs)],
+                        Geometry::CompoundCurve(segs) => vec![Curve::CompoundCurve(segs)],
+                        Geometry::MultiLineString(ls) => ls.into_iter().map(Curve::LineString).collect(),
+                        Geometry::MultiCurve(cs) => cs,
+                        _ => vec![],
+                    })
+                    .collect();
+                Geometry::MultiCurve(curves)
+            } else {
+                Geometry::MultiLineString(
+                    parts
+                        .into_iter()
+                        .flat_map(|g| match g {
+                            Geometry::LineString(cs) => vec![cs],
+                            Geometry::MultiLineString(ls) => ls,
+                            _ => vec![],
+                        })
+                        .collect(),
+                )
+            }
+        }
+        "MultiPolygon" | "MultiSurface" | "CompositeSurface" => {
+            let parts = members(e, dim);
+            let has_curve = parts.iter().any(Geometry::is_curved);
+            if has_curve {
+                let surfaces = parts
+                    .into_iter()
+                    .flat_map(|g| match g {
+                        Geometry::Polygon { exterior, interiors } => vec![Surface::Polygon { exterior, interiors }],
+                        Geometry::CurvePolygon { exterior, interiors } => vec![Surface::CurvePolygon { exterior, interiors }],
+                        Geometry::MultiPolygon(ps) => {
+                            ps.into_iter().map(|(exterior, interiors)| Surface::Polygon { exterior, interiors }).collect()
+                        }
+                        Geometry::MultiSurface(ss) => ss,
+                        _ => vec![],
+                    })
+                    .collect();
+                Geometry::MultiSurface(surfaces)
+            } else {
+                Geometry::MultiPolygon(
+                    parts
+                        .into_iter()
+                        .flat_map(|g| match g {
+                            Geometry::Polygon { exterior, interiors } => vec![(exterior, interiors)],
+                            Geometry::MultiPolygon(ps) => ps,
+                            _ => vec![],
+                        })
+                        .collect(),
+                )
+            }
+        }
         "MultiGeometry" | "GeometryCollection" => Geometry::GeometryCollection(members(e, dim)),
         _ => return None,
     })
@@ -1376,6 +1623,78 @@ fn write_polygon(s: &mut String, exterior: &Ring, interiors: &[Ring], srs: &str,
     s.push_str("</gml:Polygon>");
 }
 
+fn write_circular_string(s: &mut String, cs: &[Coord], srs: &str, swap: bool, id: &str) {
+    let z = cs.iter().any(|c| c.z.is_some());
+    let _ = write!(s, r#"<gml:Curve{srs} gml:id="{id}"><gml:segments><gml:ArcString><gml:posList{}>"#, dim_attr(z));
+    pos_list(s, cs, false, swap);
+    s.push_str("</gml:posList></gml:ArcString></gml:segments></gml:Curve>");
+}
+
+fn write_curve_segment(s: &mut String, seg: &CurveSegment, swap: bool, id: &str) {
+    match seg {
+        CurveSegment::LineString(cs) => {
+            let z = cs.iter().any(|c| c.z.is_some());
+            let _ = write!(s, r#"<gml:LineString gml:id="{id}"><gml:posList{}>"#, dim_attr(z));
+            pos_list(s, cs, false, swap);
+            s.push_str("</gml:posList></gml:LineString>");
+        }
+        CurveSegment::CircularString(cs) => write_circular_string(s, cs, "", swap, id),
+    }
+}
+
+fn write_compound_curve(s: &mut String, segs: &[CurveSegment], srs: &str, swap: bool, id: &str, counter: &mut usize) {
+    let _ = write!(s, r#"<gml:CompositeCurve{srs} gml:id="{id}">"#);
+    for seg in segs {
+        *counter += 1;
+        let cid = format!("{id}.{}", *counter - 1);
+        s.push_str("<gml:curveMember>");
+        write_curve_segment(s, seg, swap, &cid);
+        s.push_str("</gml:curveMember>");
+    }
+    s.push_str("</gml:CompositeCurve>");
+}
+
+fn write_curve_ring(s: &mut String, c: &Curve, swap: bool, id: &str, counter: &mut usize) {
+    match c {
+        Curve::LineString(cs) => {
+            let z = cs.iter().any(|p| p.z.is_some());
+            let _ = write!(s, "<gml:LinearRing><gml:posList{}>", dim_attr(z));
+            pos_list(s, cs, true, swap);
+            s.push_str("</gml:posList></gml:LinearRing>");
+        }
+        Curve::CircularString(cs) => {
+            *counter += 1;
+            let cid = format!("{id}.{}", *counter - 1);
+            s.push_str("<gml:Ring><gml:curveMember>");
+            write_circular_string(s, cs, "", swap, &cid);
+            s.push_str("</gml:curveMember></gml:Ring>");
+        }
+        Curve::CompoundCurve(segs) => {
+            s.push_str("<gml:Ring>");
+            for seg in segs {
+                *counter += 1;
+                let cid = format!("{id}.{}", *counter - 1);
+                s.push_str("<gml:curveMember>");
+                write_curve_segment(s, seg, swap, &cid);
+                s.push_str("</gml:curveMember>");
+            }
+            s.push_str("</gml:Ring>");
+        }
+    }
+}
+
+fn write_curve_polygon(s: &mut String, exterior: &Curve, interiors: &[Curve], srs: &str, swap: bool, id: &str, counter: &mut usize) {
+    let _ = write!(s, r#"<gml:Polygon{srs} gml:id="{id}"><gml:exterior>"#);
+    write_curve_ring(s, exterior, swap, id, counter);
+    s.push_str("</gml:exterior>");
+    for hole in interiors {
+        s.push_str("<gml:interior>");
+        write_curve_ring(s, hole, swap, id, counter);
+        s.push_str("</gml:interior>");
+    }
+    s.push_str("</gml:Polygon>");
+}
+
 fn write_geometry(s: &mut String, g: &Geometry, srs: &str, swap: bool, id: &str, counter: &mut usize) {
     let sub = |counter: &mut usize| {
         *counter += 1;
@@ -1428,6 +1747,38 @@ fn write_geometry(s: &mut String, g: &Geometry, srs: &str, swap: bool, id: &str,
                 s.push_str("</gml:geometryMember>");
             }
             s.push_str("</gml:MultiGeometry>");
+        }
+        Geometry::CircularString(cs) => write_circular_string(s, cs, srs, swap, id),
+        Geometry::CompoundCurve(segs) => write_compound_curve(s, segs, srs, swap, id, counter),
+        Geometry::CurvePolygon { exterior, interiors } => write_curve_polygon(s, exterior, interiors, srs, swap, id, counter),
+        Geometry::MultiCurve(curves) => {
+            let _ = write!(s, r#"<gml:MultiCurve{srs} gml:id="{id}">"#);
+            for c in curves {
+                s.push_str("<gml:curveMember>");
+                match c {
+                    Curve::LineString(cs) => write_geometry(s, &Geometry::LineString(cs.clone()), "", swap, &sub(counter), counter),
+                    Curve::CircularString(cs) => write_circular_string(s, cs, "", swap, &sub(counter)),
+                    Curve::CompoundCurve(segs) => {
+                        let cid = sub(counter);
+                        write_compound_curve(s, segs, "", swap, &cid, counter);
+                    }
+                }
+                s.push_str("</gml:curveMember>");
+            }
+            s.push_str("</gml:MultiCurve>");
+        }
+        Geometry::MultiSurface(surfaces) => {
+            let _ = write!(s, r#"<gml:MultiSurface{srs} gml:id="{id}">"#);
+            for surf in surfaces {
+                s.push_str("<gml:surfaceMember>");
+                let sid = sub(counter);
+                match surf {
+                    Surface::Polygon { exterior, interiors } => write_polygon(s, exterior, interiors, "", swap, &sid),
+                    Surface::CurvePolygon { exterior, interiors } => write_curve_polygon(s, exterior, interiors, "", swap, &sid, counter),
+                }
+                s.push_str("</gml:surfaceMember>");
+            }
+            s.push_str("</gml:MultiSurface>");
         }
     }
 }
@@ -1811,5 +2162,224 @@ mod tests {
         assert_eq!(back.features[0].geometry, Some(Geometry::point(10.5, 45.0)));
         assert_eq!(back.features[0].attributes[1], FieldValue::Text("A & B".into()));
         assert_eq!(back.schema.fields()[2].field_type, FieldType::Float);
+    }
+
+    #[test]
+    fn parses_and_round_trips_xplangml_curve_geometries() {
+        let gml = r#"<?xml version="1.0" encoding="utf-8"?>
+<xplan:XPlanAuszug xmlns:xplan="http://www.xplanung.de/xplangml/6/0" xmlns:gml="http://www.opengis.net/gml/3.2" gml:id="doc.1">
+  <gml:featureMember>
+    <xplan:BP_BaugebietsTeilFlaeche gml:id="f.arc">
+      <xplan:name>arc</xplan:name>
+      <xplan:position>
+        <gml:Curve srsName="EPSG:25832" gml:id="g.1">
+          <gml:segments>
+            <gml:Arc><gml:posList>500000 5500000 500010 5500010 500020 5500000</gml:posList></gml:Arc>
+          </gml:segments>
+        </gml:Curve>
+      </xplan:position>
+    </xplan:BP_BaugebietsTeilFlaeche>
+  </gml:featureMember>
+  <gml:featureMember>
+    <xplan:BP_BaugebietsTeilFlaeche gml:id="f.arcstring">
+      <xplan:name>arcstring</xplan:name>
+      <xplan:position>
+        <gml:Curve srsName="EPSG:25832" gml:id="g.2">
+          <gml:segments>
+            <gml:ArcString><gml:posList>0 0 1 1 2 0 3 -1 4 0</gml:posList></gml:ArcString>
+          </gml:segments>
+        </gml:Curve>
+      </xplan:position>
+    </xplan:BP_BaugebietsTeilFlaeche>
+  </gml:featureMember>
+  <gml:featureMember>
+    <xplan:BP_BaugebietsTeilFlaeche gml:id="f.circle">
+      <xplan:name>circle</xplan:name>
+      <xplan:position>
+        <gml:Curve srsName="EPSG:25832" gml:id="g.3">
+          <gml:segments>
+            <gml:Circle><gml:posList>0 0 1 1 2 0</gml:posList></gml:Circle>
+          </gml:segments>
+        </gml:Curve>
+      </xplan:position>
+    </xplan:BP_BaugebietsTeilFlaeche>
+  </gml:featureMember>
+  <gml:featureMember>
+    <xplan:BP_BaugebietsTeilFlaeche gml:id="f.arccenter">
+      <xplan:name>arc_center</xplan:name>
+      <xplan:position>
+        <gml:Curve srsName="EPSG:25832" gml:id="g.4">
+          <gml:segments>
+            <gml:ArcByCenterPoint numArc="1">
+              <gml:pos>0 0</gml:pos>
+              <gml:radius uom="m">10</gml:radius>
+              <gml:startAngle uom="deg">0</gml:startAngle>
+              <gml:endAngle uom="deg">90</gml:endAngle>
+            </gml:ArcByCenterPoint>
+          </gml:segments>
+        </gml:Curve>
+      </xplan:position>
+    </xplan:BP_BaugebietsTeilFlaeche>
+  </gml:featureMember>
+  <gml:featureMember>
+    <xplan:BP_BaugebietsTeilFlaeche gml:id="f.circlecenter">
+      <xplan:name>circle_center</xplan:name>
+      <xplan:position>
+        <gml:Polygon srsName="EPSG:25832" gml:id="g.5">
+          <gml:exterior>
+            <gml:Ring>
+              <gml:curveMember>
+                <gml:Curve gml:id="g.5.c">
+                  <gml:segments>
+                    <gml:CircleByCenterPoint numArc="1">
+                      <gml:pos>5 5</gml:pos>
+                      <gml:radius uom="m">2</gml:radius>
+                    </gml:CircleByCenterPoint>
+                  </gml:segments>
+                </gml:Curve>
+              </gml:curveMember>
+            </gml:Ring>
+          </gml:exterior>
+        </gml:Polygon>
+      </xplan:position>
+    </xplan:BP_BaugebietsTeilFlaeche>
+  </gml:featureMember>
+  <gml:featureMember>
+    <xplan:BP_BaugebietsTeilFlaeche gml:id="f.compoundpoly">
+      <xplan:name>compound_poly</xplan:name>
+      <xplan:position>
+        <gml:Surface srsName="EPSG:25832" gml:id="g.6">
+          <gml:patches>
+            <gml:PolygonPatch>
+              <gml:exterior>
+                <gml:Ring>
+                  <gml:curveMember><gml:LineString gml:id="g.6.1"><gml:posList>0 0 4 0</gml:posList></gml:LineString></gml:curveMember>
+                  <gml:curveMember><gml:Curve gml:id="g.6.2"><gml:segments><gml:Arc><gml:posList>4 0 5 1 4 2</gml:posList></gml:Arc></gml:segments></gml:Curve></gml:curveMember>
+                  <gml:curveMember><gml:LineString gml:id="g.6.3"><gml:posList>4 2 0 2 0 0</gml:posList></gml:LineString></gml:curveMember>
+                </gml:Ring>
+              </gml:exterior>
+              <gml:interior>
+                <gml:LinearRing><gml:posList>1 0.5 2 0.5 2 1.5 1 1.5 1 0.5</gml:posList></gml:LinearRing>
+              </gml:interior>
+            </gml:PolygonPatch>
+          </gml:patches>
+        </gml:Surface>
+      </xplan:position>
+    </xplan:BP_BaugebietsTeilFlaeche>
+  </gml:featureMember>
+  <gml:featureMember>
+    <xplan:BP_BaugebietsTeilFlaeche gml:id="f.multicurve">
+      <xplan:name>multicurve</xplan:name>
+      <xplan:position>
+        <gml:MultiCurve srsName="EPSG:25832" gml:id="g.7">
+          <gml:curveMember><gml:LineString gml:id="g.7.1"><gml:posList>0 0 1 1</gml:posList></gml:LineString></gml:curveMember>
+          <gml:curveMember><gml:Curve gml:id="g.7.2"><gml:segments><gml:Arc><gml:posList>1 1 2 2 3 1</gml:posList></gml:Arc></gml:segments></gml:Curve></gml:curveMember>
+        </gml:MultiCurve>
+      </xplan:position>
+    </xplan:BP_BaugebietsTeilFlaeche>
+  </gml:featureMember>
+  <gml:featureMember>
+    <xplan:BP_BaugebietsTeilFlaeche gml:id="f.multisurface">
+      <xplan:name>multisurface</xplan:name>
+      <xplan:position>
+        <gml:MultiSurface srsName="EPSG:25832" gml:id="g.8">
+          <gml:surfaceMember><gml:Polygon gml:id="g.8.1"><gml:exterior><gml:LinearRing><gml:posList>0 0 1 0 1 1 0 0</gml:posList></gml:LinearRing></gml:exterior></gml:Polygon></gml:surfaceMember>
+          <gml:surfaceMember><gml:Polygon gml:id="g.8.2"><gml:exterior><gml:Ring><gml:curveMember><gml:Curve gml:id="g.8.2c"><gml:segments><gml:Circle><gml:posList>10 0 11 1 12 0</gml:posList></gml:Circle></gml:segments></gml:Curve></gml:curveMember></gml:Ring></gml:exterior></gml:Polygon></gml:surfaceMember>
+        </gml:MultiSurface>
+      </xplan:position>
+    </xplan:BP_BaugebietsTeilFlaeche>
+  </gml:featureMember>
+</xplan:XPlanAuszug>"#;
+        let layers = parse(&xml::parse(gml).unwrap(), None).unwrap();
+        assert_eq!(layers.len(), 1);
+        let l = &layers[0];
+        assert_eq!(l.crs_epsg(), Some(25832));
+        assert_eq!(l.features.len(), 8);
+        assert!(matches!(&l.features[0].geometry, Some(Geometry::CircularString(cs)) if cs.len() == 3));
+        assert!(matches!(&l.features[1].geometry, Some(Geometry::CircularString(cs)) if cs.len() == 5));
+        assert!(matches!(&l.features[2].geometry, Some(Geometry::CircularString(cs)) if cs.len() == 5));
+        // ArcByCenterPoint: (10, 0), (~7.071, ~7.071), (~0, 10)
+        let Some(Geometry::CircularString(arc_c)) = &l.features[3].geometry else { panic!("expected CircularString") };
+        assert_eq!(arc_c.len(), 3);
+        assert!((arc_c[0].x - 10.0).abs() < 1e-12 && arc_c[0].y.abs() < 1e-12);
+        assert!((arc_c[1].x - std::f64::consts::FRAC_1_SQRT_2 * 10.0).abs() < 1e-12);
+        assert!((arc_c[2].y - 10.0).abs() < 1e-12);
+        // CircleByCenterPoint inside Polygon/Ring -> CurvePolygon with 5-point CircularString
+        assert!(matches!(
+            &l.features[4].geometry,
+            Some(Geometry::CurvePolygon { exterior: Curve::CircularString(cs), interiors }) if cs.len() == 5 && interiors.is_empty()
+        ));
+        // Compound CurvePolygon with 1 linear interior hole
+        assert!(matches!(
+            &l.features[5].geometry,
+            Some(Geometry::CurvePolygon { exterior: Curve::CompoundCurve(segs), interiors }) if segs.len() == 3 && interiors.len() == 1
+        ));
+        assert!(matches!(&l.features[6].geometry, Some(Geometry::MultiCurve(cs)) if cs.len() == 2));
+        assert!(matches!(&l.features[7].geometry, Some(Geometry::MultiSurface(ss)) if ss.len() == 2));
+
+        // Write back to GML 3.2 and round-trip every single curved geometry unchanged!
+        let written = to_string(l, "xplan.xsd").unwrap();
+        let schema = xml::parse(&xsd(l)).unwrap();
+        let back = &parse(&xml::parse(&written).unwrap(), Some(&schema)).unwrap()[0];
+        assert_eq!(back.features.len(), l.features.len());
+        for (i, (orig, rt)) in l.features.iter().zip(&back.features).enumerate() {
+            assert_eq!(rt.geometry, orig.geometry, "feature {i} round-trip mismatch");
+        }
+
+        // A Curve containing a malformed 2-point Arc alongside a LineStringSegment must not
+        // silently drop the Arc and stitch a partial curve across the gap.
+        let bad_arc = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="urn:test">
+          <gml:featureMember><app:Bad gml:id="b1"><app:geom>
+            <gml:Curve srsDimension="2"><gml:segments>
+              <gml:LineStringSegment><gml:posList>0 0 1 0</gml:posList></gml:LineStringSegment>
+              <gml:Arc><gml:posList>1 0 2 0</gml:posList></gml:Arc>
+              <gml:LineStringSegment><gml:posList>2 0 3 0</gml:posList></gml:LineStringSegment>
+            </gml:segments></gml:Curve>
+          </app:geom></app:Bad></gml:featureMember>
+        </gml:FeatureCollection>"#;
+        let bad_layers = parse(&xml::parse(bad_arc).unwrap(), None).unwrap();
+        assert!(bad_layers[0].features[0].geometry.is_none());
+
+        // A Polygon with a malformed curved interior ring must not silently lose its hole.
+        let bad_hole = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="urn:test">
+          <gml:featureMember><app:BadHole gml:id="bh1"><app:geom>
+            <gml:Polygon srsDimension="2">
+              <gml:exterior><gml:LinearRing><gml:posList>0 0 10 0 10 10 0 10 0 0</gml:posList></gml:LinearRing></gml:exterior>
+              <gml:interior><gml:Ring><gml:curveMember>
+                <gml:Curve><gml:segments><gml:Arc><gml:posList>2 2 4 4</gml:posList></gml:Arc></gml:segments></gml:Curve>
+              </gml:curveMember></gml:Ring></gml:interior>
+            </gml:Polygon>
+          </app:geom></app:BadHole></gml:featureMember>
+        </gml:FeatureCollection>"#;
+        let bad_hole_layers = parse(&xml::parse(bad_hole).unwrap(), None).unwrap();
+        assert!(bad_hole_layers[0].features[0].geometry.is_none());
+
+        // A multi-patch Surface with one malformed patch must not silently drop the bad patch.
+        let bad_patch = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="urn:test">
+          <gml:featureMember><app:BadPatch gml:id="bp1"><app:geom>
+            <gml:Surface srsDimension="2"><gml:patches>
+              <gml:PolygonPatch><gml:exterior><gml:LinearRing><gml:posList>0 0 1 0 1 1 0 0</gml:posList></gml:LinearRing></gml:exterior></gml:PolygonPatch>
+              <gml:PolygonPatch><gml:exterior><gml:Ring><gml:curveMember>
+                <gml:Curve><gml:segments><gml:Arc><gml:posList>2 2 4 4</gml:posList></gml:Arc></gml:segments></gml:Curve>
+              </gml:curveMember></gml:Ring></gml:exterior></gml:PolygonPatch>
+            </gml:patches></gml:Surface>
+          </app:geom></app:BadPatch></gml:featureMember>
+        </gml:FeatureCollection>"#;
+        let bad_patch_layers = parse(&xml::parse(bad_patch).unwrap(), None).unwrap();
+        assert!(bad_patch_layers[0].features[0].geometry.is_none());
+
+        // An unsupported curve segment (e.g. Spline) between two LineStringSegments must not
+        // be silently dropped and stitched across the gap.
+        let unsupported_seg = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="urn:test">
+          <gml:featureMember><app:BadSpline gml:id="bs1"><app:geom>
+            <gml:Curve srsDimension="2"><gml:segments>
+              <gml:LineStringSegment><gml:posList>0 0 1 0</gml:posList></gml:LineStringSegment>
+              <gml:Spline><gml:posList>1 0 1.5 1 2 0</gml:posList></gml:Spline>
+              <gml:LineStringSegment><gml:posList>2 0 3 0</gml:posList></gml:LineStringSegment>
+            </gml:segments></gml:Curve>
+          </app:geom></app:BadSpline></gml:featureMember>
+        </gml:FeatureCollection>"#;
+        let unsupported_layers = parse(&xml::parse(unsupported_seg).unwrap(), None).unwrap();
+        assert!(unsupported_layers[0].features[0].geometry.is_none());
     }
 }

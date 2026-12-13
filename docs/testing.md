@@ -282,11 +282,13 @@ with and without a driver, and checks the whole exception chain.
 in a byte range of a URL, which the EPT reader refuses, and checks that the refusal names them so.
 `cargo test -p terrio --lib locations_without` opens missing names that terrio reads as local
 paths but that are written as locations (URLs of schemes terrio does not read, such as `ftp://`
-and `gcs://`, and `/vsi` prefixes it does not read, such as `/vsis3_streaming/`), and an `az://`
-location whose account name is not valid, through `open`, `open_raster` (eager and lazy),
-`open_vector` and `info::info_path` (on Unix, without the `gdal` feature). It checks that each
-error names the location without its userinfo, query and fragment, and that a local file name,
-`?` and `#` included, is shown as given.
+and `gcs://`, and `/vsi` prefixes it does not read, such as `/vsis3_streaming/`): alone, with
+the extension of a reader that words its own errors (JPEG 2000, netCDF, HDF5, Arc/Info grid,
+SRTM tile, Zarr store), or wrapped in a subdataset name (`NETCDF:"gcs://...":var`,
+`GTIFF_DIR:1:...`). It also opens an `az://` location whose account name is not valid. The
+opens are `open`, `open_raster` (eager and lazy), `open_vector` and `info::info_path` (on Unix,
+without the `gdal` feature). It checks that each error names the location without its userinfo,
+query and fragment, and that a local file name, `?` and `#` included, is shown as given.
 
 ## Configuration alias precedence
 

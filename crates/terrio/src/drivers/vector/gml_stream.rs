@@ -24,13 +24,13 @@ use super::{
     FeatureRef, GmlOpenOptions, LayerPlan, LayerScan, MAX_REFERENCE_NAMES, Raw, envelope_srs_name, explicit_schema, first_geometry,
     layer_model, sidecar_schema_warning,
 };
+use crate::vector::{Feature, Layer};
 use crate::{Error, Result};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
-use wbvector::{Feature, Layer};
 
 /// The most bytes of one feature the stream holds, which it keeps whole: the XML input limit of
 /// CityGML documents ([`super::super::citygml::MAX_INPUT_BYTES`]). A first pass that meets a larger

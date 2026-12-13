@@ -2,10 +2,10 @@
 //!
 //! terrio opens rasters, vector datasets and point clouds in many formats through one API,
 //! converts between them, reprojects, and runs GDAL-style operations, without C dependencies: it
-//! builds anywhere Rust does, WebAssembly included. Format codecs come from the `wbraster`,
-//! `wbvector`, `wbprojection` and `laz` crates; terrio adds format detection, remote and archived
-//! inputs, its own drivers where those libraries are wrong or missing, and the operations. Results
-//! are compared with GDAL's on real-world files.
+//! builds anywhere Rust does, WebAssembly included. Format codecs build on terrio's own pure-Rust
+//! raster and vector models (adapted from `wbraster` and `wbvector`), `wbprojection` and `laz`;
+//! terrio adds format detection, remote and archived inputs, native drivers and GDAL-style
+//! operations. Results are compared with GDAL's on real-world files.
 //!
 //! # A tour
 //!
@@ -121,11 +121,10 @@
 //!
 //! Rasters are [`crate::raster::Raster`]s (re-exported as [`Raster`]): band-major typed pixels with
 //! georeferencing and a CRS, wrapped in a [`RasterDataset`] that records the driver and whether
-//! the nodata value is declared. Vector layers are [`wbvector::Layer`]s (re-exported as
+//! the nodata value is declared. Vector layers are [`crate::vector::Layer`]s (re-exported as
 //! [`Layer`]), with [`Feature`]s, a field schema and [`Geometry`]s. These types belong to
-//! terrio's public API: use them through terrio's re-exports (here, [`raster`] and [`vector`])
-//! rather than depending on `wbraster` or `wbvector` directly, so that the versions always match.
-//! A breaking release of either crate that terrio adopts is a breaking release of terrio.
+//! terrio's public API: import them from terrio (`terrio::raster` and `terrio::vector`, or the
+//! crate-root re-exports).
 //!
 //! ## Raster buffer layout
 //!
@@ -383,7 +382,7 @@ pub use raster::{DataType, Raster, RasterConfig};
 // Building a `Raster` from its pixels without a nodata fill.
 pub use pixel::{complex_components_from_iter, raster_from_data};
 /// The vector types: layers of features with geometries and attributes.
-pub use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
+pub use vector::{Curve, CurveSegment, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Surface};
 
 /// A feature's ID as the signed 64-bit integer of its source.
 ///

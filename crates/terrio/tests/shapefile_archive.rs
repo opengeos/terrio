@@ -89,7 +89,7 @@ fn text_boundary_and_unsupported_geometry() {
     let bytes = write_vector_bytes(&input.layers, "p.shp.zip", &Default::default()).unwrap();
     let back = open_vector_bytes(bytes, "p.zip", &Default::default()).unwrap();
     assert_eq!(back.layers[0].features[0].attributes[name], FieldValue::Text("é".repeat(127)));
-    input.layers[0].features[0].geometry = Some(terrio::Geometry::Point(wbvector::Coord { x: 1.0, y: 2.0, z: None, m: Some(3.0) }));
+    input.layers[0].features[0].geometry = Some(terrio::Geometry::Point(terrio::vector::Coord { x: 1.0, y: 2.0, z: None, m: Some(3.0) }));
     assert!(write_vector_bytes(&input.layers, "p.shp.zip", &Default::default()).unwrap_err().to_string().contains("M coordinates"));
     input.layers[0].features[0].geometry = Some(terrio::Geometry::GeometryCollection(vec![]));
     assert!(write_vector_bytes(&input.layers, "p.shp.zip", &Default::default()).is_err());
@@ -103,7 +103,7 @@ fn unrepresentable_fields_and_mixed_geometry_are_errors() {
     assert!(write_vector_bytes(&input.layers, "p.shp.zip", &Default::default()).unwrap_err().to_string().contains("18 decimal columns"));
     input.layers[0].features[0].attributes[id] = FieldValue::Integer(1);
     input.layers[0].features[1].geometry =
-        Some(terrio::Geometry::LineString(vec![wbvector::Coord::xy(0.0, 0.0), wbvector::Coord::xy(1.0, 1.0)]));
+        Some(terrio::Geometry::LineString(vec![terrio::vector::Coord::xy(0.0, 0.0), terrio::vector::Coord::xy(1.0, 1.0)]));
     assert!(write_vector_bytes(&input.layers, "p.shp.zip", &Default::default()).unwrap_err().to_string().contains("mixes types"));
     input.layers[0].features[1].geometry = None;
     input.layers[0].add_field(terrio::FieldDef::new("blob", terrio::FieldType::Blob));

@@ -9,9 +9,9 @@
 
 use crate::crs::{SpatialRef, Transformer};
 use crate::ops::sql::{Expression, Select, field_index};
+use crate::vector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result, VectorWriteOptions};
 use std::borrow::Cow;
-use wbvector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// Select named layers without silently dropping requests for missing names.
 /// Retains source order and moves the layers instead of cloning their features.
@@ -445,6 +445,9 @@ impl SpatialFilter {
         if b.max_x < self.bbox.0 || b.min_x > self.bbox.2 || b.max_y < self.bbox.1 || b.min_y > self.bbox.3 {
             return false;
         }
+        if g.is_curved() {
+            return self.intersects(&g.to_linear());
+        }
         match g {
             Geometry::Point(c) => self.contains(c.x, c.y),
             Geometry::MultiPoint(cs) => cs.iter().any(|c| self.contains(c.x, c.y)),
@@ -453,6 +456,11 @@ impl SpatialFilter {
             Geometry::Polygon { exterior, interiors } => self.polygon_intersects(exterior, interiors),
             Geometry::MultiPolygon(ps) => ps.iter().any(|(e, h)| self.polygon_intersects(e, h)),
             Geometry::GeometryCollection(gs) => gs.iter().any(|g| self.intersects(g)),
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
     }
 
@@ -502,18 +510,80 @@ fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> Inside {
     let mut inside = false;
     for i in 0..n {
         let (a, b) = (ring[i], ring[(i + 1) % n]);
-        if orientation(a, b, (x, y)) == 0.0 && x >= a.0.min(b.0) && x <= a.0.max(b.0) && y >= a.1.min(b.1) && y <= a.1.max(b.1) {
+        let o = orientation(a, b, (x, y));
+        if o == 0.0 && x >= a.0.min(b.0) && x <= a.0.max(b.0) && y >= a.1.min(b.1) && y <= a.1.max(b.1) {
             return Inside::Boundary;
         }
-        if (a.1 > y) != (b.1 > y) && x < (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0 {
+        // Horizontal ray to +infinity crosses edge (a, b) iff (x, y) lies strictly to its left,
+        // i.e. orientation(a, b, (x, y)) > 0 for an upward edge (b.y > a.y) and < 0 for downward.
+        if (a.1 > y) != (b.1 > y) && ((b.1 > a.1 && o > 0.0) || (a.1 > b.1 && o < 0.0)) {
             inside = !inside;
         }
     }
     if inside { Inside::In } else { Inside::Out }
 }
 
+/// Splits a finite nonzero `f64` into `(mantissa, exponent)` with `1.0 <= mantissa.abs() < 2.0`
+/// and `v == mantissa * 2^exponent`.
+fn split_f64(v: f64) -> (f64, i32) {
+    let bits = v.to_bits();
+    let sign = bits & (1u64 << 63);
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    if exp == 0 {
+        let (m, e) = split_f64(v * f64::from_bits((1023 + 54) << 52));
+        return (m, e - 54);
+    }
+    let m = f64::from_bits(sign | (1023u64 << 52) | (bits & ((1u64 << 52) - 1)));
+    (m, exp - 1023)
+}
+
+/// Exact sign (`-1.0`, `0.0`, or `1.0`) of `a * b - c * d` for finite `f64`s, avoiding both
+/// overflow and underflow across the full IEEE 754 binary64 range.
+fn diff_of_products_sign(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let z1 = a == 0.0 || b == 0.0;
+    let z2 = c == 0.0 || d == 0.0;
+    if z1 && z2 {
+        return 0.0;
+    }
+    if z1 {
+        return if (c < 0.0) == (d < 0.0) { -1.0 } else { 1.0 };
+    }
+    if z2 {
+        return if (a < 0.0) == (b < 0.0) { 1.0 } else { -1.0 };
+    }
+    let neg1 = (a < 0.0) != (b < 0.0);
+    let neg2 = (c < 0.0) != (d < 0.0);
+    if neg1 != neg2 {
+        return if neg1 { -1.0 } else { 1.0 };
+    }
+    let norm_prod = |u: f64, v: f64| {
+        let (mu, eu) = split_f64(u.abs());
+        let (mv, ev) = split_f64(v.abs());
+        let hi = mu * mv;
+        let lo = mu.mul_add(mv, -hi);
+        if hi >= 2.0 { (eu + ev + 1, hi * 0.5, lo * 0.5) } else { (eu + ev, hi, lo) }
+    };
+    let (e1, hi1, lo1) = norm_prod(a, b);
+    let (e2, hi2, lo2) = norm_prod(c, d);
+    let ord = e1.cmp(&e2).then_with(|| hi1.total_cmp(&hi2)).then_with(|| lo1.total_cmp(&lo2));
+    match (ord, neg1) {
+        (std::cmp::Ordering::Equal, _) => 0.0,
+        (std::cmp::Ordering::Greater, false) | (std::cmp::Ordering::Less, true) => 1.0,
+        (std::cmp::Ordering::Less, false) | (std::cmp::Ordering::Greater, true) => -1.0,
+    }
+}
+
 fn orientation(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
-    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    if ![a.0, a.1, b.0, b.1, c.0, c.1].into_iter().all(f64::is_finite) {
+        return (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    }
+    let diff_pair = |u1: f64, u2: f64, o: f64| {
+        let (d1, d2) = (u1 - o, u2 - o);
+        if d1.is_finite() && d2.is_finite() { (d1, d2) } else { (u1 * 0.5 - o * 0.5, u2 * 0.5 - o * 0.5) }
+    };
+    let (dx1, dx2) = diff_pair(b.0, c.0, a.0);
+    let (dy1, dy2) = diff_pair(b.1, c.1, a.1);
+    diff_of_products_sign(dx1, dy2, dy1, dx2)
 }
 
 /// Whether two closed segments share a point.
@@ -535,6 +605,8 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
         Geometry::MultiPoint(cs) => cs.iter().map(|c| Geometry::Point(c.clone())).collect(),
         Geometry::MultiLineString(ls) => ls.iter().map(|l| Geometry::LineString(l.clone())).collect(),
         Geometry::MultiPolygon(ps) => ps.iter().map(|(e, h)| Geometry::Polygon { exterior: e.clone(), interiors: h.clone() }).collect(),
+        Geometry::MultiCurve(cs) => cs.iter().cloned().map(crate::vector::Curve::into_geometry).collect(),
+        Geometry::MultiSurface(ss) => ss.iter().cloned().map(crate::vector::Surface::into_geometry).collect(),
         Geometry::GeometryCollection(gs) => gs.iter().flat_map(explode).collect(),
         g => vec![g.clone()],
     }
@@ -545,6 +617,8 @@ fn promote_type(t: GeometryType) -> GeometryType {
         GeometryType::Point => GeometryType::MultiPoint,
         GeometryType::LineString => GeometryType::MultiLineString,
         GeometryType::Polygon => GeometryType::MultiPolygon,
+        GeometryType::CircularString | GeometryType::CompoundCurve => GeometryType::MultiCurve,
+        GeometryType::CurvePolygon => GeometryType::MultiSurface,
         t => t,
     }
 }
@@ -554,6 +628,8 @@ fn single_type(t: GeometryType) -> GeometryType {
         GeometryType::MultiPoint => GeometryType::Point,
         GeometryType::MultiLineString => GeometryType::LineString,
         GeometryType::MultiPolygon => GeometryType::Polygon,
+        GeometryType::MultiCurve => GeometryType::CompoundCurve,
+        GeometryType::MultiSurface => GeometryType::CurvePolygon,
         t => t,
     }
 }
@@ -569,13 +645,21 @@ pub fn convert_geometry(g: Geometry, conv: GeometryConversion) -> Geometry {
         // `translate` removes the geometries before converting: one geometry is left as it is.
         GeometryConversion::NoGeometry => return g,
         GeometryConversion::PromoteToMulti => match g.geom_type() {
-            T::Point | T::LineString | T::Polygon => promote_type(g.geom_type()),
+            T::Point | T::LineString | T::Polygon | T::CircularString | T::CompoundCurve | T::CurvePolygon => promote_type(g.geom_type()),
             _ => return g,
         },
         GeometryConversion::To(t) => t,
     };
     if g.geom_type() == target {
         return g;
+    }
+    if target.is_curved() || g.is_curved() {
+        let spec = crate::ops::vector_geom::GeometryTypeSpec {
+            base: Some(target),
+            z: crate::vector::geometry_dims(&g).0,
+            m: crate::vector::geometry_dims(&g).1,
+        };
+        return crate::ops::vector_geom::force_to(g, spec);
     }
     match (target, g) {
         (T::MultiPoint, Geometry::Point(c)) => Geometry::MultiPoint(vec![c]),
@@ -761,7 +845,7 @@ fn append_features(target: &mut Layer, src: &Layer) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{FieldDef, FieldType};
+    use crate::vector::{FieldDef, FieldType};
 
     #[cfg(feature = "xlsx")]
     #[test]

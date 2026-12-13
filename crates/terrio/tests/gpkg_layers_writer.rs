@@ -28,7 +28,10 @@ fn interleaved_layers_and_empty_tables_roundtrip() {
     assert!(writer.write(0, &bad).is_err());
     writer.write(0, &chunk(&points, 1, Geometry::point(30.0, -2.0))).unwrap();
     writer
-        .write(1, &chunk(&lines, 2, Geometry::LineString(vec![wbvector::Coord::xy(30.0, -2.0), wbvector::Coord::xy(30.1, -2.0)])))
+        .write(
+            1,
+            &chunk(&lines, 2, Geometry::LineString(vec![terrio::vector::Coord::xy(30.0, -2.0), terrio::vector::Coord::xy(30.1, -2.0)])),
+        )
         .unwrap();
     writer.write(0, &chunk(&points, 5_000_000_000, Geometry::point(30.2, -2.0))).unwrap();
     writer.finish().unwrap();

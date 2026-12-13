@@ -20,6 +20,7 @@ use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows}
 use super::geoparquet_zstd::{self, SharedInput};
 use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use arrow_array::builder::{BinaryBuilder, Float64Builder, StringBuilder};
 use arrow_array::cast::AsArray;
@@ -39,7 +40,6 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 #[path = "geoparquet_predicate.rs"]
 mod predicate;
@@ -53,10 +53,11 @@ pub(crate) struct Column {
     pub(crate) field_type: FieldType,
 }
 
-/// Reads a GeoParquet file, skipping the features whose bounding box is outside `bbox`
-/// `(min_x, min_y, max_x, max_y)`: whole row groups by the statistics of the bounding-box
-/// covering column or native geometry bounds, then rows by covering values (or by their
-/// geometries without one). Feature ids stay the row numbers in the file, as in GDAL.
+/// Reads a GeoParquet file, keeping the features whose geometry intersects `bbox`
+/// `(min_x, min_y, max_x, max_y)`, as GDAL 3.13.3's filter does: whole row groups are skipped by the
+/// statistics of the bounding-box covering column or native geometry bounds, then rows by covering
+/// values (or by their geometries without one), and the features read are kept when their geometry
+/// intersects the box. Feature ids stay the row numbers in the file, as in GDAL.
 pub fn read_filtered(path: &str, bbox: Option<(f64, f64, f64, f64)>) -> Result<Layer> {
     let name = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
     parse_source(|| open_file(path), name, None, bbox, None)
@@ -417,6 +418,11 @@ pub(crate) struct ParquetStream {
     encoding: String,
     fids: Option<Vec<u64>>,
     fid: u64,
+    /// A filter whose rows were picked by bounding box: the features kept must also intersect it
+    /// by their geometry, as GDAL 3.13.3 tests it.
+    geometry_rect: Option<(f64, f64, f64, f64)>,
+    /// The features are handed out without the geometry that `geometry_rect` tested.
+    drop_geometry: bool,
     meta: Arc<parquet::file::metadata::ParquetMetaData>,
     /// The columns decoded (all by default; see [`Self::select_columns`]), and the file's
     /// top-level columns a decoded batch holds, in order, when not all.
@@ -593,6 +599,8 @@ impl ParquetStream {
             encoding,
             fids,
             fid: 0,
+            geometry_rect: bbox,
+            drop_geometry: false,
             meta: window_meta,
             mask,
             roots: None,
@@ -644,15 +652,16 @@ impl ParquetStream {
             return Ok(false);
         }
         self.columns = keep.iter().map(|&i| self.columns[i].clone()).collect();
-        let fields = std::mem::replace(&mut self.layer.schema, wbvector::Schema::new());
+        let fields = std::mem::replace(&mut self.layer.schema, crate::vector::Schema::new());
         for &i in keep {
             self.layer.schema.add_field(fields.fields()[i].clone());
         }
         Ok(true)
     }
 
-    /// Reads no geometry from now on: the features have none, and the geometry column (and the
-    /// covering column) is neither fetched nor decoded, only the fields' columns. With no field
+    /// Reads no geometry from now on: the features have none. Without a bounding-box filter the
+    /// geometry column (and the covering column) is neither fetched nor decoded, only the fields'
+    /// columns; with one, the geometry is read to test the rows and then dropped. With no field
     /// to read, the smallest other column is read to count the rows (the geometry only in a file
     /// that has no other). `false`, changing nothing, when batches decoded with other columns are
     /// held.
@@ -660,7 +669,9 @@ impl ParquetStream {
         if self.geom_index.is_none() {
             return Ok(true);
         }
-        let mut roots: Vec<usize> = self.columns.iter().map(|c| c.path[0]).collect();
+        // A bounding-box filter tests the geometry of the rows it picks: it is read, then dropped.
+        let tested = self.geometry_rect.is_some();
+        let mut roots: Vec<usize> = self.columns.iter().map(|c| c.path[0]).chain(self.geom_index.filter(|_| tested)).collect();
         roots.sort_unstable();
         roots.dedup();
         if roots.is_empty() {
@@ -680,7 +691,11 @@ impl ParquetStream {
         if !self.read_roots(roots) {
             return Ok(false);
         }
-        self.geom_index = None;
+        if tested {
+            self.drop_geometry = true;
+        } else {
+            self.geom_index = None;
+        }
         Ok(true)
     }
 
@@ -702,6 +717,15 @@ impl ParquetStream {
 
     /// The features of the next record batch, decoded in parallel; `None` at the end.
     pub(crate) fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        loop {
+            let Some(features) = self.next_decoded()? else { return Ok(None) };
+            if !features.is_empty() {
+                return Ok(Some(features));
+            }
+        }
+    }
+
+    fn next_decoded(&mut self) -> Result<Option<Vec<Feature>>> {
         let Some(batch) = self.windows.next()? else { return Ok(None) };
         if let Some(fids) = &mut self.fids {
             fids.extend(self.windows.take_fids());
@@ -719,13 +743,41 @@ impl ParquetStream {
             })
             .collect();
         let (columns, encoding, fids, first) = (&self.columns, self.encoding.as_str(), &self.fids, self.fid);
-        let features = crate::par::map_range(batch.num_rows(), |row| {
-            let geometry = geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding));
+        let rect = self.geometry_rect.filter(|_| self.geom_index.is_some());
+        let drop_geometry = self.drop_geometry;
+        let features: Vec<Feature> = crate::par::map_range(batch.num_rows(), |row| {
+            // As GDAL 3.13.3's filter: a Float32 covering can touch a rectangle that its geometry
+            // does not, and a bounding box one that the geometry does not intersect. For WKB, test
+            // the raw bytes iteratively so collections deeper than the recursive decoder's limit
+            // are not turned into spatial rejections.
+            let geometry = if let Some(rect) = rect {
+                if encoding == "wkb" {
+                    let ok =
+                        geoms.as_ref().and_then(|g| blob(g.as_ref(), row)).is_some_and(|b| super::geoparquet_arrow::wkb_meets(b, rect));
+                    if !ok {
+                        return None;
+                    }
+                    if drop_geometry { None } else { geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding)) }
+                } else {
+                    let decoded = geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding));
+                    if !decoded.as_ref().is_some_and(|g| geometry_meets(g, rect)) {
+                        return None;
+                    }
+                    if drop_geometry { None } else { decoded }
+                }
+            } else if drop_geometry {
+                None
+            } else {
+                geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding))
+            };
             let attributes = columns.iter().zip(&arrays).map(|(c, a)| value(a.as_ref(), row, c.field_type)).collect();
             let n = first + row as u64;
             let id = fids.as_ref().and_then(|f| f.get(n as usize).copied()).unwrap_or(n);
-            Feature { fid: id, geometry, attributes }
-        });
+            Some(Feature { fid: id, geometry, attributes })
+        })
+        .into_iter()
+        .flatten()
+        .collect();
         self.fid += batch.num_rows() as u64;
         Ok(Some(features))
     }
@@ -758,9 +810,28 @@ pub(crate) fn apply_crs(layer: &mut Layer, crs: &Value) {
     }
 }
 
+/// Whether a geometry meets the rectangle, as GDAL 3.13.3's spatial filter tests it: a geometry
+/// whose bounding box lies inside the rectangle does, one whose box does not meet it does not,
+/// and one whose box crosses the rectangle's edge does when it intersects it. The exact test
+/// takes the rectangle's infinite sides at the geometry's own box, which a ring cannot hold.
+pub(super) fn geometry_meets(g: &Geometry, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> bool {
+    let Some(b) = g.bbox() else { return false };
+    if b.max_x < x0 || b.min_x > x1 || b.max_y < y0 || b.min_y > y1 {
+        return false;
+    }
+    if b.min_x >= x0 && b.max_x <= x1 && b.min_y >= y0 && b.max_y <= y1 {
+        return true;
+    }
+    let finite = |v: f64, at: f64| if v.is_finite() { v } else { at };
+    crate::ops::vector_filter::SpatialFilter::rect((finite(x0, b.min_x), finite(y0, b.min_y), finite(x1, b.max_x), finite(y1, b.max_y)))
+        .intersects(g)
+}
+
 /// The row groups and rows a bounding-box filter keeps, with the file row numbers of the kept
 /// rows. Row groups are kept when the statistics of the covering column overlap the rectangle
-/// (or are missing); rows when their covering bounding box (or else their geometry's) does.
+/// (or are missing); rows when their covering bounding box (or else their geometry's) does. This
+/// is the first pass: [`ParquetStream::next_batch`] then keeps the features whose geometry
+/// intersects the rectangle, as GDAL 3.13.3's filter does.
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
 fn select_rows<T: parquet::file::reader::ChunkReader + 'static>(
@@ -921,12 +992,53 @@ pub(crate) fn nested(batch: &RecordBatch, path: &[usize]) -> ArrayRef {
 }
 
 /// The bytes of a binary column's value, not copied.
-fn blob(a: &dyn Array, row: usize) -> Option<&[u8]> {
+pub(super) fn blob(a: &dyn Array, row: usize) -> Option<&[u8]> {
+    if row >= a.len() || a.is_null(row) {
+        return None;
+    }
     Some(match a.data_type() {
         DataType::Binary => a.as_binary::<i32>().value(row),
         DataType::LargeBinary => a.as_binary::<i64>().value(row),
         DataType::BinaryView => a.as_binary_view().value(row),
         DataType::FixedSizeBinary(_) => a.as_fixed_size_binary().value(row),
+        DataType::Dictionary(k, _) => {
+            let (values, key) = match k.as_ref() {
+                DataType::Int8 => {
+                    let d = a.as_dictionary::<Int8Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::Int16 => {
+                    let d = a.as_dictionary::<Int16Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::Int32 => {
+                    let d = a.as_dictionary::<Int32Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::Int64 => {
+                    let d = a.as_dictionary::<Int64Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::UInt8 => {
+                    let d = a.as_dictionary::<UInt8Type>();
+                    (d.values().as_ref(), usize::from(d.keys().value(row)))
+                }
+                DataType::UInt16 => {
+                    let d = a.as_dictionary::<UInt16Type>();
+                    (d.values().as_ref(), usize::from(d.keys().value(row)))
+                }
+                DataType::UInt32 => {
+                    let d = a.as_dictionary::<UInt32Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::UInt64 => {
+                    let d = a.as_dictionary::<UInt64Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                _ => return None,
+            };
+            return blob(values, key);
+        }
         _ => return None,
     })
 }
@@ -1147,6 +1259,11 @@ pub(crate) fn declared_type(types: &[&str]) -> Option<GeometryType> {
         "MultiLineString" => Some(GeometryType::MultiLineString),
         "MultiPolygon" => Some(GeometryType::MultiPolygon),
         "GeometryCollection" => Some(GeometryType::GeometryCollection),
+        "CircularString" => Some(GeometryType::CircularString),
+        "CompoundCurve" => Some(GeometryType::CompoundCurve),
+        "CurvePolygon" => Some(GeometryType::CurvePolygon),
+        "MultiCurve" => Some(GeometryType::MultiCurve),
+        "MultiSurface" => Some(GeometryType::MultiSurface),
         _ => None,
     };
     let mut parsed: Vec<GeometryType> = types.iter().map(|t| parse(t)).collect::<Option<_>>()?;
@@ -1158,6 +1275,8 @@ pub(crate) fn declared_type(types: &[&str]) -> Option<GeometryType> {
         [T::Point, T::MultiPoint] => Some(T::MultiPoint),
         [T::LineString, T::MultiLineString] => Some(T::MultiLineString),
         [T::Polygon, T::MultiPolygon] => Some(T::MultiPolygon),
+        [T::LineString | T::CircularString | T::CompoundCurve, T::MultiCurve] => Some(T::MultiCurve),
+        [T::Polygon | T::CurvePolygon, T::MultiSurface] => Some(T::MultiSurface),
         _ => None,
     }
 }
@@ -1492,7 +1611,7 @@ impl Kind {
         }
     }
 
-    fn build(self, features: &[wbvector::Feature], i: usize) -> ArrayRef {
+    fn build(self, features: &[crate::vector::Feature], i: usize) -> ArrayRef {
         let values = features.iter().map(|f| f.attributes.get(i).filter(|v| !v.is_null()));
         match self {
             Kind::Int32 => Arc::new(values.map(|v| v.and_then(FieldValue::as_i64).map(|x| x as i32)).collect::<Int32Array>()),
@@ -2247,13 +2366,14 @@ mod tests {
                 );
             }
             assert_eq!(ranges, roots(&["a", "b", "geometry"]), "bbox {bbox:?}");
-            // No geometry: the fields' chunks alone count the rows, not the covering column.
+            // No geometry: the fields' chunks alone count the rows, not the covering column; with
+            // a filter the geometry's are read too, to test the rows, and the geometry dropped.
             let mut s = open();
             assert!(s.skip_geometry().unwrap());
             let (features, ranges, _) = announced(s);
             assert_eq!(features.iter().map(|f| f.fid).collect::<Vec<_>>(), ids.iter().map(|&i| i as u64).collect::<Vec<_>>());
             assert!(features.iter().all(|f| f.geometry.is_none()));
-            assert_eq!(ranges, roots(&["a", "b"]), "bbox {bbox:?}");
+            assert_eq!(ranges, if bbox.is_some() { roots(&["a", "b", "geometry"]) } else { roots(&["a", "b"]) }, "bbox {bbox:?}");
             // A selection after the open.
             let mut s = open();
             assert!(s.select_columns(&[1]).unwrap());
@@ -2580,14 +2700,14 @@ mod tests {
         layer.push(Feature {
             fid: 1,
             geometry: Some(Geometry::LineString(vec![
-                wbvector::Coord { x: 0.0, y: 0.0, z: Some(1.0), m: Some(10.0) },
-                wbvector::Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(20.0) },
+                crate::vector::Coord { x: 0.0, y: 0.0, z: Some(1.0), m: Some(10.0) },
+                crate::vector::Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(20.0) },
             ])),
             attributes: Vec::new(),
         });
         layer.push(Feature {
             fid: 2,
-            geometry: Some(Geometry::Point(wbvector::Coord { x: 5.0, y: 6.0, z: None, m: Some(42.5) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { x: 5.0, y: 6.0, z: None, m: Some(42.5) })),
             attributes: Vec::new(),
         });
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -2616,5 +2736,19 @@ mod tests {
         let gtypes: Vec<&str> =
             geo_json["columns"]["geometry"]["geometry_types"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(gtypes, vec!["LineString ZM", "Point M"]);
+    }
+
+    #[test]
+    fn curved_geometries_roundtrip_in_geoparquet_wkb() {
+        use crate::drivers::vector::wkt;
+        let mut layer = Layer::new("curves").with_geom_type(GeometryType::CurvePolygon).with_epsg(25832);
+        let g = wkt::parse("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 4 0), CIRCULARSTRING (4 0, 5 1, 4 2), (4 2, 0 2, 0 0)))").unwrap();
+        layer.add_feature(Some(g.clone()), &[]).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&layer, path).unwrap();
+        let back = read_filtered(path, None).unwrap();
+        assert_eq!(back.geom_type, Some(GeometryType::CurvePolygon));
+        assert_eq!(back.features[0].geometry, Some(g));
     }
 }

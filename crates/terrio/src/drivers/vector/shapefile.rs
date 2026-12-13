@@ -24,10 +24,10 @@ use super::profile::LayerProfile;
 use super::stored_crs::quote_text;
 use crate::crs::SpatialRef;
 use crate::vector::open_ring;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 const NULL_SHAPE: i32 = 0;
 const MULTIPATCH: i32 = 31;
@@ -2163,8 +2163,14 @@ fn shape_type(layer: &Layer, profile: &LayerProfile) -> Result<i32> {
         None if profile.no_geometry() => return Ok(NULL_SHAPE),
         Some(GeometryType::Point) => 1,
         Some(GeometryType::MultiPoint) => 8,
-        Some(GeometryType::LineString | GeometryType::MultiLineString) => 3,
-        Some(GeometryType::Polygon | GeometryType::MultiPolygon) => 5,
+        Some(
+            GeometryType::LineString
+            | GeometryType::MultiLineString
+            | GeometryType::CircularString
+            | GeometryType::CompoundCurve
+            | GeometryType::MultiCurve,
+        ) => 3,
+        Some(GeometryType::Polygon | GeometryType::MultiPolygon | GeometryType::CurvePolygon | GeometryType::MultiSurface) => 5,
         _ => {
             return Err(Error::Unsupported(format!(
                 "a shapefile holds one geometry type, and layer '{}' mixes types or has collections",
@@ -2350,7 +2356,8 @@ fn oriented(r: &Ring, exterior: bool) -> Vec<Coord> {
 }
 
 fn encode_shape(g: &Geometry, st: i32, has_z: bool, total: &mut Bounds) -> Vec<u8> {
-    let parts: Vec<Vec<Coord>> = match g {
+    let lin = g.as_linear();
+    let parts: Vec<Vec<Coord>> = match lin.as_ref() {
         Geometry::Point(c) => vec![vec![c.clone()]],
         Geometry::MultiPoint(cs) => vec![cs.clone()],
         Geometry::LineString(cs) => vec![cs.clone()],
@@ -2362,6 +2369,11 @@ fn encode_shape(g: &Geometry, st: i32, has_z: bool, total: &mut Bounds) -> Vec<u
             ps.iter().flat_map(|(e, hs)| std::iter::once(oriented(e, true)).chain(hs.iter().map(|r| oriented(r, false)))).collect()
         }
         Geometry::GeometryCollection(_) => Vec::new(),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     };
     let parts: Vec<Vec<Coord>> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     if parts.is_empty() {
@@ -2557,7 +2569,7 @@ fn encode_dbf(layer: &Layer) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Feature, FieldDef};
+    use crate::vector::{Feature, FieldDef};
 
     #[cfg(unix)]
     #[test]
