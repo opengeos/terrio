@@ -1112,7 +1112,9 @@ fn blosc_places(src: &[u8], n: usize, size: usize) -> bool {
 
 /// Decompresses the shuffled Blosc chunk `src` ([`blosc_places`]) block by block into `place`,
 /// each block unshuffled into the output rows it belongs to rather than into a buffer of the whole
-/// chunk that is copied there afterwards. Errors as [`blosc_decompress`] does.
+/// chunk that is copied there afterwards. Errors as [`blosc_decompress`] does. Kept apart from
+/// [`blosc_blocks`] so that the copy it replaces is not made; the rules for each block are the
+/// same, and `blosc_blocks_are_unshuffled_into_the_regions_rows` pins the two to the same bytes.
 fn blosc_place(src: &[u8], size: usize, place: &mut Place) -> Result<()> {
     let flags = src[2];
     let bit = flags & 0x01 == 0;
@@ -2011,7 +2013,7 @@ fn decode_chunk(
             && !keeps(&origin, &a.chunks)
             && element_count(&a.chunks).is_ok_and(|n| blosc_places(&raw, n, size))
         {
-            p.check_chunk_size(&a.chunks, a.data_type, allow_big).map_err(err)?;
+            p.check_chunk_size(&a.chunks, a.data_type, allow_big).map_err(forget)?;
             blosc_place(&raw, size, &mut |first, count, write| place(&origin, &a.chunks, first, count, write)).map_err(forget)?;
             recycle(raw);
             return Ok(());
@@ -4717,70 +4719,81 @@ mod tests {
     /// copying it there does, and a corrupt stream is the error decoding it is.
     #[test]
     fn blosc_blocks_are_unshuffled_into_the_regions_rows() {
-        let (size, cshape, origin) = (4usize, [5usize, 7, 6], [10usize, 0, 12]);
+        let (cshape, origin) = ([5usize, 7, 6], [10usize, 0, 12]);
         let n: usize = cshape.iter().product();
-        let data: Vec<u8> = (0..n * size).map(|i| (i * 37 % 251) as u8).collect();
-        // Unsplit (0x10), LZ4 (compressor 1); blocks of 40 elements and a last one of 10, the
-        // streams stored (a stream as long as its block is stored as it is).
-        let (blocksize, nblocks) = (40 * size, n.div_ceil(40));
-        let chunk = |version: u8, shuffle: u8| {
-            let mut src = vec![version, 1, 1 << 5 | 0x10 | shuffle, size as u8];
-            for v in [n * size, blocksize, 0] {
-                src.extend((v as u32).to_le_bytes());
+        // Elements of 2, 3 (the generic interleave), 4 and 8 bytes, in blocks of 40 elements (the
+        // last of 10), 64 (the last of 18) and 210 (one block): the last block of a bit-shuffled
+        // chunk is not a multiple of 8 elements.
+        for (size, per) in [2usize, 3, 4, 8].into_iter().flat_map(|s| [40usize, 64, 210].map(move |p| (s, p))) {
+            let data: Vec<u8> = (0..n * size).map(|i| (i * 37 % 251) as u8).collect();
+            // Unsplit (0x10), LZ4 (compressor 1), the streams stored (a stream as long as its block is
+            // stored as it is).
+            let (blocksize, nblocks) = (per * size, n.div_ceil(per));
+            let chunk = |version: u8, shuffle: u8| {
+                let mut src = vec![version, 1, 1 << 5 | 0x10 | shuffle, size as u8];
+                for v in [n * size, blocksize, 0] {
+                    src.extend((v as u32).to_le_bytes());
+                }
+                let mut at = 16 + 4 * nblocks;
+                for b in data.chunks(blocksize) {
+                    src.extend((at as u32).to_le_bytes());
+                    at += 4 + b.len();
+                }
+                for b in data.chunks(blocksize) {
+                    src.extend((b.len() as u32).to_le_bytes());
+                    src.extend(b);
+                }
+                src
+            };
+            for (version, shuffle) in [(2, 0x01), (2, 0x04), (3, 0x04), (2, 0x05), (3, 0x05)] {
+                let src = chunk(version, shuffle);
+                assert!(blosc_places(&src, n, size));
+                let decoded = blosc_decompress(&src, n * size).unwrap();
+                // Bit-shuffled blocks of a size Blosc version 2 leaves as they are decode to themselves.
+                if shuffle & 0x01 != 0 {
+                    assert_ne!(decoded, data);
+                }
+                // Regions of an array holding the chunk among others: whole, inside, past its ends.
+                for (start, shape) in [
+                    ([10usize, 0, 12], [5usize, 7, 6]),
+                    ([11, 2, 13], [3, 4, 3]),
+                    ([8, 0, 10], [8, 9, 9]),
+                    ([12, 6, 17], [2, 1, 3]),
+                    ([0, 0, 0], [11, 3, 13]),
+                ] {
+                    let len: usize = shape.iter().product::<usize>() * size;
+                    let mut want = vec![0xEE; len];
+                    scatter(&decoded, &origin, &cshape, &mut want, &start, &shape, size);
+                    let mut got = vec![0xEE; len];
+                    let mut place = |first: usize, count: usize, write: &mut dyn FnMut(usize, &mut [u8])| {
+                        place_elements(&origin, &cshape, (first, count), &mut got, &start, &shape, size, write)
+                    };
+                    blosc_place(&src, size, &mut place).unwrap();
+                    assert_eq!(
+                        got, want,
+                        "size {size}, blocks of {per}, version {version}, shuffle {shuffle:#x}, region {start:?} {shape:?}"
+                    );
+                }
             }
-            let mut at = 16 + 4 * nblocks;
-            for b in data.chunks(blocksize) {
-                src.extend((at as u32).to_le_bytes());
-                at += 4 + b.len();
+            // A stream past the chunk's end, and a chunk cut off, are errors as when decoding the chunk.
+            let src = chunk(2, 0x01);
+            let mut past = src.clone();
+            past[16 + 4 * nblocks..][..4].copy_from_slice(&0xFFFFu32.to_le_bytes());
+            let mut none = |_: usize, _: usize, _: &mut dyn FnMut(usize, &mut [u8])| {};
+            for bad_src in [&past[..], &src[..src.len() - 3]] {
+                let a = blosc_place(bad_src, size, &mut none).unwrap_err().to_string();
+                let b = blosc_decompress(bad_src, n * size).unwrap_err().to_string();
+                assert_eq!(a, b);
             }
-            for b in data.chunks(blocksize) {
-                src.extend((b.len() as u32).to_le_bytes());
-                src.extend(b);
-            }
-            src
-        };
-        for (version, shuffle) in [(2, 0x01), (2, 0x04), (3, 0x04)] {
-            let src = chunk(version, shuffle);
-            assert!(blosc_places(&src, n, size));
-            let decoded = blosc_decompress(&src, n * size).unwrap();
-            assert_ne!(decoded, data);
-            // Regions of an array holding the chunk among others: whole, inside, past its ends.
-            for (start, shape) in [
-                ([10usize, 0, 12], [5usize, 7, 6]),
-                ([11, 2, 13], [3, 4, 3]),
-                ([8, 0, 10], [8, 9, 9]),
-                ([12, 6, 17], [2, 1, 3]),
-                ([0, 0, 0], [11, 3, 13]),
-            ] {
-                let len: usize = shape.iter().product::<usize>() * size;
-                let mut want = vec![0xEE; len];
-                scatter(&decoded, &origin, &cshape, &mut want, &start, &shape, size);
-                let mut got = vec![0xEE; len];
-                let mut place = |first: usize, count: usize, write: &mut dyn FnMut(usize, &mut [u8])| {
-                    place_elements(&origin, &cshape, (first, count), &mut got, &start, &shape, size, write)
-                };
-                blosc_place(&src, size, &mut place).unwrap();
-                assert_eq!(got, want, "version {version}, shuffle {shuffle:#x}, region {start:?} {shape:?}");
-            }
+            // Not placed: an element other than the type, no shuffle, an unusual block size.
+            assert!(!blosc_places(&src, n, size + 1) && !blosc_places(&src, n + 1, size));
+            let mut plain = src.clone();
+            plain[2] &= !0x01;
+            assert!(!blosc_places(&plain, n, size));
+            let mut odd = src.clone();
+            odd[8..12].copy_from_slice(&(blocksize as u32 + 1).to_le_bytes());
+            assert!(!blosc_places(&odd, n, size));
         }
-        // A stream past the chunk's end, and a chunk cut off, are errors as when decoding the chunk.
-        let src = chunk(2, 0x01);
-        let mut past = src.clone();
-        past[16 + 4 * nblocks..][..4].copy_from_slice(&0xFFFFu32.to_le_bytes());
-        let mut none = |_: usize, _: usize, _: &mut dyn FnMut(usize, &mut [u8])| {};
-        for bad_src in [&past[..], &src[..src.len() - 3]] {
-            let a = blosc_place(bad_src, size, &mut none).unwrap_err().to_string();
-            let b = blosc_decompress(bad_src, n * size).unwrap_err().to_string();
-            assert_eq!(a, b);
-        }
-        // Not placed: an element other than the type, no shuffle, an unusual block size.
-        assert!(!blosc_places(&src, n, 2) && !blosc_places(&src, n + 1, size));
-        let mut plain = src.clone();
-        plain[2] &= !0x01;
-        assert!(!blosc_places(&plain, n, size));
-        let mut odd = src.clone();
-        odd[8..12].copy_from_slice(&(blocksize as u32 + 1).to_le_bytes());
-        assert!(!blosc_places(&odd, n, size));
     }
 
     /// A Blosc block split into one stream per byte of its elements is refused when its size is
