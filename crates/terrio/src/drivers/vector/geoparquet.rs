@@ -1421,7 +1421,9 @@ impl ParquetEncoder {
                     if g.any_z && g.missing_z { "Z values" } else { "M values" }
                 )));
             }
-            let kind = native_type_of(layer, g.shared.flatten(), g.shared.is_none())?;
+            // A layer of only empty geometries takes the type they have.
+            let shared = g.shared.or(profile.geometry.shared);
+            let kind = native_type_of(layer, shared.flatten(), shared.is_none())?;
             let (z, m) = (g.any_z, g.has_m);
             let mut fields: Vec<Field> = self.schema.fields().iter().map(|f| f.as_ref().clone()).collect();
             let geometry = fields.len() - 2;
@@ -3328,6 +3330,10 @@ mod tests {
         let mut only_empty = Layer::new("t").with_epsg(4326);
         only_empty.geom_type = Some(GeometryType::Polygon);
         only_empty.push(Feature { fid: 0, geometry: Some(Geometry::polygon(vec![], vec![])), attributes: vec![] });
+        let back = parse(to_bytes_with(&only_empty, &native).unwrap(), "t").unwrap();
+        assert_eq!((back.features[0].geometry.clone(), back.geom_type), (None, Some(GeometryType::Polygon)));
+        // Without a declared type, the empty geometries' own type is the column's.
+        only_empty.geom_type = None;
         let back = parse(to_bytes_with(&only_empty, &native).unwrap(), "t").unwrap();
         assert_eq!((back.features[0].geometry.clone(), back.geom_type), (None, Some(GeometryType::Polygon)));
     }

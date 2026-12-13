@@ -1758,8 +1758,9 @@ geometry-column options to distinguish it from coordinate-like attributes.
   refused before the output is created. The `geo` metadata lists the stored type
   (`MultiPolygon` for polygons beside multipolygons), where GDAL lists each feature's own.
   As in WKB output, an empty geometry (one with no bounds) is written as null (GDAL keeps it
-  empty) and takes no part in the type and dimension checks. GDAL writes only 2D and Z geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`; terrio
-  also writes M. `WKT` and `GEOARROW_INTERLEAVED` are refused.
+  empty) and takes no part in the type and dimension checks. GDAL writes only 2D and Z
+  geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`; terrio also writes M. `WKT` and
+  `GEOARROW_INTERLEAVED` are refused.
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every
   object type and field type, in their charset, and seamless tables; they are written with their
   spatial index, which GDAL uses for spatial filters. Views and DBF-backed tables are not read.
