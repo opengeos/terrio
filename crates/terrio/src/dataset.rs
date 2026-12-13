@@ -1377,11 +1377,12 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
         return Ok(finish_vector(vec![reader.read_all()?], shown, VectorDriver::Shapefile));
     }
-    // Any other read of a remote FlatGeobuf needs every feature, not its spatial index, which the
-    // download leaves out (see `stream::flatgeobuf_copy`). The download's parse of the header is
-    // not the open's: the read of the copy declares the layer's Z and M.
+    // Any other read of a remote FlatGeobuf (without a bbox, or an unindexed file whose bbox read
+    // above returned `None`) needs every feature, not its spatial index, which the download leaves
+    // out (see `stream::flatgeobuf_copy`). The download's parse of the header is not the open's:
+    // the read of the copy declares the layer's Z and M.
     #[cfg(all(remote, feature = "flatgeobuf"))]
-    let local = if crate::stream::remote_flatgeobuf(path, options) {
+    let local = if !crate::stream::feature_service(path) && crate::drivers::vector::flatgeobuf::is_remote(path) {
         crate::drivers::vector::flatgeobuf::with_declared_dims(|| crate::stream::flatgeobuf_copy(path)).0?
     } else {
         vfs::resolve(path)?

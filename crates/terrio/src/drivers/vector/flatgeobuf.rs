@@ -456,7 +456,31 @@ impl PreparedIndex {
     }
 }
 
-/// A remote FlatGeobuf file (a URL whose file name ends in `.fgb`) with a spatial index, read with
+/// Whether the remote file at `path` is a FlatGeobuf file: its URL's file name (a query string
+/// aside) ends in `.fgb`, or names no driver (an object key or a signed URL without an extension)
+/// and the file shows FlatGeobuf's magic number in its first bytes, which GDAL identifies it by
+/// too. Those bytes are the ones the read after this one requests first, from the process-wide
+/// cache. A feature service's request is not looked at: its service driver reads it. The request
+/// for the bytes is made under the asset read policy (a URL it refuses is not requested, and is
+/// left to the readers that report the refusal) and fails to `false` for the same reason.
+#[cfg(remote)]
+pub(crate) fn is_remote(path: &str) -> bool {
+    use crate::formats::{RasterDriver, VectorDriver};
+    let location = crate::vfs::Location::parse(path);
+    let Some(remote) = location.remote() else { return false };
+    let name = location.file_name();
+    match VectorDriver::for_extension(&name) {
+        Some(driver) => driver == VectorDriver::FlatGeobuf,
+        None => {
+            RasterDriver::for_extension(&name).is_none()
+                && !crate::stream::feature_service(path)
+                && crate::http::head(&remote, crate::http::FIRST_READ).is_ok_and(|head| crate::formats::sniff(&head) == Some("FLATGEOBUF"))
+        }
+    }
+}
+
+/// A remote FlatGeobuf file (a URL whose file name ends in `.fgb`, or names no driver and shows
+/// FlatGeobuf's magic number: see [`is_remote`]) with a spatial index, read with
 /// a bbox by range requests: its header, the index nodes on the way a level at a time, then the
 /// features found, each step's ranges fetched together through the block cache. Its layer is named
 /// after the file. `None` for other paths and for a file without an index, which the general
@@ -467,7 +491,7 @@ pub(crate) fn read_remote(path: &str, bbox: (f64, f64, f64, f64)) -> Result<Opti
     let location = crate::vfs::Location::parse(path);
     let Some(remote) = location.remote() else { return Ok(None) };
     let name = location.file_name();
-    if VectorDriver::for_extension(&name) != Some(VectorDriver::FlatGeobuf) {
+    if !is_remote(path) {
         return Ok(None);
     }
     crate::formats::check_driver_allowed("FlatGeobuf", path, crate::formats::Kind::Vector)?;
@@ -1511,18 +1535,21 @@ mod tests {
         assert_eq!(schema.layers[0].geometry_fields[0].geometry_type, "GeometryZ");
     }
 
+    // Without the GDAL backend: a build with it may route the open through GDAL.
     #[cfg(all(remote, not(feature = "gdal")))]
     #[test]
-    fn remote_flatgeobuf_without_extension_keeps_the_general_route() {
-        // Known limit: a remote FlatGeobuf is recognised by its URL's file name extension. Without
-        // one, the download is named without an extension and no driver recognises it, for schema
-        // export as for open_vector.
-        let (base, _) = crate::http::test_server(empty_dimension_fixture(true, false));
+    fn remote_flatgeobuf_without_extension_reports_declared_z() {
+        // A remote FlatGeobuf named for no driver is recognised by its first bytes: it opens, and
+        // its schema is exported, as when its name ends in `.fgb`.
+        let bytes = empty_dimension_fixture(true, false);
+        let (base, named) = crate::http::test_server(bytes.clone());
+        crate::open_vector(&format!("{base}/empty.fgb"), &Default::default()).unwrap();
+        let (base, unnamed) = crate::http::test_server(bytes);
         let url = format!("{base}/layer?format=fgb");
-        let opened = crate::open_vector(&url, &Default::default()).unwrap_err().to_string();
-        let exported = crate::ops::vector_schema::export_schema_path(&url, &[]).unwrap_err().to_string();
-        assert!(exported.contains("format not recognized"), "{exported}");
-        assert!(opened.contains("format not recognized"), "{opened}");
+        crate::open_vector(&url, &Default::default()).unwrap();
+        let schema = crate::ops::vector_schema::export_schema_path(&url, &[]).unwrap();
+        assert_eq!(schema.layers[0].geometry_fields[0].geometry_type, "PointZ");
+        assert!(!named.lock().unwrap().is_empty() && !unnamed.lock().unwrap().is_empty());
     }
 
     #[cfg(remote)]
@@ -1542,6 +1569,42 @@ mod tests {
             },
         );
         assert!(requests.lock().unwrap().is_empty(), "the refused file was requested");
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn feature_service_urls_are_not_sniffed_as_flatgeobuf() {
+        // A feature service's request is left to its service driver whatever its file name: no
+        // request is made to look at its first bytes.
+        let (base, requests) = crate::http::test_server(empty_dimension_fixture(true, false));
+        for url in [
+            format!("{base}/FeatureServer/0/query?f=json"),
+            format!("{base}/wfs?service=WFS&request=GetFeature&typeName=x"),
+            format!("OAPIF:{base}/collections/x"),
+        ] {
+            assert!(read_remote(&url, (0.0, 0.0, 1.0, 1.0)).unwrap().is_none(), "{url}");
+        }
+        assert!(requests.lock().unwrap().is_empty(), "{:?}", requests.lock().unwrap());
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn unnamed_remote_flatgeobuf_honours_the_asset_read_policy_before_its_first_bytes() {
+        // Under a remote STAC document, a cross-origin file read with ambient credentials is refused
+        // before any request, whether its name says FlatGeobuf or not.
+        let (base, requests) = crate::http::test_server(empty_dimension_fixture(true, false));
+        crate::config::with_options(
+            &[("GDAL_HTTP_HEADERS", "Authorization: Bearer test-token"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")],
+            || {
+                let _scope = crate::stac::AssetReadPolicy::for_tests("https://example.invalid/item.json", false).enter().unwrap();
+                for url in [format!("{base}/empty"), format!("{base}/empty?sig=a")] {
+                    assert!(!crate::stream::remote_flatgeobuf(&url, &Default::default()), "{url}");
+                    let opened = crate::open_vector(&url, &Default::default()).unwrap_err().to_string();
+                    assert!(opened.contains("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS"), "{opened}");
+                }
+            },
+        );
+        assert!(requests.lock().unwrap().is_empty(), "the refused file was requested: {:?}", requests.lock().unwrap());
     }
 
     #[cfg(remote)]

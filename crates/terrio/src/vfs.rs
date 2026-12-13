@@ -847,19 +847,25 @@ pub(crate) fn download_file_name(name: &str) -> String {
 
 #[cfg(remote)]
 fn download(loc: &Location) -> Result<LocalPath> {
-    download_without(loc, |_| Ok(0..0))
+    download_without(loc, None, |_| Ok(0..0))
 }
 
 /// [`download`], leaving out of the copy the bytes `skip` names: see
-/// [`crate::http::download_checked_without`].
+/// [`crate::http::download_checked_without`]. A copy of a file that is not named for `extension` is
+/// named with it appended, so that the readers that choose a driver by name take it as they take a
+/// file named so.
 #[cfg(remote)]
 pub(crate) fn download_without(
     loc: &Location,
+    extension: Option<&str>,
     skip: impl FnOnce(&mut crate::http::RangeReader) -> Result<std::ops::Range<u64>>,
 ) -> Result<LocalPath> {
     let remote = loc.remote().ok_or_else(|| Error::InvalidArgument("not a remote location".into()))?;
     let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
-    let name = download_file_name(&loc.file_name());
+    let mut name = download_file_name(&loc.file_name());
+    if let Some(extension) = extension.filter(|e| extension_of(&name).as_deref() != Some(e)) {
+        name = Path::new(&name).with_extension(extension).to_string_lossy().into_owned();
+    }
     let path = temp.path().join(&name);
     // By range, and refused after its first bytes when they, or its size, are not what its name
     // says (see `formats::check_remote_head`).

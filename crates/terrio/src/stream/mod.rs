@@ -1545,17 +1545,14 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
 }
 
 /// Whether [`convert`] and [`open_layers`] read `src` from a local copy of a remote FlatGeobuf file
-/// (named so by its URL's file name, a query string aside, and not a feature service's request):
+/// (named so by its URL's file name, a query string aside, or named for no driver and showing
+/// FlatGeobuf's magic number, and not a feature service's request):
 /// not with a spatial filter, which the whole read answers from the file's index, fetching only its
 /// nodes on the way and the features found.
 pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
     {
-        let location = crate::vfs::Location::parse(src);
-        options.spatial_filter.is_none()
-            && !feature_service(src)
-            && location.remote().is_some()
-            && VectorDriver::for_extension(&location.file_name()) == Some(VectorDriver::FlatGeobuf)
+        options.spatial_filter.is_none() && !feature_service(src) && crate::drivers::vector::flatgeobuf::is_remote(src)
     }
     #[cfg(not(all(remote, feature = "flatgeobuf")))]
     {
@@ -1572,8 +1569,9 @@ pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool 
 #[cfg(all(remote, feature = "flatgeobuf"))]
 pub(crate) fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
+    crate::formats::check_driver_allowed("FlatGeobuf", src, crate::formats::Kind::Vector)?;
     let _scope = crate::stac::AssetReadPolicy::enter_nested(src)?;
-    crate::vfs::download_without(&crate::vfs::Location::parse(src), |r| {
+    crate::vfs::download_without(&crate::vfs::Location::parse(src), Some("fgb"), |r| {
         let (len, _, header) = read_fgb_header(r, r.len())?;
         Ok(len..len + header.index_size)
     })
@@ -1603,7 +1601,7 @@ fn remote_text_driver(path: &str) -> Option<VectorDriver> {
 /// Whether `path` is an OGC API - Features, WFS or ArcGIS feature service request, which its
 /// service driver reads whatever its URL's file name.
 #[cfg(remote)]
-fn feature_service(path: &str) -> bool {
+pub(crate) fn feature_service(path: &str) -> bool {
     use crate::drivers::vector::{featureservice, oapif, wfs};
     oapif::service_target(path).is_some()
         || wfs::service_target(path).is_some()
