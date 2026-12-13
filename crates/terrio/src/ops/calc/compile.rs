@@ -1343,15 +1343,21 @@ macro_rules! int_native {
                 }
             }
             fn un(op: Un, _: DType, a: &[Self], out: &mut [Self]) {
-                let f: fn($t) -> $t = match op {
-                    Un::Neg => |x| x.wrapping_neg(),
-                    Un::Invert => |x| !x,
-                    Un::Abs => |x| x.wrapping_abs(),
-                    Un::Sign => |x| x.signum(),
+                // One loop per operation, so each inlines and vectorizes (a function pointer chosen
+                // once would be called per value).
+                macro_rules! each {
+                    ($f:expr) => {
+                        for (o, x) in out.iter_mut().zip(a) {
+                            *o = $f(*x);
+                        }
+                    };
+                }
+                match op {
+                    Un::Neg => each!(|x: $t| x.wrapping_neg()),
+                    Un::Invert => each!(|x: $t| !x),
+                    Un::Abs => each!(|x: $t| x.wrapping_abs()),
+                    Un::Sign => each!(|x: $t| x.signum()),
                     _ => unreachable!("not an integer operation"),
-                };
-                for (o, x) in out.iter_mut().zip(a) {
-                    *o = f(*x);
                 }
             }
             fn test(t: Test, x: Self) -> bool {
@@ -1676,7 +1682,7 @@ fn write_out<T: Native, O: OutNative>(v: &[T], dt: DType, out: &mut [O], conv: &
     use crate::raster::DataType;
     if dt == DType::Bool {
         for (o, x) in out.iter_mut().zip(v) {
-            *o = O::from_f64(x.f64());
+            *o = O::from_i64(x.truthy() as i64);
         }
     } else if T::FLOAT {
         let f32_src = dt == DType::F32;

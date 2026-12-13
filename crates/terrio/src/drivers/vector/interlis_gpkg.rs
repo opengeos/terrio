@@ -366,8 +366,8 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
     let spatial: Vec<bool> = streams.iter().map(|s| s.spatial).collect();
     let mut features = Vec::new();
     let mut schemas = Vec::new();
-    for (stream, &spatial) in streams.into_iter().zip(&spatial) {
-        let layer = located(crate::dataset::fix_layer(stream.layer, src, VectorDriver::Interlis), spatial, epsg);
+    for stream in streams {
+        let layer = crate::dataset::fix_layer(stream.layer, src, VectorDriver::Interlis);
         schemas.push(layer);
         features.push(stream.features);
     }

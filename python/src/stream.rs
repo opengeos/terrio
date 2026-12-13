@@ -296,17 +296,8 @@ impl PyFeatureStream {
         let stream = py
             .detach_result(|| -> terrio::Result<ArrowStream> {
                 let profile = if terrio::arrow::ArrowEncoder::needs_profile(reader.layer(), &arrow) {
-                    // A reader that can start over does so on the copy of a remote file it holds, which is
-                    // then downloaded once.
-                    let mut first = match reader.reopen() {
-                        Some(first) => first?,
-                        None => open_reader(&path, &options, Some(&name), columns.as_deref(), arrow.batch_size)?,
-                    };
-                    let mut p = terrio::stream::LayerProfile::new(first.layer());
-                    while let Some(c) = first.read_chunk(arrow.batch_size)? {
-                        p.add(&c.features);
-                    }
-                    Some(p)
+                    let batch = arrow.batch_size;
+                    Some(reader.profile(batch, || open_reader(&path, &options, Some(&name), columns.as_deref(), batch))?)
                 } else {
                     None
                 };

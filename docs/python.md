@@ -145,7 +145,7 @@ see [GML open options](formats.md#gml-open-options); and `DATETIME`, `CRS`, `PAG
 and layer creation options in `options`, by their GDAL names, as `terrio convert --lco` takes
 them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
 `GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
-for XLSX; `FID`, the primary key column, for GeoPackage; `COMPRESSION`, `COMPRESSION_LEVEL` and
+for XLSX; `FID`, the primary key column, for GeoPackage; `SRSNAME_FORMAT` and `COMPOUND_CURVE` for GML; `COMPRESSION`, `COMPRESSION_LEVEL` and
 `ROW_GROUP_SIZE` for GeoParquet;
 `MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
 [`--lco`](cli.md#convert)). A name no writer of the output takes, or a name given twice (names
@@ -505,7 +505,9 @@ reject duplicate names that differ only in case, such as `COMPRESS` and
 `compress`, so conflicting aliases cannot depend on a writer's precedence rules.
 `create_raster` requires `dst` whenever file-output options, including `options`, are supplied.
 For GeoTIFF/COG, `compress` overrides `options["COMPRESS"]`, and `bigtiff=True` forces BigTIFF
-even with `options={"BIGTIFF": "NO"}`. Explicit block-size creation options override `tile_size`:
+even with `options={"BIGTIFF": "NO"}`. `options["BIGTIFF"]` takes GDAL's `YES`, `NO`,
+`IF_NEEDED` (the default) and `IF_SAFER`, chosen as GDAL chooses (see `terrio::BigTiffPolicy`).
+Explicit block-size creation options override `tile_size`:
 `BLOCKXSIZE`/`BLOCKYSIZE` for tiled GeoTIFF, or `BLOCKSIZE` for COG. Otherwise `tile_size`
 supplies the tile dimensions. These GeoTIFF/COG precedence rules also apply to `Raster.write`.
 Other formats use their own writer rules; for example, netCDF's `options["COMPRESS"]`
