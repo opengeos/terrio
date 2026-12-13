@@ -158,7 +158,9 @@ pub(crate) fn collect_arrow_binary(array: &ArrayRef, data_type: &DataType) -> Py
 }
 
 /// Wraps optional WKB byte buffers back into an Arrow array matching `field`'s binary type and
-/// metadata, converting to a `pyarrow.Array` when `pyarrow` is installed and preserves metadata.
+/// metadata. Returns a `pyarrow.Array` when `pyarrow` is installed and preserves `field`'s
+/// metadata; otherwise returns a `terrio.ArrowArray` wrapper (matching `simplify_wkb`, e.g. for
+/// unregistered GeoArrow extension field metadata that `pyarrow.array(...)` would drop).
 pub(crate) fn export_binary_arrow<'py>(py: Python<'py>, field: Field, out: Vec<Option<Vec<u8>>>) -> PyResult<Bound<'py, PyAny>> {
     let array: ArrayRef = match field.data_type() {
         DataType::Binary => Arc::new(BinaryArray::from_iter(out)),

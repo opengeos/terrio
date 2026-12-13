@@ -1379,21 +1379,8 @@ fn parse_curve_element(e: &Element, ctx: DimCtx) -> std::result::Result<Curve, S
     }
 }
 
-fn curve_endpoints(c: &Curve) -> Option<(&Coord, &Coord)> {
-    match c {
-        Curve::LineString(cs) | Curve::CircularString(cs) => cs.first().zip(cs.last()),
-        Curve::CompoundCurve(segs) => {
-            let first = segs.iter().find_map(|s| s.coords().first());
-            let last = segs.iter().rev().find_map(|s| s.coords().last());
-            first.zip(last)
-        }
-    }
-}
-
 fn check_ring_closed(c: &Curve, accept_unclosed_ring: bool) -> std::result::Result<(), String> {
-    if let Some((start, end)) = curve_endpoints(c)
-        && !crate::vector::coord_spatial_eq(start, end)
-    {
+    if !c.is_closed() {
         if accept_unclosed_ring {
             crate::warnings::warn("GML: non-closed ring detected".into());
         } else {
@@ -1474,23 +1461,42 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
     geometry_with_dim(e, DimCtx { dim, explicit: false })
 }
 
+enum GmlGeomError {
+    UnsupportedElement(String),
+    Invalid(String),
+}
+
+impl GmlGeomError {
+    fn into_message(self) -> String {
+        match self {
+            Self::UnsupportedElement(name) => format!("GML: unsupported geometry element <{name}>"),
+            Self::Invalid(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for GmlGeomError {
+    fn from(msg: String) -> Self {
+        Self::Invalid(msg)
+    }
+}
+
 fn geometry_with_dim(e: &Element, ctx: DimCtx) -> Option<Geometry> {
     match decode_geometry_element(e, ctx, true) {
         Ok(geom) => Some(geom),
-        Err(msg) => {
-            if !msg.starts_with("GML: unsupported geometry element") {
-                crate::warnings::warn(msg);
-            }
+        Err(GmlGeomError::UnsupportedElement(_)) => None,
+        Err(GmlGeomError::Invalid(msg)) => {
+            crate::warnings::warn(msg);
             None
         }
     }
 }
 
-fn decode_geometry_element(e: &Element, ctx: DimCtx, accept_unclosed_ring: bool) -> std::result::Result<Geometry, String> {
+fn decode_geometry_element(e: &Element, ctx: DimCtx, accept_unclosed_ring: bool) -> std::result::Result<Geometry, GmlGeomError> {
     let ctx = ctx.inherit(e);
     Ok(match e.name.as_str() {
         "Point" => {
-            let pt = coords(e, ctx).into_iter().next().ok_or_else(|| "GML: Point has no coordinate".to_string())?;
+            let pt = coords(e, ctx).into_iter().next().ok_or_else(|| GmlGeomError::Invalid("GML: Point has no coordinate".into()))?;
             Geometry::Point(pt)
         }
         "LineString" => Geometry::LineString(coords(e, ctx)),
@@ -1533,7 +1539,7 @@ fn decode_geometry_element(e: &Element, ctx: DimCtx, accept_unclosed_ring: bool)
             let target = e
                 .find("Polygon")
                 .or_else(|| e.find("Surface"))
-                .ok_or_else(|| "GML: OrientableSurface has no Polygon or Surface child".to_string())?;
+                .ok_or_else(|| GmlGeomError::Invalid("GML: OrientableSurface has no Polygon or Surface child".into()))?;
             decode_geometry_element(target, ctx, accept_unclosed_ring)?
         }
         "MultiPoint" => Geometry::MultiPoint(
@@ -1606,7 +1612,7 @@ fn decode_geometry_element(e: &Element, ctx: DimCtx, accept_unclosed_ring: bool)
             }
         }
         "MultiGeometry" | "GeometryCollection" => Geometry::GeometryCollection(members(e, ctx)),
-        other => return Err(format!("GML: unsupported geometry element <{other}>")),
+        other => return Err(GmlGeomError::UnsupportedElement(other.to_string())),
     })
 }
 
@@ -1682,7 +1688,7 @@ fn parse_geometry_node(
     inherited_dim: DimCtx,
     inherited_swap: InheritedSwap,
     options: &GmlGeometryReadOptions,
-) -> Result<Option<Geometry>> {
+) -> Result<Geometry> {
     let (dim, my_swap) = if let Some(name) = node.attr("srsName") {
         let (srs_dim, swap) = srs_dim_and_swap(name, options)?;
         if srs_dim == 3 {
@@ -1702,15 +1708,12 @@ fn parse_geometry_node(
         for m in &parent.children {
             if m.name.ends_with("Members") {
                 for g in &m.children {
-                    if let Some(parsed) = parse_geometry_node(g, dim, my_swap, options)? {
-                        out.push(parsed);
-                    }
+                    out.push(parse_geometry_node(g, dim, my_swap, options)?);
                 }
             } else if m.name.ends_with("Member")
                 && let Some(g) = m.children.first()
-                && let Some(parsed) = parse_geometry_node(g, dim, my_swap, options)?
             {
-                out.push(parsed);
+                out.push(parse_geometry_node(g, dim, my_swap, options)?);
             }
         }
         Ok(out)
@@ -1718,7 +1721,7 @@ fn parse_geometry_node(
     match node.name.as_str() {
         "MultiPoint" => {
             let parts = parse_members(node)?;
-            Ok(Some(Geometry::MultiPoint(
+            Ok(Geometry::MultiPoint(
                 parts
                     .into_iter()
                     .flat_map(|g| match g {
@@ -1727,7 +1730,7 @@ fn parse_geometry_node(
                         _ => vec![],
                     })
                     .collect(),
-            )))
+            ))
         }
         "MultiLineString" | "MultiCurve" => {
             let parts = parse_members(node)?;
@@ -1744,9 +1747,9 @@ fn parse_geometry_node(
                         _ => vec![],
                     })
                     .collect();
-                Ok(Some(Geometry::MultiCurve(curves)))
+                Ok(Geometry::MultiCurve(curves))
             } else {
-                Ok(Some(Geometry::MultiLineString(
+                Ok(Geometry::MultiLineString(
                     parts
                         .into_iter()
                         .flat_map(|g| match g {
@@ -1755,7 +1758,7 @@ fn parse_geometry_node(
                             _ => vec![],
                         })
                         .collect(),
-                )))
+                ))
             }
         }
         "MultiPolygon" | "MultiSurface" | "CompositeSurface" => {
@@ -1774,9 +1777,9 @@ fn parse_geometry_node(
                         _ => vec![],
                     })
                     .collect();
-                Ok(Some(Geometry::MultiSurface(surfaces)))
+                Ok(Geometry::MultiSurface(surfaces))
             } else {
-                Ok(Some(Geometry::MultiPolygon(
+                Ok(Geometry::MultiPolygon(
                     parts
                         .into_iter()
                         .flat_map(|g| match g {
@@ -1785,10 +1788,10 @@ fn parse_geometry_node(
                             _ => vec![],
                         })
                         .collect(),
-                )))
+                ))
             }
         }
-        "MultiGeometry" | "GeometryCollection" => Ok(Some(Geometry::GeometryCollection(parse_members(node)?))),
+        "MultiGeometry" | "GeometryCollection" => Ok(Geometry::GeometryCollection(parse_members(node)?)),
         "OrientableSurface" => {
             let Some(child) = node.find("Polygon").or_else(|| node.find("Surface")) else {
                 return Err(Error::InvalidData("GML: OrientableSurface has no Polygon or Surface child".into()));
@@ -1814,8 +1817,9 @@ fn parse_geometry_node(
                 InheritedSwap::None => expected.unwrap_or_else(|| options.swaps(false)),
             };
             validate_geometry_coords(node, leaf_dim)?;
-            let geom = decode_geometry_element(node, leaf_dim, options.accept_unclosed_ring).map_err(Error::InvalidData)?;
-            Ok(Some(if swap { swap_xy(geom) } else { geom }))
+            let geom =
+                decode_geometry_element(node, leaf_dim, options.accept_unclosed_ring).map_err(|e| Error::InvalidData(e.into_message()))?;
+            Ok(if swap { swap_xy(geom) } else { geom })
         }
     }
 }
@@ -1858,8 +1862,7 @@ fn is_xml_ncname(s: &str) -> bool {
 /// `options.swap_coordinates = GmlSwapCoordinates::No` to keep file-order coordinates.
 pub fn parse_geometry(gml: &str, options: &GmlGeometryReadOptions) -> Result<Geometry> {
     let root = xml::parse_strict(gml)?;
-    parse_geometry_node(&root, DimCtx { dim: 2, explicit: false }, InheritedSwap::None, options)?
-        .ok_or_else(|| Error::InvalidData(format!("GML: unsupported or invalid geometry element <{}>", root.name)))
+    parse_geometry_node(&root, DimCtx { dim: 2, explicit: false }, InheritedSwap::None, options)
 }
 
 /// Formats a single [`Geometry`] as a GML 3.2 element (matching GDAL 3.13.3's `OGR_G_ExportToGML`

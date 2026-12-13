@@ -400,20 +400,30 @@ fn reproject_same_crs_respects_coordinate_epoch_motion() {
     };
     assert_eq!(pt.reproject(&crs, &crs, &equal_opts).unwrap(), pt);
 
-    let diff_opts = TransformOptions {
-        source_coordinate_epoch: Some(2010.0),
-        target_coordinate_epoch: Some(2020.0),
-        only_best: true,
-        ..Default::default()
-    };
-    let direct = Transformer::with_options(&crs, &crs, &diff_opts).and_then(|t| t.transform_geometry(&pt));
-    let single = pt.reproject(&crs, &crs, &diff_opts);
-    let batch = reproject_wkb_many(&[Some(pt.to_wkb())], &crs, &crs, &diff_opts, None);
-    assert_eq!(single.is_ok(), direct.is_ok(), "Geometry::reproject must match Transformer::with_options for epoch motion");
-    assert_eq!(batch.is_ok(), direct.is_ok(), "reproject_wkb_many must match Transformer::with_options for epoch motion");
-    if let (Ok(expected), Ok(got_single), Ok(got_batch)) = (direct, single, batch) {
-        assert_eq!(got_single, expected);
-        assert_eq!(Geometry::from_wkb(got_batch[0].as_deref().unwrap()).unwrap(), expected);
+    for (src_epoch, dst_epoch) in [(Some(2010.0), Some(2020.0)), (Some(2010.0), None), (None, Some(2010.0))] {
+        let diff_opts = TransformOptions {
+            source_coordinate_epoch: src_epoch,
+            target_coordinate_epoch: dst_epoch,
+            only_best: true,
+            ..Default::default()
+        };
+        let direct = Transformer::with_options(&crs, &crs, &diff_opts).and_then(|t| t.transform_geometry(&pt));
+        let single = pt.reproject(&crs, &crs, &diff_opts);
+        let batch = reproject_wkb_many(&[Some(pt.to_wkb())], &crs, &crs, &diff_opts, None);
+        assert_eq!(
+            single.is_ok(),
+            direct.is_ok(),
+            "Geometry::reproject must match Transformer::with_options for epochs ({src_epoch:?} -> {dst_epoch:?})"
+        );
+        assert_eq!(
+            batch.is_ok(),
+            direct.is_ok(),
+            "reproject_wkb_many must match Transformer::with_options for epochs ({src_epoch:?} -> {dst_epoch:?})"
+        );
+        if let (Ok(expected), Ok(got_single), Ok(got_batch)) = (direct, single, batch) {
+            assert_eq!(got_single, expected);
+            assert_eq!(Geometry::from_wkb(got_batch[0].as_deref().unwrap()).unwrap(), expected);
+        }
     }
 }
 
@@ -451,6 +461,16 @@ fn gml_discontinuous_curves_unclosed_rings_error_reasons_and_full_circles() {
     let arc_err = Geometry::from_gml(bad_arc).unwrap_err();
     assert!(matches!(arc_err, Error::InvalidData(_)));
     assert!(arc_err.to_string().contains("ArcString"), "{arc_err}");
+
+    // Invalid members inside MultiCurve fail with the underlying reason rather than being dropped.
+    let bad_multi = r#"<gml:MultiCurve xmlns:gml="http://www.opengis.net/gml/3.2">
+        <gml:curveMember><gml:Curve><gml:segments>
+            <gml:ArcString><gml:posList>0 0 1 1 2 0 3 1</gml:posList></gml:ArcString>
+        </gml:segments></gml:Curve></gml:curveMember>
+    </gml:MultiCurve>"#;
+    let multi_err = Geometry::from_gml(bad_multi).unwrap_err();
+    assert!(matches!(multi_err, Error::InvalidData(_)));
+    assert!(multi_err.to_string().contains("ArcString"), "{multi_err}");
 
     // 4. Three-point SQL/MM full circle (A, B, A) writes as <gml:Circle> with 3 distinct points.
     let circle = Geometry::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(0.0, 0.0)]);

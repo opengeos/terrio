@@ -1383,17 +1383,6 @@ fn require_geometries<'a>(obj: &'a Map<String, Value>, kind: &str) -> Result<&'a
         .ok_or_else(|| Error::InvalidData(format!("GeoJSON/JSON-FG {kind}: 'geometries' must be a JSON array")))
 }
 
-fn curve_endpoints(c: &Curve) -> Option<(&Coord, &Coord)> {
-    match c {
-        Curve::LineString(cs) | Curve::CircularString(cs) => cs.first().zip(cs.last()),
-        Curve::CompoundCurve(segs) => {
-            let first = segs.iter().find_map(|s| s.coords().first());
-            let last = segs.iter().rev().find_map(|s| s.coords().last());
-            first.zip(last)
-        }
-    }
-}
-
 fn parse_geometry_depth(value: &Value, depth: usize) -> Result<Geometry> {
     if depth > MAX_GEOMETRY_DEPTH {
         return Err(Error::InvalidData("GeoJSON/JSON-FG: geometry nesting depth exceeds limit".into()));
@@ -1502,9 +1491,7 @@ fn parse_geometry_depth(value: &Value, depth: usize) -> Result<Geometry> {
                         )));
                     }
                 };
-                if let Some((start, end)) = curve_endpoints(&ring_curve)
-                    && !crate::vector::coord_spatial_eq(start, end)
-                {
+                if !ring_curve.is_closed() {
                     return Err(Error::InvalidData("JSON-FG CurvePolygon: ring must be closed".into()));
                 }
                 rings.push(ring_curve);

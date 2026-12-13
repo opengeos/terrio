@@ -301,7 +301,7 @@ def test_force_to_explicit_dims_and_batch_worker_warnings() -> None:
     assert any(issubclass(w.category, UserWarning) for w in caught_err)
 
 
-def test_gml_findings_discontinuous_unclosed_errors_circle_and_bytes_like() -> None:
+def test_gml_rejects_discontinuous_curves_unclosed_rings_and_writes_circle() -> None:
     # 1. Discontinuous segments in GML Curve fail with a descriptive error.
     disc = (
         '<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2"><gml:segments>'
@@ -335,6 +335,15 @@ def test_gml_findings_discontinuous_unclosed_errors_circle_and_bytes_like() -> N
     )
     with pytest.raises(ValueError, match="ArcString"):
         terrio.Geometry.from_gml(bad_arc)
+
+    bad_multi = (
+        '<gml:MultiCurve xmlns:gml="http://www.opengis.net/gml/3.2">'
+        "<gml:curveMember><gml:Curve><gml:segments>"
+        "<gml:ArcString><gml:posList>0 0 1 1 2 0 3 1</gml:posList></gml:ArcString>"
+        "</gml:segments></gml:Curve></gml:curveMember></gml:MultiCurve>"
+    )
+    with pytest.raises(ValueError, match="ArcString"):
+        terrio.Geometry.from_gml(bad_multi)
 
     # 4. 3-point SQL/MM full circle writes <gml:Circle> with 3 distinct points.
     circle = terrio.Geometry.from_wkt("CIRCULARSTRING (0 0, 2 0, 0 0)")

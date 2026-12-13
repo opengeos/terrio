@@ -181,6 +181,23 @@ impl Curve {
         }
     }
 
+    /// Returns the first and last control points of this curve, or `None` when empty.
+    pub fn endpoints(&self) -> Option<(&Coord, &Coord)> {
+        match self {
+            Self::LineString(cs) | Self::CircularString(cs) => cs.first().zip(cs.last()),
+            Self::CompoundCurve(segs) => {
+                let first = segs.iter().find_map(|s| s.coords().first());
+                let last = segs.iter().rev().find_map(|s| s.coords().last());
+                first.zip(last)
+            }
+        }
+    }
+
+    /// Returns `true` when this curve is empty or its start and end positions coincide spatially.
+    pub fn is_closed(&self) -> bool {
+        self.endpoints().is_none_or(|(start, end)| crate::vector::coord_spatial_eq(start, end))
+    }
+
     /// Converts this curve into a standalone [`Geometry`].
     pub fn into_geometry(self) -> Geometry {
         match self {
@@ -557,11 +574,7 @@ impl Geometry {
         dst: &crate::crs::SpatialRef,
         options: &crate::crs::TransformOptions,
     ) -> crate::Result<Self> {
-        let same_epoch = match (options.source_coordinate_epoch, options.target_coordinate_epoch) {
-            (Some(from), Some(to)) => from == to,
-            _ => true,
-        };
-        if !src.is_unknown() && src.same_as(dst) && same_epoch {
+        if is_identity_transform(src, dst, options) {
             return Ok(self.clone());
         }
         let t = crate::crs::Transformer::with_options(src, dst, options)?;
@@ -781,6 +794,21 @@ impl Geometry {
         let geom = Self::from_wkb(&data[wkb_start..])?;
         Ok((geom, srs_id))
     }
+}
+
+/// Returns whether reprojection from `src` to `dst` with `options` is an exact identity transform
+/// (same known CRS and no differing or one-sided coordinate epochs).
+pub(crate) fn is_identity_transform(
+    src: &crate::crs::SpatialRef,
+    dst: &crate::crs::SpatialRef,
+    options: &crate::crs::TransformOptions,
+) -> bool {
+    let same_epoch = match (options.source_coordinate_epoch, options.target_coordinate_epoch) {
+        (Some(from), Some(to)) => from == to,
+        (None, None) => true,
+        _ => false,
+    };
+    !src.is_unknown() && src.same_as(dst) && same_epoch
 }
 
 // ── GeometryType ──────────────────────────────────────────────────────────────

@@ -6642,3 +6642,80 @@ test("importInterlisGpkg keeps relations", { skip: needs("sqlite") }, () => {
   assert.equal(report.relations, 1);
   assert.ok(terrio.validateGpkg(data).valid);
 });
+
+test("Geometry parses, formats, converts, and reprojects GML, JSON-FG, and EWKB", () => {
+  const handles = [];
+  const track = (g) => {
+    handles.push(g);
+    return g;
+  };
+  try {
+    const circle = track(terrio.Geometry.fromWkt("CIRCULARSTRING (0 0, 2 0, 0 0)"));
+    assert.equal(circle.geometryType, "CircularString");
+    assert.equal(circle.isCurved, true);
+    assert.equal(circle.isEmpty, false);
+    assert.equal(circle.hasZ, false);
+    assert.equal(circle.hasM, false);
+    assert.equal(circle.bounds.length, 4);
+    assert.ok(Math.abs(circle.bounds[1] - -1) < 1e-9);
+    assert.ok(Math.abs(circle.bounds[3] - 1) < 1e-9);
+
+    const circleXml = circle.toGml({ gmlId: "c1" });
+    assert.equal(
+      circleXml,
+      '<gml:Curve gml:id="c1"><gml:segments><gml:Circle><gml:posList>0 0 1 1 2 0</gml:posList></gml:Circle></gml:segments></gml:Curve>',
+    );
+    const fromGml = track(terrio.Geometry.fromGml(circleXml));
+    assert.equal(fromGml.geometryType, "CircularString");
+
+    const jsonfg = circle.toJsonfg();
+    assert.equal(JSON.parse(jsonfg).type, "CircularString");
+    const fromJsonfg = track(terrio.Geometry.fromGeojson(jsonfg));
+    assert.equal(fromJsonfg.geometryType, "CircularString");
+    const linearJson = JSON.parse(circle.toGeojson({ allowCurve: false }));
+    assert.equal(linearJson.type, "LineString");
+    assert.ok(linearJson.coordinates.length > 4);
+
+    const ewkb = circle.toEwkb(25832);
+    assert.equal(terrio.Geometry.ewkbSrid(ewkb), 25832);
+    assert.equal(terrio.Geometry.ewkbSrid(circle.toWkb()), undefined);
+    const fromEwkb = track(terrio.Geometry.fromWkb(ewkb));
+    assert.equal(fromEwkb.toWkt(), circle.toWkt());
+
+    const multi = track(circle.toMulti());
+    assert.equal(multi.geometryType, "MultiCurve");
+    const single = track(multi.toSingle());
+    assert.equal(single.geometryType, "CircularString");
+    const linear = track(circle.toLinear(15));
+    assert.equal(linear.geometryType, "LineString");
+    assert.equal(linear.isCurved, false);
+    const recurved = track(linear.toCurve());
+    assert.equal(recurved.geometryType, "CompoundCurve");
+
+    const pt = track(terrio.Geometry.fromWkt("POINT M (1 2 9)"));
+    assert.equal(pt.hasM, true);
+    const mpz = track(pt.forceTo("MultiPointZ"));
+    assert.equal(mpz.geometryType, "MultiPoint");
+    assert.equal(mpz.hasZ, true);
+
+    const utm = track(terrio.Geometry.fromWkt("POINT (500000 5700000)"));
+    const wgs = track(utm.reproject("EPSG:32632", "EPSG:4326"));
+    const back = track(wgs.reproject("EPSG:4326", "EPSG:32632"));
+    assert.ok(Math.abs(back.bounds[0] - 500000) < 1e-6);
+    assert.ok(Math.abs(back.bounds[1] - 5700000) < 1e-6);
+
+    const unclosed =
+      '<gml:Polygon xmlns:gml="http://www.opengis.net/gml/3.2">' +
+      "<gml:exterior><gml:LinearRing><gml:posList>0 0 1 0 1 1 0 1</gml:posList></gml:LinearRing></gml:exterior>" +
+      "</gml:Polygon>";
+    assert.throws(
+      () => terrio.Geometry.fromGml(unclosed, { acceptUnclosedRing: false }),
+      /non-closed ring/,
+    );
+    assert.throws(() => circle.toLinear(0), /positive finite/);
+  } finally {
+    for (const g of handles) {
+      g.free();
+    }
+  }
+});

@@ -327,11 +327,7 @@ pub fn reproject_wkb_many<B: AsRef<[u8]> + Sync>(
     options: &crate::crs::TransformOptions,
     srid: Option<i32>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
-    let same_epoch = match (options.source_coordinate_epoch, options.target_coordinate_epoch) {
-        (Some(from), Some(to)) => from == to,
-        _ => true,
-    };
-    if !src.is_unknown() && src.same_as(dst) && same_epoch {
+    if crate::vector::geometry::is_identity_transform(src, dst, options) {
         return map_opt_many(items, |bytes| {
             let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
             Ok(encode_wkb_optional_srid(&geom, srid))
