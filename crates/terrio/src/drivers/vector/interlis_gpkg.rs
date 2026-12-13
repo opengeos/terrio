@@ -247,6 +247,41 @@ fn check_names(schemas: &[Layer]) -> Result<()> {
     }
 }
 
+fn check_epsg(epsg: Option<u32>) -> Result<()> {
+    match epsg {
+        Some(code) => crate::crs::SpatialRef::from_epsg(code).map(drop),
+        None => Ok(()),
+    }
+}
+
+/// What both imports do once the file is read: refuse a file with nothing to import, take the
+/// header and the classes of the objects out of the index, check the names, and plan the relations.
+fn begin(
+    mut index: Index,
+    schemas: &[Layer],
+    models: bool,
+) -> Result<(Vec<String>, Vec<interlis::ClassName>, InterlisImport, Vec<Mapping>)> {
+    if schemas.is_empty() && !models {
+        return Err(Error::InvalidData("INTERLIS: no objects found".into()));
+    }
+    let (header, classes) = (std::mem::take(&mut index.models), std::mem::take(&mut index.classes));
+    check_names(schemas)?;
+    let mut report = InterlisImport { tables: schemas.len(), nested: index.nested, ..Default::default() };
+    let mappings = plan(schemas, &index, &mut report);
+    Ok((header, classes, report, mappings))
+}
+
+/// The table as it is declared to the writer: a table with a geometry has a geometry type, which
+/// the writer takes as spatial whatever its field names, and the generic one leaves the type to the
+/// values.
+fn declared(table: &Layer, spatial: bool) -> Layer {
+    let mut table = table.clone();
+    if spatial {
+        table.geom_type = Some(wbvector::GeometryType::GeometryCollection);
+    }
+    table
+}
+
 /// The tables of the classes of the models the file names that it has no object of, with their
 /// columns.
 fn empty_tables(
@@ -311,19 +346,13 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
     use std::path::Path;
 
     crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
-    if let Some(code) = epsg {
-        crate::crs::SpatialRef::from_epsg(code)?;
-    }
+    check_epsg(epsg)?;
     if crate::stream::same_dataset(src, dst, VectorDriver::GPKG) {
         return Err(Error::InvalidArgument("the source and the output are the same file".into()));
     }
     // Read first: a model that cannot be read stops the import before the file is.
     let catalog = if models.is_empty() { None } else { Some(Catalog::load(models)?) };
-    let (streams, mut index) = interlis::open_indexed(src)?;
-    if streams.is_empty() && catalog.is_none() {
-        return Err(Error::InvalidData("INTERLIS: no objects found".into()));
-    }
-    let (header, classes) = (std::mem::take(&mut index.models), std::mem::take(&mut index.classes));
+    let (streams, index) = interlis::open_indexed(src)?;
     let spatial: Vec<bool> = streams.iter().map(|s| s.spatial).collect();
     let mut features = Vec::new();
     let mut schemas = Vec::new();
@@ -332,10 +361,7 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
         schemas.push(layer);
         features.push(stream.features);
     }
-    check_names(&schemas)?;
-    let mut report = InterlisImport { tables: schemas.len(), nested: index.nested, ..Default::default() };
-    let mappings = plan(&schemas, &index, &mut report);
-    drop(index);
+    let (header, classes, mut report, mappings) = begin(index, &schemas, catalog.is_some())?;
 
     // What the models say: a first pass over the values of every typed table, which the temporary
     // files of the reader allow without reading the XML again.
@@ -351,18 +377,7 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
             }
         })?;
 
-    // The sink takes a layer with a geometry type as a spatial one, whatever its field names.
-    let declared: Vec<Layer> = schemas
-        .iter()
-        .zip(&spatial)
-        .map(|(layer, &spatial)| {
-            let mut layer = layer.clone();
-            if spatial {
-                layer.geom_type = Some(wbvector::GeometryType::GeometryCollection);
-            }
-            layer
-        })
-        .collect();
+    let declared: Vec<Layer> = schemas.iter().zip(&spatial).map(|(layer, &spatial)| declared(layer, spatial)).collect();
     let aspatial: Vec<bool> = spatial.iter().map(|s| !s).collect();
 
     // A journal or write-ahead log beside the output, left by the database replaced or by one
@@ -470,20 +485,12 @@ fn typed_tables(
 /// [`import_interlis_gpkg`] in memory: the XTF `bytes` (up to 256 MiB) as the bytes of a
 /// GeoPackage. `models` are the `.ili` files as (name, bytes), among which `IMPORTS` are resolved.
 pub fn import_interlis_gpkg_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, InterlisImport)> {
-    if let Some(code) = epsg {
-        crate::crs::SpatialRef::from_epsg(code)?;
-    }
+    check_epsg(epsg)?;
     crate::formats::check_allowed_bytes("upload.xtf", bytes, Some(crate::formats::Kind::Vector))?;
     let catalog = if models.is_empty() { None } else { Some(Catalog::from_files(models)?) };
-    let (mut layers, mut index) = interlis::read_indexed(bytes)?;
-    if layers.is_empty() && catalog.is_none() {
-        return Err(Error::InvalidData("INTERLIS: no objects found".into()));
-    }
-    let (header, classes) = (std::mem::take(&mut index.models), std::mem::take(&mut index.classes));
+    let (mut layers, index) = interlis::read_indexed(bytes)?;
     let spatial: Vec<bool> = layers.iter().map(|l| l.features.iter().any(|f| f.geometry.is_some())).collect();
-    check_names(&layers)?;
-    let mut report = InterlisImport { tables: layers.len(), nested: index.nested, ..Default::default() };
-    let mappings = plan(&layers, &index, &mut report);
+    let (header, classes, mut report, mappings) = begin(index, &layers, catalog.is_some())?;
     let shapes = layers.iter().map(|l| {
         let mut shape = Layer::new(&l.name);
         shape.schema = l.schema.clone();
@@ -501,25 +508,13 @@ pub fn import_interlis_gpkg_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(St
     }
     let mut builder = Builder::new();
     for (i, table) in tables.iter().enumerate() {
-        match layers.get_mut(i) {
-            // The features are those of the file, converted, in the table the typing gives.
-            Some(layer) => {
-                let mut layer_out = table.clone();
-                layer_out.features = std::mem::take(&mut layer.features);
-                // A table the model gives a geometry that no object has one in.
-                if spatial[i] && layer_out.features.iter().all(|f| f.geometry.is_none()) {
-                    layer_out.geom_type = Some(wbvector::GeometryType::GeometryCollection);
-                }
-                builder.add_layer(&layer_out)?;
-            }
-            None => {
-                let mut empty = table.clone();
-                if spatial[i] {
-                    empty.geom_type = Some(wbvector::GeometryType::GeometryCollection);
-                }
-                builder.add_layer(&empty)?;
-            }
+        // The features are those of the file, converted, in the table the typing gives; the tables
+        // of the models that the file has no object of have none.
+        let mut table = declared(table, spatial[i]);
+        if let Some(layer) = layers.get_mut(i) {
+            table.features = std::mem::take(&mut layer.features);
         }
+        builder.add_layer(&table)?;
     }
     relate(&mut builder, &tables, &spatial, mappings)?;
     Ok((builder.finish()?, report))
