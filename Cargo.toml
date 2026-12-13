@@ -128,7 +128,7 @@ clap = { version = "4", features = ["derive"] }
 # Win32 file APIs (file identity, reparse points, file locks), where Unix builds use `libc`.
 windows-sys = "0.101.0"
 # Adler-32 for the zlib streams of `deflate_compress`.
-zlib-rs = "0.6"
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 # GRIB2's CCSDS packing (template 5.42).
 rust-aec = "0.1.1"
 # Session secrets of the command line; the wasm64 module's custom backend.
