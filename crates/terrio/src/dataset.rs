@@ -2923,14 +2923,17 @@ impl RasterWriteOptions {
     /// # Ok::<(), terrio::Error>(())
     /// ```
     pub fn bigtiff_policy(&self) -> Result<BigTiffPolicy> {
-        if self.bigtiff {
-            return Ok(BigTiffPolicy::Yes);
-        }
-        self.creation_options
+        let from_option = self
+            .creation_options
             .iter()
             .rev()
             .find(|(k, _)| k.eq_ignore_ascii_case("BIGTIFF"))
-            .map_or(Ok(BigTiffPolicy::IfNeeded), |(_, v)| v.parse())
+            .map(|(_, v)| v.parse::<BigTiffPolicy>())
+            .transpose()?;
+        if self.bigtiff {
+            return Ok(BigTiffPolicy::Yes);
+        }
+        Ok(from_option.unwrap_or(BigTiffPolicy::IfNeeded))
     }
 
     /// Selects a compatible inherited unsigned TIFF width (GDAL 3.13.3 NBITS).

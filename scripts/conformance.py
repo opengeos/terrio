@@ -747,7 +747,7 @@ def suite_bigtiff(ctx):
     statuses = {"identical": IDENTICAL, "not compared": NOT_COMPARED}
     for row in rows:
         suite.cases.append(Case("BIGTIFF", row["name"], statuses.get(row["status"], DIFFERS), row["detail"]))
-    if len(rows) < 33 or code and not any(case.status == DIFFERS for case in suite.cases):
+    if len(rows) < 33 or (code and not any(case.status == DIFFERS for case in suite.cases)):
         suite.error = tail(err or out) or "incomplete BIGTIFF comparisons"
     return suite
 

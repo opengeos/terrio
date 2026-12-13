@@ -1345,6 +1345,17 @@ impl Value {
             }
         }
     }
+    /// Out-of-line payload length (even-padded) in a classic TIFF directory, without allocating.
+    pub(crate) fn classic_out_of_line_len(&self) -> u64 {
+        let len: u64 = match self {
+            Value::Shorts(v) => (v.len() as u64).saturating_mul(2),
+            Value::Longs(v) => (v.len() as u64).saturating_mul(4),
+            Value::Offsets(v) => (v.len() as u64).saturating_mul(4),
+            Value::Doubles(v) => (v.len() as u64).saturating_mul(8),
+            Value::Ascii(s) => (s.len() as u64).saturating_add(1),
+        };
+        if len > 4 { len.saturating_add(1) & !1 } else { 0 }
+    }
 }
 
 /// One image (full resolution or overview) ready to be written: its tags without the chunk
@@ -3407,19 +3418,23 @@ impl TiffRows {
         let mask_chunks = if with_mask { across.checked_mul(down) } else { Some(0) };
         // The chunks are written as they come, so the file's size is estimated: uncompressed,
         // its padded chunks and at most a quarter more for the mask (packed in bits, then
-        // compressed); compressed, a quarter more than its samples. Either way with the chunk
-        // tables, a classic TIFF's 4-byte offset and byte count of every chunk.
+        // compressed); compressed, a quarter more than its samples (plus 1 byte/pixel when masked).
+        // Either way include the chunk tables (a classic TIFF's 4-byte offset and byte count per
+        // chunk) and known directory/tag payloads (such as large GDAL_METADATA strings).
         let image = uncompressed_size((cols, rows), bands, size, plan.tile, []);
         let compressed = opts.compression != Compression::None;
         let tables = mask_chunks.and_then(|m| n.checked_add(m)).and_then(|c| (c as u64).checked_mul(8));
+        let tag_bytes: Option<u64> =
+            tags.iter().try_fold(8u64 + 2 + 4 + 24, |acc, (_, v)| acc.checked_add(12)?.checked_add(v.classic_out_of_line_len()));
         let estimate = if compressed {
-            uncompressed_size((cols, rows), bands, size, None, []).and_then(|raw| raw.checked_add(raw / 4))
+            let base = uncompressed_size((cols, rows), bands, size, None, []).and_then(|raw| raw.checked_add(raw / 4));
+            if with_mask { base.zip(uncompressed_size((cols, rows), 1, 1, None, [])).and_then(|(b, m)| b.checked_add(m)) } else { base }
         } else if with_mask {
             image.and_then(|n| n.checked_add(uncompressed_size((cols, rows), 1, 1, plan.tile, [])? / 4))
         } else {
             image
         };
-        let estimate = estimate.zip(tables).and_then(|(e, t)| e.checked_add(t));
+        let estimate = estimate.zip(tables).and_then(|(e, t)| e.checked_add(t)).zip(tag_bytes).and_then(|(e, tb)| e.checked_add(tb));
         let big = opts.bigtiff.bigtiff(image, compressed, FileSize::Estimated(estimate))?;
         // Index arrays and serialized directories can coexist when finish writes the IFDs.
         let index_bytes = mask_chunks
