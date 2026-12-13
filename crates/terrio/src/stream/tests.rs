@@ -1564,6 +1564,42 @@ fn remote_flatgeobuf_opens_as_a_stream_without_its_index() {
     assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
 }
 
+/// A remote FlatGeobuf whose Arrow schema depends on the values (a date field, or GeoArrow
+/// geometries) is downloaded once for the pass that chooses the schema and the stream, as the
+/// requests of a plain one: its header, then its features, never its index; the batches are those
+/// of the local file. A reader reopened for a profile reads the same copy.
+#[cfg(all(remote, feature = "flatgeobuf", feature = "parquet"))]
+#[test]
+fn remote_flatgeobuf_arrow_stream_with_a_profile_downloads_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() as u64 + header.index_size;
+    assert!(header.index_size > 0 && data_start > 16_384, "an index past the first request: {data_start}");
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    let once = [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))];
+    for (k, encoding) in [crate::arrow::GeometryEncoding::Wkb, crate::arrow::GeometryEncoding::GeoArrow].into_iter().enumerate() {
+        let options = crate::arrow::ArrowWriteOptions { geometry_encoding: encoding, batch_size: 500, ..Default::default() };
+        assert!(crate::arrow::ArrowEncoder::needs_profile(&sample(1), &options));
+        let want = ArrowStream::open(&local, None, &Default::default(), &options).unwrap();
+        let got = ArrowStream::open(&format!("{base}/{k}/cut.fgb"), None, &Default::default(), &options).unwrap();
+        assert_eq!(got.schema(), want.schema(), "{k}");
+        let (want, got): (Vec<_>, Vec<_>) = (want.map(|b| b.unwrap()).collect(), got.map(|b| b.unwrap()).collect());
+        assert_eq!(got, want, "{k}");
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once, "{k}");
+    }
+    // A reader reopened reads the copy again, from its first feature, without another request.
+    let first = open_layers(&format!("{base}/r/cut.fgb"), &Default::default(), 100).unwrap().remove(0);
+    let again = first.reopen().expect("a FlatGeobuf reader reopens").unwrap();
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once);
+    same_content(&again.read_all().unwrap(), &first.read_all().unwrap());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 /// A remote FlatGeobuf whose header is longer than the first request, without an index, and one
 /// that the first request holds whole, convert as streams, each byte fetched once.
 #[cfg(all(remote, feature = "flatgeobuf"))]
