@@ -2026,7 +2026,9 @@ mod tests {
                     // The pool is held: this piece runs serially, then the holder ends.
                     release.store(true, Ordering::SeqCst);
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    while OUTSIDE_ON_POOL.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    // The holder's whole call has ended: its pool flag is clear and its guard has left
+                    // the count of outside callers (which this thread is in, when inside a call).
+                    while (OUTSIDE_ON_POOL.load(Ordering::Acquire) || other_outside_callers() > 0) && std::time::Instant::now() < deadline {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                 }
