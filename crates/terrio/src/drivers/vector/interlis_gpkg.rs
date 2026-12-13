@@ -46,8 +46,8 @@ pub struct InterlisImport {
     /// With models: the models that the file or a model given names and that were not given. What
     /// depends on them is text, as without models.
     pub missing_models: Vec<String>,
-    /// With models: the tables of classes that no model given types (one that none defines, or that two
-    /// define under the same `Topic.Class`), written as without models.
+    /// With models: the tables of classes that no model given types (one that none defines, or whose
+    /// objects come from two models under the same `Topic.Class`), written as without models.
     pub unknown_classes: Vec<String>,
     /// With models: the fields of the file that the model of their class does not have, kept as
     /// text or JSON.
@@ -62,7 +62,8 @@ pub struct InterlisImport {
     pub missing_mandatory: usize,
 }
 
-/// A field of the file that the model of its class does not have.
+/// A field of the file that is not a column of the model of its class: one the model does not have, or
+/// the geometry field of the class when it held what the reader could not read as geometry.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UnknownField {
     /// The table.
@@ -81,6 +82,7 @@ impl std::fmt::Display for UnknownField {
 /// `date and time`, `structure` and `text`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(into = "&'static str")]
+#[non_exhaustive]
 pub enum ColumnType {
     /// An integer.
     Integer,
@@ -297,11 +299,13 @@ fn empty_tables(
     taken: &[Layer],
     report: &mut InterlisImport,
 ) -> Result<Vec<(Layer, Typing)>> {
-    // SQLite names are not case sensitive, INTERLIS ones are (manual 2.2.2): two classes of the models
-    // that differ only in case cannot both be a table. A class that differs in case from a table of the
-    // file only is not typed by it, and the file's class is listed in `unknown_classes`.
+    // SQLite names are not case sensitive, INTERLIS ones are (manual 2.2.2): two classes of one model
+    // that differ only in case cannot both be a table. Between two models the table of a name is already
+    // shared (the file does not say which model an object is of), and so is it when they differ in case.
+    // A class of the models that differs in case from a table of the file only has no table: the
+    // file's class is the one listed in `unknown_classes`.
     let mut names: BTreeSet<String> = taken.iter().map(|l| l.name.to_lowercase()).collect();
-    let mut classes_of_models: BTreeMap<String, String> = BTreeMap::new();
+    let mut by_model: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut out = Vec::new();
     // The models of the header, and those the objects name (a header may be left out).
     let used = classes.iter().filter_map(interlis::ClassName::model);
@@ -312,9 +316,9 @@ fn empty_tables(
                 // The table is named after the topic that defines the class, as the objects' tables are.
                 let owner = class.topic.map_or(topic.name.as_str(), |t| t.name.as_str());
                 let table = format!("{owner}.{}", class.class.name);
-                if let Some(other) = classes_of_models.insert(table.to_lowercase(), table.clone()).filter(|o| *o != table) {
+                if let Some(other) = by_model.insert((name.to_string(), table.to_lowercase()), table.clone()).filter(|o| *o != table) {
                     return Err(Error::InvalidData(format!(
-                        "INTERLIS model: the tables '{other}' and '{table}' differ only in case, which a GeoPackage does not tell apart"
+                        "INTERLIS model {name}: the tables '{other}' and '{table}' differ only in case, which a GeoPackage does not tell apart"
                     )));
                 }
                 if !names.insert(table.to_lowercase()) {
@@ -367,21 +371,20 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
         schemas.push(layer);
         features.push(stream.features);
     }
-    let Begun { header, classes, mut report, mappings } = begin(index, &schemas, catalog.is_some())?;
+    let mut begun = begin(index, &schemas, catalog.is_some())?;
 
     // What the models say: a first pass over the values of every typed table, which the temporary
     // files of the reader allow without reading the XML again.
-    let Typed { typings, tables: schemas, spatial } =
-        type_tables(catalog.as_ref(), &header, &classes, schemas, spatial, epsg, &mut report, |i, typing| {
-            let mut again = features[i].reopen();
-            loop {
-                let batch = again.next_features(65_536, 8 << 20)?;
-                if batch.is_empty() {
-                    return Ok(());
-                }
-                typing.observe(&batch);
+    let Typed { typings, tables: schemas, spatial } = type_tables(catalog.as_ref(), &mut begun, schemas, spatial, epsg, |i, typing| {
+        let mut again = features[i].reopen();
+        loop {
+            let batch = again.next_features(65_536, 8 << 20)?;
+            if batch.is_empty() {
+                return Ok(());
             }
-        })?;
+            typing.observe(&batch);
+        }
+    })?;
 
     let declared: Vec<Layer> = schemas.iter().zip(&spatial).map(|(layer, &spatial)| declared(layer, spatial)).collect();
     let aspatial: Vec<bool> = spatial.iter().map(|s| !s).collect();
@@ -414,9 +417,9 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
                 sink.write(i, &chunk)?;
             }
         }
-        sink.finish_with(|builder| relate(builder, &schemas, &spatial, mappings))
+        sink.finish_with(|builder| relate(builder, &schemas, &spatial, begun.mappings))
     })?;
-    Ok(report)
+    Ok(begun.report)
 }
 
 /// The tables to write and how the models type them.
@@ -431,17 +434,15 @@ struct Typed {
 
 /// What the models say about the tables of the file, for both imports: the report, the typing of
 /// each table (`observe` shows it the values of table `i`) and the empty tables of the models.
-#[allow(clippy::too_many_arguments)]
 fn type_tables(
     catalog: Option<&Catalog>,
-    header: &[String],
-    classes: &[interlis::ClassName],
+    begun: &mut Begun,
     schemas: Vec<Layer>,
     spatial: Vec<bool>,
     epsg: Option<u32>,
-    report: &mut InterlisImport,
     mut observe: impl FnMut(usize, &mut Typing) -> Result<()>,
 ) -> Result<Typed> {
+    let Begun { header, classes, report, .. } = begun;
     let mut typings: Vec<Option<Typing>> = schemas.iter().map(|_| None).collect();
     let mut empty = Vec::new();
     if let Some(catalog) = catalog {
@@ -496,17 +497,16 @@ pub fn import_interlis_gpkg_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(St
     let catalog = if models.is_empty() { None } else { Some(Catalog::from_files(models)?) };
     let (mut layers, index) = interlis::read_indexed(bytes)?;
     let spatial: Vec<bool> = layers.iter().map(|l| l.features.iter().any(|f| f.geometry.is_some())).collect();
-    let Begun { header, classes, mut report, mappings } = begin(index, &layers, catalog.is_some())?;
+    let mut begun = begin(index, &layers, catalog.is_some())?;
     let shapes = layers.iter().map(|l| {
         let mut shape = Layer::new(&l.name);
         shape.schema = l.schema.clone();
         shape
     });
-    let Typed { typings, tables, spatial } =
-        type_tables(catalog.as_ref(), &header, &classes, shapes.collect(), spatial, epsg, &mut report, |i, typing| {
-            typing.observe(&layers[i].features);
-            Ok(())
-        })?;
+    let Typed { typings, tables, spatial } = type_tables(catalog.as_ref(), &mut begun, shapes.collect(), spatial, epsg, |i, typing| {
+        typing.observe(&layers[i].features);
+        Ok(())
+    })?;
     for (layer, typing) in layers.iter_mut().zip(&typings) {
         if let Some(typing) = typing {
             layer.features.iter_mut().for_each(|f| typing.convert(f));
@@ -522,8 +522,8 @@ pub fn import_interlis_gpkg_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(St
         }
         builder.add_layer(&table)?;
     }
-    relate(&mut builder, &tables, &spatial, mappings)?;
-    Ok((builder.finish()?, report))
+    relate(&mut builder, &tables, &spatial, begun.mappings)?;
+    Ok((builder.finish()?, begun.report))
 }
 
 #[cfg(test)]
@@ -1194,7 +1194,7 @@ END M.
         for models in [Some(ili), None] {
             let (a, b) = both_ways(&xtf, models);
             assert_eq!(a, b, "models: {}", models.is_some());
-            assert!(!a.is_empty());
+            assert_eq!(a.len(), if models.is_some() { 4 } else { 3 });
         }
     }
 
@@ -1365,6 +1365,19 @@ END M.
             let e = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &files).err().map(|e| e.to_string());
             assert!(e.is_some_and(|e| e.contains("differ only in case")), "body: {body}");
         }
+    }
+
+    #[test]
+    fn xtf_import_with_models_shares_the_table_of_two_models_that_differ_only_in_case() {
+        let model = |name: &str, class: &str| {
+            format!("INTERLIS 2.3; MODEL {name} (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS {class} = END {class}; END T; END {name}.")
+                .into_bytes()
+        };
+        let files = vec![("m.ili".to_string(), model("M", "Parcel")), ("n.ili".to_string(), model("N", "parcel"))];
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="x"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/><MODEL NAME="N" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+        // The file does not say which model an object is of, so the table is one, as for two models with the same name.
+        let (_, report) = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &files).unwrap();
+        assert_eq!(report.empty_tables, 1);
     }
 
     #[test]

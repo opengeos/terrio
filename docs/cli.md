@@ -4065,7 +4065,7 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   untyped. `IMPORTS` are resolved among the models given; one that is imported but not given makes
   the columns that depend on it text.
 - The models of the header are checked whole: a class with an undefined type or an attribute called
-  `fid` fails the import even when the file has no object of it, and so do two classes of the models whose
+  `fid` fails the import even when the file has no object of it, and so do two classes of one model whose
   tables would differ only in case (`Parcel` and `parcel`), which a GeoPackage does not tell apart.
 - The models are read for what the columns need, not validated (use `ili2c` for that). A syntax error,
   nesting deeper than 32 or a name over 256 characters is an error naming the file and line, and so is what would

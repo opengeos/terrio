@@ -2489,8 +2489,11 @@ mod tests {
         assert_eq!(shown("Other.Dom"), ("Other.Dom".to_string(), vec!["Other".to_string()]));
         // No import brings it: an error.
         assert_eq!(shown("Typo.Dom"), ("Typo.Dom".to_string(), vec![]));
+        assert!(matches!(unresolved("Typo.Dom").why, Why::Undefined { .. }));
         let plain = catalog(SMALL);
-        assert!(plain.kind(scope(&plain), &Type::Named("Gone".into())).unwrap_err().missing().is_empty());
+        assert!(
+            matches!(plain.kind(scope(&plain), &Type::Named("Gone".into())).unwrap_err().why, Why::Undefined { missing } if missing.is_empty())
+        );
     }
 
     #[test]
