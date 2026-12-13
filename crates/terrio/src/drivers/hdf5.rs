@@ -580,11 +580,17 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
             let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
             let inputs = vec![name.to_string()];
             let mut window = Hdf5Window { dataset, _file: f, path: path.to_path_buf(), plan, inputs, _keep: keep };
-            // The first pixel, and the first written chunk in chunk-index order (whose filters
-            // decode it), are read now, so that chunks the reader cannot decode (a filter it lacks)
-            // are refused at open, where the whole read's fallbacks apply, not at the first window.
+            // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
+            // written chunk in chunk-index order, are decoded at open so unsupported filters fail
+            // here where whole-read fallbacks apply, without decoding a large uncached first chunk
+            // twice or walking the chunk index when the pixel read already decoded a written chunk.
+            let before = window.dataset.chunk_cache_stats();
             crate::cog::WindowSource::read(&mut window, 0, crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1])?;
-            probe_first_chunk(&window.dataset, path)?;
+            let after = window.dataset.chunk_cache_stats();
+            let decoded_written_chunk = after.misses > before.misses || after.hits > before.hits;
+            if !decoded_written_chunk {
+                probe_first_chunk(&window.dataset, path)?;
+            }
             Ok(Opened::Window(Box::new(ds), Box::new(window)))
         }
         Read::Whole(ds) => Ok(Opened::Whole(Box::new(ds))),

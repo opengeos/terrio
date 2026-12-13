@@ -470,9 +470,11 @@ pub(crate) fn read_bytes(bytes: &[u8], name: &str, variable: Option<&str>) -> Re
 }
 
 fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>, variable: Option<&str>) -> Result<RasterDataset> {
-    let (mut ds, plan) = parse(f, path, hdf5, variable)?;
-    set_pixels(&mut ds, plan.read(f, path, None, None)?)?;
-    Ok(ds)
+    with_parsed(f, path, hdf5, variable, |mut ds, plan, add_metadata| {
+        set_pixels(&mut ds, plan.read(f, path, None, None)?)?;
+        add_metadata(&mut ds.raster.metadata);
+        Ok(ds)
+    })
 }
 
 /// Gives a header its pixels, as [`common::make_raster`] checks them: `cols x rows x bands`
@@ -511,38 +513,58 @@ pub(crate) enum Opened {
 /// downloaded to `path`), which the reader lists as its input; `keep` is held as long as the
 /// reader, for that copy.
 pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
+    enum Pending {
+        Window(Box<RasterDataset>, Plan),
+        Whole(Box<RasterDataset>),
+        WholeFailed(Error),
+    }
     let f = NcFile::open(path).map_err(|e| err(path, e))?;
-    let (mut ds, plan) = parse(&f, path, &|| super::hdf5::open_file(path).ok(), variable)?;
-    // Geolocation arrays are kept by a raster read whole, which the windows of a source do not
-    // carry.
-    if !plan.by_window() || ds.geolocation.is_some() {
-        return Ok(
-            match plan.read(&f, path, None, None).and_then(|data| {
-                set_pixels(&mut ds, data)?;
-                Ok(ds)
-            }) {
-                Ok(ds) => Opened::Whole(Box::new(ds)),
-                Err(e) => Opened::WholeFailed(e),
-            },
-        );
-    }
-    let mut window = NcWindow { file: f, path: path.to_path_buf(), plan, inputs: vec![name.to_string()], _keep: keep };
-    // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
-    // written chunk in chunk-index order, are decoded through `window.file` at open so unsupported
-    // filters fail here where whole-read fallbacks apply, without decoding a written first chunk
-    // twice. Classic variables have no chunks.
-    let before = window.file.chunk_cache_stats();
-    crate::cog::WindowSource::read(&mut window, 0, crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1])?;
-    let after = window.file.chunk_cache_stats();
-    let decoded_written_chunk = before.zip(after).is_some_and(|(b, a)| a.misses > b.misses || a.hits > b.hits);
-    if !decoded_written_chunk
-        && !matches!(window.file.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5)
-        && super::hdf5::should_probe_first_chunk_at(path, &window.plan.name)?
-        && let Some(first) = window.file.iter_variable_chunks(&window.plan.name).map_err(|e| err(path, e))?.next()
-    {
-        first.map_err(|e| err(path, e))?;
-    }
-    Ok(Opened::Window(Box::new(ds), Box::new(window)))
+    let pending = with_parsed(&f, path, &|| super::hdf5::open_file(path).ok(), variable, |mut ds, plan, add_metadata| {
+        // Geolocation arrays are kept by a raster read whole, which the windows of a source do not
+        // carry.
+        if !plan.by_window() || ds.geolocation.is_some() {
+            return Ok(
+                match plan.read(&f, path, None, None).and_then(|data| {
+                    set_pixels(&mut ds, data)?;
+                    add_metadata(&mut ds.raster.metadata);
+                    Ok(ds)
+                }) {
+                    Ok(ds) => Pending::Whole(Box::new(ds)),
+                    Err(e) => Pending::WholeFailed(e),
+                },
+            );
+        }
+        // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
+        // written chunk in chunk-index order, are decoded through `f` before building per-band
+        // metadata so unsupported filters fail fast where whole-read fallbacks apply, without
+        // decoding a written first chunk twice or allocating metadata for failed opens.
+        let before = f.chunk_cache_stats();
+        let selection = if plan.cols == 1 && plan.rows == 1 && plan.bands == 1 {
+            None
+        } else {
+            Some((crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1][..]))
+        };
+        plan.read(&f, path, selection, None)?;
+        let after = f.chunk_cache_stats();
+        let decoded_written_chunk = before.zip(after).is_some_and(|(b, a)| a.misses > b.misses || a.hits > b.hits);
+        if !decoded_written_chunk
+            && !matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5)
+            && super::hdf5::should_probe_first_chunk_at(path, &plan.name)?
+            && let Some(first) = f.iter_variable_chunks(&plan.name).map_err(|e| err(path, e))?.next()
+        {
+            first.map_err(|e| err(path, e))?;
+        }
+        add_metadata(&mut ds.raster.metadata);
+        Ok(Pending::Window(Box::new(ds), plan))
+    })?;
+    Ok(match pending {
+        Pending::Window(ds, plan) => {
+            let window = NcWindow { file: f, path: path.to_path_buf(), plan, inputs: vec![name.to_string()], _keep: keep };
+            Opened::Window(ds, Box::new(window))
+        }
+        Pending::Whole(ds) => Opened::Whole(ds),
+        Pending::WholeFailed(e) => Opened::WholeFailed(e),
+    })
 }
 
 /// How the pixels of a variable are read and what is done to them: the dataset's header says the
@@ -574,12 +596,13 @@ struct Plan {
     valid: Option<(f64, f64, f64)>,
 }
 
-fn parse(
+fn with_parsed<T>(
     f: &NcFile,
     path: &Path,
     hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>,
     variable: Option<&str>,
-) -> Result<(RasterDataset, Plan)> {
+    finish: impl FnOnce(RasterDataset, Plan, &mut dyn FnMut(&mut Vec<(String, String)>)) -> Result<T>,
+) -> Result<T> {
     let h5 = LazyHdf5::new(hdf5);
     let vars = all_variables(f, path, &h5, variable.is_none())?;
     let candidates = data_variables(&vars);
@@ -848,9 +871,7 @@ fn parse(
     // A file of several variables opened without naming one is GDAL's container: its own
     // metadata only (the global attributes and the subdatasets), not the variable's.
     let container = variable.is_none() && candidates.len() > 1;
-    if !container {
-        gdal_variable_metadata(f, var_ref, (y_dim, x_dim), interleaved || complex.is_some(), &mut raster.metadata);
-    } else {
+    if container {
         for (i, (n, d)) in subdatasets(&vars, &path.display().to_string()).into_iter().enumerate() {
             raster.metadata.push((format!("SUBDATASET_{}_NAME", i + 1), n));
             raster.metadata.push((format!("SUBDATASET_{}_DESC", i + 1), d));
@@ -889,7 +910,13 @@ fn parse(
         south_up,
         valid,
     };
-    Ok((out, plan))
+    let plain = interleaved || complex.is_some();
+    let mut add_metadata = |metadata: &mut Vec<(String, String)>| {
+        if !container {
+            gdal_variable_metadata(f, var_ref, (y_dim, x_dim), plain, metadata);
+        }
+    };
+    finish(out, plan, &mut add_metadata)
 }
 
 /// The type of the pixels of a numeric variable.
