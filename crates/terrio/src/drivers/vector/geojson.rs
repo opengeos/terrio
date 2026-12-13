@@ -1317,6 +1317,8 @@ pub fn geometry(g: &Value) -> Option<Geometry> {
 /// Supports both plain RFC 7946 GeoJSON geometry types (`Point`, `MultiPoint`, `LineString`,
 /// `MultiLineString`, `Polygon`, `MultiPolygon`, `GeometryCollection`) and JSON-FG circular-arc
 /// curve types (`CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`).
+/// Positions decode `[x, y]` or `[x, y, z]`; any extra elements beyond index 2 are validated as
+/// finite numbers and ignored per RFC 7946 §3.1.1 (while JSON-FG `measures` members are rejected).
 pub fn parse_geometry(json: &str) -> Result<Geometry> {
     let value: Value = serde_json::from_str(json).map_err(|e| Error::InvalidData(format!("GeoJSON/JSON-FG: invalid JSON: {e}")))?;
     parse_geometry_value(&value)

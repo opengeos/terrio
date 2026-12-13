@@ -32,15 +32,33 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Extracts a single `bytes` / `bytearray` value if `obj` is one.
-fn as_single_bytes(obj: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
+/// Extracts bytes from any Python bytes-like object (`bytes`, `bytearray`, `memoryview`, or
+/// 1D unsigned-byte buffer-protocol object). Compatible with `abi3-py310`.
+fn as_single_bytes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
     if let Ok(b) = obj.cast::<PyBytes>() {
         return Some(b.as_bytes().to_vec());
     }
     if let Ok(b) = obj.cast::<PyByteArray>() {
         return Some(b.to_vec());
     }
-    None
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+        return None;
+    }
+    let builtins = py.import("builtins").ok()?;
+    let mv = builtins.getattr("memoryview").ok()?.call1((obj,)).ok()?;
+    let ndim: isize = mv.getattr("ndim").ok()?.extract().ok()?;
+    let format: String = mv.getattr("format").ok()?.extract().ok()?;
+    let out = if ndim == 1 && format == "B" {
+        mv.call_method0("tobytes").ok().and_then(|raw| raw.cast::<PyBytes>().ok().map(|b| b.as_bytes().to_vec()))
+    } else {
+        None
+    };
+    let _ = mv.call_method0("release");
+    out
+}
+
+fn extract_bytes_like(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    as_single_bytes(py, obj).ok_or_else(|| invalid("data must be a bytes-like object (bytes, bytearray, or memoryview)"))
 }
 
 enum WkbInput {
@@ -49,8 +67,8 @@ enum WkbInput {
     Seq(Vec<Option<Vec<u8>>>),
 }
 
-fn read_wkb_input(obj: &Bound<'_, PyAny>) -> PyResult<WkbInput> {
-    if let Some(bytes) = as_single_bytes(obj) {
+fn read_wkb_input(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<WkbInput> {
+    if let Some(bytes) = as_single_bytes(py, obj) {
         return Ok(WkbInput::Single(bytes));
     }
     if let Some((field, array)) = read_array(obj)? {
@@ -58,17 +76,17 @@ fn read_wkb_input(obj: &Bound<'_, PyAny>) -> PyResult<WkbInput> {
         return Ok(WkbInput::Arrow(field, items));
     }
     if obj.is_instance_of::<PyString>() {
-        return Err(invalid("wkb must be bytes, an Arrow binary array, or a sequence of bytes"));
+        return Err(invalid("wkb must be a bytes-like object, an Arrow binary array, or a sequence of bytes"));
     }
     let mut owned = Vec::new();
-    for item in obj.try_iter().map_err(|_| invalid("wkb must be bytes, an Arrow binary array, or a sequence of bytes"))? {
+    for item in obj.try_iter().map_err(|_| invalid("wkb must be a bytes-like object, an Arrow binary array, or a sequence of bytes"))? {
         let item = item?;
         if item.is_none() {
             owned.push(None);
-        } else if let Some(b) = as_single_bytes(&item) {
+        } else if let Some(b) = as_single_bytes(py, &item) {
             owned.push(Some(b));
         } else {
-            return Err(invalid("wkb sequence must hold bytes or None"));
+            return Err(invalid("wkb sequence must hold bytes-like objects or None"));
         }
     }
     Ok(WkbInput::Seq(owned))
@@ -123,7 +141,7 @@ fn run_wkb_to_wkb<'py, F>(py: Python<'py>, wkb: &Bound<'py, PyAny>, f: F) -> PyR
 where
     F: Fn(&[u8]) -> terrio::Result<Vec<u8>> + Send + Sync,
 {
-    match read_wkb_input(wkb)? {
+    match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let out = with_warnings(py, move || f(&bytes))?;
             Ok(PyBytes::new(py, &out).into_any())
@@ -156,11 +174,7 @@ fn parse_gml_write_options(
 }
 
 fn parse_geojson_options(allow_curve: bool, rfc7946: bool, max_angle_step_deg: Option<f64>) -> PyResult<GeoJsonGeometryOptions> {
-    if let Some(step) = max_angle_step_deg
-        && (!step.is_finite() || step <= 0.0)
-    {
-        return Err(invalid("max_angle_step_deg must be a positive finite number"));
-    }
+    validate_step(max_angle_step_deg)?;
     Ok(GeoJsonGeometryOptions { allow_curve, rfc7946, max_angle_step_deg })
 }
 
@@ -196,10 +210,19 @@ impl PyGeometry {
     /// Returns:
     ///     Geometry: The decoded geometry.
     #[staticmethod]
-    #[pyo3(signature = (gml, *, swap_coordinates="auto", invert_axis_order_if_lat_long=true))]
-    fn from_gml(py: Python<'_>, gml: &str, swap_coordinates: &str, invert_axis_order_if_lat_long: bool) -> PyResult<Self> {
-        let options =
-            GmlGeometryReadOptions { swap_coordinates: GmlSwapCoordinates::parse(swap_coordinates).py()?, invert_axis_order_if_lat_long };
+    #[pyo3(signature = (gml, *, swap_coordinates="auto", invert_axis_order_if_lat_long=true, accept_unclosed_ring=true))]
+    fn from_gml(
+        py: Python<'_>,
+        gml: &str,
+        swap_coordinates: &str,
+        invert_axis_order_if_lat_long: bool,
+        accept_unclosed_ring: bool,
+    ) -> PyResult<Self> {
+        let options = GmlGeometryReadOptions {
+            swap_coordinates: GmlSwapCoordinates::parse(swap_coordinates).py()?,
+            invert_axis_order_if_lat_long,
+            accept_unclosed_ring,
+        };
         let owned = gml.to_owned();
         let inner = with_warnings(py, move || Geometry::from_gml_with_options(&owned, &options))?;
         Ok(Self { inner })
@@ -220,29 +243,32 @@ impl PyGeometry {
         Ok(Self { inner })
     }
 
-    /// Decodes a geometry from ISO WKB or EWKB bytes, preserving circular-arc curves and Z/M.
+    /// Decodes a geometry from ISO WKB or EWKB bytes-like data (`bytes`, `bytearray`, or
+    /// `memoryview`), preserving circular-arc curves and Z/M.
     ///
     /// Args:
-    ///     data: The WKB bytes.
+    ///     data: The WKB bytes-like payload.
     ///
     /// Returns:
     ///     Geometry: The decoded geometry.
     #[staticmethod]
-    fn from_wkb(data: &[u8]) -> PyResult<Self> {
-        let inner = Geometry::from_wkb(data).map_err(terrio::Error::from).py()?;
+    fn from_wkb(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let bytes = extract_bytes_like(py, data)?;
+        let inner = Geometry::from_wkb(&bytes).map_err(terrio::Error::from).py()?;
         Ok(Self { inner })
     }
 
-    /// Decodes a geometry and optional SRID from ISO WKB or PostGIS EWKB bytes.
+    /// Decodes a geometry and optional SRID from ISO WKB or PostGIS EWKB bytes-like data.
     ///
     /// Args:
-    ///     data: The WKB or EWKB bytes.
+    ///     data: The WKB or EWKB bytes-like payload.
     ///
     /// Returns:
     ///     tuple[Geometry, int | None]: The decoded geometry and embedded SRID (or `None`).
     #[staticmethod]
-    fn from_ewkb(data: &[u8]) -> PyResult<(Self, Option<i32>)> {
-        let (inner, srid) = Geometry::from_ewkb(data).map_err(terrio::Error::from).py()?;
+    fn from_ewkb(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<(Self, Option<i32>)> {
+        let bytes = extract_bytes_like(py, data)?;
+        let (inner, srid) = Geometry::from_ewkb(&bytes).map_err(terrio::Error::from).py()?;
         Ok((Self { inner }, srid))
     }
 
@@ -501,16 +527,20 @@ impl PyGeometry {
 /// Parses one GML 2 / 3.2 geometry element (`str`) or a sequence of GML strings into ISO WKB
 /// (or PostGIS EWKB when `srid` is set), preserving circular arcs.
 #[pyfunction]
-#[pyo3(signature = (gml, *, swap_coordinates="auto", invert_axis_order_if_lat_long=true, srid=None))]
+#[pyo3(signature = (gml, *, swap_coordinates="auto", invert_axis_order_if_lat_long=true, accept_unclosed_ring=true, srid=None))]
 fn gml_to_wkb<'py>(
     py: Python<'py>,
     gml: &Bound<'py, PyAny>,
     swap_coordinates: &str,
     invert_axis_order_if_lat_long: bool,
+    accept_unclosed_ring: bool,
     srid: Option<i32>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let options =
-        GmlGeometryReadOptions { swap_coordinates: GmlSwapCoordinates::parse(swap_coordinates).py()?, invert_axis_order_if_lat_long };
+    let options = GmlGeometryReadOptions {
+        swap_coordinates: GmlSwapCoordinates::parse(swap_coordinates).py()?,
+        invert_axis_order_if_lat_long,
+        accept_unclosed_ring,
+    };
     match read_str_input(gml, "gml")? {
         StrInput::Single(s) => {
             let out = with_warnings(py, move || {
@@ -545,7 +575,7 @@ fn wkb_to_gml<'py>(
     compound_curve: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let options = parse_gml_write_options(crs, srs_name_format, gml_id, namespace_decl, compound_curve)?;
-    match read_wkb_input(wkb)? {
+    match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let out = with_warnings(py, move || {
                 let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
@@ -602,7 +632,7 @@ fn wkb_to_geojson<'py>(
     max_angle_step_deg: Option<f64>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let options = parse_geojson_options(allow_curve, rfc7946, max_angle_step_deg)?;
-    match read_wkb_input(wkb)? {
+    match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let out = with_warnings(py, move || {
                 let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
@@ -648,7 +678,7 @@ fn reproject_wkb<'py>(
         only_best,
         promote_to_3d,
     };
-    match read_wkb_input(wkb)? {
+    match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let out = with_warnings(py, move || {
                 let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
@@ -704,7 +734,7 @@ fn to_curve_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>
 /// sequence or Arrow binary array.
 #[pyfunction]
 fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    match read_wkb_input(wkb)? {
+    match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let curved = Geometry::from_wkb(&bytes).map_err(terrio::Error::from).py()?.is_curved();
             Ok(curved.into_pyobject(py)?.to_owned().into_any())
@@ -729,7 +759,7 @@ fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Boun
 /// sequence or Arrow binary array. Empty or `None` geometries produce `None`.
 #[pyfunction]
 fn wkb_bounds<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    match read_wkb_input(wkb)? {
+    match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from).py()?;
             match geom.bbox() {

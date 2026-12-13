@@ -516,13 +516,14 @@ class Geometry:
         *,
         swap_coordinates: Literal["auto", "yes", "no"] | str = "auto",
         invert_axis_order_if_lat_long: bool = True,
+        accept_unclosed_ring: bool = True,
     ) -> Geometry: ...
     @staticmethod
     def from_geojson(geojson: str) -> Geometry: ...
     @staticmethod
-    def from_wkb(data: bytes) -> Geometry: ...
+    def from_wkb(data: bytes | bytearray | memoryview) -> Geometry: ...
     @staticmethod
-    def from_ewkb(data: bytes) -> tuple[Geometry, int | None]: ...
+    def from_ewkb(data: bytes | bytearray | memoryview) -> tuple[Geometry, int | None]: ...
     @staticmethod
     def from_wkt(wkt: str) -> Geometry: ...
     def to_gml(
@@ -2179,11 +2180,12 @@ def simplify_wkb(
     stats: Literal[True],
 ) -> tuple[Any, dict[str, int | float]]: ...
 @overload
-def gml_to_wkb(
+def gml_to_wkb(  # type: ignore[overload-overlap]
     gml: str,
     *,
     swap_coordinates: Literal["auto", "yes", "no"] | str = "auto",
     invert_axis_order_if_lat_long: bool = True,
+    accept_unclosed_ring: bool = True,
     srid: int | None = None,
 ) -> bytes: ...
 @overload
@@ -2192,11 +2194,12 @@ def gml_to_wkb(
     *,
     swap_coordinates: Literal["auto", "yes", "no"] | str = "auto",
     invert_axis_order_if_lat_long: bool = True,
+    accept_unclosed_ring: bool = True,
     srid: int | None = None,
 ) -> list[bytes | None]: ...
 @overload
 def wkb_to_gml(
-    wkb: bytes | bytearray,
+    wkb: bytes | bytearray | memoryview,
     *,
     crs: str | None = None,
     srs_name_format: Literal["short", "ogc_urn", "ogc_url"] | str = "ogc_urn",
@@ -2215,14 +2218,14 @@ def wkb_to_gml(
     compound_curve: Literal["composite_curve", "curve"] | str = "composite_curve",
 ) -> list[str | None]: ...
 @overload
-def geojson_to_wkb(geojson: str, *, srid: int | None = None) -> bytes: ...
+def geojson_to_wkb(geojson: str, *, srid: int | None = None) -> bytes: ...  # type: ignore[overload-overlap]
 @overload
 def geojson_to_wkb(
     geojson: Iterable[str | None], *, srid: int | None = None
 ) -> list[bytes | None]: ...
 @overload
 def wkb_to_geojson(
-    wkb: bytes | bytearray,
+    wkb: bytes | bytearray | memoryview,
     *,
     allow_curve: bool = False,
     rfc7946: bool = False,
@@ -2238,7 +2241,7 @@ def wkb_to_geojson(
 ) -> list[str | None]: ...
 @overload
 def reproject_wkb(
-    wkb: bytes | bytearray,
+    wkb: bytes | bytearray | memoryview,
     src_crs: str,
     dst_crs: str,
     *,
@@ -2264,7 +2267,7 @@ def reproject_wkb(
 ) -> Any: ...
 @overload
 def to_linear_wkb(
-    wkb: bytes | bytearray,
+    wkb: bytes | bytearray | memoryview,
     max_angle_step_deg: float | None = None,
     *,
     srid: int | None = None,
@@ -2277,28 +2280,28 @@ def to_linear_wkb(
     srid: int | None = None,
 ) -> Any: ...
 @overload
-def to_curve_wkb(wkb: bytes | bytearray, *, srid: int | None = None) -> bytes: ...
+def to_curve_wkb(wkb: bytes | bytearray | memoryview, *, srid: int | None = None) -> bytes: ...
 @overload
 def to_curve_wkb(wkb: Any, *, srid: int | None = None) -> Any: ...
 @overload
-def is_curved_wkb(wkb: bytes | bytearray) -> bool: ...
+def is_curved_wkb(wkb: bytes | bytearray | memoryview) -> bool: ...
 @overload
 def is_curved_wkb(wkb: Any) -> list[bool | None]: ...
 @overload
-def wkb_bounds(wkb: bytes | bytearray) -> _Bounds | None: ...
+def wkb_bounds(wkb: bytes | bytearray | memoryview) -> _Bounds | None: ...
 @overload
 def wkb_bounds(wkb: Any) -> list[_Bounds | None]: ...
 @overload
-def to_multi_wkb(wkb: bytes | bytearray, *, srid: int | None = None) -> bytes: ...
+def to_multi_wkb(wkb: bytes | bytearray | memoryview, *, srid: int | None = None) -> bytes: ...
 @overload
 def to_multi_wkb(wkb: Any, *, srid: int | None = None) -> Any: ...
 @overload
-def to_single_wkb(wkb: bytes | bytearray, *, srid: int | None = None) -> bytes: ...
+def to_single_wkb(wkb: bytes | bytearray | memoryview, *, srid: int | None = None) -> bytes: ...
 @overload
 def to_single_wkb(wkb: Any, *, srid: int | None = None) -> Any: ...
 @overload
 def force_to_wkb(
-    wkb: bytes | bytearray,
+    wkb: bytes | bytearray | memoryview,
     geometry_type: str,
     *,
     srid: int | None = None,
@@ -2311,7 +2314,7 @@ def force_to_wkb(
     srid: int | None = None,
 ) -> Any: ...
 @overload
-def wkb_to_ewkb(wkb: bytes | bytearray, srid: int | None = None) -> bytes: ...
+def wkb_to_ewkb(wkb: bytes | bytearray | memoryview, srid: int | None = None) -> bytes: ...
 @overload
 def wkb_to_ewkb(wkb: Any, srid: int | None = None) -> Any: ...
 def segmentize(src: Any, max_length: float, *, layer: str | None = None) -> Layer:

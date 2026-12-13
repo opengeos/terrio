@@ -1219,57 +1219,96 @@ fn stitch_linestring(segments: Vec<Vec<Coord>>) -> Vec<Coord> {
     out
 }
 
-fn parse_curve_segment(e: &Element, ctx: DimCtx) -> Option<CurveSegment> {
+fn parse_curve_segment(e: &Element, ctx: DimCtx) -> std::result::Result<CurveSegment, String> {
     let ctx = ctx.inherit(e);
     match e.name.as_str() {
-        "LineStringSegment" | "LineString" => Some(CurveSegment::LineString(coords(e, ctx))),
+        "LineStringSegment" | "LineString" => Ok(CurveSegment::LineString(coords(e, ctx))),
         "Arc" => {
             let cs = coords(e, ctx);
-            (cs.len() == 3).then_some(CurveSegment::CircularString(cs))
+            if cs.len() == 3 {
+                Ok(CurveSegment::CircularString(cs))
+            } else {
+                Err(format!("GML: invalid Arc segment (expected 3 positions, got {})", cs.len()))
+            }
         }
         "ArcString" => {
             let cs = coords(e, ctx);
-            crate::vector::curve::is_valid_circular_string_len(cs.len()).then_some(CurveSegment::CircularString(cs))
+            if crate::vector::curve::is_valid_circular_string_len(cs.len()) {
+                Ok(CurveSegment::CircularString(cs))
+            } else {
+                Err(format!("GML: invalid ArcString segment (expected 0 or an odd number >= 3 of positions, got {})", cs.len()))
+            }
         }
         "Circle" => {
             let cs = coords(e, ctx);
             if cs.len() == 3 {
-                Some(CurveSegment::CircularString(crate::vector::curve::circle_from_three_points(&cs[0], &cs[1], &cs[2])))
+                Ok(CurveSegment::CircularString(crate::vector::curve::circle_from_three_points(&cs[0], &cs[1], &cs[2])))
+            } else if crate::vector::curve::is_valid_circular_string_len(cs.len()) {
+                Ok(CurveSegment::CircularString(cs))
             } else {
-                crate::vector::curve::is_valid_circular_string_len(cs.len()).then_some(CurveSegment::CircularString(cs))
+                Err(format!("GML: invalid Circle segment (expected 3 or an odd number >= 3 of positions, got {})", cs.len()))
             }
         }
         "CircleByCenterPoint" => {
-            let center = coords(e, ctx).into_iter().next()?;
-            let radius: f64 = e.child_text("radius")?.trim().parse().ok()?;
+            let center =
+                coords(e, ctx).into_iter().next().ok_or_else(|| "GML: CircleByCenterPoint is missing center position".to_string())?;
+            let radius: f64 = e
+                .child_text("radius")
+                .and_then(|t| t.trim().parse().ok())
+                .ok_or_else(|| "GML: CircleByCenterPoint has missing or invalid radius".to_string())?;
             if !radius.is_finite() || radius <= 0.0 {
-                return None;
+                return Err("GML: CircleByCenterPoint radius must be a positive finite number".into());
             }
-            Some(CurveSegment::CircularString(crate::vector::curve::circle_by_center_point(&center, radius)))
+            Ok(CurveSegment::CircularString(crate::vector::curve::circle_by_center_point(&center, radius)))
         }
         "ArcByCenterPoint" => {
-            let center = coords(e, ctx).into_iter().next()?;
-            let radius: f64 = e.child_text("radius")?.trim().parse().ok()?;
-            let start_deg: f64 = e.child_text("startAngle")?.trim().parse().ok()?;
-            let end_deg: f64 = e.child_text("endAngle")?.trim().parse().ok()?;
+            let center = coords(e, ctx).into_iter().next().ok_or_else(|| "GML: ArcByCenterPoint is missing center position".to_string())?;
+            let radius: f64 = e
+                .child_text("radius")
+                .and_then(|t| t.trim().parse().ok())
+                .ok_or_else(|| "GML: ArcByCenterPoint has missing or invalid radius".to_string())?;
+            let start_deg: f64 = e
+                .child_text("startAngle")
+                .and_then(|t| t.trim().parse().ok())
+                .ok_or_else(|| "GML: ArcByCenterPoint has missing or invalid startAngle".to_string())?;
+            let end_deg: f64 = e
+                .child_text("endAngle")
+                .and_then(|t| t.trim().parse().ok())
+                .ok_or_else(|| "GML: ArcByCenterPoint has missing or invalid endAngle".to_string())?;
             if !radius.is_finite() || radius <= 0.0 || !start_deg.is_finite() || !end_deg.is_finite() {
-                return None;
+                return Err("GML: ArcByCenterPoint requires a positive finite radius and finite angles".into());
             }
-            Some(CurveSegment::CircularString(crate::vector::curve::arc_by_center_point(
+            Ok(CurveSegment::CircularString(crate::vector::curve::arc_by_center_point(
                 &center,
                 radius,
                 start_deg.to_radians(),
                 end_deg.to_radians(),
             )))
         }
-        _ => None,
+        other => Err(format!("GML: unsupported curve segment <{other}>")),
     }
 }
 
-fn collapse_segments(segs: Vec<CurveSegment>) -> Option<Curve> {
-    if segs.is_empty() {
-        return None;
+fn check_contiguous_segments(segs: &[CurveSegment]) -> std::result::Result<(), String> {
+    let mut prev_end: Option<&Coord> = None;
+    for seg in segs {
+        if let (Some(prev), Some(start)) = (prev_end, seg.coords().first())
+            && !crate::vector::coord_spatial_eq(prev, start)
+        {
+            return Err("GML: consecutive curve segments are not contiguous".into());
+        }
+        if let Some(end) = seg.coords().last() {
+            prev_end = Some(end);
+        }
     }
+    Ok(())
+}
+
+fn collapse_segments(segs: Vec<CurveSegment>) -> std::result::Result<Curve, String> {
+    if segs.is_empty() {
+        return Err("GML: curve has no segments".into());
+    }
+    check_contiguous_segments(&segs)?;
     if segs.iter().all(|s| matches!(s, CurveSegment::LineString(_))) {
         let lines = segs
             .into_iter()
@@ -1278,38 +1317,34 @@ fn collapse_segments(segs: Vec<CurveSegment>) -> Option<Curve> {
                 CurveSegment::CircularString(_) => unreachable!(),
             })
             .collect();
-        return Some(Curve::LineString(stitch_linestring(lines)));
+        return Ok(Curve::LineString(stitch_linestring(lines)));
     }
     if segs.len() == 1 {
-        return Some(match segs.into_iter().next().unwrap() {
+        return Ok(match segs.into_iter().next().unwrap() {
             CurveSegment::LineString(cs) => Curve::LineString(cs),
             CurveSegment::CircularString(cs) => Curve::CircularString(cs),
         });
     }
-    Some(Curve::CompoundCurve(segs))
+    Ok(Curve::CompoundCurve(segs))
 }
 
-fn parse_curve_element(e: &Element, ctx: DimCtx) -> Option<Curve> {
+fn parse_curve_element(e: &Element, ctx: DimCtx) -> std::result::Result<Curve, String> {
     let ctx = ctx.inherit(e);
     match e.name.as_str() {
-        "LineString" | "LinearRing" => Some(Curve::LineString(coords(e, ctx))),
+        "LineString" | "LinearRing" => Ok(Curve::LineString(coords(e, ctx))),
         "Curve" => {
             if let Some(segments) = e.child("segments") {
                 let mut segs = Vec::new();
                 for child in &segments.children {
-                    let Some(seg) = parse_curve_segment(child, ctx) else {
-                        crate::warnings::warn(format!("GML: ignoring curve with unsupported or invalid {} segment", child.name));
-                        return None;
-                    };
-                    segs.push(seg);
+                    segs.push(parse_curve_segment(child, ctx)?);
                 }
                 if !segs.is_empty() {
                     return collapse_segments(segs);
                 }
                 // Match CompositeCurve and GDAL 3.13.3: an empty <gml:segments/> decodes as an empty LineString.
-                return Some(Curve::LineString(Vec::new()));
+                return Ok(Curve::LineString(Vec::new()));
             }
-            Some(Curve::LineString(coords(e, ctx)))
+            Ok(Curve::LineString(coords(e, ctx)))
         }
         "CompositeCurve" => {
             let mut segs = Vec::new();
@@ -1330,9 +1365,9 @@ fn parse_curve_element(e: &Element, ctx: DimCtx) -> Option<Curve> {
             if !segs.is_empty() {
                 collapse_segments(segs)
             } else if saw_member {
-                None
+                Err("GML: CompositeCurve members produced no curve segments".into())
             } else {
-                Some(Curve::LineString(coords(e, ctx)))
+                Ok(Curve::LineString(coords(e, ctx)))
             }
         }
         "Arc" | "ArcString" | "Circle" | "ArcByCenterPoint" | "CircleByCenterPoint" | "LineStringSegment" => parse_curve_segment(e, ctx)
@@ -1340,13 +1375,37 @@ fn parse_curve_element(e: &Element, ctx: DimCtx) -> Option<Curve> {
                 CurveSegment::LineString(cs) => Curve::LineString(cs),
                 CurveSegment::CircularString(cs) => Curve::CircularString(cs),
             }),
-        _ => None,
+        other => Err(format!("GML: unsupported curve element <{other}>")),
     }
 }
 
-fn boundary_curve(e: &Element, ctx: DimCtx) -> Option<Curve> {
+fn curve_endpoints(c: &Curve) -> Option<(&Coord, &Coord)> {
+    match c {
+        Curve::LineString(cs) | Curve::CircularString(cs) => cs.first().zip(cs.last()),
+        Curve::CompoundCurve(segs) => {
+            let first = segs.iter().find_map(|s| s.coords().first());
+            let last = segs.iter().rev().find_map(|s| s.coords().last());
+            first.zip(last)
+        }
+    }
+}
+
+fn check_ring_closed(c: &Curve, accept_unclosed_ring: bool) -> std::result::Result<(), String> {
+    if let Some((start, end)) = curve_endpoints(c)
+        && !crate::vector::coord_spatial_eq(start, end)
+    {
+        if accept_unclosed_ring {
+            crate::warnings::warn("GML: non-closed ring detected".into());
+        } else {
+            return Err("GML: non-closed ring detected".into());
+        }
+    }
+    Ok(())
+}
+
+fn boundary_curve(e: &Element, ctx: DimCtx, accept_unclosed_ring: bool) -> std::result::Result<Curve, String> {
     let ctx = ctx.inherit(e);
-    if let Some(ring_el) = e.child("Ring") {
+    let curve = if let Some(ring_el) = e.child("Ring") {
         let rctx = ctx.inherit(ring_el);
         let mut segs = Vec::new();
         for m in &ring_el.children {
@@ -1361,21 +1420,24 @@ fn boundary_curve(e: &Element, ctx: DimCtx) -> Option<Curve> {
                 }
             }
         }
-        return collapse_segments(segs);
-    }
-    Some(Curve::LineString(coords(e, ctx)))
+        collapse_segments(segs)?
+    } else {
+        Curve::LineString(coords(e, ctx))
+    };
+    check_ring_closed(&curve, accept_unclosed_ring)?;
+    Ok(curve)
 }
 
-fn polygon_or_curve_surface(e: &Element, ctx: DimCtx) -> Option<Surface> {
+fn polygon_or_curve_surface(e: &Element, ctx: DimCtx, accept_unclosed_ring: bool) -> std::result::Result<Surface, String> {
     let ctx = ctx.inherit(e);
-    let exterior = e.child("exterior").or_else(|| e.child("outerBoundaryIs")).and_then(|x| boundary_curve(x, ctx))?;
+    let ext_el = e
+        .child("exterior")
+        .or_else(|| e.child("outerBoundaryIs"))
+        .ok_or_else(|| format!("GML: <{}> is missing exterior boundary", e.name))?;
+    let exterior = boundary_curve(ext_el, ctx, accept_unclosed_ring)?;
     let mut interiors = Vec::new();
     for x in e.children.iter().filter(|c| c.name == "interior" || c.name == "innerBoundaryIs") {
-        let Some(ring) = boundary_curve(x, ctx) else {
-            crate::warnings::warn("GML: ignoring polygon with invalid interior ring".into());
-            return None;
-        };
-        interiors.push(ring);
+        interiors.push(boundary_curve(x, ctx, accept_unclosed_ring)?);
     }
     let is_linear = matches!(exterior, Curve::LineString(_)) && interiors.iter().all(|r| matches!(r, Curve::LineString(_)));
     if is_linear {
@@ -1387,9 +1449,9 @@ fn polygon_or_curve_surface(e: &Element, ctx: DimCtx) -> Option<Surface> {
                 _ => unreachable!(),
             })
             .collect();
-        Some(Surface::Polygon { exterior: crate::vector::open_ring(ext_cs), interiors: int_rings })
+        Ok(Surface::Polygon { exterior: crate::vector::open_ring(ext_cs), interiors: int_rings })
     } else {
-        Some(Surface::CurvePolygon { exterior, interiors })
+        Ok(Surface::CurvePolygon { exterior, interiors })
     }
 }
 
@@ -1413,25 +1475,41 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
 }
 
 fn geometry_with_dim(e: &Element, ctx: DimCtx) -> Option<Geometry> {
+    match decode_geometry_element(e, ctx, true) {
+        Ok(geom) => Some(geom),
+        Err(msg) => {
+            if !msg.starts_with("GML: unsupported geometry element") {
+                crate::warnings::warn(msg);
+            }
+            None
+        }
+    }
+}
+
+fn decode_geometry_element(e: &Element, ctx: DimCtx, accept_unclosed_ring: bool) -> std::result::Result<Geometry, String> {
     let ctx = ctx.inherit(e);
-    Some(match e.name.as_str() {
-        "Point" => Geometry::Point(coords(e, ctx).into_iter().next()?),
-        "LineString" | "LinearRing" => Geometry::LineString(coords(e, ctx)),
+    Ok(match e.name.as_str() {
+        "Point" => {
+            let pt = coords(e, ctx).into_iter().next().ok_or_else(|| "GML: Point has no coordinate".to_string())?;
+            Geometry::Point(pt)
+        }
+        "LineString" => Geometry::LineString(coords(e, ctx)),
+        "LinearRing" => {
+            let cs = coords(e, ctx);
+            check_ring_closed(&Curve::LineString(cs.clone()), accept_unclosed_ring)?;
+            Geometry::LineString(cs)
+        }
         "Curve" | "CompositeCurve" | "Arc" | "ArcString" | "Circle" | "ArcByCenterPoint" | "CircleByCenterPoint" => {
             parse_curve_element(e, ctx)?.into_geometry()
         }
-        "Polygon" => polygon_or_curve_surface(e, ctx)?.into_geometry(),
+        "Polygon" => polygon_or_curve_surface(e, ctx, accept_unclosed_ring)?.into_geometry(),
         "Surface" => {
             let patches: Vec<&Element> =
                 e.child("patches").map(|p| p.children.iter().filter(|c| c.name == "PolygonPatch").collect()).unwrap_or_default();
             if patches.len() > 1 {
                 let mut surfaces = Vec::with_capacity(patches.len());
                 for p in patches {
-                    let Some(s) = polygon_or_curve_surface(p, ctx) else {
-                        crate::warnings::warn("GML: ignoring surface with invalid PolygonPatch".into());
-                        return None;
-                    };
-                    surfaces.push(s);
+                    surfaces.push(polygon_or_curve_surface(p, ctx, accept_unclosed_ring)?);
                 }
                 if surfaces.iter().all(|s| matches!(s, Surface::Polygon { .. })) {
                     Geometry::MultiPolygon(
@@ -1448,10 +1526,16 @@ fn geometry_with_dim(e: &Element, ctx: DimCtx) -> Option<Geometry> {
                 }
             } else {
                 let target = patches.into_iter().next().or_else(|| e.find("PolygonPatch")).unwrap_or(e);
-                polygon_or_curve_surface(target, ctx)?.into_geometry()
+                polygon_or_curve_surface(target, ctx, accept_unclosed_ring)?.into_geometry()
             }
         }
-        "OrientableSurface" => geometry_with_dim(e.find("Polygon").or_else(|| e.find("Surface"))?, ctx)?,
+        "OrientableSurface" => {
+            let target = e
+                .find("Polygon")
+                .or_else(|| e.find("Surface"))
+                .ok_or_else(|| "GML: OrientableSurface has no Polygon or Surface child".to_string())?;
+            decode_geometry_element(target, ctx, accept_unclosed_ring)?
+        }
         "MultiPoint" => Geometry::MultiPoint(
             members(e, ctx)
                 .into_iter()
@@ -1522,7 +1606,7 @@ fn geometry_with_dim(e: &Element, ctx: DimCtx) -> Option<Geometry> {
             }
         }
         "MultiGeometry" | "GeometryCollection" => Geometry::GeometryCollection(members(e, ctx)),
-        _ => return None,
+        other => return Err(format!("GML: unsupported geometry element <{other}>")),
     })
 }
 
@@ -1707,7 +1791,7 @@ fn parse_geometry_node(
         "MultiGeometry" | "GeometryCollection" => Ok(Some(Geometry::GeometryCollection(parse_members(node)?))),
         "OrientableSurface" => {
             let Some(child) = node.find("Polygon").or_else(|| node.find("Surface")) else {
-                return Ok(None);
+                return Err(Error::InvalidData("GML: OrientableSurface has no Polygon or Surface child".into()));
             };
             parse_geometry_node(child, dim, my_swap, options)
         }
@@ -1730,9 +1814,7 @@ fn parse_geometry_node(
                 InheritedSwap::None => expected.unwrap_or_else(|| options.swaps(false)),
             };
             validate_geometry_coords(node, leaf_dim)?;
-            let Some(geom) = geometry_with_dim(node, leaf_dim) else {
-                return Ok(None);
-            };
+            let geom = decode_geometry_element(node, leaf_dim, options.accept_unclosed_ring).map_err(Error::InvalidData)?;
             Ok(Some(if swap { swap_xy(geom) } else { geom }))
         }
     }
@@ -2052,13 +2134,64 @@ fn write_polygon(s: &mut String, exterior: &Ring, interiors: &[Ring], ctx: Write
     s.push_str("</gml:Polygon>");
 }
 
-fn write_circular_string(s: &mut String, cs: &[Coord], ctx: WriteCtx<'_>, id: Option<&str>) {
+/// If `cs` is a 3-point SQL/MM full circle (`cs[0] == cs[2]` in XY with non-zero diameter
+/// `cs[0]..cs[1]`), returns three distinct points `[p0, mid, p1]` on the circle so GML 3.2 writers
+/// emit `<gml:Circle>` (matching GDAL 3.13.3) instead of an ambiguous 2-distinct-point `<gml:ArcString>`.
+fn three_point_circle_points(cs: &[Coord]) -> Option<[Coord; 3]> {
+    if cs.len() != 3 {
+        return None;
+    }
+    let (p0, p1, p2) = (&cs[0], &cs[1], &cs[2]);
+    if ![p0.x, p0.y, p1.x, p1.y, p2.x, p2.y].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if (p0.x - p2.x).abs() > 1e-12 || (p0.y - p2.y).abs() > 1e-12 {
+        return None;
+    }
+    let z_closed = match (p0.z, p2.z) {
+        (Some(a), Some(b)) => (a - b).abs() <= 1e-12,
+        (None, None) => true,
+        _ => false,
+    };
+    if !z_closed {
+        return None;
+    }
+    let cx = 0.5 * (p0.x + p1.x);
+    let cy = 0.5 * (p0.y + p1.y);
+    let dx = p0.x - cx;
+    let dy = p0.y - cy;
+    if dx.hypot(dy) <= 1e-12 {
+        return None;
+    }
+    let z = match (p0.z, p1.z) {
+        (Some(z0), Some(z1)) => Some(0.5 * (z0 + z1)),
+        (Some(z0), None) => Some(z0),
+        (None, Some(z1)) => Some(z1),
+        (None, None) => None,
+    };
+    let mid = Coord { x: cx + dy, y: cy - dx, z, m: None };
+    Some([p0.clone(), mid, p1.clone()])
+}
+
+fn write_circular_segment(s: &mut String, cs: &[Coord], swap: bool) {
     let z = cs.iter().any(|c| c.z.is_some());
+    if let Some(circle) = three_point_circle_points(cs) {
+        let _ = write!(s, "<gml:Circle><gml:posList{}>", dim_attr(z));
+        pos_list(s, &circle, false, swap);
+        s.push_str("</gml:posList></gml:Circle>");
+    } else {
+        let _ = write!(s, "<gml:ArcString><gml:posList{}>", dim_attr(z));
+        pos_list(s, cs, false, swap);
+        s.push_str("</gml:posList></gml:ArcString>");
+    }
+}
+
+fn write_circular_string(s: &mut String, cs: &[Coord], ctx: WriteCtx<'_>, id: Option<&str>) {
     let _ = write!(s, "<gml:Curve{}{}", ctx.ns, ctx.srs);
     write_id_attr(s, id);
-    let _ = write!(s, "><gml:segments><gml:ArcString><gml:posList{}>", dim_attr(z));
-    pos_list(s, cs, false, ctx.swap);
-    s.push_str("</gml:posList></gml:ArcString></gml:segments></gml:Curve>");
+    s.push_str("><gml:segments>");
+    write_circular_segment(s, cs, ctx.swap);
+    s.push_str("</gml:segments></gml:Curve>");
 }
 
 fn write_curve_segments(s: &mut String, segs: &[CurveSegment], swap: bool) {
@@ -2070,12 +2203,7 @@ fn write_curve_segments(s: &mut String, segs: &[CurveSegment], swap: bool) {
                 pos_list(s, cs, false, swap);
                 s.push_str("</gml:posList></gml:LineStringSegment>");
             }
-            CurveSegment::CircularString(cs) => {
-                let z = cs.iter().any(|c| c.z.is_some());
-                let _ = write!(s, "<gml:ArcString><gml:posList{}>", dim_attr(z));
-                pos_list(s, cs, false, swap);
-                s.push_str("</gml:posList></gml:ArcString>");
-            }
+            CurveSegment::CircularString(cs) => write_circular_segment(s, cs, swap),
         }
     }
 }
@@ -2999,7 +3127,7 @@ mod tests {
         assert_eq!(
             Geometry::from_gml_with_options(
                 &urn_xml,
-                &GmlGeometryReadOptions { swap_coordinates: GmlSwapCoordinates::No, invert_axis_order_if_lat_long: true },
+                &GmlGeometryReadOptions { swap_coordinates: GmlSwapCoordinates::No, ..Default::default() },
             )
             .unwrap(),
             Geometry::point(43.56, 12.24)
@@ -3067,7 +3195,7 @@ mod tests {
         assert_eq!(
             Geometry::from_gml_with_options(
                 https_iau,
-                &GmlGeometryReadOptions { swap_coordinates: GmlSwapCoordinates::No, invert_axis_order_if_lat_long: true },
+                &GmlGeometryReadOptions { swap_coordinates: GmlSwapCoordinates::No, ..Default::default() },
             )
             .unwrap(),
             Geometry::point(43.56, 12.24)

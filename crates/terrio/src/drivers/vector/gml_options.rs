@@ -228,11 +228,16 @@ pub struct GmlGeometryReadOptions {
     /// Set to `false` (or `swap_coordinates: GmlSwapCoordinates::No`) to keep file-order
     /// coordinates, matching `OGR_G_CreateFromGML`.
     pub invert_axis_order_if_lat_long: bool,
+    /// Whether non-closed polygon rings (`LinearRing` or curved `Ring` whose start and end
+    /// positions differ) are accepted with a warning (default `true`, matching GDAL's
+    /// `OGR_GEOMETRY_ACCEPT_UNCLOSED_RING=YES`). Set to `false` to reject unclosed rings with
+    /// [`Error::InvalidData`].
+    pub accept_unclosed_ring: bool,
 }
 
 impl Default for GmlGeometryReadOptions {
     fn default() -> Self {
-        Self { swap_coordinates: GmlSwapCoordinates::Auto, invert_axis_order_if_lat_long: true }
+        Self { swap_coordinates: GmlSwapCoordinates::Auto, invert_axis_order_if_lat_long: true, accept_unclosed_ring: true }
     }
 }
 

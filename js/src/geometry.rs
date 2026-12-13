@@ -16,6 +16,7 @@ use wasm_bindgen::prelude::*;
 struct FromGmlJsOptions {
     swap_coordinates: Option<String>,
     invert_axis_order_if_lat_long: Option<bool>,
+    accept_unclosed_ring: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -57,13 +58,15 @@ impl JsGeometry {
     /// Parses a single GML 2 or GML 3.2 geometry element (`<gml:Point>`, `<gml:Curve>`,
     /// `<gml:Polygon>`, `<gml:Surface>`, `<gml:MultiCurve>`, `<gml:MultiSurface>`, ...).
     ///
-    /// Options: `{ swapCoordinates?: "auto" | "yes" | "no", invertAxisOrderIfLatLong?: boolean }`.
+    /// Options: `{ swapCoordinates?: "auto" | "yes" | "no", invertAxisOrderIfLatLong?: boolean,
+    /// acceptUnclosedRing?: boolean }`.
     #[wasm_bindgen(js_name = fromGml)]
     pub fn from_gml(gml: &str, options: JsValue) -> Result<JsGeometry, JsError> {
         let o: FromGmlJsOptions = parse_options(&options)?;
         let read_options = GmlGeometryReadOptions {
             swap_coordinates: o.swap_coordinates.as_deref().map(GmlSwapCoordinates::parse).transpose().map_err(js_err)?.unwrap_or_default(),
             invert_axis_order_if_lat_long: o.invert_axis_order_if_lat_long.unwrap_or(true),
+            accept_unclosed_ring: o.accept_unclosed_ring.unwrap_or(true),
         };
         let inner = CoreGeometry::from_gml_with_options(gml, &read_options).map_err(js_err)?;
         Ok(Self { inner })

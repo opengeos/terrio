@@ -264,6 +264,7 @@ fn tag_feature_error(index: usize, err: Error) -> Error {
         Error::InvalidData(_) => Error::InvalidData(msg),
         Error::Crs(_) => Error::Crs(msg),
         Error::Unsupported(_) => Error::Unsupported(msg),
+        Error::Vector(_) => Error::InvalidData(msg),
         Error::ResourceLimit(_) => Error::ResourceLimit(msg),
         Error::Http(_) => Error::Http(msg),
         Error::Tls(_) => Error::Tls(msg),

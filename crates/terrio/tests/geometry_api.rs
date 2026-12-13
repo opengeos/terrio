@@ -416,3 +416,46 @@ fn reproject_same_crs_respects_coordinate_epoch_motion() {
         assert_eq!(Geometry::from_wkb(got_batch[0].as_deref().unwrap()).unwrap(), expected);
     }
 }
+
+#[test]
+fn gml_discontinuous_curves_unclosed_rings_error_reasons_and_full_circles() {
+    use terrio::{GmlGeometryOptions, GmlGeometryReadOptions};
+
+    // 1. Discontinuous segments in Curve / CompositeCurve are rejected with an explicit reason.
+    let disc = r#"<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2"><gml:segments>
+        <gml:LineStringSegment><gml:posList>0 0 1 0</gml:posList></gml:LineStringSegment>
+        <gml:Arc><gml:posList>5 5 6 6 7 5</gml:posList></gml:Arc>
+    </gml:segments></gml:Curve>"#;
+    let err = Geometry::from_gml(disc).unwrap_err();
+    assert!(matches!(err, Error::InvalidData(_)));
+    assert!(err.to_string().contains("contiguous"), "{err}");
+
+    // 2. Unclosed LinearRing warns by default and fails when accept_unclosed_ring=false.
+    let unclosed = r#"<gml:Polygon xmlns:gml="http://www.opengis.net/gml/3.2">
+        <gml:exterior><gml:LinearRing><gml:posList>0 0 1 0 1 1 0 1</gml:posList></gml:LinearRing></gml:exterior>
+    </gml:Polygon>"#;
+    let _ = terrio::warnings::take();
+    assert!(Geometry::from_gml(unclosed).is_ok());
+    let warns = terrio::warnings::take();
+    assert!(warns.iter().any(|w| w.contains("non-closed ring")), "{warns:?}");
+    let strict_err =
+        Geometry::from_gml_with_options(unclosed, &GmlGeometryReadOptions { accept_unclosed_ring: false, ..Default::default() })
+            .unwrap_err();
+    assert!(matches!(strict_err, Error::InvalidData(_)));
+    assert!(strict_err.to_string().contains("non-closed ring"), "{strict_err}");
+
+    // 3. Invalid ArcString carries the specific reason in the returned error.
+    let bad_arc = r#"<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2"><gml:segments>
+        <gml:ArcString><gml:posList>0 0 1 1 2 0 3 1</gml:posList></gml:ArcString>
+    </gml:segments></gml:Curve>"#;
+    let arc_err = Geometry::from_gml(bad_arc).unwrap_err();
+    assert!(matches!(arc_err, Error::InvalidData(_)));
+    assert!(arc_err.to_string().contains("ArcString"), "{arc_err}");
+
+    // 4. Three-point SQL/MM full circle (A, B, A) writes as <gml:Circle> with 3 distinct points.
+    let circle = Geometry::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(0.0, 0.0)]);
+    let xml = circle.to_gml(&GmlGeometryOptions::default()).unwrap();
+    assert_eq!(xml, "<gml:Curve><gml:segments><gml:Circle><gml:posList>0 0 1 1 2 0</gml:posList></gml:Circle></gml:segments></gml:Curve>");
+    let back = Geometry::from_gml(&xml).unwrap();
+    assert_eq!(back.bbox(), circle.bbox());
+}

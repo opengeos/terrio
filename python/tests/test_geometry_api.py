@@ -246,7 +246,7 @@ def test_wkb_arrow_array_roundtrip() -> None:
     chunked = pa.chunked_array([pa.array([arc_wkb]), pa.array([None, pt_wkb])])
     assert terrio.is_curved_wkb(chunked) == [True, None, False]
 
-    # GeoArrow CRS metadata on an Arrow column is updated to dst_crs while preserving unrelated keys.
+    # GeoArrow CRS metadata on an Arrow column updates to dst_crs while keeping unrelated keys.
     geo_field = pa.field(
         "geometry",
         pa.binary(),
@@ -284,7 +284,10 @@ def test_force_to_explicit_dims_and_batch_worker_warnings() -> None:
     assert mpz.has_z is True
     assert terrio.Geometry.from_wkb(terrio.force_to_wkb(pt.to_wkb(), "MultiPointZ")).has_z is True
 
-    warn_gml = '<gml:Point xmlns:gml="http://www.opengis.net/gml/3.2" srsName=""><gml:pos>1 2</gml:pos></gml:Point>'
+    warn_gml = (
+        '<gml:Point xmlns:gml="http://www.opengis.net/gml/3.2" srsName="">'
+        "<gml:pos>1 2</gml:pos></gml:Point>"
+    )
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         out = terrio.gml_to_wkb([warn_gml, warn_gml])
@@ -296,3 +299,68 @@ def test_force_to_explicit_dims_and_batch_worker_warnings() -> None:
         with pytest.raises(ValueError):
             terrio.gml_to_wkb([warn_gml, "<gml:Bad/>"])
     assert any(issubclass(w.category, UserWarning) for w in caught_err)
+
+
+def test_gml_findings_discontinuous_unclosed_errors_circle_and_bytes_like() -> None:
+    # 1. Discontinuous segments in GML Curve fail with a descriptive error.
+    disc = (
+        '<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2"><gml:segments>'
+        "<gml:LineStringSegment><gml:posList>0 0 1 0</gml:posList></gml:LineStringSegment>"
+        "<gml:Arc><gml:posList>5 5 6 6 7 5</gml:posList></gml:Arc>"
+        "</gml:segments></gml:Curve>"
+    )
+    with pytest.raises(ValueError, match="contiguous"):
+        terrio.Geometry.from_gml(disc)
+
+    # 2. Unclosed LinearRing warns by default and fails with accept_unclosed_ring=False.
+    unclosed = (
+        '<gml:Polygon xmlns:gml="http://www.opengis.net/gml/3.2">'
+        "<gml:exterior><gml:LinearRing>"
+        "<gml:posList>0 0 1 0 1 1 0 1</gml:posList>"
+        "</gml:LinearRing></gml:exterior></gml:Polygon>"
+    )
+    with pytest.warns(UserWarning, match="non-closed ring"):
+        poly = terrio.Geometry.from_gml(unclosed)
+    assert poly.geometry_type == "Polygon"
+    with pytest.raises(ValueError, match="non-closed ring"):
+        terrio.Geometry.from_gml(unclosed, accept_unclosed_ring=False)
+    with pytest.raises(ValueError, match="non-closed ring"):
+        terrio.gml_to_wkb(unclosed, accept_unclosed_ring=False)
+
+    # 3. 4-point ArcString error carries the specific reason in ValueError.
+    bad_arc = (
+        '<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2"><gml:segments>'
+        "<gml:ArcString><gml:posList>0 0 1 1 2 0 3 1</gml:posList></gml:ArcString>"
+        "</gml:segments></gml:Curve>"
+    )
+    with pytest.raises(ValueError, match="ArcString"):
+        terrio.Geometry.from_gml(bad_arc)
+
+    # 4. 3-point SQL/MM full circle writes <gml:Circle> with 3 distinct points.
+    circle = terrio.Geometry.from_wkt("CIRCULARSTRING (0 0, 2 0, 0 0)")
+    xml = circle.to_gml(gml_id="g1")
+    assert xml == (
+        '<gml:Curve gml:id="g1"><gml:segments>'
+        "<gml:Circle><gml:posList>0 0 1 1 2 0</gml:posList></gml:Circle>"
+        "</gml:segments></gml:Curve>"
+    )
+
+    # 5. from_wkb / from_ewkb and WKB functions accept bytes, bytearray, and memoryview.
+    wkb = circle.to_wkb()
+    ewkb = circle.to_ewkb(25832)
+    for payload in (wkb, bytearray(wkb), memoryview(wkb)):
+        assert terrio.Geometry.from_wkb(payload) == circle
+        assert terrio.is_curved_wkb(payload) is True
+        assert terrio.wkb_bounds(payload) == pytest.approx((0.0, -1.0, 2.0, 1.0), abs=1e-9)
+    for payload in (ewkb, bytearray(ewkb), memoryview(ewkb)):
+        assert terrio.Geometry.from_ewkb(payload) == (circle, 25832)
+
+
+def test_gml_circle_and_bytearray_parity_with_gdal() -> None:
+    ogr = pytest.importorskip("osgeo.ogr")
+    circle = terrio.Geometry.from_wkt("CIRCULARSTRING (0 0, 2 0, 0 0)")
+    g_gdal = ogr.CreateGeometryFromWkt("CIRCULARSTRING (0 0, 2 0, 0 0)")
+    assert circle.to_gml(gml_id="g1") == g_gdal.ExportToGML(["FORMAT=GML32", "GMLID=g1"])
+    gdal_ba = g_gdal.ExportToIsoWkb()
+    assert isinstance(gdal_ba, bytearray)
+    assert terrio.Geometry.from_wkb(gdal_ba) == circle
