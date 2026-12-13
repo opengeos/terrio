@@ -1363,6 +1363,27 @@ fn repeated(fill: &[u8], n: usize, what: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The region of an array a group of bands is read from: its `start` and `shape`, the strides of
+/// a column and a row of the window in it, and the offset of each band's values.
+struct GroupRegion {
+    start: Vec<usize>,
+    shape: Vec<usize>,
+    xs: usize,
+    ys: usize,
+    band_offsets: Vec<usize>,
+}
+
+impl GroupRegion {
+    /// Whether the region's elements are the `len` values of the window of `w.width` columns in
+    /// their order (north up, along rows, the bands one after another as asked, nothing else).
+    fn is_window(&self, w: crate::Window, len: usize) -> bool {
+        self.xs == 1
+            && self.ys == w.width
+            && self.band_offsets.iter().enumerate().all(|(k, &o)| o == k * w.width * w.height)
+            && self.shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(len)
+    }
+}
+
 /// A decoded chunk: its little-endian elements in the order they are stored, `strides` elements
 /// apart along each of the array's dimensions. A chunk in Fortran order, or transposed, is read in
 /// place rather than copied into C order, so that it is held once.
@@ -2467,22 +2488,41 @@ impl Level {
         if groups.len() == 1 && groups[0] == bands {
             return self.read_group(w, bands, requests, allow_big, cancel);
         }
-        // From a remote store, the groups share the read's requests in flight ([`split`]); else in
-        // parallel unless their chunks are decoded a few at a time ([`decoding_at_once`]).
-        let read_with = |i: usize, requests: usize| {
+        // Bands in ascending order whose groups all lie in the window's layout are decoded into
+        // one buffer of the window's size, each group into its own part, as a single group is:
+        // not read apart and copied into the window, which would hold it twice.
+        #[cfg(target_endian = "little")]
+        if !self.south_up && groups.iter().flatten().eq(bands.iter()) {
+            let layouts: Vec<GroupRegion> = groups.iter().map(|g| self.group_region(w, g)).collect();
+            let wh = w.width * w.height;
+            if layouts.iter().zip(&groups).all(|(l, g)| l.is_window(w, g.len() * wh)) {
+                let size = self.array.data_type.size_bytes();
+                return self.window_in_place(bands.len() * wh, |bytes| {
+                    let mut rest = bytes;
+                    let mut parts = Vec::with_capacity(groups.len());
+                    for g in &groups {
+                        let (part, tail) = rest.split_at_mut(g.len() * wh * size);
+                        parts.push(std::sync::Mutex::new(part));
+                        rest = tail;
+                    }
+                    self.per_group(groups.len(), requests, |i, requests| {
+                        if let Some(c) = cancel {
+                            c.check()?;
+                        }
+                        region_len(&self.array, &layouts[i].shape, allow_big, cancel)?;
+                        let mut part = parts[i].lock().map_err(|_| bad("a chunk decoder panicked"))?;
+                        fill_region(&self.array, &layouts[i].start, &layouts[i].shape, requests, allow_big, cancel, &mut part)
+                    })
+                    .map(|_| ())
+                });
+            }
+        }
+        let parts = self.per_group(groups.len(), requests, |i, requests| {
             if let Some(c) = cancel {
                 c.check()?;
             }
             Ok((groups[i].clone(), self.read_group(w, &groups[i], requests, allow_big, cancel)?))
-        };
-        let parts = if waits(&self.array) {
-            let (at_once, each) = split(requests, groups.len());
-            crate::par::map_waiting(groups.len(), at_once, |i| read_with(i, each))?
-        } else if decoding_at_once(decoded_bytes(&self.array)) < crate::par::threads() {
-            (0..groups.len()).map(|i| read_with(i, requests)).collect::<Result<Vec<_>>>()?
-        } else {
-            crate::par::map_range(groups.len(), |i| read_with(i, requests)).into_iter().collect::<Result<Vec<_>>>()?
-        };
+        })?;
         let n = w.width * w.height;
         let find =
             |b: usize| parts.iter().enumerate().find_map(|(p, (g, _))| g.iter().position(|x| *x == b).map(|i| (p, i))).unwrap_or((0, 0));
@@ -2506,19 +2546,10 @@ impl Level {
         Ok(pick!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64))
     }
 
-    /// Reads a window of some bands, those between the first and the last (in band order) read
-    /// together, with at most `requests` in flight from a remote store and chunks past GDAL's size
-    /// rule allowed or not as `allow_big` says.
-    fn read_group(
-        &self,
-        w: crate::Window,
-        bands: &[usize],
-        requests: usize,
-        allow_big: bool,
-        cancel: Option<&crate::cancel::Cancellation>,
-    ) -> Result<RasterData> {
-        let a = &self.array;
-        let nd = a.shape.len();
+    /// The region of the array a group of bands is read from, and where the window's values lie
+    /// in it.
+    fn group_region(&self, w: crate::Window, bands: &[usize]) -> GroupRegion {
+        let nd = self.array.shape.len();
         let (_, rows) = self.size();
         let mut start = vec![0usize; nd];
         let mut shape = vec![1usize; nd];
@@ -2534,55 +2565,92 @@ impl Level {
             start[d] = lo;
             shape[d] = hi - lo + 1;
         }
+        // Saturating: a region the process cannot hold is refused by [`region_len`], whatever these hold.
+        let strides: Vec<usize> = (0..nd).map(|d| shape[d + 1..].iter().fold(1usize, |n, &x| n.saturating_mul(x))).collect();
+        // The offset of each band's values in the region read.
+        let band_offsets = indices
+            .iter()
+            .map(|i| self.bds.iter().enumerate().fold(0usize, |o, (k, &d)| o.saturating_add((i[k] - start[d]).saturating_mul(strides[d]))))
+            .collect();
+        GroupRegion { start, xs: strides[self.xd], ys: strides[self.yd], shape, band_offsets }
+    }
+
+    /// Calls `f(group, requests)` for each of `groups` groups of bands and collects the results:
+    /// from a remote store, the groups share the read's requests in flight ([`split`]); else in
+    /// parallel unless their chunks are decoded a few at a time ([`decoding_at_once`]).
+    fn per_group<R: Send>(&self, groups: usize, requests: usize, f: impl Fn(usize, usize) -> Result<R> + Sync + Send) -> Result<Vec<R>> {
+        if waits(&self.array) {
+            let (at_once, each) = split(requests, groups);
+            crate::par::map_waiting(groups, at_once, |i| f(i, each))
+        } else if decoding_at_once(decoded_bytes(&self.array)) < crate::par::threads() {
+            (0..groups).map(|i| f(i, requests)).collect()
+        } else {
+            crate::par::map_range(groups, |i| f(i, requests)).into_iter().collect()
+        }
+    }
+
+    /// A window of `len` values, set to the array's fill value, which `fill` decodes into as
+    /// little-endian bytes.
+    #[cfg(target_endian = "little")]
+    fn window_in_place(&self, len: usize, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<RasterData> {
+        let a = &self.array;
+        let size = a.data_type.size_bytes();
+        let fill_bytes = a.fill_bytes();
+        macro_rules! in_place {
+            ($t:ty, $variant:ident) => {{
+                let value = <$t>::from_le_bytes(
+                    fill_bytes[..]
+                        .try_into()
+                        .map_err(|_| bad(format!("a fill value of {} bytes for elements of {size}", fill_bytes.len())))?,
+                );
+                let mut out: Vec<$t> = crate::dataset::fallible::filled(len, value, "a Zarr window")?;
+                // The elements' bytes, little-endian on this target as the region's are.
+                fill(bytemuck::cast_slice_mut(&mut out[..]))?;
+                RasterData::$variant(out)
+            }};
+        }
+        Ok(match a.data_type {
+            DataType::U8 => in_place!(u8, U8),
+            DataType::I8 => in_place!(i8, I8),
+            DataType::U16 => in_place!(u16, U16),
+            DataType::I16 => in_place!(i16, I16),
+            DataType::U32 => in_place!(u32, U32),
+            DataType::I32 => in_place!(i32, I32),
+            DataType::U64 => in_place!(u64, U64),
+            DataType::I64 => in_place!(i64, I64),
+            DataType::F32 => in_place!(f32, F32),
+            DataType::F64 => in_place!(f64, F64),
+        })
+    }
+
+    /// Reads a window of some bands, those between the first and the last (in band order) read
+    /// together, with at most `requests` in flight from a remote store and chunks past GDAL's size
+    /// rule allowed or not as `allow_big` says.
+    fn read_group(
+        &self,
+        w: crate::Window,
+        bands: &[usize],
+        requests: usize,
+        allow_big: bool,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        let a = &self.array;
+        let region = self.group_region(w, bands);
         // The region's elements: refused before any product of its shape is taken when the
         // process cannot hold it (two bands far apart span a large region), as the reads below
         // would refuse it.
-        let n = region_len(a, &shape, allow_big, cancel)?;
+        let n = region_len(a, &region.shape, allow_big, cancel)?;
         let size = a.data_type.size_bytes();
-        let strides: Vec<usize> = (0..nd).map(|d| shape[d + 1..].iter().product()).collect();
-        let (xs, ys) = (strides[self.xd], strides[self.yd]);
-        // The offset of each band's values in the region read.
-        let band_offsets: Vec<usize> =
-            indices.iter().map(|i| self.bds.iter().enumerate().map(|(k, &d)| (i[k] - start[d]) * strides[d]).sum()).collect();
         // At most `n` elements a band (the window is in the region), checked by `Level::read`.
         let len = bands.len().checked_mul(w.width * w.height).ok_or_else(|| bad("a window too large"))?;
         // A region whose elements are the window's values in their order (north up, along rows,
         // the bands one after another as asked, nothing else) is decoded into the values in place
         // rather than into bytes copied into them: one buffer of the window's size, not two.
         #[cfg(target_endian = "little")]
-        if len > 0
-            && !self.south_up
-            && xs == 1
-            && ys == w.width
-            && band_offsets.iter().enumerate().all(|(k, &o)| o == k * w.width * w.height)
-            && n == len
-        {
-            let fill = a.fill_bytes();
-            macro_rules! in_place {
-                ($t:ty, $variant:ident) => {{
-                    let value = <$t>::from_le_bytes(
-                        fill[..].try_into().map_err(|_| bad(format!("a fill value of {} bytes for elements of {size}", fill.len())))?,
-                    );
-                    let mut out: Vec<$t> = crate::dataset::fallible::filled(n, value, "a Zarr window")?;
-                    // The elements' bytes, little-endian on this target as the region's are.
-                    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out[..]);
-                    fill_region(a, &start, &shape, requests, allow_big, cancel, bytes)?;
-                    RasterData::$variant(out)
-                }};
-            }
-            return Ok(match a.data_type {
-                DataType::U8 => in_place!(u8, U8),
-                DataType::I8 => in_place!(i8, I8),
-                DataType::U16 => in_place!(u16, U16),
-                DataType::I16 => in_place!(i16, I16),
-                DataType::U32 => in_place!(u32, U32),
-                DataType::I32 => in_place!(i32, I32),
-                DataType::U64 => in_place!(u64, U64),
-                DataType::I64 => in_place!(i64, I64),
-                DataType::F32 => in_place!(f32, F32),
-                DataType::F64 => in_place!(f64, F64),
-            });
+        if len > 0 && !self.south_up && n == len && region.is_window(w, len) {
+            return self.window_in_place(n, |bytes| fill_region(a, &region.start, &region.shape, requests, allow_big, cancel, bytes));
         }
+        let GroupRegion { start, shape, xs, ys, band_offsets } = region;
         let mut bytes = Vec::new();
         if n > 0 {
             bytes = repeated(&a.fill_bytes(), n, "a Zarr region")?;
@@ -5147,6 +5215,39 @@ mod tests {
             let peak = peak_memory();
             eprintln!("peak {peak} bytes");
             peak < (12 << 30) / 10
+        });
+    }
+
+    /// A window of a cube chunked one band per chunk is decoded into one buffer of its size, each
+    /// band into its part, rather than band by band into buffers copied into it (which held the
+    /// window twice): 24 bands of 4096 x 4096 bytes (384 MiB) peak under 1.6 times that, in a
+    /// process of its own, two threads at most.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cube_chunked_by_band_is_read_holding_the_window_once() {
+        crate::par::alone(600, || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bands.zarr");
+            std::fs::create_dir_all(&path).unwrap();
+            let zarray = r#"{"zarr_format": 2, "shape": [24, 4096, 4096], "chunks": [1, 4096, 4096], "dtype": "|u1",
+                "compressor": {"id": "zstd", "level": 1}, "fill_value": 7, "order": "C", "filters": null}"#;
+            std::fs::write(path.join(".zarray"), zarray).unwrap();
+            // 16 MiB of zeros a band; band 3 (index 2) is missing, so holds the fill value.
+            for b in (0..24).filter(|&b| b != 2) {
+                std::fs::write(path.join(format!("{b}.0.0")), zeros_zstd(128)).unwrap();
+            }
+            let mut r = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let before = peak_memory();
+            let got = crate::par::with_thread_limit(2, || {
+                r.read_window(crate::Window::new(0, 0, 4096, 4096), &crate::WindowOptions::default()).unwrap()
+            });
+            let v = got.raster.data_u8().unwrap();
+            let band = 4096 * 4096;
+            assert_eq!(v.len(), 24 * band);
+            assert!(v.chunks(band).enumerate().all(|(b, x)| x.iter().all(|&e| e == if b == 2 { 7 } else { 0 })), "values");
+            let peak = peak_memory();
+            eprintln!("peak {peak} bytes, {before} before the read");
+            peak < (24 * band) * 16 / 10 + before
         });
     }
 
