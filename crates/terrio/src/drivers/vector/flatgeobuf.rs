@@ -456,6 +456,22 @@ impl PreparedIndex {
     }
 }
 
+/// Whether the remote file named `name` (its URL's file name, a query string aside) is a FlatGeobuf
+/// file: named so, or named for no driver (an object key or a signed URL without an extension) and
+/// showing FlatGeobuf's magic number in its first bytes, which GDAL identifies it by too. Those
+/// bytes are the ones the read after this one requests first, from the process-wide cache.
+#[cfg(remote)]
+pub(crate) fn is_remote(name: &str, remote: &crate::http::Remote) -> bool {
+    use crate::formats::{RasterDriver, VectorDriver};
+    match VectorDriver::for_extension(name) {
+        Some(driver) => driver == VectorDriver::FlatGeobuf,
+        None => {
+            RasterDriver::for_extension(name).is_none()
+                && crate::http::head(remote, crate::http::FIRST_READ).is_ok_and(|head| crate::formats::sniff(&head) == Some("FLATGEOBUF"))
+        }
+    }
+}
+
 /// A remote FlatGeobuf file (a URL whose file name ends in `.fgb`) with a spatial index, read with
 /// a bbox by range requests: its header, the index nodes on the way a level at a time, then the
 /// features found, each step's ranges fetched together through the block cache. Its layer is named
@@ -467,7 +483,7 @@ pub(crate) fn read_remote(path: &str, bbox: (f64, f64, f64, f64)) -> Result<Opti
     let location = crate::vfs::Location::parse(path);
     let Some(remote) = location.remote() else { return Ok(None) };
     let name = location.file_name();
-    if VectorDriver::for_extension(&name) != Some(VectorDriver::FlatGeobuf) {
+    if !is_remote(&name, &remote) {
         return Ok(None);
     }
     crate::formats::check_driver_allowed("FlatGeobuf", path, crate::formats::Kind::Vector)?;
@@ -1511,18 +1527,20 @@ mod tests {
         assert_eq!(schema.layers[0].geometry_fields[0].geometry_type, "GeometryZ");
     }
 
-    #[cfg(all(remote, not(feature = "gdal")))]
+    #[cfg(remote)]
     #[test]
-    fn remote_flatgeobuf_without_extension_keeps_the_general_route() {
-        // Known limit: a remote FlatGeobuf is recognised by its URL's file name extension. Without
-        // one, the download is named without an extension and no driver recognises it, for schema
-        // export as for open_vector.
-        let (base, _) = crate::http::test_server(empty_dimension_fixture(true, false));
+    fn remote_flatgeobuf_without_extension_reports_declared_z() {
+        // A remote FlatGeobuf named for no driver is recognised by its first bytes: it opens, and
+        // its schema is exported, as when its name ends in `.fgb`.
+        let bytes = empty_dimension_fixture(true, false);
+        let (base, named) = crate::http::test_server(bytes.clone());
+        crate::open_vector(&format!("{base}/empty.fgb"), &Default::default()).unwrap();
+        let (base, unnamed) = crate::http::test_server(bytes);
         let url = format!("{base}/layer?format=fgb");
-        let opened = crate::open_vector(&url, &Default::default()).unwrap_err().to_string();
-        let exported = crate::ops::vector_schema::export_schema_path(&url, &[]).unwrap_err().to_string();
-        assert!(exported.contains("format not recognized"), "{exported}");
-        assert!(opened.contains("format not recognized"), "{opened}");
+        crate::open_vector(&url, &Default::default()).unwrap();
+        let schema = crate::ops::vector_schema::export_schema_path(&url, &[]).unwrap();
+        assert_eq!(schema.layers[0].geometry_fields[0].geometry_type, "PointZ");
+        assert!(!named.lock().unwrap().is_empty() && !unnamed.lock().unwrap().is_empty());
     }
 
     #[cfg(remote)]

@@ -148,7 +148,8 @@ a response cut short fails the read. A bbox read of the whole `.shp` and `.dbf` 
 the bytes GDAL does; fetching only the `.dbf` rows of the records in the box would save bytes, but
 their scattered requests cost more than the bytes they save on a fast link.
 
-A FlatGeobuf file at a URL whose file name ends in `.fgb` (not a feature service's request),
+A FlatGeobuf file at a URL whose file name ends in `.fgb`, or names no format and whose first bytes
+are FlatGeobuf's (an object key without an extension; not a feature service's request),
 converted by `terrio convert` or `terrio.convert` to an output written as a stream, or opened by
 `terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
 then its features in one request) to a temporary file, which the conversion or the stream reads a

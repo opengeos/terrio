@@ -1564,6 +1564,64 @@ fn remote_flatgeobuf_opens_as_a_stream_without_its_index() {
     assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
 }
 
+/// A remote FlatGeobuf at a URL named for no driver (an object key, or a signed URL without an
+/// extension) is read as one named `.fgb` is: the same features, as a stream and as a conversion,
+/// from the same requests, and by its index with a spatial filter. A file named for no driver that
+/// is not FlatGeobuf is left to the readers that judged it before, and a refused driver is not
+/// downloaded.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_without_an_extension_reads_as_one_named_fgb() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    let read = |path: &str, options: &VectorOpenOptions| {
+        let readers = open_layers(path, options, 100).unwrap();
+        assert_eq!(readers.len(), 1);
+        readers.into_iter().next().unwrap().read_all().unwrap()
+    };
+    let filtered = VectorOpenOptions { spatial_filter: Some((-100.0, -20.0, -90.0, 50.0)), ..Default::default() };
+    for (k, options) in [VectorOpenOptions::default(), filtered].iter().enumerate() {
+        let named = read(&format!("{base}/{k}/cut.fgb?token=a"), options);
+        let named_ranges = std::mem::take(&mut *seen.lock().unwrap());
+        for url in [format!("{base}/{k}/cut"), format!("{base}/{k}/cut?token=a"), format!("{base}/{k}/key.v2")] {
+            let got = read(&url, options);
+            assert_eq!(got.features.len(), named.features.len(), "{url}");
+            same_content(&got, &named);
+            let ranges = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(ranges, named_ranges, "{url}");
+        }
+    }
+    // Opened whole, and converted as a stream, as a file named `.fgb` is.
+    let want = crate::open_vector(&local, &Default::default()).unwrap();
+    for url in [format!("{base}/whole/cut"), format!("{base}/whole/cut?token=a")] {
+        let got = crate::open_vector(&url, &Default::default()).unwrap();
+        assert_eq!(got.layers[0].features.len(), want.layers[0].features.len(), "{url}");
+        same_content(&got.layers[0], &want.layers[0]);
+        let (expected, converted) = (dir.path().join("want.geojsonl"), dir.path().join("got.geojsonl"));
+        assert!(can_convert_stream(&url, converted.to_str().unwrap(), &Default::default()), "{url}");
+        convert(&local, expected.to_str().unwrap(), &Default::default()).unwrap();
+        convert(&url, converted.to_str().unwrap(), &Default::default()).unwrap();
+        assert_eq!(std::fs::read(expected).unwrap(), std::fs::read(converted).unwrap(), "{url}");
+    }
+    seen.lock().unwrap().clear();
+    // A file that is not FlatGeobuf keeps the route its name gave it.
+    let (other, _) = crate::http::test_server(b"not a vector format".to_vec());
+    assert!(!remote_flatgeobuf(&format!("{other}/cut"), &Default::default()));
+    // A file the allowed drivers refuse is requested for its first bytes only.
+    crate::config::push_scope(std::collections::HashMap::from([("TERRIO_ALLOWED_DRIVERS".to_string(), Some("GTiff".to_string()))]));
+    let refused = open_layers(&format!("{base}/refused/cut"), &Default::default(), 100).map(|_| ());
+    crate::config::pop_scope();
+    let err = refused.unwrap_err().to_string();
+    assert!(err.to_lowercase().contains("flatgeobuf driver is not allowed"), "{err}");
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(ranges.len() <= 1 && ranges.iter().all(|r| r.as_deref() == Some("bytes=0-16383")), "{ranges:?}");
+}
+
 /// A remote FlatGeobuf whose header is longer than the first request, without an index, and one
 /// that the first request holds whole, convert as streams, each byte fetched once.
 #[cfg(all(remote, feature = "flatgeobuf"))]
