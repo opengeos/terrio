@@ -14,7 +14,7 @@
 
 use super::ili::{Attribute, Catalog, ClassRef, Kind, Scope, Unresolved};
 use super::interlis::ClassName;
-use super::interlis_gpkg::{ExpectedType, InterlisImport, TextColumn, UnknownField};
+use super::interlis_gpkg::{ColumnType, InterlisImport, TextColumn, UnknownField};
 use crate::{Error, Result};
 use wbvector::{Feature, FieldDef, FieldType, FieldValue, Layer};
 
@@ -89,15 +89,15 @@ fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("INTERLIS model: {message}"))
 }
 
-fn expected(kind: Kind) -> ExpectedType {
+fn expected(kind: Kind) -> ColumnType {
     match kind {
-        Kind::Integer => ExpectedType::Integer,
-        Kind::Float => ExpectedType::Real,
-        Kind::Boolean => ExpectedType::Boolean,
-        Kind::Date => ExpectedType::Date,
-        Kind::DateTime => ExpectedType::DateTime,
-        Kind::Json => ExpectedType::Structure,
-        Kind::Text | Kind::Geometry => ExpectedType::Text,
+        Kind::Integer => ColumnType::Integer,
+        Kind::Float => ColumnType::Real,
+        Kind::Boolean => ColumnType::Boolean,
+        Kind::Date => ColumnType::Date,
+        Kind::DateTime => ColumnType::DateTime,
+        Kind::Json => ColumnType::Structure,
+        Kind::Text | Kind::Geometry => ColumnType::Text,
     }
 }
 
@@ -253,6 +253,7 @@ impl Typing {
                     table: self.table.clone(),
                     column: column.name.clone(),
                     expected: expected(column.wanted),
+                    written: if column.json { ColumnType::Structure } else { ColumnType::Text },
                     example: example.chars().take(80).collect(),
                 });
             }

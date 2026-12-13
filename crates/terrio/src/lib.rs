@@ -282,7 +282,7 @@ mod histogram;
 #[cfg(all(feature = "sqlite", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub use drivers::vector::interlis_gpkg::import_interlis_gpkg;
 #[cfg(feature = "sqlite")]
-pub use drivers::vector::interlis_gpkg::{ExpectedType, InterlisImport, TextColumn, UnknownField, import_interlis_gpkg_bytes};
+pub use drivers::vector::interlis_gpkg::{ColumnType, InterlisImport, TextColumn, UnknownField, import_interlis_gpkg_bytes};
 mod hugepage_alloc;
 pub use hugepage_alloc::HugePageAllocator;
 #[cfg(remote)]

@@ -134,12 +134,12 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
         println!("Models not given, so what depends on them is text: {}", report.missing_models.join(", "));
     }
     if !report.unknown_classes.is_empty() {
-        println!("Classes no model given defines, written as without the model: {}", report.unknown_classes.join(", "));
+        println!("Classes no model given types, written as without the model: {}", report.unknown_classes.join(", "));
     }
     if !args.models.is_empty() {
         for (count, what) in [
             (report.empty_tables, "Empty tables for classes without objects"),
-            (report.unknown_fields.len(), "Fields the model does not have, kept as text"),
+            (report.unknown_fields.len(), "Fields the model does not have, kept as the file has them"),
             (report.text_columns.len(), "Columns that are not of the type of the model because a value does not fit it"),
             (report.missing_mandatory, "Values of MANDATORY attributes the file does not have"),
         ] {
@@ -157,11 +157,9 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
     Ok(())
 }
 
-/// What a column is and what the model says: text where the model says another type, or, for a text attribute
-/// that the file writes as a structure, a structure.
+/// What a column is written with and what the model says.
 fn text_column(c: &terrio::TextColumn) -> String {
-    let is = if c.expected == terrio::ExpectedType::Text { "structure" } else { "text" };
-    format!("{is}, not {}: {}.{} (for example {:?})", c.expected.name(), c.table, c.column, c.example)
+    format!("{}, not {}: {}.{} (for example {:?})", c.written.name(), c.expected.name(), c.table, c.column, c.example)
 }
 
 #[cfg(test)]
@@ -169,10 +167,13 @@ mod text_column_tests {
     use super::text_column;
 
     #[test]
-    fn a_text_attribute_written_as_a_structure_is_not_called_text() {
-        let column = |expected| terrio::TextColumn { table: "T".into(), column: "c".into(), expected, example: "x".into() };
-        assert_eq!(text_column(&column(terrio::ExpectedType::Integer)), "text, not integer: T.c (for example \"x\")");
-        assert_eq!(text_column(&column(terrio::ExpectedType::Text)), "structure, not text: T.c (for example \"x\")");
+    fn a_column_is_called_what_it_is_written_with() {
+        use terrio::ColumnType::{Integer, Structure, Text};
+        let column =
+            |expected, written| terrio::TextColumn { table: "T".into(), column: "c".into(), expected, written, example: "x".into() };
+        assert_eq!(text_column(&column(Integer, Text)), "text, not integer: T.c (for example \"x\")");
+        assert_eq!(text_column(&column(Text, Structure)), "structure, not text: T.c (for example \"x\")");
+        assert_eq!(text_column(&column(Integer, Structure)), "structure, not integer: T.c (for example \"x\")");
     }
 }
 

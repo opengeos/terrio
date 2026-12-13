@@ -46,7 +46,8 @@ pub struct InterlisImport {
     /// With models: the models that the file or a model given names and that were not given. What
     /// depends on them is text, as without models.
     pub missing_models: Vec<String>,
-    /// With models: the tables of classes that no model given defines, written as without models.
+    /// With models: the tables of classes that no model given types (one that none defines, or that two
+    /// define under the same `Topic.Class`), written as without models.
     pub unknown_classes: Vec<String>,
     /// With models: the fields of the file that the model of their class does not have, kept as
     /// text or JSON.
@@ -76,35 +77,28 @@ impl std::fmt::Display for UnknownField {
     }
 }
 
-/// The type the model declares for a column that is not written with it. The JSON names are
-/// `integer`, `real`, `boolean`, `date`, `date and time`, `structure` and `text`.
+/// A type of a column of the report. The JSON names are `integer`, `real`, `boolean`, `date`,
+/// `date and time`, `structure` and `text`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum ExpectedType {
+#[serde(into = "&'static str")]
+pub enum ColumnType {
     /// An integer.
-    #[serde(rename = "integer")]
     Integer,
     /// A real number.
-    #[serde(rename = "real")]
     Real,
     /// A boolean.
-    #[serde(rename = "boolean")]
     Boolean,
     /// A date.
-    #[serde(rename = "date")]
     Date,
     /// A date and time.
-    #[serde(rename = "date and time")]
     DateTime,
-    /// A structure.
-    #[serde(rename = "structure")]
+    /// A structure, which the column holds as JSON.
     Structure,
-    /// The model declares text, and the file writes a structure there (manual 3.3.11.2: a text is
-    /// a string), so the column is JSON.
-    #[serde(rename = "text")]
+    /// Text.
     Text,
 }
 
-impl ExpectedType {
+impl ColumnType {
     /// The name the report uses.
     pub fn name(self) -> &'static str {
         match self {
@@ -119,8 +113,14 @@ impl ExpectedType {
     }
 }
 
-/// A column that is text where the model declares another type, or a structure (JSON) where it
-/// declares text.
+impl From<ColumnType> for &'static str {
+    fn from(t: ColumnType) -> Self {
+        t.name()
+    }
+}
+
+/// A column that is not of the type of the model: `written` (text, or a structure as JSON) where
+/// the model declares `expected`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TextColumn {
     /// The table.
@@ -128,7 +128,10 @@ pub struct TextColumn {
     /// The column.
     pub column: String,
     /// The type the model declares.
-    pub expected: ExpectedType,
+    pub expected: ColumnType,
+    /// The type the column is written with: text when a value does not fit the model's type, a
+    /// structure (JSON) when the file writes a structure there (manual 3.3.11.2: a text is a string).
+    pub written: ColumnType,
     /// A value that does not fit it (up to 80 characters).
     pub example: String,
 }
@@ -855,6 +858,7 @@ END M.
         // Nothing is dropped or changed: the values are as written.
         assert_eq!(value(&data, "T.Person", "Age", 0), wbvector::FieldValue::Text("31".into()));
         assert_eq!(value(&data, "T.Person", "Mass", 1), wbvector::FieldValue::Text("0.1234567890123456789".into()));
+        assert!(report.text_columns.iter().all(|c| c.written == ColumnType::Text));
         let listed: Vec<_> = report.text_columns.iter().map(|c| (c.column.as_str(), c.expected.name(), c.example.as_str())).collect();
         assert_eq!(
             listed,
@@ -1185,6 +1189,31 @@ END M.
     }
 
     #[test]
+    fn the_report_serializes_its_types_and_fields_as_documented() {
+        use ColumnType::*;
+        let names: Vec<_> =
+            [Integer, Real, Boolean, Date, DateTime, Structure, Text].iter().map(|t| serde_json::to_value(t).unwrap()).collect();
+        assert_eq!(names, ["integer", "real", "boolean", "date", "date and time", "structure", "text"]);
+        let report = InterlisImport {
+            text_columns: vec![TextColumn {
+                table: "T".into(),
+                column: "c".into(),
+                expected: Integer,
+                written: Structure,
+                example: "x".into(),
+            }],
+            unknown_fields: vec![UnknownField { table: "T".into(), field: "f".into() }],
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["text_columns"][0],
+            serde_json::json!({"table": "T", "column": "c", "expected": "integer", "written": "structure", "example": "x"})
+        );
+        assert_eq!(json["unknown_fields"][0], serde_json::json!({"table": "T", "field": "f"}));
+    }
+
+    #[test]
     fn xtf_import_with_models_refuses_an_empty_class_named_like_a_relation_table() {
         let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS P = END P; CLASS A = END A; \
                    ASSOCIATION L = x -- {*} P; y -- {*} A; END L; CLASS L__link = END L__link; END T; END M.";
@@ -1255,6 +1284,8 @@ END M.
                 .unwrap();
         assert_eq!(report.text_columns.len(), 1, "{:?}", report.text_columns);
         assert_eq!((report.text_columns[0].table.as_str(), report.text_columns[0].column.as_str()), ("T.A", "N"));
+        // The model says integer and the file writes a structure: the column is JSON, not text.
+        assert_eq!((report.text_columns[0].expected, report.text_columns[0].written), (ColumnType::Integer, ColumnType::Structure));
     }
 
     #[test]
@@ -1263,6 +1294,7 @@ END M.
         let body = r#"<M.T BID="b"><M.T.A TID="a"><N>hi</N></M.T.A><M.T.A TID="c"><N><M.S><X>1</X></M.S></N></M.T.A></M.T>"#;
         let (data, report) = import_with(ili, body).unwrap();
         assert_eq!(report.text_columns.len(), 1, "{:?}", report.text_columns);
+        assert_eq!((report.text_columns[0].expected, report.text_columns[0].written), (ColumnType::Text, ColumnType::Structure));
         // Every value of the column is JSON, the text too.
         assert_eq!(value(&data, "T.A", "N", 0), wbvector::FieldValue::Text("\"hi\"".into()));
     }

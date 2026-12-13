@@ -4014,7 +4014,7 @@ error. `--epsg` sets the CRS of the geometries, without reprojecting. The output
 when the import succeeds, and a pending write-ahead log or hot journal beside it is refused;
 memory grows with the number of objects. The driver allow-list applies to the input, as in `convert`;
 it does not cover the `--models` paths, which are read as given, so a model path is as trusted as
-any other path the command is given. A model file must be a regular file of at most 16 MiB, and
+any other path the command is given. A model file must be a regular file of at most 16 MiB, all of them together at most 128 MiB, and
 `--models` is refused in restricted MCP tool calls. An attribute named `TID` in the file is written to
 the column `TID_1`, with or without `--models`, as `TID` is the identifier of the object; two attributes
 that both end up in `TID_1` (in one object or in two objects of a class) are an error.
@@ -4034,8 +4034,8 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   `text_columns`, `empty_tables` and `missing_mandatory`: empty or zero without `--models`, which
   leaves the GeoPackage as it was.
   `unknown_fields` is a list of `{table, field}` and `text_columns` a list of `{table, column, expected,
-  example}`, where `expected` is `integer`, `real`, `boolean`, `date`, `date and time`, `structure`, or
-  `text` for a text attribute that the file writes as a structure.
+  written, example}`: `expected` is the type of the model (`integer`, `real`, `boolean`, `date`,
+  `date and time`, `structure` or `text`) and `written` is what the column is, `text` or `structure` (JSON).
 - Columns are `INTEGER`, `REAL`, `BOOLEAN`, `DATE`, `DATETIME` or `TEXT` as the attribute's type
   says; structures, `BAG` and `LIST` are JSON. Enumerations stay text. `MANDATORY`, on the attribute or on its domain, is only
   reported (`missing_mandatory`, a missing geometry included), not a `NOT NULL`.
@@ -4046,10 +4046,10 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   An empty element is undefined (manual 2.8.1): NULL in a typed column, and the empty text in a text column, as without
   `--models`. A number is stored as its value, not as its text: `+1` is `1`, `1.50` is `1.5`, and `1e2` is `100.0` in a real column (in an integer column an exponent does not fit, so
   the column is text). If one value does not fit the column's type, the whole column is
-  text and the report lists it with an example (`text_columns`): integers must fit 64 bits, a real
+  text (JSON when a value is a structure) and the report lists it with an example (`text_columns`): integers must fit 64 bits, a real
   must come back digit for digit from a double, a boolean is `true` or `false`, a date is a valid
   `YYYY-MM-DD` of the years 1582 to 2999 of the manual. A text attribute that some object writes as a structure (manual
-  3.3.11.2: a text is not one) is a JSON column and is listed too, as `structure, not text`.
+  3.3.11.2: a text is not one) is a JSON column and is listed too, with `written` as `structure` and `expected` as `text`.
 - A date and time is written as the file has it, such as `2020-01-15T17:03:31.892`: an XTF
   carries no time zone (`INTERLIS.XMLDateTime` has none, manual 2.8.7), so terrio neither adds a `Z` nor converts to UTC. ili2gpkg converts from
   the local zone and writes `Z`, so the same moment differs by the offset between the two tools.
@@ -4058,8 +4058,9 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   `ogr2ogr -append` fails. Cast the column, or type the earlier one the same way.
 - Names are case-sensitive in INTERLIS (manual 2.2.2), so attributes that differ only in capitals are
   two columns, each typed as the model says; GeoPackage numbers the second (`name_1`).
-- A field the model lacks is kept as text (`unknown_fields`). A class it does not define is a table
-  as without models (`unknown_classes`).
+- A field the model lacks is kept as the file has it, text or JSON (`unknown_fields`). A class that no model given
+  types is a table as without models (`unknown_classes`): one the models do not define, or one that two models
+  both define under the same `Topic.Class` name, which the file's table cannot tell apart.
 - A model the file names but `--models` lacks is in `missing_models`, and its classes are imported
   untyped. `IMPORTS` are resolved among the models given; one that is imported but not given makes
   the columns that depend on it text.

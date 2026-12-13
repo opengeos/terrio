@@ -1478,8 +1478,8 @@ impl Catalog {
         self.topic_chain(model, topic).into_iter().find_map(|(m, t)| t.associations.iter().find(|x| x.name == a).map(|x| (m, t, x)))
     }
 
-    /// The concrete classes of a topic, those of the topics it extends included, as
-    /// `(topic name, class)`.
+    /// The concrete classes of a topic, those of the topics it extends included, each with the topic
+    /// that defines it.
     pub(crate) fn concrete_classes<'a>(&'a self, model: &'a Model, topic: &'a Topic) -> Vec<ClassRef<'a>> {
         let mut out: Vec<ClassRef<'a>> = Vec::new();
         for (m, t) in self.topic_chain(model, topic).into_iter().rev() {
