@@ -104,6 +104,8 @@ pub(crate) struct Association {
     pub name: String,
     /// `(OID)` or `OID AS`: the association has identifiers of its own, so it is not embedded.
     pub has_oid: bool,
+    /// `(EXTENDED)`: the association of the same name in the topic that is extended.
+    pub extended: bool,
     /// `EXTENDS`: the association it extends, which gives the roles and attributes it does not write again.
     pub extends: Option<String>,
     pub roles: Vec<Role>,
@@ -761,7 +763,9 @@ impl Parser {
         if matches!(self.peek(), Some(Tok::Id(k)) if !reserved(k)) {
             named = Some(self.ident()?);
         }
-        association.has_oid = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "OID"])?.iter().any(|f| f == "OID");
+        let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "OID"])?;
+        association.has_oid = flags.iter().any(|f| f == "OID");
+        association.extended = flags.iter().any(|f| f == "EXTENDED");
         if self.eat_kw("EXTENDS") {
             association.extends = Some(self.qname()?);
         }
@@ -1531,7 +1535,7 @@ impl Catalog {
                     Ok(Defined::Structure(c)) => Some(c),
                     Ok(Defined::Domain(..)) => None,
                     // A base class in a model that was not given: its attributes are not known.
-                    Err(e) if !e.missing.is_empty() || base.starts_with("INTERLIS.") => None,
+                    Err(e) if !e.missing.is_empty() || predefined(base, scope.model) => None,
                     Err(_) => {
                         return Err(Error::InvalidData(format!(
                             "INTERLIS model: the base {base} of the class {} is not defined by the models given",
@@ -1544,7 +1548,7 @@ impl Catalog {
                         t.classes.iter().find(|c| c.name == last.class.name).map(|class| ClassRef { model: m, topic: Some(t), class })
                     });
                     // A topic that extends one whose base is not given may have the class.
-                    if base.is_none() && topic.extends.as_deref().is_none_or(|b| self.topic(last.model, b).is_some()) {
+                    if base.is_none() && !self.topics_cut(last.model, topic) {
                         return Err(Error::InvalidData(format!(
                             "INTERLIS model: the class {} is EXTENDED but no topic that {} extends has it (manual 2.5.3)",
                             last.class.name, topic.name
@@ -1601,16 +1605,23 @@ impl Catalog {
     pub(crate) fn attributes<'a>(&'a self, class: ClassRef<'a>) -> Result<Vec<Resolved<'a>>> {
         let mut out: Vec<Resolved<'a>> = Vec::new();
         let chain = self.chain(class)?;
-        // A base class in a model that was not given may have defined what an extension extends.
-        let unknown_base = !self.missing_bases(class).is_empty();
+        // A base class, or a topic with the base class, in a model that was not given may have defined what an extension extends.
+        let unknown_base = !self.missing_bases(class).is_empty()
+            || chain.iter().any(|c| c.class.extended && c.topic.is_some_and(|t| self.topics_cut(c.model, t)));
         for c in chain.iter().rev() {
-            let start = out.len();
+            unique(&c.class.name, &c.class.attributes)?;
             for attribute in &c.class.attributes {
                 let resolved = Resolved { attribute, mandatory: attribute.mandatory, model: c.model, topic: c.topic };
-                merge_attribute(&mut out, resolved, start, &c.class.name, unknown_base)?;
+                merge_attribute(&mut out, resolved, &c.class.name, unknown_base)?;
             }
         }
         Ok(out)
+    }
+
+    /// Whether the topics a topic extends end in one that is not given: what they define is unknown.
+    fn topics_cut(&self, model: &Model, topic: &Topic) -> bool {
+        let chain = self.topic_chain(model, topic);
+        chain.last().is_some_and(|(m, t)| t.extends.as_deref().is_some_and(|b| self.topic(m, b).is_none()))
     }
 
     /// The association `name`, written in `scope`: in the topic, in one it extends, or qualified.
@@ -1640,15 +1651,25 @@ impl Catalog {
     ) -> Result<AssociationParts<'a>> {
         let mut chain = vec![(model, topic, association)];
         while let Some(&(m, t, a)) = chain.last() {
-            let Some(base) = a.extends.as_deref().and_then(|b| self.association_named(Scope { model: m, topic: Some(t) }, b)) else {
-                break;
+            let base = match a.extends.as_deref() {
+                Some(b) => self.association_named(Scope { model: m, topic: Some(t) }, b),
+                // `(EXTENDED)`: the association of that name in a topic the topic extends.
+                None if a.extended => self
+                    .topic_chain(m, t)
+                    .into_iter()
+                    .skip(1)
+                    .find_map(|(m, t)| t.associations.iter().find(|x| x.name == a.name).map(|x| (m, t, x))),
+                None => None,
             };
+            let Some(base) = base else { break };
             if chain.len() > MAX_NESTING || chain.iter().any(|(_, _, c)| std::ptr::eq(*c, base.2)) {
                 return Err(Error::InvalidData(format!("INTERLIS model: the association {} extends itself", association.name)));
             }
             chain.push(base);
         }
         let mut parts = AssociationParts { roles: Vec::new(), attributes: Vec::new(), has_oid: false };
+        // The base of the last association is not given (or does not exist): what it defines is not known.
+        let unknown_base = chain.last().is_some_and(|(_, _, a)| a.extends.is_some() || a.extended);
         for &(m, t, a) in chain.iter().rev() {
             let scope = Scope { model: m, topic: Some(t) };
             parts.has_oid |= a.has_oid;
@@ -1667,10 +1688,10 @@ impl Catalog {
                     None => parts.roles.push((scope, role.clone())),
                 }
             }
-            let start = parts.attributes.len();
+            unique(&a.name, &a.attributes)?;
             for attribute in &a.attributes {
                 let resolved = Resolved { attribute, mandatory: attribute.mandatory, model: m, topic: Some(t) };
-                merge_attribute(&mut parts.attributes, resolved, start, &a.name, a.extends.is_some() && chain.len() == 1)?;
+                merge_attribute(&mut parts.attributes, resolved, &a.name, unknown_base)?;
             }
         }
         Ok(parts)
@@ -1709,12 +1730,16 @@ impl Catalog {
             };
             let same_topic = |c: &ClassRef<'_>| c.model.name == model.name && c.topic.is_some_and(|t| t.name == topic.name);
             for association in &topic.associations {
-                let parts = self.association_parts(model, topic, association)?;
-                let [(first_scope, first), (second_scope, second)] = parts.roles.as_slice() else { continue };
-                if parts.has_oid {
+                // Manual 3.3.9 decides on the (basic) roles and the (basic) association: an extension is coded as the one it extends.
+                if association.extends.is_some() || association.extended {
                     continue;
                 }
-                let (a, b) = (classes(*first_scope, first), classes(*second_scope, second));
+                let [first, second] = association.roles.as_slice() else { continue };
+                if association.has_oid {
+                    continue;
+                }
+                let scope = Scope { model, topic: Some(topic) };
+                let (a, b) = (classes(scope, first), classes(scope, second));
                 let (many_first, many_second) = (first.max.is_none_or(|m| m > 1), second.max.is_none_or(|m| m > 1));
                 // The role whose target holds the reference, and the role that names it.
                 let embedding = match (many_first, many_second) {
@@ -1909,32 +1934,37 @@ fn builtin(name: &str, model: &Model) -> Option<Kind> {
     })
 }
 
-/// Whether `name` can be a name of the predefined model `INTERLIS`, which the data may use without
-/// the model being among those given: qualified, or unqualified when the model imports it so.
-/// shortcut: a misspelled name of it is text, not an error; list the model's names when one matters.
+/// The types of the predefined model `INTERLIS` (manual appendix, `TYPE MODEL INTERLIS`) that an
+/// attribute can name. The data may use them without the model being among those given.
+const PREDEFINED: &str = "URI NAME INTERLIS_1_DATE BOOLEAN HALIGNMENT VALIGNMENT ANYOID I32OID STANDARDOID UUIDOID LineCoord \
+    GregorianYear XMLTime XMLDate XMLDateTime METAOBJECT METAOBJECT_TRANSLATION AXIS REFSYSTEM COORDSYSTEM SCALSYSTEM SIGN \
+    TimeOfDay UTC GregorianDate GregorianDateTime LineSegment StartSegment StraightSegment ArcSegment SurfaceEdge SurfaceBoundary \
+    LineGeometry TIMESYSTEMS.CALENDAR TIMESYSTEMS.TIMEOFDAYSYS";
+
+/// Whether `name` is a type of the predefined model `INTERLIS`: qualified, or unqualified when the
+/// model imports it so.
 fn predefined(name: &str, model: &Model) -> bool {
-    name.starts_with("INTERLIS.") || (!name.contains('.') && model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS"))
+    let known = |short: &str| PREDEFINED.split_whitespace().any(|n| n == short);
+    match name.strip_prefix("INTERLIS.") {
+        Some(short) => known(short),
+        None => model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS") && known(name),
+    }
+}
+
+/// An attribute written twice in a class or association is an error (manual 2.5.4).
+fn unique(owner: &str, attributes: &[Attribute]) -> Result<()> {
+    match attributes.iter().enumerate().find(|(i, a)| attributes[..*i].iter().any(|b| b.name == a.name)) {
+        Some((_, a)) => Err(Error::InvalidData(format!("INTERLIS model: {owner} defines the attribute {} twice (manual 2.5.4)", a.name))),
+        None => Ok(()),
+    }
 }
 
 /// Puts an attribute of a class (or association) in the list of those it has, in the place of the
-/// one it extends. `start` is where the attributes of this class begin in `out`. An attribute
-/// written twice, an extension that does not say `(EXTENDED)` and `MANDATORY` alone with nothing to
-/// extend are errors (manual 2.5.4, 2.6.1), unless the base is in a model that was not given.
-fn merge_attribute<'a>(
-    out: &mut Vec<Resolved<'a>>,
-    mut resolved: Resolved<'a>,
-    start: usize,
-    owner: &str,
-    unknown_base: bool,
-) -> Result<()> {
+/// one it extends. An extension that does not say `(EXTENDED)` and `MANDATORY` alone with nothing
+/// to extend are errors (manual 2.6.1), unless the base is in a model that was not given.
+fn merge_attribute<'a>(out: &mut Vec<Resolved<'a>>, mut resolved: Resolved<'a>, owner: &str, unknown_base: bool) -> Result<()> {
     let attribute = resolved.attribute;
     match out.iter().position(|r| r.attribute.name == attribute.name) {
-        Some(at) if at >= start => {
-            return Err(Error::InvalidData(format!(
-                "INTERLIS model: {owner} defines the attribute {} twice (manual 2.5.4)",
-                attribute.name
-            )));
-        }
         Some(_) if !attribute.extended => {
             return Err(Error::InvalidData(format!(
                 "INTERLIS model: {owner}.{} redefines an attribute of a base class and must say (EXTENDED) (manual 2.6.1)",
@@ -2618,6 +2648,49 @@ mod tests {
         assert!(topics("CLASS C (EXTENDED) = END C;").is_none());
         let c = catalog("TOPIC T = CLASS A = END A; END T; TOPIC U EXTENDS T = CLASS C (EXTENDED) = END C; END U;");
         assert!(c.chain(c.class("M.U.C").unwrap()).err().unwrap().to_string().contains("no topic"));
+    }
+
+    #[test]
+    fn ili_what_a_model_that_was_not_given_may_define_is_not_refused_and_the_basic_association_decides_the_embedding() {
+        // A class (EXTENDED) whose base topic is in a model that was not given: what it extends is unknown (manual 2.5.3, 2.6.1).
+        let c = catalog("TOPIC U EXTENDS Other.T = CLASS C (EXTENDED) = x : MANDATORY; END C; END U;");
+        let class = c.class("M.U.C").unwrap();
+        assert!(c.chain(class).is_ok() && c.attributes(class).is_ok());
+        let c = catalog("TOPIC T2 EXTENDS Other.T = END T2; TOPIC T3 EXTENDS T2 = CLASS C (EXTENDED) = x : MANDATORY; END C; END T3;");
+        assert!(c.attributes(c.class("M.T3.C").unwrap()).is_ok());
+        // An association (EXTENDED) in a topic that extends the topic of the basic one: `MANDATORY` alone extends the basic attribute.
+        let c = catalog(
+            "TOPIC T = CLASS P = END P; CLASS A = END A; ASSOCIATION L = x -- {0..1} P; y -- {*} A; n : 0 .. 9; END L; END T; \
+             TOPIC U EXTENDS T = ASSOCIATION L (EXTENDED) = n (EXTENDED) : MANDATORY; END L; END U;",
+        );
+        let (model, topic, association) = c.association("M.U.L").unwrap();
+        let parts = c.association_parts(model, topic, association).unwrap();
+        assert_eq!(parts.roles.len(), 2);
+        assert!(parts.attributes[0].mandatory);
+        // 3.3.9: the (basic) roles decide; an extension that narrows `y` to one does not make a reference of `x`'s class.
+        let c = catalog(
+            "TOPIC T = CLASS P = END P; CLASS A = END A; CLASS A1 EXTENDS A = END A1; \
+             ASSOCIATION L = x -- {*} P; y -- {*} A; END L; ASSOCIATION L2 EXTENDS L = y (EXTENDED) -- {0..1} A1; END L2; END T;",
+        );
+        assert!(c.embedded_roles(c.class("M.T.P").unwrap()).unwrap().is_empty());
+        // The predefined model has the names it has: one it does not is an error, and a model not given is still reported.
+        let c = catalog("IMPORTS UNQUALIFIED INTERLIS; TOPIC T = CLASS C = a : GregorianYear; b : Txet; END C; END T;");
+        let class = c.class("M.T.C").unwrap();
+        let attributes = c.attributes(class).unwrap();
+        let kind = |n: &str| {
+            let r = attributes.iter().find(|r| r.attribute.name == n).unwrap();
+            c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty)
+        };
+        assert_eq!(kind("a").unwrap(), Kind::Integer);
+        assert!(kind("b").is_err());
+        let c = catalog("IMPORTS UNQUALIFIED INTERLIS, UNQUALIFIED Other; TOPIC T = CLASS C = a : OtherDomain; END C; END T;");
+        let r = &c.attributes(c.class("M.T.C").unwrap()).unwrap()[0];
+        assert_eq!(c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty).unwrap_err().missing, ["Other"]);
+        // An attribute written twice is found even after an `(EXTENDED)` one.
+        let c = catalog(
+            "TOPIC T = CLASS A = x : TEXT*5; END A; CLASS B EXTENDS A = x (EXTENDED) : TEXT*9; x (EXTENDED) : TEXT*9; END B; END T;",
+        );
+        assert!(c.attributes(c.class("M.T.B").unwrap()).err().unwrap().to_string().contains("twice"));
     }
 
     #[test]
