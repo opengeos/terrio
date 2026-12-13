@@ -1346,6 +1346,8 @@ pub(crate) fn map_range_init_coarse<S, R: Send>(
                 done.push(f(scratch, start));
                 continue;
             };
+            // The serial stretch's scratch is dropped before the pool's threads make theirs.
+            scratch = None;
             let part = p.run(|parallel| match (parallel, cap) {
                 (true, None) => (start..n).into_par_iter().map_init(&init, &f).collect(),
                 (true, Some(limit)) if rest > 1 => map_range_init_bounded(rest, limit, &init, &|s, i| f(s, start + i)),
