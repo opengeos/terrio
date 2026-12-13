@@ -5174,14 +5174,15 @@ impl CogWriter {
         // With a mask, a block row of each level being computed, and a second of the level waiting for
         // one; without, the block row the calling thread computes, and the rows a build copies after it.
         terms.extend(if masked { [sum(&work), largest_work] } else { [largest_work, appended] });
-        // The rows of tiles being compressed (`queued_most` + 1 at most at once; on WebAssembly or
-        // in a thread limit, which compresses them before it returns, one), each with its rows and
+        // The rows of tiles being compressed (`queued_most` + 1 at most at once, or in a thread limit,
+        // which compresses the call's before it returns, those queued before it and one; on
+        // WebAssembly, one), each with its rows and
         // its tiles: those still compressed at the call, those of the rows given that `push`
         // compresses (whole rows of tiles, or all of them with the last rows; the rows are counted
         // above), and the overviews' (a row of tiles, or a block row and a row of tiles when block
         // rows do not make whole rows of tiles).
         #[cfg(not(target_family = "wasm"))]
-        let at_once = if Self::thread_limited() { 1 } else { self.queued_most + 1 };
+        let at_once = if Self::thread_limited() { self.in_flight.len() + 1 } else { self.queued_most.max(self.in_flight.len()) + 1 };
         #[cfg(target_family = "wasm")]
         let at_once = 1;
         let tiles = |i: usize, r: usize, bytes: usize| {
@@ -5358,14 +5359,16 @@ impl CogWriter {
         let big = self.bigtiff || data_len > (u32::MAX as u64) - (1 << 24);
         self.file.write_all(&directories(dirs, big, true))?;
         use std::io::{Seek, SeekFrom};
+        // The bytes copied since the file's pages were last written to the device, over every spool.
+        let mut since = 0;
         for i in data_order(self.levels.len(), true) {
             if let Some(mask) = &mut self.levels[i].mask {
                 mask.spool.seek(SeekFrom::Start(0))?;
-                copy_written_back(&mut mask.spool, &mut self.file, self.write_back)?;
+                copy_written_back(&mut mask.spool, &mut self.file, self.write_back, &mut since)?;
             }
             for spool in &mut self.levels[i].spools {
                 spool.seek(SeekFrom::Start(0))?;
-                copy_written_back(spool, &mut self.file, self.write_back)?;
+                copy_written_back(spool, &mut self.file, self.write_back, &mut since)?;
             }
             // The level's temporary files are closed as soon as they are copied.
             self.levels[i].spools.clear();
@@ -5378,24 +5381,29 @@ impl CogWriter {
 
 /// Copies `spool` to `file`, writing the file's pages to the device every `every` bytes when given
 /// ([`CogWriter::write_back`]): the dirty pages of a file written whole, with the spool's, would
-/// count against a memory limit.
-fn copy_written_back(spool: &mut ChunkSpool, file: &mut std::io::BufWriter<Rewrite>, every: Option<u64>) -> std::io::Result<()> {
+/// count against a memory limit. `since` counts the bytes written since the last write-back, across
+/// the spools copied one after another: each may be smaller than `every`.
+fn copy_written_back(
+    spool: &mut ChunkSpool,
+    file: &mut std::io::BufWriter<Rewrite>,
+    every: Option<u64>,
+    since: &mut u64,
+) -> std::io::Result<()> {
     let Some(every) = every else {
         return std::io::copy(spool, file).map(|_| ());
     };
     let mut buf = vec![0u8; 1 << 20];
-    let mut since = 0u64;
     loop {
         let n = std::io::Read::read(spool, &mut buf)?;
         if n == 0 {
             return Ok(());
         }
         file.write_all(&buf[..n])?;
-        since += n as u64;
-        if since > every {
+        *since += n as u64;
+        if *since > every {
             file.flush()?;
             let _ = file.get_ref().sync_data();
-            since = 0;
+            *since = 0;
         }
     }
 }
@@ -6488,6 +6496,54 @@ mod tests {
         let masks: u64 = cog.levels.iter().flat_map(|l| l.mask.iter()).map(|m| m.spool.metadata().unwrap().len()).sum();
         assert!(masks > 0, "the mask's tiles are spooled");
         assert_eq!(cog.unsynced, held);
+    }
+
+    /// A call made inside a thread limit counts the rows of tiles still compressing from earlier
+    /// calls made outside it, besides the one it compresses itself: they hold their rows and chunks.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_call_in_a_thread_limit_counts_the_rows_of_tiles_queued_before_it() {
+        crate::par::alone(120, || {
+            let (cols, rows, slab) = (8192, 2048, 512);
+            let values: Vec<u8> = (0..cols * rows).map(|i| (i % 251) as u8).collect();
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let raster = Raster::from_data_native(config, RasterData::U8(values.clone())).unwrap();
+            let opts = TiffOptions { cog: true, tile_size: Some(512), overview_count: Some(0), ..Default::default() };
+            let dir = tempfile::tempdir().unwrap();
+            let mut cog = CogWriter::create(dir.path().join("queued.tif").to_str().unwrap(), &raster, &opts).unwrap();
+            let n = slab * cols;
+            for k in 0..3 {
+                cog.take_admitted(RasterData::U8(values[k * n..(k + 1) * n].to_vec()), slab, None).unwrap();
+            }
+            assert_eq!(cog.in_flight.len(), 3);
+            let counted = crate::with_thread_limit(1, || cog.call_bytes(n, 0, slab, false)).unwrap();
+            let queued = std::mem::take(&mut cog.in_flight);
+            let alone = crate::with_thread_limit(1, || cog.call_bytes(n, 0, slab, false)).unwrap();
+            cog.in_flight = queued;
+            assert!(counted >= alone + 3 * n, "{counted} bytes counted with three rows of tiles queued, {alone} without");
+            true
+        });
+    }
+
+    /// The spools copied into the file are written back as one: several each under the limit's
+    /// share still write the file's pages to the device once together they pass it.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn spools_copied_one_after_another_share_one_write_back_count() {
+        use std::io::{Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = std::io::BufWriter::new(create_replacing(dir.path().join("out.tif")).unwrap());
+        let spool = || {
+            let mut f = tempfile::tempfile().unwrap();
+            f.write_all(&[7u8; 600]).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f
+        };
+        let mut since = 0;
+        copy_written_back(&mut spool(), &mut file, Some(1000), &mut since).unwrap();
+        assert_eq!(since, 600, "under the limit's share: not written back yet");
+        copy_written_back(&mut spool(), &mut file, Some(1000), &mut since).unwrap();
+        assert_eq!(since, 0, "the second spool brings the file past it: written back");
     }
 
     /// A wide COG written under a memory limit compresses its rows of tiles one at a time, none
