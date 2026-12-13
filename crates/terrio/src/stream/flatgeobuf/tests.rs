@@ -406,3 +406,55 @@ fn declared_layer_chunks_must_keep_their_field_names_order_and_types() {
     assert!(w.finish().is_err());
     assert!(!path.exists());
 }
+
+#[test]
+fn inferred_stream_writer_preserves_m_across_schema_upgrade_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream_m_upgrade.fgb");
+
+    let mut template = crate::Layer::new("pts");
+    template.geom_type = Some(GeometryType::Point);
+
+    let mut chunk1 = template.clone();
+    chunk1.push(row(Some(Geometry::Point(Coord::xy(1.0, 2.0))), vec![]));
+
+    let mut chunk2 = template.clone();
+    chunk2.push(row(Some(Geometry::Point(Coord { x: 3.0, y: 4.0, z: Some(5.0), m: Some(42.5) })), vec![]));
+
+    // Confirm `same_encoding` detects the XY -> XYZM dimension upgrade between chunks.
+    let mut prof1 = crate::stream::LayerProfile::new(&template);
+    prof1.add(&chunk1.features);
+    let enc1 = fgb::FgbEncoder::new(&template, &prof1);
+    let mut prof2 = prof1.clone();
+    prof2.add(&chunk2.features);
+    let enc2 = fgb::FgbEncoder::new(&template, &prof2);
+    assert!(!enc1.same_encoding(&enc2));
+
+    let mut w = FeatureWriter::create(path.to_str().unwrap(), &template, None, &Default::default()).unwrap();
+    w.write(&chunk1).unwrap();
+    w.write(&chunk2).unwrap();
+    w.finish().unwrap();
+
+    let data = contents(&path);
+    let h = header(&data);
+    assert!(h.has_z());
+    assert!(h.has_m());
+    let parsed = fgb::parse(&data).unwrap();
+    assert_eq!(parsed.features.len(), 2);
+    let (mut saw_upgraded_xy, mut saw_xyzm) = (false, false);
+    for feat in &parsed.features {
+        if let Some(Geometry::Point(c)) = &feat.geometry {
+            if (c.x - 1.0).abs() < 1e-9 && (c.y - 2.0).abs() < 1e-9 {
+                // Known limitation (#1739): inferred FlatGeobuf writes a single header-level
+                // `has_z`/`has_m`, zero-filling earlier XY coordinates when a later chunk upgrades
+                // the layer to XYZM (matching existing `has_z` and OGR FlatGeobuf behavior).
+                assert_eq!((c.z, c.m), (Some(0.0), Some(0.0)));
+                saw_upgraded_xy = true;
+            } else if (c.x - 3.0).abs() < 1e-9 && (c.y - 4.0).abs() < 1e-9 {
+                assert_eq!((c.z, c.m), (Some(5.0), Some(42.5)));
+                saw_xyzm = true;
+            }
+        }
+    }
+    assert!(saw_upgraded_xy && saw_xyzm, "expected both streamed features in {:?}", parsed.features);
+}

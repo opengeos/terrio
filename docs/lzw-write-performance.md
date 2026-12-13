@@ -1,16 +1,15 @@
 # TIFF LZW writer performance
 
 The TIFF and COG writer uses an independent TIFF LZW encoder that preserves the
-compressed bytes of weezl 0.2.1. It reuses dictionary and optional long-match
+compressed bytes of weezl 0.2.1. It reuses dictionary and long-match
 witness storage within each Rayon work piece. Each chunk starts an independent
 stream; no dictionary codes cross chunk boundaries. The pool helper preserves
 ordered output and the existing serial fallback for overlapping external callers.
 
 The implementation and byte-compatibility rules are described in
-[lzw-encoder.md](lzw-encoder.md). Adaptive long-match selection and its limitations
+[lzw-encoder.md](lzw-encoder.md). Long-match jumps and their limitations
 are described in [tiff-lzw-long-match.md](tiff-lzw-long-match.md). Retained encoder
-heap storage is 84 KiB on 64-bit targets and 68 KiB on 32-bit targets after a chunk uses
-witnesses. Before witnesses are needed, the encoder uses 36 KiB of heap storage.
+heap storage is 380 KiB on 64-bit targets and 364 KiB on 32-bit targets.
 The writer's memory estimate includes that storage plus a conservative 512 KiB
 allowance for the byte-compatible weezl fallback on collision-heavy chunks.
 

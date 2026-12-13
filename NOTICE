@@ -130,6 +130,7 @@ Terrio files derived from GDAL source files (each file's header names them):
   crates/terrio/src/ops/vrt.rs
   crates/terrio/src/ops/vrt/virtual_raster.rs
   crates/terrio/src/ops/warp.rs
+  crates/terrio/src/ops/warp/lookup.rs
   crates/terrio/src/ops/xyz.rs
   crates/terrio/src/pointcloud/filters/overlay.rs
   crates/terrio/src/pointcloud/grid.rs
@@ -1186,6 +1187,7 @@ c-blosc (https://github.com/Blosc/c-blosc)
 
 Terrio files derived from c-blosc source files (each file's header names them):
   crates/terrio/src/drivers/zarr.rs
+  crates/terrio/src/drivers/zarr/encode.rs
 
 The copyright notices of those source files:
   Copyright (c) 2021  The Blosc Developers <blosc@blosc.org>

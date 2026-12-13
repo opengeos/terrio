@@ -820,8 +820,9 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
     match failed.first() {
         None => Ok(true),
         Some((key, error)) => Err(Error::Http(format!(
-            "DeleteObjects: at least {} key(s) not deleted, the first s3://{bucket}/{key}: {}",
+            "DeleteObjects: at least {} key(s) not deleted, the first {}: {}",
             failed.len(),
+            crate::vsi::redact_diagnostic_location(&format!("s3://{bucket}/{key}")),
             error.trim_end_matches(": ")
         ))),
     }
@@ -869,7 +870,8 @@ pub(crate) fn s3_copy(from: &S3Object, to: &S3Object, size: u64) -> Result<()> {
     // S3 may answer 200 with an error in the body.
     let text = String::from_utf8_lossy(&reply.body);
     if reply.status == 200 && text.contains("<Error>") {
-        return Err(Error::Http(format!("copy to s3://{}/{}: {}", to.bucket, to.key, text.trim())));
+        let to = crate::vsi::redact_diagnostic_location(&format!("s3://{}/{}", to.bucket, to.key)).into_owned();
+        return Err(Error::Http(format!("copy to {to}: {}", text.trim())));
     }
     Ok(())
 }
@@ -944,6 +946,9 @@ mod tests {
 
     #[test]
     fn signed_file_uploads_read_the_file_once_when_they_can() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         use sha2::{Digest, Sha256};
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
@@ -996,6 +1001,9 @@ mod tests {
 
     #[test]
     fn unsigned_uploads_fail_when_the_file_changes_while_it_is_sent() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
         let path = tmp.path().join("growing");
@@ -1032,6 +1040,9 @@ mod tests {
 
     #[test]
     fn unsigned_uploads_fail_when_the_file_is_removed_while_it_is_sent() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
         let path = tmp.path().join("removed");
@@ -1068,6 +1079,9 @@ mod tests {
 
     #[test]
     fn unsigned_uploads_send_the_whole_file_again_when_retried_or_redirected() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
         let path = tmp.path().join("resent");
@@ -1089,6 +1103,9 @@ mod tests {
 
     #[test]
     fn unsigned_retries_send_the_file_as_it_is_then() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
         let path = tmp.path().join("edited");
@@ -1131,6 +1148,9 @@ mod tests {
 
     #[test]
     fn only_https_uploads_of_large_unhashed_files_leave_the_payload_unsigned() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let file = file_payload(Path::new("large"));
         assert!(!signs_payload("https://bucket.s3.amazonaws.com/key", &file));
         assert!(!signs_payload("HTTPS://bucket.s3.amazonaws.com/key", &file));
@@ -1143,6 +1163,9 @@ mod tests {
 
     #[test]
     fn delete_requests_escape_keys_and_encode_their_digest() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
@@ -1158,14 +1181,52 @@ mod tests {
 
     #[test]
     fn server_side_copies_refuse_objects_over_the_single_request_limit() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         // Refused before any request is sent: no server is needed.
         let object = S3Object { bucket: "b".into(), key: "k".into() };
         let err = s3_copy(&object, &object, MAX_SINGLE_UPLOAD + 1).unwrap_err();
         assert!(err.to_string().contains("5 GiB"), "{err}");
     }
 
+    /// Catches the copy and the batched deletion of an object whose key holds a `?` naming it
+    /// (`s3://bucket/key`) with what follows the `?`, when the service refuses them.
+    #[test]
+    fn copy_and_delete_errors_name_a_key_without_what_follows_its_query() {
+        let key = "dem.tif?X-Amz-Signature=FAKE";
+        let error = |body: &str| body.as_bytes().to_vec();
+        let (base, _) = crate::http::test_routes(vec![
+            ("/bucket/dem.tif%3FX-Amz-Signature%3DFAKE".into(), 200, Vec::new(), error("<Error><Code>InternalError</Code></Error>")),
+            (
+                "/bucket/".into(),
+                200,
+                Vec::new(),
+                error(&format!(
+                    "<DeleteResult><Error><Key>{key}</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
+                )),
+            ),
+        ]);
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", base.trim_start_matches("http://")),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_NO_SIGN_REQUEST", "YES"),
+        ]));
+        let object = |key: &str| S3Object { bucket: "bucket".into(), key: key.into() };
+        let copied = s3_copy(&object("src.tif"), &object(key), 4).unwrap_err().to_string();
+        let deleted = delete_objects("bucket", &[&[key.to_string()]]).unwrap_err().to_string();
+        crate::config::pop_scope();
+        assert!(copied.contains("copy to s3://bucket/dem.tif?<redacted>: ") && !copied.contains("FAKE"), "{copied}");
+        assert!(deleted.contains("the first s3://bucket/dem.tif?<redacted>: ") && !deleted.contains("FAKE"), "{deleted}");
+    }
+
     #[test]
     fn stat_uses_200_headers_without_waiting_for_the_body() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         use std::sync::mpsc;
         for size in [Some(8 * 1024 * 1024), None] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1203,6 +1264,9 @@ mod tests {
 
     #[test]
     fn uploads_refuse_cross_origin_redirects_without_sending_the_payload() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         for status in [307, 308] {
             let target = TcpListener::bind("127.0.0.1:0").unwrap();
             target.set_nonblocking(true).unwrap();
@@ -1234,6 +1298,9 @@ mod tests {
 
     #[test]
     fn a_page_that_is_not_a_listing_fails_only_complete_listings() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/bucket", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -1263,6 +1330,9 @@ mod tests {
     /// a 503 counts its body twice, and the same-origin redirect after it is not counted.
     #[test]
     fn a_write_is_counted_with_the_body_it_sends() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let _serial = crate::http::stats_test_guard();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
@@ -1333,6 +1403,9 @@ mod tests {
     /// endpoint: the host counted is the regional one, with the body once, as the 301 is not counted.
     #[test]
     fn an_s3_write_is_counted_for_its_regional_endpoint() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         const CHILD: &str = "TERRIO_TEST_S3_WRITE_REGION";
         let (bucket, key) = ("sent-bytes-region", "stats/upload.bin");
         let (global, regional) = (format!("{bucket}.s3.amazonaws.com"), format!("{bucket}.s3.eu-west-1.amazonaws.com"));
@@ -1383,6 +1456,9 @@ mod tests {
 
     #[test]
     fn an_upload_whose_connection_closes_unanswered_is_counted() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         // The server reads the PUT and its body, then closes: the request counts, with nothing
         // sent or received, as how much of a failed request's body left is not known.
         let _serial = crate::http::stats_test_guard();
@@ -1472,6 +1548,9 @@ mod tests {
 
     #[test]
     fn uploads_follow_same_origin_redirects() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let remote = Remote::Url(format!("http://{}/upload", listener.local_addr().unwrap()));
         let server = std::thread::spawn(move || {
@@ -1486,6 +1565,9 @@ mod tests {
 
     #[test]
     fn azure_bearer_writes_honor_endpoint_origin_and_path_specific_token() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let capture_headers = |listener: TcpListener| {
             std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();

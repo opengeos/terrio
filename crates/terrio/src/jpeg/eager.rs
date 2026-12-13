@@ -136,30 +136,7 @@ pub(super) fn decode_scan(
      -> Result<()> {
         block.fill(0);
         if !skip {
-            let s = bits.decode(dct)?;
-            if s > 11 {
-                return Err("invalid JPEG DC coefficient".into());
-            }
-            *pred = pred.wrapping_add(bits.receive_extend(s));
-            block[0] = *pred;
-            let mut k = 1;
-            while k < 64 {
-                let rs = bits.decode(act)?;
-                let (r, s) = ((rs >> 4) as usize, rs & 15);
-                if s == 0 {
-                    if r != 15 {
-                        break;
-                    }
-                    k += 16;
-                    continue;
-                }
-                k += r;
-                if k > 63 {
-                    return Err("invalid JPEG coefficient".into());
-                }
-                block[ZIGZAG[k]] = bits.receive_extend(s);
-                k += 1;
-            }
+            bits.decode_block(dct, act, pred, &mut block)?;
         }
         if bx < c.bw && by < c.bh {
             let stride = c.bw * 8;

@@ -459,3 +459,64 @@ def test_a_layer_named_in_another_case_is_read_once(tmp_path):
     assert len(terrio.open_stream(src, layer="SQUARES").read_all()) == 3000
     size = Path(src).stat().st_size
     assert _bytes_read() - before < 1.5 * size
+
+
+def test_remote_flatgeobuf_arrow_stream_with_date_field_downloads_once(tmp_path):
+    """Exporting a dated remote FlatGeobuf via Arrow downloads the features once, not twice."""
+    import re
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    pa = pytest.importorskip("pyarrow")
+    src = tmp_path / "squares.fgb"
+    squares(1000).write(str(src))
+    payload = src.read_bytes()
+    size = len(payload)
+    ranges = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            header = self.headers.get("Range", "")
+            ranges.append(header)
+            match = re.fullmatch(r"bytes=(\d+)-(\d+)", header)
+            start, end = 0, size - 1
+            if match:
+                start, end = int(match[1]), min(int(match[2]), end)
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                self.send_response(200)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            self.wfile.write(payload[start : end + 1])
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}"
+            for i, columns in enumerate((None, ["i", "day"])):
+                ranges.clear()
+                expected = pa.Table.from_batches(
+                    pa.RecordBatchReader.from_stream(
+                        terrio.open_stream(str(src), columns=columns, batch_size=250)
+                    )
+                )
+                got = pa.Table.from_batches(
+                    pa.RecordBatchReader.from_stream(
+                        terrio.open_stream(
+                            f"{base}/{i}/squares.fgb", columns=columns, batch_size=250
+                        )
+                    )
+                )
+                assert got.equals(expected)
+                assert len(ranges) == 2, f"expected header + features once, got {ranges}"
+                assert ranges[0] == "bytes=0-16383"
+                assert ranges[1].endswith(f"-{size - 1}")
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)

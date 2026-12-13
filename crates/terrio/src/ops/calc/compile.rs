@@ -1709,8 +1709,11 @@ fn write_out<T: Native, O: OutNative>(v: &[T], dt: DType, out: &mut [O], conv: &
                 *o = O::from_f64(x.f64());
             }
         } else {
+            // Clamped in `i64`, which holds every value of a type of at most 32 bits and, unlike
+            // `conv.int` (through `i128` and `f64`), vectorizes.
+            let (lo, hi) = (conv.lo as i64, conv.hi as i64);
             for (o, x) in out.iter_mut().zip(v) {
-                *o = O::from_f64(conv.int(x.i128()));
+                *o = O::from_i64((x.i128() as i64).clamp(lo, hi));
             }
         }
     } else if conv.int_out && dt == DType::I64 && conv.out != DataType::U64 {
