@@ -503,6 +503,17 @@ def run_suite(terrio_bin: str, work: Path) -> list[dict]:
         else:
             cases.append(compare_layers(f"gml-write-{layer_name}", gml_out, gdal_curves, layer=None, gdal_layer=layer_name, coord_tol=1e-7))
 
+    # 3b. GML write with --lco COMPOUND_CURVE=CURVE (single gml:Curve with gml:segments, no CompositeCurve)
+    for layer_name in ("compound_curves", "curve_polygons", "multi_curves", "multi_surfaces"):
+        gml_out = work / f"written_curve_{layer_name}.gml"
+        rc, out, err = run_cmd([terrio_bin, "convert", str(gdal_curves), str(gml_out), "--layer", layer_name, "--lco", "COMPOUND_CURVE=CURVE"])
+        if rc != 0:
+            cases.append({"name": f"gml-write-curve-{layer_name}", "status": DIFFERS, "reason": err.strip() or out.strip()})
+        elif "CompositeCurve" in gml_out.read_text(encoding="utf-8"):
+            cases.append({"name": f"gml-write-curve-{layer_name}", "status": DIFFERS, "reason": "output still contains CompositeCurve"})
+        else:
+            cases.append(compare_layers(f"gml-write-curve-{layer_name}", gml_out, gdal_curves, layer=None, gdal_layer=layer_name, coord_tol=1e-7))
+
     # 4. set-geom-type --linear, --curve, --multi, --single, --geometry-type vs gdal vector set-geom-type
     for layer_name in ("circular_strings", "compound_curves", "curve_polygons", "multi_curves", "multi_surfaces"):
         t_lin = work / f"lin_terrio_{layer_name}.gpkg"
