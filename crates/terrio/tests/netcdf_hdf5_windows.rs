@@ -210,7 +210,7 @@ fn a_variable_opened_by_window_reads_as_it_reads_whole() {
         paths.extend(files(dir.path(), t, b));
     }
     // South-up rows (increasing y), with one, two and three leading dimensions (the bands are
-    // their product, the last varying fastest), chunked and not.
+    // their product, the last varying fastest), deflated and uncompressed (chunked by NetcdfWriter).
     for (i, (leading, deflate)) in
         [(vec![3], Some(1)), (vec![3], None), (vec![2, 3], Some(1)), (vec![2, 2, 2], None)].into_iter().enumerate()
     {
@@ -479,20 +479,46 @@ fn big_endian_windows_equal_the_whole_read() {
     }
 }
 
+/// Running local HTTP range server that stops accepting connections and joins its threads on drop.
+#[cfg(all(feature = "remote", not(target_family = "wasm")))]
+struct TestServer {
+    addr: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(feature = "remote", not(target_family = "wasm")))]
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Serves `file` at `/<name>` and counts the body bytes it sends.
 #[cfg(all(feature = "remote", not(target_family = "wasm")))]
-fn serve(file: PathBuf) -> (String, std::sync::Arc<AtomicUsize>) {
+fn serve(file: PathBuf) -> (String, std::sync::Arc<AtomicUsize>, TestServer) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
     let sent = std::sync::Arc::new(AtomicUsize::new(0));
     let counter = sent.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop.clone();
     let name = file.file_name().unwrap().to_str().unwrap().to_string();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
         for stream in listener.incoming() {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
             let Ok(mut stream) = stream else { continue };
             let (file, counter, name) = (file.clone(), counter.clone(), name.clone());
-            std::thread::spawn(move || {
+            workers.push(std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
                 reader.read_line(&mut first).unwrap_or(0);
@@ -525,10 +551,13 @@ fn serve(file: PathBuf) -> (String, std::sync::Arc<AtomicUsize>) {
                     if head_only { len } else { body.len() }
                 );
                 let _ = stream.write_all(&[head.into_bytes(), body].concat());
-            });
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
         }
     });
-    (url, sent)
+    (url, sent, TestServer { addr, stop, handle: Some(handle) })
 }
 
 /// A remote file named by `NETCDF:"url":variable` is downloaded once, whether it is opened by
@@ -555,7 +584,7 @@ fn a_remote_file_is_downloaded_once_when_it_fails_to_open() {
         ("remote.nc", "NETCDF", "nosuchvariable", false),
         ("remote.h5", "HDF5", "//nosuchdataset", false),
     ] {
-        let (url, sent) = serve(dir.path().join(file));
+        let (url, sent, _server) = serve(dir.path().join(file));
         let name = format!("{prefix}:\"{url}/{file}\":{variable}");
         let result = LazyRaster::open(&name);
         assert_eq!(result.is_ok(), ok, "{name}: {:?}", result.as_ref().err());
@@ -781,42 +810,23 @@ fn repeated_bands_in_netcdf_and_hdf5_windows_match_whole_read() {
     }
 }
 
-/// A truncated contiguous south-up netCDF-4 file that retains the first sample in its last file
-/// row but loses the final sample is refused at open, matching `open_raster`.
+/// A truncated contiguous south-up netCDF-4 file that retains headers and the first sample in its
+/// last file row but loses the final sample is refused at open, matching `open_raster`.
 #[test]
 fn truncated_south_up_contiguous_netcdf4_is_refused_at_open() {
-    use terrio::multidim::{Array, ArrayInfo, Buffer, Dataset, Dimension, Group, NetcdfOptions, NetcdfWriter};
     let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let full = dir.path().join("full.nc");
-    let dims = vec![
-        Dimension { name: "y".into(), path: "/y".into(), size: 2, unlimited: false, indexing_variable: None },
-        Dimension { name: "x".into(), path: "/x".into(), size: 2, unlimited: false, indexing_variable: None },
-    ];
-    let mut root = Group::new("/");
-    root.dimensions = dims.clone();
-    root.arrays.push(
-        Array::declare(ArrayInfo {
-            name: "b".into(),
-            path: "/b".into(),
-            data_type: DataType::U16,
-            dimensions: dims,
-            chunks: None,
-            attributes: serde_json::json!({}),
-            coordinates: vec![],
-        })
-        .unwrap(),
-    );
-    let mut writer =
-        NetcdfWriter::create_with_options(&full, &Dataset { driver: "Memory".into(), root }, NetcdfOptions { deflate: None }).unwrap();
-    let buf =
-        Buffer { data_type: DataType::U16, shape: vec![2, 2], bytes: [10u16, 20, 30, 40].into_iter().flat_map(u16::to_le_bytes).collect() };
-    writer.write_window("b", &[0, 0], &buf).unwrap();
-    writer.close().unwrap();
+    // Uncompressed NC4 writes a contiguous dataset whose 2x2 UInt16 payload sits at the end of
+    // the file; without CRS/coordinates its rows are stored south-up.
+    let cfg = RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U16, ..Default::default() };
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U16(vec![10, 20, 30, 40])).unwrap(), false);
+    let full = write(dir.path(), "full.nc", &ds, &[("FORMAT", "NC4")], None);
+    let intact = LazyRaster::open(&full).unwrap();
+    assert!(intact.is_lazy(), "intact contiguous NC4 file opens by window");
     let bytes = std::fs::read(&full).unwrap();
     let trunc = dir.path().join("trunc.nc");
-    // Drop the final 2 bytes so the first sample of the last row remains readable while the final
-    // sample is truncated away.
+    // Drop only the final 2 bytes (the last sample of the contiguous payload) while keeping all
+    // headers and the first 3 samples intact.
     std::fs::write(&trunc, &bytes[..bytes.len() - 2]).unwrap();
     let p = trunc.to_str().unwrap();
     assert!(terrio::open_raster(p).is_err());
@@ -824,18 +834,26 @@ fn truncated_south_up_contiguous_netcdf4_is_refused_at_open() {
 }
 
 /// Calling `shared()` on an unmasked netCDF or HDF5 window source keeps the whole-read GeoTIFF
-/// write route (honoring `keeps_whole_write`) and writes identical pixels.
+/// write route, opts out of tile-archive streaming, and writes identical pixels.
 #[test]
 fn shared_netcdf_or_hdf5_writes_geotiff_identically() {
     let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let ds = dataset(DataType::F32, 1);
-    let src = write(dir.path(), "src.nc", &ds, &[("FORMAT", "NC4")], None);
-    let mut lazy = LazyRaster::open(&src).unwrap();
-    let mut alias = lazy.shared();
-    let out_tif = dir.path().join("out.tif");
-    alias.write(out_tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
-    let written = terrio::open_raster(out_tif.to_str().unwrap()).unwrap();
-    let orig = terrio::open_raster(&src).unwrap();
-    assert!(same(&written.raster.data.to_f64_vec(), &orig.raster.data.to_f64_vec()));
+    let nc = write(dir.path(), "src.nc", &ds, &[("FORMAT", "NC4")], None);
+    let h5 = dir.path().join("src.h5");
+    std::fs::copy(&nc, &h5).unwrap();
+    let out_pmtiles = dir.path().join("out.pmtiles");
+    for (idx, src) in [nc.as_str(), h5.to_str().unwrap()].into_iter().enumerate() {
+        let mut lazy = LazyRaster::open(src).unwrap();
+        assert!(lazy.is_lazy(), "{src}");
+        assert!(!lazy.can_stream_tile_archive(out_pmtiles.to_str().unwrap(), &RasterWriteOptions::default()), "{src}");
+        let mut alias = lazy.shared();
+        assert!(!alias.can_stream_tile_archive(out_pmtiles.to_str().unwrap(), &RasterWriteOptions::default()), "{src} shared");
+        let out_tif = dir.path().join(format!("out-{idx}.tif"));
+        alias.write(out_tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        let written = terrio::open_raster(out_tif.to_str().unwrap()).unwrap();
+        let orig = terrio::open_raster(src).unwrap();
+        assert!(same(&written.raster.data.to_f64_vec(), &orig.raster.data.to_f64_vec()), "{src}");
+    }
 }

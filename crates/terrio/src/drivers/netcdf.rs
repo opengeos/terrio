@@ -518,64 +518,88 @@ pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: B
         Whole(Box<RasterDataset>),
         WholeFailed(Error),
     }
-    let f = NcFile::open(path).map_err(|e| err(path, e))?;
-    let pending = with_parsed(&f, path, &|| super::hdf5::open_file(path).ok(), variable, |mut ds, plan, add_metadata| {
-        // Geolocation arrays are kept by a raster read whole, which the windows of a source do not
-        // carry.
-        if !plan.by_window() || ds.geolocation.is_some() {
-            return Ok(
-                match plan.read(&f, path, None, None).and_then(|data| {
-                    set_pixels(&mut ds, data)?;
-                    add_metadata(&mut ds.raster.metadata);
-                    Ok(ds)
-                }) {
-                    Ok(ds) => Pending::Whole(Box::new(ds)),
-                    Err(e) => Pending::WholeFailed(e),
-                },
-            );
-        }
-        // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
-        // written chunk in chunk-index order, are decoded through `f` before building per-band
-        // metadata so unsupported filters fail fast where whole-read fallbacks apply, without
-        // decoding a written first chunk twice or allocating metadata for failed opens.
-        let before = f.chunk_cache_stats();
-        let selection = if plan.cols == 1 && plan.rows == 1 && plan.bands == 1 {
-            None
+    // Classic/Offset64/CDF-5 files open via `NcFile::open` so `netcdf-reader` memory-maps them
+    // without an extra slice buffer (they never need an HDF5 handle). NetCDF-4 files keep one
+    // `FileStorage` handle shared across `NcFile`, auxiliary HDF5 metadata reads, and open-time
+    // layout classification so atomic path replacements cannot cause a mismatched reopen.
+    let (storage, f) = {
+        use std::io::Read as _;
+        let mut raw = std::fs::File::open(path).map_err(|e| err(path, e))?;
+        let mut magic = [0u8; 4];
+        let n = raw.read(&mut magic).map_err(|e| err(path, e))?;
+        if n == 4 && matches!(&magic, b"CDF\x01" | b"CDF\x02" | b"CDF\x05") {
+            drop(raw);
+            (None, NcFile::open(path).map_err(|e| err(path, e))?)
         } else {
-            Some((crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1][..]))
-        };
-        plan.read(&f, path, selection, None)?;
-        let after = f.chunk_cache_stats();
-        let decoded_written_chunk = before.zip(after).is_some_and(|(b, a)| a.misses > b.misses || a.hits > b.hits);
-        let probe_last_contiguous = |plan: &Plan| -> Result<()> {
-            // In C-order `[leading..., rows, cols]`, the final stored sample sits at the last
-            // leading index, last file row (raster row 0 when south-up, `rows - 1` otherwise) and
-            // last column. Probing that sample refuses truncated contiguous spans at open without
-            // reading the whole variable or refusing an unallocated fill-only one.
-            let last_x = plan.cols - 1;
-            let last_y = if plan.south_up { 0 } else { plan.rows - 1 };
-            let last_band = plan.bands;
-            if (last_x, last_y, last_band) != (0, 0, 1) {
-                plan.read(&f, path, Some((crate::Window { x: last_x, y: last_y, width: 1, height: 1 }, &[last_band][..])), None)?;
-            }
-            Ok(())
-        };
-        if matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5) {
-            probe_last_contiguous(&plan)?;
-        } else if !decoded_written_chunk {
-            match super::hdf5::chunk_probe_at(path, &plan.name)? {
-                super::hdf5::ChunkProbe::NotChunked => probe_last_contiguous(&plan)?,
-                super::hdf5::ChunkProbe::FirstChunk => {
-                    if let Some(first) = f.iter_variable_chunks(&plan.name).map_err(|e| err(path, e))?.next() {
-                        first.map_err(|e| err(path, e))?;
-                    }
-                }
-                super::hdf5::ChunkProbe::Skip => {}
-            }
+            let storage: hdf5_reader::storage::DynStorage =
+                std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?);
+            let f = NcFile::from_storage(storage.clone()).map_err(|e| err(path, e))?;
+            (Some(storage), f)
         }
-        add_metadata(&mut ds.raster.metadata);
-        Ok(Pending::Window(Box::new(ds), plan))
-    })?;
+    };
+    let pending = with_parsed(
+        &f,
+        path,
+        &|| storage.as_ref().and_then(|s| super::hdf5::open_storage(s.clone(), path).ok()),
+        variable,
+        |mut ds, plan, add_metadata| {
+            // Geolocation arrays are kept by a raster read whole, which the windows of a source do not
+            // carry.
+            if !plan.by_window() || ds.geolocation.is_some() {
+                return Ok(
+                    match plan.read(&f, path, None, None).and_then(|data| {
+                        set_pixels(&mut ds, data)?;
+                        add_metadata(&mut ds.raster.metadata);
+                        Ok(ds)
+                    }) {
+                        Ok(ds) => Pending::Whole(Box::new(ds)),
+                        Err(e) => Pending::WholeFailed(e),
+                    },
+                );
+            }
+            // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
+            // written chunk in chunk-index order, are decoded through `f` before building per-band
+            // metadata so unsupported filters fail fast where whole-read fallbacks apply, without
+            // decoding a written first chunk twice or allocating metadata for failed opens.
+            let before = f.chunk_cache_stats();
+            let selection = if plan.cols == 1 && plan.rows == 1 && plan.bands == 1 {
+                None
+            } else {
+                Some((crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1][..]))
+            };
+            plan.read(&f, path, selection, None)?;
+            let after = f.chunk_cache_stats();
+            let decoded_written_chunk = before.zip(after).is_some_and(|(b, a)| a.misses > b.misses || a.hits > b.hits);
+            let probe_last_contiguous = |plan: &Plan| -> Result<()> {
+                // In C-order `[leading..., rows, cols]`, the final stored sample sits at the last
+                // leading index, last file row (raster row 0 when south-up, `rows - 1` otherwise) and
+                // last column. Probing that sample refuses truncated contiguous spans at open without
+                // reading the whole variable or refusing an unallocated fill-only one.
+                let last_x = plan.cols - 1;
+                let last_y = if plan.south_up { 0 } else { plan.rows - 1 };
+                let last_band = plan.bands;
+                if (last_x, last_y, last_band) != (0, 0, 1) {
+                    plan.read(&f, path, Some((crate::Window { x: last_x, y: last_y, width: 1, height: 1 }, &[last_band][..])), None)?;
+                }
+                Ok(())
+            };
+            if matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5) {
+                probe_last_contiguous(&plan)?;
+            } else if !decoded_written_chunk && let Some(storage) = &storage {
+                match super::hdf5::chunk_probe_in_storage(storage.clone(), path, &plan.name)? {
+                    super::hdf5::ChunkProbe::NotChunked => probe_last_contiguous(&plan)?,
+                    super::hdf5::ChunkProbe::FirstChunk => {
+                        if let Some(first) = f.iter_variable_chunks(&plan.name).map_err(|e| err(path, e))?.next() {
+                            first.map_err(|e| err(path, e))?;
+                        }
+                    }
+                    super::hdf5::ChunkProbe::Skip => {}
+                }
+            }
+            add_metadata(&mut ds.raster.metadata);
+            Ok(Pending::Window(Box::new(ds), plan))
+        },
+    )?;
     Ok(match pending {
         Pending::Window(ds, plan) => {
             let window = NcWindow { file: f, path: path.to_path_buf(), plan, inputs: vec![name.to_string()], _keep: keep };
@@ -1084,13 +1108,15 @@ impl Plan {
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
         let mut out = Vec::new();
         let n = crate::dataset::fallible::len(&[w.width, w.height, bands.len()], "a netCDF window")?;
-        let mut positions: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
-        for (pos, &b) in bands.iter().enumerate() {
-            positions.entry(b).or_default().push(pos);
-        }
-        if positions.len() < bands.len() {
-            // Decode each distinct band once (still coalescing consecutive bands into one slice)
-            // and copy its decoded plane into every requested position.
+        let in_slice_order = bands.windows(2).all(|w| w[0] < w[1]);
+        if !in_slice_order {
+            // Sort and deduplicate reordered or repeated bands so consecutive bands still coalesce
+            // into single slice reads and each distinct band is decoded once before scattering
+            // planes back to caller order.
+            let mut positions: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+            for (pos, &b) in bands.iter().enumerate() {
+                positions.entry(b).or_default().push(pos);
+            }
             let unique: Vec<usize> = positions.keys().copied().collect();
             let plane_len = w.width * w.height;
             crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;

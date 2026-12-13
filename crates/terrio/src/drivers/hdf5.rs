@@ -93,6 +93,11 @@ pub(crate) fn open_file(path: &Path) -> Result<Hdf5File> {
     Hdf5File::open(path).map_err(|e| err(path, e))
 }
 
+/// Opens an HDF5 file from an already-open storage handle without reopening `path`.
+pub(crate) fn open_storage(storage: hdf5_reader::storage::DynStorage, path: &Path) -> Result<Hdf5File> {
+    Hdf5File::from_storage(storage).map_err(|e| err(path, e))
+}
+
 /// A numeric HDF5 type, as GDAL maps the native type of a dataset.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct NumType {
@@ -662,10 +667,10 @@ fn probe_first_chunk(dataset: &hdf5_reader::dataset::Dataset, path: &Path) -> Re
     Ok(())
 }
 
-/// Classifies dataset `/name` of the file at `path` (a netCDF-4 variable) for open-time probing
-/// without decoding any chunk bytes.
-pub(crate) fn chunk_probe_at(path: &Path, name: &str) -> Result<ChunkProbe> {
-    let file = open_file(path)?;
+/// Classifies dataset `/name` in an already-open HDF5/netCDF-4 storage handle for open-time
+/// probing without decoding any chunk bytes or reopening `path`.
+pub(crate) fn chunk_probe_in_storage(storage: hdf5_reader::storage::DynStorage, path: &Path, name: &str) -> Result<ChunkProbe> {
+    let file = open_storage(storage, path)?;
     Ok(classify_chunk_probe(&file.dataset(&format!("/{name}")).map_err(|e| err(path, e))?))
 }
 
@@ -981,18 +986,26 @@ impl Hdf5Window {
         use hdf5_reader::dataset::{SliceInfo, SliceInfoElem::Slice};
         let p = &self.plan;
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
+        // When requested bands are strictly ascending, consecutive runs already match storage order
+        // and the direct-buffer fast path applies; otherwise (reordered or repeated bands), sort
+        // and deduplicate so adjacent bands still coalesce into single slice reads and each
+        // distinct band is decoded once before scattering planes back to caller order.
+        let in_slice_order = bands.windows(2).all(|w| w[0] < w[1]);
         let mut positions: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
-        for (pos, &b) in bands.iter().enumerate() {
-            positions.entry(b).or_default().push(pos);
-        }
-        let has_duplicates = positions.len() < bands.len();
-        let unique: Vec<usize> = if has_duplicates { positions.keys().copied().collect() } else { Vec::new() };
+        let unique: Vec<usize> = if in_slice_order {
+            Vec::new()
+        } else {
+            for (pos, &b) in bands.iter().enumerate() {
+                positions.entry(b).or_default().push(pos);
+            }
+            positions.keys().copied().collect()
+        };
         let plane_len = w.width * w.height;
         macro_rules! slices {
             ($t:ty) => {{
                 let mut out: Vec<$t> = Vec::new();
                 let n = fallible::len(&[w.width, w.height, bands.len()], "an HDF5 window")?;
-                if has_duplicates {
+                if !in_slice_order {
                     // Decode each distinct band once (still coalescing consecutive bands into one
                     // slice) and copy its decoded plane into every requested position.
                     fallible::reserve(&mut out, n, "an HDF5 window")?;
@@ -1699,7 +1712,8 @@ mod tests {
         };
         let data = crate::cog::WindowSource::read(&mut *source, 0, crate::Window { x: 1, y: 2, width: 2, height: 1 }, &[1]).unwrap();
         assert_eq!(data.to_f64_vec(), vec![9.0, 10.0]);
-        assert_eq!(chunk_probe_at(&path, "grid").unwrap(), ChunkProbe::NotChunked);
+        let storage: hdf5_reader::storage::DynStorage = std::sync::Arc::new(hdf5_reader::storage::FileStorage::open(&path).unwrap());
+        assert_eq!(chunk_probe_in_storage(storage, &path, "grid").unwrap(), ChunkProbe::NotChunked);
     }
 
     #[test]
@@ -1759,5 +1773,11 @@ mod tests {
         let expected: Vec<f64> =
             req.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
         assert_eq!(got, expected);
+        // Descending order without duplicates also coalesces adjacent bands and scatters in order.
+        let rev = [3, 2, 1];
+        let got_rev = crate::cog::WindowSource::read(&mut *source, 0, w, &rev).unwrap().to_f64_vec();
+        let expected_rev: Vec<f64> =
+            rev.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
+        assert_eq!(got_rev, expected_rev);
     }
 }

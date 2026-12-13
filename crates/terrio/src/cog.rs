@@ -545,8 +545,9 @@ pub(crate) trait WindowSource: Send + Sync {
     fn reads_by_window(&self) -> bool {
         false
     }
-    /// Whether [`LazyRaster::write`] should keep whole-read routing even when a sidecar mask is
-    /// present (for lazy readers that intentionally opt out of strip writes).
+    /// Whether [`LazyRaster::write`] and [`LazyRaster::can_stream_tile_archive`] should keep
+    /// whole-read routing instead of taking strip-read or streamed tile-archive branches (for lazy
+    /// readers such as netCDF and HDF5 that intentionally opt out of strip writes).
     fn keeps_whole_write(&self) -> bool {
         false
     }
@@ -2292,11 +2293,16 @@ impl LazyRaster {
         Ok(ds)
     }
 
+    fn keeps_whole_write(&self) -> bool {
+        matches!(&self.inner, Inner::Source(_, s) if s.keeps_whole_write())
+    }
+
     /// Whether [`LazyRaster::write`] can stream `self` to a tile archive (`PMTiles` or `MBTiles`)
     /// at `path` without reading the whole raster into memory first.
     pub fn can_stream_tile_archive(&self, path: &str, options: &crate::RasterWriteOptions) -> bool {
         let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
         self.dataset().is_none()
+            && !self.keeps_whole_write()
             && matches!(driver, Some(RasterDriver::PMTiles | RasterDriver::MBTiles))
             && self.input_paths().is_ok_and(|inputs| !crate::ops::strips::overwrites(path, &inputs))
     }
@@ -2330,6 +2336,7 @@ impl LazyRaster {
         // list the files it reads, or an output replacing one of them, is read whole, as before.
         #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
         if let Some(driver @ (RasterDriver::PMTiles | RasterDriver::MBTiles)) = options.driver.or_else(|| RasterDriver::for_extension(path))
+            && !self.keeps_whole_write()
             && self.input_paths().is_ok_and(|inputs| !crate::ops::strips::overwrites(path, &inputs))
         {
             return crate::tiles::write_raster_lazy(self, path, driver, options);
@@ -8804,5 +8811,40 @@ mod tests {
         assert_eq!(nodata_for_data_type(f64::NAN, DataType::I32), None);
         assert_eq!(nodata_for_data_type(18_446_744_073_709_551_616.0, DataType::U64), None);
         assert_eq!(nodata_for_data_type(-9_223_372_036_854_775_808.0, DataType::I64), Some(-9_223_372_036_854_775_808.0));
+    }
+
+    #[test]
+    fn shared_keeps_whole_write_reads_whole_once_not_strips() {
+        struct RecordingWholeSource {
+            windows: Arc<Mutex<Vec<Window>>>,
+        }
+        impl WindowSource for RecordingWholeSource {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn keeps_whole_write(&self) -> bool {
+                true
+            }
+            fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+                assert_eq!(level, 0);
+                self.windows.lock().unwrap().push(window);
+                let n = window.width * window.height * bands.len();
+                Ok(RasterData::U8(vec![7u8; n]))
+            }
+        }
+        let cols = 1024;
+        let rows = 512;
+        let windows = Arc::new(Mutex::new(Vec::new()));
+        let cfg = crate::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let header = RasterDataset::new(crate::Raster::from_data_native(cfg, RasterData::U8(vec![0u8; cols * rows])).unwrap(), false);
+        let mut lazy = LazyRaster::from_source(header, Box::new(RecordingWholeSource { windows: windows.clone() }));
+        let mut alias = lazy.shared();
+        let dir = tempfile::tempdir().unwrap();
+        let out_tif = dir.path().join("shared_whole.tif");
+        let out_pmtiles = dir.path().join("shared_whole.pmtiles");
+        assert!(!alias.can_stream_tile_archive(out_pmtiles.to_str().unwrap(), &crate::RasterWriteOptions::default()));
+        alias.write(out_tif.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+        let recorded = windows.lock().unwrap().clone();
+        assert_eq!(recorded, vec![Window::full(cols, rows)], "shared keeps_whole_write source must read whole once, not strips");
     }
 }
