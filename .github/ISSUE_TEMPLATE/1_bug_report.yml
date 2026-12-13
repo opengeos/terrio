@@ -1,0 +1,103 @@
+name: Bug report
+description: terrio fails, crashes or gives a wrong result.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please search the [open and closed issues](https://github.com/opengeos/terrio/issues?q=is%3Aissue) first.
+        If terrio's result differs from GDAL's, the **Different result from GDAL** form asks for what that needs; if it is only slow, use **Slow or uses too much memory**.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you ran it on and what went wrong. Include the full error message.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How to reproduce it
+      description: |
+        The smallest command or code that shows it, in a code block, with the input:
+        attach a small file (zip it first), link one that is public, or give a command that creates one.
+        If you cannot share the file, paste the output of `terrio info FILE` (or `terrio info --json FILE`).
+        Remove credentials first: keys, SAS tokens, bearer tokens and signed query strings in URLs.
+      placeholder: |
+        ```sh
+        terrio convert input.tif output.tif --co COMPRESS=DEFLATE
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output
+      description: |
+        The complete output, if it is long. For a panic, run again with `RUST_BACKTRACE=1`; for a remote file, `TERRIO_HTTP_LOG=YES` prints each request.
+        Remove credentials, such as signed query strings and SAS tokens, from the output too.
+        This is formatted as code: no backticks needed.
+      render: shell
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where
+      multiple: true
+      options:
+        - Command line (terrio)
+        - MCP server (terrio mcp)
+        - Python package
+        - JavaScript / WebAssembly (terrio-js)
+        - Rust crate (terrio)
+        - Web app or playground
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: terrio version
+      description: |
+        `terrio --version`, `python -c "import terrio; print(terrio.__version__)"`, `version()` in JavaScript, or the version in `Cargo.lock`.
+        Say whether the build has the optional GDAL backend (`--features gdal`).
+      placeholder: e.g. 0.13.1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installed with
+      options:
+        - pip, uv or pipx
+        - conda or mamba (conda-forge)
+        - install script (terrio.dev/install.sh)
+        - Homebrew
+        - Linux package (AUR, Fedora)
+        - Docker image
+        - cargo install or cargo binstall
+        - Cargo dependency
+        - npm
+        - Pyodide
+        - Built from source
+        - Other
+
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Operating system and architecture, or the browser for WebAssembly.
+      placeholder: e.g. Ubuntu 24.04 x86_64, macOS 15 arm64, Windows 11 x86_64, Firefox 133
+    validations:
+      required: true
