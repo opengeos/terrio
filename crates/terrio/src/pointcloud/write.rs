@@ -135,7 +135,7 @@ pub struct PointWriteOptions {
 
 /// Writes a point cloud to a file.
 pub fn write_points(cloud: &PointCloud, path: &str, options: &PointWriteOptions) -> Result<()> {
-    check_local(path)?;
+    crate::dataset::ensure_writable_location(path)?;
     let format = resolve_format(path, options)?;
     if format == PointFormat::Ept {
         let mut w = PointWriter::create(path, cloud, options)?;
@@ -143,16 +143,11 @@ pub fn write_points(cloud: &PointCloud, path: &str, options: &PointWriteOptions)
         return w.finish();
     }
     if format == PointFormat::E57 {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{path}': {e}"))))?;
+        let file =
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path).map_err(|e| create_error(path, e))?;
         return super::e57::write_e57(cloud, file, options);
     }
-    let file = std::fs::File::create(path).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{path}': {e}"))))?;
+    let file = std::fs::File::create(path).map_err(|e| create_error(path, e))?;
     let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
     write_to(cloud, &mut w, format, options)?;
     w.flush()?;
@@ -174,21 +169,23 @@ pub fn write_points_bytes(cloud: &PointCloud, name: &str, options: &PointWriteOp
     Ok(c.into_inner())
 }
 
-fn check_local(path: &str) -> Result<()> {
-    if !crate::vfs::Location::parse(path).is_local() {
-        return Err(Error::Unsupported(format!("cannot write to '{path}': only local outputs are supported")));
-    }
-    Ok(())
-}
-
 fn resolve_format(path: &str, options: &PointWriteOptions) -> Result<PointFormat> {
+    let shown = crate::vfs::shown_local_path(path);
     let format = options.format.or_else(|| PointFormat::for_path(path)).ok_or_else(|| {
-        Error::InvalidArgument(format!("cannot tell the point cloud format of '{path}': use .las, .laz, .copc.laz, .ply, .e57 or ept.json"))
+        Error::InvalidArgument(format!(
+            "cannot tell the point cloud format of '{shown}': use .las, .laz, .copc.laz, .ply, .e57 or ept.json"
+        ))
     })?;
     if options.ept_bounds.is_some() && format != PointFormat::Ept {
-        crate::warnings::warn(format!("'{path}': the EPT bounds apply to EPT datasets only, and are ignored"));
+        crate::warnings::warn(format!("'{shown}': the EPT bounds apply to EPT datasets only, and are ignored"));
     }
     Ok(format)
+}
+
+/// An error creating the file `path`, naming it as [`crate::vfs::shown_local_path`] shows it.
+fn create_error(path: &str, e: std::io::Error) -> Error {
+    let shown = crate::vfs::shown_local_path(path);
+    Error::Io(std::io::Error::new(e.kind(), format!("'{shown}': {e}")))
 }
 
 /// The point format to write a cloud in: `base` when it holds the cloud's GPS times, colours,
@@ -579,10 +576,10 @@ impl PointWriter {
     /// EPT datasets are written in the directory of the path's `ept.json` (or of an `ept://`
     /// path), their octree built as COPC files' are, in bounded memory.
     pub fn create(path: &str, template: &PointCloud, options: &PointWriteOptions) -> Result<Self> {
-        check_local(path)?;
+        crate::dataset::ensure_writable_location(path)?;
         let format = resolve_format(path, options)?;
         let open = || -> Result<std::io::BufWriter<std::fs::File>> {
-            let file = std::fs::File::create(path).map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{path}': {e}"))))?;
+            let file = std::fs::File::create(path).map_err(|e| create_error(path, e))?;
             Ok(std::io::BufWriter::with_capacity(1 << 20, file))
         };
         let inner = match format {
@@ -616,7 +613,7 @@ impl PointWriter {
                     .create(true)
                     .truncate(true)
                     .open(path)
-                    .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("'{path}': {e}"))))?;
+                    .map_err(|e| create_error(path, e))?;
                 WriterKind::E57(Box::new(super::e57::E57StreamWriter::new(file, template, options)?))
             }
             #[cfg(not(target_family = "wasm"))]

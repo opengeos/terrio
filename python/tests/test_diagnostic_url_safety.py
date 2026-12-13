@@ -212,6 +212,36 @@ def test_decoder_errors_of_remote_files_redact_credentials(diagnostic_server, na
 
 
 @pytest.mark.parametrize(
+    "name",
+    [
+        f"https://example.com/out.tif?sig={SECRET}",
+        f"https://user:{SECRET}@example.com/out.tif",
+        f"s3://bucket/out.tif?X-Amz-Signature={SECRET}",
+    ],
+)
+@pytest.mark.parametrize("driver", [None, "GTiff"], ids=["extension", "driver"])
+def test_write_errors_redact_output_credentials(name, driver):
+    """Keep authentication out of the errors of `terrio.rio` writes to a remote output.
+
+    Without a driver, `terrio.rio` finds none for an extension that a query hides, and names
+    the extension; with one, the writer refuses the output, and `terrio.rio` passes its error
+    on. Nothing is sent: the output is refused before any request. The case of the secret is
+    ignored, as an extension is shown in lower case.
+
+    Args:
+        name: An output URL holding a fake credential.
+        driver: The driver given, or None to find it from the extension.
+    """
+    with pytest.raises(Exception) as caught:
+        with rio.open(
+            name, "w", driver=driver, width=1, height=1, count=1, dtype="uint8"
+        ) as dataset:
+            dataset.write(np.zeros((1, 1, 1), dtype="uint8"))
+    assert ".tif" in str(caught.value)
+    assert SECRET.lower() not in "".join(traceback.format_exception(caught.value)).lower()
+
+
+@pytest.mark.parametrize(
     "case",
     [
         "driver",

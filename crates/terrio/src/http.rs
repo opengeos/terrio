@@ -676,6 +676,9 @@ struct Client {
     url: String,
     /// The final response location, kept separately so redirect auth stays tied to `url`.
     response_url: String,
+    /// Every URL requests were sent to: the first, each S3 region's URL and each redirect target.
+    /// A document read in flight is not stored if one of them was written meanwhile.
+    visited: Vec<String>,
     asset_policy: Option<crate::stac::AssetReadPolicy>,
     /// Redirect history for a caller-selected document. This observes its transport only;
     /// nested asset consent remains governed by `asset_policy`.
@@ -863,6 +866,7 @@ impl Client {
             options,
             remote: remote.clone(),
             response_url: url.clone(),
+            visited: Vec::new(),
             asset_policy: crate::stac::AssetReadPolicy::current(),
             document_observer: crate::stac::AssetReadPolicy::document_observer(),
             crossed_origin: Default::default(),
@@ -1071,6 +1075,9 @@ impl Client {
         loop {
             self.check_cancelled()?;
             self.check_asset_request(&url)?;
+            if !self.visited.contains(&url) {
+                self.visited.push(url.clone());
+            }
             let mut req = agent_in(self.pid, &self.agent, || own_agent(&self.options)).get(&url);
             if let Some(r) = &range_header {
                 req = req.header("Range", r);
@@ -1898,16 +1905,28 @@ impl ObjectFetcher {
 
     /// Records that the file changed since its open ([`ObjectFetcher::changed`]), and drops its
     /// entry in the process-wide cache. Returns the error a read of the change fails with.
-    pub(crate) fn record_change(&self, url: &str) -> Error {
+    pub(crate) fn record_change<S: AsRef<str>>(&self, remote: &Remote, url: &str, response_urls: &[S]) -> Error {
         self.changed.store(true, Ordering::Relaxed);
         let mut cache = file_cache();
-        if let Some(key) = self.expected_key.get() {
+        let keys: Vec<String> = [self.expected_key.get(), self.evict_key.get()].into_iter().flatten().cloned().collect();
+        for key in &keys {
             cache.forget(key);
         }
-        if let Some(key) = self.evict_key.get() {
-            cache.forget(key);
+        // The reads in flight of this file under any key (another query string, credentials or S3
+        // region), at the URL it was requested from, and at every response URL where a change was
+        // observed or that answered after redirects.
+        let (object, fetched_from) = (written_matcher(remote), written_matcher(&Remote::Url(url.to_string())));
+        let mut answered_from = Vec::new();
+        for response_url in response_urls {
+            let response_url = response_url.as_ref();
+            if response_url != url && !response_url.is_empty() {
+                answered_from.push(written_matcher(&Remote::Url(response_url.to_string())));
+            }
         }
-        cache.document_epoch = cache.document_epoch.wrapping_add(1);
+        let hashes: Vec<u64> = keys.iter().map(|key| key_hash(key)).collect();
+        cache.record_forgotten(Box::new(move |k| {
+            hashes.contains(&key_hash(k)) || object(k) || fetched_from(k) || answered_from.iter().any(|m| m(k))
+        }));
         drop(cache);
         file_changed(url)
     }
@@ -1954,7 +1973,8 @@ impl ObjectFetcher {
             let key = self.client(remote).cache_key();
             let mut cache = file_cache();
             cache.forget(&key);
-            cache.document_epoch = cache.document_epoch.wrapping_add(1);
+            let (object, key) = (written_matcher(remote), key_hash(&key));
+            cache.record_forgotten(Box::new(move |k| key_hash(k) == key || object(k)));
         });
     }
 
@@ -2024,7 +2044,7 @@ impl ObjectFetcher {
             if let Some(hit) = cache.document(&key, &client.url) {
                 return Ok(hit.map(|bytes| bytes.to_vec()));
             }
-            Some((key, cache.document_epoch))
+            Some((key, cache.document_epoch, cache.writes))
         } else {
             None
         };
@@ -2034,16 +2054,16 @@ impl ObjectFetcher {
             self.crossed_origin.store(true, Ordering::Relaxed);
         }
         if client.changed {
-            return Err(self.record_change(&client.url));
+            return Err(self.record_change(remote, &client.url, &[client.response_url.as_str()]));
         }
         let fetched = fetched?;
-        if let Some((key, epoch)) = &shared
+        if let Some((key, epoch, writes)) = &shared
             && !client.crossed_origin.load(Ordering::Relaxed)
         {
             // Decided before the lock is taken, from the settings the key was made of.
             let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
             let mut cache = file_cache();
-            if cache.document_epoch == *epoch {
+            if cache.document_epoch == *epoch && !cache.read_written_since(*writes, key, &client.visited) {
                 match fetched.status {
                     200 => {
                         let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
@@ -2278,9 +2298,17 @@ fn resolve_redirect(from: &str, location: &str) -> String {
 }
 
 /// A URL for messages: without its query when the query holds a signature (such as an Azure SAS
-/// token or a presigned URL's).
+/// token or a presigned URL's), and without what follows a `?` or `#` held percent-encoded in its
+/// path (`%3F`, `%23`), as the request for an object key holding one sends it: the key is shown
+/// up to there, as its name is (`s3://bucket/key?<redacted>`).
 fn redact(url: &str) -> std::borrow::Cow<'_, str> {
-    crate::vsi::listing::redact_url(url)
+    let url = crate::vsi::listing::redact_url(url);
+    let encoded =
+        url.as_bytes().windows(3).position(|w| w[0] == b'%' && (w[1..].eq_ignore_ascii_case(b"3F") || w[1..].eq_ignore_ascii_case(b"23")));
+    match encoded {
+        Some(at) => format!("{}<redacted>", &url[..at + 3]).into(),
+        None => url,
+    }
 }
 
 /// The first byte and the length of a `bytes=first-last` range.
@@ -2955,6 +2983,7 @@ pub fn clear_cache() {
     cache.files.clear();
     cache.missing.clear();
     cache.order.clear();
+    cache.written.clear();
     cache.bytes = 0;
     cache.document_epoch = cache.document_epoch.wrapping_add(1);
     CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -2967,46 +2996,72 @@ pub fn clear_cache() {
 /// segment (`/{bucket}/{key}`) so custom endpoints and regions are covered without over-evicting
 /// unrelated hosts.
 pub(crate) fn forget_object(remote: &Remote) {
-    let (s3_tail, s3_path_tail) = match remote {
-        Remote::S3(o) => {
-            let encoded_key = crate::s3::uri_encode(&o.key, false);
-            let encoded_bucket = if crate::s3::valid_bucket(&o.bucket) {
-                std::borrow::Cow::Borrowed(o.bucket.as_str())
-            } else {
-                std::borrow::Cow::Owned(crate::s3::uri_encode(&o.bucket, true))
-            };
-            (format!("/{encoded_key}"), format!("/{encoded_bucket}/{encoded_key}"))
-        }
-        Remote::Url(_) => (String::new(), String::new()),
-    };
-    let written = |key: &str| {
-        let url = key.rsplit_once(' ').map_or(key, |(url, _)| url);
-        let url = url.split('?').next().unwrap_or(url);
-        match remote {
-            Remote::Url(u) => {
-                let u = u.strip_prefix(azure_bearer_prefix()).unwrap_or(u);
-                url == u.split('?').next().unwrap_or(u)
-            }
-            Remote::S3(o) => {
-                let Some((_, rest)) = url.split_once("://") else { return false };
-                let Some(slash) = rest.find('/') else { return false };
-                let (authority, path) = (&rest[..slash], &rest[slash..]);
-                let virtual_hosted = authority.len() > o.bucket.len()
-                    && authority.get(..o.bucket.len()).is_some_and(|b| b.eq_ignore_ascii_case(&o.bucket))
-                    && authority.as_bytes()[o.bucket.len()] == b'.'
-                    && path.ends_with(&s3_tail);
-                virtual_hosted || path.ends_with(&s3_path_tail)
-            }
-        }
-    };
+    let written = written_matcher(remote);
     let mut cache = file_cache();
     let keys: Vec<String> = cache.files.keys().filter(|key| written(key)).cloned().collect();
     for key in keys {
         cache.forget(&key);
     }
     cache.missing.retain(|key| !written(key));
-    cache.document_epoch = cache.document_epoch.wrapping_add(1);
+    cache.record_forgotten(written);
 }
+
+/// Whether a key of the process-wide cache is one of `remote`, the object written: see
+/// [`forget_object`].
+fn written_matcher(remote: &Remote) -> WrittenMatcher {
+    // Only what is compared is kept (the matchers outlive the write): never a URL's query string,
+    // which may hold a signature.
+    match remote {
+        Remote::Url(u) => {
+            let u = u.strip_prefix(azure_bearer_prefix()).unwrap_or(u);
+            let written = u.split('?').next().unwrap_or(u).to_string();
+            Box::new(move |key: &str| key_url(key) == written)
+        }
+        Remote::S3(o) => {
+            let bucket = o.bucket.clone();
+            let encoded_key = crate::s3::uri_encode(&o.key, false);
+            let encoded_bucket = if crate::s3::valid_bucket(&o.bucket) {
+                std::borrow::Cow::Borrowed(o.bucket.as_str())
+            } else {
+                std::borrow::Cow::Owned(crate::s3::uri_encode(&o.bucket, true))
+            };
+            let (s3_tail, s3_path_tail) = (format!("/{encoded_key}"), format!("/{encoded_bucket}/{encoded_key}"));
+            Box::new(move |key: &str| {
+                let url = key_url(key);
+                let Some((_, rest)) = url.split_once("://") else { return false };
+                let Some(slash) = rest.find('/') else { return false };
+                let (authority, path) = (&rest[..slash], &rest[slash..]);
+                let virtual_hosted = authority.len() > bucket.len()
+                    && authority.get(..bucket.len()).is_some_and(|b| b.eq_ignore_ascii_case(&bucket))
+                    && authority.as_bytes()[bucket.len()] == b'.'
+                    && path.ends_with(&s3_tail);
+                virtual_hosted || path.ends_with(&s3_path_tail)
+            })
+        }
+    }
+}
+
+/// A cache key as the matchers of forgotten objects keep it: hashed, since its URL's query string
+/// may hold a signature. Two keys with one hash only keep a read in flight out of the cache.
+fn key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
+/// A cache key's (or a URL's) URL without its settings digest and query string.
+fn key_url(key: &str) -> &str {
+    let url = key.rsplit_once(' ').map_or(key, |(url, _)| url);
+    url.split('?').next().unwrap_or(url)
+}
+
+/// See [`written_matcher`].
+type WrittenMatcher = Box<dyn Fn(&str) -> bool + Send>;
+
+/// The most objects forgotten that [`FileCache`] remembers for the document reads in flight: a
+/// read that started before the oldest remembered one is not stored.
+const WRITES_MAX: usize = 256;
 
 /// The regions of S3 buckets learned from their endpoints' redirects (`x-amz-bucket-region`) by
 /// the reads of this module, by the bucket's URL at the default endpoint ([`s3_bucket_key`]): a
@@ -3084,16 +3139,56 @@ struct FileCache {
     /// The parts stored, oldest first, for eviction.
     order: VecDeque<(String, Slot)>,
     bytes: u64,
-    /// Bumped on every explicit invalidation ([`clear_cache`], [`forget_object`],
-    /// [`ObjectFetcher::forget_document`], [`ObjectFetcher::record_change`]) under the cache lock
-    /// so an in-flight document read that started before an invalidation never populates the cache
-    /// with stale bytes or misses after it.
+    /// Bumped on every invalidation of the whole cache ([`clear_cache`]) under the cache lock, so
+    /// an in-flight document read that started before it never populates the cache with stale
+    /// bytes or misses after it.
     document_epoch: u64,
+    /// The number of objects forgotten ([`FileCache::record_forgotten`]: written, changed or found
+    /// unreadable), and the keys of the last [`WRITES_MAX`] of them by number: an in-flight
+    /// document read is not stored if one forgotten since it started is its own, so that what
+    /// happens to other objects does not keep it out of the cache.
+    writes: u64,
+    written: VecDeque<(u64, WrittenMatcher)>,
 }
 
 impl FileCache {
     const fn new() -> Self {
-        Self { files: BTreeMap::new(), missing: VecDeque::new(), order: VecDeque::new(), bytes: 0, document_epoch: 0 }
+        Self {
+            files: BTreeMap::new(),
+            missing: VecDeque::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            document_epoch: 0,
+            writes: 0,
+            written: VecDeque::new(),
+        }
+    }
+
+    /// Remembers the keys of an object forgotten ([`forget_object`],
+    /// [`ObjectFetcher::forget_document`], [`ObjectFetcher::record_change`]), for the document
+    /// reads in flight.
+    fn record_forgotten(&mut self, written: WrittenMatcher) {
+        self.writes += 1;
+        self.written.push_back((self.writes, written));
+        if self.written.len() > WRITES_MAX {
+            self.written.pop_front();
+        }
+    }
+
+    /// Whether a document read that started at `since` is of an object written since: its key's,
+    /// or that of a URL its requests went to (the S3 region's URL, each redirect's target).
+    fn read_written_since(&self, since: u64, key: &str, visited: &[String]) -> bool {
+        self.written_since(since, key) || visited.iter().any(|url| self.written_since(since, url))
+    }
+
+    /// Whether the object of `key` may have been written since [`FileCache::writes`] was
+    /// `since`: one remembered as written since then is its own, or some written since then are
+    /// no longer remembered.
+    fn written_since(&self, since: u64, key: &str) -> bool {
+        if self.writes == since {
+            return false;
+        }
+        self.written.front().is_none_or(|(n, _)| *n > since + 1) || self.written.iter().any(|(n, written)| *n > since && written(key))
     }
 
     /// What the cache holds of a metadata document at `url`, for [`ObjectFetcher::get_document`]:
@@ -3360,6 +3455,9 @@ struct Shared {
     response_validator: Option<String>,
     /// Set once a response showed another validator than the open's: the file changed.
     changed: bool,
+    /// Distinct response URLs where a validator change was detected (retained even if a later
+    /// range request in the same read redirects elsewhere).
+    changed_urls: Vec<String>,
 }
 
 impl RangeReader {
@@ -3458,6 +3556,7 @@ impl RangeReader {
             validator: None,
             response_validator: None,
             changed: false,
+            changed_urls: Vec::new(),
             generation,
         };
         if limit == Some(0) {
@@ -3639,6 +3738,21 @@ impl RangeReader {
         self.lock().map(|s| s.client.url.clone()).unwrap_or_default()
     }
 
+    /// The response URLs where a validator change was detected (plus the reader's last response
+    /// URL after redirects or S3 region discovery, when distinct).
+    #[cfg(any(feature = "grib", test))]
+    pub(crate) fn changed_urls(&self) -> Vec<String> {
+        self.lock()
+            .map(|s| {
+                let mut urls = s.changed_urls.clone();
+                if !s.client.response_url.is_empty() && !urls.contains(&s.client.response_url) {
+                    urls.push(s.client.response_url.clone());
+                }
+                urls
+            })
+            .unwrap_or_default()
+    }
+
     /// The most blocks a prefetch plans (64 GiB of the default 64 KiB blocks; the ordered set
     /// holding them takes a few times their 8 MiB of indices). Past it, the plan keeps the first
     /// distinct blocks in the order of the ranges given, and the others are fetched as reads
@@ -3816,11 +3930,17 @@ impl Shared {
         if origin(&self.client.response_url) != origin(&self.client.url) {
             return;
         }
-        // When the change is first seen, what the cache holds of the file is of the older version,
-        // or of both: dropped.
-        if !self.changed && validators_differ(self.validator.as_deref(), validator.as_deref()) {
-            self.changed = true;
-            file_cache().forget(&self.key);
+        // When a change is seen, what the cache holds of the file is of the older version,
+        // or of both: dropped, and the response URL is retained for invalidation even if a later
+        // request in the same read redirects elsewhere.
+        if validators_differ(self.validator.as_deref(), validator.as_deref()) {
+            if !self.changed {
+                self.changed = true;
+                file_cache().forget(&self.key);
+            }
+            if !self.client.response_url.is_empty() && !self.changed_urls.contains(&self.client.response_url) {
+                self.changed_urls.push(self.client.response_url.clone());
+            }
         }
         // A response without a validator stores its bytes with none, which drops parts cached
         // with one: they may be of another version.
@@ -4448,6 +4568,9 @@ impl Shared {
             self.observe_source();
             if self.client.changed {
                 self.changed = true;
+                if !self.client.response_url.is_empty() && !self.changed_urls.contains(&self.client.response_url) {
+                    self.changed_urls.push(self.client.response_url.clone());
+                }
                 file_cache().forget(&self.key);
             }
             res?;
@@ -4688,6 +4811,34 @@ pub(crate) mod tests {
         assert!(matches!(http_io_error("https://example.test/data", io::Error::other("connection reset")), Error::Http(_)));
     }
 
+    /// Catches the request URL of an object whose key holds a `?` or `#`, which the request sends
+    /// percent-encoded (`%3F`, `%23`), named with what follows it: terrio shows the key's name up
+    /// to there (`s3://bucket/key?<redacted>`), and the HTTP layer's messages show its URL so.
+    #[test]
+    fn messages_name_an_object_url_without_what_follows_an_encoded_query_or_fragment() {
+        for (url, shown) in [
+            ("http://127.0.0.1:9/bucket/dem.tif%3FX-Amz-Signature%3DFAKE", "http://127.0.0.1:9/bucket/dem.tif%3F<redacted>"),
+            ("http://127.0.0.1:9/bucket/dem.tif%3fsig%3dFAKE", "http://127.0.0.1:9/bucket/dem.tif%3f<redacted>"),
+            ("http://127.0.0.1:9/bucket/dem.tif%23sig%3DFAKE", "http://127.0.0.1:9/bucket/dem.tif%23<redacted>"),
+            ("http://127.0.0.1:9/bucket/dir%3Fsig%3DFAKE/a.tif?uploadId=FAKE", "http://127.0.0.1:9/bucket/dir%3F<redacted>"),
+            ("http://127.0.0.1:9/bucket/dem.tif?X-Amz-Signature=FAKE", "http://127.0.0.1:9/bucket/dem.tif?<redacted>"),
+            ("http://127.0.0.1:9/bucket/a%20b%253F.tif", "http://127.0.0.1:9/bucket/a%20b%253F.tif"),
+        ] {
+            assert_eq!(redact(url), shown, "{url}");
+        }
+        let (base, _) = test_routes(Vec::new());
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", base.trim_start_matches("http://")),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_NO_SIGN_REQUEST", "YES"),
+        ]));
+        let error = crate::open_raster("s3://bucket/dem.tif?X-Amz-Signature=FAKE").unwrap_err().to_string();
+        crate::config::pop_scope();
+        assert!(error.contains("/bucket/dem.tif%3F<redacted>") && !error.contains("FAKE"), "{error}");
+    }
+
     #[test]
     fn malformed_url_hosts_are_http_errors_even_from_the_default_tls_connector() {
         assert!(matches!(http_error("https://bad..example/data", ureq::Error::Tls("invalid dns name")), Error::Http(_)));
@@ -4911,6 +5062,254 @@ pub(crate) mod tests {
             assert_eq!(hits.load(Ordering::SeqCst), 2, "{name}: expected 2 server requests");
             server.join().unwrap();
         }
+        clear_cache();
+    }
+
+    /// A document read in flight is kept out of the cache by a write of its own object, under any
+    /// query string, and by writes it can no longer tell apart, not by a write of another object.
+    #[test]
+    fn only_writes_of_its_object_keep_a_read_in_flight_out_of_the_cache() {
+        let key = "http://h/a/zarr.json ";
+        let url = |u: &str| Remote::Url(u.into());
+        let mut cache = FileCache::new();
+        let since = cache.writes;
+        assert!(!cache.written_since(since, key));
+        cache.record_forgotten(written_matcher(&url("http://h/b/zarr.json")));
+        assert!(!cache.written_since(since, key));
+        cache.record_forgotten(written_matcher(&url("http://h/a/zarr.json?sig=1")));
+        assert!(cache.written_since(since, key));
+        // Started after that write: only later ones count.
+        let since = cache.writes;
+        assert!(!cache.written_since(since, key));
+        for i in 0..WRITES_MAX {
+            cache.record_forgotten(written_matcher(&url(&format!("http://h/other/{i}"))));
+        }
+        assert!(!cache.written_since(since, key));
+        // One more, and the first write since `since` is forgotten: it might have been this one.
+        cache.record_forgotten(written_matcher(&url("http://h/other/last")));
+        assert!(cache.written_since(since, key));
+    }
+
+    /// A read of an S3 object is kept out by a write of the object in any region or URL style,
+    /// and a read that followed a redirect by a write of where it was sent (checked by its URL).
+    #[test]
+    fn writes_of_s3_objects_and_redirect_targets_keep_reads_out() {
+        let mut cache = FileCache::new();
+        let since = cache.writes;
+        let object = Remote::S3(crate::s3::S3Object { bucket: "bucket".into(), key: "a/zarr.json".into() });
+        cache.record_forgotten(written_matcher(&object));
+        assert!(cache.written_since(since, "https://bucket.s3.us-west-2.amazonaws.com/a/zarr.json k"));
+        assert!(cache.written_since(since, "http://127.0.0.1:9000/bucket/a/zarr.json k"));
+        assert!(!cache.written_since(since, "https://other.s3.amazonaws.com/a/zarr.json k"));
+        cache.record_forgotten(written_matcher(&Remote::Url("http://h/v2/zarr.json".into())));
+        assert!(!cache.written_since(since, "http://h/a/zarr.json k"));
+        assert!(cache.written_since(since, "http://h/v2/zarr.json"));
+    }
+
+    /// A document read that followed redirects (`/old` to `/mid` to `/new`) is kept out of the
+    /// cache by a write, while it was in flight, of any object it was sent to, and not by a write
+    /// of another object.
+    #[test]
+    fn redirected_document_reads_in_flight_are_kept_out_by_writes_of_their_targets() {
+        let _serial = cache_test_guard();
+        for (name, written, requests, second_body) in [
+            ("target written", "new", 6, b"{\"v\":2}".as_slice()),
+            ("redirect written", "mid", 6, b"{\"v\":2}".as_slice()),
+            ("other written", "other", 3, b"{\"v\":1}".as_slice()),
+        ] {
+            clear_cache();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            let server = std::thread::spawn(move || {
+                let mut target_reads = 0;
+                for _ in 0..requests {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request = read_head(&mut BufReader::new(stream.try_clone().unwrap())).join("\n");
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let to = if request.starts_with("GET /old/") {
+                        Some("/mid/zarr.json")
+                    } else if request.starts_with("GET /mid/") {
+                        Some("/new/zarr.json")
+                    } else {
+                        None
+                    };
+                    if let Some(to) = to {
+                        let head = format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        stream.write_all(head.as_bytes()).unwrap();
+                        continue;
+                    }
+                    target_reads += 1;
+                    if target_reads == 1 {
+                        arrived_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    }
+                    let body: &[u8] = if target_reads == 1 { b"{\"v\":1}" } else { b"{\"v\":2}" };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(body).unwrap();
+                }
+            });
+            let remote = Remote::Url(format!("{base}/old/zarr.json"));
+            let remote_bg = remote.clone();
+            let reader = std::thread::spawn(move || ObjectFetcher::new().get_document(&remote_bg).unwrap());
+            arrived_rx.recv_timeout(Duration::from_secs(30)).expect("the read reaches its target");
+            forget_object(&Remote::Url(format!("{base}/{written}/zarr.json")));
+            release_tx.send(()).unwrap();
+            assert_eq!(reader.join().unwrap().as_deref(), Some(&b"{\"v\":1}"[..]), "{name}: first read");
+            let second = ObjectFetcher::new().get_document(&remote).unwrap();
+            assert_eq!(second.as_deref(), Some(second_body), "{name}: second read");
+            server.join().unwrap();
+            assert_eq!(hits.load(Ordering::SeqCst), requests, "{name}: requests served");
+        }
+        clear_cache();
+    }
+
+    /// A read of an S3 object sent to its bucket's regional URL (its key is at the default
+    /// endpoint, and it was not redirected) is kept out by a write that names the regional URL, as
+    /// a write redirected there from another key does.
+    #[test]
+    fn reads_sent_to_a_regional_url_are_kept_out_by_writes_of_it() {
+        let mut cache = FileCache::new();
+        let since = cache.writes;
+        let key = "https://bucket.s3.amazonaws.com/a/zarr.json k";
+        let regional = "https://bucket.s3.eu-west-1.amazonaws.com/a/zarr.json".to_string();
+        cache.record_forgotten(written_matcher(&Remote::Url(format!("{regional}?X-Amz-Signature=s"))));
+        assert!(!cache.written_since(since, key));
+        assert!(cache.read_written_since(since, key, std::slice::from_ref(&regional)));
+        let other = "https://bucket.s3.eu-west-1.amazonaws.com/b/zarr.json".to_string();
+        assert!(!cache.read_written_since(since, key, &[other]));
+    }
+
+    /// A validator change detected after a redirect records the final response URL too, so an
+    /// overlapping document read of the redirect target is not stored in the cache.
+    #[test]
+    fn record_change_after_redirect_keeps_target_document_read_out_of_cache() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let since = file_cache().writes;
+        let source = "https://example.test/source.grib2";
+        let target = "https://example.test/target.grib2";
+        let other = "https://example.test/other.grib2";
+        let fetcher = ObjectFetcher::new();
+        let _ = fetcher.record_change(&Remote::Url(source.into()), source, &[target]);
+        let cache = file_cache();
+        assert!(cache.read_written_since(since, &format!("{source} k"), &[source.into()]));
+        assert!(cache.read_written_since(since, &format!("{target} k"), &[target.into()]));
+        assert!(!cache.read_written_since(since, &format!("{other} k"), &[other.into()]));
+        drop(cache);
+        clear_cache();
+    }
+
+    /// When a multi-run read fetches two missing blocks that redirect to B and C, and only B
+    /// reports a validator change while C advances `response_url`, `RangeReader::changed_urls`
+    /// retains B so `record_change` still keeps overlapping document reads of B out of the cache.
+    #[cfg(feature = "grib")]
+    #[test]
+    fn two_run_redirect_validator_change_retains_changed_response_url() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let block = 16 * 1024usize;
+        let total = 4 * block;
+        let server = std::thread::spawn(move || {
+            // Expect: open block 0 (/a), pre-read block 2 (/a),
+            // run 1 block 1 (/a -> 302 /b -> 206 v2), run 2 block 3 (/a -> 302 /c -> 206 v1).
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                let req = read_head(&mut reader);
+                let line = req.first().map(String::as_str).unwrap_or_default();
+                let path = line.split_whitespace().nth(1).unwrap_or_default();
+                let range = req
+                    .iter()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim())
+                    })
+                    .unwrap_or("bytes=0-16383");
+                let (s, e) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                let (s, e): (usize, usize) = (s.parse().unwrap(), e.parse().unwrap());
+                let body = vec![0x5Au8; e - s + 1];
+                match path {
+                    "/a" => {
+                        if s == 0 || s == 2 * block {
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            stream.write_all(hdr.as_bytes()).unwrap();
+                            stream.write_all(&body).unwrap();
+                        } else if s == block {
+                            let hdr = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://{addr}/b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            stream.write_all(hdr.as_bytes()).unwrap();
+                        } else if s == 3 * block {
+                            let hdr = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://{addr}/c\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            stream.write_all(hdr.as_bytes()).unwrap();
+                        } else {
+                            panic!("unexpected range start on /a: {s}");
+                        }
+                    }
+                    "/b" => {
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).unwrap();
+                        stream.write_all(&body).unwrap();
+                    }
+                    "/c" => {
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{total}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).unwrap();
+                        stream.write_all(&body).unwrap();
+                    }
+                    other => panic!("unexpected path: {other}"),
+                }
+            }
+        });
+
+        let a_url = format!("http://{addr}/a");
+        let b_url = format!("http://{addr}/b");
+        let c_url = format!("http://{addr}/c");
+        let other_url = format!("http://{addr}/other");
+        let opts = HttpOptions { block_size: block as u64, ..HttpOptions::default() };
+        let mut reader = RangeReader::open_with(&Remote::Url(a_url.clone()), opts).unwrap();
+        // Populate block 2 so blocks 0 and 2 are cached, leaving two disjoint missing runs: 1 and 3.
+        reader.seek(SeekFrom::Start((2 * block) as u64)).unwrap();
+        let mut blk2 = vec![0u8; block];
+        reader.read_exact(&mut blk2).unwrap();
+        assert!(!reader.changed());
+
+        let since = file_cache().writes;
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut all = vec![0u8; total];
+        reader.read_exact(&mut all).unwrap();
+        assert!(reader.changed());
+
+        let urls = reader.changed_urls();
+        assert!(urls.contains(&b_url), "expected {b_url} in {urls:?}");
+        assert!(urls.contains(&c_url), "expected {c_url} in {urls:?}");
+
+        let fetcher = ObjectFetcher::new();
+        let _ = fetcher.record_change(&Remote::Url(a_url.clone()), &reader.url(), &urls);
+        let cache = file_cache();
+        assert!(cache.read_written_since(since, &format!("{a_url} k"), &[a_url]));
+        assert!(cache.read_written_since(since, &format!("{b_url} k"), &[b_url]));
+        assert!(cache.read_written_since(since, &format!("{c_url} k"), &[c_url]));
+        assert!(!cache.read_written_since(since, &format!("{other_url} k"), &[other_url]));
+        drop(cache);
+        server.join().unwrap();
         clear_cache();
     }
 

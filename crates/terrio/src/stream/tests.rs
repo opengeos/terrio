@@ -2037,3 +2037,26 @@ fn gml_layers_stream_as_the_whole_document_reads_them() {
     crate::write_vector(&[parcel], expected.to_str().unwrap(), &options.write).unwrap();
     assert_eq!(std::fs::read_to_string(streamed).unwrap(), std::fs::read_to_string(expected).unwrap());
 }
+
+/// A stream of an OpenStreetMap PBF layer hands out the chunks its thread sends in batches of the
+/// size asked for, and stops that thread when it is dropped.
+#[test]
+#[cfg(all(feature = "osm", not(target_family = "wasm")))]
+fn osm_relation_stream_honours_its_batch_and_cancels_the_thread_when_dropped() {
+    let features = (0..5).map(|id| Feature { fid: id, geometry: None, attributes: Vec::new() }).collect::<Vec<_>>();
+    let mut source = OsmSource {
+        path: String::new(),
+        layer: 3,
+        state: OsmState::Done,
+        batch: 2,
+        pending: features.into_iter(),
+        sent: false,
+        cancel: std::sync::Arc::default(),
+    };
+    let cancel = source.cancel.clone();
+    let sizes: Vec<usize> = std::iter::from_fn(|| source.next_batch().unwrap().map(|b| b.len())).collect();
+    assert_eq!(sizes, [2, 2, 1]);
+    assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+    drop(source);
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+}

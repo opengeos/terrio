@@ -242,5 +242,41 @@ class PrSuiteSelectorTests(unittest.TestCase):
         )
 
 
+class PamXmlParsingTests(unittest.TestCase):
+    def test_declared_handles_embedded_xml_declaration_in_jp2_aux_xml(self):
+        import compare_pam_metadata_with_gdal as pam
+
+        xml_body = (
+            "<PAMDataset>\n"
+            '  <Metadata domain="xml:gml.root-instance" format="xml">\n'
+            '    <?xml version="1.0" encoding="UTF-8"?>\n'
+            '    <gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml"/>\n'
+            "  </Metadata>\n"
+            '  <Metadata><MDI key="AREA_OR_POINT">Area</MDI></Metadata>\n'
+            '  <PAMRasterBand band="1">\n'
+            '    <Metadata><MDI key="STATISTICS_MINIMUM">0</MDI></Metadata>\n'
+            "  </PAMRasterBand>\n"
+            "</PAMDataset>\n"
+        )
+        summary = {
+            "metadata": {"AREA_OR_POINT": "Area", "OTHER": "ignored"},
+            "bands": [
+                {
+                    "description": None,
+                    "offset": None,
+                    "scale": None,
+                    "unit": None,
+                    "metadata": {"STATISTICS_MINIMUM": "0", "EXTRA": "ignored"},
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            aux = Path(tmp) / "s2_l1c_B01.jp2.aux.xml"
+            aux.write_text(xml_body, encoding="utf-8")
+            got = pam.declared(summary, aux)
+        self.assertEqual(got["metadata"], {"AREA_OR_POINT": "Area"})
+        self.assertEqual(got["bands"], [{"metadata": {"STATISTICS_MINIMUM": "0"}}])
+
+
 if __name__ == "__main__":
     unittest.main()

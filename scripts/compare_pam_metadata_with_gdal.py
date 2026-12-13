@@ -28,14 +28,18 @@ Usage: ``compare_pam_metadata_with_gdal.py DATA_DIR [--terrio PATH] [--json]``.
 import argparse
 import importlib.util
 import json
+import re
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from osgeo import gdal
+try:
+    from osgeo import gdal
 
-gdal.UseExceptions()
+    gdal.UseExceptions()
+except ImportError:  # pragma: no cover - optional reference binding for unit tests of XML parsing
+    gdal = None
 
 OVERRIDE_AUX = """<PAMDataset>
   <Metadata><MDI key="AUXONLY">a</MDI><MDI key="k">aux</MDI></Metadata>
@@ -97,7 +101,7 @@ def sidecar_raster(root, driver, ext):
     return path
 
 
-def in_file_raster(root, driver, ext, options=(), data_type=gdal.GDT_Float32):
+def in_file_raster(root, driver, ext, options=(), data_type=None):
     """The dataset of issue #1461, written without a sidecar: what it holds is in the file.
 
     Args:
@@ -105,11 +109,13 @@ def in_file_raster(root, driver, ext, options=(), data_type=gdal.GDT_Float32):
         driver: GDAL's driver name.
         ext: The file extension.
         options: Creation options.
-        data_type: The bands' GDAL data type.
+        data_type: The bands' GDAL data type (defaults to ``gdal.GDT_Float32``).
 
     Returns:
         The raster's path.
     """
+    if data_type is None:
+        data_type = gdal.GDT_Float32
     path = root / f"in_file_{driver}.{ext}"
     mem = gdal.GetDriverByName("MEM").Create("", 32, 32, 2, data_type)
     mem.SetGeoTransform([100, 1, 0, 200, 0, -1])
@@ -243,6 +249,28 @@ def differences(expected, actual):
     return out
 
 
+_EMBEDDED_XML_DECL = re.compile(r"<\?xml[^?]*\?>")
+
+
+def _parse_pam_xml(aux):
+    """Parses a GDAL PAM ``.aux.xml`` sidecar, tolerating embedded XML declarations.
+
+    GDAL writes embedded ``<Metadata domain="xml:..." format="xml">`` payloads (such as GMLJP2
+    boxes in ``.jp2.aux.xml`` sidecars) verbatim, including nested ``<?xml ...?>`` declarations
+    that Python's strict :mod:`xml.etree.ElementTree` parser rejects unless stripped.
+    """
+    text = Path(aux).read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+    stripped = text.lstrip()
+    if stripped.startswith("<?xml"):
+        end = stripped.find("?>")
+        if end != -1:
+            head, tail = stripped[: end + 2], stripped[end + 2 :]
+            text = head + _EMBEDDED_XML_DECL.sub("", tail)
+    else:
+        text = _EMBEDDED_XML_DECL.sub("", stripped)
+    return ET.fromstring(text)
+
+
 def declared(summary, aux):
     """The items of a summary that a sidecar declares, for real files whose other items may differ.
 
@@ -254,7 +282,7 @@ def declared(summary, aux):
         The summary restricted to the sidecar's default-domain items, and to the band elements and
         items it gives.
     """
-    root = ET.parse(aux).getroot()
+    root = _parse_pam_xml(aux)
 
     def keys(element):
         return {

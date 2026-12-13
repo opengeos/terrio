@@ -68,7 +68,7 @@ impl Fetch {
                 reader.read_exact(&mut out)?;
                 // Bytes the reader fetched after the file changed would join two versions.
                 if reader.changed() {
-                    return Err(self.fetcher.record_change(&reader.url()));
+                    return Err(self.fetcher.record_change(&self.remote, &reader.url(), &reader.changed_urls()));
                 }
                 Ok(out)
             }
@@ -187,7 +187,7 @@ fn open_once(remote: &Remote, offset: u64, length: Option<u64>, fetcher: std::sy
     // First bytes of two versions (cached blocks of the older one, then fetched blocks of the
     // newer): the open is made again, from the newer version.
     if reader.changed() {
-        return Err(fetcher.record_change(&reader.url()));
+        return Err(fetcher.record_change(remote, &reader.url(), &reader.changed_urls()));
     }
     let file_len = usize::try_from(reader.len()).map_err(|_| Error::ResourceLimit("remote GRIB file exceeds addressable size".into()))?;
     // The first block (or the whole bounded subfile when it fits in one request), which opening
@@ -197,7 +197,7 @@ fn open_once(remote: &Remote, offset: u64, length: Option<u64>, fetcher: std::sy
     reader.read_exact(&mut first)?;
     // Reading it may have fetched blocks the cache did not hold, of a newer version.
     if reader.changed() {
-        return Err(fetcher.record_change(&reader.url()));
+        return Err(fetcher.record_change(remote, &reader.url(), &reader.changed_urls()));
     }
     // Band requests go through the fetcher, which reads path-specific options anew for each: a
     // band fetched with other settings than the reader's is not shared. They carry the file's

@@ -97,7 +97,18 @@ at a time; each round of requests asks for at most a quarter of the cache, as a 
 for the table's pages. The overflow pages of rows longer than a page come with the pages holding
 them, a quarter of the cache at a time for longer rows; past a jump in a chain of them, a page,
 then runs twice as long each time it goes on in order. A `-wal` file beside a remote GeoPackage is
-not read. `terrio.open_vector`, `terrio.sql` and a GeoPackage's tiles download the file first.
+not read. `terrio.open_vector` and `terrio.sql` download the file first.
+
+A GeoPackage tile pyramid at a URL (a file name ending in `.gpkg`, a query string aside, or a
+`GPKG:<URL>:<table>` name) opened as a raster, and `terrio info` of one, are read by window and
+overview through the same page reader and block cache. Opening fetches the header and the tables
+the raster is described by (`gpkg_contents`, `gpkg_tile_matrix_set`, `gpkg_tile_matrix`,
+`gpkg_spatial_ref_sys` and the metadata) and the first page of the index on the tiles' keys; a
+window then fetches the index pages that name the tiles it covers and the pages of those tiles
+together (a level of the tiles' b-tree at a time, then their overflow pages), and an overview is
+a lower zoom level read the same way. The values equal the file's on disk. A gridded coverage
+and a tile table without an index of exactly its keys (zoom level, column, row) are still downloaded whole; a `.aux.xml`
+beside the file is not looked for.
 
 A shapefile at a URL or in S3 (a file name ending in `.shp`) read with a bbox (`terrio.open_vector`
 and `terrio.open_stream` with `bbox`, `terrio convert --spat`) is read in place when it has an
@@ -147,7 +158,8 @@ than WKB, or date fields) opens the URL twice, once to profile the layer, each t
 of its own. A read given a spatial filter
 (`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
 reads the index by range requests and fetches only the features found; without one,
-`terrio.open_vector` of a FlatGeobuf URL downloads the whole file first.
+`terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
+and reads every feature of the copy into memory, the bytes GDAL reads.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is
@@ -581,9 +593,20 @@ first: under the default 64 MiB, 16 MiB; under 512 MiB, 128 MiB. A cache size of
 read keeps none of the chunks it covers whole (a later window overlapping such chunks reads them
 again), and a read whose decoded values take more than a quarter of the array's share (or of the
 cache, when smaller) keeps none at all (a decimated read: the values of the window it
-samples): the largest reads, such as that of a whole array, add nothing to the cache. An open
-array's kept chunks are those it read: chunks rewritten in the store meanwhile are read anew by an
-array opened after the change.
+samples): the largest reads, such as that of a whole array, add nothing to the cache. The arrays
+open at once of one array in a local directory (a dataset per thread) share what they keep, and
+that share: a chunk one decoded is placed from memory by the others, and the chunks go with the last
+of them. A chunk is kept with the identity, size and change and modification times of its file
+(its length and modification time elsewhere than on Unix) and placed only while the file has them:
+a chunk rewritten since is read anew by the others, as is a shard's index. An array places the
+chunks it kept itself as it read them, as when it is the only one open. A chunk kept from a file
+whose newest time is less than 2 seconds before the read is not shared: the others read it from the
+file, so that a rewrite of the same size within a tick of the file system's
+clock (a few milliseconds on the common ones, up to 2 seconds on others) cannot leave them a chunk
+served from memory. A file system whose clock differs from the reader's by more than that (a
+network share) weakens the
+guarantee by the difference. Arrays of a store in memory or a remote store keep their own, as
+before.
 
 Lazy GRIB reads keep the bands they decode in the same cache, alongside the decoded chunks of other
 formats and files: they all make room for one another, the least recently used first. A read shares

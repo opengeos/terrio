@@ -1619,9 +1619,23 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
     let implied: Vec<&str> = (0..samples).map(|i| implied_color_interp(photometric, &extra, base_samples, i)).collect();
     // GDAL 3.13.3's `GTiffDataset::CreateCopy` ignores the first three bands' colour
     // interpretations under PHOTOMETRIC=RGB given, and their Undefined ones in YCbCr: those read
-    // as red, green and blue. Others, such as Gray or Blue first, are kept in YCbCr.
+    // as red, green and blue. Others, such as Gray or Blue first, are kept in YCbCr. A gray first
+    // band given as Undefined (a source without colour interpretations, as a Zarr array) reads as
+    // Gray: GDAL 3.13.3's `SetColorInterpretation` takes Undefined for the photometric's own, but
+    // only while no other band needs a GDAL_METADATA entry of its own (one besides Undefined,
+    // Alpha or Gray, such as Green or NIR): `Undefined, Green, Blue` keeps its Undefined. Not on
+    // four Byte bands without PHOTOMETRIC, which GDAL writes as RGB samples whatever their
+    // interpretations: its Undefined ones are kept. Three are written as RGB here (their first
+    // band is Red, not Gray), so the rule does not reach them either.
+    let gdal_rgb_default = opts.photometric.is_none() && samples == 4 && raster.data_type == DataType::U8;
+    let others_listed = opts
+        .band_metadata
+        .iter()
+        .skip(1)
+        .any(|b| b.color_interp.as_deref().is_some_and(|c| !["Undefined", "Alpha", "Gray"].iter().any(|n| n.eq_ignore_ascii_case(c))));
     let ignored = |i: usize, c: &str| {
         implied.get(i).is_some_and(|m| m.eq_ignore_ascii_case(c))
+            || (i == 0 && c.eq_ignore_ascii_case("Undefined") && implied.first() == Some(&"Gray") && !gdal_rgb_default && !others_listed)
             || (i < 3 && (opts.photometric == Some(2) || (photometric == 6 && c.eq_ignore_ascii_case("Undefined"))))
     };
     let layout = Layout {
@@ -2384,6 +2398,9 @@ fn structural_tags(
 /// each sample with the previous pixel's (as unsigned integers of the sample size, wrapping); 3
 /// splits each row's samples into byte planes, most significant first, then differences each
 /// byte with the one `stride` bytes before.
+///
+/// `size` is the sample size in bytes: 1, 2, 4 or 8, as [`DataType::size_bytes`] gives for the
+/// types that take a predictor. Other sizes panic.
 fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize) {
     let row_len = row_samples * size;
     if predictor < 2 || row_len == 0 {
@@ -2411,15 +2428,28 @@ fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: u
                 1 => diff!(u8),
                 2 => diff!(u16),
                 4 => diff!(u32),
-                _ => diff!(u64),
+                8 => diff!(u64),
+                _ => unreachable!("a sample of {size} bytes"),
             }
         } else {
             // Little-endian bytes: byte `b` goes to plane `size - 1 - b`, most significant first.
-            for b in 0..size {
-                let plane = &mut src[(size - b - 1) * row_samples..][..row_samples];
-                for (d, s) in plane.iter_mut().zip(row[b..].iter().step_by(size)) {
-                    *d = *s;
-                }
+            // Whole samples shifted and narrowed vectorize, which reading every `size`th byte does not.
+            macro_rules! planes {
+                ($t:ty) => {{
+                    const N: usize = std::mem::size_of::<$t>();
+                    for (b, plane) in src.chunks_exact_mut(row_samples).rev().enumerate() {
+                        for (d, s) in plane.iter_mut().zip(row.as_chunks::<N>().0) {
+                            *d = (<$t>::from_le_bytes(*s) >> (8 * b)) as u8;
+                        }
+                    }
+                }};
+            }
+            match size {
+                1 => src.copy_from_slice(row),
+                2 => planes!(u16),
+                4 => planes!(u32),
+                8 => planes!(u64),
+                _ => unreachable!("a sample of {size} bytes"),
             }
             // `src[at + k]` is paired with `src[k]`: `at` is `stride` whenever the loop runs.
             let at = stride.min(row_len);
@@ -2704,7 +2734,11 @@ fn implied_color_interp(photometric: u16, extra: &[u16], base: usize, i: usize) 
 /// whether a band's colour interpretation is left out: one the written photometric and extra
 /// samples give the band, as GDAL's `GTiffDataset::WriteMetadata` writes only the bands' other
 /// colour interpretations to GDAL_METADATA (GDAL 3.12.1 copies a gray or RGB file without it, and
-/// three gray Byte bands, written as RGB, with theirs), or one the photometric given overrides.
+/// three gray Byte bands, written as RGB, with theirs), one the photometric given overrides, or a
+/// gray band 1 given as Undefined, which GDAL 3.13.3 writes as Gray (`Create` and `CreateCopy`)
+/// unless another band besides Undefined, Alpha or Gray has an entry of its own; not on four Byte
+/// bands without PHOTOMETRIC, which GDAL writes as RGB samples, and not on three, whose first
+/// band the written RGB photometric makes Red.
 fn geo_tags(
     r: &Raster,
     opts: &TiffOptions,
@@ -5485,10 +5519,15 @@ fn directories(mut images: Vec<Directory>, big: bool, cog: bool) -> Vec<u8> {
 mod tests {
     #[test]
     fn lzw_scratch_estimate_covers_retained_witness_allocations() {
-        let mut encoder = super::super::tiff_lzw::Encoder::new();
+        use super::super::tiff_lzw::Encoder;
+        let mut encoder = Encoder::new();
+        // The witnesses of long matches are allocated by the first chunk; once they are, the
+        // encoder holds all it retains.
+        let retained = Encoder::SCRATCH_BYTES - Encoder::FALLBACK_SCRATCH_BYTES;
+        assert!(encoder.allocated_scratch_bytes() < retained);
         for raw in [64, 256, 4096, 16_384] {
             encoder.encode(&vec![0; raw]).unwrap();
-            assert!(encoder.allocated_scratch_bytes() > 64 << 10);
+            assert!(encoder.allocated_scratch_bytes() >= retained, "{raw}");
             let peak = encoder.allocated_scratch_bytes() + super::super::tiff_lzw::Encoder::FALLBACK_SCRATCH_BYTES;
             assert!(super::super::tiff_lzw::Encoder::SCRATCH_BYTES >= peak);
             let (_, scratch) = encoder_bytes(Compression::Lzw, raw);

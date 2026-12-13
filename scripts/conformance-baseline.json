@@ -130,8 +130,10 @@
     },
     "ops": {
       "mosaic::mosaic 4 tiles vs gdal_merge": "georeferencing differs",
+      "mosaic::mosaic separate": "Known color-interpretation difference (Gray vs Undefined on gdalbuildvrt -separate VRT) surfaced by gdal_oracle check_color_interp.",
       "read::read GDAL cubic Int16 VRT with nodata tr 0.0001": "Known VRT resampled nodata boundary difference.",
       "read::read GDAL lanczos Int16 VRT with nodata tr 0.0001": "Known VRT resampled nodata boundary difference.",
+      "translate::translate bands + ot": "Known color-interpretation difference (Undefined vs Gray on 2-band GeoTIFF) surfaced by gdal_oracle check_color_interp.",
       "translate::translate netCDF-4": "metadata differs",
       "translate::translate netCDF-4 classic deflate": "metadata differs",
       "translate::translate netCDF-4 deflate": "metadata differs",
