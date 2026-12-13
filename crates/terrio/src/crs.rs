@@ -653,7 +653,11 @@ pub fn lookup_crs(authority: &str, code: u32) -> Option<CrsEntry> {
 }
 
 /// A coordinate transformer backed by the shared standalone engine.
-pub struct Transformer(terrio_crs::Transformer);
+pub struct Transformer {
+    inner: terrio_crs::Transformer,
+    geocentric: bool,
+    promote_to_3d: bool,
+}
 impl Transformer {
     /// Create a transformer with default coordinate-operation options.
     pub fn new(src: &SpatialRef, dst: &SpatialRef) -> Result<Self> {
@@ -662,63 +666,102 @@ impl Transformer {
     /// Create a transformer with coordinate epochs and operation-selection policy.
     pub fn with_options(src: &SpatialRef, dst: &SpatialRef, opts: &TransformOptions) -> Result<Self> {
         initialize();
+        let geocentric = src.is_geocentric() || dst.is_geocentric();
         terrio_crs::Transformer::with_options(&src.as_core(), &dst.as_core(), &opts.into())
-            .map(|t| Self(t.with_warning_handler(crate::warnings::warn)))
+            .map(|t| Self { inner: t.with_warning_handler(crate::warnings::warn), geocentric, promote_to_3d: opts.promote_to_3d })
             .map_err(Into::into)
     }
     /// This transformer, as GDAL's warper runs its reverse transformation (see
     /// [`terrio_crs::Transformer::with_reverse_degree_division`]).
     pub(crate) fn with_reverse_degree_division(self) -> Self {
-        Self(self.0.with_reverse_degree_division())
+        Self { inner: self.inner.with_reverse_degree_division(), geocentric: self.geocentric, promote_to_3d: self.promote_to_3d }
     }
     /// Transform an x/y coordinate pair.
     pub fn transform(&self, x: f64, y: f64) -> Result<(f64, f64)> {
-        self.0.transform(x, y).map_err(Into::into)
+        self.inner.transform(x, y).map_err(Into::into)
     }
     /// Transform points in place, stopping at the first that fails (see
     /// [`terrio_crs::Transformer::transform_slice`]).
     pub fn transform_slice(&self, xy: &mut [(f64, f64)]) -> Result<()> {
-        self.0.transform_slice(xy).map_err(Into::into)
+        self.inner.transform_slice(xy).map_err(Into::into)
     }
     /// Transform points in place, setting those that fail to `(NaN, NaN)` as PROJ's
     /// `proj_trans_generic` marks them, and return how many there were (see
     /// [`terrio_crs::Transformer::transform_slice_or_nan`]).
     pub fn transform_slice_or_nan(&self, xy: &mut [(f64, f64)]) -> Result<usize> {
-        self.0.transform_slice_or_nan(xy).map_err(Into::into)
+        self.inner.transform_slice_or_nan(xy).map_err(Into::into)
     }
     /// The transformer of the other direction, with the same options, the coordinate epochs
     /// swapped and Terrio's warning sink (see [`terrio_crs::Transformer::inverse`]).
     pub fn inverse(&self) -> Result<Self> {
-        self.0.inverse().map(Self).map_err(Into::into)
+        self.inner.inverse().map(|inner| Self { inner, geocentric: self.geocentric, promote_to_3d: self.promote_to_3d }).map_err(Into::into)
     }
     /// Transform an x/y/z coordinate.
     pub fn transform_3d(&self, x: f64, y: f64, z: f64) -> Result<(f64, f64, f64)> {
-        self.0.transform_3d(x, y, z).map_err(Into::into)
+        self.inner.transform_3d(x, y, z).map_err(Into::into)
     }
     /// Transform a coordinate with its observation epoch.
     pub fn transform_4d(&self, x: f64, y: f64, z: f64, t: f64) -> Result<(f64, f64, f64)> {
-        self.0.transform_4d(x, y, z, t).map_err(Into::into)
+        self.inner.transform_4d(x, y, z, t).map_err(Into::into)
+    }
+    pub(crate) fn transform_geometry_unchecked(&self, geometry: &crate::Geometry) -> Result<crate::Geometry> {
+        let mut out = geometry.clone();
+        crate::vector::map_coords(&mut out, &mut |c| {
+            if self.geocentric || self.promote_to_3d {
+                let keep_z = self.geocentric || c.z.is_some();
+                let (x, y, z) = self.transform_3d(c.x, c.y, c.z.unwrap_or(0.0))?;
+                c.x = x;
+                c.y = y;
+                if keep_z {
+                    c.z = Some(z);
+                }
+            } else if let Some(z) = c.z {
+                let (x, y, z) = self.transform_3d(c.x, c.y, z)?;
+                c.x = x;
+                c.y = y;
+                c.z = Some(z);
+            } else {
+                let (x, y) = self.transform(c.x, c.y)?;
+                c.x = x;
+                c.y = y;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    /// Transforms every coordinate (including circular-arc control points) of `geometry`,
+    /// returning the transformed geometry.
+    ///
+    /// Preserves curve types, measures, and 2D/3D dimensionality (geocentric endpoints retain
+    /// output Z; `promote_to_3d` transforms heights while keeping 2D geometries 2D). Emits any
+    /// new transformation warnings and enforces strict coordinate-operation policy.
+    pub fn transform_geometry(&self, geometry: &crate::Geometry) -> Result<crate::Geometry> {
+        let res = self.transform_geometry_unchecked(geometry);
+        self.flush_warnings();
+        let out = res?;
+        self.check_policy()?;
+        Ok(out)
     }
     /// The coordinate operation [`Transformer::transform_3d`] uses for a point (see the
     /// standalone engine's `Transformer::operation_at`); `None` when it needs none.
     pub fn operation_at(&self, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>> {
-        self.0.operation_at(x, y, z).map_err(Into::into)
+        self.inner.operation_at(x, y, z).map_err(Into::into)
     }
     /// Transform a bounding box, densifying its edges.
     pub fn transform_bounds(&self, bounds: (f64, f64, f64, f64)) -> Result<(f64, f64, f64, f64)> {
-        self.0.transform_bounds(bounds).map_err(Into::into)
+        self.inner.transform_bounds(bounds).map_err(Into::into)
     }
     /// Transform bounds with `densify` interior points per edge, including interior poles.
     pub fn transform_bounds_densified(&self, bounds: (f64, f64, f64, f64), densify: usize) -> Result<(f64, f64, f64, f64)> {
-        self.0.transform_bounds_densified(bounds, densify).map_err(Into::into)
+        self.inner.transform_bounds_densified(bounds, densify).map_err(Into::into)
     }
     /// Emit new diagnostics on this thread through Terrio's warning sink.
     pub fn flush_warnings(&self) {
-        self.0.flush_warnings();
+        self.inner.flush_warnings();
     }
     /// Check strict coordinate-operation failures recorded by workers.
     pub fn check_policy(&self) -> Result<()> {
-        self.0.check_policy().map_err(Into::into)
+        self.inner.check_policy().map_err(Into::into)
     }
 }
 

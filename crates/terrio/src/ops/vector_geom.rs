@@ -618,10 +618,10 @@ pub fn force_to(g: Geometry, target: GeometryTypeSpec) -> Geometry {
         }
     }
     let converted = match tt {
-        T::LineString => force_to_line_string(if g.is_curved() { g.to_linear() } else { g }),
-        T::Polygon => force_to_polygon(if g.is_curved() { g.to_linear() } else { g }),
-        T::MultiPolygon => force_to_multi_polygon(if g.is_curved() { g.to_linear() } else { g }),
-        T::MultiLineString => force_to_multi_line_string(if g.is_curved() { g.to_linear() } else { g }),
+        T::LineString => force_keeping_curves(g, tt, force_to_line_string),
+        T::Polygon => force_keeping_curves(g, tt, force_to_polygon),
+        T::MultiPolygon => force_keeping_curves(g, tt, force_to_multi_polygon),
+        T::MultiLineString => force_keeping_curves(g, tt, force_to_multi_line_string),
         T::MultiPoint => force_to_multi_point(g),
         T::CompoundCurve => match g {
             Geometry::LineString(cs) => Geometry::CompoundCurve(vec![CurveSegment::LineString(cs)]),
@@ -659,6 +659,16 @@ pub fn force_to(g: Geometry, target: GeometryTypeSpec) -> Geometry {
         _ => return g,
     };
     with_dims(converted, target)
+}
+
+/// Converts `g` with `convert`, linearizing curves first; keeps `g` unchanged when the result is
+/// not a subclass of `tt`.
+fn force_keeping_curves(g: Geometry, tt: GeometryType, convert: fn(Geometry) -> Geometry) -> Geometry {
+    if !g.is_curved() {
+        return convert(g);
+    }
+    let candidate = convert(g.to_linear());
+    if is_subclass(candidate.geom_type(), tt) { candidate } else { g }
 }
 
 fn single_member(g: &Geometry) -> Option<Geometry> {

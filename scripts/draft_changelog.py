@@ -35,6 +35,8 @@ RELEASE_TITLE = re.compile(r"Release [0-9]+\.[0-9]+\.[0-9]+")
 REFERENCE_ONLY = re.compile(
     r"^(?:(?:closes|fixes|resolves|part of|follow-up to|refs?)\s+#\d+[.,]?\s*)+$", re.IGNORECASE
 )
+# Template detail sections that follow the opening changelog entry.
+TEMPLATE_SECTION = re.compile(r"(?im)^[ \t]*#{1,6}[ \t]+(?:changes|validation|limitations)[ \t]*$")
 
 
 def run(args: list[str]) -> str:
@@ -145,7 +147,9 @@ def first_paragraph(body: str | None) -> str:
 
     Headings, tables, fenced code blocks, HTML comments (which hold the review bots' generated
     summaries), wholly bold notes such as ``**Stacked on #733.**`` and paragraphs that only
-    reference issues (``Closes #732.``) are skipped; prose right below a heading is kept.
+    reference issues (``Closes #732.``) are skipped. Template detail sections (``## Changes``,
+    ``## Validation``, ``## Limitations``) are excluded so an empty opening paragraph falls back
+    to the pull request title; prose right below other headings such as ``## Summary`` is kept.
 
     Args:
         body: The pull request description, possibly empty.
@@ -153,7 +157,9 @@ def first_paragraph(body: str | None) -> str:
     Returns:
         The first paragraph, or an empty string when there is none.
     """
-    text = re.sub(r"<!--.*?-->|```.*?```", "", body or "", flags=re.DOTALL)
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"<!--.*?-->|```.*?```", "", text, flags=re.DOTALL)
+    text = TEMPLATE_SECTION.split(text, maxsplit=1)[0]
     text = re.sub(r"(?m)^[ \t]*#{1,6}[ \t].*$", "", text)
     for paragraph in re.split(r"\n\s*\n", text):
         paragraph = paragraph.strip()

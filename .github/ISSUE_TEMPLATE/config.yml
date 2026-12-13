@@ -1,0 +1,12 @@
+# Blank issues stay available, for maintainers and for issues opened through the API.
+blank_issues_enabled: true
+contact_links:
+  - name: Ask a question
+    url: https://github.com/opengeos/terrio/discussions
+    about: How to do something with terrio, or an idea you want to talk through first.
+  - name: Read the documentation
+    url: https://terrio.dev
+    about: Installation, the commands, the Python and JavaScript APIs, and how terrio differs from GDAL.
+  - name: Report a security vulnerability
+    url: https://github.com/opengeos/terrio/security/advisories/new
+    about: Privately, so that it is not public before a fix is released.

@@ -1160,11 +1160,23 @@ on `write_vector` / `Layer.write` / `Layer.to_bytes`, JavaScript's `creationOpti
 | `SRSNAME_FORMAT` | `OGC_URN` (default), `OGC_URL`, `SHORT` | How `srsName` is formatted (`urn:ogc:def:crs:EPSG::25832`, `http://www.opengis.net/def/crs/EPSG/0/25832`, or `EPSG:25832`). `OGC_URN` and `OGC_URL` swap XY for north/east authority CRSs; `SHORT` keeps traditional GIS XY order. |
 | `COMPOUND_CURVE` | `COMPOSITE_CURVE` (default), `CURVE` | `COMPOSITE_CURVE` writes `CompoundCurve` geometries as `<gml:CompositeCurve>` of `<gml:curveMember>`s (and curved polygon rings as multiple `<gml:curveMember>`s), matching GDAL 3.13.3. `CURVE` writes a single `<gml:Curve>` with `<gml:segments>` (`<gml:LineStringSegment>` and `<gml:ArcString>`). |
 
-Single GML geometry elements can also be parsed and formatted directly without a layer wrapper:
+Single GML, GeoJSON / JSON-FG, ISO WKB, PostGIS EWKB, and WKT geometries can also be parsed,
+formatted, transformed, and converted without a layer wrapper:
 
-- **Rust**: `Geometry::from_gml(&str)`, `Geometry::from_gml_with_options(&str, &GmlGeometryReadOptions)`, and `Geometry::to_gml(&GmlGeometryOptions)` (with `gml_id`, `namespace_decl`, `crs`, `srs_name_format`, and `compound_curve`).
-- **Python**: `terrio.Geometry.from_gml(...)`, `terrio.Geometry.from_wkb(...)`, `terrio.Geometry.from_wkt(...)`, and `geom.to_gml(...)`, `geom.to_wkb()`, `geom.to_wkt()`.
-- **JavaScript / WebAssembly**: `Geometry.fromGml(...)`, `Geometry.fromWkb(...)`, `Geometry.fromWkt(...)`, and `geom.toGml(...)`, `geom.toWkb()`, `geom.toWkt()`.
+- **Rust**: `Geometry::from_gml`, `Geometry::from_gml_with_options`, `Geometry::to_gml`,
+  `Geometry::from_geojson`, `Geometry::to_geojson` (`GeoJsonGeometryOptions`), `Geometry::to_jsonfg`,
+  `Geometry::from_wkb`, `Geometry::to_wkb`, `Geometry::from_ewkb`, `Geometry::to_ewkb`,
+  `Geometry::to_multi`, `Geometry::to_single`, `Geometry::force_to`, `Geometry::reproject`, and
+  `Transformer::transform_geometry`.
+- **Python**: `terrio.Geometry` (`from_gml`, `from_geojson`, `from_wkb`, `from_ewkb`, `from_wkt`,
+  `to_gml`, `to_geojson`, `to_jsonfg`, `to_wkb`, `to_ewkb`, `to_wkt`, `to_linear`, `to_curve`,
+  `to_multi`, `to_single`, `force_to`, `reproject`, `bounds`, `is_curved`, `has_z`, `has_m`) plus
+  WKB-in/WKB-out functions (`gml_to_wkb`, `wkb_to_gml`, `geojson_to_wkb`, `wkb_to_geojson`,
+  `reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`, `is_curved_wkb`, `wkb_bounds`, `to_multi_wkb`,
+  `to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`).
+- **JavaScript / WebAssembly**: `Geometry` (`fromGml`, `fromGeojson`, `fromWkb`, `ewkbSrid`,
+  `fromWkt`, `toGml`, `toGeojson`, `toJsonfg`, `toWkb`, `toEwkb`, `toWkt`, `toLinear`, `toCurve`,
+  `toMulti`, `toSingle`, `forceTo`, `reproject`, `bounds`, `isCurved`, `hasZ`, `hasM`).
 
 ### GML list properties
 

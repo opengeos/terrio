@@ -354,7 +354,7 @@ pub use drivers::gtiff_write::GeoTiffWriter;
 pub use drivers::vector::citygml_write::{CityGmlLod0Surface, CityGmlVersion};
 pub use drivers::vector::cityjson_write::CityJsonVersion;
 pub use drivers::vector::csv::{CsvGeometry, CsvOptions};
-pub use drivers::vector::geojson::{GeoJsonIdType, GeoJsonOptions};
+pub use drivers::vector::geojson::{GeoJsonGeometryOptions, GeoJsonIdType, GeoJsonOptions};
 pub use drivers::vector::gml::{
     GmlCompoundCurve, GmlFieldTypes, GmlGeometryOptions, GmlGeometryReadOptions, GmlOpenOptions, GmlSrsNameFormat, GmlSwapCoordinates,
     GmlWriteOptions,

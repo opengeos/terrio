@@ -1,0 +1,375 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+"""Tests for Geometry JSON-FG, EWKB, single<->multi, reprojection, and WKB-in/WKB-out APIs."""
+
+from __future__ import annotations
+
+import json
+import struct
+
+import pytest
+
+import terrio
+
+CURVED_WKTS = [
+    "CIRCULARSTRING (0 0, 1 1, 2 0)",
+    "CIRCULARSTRING Z (0 0 10, 1 1 15, 2 0 20)",
+    "CIRCULARSTRING EMPTY",
+    "COMPOUNDCURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0))",
+    "COMPOUNDCURVE EMPTY",
+    "CURVEPOLYGON (CIRCULARSTRING (0 0, 2 0, 0 0))",
+    (
+        "CURVEPOLYGON (COMPOUNDCURVE ((0 0, 4 0), CIRCULARSTRING (4 0, 5 1, 4 2), "
+        "(4 2, 0 2, 0 0)), (1 0.5, 2 0.5, 2 1.5, 1 1.5, 1 0.5))"
+    ),
+    "CURVEPOLYGON EMPTY",
+    (
+        "MULTICURVE ((0 0, 1 1), CIRCULARSTRING (1 1, 2 2, 3 1), "
+        "COMPOUNDCURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0)))"
+    ),
+    "MULTICURVE EMPTY",
+    (
+        "MULTISURFACE (((0 0, 2 0, 2 2, 0 2, 0 0)), "
+        "CURVEPOLYGON (CIRCULARSTRING (10 0, 12 0, 10 0)))"
+    ),
+    "MULTISURFACE EMPTY",
+]
+
+
+@pytest.mark.parametrize("wkt", CURVED_WKTS)
+def test_jsonfg_roundtrip_and_geojson_linearization(wkt: str) -> None:
+    geom = terrio.Geometry.from_wkt(wkt)
+    fg = geom.to_jsonfg()
+    assert fg == geom.to_geojson(allow_curve=True)
+    back = terrio.Geometry.from_geojson(fg)
+    assert back == geom
+
+    # Plain GeoJSON mode linearizes curved geometries.
+    plain = geom.to_geojson()
+    plain_geom = terrio.Geometry.from_geojson(plain)
+    assert not plain_geom.is_curved
+
+
+def test_jsonfg_validation_errors_report_reason() -> None:
+    bad_inputs = [
+        "{bad json",
+        "[]",
+        '{"coordinates": [1, 2]}',
+        '{"type": "PolyhedralSurface", "coordinates": []}',
+        '{"type": "Point", "coordinates": [1]}',
+        '{"type": "CircularString", "coordinates": [[0, 0], [1, 1]]}',
+        '{"type": "CompoundCurve", "geometries": [{"type": "Point", "coordinates": [0, 0]}]}',
+        (
+            '{"type": "CompoundCurve", "geometries": ['
+            '{"type": "LineString", "coordinates": [[0, 0], [1, 0]]},'
+            '{"type": "CircularString", "coordinates": [[9, 0], [10, 1], [11, 0]]}]}'
+        ),
+        (
+            '{"type": "CurvePolygon", "geometries": ['
+            '{"type": "LineString", "coordinates": [[0, 0], [1, 0], [1, 1]]}]}'
+        ),
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(ValueError) as exc:
+            terrio.Geometry.from_geojson(bad)
+        assert str(exc.value)
+
+
+def test_jsonfg_parity_with_gdal() -> None:
+    ogr = pytest.importorskip("osgeo.ogr")
+    for wkt in CURVED_WKTS:
+        g_gdal = ogr.CreateGeometryFromWkt(wkt)
+        gdal_fg = g_gdal.ExportToJson(["ALLOW_CURVE=YES"])
+        g_terrio = terrio.Geometry.from_geojson(gdal_fg)
+        assert json.loads(g_terrio.to_jsonfg()) == json.loads(gdal_fg)
+        # GDAL reads terrio's JSON-FG output back cleanly with identical ISO WKB.
+        back_gdal = ogr.CreateGeometryFromJson(g_terrio.to_jsonfg())
+        assert back_gdal is not None
+        assert bytes(back_gdal.ExportToIsoWkb()) == g_terrio.to_wkb()
+
+
+def test_ewkb_roundtrip_and_shapely_byte_parity() -> None:
+    arc = terrio.Geometry.from_wkt("CIRCULARSTRING Z (0 0 10, 1 1 20, 2 0 30)")
+    ewkb = arc.to_ewkb(25832)
+    assert ewkb[0] == 1
+    assert struct.unpack("<I", ewkb[1:5])[0] == (8 | 0x8000_0000 | 0x2000_0000)
+    assert struct.unpack("<i", ewkb[5:9])[0] == 25832
+    decoded, srid = terrio.Geometry.from_ewkb(ewkb)
+    assert decoded == arc
+    assert srid == 25832
+    assert terrio.Geometry.from_wkb(ewkb) == arc
+
+    # Without SRID
+    ewkb_no_srid = arc.to_ewkb()
+    assert terrio.Geometry.from_ewkb(ewkb_no_srid) == (arc, None)
+
+    # Trailing bytes rejected by from_ewkb
+    with pytest.raises(ValueError):
+        terrio.Geometry.from_ewkb(ewkb + b"\x00")
+
+    shapely = pytest.importorskip("shapely")
+    for wkt in [
+        "POINT (1 2)",
+        "POINT Z (1 2 3)",
+        "MULTIPOINT Z ((1 2 3), (4 5 6))",
+        "POLYGON Z ((0 0 1, 2 0 1, 2 2 1, 0 2 1, 0 0 1))",
+        "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 1 1))",
+    ]:
+        s_geom = shapely.set_srid(shapely.from_wkt(wkt), 25832)
+        expected = shapely.to_wkb(s_geom, flavor="extended", include_srid=True, byte_order=1)
+        got = terrio.Geometry.from_wkt(wkt).to_ewkb(25832)
+        assert got == expected
+        assert terrio.wkb_to_ewkb(terrio.Geometry.from_wkt(wkt).to_wkb(), 25832) == expected
+
+
+def test_single_multi_and_force_to_preserve_arcs() -> None:
+    arc = terrio.Geometry.from_wkt("CIRCULARSTRING Z (0 0 5, 1 1 6, 2 0 7)")
+    mc = arc.to_multi()
+    assert mc.geometry_type == "MultiCurve"
+    assert mc.is_curved
+    assert mc.has_z
+    assert mc.to_single() == arc
+    assert mc.force_to("CircularString") == arc
+
+    cp = terrio.Geometry.from_wkt("CURVEPOLYGON (CIRCULARSTRING (0 0, 2 0, 0 0))")
+    ms = cp.to_multi()
+    assert ms.geometry_type == "MultiSurface"
+    assert ms.to_single() == cp
+
+    # Multi with >1 member stays multi on to_single
+    two = terrio.Geometry.from_wkt("MULTICURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0))")
+    assert two.to_single() == two
+
+
+def test_wkb_scalar_and_batch_functions() -> None:
+    gml = (
+        '<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2" '
+        'srsName="urn:ogc:def:crs:EPSG::25832"><gml:segments>'
+        "<gml:LineStringSegment>"
+        "<gml:posList>500000 5700000 500010 5700000</gml:posList>"
+        "</gml:LineStringSegment>"
+        "<gml:ArcString>"
+        "<gml:posList>500010 5700000 500020 5700010 500030 5700000</gml:posList>"
+        "</gml:ArcString>"
+        "</gml:segments></gml:Curve>"
+    )
+    wkb = terrio.gml_to_wkb(gml)
+    assert isinstance(wkb, bytes)
+    assert terrio.is_curved_wkb(wkb) is True
+
+    # Exact arc bounds (semi-circle above y=5700000 reaches y=5700010).
+    bounds = terrio.wkb_bounds(wkb)
+    assert bounds == pytest.approx((500000.0, 5700000.0, 500030.0, 5700010.0), abs=1e-9)
+
+    # GML round-trip with COMPOUND_CURVE=CURVE
+    gml_out = terrio.wkb_to_gml(wkb, crs="EPSG:25832", compound_curve="curve", gml_id="c1")
+    assert "<gml:Curve" in gml_out
+    assert "CompositeCurve" not in gml_out
+    assert terrio.gml_to_wkb(gml_out) == wkb
+
+    # JSON-FG round-trip via WKB functions
+    fg = terrio.wkb_to_geojson(wkb, allow_curve=True)
+    assert json.loads(fg)["type"] == "CompoundCurve"
+    assert terrio.geojson_to_wkb(fg) == wkb
+
+    # Plain GeoJSON linearizes
+    gj = terrio.wkb_to_geojson(wkb)
+    assert json.loads(gj)["type"] == "LineString"
+
+    # Linearize and promote back
+    lin_wkb = terrio.to_linear_wkb(wkb, 10.0)
+    assert terrio.is_curved_wkb(lin_wkb) is False
+    cur_wkb = terrio.to_curve_wkb(lin_wkb)
+    assert terrio.is_curved_wkb(cur_wkb) is True
+
+    # Single <-> multi and force_to on WKB
+    multi_wkb = terrio.to_multi_wkb(wkb)
+    assert terrio.Geometry.from_wkb(multi_wkb).geometry_type == "MultiCurve"
+    assert terrio.to_single_wkb(multi_wkb) == wkb
+    assert terrio.force_to_wkb(wkb, "MultiCurve") == multi_wkb
+
+    # Reproject WKB preserving arcs and optional EWKB SRID
+    wgs_ewkb = terrio.reproject_wkb(wkb, "EPSG:25832", "EPSG:4326", srid=4326)
+    wgs_geom, wgs_srid = terrio.Geometry.from_ewkb(wgs_ewkb)
+    assert wgs_srid == 4326
+    assert wgs_geom.geometry_type == "CompoundCurve"
+    back_wkb = terrio.reproject_wkb(wgs_ewkb, "EPSG:4326", "EPSG:25832")
+    back_bounds = terrio.wkb_bounds(back_wkb)
+    assert back_bounds == pytest.approx(bounds, abs=1e-5)
+
+    # Sequence inputs preserve None and report failing index
+    batch = [wkb, None, lin_wkb]
+    assert terrio.is_curved_wkb(batch) == [True, None, False]
+    batch_bounds = terrio.wkb_bounds(batch)
+    assert batch_bounds[0] == pytest.approx(bounds, abs=1e-9)
+    assert batch_bounds[1] is None
+    assert batch_bounds[2] is not None
+    batch_fg = terrio.wkb_to_geojson(batch, allow_curve=True)
+    assert batch_fg[1] is None
+    assert terrio.geojson_to_wkb(batch_fg) == batch
+    batch_gml = terrio.wkb_to_gml(batch, compound_curve="curve")
+    assert batch_gml[1] is None
+    assert terrio.gml_to_wkb(batch_gml) == batch
+    batch_multi = terrio.to_multi_wkb(batch)
+    assert batch_multi[1] is None
+    assert terrio.to_single_wkb(batch_multi) == batch
+
+    with pytest.raises(ValueError, match="feature 1"):
+        terrio.to_linear_wkb([wkb, b"\x01\x99"])
+
+
+def test_wkb_arrow_array_roundtrip() -> None:
+    pa = pytest.importorskip("pyarrow")
+    arc_wkb = terrio.Geometry.from_wkt(
+        "CIRCULARSTRING (500000 5700000, 500010 5700010, 500020 5700000)"
+    ).to_wkb()
+    pt_wkb = terrio.Geometry.from_wkt("POINT (500000 5700000)").to_wkb()
+
+    for typ in (pa.binary(), pa.large_binary(), pa.binary_view()):
+        arr = pa.array([arc_wkb, None, pt_wkb], type=typ)
+        reproj = terrio.reproject_wkb(arr, "EPSG:25832", "EPSG:4326")
+        assert isinstance(reproj, pa.Array)
+        assert reproj.type == typ
+        assert reproj.to_pylist()[1] is None
+        assert terrio.is_curved_wkb(reproj) == [True, None, False]
+
+        lin = terrio.to_linear_wkb(arr)
+        assert isinstance(lin, pa.Array)
+        assert terrio.is_curved_wkb(lin) == [False, None, False]
+
+        multi = terrio.to_multi_wkb(arr)
+        assert isinstance(multi, pa.Array)
+        single = terrio.to_single_wkb(multi)
+        assert single.to_pylist() == [arc_wkb, None, pt_wkb]
+
+    chunked = pa.chunked_array([pa.array([arc_wkb]), pa.array([None, pt_wkb])])
+    assert terrio.is_curved_wkb(chunked) == [True, None, False]
+
+    # GeoArrow CRS metadata on an Arrow column updates to dst_crs while keeping unrelated keys.
+    geo_field = pa.field(
+        "geometry",
+        pa.binary(),
+        metadata={
+            b"ARROW:extension:name": b"geoarrow.wkb",
+            b"ARROW:extension:metadata": json.dumps(
+                {"crs": "EPSG:25832", "edges": "planar"}
+            ).encode(),
+            b"custom_key": b"keep_me",
+        },
+    )
+    geo_values = pa.array([arc_wkb, pt_wkb], type=pa.binary())
+
+    class _GeoArrowColumn:
+        def __arrow_c_array__(self, requested_schema=None):
+            return geo_field.__arrow_c_schema__(), geo_values.__arrow_c_array__(requested_schema)[1]
+
+    reproj_geoarrow = terrio.reproject_wkb(_GeoArrowColumn(), "EPSG:25832", "EPSG:4326")
+    schema_capsule, _ = reproj_geoarrow.__arrow_c_array__()
+    schema_out = pa.Field._import_from_c_capsule(schema_capsule)
+    meta = {k.decode(): v.decode() for k, v in (schema_out.metadata or {}).items()}
+    assert meta.get("custom_key") == "keep_me"
+    ext_meta = json.loads(meta["ARROW:extension:metadata"])
+    assert ext_meta.get("edges") == "planar"
+    assert "25832" not in json.dumps(ext_meta.get("crs"))
+    assert "4326" in json.dumps(ext_meta.get("crs"))
+
+
+def test_force_to_explicit_dims_and_batch_worker_warnings() -> None:
+    import warnings
+
+    pt = terrio.Geometry.from_wkt("POINT (1 2)")
+    mpz = pt.force_to("MultiPointZ")
+    assert mpz.geometry_type == "MultiPoint"
+    assert mpz.has_z is True
+    assert terrio.Geometry.from_wkb(terrio.force_to_wkb(pt.to_wkb(), "MultiPointZ")).has_z is True
+
+    warn_gml = (
+        '<gml:Point xmlns:gml="http://www.opengis.net/gml/3.2" srsName="">'
+        "<gml:pos>1 2</gml:pos></gml:Point>"
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = terrio.gml_to_wkb([warn_gml, warn_gml])
+        assert len(out) == 2
+    assert any(issubclass(w.category, UserWarning) for w in caught)
+
+    with warnings.catch_warnings(record=True) as caught_err:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError):
+            terrio.gml_to_wkb([warn_gml, "<gml:Bad/>"])
+    assert any(issubclass(w.category, UserWarning) for w in caught_err)
+
+
+def test_gml_rejects_discontinuous_curves_unclosed_rings_and_writes_circle() -> None:
+    # 1. Discontinuous segments in GML Curve fail with a descriptive error.
+    disc = (
+        '<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2"><gml:segments>'
+        "<gml:LineStringSegment><gml:posList>0 0 1 0</gml:posList></gml:LineStringSegment>"
+        "<gml:Arc><gml:posList>5 5 6 6 7 5</gml:posList></gml:Arc>"
+        "</gml:segments></gml:Curve>"
+    )
+    with pytest.raises(ValueError, match="contiguous"):
+        terrio.Geometry.from_gml(disc)
+
+    # 2. Unclosed LinearRing warns by default and fails with accept_unclosed_ring=False.
+    unclosed = (
+        '<gml:Polygon xmlns:gml="http://www.opengis.net/gml/3.2">'
+        "<gml:exterior><gml:LinearRing>"
+        "<gml:posList>0 0 1 0 1 1 0 1</gml:posList>"
+        "</gml:LinearRing></gml:exterior></gml:Polygon>"
+    )
+    with pytest.warns(UserWarning, match="non-closed ring"):
+        poly = terrio.Geometry.from_gml(unclosed)
+    assert poly.geometry_type == "Polygon"
+    with pytest.raises(ValueError, match="non-closed ring"):
+        terrio.Geometry.from_gml(unclosed, accept_unclosed_ring=False)
+    with pytest.raises(ValueError, match="non-closed ring"):
+        terrio.gml_to_wkb(unclosed, accept_unclosed_ring=False)
+
+    # 3. 4-point ArcString error carries the specific reason in ValueError.
+    bad_arc = (
+        '<gml:Curve xmlns:gml="http://www.opengis.net/gml/3.2"><gml:segments>'
+        "<gml:ArcString><gml:posList>0 0 1 1 2 0 3 1</gml:posList></gml:ArcString>"
+        "</gml:segments></gml:Curve>"
+    )
+    with pytest.raises(ValueError, match="ArcString"):
+        terrio.Geometry.from_gml(bad_arc)
+
+    bad_multi = (
+        '<gml:MultiCurve xmlns:gml="http://www.opengis.net/gml/3.2">'
+        "<gml:curveMember><gml:Curve><gml:segments>"
+        "<gml:ArcString><gml:posList>0 0 1 1 2 0 3 1</gml:posList></gml:ArcString>"
+        "</gml:segments></gml:Curve></gml:curveMember></gml:MultiCurve>"
+    )
+    with pytest.raises(ValueError, match="ArcString"):
+        terrio.Geometry.from_gml(bad_multi)
+
+    # 4. 3-point SQL/MM full circle writes <gml:Circle> with 3 distinct points.
+    circle = terrio.Geometry.from_wkt("CIRCULARSTRING (0 0, 2 0, 0 0)")
+    xml = circle.to_gml(gml_id="g1")
+    assert xml == (
+        '<gml:Curve gml:id="g1"><gml:segments>'
+        "<gml:Circle><gml:posList>0 0 1 1 2 0</gml:posList></gml:Circle>"
+        "</gml:segments></gml:Curve>"
+    )
+
+    # 5. from_wkb / from_ewkb and WKB functions accept bytes, bytearray, and memoryview.
+    wkb = circle.to_wkb()
+    ewkb = circle.to_ewkb(25832)
+    for payload in (wkb, bytearray(wkb), memoryview(wkb)):
+        assert terrio.Geometry.from_wkb(payload) == circle
+        assert terrio.is_curved_wkb(payload) is True
+        assert terrio.wkb_bounds(payload) == pytest.approx((0.0, -1.0, 2.0, 1.0), abs=1e-9)
+    for payload in (ewkb, bytearray(ewkb), memoryview(ewkb)):
+        assert terrio.Geometry.from_ewkb(payload) == (circle, 25832)
+
+
+def test_gml_circle_and_bytearray_parity_with_gdal() -> None:
+    ogr = pytest.importorskip("osgeo.ogr")
+    circle = terrio.Geometry.from_wkt("CIRCULARSTRING (0 0, 2 0, 0 0)")
+    g_gdal = ogr.CreateGeometryFromWkt("CIRCULARSTRING (0 0, 2 0, 0 0)")
+    assert circle.to_gml(gml_id="g1") == g_gdal.ExportToGML(["FORMAT=GML32", "GMLID=g1"])
+    gdal_ba = g_gdal.ExportToIsoWkb()
+    assert isinstance(gdal_ba, bytearray)
+    assert terrio.Geometry.from_wkb(gdal_ba) == circle

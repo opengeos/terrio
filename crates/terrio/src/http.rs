@@ -29,7 +29,7 @@
 //! | `TERRIO_HTTP_MAX_RETRY` | `GDAL_HTTP_MAX_RETRY` | 3 |
 //! | `TERRIO_HTTP_RETRY_DELAY` (seconds, doubled at each retry) | `GDAL_HTTP_RETRY_DELAY` | 0.5 |
 //! | `TERRIO_HTTP_BLOCK_SIZE` (bytes) | `CPL_VSIL_CURL_CHUNK_SIZE` | 65536 |
-//! | `TERRIO_HTTP_CACHE_SIZE` (bytes): the block cache of each open file, and the process-wide cache | `CPL_VSIL_CURL_CACHE_SIZE` | 67108864 |
+//! | `TERRIO_HTTP_CACHE_SIZE` (bytes): the block cache of each open file, and the process-wide cache | `CPL_VSIL_CURL_CACHE_SIZE` | 67108864; in a process that can use less than 1 GiB (a cgroup's memory limit) the open files share an eighth of that memory, and the process-wide cache has a quarter of that again |
 //! | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 //! | `TERRIO_HTTP_CAINFO` (PEM bundle added to Mozilla roots) | `GDAL_HTTP_CAINFO` | none |
 //! | `TERRIO_HTTP_UNSAFESSL=YES`: do not verify TLS certificates or hostnames (curl's `CURLOPT_SSL_VERIFYPEER=0` and `CURLOPT_SSL_VERIFYHOST=0`, which GDAL sets for it); takes precedence over a CA bundle, and its connections and cached bytes never share a pool or cache entry with verified ones | `GDAL_HTTP_UNSAFESSL` | off |
@@ -3607,6 +3607,18 @@ impl RequestWindow {
     }
 }
 
+/// The bytes of file blocks a process that can use `usable` bytes holds in the caches of its open
+/// remote files, shared by them ([`Shared::cache_blocks`]): an eighth of `usable` when that is
+/// under 1 GiB (a memory limit, a cgroup's), and a quarter of that for the process-wide cache. Each open file caches up to 64 MiB, so without a limit on all of
+/// them 8 threads reading ranges of a file larger than its cache held 100 MiB more than one
+/// thread did, killing a read under 256 MiB. `None` when memory is no limit.
+fn block_budget(usable: Option<u64>) -> Option<u64> {
+    usable.filter(|&m| m < 1 << 30).map(|m| m / 8)
+}
+
+/// How many remote files are open: the readers a memory limit's block budget is shared by.
+static OPEN_FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 struct Shared {
     client: Client,
     /// The file's key in the process-wide cache.
@@ -3620,6 +3632,9 @@ struct Shared {
     len: u64,
     block_size: u64,
     max_blocks: usize,
+    /// Under a memory limit, the blocks all the open files' caches hold at most together
+    /// ([`block_budget`]).
+    memory_blocks: Option<u64>,
     /// The size of the process-wide cache.
     shared_budget: u64,
     /// The blocks this reader claimed in [`IN_FLIGHT`] for the fetch under way (sorted): those
@@ -3709,7 +3724,9 @@ impl RangeReader {
         let is_subfile = offset > 0 || limit.is_some();
         let block_size = options.block_size.max(1);
         let max_blocks = (options.cache_size / block_size).max(16) as usize;
-        let shared_budget = options.cache_size;
+        let budget = block_budget(crate::usable_memory());
+        let shared_budget = budget.map_or(options.cache_size, |b| options.cache_size.min(b / 4));
+        let memory_blocks = budget.map(|b| b / block_size);
         // GDAL_INGESTED_BYTES_AT_OPEN: a whole header in the first request, in whole blocks.
         let mut first_len = first_read_override.map_or_else(
             || options.ingested_bytes_at_open.map_or(FIRST_READ.min(block_size), |n| n.max(block_size).div_ceil(block_size) * block_size),
@@ -3733,6 +3750,7 @@ impl RangeReader {
         } else {
             file_key
         };
+        OPEN_FILES.fetch_add(1, Ordering::Relaxed);
         let mut shared = Shared {
             client,
             key,
@@ -3741,6 +3759,7 @@ impl RangeReader {
             len: 0,
             block_size,
             max_blocks,
+            memory_blocks,
             shared_budget,
             claimed: Vec::new(),
             blocks: HashMap::new(),
@@ -4065,7 +4084,24 @@ impl RangeReader {
     }
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        OPEN_FILES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Shared {
+    /// The blocks this reader's cache holds at most: its size, or under a memory limit its share
+    /// of the open files' budget when that is less (never under 16 blocks). A file open alone has
+    /// the whole budget (a scan of a large file reads best with a large cache); with others open
+    /// each is counted twice but the first, as readers on other threads decode as well as fetch, so
+    /// that together they cache less as they are more (all of it for one, half of it for many).
+    fn cache_blocks(&self) -> usize {
+        let open = OPEN_FILES.load(Ordering::Relaxed).max(1) as u64;
+        let share = self.memory_blocks.map_or(usize::MAX, |b| (b / (2 * open - 1)).max(16) as usize);
+        self.max_blocks.min(share)
+    }
+
     /// Cached blocks between two runs of missing ones that a request fetches again to join them.
     const PLAN_GAP: u64 = 2;
 
@@ -4227,14 +4263,14 @@ impl Shared {
     /// A batch of a prefetch after its first, and the least a first batch may take: half the
     /// cache's blocks, so that the batch being read stays while the next one is fetched.
     fn half_cache(&self) -> u64 {
-        (self.max_blocks / 2).max(1) as u64
+        (self.cache_blocks() / 2).max(1) as u64
     }
 
     /// The most blocks a prefetch's whole plan may fetch to be fetched in one batch: the room
     /// left in the cache, never less than half the cache, so that the cache holds at most its
     /// size and a half while the batch is stored.
     fn fit_budget(&self) -> u64 {
-        (self.max_blocks.saturating_sub(self.blocks.len()) as u64).max(self.half_cache())
+        (self.cache_blocks().saturating_sub(self.blocks.len()) as u64).max(self.half_cache())
     }
 
     /// Before a prefetch whose plan fits in the cache beside the cached blocks its `ranges`
@@ -4250,11 +4286,11 @@ impl Shared {
         let bs = self.block_size;
         let covered = |b: u64| ranges.iter().any(|&(off, len)| len > 0 && b >= off / bs && b <= (off.saturating_add(len) - 1) / bs);
         let need = Self::fetched_blocks(plan) as usize;
-        if need + self.blocks.keys().filter(|&&b| covered(b)).count() > self.max_blocks {
+        if need + self.blocks.keys().filter(|&&b| covered(b)).count() > self.cache_blocks() {
             return false;
         }
         let mut kept = Vec::new();
-        while self.blocks.len() + need > self.max_blocks
+        while self.blocks.len() + need > self.cache_blocks()
             && let Some(old) = self.order.pop_front()
         {
             if covered(old) {
@@ -4270,7 +4306,7 @@ impl Shared {
     /// Drops the oldest blocks until the cache is within its size. Called before a read or a
     /// prefetch, never during one, so that the blocks being read stay.
     fn evict(&mut self) {
-        while self.order.len() > self.max_blocks
+        while self.order.len() > self.cache_blocks()
             && let Some(old) = self.order.pop_front()
         {
             self.blocks.remove(&old);
@@ -6996,6 +7032,50 @@ pub(crate) mod tests {
             assert_eq!(read_range(&mut r, off, len as usize), data[off as usize..(off + len) as usize]);
         }
         assert_eq!(gate.ranges_asked().len(), 9, "the runs were all prefetched");
+    }
+
+    /// A process under a memory limit of less than 1 GiB holds an eighth of it in the blocks of its
+    /// open files; from 1 GiB up, or without a limit, they are bounded by their caches alone.
+    #[test]
+    fn file_blocks_are_an_eighth_of_a_memory_limit() {
+        assert_eq!(block_budget(None), None);
+        assert_eq!(block_budget(Some(64 << 30)), None);
+        assert_eq!(block_budget(Some(1 << 30)), None);
+        assert_eq!(block_budget(Some(512 << 20)), Some(64 << 20));
+        assert_eq!(block_budget(Some(256 << 20)), Some(32 << 20));
+    }
+
+    /// Under a memory limit the open files share a budget for their blocks: each caches its share
+    /// of it (the whole budget for one file alone), more as others close, and every one still reads the file's bytes through its smaller
+    /// cache. In a process of its own whose limit, 4 MiB, leaves 512 KiB (128 blocks of 4 KiB) for
+    /// the open files' caches, of 256 blocks each without it.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn open_files_share_the_blocks_a_memory_limit_holds() {
+        crate::par::alone(120, || {
+            let data = test_data();
+            let (url, _) = serve(data.clone(), Mode::Ranges);
+            let limit = crate::vsi::tests::RssLimit::set(4 << 20);
+            assert_eq!(block_budget(crate::usable_memory()), Some(512 << 10));
+            let mut files: Vec<RangeReader> =
+                (0..4).map(|_| RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap()).collect();
+            let blocks = |r: &RangeReader| r.shared.lock().unwrap().cache_blocks();
+            assert_eq!(blocks(&files[0]), 18, "128 blocks for 4 files: counted 7");
+            for file in &mut files {
+                for off in (0..data.len()).step_by(16 << 10) {
+                    let len = (16 << 10).min(data.len() - off);
+                    assert_eq!(read_range(file, off as u64, len), data[off..off + len]);
+                }
+                assert!(file.shared.lock().unwrap().blocks.len() <= 18 + 16, "a cache of its share of the budget");
+            }
+            files.truncate(1);
+            assert_eq!(blocks(&files[0]), 128, "the share of the files left");
+            drop(limit);
+            assert_eq!(blocks(&files[0]), 128, "a reader keeps the budget it opened with");
+            let open_free = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+            assert_eq!(blocks(&open_free), 256, "no limit: the cache's size");
+            true
+        });
     }
 
     #[test]

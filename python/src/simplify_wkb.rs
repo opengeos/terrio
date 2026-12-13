@@ -72,7 +72,7 @@ impl PyArrowArray {
 
 /// The field and array an object exports through `__arrow_c_array__` (a pyarrow ChunkedArray
 /// is combined first).
-fn read_array(obj: &Bound<'_, PyAny>) -> PyResult<Option<(Field, ArrayRef)>> {
+pub(crate) fn read_array(obj: &Bound<'_, PyAny>) -> PyResult<Option<(Field, ArrayRef)>> {
     let obj = if !obj.hasattr("__arrow_c_array__")? && obj.hasattr("combine_chunks")? && obj.hasattr("__arrow_c_stream__")? {
         obj.call_method0("combine_chunks")?
     } else {
@@ -135,6 +135,52 @@ where
     let a = array.as_any().downcast_ref::<A>().ok_or_else(|| invalid("geometries: unexpected Arrow array type"))?;
     let (out, s, t) = run(py, &a.into_iter().collect::<Vec<_>>(), options)?;
     Ok((build(out), s, t))
+}
+
+/// Extracts optional WKB byte slices from a binary Arrow array (`binary`, `large_binary`, or
+/// `binary_view`).
+pub(crate) fn collect_arrow_binary(array: &ArrayRef, data_type: &DataType) -> PyResult<Vec<Option<Vec<u8>>>> {
+    match data_type {
+        DataType::Binary => {
+            let a = array.as_any().downcast_ref::<BinaryArray>().ok_or_else(|| invalid("geometries: unexpected Arrow array type"))?;
+            Ok(a.into_iter().map(|v| v.map(<[u8]>::to_vec)).collect())
+        }
+        DataType::LargeBinary => {
+            let a = array.as_any().downcast_ref::<LargeBinaryArray>().ok_or_else(|| invalid("geometries: unexpected Arrow array type"))?;
+            Ok(a.into_iter().map(|v| v.map(<[u8]>::to_vec)).collect())
+        }
+        DataType::BinaryView => {
+            let a = array.as_any().downcast_ref::<BinaryViewArray>().ok_or_else(|| invalid("geometries: unexpected Arrow array type"))?;
+            Ok(a.into_iter().map(|v| v.map(<[u8]>::to_vec)).collect())
+        }
+        other => Err(invalid(format!("geometries must be WKB (binary, large_binary or binary_view), not {other}"))),
+    }
+}
+
+/// Wraps optional WKB byte buffers back into an Arrow array matching `field`'s binary type and
+/// metadata. Returns a `pyarrow.Array` when `pyarrow` is installed and preserves `field`'s
+/// metadata; otherwise returns a `terrio.ArrowArray` wrapper (matching `simplify_wkb`, e.g. for
+/// unregistered GeoArrow extension field metadata that `pyarrow.array(...)` would drop).
+pub(crate) fn export_binary_arrow<'py>(py: Python<'py>, field: Field, out: Vec<Option<Vec<u8>>>) -> PyResult<Bound<'py, PyAny>> {
+    let array: ArrayRef = match field.data_type() {
+        DataType::Binary => Arc::new(BinaryArray::from_iter(out)),
+        DataType::LargeBinary => Arc::new(LargeBinaryArray::from_iter(out)),
+        DataType::BinaryView => Arc::new(BinaryViewArray::from_iter(out)),
+        other => return Err(invalid(format!("geometries must be WKB (binary, large_binary or binary_view), not {other}"))),
+    };
+    let metadata = field.metadata().clone();
+    let exported = Bound::new(py, PyArrowArray { field: field.with_nullable(true), array })?.into_any();
+    match py.import("pyarrow") {
+        Ok(pa) => {
+            let converted = pa.call_method1("array", (&exported,))?;
+            if metadata.is_empty() || read_array(&converted)?.is_some_and(|(f, _)| f.metadata() == &metadata) {
+                Ok(converted)
+            } else {
+                Ok(exported)
+            }
+        }
+        Err(_) => Ok(exported),
+    }
 }
 
 /// Simplifies WKB geometries, in parallel over features.

@@ -1,0 +1,66 @@
+name: Slow or uses too much memory
+description: terrio is slower, uses more memory or downloads more than it should.
+labels: [performance]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Numbers make a performance report actionable: how long it takes, how much memory or how many bytes, compared with GDAL or with an earlier terrio version.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What is slow
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Command or code
+      description: In a code block, with the input (attached, linked, or a command that creates it), or `terrio info` of it if you cannot share it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measurements
+      description: |
+        Time, peak memory (`/usr/bin/time -v` on Linux, `/usr/bin/time -l` on macOS), and for a remote file the requests and bytes (`TERRIO_HTTP_LOG=YES` prints each request).
+        Add the same for GDAL, or for the terrio version that was faster, if you have them.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: terrio version
+      description: '`terrio --version`, `python -c "import terrio; print(terrio.__version__)"` or `version()` in JavaScript.'
+      placeholder: e.g. 0.13.1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where
+      multiple: true
+      options:
+        - Command line (terrio)
+        - MCP server (terrio mcp)
+        - Python package
+        - JavaScript / WebAssembly (terrio-js)
+        - Rust crate (terrio)
+        - Web app or playground
+    validations:
+      required: true
+
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      description: Operating system, cores and memory, and where the data is (local SSD, network drive, cloud storage and region).
+      placeholder: e.g. Ubuntu 24.04, 16 cores, 32 GB, files on S3 in us-west-2 read from EC2 in the same region
+    validations:
+      required: true

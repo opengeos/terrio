@@ -840,10 +840,15 @@ only with it.
 
 terrio is heading for a stable 1.0 API. What to rely on, and the decisions behind it:
 
-- **The data model is `terrio::Raster` and `terrio::Layer`.** Rasters are `terrio::Raster`s
-  (adapted from `wbraster`, owned in `terrio`) and vector layers are `terrio::Layer`s (adapted from
-  `wbvector`, owned in `terrio`), re-exported by terrio (`terrio::Raster`, `terrio::Layer`,
-  `terrio::raster::RasterData`, `terrio::vector::Coord`, `terrio::vector::Curve`...).
+- **The data model is `terrio::Raster`, `terrio::Layer`, `terrio::Geometry`,
+  `terrio::crs::SpatialRef`, and `terrio::crs::Transformer`.** Rasters are `terrio::Raster`s
+  (adapted from `wbraster`, owned in `terrio`), vector layers and geometries are `terrio::Layer` /
+  `terrio::Geometry` (adapted from `wbvector`, owned in `terrio`), and CRS definitions /
+  coordinate pipelines are `terrio::crs::SpatialRef` / `terrio::crs::Transformer`, re-exported by
+  terrio (`terrio::Raster`, `terrio::Layer`, `terrio::Geometry`, `terrio::raster::RasterData`,
+  `terrio::vector::Coord`, `terrio::vector::Curve`, `terrio::crs::TransformOptions`...). From 1.0
+  on, breaking changes to these types follow semver (major versions only); before 1.0, breaking
+  changes are kept minimal and noted in the changelog.
 - **Options structs** (`RasterWriteOptions`, `WarpOptions`, `PointReadOptions`...) all implement
   `Default`: build them with `..Default::default()`. New options are added as new fields with a
   default that keeps the old behaviour, which is not considered a breaking change.

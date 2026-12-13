@@ -227,7 +227,7 @@ TERRIO_TEST_DATA=../terrio-data cargo test -p terrio -p terrio-cli --features gd
 ```
 
 In the description, say what now behaves differently, how you checked it and any limits you know
-about.
+about. The pull request template has a section for each.
 
 ## Keep learning
 

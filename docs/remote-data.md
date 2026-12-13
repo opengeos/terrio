@@ -161,19 +161,21 @@ served from the cache to that read. The streamed copy is read instead when the f
 when the filter has a CRS of its own (`--spat-srs`, `--s-srs`), when the reader has a feature
 range, when the search finds more than 16 MiB of features or would read more than 4 MiB of the
 index (or over 65,536 disjoint runs), when the filter's share of the file's extent estimates over
-32 MiB of feature data (not searched), or when a request of the search fails. This applies to `convert`
-only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox. A conversion
-downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
-(a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
-stream read the same copy. With a bbox, the layer found through the index is read once and the
-profile pass reads it where it is, so its features are fetched once, whatever the block cache holds;
-a stream with `columns`, or a feature range, still profiles through a second read, which the block
-cache serves only while the features found fit in it. A
-read given a spatial filter
-(`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
-reads the index by range requests and fetches only the features found; without one,
-`terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
-and reads every feature of the copy into memory, the bytes GDAL reads.
+32 MiB of feature data (not searched), or when a request of the search fails. This applies to
+`convert` only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox
+that does not contain the file's extent. A conversion downloads it once, and so does a stream
+without a bbox whose Arrow schema depends on the values (a geometry encoding other than WKB, or
+date fields): the pass that profiles the layer and the stream read the same copy. With a bbox, the
+layer found through the index is read once and the profile pass reads it where it is, so its
+features are fetched once, whatever the block cache holds; a stream with `columns`, or a feature
+range, still profiles through a second read, which the block cache serves only while the features
+found fit in it. A read given a spatial filter (`VectorOpenOptions::spatial_filter`, the `bbox` of
+`terrio.open_stream` and `terrio.open_vector`) reads the index by range requests and fetches only
+the features found, unless the filter contains the extent in the file's header (every feature is
+inside it, and GDAL skips the index then too): the file is then downloaded without its index and
+read from the copy, each feature checked against the filter. Without a filter, `terrio.open_vector`
+of a FlatGeobuf URL downloads it as `open_stream` does, without its index, and reads every feature
+of the copy into memory, the bytes GDAL reads.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is
@@ -409,7 +411,7 @@ The GDAL variable is read when the terrio one is not set.
 | `TERRIO_HTTP_MAX_RETRY` | `GDAL_HTTP_MAX_RETRY` | 3 |
 | `TERRIO_HTTP_RETRY_DELAY` (seconds, doubled each retry) | `GDAL_HTTP_RETRY_DELAY` | 0.5 |
 | `TERRIO_HTTP_BLOCK_SIZE` (bytes) | `CPL_VSIL_CURL_CHUNK_SIZE` | 65536 |
-| `TERRIO_HTTP_CACHE_SIZE` (bytes): the block cache of each open file, and the process-wide cache | `CPL_VSIL_CURL_CACHE_SIZE` | 67108864 |
+| `TERRIO_HTTP_CACHE_SIZE` (bytes): the block cache of each open file, and the process-wide cache | `CPL_VSIL_CURL_CACHE_SIZE` | 67108864; in a process that can use less than 1 GiB (a cgroup's memory limit) the open files share an eighth of that memory, and the process-wide cache has a quarter of that again |
 | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 | `TERRIO_HTTP_CAINFO` (additional PEM CA bundle) | `GDAL_HTTP_CAINFO` | none |
 | `TERRIO_HTTP_UNSAFESSL=YES` (do not verify TLS certificates or hostnames; takes precedence over a CA bundle, and its connections and cached bytes never mix with verified ones) | `GDAL_HTTP_UNSAFESSL` | off |
