@@ -4030,6 +4030,9 @@ and other virtual paths, which `convert` reads, are not.
 `--models PATH` (repeatable; each a `.ili` file or a directory of them) types the tables with the
 INTERLIS 2.3 models. Without it the output is the same as before.
 
+- The report (`--json`) always has the keys `missing_models`, `unknown_classes`, `unknown_fields`,
+  `text_columns`, `empty_tables` and `missing_mandatory`: empty or zero without `--models`, which
+  leaves the GeoPackage as it was.
 - Columns are `INTEGER`, `REAL`, `BOOLEAN`, `DATE`, `DATETIME` or `TEXT` as the attribute's type
   says; structures, `BAG` and `LIST` are JSON. Enumerations stay text. `MANDATORY`, on the attribute or on its domain, is only
   reported (`missing_mandatory`, a missing geometry included), not a `NOT NULL`.
