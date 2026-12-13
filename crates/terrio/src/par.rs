@@ -524,13 +524,14 @@ thread_local! {
     static SCOPED_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Restores the calling thread's previous scoped thread limit on drop (including unwind).
-struct ScopedLimitGuard(usize);
+/// Restores the calling thread's previous scoped thread limit on drop (including unwind). Not
+/// `Send`: it restores the thread that entered.
+pub(crate) struct ScopedLimitGuard(usize, std::marker::PhantomData<*const ()>);
 
 impl ScopedLimitGuard {
     #[inline]
-    fn enter(limit: usize) -> Self {
-        Self(enter_thread_limit(limit))
+    pub(crate) fn enter(limit: usize) -> Self {
+        Self(enter_thread_limit(limit), std::marker::PhantomData)
     }
 }
 
