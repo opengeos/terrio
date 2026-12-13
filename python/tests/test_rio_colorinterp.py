@@ -36,6 +36,14 @@ NOT_RGB = [(U, U, U), (GRAY, U, U), (U, G, B), (GRAY, GRAY, GRAY)]
 COLORS = [(R, G, B), (B, G, R)]
 
 
+def _gdal_gray_first(colorinterp):
+    """What GDAL 3.13.3 writes for `colorinterp` on a gray (MINISBLACK) GeoTIFF or COG: band 1 given
+    as `undefined` reads back `gray` while no other band has an interpretation of its own, so
+    `undefined` x 3 reads back `gray, undefined, undefined` (`create` + `colorinterp`, `CreateCopy`
+    and an update alike) and `undefined, green, blue` keeps its `undefined`."""
+    return (GRAY, *colorinterp[1:]) if colorinterp == (U, U, U) else colorinterp
+
+
 def _write(
     path, driver, colorinterp=None, count=3, dtype="uint8", mask=False, exact=True, **options
 ):
@@ -133,10 +141,11 @@ def test_a_cog_of_four_byte_bands_compressed_with_webp_reads_back_its_color_inte
 def test_shutil_copy_to_a_cog_keeps_the_source_color_interpretation(tmp_path, colorinterp):
     """`shutil.copy` to a COG keeps its GeoTIFF source's interpretation of three Byte bands."""
     src = tmp_path / "src.tif"
+    expected = _gdal_gray_first(colorinterp)
     _write(src, "GTiff", colorinterp, photometric="minisblack")
-    assert _read_back(src) == colorinterp
+    assert _read_back(src) == expected
     rio_shutil.copy(str(src), str(tmp_path / "copy.tif"), driver="COG")
-    assert _read_back(tmp_path / "copy.tif") == colorinterp
+    assert _read_back(tmp_path / "copy.tif") == expected
 
 
 @pytest.mark.parametrize(
@@ -146,7 +155,7 @@ def test_shutil_copy_to_a_cog_keeps_the_source_color_interpretation(tmp_path, co
         (4, "uint8", (GRAY, U, U, U), (GRAY, U, U, U)),
         (4, "uint8", (R, G, B, ALPHA), (R, G, B, ALPHA)),
         (3, "uint16", None, (GRAY, U, U)),
-        (3, "uint16", (U, U, U), (U, U, U)),
+        (3, "uint16", (U, U, U), (GRAY, U, U)),  # GDAL 3.13.3: Gray first, as Create gives
         (3, "uint16", (R, G, B), (R, G, B)),
         (5, "uint8", (R, G, B, U, U), (R, G, B, U, U)),
     ],
@@ -166,7 +175,8 @@ def test_other_cogs_keep_their_default_and_their_color_interpretation(
     """Other band counts and types (four Byte bands without WebP, three UInt16 bands, five Byte
     bands) are written gray, then undefined, by default, and keep the interpretation set."""
     path = tmp_path / "a.tif"
-    assert _write(path, "COG", colorinterp, count=count, dtype=dtype) == expected
+    before = _write(path, "COG", colorinterp, count=count, dtype=dtype)
+    assert before == (expected if colorinterp is None else colorinterp)  # the dataset says what was set
     assert _read_back(path) == expected
 
 
@@ -191,15 +201,16 @@ def test_an_update_keeps_the_color_interpretation_of_three_byte_bands(
     them red, green and blue: `undefined` x 3 came back as `undefined, green, blue`, and
     `gray, undefined, undefined` as RGB."""
     path = tmp_path / "a.tif"
+    expected = _gdal_gray_first(colorinterp) if options else colorinterp  # MINISBLACK only
     _write(path, driver, colorinterp, **options)
-    assert _read_back(path) == colorinterp
+    assert _read_back(path) == expected
     if limit:
         monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", limit)
     with rio.open(path, "r+") as dst:
         dst.update_tags(note="updated")
     with rio.open(path) as src:
         assert src.tags()["note"] == "updated"
-        assert src.colorinterp == colorinterp
+        assert src.colorinterp == expected
 
 
 @pytest.mark.parametrize(

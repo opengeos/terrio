@@ -213,9 +213,10 @@ The last one needs a one-time install: `rustup toolchain install 1.90`.
 `cargo audit` reads `.cargo/audit.toml` and fails on any known vulnerability in `Cargo.lock` or
 `fuzz/Cargo.lock`.
 
-Continuous integration runs the cargo commands on Linux for pull requests, skipping the real-data
-tests when only documentation changed. If you cannot run one locally, say so in the description; a
-red check on your pull request is a normal way to find out what to fix. The job's log shows the
+Continuous integration runs the cargo commands on Linux for pull requests. When a pull request
+changes only documentation, it skips them and checks only the site build, license headers and
+advisories (see the CI table in [testing](testing.md)). If you cannot run one locally, say so in
+the description; a red check on your pull request is a normal way to find out what to fix. The job's log shows the
 exact command that failed, so you can repeat it locally.
 
 Changes to the optional GDAL backend need GDAL installed (`pkg-config gdal` must find it):

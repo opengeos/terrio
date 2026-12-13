@@ -98,6 +98,24 @@ def windows(size: int, n: int) -> list[tuple[int, int, int, int]]:
     ]
 
 
+def single_blas_threads(env) -> dict:
+    """A copy of `env` with NumPy's BLAS and OpenMP pools at one thread, a user's own values kept.
+
+    conda-forge's NumPy (OpenBLAS) starts one thread per CPU on import, and they spin for the next
+    ~100 ms. A worker's first read comes right after its imports, and on a loaded machine its
+    threads compete with them: a 4-thread terrio window read of a Zarr store took 5 to 13 ms
+    instead of 1.5 to 2, and GDAL's reads slowed too (docs/benchmarks.md, "the environment").
+
+    Args:
+        env: The environment (a mapping).
+
+    Returns:
+        A dict of `env` with `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` set to 1 where unset or
+        empty. Only OpenMP and OpenBLAS are pinned, not MKL or Accelerate.
+    """
+    return {**env, **{k: env.get(k) or "1" for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")}}
+
+
 def terrain(np, size: int, bands: int, dtype: str):
     """Smooth terrain plus noise, per band, that compresses like real imagery or a DEM.
 
@@ -3793,8 +3811,8 @@ class VectorOps(_Operation):
     multi-geometry. Outputs are compared by `id` (`compare_by_id`). Some of the synthetic polygons
     self-intersect, which terrio's clip and buffer refuse, so those two run on the lines and on
     `poly_valid_noindex`: the valid polygons of `poly_noindex` (GEOS's `ST_IsValid`). A line
-    inside the box that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes
-    it) and kept whole by terrio, so `clip` differs on those lines. Reference: GDAL 3.13.3.
+    that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes it), and by
+    terrio's clip likewise. Reference: GDAL 3.13.3.
     """
 
     DIR, EXT = "flatgeobuf", ".fgb"
@@ -3809,8 +3827,7 @@ class VectorOps(_Operation):
     CASES = {
         "reproject": ("poly_noindex", "reproject", "EPSG:4326", 0.0),
         "simplify": ("poly_noindex", "simplify", 10.0, 0.0),  # metres, topology-preserving: ogr2ogr -simplify
-        # The middle half of the extent on each axis. Known to differ: 105 ids (of GDAL's 105,480
-        # features) are self-crossing lines GDAL splits; a report with another count is a change.
+        # The middle half of the extent on each axis.
         "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
         "clip_polygons": ("poly_valid_noindex", "clip", 0.5, 1e-9),
@@ -7173,7 +7190,7 @@ def run(args: argparse.Namespace) -> None:
         cleanup.callback(server.shutdown)
         base = f"http://127.0.0.1:{server.server_address[1]}/"
 
-        env = dict(os.environ)
+        env = single_blas_threads(os.environ)
         env.pop("PERF_MATRIX_TERRIO_BIN", None)  # the native tool's alone
         env.update(
             RAYON_NUM_THREADS=str(args.threads),
