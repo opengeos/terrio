@@ -12,7 +12,9 @@ optional backend and a reference for conformance testing.
 - Preserve lazy window/overview reads for large or remote rasters. Measure files
   opened or bytes transferred when changing I/O behavior.
 - Before porting or adapting code, read "Credit what you port" in
-  `docs/contributing.md` for permitted sources, license boundaries and attribution.
+  `docs/contributing.md` for permitted sources and license boundaries. Attribute
+  ports and adapted code with SPDX headers (REUSE) and update every applicable
+  `NOTICE` file (including crate-local notices such as `crates/terrio-crs/NOTICE`).
 - Name identifiers, including tests, after behavior (`Float32Terrain`,
   `slope_f32`). Record a reference GDAL version in a doc comment. Version numbers
   belong in names only when a public selector chooses that version, such as
