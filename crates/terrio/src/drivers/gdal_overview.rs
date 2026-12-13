@@ -2459,6 +2459,64 @@ mod tests {
         assert_eq!(memory_block(512, Some(1 << 20), bytes), OVR_BLOCK_MIN);
     }
 
+    /// The overviews of a block row computed in fewer rows (`Plan::with_chunk_height`, as a COG
+    /// writer under a memory limit does) are the ones computed in the source's block rows, for every
+    /// kernel, data type and nodata handling, including the NaN fallback of the cubic and Lanczos
+    /// kernels, which reads along a row of the chunk: infinities that a chunk edge splits from the
+    /// finite values after them. A chunk of another width does not, so only the rows shrink. The plan's
+    /// 64 bands keep the chunks 512 wide, narrower than the overview.
+    #[test]
+    fn block_rows_in_fewer_rows_are_the_same_overviews() {
+        use Method::*;
+        // A ratio of 2, and one of about 3 that no power of two gives.
+        for (src, dst) in [((4096usize, 200usize), (2048usize, 100usize)), ((4001, 203), (1333, 67))] {
+            let values: Vec<f64> = (0..src.0 * src.1)
+                .map(|i| match (i % src.0, i / src.0) {
+                    (c, _) if c < 1034 => f64::INFINITY,
+                    (c, r) if c > 2600 && (c + r) % 53 == 0 => f64::NAN,
+                    (c, r) if c > 3000 && (c + r) % 41 == 0 => 7.0,
+                    (c, r) => c as f64 * 0.37 + r as f64 * 1.3 - 1500.0,
+                })
+                .collect();
+            let same = |a: &RasterData, b: &RasterData| match (a, b) {
+                (RasterData::U16(a), RasterData::U16(b)) => a == b,
+                (RasterData::F32(a), RasterData::F32(b)) => a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                (RasterData::F64(a), RasterData::F64(b)) => a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                _ => unreachable!("one data type"),
+            };
+            for dt in [DataType::U16, DataType::F32, DataType::F64] {
+                let data = match dt {
+                    DataType::U16 => {
+                        RasterData::U16(values.iter().map(|v| if v.is_finite() { v.rem_euclid(60000.0) as u16 } else { 7 }).collect())
+                    }
+                    DataType::F32 => RasterData::F32(values.iter().map(|v| *v as f32).collect()),
+                    _ => RasterData::F64(values.clone()),
+                };
+                for nodata in [None, Some(7.0)] {
+                    for nan_aware in [false, true] {
+                        for method in [Nearest, Average, Rms, Bilinear, Cubic, CubicSpline, Lanczos, Mode, Gauss] {
+                            let plan = |bands: usize, rows: Option<usize>| {
+                                let mut plan = Plan::new(method, src, dst, bands, 512, dt);
+                                plan.nan_aware = nan_aware;
+                                rows.map_or(plan.clone(), |rows| plan.with_chunk_height(rows))
+                            };
+                            let run = |plan: &Plan| level(plan, &data, 1, nodata, Weights::default());
+                            let reference = run(&plan(64, None));
+                            for rows in [64, 32] {
+                                let label = format!("{dt:?} {method:?} nodata {nodata:?} nan_aware {nan_aware}, {rows} rows");
+                                assert!(same(&reference, &run(&plan(64, Some(rows)))), "{label}: fewer rows");
+                            }
+                            // Chunks of another width (a plan of one band: 2048 columns) do change them.
+                            let wider = !same(&reference, &run(&plan(1, None)));
+                            let fallback = src.0 == 4096 && dt == DataType::F64 && matches!(method, Cubic | Lanczos) && nodata.is_none();
+                            assert!(!fallback || wider, "{dt:?} {method:?}: a wider chunk should change the pixels near the infinities");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `GDALNoDataMaskBand` compares Float32 and Float64 values with the nodata value as GDAL
     /// 3.12's `ARE_REAL_EQUAL` does: closer than `FLT_EPSILON * |v + nodata| * 2`, FLT_EPSILON
     /// for doubles too (about 4.77e-3 about 9999), in the band's precision.
