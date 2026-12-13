@@ -3454,13 +3454,13 @@ impl TiffRows {
             )));
         }
         let mask = self.validate_mask(rows, mask)?;
-        self.check_row_working_set(data, rows, mask)?;
+        let flush = self.check_row_working_set(data, rows, mask)? * self.block_rows;
         let mut y = 0;
         while y < rows {
             // The rest of a block row, or the rows of several whole ones: a wide raster's strips
             // (a row or two, as GDAL 3.13.3 writes them) are too few to share among threads one
             // at a time.
-            let step = if self.pending_rows > 0 { self.block_rows - self.pending_rows } else { self.flush_rows() };
+            let step = if self.pending_rows > 0 { self.block_rows - self.pending_rows } else { flush };
             let count = step.min(rows - y);
             let part = if y == 0 && count == rows {
                 std::borrow::Cow::Borrowed(data)
@@ -3951,9 +3951,9 @@ impl TiffRows {
         Ok(())
     }
 
-    /// The rows [`Self::write_rows`] compresses at once, from a block row boundary: whole block rows
-    /// of about [`FLUSH_BYTES`] (a block row larger than that, such as a row of wide tiles, alone;
-    /// a block row at a time with one thread, which has no chunks to share).
+    /// The rows [`Self::write_rows`] compresses at most at once, from a block row boundary: whole
+    /// block rows of about [`FLUSH_BYTES`] (a block row larger than that, such as a row of wide
+    /// tiles, alone; a block row at a time with one thread, which has no chunks to share).
     fn flush_rows(&self) -> usize {
         if crate::par::threads() <= 1 {
             return self.block_rows;
@@ -3963,27 +3963,42 @@ impl TiffRows {
         self.block_rows * (FLUSH_BYTES / row.max(1)).max(1)
     }
 
-    /// The scratch of the LZW encoders a flush of `rows` rows after `pending_rows` pending ones runs
-    /// at once: one a thread, for the chunks of the block rows it compresses together.
-    fn lzw_scratch_bytes(&self, rows: usize, pending_rows: usize) -> Option<usize> {
+    /// The block rows of the flushes of a call giving `rows` rows (`data_len` values, after
+    /// `pending_rows` pending ones): as many as [`Self::flush_rows`] allows, fewer while the working
+    /// set of the flush is more than the memory the process can use, down to one block row, whose
+    /// working set is what a flush needed before several were compressed together.
+    fn fitting_flush_rows(&self, data_len: usize, rows: usize, pending_len: usize, pending_rows: usize, mask_len: usize) -> usize {
+        let mut k = (self.flush_rows() / self.block_rows).min(rows.saturating_add(pending_rows).div_ceil(self.block_rows)).max(1);
+        while k > 1 {
+            let bytes = self.row_working_set_bytes(data_len, rows, pending_len, pending_rows, mask_len, k);
+            if crate::dataset::fallible::check_usable(bytes, String::new).is_ok() {
+                break;
+            }
+            k = (k / 2).max(1);
+        }
+        k
+    }
+
+    /// The scratch of the LZW encoders a flush of `k` block rows runs at once: one a thread, for the
+    /// chunks of the block rows it compresses together.
+    fn lzw_scratch_bytes(&self, k: usize) -> Option<usize> {
         if self.compression != Compression::Lzw {
             return Some(0);
         }
-        self.flush_chunks(rows, pending_rows)
-            .and_then(|chunks| chunks.min(crate::par::threads()).checked_mul(super::tiff_lzw::Encoder::SCRATCH_BYTES))
+        self.flush_chunks(k).and_then(|chunks| chunks.min(crate::par::threads()).checked_mul(super::tiff_lzw::Encoder::SCRATCH_BYTES))
     }
 
-    /// The chunks a flush of `rows` rows after `pending_rows` pending ones compresses together.
-    fn flush_chunks(&self, rows: usize, pending_rows: usize) -> Option<usize> {
+    /// The chunks a flush of `k` block rows compresses together.
+    fn flush_chunks(&self, k: usize) -> Option<usize> {
         let planes = if self.layout.planar { self.bands.checked_div(self.layout.parts) } else { Some(1) };
-        let block_rows = rows.saturating_add(pending_rows).div_ceil(self.block_rows).clamp(1, self.flush_rows() / self.block_rows);
-        planes.and_then(|planes| self.across.checked_mul(planes)).and_then(|chunks| chunks.checked_mul(block_rows))
+        planes.and_then(|planes| self.across.checked_mul(planes)).and_then(|chunks| chunks.checked_mul(k))
     }
 
-    /// The most bytes the compressed chunks of such a flush take, all held until it ends: each in
-    /// the buffer its encoder wrote it in ([`encoder_bytes`]), of its chunk's padded samples.
-    fn flush_results_bytes(&self, rows: usize, pending_rows: usize) -> Option<usize> {
-        let chunks = self.flush_chunks(rows, pending_rows)?;
+    /// The most bytes the compressed chunks of a flush of `k` block rows take, all held until it
+    /// ends: each in the buffer its encoder wrote it in ([`encoder_bytes`]), of its chunk's padded
+    /// samples.
+    fn flush_results_bytes(&self, k: usize) -> Option<usize> {
+        let chunks = self.flush_chunks(k)?;
         let padded = self.chunk_w.checked_mul(self.across)?.checked_mul(self.block_rows)?;
         let block_row = padded.checked_mul(self.bands)?.checked_mul(self.data_type.size_bytes())?;
         let planes = if self.layout.planar { self.bands.checked_div(self.layout.parts)? } else { 1 };
@@ -3992,8 +4007,14 @@ impl TiffRows {
     }
 
     /// Admit the retained input, one block row's scratch, concurrent LZW encoders and the index arrays (GDAL 3.13.3).
-    fn check_row_working_set(&self, data: &RasterData, rows: usize, mask: Option<&[u8]>) -> Result<()> {
-        self.check_row_working_set_parts(data.len(), rows, self.pending.len(), self.pending_rows, mask.map_or(0, <[u8]>::len))
+    /// Returns the block rows of the call's flushes ([`Self::fitting_flush_rows`]).
+    fn check_row_working_set(&self, data: &RasterData, rows: usize, mask: Option<&[u8]>) -> Result<usize> {
+        let (mask_len, pending_len) = (mask.map_or(0, <[u8]>::len), self.pending.len());
+        let k = self.fitting_flush_rows(data.len(), rows, pending_len, self.pending_rows, mask_len);
+        let bytes = self.row_working_set_bytes(data.len(), rows, pending_len, self.pending_rows, mask_len, k);
+        crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF input slab and block-row working set are too large to allocate".into())
+            .map(|_| k)
+            .map_err(Error::ResourceLimit)
     }
 
     fn check_row_working_set_parts(
@@ -4004,7 +4025,7 @@ impl TiffRows {
         pending_rows: usize,
         mask_len: usize,
     ) -> Result<()> {
-        let bytes = self.row_working_set_bytes(data_len, rows, pending_len, pending_rows, mask_len);
+        let bytes = self.row_working_set_bytes(data_len, rows, pending_len, pending_rows, mask_len, 1);
         crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF input slab and block-row working set are too large to allocate".into())
             .map(|_| ())
             .map_err(Error::ResourceLimit)
@@ -4017,13 +4038,13 @@ impl TiffRows {
         pending_len: usize,
         pending_rows: usize,
         mask_len: usize,
+        k: usize,
     ) -> Option<usize> {
         let size = self.data_type.size_bytes();
         let pixels = self.cols.checked_mul(self.block_rows.min(self.rows));
         let row = pixels.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
-        // The rows compressed at once, when several block rows are: `flush_rows` bounds them to
-        // about `FLUSH_BYTES` of the rows given here, which is the slab when it is smaller.
-        let row = row.map(|r| r.max(data_len.saturating_mul(size).min(FLUSH_BYTES)));
+        // The `k` block rows compressed at once (one: as before they were).
+        let row = row.and_then(|r| r.checked_mul(k));
         let padded = self.chunk_w.checked_mul(self.across).and_then(|n| n.checked_mul(self.block_rows));
         let image = padded.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
         let image_indices =
@@ -4044,13 +4065,15 @@ impl TiffRows {
         } else {
             Some(0)
         };
-        let lzw_scratch = self.lzw_scratch_bytes(rows, pending_rows);
+        let lzw_scratch = self.lzw_scratch_bytes(k);
+        // The compressed chunks of one block row are counted with its `image`.
+        let results = if k > 1 { self.flush_results_bytes(k) } else { Some(0) };
         [
             data_len.checked_mul(size),
             pending_len.checked_mul(size),
             row.and_then(|n| n.checked_mul(2)),
             image.and_then(|n| n.checked_mul(2)),
-            self.flush_results_bytes(rows, pending_rows),
+            results,
             image_indices,
             mask_work,
             lzw_scratch,
@@ -6186,11 +6209,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let w = TiffRows::create(dir.path().join("results.tif").to_str().unwrap(), &header, &options, None).unwrap();
             let slab = cols * rows * 2;
-            let results = w.flush_results_bytes(rows, 0).unwrap();
+            let results = w.flush_results_bytes(rows).unwrap();
             assert!(results >= slab, "{results} bytes for {slab} bytes of samples");
-            assert_eq!(w.flush_results_bytes(1, 0), Some(results / rows), "a row");
+            assert_eq!(w.flush_results_bytes(1), Some(results / rows), "a row");
             // The total holds them besides the input slab (and the rest the check counted before).
-            let total = w.row_working_set_bytes(cols * rows, rows, 0, 0, 0).unwrap();
+            let total = w.row_working_set_bytes(cols * rows, rows, 0, 0, 0, rows).unwrap();
             total >= slab + results
         })
     }
@@ -6215,9 +6238,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let w = TiffRows::create(dir.path().join("lzw.tif").to_str().unwrap(), &header, &options, None).unwrap();
             let encoder = super::super::tiff_lzw::Encoder::SCRATCH_BYTES;
-            assert_eq!(w.lzw_scratch_bytes(1, 0), Some(encoder), "a row");
-            assert_eq!(w.lzw_scratch_bytes(rows, 0), Some(4 * encoder), "a slab");
-            assert_eq!(w.lzw_scratch_bytes(1, 1), Some(2 * encoder), "pending rows and one more");
+            assert_eq!(w.lzw_scratch_bytes(1), Some(encoder), "a row");
+            assert_eq!(w.lzw_scratch_bytes(rows), Some(4 * encoder), "a slab");
+            assert_eq!(w.lzw_scratch_bytes(2), Some(2 * encoder), "two block rows");
             true
         })
     }
