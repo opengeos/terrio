@@ -3079,7 +3079,11 @@ fn share_object_read(id: (String, String), limit: Duration, fetch: impl FnOnce()
         }
     };
     if waiting {
-        return match flight.wait(limit) {
+        let object = flight.wait(limit);
+        // A reader that gives up holds no reference to the flight while it requests the object
+        // itself: the request in flight would count it as waiting and keep its object for it.
+        drop(flight);
+        return match object {
             Some(object) => Ok(object),
             None => fetch(),
         };
@@ -6036,6 +6040,46 @@ pub(crate) mod tests {
             assert!(begun.elapsed() < Duration::from_secs(10));
             release.wait();
             assert_eq!(a.join().unwrap().unwrap(), Some(vec![1]));
+        });
+    }
+
+    /// A reader that gave up waiting does not count as waiting for the request in flight when it ends:
+    /// the object it returns is the request's own buffer, not a copy kept for the reader.
+    #[test]
+    fn a_reader_that_gave_up_waiting_holds_nothing_of_the_request_in_flight() {
+        // `clear_cache` of another test would take the flight between the readers.
+        let _serial = cache_test_guard();
+        let id = ("http://h/gave-up/chunk 0123".to_string(), "At(0, 8)".to_string());
+        let started = std::sync::Barrier::new(2);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (fetching, fetching_seen) = std::sync::mpsc::channel::<()>();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (wait, finished) = (Mutex::new(wait), Mutex::new(finished));
+        let sent = Mutex::new(Some(vec![1u8; 1000]));
+        let address = sent.lock().unwrap().as_ref().unwrap().as_ptr();
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| {
+                share_object_read(id.clone(), WAIT_IN_FLIGHT, || {
+                    started.wait();
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    Ok(sent.lock().unwrap().take())
+                })
+            });
+            started.wait();
+            let reader = s.spawn(|| {
+                share_object_read(id.clone(), Duration::from_millis(50), || {
+                    fetching.send(()).unwrap();
+                    let _ = finished.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    Ok(Some(vec![2]))
+                })
+            });
+            // The reader gave up and requests the object itself; the request in flight then ends.
+            fetching_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+            release.send(()).unwrap();
+            let sent = leader.join().unwrap().unwrap().unwrap();
+            assert_eq!(sent.as_ptr(), address, "no copy was made for a reader that does not wait");
+            finish.send(()).unwrap();
+            assert_eq!(reader.join().unwrap().unwrap(), Some(vec![2]));
         });
     }
 
