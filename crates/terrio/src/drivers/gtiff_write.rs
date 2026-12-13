@@ -3998,12 +3998,15 @@ impl TiffRows {
     /// ends: each in the buffer its encoder wrote it in ([`encoder_bytes`]), of its chunk's padded
     /// samples.
     fn flush_results_bytes(&self, k: usize) -> Option<usize> {
-        let chunks = self.flush_chunks(k)?;
+        self.flush_chunks(k)?.checked_mul(encoder_bytes(self.compression, self.chunk_raw_bytes()?).0)
+    }
+
+    /// The bytes of the samples of one chunk, padded.
+    fn chunk_raw_bytes(&self) -> Option<usize> {
         let padded = self.chunk_w.checked_mul(self.across)?.checked_mul(self.block_rows)?;
         let block_row = padded.checked_mul(self.bands)?.checked_mul(self.data_type.size_bytes())?;
         let planes = if self.layout.planar { self.bands.checked_div(self.layout.parts)? } else { 1 };
-        let raw = block_row / self.across.checked_mul(planes)?.max(1);
-        chunks.checked_mul(encoder_bytes(self.compression, raw).0)
+        Some(block_row / self.across.checked_mul(planes)?.max(1))
     }
 
     /// Admit the retained input, one block row's scratch, concurrent LZW encoders and the index arrays (GDAL 3.13.3).
@@ -4070,8 +4073,23 @@ impl TiffRows {
         };
         let lzw_scratch = self.lzw_scratch_bytes(k);
         // The match finder and sequences each thread that deflates keeps.
-        let deflate_scratch = if k > 1 && matches!(self.compression, Compression::Deflate | Compression::LercDeflate) {
-            self.flush_chunks(k).and_then(|chunks| chunks.min(crate::par::threads()).checked_mul(crate::deflate_compress::SCRATCH_BYTES))
+        // The mask's tiles are always deflated, whatever the image's codec, after its chunks.
+        let deflaters =
+            if matches!(self.compression, Compression::Deflate | Compression::LercDeflate) { self.flush_chunks(k) } else { Some(0) };
+        let mask_deflaters = if self.mask.is_some() { self.across.checked_mul(k) } else { Some(0) };
+        let deflate_scratch = if k > 1 {
+            deflaters
+                .zip(mask_deflaters)
+                .and_then(|(image, mask)| image.max(mask).min(crate::par::threads()).checked_mul(crate::deflate_compress::SCRATCH_BYTES))
+        } else {
+            Some(0)
+        };
+        // What each thread's encoder holds besides its output, for the codecs whose scratch is not
+        // counted above ([`encoder_bytes`]: Zstandard's tables, for one).
+        let encoder_work = if k > 1 && !matches!(self.compression, Compression::None | Compression::Lzw | Compression::Deflate) {
+            self.flush_chunks(k)
+                .zip(self.chunk_raw_bytes())
+                .and_then(|(chunks, raw)| chunks.min(crate::par::threads()).checked_mul(encoder_bytes(self.compression, raw).1))
         } else {
             Some(0)
         };
@@ -4087,6 +4105,7 @@ impl TiffRows {
             mask_work,
             lzw_scratch,
             deflate_scratch,
+            encoder_work,
             Some(1 << 20),
         ]
         .into_iter()
@@ -6279,6 +6298,38 @@ mod tests {
             let total = w.row_working_set_bytes(cols * rows, rows, 0, 0, 0, rows).unwrap();
             // And the match finder and sequences of the four threads that deflate them.
             total >= slab + results + 4 * crate::deflate_compress::SCRATCH_BYTES
+        })
+    }
+
+    /// A flush of several block rows counts what each thread's encoder holds besides its output
+    /// (Zstandard's tables), and the DEFLATE scratch of its mask's tiles whatever the image's codec.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_flush_counts_zstandard_workspace_and_mask_deflate_scratch() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (256, 64);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let mut header =
+                crate::RasterDataset::new(Raster::from_data_native(config, RasterData::U16(vec![0; cols * rows])).unwrap(), false);
+            header.raster.data = RasterData::U16(Vec::new());
+            let dir = tempfile::tempdir().unwrap();
+            let total = |compress: &str, masked: bool, k: usize| {
+                let options = crate::RasterWriteOptions {
+                    creation_options: vec![("COMPRESS".into(), compress.into()), ("BLOCKYSIZE".into(), "1".into())],
+                    mask: masked.then(Vec::new),
+                    ..Default::default()
+                };
+                let w = TiffRows::create(dir.path().join("w.tif").to_str().unwrap(), &header, &options, None).unwrap();
+                w.row_working_set_bytes(cols * rows, rows, 0, 0, 0, k).unwrap()
+            };
+            let (zstd, none) = (total("ZSTD", false, 32), total("NONE", false, 32));
+            assert!(zstd >= none + 4 * (2 << 20), "{zstd} bytes against {none}");
+            let (masked, plain) = (total("NONE", true, 32), total("NONE", false, 32));
+            assert!(masked >= plain + 4 * crate::deflate_compress::SCRATCH_BYTES, "{masked} bytes against {plain}");
+            // One block row: as before.
+            assert_eq!(total("ZSTD", false, 1), total("NONE", false, 1));
+            true
         })
     }
 
