@@ -416,28 +416,52 @@ pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRast
     };
     let driver = if matches!(kind, Kind::Hdf5) { RasterDriver::HDF5 } else { RasterDriver::NetCDF };
     let p = local.path().to_path_buf();
-    let windowed = driver.ensure_built().ok().and_then(|()| {
-        let keep = Box::new(std::sync::Arc::clone(&local));
-        let (mut ds, source) = match kind {
-            Kind::Hdf5 => match hdf5::open_lazy(&p, &file, selected.as_deref(), keep).ok()? {
-                hdf5::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
-                hdf5::Opened::Whole(ds) => (ds, None),
-            },
-            Kind::NetCdf => match netcdf::open_lazy(&p, &file, selected.as_deref(), keep).ok()? {
-                netcdf::Opened::Window(ds, w) => (ds, Some(w as Box<dyn crate::cog::WindowSource>)),
-                netcdf::Opened::Whole(ds) => (ds, None),
-            },
-        };
-        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
-        Some(match source {
-            Some(source) => crate::LazyRaster::from_source(*ds, source),
-            None => (*ds).into(),
-        })
-    });
-    match windowed {
-        Some(raster) => Some(Ok(raster)),
-        None if !remote => None,
-        None => {
+    enum LazyAttempt {
+        Opened(crate::LazyRaster),
+        WholeFailed(crate::Error),
+        Fallback,
+    }
+    let attempt = match driver.ensure_built() {
+        Err(_) => LazyAttempt::Fallback,
+        Ok(()) => {
+            let keep = Box::new(std::sync::Arc::clone(&local));
+            match kind {
+                Kind::Hdf5 => match hdf5::open_lazy(&p, &file, selected.as_deref(), keep) {
+                    Ok(hdf5::Opened::Window(mut ds, mut w)) => {
+                        if let Some(pam) = nodata::apply_pam(&p.to_string_lossy(), &mut ds) {
+                            w.add_input(pam.to_string_lossy().into_owned());
+                        }
+                        LazyAttempt::Opened(crate::LazyRaster::from_source(*ds, w))
+                    }
+                    Ok(hdf5::Opened::Whole(mut ds)) => {
+                        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
+                        LazyAttempt::Opened((*ds).into())
+                    }
+                    Ok(hdf5::Opened::WholeFailed(e)) => LazyAttempt::WholeFailed(e),
+                    Err(_) => LazyAttempt::Fallback,
+                },
+                Kind::NetCdf => match netcdf::open_lazy(&p, &file, selected.as_deref(), keep) {
+                    Ok(netcdf::Opened::Window(mut ds, mut w)) => {
+                        if let Some(pam) = nodata::apply_pam(&p.to_string_lossy(), &mut ds) {
+                            w.add_input(pam.to_string_lossy().into_owned());
+                        }
+                        LazyAttempt::Opened(crate::LazyRaster::from_source(*ds, w))
+                    }
+                    Ok(netcdf::Opened::Whole(mut ds)) => {
+                        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
+                        LazyAttempt::Opened((*ds).into())
+                    }
+                    Ok(netcdf::Opened::WholeFailed(e)) => LazyAttempt::WholeFailed(e),
+                    Err(_) => LazyAttempt::Fallback,
+                },
+            }
+        }
+    };
+    match attempt {
+        LazyAttempt::Opened(raster) => Some(Ok(raster)),
+        LazyAttempt::WholeFailed(e) => Some(whole_fallback(path, Err(e))),
+        LazyAttempt::Fallback if !remote => None,
+        LazyAttempt::Fallback => {
             // As `open_subdataset` reads it, from the copy.
             let whole = match kind {
                 Kind::Hdf5 => hdf5::read(&p, &file, selected.as_deref()),

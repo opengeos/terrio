@@ -87,17 +87,10 @@ fn signature_offset(path: &Path) -> Option<u64> {
     None
 }
 
-/// Opens an HDF5 file. Addresses in a file with a user block (JPSS products have one) are relative
-/// to the superblock, which `hdf5-reader` does not account for: such files are read from there.
+/// Opens an HDF5 file. `hdf5-reader` locates the superblock after any user block (as JPSS
+/// products have) and wraps the file handle in an offset-aware storage without copying the file.
 pub(crate) fn open_file(path: &Path) -> Result<Hdf5File> {
-    match signature_offset(path) {
-        Some(offset) if offset > 0 => {
-            let mut bytes = std::fs::read(path)?;
-            bytes.drain(..offset as usize);
-            Hdf5File::from_vec(bytes).map_err(|e| err(path, e))
-        }
-        _ => Hdf5File::open(path).map_err(|e| err(path, e)),
-    }
+    Hdf5File::open(path).map_err(|e| err(path, e))
 }
 
 /// A numeric HDF5 type, as GDAL maps the native type of a dataset.
@@ -539,13 +532,16 @@ pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, subdataset: Option<&str>) -
 fn read_file(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>) -> Result<RasterDataset> {
     match read_selected(f, path, name, subdataset, false)? {
         Read::Whole(ds) | Read::Window(ds, _) => Ok(ds),
+        Read::WholeFailed(e) => Err(e),
     }
 }
 
-/// What reading a dataset gives: the dataset whole, or without pixels and how to read them.
+/// What reading a dataset gives: the dataset whole, or without pixels and how to read them, or
+/// the error of a native whole decode that already ran and failed during a lazy open.
 enum Read {
     Whole(RasterDataset),
     Window(RasterDataset, Plan),
+    WholeFailed(Error),
 }
 
 /// Where the pixels of a dataset are: the standard layout (columns last, rows before them, at
@@ -570,6 +566,8 @@ pub(crate) enum Opened {
     /// values, geolocation arrays, an HDF-EOS field's own dimension order, more than three
     /// dimensions).
     Whole(Box<RasterDataset>),
+    /// A dataset that could not be read by window already ran and failed its native whole decode.
+    WholeFailed(Error),
 }
 
 /// Opens a dataset of a local file (by default the first) to be read by window: the pixels of a
@@ -577,10 +575,7 @@ pub(crate) enum Opened {
 /// is held as long as the reader, for the file a remote one was downloaded to.
 pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
     let f = open_file(path)?;
-    // A file with a user block is held whole in memory (its addresses are relative to the
-    // superblock, which the reader does not account for): read whole, and the copy dropped.
-    let by_window = signature_offset(path) == Some(0);
-    match read_selected(&f, path, name, subdataset, by_window)? {
+    match read_selected(&f, path, name, subdataset, true)? {
         Read::Window(ds, plan) => {
             let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
             let inputs = vec![name.to_string()];
@@ -593,6 +588,7 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
             Ok(Opened::Window(Box::new(ds), Box::new(window)))
         }
         Read::Whole(ds) => Ok(Opened::Whole(Box::new(ds))),
+        Read::WholeFailed(e) => Ok(Opened::WholeFailed(e)),
     }
 }
 
@@ -623,11 +619,8 @@ fn probe_first_chunk(dataset: &hdf5_reader::dataset::Dataset, path: &Path) -> Re
 }
 
 /// [`probe_first_chunk`] for the dataset `/name` of the file at `path` (a netCDF-4 variable), which
-/// is opened for it; a file with a user block (held whole in memory to open) is not probed.
+/// is opened through the offset-aware file handle so user-block files are probed without copying.
 pub(crate) fn probe_first_chunk_at(path: &Path, name: &str) -> Result<()> {
-    if signature_offset(path) != Some(0) {
-        return Ok(());
-    }
     let file = open_file(path)?;
     probe_first_chunk(&file.dataset(&format!("/{name}")).map_err(|e| err(path, e))?, path)
 }
@@ -815,47 +808,53 @@ fn read_dataset(
     let (data, raster_bands) = if window_plan.is_some() {
         (None, raster_bands)
     } else {
-        // Bound every simultaneously live pixel buffer before the first whole read. Using the
-        // whole shape for the selected output conservatively covers omitted dimensions too.
-        checked_dataset_bytes(&shape, Some(element), &dataset_name)?;
-        checked_dataset_bytes(&shape, output_element, &dataset_name)?;
-        let reordered = if standard { 0 } else { whole_len };
-        let parts = if t.complex.is_some() { checked_dataset_bytes(&shape, t.part_size().checked_mul(2), &dataset_name)? } else { 0 };
-        checked_peak_bytes(&[whole_len, reordered, parts, output_len], fallible::usable_memory(), &dataset_name)?;
-        let raw = ds.read_raw_bytes().map_err(|e| err(path, e))?;
-        // The whole dataset: a layout other than GDAL's is gathered with the strides of its shape.
-        let whole = raw.get(..whole_len).ok_or_else(|| err(path, "dataset shorter than its shape"))?;
-        let n = fallible::len(&[cols, rows, bands], "an HDF5 raster")?;
-        let ordered = if standard {
-            // Columns, rows and bands are distinct dimensions: they hold at most the whole dataset.
-            std::borrow::Cow::Borrowed(whole.get(..n * element).ok_or_else(|| err(path, "dataset shorter than its shape"))?)
-        } else {
-            // Refusals of the data name the file; allocation and resource refusals stay as they are.
-            let ordered = to_bsq(whole, &shape, element, x, y, other).map_err(|failure| match failure {
-                Error::InvalidData(m) => err(path, format!("{}: {m}", e.path)),
-                failure => failure,
-            })?;
-            std::borrow::Cow::Owned(ordered)
-        };
-        let decoded = match t.complex {
-            // Complex elements: each band becomes its real parts then its imaginary parts.
-            Some((im, size)) => {
-                let part = t.part_size();
-                let plane = cols * rows;
-                let mut parts = Vec::with_capacity(n * 2 * part);
-                for b in 0..bands {
-                    for offset in [0, im] {
-                        for i in 0..plane {
-                            let at = (b * plane + i) * size + offset;
-                            parts.extend_from_slice(&ordered[at..at + part]);
+        let decode_whole = || -> Result<(RasterData, usize)> {
+            // Bound every simultaneously live pixel buffer before the first whole read. Using the
+            // whole shape for the selected output conservatively covers omitted dimensions too.
+            checked_dataset_bytes(&shape, Some(element), &dataset_name)?;
+            checked_dataset_bytes(&shape, output_element, &dataset_name)?;
+            let reordered = if standard { 0 } else { whole_len };
+            let parts = if t.complex.is_some() { checked_dataset_bytes(&shape, t.part_size().checked_mul(2), &dataset_name)? } else { 0 };
+            checked_peak_bytes(&[whole_len, reordered, parts, output_len], fallible::usable_memory(), &dataset_name)?;
+            let raw = ds.read_raw_bytes().map_err(|e| err(path, e))?;
+            // The whole dataset: a layout other than GDAL's is gathered with the strides of its shape.
+            let whole = raw.get(..whole_len).ok_or_else(|| err(path, "dataset shorter than its shape"))?;
+            let n = fallible::len(&[cols, rows, bands], "an HDF5 raster")?;
+            let ordered = if standard {
+                // Columns, rows and bands are distinct dimensions: they hold at most the whole dataset.
+                std::borrow::Cow::Borrowed(whole.get(..n * element).ok_or_else(|| err(path, "dataset shorter than its shape"))?)
+            } else {
+                // Refusals of the data name the file; allocation and resource refusals stay as they are.
+                let ordered = to_bsq(whole, &shape, element, x, y, other).map_err(|failure| match failure {
+                    Error::InvalidData(m) => err(path, format!("{}: {m}", e.path)),
+                    failure => failure,
+                })?;
+                std::borrow::Cow::Owned(ordered)
+            };
+            match t.complex {
+                // Complex elements: each band becomes its real parts then its imaginary parts.
+                Some((im, size)) => {
+                    let part = t.part_size();
+                    let plane = cols * rows;
+                    let mut parts = Vec::with_capacity(n * 2 * part);
+                    for b in 0..bands {
+                        for offset in [0, im] {
+                            for i in 0..plane {
+                                let at = (b * plane + i) * size + offset;
+                                parts.extend_from_slice(&ordered[at..at + part]);
+                            }
                         }
                     }
+                    Ok((decode_parts(&parts, t, cols, rows, raster_bands)?, raster_bands))
                 }
-                (decode_parts(&parts, t, cols, rows, raster_bands)?, raster_bands)
+                None => Ok((decode_parts(&ordered, t, cols, rows, bands)?, bands)),
             }
-            None => (decode_parts(&ordered, t, cols, rows, bands)?, bands),
         };
-        (Some(decoded.0), decoded.1)
+        match decode_whole() {
+            Ok((pixels, count)) => (Some(pixels), count),
+            Err(e) if by_window => return Ok(Read::WholeFailed(e)),
+            Err(e) => return Err(e),
+        }
     };
     let attrs = ds.attributes();
     let nodata = if t.complex.is_some() { None } else { attr_f64(&attrs, "_FillValue") };
@@ -928,6 +927,10 @@ pub(crate) struct Hdf5Window {
 }
 
 impl Hdf5Window {
+    /// Adds an applied sidecar (such as a `.aux.xml` PAM file) to the window source's file list.
+    pub(crate) fn add_input(&mut self, path: String) {
+        self.inputs.push(path);
+    }
     /// The samples of a window of some bands (numbered from 1), band after band.
     fn read_window(&self, w: crate::Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
         use hdf5_reader::dataset::{SliceInfo, SliceInfoElem::Slice};
@@ -1290,12 +1293,13 @@ mod tests {
         let whole = crate::Window::full(cols, rows);
         let expired = crate::cancel::Cancellation::cancelled();
         assert!(source.read_with_cancel(0, whole, &[1, 2, 3], Some(&expired)).is_err());
-        if let Some(usable) = crate::dataset::fallible::usable_memory() {
-            let repeats = usable as usize / (cols * rows * 4) + 2;
-            let many = vec![1; repeats];
-            let full = crate::Window::full(cols, rows);
+        let ceiling = 24 * 1024 * 1024;
+        let repeats = ceiling / (cols * rows * 4) + 2;
+        let many = vec![1; repeats];
+        let full = crate::Window::full(cols, rows);
+        crate::dataset::fallible::with_usable_memory(Some(ceiling as u64), || {
             assert!(matches!(source.read(0, full, &many), Err(Error::ResourceLimit(_))));
-        }
+        });
     }
 
     #[test]
@@ -1539,5 +1543,68 @@ mod tests {
         // The only two-dimensional dataset opens directly: no subdatasets listed.
         assert!(!r.raster.metadata.iter().any(|(k, _)| k.starts_with("SUBDATASET_")));
         assert!(r.raster.metadata.contains(&("mission_name".into(), "NISAR".into())));
+    }
+
+    #[test]
+    fn window_open_includes_applied_pam_sidecar_in_file_list() {
+        use super::super::hdf5_write::{Dataset, File, H5Type, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pam_window.h5");
+        let f = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "grid".into(),
+                fill: vec![0; 4],
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![4, 4]),
+                max_shape: None,
+                data: (0..16u32).flat_map(|v| (v as f32).to_le_bytes()).collect(),
+                storage: Storage::default(),
+                attrs: Vec::new(),
+            }],
+        };
+        std::fs::write(&path, super::super::hdf5_write::encode(&f)).unwrap();
+        let path_str = path.to_str().unwrap();
+        let plain = crate::LazyRaster::open(path_str).unwrap();
+        assert_eq!(plain.file_list().unwrap(), vec![path_str.to_string()]);
+        let aux = dir.path().join("pam_window.h5.aux.xml");
+        std::fs::write(&aux, "<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>-999</NoDataValue></PAMRasterBand></PAMDataset>").unwrap();
+        let with_pam = crate::LazyRaster::open(path_str).unwrap();
+        assert_eq!(with_pam.nodata(), Some(-999.0));
+        assert_eq!(with_pam.file_list().unwrap(), vec![path_str.to_string(), aux.to_str().unwrap().to_string()]);
+    }
+
+    #[test]
+    fn user_block_hdf5_opens_by_window_and_probes_first_chunk() {
+        use super::super::hdf5_write::{Dataset, File, H5Type, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_block.h5");
+        let f = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "grid".into(),
+                fill: vec![0; 4],
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![4, 4]),
+                max_shape: None,
+                data: (0..16u32).flat_map(|v| (v as f32).to_le_bytes()).collect(),
+                storage: Storage::default(),
+                attrs: Vec::new(),
+            }],
+        };
+        let mut bytes = vec![0u8; 512];
+        bytes.extend_from_slice(&super::super::hdf5_write::encode(&f));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(signature_offset(&path), Some(512));
+        let Opened::Window(_, mut source) = open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).unwrap() else {
+            panic!("expected user-block HDF5 file to open by window");
+        };
+        let data = crate::cog::WindowSource::read(&mut *source, 0, crate::Window { x: 1, y: 2, width: 2, height: 1 }, &[1]).unwrap();
+        assert_eq!(data.to_f64_vec(), vec![9.0, 10.0]);
+        probe_first_chunk_at(&path, "grid").unwrap();
     }
 }

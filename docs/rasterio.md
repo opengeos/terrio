@@ -39,8 +39,10 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   other fallback conditions still resample palette indices numerically. Out-of-range integer
   conversions of palette nodata are unsupported for Average/RMS. Other formats
   terrio reads (ASCII grids, ERDAS Imagine, ENVI, Zarr...) are read whole when opened; a numeric netCDF
-  variable or HDF5 dataset named by a local file or by a `NETCDF:`/`HDF5:` subdataset name (a remote
-  file is downloaded once per open; with GDAL built, a variable terrio refuses is downloaded again by GDAL) is read by window, from the chunks or rows a window covers,
+  variable or HDF5 dataset named by a local file with a recognized netCDF or HDF5 extension
+  (extensionless files open by content and decode whole) or by an explicit `NETCDF:`/`HDF5:`
+  subdataset name (a remote file is downloaded once per open; with GDAL built, a variable terrio
+  refuses is downloaded again by GDAL) is read by window, from the chunks or rows a window covers,
   except complex, pixel-interleaved, geolocated and half-float ones, variables of fewer than two
   dimensions and the other layouts `docs/formats.md` lists, which are read whole.
 - **Georeferencing.** Rotated and south-up transforms are read and written (a GeoTIFF

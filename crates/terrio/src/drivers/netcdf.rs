@@ -501,6 +501,8 @@ pub(crate) enum Opened {
     /// The dataset read whole: a variable that cannot be read by window (complex values, pixel-
     /// interleaved bands, fewer than two dimensions, geolocation arrays).
     Whole(Box<RasterDataset>),
+    /// A variable that could not be read by window already ran and failed its native whole decode.
+    WholeFailed(Error),
 }
 
 /// Opens a variable of a local file (by default the first data variable) to be read by window: the
@@ -514,8 +516,15 @@ pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: B
     // Geolocation arrays are kept by a raster read whole, which the windows of a source do not
     // carry.
     if !plan.by_window() || ds.geolocation.is_some() {
-        set_pixels(&mut ds, plan.read(&f, path, None, None)?)?;
-        return Ok(Opened::Whole(Box::new(ds)));
+        return Ok(
+            match plan.read(&f, path, None, None).and_then(|data| {
+                set_pixels(&mut ds, data)?;
+                Ok(ds)
+            }) {
+                Ok(ds) => Opened::Whole(Box::new(ds)),
+                Err(e) => Opened::WholeFailed(e),
+            },
+        );
     }
     let mut window = NcWindow { file: f, path: path.to_path_buf(), plan, inputs: vec![name.to_string()], _keep: keep };
     // The first pixel, and the first chunk that was written (whose filters decode it; see
@@ -1079,6 +1088,13 @@ pub(crate) struct NcWindow {
     _keep: Box<dyn Send + Sync>,
 }
 
+impl NcWindow {
+    /// Adds an applied sidecar (such as a `.aux.xml` PAM file) to the window source's file list.
+    pub(crate) fn add_input(&mut self, path: String) {
+        self.inputs.push(path);
+    }
+}
+
 impl crate::cog::WindowSource for NcWindow {
     fn whole_read_keeps_metadata(&self) -> bool {
         true
@@ -1452,12 +1468,13 @@ mod tests {
         let whole = crate::Window::full(cols, rows);
         let expired = crate::cancel::Cancellation::cancelled();
         assert!(source.read_with_cancel(0, whole, &[1, 2, 3], Some(&expired)).is_err());
-        if let Some(usable) = crate::dataset::fallible::usable_memory() {
-            let repeats = usable as usize / (cols * rows * 4) + 2;
-            let many = vec![1; repeats];
-            let full = crate::Window::full(cols, rows);
+        let ceiling = 24 * 1024 * 1024;
+        let repeats = ceiling / (cols * rows * 4) + 2;
+        let many = vec![1; repeats];
+        let full = crate::Window::full(cols, rows);
+        crate::dataset::fallible::with_usable_memory(Some(ceiling as u64), || {
             assert!(matches!(source.read(0, full, &many), Err(Error::ResourceLimit(_))));
-        }
+        });
     }
 
     /// Explicit selection does not reopen HDF5 (or clone a byte-backed file); an unavailable

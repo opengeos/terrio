@@ -673,15 +673,16 @@ dataset's first dimension is its bands; `_FillValue` is its nodata value. Files 
 block (JPSS products) are read too. The CF `grid_mapping` of a two-dimensional dataset gives its
 CRS, and NISAR's coordinates its geotransform, as GDAL 3.13 reads them.
 
-A window of a netCDF variable or HDF5 dataset, named by a local file or by a
+A window of a netCDF variable or HDF5 dataset, named by a local file with a recognized netCDF or
+HDF5 extension (extensionless files open by content and decode whole) or by an explicit
 `NETCDF:"file":variable` or `HDF5:"file"://dataset` name (a remote file is downloaded once per
-open; with GDAL built, a variable terrio refuses is handed to GDAL, which downloads it again), is read from the chunks it covers, or the rows of a contiguous variable, not from the whole
+open; with GDAL built, a variable terrio refuses is handed to GDAL, which downloads it again), is
+read from the chunks it covers, or the rows of a contiguous variable, not from the whole
 variable: the lazy openers (`terrio.rio.open`, `LazyRaster::open`) do so for a plain numeric
 variable in the standard layout (the last two dimensions as rows and columns). Complex,
 pixel-interleaved, half-float and geolocated variables, HDF-EOS fields with their own dimension
 order, HDF5 datasets that are not two- or three-dimensional (zero-, one- or more than
-three-dimensional), HDF5 files with a user block (opened through the HDF5 driver; a `NETCDF:` open of
-the same file reads by window), character variables of netCDF-4 files (refused at open) and netCDF
+three-dimensional), character variables of netCDF-4 files (refused at open) and netCDF
 variables of fewer than two dimensions are decoded whole, as
 `terrio::open_raster` decodes every variable. Under an eager budget (VRT and STAC sources) all of
 them are. A variable whose first written chunk the reader cannot decode (a filter it lacks) is refused at
