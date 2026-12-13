@@ -4001,6 +4001,11 @@ impl TiffRows {
         self.flush_chunks(k)?.checked_mul(encoder_bytes(self.compression, self.chunk_raw_bytes()?).0)
     }
 
+    /// The padded samples of the chunks of a flush of `k` block rows being encoded at once: one a thread.
+    fn chunk_buffers_bytes(&self, k: usize) -> Option<usize> {
+        self.flush_chunks(k)?.min(crate::par::threads()).checked_mul(self.chunk_raw_bytes()?)
+    }
+
     /// The bytes of the samples of one chunk, padded.
     fn chunk_raw_bytes(&self) -> Option<usize> {
         let padded = self.chunk_w.checked_mul(self.across)?.checked_mul(self.block_rows)?;
@@ -4084,6 +4089,9 @@ impl TiffRows {
         } else {
             Some(0)
         };
+        // The padded samples of the chunk each thread encodes (`chunk_bytes` copies them): the `row`
+        // above is the rows' own, which a tile wider than the raster pads.
+        let chunk_buffers = if k > 1 { self.chunk_buffers_bytes(k) } else { Some(0) };
         // What each thread's encoder holds besides its output, for the codecs whose scratch is not
         // counted above ([`encoder_bytes`]: Zstandard's tables, for one).
         let encoder_work = if k > 1 && !matches!(self.compression, Compression::None | Compression::Lzw | Compression::Deflate) {
@@ -4105,6 +4113,7 @@ impl TiffRows {
             mask_work,
             lzw_scratch,
             deflate_scratch,
+            chunk_buffers,
             encoder_work,
             Some(1 << 20),
         ]
@@ -6327,6 +6336,19 @@ mod tests {
             assert!(zstd >= none + 4 * (2 << 20), "{zstd} bytes against {none}");
             let (masked, plain) = (total("NONE", true, 32), total("NONE", false, 32));
             assert!(masked >= plain + 4 * crate::deflate_compress::SCRATCH_BYTES, "{masked} bytes against {plain}");
+            // The padded samples of four threads' chunks: tiles of 256 x 256 UInt16 on a raster 64
+            // rows high are mostly padding, where its own rows are small.
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![
+                    ("TILED".into(), "YES".into()),
+                    ("BLOCKXSIZE".into(), "256".into()),
+                    ("BLOCKYSIZE".into(), "256".into()),
+                ],
+                ..Default::default()
+            };
+            let tiled = TiffRows::create(dir.path().join("t.tif").to_str().unwrap(), &header, &options, None).unwrap();
+            assert_eq!(tiled.chunk_buffers_bytes(4), Some(4 * 256 * 256 * 2));
+            assert!(tiled.row_working_set_bytes(cols * rows, rows, 0, 0, 0, 4).unwrap() >= 4 * 256 * 256 * 2);
             // One block row: as before.
             assert_eq!(total("ZSTD", false, 1), total("NONE", false, 1));
             true
