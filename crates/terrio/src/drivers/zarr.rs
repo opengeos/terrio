@@ -414,9 +414,7 @@ impl Array {
     /// shared. `None` when the shard is missing.
     fn shard_index(&self, key: &str, count: usize, range: Range, stamp: Option<u64>) -> Result<Option<ShardIndex>> {
         let want = stamp.unwrap_or(0);
-        if let Some(index) =
-            self.shard_indexes.lock().ok().and_then(|c| c.0.get(key).filter(|(s, _)| stamp.is_none() || *s == want).map(|(_, i)| i.clone()))
-        {
+        if let Some(index) = self.cached_shard_index(key, stamp) {
             return Ok(Some(index));
         }
         let Some(bytes) = self.node.get(key, range)? else { return Ok(None) };
@@ -442,6 +440,12 @@ impl Array {
             }
         }
         Ok(Some(index))
+    }
+
+    /// The index of the shard `key` this array already has ([`Array::shard_index`]).
+    fn cached_shard_index(&self, key: &str, stamp: Option<u64>) -> Option<ShardIndex> {
+        let want = stamp.unwrap_or(0);
+        self.shard_indexes.lock().ok().and_then(|c| c.0.get(key).filter(|(s, _)| stamp.is_none() || *s == want).map(|(_, i)| i.clone()))
     }
 
     /// The fill value as one little-endian element.
@@ -1771,13 +1775,41 @@ fn decode_chunk(
     // The shard as it is now, before its index is read: that index, and the inner chunks kept
     // from it, are of the shard that has this stamp.
     let stamp = stamp_now();
-    let Some(index) = a.shard_index(&key, count, range, stamp).map_err(err)? else { return Ok(()) };
     let inner_grid: Vec<usize> = a.chunks.iter().zip(&shard.chunks).map(|(c, i)| c.div_ceil(*i)).collect();
+    let inner_origin =
+        |j: usize| -> Vec<usize> { unravel(j, &inner_grid).iter().zip(&shard.chunks).zip(&origin).map(|((i, c), o)| o + i * c).collect() };
+    // A shard from a server, read in all its inner chunks, whose index this array has not read:
+    // the first bytes of the shard (all of it when it is smaller) are fetched at the same time as
+    // its index, rather than after it, so that a small shard takes one round. Its first runs are
+    // served from them. A window leaving inner chunks out fetches the index, then only its runs.
+    let head = std::sync::Mutex::new(None);
+    let whole = waiting
+        && inner_at_once >= 2
+        && a.cached_shard_index(&key, stamp).is_none()
+        && (0..count).all(|j| {
+            let o = inner_origin(j);
+            o.iter().zip(&a.shape).any(|(o, n)| o >= n) || wanted(&o, &shard.chunks)
+        });
+    let index = if whole {
+        let first = crate::par::map_waiting(2, 2, |i| {
+            if i == 0 {
+                return a.shard_index(&key, count, range, stamp);
+            }
+            *head.lock().map_err(|_| bad("a shard fetch panicked"))? = a.node.get(&key, Range::At(0, MAX_RUN as u64))?;
+            Ok(None)
+        })
+        .map_err(err)?;
+        first.into_iter().next().flatten()
+    } else {
+        a.shard_index(&key, count, range, stamp).map_err(err)?
+    };
+    let Some(index) = index else { return Ok(()) };
+    let head = head.into_inner().map_err(|_| bad("a shard fetch panicked"))?;
     // The inner chunks wanted and not cached, by offset in the shard: (offset, end, origin, index).
     let mut chosen: Vec<(u64, u64, Vec<usize>, usize)> = Vec::new();
     for (j, entry) in index.iter().enumerate() {
         let Some((o, l)) = *entry else { continue };
-        let iorigin: Vec<usize> = unravel(j, &inner_grid).iter().zip(&shard.chunks).zip(&origin).map(|((i, c), o)| o + i * c).collect();
+        let iorigin = inner_origin(j);
         if wanted(&iorigin, &shard.chunks) && !place_cached(&shard.inner, j, &iorigin, &shard.chunks) {
             if !allow_big && l > MAX_CHUNK_BYTES as u64 {
                 return Err(limited(format!("Zarr shard inner chunk of {l} bytes exceeds {MAX_CHUNK_BYTES} byte limit")));
@@ -1818,7 +1850,17 @@ fn decode_chunk(
         }
         let (s, e, to) = runs[r];
         let from = chosen[s].0;
-        let Some(bytes) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
+        // A run inside the head fetched with the index is not fetched again.
+        let held = head.as_deref().and_then(|h| h.get(usize::try_from(from).ok()?..usize::try_from(to).ok()?));
+        let fetched;
+        let bytes: &[u8] = match held {
+            Some(h) => h,
+            None => {
+                let Some(b) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
+                fetched = b;
+                &fetched
+            }
+        };
         let one = |(o, end, iorigin, j): &(u64, u64, Vec<usize>, usize)| -> Result<()> {
             if let Some(c) = cancel {
                 c.check()?;

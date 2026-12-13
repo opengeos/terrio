@@ -709,6 +709,83 @@ fn overlapping_windows_fetch_their_shared_edge_chunks_once() {
     }
 }
 
+/// A read of every inner chunk of a shard asks for the start of the shard (all of it when it is
+/// smaller than 1 MiB) at the same time as its index, so a small shard takes one round and no
+/// byte of its inner chunks is fetched twice. A window leaving inner chunks out keeps the index
+/// first, then only the runs it needs.
+#[test]
+fn whole_shard_reads_fetch_the_shard_start_with_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("w.zarr");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("zarr.json"), r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#).unwrap();
+    // UInt16 values row * 1000 + col, stored uncompressed in one shard of 8 x 8 inner chunks:
+    // `s` of 256 x 256 (256 KiB), `l` of 1024 x 1024 (2 MiB).
+    let value = |r: usize, c: usize| (r * 1000 + c) as u16;
+    for (name, side) in [("s", 256usize), ("l", 1024)] {
+        let inner = side / 8;
+        let meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [side, side], "data_type": "uint16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [side, side]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 0, "dimension_names": ["y", "x"],
+            "attributes": {"spatial:transform": [10.0, 0.0, 500000.0, 0.0, -10.0, 4600000.0], "proj:code": "EPSG:32633"},
+            "codecs": [{"name": "sharding_indexed", "configuration": {
+                "chunk_shape": [inner, inner],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
+                "index_location": "end"}}]
+        });
+        write_sharded(&store.join(name), [side, side], [side, side], [inner, inner], meta, |iy, ix| {
+            Some(
+                (iy * inner..iy * inner + inner)
+                    .flat_map(|r| (ix * inner..ix * inner + inner).flat_map(move |c| value(r, c).to_le_bytes()))
+                    .collect(),
+            )
+        });
+    }
+    let (url, counter) = serve(dir.path().to_path_buf());
+    // The shard's index: 64 entries of 16 bytes and a checksum.
+    let index = 64 * 16 + 4;
+    for (name, side, whole_requests) in [("s", 256usize, 2), ("l", 1024, 3)] {
+        let inner = side / 8;
+        let shard_size = (side * side * 2 + index) as u64;
+        let mut r = terrio::open_raster_lazy(&format!("ZARR:\"{url}/w.zarr\":/{name}")).unwrap();
+        // Each of the first two requests waits for the other: a plan sending the index first
+        // would wait out the 10 seconds.
+        counter.hold_for.store(2, Ordering::SeqCst);
+        counter.most_in_flight.store(0, Ordering::SeqCst);
+        counter.take();
+        let all = r.read().unwrap();
+        counter.hold_for.store(0, Ordering::SeqCst);
+        let (requests, bytes) = counter.take();
+        assert!(counter.most_in_flight.load(Ordering::SeqCst) >= 2, "{name}: the index and the shard start were not in flight together");
+        for (row, col) in [(0, 0), (side - 1, side - 1), (inner + 3, 2 * inner + 5)] {
+            assert_eq!(all.raster.get(0, row as isize, col as isize), value(row, col) as f64, "{name} {row} {col}");
+        }
+        // The shard once, and its index again (the second request of a shard under 1 MiB); the
+        // 2 MiB shard: its first MiB with the index, then the second MiB.
+        assert_eq!(requests, whole_requests, "{name}");
+        assert_eq!(bytes, shard_size + if name == "s" { index as u64 } else { 0 }, "{name}");
+        // A fresh reader's window leaving the last row of inner chunks out: the index, then runs.
+        let mut r = terrio::open_raster_lazy(&format!("ZARR:\"{url}/w.zarr\":/{name}")).unwrap();
+        counter.most_in_flight.store(0, Ordering::SeqCst);
+        counter.take();
+        let w = r.read_window(Window::new(0, 0, side, side - inner), &WindowOptions::default()).unwrap();
+        let (requests, bytes) = counter.take();
+        // One run after the index (`l` has two, in flight together): never together with the index.
+        if name == "s" {
+            assert_eq!(counter.most_in_flight.load(Ordering::SeqCst), 1, "{name}: a window of part of the shard asked for the index first");
+        }
+        assert_eq!(requests, whole_requests, "{name}");
+        assert_eq!(bytes, (56 * inner * inner * 2 + index) as u64, "{name}");
+        for (row, col) in [(0, 0), (side - inner - 1, side - 1)] {
+            assert_eq!(w.raster.get(0, row as isize, col as isize), value(row, col) as f64, "{name} {row} {col}");
+        }
+        assert_eq!(w.raster.data.to_f64_vec(), all.raster.data.to_f64_vec()[..side * (side - inner)].to_vec(), "{name}");
+    }
+}
+
 #[test]
 fn float16_and_value_codecs() {
     let dir = tempfile::tempdir().unwrap();
