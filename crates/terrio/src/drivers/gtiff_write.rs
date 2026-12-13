@@ -3020,6 +3020,10 @@ enum RowWriter {
     Cog(Box<std::sync::Mutex<CogWriter>>),
 }
 
+/// The input bytes of the block rows [`TiffRows::write_rows`] compresses at once, so that strips of
+/// a row or two (GDAL's default for a raster 16384 or more pixels wide) are compressed in parallel.
+const FLUSH_BYTES: usize = 16 << 20;
+
 /// A GeoTIFF written block row by block row (see [`GeoTiffWriter`]).
 struct TiffRows {
     file: std::io::BufWriter<Rewrite>,
@@ -3449,7 +3453,9 @@ impl TiffRows {
         self.check_row_working_set(data, rows, mask)?;
         let mut y = 0;
         while y < rows {
-            let count = (self.block_rows - self.pending_rows).min(rows - y);
+            // The rest of a block row, or the rows of several whole ones: a wide raster's strips
+            // are a row or two, too few to share among threads one at a time.
+            let count = if self.pending_rows > 0 { self.block_rows - self.pending_rows } else { self.flush_rows() }.min(rows - y);
             let part = if y == 0 && count == rows {
                 std::borrow::Cow::Borrowed(data)
             } else {
@@ -3939,6 +3945,14 @@ impl TiffRows {
         Ok(())
     }
 
+    /// The rows [`Self::write_rows`] compresses at once, from a block row boundary: whole block rows
+    /// of about [`FLUSH_BYTES`] (a block row larger than that, such as a row of wide tiles, alone).
+    fn flush_rows(&self) -> usize {
+        let size = self.data_type.size_bytes();
+        let row = self.chunk_w.saturating_mul(self.across).saturating_mul(self.bands).saturating_mul(size).saturating_mul(self.block_rows);
+        self.block_rows * (FLUSH_BYTES / row.max(1)).max(1)
+    }
+
     /// Admit the retained input, one block row's scratch, concurrent LZW encoders and the index arrays (GDAL 3.13.3).
     fn check_row_working_set(&self, data: &RasterData, rows: usize, mask: Option<&[u8]>) -> Result<()> {
         self.check_row_working_set_parts(data.len(), rows, self.pending.len(), self.pending_rows, mask.map_or(0, <[u8]>::len))
@@ -3955,6 +3969,8 @@ impl TiffRows {
         let size = self.data_type.size_bytes();
         let pixels = self.cols.checked_mul(self.block_rows.min(self.rows));
         let row = pixels.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
+        // The rows compressed at once, when several block rows are.
+        let row = row.map(|r| r.max(data_len.saturating_mul(size).min(FLUSH_BYTES)));
         let padded = self.chunk_w.checked_mul(self.across).and_then(|n| n.checked_mul(self.block_rows));
         let image = padded.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
         let image_indices =
@@ -6005,8 +6021,9 @@ mod tests {
         }
     }
 
-    /// A failed GeoTIFF row write retains only the failed block row and refuses further rows
-    /// and finish; the unconsumed tail of a large caller slab is never copied.
+    /// A failed GeoTIFF row write retains only the rows of the failed flush (a block row, or the
+    /// block rows of [`FLUSH_BYTES`] of input) and refuses further rows and finish; the unconsumed
+    /// tail of a larger caller slab is never copied.
     #[test]
     fn failed_row_writes_stop_the_writer() {
         let raster = overview_fixture(1, DataType::U8, RasterData::U8((0..65 * 35).map(|i| (i % 251) as u8).collect()));
@@ -6026,13 +6043,53 @@ mod tests {
         assert!(w.write_rows(&slice_rows(&raster.data, 35, 20..35, 65, 1), 15, None).is_err());
         assert_eq!(w.rows_written(), 16);
         drop(w);
-        // A later block row fails before consuming the last three rows of the caller slab.
+        // A later flush fails with the rows of the caller slab it holds: all of them here, 19 rows
+        // of 65 bytes in a flush of 16 MiB.
         let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
         w.write_rows(&slice_rows(&raster.data, 35, 0..16, 65, 1), 16, None).unwrap();
         w.pos = u64::from(u32::MAX);
         assert!(w.write_rows(&slice_rows(&raster.data, 35, 16..35, 65, 1), 19, None).is_err());
-        assert_eq!(w.rows_written(), 32);
+        assert_eq!(w.rows_written(), 35);
         assert!(w.finish().is_err());
+    }
+
+    /// Strips of a row, which GDAL writes for a raster 16384 or more pixels wide, are compressed
+    /// together when a slab holds many of them, by several threads: the file is the one written a
+    /// row at a time.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn strips_of_a_row_in_one_slab_are_compressed_in_parallel() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            use std::sync::atomic::Ordering::Relaxed;
+            let (cols, rows) = (256, 2048);
+            let data = RasterData::U16((0..cols * rows).map(|i| ((i * 7919) % 10007) as u16).collect());
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let raster = Raster::from_data_native(config, data.clone()).unwrap();
+            let mut header = crate::RasterDataset::new(raster, false);
+            header.raster.data = RasterData::U16(Vec::new());
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("COMPRESS".into(), "DEFLATE".into()), ("BLOCKYSIZE".into(), "1".into())],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("strips.tif");
+            let write = |per_call: usize| {
+                let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
+                for y in (0..rows).step_by(per_call) {
+                    w.write_rows(&slice_rows(&data, rows, y..y + per_call, cols, 1), per_call, None).unwrap();
+                }
+                w.finish().unwrap();
+                std::fs::read(&path).unwrap()
+            };
+            PEAK_COMPRESSIONS.store(0, Relaxed);
+            let by_row = write(1);
+            assert_eq!(PEAK_COMPRESSIONS.load(Relaxed), 1, "a row at a time");
+            PEAK_COMPRESSIONS.store(0, Relaxed);
+            let slab = write(rows);
+            assert!(PEAK_COMPRESSIONS.load(Relaxed) > 1, "one strip at a time");
+            by_row == slab
+        })
     }
 
     /// Invalid slabs must fail before consuming rows or changing the native overview state.
