@@ -2,6 +2,7 @@
 GitHub's form schema. Run on every pull request by the `templates` job of ci.yml."""
 
 import importlib.util
+import unittest
 from pathlib import Path
 
 import yaml
@@ -20,30 +21,6 @@ def draft_changelog():
     return module
 
 
-def test_unfilled_template_gives_no_changelog_entry():
-    # An empty first paragraph makes the drafter fall back to the title, rather than to a line
-    # of the template's own text.
-    assert draft_changelog().first_paragraph(TEMPLATE.read_text()) == ""
-
-
-def test_filled_template_gives_the_authors_first_paragraph():
-    entry = "`terrio warp` keeps the input's nodata value."
-    template = TEMPLATE.read_text()
-    assert template.count("\n## Changes\n") == 1, "the template's Changes heading moved"
-    body = template.replace(
-        "\n## Changes\n", f"\n{entry}\n\nCloses #1.\n\n## Changes\n"
-    )
-    assert draft_changelog().first_paragraph(body) == entry
-
-
-def test_filled_sections_without_opening_entry_give_no_changelog_entry():
-    template = TEMPLATE.read_text()
-    body = template.replace("## Validation\n", "## Validation\n\nRan pytest.\n")
-    assert draft_changelog().first_paragraph(body) == ""
-    legacy = "## Summary\n\nAdds a flag.\n\n## Validation\n\nRan pytest.\n"
-    assert draft_changelog().first_paragraph(legacy) == "Adds a flag."
-
-
 def forms():
     return {
         path.name: yaml.safe_load(path.read_text())
@@ -52,30 +29,51 @@ def forms():
     }
 
 
-def test_issue_forms_follow_the_schema():
-    for name, form in forms().items():
-        assert {"name", "description", "body"} <= form.keys(), name
-        fields = [item for item in form["body"] if item["type"] != "markdown"]
-        assert fields, name
-        ids = [item["id"] for item in fields]
-        assert len(ids) == len(set(ids)), name
-        labels = [item["attributes"]["label"] for item in fields]
-        assert len(labels) == len(set(labels)), name
-        for item in fields:
-            assert item["type"] in {"input", "textarea", "dropdown", "checkboxes"}, name
-            options = item["attributes"].get("options", [])
-            texts = [o["label"] if isinstance(o, dict) else o for o in options]
-            assert len(texts) == len(set(texts)), (name, item["id"])
-            if item["type"] in {"dropdown", "checkboxes"}:
-                assert options, (name, item["id"])
+class TestGitHubTemplates(unittest.TestCase):
+    def test_unfilled_template_gives_no_changelog_entry(self):
+        # An empty first paragraph makes the drafter fall back to the title, rather than to a line
+        # of the template's own text.
+        self.assertEqual(draft_changelog().first_paragraph(TEMPLATE.read_text()), "")
 
+    def test_filled_template_gives_the_authors_first_paragraph(self):
+        entry = "`terrio warp` keeps the input's nodata value."
+        template = TEMPLATE.read_text()
+        self.assertEqual(template.count("\n## Changes\n"), 1, "the template's Changes heading moved")
+        body = template.replace(
+            "\n## Changes\n", f"\n{entry}\n\nCloses #1.\n\n## Changes\n"
+        )
+        self.assertEqual(draft_changelog().first_paragraph(body), entry)
 
-def test_issue_forms_list_the_same_surfaces():
-    surfaces = {
-        name: field["attributes"]["options"]
-        for name, form in forms().items()
-        for field in form["body"]
-        if field.get("id") == "surface"
-    }
-    assert len(surfaces) == 4, surfaces  # bug, GDAL difference, performance, feature request
-    assert len(set(map(tuple, surfaces.values()))) == 1, surfaces
+    def test_filled_sections_without_opening_entry_give_no_changelog_entry(self):
+        template = TEMPLATE.read_text()
+        body = template.replace("## Validation\n", "## Validation\n\nRan pytest.\n")
+        self.assertEqual(draft_changelog().first_paragraph(body), "")
+        legacy = "## Summary\n\nAdds a flag.\n\n## Validation\n\nRan pytest.\n"
+        self.assertEqual(draft_changelog().first_paragraph(legacy), "Adds a flag.")
+
+    def test_issue_forms_follow_the_schema(self):
+        for name, form in forms().items():
+            self.assertLessEqual({"name", "description", "body"}, form.keys(), name)
+            fields = [item for item in form["body"] if item["type"] != "markdown"]
+            self.assertTrue(fields, name)
+            ids = [item["id"] for item in fields]
+            self.assertEqual(len(ids), len(set(ids)), name)
+            labels = [item["attributes"]["label"] for item in fields]
+            self.assertEqual(len(labels), len(set(labels)), name)
+            for item in fields:
+                self.assertIn(item["type"], {"input", "textarea", "dropdown", "checkboxes"}, name)
+                options = item["attributes"].get("options", [])
+                texts = [o["label"] if isinstance(o, dict) else o for o in options]
+                self.assertEqual(len(texts), len(set(texts)), (name, item["id"]))
+                if item["type"] in {"dropdown", "checkboxes"}:
+                    self.assertTrue(options, (name, item["id"]))
+
+    def test_issue_forms_list_the_same_surfaces(self):
+        surfaces = {
+            name: field["attributes"]["options"]
+            for name, form in forms().items()
+            for field in form["body"]
+            if field.get("id") == "surface"
+        }
+        self.assertEqual(len(surfaces), 4, surfaces)  # bug, GDAL difference, performance, feature request
+        self.assertEqual(len(set(map(tuple, surfaces.values()))), 1, surfaces)

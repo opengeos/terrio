@@ -45,6 +45,7 @@ body:
       label: Output
       description: |
         The complete output, if it is long. For a panic, run again with `RUST_BACKTRACE=1`; for a remote file, `TERRIO_HTTP_LOG=YES` prints each request.
+        Remove credentials, such as signed query strings and SAS tokens, from the output too.
         This is formatted as code: no backticks needed.
       render: shell
 
