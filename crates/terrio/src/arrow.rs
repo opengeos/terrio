@@ -153,7 +153,7 @@ fn arrow_err(e: impl std::fmt::Display) -> Error {
 
 /// The GeoArrow native geometry types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Native {
+pub(crate) enum Native {
     Point,
     LineString,
     Polygon,
@@ -192,7 +192,7 @@ impl Native {
         })
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Point => "point",
             Self::LineString => "linestring",
@@ -215,7 +215,7 @@ impl Native {
         }
     }
 
-    fn geometry_type(self) -> GeometryType {
+    pub(crate) fn geometry_type(self) -> GeometryType {
         match self {
             Self::Point => GeometryType::Point,
             Self::LineString => GeometryType::LineString,
@@ -374,10 +374,15 @@ fn crs_metadata(layer: &Layer) -> String {
 
 /// The native type a layer's geometries can be written as: their shared type, a mix of a type
 /// and its multi-part form counting as the multi-part form.
-fn native_type(layer: &Layer, profile: &LayerProfile) -> Result<Native> {
-    let t = match profile.features_type() {
+pub(crate) fn native_type(layer: &Layer, profile: &LayerProfile) -> Result<Native> {
+    native_type_of(layer, profile.features_type(), profile.no_geometry())
+}
+
+/// [`native_type`] for the type the geometries share (`None` for a mix) and whether there are none.
+pub(crate) fn native_type_of(layer: &Layer, shared: Option<GeometryType>, no_geometry: bool) -> Result<Native> {
+    let t = match shared {
         Some(t) => Some(t),
-        None if profile.no_geometry() => layer.geom_type,
+        None if no_geometry => layer.geom_type,
         None => {
             return Err(Error::Unsupported(format!(
                 "layer '{}' mixes geometry types, which GeoArrow's native encodings cannot hold: use WKB",
@@ -484,7 +489,7 @@ impl CoordBuf {
 }
 
 /// The data type of a native geometry column.
-fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> DataType {
+pub(crate) fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> DataType {
     let mut t = CoordBuf::data_type(z, m, layout);
     for name in kind.levels().iter().rev() {
         t = DataType::List(Arc::new(Field::new(*name, t, false)));
@@ -493,16 +498,27 @@ fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) ->
 }
 
 /// Builds a native geometry column from features.
-fn native_column(features: &[Feature], kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> Result<ArrayRef> {
+pub(crate) fn native_column(features: &[Feature], kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> Result<ArrayRef> {
+    native_column_of(features.iter().map(|f| f.geometry.as_ref()), kind, z, m, layout)
+}
+
+/// Builds a native geometry column from geometries, `None` being a null.
+pub(crate) fn native_column_of<'a>(
+    geometries: impl ExactSizeIterator<Item = Option<&'a Geometry>>,
+    kind: Native,
+    z: bool,
+    m: bool,
+    layout: CoordinateLayout,
+) -> Result<ArrayRef> {
     let depth = kind.levels().len();
     let mut coords = CoordBuf::new(z, m);
     // Offsets of each list level, outermost first.
     let mut offsets: Vec<Vec<usize>> = vec![vec![0]; depth];
-    let mut valid = Vec::with_capacity(features.len());
+    let mut valid = Vec::with_capacity(geometries.len());
     let nan = Coord { x: f64::NAN, y: f64::NAN, z: None, m: None };
-    for f in features {
-        valid.push(f.geometry.is_some());
-        let Some(g) = &f.geometry else {
+    for g in geometries {
+        valid.push(g.is_some());
+        let Some(g) = g else {
             if kind == Native::Point {
                 coords.push(&nan);
             }

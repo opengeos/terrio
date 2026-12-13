@@ -14,13 +14,16 @@
 //! The writer follows GeoParquet 1.1 as GDAL writes it: WKB geometries in a `geometry` column, a
 //! `geometry_bbox` covering column (Float32, rounded outward), Snappy compression, and the `geo` metadata with the geometry
 //! types, bounds and CRS.
+//! `GEOMETRY_ENCODING=GEOARROW` writes GeoArrow native geometries (coordinates in a struct) of the type the features share
+//! (GDAL 3.13.3's `GEOARROW`) instead of WKB, with the same covering column and `geo` metadata.
 
 use super::datetime::{format_date, format_datetime, parse_date, parse_datetime};
 use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows};
 use super::geoparquet_column_order::ColumnOrderWriter;
 use super::geoparquet_zstd::{self, SharedInput};
-use super::parquet_options::{ParquetCompression, ParquetOptions};
+use super::parquet_options::{ParquetCompression, ParquetGeometryEncoding, ParquetOptions};
 use super::profile::LayerProfile;
+use crate::arrow::{CoordinateLayout, Native, native_column_of, native_data_type, native_type_of};
 use crate::crs::SpatialRef;
 use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
@@ -1206,14 +1209,16 @@ fn coords(a: &dyn Array) -> Vec<Coord> {
             let s = a.as_struct();
             let col = |n: &str| fields.iter().position(|f| f.name() == n).map(|i| f64s(s.column(i)));
             let (Some(x), Some(y)) = (col("x"), col("y")) else { return Vec::new() };
-            let z = col("z");
-            (0..x.len()).map(|i| Coord { x: x[i], y: y[i], z: z.as_ref().map(|z| z[i]), m: None }).collect()
+            let (z, m) = (col("z"), col("m"));
+            (0..x.len()).map(|i| Coord { x: x[i], y: y[i], z: z.as_ref().map(|z| z[i]), m: m.as_ref().map(|m| m[i]) }).collect()
         }
         DataType::FixedSizeList(_, n) => {
             let l = a.as_fixed_size_list();
             let n = *n as usize;
             let v = f64s(l.values());
-            (0..l.len()).map(|i| Coord { x: v[i * n], y: v[i * n + 1], z: (n > 2).then(|| v[i * n + 2]), m: None }).collect()
+            (0..l.len())
+                .map(|i| Coord { x: v[i * n], y: v[i * n + 1], z: (n > 2).then(|| v[i * n + 2]), m: (n > 3).then(|| v[i * n + 3]) })
+                .collect()
         }
         _ => Vec::new(),
     }
@@ -1304,8 +1309,12 @@ pub fn to_bytes(layer: &Layer) -> Result<Vec<u8>> {
 
 /// Encodes a layer as a GeoParquet file.
 pub fn to_bytes_with(layer: &Layer, options: &ParquetOptions) -> Result<Vec<u8>> {
-    let profile = if ParquetEncoder::needs_profile(layer) { LayerProfile::of(layer) } else { LayerProfile::new(layer) };
-    let enc = ParquetEncoder::new(layer, &profile).with_options(options)?;
+    let profile = if ParquetEncoder::needs_profile(layer) || options.geometry_encoding != ParquetGeometryEncoding::Wkb {
+        LayerProfile::of(layer)
+    } else {
+        LayerProfile::new(layer)
+    };
+    let enc = ParquetEncoder::new(layer, &profile).with_options(options, layer, &profile)?;
     let mut buf = Vec::new();
     let mut writer = enc.writer(&mut buf)?;
     for chunk in layer.features.chunks(enc.options.row_group_size) {
@@ -1328,6 +1337,9 @@ pub(crate) struct ParquetEncoder {
     schema: Arc<Schema>,
     crs: Option<Value>,
     options: ParquetOptions,
+    /// The GeoArrow geometry type, and whether the coordinates have Z and M, when the geometry
+    /// column is native; `None` for WKB.
+    native: Option<(Native, bool, bool)>,
 }
 
 /// A record batch, and what its geometries hold for the `geo` metadata.
@@ -1381,14 +1393,44 @@ impl ParquetEncoder {
         let mut schema_fields: Vec<Field> = fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect();
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
         schema_fields.push(Field::new("geometry_bbox", DataType::Struct(bbox_fields.clone()), true));
-        Self { kinds, bbox_fields, schema: Arc::new(Schema::new(schema_fields)), crs: geo_crs(layer), options: ParquetOptions::default() }
+        Self {
+            kinds,
+            bbox_fields,
+            schema: Arc::new(Schema::new(schema_fields)),
+            crs: geo_crs(layer),
+            options: ParquetOptions::default(),
+            native: None,
+        }
     }
 
-    /// The encoder with the compression and row group size of `options`, GDAL's layer creation
-    /// options of the Parquet driver (Snappy and 65,536 rows by default).
-    pub(crate) fn with_options(mut self, options: &ParquetOptions) -> Result<Self> {
+    /// The encoder with the compression, row group size and geometry encoding of `options`, GDAL's
+    /// layer creation options of the Parquet driver (Snappy, 65,536 rows and WKB by default).
+    /// A GeoArrow geometry column takes its type from `profile`, which must describe all the
+    /// features of `layer`.
+    pub(crate) fn with_options(mut self, options: &ParquetOptions, layer: &Layer, profile: &LayerProfile) -> Result<Self> {
         options.check()?;
         self.options = *options;
+        if options.geometry_encoding == ParquetGeometryEncoding::GeoArrow {
+            // Empty geometries (no bounds) are written as null: only the others set the type and
+            // the dimensions.
+            let g = &profile.geometry.bounded;
+            if g.any_z && g.missing_z || g.has_m && g.missing_m {
+                return Err(Error::Unsupported(format!(
+                    "layer '{}' mixes geometries with and without {}, which one GeoArrow column cannot hold: use WKB",
+                    layer.name,
+                    if g.any_z && g.missing_z { "Z values" } else { "M values" }
+                )));
+            }
+            // A layer of only empty geometries takes the type they have.
+            let shared = g.shared.or(profile.geometry.shared);
+            let kind = native_type_of(layer, shared.flatten(), shared.is_none())?;
+            let (z, m) = (g.any_z, g.has_m);
+            let mut fields: Vec<Field> = self.schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+            let geometry = fields.len() - 2;
+            fields[geometry] = Field::new("geometry", native_data_type(kind, z, m, CoordinateLayout::Separated), true);
+            self.schema = Arc::new(Schema::new(fields));
+            self.native = Some((kind, z, m));
+        }
         // Resolved now, so that a codec the build cannot write is refused before the output file
         // is created.
         self.compression()?;
@@ -1439,6 +1481,7 @@ impl ParquetEncoder {
             rows: 0,
             groups: 0,
             row_group_size: self.options.row_group_size,
+            encoding: self.native.map_or("WKB", |(kind, ..)| kind.name()),
             crs: self.crs.clone(),
             geo: GeoStats::default(),
         })
@@ -1472,10 +1515,11 @@ impl ParquetEncoder {
                 let (z, m) = crate::vector::geometry_dims(g);
                 (g.geom_type(), z, m)
             });
-            (bb.is_some().then(|| g.map(crate::vector::to_wkb)).flatten(), bb, t)
+            (bb.is_some().then(|| g.filter(|_| self.native.is_none()).map(crate::vector::to_wkb)).flatten(), bb, t)
         });
         for (geometry, bb, t) in encoded {
-            if let Some((t, z, m)) = t {
+            // A native column stores one type, which is the one listed (see below).
+            if let (Some((t, z, m)), None) = (t, self.native) {
                 super::profile::add_type_name(&mut geo.type_names, t, z, m);
             }
             if let Some(b) = &bb {
@@ -1495,7 +1539,20 @@ impl ParquetEncoder {
                 builder.append_value(v);
             }
         }
-        columns.push(Arc::new(wkb.finish()));
+        // Listed when features are written, as the reader restores the layer's type from it.
+        if let Some((kind, z, m)) = self.native
+            && !chunk.is_empty()
+        {
+            super::profile::add_type_name(&mut geo.type_names, kind.geometry_type(), z, m);
+        }
+        columns.push(match self.native {
+            // An empty geometry (no bounds) is null, as in WKB output.
+            Some((kind, z, m)) => {
+                let geometries = chunk.iter().zip(&valid).map(|(f, v)| f.geometry.as_ref().filter(|_| *v));
+                native_column_of(geometries, kind, z, m, CoordinateLayout::Separated)?
+            }
+            None => Arc::new(wkb.finish()),
+        });
         let bbox_arrays: Vec<ArrayRef> = bounds.iter_mut().map(|b| Arc::new(b.finish()) as ArrayRef).collect();
         let bbox = StructArray::try_new(self.bbox_fields.clone(), bbox_arrays, Some(valid.into())).map_err(|e| perr(&e))?;
         columns.push(Arc::new(bbox));
@@ -1528,6 +1585,8 @@ pub(crate) struct ParquetFileWriter<W: std::io::Write + Send> {
     rows: usize,
     groups: usize,
     row_group_size: usize,
+    /// The `encoding` of the `geo` metadata.
+    encoding: &'static str,
     /// The `crs` of the `geo` metadata (see `geo_metadata`).
     crs: Option<Value>,
     geo: GeoStats,
@@ -1592,18 +1651,18 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
     /// Writes the last row group and the footer, with the `geo` metadata, and returns the output.
     pub(crate) fn close(mut self) -> Result<W> {
         self.flush_group()?;
-        let geo = geo_metadata(self.crs.take(), &self.geo);
+        let geo = geo_metadata(self.encoding, self.crs.take(), &self.geo);
         self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string()));
         self.writer.into_inner().map_err(|e| perr(&e))?.finish().map_err(|e| perr(&e))
     }
 }
 
 /// The `geo` metadata of a file whose geometries `geo` describes, with `crs` (from `geo_crs`).
-fn geo_metadata(crs: Option<Value>, geo: &GeoStats) -> Value {
+fn geo_metadata(encoding: &str, crs: Option<Value>, geo: &GeoStats) -> Value {
     let types = &geo.type_names;
     let bounds = geo.bbox;
     let mut col = json!({
-        "encoding": "WKB",
+        "encoding": encoding,
         "geometry_types": types,
         "covering": {"bbox": {
             "xmin": ["geometry_bbox", "xmin"], "ymin": ["geometry_bbox", "ymin"],
@@ -3086,6 +3145,286 @@ mod tests {
         let [_, _, x1, y1] = extents[5];
         assert_eq!(read_filtered(path, Some((x1, y1, x1 + 1.0, y1 + 1.0))).unwrap().len(), 1);
         assert_eq!(read_filtered(path, Some((x1 + 1e-3, y1, x1 + 1.0, y1 + 1.0))).unwrap().len(), 0);
+    }
+
+    /// `GEOMETRY_ENCODING=GEOARROW` writes the geometries in GeoArrow's native encoding of their
+    /// type (named in the `geo` metadata, with the covering column of WKB output): every type reads
+    /// back as the WKB file's geometries do, and a bounding-box read selects the same rows.
+    #[test]
+    fn geoarrow_geometry_encoding_reads_back_as_wkb_does() {
+        let c = |x: f64, y: f64| Coord::xy(x, y);
+        let ring = |x: f64| vec![c(x, 0.0), c(x + 1.0, 0.0), c(x + 1.0, 1.0), c(x, 0.0)];
+        let layers: [(&str, Vec<Option<Geometry>>); 6] = [
+            ("point", vec![Some(Geometry::point(1.0, 2.0)), None, Some(Geometry::point(30.0, 4.0))]),
+            (
+                "linestring",
+                vec![
+                    Some(Geometry::LineString(vec![c(0.0, 0.0), c(5.0, 5.0)])),
+                    None,
+                    Some(Geometry::LineString(vec![c(30.0, 0.0), c(31.0, 2.0)])),
+                ],
+            ),
+            ("polygon", vec![Some(Geometry::polygon(ring(0.0), vec![])), None, Some(Geometry::polygon(ring(30.0), vec![]))]),
+            (
+                "multipoint",
+                vec![Some(Geometry::MultiPoint(vec![c(1.0, 1.0), c(2.0, 2.0)])), None, Some(Geometry::MultiPoint(vec![c(30.0, 1.0)]))],
+            ),
+            (
+                "multilinestring",
+                vec![
+                    Some(Geometry::MultiLineString(vec![vec![c(0.0, 0.0), c(1.0, 1.0)], vec![c(2.0, 2.0), c(3.0, 3.0)]])),
+                    None,
+                    Some(Geometry::MultiLineString(vec![vec![c(30.0, 0.0), c(31.0, 1.0)]])),
+                ],
+            ),
+            (
+                "multipolygon",
+                vec![
+                    Some(Geometry::MultiPolygon(vec![(Ring(ring(0.0)), vec![]), (Ring(ring(5.0)), vec![])])),
+                    None,
+                    Some(Geometry::MultiPolygon(vec![(Ring(ring(30.0)), vec![])])),
+                ],
+            ),
+        ];
+        let mut native = ParquetOptions::default();
+        assert!(native.set("GEOMETRY_ENCODING", "GEOARROW").unwrap());
+        native.set("ROW_GROUP_SIZE", "2").unwrap();
+        let mut wkb = native;
+        wkb.set("GEOMETRY_ENCODING", "WKB").unwrap();
+        for (name, geometries) in layers {
+            let mut l = Layer::new("t").with_epsg(4326);
+            l.add_field(FieldDef::new("n", FieldType::Integer));
+            for (i, g) in geometries.into_iter().enumerate() {
+                l.push(Feature { fid: i as u64, geometry: g, attributes: vec![FieldValue::Integer(i as i64)] });
+            }
+            let (a, b) = (to_bytes_with(&l, &wkb).unwrap(), to_bytes_with(&l, &native).unwrap());
+            let geo = |bytes: &[u8]| {
+                let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.to_vec())).unwrap().metadata().clone();
+                let kv = meta.file_metadata().key_value_metadata().unwrap().iter().find(|k| k.key == "geo").unwrap();
+                serde_json::from_str::<Value>(kv.value.as_deref().unwrap()).unwrap()["columns"]["geometry"].clone()
+            };
+            let (gw, gn) = (geo(&a), geo(&b));
+            assert_eq!(gw["encoding"], "WKB");
+            assert_eq!(gn["encoding"], name);
+            // The rest of the column's metadata is the WKB file's.
+            let strip = |mut g: Value| {
+                g.as_object_mut().unwrap().remove("encoding");
+                g
+            };
+            assert_eq!(strip(gw), strip(gn), "{name}");
+            let (back_wkb, back_native) = (parse(a.clone(), "t").unwrap(), parse(b.clone(), "t").unwrap());
+            assert_eq!(back_native.features.len(), 3);
+            for (x, y) in back_wkb.features.iter().zip(&back_native.features) {
+                assert_eq!((&x.geometry, &x.attributes), (&y.geometry, &y.attributes), "{name}");
+            }
+            assert_eq!(back_native.geom_type, back_wkb.geom_type, "{name}");
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), &b).unwrap();
+            let path = file.path().to_str().unwrap();
+            // Two row groups of two rows: the box keeps the last feature only.
+            let filtered = read_filtered(path, Some((29.0, -1.0, 40.0, 10.0))).unwrap();
+            assert_eq!(filtered.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [2], "{name}");
+        }
+    }
+
+    /// Z values are kept by a GeoArrow column, the geometry type of the features comes from the
+    /// features (a type and its multi-part form make the multi-part type), and mixed types or
+    /// collections are refused before an existing output is replaced.
+    #[test]
+    fn geoarrow_geometry_encoding_takes_its_type_from_the_features() {
+        let mut native = ParquetOptions::default();
+        native.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.push(Feature { fid: 0, geometry: Some(Geometry::point_z(1.0, 2.0, 3.0)), attributes: vec![] });
+        l.push(Feature { fid: 1, geometry: Some(Geometry::point_z(4.0, 5.0, 6.0)), attributes: vec![] });
+        let back = parse(to_bytes_with(&l, &native).unwrap(), "t").unwrap();
+        assert_eq!(back.features[1].geometry, Some(Geometry::point_z(4.0, 5.0, 6.0)));
+        let ring = vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0), Coord::xy(1.0, 1.0)];
+        let mut m = Layer::new("t").with_epsg(4326);
+        m.push(Feature { fid: 0, geometry: Some(Geometry::polygon(ring.clone(), vec![])), attributes: vec![] });
+        m.push(Feature { fid: 1, geometry: Some(Geometry::MultiPolygon(vec![(Ring(ring.clone()), vec![])])), attributes: vec![] });
+        let back = parse(to_bytes_with(&m, &native).unwrap(), "t").unwrap();
+        assert_eq!(back.features[0].geometry, Some(Geometry::MultiPolygon(vec![(Ring(ring.clone()), vec![])])));
+        m.push(Feature { fid: 2, geometry: Some(Geometry::point(1.0, 1.0)), attributes: vec![] });
+        assert!(matches!(to_bytes_with(&m, &native), Err(Error::Unsupported(_))));
+        // Refused before the file is created: an existing output keeps its bytes.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"kept").unwrap();
+        let options =
+            crate::VectorWriteOptions { parquet: native, driver: Some(crate::formats::VectorDriver::Parquet), ..Default::default() };
+        assert!(crate::stream::FeatureWriter::create(file.path().to_str().unwrap(), &m, Some(&LayerProfile::of(&m)), &options).is_err());
+        assert_eq!(std::fs::read(file.path()).unwrap(), b"kept");
+    }
+
+    /// The `geometry_types` of a GeoArrow file name the type its column stores (a polygon beside a
+    /// multipolygon is stored as a multipolygon), where WKB output lists each feature's own.
+    #[test]
+    fn geoarrow_geometry_types_name_the_stored_type() {
+        let mut native = ParquetOptions::default();
+        native.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
+        let types = |l: &Layer, o: &ParquetOptions| {
+            let bytes = to_bytes_with(l, o).unwrap();
+            let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap().metadata().clone();
+            let kv = meta.file_metadata().key_value_metadata().unwrap().iter().find(|k| k.key == "geo").unwrap();
+            serde_json::from_str::<Value>(kv.value.as_deref().unwrap()).unwrap()["columns"]["geometry"]["geometry_types"].clone()
+        };
+        let ring = vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0), Coord::xy(1.0, 1.0)];
+        let mut m = Layer::new("t").with_epsg(4326);
+        m.push(Feature { fid: 0, geometry: Some(Geometry::polygon(ring.clone(), vec![])), attributes: vec![] });
+        m.push(Feature { fid: 1, geometry: Some(Geometry::MultiPolygon(vec![(Ring(ring), vec![])])), attributes: vec![] });
+        assert_eq!(types(&m, &ParquetOptions::default()), json!(["Polygon", "MultiPolygon"]));
+        assert_eq!(types(&m, &native), json!(["MultiPolygon"]));
+        let mut z = Layer::new("t").with_epsg(4326);
+        z.push(Feature { fid: 0, geometry: Some(Geometry::point_z(1.0, 2.0, 3.0)), attributes: vec![] });
+        z.push(Feature { fid: 1, geometry: None, attributes: vec![] });
+        assert_eq!(types(&z, &native), json!(["Point Z"]));
+    }
+
+    /// Features that differ in Z or in M cannot share a GeoArrow column (the 2D ones would read back
+    /// with NaN coordinates): the write is refused before the output is created. WKB keeps each
+    /// feature's dimensions.
+    #[test]
+    fn geoarrow_geometry_encoding_refuses_features_that_differ_in_z_or_m() {
+        let mut native = ParquetOptions::default();
+        native.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
+        let with_m = Coord { x: 1.0, y: 2.0, z: None, m: Some(3.0) };
+        for (a, b) in [(Geometry::point(1.0, 2.0), Geometry::point_z(3.0, 4.0, 5.0)), (Geometry::point(1.0, 2.0), Geometry::Point(with_m))]
+        {
+            let mut l = Layer::new("t").with_epsg(4326);
+            l.push(Feature { fid: 0, geometry: Some(a.clone()), attributes: vec![] });
+            l.push(Feature { fid: 1, geometry: Some(b.clone()), attributes: vec![] });
+            let wkb = parse(to_bytes_with(&l, &ParquetOptions::default()).unwrap(), "t").unwrap();
+            assert_eq!((&wkb.features[0].geometry, &wkb.features[1].geometry), (&Some(a), &Some(b)));
+            assert!(matches!(to_bytes_with(&l, &native), Err(Error::Unsupported(_))));
+        }
+    }
+
+    /// Empty geometries (no bounds), which are written as null, do not take part in choosing the
+    /// column's type or its dimensions: a Z layer with an empty 2D polygon, or a polygon layer with
+    /// an empty linestring, is written with nulls, and a layer of only empty geometries keeps its
+    /// declared type in `geometry_types`.
+    #[test]
+    fn geoarrow_geometry_encoding_ignores_empty_geometries_in_the_type_and_dimensions() {
+        let mut native = ParquetOptions::default();
+        native.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
+        let ring = |z: Option<f64>| {
+            vec![Coord { x: 0.0, y: 0.0, z, m: None }, Coord { x: 1.0, y: 0.0, z, m: None }, Coord { x: 1.0, y: 1.0, z, m: None }]
+        };
+        // Enough features for the profile to be merged from parts.
+        let many: Vec<Geometry> = (0..9000)
+            .map(|i| if i % 4097 == 4096 { Geometry::polygon(vec![], vec![]) } else { Geometry::polygon(ring(Some(1.0)), vec![]) })
+            .collect();
+        let layers: [(&str, Vec<Geometry>); 3] = [
+            ("empty 2D polygon in a Z layer", vec![Geometry::polygon(ring(Some(1.0)), vec![]), Geometry::polygon(vec![], vec![])]),
+            ("empty polygons among many Z polygons", many),
+            ("empty linestring in a polygon layer", vec![Geometry::polygon(ring(None), vec![]), Geometry::LineString(vec![])]),
+        ];
+        for (what, geometries) in layers {
+            let mut l = Layer::new("t").with_epsg(4326);
+            for (i, g) in geometries.iter().enumerate() {
+                l.push(Feature { fid: i as u64, geometry: Some(g.clone()), attributes: vec![] });
+            }
+            let back = parse(to_bytes_with(&l, &native).unwrap_or_else(|e| panic!("{what}: {e}")), "t").unwrap();
+            assert!(back.features[0].geometry.is_some() && back.features.iter().skip(1).any(|f| f.geometry.is_none()), "{what}");
+        }
+        let mut only_empty = Layer::new("t").with_epsg(4326);
+        only_empty.geom_type = Some(GeometryType::Polygon);
+        only_empty.push(Feature { fid: 0, geometry: Some(Geometry::polygon(vec![], vec![])), attributes: vec![] });
+        let back = parse(to_bytes_with(&only_empty, &native).unwrap(), "t").unwrap();
+        assert_eq!((back.features[0].geometry.clone(), back.geom_type), (None, Some(GeometryType::Polygon)));
+        // Without a declared type, the empty geometries' own type is the column's.
+        only_empty.geom_type = None;
+        let back = parse(to_bytes_with(&only_empty, &native).unwrap(), "t").unwrap();
+        assert_eq!((back.features[0].geometry.clone(), back.geom_type), (None, Some(GeometryType::Polygon)));
+    }
+
+    /// An empty geometry (no bounds) is null in WKB output; a GeoArrow column holds it as null too,
+    /// so both read back the same.
+    #[test]
+    fn geoarrow_geometry_encoding_writes_empty_geometries_as_null_like_wkb() {
+        let c = |x: f64, y: f64| Coord::xy(x, y);
+        let empty: [(&str, Geometry, Geometry); 3] = [
+            ("polygon", Geometry::polygon(vec![], vec![]), Geometry::polygon(vec![c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0)], vec![])),
+            ("linestring", Geometry::LineString(vec![]), Geometry::LineString(vec![c(0.0, 0.0), c(1.0, 1.0)])),
+            ("multipoint", Geometry::MultiPoint(vec![]), Geometry::MultiPoint(vec![c(1.0, 1.0)])),
+        ];
+        let mut native = ParquetOptions::default();
+        native.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
+        for (name, empty, full) in empty {
+            let mut l = Layer::new("t").with_epsg(4326);
+            for (i, g) in [full.clone(), empty, full].into_iter().enumerate() {
+                l.push(Feature { fid: i as u64, geometry: Some(g), attributes: vec![] });
+            }
+            let wkb = parse(to_bytes_with(&l, &ParquetOptions::default()).unwrap(), "t").unwrap();
+            let nat = parse(to_bytes_with(&l, &native).unwrap(), "t").unwrap();
+            assert_eq!(wkb.features[1].geometry, None, "{name}: WKB");
+            assert_eq!(nat.features[1].geometry, None, "{name}: GeoArrow");
+            assert_eq!(nat.features[0].geometry, wkb.features[0].geometry, "{name}");
+        }
+    }
+
+    /// M values are kept by a GeoArrow column (x, y and m, or x, y, z and m coordinates).
+    #[test]
+    fn geoarrow_geometry_encoding_keeps_m_values() {
+        let mut native = ParquetOptions::default();
+        native.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
+        let points = [Coord { x: 1.0, y: 2.0, z: None, m: Some(3.0) }, Coord { x: 1.0, y: 2.0, z: Some(5.0), m: Some(3.0) }];
+        for c in points {
+            let mut l = Layer::new("t").with_epsg(4326);
+            l.push(Feature { fid: 0, geometry: Some(Geometry::Point(c.clone())), attributes: vec![] });
+            l.push(Feature { fid: 1, geometry: Some(Geometry::Point(c.clone())), attributes: vec![] });
+            let wkb = parse(to_bytes_with(&l, &ParquetOptions::default()).unwrap(), "t").unwrap();
+            assert_eq!(wkb.features[0].geometry, Some(Geometry::Point(c.clone())), "WKB {c:?}");
+            let back = parse(to_bytes_with(&l, &native).unwrap(), "t").unwrap();
+            assert_eq!(back.features[0].geometry, Some(Geometry::Point(c.clone())), "GeoArrow {c:?}");
+        }
+    }
+
+    /// `FeatureWriter::create` without a profile, as a public caller may call it, still writes the
+    /// Z values and the type of a GeoArrow column: the writer takes the features whole.
+    #[test]
+    fn a_geoarrow_feature_writer_without_a_profile_keeps_z() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.push(Feature { fid: 0, geometry: Some(Geometry::point_z(1.0, 2.0, 3.0)), attributes: vec![] });
+        let mut options = crate::VectorWriteOptions { driver: Some(crate::formats::VectorDriver::Parquet), ..Default::default() };
+        options.parquet.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let mut w = crate::stream::FeatureWriter::create(path, &Layer::new("t").with_epsg(4326), None, &options).unwrap();
+        w.write(&l).unwrap();
+        w.finish().unwrap();
+        let back = read_filtered(path, None).unwrap();
+        assert_eq!(back.features[0].geometry, Some(Geometry::point_z(1.0, 2.0, 3.0)));
+    }
+
+    /// A streamed conversion with `GEOMETRY_ENCODING=GEOARROW` profiles its input for the geometry
+    /// type, and writes what the whole-layer write does.
+    #[test]
+    fn streamed_conversion_writes_a_geoarrow_column() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        for i in 0..25u64 {
+            l.push(Feature {
+                fid: i,
+                geometry: Some(Geometry::LineString(vec![Coord::xy(i as f64, 0.0), Coord::xy(i as f64, 1.0)])),
+                attributes: vec![],
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("in.parquet"), dir.path().join("out.parquet"));
+        write(&l, src.to_str().unwrap()).unwrap();
+        let mut options = crate::stream::ConvertOptions::default();
+        options.write.set_creation_options("out.parquet", [("GEOMETRY_ENCODING", "geoarrow"), ("ROW_GROUP_SIZE", "10")]).unwrap();
+        crate::stream::convert(src.to_str().unwrap(), dst.to_str().unwrap(), &options).unwrap();
+        let bytes = std::fs::read(&dst).unwrap();
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().metadata().clone();
+        let geo = meta.file_metadata().key_value_metadata().unwrap().iter().find(|k| k.key == "geo").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(geo.value.as_deref().unwrap()).unwrap()["columns"]["geometry"]["encoding"], "linestring");
+        assert_eq!(meta.num_row_groups(), 3);
+        let back = parse(bytes, "t").unwrap();
+        assert_eq!(back.features.len(), 25);
+        for (a, b) in back.features.iter().zip(&l.features) {
+            assert_eq!(a.geometry, b.geometry);
+        }
     }
 
     /// `terrio convert` and the Python and JavaScript writers stream a layer to GeoParquet with the

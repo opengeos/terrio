@@ -146,7 +146,7 @@ and layer creation options in `options`, by their GDAL names, as `terrio convert
 them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
 `GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
 for XLSX; `FID`, the primary key column, for GeoPackage; `SRSNAME_FORMAT` and `COMPOUND_CURVE` for GML; `COMPRESSION`, `COMPRESSION_LEVEL` and
-`ROW_GROUP_SIZE` for GeoParquet;
+`ROW_GROUP_SIZE` and `GEOMETRY_ENCODING` for GeoParquet;
 `MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
 [`--lco`](cli.md#convert)). A name no writer of the output takes, or a name given twice (names
 are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX,
