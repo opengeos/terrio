@@ -5,7 +5,7 @@
 //! streaming writer receives it from a first pass over the data ([`LayerProfile::add`] on each
 //! chunk), so both make the same decisions.
 
-use wbvector::{Feature, FieldType, FieldValue, GeometryType, Layer};
+use crate::vector::{Feature, FieldType, FieldValue, GeometryType, Layer};
 
 /// What the values of one field hold.
 #[derive(Debug, Clone, PartialEq)]
@@ -325,7 +325,7 @@ impl LayerProfile {
             g.missing_z |= !az;
             g.has_m |= am;
             g.missing_m |= !am;
-            g.non_point |= !matches!(geom, wbvector::Geometry::Point(_));
+            g.non_point |= !matches!(geom, crate::vector::Geometry::Point(_));
             add_type_name(&mut g.type_names, t, az, am);
             match geom.bbox() {
                 Some(b) => {
@@ -359,7 +359,7 @@ impl LayerProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{FieldDef, FieldType, Geometry};
+    use crate::vector::{FieldDef, FieldType, Geometry};
 
     #[test]
     fn profiles_match_whole_layer_decisions() {
@@ -368,7 +368,7 @@ mod tests {
         l.add_field(FieldDef::new("d", FieldType::Date));
         for (i, (v, g)) in [
             (FieldValue::Integer(3_000_000_000), Some(Geometry::point(1.0, 2.0))),
-            (FieldValue::Integer(-5), Some(Geometry::multi_point(vec![wbvector::Coord::xy(0.0, 0.0)]))),
+            (FieldValue::Integer(-5), Some(Geometry::multi_point(vec![crate::vector::Coord::xy(0.0, 0.0)]))),
             (FieldValue::Null, None),
         ]
         .into_iter()
@@ -404,8 +404,10 @@ mod tests {
             let geometry = match k % 7 {
                 0 => None,
                 1 | 2 => Some(Geometry::point(k as f64, -(k as f64))),
-                3 => Some(Geometry::multi_point(vec![wbvector::Coord::xyz(1.0, 2.0, k as f64)])),
-                _ if k > 15_000 => Some(Geometry::line_string(vec![wbvector::Coord::xy(0.0, 0.0), wbvector::Coord::xy(k as f64, 1.0)])),
+                3 => Some(Geometry::multi_point(vec![crate::vector::Coord::xyz(1.0, 2.0, k as f64)])),
+                _ if k > 15_000 => {
+                    Some(Geometry::line_string(vec![crate::vector::Coord::xy(0.0, 0.0), crate::vector::Coord::xy(k as f64, 1.0)]))
+                }
                 _ => Some(Geometry::point(0.5, 0.5)),
             };
             let i = if k == 12_345 { FieldValue::Integer(1 << 40) } else { FieldValue::Integer(k) };

@@ -23,8 +23,8 @@ pub(crate) mod spilled;
 
 use super::sqlite::{self, BuiltTable, SchemaObject, Table, Value};
 use crate::crs::SpatialRef;
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result, VectorWriteOptions, signed_fid};
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 pub(super) const SRS_SQL: &str = "CREATE TABLE gpkg_spatial_ref_sys (srs_name TEXT NOT NULL, srs_id INTEGER PRIMARY KEY, organization TEXT NOT NULL, organization_coordsys_id INTEGER NOT NULL, definition  TEXT NOT NULL, description TEXT)";
 pub(super) const CONTENTS_SQL: &str = "CREATE TABLE gpkg_contents (table_name TEXT NOT NULL PRIMARY KEY, data_type TEXT NOT NULL, identifier TEXT UNIQUE, description TEXT DEFAULT '', last_change DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), min_x DOUBLE, min_y DOUBLE, max_x DOUBLE, max_y DOUBLE, srs_id INTEGER, CONSTRAINT fk_gc_r_srs_id FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys(srs_id))";
@@ -64,7 +64,7 @@ fn write_streamed(layers: &[Layer], path: &str) -> Result<bool> {
     // A JSON field adds the `gpkg_data_columns` tables, and a layer named as one is refused only
     // when the tables are written, after the file is opened: the whole-layer writer refuses it
     // before the file is touched, and so is left to.
-    let json = layers.iter().any(|l| l.schema.fields().iter().any(|f| f.field_type == wbvector::FieldType::Json));
+    let json = layers.iter().any(|l| l.schema.fields().iter().any(|f| f.field_type == crate::vector::FieldType::Json));
     let taken = |l: &Layer| ["gpkg_data_columns", "gpkg_data_column_constraints"].iter().any(|n| l.name.eq_ignore_ascii_case(n));
     if json && layers.iter().any(taken) {
         return Ok(false);
@@ -81,7 +81,7 @@ fn write_streamed(layers: &[Layer], path: &str) -> Result<bool> {
             let (mut end, mut bytes) = (start, 0usize);
             while end < layer.features.len() && end - start < CHUNK_FEATURES && (end == start || bytes < CHUNK_BYTES) {
                 let coords = layer.features[end].geometry.as_ref().map_or(0, crate::vector::coord_count);
-                bytes = bytes.saturating_add(coords.saturating_mul(std::mem::size_of::<wbvector::Coord>()));
+                bytes = bytes.saturating_add(coords.saturating_mul(std::mem::size_of::<crate::vector::Coord>()));
                 end += 1;
             }
             let mut chunk = schemas[i].clone();
@@ -480,7 +480,7 @@ impl LayerColumns {
     /// A feature's row: its rowid (the `fid` field's value, or `default_rowid`), values, and the
     /// geometry's bounds. In preservation mode the caller validates the field and supplies
     /// the source ID as `default_rowid`.
-    pub(crate) fn row(&self, f: &Feature, default_rowid: i64, fields: &[FieldDef]) -> (i64, Vec<Value>, Option<wbvector::BBox>) {
+    pub(crate) fn row(&self, f: &Feature, default_rowid: i64, fields: &[FieldDef]) -> (i64, Vec<Value>, Option<crate::vector::BBox>) {
         let rowid = self.fid_field.and_then(|i| f.attributes.get(i)?.as_i64()).unwrap_or(default_rowid);
         let mut bbox = None;
         let geom = match &f.geometry {
@@ -516,7 +516,7 @@ pub(crate) struct LayerExtent {
 }
 
 impl LayerExtent {
-    pub(crate) fn add(&mut self, rowid: i64, bbox: Option<wbvector::BBox>) {
+    pub(crate) fn add(&mut self, rowid: i64, bbox: Option<crate::vector::BBox>) {
         if let Some(b) = bbox {
             self.bounds = Some(match self.bounds {
                 None => [b.min_x, b.min_y, b.max_x, b.max_y],
@@ -1305,7 +1305,7 @@ pub(crate) fn to_bytes_with_options(layers: &[Layer], options: &VectorWriteOptio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Coord, Feature, FieldDef};
+    use crate::vector::{Coord, Feature, FieldDef};
 
     /// The R-tree as it was built whole, before its rows were made as they are read.
     fn old_str_pack(mut entries: Vec<RtreeEntry>) -> Vec<Vec<RtreeEntry>> {
@@ -1395,7 +1395,7 @@ mod tests {
             .into_iter()
             .map(|(x, y, z, m)| Coord { x, y, z: Some(z), m: Some(m) })
             .collect();
-        let geometry = Geometry::Polygon { exterior: wbvector::Ring(coords), interiors: vec![] };
+        let geometry = Geometry::Polygon { exterior: crate::vector::Ring(coords), interiors: vec![] };
         let mut bytes = Vec::new();
         super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
@@ -1406,7 +1406,7 @@ mod tests {
     #[test]
     fn vertical_closing_edge_appends_closing_vertex_in_wkb() {
         let coords = [(0., 0., 1.), (1., 1., 1.), (0., 0., 0.)].into_iter().map(|(x, y, z)| Coord::xyz(x, y, z)).collect();
-        let geometry = Geometry::Polygon { exterior: wbvector::Ring(coords), interiors: vec![] };
+        let geometry = Geometry::Polygon { exterior: crate::vector::Ring(coords), interiors: vec![] };
         let mut bytes = Vec::new();
         super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
@@ -1417,7 +1417,7 @@ mod tests {
             .into_iter()
             .map(|(x, y, z, m)| Coord { x, y, z: Some(z), m: Some(m) })
             .collect();
-        let geometry = Geometry::Polygon { exterior: wbvector::Ring(zm_coords), interiors: vec![] };
+        let geometry = Geometry::Polygon { exterior: crate::vector::Ring(zm_coords), interiors: vec![] };
         bytes.clear();
         super::super::wkb::write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 5);
@@ -1468,8 +1468,11 @@ mod tests {
         let path = dir.path().join("t.gpkg");
         let path = path.to_str().unwrap();
         write(&[l.clone()], path).unwrap();
-        assert_eq!(wbvector::geopackage::list_layers(path).unwrap(), ["my layer"]);
-        let back = wbvector::geopackage::read_layer(path, "my layer").unwrap();
+        assert_eq!(crate::list_layers(path).unwrap(), ["my layer"]);
+        let back = crate::open_vector(path, &crate::VectorOpenOptions { layers: vec!["my layer".into()], ..Default::default() })
+            .unwrap()
+            .layers
+            .remove(0);
         assert_eq!(back.len(), 3000);
         assert_eq!(back.crs_epsg(), Some(32633));
         assert_eq!(back.features[2999].geometry, l.features[2999].geometry);
@@ -1573,7 +1576,13 @@ mod tests {
         written.unwrap();
         // The hard link sees it: the file was not replaced by another.
         assert_eq!(std::fs::read(&link).unwrap(), std::fs::read(&target).unwrap());
-        assert_eq!(wbvector::geopackage::read_layer(link.to_str().unwrap(), "points").unwrap().len(), 1);
+        assert_eq!(
+            crate::open_vector(link.to_str().unwrap(), &crate::VectorOpenOptions { layers: vec!["points".into()], ..Default::default() })
+                .unwrap()
+                .layers[0]
+                .len(),
+            1
+        );
         write(std::slice::from_ref(&layer), "/dev/null").unwrap();
     }
 
@@ -1590,7 +1599,13 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
         write(std::slice::from_ref(&layer), path.to_str().unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(wbvector::geopackage::read_layer(path.to_str().unwrap(), "points").unwrap().len(), 1);
+        assert_eq!(
+            crate::open_vector(path.to_str().unwrap(), &crate::VectorOpenOptions { layers: vec!["points".into()], ..Default::default() })
+                .unwrap()
+                .layers[0]
+                .len(),
+            1
+        );
     }
 
     /// A write that fails leaves an existing file as it was, as when the whole file is built

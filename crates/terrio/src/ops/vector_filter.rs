@@ -9,9 +9,9 @@
 
 use crate::crs::{SpatialRef, Transformer};
 use crate::ops::sql::{Expression, Select, field_index};
+use crate::vector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result, VectorWriteOptions};
 use std::borrow::Cow;
-use wbvector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// Select named layers without silently dropping requests for missing names.
 /// Retains source order and moves the layers instead of cloning their features.
@@ -823,7 +823,7 @@ fn append_features(target: &mut Layer, src: &Layer) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{FieldDef, FieldType};
+    use crate::vector::{FieldDef, FieldType};
 
     #[cfg(feature = "xlsx")]
     #[test]

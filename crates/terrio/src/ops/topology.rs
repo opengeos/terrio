@@ -5,6 +5,7 @@
 //! CRSs and polygon geometries. Newly constructed topology is two-dimensional; validity reports
 //! and already-valid geometries returned by repair retain their original Z/M coordinates.
 
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Result};
 use geo::algorithm::buffer::{BufferStyle, LineCap, LineJoin};
 use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
@@ -12,7 +13,6 @@ use geo::{BooleanOps, BoundingRect, Buffer, MakeValid, Orient, Validation};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::collections::HashMap;
-use wbvector::{Coord, Ring};
 
 use super::geometry::{header, unique_field};
 

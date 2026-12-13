@@ -1,7 +1,7 @@
 //! Well-known text geometries.
 
+use crate::vector::{Coord, Geometry, Ring};
 use std::fmt::Write as _;
-use wbvector::{Coord, Geometry, Ring};
 
 /// Formats a geometry as WKT the way GDAL does: `POINT (1 2)`, `POLYGON Z ((...))`, with closed
 /// rings.

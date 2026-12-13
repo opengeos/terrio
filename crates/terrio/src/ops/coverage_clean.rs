@@ -28,6 +28,7 @@
 //! Polygon coverage cleaning: snap and node linework, classify bounded faces,
 //! assign overlaps, and merge enclosed narrow gaps. Reference: GDAL 3.13.3 /
 //! GEOS 3.14.1. Distances use planar XY coordinates in the input CRS units.
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, Geometry, Layer, Result};
 use geo::algorithm::line_intersection::{LineIntersection, line_intersection};
 use geo::{Area, BoundingRect, Contains, InteriorPoint};
@@ -35,7 +36,6 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
-use wbvector::{Coord, Ring};
 
 type C = geo::Coord<f64>;
 type P = geo::Polygon<f64>;

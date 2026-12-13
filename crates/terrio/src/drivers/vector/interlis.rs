@@ -43,6 +43,7 @@
 
 use super::xml::{self, Element};
 use crate::vector::open_ring;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 use crate::{Error, Result};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -50,7 +51,6 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("INTERLIS: {message}"))

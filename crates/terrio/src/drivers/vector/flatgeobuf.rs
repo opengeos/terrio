@@ -13,6 +13,7 @@ pub(crate) mod cursor;
 use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
 use crate::vector::cursor::{DecodeBudget, GeometryRead};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
 pub(crate) use flatgeobuf::packed_r_tree::{NodeItem, PackedRTree, calc_extent, hilbert_sort};
@@ -20,7 +21,6 @@ use flatgeobuf::{
     Column, ColumnArgs, ColumnType, Crs, CrsArgs, Feature as FgbFeature, FeatureArgs, Geometry as FgbGeometry, GeometryArgs,
     GeometryType as FgbType, Header, HeaderArgs,
 };
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 mod output;
 pub(crate) use output::DeclaredEncoder;

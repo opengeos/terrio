@@ -23,9 +23,9 @@
 
 use crate::crs::{SpatialRef, Transformer};
 use crate::ops::sql::field_index;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// Distances closer than this are the same.
 const DELTA: f64 = 0.00000001;

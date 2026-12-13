@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::io::Cursor;
 
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, PolylineEdge};
 use acadrust::entities::{EntityType, Hatch, Line, Point, Polyline3D, Text};
 use acadrust::types::{Handle, Matrix3, Vector2, Vector3};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 use crate::formats::VectorDriver;
 use crate::{Error, Result};

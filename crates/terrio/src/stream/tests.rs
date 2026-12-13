@@ -1,6 +1,6 @@
 use super::*;
 use crate::ops::vector_filter::VectorTranslateOptions;
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry};
+use crate::vector::{Coord, FieldDef, FieldType, FieldValue, Geometry};
 
 #[test]
 fn failed_shapefile_conversion_removes_only_normalized_components() {
@@ -955,7 +955,7 @@ fn geopackage_streams_register_optional_measures_across_chunks() {
         Feature {
             fid: 1,
             attributes: vec![],
-            geometry: Some(Geometry::Point(wbvector::Coord { m: Some(3.), ..wbvector::Coord::xy(1., 2.) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { m: Some(3.), ..crate::vector::Coord::xy(1., 2.) })),
         },
         Feature { fid: 2, attributes: vec![], geometry: Some(Geometry::point(4., 5.)) },
     ];
@@ -992,11 +992,11 @@ fn geopackage_streams_register_optional_heights_across_chunks() {
         Feature {
             fid: 1,
             attributes: vec![],
-            geometry: Some(Geometry::Point(wbvector::Coord { z: Some(3.), ..wbvector::Coord::xy(1., 2.) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { z: Some(3.), ..crate::vector::Coord::xy(1., 2.) })),
         },
         Feature { fid: 2, attributes: vec![], geometry: Some(Geometry::point(4., 5.)) },
     ];
-    layer.geom_type = Some(wbvector::GeometryType::Point);
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
     let check = |path: &str| {
         let db = crate::drivers::sqlite::Db::new(std::fs::read(path).unwrap()).unwrap();
         let table = db.table("gpkg_geometry_columns").unwrap();
@@ -1032,14 +1032,14 @@ fn geopackage_streams_without_a_profile_declare_as_with_one() {
     mixed.add_field(FieldDef::new("n", FieldType::Integer));
     for k in 0..23u64 {
         let geometry = match k % 3 {
-            0 => Some(Geometry::Point(wbvector::Coord { m: Some(3.), ..wbvector::Coord::xy(k as f64, 2.) })),
-            1 => Some(Geometry::LineString(vec![wbvector::Coord::xy(0., 0.), wbvector::Coord::xy(1., k as f64)])),
+            0 => Some(Geometry::Point(crate::vector::Coord { m: Some(3.), ..crate::vector::Coord::xy(k as f64, 2.) })),
+            1 => Some(Geometry::LineString(vec![crate::vector::Coord::xy(0., 0.), crate::vector::Coord::xy(1., k as f64)])),
             _ => None,
         };
         mixed.push(Feature { fid: k, geometry, attributes: vec![FieldValue::Integer(k as i64)] });
     }
     let mut no_geometry = Layer::new("declared");
-    no_geometry.geom_type = Some(wbvector::GeometryType::Polygon);
+    no_geometry.geom_type = Some(crate::vector::GeometryType::Polygon);
     no_geometry.add_field(FieldDef::new("n", FieldType::Integer));
     for k in 0..4 {
         no_geometry.push(Feature { fid: k, geometry: None, attributes: vec![FieldValue::Integer(1 << 40)] });
@@ -1049,7 +1049,7 @@ fn geopackage_streams_without_a_profile_declare_as_with_one() {
         let z = (k >= 10).then_some(k as f64);
         late_z.push(Feature {
             fid: k,
-            geometry: Some(Geometry::Point(wbvector::Coord { z, ..wbvector::Coord::xy(k as f64, 1.) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { z, ..crate::vector::Coord::xy(k as f64, 1.) })),
             attributes: vec![],
         });
     }
@@ -1094,7 +1094,7 @@ fn geopackage_writes_preserving_declared_types_keep_an_existing_output_on_a_mism
     let path = dir.path().join("kept.gpkg").to_string_lossy().into_owned();
     std::fs::write(&path, b"existing").unwrap();
     let mut layer = polygons(3);
-    layer.geom_type = Some(wbvector::GeometryType::Point);
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
     let options = VectorWriteOptions { preserve_declared_geometry_type: true, ..Default::default() };
     assert!(profile_first(VectorDriver::GPKG, &layer, &options));
     let profile = LayerProfile::of(&layer);
@@ -1134,8 +1134,8 @@ fn geopackage_streams_register_z_found_after_the_first_coordinate() {
         fid: 1,
         attributes: vec![],
         geometry: Some(Geometry::LineString(vec![
-            wbvector::Coord::xy(0., 0.),
-            wbvector::Coord { z: Some(12.), ..wbvector::Coord::xy(1., 1.) },
+            crate::vector::Coord::xy(0., 0.),
+            crate::vector::Coord { z: Some(12.), ..crate::vector::Coord::xy(1., 1.) },
         ])),
     });
     let mut writer = FeatureWriter::create(&path, &layer, Some(&LayerProfile::of(&layer)), &Default::default()).unwrap();
@@ -1161,7 +1161,7 @@ fn geopackage_streams_preserve_measures_and_register_them() {
         .unwrap();
     }
     for preserve in [false, true] {
-        layer.geom_type = if preserve { None } else { Some(wbvector::GeometryType::Polygon) };
+        layer.geom_type = if preserve { None } else { Some(crate::vector::GeometryType::Polygon) };
         let check = |path: &str| {
             let back = crate::open_vector(path, &Default::default()).unwrap();
             same_content(&layer, &back.layers[0]);
@@ -1210,7 +1210,7 @@ fn geojson_streams_take_gdals_default_crs() {
 fn geopackage_streams_reject_incompatible_preserved_types() {
     let directory = tempfile::tempdir().unwrap();
     let mut layer = polygons(1);
-    layer.geom_type = Some(wbvector::GeometryType::Point);
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
     let options = VectorWriteOptions { preserve_declared_geometry_type: true, ..Default::default() };
     let single = directory.path().join("bad.gpkg").to_string_lossy().into_owned();
     assert!(FeatureWriter::create(&single, &layer, Some(&LayerProfile::of(&layer)), &options).is_err());
@@ -1623,7 +1623,7 @@ fn remote_flatgeobuf_streams_long_headers_and_small_files() {
     let schema = DeclaredSchema {
         name: Some("long".into()),
         description: Some("d".repeat(40_000)),
-        geometry: Some(DeclaredGeometry { kind: Some(wbvector::GeometryType::Point), ..Default::default() }),
+        geometry: Some(DeclaredGeometry { kind: Some(crate::vector::GeometryType::Point), ..Default::default() }),
         ..Default::default()
     };
     let options = FlatGeobufWriteOptions { index: FlatGeobufIndex::Disabled, ..Default::default() };
@@ -1916,7 +1916,7 @@ fn remote_geojson_streams_what_the_whole_read_reads() {
 #[test]
 fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
     let mut t = Layer::new("t");
-    t.crs = Some(wbvector::Crs::new().with_epsg(4326));
+    t.crs = Some(crate::vector::Crs::new().with_epsg(4326));
     t.add_field(FieldDef::new("id", FieldType::Integer));
     t.add_field(FieldDef::new("name", FieldType::Text));
     // A field named as `id` qualified by the table's name: `t.id` in a query is `id`.

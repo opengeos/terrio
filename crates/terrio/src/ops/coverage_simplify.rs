@@ -23,13 +23,13 @@
 
 //! Topology-preserving Visvalingam-Whyatt simplification of shared coverage edges.
 //! Reference: GDAL 3.13.3 with GEOS 3.14.1.
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, Geometry, Layer, Result};
 use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use wbvector::{Coord, Ring};
 
 type PointKey = [u64; 2];
 type EdgeKey = [PointKey; 2];

@@ -9,6 +9,7 @@
 //! transformed into the input layer's CRS. Points retain their coordinates; line cuts
 //! interpolate source Z/M. Polygon topology is constructed in XY.
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, Geometry, GeometryType, Layer, RasterDataset, Result};
 use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
 use geo::algorithm::line_intersection::{LineIntersection, line_intersection};
@@ -16,7 +17,6 @@ use geo::{Area, BooleanOps, BoundingRect, CoordsIter, Intersects};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use wbvector::{Coord, Ring};
 
 use super::topology::{from_polygons, polygons, require_valid, union};
 

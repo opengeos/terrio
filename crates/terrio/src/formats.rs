@@ -506,43 +506,6 @@ impl VectorDriver {
         let ext = extension(path)?;
         Self::ALL.iter().copied().find(|d| d.info().extensions.contains(&ext.as_str()))
     }
-
-    /// The format library's format, when terrio does not supply the driver itself.
-    pub(crate) fn to_wb(self) -> Option<wbvector::VectorFormat> {
-        use wbvector::VectorFormat as F;
-        Some(match self {
-            Self::GeoJSON => F::GeoJson,
-            Self::TopoJSON => F::TopoJson,
-            Self::GPKG => F::GeoPackage,
-            Self::FlatGeobuf => F::FlatGeobuf,
-            Self::Shapefile => F::Shapefile,
-            Self::KML => F::Kml,
-            Self::GML => F::Gml,
-            Self::GPX => F::Gpx,
-            Self::MapInfo => F::MapInfoMif,
-            // `wbvector` is built without its KMZ and OSM PBF readers: terrio reads both itself.
-            Self::KMZ
-            | Self::OSM
-            | Self::Parquet
-            | Self::CityJSON
-            | Self::CityGML
-            | Self::Interlis
-            | Self::ESRIJSON
-            | Self::ESRIPBF
-            | Self::WFS
-            | Self::OAPIF
-            | Self::DXF
-            | Self::DWG
-            | Self::GeoJSONSeq
-            | Self::CSV
-            | Self::XLSX
-            | Self::MBTiles
-            | Self::PMTiles
-            | Self::MVT
-            | Self::HECRAS
-            | Self::Gdal => return None,
-        })
-    }
 }
 
 /// Every driver: rasters, vectors, then point clouds.

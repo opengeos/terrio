@@ -5,8 +5,8 @@
 //! coordinates and their structure are handed to JavaScript in one call.
 
 use serde_json::ser::{CompactFormatter, Formatter};
+use terrio::vector::{Coord, Feature, FieldValue, Geometry, Layer, Ring};
 use wasm_bindgen::prelude::*;
-use wbvector::{Coord, Feature, FieldValue, Geometry, Layer, Ring};
 
 /// The length of the text parsed at once: small, as its buffer stays in wasm memory, which never
 /// shrinks, and each chunk's text is a JavaScript string until the heap collects it.
@@ -15,7 +15,7 @@ const CHUNK: usize = 1 << 20;
 /// slower.
 const COORDS: usize = 1 << 20;
 
-/// `{ type: "FeatureCollection", features }`, as `wbvector::geojson::to_string` writes it, with
+/// `{ type: "FeatureCollection", features }`, as `terrio::vector::geojson::to_string` writes it, with
 /// strings escaped as JSON requires and property numbers that are not finite written as `null`.
 pub(crate) fn feature_collection(layer: &Layer) -> Result<JsValue, JsError> {
     let mut fc = FeatureCollection::new(layer);

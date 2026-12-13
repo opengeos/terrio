@@ -22,9 +22,9 @@
 use super::geojson::{SchemaScan, property_value};
 use super::geojson_lists::State;
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use serde_json::{Map, Value, json};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 /// Reads a TopoJSON file.
 pub fn read(path: &str) -> Result<Vec<Layer>> {

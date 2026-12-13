@@ -16,10 +16,10 @@
 //! Lambert Azimuthal Equal Area) on the common datums. Writing produces UTF-8 MIF/MID files.
 
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use std::fmt::Write as _;
 use std::path::Path;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 /// Reads a MIF file and the MID file next to it.
 pub fn read(path: &str) -> Result<Layer> {

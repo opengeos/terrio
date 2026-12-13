@@ -10,13 +10,13 @@
 //!
 //! Inputs must have matching CRS and valid geometry. Output topology is XY;
 //! null and empty features contribute no geometry. Layers are materialized.
+use crate::vector::Coord;
 use crate::{Error, Feature, FieldValue, Geometry, Layer, Result};
 use geo::algorithm::line_intersection::{LineIntersection, line_intersection};
 use geo::{Area, BooleanOps, BoundingRect, Intersects};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::sync::{Arc, OnceLock};
-use wbvector::Coord;
 
 use super::topology::{from_polygons, require_valid, to_geo, union};
 use super::vector_clip::Mask;
@@ -657,7 +657,7 @@ mod tests {
     #[test]
     fn expanded_regions_cover_new_points_without_changing_existing_snapshots() {
         let polygon = |x: f64| Geometry::Polygon {
-            exterior: wbvector::Ring(vec![
+            exterior: crate::vector::Ring(vec![
                 Coord::xy(x, 0.),
                 Coord::xy(x + 2., 0.),
                 Coord::xy(x + 2., 2.),
@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn update_prefixes_follow_output_names_and_preserve_typed_empty_method() {
         let a = layer("a", Geometry::Point(Coord::xy(1., 1.)), 1);
-        let b = layer("b", Geometry::Polygon { exterior: wbvector::Ring(vec![]), interiors: vec![] }, 2);
+        let b = layer("b", Geometry::Polygon { exterior: crate::vector::Ring(vec![]), interiors: vec![] }, 2);
         let options = LayerAlgebraOptions { input_prefix: Some("a_".into()), ..Default::default() };
         let out = layer_algebra(&a, &b, LayerAlgebraOperation::Update, &options).unwrap();
         assert_eq!(out.features.len(), 2);
@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn overlapping_collection_components_are_unioned_for_point_queries() {
         let square = |x: f64| Geometry::Polygon {
-            exterior: wbvector::Ring(vec![
+            exterior: crate::vector::Ring(vec![
                 Coord::xy(x, 0.),
                 Coord::xy(x + 2., 0.),
                 Coord::xy(x + 2., 2.),
@@ -771,7 +771,7 @@ mod tests {
     #[test]
     fn untouched_disjoint_polygon_collections_keep_their_outer_type() {
         let polygon = |x: f64| Geometry::Polygon {
-            exterior: wbvector::Ring(vec![
+            exterior: crate::vector::Ring(vec![
                 Coord::xy(x, 0.),
                 Coord::xy(x + 1., 0.),
                 Coord::xy(x + 1., 1.),
@@ -797,7 +797,7 @@ mod tests {
     fn touching_polygon_collections_do_not_become_multipolygons() {
         for x in [0., 0.1, 100_000_000.1] {
             let polygon = |left: f64| Geometry::Polygon {
-                exterior: wbvector::Ring(vec![
+                exterior: crate::vector::Ring(vec![
                     Coord::xy(left, 0.1),
                     Coord::xy(left + 1., 0.1),
                     Coord::xy(left + 1., 1.1),
@@ -828,14 +828,14 @@ mod tests {
         let b = layer(
             "b",
             Geometry::Polygon {
-                exterior: wbvector::Ring(vec![
+                exterior: crate::vector::Ring(vec![
                     Coord::xy(0., 0.),
                     Coord::xy(4., 0.),
                     Coord::xy(4., 4.),
                     Coord::xy(0., 4.),
                     Coord::xy(0., 0.),
                 ]),
-                interiors: vec![wbvector::Ring(vec![
+                interiors: vec![crate::vector::Ring(vec![
                     Coord::xy(0.5, 0.5),
                     Coord::xy(0.5, 1.5),
                     Coord::xy(1.5, 1.5),

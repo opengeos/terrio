@@ -973,7 +973,7 @@ mod tests {
     }
 
     use super::wkb_bbox;
-    use wbvector::{Coord, Geometry, Ring};
+    use crate::vector::{Coord, Geometry, Ring};
 
     #[test]
     fn repeated_columns_retain_positions_types_and_generated_selection_names() {
@@ -1100,12 +1100,12 @@ mod tests {
 
         // `open_vector` and `open_stream` read a URL in place too, not downloaded whole.
         let url = format!("{base}/points_by_features.parquet");
-        let ids = |layer: &wbvector::Layer| -> Vec<i64> {
+        let ids = |layer: &crate::vector::Layer| -> Vec<i64> {
             layer
                 .features
                 .iter()
                 .map(|f| match f.attributes[0] {
-                    wbvector::FieldValue::Integer(i) => i,
+                    crate::vector::FieldValue::Integer(i) => i,
                     ref v => panic!("{v:?}"),
                 })
                 .collect()

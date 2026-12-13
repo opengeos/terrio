@@ -21,9 +21,9 @@
 use super::geojson_lists::{self, State, Typing};
 use crate::crs::SpatialRef;
 use crate::ops::vector_schema::OgrType;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use serde_json::{Map, Value, json};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 /// Options for writing GeoJSON and GeoJSON text sequences.
 #[derive(Debug, Clone, Default)]
@@ -1290,6 +1290,18 @@ pub fn geometry(g: &Value) -> Option<Geometry> {
 pub fn write(layer: &Layer, path: &str, options: &GeoJsonOptions) -> Result<()> {
     std::fs::write(path, to_string(layer, options)?)?;
     Ok(())
+}
+
+/// Encodes a layer as a GeoJSON FeatureCollection in its current CRS without reprojecting or
+/// failing on unnamed CRSs (used for in-memory GeoJSON / `__geo_interface__` exports).
+pub fn to_feature_collection_string(layer: &Layer) -> String {
+    let fields = layer.schema.fields();
+    let features: Vec<Value> = layer.features.iter().map(|f| feature_json(f, fields, false, None)).collect();
+    json!({
+        "type": "FeatureCollection",
+        "features": features,
+    })
+    .to_string()
 }
 
 /// Encodes a layer as a GeoJSON FeatureCollection.

@@ -23,6 +23,7 @@ mod schema;
 #[path = "gml_stream.rs"]
 mod stream;
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use lists::{Inference, State, Sub};
 pub use options::{GmlFieldTypes, GmlOpenOptions, GmlSwapCoordinates};
@@ -31,7 +32,6 @@ use schema::{Scalar, is_gml};
 use std::fmt::Write as _;
 use std::path::Path;
 pub(crate) use stream::{GmlFeatures, GmlLayerStream, open as open_stream};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 pub(crate) const GEOMETRIES: &[&str] = &[
     "Point",

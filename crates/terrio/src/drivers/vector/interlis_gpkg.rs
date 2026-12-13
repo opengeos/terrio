@@ -14,9 +14,9 @@
 
 use super::geopackage::Builder;
 use super::interlis::{self, Index};
+use crate::vector::Layer;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use wbvector::Layer;
 
 /// What an import wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -187,7 +187,7 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>) -> Result<I
         .map(|(layer, &spatial)| {
             let mut layer = layer.clone();
             if spatial {
-                layer.geom_type = Some(wbvector::GeometryType::GeometryCollection);
+                layer.geom_type = Some(crate::vector::GeometryType::GeometryCollection);
             }
             layer
         })

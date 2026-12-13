@@ -20,8 +20,8 @@
 use super::geopackage::{self as gw, Builder};
 use super::sqlite::{self as w, Index, SchemaObject, Table};
 use crate::drivers::sqlite::{self as r, Db};
+use crate::vector::{FieldValue, Layer};
 use crate::{Error, Result};
-use wbvector::{FieldValue, Layer};
 
 /// What to do with the layers of an existing file that have the name of a layer written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -769,7 +769,7 @@ pub(super) fn envelope(b: &[u8]) -> Option<[f64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Coord, Feature, FieldDef, FieldType, Geometry};
+    use crate::vector::{Coord, Feature, FieldDef, FieldType, Geometry};
 
     fn update(path: &str, layers: &[Layer], mode: UpdateMode) -> Result<()> {
         update_with_options(path, layers, mode, &Default::default())
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn append_promotes_measure_flags_without_changing_existing_geometry_types() {
-        let point = |m| Some(wbvector::Geometry::Point(wbvector::Coord { m, ..wbvector::Coord::xy(1., 2.) }));
+        let point = |m| Some(crate::vector::Geometry::Point(crate::vector::Coord { m, ..crate::vector::Coord::xy(1., 2.) }));
         for (first, second, expected) in
             [(point(Some(3.)), point(None), 2), (point(None), point(Some(3.)), 2), (point(Some(3.)), None, 1), (point(None), None, 0)]
         {
@@ -920,7 +920,7 @@ mod tests {
 
     #[test]
     fn append_promotes_height_flags_without_changing_existing_geometry_types() {
-        let point = |z| Some(wbvector::Geometry::Point(wbvector::Coord { z, ..wbvector::Coord::xy(1., 2.) }));
+        let point = |z| Some(crate::vector::Geometry::Point(crate::vector::Coord { z, ..crate::vector::Coord::xy(1., 2.) }));
         for (first, second, expected) in
             [(point(Some(3.)), point(None), 2), (point(None), point(Some(3.)), 2), (point(Some(3.)), None, 1), (point(None), None, 0)]
         {

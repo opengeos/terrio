@@ -1,6 +1,6 @@
 //! Shared Terrio surface preserves all Cartesian ordinates and measures.
 use terrio::crs::SpatialRef;
-use wbvector::{Coord, Feature, Geometry, Layer};
+use terrio::vector::{Coord, Feature, Geometry, Layer};
 
 #[test]
 fn vector_reprojection_retains_xyz_and_measure() {

@@ -24,10 +24,10 @@ use super::profile::LayerProfile;
 use super::stored_crs::quote_text;
 use crate::crs::SpatialRef;
 use crate::vector::open_ring;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 const NULL_SHAPE: i32 = 0;
 const MULTIPATCH: i32 = 31;
@@ -2557,7 +2557,7 @@ fn encode_dbf(layer: &Layer) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Feature, FieldDef};
+    use crate::vector::{Feature, FieldDef};
 
     #[cfg(unix)]
     #[test]

@@ -21,7 +21,7 @@ fn public_types_errors_and_format_adapters_remain_compatible() {
     let info = original.to_crs_info();
     assert_eq!(info.epsg, Some(32613));
     assert_eq!(info.wkt, original.to_wkt());
-    let mut layer = wbvector::Layer::new("test");
+    let mut layer = terrio::vector::Layer::new("test");
     original.apply_to_layer(&mut layer);
     assert!(original.same_as(&SpatialRef::from_layer(&layer)));
 

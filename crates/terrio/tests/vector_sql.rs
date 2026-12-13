@@ -1,9 +1,9 @@
 use terrio::ops::sql::query;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue as V, Geometry, Layer};
+use terrio::vector::{Coord, Feature, FieldDef, FieldType, FieldValue as V, Geometry, Layer};
 
 fn data() -> Vec<Layer> {
     let mut a = Layer::new("cities");
-    a.crs = Some(wbvector::Crs::new().with_epsg(4326));
+    a.crs = Some(terrio::vector::Crs::new().with_epsg(4326));
     for (n, t) in [("name", FieldType::Text), ("key", FieldType::Integer), ("pop", FieldType::Integer)] {
         a.schema.add_field(FieldDef::new(n, t));
     }
@@ -310,7 +310,7 @@ fn geometry_is_rejected_in_scalar_sql_positions() {
 #[test]
 fn untransformed_geometry_projections_preserve_the_source_crs() {
     let mut layers = data();
-    let crs = wbvector::Crs { epsg: Some(99_999_999), wkt: Some("custom source WKT".into()) };
+    let crs = terrio::vector::Crs { epsg: Some(99_999_999), wkt: Some("custom source WKT".into()) };
     layers[0].crs = Some(crs.clone());
     for statement in [
         "SELECT geometry FROM cities LIMIT 1",
@@ -409,12 +409,12 @@ fn qualified_group_order_uses_source_field_before_colliding_aggregate_alias() {
 #[test]
 fn buffers_declare_multipolygon_for_null_and_singlepart_results_without_crs() {
     let mut source = Layer::new("shapes");
-    source.geom_type = Some(wbvector::GeometryType::Point);
+    source.geom_type = Some(terrio::vector::GeometryType::Point);
     source.features.push(Feature { fid: 1, geometry: None, attributes: vec![] });
     for geometry in [None, Some(Geometry::Point(Coord::xy(0., 0.)))] {
         source.features[0].geometry = geometry.clone();
         let out = query(std::slice::from_ref(&source), "SELECT ST_Buffer(geometry,1) AS shape FROM shapes").unwrap();
-        assert_eq!(out.geom_type, Some(wbvector::GeometryType::MultiPolygon));
+        assert_eq!(out.geom_type, Some(terrio::vector::GeometryType::MultiPolygon));
         if geometry.is_none() {
             assert!(out.features[0].geometry.is_none());
         } else {
@@ -426,7 +426,7 @@ fn buffers_declare_multipolygon_for_null_and_singlepart_results_without_crs() {
             let path = directory.path().join("buffer.gpkg");
             terrio::write_vector(&[out], path.to_str().unwrap(), &Default::default()).unwrap();
             let read = terrio::open_vector(path.to_str().unwrap(), &Default::default()).unwrap();
-            assert_eq!(read.layers[0].geom_type, Some(wbvector::GeometryType::MultiPolygon));
+            assert_eq!(read.layers[0].geom_type, Some(terrio::vector::GeometryType::MultiPolygon));
             assert_eq!(read.layers[0].features[0].geometry.is_none(), geometry.is_none());
         }
     }

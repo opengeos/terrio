@@ -722,7 +722,7 @@ pub fn gdal_type_name(t: crate::raster::DataType) -> &'static str {
 pub fn vector_info(ds: &VectorDataset) -> VectorInfo {
     // LIBKML reports a container's bounds, which take in its nested containers' features too.
     let kml = matches!(ds.driver, crate::formats::VectorDriver::KML | crate::formats::VectorDriver::KMZ);
-    let extent = |l: &wbvector::Layer| match (&l.extent, kml) {
+    let extent = |l: &crate::vector::Layer| match (&l.extent, kml) {
         (Some(b), true) => Some((b.min_x, b.min_y, b.max_x, b.max_y)),
         _ => crate::vector::layer_extent(l),
     };
@@ -731,7 +731,7 @@ pub fn vector_info(ds: &VectorDataset) -> VectorInfo {
 }
 
 /// Summarizes a layer, given its feature count, geometry type name and extent.
-fn layer_info(l: &wbvector::Layer, feature_count: usize, geometry_type: String, extent: Option<(f64, f64, f64, f64)>) -> LayerInfo {
+fn layer_info(l: &crate::vector::Layer, feature_count: usize, geometry_type: String, extent: Option<(f64, f64, f64, f64)>) -> LayerInfo {
     let crs = SpatialRef::from_layer(l);
     LayerInfo {
         name: l.name.clone(),

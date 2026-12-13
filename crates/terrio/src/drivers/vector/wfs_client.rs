@@ -13,11 +13,11 @@ use crate::crs::SpatialRef;
 use crate::formats::VectorDriver;
 use crate::http::Remote;
 use crate::info::CrsSummary;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result, VectorDataset, VectorOpenOptions};
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::mem::size_of;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 const METADATA_CAP: u64 = 16 << 20;
 const PAGE_CAP: u64 = 64 << 20;
@@ -898,7 +898,7 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
 ///     layer: The features read for the BBOX request.
 ///     bbox: The requested box `(xmin, ymin, xmax, ymax)` in the layer's coordinates.
 fn warn_if_bbox_matches_lie_outside(name: &str, layer: &Layer, (xmin, ymin, xmax, ymax): (f64, f64, f64, f64)) {
-    let meets = |f: &wbvector::Feature| {
+    let meets = |f: &crate::vector::Feature| {
         f.geometry.as_ref().and_then(|g| g.bbox()).is_some_and(|b| b.min_x <= xmax && b.max_x >= xmin && b.min_y <= ymax && b.max_y >= ymin)
     };
     // Only features with an envelope decide: geometry-less ones say nothing about the axes.

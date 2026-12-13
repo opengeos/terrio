@@ -19,7 +19,7 @@ pub enum Error {
     Raster(#[from] crate::raster::RasterError),
     /// An error from a vector format driver.
     #[error("{0}")]
-    Vector(#[from] wbvector::GeoError),
+    Vector(#[from] crate::vector::GeoError),
     /// A coordinate reference system could not be parsed or used.
     #[error("coordinate reference system: {0}")]
     Crs(String),

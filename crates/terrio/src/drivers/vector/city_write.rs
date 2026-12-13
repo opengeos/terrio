@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Borrowed flat primitives and metadata conventions shared by city-model encoders.
+use crate::vector::{Coord, Feature, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use serde_json::{Value, json};
-use wbvector::{Coord, Feature, FieldType, FieldValue, Geometry, Layer, Ring};
 
 fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("City-model writer: {message}"))

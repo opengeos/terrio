@@ -121,7 +121,7 @@
 //!
 //! Rasters are [`crate::raster::Raster`]s (re-exported as [`Raster`]): band-major typed pixels with
 //! georeferencing and a CRS, wrapped in a [`RasterDataset`] that records the driver and whether
-//! the nodata value is declared. Vector layers are [`wbvector::Layer`]s (re-exported as
+//! the nodata value is declared. Vector layers are [`crate::vector::Layer`]s (re-exported as
 //! [`Layer`]), with [`Feature`]s, a field schema and [`Geometry`]s. These types belong to
 //! terrio's public API: use them through terrio's re-exports (here, [`raster`] and [`vector`])
 //! rather than depending on `wbraster` or `wbvector` directly, so that the versions always match.
@@ -383,7 +383,7 @@ pub use raster::{DataType, Raster, RasterConfig};
 // Building a `Raster` from its pixels without a nodata fill.
 pub use pixel::{complex_components_from_iter, raster_from_data};
 /// The vector types: layers of features with geometries and attributes.
-pub use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
+pub use vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// A feature's ID as the signed 64-bit integer of its source.
 ///

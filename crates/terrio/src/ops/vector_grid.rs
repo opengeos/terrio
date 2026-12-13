@@ -41,11 +41,11 @@
 use crate::crs::SpatialRef;
 use crate::ops::sql::{Expression, field_index};
 use crate::raster::{DataType, RasterConfig};
+use crate::vector::{Coord, Feature, FieldValue, Geometry, Layer};
 use crate::{Error, RasterDataset, Result};
 use rstar::primitives::GeomWithData;
 use rstar::{AABB, RTree};
 use std::cmp::Ordering;
-use wbvector::{Coord, Feature, FieldValue, Geometry, Layer};
 
 /// Above this many points, GDAL searches a quadtree rather than every point
 /// (`GDAL_GRID_POINT_COUNT_THRESHOLD`).
@@ -2078,7 +2078,7 @@ mod tests {
 
     #[test]
     fn nan_field_values_and_geometry_z_follow_gdal() {
-        use wbvector::{FieldDef, FieldType};
+        use crate::vector::{FieldDef, FieldType};
         let mut layer = Layer::new("points");
         layer.schema.add_field(FieldDef::new("value", FieldType::Text));
         for (i, z, value) in [(0, f64::NAN, "nan"), (1, 5., "5")] {
@@ -2118,7 +2118,7 @@ mod tests {
 
     #[test]
     fn grids_layers() {
-        use wbvector::{FieldDef, FieldType};
+        use crate::vector::{FieldDef, FieldType};
         let mut layer = Layer::new("pts");
         layer.schema.add_field(FieldDef::new("v", FieldType::Float));
         for (i, (x, y)) in [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0)].into_iter().enumerate() {

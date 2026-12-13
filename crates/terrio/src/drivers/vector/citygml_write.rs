@@ -3,12 +3,12 @@
 
 //! Native CityGML encoding of flat vector primitives using the published 2.0/3.0 schemas.
 //! GDAL 3.13.3 is informational; the OGC schemas define the encoding.
+use crate::vector::{Coord, FieldValue, Layer};
 use crate::{Error, Result, crs::SpatialRef};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
-use wbvector::{Coord, FieldValue, Layer};
 
 use super::city_write::{COMMON_FIELDS, Primitive, field, flatten, has_city_fields, json_field, property, xyz};
 use super::xml::escape;
@@ -839,7 +839,7 @@ mod tests {
         layer.set_crs_wkt(Some("PROJCS[\"WGS_1984_UTM\0_Zone_31N\",GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"False_Easting\",500000.0],PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",3.0],PARAMETER[\"Scale_Factor\",0.9996],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[\"Meter\",1.0]]".to_string()));
         assert_eq!(references(&[layer]).unwrap().name, None);
     }
-    use wbvector::{Feature, Geometry, Ring};
+    use crate::vector::{Feature, Geometry, Ring};
     #[test]
     fn geographic_authority_axes_and_extreme_finite_positions_are_explicit() {
         let point = |x, y, z| Feature { fid: 0, attributes: vec![], geometry: Some(Geometry::Point(Coord { x, y, z: Some(z), m: None })) };

@@ -13,10 +13,10 @@ use super::clip::{self, Pt, Rect};
 use super::mvt::{self, MvtFeature, MvtLayer, MvtValue, TileGeom};
 use super::repair::{IPt, Polygon};
 use super::{MAX_GM, TileArchive, TileOpenOptions, TileWriteOptions};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, HashMap};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// The size of a tile at zoom `z`, in metres.
 pub(crate) fn tile_dim(z: u8) -> f64 {
@@ -285,7 +285,7 @@ impl Builder {
 /// Retypes a field of a layer (values read so far are converted).
 fn widen_field(l: &mut Layer, i: usize, t: FieldType) {
     let name = l.schema.fields()[i].name.clone();
-    let mut schema = wbvector::Schema::new();
+    let mut schema = crate::vector::Schema::new();
     for (j, f) in l.schema.fields().iter().enumerate() {
         schema.add_field(if j == i { FieldDef::new(name.clone(), t) } else { f.clone() });
     }
@@ -1031,7 +1031,7 @@ pub(crate) struct LayerMetaInput<'a> {
     pub description: &'a str,
     pub min_zoom: u8,
     pub max_zoom: u8,
-    pub schema: &'a wbvector::Schema,
+    pub schema: &'a crate::vector::Schema,
     pub stats: &'a LayerStats,
 }
 
@@ -1226,7 +1226,7 @@ fn cut_layers(layers: &[Layer], o: &TileWriteOptions) -> Result<CutLayers> {
     let web = crate::crs::SpatialRef::from_epsg(3857)?;
     let mut tiles: BTreeMap<(u8, u32, u32), Vec<MvtLayer>> = BTreeMap::new();
     let mut env: Option<Rect> = None;
-    let mut meta_records: Vec<(String, String, u8, u8, wbvector::Schema, LayerStats)> = Vec::with_capacity(layers.len());
+    let mut meta_records: Vec<(String, String, u8, u8, crate::vector::Schema, LayerStats)> = Vec::with_capacity(layers.len());
     let mut archive_min: Option<u8> = None;
     let mut archive_max: Option<u8> = None;
     for layer in layers {

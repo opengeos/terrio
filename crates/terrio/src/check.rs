@@ -518,7 +518,7 @@ mod tests {
         let source = raster(3, 2, 1);
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
         let mut layer = crate::Layer::new("points");
-        layer.add_feature(Some(wbvector::Geometry::point(1., 2.)), &[]).unwrap();
+        layer.add_feature(Some(crate::vector::Geometry::point(1., 2.)), &[]).unwrap();
         builder.add_layer(&layer).unwrap();
         for name in ["first", "second:colon"] {
             crate::drivers::gpkg::add_raster(&mut builder, &source.raster, None, name, None).unwrap();

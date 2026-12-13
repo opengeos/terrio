@@ -2,7 +2,7 @@
 
 #[cfg(feature = "sqlite")]
 use crate::vector::cursor::DecodeBudget;
-use wbvector::{Coord, Geometry, Ring};
+use crate::vector::{Coord, Geometry, Ring};
 
 /// Decodes supported WKB and EWKB directly, allocating coordinate vectors at their final size.
 /// Unlike `Geometry::from_wkb`, this skips EWKB SRIDs and rejects reserved type bits explicitly.

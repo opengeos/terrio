@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 use terrio::formats::VectorDriver;
-use wbvector::{FieldValue, Geometry};
+use terrio::vector::{FieldValue, Geometry};
 
 fn document(kind: &str, boundaries: Value) -> Value {
     json!({
@@ -200,7 +200,7 @@ fn existing_cityjson_rejects_layer_update_modes_without_modifying_the_model() {
     let folder = tempfile::tempdir().unwrap();
     let bytes = br#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1,1,1],"translate":[0,0,0]},"CityObjects":{"old":{"type":"GenericCityObject"}},"vertices":[]}"#;
     let late = format!(r#"{{"padding":"{}",{}"#, "x".repeat(32768), std::str::from_utf8(&bytes[1..]).unwrap());
-    let layer = wbvector::Layer::new("new_layer");
+    let layer = terrio::vector::Layer::new("new_layer");
     for name in ["existing.city.json", "existing.json", "late-type.json"] {
         let path = folder.path().join(name);
         let bytes = if name == "late-type.json" { late.as_bytes() } else { bytes };

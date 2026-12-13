@@ -10,9 +10,9 @@
 //! GDAL 3.13.3 has no CityJSON driver and is not the reference for this format.
 
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use serde_json::Value;
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 // Shared field slots keep LoD, source and face semantics distinct.
 use super::city::{GEOMETRY_TYPE, LOD, SEMANTICS, SURFACE_SEMANTICS};

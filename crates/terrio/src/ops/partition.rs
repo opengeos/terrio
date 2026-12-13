@@ -12,8 +12,8 @@
 //! estimated file size.
 
 use crate::formats::VectorDriver;
+use crate::vector::{FieldType, FieldValue, Geometry, Layer};
 use crate::{Error, Result};
-use wbvector::{FieldType, FieldValue, Geometry, Layer};
 
 /// The value Hive partitioning gives null values.
 pub const NULL_MARKER: &str = "__HIVE_DEFAULT_PARTITION__";
@@ -155,7 +155,7 @@ fn wkb_size(g: &Geometry) -> u64 {
 
 /// GDAL's estimate of the bytes a feature adds to a file (binary formats store numbers in their
 /// size, text formats in their decimal length).
-fn feature_size(layer: &Layer, f: &wbvector::Feature, omitted: &[bool], wide: &[bool], binary: bool) -> u64 {
+fn feature_size(layer: &Layer, f: &crate::vector::Feature, omitted: &[bool], wide: &[bool], binary: bool) -> u64 {
     let fields = layer.schema.fields();
     let mut n = 16 + 4 * fields.len() as u64;
     for (i, def) in fields.iter().enumerate() {
@@ -542,7 +542,7 @@ fn looks_partitioned(root: &std::path::Path, scheme: PartitionScheme, driver: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Feature, FieldDef};
+    use crate::vector::{Feature, FieldDef};
 
     fn layer() -> Layer {
         let mut l = Layer::new("my layer").with_epsg(4326);
@@ -618,11 +618,11 @@ mod tests {
     #[test]
     fn partitions_by_geometry_type() {
         let mut l = layer();
-        l.features[1].geometry = Some(Geometry::LineString(vec![wbvector::Coord::xy(0.0, 0.0), wbvector::Coord::xy(1.0, 1.0)]));
+        l.features[1].geometry = Some(Geometry::LineString(vec![crate::vector::Coord::xy(0.0, 0.0), crate::vector::Coord::xy(1.0, 1.0)]));
         let o = PartitionOptions { fields: vec!["OGR_GEOMETRY".into()], ..Default::default() };
         let parts = partition(&[l], &o, VectorDriver::GPKG).unwrap();
         assert_eq!(parts[1].path, "my%20layer/OGR_GEOMETRY=LINESTRING/part_0000000001.gpkg");
-        assert_eq!(parts[1].layer.geom_type, Some(wbvector::GeometryType::LineString));
+        assert_eq!(parts[1].layer.geom_type, Some(crate::vector::GeometryType::LineString));
     }
     #[test]
     fn dot_layer_names_stay_in_output_root() {

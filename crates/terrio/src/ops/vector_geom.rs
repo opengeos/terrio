@@ -34,8 +34,8 @@
 use super::hull;
 use super::simplify;
 use super::simplify_dp::{self, RingCollapse};
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldValue, Geometry, GeometryType, Layer, Result};
-use wbvector::{Coord, Ring};
 
 /// Options of the concave hull ([`GeometryOp::ConcaveHull`]).
 #[derive(Debug, Clone, Copy, PartialEq)]

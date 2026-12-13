@@ -24,9 +24,9 @@ use crate::ops::sql::{Expression, field_index};
 use crate::pixel::Pixel;
 use crate::raster::RasterData;
 use crate::raster::{DataType, RasterConfig};
+use crate::vector::{Feature, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, RasterDataset, Result};
 use std::collections::{HashSet, TryReserveError};
-use wbvector::{Feature, FieldValue, Geometry, GeometryType, Layer};
 
 /// How burned values combine with what is already in the raster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -562,7 +562,7 @@ impl Parts {
     }
 
     /// Adds a ring clockwise and closed, as GDAL has them (drivers may drop the closing point).
-    fn push_ring(&mut self, r: &[wbvector::Coord]) {
+    fn push_ring(&mut self, r: &[crate::vector::Coord]) {
         if r.is_empty() {
             return;
         }
@@ -599,7 +599,7 @@ fn collect(g: &Geometry, p: &mut Parts) {
 }
 
 /// Whether a ring turns clockwise, by its signed area.
-fn is_clockwise(r: &[wbvector::Coord]) -> bool {
+fn is_clockwise(r: &[crate::vector::Coord]) -> bool {
     let n = r.len();
     if n < 3 {
         return false;
@@ -1199,7 +1199,7 @@ fn filled_polygon_active<T: Pixel>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Coord, FieldDef, FieldType};
+    use crate::vector::{Coord, FieldDef, FieldType};
 
     fn layer(geoms: Vec<Geometry>) -> Layer {
         let mut l = Layer::new("t");

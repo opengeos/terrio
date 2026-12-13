@@ -28,13 +28,13 @@
 //! Segments retain their input coordinate indices, preserving Z while dropping M.
 //! An explicit work stack replaces JTS's recursion; R-trees replace its quadtree.
 
+use crate::vector::{Coord, Ring};
 use crate::{Error, Geometry, Result};
 use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
 use rstar::{
     AABB, RTree,
     primitives::{GeomWithData, Rectangle},
 };
-use wbvector::{Coord, Ring};
 
 type P = (f64, f64);
 

@@ -1,9 +1,9 @@
 //! Planar centroids, multipart splitting and vertex extraction. Coordinates stay in the input
 //! CRS; reproject geographic data first when a centroid in linear units is needed.
 
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Result};
 use std::borrow::Cow;
-use wbvector::{Coord, Ring};
 
 /// One planar, two-dimensional centroid per input feature. Polygon centroids are weighted by
 /// area (subtracting holes), line centroids by length, and point centroids equally. Collections

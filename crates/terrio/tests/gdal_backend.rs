@@ -409,7 +409,7 @@ fn sample_layer() -> terrio::Layer {
     for i in 0..4i64 {
         let (x, y) = (400_000.0 + i as f64 * 1000.0, 3_980_000.0);
         let ring = vec![(x, y), (x + 500.0, y), (x + 500.0, y + 250.5), (x, y + 250.5), (x, y)];
-        let geometry = Geometry::polygon(ring.into_iter().map(|(x, y)| wbvector::Coord::xy(x, y)).collect(), vec![]);
+        let geometry = Geometry::polygon(ring.into_iter().map(|(x, y)| terrio::vector::Coord::xy(x, y)).collect(), vec![]);
         let attributes = vec![
             if i == 2 { FieldValue::Null } else { FieldValue::Text(format!("parcel é{i}")) },
             FieldValue::Integer(i * 1_000_000_007),
@@ -517,7 +517,7 @@ fn gdal_driver_chosen_by_extension() {
     let dir = tempfile::tempdir().unwrap();
     let mut lines = terrio::Layer::new("lines");
     lines.geom_type = Some(terrio::GeometryType::LineString);
-    let coords = [(0.0, 0.0), (10.0, 5.0), (20.0, 0.0)].map(|(x, y)| wbvector::Coord::xy(x, y)).to_vec();
+    let coords = [(0.0, 0.0), (10.0, 5.0), (20.0, 0.0)].map(|(x, y)| terrio::vector::Coord::xy(x, y)).to_vec();
     lines.push(terrio::Feature { fid: 0, geometry: Some(terrio::Geometry::line_string(coords)), attributes: vec![] });
     let dxf = dir.path().join("lines.dxf").to_string_lossy().into_owned();
     // Explicit GDAL output, independently of the default-enabled native CAD driver.

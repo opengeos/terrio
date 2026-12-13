@@ -22,6 +22,7 @@ use super::vector::{
 };
 use super::{MAX_GM, TileWriteOptions, mbtiles, pmtiles};
 use crate::formats::VectorDriver;
+use crate::vector::{Feature, FieldValue, Geometry, Layer, Schema};
 use crate::{Error, Result};
 use serde_json::json;
 use std::cmp::Ordering;
@@ -30,7 +31,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use wbvector::{Feature, FieldValue, Geometry, Layer, Schema};
 
 /// Default in-memory run buffer budget before flushing a sorted run file to disk (128 MiB).
 const DEFAULT_RUN_BUDGET_BYTES: usize = 128 << 20;
@@ -1188,7 +1188,7 @@ impl VectorTileStreamWriter {
 mod tests {
     use super::*;
     use crate::tiles::{ArchiveKind, TileArchive, vector};
-    use wbvector::{Coord, FieldDef, FieldType, Geometry, Layer};
+    use crate::vector::{Coord, FieldDef, FieldType, Geometry, Layer};
 
     fn sample_layers() -> Vec<Layer> {
         let mut pts = Layer::new("places").with_epsg(4326);

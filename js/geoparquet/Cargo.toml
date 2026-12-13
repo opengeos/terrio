@@ -18,7 +18,6 @@ crate-type = ["cdylib", "rlib"]
 terrio = { path = "../../crates/terrio", default-features = false, features = ["parquet"] }
 terrio-js-fetch = { path = "../fetch" }
 # The GeoJSON of terrio-js's `toGeoJSON` (js/src/geojson.rs).
-wbvector.workspace = true
 serde_json.workspace = true
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
