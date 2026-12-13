@@ -17,50 +17,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 /// static ALLOCATOR: terrio::HugePageAllocator = terrio::HugePageAllocator;
 /// ```
 ///
-/// With glibc it also asks malloc to keep up to 16 MiB of free memory at the top of each heap
-/// (`mallopt(M_TOP_PAD)`) when the program has not set `MALLOC_TOP_PAD_`. Decoding a chunked array
-/// allocates and frees a few hundred KiB per chunk; with the default, each free handed the pages
-/// back to the kernel and the next allocation faulted them in again: 22,700 page faults and 30 ms
-/// of the 75 ms of a one-thread whole read of a 64 MB Zarr array with Zstandard chunks (GDAL
-/// 53 ms; 55 ms with the setting, 770 faults).
-///
 /// The release of a null pointer is ignored, as C's `free` ignores it. Elsewhere than Linux it is
 /// the system allocator. Programs that read JPEG 2000 in WebAssembly need
 /// [`NullSafeAllocator`](crate::NullSafeAllocator) instead (see its docs).
 pub struct HugePageAllocator;
-
-/// The free memory glibc keeps at the top of a heap instead of returning it to the kernel.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-const TOP_PAD: libc::c_int = 16 << 20;
-
-/// Sets glibc's top pad once, unless the program's environment chose one.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn tune() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: getenv and mallopt allocate nothing through this allocator (mallopt only sets a
-        // parameter of glibc's malloc); the name is NUL-terminated; the blocks are released with
-        // the layout they were allocated with.
-        unsafe {
-            if libc::getenv(c"MALLOC_TOP_PAD_".as_ptr()).is_null() {
-                libc::mallopt(libc::M_TOP_PAD, TOP_PAD);
-                // The main heap, already started, grows by the pad only when a request outgrows
-                // it, and a request of the mmap threshold or more is then mapped instead: two
-                // blocks just below the threshold outgrow it, so the heap takes the pad now.
-                let layout = Layout::new::<[u8; 120 << 10]>();
-                let (a, b) = (std::hint::black_box(System.alloc(layout)), std::hint::black_box(System.alloc(layout)));
-                for p in [b, a] {
-                    if !p.is_null() {
-                        System.dealloc(p, layout);
-                    }
-                }
-            }
-        }
-    });
-}
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn tune() {}
 
 /// The smallest buffer advised.
 #[cfg(target_os = "linux")]
@@ -93,7 +53,6 @@ fn advise(_p: *mut u8, _size: usize) {}
 // SAFETY: every call is forwarded to `System`, which upholds `GlobalAlloc`'s contract.
 unsafe impl GlobalAlloc for HugePageAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        tune();
         // SAFETY: forwarded with the caller's guarantees.
         let p = unsafe { System.alloc(layout) };
         advise(p, layout.size());
@@ -101,7 +60,6 @@ unsafe impl GlobalAlloc for HugePageAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        tune();
         // SAFETY: forwarded with the caller's guarantees.
         let p = unsafe { System.alloc_zeroed(layout) };
         advise(p, layout.size());

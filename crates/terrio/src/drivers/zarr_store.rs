@@ -200,7 +200,15 @@ impl Store {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                     Err(e) => return Err(e.into()),
                 };
-                let mut out = Vec::new();
+                // Into a buffer this thread kept from an earlier chunk when one is large enough:
+                // see `zarr::spare`.
+                let mut out = match range {
+                    Range::Whole => f.metadata().ok().and_then(|m| usize::try_from(m.len()).ok()),
+                    Range::At(_, len) => usize::try_from(len).ok(),
+                    Range::Suffix(_) => None,
+                }
+                .and_then(super::zarr::spare)
+                .unwrap_or_default();
                 match range {
                     Range::Whole => {
                         f.read_to_end(&mut out)?;

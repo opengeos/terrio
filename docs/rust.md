@@ -871,11 +871,6 @@ in with:
 static ALLOCATOR: terrio::HugePageAllocator = terrio::HugePageAllocator;
 ```
 
-With glibc it also keeps up to 16 MiB of free memory at the top of each heap (`mallopt(M_TOP_PAD)`,
-unless `MALLOC_TOP_PAD_` is set), so the chunk buffers a decoder allocates and frees in turn are
-not returned to the kernel and faulted in again: a one-thread whole read of a Zarr array with
-Zstandard chunks takes 55 ms instead of 75 ms (GDAL 53 ms).
-
 Elsewhere than Linux it is the system allocator. Programs that read JPEG 2000 in WebAssembly need
 `terrio::NullSafeAllocator` (below) instead.
 
