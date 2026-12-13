@@ -84,6 +84,12 @@ pub fn raster_mask(mask: &RasterDataset, width: usize, height: usize) -> Result<
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn fill_nodata(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<RasterDataset> {
+    fill_nodata_in_bands(ds, o, None)
+}
+
+/// [`fill_nodata`], searching bands of `rows` rows in parallel (by default about 16 bands per
+/// thread, at most one per 8 rows, or one band when the raster has fewer than 8 rows).
+fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Option<usize>) -> Result<RasterDataset> {
     let r = &ds.raster;
     let (w, h) = (r.cols, r.rows);
     if ds.complex {
@@ -100,7 +106,7 @@ pub fn fill_nodata(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<Rast
     }
     let n = w * h;
     let start = (o.band - 1) * n;
-    let raw = super::band_f64(r, o.band - 1);
+    let view = super::BandView::of(r, o.band - 1);
     let band_nodata = ds.band_nodata(o.band);
     let mut valid: Vec<bool> = match o.mask {
         Some(m) => m.iter().map(|v| *v != 0).collect(),
@@ -112,14 +118,22 @@ pub fn fill_nodata(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<Rast
                 } else {
                     // Compare 64-bit samples in their own type: f64 would merge
                     // adjacent integers above 2^53 and incorrectly fill donors.
-                    fn mask<T: crate::pixel::Pixel>(v: &[T], nd: f64) -> Vec<bool> {
+                    fn mask<T: crate::pixel::Pixel + Sync>(v: &[T], nd: f64) -> Vec<bool> {
                         let nd = T::from_f64(nd);
-                        v.iter().map(|x| *x != nd).collect()
+                        let mut out = vec![false; v.len()];
+                        let len = crate::par::chunk_len(out.len(), 1 << 16);
+                        crate::par::chunks_mut(&mut out, len, |i, chunk| {
+                            let src = &v[i * len..i * len + chunk.len()];
+                            for (dst, val) in chunk.iter_mut().zip(src) {
+                                *dst = *val != nd;
+                            }
+                        });
+                        out
                     }
                     crate::pixel::with_data!(&r.data, v => mask(&v[start..start + n], nd))
                 }
             }
-            Some(nd) => super::sieve::nodata_mask(&raw, nd, r.data_type),
+            Some(nd) => super::sieve::nodata_mask_view(view, nd, r.data_type),
             None => vec![true; w * h],
         },
     };
@@ -146,149 +160,271 @@ pub fn fill_nodata(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<Rast
         return Ok(out);
     }
     let original = valid.clone();
-    let mut values: Vec<f32> = raw.iter().map(|v| *v as f32).collect();
+    // The band as Float32, as GDAL searches and smooths it. `samples` keeps the donors' values
+    // while the search writes `values`.
+    let mut samples = vec![0.0f32; n];
+    let sample_chunk = crate::par::chunk_len(n, 1 << 16);
+    crate::par::chunks_mut(&mut samples, sample_chunk, |i, dst| {
+        let base = i * sample_chunk;
+        for (k, slot) in dst.iter_mut().enumerate() {
+            *slot = view.get(base + k) as f32;
+        }
+    });
+    let mut values = samples.clone();
     let max = if o.max_distance == 0.0 { w.max(h) as f64 + 1.0 } else { o.max_distance };
     // A donor beyond the image diagonal can never improve a result. Bounding the
     // scan also avoids converting an unbounded user distance to an integer.
     let limit = max.floor().min(w.max(h) as f64 + 1.0) as usize;
-    // Nearest valid row at or above each pixel. Values always come from original
-    // donors: interpolated pixels must not propagate into the second scan.
-    let mut top = vec![usize::MAX; n];
-    let mut last = vec![usize::MAX; w];
-    for y in 0..h {
-        for x in 0..w {
-            if original[y * w + x] {
-                last[x] = y;
-            }
-            if last[x] != usize::MAX && (y - last[x]) as f64 <= max {
-                top[y * w + x] = last[x];
-            }
-        }
-    }
-    last.fill(usize::MAX);
     let mut filled = vec![false; n];
-    for y in (0..h).rev() {
-        for x in 0..w {
-            let p = y * w + x;
-            if original[p] {
-                continue;
-            }
-            let mut distances = [max + 1.0; 4];
-            let mut samples = [0f32; 4];
-            let mut search = limit;
-            let mut step = 0;
-            while step <= search {
-                let left = x.saturating_sub(step);
-                let right = x.saturating_add(step).min(w - 1);
-                for (q, cx, cy) in
-                    [(0, left, top[y * w + left]), (1, left, last[left]), (2, right, top[y * w + right]), (3, right, last[right])]
-                {
-                    if cy == usize::MAX || (step == 0 && q >= 2) {
-                        continue;
-                    }
-                    let dx = cx as f64 - x as f64;
-                    let dy = cy as f64 - y as f64;
-                    let sq = dx * dx + dy * dy;
-                    if sq < distances[q] * distances[q] {
-                        distances[q] = sq.sqrt();
-                        samples[q] = raw[cy * w + cx] as f32;
-                    }
-                }
-                if step != 0 && step & 3 == 0 {
-                    search = distances.iter().copied().fold(0.0, f64::max).floor().min(w.max(h) as f64 + 1.0) as usize;
-                }
-                step += 1;
-            }
-            let mut accepted = true;
-            let result = match o.interpolation {
-                Interpolation::Nearest => {
-                    let mut best = max + 1.0;
-                    let mut value = None;
-                    for q in 0..4 {
-                        if distances[q] < best {
-                            best = distances[q];
-                            value = Some(samples[q]);
-                        }
-                    }
-                    // GDAL marks a candidate in the one-pixel search fringe as
-                    // filled, writes zero, but excludes it from smoothing donors.
-                    value.map(|v| {
-                        if best <= max {
-                            v
-                        } else {
-                            accepted = false;
-                            0.0
-                        }
-                    })
-                }
-                Interpolation::InverseDistance => {
-                    let (mut weights, mut sum) = (0.0, 0.0);
-                    for q in 0..4 {
-                        if distances[q] <= max {
-                            let weight = 1.0 / distances[q];
-                            weights += weight;
-                            sum += samples[q] as f64 * weight;
-                        }
-                    }
-                    (weights > 0.0).then(|| (sum / weights) as f32)
-                }
-            };
-            if let Some(value) = result {
-                // GDAL stores the interpolation into the destination type before smoothing.
-                values[p] = super::convert_value(value as f64, r.data_type) as f32;
-                valid[p] = accepted;
-                filled[p] = true;
-            }
+    // Each row's search reads the donors above it (`top`) and, in each column, the nearest original
+    // donor below it, which a scan from the last row builds up. Bands of rows are searched in
+    // parallel. Each starts from the nearest original donors below it, recorded by one scan from the
+    // last row beforehand, so each pixel sees exactly the donors that a single scan would give it.
+    // A record holds one `u32` row per column: at most one band per 8 rows (one band when `h < 8`)
+    // keeps the records under an eighth of `top` for multi-band rasters.
+    let rows = rows
+        .unwrap_or_else(|| {
+            let threads = crate::par::threads();
+            h.div_ceil((threads * 16).min(h / 8).max(1))
+        })
+        .clamp(1, h);
+    // Nearest original donor at or above each pixel, within `max` rows (`NONE` for none): a row
+    // per column, from a scan of each band of rows starting from the nearest donors above it.
+    // Values always come from original donors: interpolated pixels must not propagate into the
+    // second scan.
+    if h > u32::MAX as usize {
+        return Err(Error::Unsupported("fill nodata supports up to 4294967295 rows".into()));
+    }
+    let mut last = vec![NONE; w];
+    let mut above = Vec::with_capacity(h.div_ceil(rows));
+    for y in 0..h {
+        if y % rows == 0 {
+            above.push(last.clone());
         }
-        // Only rows strictly below y belong to the lower quadrants.
         for x in 0..w {
             if original[y * w + x] {
-                last[x] = y;
+                last[x] = y as u32;
             }
         }
     }
+    let mut top = vec![NONE; n];
+    crate::par::for_each_owned_coarse(top.chunks_mut(rows * w).zip(above).collect(), |i, (top, mut last)| {
+        for (k, top) in top.chunks_mut(w).enumerate() {
+            let y = i * rows + k;
+            for (x, top) in top.iter_mut().enumerate() {
+                if original[y * w + x] {
+                    last[x] = y as u32;
+                }
+                if last[x] != NONE && (y - last[x] as usize) as f64 <= max {
+                    *top = last[x];
+                }
+            }
+        }
+    });
+    let mut starts = Vec::with_capacity(h.div_ceil(rows));
+    let mut last = vec![NONE; w];
+    for y in (0..h).rev() {
+        if (y + 1) % rows == 0 || y + 1 == h {
+            starts.push(last.clone());
+        }
+        for x in 0..w {
+            if original[y * w + x] {
+                last[x] = y as u32;
+            }
+        }
+    }
+    drop(last);
+    starts.reverse();
+    let bands: Vec<_> = values
+        .chunks_mut(rows * w)
+        .zip(valid.chunks_mut(rows * w))
+        .zip(filled.chunks_mut(rows * w))
+        .zip(starts)
+        .map(|(((v, a), f), below)| (v, a, f, below))
+        .collect();
+    let search = Search {
+        w,
+        max,
+        limit,
+        interpolation: o.interpolation,
+        data_type: r.data_type,
+        band: &samples,
+        original: &original,
+        top: &top,
+        height: h,
+    };
+    crate::par::for_each_owned_coarse(bands, |i, (values, valid, filled, below)| {
+        search.fill_rows(i * rows, below, values, valid, filled);
+    });
     // An implicit nodata mask is recomputed from the interpolated band by GDAL.
     // An explicit mask instead keeps the donor flags set by the search (notably
     // for zero values in nearest interpolation's search fringe).
     if o.mask.is_none() {
-        valid = match band_nodata {
-            Some(nd) => super::sieve::nodata_mask(&values.iter().map(|v| *v as f64).collect::<Vec<_>>(), nd, r.data_type),
-            None => vec![true; n],
-        };
+        match band_nodata {
+            Some(nd) => {
+                let chunk = crate::par::chunk_len(n, 1 << 16);
+                crate::par::chunks_mut(&mut valid, chunk, |i, dst| {
+                    let base = i * chunk;
+                    for (k, slot) in dst.iter_mut().enumerate() {
+                        *slot = super::gdal_nodata_valid(values[base + k] as f64, nd, r.data_type);
+                    }
+                });
+            }
+            None => valid.fill(true),
+        }
     }
     for _ in 0..o.smoothing_iterations {
         let mut next = values.clone();
-        for y in 1..h.saturating_sub(1) {
-            for x in 0..w {
-                let p = y * w + x;
-                if !filled[p] {
+        crate::par::chunks_mut_coarse(&mut next, rows * w, |i, next| {
+            for (k, next) in next.chunks_mut(w).enumerate() {
+                let y = i * rows + k;
+                if y == 0 || y + 1 >= h {
                     continue;
                 }
-                let (mut sum, mut count) = (0f32, 0f32);
-                for cy in y - 1..=y + 1 {
-                    for cx in x.saturating_sub(1)..=x.saturating_add(1).min(w - 1) {
-                        if valid[cy * w + cx] {
-                            sum += values[cy * w + cx];
-                            count += 1.0;
+                for (x, next) in next.iter_mut().enumerate() {
+                    let p = y * w + x;
+                    if !filled[p] {
+                        continue;
+                    }
+                    let (mut sum, mut count) = (0f32, 0f32);
+                    for cy in y - 1..=y + 1 {
+                        for cx in x.saturating_sub(1)..=x.saturating_add(1).min(w - 1) {
+                            if valid[cy * w + cx] {
+                                sum += values[cy * w + cx];
+                                count += 1.0;
+                            }
                         }
                     }
-                }
-                if count > 0.0 {
-                    next[p] = sum / count;
+                    if count > 0.0 {
+                        *next = sum / count;
+                    }
                 }
             }
-        }
+        });
         values = next;
     }
-    for y in 0..h {
-        for x in 0..w {
-            let p = y * w + x;
-            if filled[p] {
-                out.raster.set(0, y as isize, x as isize, super::convert_value(values[p] as f64, r.data_type))?;
+    // The filled pixels, in the band's type (`convert_value` rounds and saturates integers).
+    fn write<T: crate::pixel::Pixel + Send>(out: &mut [T], values: &[f32], filled: &[bool], dt: crate::raster::DataType) {
+        let len = crate::par::chunk_len(out.len(), 1 << 16);
+        crate::par::chunks_mut(out, len, |i, out| {
+            for (k, out) in out.iter_mut().enumerate() {
+                let p = i * len + k;
+                if filled[p] {
+                    *out = T::from_f64(super::convert_value(values[p] as f64, dt));
+                }
+            }
+        });
+    }
+    crate::pixel::with_data!(&mut out.raster.data, v => write(v, &values, &filled, r.data_type));
+    Ok(out)
+}
+
+/// Sentinel row index meaning no donor has been found in a column yet.
+const NONE: u32 = u32::MAX;
+
+/// The search of [`fill_nodata`] over a band of rows.
+struct Search<'a> {
+    w: usize,
+    max: f64,
+    limit: usize,
+    interpolation: Interpolation,
+    data_type: crate::raster::DataType,
+    /// The band's values as Float32.
+    band: &'a [f32],
+    original: &'a [bool],
+    top: &'a [u32],
+    /// The raster's height.
+    height: usize,
+}
+
+impl Search<'_> {
+    /// Fills the rows from `y0` of `values`, `valid` and `filled` (whole rows), from the last up.
+    /// `below` holds, for each column, the row of the nearest original donor below the band.
+    fn fill_rows(&self, y0: usize, mut below: Vec<u32>, values: &mut [f32], valid: &mut [bool], filled: &mut [bool]) {
+        let Self { w, max, limit, interpolation, data_type, band, original, top, height } = *self;
+        let (off, end) = (y0 * w, y0 + values.len() / w);
+        for y in (y0..end).rev() {
+            for x in 0..w {
+                let p = y * w + x;
+                if original[p] {
+                    continue;
+                }
+                let mut distances = [max + 1.0; 4];
+                let mut samples = [0f32; 4];
+                let mut search = limit;
+                let mut step = 0;
+                while step <= search {
+                    let left = x.saturating_sub(step);
+                    let right = x.saturating_add(step).min(w - 1);
+                    for (q, cx, cy) in
+                        [(0, left, top[y * w + left]), (1, left, below[left]), (2, right, top[y * w + right]), (3, right, below[right])]
+                    {
+                        if cy == NONE || (step == 0 && q >= 2) {
+                            continue;
+                        }
+                        let cy = cy as usize;
+                        let dx = cx as f64 - x as f64;
+                        let dy = cy as f64 - y as f64;
+                        let sq = dx * dx + dy * dy;
+                        if sq < distances[q] * distances[q] {
+                            distances[q] = sq.sqrt();
+                            samples[q] = band[cy * w + cx];
+                        }
+                    }
+                    if step != 0 && step & 3 == 0 {
+                        search = distances.iter().copied().fold(0.0, f64::max).floor().min(w.max(height) as f64 + 1.0) as usize;
+                    }
+                    step += 1;
+                }
+                let mut accepted = true;
+                let result = match interpolation {
+                    Interpolation::Nearest => {
+                        let mut best = max + 1.0;
+                        let mut value = None;
+                        for q in 0..4 {
+                            if distances[q] < best {
+                                best = distances[q];
+                                value = Some(samples[q]);
+                            }
+                        }
+                        // GDAL marks a candidate in the one-pixel search fringe as
+                        // filled, writes zero, but excludes it from smoothing donors.
+                        value.map(|v| {
+                            if best <= max {
+                                v
+                            } else {
+                                accepted = false;
+                                0.0
+                            }
+                        })
+                    }
+                    Interpolation::InverseDistance => {
+                        let (mut weights, mut sum) = (0.0, 0.0);
+                        for q in 0..4 {
+                            if distances[q] <= max {
+                                let weight = 1.0 / distances[q];
+                                weights += weight;
+                                sum += samples[q] as f64 * weight;
+                            }
+                        }
+                        (weights > 0.0).then(|| (sum / weights) as f32)
+                    }
+                };
+                if let Some(value) = result {
+                    // GDAL stores the interpolation into the destination type before smoothing.
+                    values[p - off] = super::convert_value(value as f64, data_type) as f32;
+                    valid[p - off] = accepted;
+                    filled[p - off] = true;
+                }
+            }
+            // Only rows strictly below y belong to the lower quadrants.
+            for x in 0..w {
+                if original[y * w + x] {
+                    below[x] = y as u32;
+                }
             }
         }
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -355,6 +491,230 @@ mod tests {
             panic!("dtype changed");
         };
         assert_eq!(v, &[9_007_199_254_740_993, 0, 9_007_199_254_740_995]);
+    }
+
+    /// Sequential single-scan reference (the pre-band algorithm) used to pin outputs independently
+    /// of `above`/`starts` band splitting, `u32` donor tables, and parallel chunk helpers.
+    fn single_scan_reference(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Vec<u64> {
+        let r = &ds.raster;
+        let (w, h) = (r.cols, r.rows);
+        let n = w * h;
+        let raw = super::super::band_f64(r, o.band - 1);
+        let band_nodata = ds.band_nodata(o.band);
+        let mut valid: Vec<bool> = match o.mask {
+            Some(m) => m.iter().map(|v| *v != 0).collect(),
+            None => match band_nodata {
+                Some(nd) => super::super::sieve::nodata_mask(&raw, nd, r.data_type),
+                None => vec![true; n],
+            },
+        };
+        if valid.iter().all(|v| *v) || valid.iter().all(|v| !*v) {
+            return raw.iter().map(|v| v.to_bits()).collect();
+        }
+        let original = valid.clone();
+        let mut values: Vec<f32> = raw.iter().map(|v| *v as f32).collect();
+        let max = if o.max_distance == 0.0 { w.max(h) as f64 + 1.0 } else { o.max_distance };
+        let limit = max.floor().min(w.max(h) as f64 + 1.0) as usize;
+        let mut top = vec![usize::MAX; n];
+        let mut last = vec![usize::MAX; w];
+        for y in 0..h {
+            for x in 0..w {
+                if original[y * w + x] {
+                    last[x] = y;
+                }
+                if last[x] != usize::MAX && (y - last[x]) as f64 <= max {
+                    top[y * w + x] = last[x];
+                }
+            }
+        }
+        last.fill(usize::MAX);
+        let mut filled = vec![false; n];
+        for y in (0..h).rev() {
+            for x in 0..w {
+                let p = y * w + x;
+                if original[p] {
+                    continue;
+                }
+                let mut distances = [max + 1.0; 4];
+                let mut samples = [0f32; 4];
+                let mut search = limit;
+                let mut step = 0;
+                while step <= search {
+                    let left = x.saturating_sub(step);
+                    let right = x.saturating_add(step).min(w - 1);
+                    for (q, cx, cy) in
+                        [(0, left, top[y * w + left]), (1, left, last[left]), (2, right, top[y * w + right]), (3, right, last[right])]
+                    {
+                        if cy == usize::MAX || (step == 0 && q >= 2) {
+                            continue;
+                        }
+                        let dx = cx as f64 - x as f64;
+                        let dy = cy as f64 - y as f64;
+                        let sq = dx * dx + dy * dy;
+                        if sq < distances[q] * distances[q] {
+                            distances[q] = sq.sqrt();
+                            samples[q] = raw[cy * w + cx] as f32;
+                        }
+                    }
+                    if step != 0 && step & 3 == 0 {
+                        search = distances.iter().copied().fold(0.0, f64::max).floor().min(w.max(h) as f64 + 1.0) as usize;
+                    }
+                    step += 1;
+                }
+                let mut accepted = true;
+                let result = match o.interpolation {
+                    Interpolation::Nearest => {
+                        let mut best = max + 1.0;
+                        let mut value = None;
+                        for q in 0..4 {
+                            if distances[q] < best {
+                                best = distances[q];
+                                value = Some(samples[q]);
+                            }
+                        }
+                        value.map(|v| {
+                            if best <= max {
+                                v
+                            } else {
+                                accepted = false;
+                                0.0
+                            }
+                        })
+                    }
+                    Interpolation::InverseDistance => {
+                        let (mut weights, mut sum) = (0.0, 0.0);
+                        for q in 0..4 {
+                            if distances[q] <= max {
+                                let weight = 1.0 / distances[q];
+                                weights += weight;
+                                sum += samples[q] as f64 * weight;
+                            }
+                        }
+                        (weights > 0.0).then(|| (sum / weights) as f32)
+                    }
+                };
+                if let Some(value) = result {
+                    values[p] = convert_value(value as f64, r.data_type) as f32;
+                    valid[p] = accepted;
+                    filled[p] = true;
+                }
+            }
+            for x in 0..w {
+                if original[y * w + x] {
+                    last[x] = y;
+                }
+            }
+        }
+        if o.mask.is_none() {
+            valid = match band_nodata {
+                Some(nd) => super::super::sieve::nodata_mask(&values.iter().map(|v| *v as f64).collect::<Vec<_>>(), nd, r.data_type),
+                None => vec![true; n],
+            };
+        }
+        for _ in 0..o.smoothing_iterations {
+            let mut next = values.clone();
+            for y in 1..h.saturating_sub(1) {
+                for x in 0..w {
+                    let p = y * w + x;
+                    if !filled[p] {
+                        continue;
+                    }
+                    let (mut sum, mut count) = (0f32, 0f32);
+                    for cy in y - 1..=y + 1 {
+                        for cx in x.saturating_sub(1)..=x.saturating_add(1).min(w - 1) {
+                            if valid[cy * w + cx] {
+                                sum += values[cy * w + cx];
+                                count += 1.0;
+                            }
+                        }
+                    }
+                    if count > 0.0 {
+                        next[p] = sum / count;
+                    }
+                }
+            }
+            values = next;
+        }
+        let mut out_data = crate::pixel::map_data!(&r.data, v => v[(o.band - 1) * n..o.band * n].to_vec());
+        crate::pixel::with_data!(&mut out_data, v => {
+            for p in 0..n {
+                if filled[p] {
+                    v[p] = crate::pixel::Pixel::from_f64(convert_value(values[p] as f64, r.data_type));
+                }
+            }
+        });
+        let out_raster = crate::raster::Raster {
+            cols: w,
+            rows: h,
+            bands: 1,
+            x_min: r.x_min,
+            y_min: r.y_min,
+            cell_size_x: r.cell_size_x,
+            cell_size_y: r.cell_size_y,
+            nodata: band_nodata.unwrap_or(r.nodata),
+            data_type: r.data_type,
+            crs: r.crs.clone(),
+            metadata: r.metadata.clone(),
+            data: out_data,
+        };
+        super::super::band_f64(&out_raster, 0).iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// Bands of any height, searched in parallel at any thread count, give what the independent
+    /// single-scan reference gives: random holes and voids several rows tall, NaN, -9999 and
+    /// integer nodata, masks, both interpolations, distances that do and do not reach across
+    /// bands, smoothing, and rasters of one row or one column.
+    #[test]
+    fn bands_of_rows_match_one_scan() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let bits = |d: &RasterDataset| super::super::band_f64(&d.raster, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for case in 0..64 {
+            let (w, h) = match case {
+                0 => (1, 37),
+                1 => (37, 1),
+                2 => (1, 1),
+                _ => (1 + next() as usize % 40, 1 + next() as usize % 50),
+            };
+            let (data_type, nodata) =
+                [(DataType::F32, f64::NAN), (DataType::F32, -9999.0), (DataType::I16, -9999.0), (DataType::U8, 255.0)][case % 4];
+            let hole = next() % 4 + 1;
+            let values: Vec<f64> = (0..w * h)
+                .map(|i| if next() % 8 < hole || (i / w) % 9 < hole as usize / 2 { nodata } else { (next() % 250) as f64 })
+                .collect();
+            let grid = Grid { width: w, height: h, geo_transform: [0.0, 1.0, 0.0, h as f64, 0.0, -1.0] };
+            let ds = build_raster(grid, vec![values], data_type, Some(nodata), &Default::default(), convert_value).unwrap();
+            let mask: Vec<u8> = (0..w * h).map(|_| u8::from(next() % 3 != 0)).collect();
+            for (interpolation, max_distance, smoothing_iterations, mask) in [
+                (Interpolation::InverseDistance, 100.0, 0, None),
+                (Interpolation::InverseDistance, 3.0, 2, None),
+                (Interpolation::Nearest, 0.0, 1, None),
+                (Interpolation::Nearest, 2.5, 0, Some(&mask[..])),
+                (Interpolation::InverseDistance, 5.0, 3, Some(&mask[..])),
+            ] {
+                let o = FillNodataOptions { mask, max_distance, interpolation, smoothing_iterations, ..Default::default() };
+                let expected = single_scan_reference(&ds, &o);
+                assert!(
+                    bits(&fill_nodata_in_bands(&ds, &o, Some(h)).unwrap()) == expected,
+                    "case {case}, {w} x {h}, single band vs reference, {o:?}"
+                );
+                for rows in [1, 2, 3, 7, h / 2 + 1, h + 5] {
+                    assert!(
+                        bits(&fill_nodata_in_bands(&ds, &o, Some(rows)).unwrap()) == expected,
+                        "case {case}, {w} x {h}, bands of {rows}, {o:?}"
+                    );
+                }
+                for threads in [1, 2, 3, 8] {
+                    let filled = crate::par::with_thread_limit(threads, || fill_nodata(&ds, &o)).unwrap();
+                    assert!(bits(&filled) == expected, "case {case}, {threads} threads, {o:?}");
+                }
+            }
+        }
     }
 
     #[test]

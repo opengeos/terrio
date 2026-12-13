@@ -29,7 +29,7 @@ use netcdf_reader::{NcAttrValue, NcAttribute, NcFile, NcFormat, NcGroup, NcType,
 use std::path::Path;
 
 fn err(path: &Path, e: impl std::fmt::Display) -> Error {
-    Error::InvalidData(format!("{}: {e}", path.display()))
+    Error::InvalidData(format!("{}: {e}", crate::vfs::shown_path(path)))
 }
 
 /// Parses GDAL's subdataset syntax, `NETCDF:"file.nc":var` (or unquoted): `(file, variable)`.
@@ -694,8 +694,9 @@ fn with_parsed<T>(
     drop(h5);
     let data_type = match complex {
         Some(part) => part,
-        None => pixel_type(var.dtype(), unsigned)
-            .ok_or_else(|| Error::Unsupported(format!("{}: NetCDF type {:?} is not supported", path.display(), var.dtype())))?,
+        None => pixel_type(var.dtype(), unsigned).ok_or_else(|| {
+            Error::Unsupported(format!("{}: NetCDF type {:?} is not supported", crate::vfs::shown_path(path), var.dtype()))
+        })?,
     };
 
     // Coordinates: the variables named after the dimensions of the rows and columns.
@@ -872,7 +873,7 @@ fn with_parsed<T>(
     // metadata only (the global attributes and the subdatasets), not the variable's.
     let container = variable.is_none() && candidates.len() > 1;
     if container {
-        for (i, (n, d)) in subdatasets(&vars, &path.display().to_string()).into_iter().enumerate() {
+        for (i, (n, d)) in subdatasets(&vars, &file).into_iter().enumerate() {
             raster.metadata.push((format!("SUBDATASET_{}_NAME", i + 1), n));
             raster.metadata.push((format!("SUBDATASET_{}_DESC", i + 1), d));
         }
@@ -1005,7 +1006,7 @@ impl Plan {
             (NcType::UInt64, _) => typed!(u64, U64),
             (NcType::Float, _) => typed!(f32, F32),
             (NcType::Double, _) => typed!(f64, F64),
-            (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", path.display()))),
+            (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", crate::vfs::shown_path(path)))),
         })
     }
 }
@@ -1047,7 +1048,7 @@ impl Plan {
             (NcType::UInt64, _) => RasterData::U64(slices!(u64)),
             (NcType::Float, _) => RasterData::F32(slices!(f32)),
             (NcType::Double, _) => RasterData::F64(slices!(f64)),
-            (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", path.display()))),
+            (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", crate::vfs::shown_path(path)))),
         })
     }
 

@@ -153,9 +153,10 @@ converted by `terrio convert` or `terrio.convert` to an output written as a stre
 `terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
 then its features in one request) to a temporary file, which the conversion or the stream reads a
 chunk of features at a time; `--spat` filters the features as they are read. A conversion
-downloads it once. A stream whose Arrow schema depends on the values (a geometry encoding other
-than WKB, or date fields) opens the URL twice, once to profile the layer, each time from a copy
-of its own. A read given a spatial filter
+downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
+(a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
+stream read the same copy. With a bbox, the profile pass reads the file again by range requests. A
+read given a spatial filter
 (`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
 reads the index by range requests and fetches only the features found; without one,
 `terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
@@ -191,7 +192,8 @@ whatever the number of cores (natively; in WebAssembly, as many as the thread po
 when their chunks would take more than half the memory the process can use, and none more once
 one fails. Reads running at once (threads of a Python program, a tile server) each have their
 own. In a sharded v3 array, a window reads each shard's index, then the inner chunks it needs,
-nearby ones in one range request. Missing chunks read as the fill value. A store is recognized by
+nearby ones in one range request; a window covering every inner chunk of a shard asks for the
+first MiB of the shard together with its index, so that a shard under 1 MiB takes one round. Missing chunks read as the fill value. A store is recognized by
 a path component ending in `.zarr`, or named as GDAL names it: `ZARR:"store"` or `ZARR:"store":/group/array`, the store a URL, an `s3://`, `gs://`
 or `az://` object or a `/vsicurl/`, `/vsis3/`, `/vsigs/` or `/vsiaz/` name. A path may also name
 an array or a group inside the store (`.../S2A_....zarr/measurements/reflectance/r10m/b02`); the

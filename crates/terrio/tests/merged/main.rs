@@ -54,6 +54,8 @@ mod geolocation_warp;
 mod geopackage;
 #[path = "../geoparquet_arrow.rs"]
 mod geoparquet_arrow;
+#[path = "../geoparquet_bbox_geometry.rs"]
+mod geoparquet_bbox_geometry;
 #[path = "../georeferencing.rs"]
 mod georeferencing;
 #[path = "../geotiff_complex.rs"]

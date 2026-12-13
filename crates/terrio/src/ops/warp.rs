@@ -53,7 +53,10 @@ use crate::{Error, RasterDataset, Result};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod lookup;
 pub mod window;
+
+pub use lookup::{NearestWarpOptions, NearestWarpPlan};
 
 /// Source or destination alpha band selection for [`WarpOptions`].
 ///
