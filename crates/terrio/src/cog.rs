@@ -2299,6 +2299,16 @@ impl LazyRaster {
     /// # Ok::<(), terrio::Error>(())
     /// ```
     pub fn write(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
+        // A COG's writer compresses with a thread's buffers each: under a memory limit, with as
+        // many threads as the limit holds (the file is the same, written more slowly).
+        let cog = options.driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Cog);
+        match cog.then(|| crate::ops::strips::memory_threads(crate::usable_memory(), crate::par::pool_threads())).flatten() {
+            Some(threads) => crate::par::with_thread_limit(threads, || self.write_to(path, options)),
+            None => self.write_to(path, options),
+        }
+    }
+
+    fn write_to(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
         let context = crate::stac::AssetReadContext::capture(self.asset_policy.clone());
         context.check()?;
         let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
@@ -8577,6 +8587,35 @@ mod tests {
 
             // Local file streamed to another path (`by_rows`): still accepted for streaming copy.
             assert!(local.overviews_to_copy(&other_str, &cog_auto).unwrap().is_some());
+            true
+        });
+    }
+
+    /// A COG written from a COG under a memory limit, with the threads and the rows of tiles it
+    /// holds, is the file written without the limit: its pixels and its copied overviews.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_cog_copied_under_a_memory_limit_is_the_file_copied_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.tif");
+        let (cols, rows) = (2048usize, 2048usize);
+        let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
+        let cfg = crate::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let ds = RasterDataset::new(crate::Raster::from_data_native(cfg, crate::raster::RasterData::U16(values)).unwrap(), false);
+        let options =
+            crate::RasterWriteOptions { driver: Some(RasterDriver::Cog), compression: Some("DEFLATE".into()), ..Default::default() };
+        crate::write_raster_dataset(&ds, src.to_str().unwrap(), &options).unwrap();
+        let src = src.to_str().unwrap().to_string();
+        let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
+        let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
+        crate::par::alone(120, move || {
+            LazyRaster::open(&src).unwrap().write(&free_path, &options).unwrap();
+            crate::vsi::tests::set_limit(libc::RLIMIT_RSS, 64 << 20);
+            let written = LazyRaster::open(&src).unwrap().write(&capped_path, &options);
+            crate::vsi::tests::set_limit(libc::RLIMIT_RSS, libc::RLIM_INFINITY);
+            written.unwrap();
+            assert_eq!(std::fs::read(&free_path).unwrap(), std::fs::read(&capped_path).unwrap());
+            assert!(crate::open_raster_lazy(&capped_path).unwrap().overviews().len() >= 2, "the overviews are copied");
             true
         });
     }
