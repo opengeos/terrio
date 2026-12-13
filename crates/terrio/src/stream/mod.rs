@@ -335,7 +335,7 @@ impl FeatureReader {
     }
 
     /// The layer read again from its first feature, without opening the dataset again, when its
-    /// source can (see [`FeatureSource::reopen`]). Called before any feature is read.
+    /// source can (see `FeatureSource::reopen`). Called before any feature is read.
     pub fn reopen(&self) -> Option<Result<Self>> {
         let source = self.source.reopen()?;
         Some(source.map(|source| Self {
