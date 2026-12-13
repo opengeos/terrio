@@ -170,10 +170,13 @@ fn an_infinite_box_keeps_every_row() {
 }
 
 /// The Arrow bbox reader tests deeply nested WKB collections (past the recursive decoder's 64-level
-/// limit) iteratively: a point inside the box and a straddling triangle that touches the box are
-/// kept, while a straddling triangle that misses the box is dropped.
+/// limit) iteratively across Binary, BinaryView, and Dictionary<Int32, Binary> geometry arrays: a
+/// point inside the box and a straddling triangle that touches the box are kept, while a straddling
+/// triangle that misses the box is dropped.
 #[test]
 fn arrow_bbox_read_handles_collections_deeper_than_decoder_limit() {
+    use arrow_array::{BinaryViewArray, DictionaryArray, Int32Array};
+
     let wrap = |depth: usize, mut b: Vec<u8>| {
         for _ in 0..depth {
             let mut outer = vec![1, 7, 0, 0, 0, 1, 0, 0, 0];
@@ -188,36 +191,81 @@ fn arrow_bbox_read_handles_collections_deeper_than_decoder_limit() {
         let name = ["xmin", "ymin", "xmax", "ymax"][i];
         (Arc::new(Field::new(name, DataType::Float32, true)), Arc::new(Float32Array::from_iter_values(covering.iter().map(|c| c[i]))))
     };
-    let bbox = StructArray::from(vec![member(0), member(1), member(2), member(3)]);
-    let geometry = BinaryArray::from_iter_values(geoms.iter().map(Vec::as_slice));
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("geometry", DataType::Binary, true),
-        Field::new("geometry_bbox", bbox.data_type().clone(), true),
-    ]));
-    let batch =
-        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![0, 1, 2])), Arc::new(geometry), Arc::new(bbox)]).unwrap();
+
+    let binary: ArrayRef = Arc::new(BinaryArray::from_iter_values(geoms.iter().map(Vec::as_slice)));
+    let binary_view: ArrayRef = Arc::new(BinaryViewArray::from_iter_values(geoms.iter().map(Vec::as_slice)));
+    let dict_values: ArrayRef = Arc::new(BinaryArray::from_iter_values(geoms.iter().map(Vec::as_slice)));
+    let dict: ArrayRef = Arc::new(DictionaryArray::new(Int32Array::from(vec![0, 1, 2]), dict_values));
+
+    for (label, geometry) in [("Binary", binary), ("BinaryView", binary_view), ("Dictionary", dict)] {
+        let bbox = StructArray::from(vec![member(0), member(1), member(2), member(3)]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("geometry", geometry.data_type().clone(), true),
+            Field::new("geometry_bbox", bbox.data_type().clone(), true),
+        ]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![0, 1, 2])), geometry, Arc::new(bbox)]).unwrap();
+        let geo = serde_json::json!({
+            "version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {
+                "encoding": "WKB", "geometry_types": [],
+                "covering": {"bbox": {
+                    "xmin": ["geometry_bbox", "xmin"], "ymin": ["geometry_bbox", "ymin"],
+                    "xmax": ["geometry_bbox", "xmax"], "ymax": ["geometry_bbox", "ymax"],
+                }},
+            }},
+        });
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
+            .build();
+        let file = tempfile::Builder::new().prefix("bbox-deep").suffix(".parquet").tempfile().unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(file.reopen().unwrap(), schema, Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        let options = GeoParquetReadOptions { bbox: Some(BOX), ..Default::default() };
+        let batches = open_geoparquet(file.path().to_str().unwrap(), &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let ids: Vec<i64> =
+            batches.iter().flat_map(|b| b.column_by_name("id").unwrap().as_primitive::<Int64Type>().values().to_vec()).collect();
+        assert_eq!(ids, [0, 1], "{label}");
+    }
+}
+
+/// A finite line segment crossing the query box at large coordinate scale (1e200, where raw
+/// orientation cross-products overflow f64) is kept by both the eager and Arrow bbox readers.
+#[test]
+fn large_scale_crossing_line_is_not_dropped_by_orientation_overflow() {
+    let s = 1e200_f64;
+    let mut wkb = vec![1, 2, 0, 0, 0, 2, 0, 0, 0];
+    for &(x, y) in &[(0.0, 0.0), (3.0 * s, 3.0 * s)] {
+        wkb.extend(x.to_le_bytes());
+        wkb.extend(y.to_le_bytes());
+    }
+    let geometry: ArrayRef = Arc::new(BinaryArray::from_iter_values([wkb.as_slice()]));
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("geometry", DataType::Binary, true)]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![0])), geometry]).unwrap();
     let geo = serde_json::json!({
         "version": "1.1.0", "primary_column": "geometry",
-        "columns": {"geometry": {
-            "encoding": "WKB", "geometry_types": [],
-            "covering": {"bbox": {
-                "xmin": ["geometry_bbox", "xmin"], "ymin": ["geometry_bbox", "ymin"],
-                "xmax": ["geometry_bbox", "xmax"], "ymax": ["geometry_bbox", "ymax"],
-            }},
-        }},
+        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["LineString"]}},
     });
     let props = parquet::file::properties::WriterProperties::builder()
         .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
         .build();
-    let file = tempfile::Builder::new().prefix("bbox-deep").suffix(".parquet").tempfile().unwrap();
+    let file = tempfile::Builder::new().prefix("bbox-large-scale").suffix(".parquet").tempfile().unwrap();
     let mut w = parquet::arrow::ArrowWriter::try_new(file.reopen().unwrap(), schema, Some(props)).unwrap();
     w.write(&batch).unwrap();
     w.close().unwrap();
 
-    let options = GeoParquetReadOptions { bbox: Some(BOX), ..Default::default() };
-    let batches = open_geoparquet(file.path().to_str().unwrap(), &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let path = file.path().to_str().unwrap();
+    let query = (s, s, 2.0 * s, 2.0 * s);
+    let ds = terrio::open_vector(path, &VectorOpenOptions { spatial_filter: Some(query), ..Default::default() }).unwrap();
+    assert_eq!(ds.layers[0].features.len(), 1);
+    let batches = open_geoparquet(path, &GeoParquetReadOptions { bbox: Some(query), ..Default::default() })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
     let ids: Vec<i64> =
         batches.iter().flat_map(|b| b.column_by_name("id").unwrap().as_primitive::<Int64Type>().values().to_vec()).collect();
-    assert_eq!(ids, [0, 1]);
+    assert_eq!(ids, [0]);
 }

@@ -505,15 +505,33 @@ fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> Inside {
         if orientation(a, b, (x, y)) == 0.0 && x >= a.0.min(b.0) && x <= a.0.max(b.0) && y >= a.1.min(b.1) && y <= a.1.max(b.1) {
             return Inside::Boundary;
         }
-        if (a.1 > y) != (b.1 > y) && x < (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0 {
-            inside = !inside;
+        if (a.1 > y) != (b.1 > y) {
+            let t = if (b.1 - a.1).is_finite() { (y - a.1) / (b.1 - a.1) } else { (y * 0.5 - a.1 * 0.5) / (b.1 * 0.5 - a.1 * 0.5) };
+            let x_at_y = if (b.0 - a.0).is_finite() { a.0 + (b.0 - a.0) * t } else { (a.0 * 0.5 + (b.0 * 0.5 - a.0 * 0.5) * t) * 2.0 };
+            if x < x_at_y {
+                inside = !inside;
+            }
         }
     }
     if inside { Inside::In } else { Inside::Out }
 }
 
 fn orientation(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
-    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    if cross.is_finite() {
+        return cross;
+    }
+    if ![a.0, a.1, b.0, b.1, c.0, c.1].into_iter().all(f64::is_finite) {
+        return cross;
+    }
+    let scale = [a.0, a.1, b.0, b.1, c.0, c.1].into_iter().map(f64::abs).fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let (ax, ay) = (a.0 / scale, a.1 / scale);
+    let (bx, by) = (b.0 / scale - ax, b.1 / scale - ay);
+    let (cx, cy) = (c.0 / scale - ax, c.1 / scale - ay);
+    bx * cy - by * cx
 }
 
 /// Whether two closed segments share a point.

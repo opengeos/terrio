@@ -973,12 +973,53 @@ pub(crate) fn nested(batch: &RecordBatch, path: &[usize]) -> ArrayRef {
 }
 
 /// The bytes of a binary column's value, not copied.
-fn blob(a: &dyn Array, row: usize) -> Option<&[u8]> {
+pub(super) fn blob(a: &dyn Array, row: usize) -> Option<&[u8]> {
+    if row >= a.len() || a.is_null(row) {
+        return None;
+    }
     Some(match a.data_type() {
         DataType::Binary => a.as_binary::<i32>().value(row),
         DataType::LargeBinary => a.as_binary::<i64>().value(row),
         DataType::BinaryView => a.as_binary_view().value(row),
         DataType::FixedSizeBinary(_) => a.as_fixed_size_binary().value(row),
+        DataType::Dictionary(k, _) => {
+            let (values, key) = match k.as_ref() {
+                DataType::Int8 => {
+                    let d = a.as_dictionary::<Int8Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::Int16 => {
+                    let d = a.as_dictionary::<Int16Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::Int32 => {
+                    let d = a.as_dictionary::<Int32Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::Int64 => {
+                    let d = a.as_dictionary::<Int64Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::UInt8 => {
+                    let d = a.as_dictionary::<UInt8Type>();
+                    (d.values().as_ref(), usize::from(d.keys().value(row)))
+                }
+                DataType::UInt16 => {
+                    let d = a.as_dictionary::<UInt16Type>();
+                    (d.values().as_ref(), usize::from(d.keys().value(row)))
+                }
+                DataType::UInt32 => {
+                    let d = a.as_dictionary::<UInt32Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                DataType::UInt64 => {
+                    let d = a.as_dictionary::<UInt64Type>();
+                    (d.values().as_ref(), usize::try_from(d.keys().value(row)).ok()?)
+                }
+                _ => return None,
+            };
+            return blob(values, key);
+        }
         _ => return None,
     })
 }

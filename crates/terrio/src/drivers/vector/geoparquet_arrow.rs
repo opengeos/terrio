@@ -680,6 +680,11 @@ impl Filter {
                         let a = a.as_binary::<i64>();
                         crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_meets(a.value(i), rect))
                     }
+                    ("wkb", DataType::BinaryView) => {
+                        let a = a.as_binary_view();
+                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_meets(a.value(i), rect))
+                    }
+                    ("wkb", _) => crate::par::map_range(a.len(), |i| super::geoparquet::blob(a, i).is_some_and(|b| wkb_meets(b, rect))),
                     _ => crate::par::map_range(a.len(), |i| {
                         super::geoparquet::geometry(a, i, encoding).is_some_and(|g| super::geoparquet::geometry_meets(&g, rect))
                     }),
