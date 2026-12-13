@@ -1003,4 +1003,14 @@ END M.
         assert_eq!(types, [Text, Integer, Text]);
         assert_eq!(value(&data, "T.A", "Name", 0), wbvector::FieldValue::Integer(7));
     }
+
+    #[test]
+    fn xtf_import_with_models_keeps_the_type_of_an_attribute_that_an_extension_only_makes_mandatory() {
+        // Manual 2.6.1: in an extension `MANDATORY` alone demands the value and the type stays.
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = X : 0 .. 99; END A; \
+                   CLASS B EXTENDS A = X (EXTENDED) : MANDATORY; END B; END T; END M.";
+        let (data, report) = import_with(ili, r#"<M.T BID="b"><M.T.B TID="a"><X>5</X></M.T.B><M.T.B TID="b"/></M.T>"#).unwrap();
+        assert_eq!(column(&data, "T.B")[1], ("X".to_string(), wbvector::FieldType::Integer));
+        assert_eq!(report.missing_mandatory, 1);
+    }
 }

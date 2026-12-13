@@ -102,7 +102,7 @@ impl Typing {
         let mut geometry_mandatory = false;
         for r in catalog.attributes(class)? {
             let scope = Scope { model: r.model, topic: r.topic };
-            let mandatory = r.attribute.mandatory || catalog.mandatory_domain(scope, &r.attribute.ty);
+            let mandatory = r.mandatory || catalog.mandatory_domain(scope, &r.attribute.ty);
             let kind = match resolve(catalog, scope, r.attribute, &class.class.name, report)? {
                 Kind::Geometry if geometry == Some(r.attribute.name.as_str()) => {
                     geometry_mandatory = mandatory;

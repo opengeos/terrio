@@ -90,6 +90,9 @@ pub(crate) struct Domain {
 pub(crate) struct Attribute {
     pub name: String,
     pub mandatory: bool,
+    /// `X : MANDATORY;` alone, which in an extension only demands the value and keeps the type of the
+    /// attribute it extends (manual 2.6.1).
+    pub only_mandatory: bool,
     pub ty: Type,
 }
 
@@ -719,7 +722,8 @@ impl Parser {
         self.properties()?;
         self.expect_sym(":")?;
         let mandatory = self.eat_kw("MANDATORY");
-        let ty = if mandatory && (self.is_sym(";") || self.is_sym(":=")) { Type::Text } else { self.ty(true)? };
+        let only_mandatory = mandatory && (self.is_sym(";") || self.is_sym(":="));
+        let ty = if only_mandatory { Type::Text } else { self.ty(true)? };
         // `:= factor, ...` computes the value in a view.
         if self.eat_sym(":=") {
             while !self.is_sym(";") {
@@ -730,7 +734,7 @@ impl Parser {
             }
         }
         self.expect_sym(";")?;
-        Ok(Attribute { name, mandatory, ty })
+        Ok(Attribute { name, mandatory, only_mandatory, ty })
     }
 
     fn association(&mut self) -> Res<Association> {
@@ -1275,6 +1279,8 @@ impl ClassRef<'_> {
 /// An attribute of a class (its own or inherited) with the scope its type is named in.
 pub(crate) struct Resolved<'a> {
     pub attribute: &'a Attribute,
+    /// Whether the value is demanded: by the attribute or by one it extends (an extension cannot lift it).
+    pub mandatory: bool,
     pub model: &'a Model,
     pub topic: Option<&'a Topic>,
 }
@@ -1552,9 +1558,14 @@ impl Catalog {
         let mut out: Vec<Resolved<'a>> = Vec::new();
         for c in self.chain(class)?.iter().rev() {
             for attribute in &c.class.attributes {
-                let resolved = Resolved { attribute, model: c.model, topic: c.topic };
+                let mut resolved = Resolved { attribute, mandatory: attribute.mandatory, model: c.model, topic: c.topic };
                 match out.iter().position(|r| r.attribute.name == attribute.name) {
-                    Some(at) => out[at] = resolved,
+                    // `MANDATORY` alone keeps the type of the attribute extended.
+                    Some(at) if attribute.only_mandatory => out[at].mandatory = true,
+                    Some(at) => {
+                        resolved.mandatory |= out[at].mandatory;
+                        out[at] = resolved;
+                    }
                     None => out.push(resolved),
                 }
             }
@@ -1631,8 +1642,8 @@ impl Catalog {
         self.kind_at(scope, ty, 0)
     }
 
-    /// Whether the type is a domain that is `MANDATORY`, or extends one (manual 2.8.1: the
-    /// attribute of such a domain must have a value).
+    /// Whether the type is a domain that is `MANDATORY`, or extends one (manual 2.8: an attribute
+    /// of such a domain must always be defined).
     pub(crate) fn mandatory_domain(&self, scope: Scope<'_>, ty: &Type) -> bool {
         let Type::Named(name) = ty else { return false };
         let Ok(Defined::Domain(mut at, mut domain)) = self.lookup(scope, name) else { return false };
