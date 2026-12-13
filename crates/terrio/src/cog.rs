@@ -1649,6 +1649,13 @@ impl LazyRaster {
         }
     }
 
+    /// Whether a window read gives exactly the window of the whole raster's samples: a GeoTIFF's,
+    /// or one in memory. Other drivers may compute each window on its own (a VRT that resamples
+    /// pads each window by a fixed margin, as GDAL does), so a window can differ from the whole.
+    pub(crate) fn windows_are_whole_slices(&self) -> bool {
+        matches!(self.inner, Inner::Tiff(_) | Inner::Memory(_))
+    }
+
     /// Whether the pixels are read on demand (a GeoTIFF), rather than already in memory.
     pub fn is_lazy(&self) -> bool {
         matches!(self.inner, Inner::Tiff(_) | Inner::Source(..))

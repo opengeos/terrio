@@ -350,8 +350,10 @@ fn reprojected(sources: &[MosaicSource], o: &MosaicOptions) -> bool {
 /// resolution, whole-pixel offsets) by the rows each strip covers, and resampled ones by the
 /// source rows each strip uses, each pixel computed as the whole mosaic computes it. Strips are
 /// sized by the output, so a source reduced by a factor `r` is read about `r * r` times as many
-/// values per strip as the strip holds. Otherwise (and when `path` is one of the sources) the
-/// sources are read whole.
+/// values per strip as the strip holds. Resampled sources are streamed only when they are all
+/// GeoTIFFs, whose windows are slices of the whole read; another source (a VRT that resamples
+/// computes each window on its own) makes them all read whole. Otherwise (and when `path` is one
+/// of the sources) the sources are read whole.
 ///
 /// ```no_run
 /// use terrio::ops::mosaic::{MosaicOptions, mosaic_to_path};
@@ -366,7 +368,8 @@ pub fn mosaic_to_path(paths: &[String], o: &MosaicOptions, path: &str, options: 
     let sources: Vec<MosaicSource> = paths.iter().zip(&headers).map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
     let whole = reprojected(&sources, o) || super::strips::overwrites(path, paths);
     let plan = if whole { None } else { copy_plan(&sources, o)? };
-    if plan.is_none() && !whole {
+    // A strip reads each resampled source by windows, which must be slices of its whole read.
+    if plan.is_none() && !whole && lazy.iter().all(|l| l.windows_are_whole_slices()) {
         // Resampled sources: each strip computed as the whole mosaic computes it.
         let vrt = build_vrt(&sources, o, None)?;
         let rows = super::strips::strip_rows(vrt.width, vrt.bands.len(), vrt.bands[0].data_type.size_bytes(), None);
@@ -900,6 +903,58 @@ mod tests {
                 assert_eq!(bits(&back), bits(&whole), "{resolution:?} {resampling:?} rows {strip}");
             }
         }
+    }
+
+    /// A VRT source that downsamples its own raster is read whole: a window of it pads its read by a
+    /// fixed margin, which a strong reduction exceeds, so strips of it would lose kernel taps.
+    #[test]
+    fn downsampling_vrt_sources_give_the_whole_mosaic() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RasterConfig {
+            cols: 1,
+            rows: 40,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            data_type: DataType::F32,
+            ..Default::default()
+        };
+        let mut v = vec![0f32; 40];
+        v[6] = 100.0;
+        let leaf = RasterDataset::new(Raster::from_data_native(cfg, RasterData::F32(v)).unwrap(), true);
+        let leaf_tif = written(dir.path(), &[leaf]).remove(0);
+        let vrt_path = dir.path().join("down.vrt").to_str().unwrap().to_string();
+        let source = VrtSource {
+            filename: leaf_tif.clone(),
+            relative_to_vrt: false,
+            band: 1,
+            src_rect: [0.0, 0.0, 1.0, 40.0],
+            dst_rect: [0.0, 0.0, 1.0, 4.0],
+            complex: false,
+            nodata: None,
+            scale: None,
+            lut: None,
+            resampling: Resampling::Bilinear,
+            properties: Some((1, 40, DataType::F32)),
+        };
+        let band = VrtBand { data_type: DataType::F32, nodata: None, description: None, color_interp: None, sources: vec![source] };
+        VrtDataset { width: 1, height: 4, geo_transform: Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]), srs: None, bands: vec![band] }
+            .write(&vrt_path)
+            .unwrap();
+        let full = crate::open_raster(&vrt_path).unwrap();
+        let srcs = [MosaicSource { path: vrt_path.clone(), ds: &full }];
+        let o = MosaicOptions { resolution: ResolutionStrategy::User(0.5, 1.0), ..Default::default() };
+        let whole = mosaic(&srcs, &o).unwrap();
+        // Row 1's bilinear kernel reaches source row 6, ten source rows per VRT row.
+        assert!(whole.raster.data.to_f64_vec()[2..4].iter().all(|&x| x > 0.0), "{:?}", whole.raster.data.to_f64_vec());
+        // Strips of one row would read the VRT by windows and lose that tap: it is read whole.
+        assert!(!crate::open_raster_lazy(&vrt_path).unwrap().windows_are_whole_slices());
+        let out = dir.path().join("out.tif");
+        mosaic_to_path(std::slice::from_ref(&vrt_path), &o, out.to_str().unwrap(), &Default::default()).unwrap();
+        assert_eq!(bits(&crate::open_raster(out.to_str().unwrap()).unwrap()), bits(&whole));
+        // A GeoTIFF source is still streamed.
+        assert!(crate::open_raster_lazy(&leaf_tif).unwrap().windows_are_whole_slices());
     }
 
     #[test]
