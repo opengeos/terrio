@@ -1,6 +1,26 @@
+// SPDX-FileCopyrightText: Copyright (c) 2002, i3 - information integration and imaging Fort Collin, CO
+// SPDX-FileCopyrightText: Copyright (c) 2008-2013, Even Rouault <even dot rouault at spatialys.com>
+// SPDX-FileCopyrightText: Copyright (c) 2021, CLS
+// SPDX-FileCopyrightText: Copyright (c) 2003, Frank Warmerdam <warmerdam@pobox.com>
+// SPDX-FileCopyrightText: Copyright (c) 2007-2012, Even Rouault <even dot rouault at spatialys.com>
+// SPDX-FileCopyrightText: Copyright (c) 2002, i3 - information integration and imaging Fort Collins, CO
+// SPDX-FileCopyrightText: Copyright (c) 2007-2015, Even Rouault <even dot rouault at spatialys.com>
+// SPDX-FileCopyrightText: Copyright (c) 2015, Faza Mahamood
+// SPDX-FileCopyrightText: Copyright (c) 1999, Frank Warmerdam
+// SPDX-FileCopyrightText: Copyright (c) 2007-2013, Even Rouault <even dot rouault at spatialys.com>
+// SPDX-FileCopyrightText: Copyright (c) 2008-2012, Even Rouault <even dot rouault at spatialys.com>
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+//
+// Derived from (translated to Rust and modified):
+//   GDAL v3.13.3:
+//     alg/gdaltransformer.cpp
+//     alg/gdalwarpoperation.cpp
+//     alg/gdalwarpkernel.cpp
+
 //! Reusable nearest-neighbor warp lookup table ([`NearestWarpPlan`]).
 //!
-//! Precomputes the exact destination-to-source nearest-neighbor pixel mapping once for a
+//! Precomputes the destination-to-source nearest-neighbor pixel mapping once for a
 //! `(source grid, source CRS) -> (destination grid, destination CRS)` pair using the same
 //! [`super::GenImgProj`], [`super::Approx`], world-lattice span anchoring, longitude-wrap, and
 //! edge-retry rules as [`super::warp`] with [`super::Resampling::Nearest`] (GDAL 3.13.3 parity).
@@ -188,10 +208,10 @@ impl NearestWarpPlan {
 
         let use_u32 = (src_len as u64) < u64::from(UNMAPPED_U32);
         let (indices, valid_pixels) = if use_u32 {
-            let (table, valid) = build_lookup_table(&ctx, dst_grid.width, dst_grid.height, dst_len, UNMAPPED_U32, |idx| idx as u32);
+            let (table, valid) = build_lookup_table(&ctx, dst_grid.width, dst_grid.height, dst_len, UNMAPPED_U32, |idx| idx as u32)?;
             (LookupIndices::U32(table), valid)
         } else {
-            let (table, valid) = build_lookup_table(&ctx, dst_grid.width, dst_grid.height, dst_len, UNMAPPED_U64, |idx| idx as u64);
+            let (table, valid) = build_lookup_table(&ctx, dst_grid.width, dst_grid.height, dst_len, UNMAPPED_U64, |idx| idx as u64)?;
             (LookupIndices::U64(table), valid)
         };
 
@@ -301,6 +321,7 @@ impl NearestWarpPlan {
             data_type: DataType,
         ) -> Result<Vec<T>> {
             let len = plan.dst_grid.width * plan.dst_grid.height;
+            plan.validate_slices(src.len(), len)?;
             let mut dst = crate::dataset::fallible::filled_now(len, T::default(), "the warped plane")?;
             plan.apply_slice(src, src_nodata.map(T::from_f64), dst_nodata.map(T::from_f64), data_type, &mut dst)?;
             Ok(dst)
@@ -373,6 +394,10 @@ impl NearestWarpPlan {
 /// Builds the flat destination-to-source lookup table across rows in parallel using the exact
 /// coordinate transformation, longitude wrap, edge retry, and nearest-pixel rounding of
 /// [`WarpContext::warp_row_with`].
+///
+/// Allocates `dst_len` entries of `I` (4 bytes per destination pixel, or 8 bytes for sources with
+/// at least `2^32 - 1` pixels) fallibly, returning an error if the table or row scratch buffers
+/// exceed usable memory or fail to allocate.
 fn build_lookup_table<I: Copy + Send>(
     ctx: &WarpContext<'_>,
     dst_w: usize,
@@ -380,8 +405,10 @@ fn build_lookup_table<I: Copy + Send>(
     dst_len: usize,
     sentinel: I,
     pack: impl Fn(usize) -> I + Sync + Send,
-) -> (Vec<I>, usize) {
-    let mut table = vec![sentinel; dst_len];
+) -> Result<(Vec<I>, usize)> {
+    crate::dataset::fallible::check_usable(dst_len.checked_mul(size_of::<I>()), || format!("a {dst_w}x{dst_h} warp lookup table"))
+        .map_err(Error::ResourceLimit)?;
+    let mut table = crate::dataset::fallible::filled_now(dst_len, sentinel, "the warp lookup table")?;
     let src_w = ctx.src_w;
     let src_h = ctx.src_h;
     let (src_wf, src_hf) = (src_w as f64, src_h as f64);
@@ -390,13 +417,31 @@ fn build_lookup_table<I: Copy + Send>(
     let rows_per_chunk = crate::par::chunk_len(dst_h, 1);
     let chunk_elems = rows_per_chunk * dst_w;
     let valid_pixels = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let alloc_err: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::new(None);
 
     crate::par::chunks_mut_coarse(&mut table, chunk_elems, |chunk_idx, out_chunk| {
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
         let row_start = chunk_idx * rows_per_chunk;
         let row_count = out_chunk.len() / dst_w;
-        let mut xs = vec![0.0f64; dst_w];
-        let mut ys = vec![0.0f64; dst_w];
-        let mut ok = vec![false; dst_w];
+        let alloc_scratch = || -> std::io::Result<(Vec<f64>, Vec<f64>, Vec<bool>)> {
+            let xs = crate::dataset::fallible::filled_now(dst_w, 0.0f64, "warp lookup row x coordinates")?;
+            let ys = crate::dataset::fallible::filled_now(dst_w, 0.0f64, "warp lookup row y coordinates")?;
+            let ok = crate::dataset::fallible::filled_now(dst_w, false, "warp lookup row validity mask")?;
+            Ok((xs, ys, ok))
+        };
+        let (mut xs, mut ys, mut ok) = match alloc_scratch() {
+            Ok(bufs) => bufs,
+            Err(e) => {
+                if let Ok(mut slot) = alloc_err.lock() {
+                    slot.get_or_insert(e);
+                }
+                failed.store(true, Ordering::Relaxed);
+                return;
+            }
+        };
         let mut local_valid = 0usize;
 
         for r in 0..row_count {
@@ -433,7 +478,10 @@ fn build_lookup_table<I: Copy + Send>(
         valid_pixels.fetch_add(local_valid, Ordering::Relaxed);
     });
 
-    (table, valid_pixels.into_inner())
+    if let Some(e) = alloc_err.into_inner().ok().flatten() {
+        return Err(e.into());
+    }
+    Ok((table, valid_pixels.into_inner()))
 }
 
 #[inline(always)]
