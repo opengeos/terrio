@@ -98,6 +98,24 @@ def windows(size: int, n: int) -> list[tuple[int, int, int, int]]:
     ]
 
 
+def single_blas_threads(env) -> dict:
+    """A copy of `env` with NumPy's BLAS and OpenMP pools at one thread, a user's own values kept.
+
+    conda-forge's NumPy (OpenBLAS) starts one thread per CPU on import, and they spin for the next
+    ~100 ms. A worker's first read comes right after its imports, and on a loaded machine its
+    threads compete with them: a 4-thread terrio window read of a Zarr store took 5 to 13 ms
+    instead of 1.5 to 2, and GDAL's reads slowed too (docs/benchmarks.md, "the environment").
+
+    Args:
+        env: The environment (a mapping).
+
+    Returns:
+        A dict of `env` with `OMP_NUM_THREADS` and `OPENBLAS_NUM_THREADS` set to 1 where unset or
+        empty. Only OpenMP and OpenBLAS are pinned, not MKL or Accelerate.
+    """
+    return {**env, **{k: env.get(k) or "1" for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")}}
+
+
 def terrain(np, size: int, bands: int, dtype: str):
     """Smooth terrain plus noise, per band, that compresses like real imagery or a DEM.
 
@@ -2628,8 +2646,11 @@ class ZarrWrite(GeoTiffWrite):
     neither writer is given a chunk size, and both write 256 x 256 chunks (one band per chunk).
     terrio's Zarr writer is given its codec as `compress` (it also reads `COMPRESS` in `options`)
     and writes ZSTD at level 1, so GDAL is given `ZSTD_LEVEL=1` (its default is 13); ZLIB and GZIP
-    are level 6 in both, given to GDAL as `ZLIB_LEVEL` and `GZIP_LEVEL`. GDAL writes ZLIB in Zarr v2
-    only. Sharding, Blosc and other chunk sizes are not measured: terrio's writer has none of them.
+    are level 6 in both, given to GDAL as `ZLIB_LEVEL` and `GZIP_LEVEL`. GDAL writes ZLIB and LZ4 in
+    Zarr v2 only. BLOSC (GDAL's defaults, or `BLOSC_CNAME`/`BLOSC_SHUFFLE` in `EXTRA`), LZ4 and a
+    `BLOCKSIZE` are given to both writers as GDAL's creation options. GDAL 3.13.3 has no sharding
+    option, so sharded writes are not measured. terrio's Blosc, LZ4HC and BloscLZ streams are its own
+    encoders': the codecs and chunk shape are compared, the bytes written are only reported.
     GDAL's Zarr writer runs on one thread whatever `GDAL_NUM_THREADS` is; terrio compresses chunks
     on its thread pool, hence `v2_threads1`.
 
@@ -2652,6 +2673,16 @@ class ZarrWrite(GeoTiffWrite):
         "u16_12b_zstd": ("u16_12b_zstd_band", "ZSTD"),
         "f32_gzip": ("f32_none", "GZIP"),
         "f32_zstd": ("f32_none", "ZSTD"),
+        "u16_blosc": ("u16_deflate_p2", "BLOSC"),
+        "u16_blosc_zstd_bit": ("u16_deflate_p2", "BLOSC"),
+        "f32_blosc": ("f32_none", "BLOSC"),
+        "u16_lz4": ("u16_deflate_p2", "LZ4"),
+        "u16_zstd_chunk512": ("u16_deflate_p2", "ZSTD"),
+    }
+    # Creation options besides `FORMAT` and `COMPRESS`, by case.
+    EXTRA = {
+        "u16_blosc_zstd_bit": {"BLOSC_CNAME": "zstd", "BLOSC_SHUFFLE": "BIT"},
+        "u16_zstd_chunk512": {"BLOCKSIZE": "512,512"},
     }
     # Zarr v2, v3, and v2 with one thread (RAYON_NUM_THREADS and GDAL_NUM_THREADS 1).
     ACCESS = ["v2", "v3", "v2_threads1"]
@@ -2668,7 +2699,8 @@ class ZarrWrite(GeoTiffWrite):
         """
         src, comp = ZarrWrite.FIXTURES[name]
         dtype, bands = GeoTiff.FIXTURES[src][:2]
-        return {"codec": comp, "dtype": dtype, "layout": f"chunk 256/{bands}b"}
+        chunk = ZarrWrite.EXTRA.get(name, {}).get("BLOCKSIZE", "256,256").split(",")[0]
+        return {"codec": comp, "dtype": dtype, "layout": f"chunk {chunk}/{bands}b"}
 
     @staticmethod
     def options(name: str, access: str) -> tuple[str, dict]:
@@ -2686,6 +2718,7 @@ class ZarrWrite(GeoTiffWrite):
         level = {"ZSTD": "1", "ZLIB": "6", "GZIP": "6"}.get(comp)  # terrio's levels
         if level:
             o[f"{comp}_LEVEL"] = level
+        o.update(ZarrWrite.EXTRA.get(name, {}))
         return "Zarr", o
 
     @staticmethod
@@ -2714,7 +2747,8 @@ class ZarrWrite(GeoTiffWrite):
         """
         import terrio
 
-        terrio.write_raster(r, str(dst), driver=driver, compress=options["COMPRESS"], options={"FORMAT": options["FORMAT"]})
+        extra = {k: v for k, v in options.items() if k not in ("COMPRESS", "FORMAT") and not k.endswith("_LEVEL")}
+        terrio.write_raster(r, str(dst), driver=driver, compress=options["COMPRESS"], options={"FORMAT": options["FORMAT"], **extra})
 
     @classmethod
     def reference(cls, src: str, ref: str, driver: str, options: dict) -> tuple[int, int]:
@@ -2738,13 +2772,14 @@ class ZarrWrite(GeoTiffWrite):
 
     @staticmethod
     def codecs(store: Path) -> list:
-        """The codecs of a store's raster array (not its X and Y arrays), as `(name, level)` pairs.
+        """The chunk shape and codecs of a store's raster array (not its X and Y arrays).
 
         Args:
             store: A Zarr v2 or v3 store.
 
         Returns:
-            Zarr v2's `compressor`, or Zarr v3's `codecs`, in order; `[]` uncompressed (v2).
+            `("chunks", shape)`, then Zarr v2's `compressor`, or Zarr v3's `codecs`, in order, as
+            `(name, level)` pairs, or for Blosc `(name, clevel, cname, shuffle number, blocksize)`.
 
         Raises:
             ValueError: The store holds no array, or more than one, of two or more dimensions.
@@ -2754,10 +2789,19 @@ class ZarrWrite(GeoTiffWrite):
         if len(rasters) != 1:
             raise ValueError(f"{store}: {len(rasters)} raster arrays, one expected")
         m = rasters[0]
+
+        def one(name, c):
+            if name == "blosc":  # the shuffle as a number (GDAL writes the option's text in v2)
+                shuffle = c.get("shuffle")
+                shuffle = {"NONE": 0, "BYTE": 1, "BIT": 2, "noshuffle": 0, "shuffle": 1, "bitshuffle": 2}.get(shuffle, shuffle)
+                return (name, c.get("clevel"), c.get("cname"), shuffle, c.get("blocksize"))
+            return (name, c.get("level", c.get("acceleration")))
+
+        chunks = m["chunks"] if "chunks" in m else m["chunk_grid"]["configuration"]["chunk_shape"]
         if "codecs" in m:
-            return [(c["name"], c.get("configuration", {}).get("level")) for c in m["codecs"]]
+            return [("chunks", chunks)] + [one(c["name"], c.get("configuration", {})) for c in m["codecs"]]
         c = m.get("compressor")
-        return [(c["id"], c.get("level"))] if c else []
+        return [("chunks", chunks)] + ([one(c["id"], c)] if c else [])
 
     @classmethod
     def compare(cls, path: Path, ref: Path, tol: float) -> dict:
@@ -2793,7 +2837,7 @@ class ZarrWrite(GeoTiffWrite):
         """
         src, comp = ZarrWrite.FIXTURES[path.stem]
         driver, options = ZarrWrite.options(path.stem, access)
-        if comp == "ZLIB" and options["FORMAT"] == "ZARR_V3":
+        if comp in ("ZLIB", "LZ4") and options["FORMAT"] == "ZARR_V3":
             return None
         out = _writes_dir(path.parent)
         source = path.with_name(src + ".tif")
@@ -3767,8 +3811,8 @@ class VectorOps(_Operation):
     multi-geometry. Outputs are compared by `id` (`compare_by_id`). Some of the synthetic polygons
     self-intersect, which terrio's clip and buffer refuse, so those two run on the lines and on
     `poly_valid_noindex`: the valid polygons of `poly_noindex` (GEOS's `ST_IsValid`). A line
-    inside the box that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes
-    it) and kept whole by terrio, so `clip` differs on those lines. Reference: GDAL 3.13.3.
+    that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes it), and by
+    terrio's clip likewise. Reference: GDAL 3.13.3.
     """
 
     DIR, EXT = "flatgeobuf", ".fgb"
@@ -3783,8 +3827,7 @@ class VectorOps(_Operation):
     CASES = {
         "reproject": ("poly_noindex", "reproject", "EPSG:4326", 0.0),
         "simplify": ("poly_noindex", "simplify", 10.0, 0.0),  # metres, topology-preserving: ogr2ogr -simplify
-        # The middle half of the extent on each axis. Known to differ: 105 ids (of GDAL's 105,480
-        # features) are self-crossing lines GDAL splits; a report with another count is a change.
+        # The middle half of the extent on each axis.
         "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
         "clip_polygons": ("poly_valid_noindex", "clip", 0.5, 1e-9),
@@ -7147,7 +7190,7 @@ def run(args: argparse.Namespace) -> None:
         cleanup.callback(server.shutdown)
         base = f"http://127.0.0.1:{server.server_address[1]}/"
 
-        env = dict(os.environ)
+        env = single_blas_threads(os.environ)
         env.pop("PERF_MATRIX_TERRIO_BIN", None)  # the native tool's alone
         env.update(
             RAYON_NUM_THREADS=str(args.threads),

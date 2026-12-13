@@ -130,10 +130,11 @@ pub(crate) fn parse_header(buf: &[u8]) -> Result<(Layer, FgbHeader)> {
         }
         let source = format!("FlatGeobuf layer '{}'", layer.name);
         if let Some(wkt) = crs.wkt().and_then(|w| super::stored_crs::definition(w, (!declared_epsg).then_some(source.as_str()))) {
-            let s = SpatialRef::from_wkt(wkt);
             layer.set_crs_wkt(Some(wkt.to_string()));
+            // A declared EPSG code is kept: identifying the WKT (which indexes the whole EPSG
+            // table) only fills in a missing one.
             if layer.crs_epsg().is_none() {
-                layer.set_crs_epsg(s.epsg);
+                layer.set_crs_epsg(SpatialRef::from_wkt(wkt).epsg);
             }
         }
     }
@@ -948,25 +949,30 @@ pub(crate) fn sorted_index(nodes: &mut [NodeItem], extent: &NodeItem, len: impl 
 pub(crate) struct FgbEncoder {
     geom_type: FgbType,
     has_z: bool,
+    has_m: bool,
     col_types: Vec<ColumnType>,
 }
 
 impl FgbEncoder {
     /// An encoder for the features of `layer` (its fields; its features are not read), whose
-    /// features `profile` describes.
+    /// features `profile` describes. FlatGeobuf carries a single layer-wide `has_z` / `has_m`
+    /// flag in its header, so in an inferred mixed-dimension layer coordinates without Z or M are
+    /// zero-filled (`0.0`) when any feature carries that dimension (unlike the declared-schema
+    /// writer, which enforces per-coordinate dimension presence).
     pub(crate) fn new(layer: &Layer, profile: &LayerProfile) -> Self {
         let fields = layer.schema.fields();
         Self {
             geom_type: layer_type(layer, profile),
             has_z: profile.geometry.has_z,
+            has_m: profile.geometry.has_m,
             col_types: fields.iter().enumerate().map(|(i, f)| column_type(profile, i, f)).collect(),
         }
     }
 
-    /// Whether `other` encodes features as this encoder does (same geometry type, Z and column
+    /// Whether `other` encodes features as this encoder does (same geometry type, Z, M and column
     /// types).
     pub(crate) fn same_encoding(&self, other: &FgbEncoder) -> bool {
-        (self.geom_type, self.has_z, &self.col_types) == (other.geom_type, other.has_z, &other.col_types)
+        (self.geom_type, self.has_z, self.has_m, &self.col_types) == (other.geom_type, other.has_z, other.has_m, &other.col_types)
     }
 
     /// What [`decode_feature`] needs to decode the features this encoder encodes.
@@ -974,7 +980,7 @@ impl FgbEncoder {
         FgbHeader {
             geometry_type: self.geom_type,
             has_z: self.has_z,
-            has_m: false,
+            has_m: self.has_m,
             columns: self.col_types.clone(),
             features_count: 0,
             index_node_size: 0,
@@ -986,12 +992,13 @@ impl FgbEncoder {
     /// Each feature as a size-prefixed flatbuffer, with its index node (bounds, and the
     /// feature's number from `first` in `offset`), encoded in parallel.
     pub(crate) fn encode(&self, features: &[Feature], first: u64) -> Vec<(Vec<u8>, NodeItem)> {
-        let (geom_type, has_z, col_types) = (self.geom_type, self.has_z, &self.col_types);
+        let (geom_type, has_z, has_m, col_types) = (self.geom_type, self.has_z, self.has_m, &self.col_types);
+        let coord_bytes = 16 + usize::from(has_z) * 8 + usize::from(has_m) * 8;
         crate::par::map_range(features.len(), |i| {
             let f = &features[i];
             // Sized for the coordinates, so that the buffer is not regrown as it fills.
             let coords = f.geometry.as_ref().map_or(0, crate::vector::coord_count);
-            let mut fbb = FlatBufferBuilder::with_capacity(1024 + coords * if has_z { 24 } else { 16 } + f.attributes.len() * 16);
+            let mut fbb = FlatBufferBuilder::with_capacity(1024 + coords * coord_bytes + f.attributes.len() * 16);
             let mut node = NodeItem::create(first + i as u64);
             if let Some(b) = f.geometry.as_ref().and_then(|g| g.bbox()) {
                 node.min_x = b.min_x;
@@ -999,7 +1006,7 @@ impl FgbEncoder {
                 node.max_x = b.max_x;
                 node.max_y = b.max_y;
             }
-            let geometry = f.geometry.as_ref().map(|g| build_geometry(&mut fbb, g, geom_type == FgbType::Unknown, (has_z, false)));
+            let geometry = f.geometry.as_ref().map(|g| build_geometry(&mut fbb, g, geom_type == FgbType::Unknown, (has_z, has_m)));
             let mut props = Vec::new();
             for (ci, (v, t)) in f.attributes.iter().zip(col_types).enumerate() {
                 write_property(&mut props, ci as u16, v, *t);
@@ -1046,6 +1053,7 @@ impl FgbEncoder {
                 envelope,
                 geometry_type: self.geom_type,
                 has_z: self.has_z,
+                has_m: self.has_m,
                 columns,
                 features_count: count,
                 index_node_size: if index { NODE_SIZE } else { 0 },
@@ -1808,6 +1816,34 @@ mod tests {
         }
     }
 
+    #[cfg(remote)]
+    #[test]
+    fn remote_open_without_bbox_reads_every_feature_without_the_index() {
+        // Reading a URL's features in order needs none of its spatial index: the download leaves it
+        // out, and the layer is the one a local read gives.
+        for index in [true, false] {
+            let bytes = grid(index);
+            let size = bytes.len();
+            let index_size = read_header(&mut std::io::Cursor::new(&bytes), size as u64).unwrap().0.index_size as usize;
+            assert_eq!(index_size > 0, index);
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("grid.fgb");
+            std::fs::write(&local, &bytes).unwrap();
+            let expected = crate::open_vector(local.to_str().unwrap(), &Default::default()).unwrap();
+            let (base, seen) = crate::http::test_server(bytes);
+            let (remote, declared) = crate::dataset::open_vector_declared(&format!("{base}/grid.fgb"), &Default::default()).unwrap();
+            let (l, r) = (&expected.layers[0], &remote.layers[0]);
+            assert_eq!((r.name.as_str(), r.crs_epsg(), r.features.len()), ("grid", Some(4326), 10_000));
+            assert_eq!(declared, [Some((false, false))]);
+            assert_eq!(format!("{:?} {:?} {:?}", r.schema, r.geom_type, r.crs), format!("{:?} {:?} {:?}", l.schema, l.geom_type, l.crs));
+            for (r, l) in r.features.iter().zip(&l.features) {
+                assert_eq!((r.fid, &r.geometry, &r.attributes), (l.fid, &l.geometry, &l.attributes));
+            }
+            let (fetched, _) = fetched(&seen, size);
+            assert!(fetched + index_size <= size + (1 << 17), "index: {index}, fetched {fetched} of {size} bytes, index {index_size}");
+        }
+    }
+
     fn sample() -> Layer {
         let mut l = Layer::new("sample").with_epsg(4326);
         l.add_field(FieldDef::new("name", FieldType::Text));
@@ -1900,5 +1936,25 @@ mod tests {
             layer.features[0].geometry,
             Some(Geometry::polygon(vec![Coord::xyz(0.0, 0.0, 1.0), Coord::xyz(1.0, 1.0, 1.0), Coord::xyz(0.0, 0.0, 0.0)], vec![]))
         );
+    }
+
+    #[test]
+    fn writes_and_reads_back_zm_coordinates() {
+        let mut layer = Layer::new("tracks");
+        layer.geom_type = Some(GeometryType::LineString);
+        layer
+            .add_feature(
+                Some(Geometry::LineString(vec![
+                    Coord { x: 0.0, y: 1.0, z: Some(10.0), m: Some(100.0) },
+                    Coord { x: 2.0, y: 3.0, z: Some(20.0), m: Some(200.0) },
+                ])),
+                &[],
+            )
+            .unwrap();
+        let bytes = to_bytes(&layer).unwrap();
+        let (header, _) = read_header(&mut std::io::Cursor::new(&bytes), bytes.len() as u64).unwrap();
+        assert_eq!((header.has_z, header.has_m), (true, true));
+        let roundtrip = parse(&bytes).unwrap();
+        assert_eq!(roundtrip.features[0].geometry, layer.features[0].geometry);
     }
 }

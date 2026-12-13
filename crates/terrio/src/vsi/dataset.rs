@@ -14,6 +14,7 @@ impl Operation {
 
 fn raw(node: &Node) -> String {
     match node {
+        Node::S3 { bucket, key } => format!("s3://{bucket}/{key}"),
         Node::Url { base, query } if !query.is_empty() => format!("{base}?{query}"),
         Node::Archive { archive, kind, inner } => {
             let prefix = if *kind == ArchiveKind::Zip { "/vsizip/" } else { "/vsitar/" };

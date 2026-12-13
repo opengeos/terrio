@@ -809,7 +809,7 @@ def test_zarr_nearest_resampled_read_respects_cancel_scope(tmp_path: Path) -> No
     data = (np.arange(1 * 256 * 256, dtype=np.uint8).reshape(1, 256, 256) % 251) + 1
     transform = from_bounds(-10, -10, 10, 10, 256, 256)
     terrio.Raster.from_array(data, transform.to_gdal(), "EPSG:4326").write(
-        str(zarr_path), options={"FORMAT": "ZARR_V3", "BLOCKSIZE": "32"}
+        str(zarr_path), options={"FORMAT": "ZARR_V3", "BLOCKSIZE": "32,32"}
     )
 
     token = terrio.CancelToken()

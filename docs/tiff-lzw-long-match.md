@@ -5,12 +5,14 @@ stream, including sparse-node promotion omissions and the unstored code 4096.
 Only actually inserted dictionary codes become candidates. Each has a witness
 input offset, length and prefix code. Length fits u16 because a twelve-bit
 dictionary can grow a string by at most one byte per insertion; offsets use
-usize so large chunks cannot truncate them. Witness storage adds 48 KiB per
-encoder on 64-bit hosts (32 KiB on 32-bit hosts).
+usize so large chunks cannot truncate them. Witness storage adds 56 KiB per
+encoder on 64-bit hosts (40 KiB on 32-bit hosts).
 
-On each new phrase, the encoder tries the longest and latest witnesses with the
-same offset modulo four. This phase is a performance hint for Float32 runs,
-not a sample format restriction. Safe eight-byte comparisons verify the input.
+On each new phrase, the encoder looks up the phrase's first eight bytes in a
+direct-mapped table of 1024 entries. Each slot holds, for one head, its longest
+code of at least eight bytes (the latest, of codes of equal length); a code of
+another head that falls in the slot replaces it. A slot of another head, or of a
+dictionary since cleared, is no candidate. Safe eight-byte comparisons verify the rest.
 A full match reaches the same dictionary code as successive byte lookups. A
 partial match can reach its ancestor only when the parent walk is no longer
 than the verified prefix. Otherwise the ordinary lookup loop resumes.
@@ -19,14 +21,15 @@ The dictionary is append-only between clears. Every stored string has its
 stored prefix, so all ancestors exist and have identical assignments in the
 ordinary loop. Skipping only hits cannot emit a code, add an entry, change width
 or clear the dictionary. The next miss therefore sees exactly the same prefix,
-next code, width and mappings. Candidates reset on every clear and every chunk;
-stale witness slots are unreachable. Packing and final EOI adjustment are unchanged.
+next code, width and mappings. Candidates carry the number of their dictionary,
+which every clear and every chunk changes, so stale witness slots are
+unreachable. Packing and final EOI adjustment are unchanged.
 
 ## Work bound
 
-Let L be the ordinary greedy phrase length. Each of at most two comparisons
+Let L be the ordinary greedy phrase length. The comparison
 checks at most L matching bytes plus one mismatching word (at most seven extra
-bytes). A fallback therefore charges at most 2L + 16 compared bytes to a phrase
+bytes). A fallback therefore charges at most L + 8 compared bytes to a phrase
 that the ordinary loop consumes anyway. A successful full jump consumes its
 verified bytes; partial recovery walks at most that many parent links. Including
 constant insertion/candidate bookkeeping, added work is O(input bytes), not

@@ -5,16 +5,49 @@
 //! Width and clear policy match weezl 0.2.1's TIFF encoder (including its final
 //! EOI width adjustment). This is an independent implementation, not a port.
 
+const TABLE_BITS: u32 = 14;
+const TABLE_LEN: usize = 1 << TABLE_BITS;
+const TABLE_MASK: usize = TABLE_LEN - 1;
+const TABLE_SHIFT: u32 = 32 - TABLE_BITS;
+
+const JUMP_BITS: u32 = 10;
+const JUMP_LEN: usize = 1 << JUMP_BITS;
+const JUMP_SHIFT: u32 = 64 - JUMP_BITS;
+const JUMP_MIN_LEN: usize = 8;
+
+/// An entry of the jump table, which is direct-mapped by a string's first eight bytes (its head):
+/// the longest code of at least eight bytes with that head since a code of another head last took
+/// the slot. A jump is correct with any code of the head; the longest only skips the most.
+#[derive(Clone, Copy, Default)]
+struct JumpEntry {
+    head: u64,
+    code: u16,
+    len: u16,
+    epoch: u32,
+}
+
 pub(super) struct Encoder {
-    hash: HashEncoder,
-    // Only stored codes have witnesses. Offsets must support chunks above 4 GiB.
+    // Epoch-tagged direct lookup for two-byte transitions (`prefix < 256`):
+    // `(epoch << 12) | code`. Avoids hashing single-byte prefixes and clears in O(1).
+    pairs: Vec<u32>,
+    epoch: u32,
+    // Packed `(20-bit prefix/symbol key << 12) | 12-bit code` for `prefix >= 256`.
+    // `key` is at least `258 << 8` (prefixes of the hash path are codes), so zero uniquely marks
+    // an empty slot.
+    table: Vec<u32>,
+    successors: Vec<u8>,
+    // The witness of each code, for jumps: where its string occurs in the chunk (`starts`) and its
+    // prefix code (`parents`). Offsets use `usize` so chunks above 4 GiB remain valid.
     starts: Vec<usize>,
-    lengths: Vec<u16>,
     parents: Vec<u16>,
+    jump: Vec<JumpEntry>,
 }
 
 impl Encoder {
-    const RETAINED_SCRATCH_BYTES: usize = 8192 * size_of::<u32>() + 4096 * (size_of::<u8>() + size_of::<usize>() + 2 * size_of::<u16>());
+    const RETAINED_SCRATCH_BYTES: usize = 65536 * size_of::<u32>()
+        + TABLE_LEN * size_of::<u32>()
+        + 4096 * (size_of::<u8>() + size_of::<usize>() + size_of::<u16>())
+        + JUMP_LEN * size_of::<JumpEntry>();
     // Pinned weezl 0.2.1: capacity <= 4096 Simple nodes (50 bytes), 256 Full
     // nodes (512 bytes), and 8192 two-byte keys. Include their largest old
     // allocation during growth (102400 bytes), boxed state and rounding.
@@ -24,15 +57,24 @@ impl Encoder {
 
     #[cfg(test)]
     pub(super) fn allocated_scratch_bytes(&self) -> usize {
-        self.hash.table.capacity() * size_of::<u32>()
-            + self.hash.successors.capacity() * size_of::<u8>()
+        self.pairs.capacity() * size_of::<u32>()
+            + self.table.capacity() * size_of::<u32>()
+            + self.successors.capacity() * size_of::<u8>()
             + self.starts.capacity() * size_of::<usize>()
-            + self.lengths.capacity() * size_of::<u16>()
             + self.parents.capacity() * size_of::<u16>()
+            + self.jump.capacity() * size_of::<JumpEntry>()
     }
 
     pub(super) fn new() -> Self {
-        Self { hash: HashEncoder::new(), starts: Vec::new(), lengths: Vec::new(), parents: Vec::new() }
+        Self {
+            pairs: vec![0; 65536],
+            epoch: 0,
+            table: vec![0; TABLE_LEN],
+            successors: vec![0; 4096],
+            starts: Vec::new(),
+            parents: Vec::new(),
+            jump: Vec::new(),
+        }
     }
 
     /// Starts an independent strip/tile. No dictionary state crosses chunks.
@@ -41,8 +83,7 @@ impl Encoder {
     }
 
     fn encode_with_budget(&mut self, data: &[u8], budget: usize) -> crate::Result<Vec<u8>> {
-        let encoded = if profitable_chunk(data) { self.encode_chunk(data, budget) } else { self.hash.encode(data, budget) };
-        match encoded {
+        match self.encode_chunk(data, budget) {
             Some(bytes) => Ok(bytes),
             // Returning None drops the partial output before weezl allocates.
             // Restart the whole chunk so all dictionary and width quirks match.
@@ -52,239 +93,234 @@ impl Encoder {
         }
     }
 
+    #[inline(never)]
     fn encode_chunk(&mut self, data: &[u8], mut budget: usize) -> Option<Vec<u8>> {
-        // Retain witnesses after first use; plain chunks never allocate them.
         self.starts.resize(4096, 0);
-        self.lengths.resize(4096, 0);
         self.parents.resize(4096, 0);
-        self.hash.table.fill(0);
-        self.hash.successors.fill(0);
-        let mut out = Bits { bytes: Vec::with_capacity(data.len().min(4096)), pending: 0, count: 0 };
-        let mut width = 9;
+        self.jump.resize(JUMP_LEN, JumpEntry::default());
+
+        let mut epoch = advance_epoch(self.epoch, &mut self.pairs, &mut self.jump);
+        self.epoch = epoch;
+        let mut epoch_tag = epoch << 12;
+
+        let pairs: &mut [u32; 65536] = self.pairs.as_mut_slice().try_into().expect("pairs length");
+        let table: &mut [u32; TABLE_LEN] = self.table.as_mut_slice().try_into().expect("table length");
+        let successors: &mut [u8; 4096] = self.successors.as_mut_slice().try_into().expect("successors length");
+        let starts: &mut [usize; 4096] = self.starts.as_mut_slice().try_into().expect("starts length");
+        let parents: &mut [u16; 4096] = self.parents.as_mut_slice().try_into().expect("parents length");
+        let jump: &mut [JumpEntry; JUMP_LEN] = self.jump.as_mut_slice().try_into().expect("jump length");
+
+        table.fill(0);
+        successors.fill(0);
+
+        let mut out = Bits::new();
+        let mut width = 9u8;
+        let mut next_bump = 512u16;
         let mut next = 258u16;
+        let mut has_jump = false;
         out.put(256, width);
-        if let Some(&first) = data.first() {
-            let mut prefix = u16::from(first);
-            let mut start = 0;
-            let mut cursor = 1;
-            // Four-byte phase is a hint for Float32 runs, never a format assumption.
-            let mut latest = [0u16; 4];
-            let mut longest = [0u16; 4];
-            while cursor < data.len() {
-                let symbol = data[cursor];
-                let key = (u32::from(prefix) << 8) | u32::from(symbol);
-                let mut slot = (key.wrapping_mul(0x9e3779b1) >> 19) as usize;
-                loop {
-                    let entry = self.hash.table[slot];
-                    if entry == 0 {
-                        // Weezl inserts entry 4096, then immediately clears; it
-                        // can never be referenced and need not be stored.
+
+        let len = data.len();
+        if len > 0 {
+            let mut prefix = u16::from(data[0]);
+            let mut start = 0usize;
+            let mut cursor = 1usize;
+
+            'outer: while cursor < len {
+                if prefix < 256 {
+                    let b = data[cursor];
+                    let idx = (usize::from(prefix) << 8) | usize::from(b);
+                    let p = pairs[idx];
+                    if (p & !4095) != epoch_tag {
                         // Compatibility: weezl 0.2.1 consumes a code but omits the
                         // seventeenth successor when promoting a sparse tree node.
-                        let count = &mut self.hash.successors[usize::from(prefix)];
+                        let count = &mut successors[usize::from(prefix)];
                         let omitted = *count == 16;
                         *count = count.saturating_add(1);
                         if next < 4096 && !omitted {
-                            self.hash.table[slot] = (key << 12) | u32::from(next);
-                            {
-                                let code = usize::from(next);
-                                let length = cursor - start + 1;
-                                self.starts[code] = start;
-                                self.lengths[code] = length as u16;
-                                self.parents[code] = prefix;
-                                let phase = start % 4;
-                                latest[phase] = next;
-                                if length >= usize::from(self.lengths[usize::from(longest[phase])]) {
-                                    longest[phase] = next;
-                                }
-                            }
+                            pairs[idx] = epoch_tag | u32::from(next);
+                            let code = usize::from(next);
+                            starts[code] = start;
+                            parents[code] = prefix;
                         }
                         next += 1;
                         out.put(prefix, width);
-                        if next >= (1 << width) && width < 12 {
+                        if next == next_bump && width < 12 {
                             width += 1;
-                        }
-                        if next > 4096 {
+                            next_bump <<= 1;
+                        } else if next > 4096 {
                             out.put(256, width);
-                            self.hash.table.fill(0);
-                            self.hash.successors.fill(0);
+                            table.fill(0);
+                            successors.fill(0);
+                            epoch = advance_epoch(epoch, pairs, jump);
+                            self.epoch = epoch;
+                            epoch_tag = epoch << 12;
+                            has_jump = false;
                             next = 258;
                             width = 9;
-                            latest = [0; 4];
-                            longest = [0; 4];
+                            next_bump = 512;
                         }
-                        prefix = u16::from(symbol);
+                        prefix = u16::from(b);
                         start = cursor;
                         cursor += 1;
-                        {
-                            for candidate in [longest[start % 4], latest[start % 4]] {
-                                let code = usize::from(candidate);
-                                let length = usize::from(self.lengths[code]);
-                                if candidate == 0 || length < 12 {
-                                    continue;
-                                }
-                                let limit = length.min(data.len() - start);
-                                let witness = self.starts[code];
-                                let matched = common_prefix(&data[start..start + limit], &data[witness..witness + limit]);
-                                if matched == length {
-                                    prefix = candidate;
-                                    cursor = start + length;
-                                    break;
-                                }
-                                // Bound parent walking by bytes consumed. Otherwise the
-                                // ordinary loop follows the same stored ancestors.
-                                if matched >= 12 && length - matched <= matched {
-                                    let mut ancestor = candidate;
-                                    for _ in matched..length {
-                                        ancestor = self.parents[usize::from(ancestor)];
+                        if has_jump && len - start >= JUMP_MIN_LEN {
+                            try_jump(data, start, epoch, jump, starts, parents, &mut prefix, &mut cursor);
+                        }
+                        continue 'outer;
+                    }
+                    prefix = (p & 4095) as u16;
+                    cursor += 1;
+                }
+
+                // `prefix >= 258`, so `key = (prefix << 8) | symbol` is never zero.
+                while cursor < len {
+                    let symbol = data[cursor];
+                    let key = (u32::from(prefix) << 8) | u32::from(symbol);
+                    let mut slot = (key.wrapping_mul(0x9e3779b1) >> TABLE_SHIFT) as usize;
+                    loop {
+                        let entry = table[slot];
+                        if entry >> 12 == key {
+                            prefix = (entry & 4095) as u16;
+                            cursor += 1;
+                            break;
+                        }
+                        if entry == 0 {
+                            // Weezl inserts entry 4096, then immediately clears; it
+                            // can never be referenced and need not be stored.
+                            let count = &mut successors[usize::from(prefix)];
+                            let omitted = *count == 16;
+                            *count = count.saturating_add(1);
+                            if next < 4096 && !omitted {
+                                table[slot] = (key << 12) | u32::from(next);
+                                let code = usize::from(next);
+                                let length = (cursor - start + 1) as u16;
+                                starts[code] = start;
+                                parents[code] = prefix;
+                                if usize::from(length) >= JUMP_MIN_LEN {
+                                    let head = u64::from_le_bytes(data[start..start + JUMP_MIN_LEN].try_into().unwrap());
+                                    let h = (head.wrapping_mul(0x9e3779b97f4a7c15) >> JUMP_SHIFT) as usize;
+                                    let prev = jump[h];
+                                    if prev.epoch != epoch || length >= prev.len || prev.head != head {
+                                        jump[h] = JumpEntry { head, code: next, len: length, epoch };
+                                        has_jump = true;
                                     }
-                                    prefix = ancestor;
-                                    cursor = start + matched;
-                                    break;
                                 }
                             }
+                            next += 1;
+                            out.put(prefix, width);
+                            if next == next_bump && width < 12 {
+                                width += 1;
+                                next_bump <<= 1;
+                            } else if next > 4096 {
+                                out.put(256, width);
+                                table.fill(0);
+                                successors.fill(0);
+                                epoch = advance_epoch(epoch, pairs, jump);
+                                self.epoch = epoch;
+                                epoch_tag = epoch << 12;
+                                has_jump = false;
+                                next = 258;
+                                width = 9;
+                                next_bump = 512;
+                            }
+                            prefix = u16::from(symbol);
+                            start = cursor;
+                            cursor += 1;
+                            if has_jump && len - start >= JUMP_MIN_LEN {
+                                try_jump(data, start, epoch, jump, starts, parents, &mut prefix, &mut cursor);
+                            }
+                            continue 'outer;
                         }
-                        break;
+                        budget = budget.checked_sub(1)?;
+                        slot = (slot + 1) & TABLE_MASK;
                     }
-                    if entry >> 12 == key {
-                        prefix = (entry & 4095) as u16;
-                        cursor += 1;
-                        break;
-                    }
-                    budget = budget.checked_sub(1)?;
-                    slot = (slot + 1) & 8191;
                 }
             }
             out.put(prefix, width);
             // The decoder adds one final entry before it reads EOI.
-            if next >= (1 << width) - 1 && width < 12 {
+            if next >= next_bump - 1 && width < 12 {
                 width += 1;
             }
         }
         out.put(257, width);
-        if out.count != 0 {
-            out.bytes.push((out.pending << (8 - out.count)) as u8);
-        }
+        let bytes = out.finish();
         #[cfg(test)]
         assert_eq!(
-            out.bytes,
+            bytes,
             weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(data).unwrap(),
             "writer LZW oracle"
         );
-        Some(out.bytes)
+        Some(bytes)
     }
 }
 
-// Keep the original hash dictionary layout and call boundary independent of
-// witness metadata. This path performs no candidate bookkeeping.
-struct HashEncoder {
-    // Packed (20-bit prefix/symbol key, 12-bit code). Code zero marks empty.
-    table: Vec<u32>,
-    successors: Vec<u8>,
+#[inline(always)]
+fn advance_epoch(epoch: u32, pairs: &mut [u32], jump: &mut [JumpEntry]) -> u32 {
+    let next = epoch.wrapping_add(1) & 0xFFFFF;
+    if next == 0 {
+        pairs.fill(0);
+        jump.fill(JumpEntry::default());
+        1
+    } else {
+        next
+    }
 }
 
-impl HashEncoder {
-    fn new() -> Self {
-        Self { table: vec![0; 8192], successors: vec![0; 4096] }
+/// Attempts to jump directly to a stored dictionary code (or one of its stored ancestors)
+/// matching `data[start..]` using its eight-byte head.
+///
+/// Every stored code has all of its prefixes stored in the dictionary as well (omitted
+/// seventeenth successors are never stored, so they have no descendants), so jumping to a
+/// matching code or ancestor reaches the exact same `(prefix, cursor)` state as byte-by-byte
+/// lookup.
+// The tables are arguments: a struct of them made whole LZW writes 1-2% slower.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn try_jump(
+    data: &[u8],
+    start: usize,
+    epoch: u32,
+    jump: &[JumpEntry; JUMP_LEN],
+    starts: &[usize; 4096],
+    parents: &[u16; 4096],
+    prefix: &mut u16,
+    cursor: &mut usize,
+) {
+    let cur = u64::from_le_bytes(data[start..start + JUMP_MIN_LEN].try_into().unwrap());
+    let h = (cur.wrapping_mul(0x9e3779b97f4a7c15) >> JUMP_SHIFT) as usize;
+    let e = jump[h];
+    if e.epoch != epoch || e.head != cur {
+        return;
     }
-
-    // The plain loop retains iterator traversal without witness bookkeeping.
-    // Width growth, clearing and EOI mirror Encoder::encode_chunk, with both paths
-    // checked against weezl in tests. Keep LLVM from combining the two hot loops.
-    #[inline(never)]
-    fn encode(&mut self, data: &[u8], mut budget: usize) -> Option<Vec<u8>> {
-        self.table.fill(0);
-        self.successors.fill(0);
-        let mut out = Bits { bytes: Vec::with_capacity(data.len().min(4096)), pending: 0, count: 0 };
-        let mut width = 9;
-        let mut next = 258u16;
-        out.put(256, width);
-        if let Some((&first, rest)) = data.split_first() {
-            let mut prefix = u16::from(first);
-            for &symbol in rest {
-                let key = (u32::from(prefix) << 8) | u32::from(symbol);
-                let mut slot = (key.wrapping_mul(0x9e3779b1) >> 19) as usize;
-                loop {
-                    let entry = self.table[slot];
-                    if entry == 0 {
-                        // Weezl inserts entry 4096, then immediately clears; it
-                        // can never be referenced and need not be stored.
-                        // Compatibility: weezl 0.2.1 consumes a code but omits the
-                        // seventeenth successor when promoting a sparse tree node.
-                        let count = &mut self.successors[usize::from(prefix)];
-                        let omitted = *count == 16;
-                        *count = count.saturating_add(1);
-                        if next < 4096 && !omitted {
-                            self.table[slot] = (key << 12) | u32::from(next);
-                        }
-                        next += 1;
-                        out.put(prefix, width);
-                        if next >= (1 << width) && width < 12 {
-                            width += 1;
-                        }
-                        if next > 4096 {
-                            out.put(256, width);
-                            self.table.fill(0);
-                            self.successors.fill(0);
-                            next = 258;
-                            width = 9;
-                        }
-                        prefix = u16::from(symbol);
-                        break;
-                    }
-                    if entry >> 12 == key {
-                        prefix = (entry & 4095) as u16;
-                        break;
-                    }
-                    budget = budget.checked_sub(1)?;
-                    slot = (slot + 1) & 8191;
-                }
-            }
-            out.put(prefix, width);
-            // The decoder adds one final entry before it reads EOI.
-            if next >= (1 << width) - 1 && width < 12 {
-                width += 1;
-            }
+    let clen = usize::from(e.len);
+    if clen == JUMP_MIN_LEN {
+        *prefix = e.code;
+        *cursor = start + JUMP_MIN_LEN;
+        return;
+    }
+    let limit = clen.min(data.len() - start);
+    let witness = starts[usize::from(e.code)];
+    // The witness is an earlier occurrence of the code's string (it may overlap this one, in a
+    // run): `witness < start` and `limit <= data.len() - start`, so both slices are in `data`.
+    let rest = &data[start + JUMP_MIN_LEN..start + limit];
+    let earlier = &data[witness + JUMP_MIN_LEN..witness + limit];
+    let matched = JUMP_MIN_LEN + common_prefix(rest, earlier);
+    if matched == clen {
+        *prefix = e.code;
+        *cursor = start + clen;
+    } else if clen - matched <= matched {
+        // Bound parent walking by bytes consumed; otherwise the normal loop follows the same path.
+        let mut ancestor = e.code;
+        for _ in matched..clen {
+            ancestor = parents[usize::from(ancestor)];
         }
-        out.put(257, width);
-        if out.count != 0 {
-            out.bytes.push((out.pending << (8 - out.count)) as u8);
-        }
-        #[cfg(test)]
-        assert_eq!(
-            out.bytes,
-            weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(data).unwrap(),
-            "writer LZW oracle"
-        );
-        Some(out.bytes)
+        *prefix = ancestor;
+        *cursor = start + matched;
     }
-}
-
-// Require two period-four probes at least clamp(len / 4, 32, 4096) bytes apart. A lone
-// small NoData margin must not select witnesses for a dense chunk. The
-// decision depends only on bytes, never timing, dictionary or thread state.
-fn profitable_chunk(data: &[u8]) -> bool {
-    let separation = (data.len() / 4).clamp(32, 4096);
-    let mut first = None;
-    let initial = data.len().min(256);
-    let offsets = (0..initial.saturating_sub(31)).step_by(4).chain((256..data.len().saturating_sub(31)).step_by(4096));
-    for at in offsets {
-        if periodic_probe(&data[at..at + 32]) {
-            match first {
-                None => first = Some(at),
-                Some(start) if at - start >= separation => return true,
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-fn periodic_probe(bytes: &[u8]) -> bool {
-    bytes[..28] == bytes[4..32]
 }
 
 // Safe unaligned word comparisons, independent of the host byte order.
+#[inline(always)]
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let limit = a.len().min(b.len());
     let mut matched = 0;
@@ -305,18 +341,52 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 
 struct Bits {
     bytes: Vec<u8>,
-    pending: u32,
-    count: u8,
+    buf: [u8; 4096],
+    pos: usize,
+    pending: u64,
+    count: u32,
 }
 
 impl Bits {
+    #[inline]
+    fn new() -> Self {
+        Self { bytes: Vec::new(), buf: [0; 4096], pos: 0, pending: 0, count: 0 }
+    }
+
+    #[inline(always)]
     fn put(&mut self, code: u16, width: u8) {
-        self.pending = (self.pending << width) | u32::from(code);
-        self.count += width;
+        // `pending` is not masked: the shift drops bits already written off its top, and `as u32`
+        // below keeps only the 32 bits being written (`count` stays under 44).
+        self.pending = (self.pending << width) | u64::from(code);
+        self.count += u32::from(width);
+        if self.count >= 32 {
+            self.count -= 32;
+            let word = (self.pending >> self.count) as u32;
+            self.buf[self.pos..self.pos + 4].copy_from_slice(&word.to_be_bytes());
+            self.pos += 4;
+            if self.pos == 4096 {
+                self.bytes.extend_from_slice(&self.buf);
+                self.pos = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) -> Vec<u8> {
         while self.count >= 8 {
             self.count -= 8;
-            self.bytes.push((self.pending >> self.count) as u8);
+            self.buf[self.pos] = (self.pending >> self.count) as u8;
+            self.pos += 1;
         }
+        if self.count != 0 {
+            self.buf[self.pos] = (self.pending << (8 - self.count)) as u8;
+            self.pos += 1;
+        }
+        if self.bytes.is_empty() {
+            return self.buf[..self.pos].to_vec();
+        }
+        self.bytes.extend_from_slice(&self.buf[..self.pos]);
+        self.bytes
     }
 }
 
@@ -325,20 +395,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collision_heavy_chunk_exhausts_normal_budget_and_matches_weezl() {
+    fn collision_heavy_chunk_matches_weezl_and_falls_back_when_budget_exhausted() {
         let input = include_bytes!("../../tests/fixtures/lzw/hash-collision-input.bin");
-        let budget = input.len() * 8 + 256;
         let mut encoder = Encoder::new();
-        assert!(encoder.hash.encode(input, budget).is_none());
-        assert!(encoder.encode_chunk(input, budget).is_none());
         let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(input).unwrap();
         assert_eq!(encoder.encode(input).unwrap(), expected);
+        // It exhausts the normal budget.
+        assert!(encoder.encode_chunk(input, input.len() * 8 + 256).is_none());
+        // Zero collision budget forces fallback to weezl on the same input.
+        assert!(encoder.encode_chunk(input, 0).is_none());
+        assert_eq!(encoder.encode_with_budget(input, 0).unwrap(), expected);
+        assert!(Encoder::SCRATCH_BYTES >= encoder.allocated_scratch_bytes() + Encoder::FALLBACK_SCRATCH_BYTES);
     }
 
     #[test]
-    fn collision_budget_restarts_both_paths_and_preserves_reuse() {
+    fn collision_budget_restarts_and_preserves_reuse() {
         let mut state = 37u32;
-        let plain: Vec<_> = (0..65536)
+        let random: Vec<_> = (0..65536)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 17;
@@ -346,15 +419,13 @@ mod tests {
                 state as u8
             })
             .collect();
-        let mut adaptive = plain.clone();
-        adaptive[4352..4384].fill(0);
-        adaptive[8448..8480].fill(0);
-        assert!(!profitable_chunk(&plain));
-        assert!(profitable_chunk(&adaptive));
+        let mut with_runs = random.clone();
+        with_runs[4352..4384].fill(0);
+        with_runs[8448..8480].fill(0);
         let mut encoder = Encoder::new();
-        assert!(encoder.hash.encode(&plain, 0).is_none());
-        assert!(encoder.encode_chunk(&adaptive, 0).is_none());
-        for input in [&plain, &adaptive] {
+        assert!(encoder.encode_chunk(&random, 0).is_none());
+        assert!(encoder.encode_chunk(&with_runs, 0).is_none());
+        for input in [&random, &with_runs] {
             let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(input).unwrap();
             let fallback = encoder.encode_with_budget(input, 0).unwrap();
             assert_eq!(fallback, expected);
@@ -364,11 +435,12 @@ mod tests {
         assert!(Encoder::SCRATCH_BYTES >= encoder.allocated_scratch_bytes() + Encoder::FALLBACK_SCRATCH_BYTES);
     }
 
+    /// When the dictionary number wraps, the tables are cleared: entries of an earlier dictionary
+    /// numbered 1, as the next one is, would otherwise be found.
     #[test]
-    fn adaptive_on_backoff_and_reprobe_match_oracle() {
-        let mut encoder = Encoder::new();
+    fn epoch_wraparound_clears_tables_and_matches_weezl() {
         let mut state = 37u32;
-        let noise: Vec<_> = (0..65536)
+        let data: Vec<u8> = (0..3000)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 17;
@@ -376,42 +448,24 @@ mod tests {
                 state as u8
             })
             .collect();
-        assert!(!profitable_chunk(&noise)); // on -> backed off -> failed probes
-        assert!(encoder.starts.is_empty());
-        encoder.encode(&noise).unwrap();
-        assert!(encoder.starts.is_empty());
-        let mut later = noise.clone();
-        later[4352..4384].fill(0); // backed off -> successful re-probe
-        assert!(!profitable_chunk(&later)); // one isolated run is insufficient
-        later[8448..8480].fill(0);
-        assert!(profitable_chunk(&later));
-        encoder.encode(&later).unwrap();
-        let run = vec![0; 65536];
-        assert!(profitable_chunk(&run)); // on -> immediate success
-        encoder.encode(&run).unwrap();
-        assert_eq!(encoder.starts.len(), 4096);
-        for input in [&noise, &later, &run] {
-            assert_eq!(encoder.encode_chunk(input, usize::MAX), encoder.hash.encode(input, usize::MAX));
-        }
-        for size in 0..300 {
-            encoder.encode(&noise[..size]).unwrap();
-        }
-    }
-
-    #[test]
-    fn dense_with_small_nodata_margin_keeps_plain_loop() {
-        let mut state = 0x12345678u32;
-        let mut data = (-9999.0f32).to_le_bytes().repeat(8);
-        while data.len() < 8 << 20 {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            data.extend(((state % 10000) as f32 / 100.0).to_le_bytes());
-        }
-        assert!(!profitable_chunk(&data));
         let mut encoder = Encoder::new();
-        encoder.encode(&data).unwrap(); // cfg(test) checks against weezl.
-        assert!(encoder.starts.is_empty());
+        encoder.encode(&data).unwrap();
+        assert_eq!(encoder.epoch, 1);
+        encoder.epoch = 0xFFFFF;
+        let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(&data[1..]).unwrap();
+        assert_eq!(encoder.encode(&data[1..]).unwrap(), expected);
+        assert_eq!(encoder.epoch, 1);
+
+        // The jump table too: a run makes strings of eight bytes and more, whose entries carry
+        // dictionary 1. An empty chunk across the wrap, which writes no entry, must clear them.
+        let mut encoder = Encoder::new();
+        encoder.encode(&[7; 200]).unwrap();
+        assert_eq!(encoder.epoch, 1);
+        assert!(encoder.jump.iter().any(|e| e.epoch == 1));
+        encoder.epoch = 0xFFFFF;
+        encoder.encode(&[]).unwrap();
+        assert_eq!(encoder.epoch, 1);
+        assert!(encoder.jump.iter().all(|e| e.epoch != 1));
     }
 
     #[test]
@@ -447,7 +501,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let encoded = encoder.encode(&data).unwrap(); // Every completed specialized call asserts the weezl oracle.
+            let encoded = encoder.encode(&data).unwrap(); // Every completed call asserts the weezl oracle.
             assert_eq!(
                 weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).decode(&encoded).unwrap(),
                 data,

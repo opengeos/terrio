@@ -93,6 +93,12 @@ test("describeCrs and the CRS writers", () => {
   assert.match(crs.crsToProj4Gdal("EPSG:31467"), /\+towgs84=598\.1,73\.7,418\.2/);
   assert.match(crs.crsToWkt1Strict("EPSG:32633"), /^PROJCS\["WGS 84 \/ UTM zone 33N",.*AUTHORITY\["EPSG","32633"\]\]$/);
   assert.equal(crs.crsToWkt1Strict("EPSG:4979"), undefined);
+  const wgs84LonLat = 'GEOGCRS["WGS 84 (lon/lat)",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["longitude",east,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["latitude",north,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]';
+  assert.equal(crs.crsEquals("EPSG:4326", crs.crsToProjjson("EPSG:4326")), true);
+  assert.equal(crs.crsEquals("EPSG:4326", "EPSG:3857"), false);
+  assert.equal(crs.crsEquals("EPSG:4326", wgs84LonLat), false);
+  assert.equal(crs.crsEquals("EPSG:4326", wgs84LonLat, true), true);
+  assert.throws(() => crs.crsEquals("not a crs", "EPSG:4326"));
 });
 
 test("listCrs lists the registry CRSs", () => {
@@ -130,7 +136,10 @@ test("the results are terrio-js's", { skip: !existsSync(fullPath) && `${full} is
     assert.equal(crs.crsToProj4(name), terrio.crsToProj4(name), name);
     assert.equal(crs.crsToProj4Gdal(name), terrio.crsToProj4Gdal(name), name);
     assert.equal(crs.crsToWkt1Strict(name), terrio.crsToWkt1Strict(name), name);
+    assert.equal(crs.crsEquals(name, name), terrio.crsEquals(name, name), name);
   }
+  assert.equal(crs.crsEquals("EPSG:4326", "OGC:CRS84", false), terrio.crsEquals("EPSG:4326", "OGC:CRS84", false));
+  assert.equal(crs.crsEquals("EPSG:4326", "OGC:CRS84", true), terrio.crsEquals("EPSG:4326", "OGC:CRS84", true));
   for (const target of ["EPSG:27700", "EPSG:2056", "EPSG:3035", "ESRI:54030", "+proj=eck6 +R=6371000"]) {
     const args = [[2.5, 7.4, -1.2], [50.1, 46.9, 53.3], "EPSG:4326", target];
     assert.deepEqual(crs.transformPoints(...args), terrio.transformPoints(...args), target);
