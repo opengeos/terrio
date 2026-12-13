@@ -1022,6 +1022,18 @@ END M.
     }
 
     #[test]
+    fn xtf_import_with_models_does_not_list_the_geometry_of_the_model_when_no_object_has_coordinates() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Pt = COORD 0.0 .. 9.0, 0.0 .. 9.0; \
+                   TOPIC T = CLASS A = G : Pt; N : TEXT*5; END A; END T; END M.";
+        // The geometry is undefined in every object (manual 3.3.11.1), but the model declares it (2.6.1): it is not an unknown field.
+        let (data, report) =
+            import_with(ili, r#"<M.T BID="b"><M.T.A TID="a"><G/><N>x</N></M.T.A><M.T.A TID="b"><G/></M.T.A></M.T>"#).unwrap();
+        assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
+        assert!(column(&data, "T.A").iter().all(|(name, _)| name != "G"));
+        assert_eq!(value(&data, "T.A", "N", 0), wbvector::FieldValue::Text("x".into()));
+    }
+
+    #[test]
     fn xtf_import_with_models_counts_a_mandatory_domain_and_a_mandatory_geometry() {
         let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Nm = MANDATORY TEXT*20; DOMAIN Nn EXTENDS Nm = MANDATORY; \
                    DOMAIN Pt = COORD 0.0 .. 9.0, 0.0 .. 9.0; \

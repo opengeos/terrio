@@ -75,6 +75,9 @@ pub(crate) struct Typing {
     /// Whether the model says the geometry is `MANDATORY`, and how many objects have none.
     geometry_mandatory: bool,
     missing_geometry: usize,
+    /// The geometry attribute of the model that the file has no coordinates for (an empty `<G/>` is undefined, 3.3.11.1):
+    /// a field of that name is not unknown.
+    model_geometry: Option<String>,
     /// The table, for the report.
     table: String,
 }
@@ -103,6 +106,7 @@ impl Typing {
         let mut columns = vec![Column::new("TID", Kind::Text, false)];
         let mut spatial = geometry.is_some();
         let mut geometry_mandatory = false;
+        let mut model_geometry = None;
         for r in catalog.attributes(class)? {
             let scope = Scope { model: r.model, topic: r.topic };
             let mandatory = r.mandatory || catalog.mandatory_domain(scope, &r.attribute.ty);
@@ -115,6 +119,7 @@ impl Typing {
                 Kind::Geometry if !spatial => {
                     spatial = true;
                     geometry_mandatory = mandatory;
+                    model_geometry = Some(r.attribute.name.clone());
                     continue;
                 }
                 Kind::Geometry => Kind::Json,
@@ -126,7 +131,7 @@ impl Typing {
             push_column(&mut columns, &class.class.name, &name, Kind::Text, false, true)?;
         }
         add_missing(report, catalog.missing_bases(class));
-        Ok(Self { columns, geometry: spatial, geometry_mandatory, missing_geometry: 0, table: table.to_string() })
+        Ok(Self { columns, geometry: spatial, geometry_mandatory, missing_geometry: 0, model_geometry, table: table.to_string() })
     }
 
     /// The columns of a table of the file, or `None` when the models do not describe its class.
@@ -160,7 +165,14 @@ impl Typing {
                 let mandatory = r.mandatory || catalog.mandatory_domain(scope, &r.attribute.ty);
                 push_column(&mut columns, &association.name, &r.attribute.name, kind, mandatory, false)?;
             }
-            Self { columns, geometry: class.geometry.is_some(), geometry_mandatory: false, missing_geometry: 0, table: table.to_string() }
+            Self {
+                columns,
+                geometry: class.geometry.is_some(),
+                geometry_mandatory: false,
+                missing_geometry: 0,
+                model_geometry: None,
+                table: table.to_string(),
+            }
         } else {
             report.unknown_classes.push(table.to_string());
             return Ok(None);
@@ -170,7 +182,8 @@ impl Typing {
                 Some(at) => at,
                 None => {
                     // The identifier is an XML attribute, not an attribute of the model.
-                    let geometry_field = class.geometry.as_deref() == Some(field.name.as_str());
+                    let geometry_field = class.geometry.as_deref() == Some(field.name.as_str())
+                        || typing.model_geometry.as_deref() == Some(field.name.as_str());
                     if field.name != "TID" && !geometry_field {
                         report.unknown_fields.push(format!("{table}.{}", field.name));
                     }
