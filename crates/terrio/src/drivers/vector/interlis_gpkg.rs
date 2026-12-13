@@ -969,6 +969,10 @@ END M.
         assert!(e.contains("T") && e.contains("fid") && e.contains("key"), "{e}");
         let e = import_with(&model("TID : TEXT; TID_1 : TEXT;"), body).err().unwrap().to_string();
         assert!(e.contains("TID_1") && e.contains("both"), "{e}");
+        // As for a file: the column that a rename made clashes in any case; `Name` and `name` do not (2.2.2).
+        let e = import_with(&model("TID : TEXT; tid_1 : TEXT;"), body).err().unwrap().to_string();
+        assert!(e.contains("tid_1") && e.contains("both"), "{e}");
+        assert!(import_with(&model("Name : TEXT; name : TEXT;"), body).is_ok());
         // Within a class a name has one definition: an attribute and an embedded role of one name are an error.
         let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS P = END P; CLASS A = parcel : 0 .. 99; END A; \
                    ASSOCIATION R = parcel -- {0..1} P; a -- {0..*} A; END R; END T; END M.";

@@ -39,6 +39,8 @@ struct Column {
     seen: bool,
     /// The column holds a reference (a role), which the file may write as a structure with its basket.
     reference: bool,
+    /// The name is not the attribute's: an attribute called `TID` is written to `TID_1`.
+    renamed: bool,
 }
 
 impl Column {
@@ -54,6 +56,7 @@ impl Column {
             geometry_field: false,
             seen: false,
             reference: false,
+            renamed: false,
         }
     }
 
@@ -316,11 +319,14 @@ fn push_column(columns: &mut Vec<Column>, owner: &str, attribute: &str, kind: Ki
     if name.eq_ignore_ascii_case("fid") {
         return Err(invalid(format!("{owner}.{attribute} is called fid, which is the key of the GeoPackage table")));
     }
-    if columns.iter().any(|c| c.name == name) {
+    // `Name` and `name` are two attributes; but a column that a rename made may not clash in any case, as in `Collected::claim`.
+    let renamed = name != attribute;
+    if columns.iter().any(|c| c.name == name || ((renamed || c.renamed) && c.name.eq_ignore_ascii_case(&name))) {
         return Err(invalid(format!("two attributes of {owner} are both written to the column {name}")));
     }
     let mut column = Column::new(name, kind, mandatory);
     column.reference = reference;
+    column.renamed = renamed;
     columns.push(column);
     Ok(())
 }
