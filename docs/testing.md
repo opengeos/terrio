@@ -1400,7 +1400,7 @@ threshold in the test suite.
 
 ## Results
 
-The [Conformance](conformance.md) page has the full, generated results; in short:
+The [Conformance](conformance.md) page preserves the October 2026 snapshot; in short:
 
 | Area | Agreement with GDAL |
 |---|---|
