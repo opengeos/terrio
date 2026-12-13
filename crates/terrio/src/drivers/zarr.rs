@@ -2977,8 +2977,15 @@ impl LocalRedaction {
         // Only include `store` or `key` when it can carry credentials or signed queries from `path`
         // so short non-secret names are not replaced across unrelated message text.
         let mut patterns: Vec<(String, String)> = Vec::new();
-        let mut push_unique = |cand: &str, repl: &str| {
-            if !cand.is_empty() && !patterns.iter().any(|(p, _)| p == cand) {
+        let mut push_unique = |cand: &str, repl: &str, override_existing: bool| {
+            if cand.is_empty() {
+                return;
+            }
+            if let Some((_, existing)) = patterns.iter_mut().find(|(p, _)| p == cand) {
+                if override_existing {
+                    *existing = repl.to_string();
+                }
+            } else {
                 patterns.push((cand.to_string(), repl.to_string()));
             }
         };
@@ -2991,25 +2998,25 @@ impl LocalRedaction {
         };
         for cand in [full.as_str(), store, key, given.as_ref()] {
             if cand == full.as_str() || cand == given.as_ref() || (key.is_empty() && cand == store) || may_carry_credentials(cand) {
-                push_unique(cand, &shown);
+                push_unique(cand, &shown, false);
             }
         }
-        // When a parent-relative selector (such as `../missing`) normalizes above `base_node`,
-        // map the normalized selected path to its own redacted target so diagnostics name the
-        // actual target without leaking credentials, while keeping descendant `/array` suffixes
-        // intact for child selectors.
+        // When a parent-relative selector (such as `../missing` or `..`) normalizes above
+        // `base_node`, normalize against the original path before redacting query/userinfo so
+        // diagnostics name the actual redacted target and override any base store mapping on
+        // equal patterns, while keeping descendant `/array` suffixes intact for child selectors.
         if let Some((sel, selector)) = selected {
             let sel_full = sel.display();
             let is_descendant = sel_full == full || sel_full.strip_prefix(full.as_str()).is_some_and(|rest| rest.starts_with('/'));
             if !is_descendant {
-                let sel_shown = join_redacted_selector(&shown, selector);
-                push_unique(&sel_full, &sel_shown);
+                let sel_shown = join_redacted_selector(&given, selector);
+                push_unique(&sel_full, &sel_shown, true);
                 let (sel_store, sel_key) = sel.store_and_key();
                 if may_carry_credentials(sel_key) {
-                    push_unique(sel_key, &sel_shown);
+                    push_unique(sel_key, &sel_shown, true);
                 }
                 if may_carry_credentials(sel_store) {
-                    push_unique(sel_store, &shown);
+                    push_unique(sel_store, &shown, false);
                 }
             }
         }
@@ -6087,9 +6094,24 @@ mod tests {
         assert!(escaped_err.contains("ftp://h/missing"), "expected normalized target: {escaped_err}");
         assert!(!escaped_err.contains("FAKE-TOKEN") && !escaped_err.contains("user:"), "leaked credentials: {escaped_err}");
 
+        // Selecting `/..` when the parent group is the store root must override the base store
+        // mapping so diagnostics name `ftp://h` instead of `ftp://h/root.zarr`.
+        let root_host = dir.path().join("zarr_parent_root/ftp:/user:FAKE-TOKEN@h");
+        let root_store = root_host.join("root.zarr");
+        std::fs::create_dir_all(&root_store).unwrap();
+        std::fs::write(root_host.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(root_store.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let root_base = Node::local(&root_store);
+        let root_escaped = root_base.join("..");
+        let root_redaction = LocalRedaction::new(&root_base, Some((&root_escaped, "/..")), Path::new("ftp://user:FAKE-TOKEN@h/root.zarr"))
+            .map(std::sync::Arc::new);
+        let root_err = redact_local_error(&root_redaction, read_node(&root_escaped).unwrap_err()).to_string();
+        assert!(root_err.contains("ftp://h:") && !root_err.contains("root.zarr"), "expected store-root target: {root_err}");
+        assert!(!root_err.contains("FAKE-TOKEN") && !root_err.contains("user:"), "leaked credentials: {root_err}");
+
         // Signed-query ancestor stores (normalized paths containing `?` or `#` without `://` or `@`)
-        // must also be redacted when Store::json formats the store name and relative key separately.
-        #[cfg(unix)]
+        // must also be redacted when Store::json formats the store name and relative key separately,
+        // and parent-relative selectors normalize against the original path before query redaction.
         {
             let query_root = dir.path().join("zarr_query/ftp:/h/root.zarr?sig=FAKE-SIG");
             let query_child = query_root.join("child");
@@ -6102,6 +6124,14 @@ mod tests {
             let query_err = redact_local_error(&query_redaction, read_node(&query_node).unwrap_err()).to_string();
             assert!(query_err.contains("ftp://h/root.zarr"), "expected redacted store location: {query_err}");
             assert!(!query_err.contains("FAKE-SIG") && !query_err.contains("sig="), "leaked signed query: {query_err}");
+
+            let query_escaped = query_node.join("../missing");
+            let query_esc_redaction =
+                LocalRedaction::new(&query_node, Some((&query_escaped, "/../missing")), Path::new("ftp://h/root.zarr?sig=FAKE-SIG/child"))
+                    .map(std::sync::Arc::new);
+            let query_esc_err = redact_local_error(&query_esc_redaction, read_node(&query_escaped).unwrap_err()).to_string();
+            assert!(query_esc_err.contains("ftp://h/root.zarr") && !query_esc_err.contains("ftp://h/missing"), "{query_esc_err}");
+            assert!(!query_esc_err.contains("FAKE-SIG") && !query_esc_err.contains("sig="), "leaked signed query: {query_esc_err}");
         }
     }
 
