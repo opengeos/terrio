@@ -201,10 +201,23 @@ pub(crate) fn write_options(
     })
 }
 
+/// Whether `crs` is `EPSG:<digits>` (at most 9) for a code terrio reads: what `dataframe_crs` returns
+/// unchanged, by its own test, without pyproj.
+fn is_known_epsg_reference(crs: &str) -> bool {
+    crs.strip_prefix("EPSG:").is_some_and(|code| (1..=9).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit()))
+        && SpatialRef::parse_literal(crs).is_ok()
+}
+
 /// Validates a layer's CRS for Python consumers, retaining the original schema when usable.
 pub(crate) fn validated_schema(py: Python<'_>, layer: &terrio::Layer, schema: &Arc<Schema>) -> PyResult<Arc<Schema>> {
     let crs = crate::crs_string(&SpatialRef::from_layer(layer));
-    let accepted = if crs.is_some() { crate::vector::dataframe_crs(py, crs.as_deref(), layer.crs_wkt(), false)? } else { None };
+    let accepted = match crs.as_deref() {
+        // `terrio._crs.dataframe_crs` gives an `EPSG:<code>` terrio knows as it is: no need to
+        // import the module (and `json`) for the first read of a process.
+        Some(code) if is_known_epsg_reference(code) => crs.clone(),
+        Some(_) => crate::vector::dataframe_crs(py, crs.as_deref(), layer.crs_wkt(), false)?,
+        None => None,
+    };
     if accepted == crs {
         return Ok(schema.clone());
     }

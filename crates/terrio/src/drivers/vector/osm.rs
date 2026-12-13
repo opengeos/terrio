@@ -1238,7 +1238,7 @@ fn way_out(
         if area {
             const STORED_WITHOUT: [&str; 7] = ["area", "created_by", "converted_by", "note", "todo", "fixme", "FIXME"];
             if wanted[3] && tags.iter().any(|(k, _)| !STORED_WITHOUT.contains(k)) {
-                out.area = Some(encode_area(id, &cs, &tags));
+                out.area = Some(encode_area(id, &raw, &tags));
             }
         } else if wanted[1] && !tags.is_empty() {
             let attrs = SPECS[1].attributes(schema, id, false, &tags);
@@ -1251,22 +1251,14 @@ fn way_out(
     out
 }
 
-/// A candidate area as spilled: id, coordinates and tags.
-fn encode_area(id: i64, cs: &[Coord], tags: &[(&str, &str)]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(16 + 16 * cs.len());
+/// A candidate area as spilled: the length of what follows, the way's id, then the way as
+/// [`encode_member`] spools it, whose coordinates are a few bytes each rather than 16.
+fn encode_area(id: i64, raw: &[[i32; 2]], tags: &[(&str, &str)]) -> Vec<u8> {
+    let way = encode_member(raw, true, tags);
+    let mut b = Vec::with_capacity(12 + way.len());
+    b.extend_from_slice(&(8 + way.len() as u32).to_le_bytes());
     b.extend_from_slice(&id.to_le_bytes());
-    b.extend_from_slice(&(cs.len() as u32).to_le_bytes());
-    for c in cs {
-        b.extend_from_slice(&c.x.to_le_bytes());
-        b.extend_from_slice(&c.y.to_le_bytes());
-    }
-    b.extend_from_slice(&(tags.len() as u32).to_le_bytes());
-    for (k, v) in tags {
-        for s in [k, v] {
-            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            b.extend_from_slice(s.as_bytes());
-        }
-    }
+    b.extend_from_slice(&way);
     b
 }
 
@@ -1276,10 +1268,10 @@ type Area = (i64, Vec<Coord>, Vec<(String, String)>);
 /// Reads the next spilled area: `None` at the end.
 fn read_area(r: &mut impl std::io::Read) -> Result<Option<Area>> {
     // The end of the file only before a record: one cut short is an error.
-    let mut b8 = [0u8; 8];
+    let mut b4 = [0u8; 4];
     let mut got = 0;
-    while got < 8 {
-        match r.read(&mut b8[got..]) {
+    while got < 4 {
+        match r.read(&mut b4[got..]) {
             Ok(0) if got == 0 => return Ok(None),
             Ok(0) => return Err(Error::InvalidData("OSM PBF: spilled area cut short".into())),
             Ok(n) => got += n,
@@ -1287,33 +1279,18 @@ fn read_area(r: &mut impl std::io::Read) -> Result<Option<Area>> {
             Err(e) => return Err(e.into()),
         }
     }
-    let id = i64::from_le_bytes(b8);
-    let u32_ = |r: &mut dyn std::io::Read| -> Result<usize> {
-        let mut b = [0u8; 4];
-        r.read_exact(&mut b)?;
-        Ok(u32::from_le_bytes(b) as usize)
-    };
-    let n = u32_(r)?;
-    let mut cs = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut b = [0u8; 16];
-        r.read_exact(&mut b)?;
-        let x = f64::from_le_bytes(b[..8].try_into().unwrap_or_default());
-        let y = f64::from_le_bytes(b[8..].try_into().unwrap_or_default());
-        cs.push(Coord::xy(x, y));
+    // Read through `take`, so that a corrupt length costs the bytes there are, not its size.
+    let len = u64::from(u32::from_le_bytes(b4));
+    let mut record = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut *r, len), &mut record)?;
+    if record.len() as u64 != len {
+        return Err(Error::InvalidData("OSM PBF: spilled area cut short".into()));
     }
-    let mut tags = Vec::new();
-    for _ in 0..u32_(r)? {
-        let mut pair = [String::new(), String::new()];
-        for s in &mut pair {
-            let mut b = vec![0u8; u32_(r)?];
-            r.read_exact(&mut b)?;
-            *s = String::from_utf8(b).map_err(|_| Error::InvalidData("OSM PBF: spilled tag".into()))?;
-        }
-        let [k, v] = pair;
-        tags.push((k, v));
-    }
-    Ok(Some((id, cs, tags)))
+    let id = record.first_chunk::<8>().map(|b| i64::from_le_bytes(*b));
+    let way = id.and_then(|_| decode_member(&record, 8));
+    let (Some(id), Some(way)) = (id, way) else { return Err(Error::InvalidData("OSM PBF: spilled area cut short".into())) };
+    let tags = way.tags.iter().map(|&(k, v)| (k.to_string(), v.to_string())).collect();
+    Ok(Some((id, way.coords, tags)))
 }
 
 /// The relations in chunks built at once: at most 8192 relations, whose member ways (of the
@@ -1415,6 +1392,24 @@ pub(crate) fn read_sorted_pbf(
     wanted: [bool; 5],
     emit: &mut dyn FnMut(usize, Vec<Feature>) -> Result<()>,
 ) -> Result<bool> {
+    read_sorted_pbf_until(input, wanted, &std::sync::atomic::AtomicBool::new(false), emit)
+}
+
+/// The message of the error [`read_sorted_pbf_until`] gives when it is cancelled.
+pub(crate) const CANCELLED: &str = "OSM PBF: the read was cancelled";
+
+/// [`read_sorted_pbf`], which stops with a [`CANCELLED`] error, at its next block, chunk of
+/// relations or chunk of areas, once `cancel` is set: the node store and the spill are freed then,
+/// not when the whole file has been read.
+pub(crate) fn read_sorted_pbf_until(
+    input: &mut dyn PbfInput,
+    wanted: [bool; 5],
+    cancel: &std::sync::atomic::AtomicBool,
+    emit: &mut dyn FnMut(usize, Vec<Feature>) -> Result<()>,
+) -> Result<bool> {
+    let cancelled = || {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { Err(Error::InvalidData(CANCELLED.into())) } else { Ok(()) }
+    };
     let (spans, sorted) = blob_spans(input)?;
     if !sorted {
         return Ok(false);
@@ -1473,6 +1468,7 @@ pub(crate) fn read_sorted_pbf(
     let end = if need_relations { last } else { spans.len() };
     let mut i = 0;
     while i < end {
+        cancelled()?;
         let n = batch.min(end - i);
         let bytes = read_spans(input, &spans[i..i + n])?;
         let base = spans[i].start;
@@ -1550,6 +1546,7 @@ pub(crate) fn read_sorted_pbf(
     let node = |id: i64| nodes.get(id);
     let mut used_as_outer = std::collections::HashSet::new();
     for rels in relation_chunks(&relations, &wanted, &member_ways) {
+        cancelled()?;
         let mut out: Vec<Vec<Feature>> = vec![Vec::new(); 5];
         used_as_outer.extend(relation_features(rels, &wanted, &member, &node, &schemas, &mut |l, f| out[l].push(f)));
         for (l, features) in out.into_iter().enumerate() {
@@ -1567,6 +1564,7 @@ pub(crate) fn read_sorted_pbf(
     spilled.seek(std::io::SeekFrom::Start(0))?;
     let mut r = std::io::BufReader::with_capacity(1 << 20, spilled);
     loop {
+        cancelled()?;
         let mut chunk = Vec::new();
         while chunk.len() < 16384
             && let Some(area) = read_area(&mut r)?
@@ -2270,6 +2268,43 @@ mod tests {
         }
     }
 
+    /// The layers built from relations are streamed as a thread reads the file: a stream gives the
+    /// features the whole read gives, in the same order, whether the file is sorted or only says it
+    /// is, and one dropped before its end does not stop the next.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn relation_layers_stream_like_the_whole_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let sorted = dir.path().join("sorted.osm.pbf");
+        let unsorted = dir.path().join("unsorted.osm.pbf");
+        let (n, w, r) = objects_of_every_layer();
+        std::fs::write(&sorted, pbf(&[vec![n], vec![w], vec![r]])).unwrap();
+        let (n, w, r) = objects_of_every_layer();
+        std::fs::write(&unsorted, pbf(&[vec![w], vec![n], vec![r]])).unwrap();
+        let content = |l: &Layer| l.features.iter().map(|f| (f.fid, f.attributes.clone(), f.geometry.clone())).collect::<Vec<_>>();
+        for path in [&sorted, &unsorted] {
+            let path = path.to_str().unwrap();
+            for name in ["multilinestrings", "multipolygons", "other_relations"] {
+                let options = crate::VectorOpenOptions { layers: vec![name.into()], ..Default::default() };
+                let whole = crate::open_vector(path, &options).unwrap().into_resolved_layers();
+                let mut streamed = crate::stream::open_layers(path, &options, 1).unwrap();
+                assert_eq!(streamed.len(), 1);
+                let first = streamed.pop().unwrap();
+                assert_eq!(first.layer().name, name);
+                let layer = first.read_all().unwrap();
+                assert_eq!(whole.len(), 1);
+                assert_eq!(content(&layer), content(&whole[0]), "{path} {name}");
+                assert_eq!(layer.len(), 1, "{path} {name}");
+                assert_eq!(layer.geom_type, whole[0].geom_type);
+                // Dropped unread, and after a first batch.
+                drop(crate::stream::open_layers(path, &options, 1).unwrap());
+                let mut dropped = crate::stream::open_layers(path, &options, 1).unwrap().pop().unwrap();
+                assert!(dropped.read_chunk(1).unwrap().is_some());
+                drop(dropped);
+            }
+        }
+    }
+
     /// A read of the `points` layer reads each byte of a file once, but for the headers of its
     /// data blobs (here 3 of at most 20 bytes), read once more where its blobs are listed.
     #[test]
@@ -2301,6 +2336,57 @@ mod tests {
         .unwrap();
         assert_eq!(points, 1);
         assert!(input.read <= bytes.len() + 3 * 20, "{} bytes read of {}", input.read, bytes.len());
+    }
+
+    /// A read cancelled stops at its next block: it reads a part of the file, then reports it.
+    #[test]
+    fn cancelled_reads_stop_at_the_next_block() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Cancelling<'a> {
+            inner: std::io::Cursor<&'a [u8]>,
+            cancel: &'a AtomicBool,
+            after: u64,
+            read: u64,
+        }
+        impl std::io::Read for Cancelling<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(out)?;
+                self.read += n as u64;
+                if self.read > self.after {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl std::io::Seek for Cancelling<'_> {
+            fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(position)
+            }
+        }
+        let (nodes, ways, relations) = objects_of_every_layer();
+        let mut blocks = vec![vec![nodes]];
+        for k in 0..200i64 {
+            let node = Msg::default().int(1, zz(100 + k)).int(8, zz(k)).int(9, zz(k)).0;
+            blocks.push(vec![Msg::default().bytes(1, &node)]);
+        }
+        blocks.push(vec![ways]);
+        blocks.push(vec![relations]);
+        let bytes = pbf(&blocks);
+        let wanted = [false, false, false, true, false];
+        let all = std::sync::atomic::AtomicBool::new(false);
+        let mut features = 0;
+        let mut whole = Cancelling { inner: std::io::Cursor::new(&bytes), cancel: &all, after: u64::MAX, read: 0 };
+        read_sorted_pbf_until(&mut whole, wanted, &all, &mut |_, f| {
+            features += f.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(features, 1);
+        let cancel = AtomicBool::new(false);
+        let mut input = Cancelling { inner: std::io::Cursor::new(&bytes), cancel: &cancel, after: bytes.len() as u64 / 20, read: 0 };
+        let e = read_sorted_pbf_until(&mut input, wanted, &cancel, &mut |_, _| panic!("nothing is emitted")).unwrap_err();
+        assert!(matches!(&e, Error::InvalidData(m) if m == CANCELLED), "{e}");
+        assert!(input.read < bytes.len() as u64 / 2, "{} bytes read of {}", input.read, bytes.len());
     }
 
     /// A read of the `points` layer does not decode ways (nor relations): a malformed way, which
@@ -2365,13 +2451,21 @@ mod tests {
     /// A spill read to its end gives `None`; one cut short in a record, an error.
     #[test]
     fn spilled_areas_cut_short_are_errors() {
-        let area = encode_area(7, &[Coord::xy(1.0, 2.0), Coord::xy(3.0, 4.0)], &[("building", "yes")]);
-        let mut whole = std::io::Cursor::new(area.clone());
-        assert_eq!(read_area(&mut whole).unwrap().map(|a| a.0), Some(7));
+        let raw = [[10, 20], [30, -40], [10, 20]];
+        let area = encode_area(7, &raw, &[("building", "yes")]);
+        let mut whole = std::io::Cursor::new([area.clone(), encode_area(8, &[], &[])].concat());
+        let (id, coords, tags) = read_area(&mut whole).unwrap().unwrap();
+        assert_eq!(id, 7);
+        assert_eq!(coords, raw.map(|[lon, lat]| node_coords(lon, lat).1));
+        assert_eq!(tags, [("building".to_string(), "yes".to_string())]);
+        assert_eq!(read_area(&mut whole).unwrap().map(|a| a.0), Some(8));
         assert!(read_area(&mut whole).unwrap().is_none());
-        for cut in [3, 12, area.len() - 1] {
+        for cut in [3, 6, 12, area.len() - 1] {
             assert!(read_area(&mut std::io::Cursor::new(&area[..cut])).is_err(), "cut at {cut}");
         }
+        // A corrupt length asks for no allocation of its size.
+        let huge = [u32::MAX.to_le_bytes().as_slice(), &7i64.to_le_bytes()].concat();
+        assert!(read_area(&mut std::io::Cursor::new(huge)).is_err());
     }
 
     #[test]

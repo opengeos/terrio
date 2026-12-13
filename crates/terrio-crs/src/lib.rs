@@ -127,6 +127,13 @@ pub fn prefetch() {
     epsg::prefetch();
 }
 
+/// Whether the EPSG table has been indexed whole: the lookup of a CRS by its code reads its lines
+/// only.
+#[doc(hidden)]
+pub fn table_loaded() -> bool {
+    epsg::table_loaded()
+}
+
 /// The EPSG geographic 2D CRS on an EPSG geodetic datum with an ellipsoid (PROJ parameters such
 /// as `+ellps=GRS80` or `+a=6378137 +rf=298.257222101`) and the Greenwich prime meridian, the
 /// lowest current code: the geographic CRS of GeoKeys that give the datum (NAD83(HARN), 6152)
