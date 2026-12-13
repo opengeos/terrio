@@ -683,13 +683,16 @@ so for a plain numeric variable in the standard layout (the last two dimensions 
 columns), except that a full-extent window requesting all bands in their natural order still takes
 the whole-dataset decoder and its whole-read memory check. Complex, pixel-interleaved, half-float
 and geolocated variables, HDF-EOS fields with their own dimension order, HDF5 datasets that are
-one-dimensional or have more than three dimensions, and netCDF variables of fewer than two
-dimensions are decoded whole, as `terrio::open_raster` decodes every variable. Explicitly named
-scalar (zero-dimensional) HDF5 datasets and character variables of netCDF-4 files are refused at
-open rather than decoded whole. Under an eager budget (VRT and STAC sources) all eligible variables
-are decoded whole. A variable whose first written chunk the reader cannot decode (a filter it lacks)
-is refused at open, as the whole read refuses it (not checked for datasets of more than 16,384
-chunks).
+one-dimensional or have more than three dimensions, and one-dimensional netCDF variables are
+decoded whole, as `terrio::open_raster` decodes every variable. Explicitly named scalar
+(zero-dimensional) HDF5 datasets, scalar (zero-dimensional) netCDF variables, and character
+variables of netCDF-4 files are refused natively at open rather than decoded whole (an eligible
+GDAL fallback is separate). Under an eager budget (VRT and STAC sources) all eligible variables
+are decoded whole. At open, the lazy reader probes the first raster pixel (and, for non-chunked
+datasets, the final stored sample so truncated contiguous spans fail at open); for a chunked
+dataset whose first-pixel probe did not touch a written chunk and whose chunk count is at most
+16,384, it also probes the first written chunk in chunk-index order so unsupported filters fail at
+open where whole-read fallbacks apply.
 
 `terrio::open_raster` decodes HDF5 raster datasets whole. Before decoding, the declared raw and expanded
 pixel buffers are each checked against the address space and the process's usable-memory

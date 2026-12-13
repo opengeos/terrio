@@ -2371,6 +2371,7 @@ impl LazyRaster {
         let value_size = self.data_type().size_bytes();
         let block = crate::ops::strips::bounded_alignment(width, bands, value_size, self.row_alignment());
         if let Inner::Source(ds, s) = &self.inner
+            && !s.keeps_whole_write()
             && let Some(s) = s.streamed()
             && !source_mask
             && !crate::ops::strips::overwrites(path, &s.checked_inputs()?)
@@ -2393,8 +2394,8 @@ impl LazyRaster {
             return out.finish();
         }
         // An output that replaces the input is written from the input read whole.
-        let requires_inventory =
-            matches!(&self.inner, Inner::Tiff(_)) || matches!(&self.inner, Inner::Source(_, source) if source.streamed().is_some());
+        let requires_inventory = matches!(&self.inner, Inner::Tiff(_))
+            || matches!(&self.inner, Inner::Source(_, source) if !source.keeps_whole_write() && source.streamed().is_some());
         let can_stream = if requires_inventory {
             !crate::ops::strips::overwrites(path, &self.input_paths()?)
         } else {

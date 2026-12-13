@@ -415,15 +415,19 @@ fn south_up_rows_and_leading_dimensions_are_read_in_order() {
 fn a_file_the_window_reader_refuses_is_left_to_the_whole_read() {
     let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    for name in ["not.nc", "not.h5", "NETCDF:\"missing.nc\":b"] {
-        let path = if name.contains(':') { name.to_string() } else { dir.path().join(name).to_str().unwrap().to_string() };
-        if !name.contains(':') {
+    let missing_subdataset = format!("NETCDF:\"{}\":b", dir.path().join("missing.nc").display());
+    for (label, path, create) in [
+        ("not.nc", dir.path().join("not.nc").to_str().unwrap().to_string(), true),
+        ("not.h5", dir.path().join("not.h5").to_str().unwrap().to_string(), true),
+        ("NETCDF missing", missing_subdataset, false),
+    ] {
+        if create {
             std::fs::write(&path, b"this is not a scientific data file").unwrap();
         }
         let whole = terrio::open_raster(&path).err().map(|e| e.to_string());
         let lazy = LazyRaster::open(&path).err().map(|e| e.to_string());
-        assert!(whole.is_some(), "{name}");
-        assert_eq!(lazy, whole, "{name}");
+        assert!(whole.is_some(), "{label}");
+        assert_eq!(lazy, whole, "{label}");
     }
 }
 
@@ -754,4 +758,84 @@ fn a_classic_record_variable_cut_inside_its_last_record_is_refused_at_open() {
         assert!(refused.as_ref().is_some_and(|e| e.contains("declares 10 records")), "{refused:?}");
     }
     assert_eq!(LazyRaster::open(&cut).err().map(|e| e.to_string()), refused);
+}
+
+/// Repeated bands in a netCDF-4 or HDF5 window preserve requested order and duplicates while
+/// decoding each distinct band once.
+#[test]
+fn repeated_bands_in_netcdf_and_hdf5_windows_match_whole_read() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dataset(DataType::F32, BANDS);
+    let nc = write(dir.path(), "cube.nc", &ds, &[("FORMAT", "NC4C")], Some("DEFLATE"));
+    let h5 = dir.path().join("cube.h5");
+    std::fs::copy(&nc, &h5).unwrap();
+    let w = Window { x: 2, y: 1, width: 4, height: 3 };
+    let req = vec![3, 1, 2, 3, 1, 1];
+    for p in [nc.as_str(), h5.to_str().unwrap()] {
+        let eager = terrio::open_raster(p).unwrap();
+        let mut lazy = LazyRaster::open(p).unwrap();
+        assert!(lazy.is_lazy(), "{p}");
+        let got = lazy.read_window(w, &WindowOptions { bands: req.clone(), overview: None }).unwrap();
+        assert!(same(&got.raster.data.to_f64_vec(), &cut(&eager, w, &req)), "{p}");
+    }
+}
+
+/// A truncated contiguous south-up netCDF-4 file that retains the first sample in its last file
+/// row but loses the final sample is refused at open, matching `open_raster`.
+#[test]
+fn truncated_south_up_contiguous_netcdf4_is_refused_at_open() {
+    use terrio::multidim::{Array, ArrayInfo, Buffer, Dataset, Dimension, Group, NetcdfOptions, NetcdfWriter};
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let full = dir.path().join("full.nc");
+    let dims = vec![
+        Dimension { name: "y".into(), path: "/y".into(), size: 2, unlimited: false, indexing_variable: None },
+        Dimension { name: "x".into(), path: "/x".into(), size: 2, unlimited: false, indexing_variable: None },
+    ];
+    let mut root = Group::new("/");
+    root.dimensions = dims.clone();
+    root.arrays.push(
+        Array::declare(ArrayInfo {
+            name: "b".into(),
+            path: "/b".into(),
+            data_type: DataType::U16,
+            dimensions: dims,
+            chunks: None,
+            attributes: serde_json::json!({}),
+            coordinates: vec![],
+        })
+        .unwrap(),
+    );
+    let mut writer =
+        NetcdfWriter::create_with_options(&full, &Dataset { driver: "Memory".into(), root }, NetcdfOptions { deflate: None }).unwrap();
+    let buf =
+        Buffer { data_type: DataType::U16, shape: vec![2, 2], bytes: [10u16, 20, 30, 40].into_iter().flat_map(u16::to_le_bytes).collect() };
+    writer.write_window("b", &[0, 0], &buf).unwrap();
+    writer.close().unwrap();
+    let bytes = std::fs::read(&full).unwrap();
+    let trunc = dir.path().join("trunc.nc");
+    // Drop the final 2 bytes so the first sample of the last row remains readable while the final
+    // sample is truncated away.
+    std::fs::write(&trunc, &bytes[..bytes.len() - 2]).unwrap();
+    let p = trunc.to_str().unwrap();
+    assert!(terrio::open_raster(p).is_err());
+    assert!(LazyRaster::open(p).is_err());
+}
+
+/// Calling `shared()` on an unmasked netCDF or HDF5 window source keeps the whole-read GeoTIFF
+/// write route (honoring `keeps_whole_write`) and writes identical pixels.
+#[test]
+fn shared_netcdf_or_hdf5_writes_geotiff_identically() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dataset(DataType::F32, 1);
+    let src = write(dir.path(), "src.nc", &ds, &[("FORMAT", "NC4")], None);
+    let mut lazy = LazyRaster::open(&src).unwrap();
+    let mut alias = lazy.shared();
+    let out_tif = dir.path().join("out.tif");
+    alias.write(out_tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let written = terrio::open_raster(out_tif.to_str().unwrap()).unwrap();
+    let orig = terrio::open_raster(&src).unwrap();
+    assert!(same(&written.raster.data.to_f64_vec(), &orig.raster.data.to_f64_vec()));
 }

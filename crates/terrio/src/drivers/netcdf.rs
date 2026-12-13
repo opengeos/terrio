@@ -547,12 +547,31 @@ pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: B
         plan.read(&f, path, selection, None)?;
         let after = f.chunk_cache_stats();
         let decoded_written_chunk = before.zip(after).is_some_and(|(b, a)| a.misses > b.misses || a.hits > b.hits);
-        if !decoded_written_chunk
-            && !matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5)
-            && super::hdf5::should_probe_first_chunk_at(path, &plan.name)?
-            && let Some(first) = f.iter_variable_chunks(&plan.name).map_err(|e| err(path, e))?.next()
-        {
-            first.map_err(|e| err(path, e))?;
+        let probe_last_contiguous = |plan: &Plan| -> Result<()> {
+            // In C-order `[leading..., rows, cols]`, the final stored sample sits at the last
+            // leading index, last file row (raster row 0 when south-up, `rows - 1` otherwise) and
+            // last column. Probing that sample refuses truncated contiguous spans at open without
+            // reading the whole variable or refusing an unallocated fill-only one.
+            let last_x = plan.cols - 1;
+            let last_y = if plan.south_up { 0 } else { plan.rows - 1 };
+            let last_band = plan.bands;
+            if (last_x, last_y, last_band) != (0, 0, 1) {
+                plan.read(&f, path, Some((crate::Window { x: last_x, y: last_y, width: 1, height: 1 }, &[last_band][..])), None)?;
+            }
+            Ok(())
+        };
+        if matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5) {
+            probe_last_contiguous(&plan)?;
+        } else if !decoded_written_chunk {
+            match super::hdf5::chunk_probe_at(path, &plan.name)? {
+                super::hdf5::ChunkProbe::NotChunked => probe_last_contiguous(&plan)?,
+                super::hdf5::ChunkProbe::FirstChunk => {
+                    if let Some(first) = f.iter_variable_chunks(&plan.name).map_err(|e| err(path, e))?.next() {
+                        first.map_err(|e| err(path, e))?;
+                    }
+                }
+                super::hdf5::ChunkProbe::Skip => {}
+            }
         }
         add_metadata(&mut ds.raster.metadata);
         Ok(Pending::Window(Box::new(ds), plan))
@@ -1052,7 +1071,7 @@ impl Plan {
         })
     }
 
-    fn slices<T: netcdf_reader::NcReadable + Copy>(
+    fn slices<T: netcdf_reader::NcReadable + Copy + Default>(
         &self,
         f: &NcFile,
         path: &Path,
@@ -1065,6 +1084,59 @@ impl Plan {
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
         let mut out = Vec::new();
         let n = crate::dataset::fallible::len(&[w.width, w.height, bands.len()], "a netCDF window")?;
+        let mut positions: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+        for (pos, &b) in bands.iter().enumerate() {
+            positions.entry(b).or_default().push(pos);
+        }
+        if positions.len() < bands.len() {
+            // Decode each distinct band once (still coalescing consecutive bands into one slice)
+            // and copy its decoded plane into every requested position.
+            let unique: Vec<usize> = positions.keys().copied().collect();
+            let plane_len = w.width * w.height;
+            crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;
+            out.resize(n, T::default());
+            let mut i = 0;
+            while i < unique.len() {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let mut j = i + 1;
+                if self.leading.len() == 1 {
+                    while j < unique.len() && unique[j] == unique[j - 1] + 1 {
+                        j += 1;
+                    }
+                }
+                let mut rest = unique[i] - 1;
+                let mut at = vec![0; self.leading.len()];
+                for (k, size) in self.leading.iter().enumerate().rev() {
+                    at[k] = rest % size;
+                    rest /= size;
+                }
+                let mut selections: Vec<_> = at.iter().enumerate().map(|(k, &a)| range(a, if k == 0 { j - i } else { 1 })).collect();
+                selections.push(range(first_row, w.height));
+                selections.push(range(w.x, w.width));
+                let a = f.read_variable_slice::<T>(&self.name, &NcSliceInfo { selections }).map_err(|e| err(path, e))?;
+                let (first, len) = (a.as_ptr(), a.len());
+                let vals: Vec<T> = if a.is_standard_layout() {
+                    let (values, _) = a.into_raw_vec_and_offset();
+                    let at = (first as usize - values.as_ptr() as usize) / size_of::<T>();
+                    if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() }
+                } else {
+                    a.iter().copied().collect()
+                };
+                for (k, &band) in unique[i..j].iter().enumerate() {
+                    let src = &vals[k * plane_len..(k + 1) * plane_len];
+                    for &pos in &positions[&band] {
+                        out[pos * plane_len..(pos + 1) * plane_len].copy_from_slice(src);
+                    }
+                }
+                i = j;
+            }
+            if let Some(c) = cancel {
+                c.check()?;
+            }
+            return Ok(out);
+        }
         let mut i = 0;
         while i < bands.len() {
             if let Some(c) = cancel {
@@ -1502,11 +1574,10 @@ mod tests {
         assert!(source.read_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
         assert!(source.read_for_resampling_with_cancel(0, window, &[1], Some(&cancelled)).is_err());
         assert!(source.read_for_resampling_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
-        // A read of the whole variable that was cancelled while it ran returns no pixels: a token
-        // that expires at once is seen after the read as well as before it.
+        // An already-cancelled token stops a whole-variable read at entry with `Error::Cancelled`.
         let whole = crate::Window::full(cols, rows);
-        let expired = crate::cancel::Cancellation::cancelled();
-        assert!(source.read_with_cancel(0, whole, &[1, 2, 3], Some(&expired)).is_err());
+        let cancelled_whole = crate::cancel::Cancellation::cancelled();
+        assert!(matches!(source.read_with_cancel(0, whole, &[1, 2, 3], Some(&cancelled_whole)), Err(Error::Cancelled)));
         let ceiling = 24 * 1024 * 1024;
         let repeats = ceiling / (cols * rows * 4) + 2;
         let many = vec![1; repeats];

@@ -588,8 +588,27 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
             crate::cog::WindowSource::read(&mut window, 0, crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1])?;
             let after = window.dataset.chunk_cache_stats();
             let decoded_written_chunk = after.misses > before.misses || after.hits > before.hits;
-            if !decoded_written_chunk {
-                probe_first_chunk(&window.dataset, path)?;
+            match classify_chunk_probe(&window.dataset) {
+                ChunkProbe::NotChunked => {
+                    // Probe the final stored sample of a non-chunked (contiguous) dataset so a
+                    // truncated contiguous span fails at open, as the whole read fails, without
+                    // reading the whole dataset or refusing an unallocated fill-only one.
+                    let last_x = window.plan.cols - 1;
+                    let last_y = window.plan.rows - 1;
+                    let last_band = window.plan.bands;
+                    if (last_x, last_y, last_band) != (0, 0, 1) {
+                        crate::cog::WindowSource::read(
+                            &mut window,
+                            0,
+                            crate::Window { x: last_x, y: last_y, width: 1, height: 1 },
+                            &[last_band],
+                        )?;
+                    }
+                }
+                ChunkProbe::FirstChunk if !decoded_written_chunk => {
+                    probe_first_chunk(&window.dataset, path)?;
+                }
+                ChunkProbe::FirstChunk | ChunkProbe::Skip => {}
             }
             Ok(Opened::Window(Box::new(ds), Box::new(window)))
         }
@@ -604,17 +623,29 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
 /// first pixel alone.
 const MAX_PROBED_CHUNKS: u64 = 16_384;
 
-/// Whether `dataset` is chunked and within [`MAX_PROBED_CHUNKS`] chunks so its first written chunk
-/// should be decoded at open.
-fn should_probe_chunks(dataset: &hdf5_reader::dataset::Dataset) -> bool {
-    let Some(chunk) = dataset.chunks() else { return false };
+/// How an HDF5 or netCDF-4 dataset should be probed at open after the first-pixel read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkProbe {
+    /// Non-chunked (contiguous or compact) layout: check the final stored sample instead of chunks.
+    NotChunked,
+    /// Chunked dataset within [`MAX_PROBED_CHUNKS`]: probe the first written chunk if needed.
+    FirstChunk,
+    /// Chunked dataset above [`MAX_PROBED_CHUNKS`]: skip walking the chunk index at open.
+    Skip,
+}
+
+/// Classifies `dataset` for open-time probing without decoding any chunk bytes.
+fn classify_chunk_probe(dataset: &hdf5_reader::dataset::Dataset) -> ChunkProbe {
+    let Some(chunk) = dataset.chunks() else {
+        return ChunkProbe::NotChunked;
+    };
     let count = dataset
         .shape()
         .iter()
         .zip(&chunk)
         .try_fold(1u64, |n, (&size, &chunk)| n.checked_mul(size.div_ceil(u64::from(chunk).max(1))))
         .unwrap_or(u64::MAX);
-    count <= MAX_PROBED_CHUNKS
+    if count <= MAX_PROBED_CHUNKS { ChunkProbe::FirstChunk } else { ChunkProbe::Skip }
 }
 
 /// Decodes the first written chunk in chunk-index order of a chunked dataset, so that a filter the
@@ -622,7 +653,7 @@ fn should_probe_chunks(dataset: &hdf5_reader::dataset::Dataset) -> bool {
 /// first-pixel read). Contiguous datasets, and datasets of more than [`MAX_PROBED_CHUNKS`] chunks,
 /// are not probed; any other failure, an unreadable chunk index included, is the open's.
 fn probe_first_chunk(dataset: &hdf5_reader::dataset::Dataset, path: &Path) -> Result<()> {
-    if !should_probe_chunks(dataset) {
+    if classify_chunk_probe(dataset) != ChunkProbe::FirstChunk {
         return Ok(());
     }
     if let Some(first) = dataset.iter_chunks().map_err(|e| err(path, e))?.next() {
@@ -631,11 +662,11 @@ fn probe_first_chunk(dataset: &hdf5_reader::dataset::Dataset, path: &Path) -> Re
     Ok(())
 }
 
-/// Whether dataset `/name` of the file at `path` (a netCDF-4 variable) is chunked and within
-/// [`MAX_PROBED_CHUNKS`], without decoding any chunk bytes.
-pub(crate) fn should_probe_first_chunk_at(path: &Path, name: &str) -> Result<bool> {
+/// Classifies dataset `/name` of the file at `path` (a netCDF-4 variable) for open-time probing
+/// without decoding any chunk bytes.
+pub(crate) fn chunk_probe_at(path: &Path, name: &str) -> Result<ChunkProbe> {
     let file = open_file(path)?;
-    Ok(should_probe_chunks(&file.dataset(&format!("/{name}")).map_err(|e| err(path, e))?))
+    Ok(classify_chunk_probe(&file.dataset(&format!("/{name}")).map_err(|e| err(path, e))?))
 }
 
 fn read_selected(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>, by_window: bool) -> Result<Read> {
@@ -950,46 +981,92 @@ impl Hdf5Window {
         use hdf5_reader::dataset::{SliceInfo, SliceInfoElem::Slice};
         let p = &self.plan;
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
+        let mut positions: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+        for (pos, &b) in bands.iter().enumerate() {
+            positions.entry(b).or_default().push(pos);
+        }
+        let has_duplicates = positions.len() < bands.len();
+        let unique: Vec<usize> = if has_duplicates { positions.keys().copied().collect() } else { Vec::new() };
+        let plane_len = w.width * w.height;
         macro_rules! slices {
             ($t:ty) => {{
                 let mut out: Vec<$t> = Vec::new();
                 let n = fallible::len(&[w.width, w.height, bands.len()], "an HDF5 window")?;
-                let mut i = 0;
-                while i < bands.len() {
-                    if let Some(c) = cancel {
-                        c.check()?;
-                    }
-                    // Bands that follow one another are one slice, so that a chunk holding several
-                    // of them is decoded once.
-                    let mut j = i + 1;
-                    while p.has_band_dimension() && j < bands.len() && bands[j] == bands[j - 1] + 1 {
-                        j += 1;
-                    }
-                    let mut selections = Vec::with_capacity(3);
-                    if p.has_band_dimension() {
-                        selections.push(range(bands[i] - 1, j - i));
-                    }
-                    selections.push(range(w.y, w.height));
-                    selections.push(range(w.x, w.width));
-                    let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
-                    // The first slice's values are taken as they are, not copied, when they are all of the
-                    // array's buffer (as `ndarray_ext`'s `into_buffer` checks, which needs the `ndarray` feature).
-                    let (first, len) = (a.as_ptr(), a.len());
-                    if out.is_empty() && a.is_standard_layout() {
-                        let (values, _) = a.into_raw_vec_and_offset();
-                        let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
-                        out = if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() };
-                    } else {
-                        // Room for the other slices, reserved once the first slice's buffer is
-                        // held (or here, for a first slice that is copied): a window of one slice
-                        // holds its values once besides what the reader decodes them from.
-                        if out.capacity() < n {
-                            let extra = n - out.len();
-                            fallible::reserve(&mut out, extra, "an HDF5 window")?;
+                if has_duplicates {
+                    // Decode each distinct band once (still coalescing consecutive bands into one
+                    // slice) and copy its decoded plane into every requested position.
+                    fallible::reserve(&mut out, n, "an HDF5 window")?;
+                    out.resize(n, 0 as $t);
+                    let mut i = 0;
+                    while i < unique.len() {
+                        if let Some(c) = cancel {
+                            c.check()?;
                         }
-                        out.extend(a.iter().copied());
+                        let mut j = i + 1;
+                        while p.has_band_dimension() && j < unique.len() && unique[j] == unique[j - 1] + 1 {
+                            j += 1;
+                        }
+                        let mut selections = Vec::with_capacity(3);
+                        if p.has_band_dimension() {
+                            selections.push(range(unique[i] - 1, j - i));
+                        }
+                        selections.push(range(w.y, w.height));
+                        selections.push(range(w.x, w.width));
+                        let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
+                        let (first, len) = (a.as_ptr(), a.len());
+                        let vals: Vec<$t> = if a.is_standard_layout() {
+                            let (values, _) = a.into_raw_vec_and_offset();
+                            let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
+                            if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() }
+                        } else {
+                            a.iter().copied().collect()
+                        };
+                        for (k, &band) in unique[i..j].iter().enumerate() {
+                            let src = &vals[k * plane_len..(k + 1) * plane_len];
+                            for &pos in &positions[&band] {
+                                out[pos * plane_len..(pos + 1) * plane_len].copy_from_slice(src);
+                            }
+                        }
+                        i = j;
                     }
-                    i = j;
+                } else {
+                    let mut i = 0;
+                    while i < bands.len() {
+                        if let Some(c) = cancel {
+                            c.check()?;
+                        }
+                        // Bands that follow one another are one slice, so that a chunk holding several
+                        // of them is decoded once.
+                        let mut j = i + 1;
+                        while p.has_band_dimension() && j < bands.len() && bands[j] == bands[j - 1] + 1 {
+                            j += 1;
+                        }
+                        let mut selections = Vec::with_capacity(3);
+                        if p.has_band_dimension() {
+                            selections.push(range(bands[i] - 1, j - i));
+                        }
+                        selections.push(range(w.y, w.height));
+                        selections.push(range(w.x, w.width));
+                        let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
+                        // The first slice's values are taken as they are, not copied, when they are all of the
+                        // array's buffer (as `ndarray_ext`'s `into_buffer` checks, which needs the `ndarray` feature).
+                        let (first, len) = (a.as_ptr(), a.len());
+                        if out.is_empty() && a.is_standard_layout() {
+                            let (values, _) = a.into_raw_vec_and_offset();
+                            let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
+                            out = if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() };
+                        } else {
+                            // Room for the other slices, reserved once the first slice's buffer is
+                            // held (or here, for a first slice that is copied): a window of one slice
+                            // holds its values once besides what the reader decodes them from.
+                            if out.capacity() < n {
+                                let extra = n - out.len();
+                                fallible::reserve(&mut out, extra, "an HDF5 window")?;
+                            }
+                            out.extend(a.iter().copied());
+                        }
+                        i = j;
+                    }
                 }
                 if let Some(c) = cancel {
                     c.check()?;
@@ -1306,11 +1383,10 @@ mod tests {
         assert!(source.read_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
         assert!(source.read_for_resampling_with_cancel(0, window, &[1], Some(&cancelled)).is_err());
         assert!(source.read_for_resampling_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
-        // A read of the whole variable that was cancelled while it ran returns no pixels: a token
-        // that expires at once is seen after the read as well as before it.
+        // An already-cancelled token stops a whole-dataset read at entry with `Error::Cancelled`.
         let whole = crate::Window::full(cols, rows);
-        let expired = crate::cancel::Cancellation::cancelled();
-        assert!(source.read_with_cancel(0, whole, &[1, 2, 3], Some(&expired)).is_err());
+        let cancelled_whole = crate::cancel::Cancellation::cancelled();
+        assert!(matches!(source.read_with_cancel(0, whole, &[1, 2, 3], Some(&cancelled_whole)), Err(Error::Cancelled)));
         let ceiling = 24 * 1024 * 1024;
         let repeats = ceiling / (cols * rows * 4) + 2;
         let many = vec![1; repeats];
@@ -1623,6 +1699,65 @@ mod tests {
         };
         let data = crate::cog::WindowSource::read(&mut *source, 0, crate::Window { x: 1, y: 2, width: 2, height: 1 }, &[1]).unwrap();
         assert_eq!(data.to_f64_vec(), vec![9.0, 10.0]);
-        assert!(!should_probe_first_chunk_at(&path, "grid").unwrap());
+        assert_eq!(chunk_probe_at(&path, "grid").unwrap(), ChunkProbe::NotChunked);
+    }
+
+    #[test]
+    fn truncated_contiguous_hdf5_is_refused_at_open() {
+        use super::super::hdf5_write::{Dataset, File, H5Type, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trunc.h5");
+        let f = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "grid".into(),
+                fill: vec![0; 2],
+                dtype: H5Type::Int { size: 2, signed: false },
+                shape: Some(vec![2, 2]),
+                max_shape: None,
+                data: [10u16, 20, 30, 40].into_iter().flat_map(u16::to_le_bytes).collect(),
+                storage: Storage::default(),
+                attrs: Vec::new(),
+            }],
+        };
+        let full = super::super::hdf5_write::encode(&f);
+        // Drop the last row (4 bytes) so headers and the first row remain intact.
+        std::fs::write(&path, &full[..full.len() - 4]).unwrap();
+        assert!(open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).is_err());
+    }
+
+    #[test]
+    fn repeated_bands_preserve_order_and_reuse_decoded_samples() {
+        use super::super::hdf5_write::{Dataset, File, H5Type, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bands.h5");
+        let values: Vec<f32> = (0..3 * 4 * 4).map(|v| v as f32).collect();
+        let f = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "cube".into(),
+                fill: vec![0; 4],
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![3, 4, 4]),
+                max_shape: None,
+                data: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                storage: Storage { chunks: Some(vec![1, 4, 4]), deflate: Some(1) },
+                attrs: Vec::new(),
+            }],
+        };
+        std::fs::write(&path, super::super::hdf5_write::encode(&f)).unwrap();
+        let Opened::Window(_, mut source) = open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).unwrap() else {
+            panic!("expected chunked HDF5 file to open by window");
+        };
+        let w = crate::Window { x: 1, y: 1, width: 2, height: 2 };
+        let req = [3, 1, 2, 3, 1, 1];
+        let got = crate::cog::WindowSource::read(&mut *source, 0, w, &req).unwrap().to_f64_vec();
+        let expected: Vec<f64> =
+            req.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
+        assert_eq!(got, expected);
     }
 }
