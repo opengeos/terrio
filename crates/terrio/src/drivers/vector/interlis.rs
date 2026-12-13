@@ -311,6 +311,14 @@ pub(crate) struct ClassName {
 }
 
 #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+impl ClassName {
+    /// The model of the class, the first part of its name.
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.qualified.as_deref()?.split('.').next()
+    }
+}
+
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 impl Index {
     fn basket_id(&mut self, bid: &str) -> u32 {
         let next = self.baskets.len() as u32;

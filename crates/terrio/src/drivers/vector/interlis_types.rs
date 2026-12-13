@@ -12,7 +12,7 @@
 //! counted, not enforced: a value that is missing is not an error, as the file is written as it is
 //! read.
 
-use super::ili::{Attribute, Catalog, ClassRef, Kind, Scope, Unresolved};
+use super::ili::{Attribute, Catalog, ClassRef, Kind, Scope, Why};
 use super::interlis::ClassName;
 use super::interlis_gpkg::{ColumnType, InterlisImport, TextColumn, UnknownField};
 use crate::{Error, Result};
@@ -144,7 +144,7 @@ impl Typing {
             report.unknown_classes.push(table.to_string());
             return Ok(None);
         };
-        let model = qualified.split('.').next().unwrap_or_default();
+        let model = class.model().unwrap_or_default();
         if catalog.model(model).is_none() {
             add_missing(report, vec![model.to_string()]);
             return Ok(None);
@@ -300,13 +300,17 @@ fn resolve(catalog: &Catalog, scope: Scope<'_>, attribute: &Attribute, owner: &s
     match catalog.kind(scope, &attribute.ty) {
         Ok(kind) => Ok(kind),
         // A structure of the type that is not valid: its own error.
-        Err(Unresolved { error: Some(message), .. }) => Err(Error::InvalidData(message)),
-        Err(e) if !e.missing.is_empty() => {
-            add_missing(report, e.missing);
-            Ok(Kind::Text)
-        }
-        Err(e) if e.limit => Err(invalid(format!("the type of {owner}.{} is {}", attribute.name, e.name))),
-        Err(e) => Err(invalid(format!("the type {} of {owner}.{} is not defined by the models given", e.name, attribute.name))),
+        Err(e) => match e.why {
+            Why::Invalid(error) => Err(error),
+            Why::Undefined { missing } if !missing.is_empty() => {
+                add_missing(report, missing);
+                Ok(Kind::Text)
+            }
+            Why::Limit => Err(invalid(format!("the type of {owner}.{} is {}", attribute.name, e.name))),
+            Why::Undefined { .. } => {
+                Err(invalid(format!("the type {} of {owner}.{} is not defined by the models given", e.name, attribute.name)))
+            }
+        },
     }
 }
 

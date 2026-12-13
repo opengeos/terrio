@@ -254,13 +254,19 @@ fn check_epsg(epsg: Option<u32>) -> Result<()> {
     }
 }
 
+/// What the imports need once the file is read.
+struct Begun {
+    /// The models the header names.
+    header: Vec<String>,
+    /// The class of the objects of each table.
+    classes: Vec<interlis::ClassName>,
+    report: InterlisImport,
+    mappings: Vec<Mapping>,
+}
+
 /// What both imports do once the file is read: refuse a file with nothing to import, take the
 /// header and the classes of the objects out of the index, check the names, and plan the relations.
-fn begin(
-    mut index: Index,
-    schemas: &[Layer],
-    models: bool,
-) -> Result<(Vec<String>, Vec<interlis::ClassName>, InterlisImport, Vec<Mapping>)> {
+fn begin(mut index: Index, schemas: &[Layer], models: bool) -> Result<Begun> {
     if schemas.is_empty() && !models {
         return Err(Error::InvalidData("INTERLIS: no objects found".into()));
     }
@@ -268,7 +274,7 @@ fn begin(
     check_names(schemas)?;
     let mut report = InterlisImport { tables: schemas.len(), nested: index.nested, ..Default::default() };
     let mappings = plan(schemas, &index, &mut report);
-    Ok((header, classes, report, mappings))
+    Ok(Begun { header, classes, report, mappings })
 }
 
 /// The table as it is declared to the writer: a table with a geometry has a geometry type, which
@@ -298,7 +304,7 @@ fn empty_tables(
     let mut classes_of_models: BTreeMap<String, String> = BTreeMap::new();
     let mut out = Vec::new();
     // The models of the header, and those the objects name (a header may be left out).
-    let used = classes.iter().filter_map(|c| c.qualified.as_deref()?.split('.').next());
+    let used = classes.iter().filter_map(interlis::ClassName::model);
     for name in header.iter().map(String::as_str).chain(used).collect::<BTreeSet<_>>() {
         let Some(model) = catalog.model(name) else { continue };
         for topic in model.topics.iter().filter(|t| !t.is_abstract) {
@@ -361,7 +367,7 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
         schemas.push(layer);
         features.push(stream.features);
     }
-    let (header, classes, mut report, mappings) = begin(index, &schemas, catalog.is_some())?;
+    let Begun { header, classes, mut report, mappings } = begin(index, &schemas, catalog.is_some())?;
 
     // What the models say: a first pass over the values of every typed table, which the temporary
     // files of the reader allow without reading the XML again.
@@ -490,7 +496,7 @@ pub fn import_interlis_gpkg_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(St
     let catalog = if models.is_empty() { None } else { Some(Catalog::from_files(models)?) };
     let (mut layers, index) = interlis::read_indexed(bytes)?;
     let spatial: Vec<bool> = layers.iter().map(|l| l.features.iter().any(|f| f.geometry.is_some())).collect();
-    let (header, classes, mut report, mappings) = begin(index, &layers, catalog.is_some())?;
+    let Begun { header, classes, mut report, mappings } = begin(index, &layers, catalog.is_some())?;
     let shapes = layers.iter().map(|l| {
         let mut shape = Layer::new(&l.name);
         shape.schema = l.schema.clone();

@@ -1323,16 +1323,47 @@ pub(crate) struct Scope<'a> {
     pub topic: Option<&'a Topic>,
 }
 
-/// A name that no model given defines. `missing` lists the models it may come from that were not
-/// given: the type then cannot be read, and the column is text.
-#[derive(Debug, PartialEq)]
+/// A name that cannot be resolved to a type, and why.
+#[derive(Debug)]
 pub(crate) struct Unresolved {
     pub name: String,
-    pub missing: Vec<String>,
-    /// The name cannot be resolved because of a limit or a cycle, not because nothing defines it.
-    pub limit: bool,
-    /// A structure the name leads to is not valid (an attribute twice, a base class no model defines): the error.
-    pub error: Option<String>,
+    pub why: Why,
+}
+
+/// Why a name cannot be resolved.
+#[derive(Debug)]
+pub(crate) enum Why {
+    /// No model given defines it. `missing` lists the models it may come from that were not given:
+    /// the type then cannot be read, and the column is text.
+    Undefined { missing: Vec<String> },
+    /// A limit or a cycle, not that nothing defines it.
+    Limit,
+    /// A structure the name leads to is not valid (an attribute twice, a base class no model defines):
+    /// the error itself.
+    Invalid(Error),
+}
+
+impl Unresolved {
+    fn limit(name: String) -> Self {
+        Self { name, why: Why::Limit }
+    }
+
+    /// The error of a structure that is not valid.
+    #[cfg(test)]
+    fn message(&self) -> String {
+        match &self.why {
+            Why::Invalid(e) => e.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// The models that the name may come from and that were not given.
+    pub(crate) fn missing(&self) -> &[String] {
+        match &self.why {
+            Why::Undefined { missing } => missing,
+            _ => &[],
+        }
+    }
 }
 
 enum Defined<'a> {
@@ -1547,7 +1578,7 @@ impl Catalog {
                 _ => Vec::new(),
             };
             missing.sort();
-            Unresolved { name: name.to_string(), missing, limit: false, error: None }
+            Unresolved { name: name.to_string(), why: Why::Undefined { missing } }
         })
     }
 
@@ -1563,7 +1594,7 @@ impl Catalog {
                     Ok(Defined::Structure(c)) => Some(c),
                     Ok(Defined::Domain(..)) => None,
                     // A base class in a model that was not given: its attributes are not known.
-                    Err(e) if !e.missing.is_empty() || predefined(base, scope.model) => None,
+                    Err(e) if !e.missing().is_empty() || predefined(base, scope.model) => None,
                     Err(_) => {
                         return Err(Error::InvalidData(format!(
                             "INTERLIS model: the base {base} of the class {} is not defined by the models given",
@@ -1619,7 +1650,7 @@ impl Catalog {
             match last.class.extends.as_deref().map(|b| self.lookup(scope, b)) {
                 Some(Ok(Defined::Structure(c))) => last = c,
                 Some(Err(e)) => {
-                    out.extend(e.missing);
+                    out.extend(e.missing().iter().cloned());
                     break;
                 }
                 _ => break,
@@ -1818,12 +1849,7 @@ impl Catalog {
 
     fn kind_at(&self, scope: Scope<'_>, ty: &Type, depth: usize) -> std::result::Result<Kind, Unresolved> {
         if depth > MAX_NESTING {
-            return Err(Unresolved {
-                name: format!("a domain (nested deeper than {MAX_NESTING})"),
-                missing: Vec::new(),
-                limit: true,
-                error: None,
-            });
+            return Err(Unresolved::limit(format!("a domain (nested deeper than {MAX_NESTING})")));
         }
         Ok(match ty {
             Type::Boolean => Kind::Boolean,
@@ -1875,7 +1901,7 @@ impl Catalog {
                         Defined::Structure(_) => return Ok(Named::Structure),
                     }
                 }
-                Err(Unresolved { name: format!("{name} (it extends itself)"), missing: Vec::new(), limit: true, error: None })
+                Err(Unresolved::limit(format!("{name} (it extends itself)")))
             }
         }
     }
@@ -1890,12 +1916,7 @@ impl Catalog {
         memo: &mut HashMap<*const Class, bool>,
     ) -> std::result::Result<bool, Unresolved> {
         if depth > MAX_NESTING {
-            return Err(Unresolved {
-                name: format!("a structure (nested deeper than {MAX_NESTING})"),
-                missing: Vec::new(),
-                limit: true,
-                error: None,
-            });
+            return Err(Unresolved::limit(format!("a structure (nested deeper than {MAX_NESTING})")));
         }
         match ty {
             Type::Geometry => Ok(true),
@@ -1921,25 +1942,8 @@ impl Catalog {
                             return Ok(known);
                         }
                         // A structure that is not valid is an error, not a type that is not geometry.
-                        let attributes = match self.attributes(class) {
-                            Ok(a) => a,
-                            Err(Error::InvalidData(m)) => {
-                                return Err(Unresolved {
-                                    name: class.class.name.clone(),
-                                    missing: Vec::new(),
-                                    limit: false,
-                                    error: Some(m),
-                                });
-                            }
-                            Err(e) => {
-                                return Err(Unresolved {
-                                    name: class.class.name.clone(),
-                                    missing: Vec::new(),
-                                    limit: false,
-                                    error: Some(e.to_string()),
-                                });
-                            }
-                        };
+                        let attributes =
+                            self.attributes(class).map_err(|e| Unresolved { name: class.class.name.clone(), why: Why::Invalid(e) })?;
                         if attributes.is_empty() {
                             return Ok(false);
                         }
@@ -2098,8 +2102,8 @@ mod tests {
             c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty)
         };
         // 2.5.4: an attribute twice; a base no model defines (2.5.3).
-        assert!(used("STRUCTURE S = X : TEXT; X : TEXT; END S;").unwrap_err().error.unwrap().contains("twice"));
-        assert!(used("STRUCTURE S EXTENDS Nothing = END S;").unwrap_err().error.unwrap().contains("Nothing"));
+        assert!(used("STRUCTURE S = X : TEXT; X : TEXT; END S;").unwrap_err().message().contains("twice"));
+        assert!(used("STRUCTURE S EXTENDS Nothing = END S;").unwrap_err().message().contains("Nothing"));
         assert_eq!(used("STRUCTURE S = X : TEXT; END S;").unwrap(), Kind::Json);
     }
 
@@ -2176,7 +2180,7 @@ mod tests {
         let class = deep.class("M.T.C").unwrap();
         let r = deep.attributes(class).unwrap().remove(0);
         let e = deep.kind(Scope { model, topic: r.topic }, &r.attribute.ty).unwrap_err();
-        assert!(e.limit && e.name.contains("nested deeper than 32"), "{}", e.name);
+        assert!(matches!(e.why, Why::Limit) && e.name.contains("nested deeper than 32"), "{}", e.name);
         // The undefined type is found after an attribute that is not geometry, as before it.
         for attributes in ["Label : TEXT; Broken : Typo;", "Broken : Typo; Label : TEXT;"] {
             let c = catalog(&format!("STRUCTURE S = {attributes} END S; TOPIC T = CLASS C = g : S; END C; END T;"));
@@ -2480,18 +2484,13 @@ mod tests {
         let m = &c.models[0];
         let at = Scope { model: m, topic: m.topics.first() };
         let unresolved = |name: &str| c.kind(at, &Type::Named(name.into())).unwrap_err();
-        assert_eq!(unresolved("Missing"), Unresolved { name: "Missing".into(), missing: vec!["More".into()], limit: false, error: None });
-        assert_eq!(
-            unresolved("Other.Dom"),
-            Unresolved { name: "Other.Dom".into(), missing: vec!["Other".into()], limit: false, error: None }
-        );
-        assert_eq!(
-            unresolved("Typo.Dom"),
-            Unresolved { name: "Typo.Dom".into(), missing: vec![], limit: false, error: None },
-            "no import brings it: an error"
-        );
+        let shown = |name: &str| (unresolved(name).name.clone(), unresolved(name).missing().to_vec());
+        assert_eq!(shown("Missing"), ("Missing".to_string(), vec!["More".to_string()]));
+        assert_eq!(shown("Other.Dom"), ("Other.Dom".to_string(), vec!["Other".to_string()]));
+        // No import brings it: an error.
+        assert_eq!(shown("Typo.Dom"), ("Typo.Dom".to_string(), vec![]));
         let plain = catalog(SMALL);
-        assert_eq!(plain.kind(scope(&plain), &Type::Named("Gone".into())).unwrap_err().missing, Vec::<String>::new());
+        assert!(plain.kind(scope(&plain), &Type::Named("Gone".into())).unwrap_err().missing().is_empty());
     }
 
     #[test]
@@ -2780,7 +2779,7 @@ mod tests {
         assert!(kind("b").is_err());
         let c = catalog("IMPORTS UNQUALIFIED INTERLIS, UNQUALIFIED Other; TOPIC T = CLASS C = a : OtherDomain; END C; END T;");
         let r = &c.attributes(c.class("M.T.C").unwrap()).unwrap()[0];
-        assert_eq!(c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty).unwrap_err().missing, ["Other"]);
+        assert_eq!(c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty).unwrap_err().missing(), ["Other"]);
         // An attribute written twice is found even after an `(EXTENDED)` one.
         let c = catalog(
             "TOPIC T = CLASS A = x : TEXT*5; END A; CLASS B EXTENDS A = x (EXTENDED) : TEXT*9; x (EXTENDED) : TEXT*9; END B; END T;",
