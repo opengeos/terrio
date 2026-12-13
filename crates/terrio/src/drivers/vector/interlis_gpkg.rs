@@ -1027,4 +1027,14 @@ END M.
         assert_eq!(report.text_columns.len(), 1, "{:?}", report.text_columns);
         assert_eq!((report.text_columns[0].table.as_str(), report.text_columns[0].column.as_str()), ("T.A", "N"));
     }
+
+    #[test]
+    fn xtf_import_with_models_lists_a_text_attribute_that_some_objects_write_as_a_structure() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = STRUCTURE S = X : TEXT; END S; TOPIC T = CLASS A = N : TEXT; END A; END T; END M.";
+        let body = r#"<M.T BID="b"><M.T.A TID="a"><N>hi</N></M.T.A><M.T.A TID="c"><N><M.S><X>1</X></M.S></N></M.T.A></M.T>"#;
+        let (data, report) = import_with(ili, body).unwrap();
+        assert_eq!(report.text_columns.len(), 1, "{:?}", report.text_columns);
+        // Every value of the column is JSON, the text too.
+        assert_eq!(value(&data, "T.A", "N", 0), wbvector::FieldValue::Text("\"hi\"".into()));
+    }
 }

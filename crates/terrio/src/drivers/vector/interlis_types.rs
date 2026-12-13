@@ -37,6 +37,8 @@ struct Column {
     geometry_field: bool,
     /// Whether any value of the field is not empty.
     seen: bool,
+    /// The column holds a reference (a role), which the file may write as a structure with its basket.
+    reference: bool,
 }
 
 impl Column {
@@ -51,6 +53,7 @@ impl Column {
             missing: 0,
             geometry_field: false,
             seen: false,
+            reference: false,
         }
     }
 
@@ -117,10 +120,10 @@ impl Typing {
                 Kind::Geometry => Kind::Json,
                 kind => kind,
             };
-            push_column(&mut columns, &class.class.name, &r.attribute.name, kind, mandatory)?;
+            push_column(&mut columns, &class.class.name, &r.attribute.name, kind, mandatory, false)?;
         }
         for name in catalog.embedded_roles(class)? {
-            push_column(&mut columns, &class.class.name, &name, Kind::Text, false)?;
+            push_column(&mut columns, &class.class.name, &name, Kind::Text, false, true)?;
         }
         add_missing(report, catalog.missing_bases(class));
         Ok(Self { columns, geometry: spatial, geometry_mandatory, missing_geometry: 0, table: table.to_string() })
@@ -143,7 +146,7 @@ impl Typing {
         } else if let Some((model, topic, association)) = catalog.association(qualified) {
             let mut columns: Vec<Column> = Vec::new();
             for r in &association.roles {
-                push_column(&mut columns, &association.name, &r.name, Kind::Text, false)?;
+                push_column(&mut columns, &association.name, &r.name, Kind::Text, false, true)?;
             }
             for a in &association.attributes {
                 let scope = Scope { model, topic: Some(topic) };
@@ -152,7 +155,7 @@ impl Typing {
                     kind => kind,
                 };
                 let mandatory = a.mandatory || catalog.mandatory_domain(Scope { model, topic: Some(topic) }, &a.ty);
-                push_column(&mut columns, &association.name, &a.name, kind, mandatory)?;
+                push_column(&mut columns, &association.name, &a.name, kind, mandatory, false)?;
             }
             Self { columns, geometry: class.geometry.is_some(), geometry_mandatory: false, missing_geometry: 0, table: table.to_string() }
         } else {
@@ -222,11 +225,10 @@ impl Typing {
         report.missing_mandatory += self.missing_geometry;
         for column in &self.columns {
             report.missing_mandatory += column.missing;
-            // A text column that the file fills with structures is JSON, not text, and is not listed: a reference
-            // with its basket is one. A number, boolean or date that is a structure in the file is a misfit.
-            let scalar = matches!(column.wanted, Kind::Integer | Kind::Float | Kind::Boolean | Kind::Date | Kind::DateTime);
+            // A column of the file's structures is JSON, not text. It is listed unless it is a reference, which
+            // the file writes as a structure when it has a basket, or the model says it is a structure.
             if let Some(example) = &column.misfit
-                && (column.kind() == Kind::Text || (column.json && scalar))
+                && (column.kind() == Kind::Text || (column.json && !column.reference && column.wanted != Kind::Json))
             {
                 report.text_columns.push(TextColumn {
                     table: self.table.clone(),
@@ -292,7 +294,7 @@ fn resolve(catalog: &Catalog, scope: Scope<'_>, attribute: &Attribute, owner: &s
 /// same attribute written again, except when the rename of an attribute called `TID` made it
 /// (`TID_1`): then two attributes of the model are written to one column, which is refused as
 /// `Collected::claim` refuses it for the file. `fid` is the key of the table, not a column.
-fn push_column(columns: &mut Vec<Column>, owner: &str, attribute: &str, kind: Kind, mandatory: bool) -> Result<()> {
+fn push_column(columns: &mut Vec<Column>, owner: &str, attribute: &str, kind: Kind, mandatory: bool, reference: bool) -> Result<()> {
     let name = super::interlis::attribute_column(attribute);
     if name.eq_ignore_ascii_case("fid") {
         return Err(invalid(format!("{owner}.{attribute} is called fid, which is the key of the GeoPackage table")));
@@ -302,7 +304,9 @@ fn push_column(columns: &mut Vec<Column>, owner: &str, attribute: &str, kind: Ki
             return Err(invalid(format!("two attributes of {owner} are both written to the column {name}")));
         }
     } else {
-        columns.push(Column::new(name, kind, mandatory));
+        let mut column = Column::new(name, kind, mandatory);
+        column.reference = reference;
+        columns.push(column);
     }
     Ok(())
 }
