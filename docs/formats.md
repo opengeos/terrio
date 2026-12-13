@@ -1755,7 +1755,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   `polygon`...). The covering column is that of WKB output. The features must share one
   geometry type (a type and its multi-part form count as the multi-part type) and the same
   dimensions; mixed types, geometry collections and features that differ in Z or in M are
-  refused before the output is created. The `geo` metadata lists the stored type
+  refused before the output is created. Vertices without Z (or M) inside a geometry that has
+  some are written as NaN, where WKB writes 0. The `geo` metadata lists the stored type
   (`MultiPolygon` for polygons beside multipolygons), where GDAL lists each feature's own.
   As in WKB output, an empty geometry (one with no bounds) is written as null (GDAL keeps it
   empty) and takes no part in the type and dimension checks. GDAL writes only 2D and Z
