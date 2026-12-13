@@ -199,7 +199,10 @@ fn fetch(base: &str, rel: &str) -> Result<Vec<u8>> {
             let shown = crate::vfs::shown_local_path(&path);
             Error::Io(std::io::Error::new(e.kind(), format!("'{shown}': {e}")))
         }),
-        _ => Err(Error::Unsupported(format!("cannot read EPT data from '{path}'"))),
+        _ => {
+            let shown = crate::vfs::shown_local_path(&path);
+            Err(Error::Unsupported(format!("cannot read EPT data from '{shown}'")))
+        }
     }
 }
 
@@ -647,6 +650,25 @@ mod tests {
             assert_eq!(read(&laz, &list("EPT,LAZ")), Ok(40), "{nodes} node(s)");
             assert_eq!(read_in_chunks(&laz, &list("EPT,LAZ")), Ok(40), "{nodes} node(s), in chunks");
             assert_eq!(read(&binary, &list("EPT")), Ok(40), "{nodes} node(s)");
+        }
+    }
+
+    /// A dataset whose files are read neither from disk nor over HTTP (an archive's member, a byte
+    /// range) is refused naming its `ept.json` as `vfs::shown_local_path` shows it: a location
+    /// without its userinfo, query and fragment, and a local archive's member as given.
+    #[test]
+    fn refused_locations_are_named_without_their_credentials() {
+        for (name, shown) in [
+            ("/vsizip/{https://example.com/x.zip?sig=FAKE-TOKEN}/ept.json", "/vsizip/{https://example.com/x.zip?<redacted>"),
+            ("/vsizip/{https://user:FAKE-TOKEN@example.com/x.zip}/ept.json", "/vsizip/{https://example.com/x.zip}/ept.json"),
+            (
+                "ept:///vsisubfile/0_100,https://example.com/ept.json?sig=FAKE-TOKEN",
+                "/vsisubfile/0_100,https://example.com/ept.json?<redacted>",
+            ),
+            ("cut?token=literal.zip!ept.json", "cut?token=literal.zip!ept.json"),
+        ] {
+            let error = read(name, &[]).unwrap_err();
+            assert_eq!(error, format!("cannot read EPT data from '{shown}'"), "{name}");
         }
     }
 
