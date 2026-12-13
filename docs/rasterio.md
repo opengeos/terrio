@@ -264,8 +264,8 @@ directory to keep the downloads).
   heights of a DEM in a compound CRS (a geoid) to the ellipsoid (`RPC_DEM_APPLY_VDATUM_SHIFT`),
   terrio takes them as they are (and refuses a compound `RPC_DEM_SRS` unless
   `RPC_DEM_APPLY_VDATUM_SHIFT=NO`). For valid CRSs, `CRS.to_dict(projjson=True)` uses pyproj
-  when installed; otherwise terrio writes PROJJSON for the geographic and projected CRSs it
-  models, and raises `CRSError` for unsupported cases rather than returning PROJ parameters.
+  when installed; otherwise terrio writes PROJJSON for CRSs supported by its native
+  exporter, and raises `CRSError` for unsupported cases rather than returning PROJ parameters.
   rasterio's `GCPTransformer` with `tps=True` gives coordinates a few centimetres from GDAL's
   own thin plate splines (which terrio's match, as `gdalwarp -tps` does).
 - Lossy GeoTIFF codecs: JPEG in YCbCr decodes as GDAL decodes it; LERC, LZMA and JPEG XL chunks
