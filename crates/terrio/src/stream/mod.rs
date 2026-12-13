@@ -2806,8 +2806,8 @@ impl ArrowStream {
     }
 
     /// Opens the layer `layer` (or the first) of a dataset as record batches, reading it twice
-    /// when the schema depends on the values (once for the profile; a remote FlatGeobuf file is
-    /// downloaded once).
+    /// when the schema depends on the values (once for the profile; a remote FlatGeobuf file read
+    /// without a spatial filter is downloaded once).
     pub fn open(path: &str, layer: Option<&str>, options: &VectorOpenOptions, arrow: &crate::arrow::ArrowWriteOptions) -> Result<Self> {
         let pick = |mut readers: Vec<FeatureReader>| -> Result<FeatureReader> {
             let i = match layer {

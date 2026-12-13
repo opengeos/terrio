@@ -249,8 +249,8 @@ impl PyFeatureStream {
     /// tagged as GeoArrow extension types with their CRS, and the bounding-box covering column is
     /// left out. Its row groups are decoded in parallel, a window at a time; a URL is read by
     /// range requests. Other formats give the schema `Layer.to_arrow()` gives; a layer with date
-    /// fields is read twice, once to choose their Arrow types (a remote FlatGeobuf file is
-    /// downloaded once).
+    /// fields is read twice, once to choose their Arrow types (a remote FlatGeobuf file without a
+    /// bbox is downloaded once).
     ///
     /// Args:
     ///     requested_schema: A schema capsule the consumer would like. Ignored.

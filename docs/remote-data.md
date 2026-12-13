@@ -153,9 +153,10 @@ converted by `terrio convert` or `terrio.convert` to an output written as a stre
 `terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
 then its features in one request) to a temporary file, which the conversion or the stream reads a
 chunk of features at a time; `--spat` filters the features as they are read. A conversion
-downloads it once, and so does a stream whose Arrow schema depends on the values (a geometry
-encoding other than WKB, or date fields): the pass that profiles the layer and the stream read the
-same copy. A read given a spatial filter
+downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
+(a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
+stream read the same copy. With a bbox, the profile pass reads the file again by range requests. A
+read given a spatial filter
 (`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
 reads the index by range requests and fetches only the features found; without one,
 `terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
