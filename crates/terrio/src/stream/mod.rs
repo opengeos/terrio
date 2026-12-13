@@ -1590,11 +1590,15 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
 /// (named so by its URL's file name, a query string aside, or named for no driver and showing
 /// FlatGeobuf's magic number, and not a feature service's request):
 /// not with a spatial filter, which the whole read answers from the file's index, fetching only its
-/// nodes on the way and the features found.
+/// nodes on the way and the features found, unless the filter contains the extent in the file's
+/// header: the index selects nothing then, and the copy is read with the filter applied to each
+/// feature.
 pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
     {
-        options.spatial_filter.is_none() && !feature_service(src) && crate::drivers::vector::flatgeobuf::is_remote(src)
+        !feature_service(src)
+            && crate::drivers::vector::flatgeobuf::is_remote(src)
+            && options.spatial_filter.is_none_or(|bbox| crate::drivers::vector::flatgeobuf::remote_covers(src, bbox))
     }
     #[cfg(not(all(remote, feature = "flatgeobuf")))]
     {
@@ -3107,9 +3111,9 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         let t = &options.translate;
         if let Some(bbox) = t.spatial_filter.filter(|_| t.spatial_filter_srs.is_none() && t.src_srs.is_none())
             && !options.open.has_range()
+            && options.open.spatial_filter.is_none()
             && crate::drivers::vector::flatgeobuf::remote_index_selects(src, bbox)
         {
-            debug_assert!(options.open.spatial_filter.is_none(), "remote_flatgeobuf routes only unfiltered reads");
             let open = VectorOpenOptions { spatial_filter: Some(bbox), ..options.open.clone() };
             return convert_whole(src, dst, &ConvertOptions { open, ..options.clone() });
         }

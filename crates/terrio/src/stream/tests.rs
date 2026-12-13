@@ -1697,6 +1697,85 @@ fn remote_flatgeobuf_opens_as_a_stream_without_its_index() {
     assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
 }
 
+/// A spatial filter that contains the extent in a remote FlatGeobuf's header keeps every feature
+/// that has a geometry, so the file is read from one copy of its features, never its index, and
+/// gives the local file's features as `open_vector`, a stream and a conversion; a filter just
+/// inside the extent still reads through the index.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_filter_containing_the_extent_skips_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() as u64 + header.index_size;
+    assert!(header.index_size > 0 && data_start > 16_384, "an index past the first request: {data_start}");
+    let [x0, y0, x1, y1] = fgb::PreparedIndex::open(&mut std::io::Cursor::new(&bytes), bytes.len() as u64).unwrap().info.extent.unwrap();
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    let stream = |path: &str, options: &VectorOpenOptions| {
+        let readers = open_layers(path, options, 100).unwrap();
+        assert_eq!(readers.len(), 1);
+        readers.into_iter().next().unwrap().read_all().unwrap()
+    };
+    let covering = VectorOpenOptions { spatial_filter: Some((x0, y0, x1, y1)), ..Default::default() };
+    let larger = VectorOpenOptions { spatial_filter: Some((x1 + 1.0, y1 + 1.0, x0 - 1.0, y0 - 1.0)), ..Default::default() };
+    let inside = VectorOpenOptions { spatial_filter: Some((x0 + 1e-6, y0, x1, y1)), ..Default::default() };
+    let whole = crate::open_vector(&local, &Default::default()).unwrap().layers.remove(0);
+    assert_eq!(whole.features.len(), 3000);
+    // Whether a request, other than the first one for the header's bytes, touches the index.
+    let header_len = fgb::header_len(&bytes).unwrap() as u64;
+    let first_index_read = |ranges: &[Option<String>]| {
+        ranges.iter().flatten().filter(|r| *r != "bytes=0-16383").any(|r| {
+            let Some((a, b)) = r.strip_prefix("bytes=").and_then(|r| r.split_once('-')) else { return false };
+            let (a, b) = (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap());
+            a < data_start && b >= header_len
+        })
+    };
+    for (k, options) in [covering.clone(), larger].iter().enumerate() {
+        let want = crate::open_vector(&local, options).unwrap().layers.remove(0);
+        same_content(&want, &whole);
+        let url = format!("{base}/{k}/cut.fgb");
+        seen.lock().unwrap().clear();
+        same_content(&crate::open_vector(&url, options).unwrap().layers[0], &want);
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(!first_index_read(&ranges), "open_vector read the index: {ranges:?}");
+        assert!(ranges.contains(&Some(format!("bytes={data_start}-{}", bytes.len() - 1))), "{ranges:?}");
+        same_content(&stream(&url, options), &want);
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(!first_index_read(&ranges), "the stream read the index: {ranges:?}");
+        let (expected, converted) = (dir.path().join("want.geojsonl"), dir.path().join("got.geojsonl"));
+        let convert_options = ConvertOptions { open: options.clone(), ..Default::default() };
+        convert(&local, expected.to_str().unwrap(), &convert_options).unwrap();
+        convert(&url, converted.to_str().unwrap(), &convert_options).unwrap();
+        assert_eq!(std::fs::read(expected).unwrap(), std::fs::read(converted).unwrap());
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(!first_index_read(&ranges), "the conversion read the index: {ranges:?}");
+    }
+    // A filter just inside the extent does not contain it: the index selects, and finds one
+    // feature fewer.
+    let want = crate::open_vector(&local, &inside).unwrap().layers.remove(0);
+    assert_eq!(want.features.len(), whole.features.len() - 1);
+    seen.lock().unwrap().clear();
+    same_content(&crate::open_vector(&format!("{base}/inside/cut.fgb"), &inside).unwrap().layers[0], &want);
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(first_index_read(&ranges), "the index was not read: {ranges:?}");
+    // The check that the filter does not contain the extent costs no request: the header is
+    // fetched once, for the read that follows.
+    assert_eq!(ranges.iter().filter(|r| r.as_deref() == Some("bytes=0-16383")).count(), 1, "{ranges:?}");
+    seen.lock().unwrap().clear();
+    same_content(&stream(&format!("{base}/inside/cut.fgb"), &inside), &want);
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(ranges.iter().filter(|r| r.as_deref() == Some("bytes=0-16383")).count() <= 1, "{ranges:?}");
+    // Deciding the route leaves no header behind in the Z and M flags a caller collects.
+    let declared = |options: &VectorOpenOptions| {
+        crate::drivers::vector::flatgeobuf::with_declared_dims(|| stream(&format!("{base}/dims/cut.fgb"), options)).1
+    };
+    assert_eq!(declared(&covering), declared(&VectorOpenOptions::default()));
+}
+
 /// A remote FlatGeobuf at a URL named for no driver (an object key, or a signed URL without an
 /// extension) is read as one named `.fgb` is: the same features, as a stream and as a conversion,
 /// from the same requests, and by its index with a spatial filter. A file named for no driver that
