@@ -2701,7 +2701,8 @@ impl VectorWriteOptions {
     /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
     /// ([`GeoJsonOptions::set`]). GeoParquet takes `COMPRESSION` (`NONE`, `SNAPPY`, `GZIP`,
     /// `BROTLI`, `ZSTD` with the `libzstd` feature, `LZ4_RAW`, `LZ4_HADOOP`), `COMPRESSION_LEVEL`
-    /// and `ROW_GROUP_SIZE` (`ParquetOptions`). Returns `false` for other names.
+    /// and `ROW_GROUP_SIZE` (`ParquetOptions`), and, like other formats, accepts and ignores
+    /// CSV's and GeoJSON's names. Returns `false` for other names.
     ///
     /// [`TileWriteOptions::set`]: crate::tiles::TileWriteOptions::set
     /// [`XlsxOptions::set_creation`]: crate::drivers::vector::xlsx_options::XlsxOptions::set_creation
@@ -2725,7 +2726,9 @@ impl VectorWriteOptions {
                 self.fid_column = Some(value.to_string());
                 Ok(true)
             }
-            Some(VectorDriver::Parquet) => self.parquet.set(key, value),
+            Some(VectorDriver::Parquet) => {
+                Ok(self.parquet.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
+            }
             _ => Ok(self.csv.set_creation(key, value)? || self.geojson.set(key, value)?),
         }
     }
@@ -3330,7 +3333,6 @@ mod tests {
         let repeated = csv.set_creation_options("points.csv", [("SEPARATOR", "TAB"), ("separator", "PIPE")]).unwrap_err();
         assert_eq!(csv.csv.separator, Some(b';'), "a refused set leaves the options as they were");
         assert!(repeated.to_string().contains("duplicate layer creation option 'separator'"), "{repeated}");
-        // CSV's open options do nothing on a write: they are not layer creation options.
         let mut parquet = VectorWriteOptions::default();
         parquet
             .set_creation_options("out.parquet", [("COMPRESSION_LEVEL", "5"), ("COMPRESSION", "gzip"), ("ROW_GROUP_SIZE", "1000")])
@@ -3339,7 +3341,12 @@ mod tests {
         assert!(parquet.set_creation_options("out.parquet", [("COMPRESSION_LEVEL", "5"), ("COMPRESSION", "SNAPPY")]).is_err());
         assert!(parquet.set_creation_options("out.parquet", [("ROW_GROUP_SIZE", "0")]).is_err());
         assert!(parquet.set_creation_options("out.parquet", [("COMPRESSION", "BOGUS")]).is_err());
+        // Other formats' names are accepted and ignored on a GeoParquet output, as on any other.
+        parquet.set_creation_options("out.parquet", [("RFC7946", "YES"), ("SEPARATOR", "TAB"), ("ROW_GROUP_SIZE", "7")]).unwrap();
+        assert_eq!(parquet.parquet.row_group_size, 7);
+        assert!(parquet.set_creation_options("out.parquet", [("NO_SUCH_OPTION", "1")]).is_err());
         assert!(csv.set_creation_options("points.csv", [("ROW_GROUP_SIZE", "10")]).is_err());
+        // CSV's open options do nothing on a write: they are not layer creation options.
         let open_only = csv.set_creation_options("points.csv", [("X_POSSIBLE_NAMES", "lon")]).unwrap_err();
         assert!(open_only.to_string().contains("unknown layer creation option 'X_POSSIBLE_NAMES'"), "{open_only}");
         let unknown = tiles.set_creation_options("out.bin", [("SEPARATOR", "TAB")]).unwrap_err();
