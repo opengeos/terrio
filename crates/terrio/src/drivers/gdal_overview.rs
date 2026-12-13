@@ -142,13 +142,14 @@ pub(crate) fn ovr_block(source_block: Option<(usize, usize)>) -> usize {
 /// The smallest block [`memory_block`] shrinks to.
 const OVR_BLOCK_MIN: usize = 32;
 
-/// The block size to compute overviews in: `block`, or under a memory limit (`usable` bytes) the
+/// The block height to compute overviews in: `block`, or under a memory limit (`usable` bytes) the
 /// largest power-of-two fraction of it, down to [`OVR_BLOCK_MIN`], whose block row (`row_bytes` of
-/// its size) takes at most a quarter of the memory. The overviews are the same whatever the block
-/// size: each value is computed alone.
-pub(crate) fn memory_block(block: usize, usable: Option<u64>, row_bytes: impl Fn(usize) -> usize) -> usize {
+/// its height) takes at most a quarter of the memory. Shrinking only the block height (see
+/// [`Plan::with_chunk_height`]) keeps horizontal chunk width identical to the unlimited plan so
+/// overview pixels remain bit-for-bit identical even for floating-point `Cubic`/`Lanczos` with
+/// non-finite values.
+pub(crate) fn memory_block(mut block: usize, usable: Option<u64>, row_bytes: impl Fn(usize) -> usize) -> usize {
     let Some(usable) = usable else { return block };
-    let mut block = block;
     while block > OVR_BLOCK_MIN && row_bytes(block) as u64 > usable / 4 {
         block /= 2;
     }
@@ -243,6 +244,15 @@ impl Plan {
         let cx = cx.min(dst.0 as i64) as usize;
         let nan_aware = crate::ops::warp::KernelVersion::configured() == crate::ops::warp::KernelVersion::Gdal313;
         Self { method, src, dst, rx, ry, margin, chunk: (cx, block as usize), nan_aware }
+    }
+
+    /// A copy of this plan with a smaller block row height (`chunk.1`) while keeping its
+    /// horizontal chunk width (`chunk.0`) unchanged. Keeping `chunk.0` fixed preserves GDAL's
+    /// horizontal chunk layout (including the `Cubic`/`Lanczos` non-finite sign check across
+    /// `dst_w`) while shrinking [`Self::block_row_bytes`] under a memory limit.
+    pub(crate) fn with_chunk_height(&self, height: usize) -> Self {
+        debug_assert!(height > 0);
+        Self { chunk: (self.chunk.0, height.max(1)), ..self.clone() }
     }
 
     fn span(&self, dst0: usize, dst_n: usize, ratio: f64, src: usize, dst: usize) -> Span {
@@ -2435,13 +2445,13 @@ mod tests {
     /// most a quarter of the usable memory, and without a limit (or with plenty) they stay.
     #[test]
     fn overview_blocks_shrink_until_a_block_row_fits_a_quarter_of_the_memory() {
-        let bytes = |block: usize| {
-            Plan::new(Method::Average, (32768, 32768), (16384, 16384), 1, block, DataType::U16).block_row_bytes(1, DataType::U16)
-        };
+        let base = Plan::new(Method::Average, (32768, 32768), (16384, 16384), 1, 512, DataType::U16);
+        let bytes = |block: usize| base.with_chunk_height(block).block_row_bytes(1, DataType::U16);
         assert!((400 << 20..500 << 20).contains(&bytes(512)), "{} bytes", bytes(512));
         let usable = 256 << 20;
         let block = memory_block(512, Some(usable), bytes);
         assert_eq!(block, 64);
+        assert_eq!(base.with_chunk_height(block).chunk.0, base.chunk.0);
         assert!(bytes(block) as u64 <= usable / 4 && bytes(2 * block) as u64 > usable / 4);
         assert_eq!(memory_block(512, None, bytes), 512);
         assert_eq!(memory_block(512, Some(8 << 30), bytes), 512);
