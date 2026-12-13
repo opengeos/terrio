@@ -327,28 +327,17 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
 
     // What the models say: a first pass over the values of every typed table, which the temporary
     // files of the reader allow without reading the XML again.
-    let mut typings: Vec<Option<Typing>> = schemas.iter().map(|_| None).collect();
-    let mut empty = Vec::new();
-    if let Some(catalog) = &catalog {
-        absent(catalog, &header, &mut report);
-        for (i, rows) in features.iter().enumerate() {
-            let Some(mut typing) = Typing::of_layer(catalog, &schemas[i], &classes[i], &mut report)? else { continue };
-            let mut again = rows.reopen();
+    let Typed { typings, tables: schemas, spatial } =
+        type_tables(catalog.as_ref(), &header, &classes, schemas, spatial, epsg, &mut report, |i, typing| {
+            let mut again = features[i].reopen();
             loop {
                 let batch = again.next_features(65_536, 8 << 20)?;
                 if batch.is_empty() {
-                    break;
+                    return Ok(());
                 }
                 typing.observe(&batch);
             }
-            typing.finish(&mut report);
-            typings[i] = Some(typing);
-        }
-        empty = empty_tables(catalog, &header, &classes, &schemas, &mut report)?;
-    }
-    report.tables += empty.len();
-    let (schemas, spatial) = typed_tables(schemas, spatial, &typings, empty, epsg);
-    check_names(&schemas)?;
+        })?;
 
     // The sink takes a layer with a geometry type as a spatial one, whatever its field names.
     let declared: Vec<Layer> = schemas
@@ -397,6 +386,47 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
     Ok(report)
 }
 
+/// The tables to write and how the models type them.
+struct Typed {
+    /// The typing of each table of the file, when a model describes its class.
+    typings: Vec<Option<Typing>>,
+    /// The tables as they are written: those of the file, then the empty ones of the models.
+    tables: Vec<Layer>,
+    /// Whether each table has a geometry.
+    spatial: Vec<bool>,
+}
+
+/// What the models say about the tables of the file, for both imports: the report, the typing of
+/// each table (`observe` shows it the values of table `i`) and the empty tables of the models.
+#[allow(clippy::too_many_arguments)]
+fn type_tables(
+    catalog: Option<&Catalog>,
+    header: &[String],
+    classes: &[interlis::ClassName],
+    schemas: Vec<Layer>,
+    spatial: Vec<bool>,
+    epsg: Option<u32>,
+    report: &mut InterlisImport,
+    mut observe: impl FnMut(usize, &mut Typing) -> Result<()>,
+) -> Result<Typed> {
+    let mut typings: Vec<Option<Typing>> = schemas.iter().map(|_| None).collect();
+    let mut empty = Vec::new();
+    if let Some(catalog) = catalog {
+        absent(catalog, header, report);
+        for (i, schema) in schemas.iter().enumerate() {
+            let Some(mut typing) = Typing::of_layer(catalog, schema, &classes[i], report)? else { continue };
+            observe(i, &mut typing)?;
+            typing.finish(report);
+            typings[i] = Some(typing);
+        }
+        empty = empty_tables(catalog, header, classes, &schemas, report)?;
+    }
+    report.tables += empty.len();
+    let (tables, spatial) = typed_tables(schemas, spatial, &typings, empty, epsg);
+    check_names(&tables)?;
+    Ok(Typed { typings, tables, spatial })
+}
+
 /// The tables as they are written: those of the file, typed when a model describes them, then the
 /// empty ones of the models; with whether each has a geometry.
 fn typed_tables(
@@ -442,31 +472,21 @@ pub fn import_interlis_gpkg_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(St
     check_names(&layers)?;
     let mut report = InterlisImport { tables: layers.len(), nested: index.nested, ..Default::default() };
     let mappings = plan(&layers, &index, &mut report);
-    let mut typings: Vec<Option<Typing>> = layers.iter().map(|_| None).collect();
-    let mut empty = Vec::new();
-    if let Some(catalog) = &catalog {
-        absent(catalog, &header, &mut report);
-        for (i, layer) in layers.iter().enumerate() {
-            let Some(mut typing) = Typing::of_layer(catalog, layer, &classes[i], &mut report)? else { continue };
-            typing.observe(&layer.features);
-            typing.finish(&mut report);
-            typings[i] = Some(typing);
-        }
-        empty = empty_tables(catalog, &header, &classes, &layers, &mut report)?;
-    }
-    report.tables += empty.len();
-    for (layer, typing) in layers.iter_mut().zip(&typings) {
-        if let Some(typing) = typing {
-            layer.features.iter_mut().for_each(|f| typing.convert(f));
-        }
-    }
     let shapes = layers.iter().map(|l| {
         let mut shape = Layer::new(&l.name);
         shape.schema = l.schema.clone();
         shape
     });
-    let (tables, spatial) = typed_tables(shapes.collect(), spatial, &typings, empty, epsg);
-    check_names(&tables)?;
+    let Typed { typings, tables, spatial } =
+        type_tables(catalog.as_ref(), &header, &classes, shapes.collect(), spatial, epsg, &mut report, |i, typing| {
+            typing.observe(&layers[i].features);
+            Ok(())
+        })?;
+    for (layer, typing) in layers.iter_mut().zip(&typings) {
+        if let Some(typing) = typing {
+            layer.features.iter_mut().for_each(|f| typing.convert(f));
+        }
+    }
     let mut builder = Builder::new();
     for (i, table) in tables.iter().enumerate() {
         match layers.get_mut(i) {
@@ -1117,6 +1137,51 @@ END M.
         };
         assert_eq!(shape(&a), shape(&b));
         assert!(a.layers.iter().any(|l| l.name == "T.E") && from_file.text_columns.len() == 1 && from_file.missing_mandatory == 1);
+    }
+
+    /// The tables, their geometry types, columns and values from a file and from memory.
+    #[cfg(not(target_family = "wasm"))]
+    fn both_ways(xtf: &str, ili: Option<&str>) -> (Vec<String>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(path("a.xtf"), xtf).unwrap();
+        let (models, files) = match ili {
+            Some(ili) => {
+                std::fs::write(path("m.ili"), ili).unwrap();
+                (vec![path("m.ili")], vec![("m.ili".to_string(), ili.as_bytes().to_vec())])
+            }
+            None => (vec![], vec![]),
+        };
+        let from_file = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), Some(2056), &models).unwrap();
+        let (bytes, from_memory) = import_interlis_gpkg_bytes(xtf.as_bytes(), Some(2056), &files).unwrap();
+        std::fs::write(path("b.gpkg"), bytes).unwrap();
+        assert_eq!(format!("{from_file:?}"), format!("{from_memory:?}"));
+        let shape = |name: &str| {
+            let d = crate::open_vector(&path(name), &Default::default()).unwrap();
+            d.layers
+                .iter()
+                .map(|l| format!("{} {:?} {:?} {:?} {:?}", l.name, l.geom_type, l.crs_epsg(), l.schema.fields(), l.features))
+                .collect::<Vec<_>>()
+        };
+        (shape("a.gpkg"), shape("b.gpkg"))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn xtf_import_gives_the_same_tables_from_a_file_and_from_memory_whatever_the_geometry() {
+        let head = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION>"#;
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Pt = COORD 0.0 .. 9.0, 0.0 .. 9.0; \
+                   TOPIC T = CLASS A = G : Pt; N : TEXT*5; END A; CLASS B = N : TEXT*5; END B; CLASS C = G : Pt; END C; \
+                   CLASS D = G : Pt; END D; END T; END M.";
+        // A has a geometry only in the model, in every object; B has none; C has coordinates; D has no object.
+        let body = r#"<M.T BID="b"><M.T.A TID="a"><G/><N>x</N></M.T.A><M.T.B TID="b"><N>y</N></M.T.B>
+            <M.T.C TID="c"><G><COORD><C1>1</C1><C2>2</C2></COORD></G></M.T.C></M.T>"#;
+        let xtf = format!("{head}{body}</DATASECTION></TRANSFER>");
+        for models in [Some(ili), None] {
+            let (a, b) = both_ways(&xtf, models);
+            assert_eq!(a, b, "models: {}", models.is_some());
+            assert!(!a.is_empty());
+        }
     }
 
     #[test]
