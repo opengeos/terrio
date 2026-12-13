@@ -250,6 +250,9 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[S
     // Read first: a model that cannot be read stops the import before the file is.
     let catalog = if models.is_empty() { None } else { Some(Catalog::load(models)?) };
     let (streams, mut index) = interlis::open_indexed(src)?;
+    if streams.is_empty() && catalog.is_none() {
+        return Err(Error::InvalidData("INTERLIS: no objects found".into()));
+    }
     let (header, classes) = (std::mem::take(&mut index.models), std::mem::take(&mut index.classes));
     let spatial: Vec<bool> = streams.iter().map(|s| s.spatial).collect();
     let mut features = Vec::new();
@@ -373,6 +376,9 @@ pub fn import_interlis_gpkg_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(St
     crate::formats::check_allowed_bytes("upload.xtf", bytes, Some(crate::formats::Kind::Vector))?;
     let catalog = if models.is_empty() { None } else { Some(Catalog::from_files(models)?) };
     let (mut layers, mut index) = interlis::read_indexed(bytes)?;
+    if layers.is_empty() && catalog.is_none() {
+        return Err(Error::InvalidData("INTERLIS: no objects found".into()));
+    }
     let (header, classes) = (std::mem::take(&mut index.models), std::mem::take(&mut index.classes));
     let spatial: Vec<bool> = layers.iter().map(|l| l.features.iter().any(|f| f.geometry.is_some())).collect();
     check_names(&layers)?;
@@ -968,6 +974,27 @@ END M.
                    ASSOCIATION R = parcel -- {0..1} P; a -- {0..*} A; END R; END T; END M.";
         let e = import_with(ili, r#"<M.T BID="b"><M.T.A TID="a"/></M.T>"#).err().unwrap().to_string();
         assert!(e.contains("parcel") && e.contains("both"), "{e}");
+    }
+
+    #[test]
+    fn xtf_import_with_models_takes_a_file_of_empty_baskets_and_types_an_extended_association() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS P = END P; CLASS A = END A; \
+                   ASSOCIATION L = x -- {*} P; y -- {*} A; n : 0 .. 99; END L; \
+                   ASSOCIATION L2 EXTENDS L = x (EXTENDED) -- {*} P; END L2; END T; END M.";
+        // Manual 3.2.5: void baskets need not be transferred, so a file of them is valid; the header models give the tables.
+        let empty = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+        let files = vec![("m.ili".to_string(), ili.as_bytes().to_vec())];
+        let (bytes, report) = import_interlis_gpkg_bytes(empty.as_bytes(), None, &files).unwrap();
+        assert_eq!(report.empty_tables, 2, "{report:?}");
+        assert!(!bytes.is_empty());
+        // Without models there is nothing to write, as before.
+        let e = import_interlis_gpkg_bytes(empty.as_bytes(), None, &[]).err().unwrap().to_string();
+        assert!(e.contains("no objects"), "{e}");
+        // 2.7.1: the objects of the extension have the roles and the attributes of the association it extends.
+        let body = r#"<M.T BID="b"><M.T.P TID="1"/><M.T.A TID="a"/><M.T.L2><x REF="1"/><y REF="a"/><n>7</n></M.T.L2></M.T>"#;
+        let (data, report) = import_with(ili, body).unwrap();
+        assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
+        assert_eq!(value(&data, "T.L2", "n", 0), wbvector::FieldValue::Integer(7));
     }
 
     #[test]

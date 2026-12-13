@@ -4037,8 +4037,9 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   says; structures, `BAG` and `LIST` are JSON. Enumerations stay text. `MANDATORY`, on the attribute or on its domain, is only
   reported (`missing_mandatory`, a missing geometry included), not a `NOT NULL`.
 - A class of the models named in the file's header or by its objects, with no objects, is an empty table, with a
-  geometry column when the model gives it one (`empty_tables`). Abstract classes get none.
-- No value is changed or dropped, except that an empty element is undefined (manual 2.8.1): NULL in
+  geometry column when the model gives it one (`empty_tables`). Abstract classes get none. A file whose baskets have no
+  objects (manual 3.2.5) is read with `--models`, and gives only these tables; without them it is refused.
+- No value is changed or dropped (the `LINEATTR` of a line is, as without `--models`), except that an empty element is undefined (manual 2.8.1): NULL in
   a typed column, and the empty text in a text column, as without `--models`. A number is stored as a
   number: `+1` is `1`, and `1e2` is `100.0` in a real column (in an integer column an exponent does not fit, so
   the column is text). If one value does not fit the column's type, the whole column is
@@ -4060,11 +4061,18 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   the columns that depend on it text.
 - The models of the header are checked whole: a class with an undefined type or an attribute called
   `fid` fails the import even when the file has no object of it.
-- A model that is not valid INTERLIS 2.3, or nesting deeper than 32, is an error naming the file
-  and line. A type no model defines (or a domain that refers to itself) is an error naming the class
-  and attribute, as is a base class no model defines, an attribute called `fid` (the key of the
-  table) and two attributes of a class that end in one column (the same name twice, as an attribute and an embedded
-  role, or `TID` and `TID_1`; manual glossary «Domain of a name»). The output is not written.
+- The models are read for what the columns need, not validated (use `ili2c` for that). A syntax error,
+  nesting deeper than 32 or a name over 256 characters is an error naming the file and line, and so is what would
+  otherwise leave a column typed by a guess, each with its clause of the manual (2.2.5, 2.5.3, 2.5.4, 2.6.1, 2.8):
+  a property the construct does not admit (`ABSTRAKT`), `EXTENDED` together with `EXTENDS`, an extension that
+  does not say `(EXTENDED)` or one with no base to extend (a class of a topic, an attribute), an attribute defined
+  twice, and `MANDATORY` alone outside an extension. A type no model defines (or a domain that refers to itself)
+  is an error naming the class and attribute, as is a base class no model defines, an attribute called `fid` (the key
+  of the table) and two attributes of a class that end in one column (the same name twice, as an attribute and an
+  embedded role, or `TID` and `TID_1`; manual glossary «Domain of a name»). Names inside `ALL OF`, `VERTEX`, `WITH`, `FORMAT BASED ON`,
+  `OID`, `RESTRICTION` and `REFERENCE TO` are not looked up, and a name of the predefined model `INTERLIS` that
+  the import does not know is text. An association that extends another has its roles and attributes (2.7.1).
+  The output is not written.
 
 ## GeoPackage repacking
 

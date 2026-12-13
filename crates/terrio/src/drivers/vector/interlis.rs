@@ -578,6 +578,8 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
     // Where the object in `open` starts.
     let mut object_at = 0;
     let mut layers: Vec<Collected> = Vec::new();
+    // Baskets without objects are valid (manual 3.2.5).
+    let mut baskets = 0usize;
     let mut by_name: HashMap<String, usize> = HashMap::new();
     loop {
         let before = reader.buffer_position();
@@ -636,6 +638,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
                     in_data = local == "DATASECTION";
                 }
                 if in_data && depth == 2 {
+                    baskets += 1;
                     let basket = xml::element(e, true)?;
                     if basket.attr("TID").is_some() {
                         return Err(invalid("an object outside a basket"));
@@ -662,6 +665,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
                 }
             }
             Event::Empty(e) if in_data && depth == 2 => {
+                baskets += 1;
                 let basket = xml::element(e, true)?;
                 if basket.attr("TID").is_some() {
                     return Err(invalid("an object outside a basket"));
@@ -710,7 +714,8 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
         }
         buf.clear();
     }
-    if layers.is_empty() {
+    // An import that reads the file for its models may take a file of empty baskets (3.2.5); a reader of layers may not.
+    if layers.is_empty() && !(index.is_some() && baskets > 0) {
         return Err(invalid("no objects found"));
     }
     if let Some(index) = index {

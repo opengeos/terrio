@@ -144,20 +144,21 @@ impl Typing {
         let mut typing = if let Some(c) = catalog.class(qualified) {
             Self::of_class(catalog, c, table, class.geometry.as_deref(), report)?
         } else if let Some((model, topic, association)) = catalog.association(qualified) {
+            let parts = catalog.association_parts(model, topic, association)?;
             // The objects of an association have a `TID` only when the file gives one; it comes first, as in the reader.
             let mut columns: Vec<Column> =
                 schema.schema.fields().iter().filter(|f| f.name == "TID").map(|f| Column::new(&f.name, Kind::Text, false)).collect();
-            for r in &association.roles {
+            for (_, r) in &parts.roles {
                 push_column(&mut columns, &association.name, &r.name, Kind::Text, false, true)?;
             }
-            for a in &association.attributes {
-                let scope = Scope { model, topic: Some(topic) };
-                let kind = match resolve(catalog, scope, a, &association.name, report)? {
+            for r in &parts.attributes {
+                let scope = Scope { model: r.model, topic: r.topic };
+                let kind = match resolve(catalog, scope, r.attribute, &association.name, report)? {
                     Kind::Geometry => Kind::Json,
                     kind => kind,
                 };
-                let mandatory = a.mandatory || catalog.mandatory_domain(Scope { model, topic: Some(topic) }, &a.ty);
-                push_column(&mut columns, &association.name, &a.name, kind, mandatory, false)?;
+                let mandatory = r.mandatory || catalog.mandatory_domain(scope, &r.attribute.ty);
+                push_column(&mut columns, &association.name, &r.attribute.name, kind, mandatory, false)?;
             }
             Self { columns, geometry: class.geometry.is_some(), geometry_mandatory: false, missing_geometry: 0, table: table.to_string() }
         } else {
@@ -354,7 +355,7 @@ fn value(kind: Kind, s: String) -> FieldValue {
     }
 }
 
-/// A whole number as the manual writes it (2.2.4 and 3.3.11.4): an optional sign and digits,
+/// A whole number as the manual writes it (3.3.11.4: no leading zeros; 2.2.4 for the digits): an optional sign and digits,
 /// without leading zeros.
 fn integer(s: &str) -> Option<i64> {
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
@@ -362,7 +363,7 @@ fn integer(s: &str) -> Option<i64> {
     if plain { s.parse().ok() } else { None }
 }
 
-/// A decimal or float number as the manual writes it (2.2.4): `[+-]int[.digits][e[+-]digits]`, with
+/// A decimal or float number as the manual writes it (3.3.11.4; the digits are 2.2.4): `[+-]int[.digits][e[+-]digits]`, with
 /// at most one leading zero. It must be finite and survive the double digit for digit: a value
 /// that would be rounded is not one, and the column stays text.
 fn real(s: &str) -> Option<f64> {

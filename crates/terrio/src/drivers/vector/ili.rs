@@ -93,6 +93,8 @@ pub(crate) struct Attribute {
     /// `X : MANDATORY;` alone, which in an extension only demands the value and keeps the type of the
     /// attribute it extends (manual 2.6.1).
     pub only_mandatory: bool,
+    /// `(EXTENDED)`: the attribute extends the one of the same name of a base class (manual 2.6.1).
+    pub extended: bool,
     pub ty: Type,
 }
 
@@ -102,6 +104,8 @@ pub(crate) struct Association {
     pub name: String,
     /// `(OID)` or `OID AS`: the association has identifiers of its own, so it is not embedded.
     pub has_oid: bool,
+    /// `EXTENDS`: the association it extends, which gives the roles and attributes it does not write again.
+    pub extends: Option<String>,
     pub roles: Vec<Role>,
     pub attributes: Vec<Attribute>,
 }
@@ -113,6 +117,8 @@ pub(crate) struct Role {
     pub targets: Vec<String>,
     /// The most objects a role admits; `None` is unbounded.
     pub max: Option<u32>,
+    /// The cardinality is written; an extension that does not write it keeps the inherited one (manual 2.7.3).
+    pub stated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,9 +164,9 @@ const RESERVED: &str = "\
     ABSTRACT ACCORDING AGGREGATES AGGREGATION ALL AND ANY ANYCLASS ANYSTRUCTURE ARCS AREA AS ASSOCIATION \
     AT ATTRIBUTE ATTRIBUTES BAG BASE BASED BASKET BINARY BLACKBOX BLANK BOOLEAN BY CARDINALITY CIRCULAR \
     CLASS CLOCKWISE CODE CONSTRAINT CONSTRAINTS CONTINUE CONTINUOUS CONTOUR CONTRACTED COORD \
-    COUNTERCLOCKWISE DATE DEFAULT DEFINED DEGREES DEPENDS DERIVATIVES DERIVED DIRECTED DOMAIN END \
+    COORD2 COORD3 COUNTERCLOCKWISE DATE DEFAULT DEFINED DEGREES DEPENDS DERIVATIVES DERIVED DIM1 DIM2 DIRECTED DOMAIN END \
     ENUMTREEVAL ENUMVAL EQUAL EXISTENCE EXTENDED EXTENDS EXTERNAL FINAL FIRST FIX FONT FORM FORMAT FREE \
-    FROM FUNCTION GRADS GRAPHIC HALIGNMENT HIDING IDENT IMPORTS IN INHERITANCE INSPECTION INTERLIS JOIN \
+    FROM FUNCTION GRADS GRAPHIC HALIGNMENT HIDING I16 I32 IDENT IMPORTS IN INHERITANCE INSPECTION INTERLIS JOIN \
     LAST LINE LINEATTR LINESIZE LIST LNBASE LOCAL MANDATORY METAOBJECT MODEL MTEXT NAME NO NOT NULL \
     NUMERIC OBJECT OBJECTS OF OID ON OPTIONAL OR ORDERED OTHERS OVERLAPS PARAMETER PARENT PERIPHERY PI \
     POLYLINE PROJECTION RADIANS REFERENCE REFSYSTEM REQUIRED RESTRICTION ROTATION SET SIGN STRAIGHTS \
@@ -454,12 +460,18 @@ impl Parser {
         Err(format!("line {start}: `{name}` does not end with `END {name};`"))
     }
 
-    /// `(ABSTRACT)`, `(EXTENDED, FINAL)`: the properties, if any.
-    fn properties(&mut self) -> Res<Vec<String>> {
+    /// `(ABSTRACT)`, `(EXTENDED, FINAL)`: the properties, if any. Each construct admits some (manual
+    /// 2.2.5); a property that is not one of them is an error, not ignored.
+    fn properties(&mut self, allowed: &[&str]) -> Res<Vec<String>> {
         let mut flags = Vec::new();
         if self.eat_sym("(") {
             loop {
-                flags.push(self.ident()?);
+                let flag = self.ident()?;
+                if !allowed.contains(&flag.as_str()) {
+                    self.i -= 1;
+                    return self.fail(format!("`{flag}` is not a property of this definition (it admits {})", allowed.join(", ")));
+                }
+                flags.push(flag);
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -623,7 +635,7 @@ impl Parser {
                 break;
             }
             let mut domain = Domain { name: self.ident()?, extends: None, ty: None, mandatory: false };
-            self.properties()?;
+            self.properties(&["ABSTRACT", "FINAL"])?;
             if self.eat_kw("EXTENDS") {
                 domain.extends = Some(self.qname()?);
             }
@@ -632,6 +644,8 @@ impl Parser {
                 domain.mandatory = true;
                 if !self.is_sym(";") {
                     domain.ty = Some(self.ty(false)?);
+                } else if domain.extends.is_none() {
+                    return self.fail("`MANDATORY` alone is only admissible in an extension of a domain (manual 2.8)");
                 }
             } else {
                 domain.ty = Some(self.ty(false)?);
@@ -645,7 +659,7 @@ impl Parser {
     fn topic(&mut self) -> Res<Topic> {
         self.expect_kw("TOPIC")?;
         let mut topic = Topic { name: self.ident()?, ..Default::default() };
-        topic.is_abstract = self.properties()?.iter().any(|f| f == "ABSTRACT");
+        topic.is_abstract = self.properties(&["ABSTRACT", "FINAL"])?.iter().any(|f| f == "ABSTRACT");
         if self.eat_kw("EXTENDS") {
             topic.extends = Some(self.qname()?);
         }
@@ -677,10 +691,13 @@ impl Parser {
         let is_structure = self.is_kw("STRUCTURE");
         self.i += 1;
         let mut class = Class { name: self.ident()?, is_structure, ..Default::default() };
-        let flags = self.properties()?;
+        let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL"])?;
         class.is_abstract = flags.iter().any(|f| f == "ABSTRACT");
         class.extended = flags.iter().any(|f| f == "EXTENDED");
         if self.eat_kw("EXTENDS") {
+            if class.extended {
+                return self.fail(format!("`{}` is both EXTENDED and EXTENDS, which exclude one another (manual 2.5.3)", class.name));
+            }
             class.extends = Some(self.qname()?);
         }
         self.expect_sym("=")?;
@@ -719,7 +736,7 @@ impl Parser {
 
     fn attribute(&mut self) -> Res<Attribute> {
         let name = self.ident()?;
-        self.properties()?;
+        let extended = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?.iter().any(|f| f == "EXTENDED");
         self.expect_sym(":")?;
         let mandatory = self.eat_kw("MANDATORY");
         let only_mandatory = mandatory && (self.is_sym(";") || self.is_sym(":="));
@@ -734,7 +751,7 @@ impl Parser {
             }
         }
         self.expect_sym(";")?;
-        Ok(Attribute { name, mandatory, only_mandatory, ty })
+        Ok(Attribute { name, mandatory, only_mandatory, extended, ty })
     }
 
     fn association(&mut self) -> Res<Association> {
@@ -744,9 +761,9 @@ impl Parser {
         if matches!(self.peek(), Some(Tok::Id(k)) if !reserved(k)) {
             named = Some(self.ident()?);
         }
-        association.has_oid = self.properties()?.iter().any(|f| f == "OID");
+        association.has_oid = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "OID"])?.iter().any(|f| f == "OID");
         if self.eat_kw("EXTENDS") {
-            self.qname()?;
+            association.extends = Some(self.qname()?);
         }
         if self.eat_kw("DERIVED") {
             self.expect_kw("FROM")?;
@@ -807,7 +824,7 @@ impl Parser {
 
     fn role(&mut self) -> Res<Role> {
         let name = self.ident()?;
-        self.properties()?;
+        self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL"])?;
         let composition = self.is_sym("-<#>");
         if !(self.eat_sym("--") || self.eat_sym("-<>") || self.eat_sym("-<#>")) {
             return self.fail("expected a role (`--`, `-<>` or `-<#>`)");
@@ -815,6 +832,7 @@ impl Parser {
         // Manual 2.7.3: `{*}` is `{0..*}`; without cardinality `{0..*}`, and `{0..1}` for a
         // composition.
         let mut max = if composition { Some(1) } else { None };
+        let stated = self.is_sym("{");
         if self.eat_sym("{") {
             if self.eat_sym("*") {
                 max = None;
@@ -854,7 +872,7 @@ impl Parser {
         } else {
             self.expect_sym(";")?;
         }
-        Ok(Role { name, targets, max })
+        Ok(Role { name, targets, max, stated })
     }
 
     fn count(&mut self) -> Res<u32> {
@@ -995,10 +1013,8 @@ impl Parser {
                     self.restriction()?;
                     Ok(Type::Text)
                 }
-                "FORMAT" => {
-                    self.format_type()?;
-                    Ok(Type::Text)
-                }
+                // `FORMAT domain "min" .. "max"` is a value of that formatted domain (manual 2.8.6); one built on a structure is text.
+                "FORMAT" => self.format_type(),
                 // `INTERLIS.XMLDate`: the predefined model is named like any other.
                 "INTERLIS" if matches!(self.peek_at(1), Some(Tok::Sym("."))) => Ok(Type::Named(self.qname()?)),
                 k if reserved(k) => Err(format!("line {line}: `{k}` does not start a type")),
@@ -1047,8 +1063,9 @@ impl Parser {
     }
 
     /// `FORMAT BASED ON struct ( ... ) [ "min" .. "max" ]` and `FORMAT domain "min" .. "max"`.
-    fn format_type(&mut self) -> Res<()> {
+    fn format_type(&mut self) -> Res<Type> {
         self.expect_kw("FORMAT")?;
+        let mut ty = Type::Text;
         if self.eat_kw("BASED") {
             self.expect_kw("ON")?;
             self.qname()?;
@@ -1061,14 +1078,14 @@ impl Parser {
                 self.i += 1;
             }
         } else {
-            self.qname()?;
+            ty = Type::Named(self.qname()?);
         }
         if matches!(self.peek(), Some(Tok::Str(_))) {
             self.string()?;
             self.expect_sym("..")?;
             self.string()?;
         }
-        Ok(())
+        Ok(ty)
     }
 
     /// `[DIRECTED] POLYLINE|SURFACE|AREA [WITH (forms)] [VERTEX domain] [WITHOUT OVERLAPS > dec]
@@ -1283,6 +1300,13 @@ pub(crate) struct Resolved<'a> {
     pub mandatory: bool,
     pub model: &'a Model,
     pub topic: Option<&'a Topic>,
+}
+
+/// The roles and attributes of an association, with the scope each role's targets are named in.
+pub(crate) struct AssociationParts<'a> {
+    pub roles: Vec<(Scope<'a>, Role)>,
+    pub attributes: Vec<Resolved<'a>>,
+    pub has_oid: bool,
 }
 
 /// The place names are read from: a model and, inside it, a topic.
@@ -1515,11 +1539,31 @@ impl Catalog {
                         )));
                     }
                 },
-                (None, true, Some(topic)) => self.topic_chain(last.model, topic).into_iter().skip(1).find_map(|(m, t)| {
-                    t.classes.iter().find(|c| c.name == last.class.name).map(|class| ClassRef { model: m, topic: Some(t), class })
-                }),
+                (None, true, Some(topic)) => {
+                    let base = self.topic_chain(last.model, topic).into_iter().skip(1).find_map(|(m, t)| {
+                        t.classes.iter().find(|c| c.name == last.class.name).map(|class| ClassRef { model: m, topic: Some(t), class })
+                    });
+                    // A topic that extends one whose base is not given may have the class.
+                    if base.is_none() && topic.extends.as_deref().is_none_or(|b| self.topic(last.model, b).is_some()) {
+                        return Err(Error::InvalidData(format!(
+                            "INTERLIS model: the class {} is EXTENDED but no topic that {} extends has it (manual 2.5.3)",
+                            last.class.name, topic.name
+                        )));
+                    }
+                    base
+                }
                 _ => None,
             };
+            // A name defined in the topic may not be that of a class it inherits, unless EXTENDED (manual 2.5.4).
+            if !last.class.extended
+                && let Some(topic) = last.topic
+                && self.topic_chain(last.model, topic).into_iter().skip(1).any(|(_, t)| t.classes.iter().any(|c| c.name == last.class.name))
+            {
+                return Err(Error::InvalidData(format!(
+                    "INTERLIS model: the class {} of the topic {} has the name of a class it inherits, and must say (EXTENDED) (manual 2.5.4)",
+                    last.class.name, topic.name
+                )));
+            }
             let Some(base) = base else { return Ok(chain) };
             if chain.iter().any(|c| c.same(&base)) {
                 return Err(Error::InvalidData(format!("INTERLIS model: the class {} extends itself", class.class.name)));
@@ -1553,24 +1597,83 @@ impl Catalog {
     }
 
     /// The attributes of a class, those of its base classes first. An attribute written again
-    /// takes the place of the one it redefines.
+    /// takes the place of the one it redefines, which must say `(EXTENDED)` (manual 2.6.1, 2.5.4).
     pub(crate) fn attributes<'a>(&'a self, class: ClassRef<'a>) -> Result<Vec<Resolved<'a>>> {
         let mut out: Vec<Resolved<'a>> = Vec::new();
-        for c in self.chain(class)?.iter().rev() {
+        let chain = self.chain(class)?;
+        // A base class in a model that was not given may have defined what an extension extends.
+        let unknown_base = !self.missing_bases(class).is_empty();
+        for c in chain.iter().rev() {
+            let start = out.len();
             for attribute in &c.class.attributes {
-                let mut resolved = Resolved { attribute, mandatory: attribute.mandatory, model: c.model, topic: c.topic };
-                match out.iter().position(|r| r.attribute.name == attribute.name) {
-                    // `MANDATORY` alone keeps the type of the attribute extended.
-                    Some(at) if attribute.only_mandatory => out[at].mandatory = true,
-                    Some(at) => {
-                        resolved.mandatory |= out[at].mandatory;
-                        out[at] = resolved;
-                    }
-                    None => out.push(resolved),
-                }
+                let resolved = Resolved { attribute, mandatory: attribute.mandatory, model: c.model, topic: c.topic };
+                merge_attribute(&mut out, resolved, start, &c.class.name, unknown_base)?;
             }
         }
         Ok(out)
+    }
+
+    /// The association `name`, written in `scope`: in the topic, in one it extends, or qualified.
+    fn association_named<'a>(&'a self, scope: Scope<'a>, name: &str) -> Option<(&'a Model, &'a Topic, &'a Association)> {
+        let find = |m: &'a Model, t: &'a Topic, x: &str| {
+            self.topic_chain(m, t).into_iter().find_map(|(m, t)| t.associations.iter().find(|a| a.name == x).map(|a| (m, t, a)))
+        };
+        match name.split('.').collect::<Vec<_>>().as_slice() {
+            [x] => scope.topic.and_then(|t| find(scope.model, t, x)),
+            [t, x] => scope.model.topics.iter().find(|y| y.name == *t).and_then(|t| find(scope.model, t, x)),
+            [m, t, x] => {
+                let m = self.model(m)?;
+                find(m, m.topics.iter().find(|y| y.name == *t)?, x)
+            }
+            _ => None,
+        }
+    }
+
+    /// The roles and attributes of an association and of the associations it extends, the base
+    /// first (manual 2.7.1: an extension writes only what it changes). A role written again
+    /// keeps the cardinality it does not state (2.7.3).
+    pub(crate) fn association_parts<'a>(
+        &'a self,
+        model: &'a Model,
+        topic: &'a Topic,
+        association: &'a Association,
+    ) -> Result<AssociationParts<'a>> {
+        let mut chain = vec![(model, topic, association)];
+        while let Some(&(m, t, a)) = chain.last() {
+            let Some(base) = a.extends.as_deref().and_then(|b| self.association_named(Scope { model: m, topic: Some(t) }, b)) else {
+                break;
+            };
+            if chain.len() > MAX_NESTING || chain.iter().any(|(_, _, c)| std::ptr::eq(*c, base.2)) {
+                return Err(Error::InvalidData(format!("INTERLIS model: the association {} extends itself", association.name)));
+            }
+            chain.push(base);
+        }
+        let mut parts = AssociationParts { roles: Vec::new(), attributes: Vec::new(), has_oid: false };
+        for &(m, t, a) in chain.iter().rev() {
+            let scope = Scope { model: m, topic: Some(t) };
+            parts.has_oid |= a.has_oid;
+            for role in &a.roles {
+                match parts.roles.iter().position(|(_, r)| r.name == role.name) {
+                    Some(at) => {
+                        let (base_scope, base) = &parts.roles[at];
+                        let restated = Role {
+                            targets: if role.targets.is_empty() { base.targets.clone() } else { role.targets.clone() },
+                            max: if role.stated { role.max } else { base.max },
+                            ..role.clone()
+                        };
+                        let at_scope = if role.targets.is_empty() { *base_scope } else { scope };
+                        parts.roles[at] = (at_scope, restated);
+                    }
+                    None => parts.roles.push((scope, role.clone())),
+                }
+            }
+            let start = parts.attributes.len();
+            for attribute in &a.attributes {
+                let resolved = Resolved { attribute, mandatory: attribute.mandatory, model: m, topic: Some(t) };
+                merge_attribute(&mut parts.attributes, resolved, start, &a.name, a.extends.is_some() && chain.len() == 1)?;
+            }
+        }
+        Ok(parts)
     }
 
     /// The references a class holds for the associations embedded in it (manual 3.3.9): the
@@ -1579,7 +1682,7 @@ impl Catalog {
     /// named by the other role; with none, the target of the second role holds one named by the
     /// first, unless that class is in another topic than the association (then the first role's
     /// target holds it, if it is not).
-    pub(crate) fn embedded_roles(&self, class: ClassRef<'_>) -> Result<Vec<String>> {
+    pub(crate) fn embedded_roles<'a>(&'a self, class: ClassRef<'a>) -> Result<Vec<String>> {
         let chain = self.chain(class)?;
         // The associations of the topics of the class and of its base classes.
         let mut topics: Vec<(&Model, &Topic)> = Vec::new();
@@ -1594,9 +1697,8 @@ impl Catalog {
         }
         let mut out: Vec<String> = Vec::new();
         for (model, topic) in topics {
-            let scope = Scope { model, topic: Some(topic) };
-            // The classes a role points to, resolved where the association is defined.
-            let classes = |role: &Role| -> Vec<ClassRef<'_>> {
+            // The classes a role points to, resolved where the role is defined.
+            let classes = |scope: Scope<'a>, role: &Role| -> Vec<ClassRef<'a>> {
                 role.targets
                     .iter()
                     .filter_map(|t| match self.lookup(scope, t) {
@@ -1607,11 +1709,12 @@ impl Catalog {
             };
             let same_topic = |c: &ClassRef<'_>| c.model.name == model.name && c.topic.is_some_and(|t| t.name == topic.name);
             for association in &topic.associations {
-                let [first, second] = association.roles.as_slice() else { continue };
-                if association.has_oid {
+                let parts = self.association_parts(model, topic, association)?;
+                let [(first_scope, first), (second_scope, second)] = parts.roles.as_slice() else { continue };
+                if parts.has_oid {
                     continue;
                 }
-                let (a, b) = (classes(first), classes(second));
+                let (a, b) = (classes(*first_scope, first), classes(*second_scope, second));
                 let (many_first, many_second) = (first.max.is_none_or(|m| m > 1), second.max.is_none_or(|m| m > 1));
                 // The role whose target holds the reference, and the role that names it.
                 let embedding = match (many_first, many_second) {
@@ -1690,7 +1793,7 @@ impl Catalog {
         let defined = match self.lookup(scope, name) {
             Ok(defined) => defined,
             // The predefined model has more types than the data holds (`GregorianYear`, `AXIS`...): text, or JSON if the file says so.
-            Err(_) if name.starts_with("INTERLIS.") => return Ok(Named::Builtin(Kind::Text)),
+            Err(_) if predefined(name, scope.model) => return Ok(Named::Builtin(Kind::Text)),
             Err(e) => return Err(e),
         };
         match defined {
@@ -1702,6 +1805,13 @@ impl Catalog {
                         return Ok(Named::Domain(at, Some(ty)));
                     }
                     let Some(base) = &domain.extends else { return Ok(Named::Domain(at, None)) };
+                    // A domain may extend one of the predefined model, as `INTERLIS.XMLDate` (manual 2.8.7).
+                    if let Some(kind) = builtin(base, at.model) {
+                        return Ok(Named::Builtin(kind));
+                    }
+                    if predefined(base, at.model) && self.lookup(at, base).is_err() {
+                        return Ok(Named::Builtin(Kind::Text));
+                    }
                     match self.lookup(at, base)? {
                         Defined::Domain(s, d) => (at, domain) = (s, d),
                         Defined::Structure(_) => return Ok(Named::Structure),
@@ -1733,7 +1843,7 @@ impl Catalog {
                 }
                 let defined = match self.lookup(scope, name) {
                     Ok(defined) => defined,
-                    Err(_) if name.starts_with("INTERLIS.") => return Ok(false),
+                    Err(_) if predefined(name, scope.model) => return Ok(false),
                     Err(e) => return Err(e),
                 };
                 match defined {
@@ -1792,9 +1902,60 @@ fn builtin(name: &str, model: &Model) -> Option<Kind> {
         "XMLDate" => Kind::Date,
         "XMLDateTime" => Kind::DateTime,
         "BOOLEAN" => Kind::Boolean,
+        // 2.8.7: `GregorianYear = 1582 .. 2999`.
+        "GregorianYear" => Kind::Integer,
         "XMLTime" | "UUIDOID" | "ANYOID" | "STANDARDOID" | "I32OID" | "HALIGNMENT" | "VALIGNMENT" | "URI" | "NAME" => Kind::Text,
         _ => return None,
     })
+}
+
+/// Whether `name` can be a name of the predefined model `INTERLIS`, which the data may use without
+/// the model being among those given: qualified, or unqualified when the model imports it so.
+/// shortcut: a misspelled name of it is text, not an error; list the model's names when one matters.
+fn predefined(name: &str, model: &Model) -> bool {
+    name.starts_with("INTERLIS.") || (!name.contains('.') && model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS"))
+}
+
+/// Puts an attribute of a class (or association) in the list of those it has, in the place of the
+/// one it extends. `start` is where the attributes of this class begin in `out`. An attribute
+/// written twice, an extension that does not say `(EXTENDED)` and `MANDATORY` alone with nothing to
+/// extend are errors (manual 2.5.4, 2.6.1), unless the base is in a model that was not given.
+fn merge_attribute<'a>(
+    out: &mut Vec<Resolved<'a>>,
+    mut resolved: Resolved<'a>,
+    start: usize,
+    owner: &str,
+    unknown_base: bool,
+) -> Result<()> {
+    let attribute = resolved.attribute;
+    match out.iter().position(|r| r.attribute.name == attribute.name) {
+        Some(at) if at >= start => {
+            return Err(Error::InvalidData(format!(
+                "INTERLIS model: {owner} defines the attribute {} twice (manual 2.5.4)",
+                attribute.name
+            )));
+        }
+        Some(_) if !attribute.extended => {
+            return Err(Error::InvalidData(format!(
+                "INTERLIS model: {owner}.{} redefines an attribute of a base class and must say (EXTENDED) (manual 2.6.1)",
+                attribute.name
+            )));
+        }
+        // `MANDATORY` alone keeps the type of the attribute extended.
+        Some(at) if attribute.only_mandatory => out[at].mandatory = true,
+        Some(at) => {
+            resolved.mandatory |= out[at].mandatory;
+            out[at] = resolved;
+        }
+        None if attribute.only_mandatory && !unknown_base => {
+            return Err(Error::InvalidData(format!(
+                "INTERLIS model: {owner}.{} is MANDATORY alone, which only extends an attribute of a base class (manual 2.6.1)",
+                attribute.name
+            )));
+        }
+        None => out.push(resolved),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2391,9 +2552,72 @@ mod tests {
     #[test]
     fn ili_the_predefined_types_the_data_does_not_use_are_text_and_not_an_error() {
         let c = catalog("TOPIC T = CLASS C = a : INTERLIS.GregorianYear; b : INTERLIS.AXIS; c : INTERLIS.XMLDate; END C; END T;");
-        assert_eq!(kind_of(&c, "T", "C", "a"), Kind::Text);
+        // `GregorianYear = 1582 .. 2999` (manual 2.8.7).
+        assert_eq!(kind_of(&c, "T", "C", "a"), Kind::Integer);
         assert_eq!(kind_of(&c, "T", "C", "b"), Kind::Text);
         assert_eq!(kind_of(&c, "T", "C", "c"), Kind::Date);
+    }
+
+    #[test]
+    fn ili_the_predefined_model_is_used_unqualified_extended_and_formatted() {
+        // 2.5.1: `IMPORTS UNQUALIFIED INTERLIS` makes its names unqualified; 2.8.7: XMLDate is not FINAL; 2.8.6: a formatted domain with limits.
+        let c = catalog(
+            "IMPORTS UNQUALIFIED INTERLIS; DOMAIN D EXTENDS INTERLIS.XMLDate = MANDATORY; \
+             TOPIC T = CLASS C = a : GregorianYear; b : XMLDate; c : D; d : FORMAT INTERLIS.XMLDate \"1900-01-01\" .. \"2100-12-31\"; \
+             e : FORMAT INTERLIS.XMLDateTime \"1900-01-01T00:00:00.000\" .. \"2100-12-31T23:59:59.999\"; END C; END T;",
+        );
+        for (name, kind) in [("a", Kind::Integer), ("b", Kind::Date), ("c", Kind::Date), ("d", Kind::Date), ("e", Kind::DateTime)] {
+            assert_eq!(kind_of(&c, "T", "C", name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn ili_an_extended_association_has_the_roles_and_attributes_it_extends() {
+        // 2.7.1: an extension writes only what it changes; a role written again keeps the cardinality it does not state (2.7.3).
+        let c = catalog(
+            "TOPIC T = CLASS K = END K; CLASS L = END L; ASSOCIATION A = k -- {0..*} K; l -- {1} L; n : 0 .. 9; END A; \
+             ASSOCIATION B EXTENDS A = k (EXTENDED) -- K; m : TEXT*5; END B; END T;",
+        );
+        let (model, topic, association) = c.association("M.T.B").unwrap();
+        let parts = c.association_parts(model, topic, association).unwrap();
+        let roles: Vec<_> = parts.roles.iter().map(|(_, r)| (r.name.as_str(), r.max)).collect();
+        assert_eq!(roles, [("k", None), ("l", Some(1))]);
+        let attributes: Vec<_> = parts.attributes.iter().map(|r| r.attribute.name.as_str()).collect();
+        assert_eq!(attributes, ["n", "m"]);
+    }
+
+    #[test]
+    fn ili_what_the_manual_forbids_in_a_name_or_an_extension_is_an_error() {
+        let class = |attributes: &str| format!("TOPIC T = CLASS A = x : TEXT*5; END A; CLASS B EXTENDS A = {attributes} END B; END T;");
+        let attributes = |text: &str| {
+            let c = catalog(text);
+            let class = c.class("M.T.B").unwrap();
+            c.attributes(class).err().map(|e| e.to_string())
+        };
+        // 2.6.1: an extension of an inherited attribute says EXTENDED; 2.5.4: a name is defined once; MANDATORY alone extends.
+        assert!(attributes(&class("x : 1 .. 9;")).unwrap().contains("(EXTENDED)"));
+        assert!(attributes(&class("x (EXTENDED) : 1 .. 9;")).is_none());
+        assert!(attributes(&class("y : TEXT*5; y : TEXT*5;")).unwrap().contains("twice"));
+        assert!(attributes(&class("y : MANDATORY;")).unwrap().contains("MANDATORY alone"));
+        assert!(attributes(&class("x (EXTENDED) : MANDATORY;")).is_none());
+        // 2.5.3: EXTENDED and EXTENDS exclude one another; 2.2.5: a property that is not one of the construct's is an error.
+        assert!(error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = END A; CLASS B (EXTENDED) EXTENDS A = END B; END T; END M.").contains("exclude"));
+        assert!(
+            error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = TOPIC T = CLASS A (ABSTRAKT) = END A; END T; END M.")
+                .contains("ABSTRAKT")
+        );
+        assert!(error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = TOPIC T (EXTENDED) = END T; END M.").contains("EXTENDED"));
+        // 2.8: `MANDATORY` alone is only for an extension of a domain.
+        assert!(error("INTERLIS 2.3; MODEL M AT \"u\" VERSION \"1\" = DOMAIN D = MANDATORY; END M.").contains("MANDATORY"));
+        // 2.5.4: a class of the topic with the name of one it inherits says EXTENDED, which needs a class to extend.
+        let topics = |second: &str| {
+            let c = catalog(&format!("TOPIC T = CLASS C = END C; END T; TOPIC U EXTENDS T = {second} END U;"));
+            c.chain(c.class("M.U.C").unwrap()).err().map(|e| e.to_string())
+        };
+        assert!(topics("CLASS C = END C;").unwrap().contains("(EXTENDED)"));
+        assert!(topics("CLASS C (EXTENDED) = END C;").is_none());
+        let c = catalog("TOPIC T = CLASS A = END A; END T; TOPIC U EXTENDS T = CLASS C (EXTENDED) = END C; END U;");
+        assert!(c.chain(c.class("M.U.C").unwrap()).err().unwrap().to_string().contains("no topic"));
     }
 
     #[test]
