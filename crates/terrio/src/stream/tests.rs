@@ -1531,7 +1531,7 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
 fn remote_flatgeobuf_convert_reads_a_dense_cluster_from_the_copy_over_the_limit() {
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().join("dense.fgb").to_string_lossy().into_owned();
-    let mut layer = sample(4000);
+    let mut layer = sample(12_000);
     layer.features.retain(|f| f.geometry.is_some());
     let n = layer.features.len();
     for (k, f) in layer.features.iter_mut().enumerate() {
@@ -1561,6 +1561,18 @@ fn remote_flatgeobuf_convert_reads_a_dense_cluster_from_the_copy_over_the_limit(
         assert_eq!(want, std::fs::read(got).unwrap(), "{copied}");
         let ranges = std::mem::take(&mut *seen.lock().unwrap());
         assert_eq!(ranges.contains(&copy), copied, "{limit:?}: {ranges:?}");
+        // Over the limit the search stops before it has read the cluster's leaf nodes, so what it
+        // holds does not grow with the cluster; under it, the leaf nodes are read whole.
+        let index_bytes: u64 = ranges
+            .iter()
+            .flatten()
+            .filter(|r| Some(*r) != copy.as_ref())
+            .filter_map(|r| {
+                let (from, to) = r.strip_prefix("bytes=")?.split_once('-')?;
+                Some(to.parse::<u64>().ok()? + 1 - from.parse::<u64>().ok()?)
+            })
+            .sum();
+        assert_eq!(index_bytes >= header.features_count * 40, !copied, "{limit:?}: {index_bytes} bytes requested besides the copy");
     }
 }
 
