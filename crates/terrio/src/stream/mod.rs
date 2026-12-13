@@ -1525,10 +1525,7 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
 pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
     {
-        let location = crate::vfs::Location::parse(src);
-        options.spatial_filter.is_none()
-            && !feature_service(src)
-            && location.remote().is_some_and(|remote| crate::drivers::vector::flatgeobuf::is_remote(&location.file_name(), &remote))
+        options.spatial_filter.is_none() && !feature_service(src) && crate::drivers::vector::flatgeobuf::is_remote(src)
     }
     #[cfg(not(all(remote, feature = "flatgeobuf")))]
     {
@@ -1577,7 +1574,7 @@ fn remote_text_driver(path: &str) -> Option<VectorDriver> {
 /// Whether `path` is an OGC API - Features, WFS or ArcGIS feature service request, which its
 /// service driver reads whatever its URL's file name.
 #[cfg(remote)]
-fn feature_service(path: &str) -> bool {
+pub(crate) fn feature_service(path: &str) -> bool {
     use crate::drivers::vector::{featureservice, oapif, wfs};
     oapif::service_target(path).is_some()
         || wfs::service_target(path).is_some()
