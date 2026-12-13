@@ -1137,15 +1137,35 @@ fn coords(e: &Element, ctx: DimCtx) -> Vec<Coord> {
     out
 }
 
-/// Strictly validates that every coordinate token under a standalone GML geometry parses as a
-/// finite `f64`, rejecting malformed tokens before dimension inference or coordinate decoding.
-fn validate_geometry_coords(e: &Element) -> Result<()> {
+/// Strictly validates coordinate tokens and tuple lengths under a standalone GML geometry,
+/// rejecting non-finite tokens, excess values in `<pos>`, and incomplete tuples in `<posList>`.
+fn validate_geometry_coords(e: &Element, ctx: DimCtx) -> Result<()> {
+    let ctx = ctx.inherit(e);
     match e.name.as_str() {
-        "pos" | "posList" => {
+        "pos" => {
+            let mut count = 0usize;
             for tok in e.text.split_ascii_whitespace() {
                 if tok.parse::<f64>().ok().filter(|v| v.is_finite()).is_none() {
-                    return Err(Error::InvalidData(format!("GML: invalid coordinate value '{tok}' in <{}>", e.name)));
+                    return Err(Error::InvalidData(format!("GML: invalid coordinate value '{tok}' in <pos>")));
                 }
+                count += 1;
+            }
+            let dim = if !ctx.explicit && ctx.dim == 2 && count == 3 { 3 } else { ctx.dim.max(2) };
+            if count != dim {
+                return Err(Error::InvalidData(format!("GML: expected {dim} coordinate values in <pos>, got {count}")));
+            }
+        }
+        "posList" => {
+            let mut count = 0usize;
+            for tok in e.text.split_ascii_whitespace() {
+                if tok.parse::<f64>().ok().filter(|v| v.is_finite()).is_none() {
+                    return Err(Error::InvalidData(format!("GML: invalid coordinate value '{tok}' in <posList>")));
+                }
+                count += 1;
+            }
+            let dim = ctx.dim.max(2);
+            if !count.is_multiple_of(dim) {
+                return Err(Error::InvalidData(format!("GML: <posList> coordinate count {count} is not a multiple of dimension {dim}")));
             }
         }
         "coordinates" => {
@@ -1155,11 +1175,16 @@ fn validate_geometry_coords(e: &Element) -> Result<()> {
             let tuples: Vec<&str> =
                 if ts.trim().is_empty() { e.text.split_whitespace().collect() } else { e.text.split(ts).map(str::trim).collect() };
             for t in tuples.into_iter().filter(|t| !t.is_empty()) {
+                let mut count = 0usize;
                 for n in t.split(cs) {
                     let s = n.trim().replace(decimal, ".");
                     if s.parse::<f64>().ok().filter(|v| v.is_finite()).is_none() {
                         return Err(Error::InvalidData(format!("GML: invalid coordinate value '{}' in <coordinates>", n.trim())));
                     }
+                    count += 1;
+                }
+                if count < 2 {
+                    return Err(Error::InvalidData("GML: incomplete coordinate tuple in <coordinates>".into()));
                 }
             }
         }
@@ -1174,7 +1199,7 @@ fn validate_geometry_coords(e: &Element) -> Result<()> {
         }
         _ => {
             for c in &e.children {
-                validate_geometry_coords(c)?;
+                validate_geometry_coords(c, ctx)?;
             }
         }
     }
@@ -1531,7 +1556,7 @@ fn validate_descendant_swaps(node: &Element, expected_swap: bool, options: &GmlG
                 validate_geometry_dimensions(child, dim)?;
             }
             if swap != expected_swap {
-                return Err(Error::InvalidData("GML: mixed srsName axis conventions within a single geometry are not supported".into()));
+                return Err(Error::InvalidData("GML: mixed srsName axis conventions within a leaf geometry are not supported".into()));
             }
         }
         validate_descendant_swaps(child, expected_swap, options)?;
@@ -1672,6 +1697,7 @@ fn parse_geometry_node(
                     None => (dim, options.swaps(false)),
                 },
             };
+            validate_geometry_coords(node, leaf_dim)?;
             let Some(geom) = geometry_with_dim(node, leaf_dim) else {
                 return Ok(None);
             };
@@ -1718,7 +1744,6 @@ fn is_xml_ncname(s: &str) -> bool {
 /// `options.swap_coordinates = GmlSwapCoordinates::No` to keep file-order coordinates.
 pub fn parse_geometry(gml: &str, options: &GmlGeometryReadOptions) -> Result<Geometry> {
     let root = xml::parse_strict(gml)?;
-    validate_geometry_coords(&root)?;
     parse_geometry_node(&root, DimCtx { dim: 2, explicit: false }, None, options)?
         .ok_or_else(|| Error::InvalidData(format!("GML: unsupported or invalid geometry element <{}>", root.name)))
 }
@@ -2986,6 +3011,8 @@ mod tests {
         assert!(matches!(Geometry::from_gml("not xml"), Err(Error::InvalidData(_))));
         assert!(matches!(Geometry::from_gml("<Point><pos>1 2</pos></Point><Point><pos>3 4</pos></Point>"), Err(Error::InvalidData(_))));
         assert!(matches!(Geometry::from_gml("<Point><pos>12 invalid 43 7</pos></Point>"), Err(Error::InvalidData(_))));
+        assert!(matches!(Geometry::from_gml("<Point><pos>1 2 3 4</pos></Point>"), Err(Error::InvalidData(_))));
+        assert!(matches!(Geometry::from_gml("<LineString><posList>1 2 3</posList></LineString>"), Err(Error::InvalidData(_))));
     }
 
     #[test]
@@ -3035,7 +3062,10 @@ mod tests {
         let explicit_2d = r#"<gml:MultiPoint srsDimension="2">
             <gml:pointMember><gml:Point><gml:pos>1 2 3</gml:pos></gml:Point></gml:pointMember>
         </gml:MultiPoint>"#;
-        assert_eq!(Geometry::from_gml(explicit_2d).unwrap(), Geometry::MultiPoint(vec![Coord::xy(1.0, 2.0)]));
+        // Standalone parse_geometry rejects 3 values under explicit srsDimension="2", while
+        // permissive layer/element decoding keeps 2D (no Z).
+        assert!(matches!(Geometry::from_gml(explicit_2d), Err(Error::InvalidData(_))));
+        assert_eq!(geometry(&xml::parse(explicit_2d).unwrap(), 2).unwrap(), Geometry::MultiPoint(vec![Coord::xy(1.0, 2.0)]));
 
         // Duplicate GML creation options with whitespace padding fail atomically.
         let mut write_opts = crate::VectorWriteOptions::default();
