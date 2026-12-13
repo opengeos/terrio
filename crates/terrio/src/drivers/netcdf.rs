@@ -29,7 +29,7 @@ use netcdf_reader::{NcAttrValue, NcAttribute, NcFile, NcFormat, NcGroup, NcType,
 use std::path::Path;
 
 fn err(path: &Path, e: impl std::fmt::Display) -> Error {
-    Error::InvalidData(format!("{}: {e}", path.display()))
+    Error::InvalidData(format!("{}: {e}", crate::vfs::shown_path(path)))
 }
 
 /// Parses GDAL's subdataset syntax, `NETCDF:"file.nc":var` (or unquoted): `(file, variable)`.
@@ -596,7 +596,7 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
         (NcType::UInt64, _) => typed!(u64, U64),
         (NcType::Float, _) => typed!(f32, F32),
         (NcType::Double, _) => typed!(f64, F64),
-        (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", path.display()))),
+        (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", crate::vfs::shown_path(path)))),
     };
 
     // Coordinates: the variables named after the dimensions of the rows and columns.
@@ -778,7 +778,7 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
     if !container {
         gdal_variable_metadata(f, var_ref, (y_dim, x_dim), interleaved || complex.is_some(), &mut raster.metadata);
     } else {
-        for (i, (n, d)) in subdatasets(&vars, &path.display().to_string()).into_iter().enumerate() {
+        for (i, (n, d)) in subdatasets(&vars, &file).into_iter().enumerate() {
             raster.metadata.push((format!("SUBDATASET_{}_NAME", i + 1), n));
             raster.metadata.push((format!("SUBDATASET_{}_DESC", i + 1), d));
         }

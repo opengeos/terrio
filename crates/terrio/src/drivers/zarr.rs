@@ -2717,6 +2717,17 @@ struct ZarrSource {
     /// Whether its header lists the arrays of the group it was opened by (`SUBDATASET_*` items),
     /// which the whole read ([`read_node`]) does not give.
     lists_subdatasets: bool,
+    /// Redacts location-written local store paths in chunk-read errors after lazy open.
+    redaction: Option<std::sync::Arc<LocalRedaction>>,
+}
+
+impl ZarrSource {
+    fn redact(&self, err: Error) -> Error {
+        match &self.redaction {
+            Some(r) => r.apply(err),
+            None => err,
+        }
+    }
 }
 
 impl crate::cog::WindowSource for ZarrSource {
@@ -2773,7 +2784,7 @@ impl crate::cog::WindowSource for ZarrSource {
         if !window.fits(w, h) {
             return Err(bad(format!("window outside the {w}x{h} level")));
         }
-        l.read_with_cancel(window, bands, cancel)
+        l.read_with_cancel(window, bands, cancel).map_err(|e| self.redact(e))
     }
 
     fn read_for_resampling_with_cancel(
@@ -2799,7 +2810,7 @@ impl crate::cog::WindowSource for ZarrSource {
         cancel: Option<&crate::cancel::Cancellation>,
     ) -> Result<Option<RasterData>> {
         let l = self.levels.get(level).ok_or_else(|| bad(format!("no overview {}", level.saturating_sub(1))))?;
-        l.read_sampled_with_cancel(cols, rows, bands, cancel).map(Some)
+        l.read_sampled_with_cancel(cols, rows, bands, cancel).map(Some).map_err(|e| self.redact(e))
     }
 }
 
@@ -2974,7 +2985,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
     levels.insert(0, Level { array, xd, yd, bds, south_up });
-    Ok((header, ZarrSource { levels, lists_subdatasets }))
+    Ok((header, ZarrSource { levels, lists_subdatasets, redaction: None }))
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
@@ -3051,9 +3062,139 @@ fn axes(a: &Array, attrs: &[&Value]) -> (usize, usize) {
     (find(X_NAMES, nd - 1), find(Y_NAMES, nd - 2))
 }
 
+/// Redacts local Zarr store paths written as locations (such as `ftp://user:pw@h/a.zarr`) from
+/// error messages while keeping any `ZARR:"store":/array` child suffix intact.
+struct LocalRedaction {
+    patterns: Vec<(String, String)>,
+}
+
+/// Applies a relative Zarr selector (such as `/../missing`) to an already-redacted base location
+/// (such as `ftp://h/root.zarr`), returning the normalized redacted target (`ftp://h/missing`).
+fn join_redacted_selector(shown: &str, selector: &str) -> String {
+    let (origin, path_part) = if let Some(pos) = shown.find("://") {
+        let host_end = shown[pos + 3..].find('/').map_or(shown.len(), |i| pos + 3 + i);
+        (&shown[..host_end], &shown[host_end..])
+    } else {
+        ("", shown)
+    };
+    let mut segments: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+    for part in selector.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            p => segments.push(p),
+        }
+    }
+    let rebuilt = if origin.is_empty() {
+        if shown.starts_with('/') { format!("/{}", segments.join("/")) } else { segments.join("/") }
+    } else if segments.is_empty() {
+        origin.to_string()
+    } else {
+        format!("{origin}/{}", segments.join("/"))
+    };
+    crate::vfs::shown_local_path(&rebuilt).into_owned()
+}
+
+impl LocalRedaction {
+    /// Builds a redactor for `base_node`, which corresponds to the user-supplied local `path`
+    /// before any `ZARR:"store":/array` child `.join(array)` suffix. Returns `None` when `path`
+    /// is shown verbatim.
+    fn new(base_node: &Node, selected: Option<(&Node, &str)>, path: &Path) -> Option<Self> {
+        let given = path.to_string_lossy();
+        let shown = crate::vfs::shown_local_path(&given);
+        if shown == given {
+            return None;
+        }
+        let full = base_node.display();
+        let (store, key) = base_node.store_and_key();
+        // `full` matches `base_node.display()` and leaves any joined `/array` suffix intact.
+        // Only include `store` or `key` when it can carry credentials or signed queries from `path`
+        // so short non-secret names are not replaced across unrelated message text.
+        let mut patterns: Vec<(String, String)> = Vec::new();
+        let mut push_unique = |cand: &str, repl: &str, override_existing: bool| {
+            if cand.is_empty() {
+                return;
+            }
+            if let Some((_, existing)) = patterns.iter_mut().find(|(p, _)| p == cand) {
+                if override_existing {
+                    *existing = repl.to_string();
+                }
+            } else {
+                patterns.push((cand.to_string(), repl.to_string()));
+            }
+        };
+        let may_carry_credentials = |cand: &str| {
+            crate::vfs::shown_local_path(cand) != cand
+                || cand.contains("://")
+                || cand.contains('@')
+                || cand.contains('?')
+                || cand.contains('#')
+        };
+        for cand in [full.as_str(), store, key, given.as_ref()] {
+            if cand == full.as_str() || cand == given.as_ref() || (key.is_empty() && cand == store) || may_carry_credentials(cand) {
+                push_unique(cand, &shown, false);
+            }
+        }
+        // When a parent-relative selector (such as `../missing` or `..`) normalizes above
+        // `base_node`, normalize against the original path before redacting query/userinfo so
+        // diagnostics name the actual redacted target and override any base store mapping on
+        // equal patterns, while keeping descendant `/array` suffixes intact for child selectors.
+        if let Some((sel, selector)) = selected {
+            let sel_full = sel.display();
+            let is_descendant = sel_full == full || sel_full.strip_prefix(full.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            if !is_descendant {
+                let sel_shown = join_redacted_selector(&given, selector);
+                push_unique(&sel_full, &sel_shown, true);
+                let (sel_store, sel_key) = sel.store_and_key();
+                if may_carry_credentials(sel_key) {
+                    push_unique(sel_key, &sel_shown, true);
+                }
+                if may_carry_credentials(sel_store) {
+                    push_unique(sel_store, &shown, false);
+                }
+            }
+        }
+        patterns.sort_unstable_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+        Some(Self { patterns })
+    }
+
+    /// Replaces any matched pattern in a single left-to-right pass (longest match first) so text
+    /// inserted by an earlier replacement is never re-matched.
+    fn apply(&self, err: Error) -> Error {
+        match err {
+            Error::InvalidData(m) => {
+                let mut out = String::with_capacity(m.len());
+                let mut rest = m.as_str();
+                while !rest.is_empty() {
+                    if let Some((pat, repl)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
+                        out.push_str(repl);
+                        rest = &rest[pat.len()..];
+                    } else if let Some(ch) = rest.chars().next() {
+                        out.push(ch);
+                        rest = &rest[ch.len_utf8()..];
+                    }
+                }
+                Error::InvalidData(out)
+            }
+            e => e,
+        }
+    }
+}
+
+fn redact_local_error(redaction: &Option<std::sync::Arc<LocalRedaction>>, err: Error) -> Error {
+    match redaction {
+        Some(r) => r.apply(err),
+        None => err,
+    }
+}
+
 /// Reads a local Zarr store or array as a raster.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
-    read_node(&Node::local(path))
+    let node = Node::local(path);
+    let redaction = LocalRedaction::new(&node, None, path).map(std::sync::Arc::new);
+    read_node(&node).map_err(|e| redact_local_error(&redaction, e))
 }
 
 fn read_node(node: &Node) -> Result<RasterDataset> {
@@ -3095,25 +3236,34 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Opens the node a dataset name designates (see [`parse_name`]).
-fn open_name(store: &str, array: Option<&str>) -> Result<Node> {
+/// Opens the node a dataset name designates (see [`parse_name`]), returning a redactor for
+/// local stores written as locations so open and lazy chunk-read errors do not leak credentials.
+fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::sync::Arc<LocalRedaction>>)> {
     let loc = crate::vfs::Location::parse(store);
-    let node = match &loc {
+    let (base, local_path) = match &loc {
         crate::vfs::Location::Local(p) => {
             if !is_zarr(p) {
-                return Err(bad(format!("{} is not a Zarr store", p.display())));
+                return Err(bad(format!("{} is not a Zarr store", crate::vfs::shown_path(p))));
             }
-            Node::local(p)
+            (Node::local(p), Some(p.as_path()))
         }
         // Named as given (`az://`, `s3://`...), so that its subdatasets' names open the same way.
         #[cfg(remote)]
-        crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => Node::remote_named(&loc, store)?,
-        _ => return Err(Error::Unsupported(format!("Zarr stores at '{store}' are not supported"))),
+        crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => (Node::remote_named(&loc, store)?, None),
+        _ => return Err(Error::Unsupported(format!("Zarr stores at '{}' are not supported", crate::vfs::shown_local_path(store)))),
     };
-    Ok(match array {
-        Some(a) => node.join(a.trim_start_matches('/')),
-        None => node,
-    })
+    let (node, redaction) = match array {
+        Some(a) => {
+            let selected = base.join(a.trim_start_matches('/'));
+            let redaction = local_path.and_then(|p| LocalRedaction::new(&base, Some((&selected, a)), p)).map(std::sync::Arc::new);
+            (selected, redaction)
+        }
+        None => {
+            let redaction = local_path.and_then(|p| LocalRedaction::new(&base, None, p)).map(std::sync::Arc::new);
+            (base, redaction)
+        }
+    };
+    Ok((node, redaction))
 }
 
 /// Opens a Zarr store, group or array read by window, chunks read when a window needs them:
@@ -3122,10 +3272,13 @@ fn open_name(store: &str, array: Option<&str>) -> Result<Node> {
 pub(crate) fn open_lazy(name: &str) -> Option<Result<crate::LazyRaster>> {
     let (store, array) = parse_name(name)?;
     // A local store is found by its layout whatever its name: read only if Zarr is allowed.
-    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(|node| {
-        let (header, source) = open_node(&node, true)?;
-        Ok(crate::LazyRaster::from_source(header, Box::new(source)))
-    }))
+    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(
+        |(node, redaction)| {
+            let (header, mut source) = open_node(&node, true).map_err(|e| redact_local_error(&redaction, e))?;
+            source.redaction = redaction;
+            Ok(crate::LazyRaster::from_source(header, Box::new(source)))
+        },
+    ))
 }
 
 /// Opens an array (or the single array of a group) of a store whose objects the caller fetches,
@@ -3146,7 +3299,7 @@ pub(crate) fn open_named(name: &str) -> Option<Result<RasterDataset>> {
     Some(
         super::check_recognised(RasterDriver::Zarr, name)
             .and_then(|()| open_name(&store, array.as_deref()))
-            .and_then(|node| read_node(&node)),
+            .and_then(|(node, redaction)| read_node(&node).map_err(|e| redact_local_error(&redaction, e))),
     )
 }
 
@@ -6040,6 +6193,127 @@ mod tests {
         // Uncancelled sampled read still succeeds and preserves sparse chunk selection.
         let ok = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), None).unwrap();
         assert!(ok.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_error_redacts_complete_node_path_when_root_is_an_ancestor_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let ancestor = dir.path().join("ftp:");
+        std::fs::create_dir_all(&ancestor).unwrap();
+        std::fs::write(ancestor.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let node = Node::local(&ancestor).join("user:FAKE-TOKEN@127.0.0.1/missing.zarr");
+        let redaction =
+            LocalRedaction::new(&node, None, Path::new("ftp://user:FAKE-TOKEN@127.0.0.1/missing.zarr")).map(std::sync::Arc::new);
+        let err = read_node(&node).unwrap_err();
+        let redacted = redact_local_error(&redaction, err);
+        let msg = redacted.to_string();
+        assert!(msg.contains("ftp://127.0.0.1/missing.zarr"), "expected redacted location: {msg}");
+        assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
+
+        // Also cover Store::json errors that format the node-relative key separately from store.name.
+        let bad_leaf = ancestor.join("user:FAKE-TOKEN@127.0.0.1/missing.zarr");
+        std::fs::create_dir_all(&bad_leaf).unwrap();
+        std::fs::write(bad_leaf.join(".zarray"), "{not json").unwrap();
+        let err = read_node(&node).unwrap_err();
+        let redacted = redact_local_error(&redaction, err);
+        let msg = redacted.to_string();
+        assert!(msg.contains("ftp://127.0.0.1/missing.zarr"), "expected redacted location: {msg}");
+        assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
+
+        // Replacing `full` must not re-match `key` ("a.zarr") inside the inserted `shown` string.
+        let host_group = dir.path().join("host_only/ftp:/user:FAKE-TOKEN@h");
+        std::fs::create_dir_all(&host_group).unwrap();
+        std::fs::write(host_group.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let leaf_node = Node::local(&host_group).join("a.zarr");
+        let leaf_redaction = LocalRedaction::new(&leaf_node, None, Path::new("ftp://user:FAKE-TOKEN@h/a.zarr")).map(std::sync::Arc::new);
+        let err = read_node(&leaf_node).unwrap_err();
+        let redacted = redact_local_error(&leaf_redaction, err);
+        let msg = redacted.to_string();
+        assert!(msg.starts_with("Zarr: ftp://h/a.zarr:"), "unexpected double replacement: {msg}");
+        assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
+
+        // For `ZARR:"<store>":/arr`, redacting the store prefix preserves the `/arr` suffix and
+        // also redacts chunk-read errors on a lazy `ZarrSource`.
+        let store_dir = dir.path().join("zarr_child/ftp:/user:FAKE-TOKEN@h/a.zarr");
+        let arr_dir = store_dir.join("arr");
+        std::fs::create_dir_all(&arr_dir).unwrap();
+        std::fs::write(store_dir.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(
+            arr_dir.join(".zarray"),
+            r#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f4","compressor":{"id":"gzip","level":1},"fill_value":0.0,"order":"C","filters":null}"#,
+        )
+        .unwrap();
+        std::fs::write(arr_dir.join("0.0"), b"not valid gzip").unwrap();
+        let base_node = Node::local(&store_dir);
+        let child_node = base_node.join("arr");
+        let store_redaction = LocalRedaction::new(&base_node, Some((&child_node, "/arr")), Path::new("ftp://user:FAKE-TOKEN@h/a.zarr"))
+            .map(std::sync::Arc::new);
+        let (header, mut source) = open_node(&child_node, true).unwrap();
+        source.redaction = store_redaction;
+        let lazy_err = crate::cog::WindowSource::read(&mut source, 0, crate::Window::full(header.raster.cols, header.raster.rows), &[1])
+            .unwrap_err()
+            .to_string();
+        assert!(lazy_err.contains("ftp://h/a.zarr/arr/0.0"), "expected preserved array and chunk suffix: {lazy_err}");
+        assert!(!lazy_err.contains("FAKE-TOKEN") && !lazy_err.contains("user:"), "leaked credentials: {lazy_err}");
+
+        // Parent-relative selectors (`../missing`) that normalize above the base store node must
+        // preserve the normalized selected target (`ftp://h/missing`) without leaking credentials.
+        let parent_root = dir.path().join("zarr_parent/ftp:");
+        let parent_host = parent_root.join("user:FAKE-TOKEN@h");
+        let parent_store = parent_host.join("root.zarr");
+        std::fs::create_dir_all(&parent_store).unwrap();
+        std::fs::write(parent_root.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(parent_host.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(parent_store.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let parent_base = Node::local(&parent_store);
+        let escaped = parent_base.join("../missing");
+        let parent_redaction =
+            LocalRedaction::new(&parent_base, Some((&escaped, "/../missing")), Path::new("ftp://user:FAKE-TOKEN@h/root.zarr"))
+                .map(std::sync::Arc::new);
+        let escaped_err = redact_local_error(&parent_redaction, read_node(&escaped).unwrap_err()).to_string();
+        assert!(escaped_err.contains("ftp://h/missing"), "expected normalized target: {escaped_err}");
+        assert!(!escaped_err.contains("FAKE-TOKEN") && !escaped_err.contains("user:"), "leaked credentials: {escaped_err}");
+
+        // Selecting `/..` when the parent group is the store root must override the base store
+        // mapping so diagnostics name `ftp://h` instead of `ftp://h/root.zarr`.
+        let root_host = dir.path().join("zarr_parent_root/ftp:/user:FAKE-TOKEN@h");
+        let root_store = root_host.join("root.zarr");
+        std::fs::create_dir_all(&root_store).unwrap();
+        std::fs::write(root_host.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(root_store.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let root_base = Node::local(&root_store);
+        let root_escaped = root_base.join("..");
+        let root_redaction = LocalRedaction::new(&root_base, Some((&root_escaped, "/..")), Path::new("ftp://user:FAKE-TOKEN@h/root.zarr"))
+            .map(std::sync::Arc::new);
+        let root_err = redact_local_error(&root_redaction, read_node(&root_escaped).unwrap_err()).to_string();
+        assert!(root_err.contains("ftp://h:") && !root_err.contains("root.zarr"), "expected store-root target: {root_err}");
+        assert!(!root_err.contains("FAKE-TOKEN") && !root_err.contains("user:"), "leaked credentials: {root_err}");
+
+        // Signed-query ancestor stores (normalized paths containing `?` or `#` without `://` or `@`)
+        // must also be redacted when Store::json formats the store name and relative key separately,
+        // and parent-relative selectors normalize against the original path before query redaction.
+        {
+            let query_root = dir.path().join("zarr_query/ftp:/h/root.zarr?sig=FAKE-SIG");
+            let query_child = query_root.join("child");
+            std::fs::create_dir_all(&query_child).unwrap();
+            std::fs::write(query_root.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+            std::fs::write(query_child.join(".zarray"), "{not json").unwrap();
+            let query_node = Node::local(&query_child);
+            let query_redaction =
+                LocalRedaction::new(&query_node, None, Path::new("ftp://h/root.zarr?sig=FAKE-SIG/child")).map(std::sync::Arc::new);
+            let query_err = redact_local_error(&query_redaction, read_node(&query_node).unwrap_err()).to_string();
+            assert!(query_err.contains("ftp://h/root.zarr"), "expected redacted store location: {query_err}");
+            assert!(!query_err.contains("FAKE-SIG") && !query_err.contains("sig="), "leaked signed query: {query_err}");
+
+            let query_escaped = query_node.join("../missing");
+            let query_esc_redaction =
+                LocalRedaction::new(&query_node, Some((&query_escaped, "/../missing")), Path::new("ftp://h/root.zarr?sig=FAKE-SIG/child"))
+                    .map(std::sync::Arc::new);
+            let query_esc_err = redact_local_error(&query_esc_redaction, read_node(&query_escaped).unwrap_err()).to_string();
+            assert!(query_esc_err.contains("ftp://h/root.zarr") && !query_esc_err.contains("ftp://h/missing"), "{query_esc_err}");
+            assert!(!query_esc_err.contains("FAKE-SIG") && !query_esc_err.contains("sig="), "leaked signed query: {query_esc_err}");
+        }
     }
 
     #[test]
