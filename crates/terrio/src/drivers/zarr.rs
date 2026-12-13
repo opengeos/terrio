@@ -1057,14 +1057,12 @@ fn blosc_blocks(
     let compressor = flags >> 5;
     for (j, dst) in out.chunks_mut(blocksize).enumerate().take(nblocks) {
         let bsize = dst.len();
-        let leftover = bsize < blocksize;
-        let split = flags & 0x10 == 0 && typesize <= 16 && blocksize / typesize >= 128 && !leftover;
-        let nsplits = if split { typesize } else { 1 };
+        let nsplits = blosc_splits(flags, typesize, blocksize, bsize < blocksize);
         let pos = le_u32_at(src, 16 + 4 * j).ok_or_else(|| bad("Blosc: truncated block offsets"))?;
         if bit_shuffle && bsize >= typesize {
             // Decompressed in place, its byte planes in the scratch block, interleaved back.
             blosc_block(src, pos, nsplits, compressor, dst)?;
-            bit_unshuffle(dst, &mut block[..bsize], typesize, src[0]);
+            bit_unshuffle(dst, &mut block[..bsize], typesize, src[0], true);
         } else if byte_shuffle {
             blosc_block(src, pos, nsplits, compressor, &mut block[..bsize])?;
             // The block holds byte 0 of every element, then byte 1...
@@ -1074,7 +1072,7 @@ fn blosc_blocks(
             if typesize == 2 {
                 interleave(&block[..bsize], dst, typesize, n);
             } else {
-                interleave_avx2(&block[..bsize], dst, typesize, n);
+                interleave_avx2(&block[..bsize], n, 0, dst, typesize, n);
             }
             dst[n * typesize..].copy_from_slice(&block[n * typesize..bsize]);
         } else {
@@ -1082,6 +1080,90 @@ fn blosc_blocks(
         }
     }
     Ok(())
+}
+
+/// How many streams a Blosc block holds: one per byte of the element for blocks of 128 elements
+/// or more (not the last, shorter one), unless the header forbids it.
+fn blosc_splits(flags: u8, typesize: usize, blocksize: usize, leftover: bool) -> usize {
+    let split = flags & 0x10 == 0 && typesize <= 16 && blocksize / typesize >= 128 && !leftover;
+    if split { typesize } else { 1 }
+}
+
+/// Where the elements `first..first + count` (of `size` bytes) of a chunk go: calls `write(from,
+/// dst)` for each run `dst` of the read's output they are placed in, `from` elements into the
+/// range, `dst` being `dst.len() / size` of them. Nothing is called for elements outside the read.
+type Place<'a> = dyn FnMut(usize, usize, &mut dyn FnMut(usize, &mut [u8])) + 'a;
+
+/// Whether a Blosc chunk of `n` elements of `size` bytes is one [`blosc_place`] reads: byte or bit
+/// shuffled with the element as its type, blocks of whole elements.
+fn blosc_places(src: &[u8], n: usize, size: usize) -> bool {
+    let (Some(nbytes), Some(blocksize)) = (le_u32_at(src, 4), le_u32_at(src, 8)) else { return false };
+    if src.len() < 16 || src[3] as usize != size || size < 2 || n.checked_mul(size) != Some(nbytes) {
+        return false;
+    }
+    // A bit-shuffled block has its planes beside it in the scratch.
+    let scratch = match src[2] & 0x07 {
+        0x01 | 0x05 => blocksize.min(nbytes),
+        0x04 => blocksize.min(nbytes).saturating_mul(2),
+        _ => return false,
+    };
+    blocksize > 0 && blocksize % size == 0 && scratch <= BLOSC_SCRATCH_KEPT
+}
+
+/// Decompresses the shuffled Blosc chunk `src` ([`blosc_places`]) block by block into `place`,
+/// each block unshuffled into the output rows it belongs to rather than into a buffer of the whole
+/// chunk that is copied there afterwards. Errors as [`blosc_decompress`] does.
+fn blosc_place(src: &[u8], size: usize, place: &mut Place) -> Result<()> {
+    let flags = src[2];
+    let bit = flags & 0x01 == 0;
+    let nbytes = le_u32_at(src, 4).unwrap_or(0);
+    let blocksize = le_u32_at(src, 8).unwrap_or(0);
+    let mut scratch = BLOSC_SCRATCH.take();
+    let wanted = blocksize.min(nbytes) * if bit { 2 } else { 1 };
+    let mut run = || -> Result<()> {
+        if scratch.len() < wanted {
+            let more = wanted - scratch.len();
+            crate::dataset::fallible::reserve(&mut scratch, more, "a Blosc block")?;
+            scratch.resize(wanted, 0);
+        }
+        for j in 0..nbytes.div_ceil(blocksize) {
+            let bsize = blocksize.min(nbytes - j * blocksize);
+            let nsplits = blosc_splits(flags, size, blocksize, bsize < blocksize);
+            let pos = le_u32_at(src, 16 + 4 * j).ok_or_else(|| bad("Blosc: truncated block offsets"))?;
+            let (data, beside) = scratch.split_at_mut(bsize);
+            blosc_block(src, pos, nsplits, flags >> 5, data)?;
+            let nelems = bsize / size;
+            // The elements read from the planes (the first `whole`, byte `k` of element `e` being
+            // byte `e` of plane `k`, `stride` bytes apart); a bit-shuffled block's others stay as decoded.
+            let (planes, stride, whole): (&[u8], usize, usize) = if bit {
+                let whole = if src[0] <= 2 && !nelems.is_multiple_of(8) { 0 } else { nelems - nelems % 8 };
+                if whole > 0 {
+                    bit_unshuffle(data, &mut beside[..bsize], size, src[0], false);
+                }
+                (&beside[..bsize], whole, whole)
+            } else {
+                (&data[..], nelems, nelems)
+            };
+            let data = &data[..];
+            place(j * blocksize / size, nelems, &mut |from, dst| {
+                let count = dst.len() / size;
+                let planed = count.min(whole.saturating_sub(from));
+                // 2-byte elements interleaved faster in the baseline build, as in `blosc_blocks`.
+                if size == 2 {
+                    interleave_from(planes, stride, from, dst, size, planed);
+                } else {
+                    interleave_avx2(planes, stride, from, dst, size, planed);
+                }
+                dst[planed * size..].copy_from_slice(&data[(from + planed) * size..(from + count) * size]);
+            });
+        }
+        Ok(())
+    };
+    let done = run();
+    if scratch.capacity() <= BLOSC_SCRATCH_KEPT {
+        BLOSC_SCRATCH.set(scratch);
+    }
+    done
 }
 
 /// The little-endian `u32` at offset `i` of `src`, if it holds one.
@@ -1136,23 +1218,30 @@ fn blosc_block(src: &[u8], mut pos: usize, nsplits: usize, compressor: u8, dst: 
 /// sizes take a loop of their size, which the compiler turns into vector instructions.
 #[inline(always)]
 fn interleave(planes: &[u8], out: &mut [u8], typesize: usize, n: usize) {
+    interleave_from(planes, n, 0, out, typesize, n)
+}
+
+/// [`interleave`] of the `count` elements from element `from` of `typesize` planes `stride` bytes
+/// apart, into the first `count * typesize` bytes of `out`.
+#[inline(always)]
+fn interleave_from(planes: &[u8], stride: usize, from: usize, out: &mut [u8], typesize: usize, count: usize) {
     #[inline(always)]
-    fn fixed<const T: usize>(planes: &[u8], out: &mut [u8], n: usize) {
-        let p: [&[u8]; T] = std::array::from_fn(|k| &planes[k * n..(k + 1) * n]);
-        for (e, item) in out[..n * T].as_chunks_mut::<T>().0.iter_mut().enumerate() {
+    fn fixed<const T: usize>(planes: &[u8], stride: usize, from: usize, out: &mut [u8], count: usize) {
+        let p: [&[u8]; T] = std::array::from_fn(|k| &planes[k * stride + from..k * stride + from + count]);
+        for (e, item) in out[..count * T].as_chunks_mut::<T>().0.iter_mut().enumerate() {
             for k in 0..T {
                 item[k] = p[k][e];
             }
         }
     }
     match typesize {
-        1 => out[..n].copy_from_slice(&planes[..n]),
-        2 => fixed::<2>(planes, out, n),
-        4 => fixed::<4>(planes, out, n),
-        8 => fixed::<8>(planes, out, n),
+        1 => out[..count].copy_from_slice(&planes[from..from + count]),
+        2 => fixed::<2>(planes, stride, from, out, count),
+        4 => fixed::<4>(planes, stride, from, out, count),
+        8 => fixed::<8>(planes, stride, from, out, count),
         _ => {
             for k in 0..typesize {
-                for (e, &b) in planes[k * n..(k + 1) * n].iter().enumerate() {
+                for (e, &b) in planes[k * stride + from..k * stride + from + count].iter().enumerate() {
                     out[e * typesize + k] = b;
                 }
             }
@@ -1161,9 +1250,9 @@ fn interleave(planes: &[u8], out: &mut [u8], typesize: usize, n: usize) {
 }
 
 avx2_rows! {
-    /// [`interleave`], in AVX2 instructions where the CPU has them.
-    fn interleave_avx2[](planes: &[u8], out: &mut [u8], typesize: usize, n: usize) {
-        interleave(planes, out, typesize, n)
+    /// [`interleave_from`], in AVX2 instructions where the CPU has them.
+    fn interleave_avx2[](planes: &[u8], stride: usize, from: usize, out: &mut [u8], typesize: usize, count: usize) {
+        interleave_from(planes, stride, from, out, typesize, count)
     }
 }
 
@@ -1171,7 +1260,8 @@ avx2_rows! {
     /// Undoes Blosc's bit shuffle of `block` in place, with `planes` (as large) as scratch: bit `kk`
     /// of byte `j` of element `i` is stored at bit `(j * 8 + kk) * n + i`
     /// (least significant bit first), over a multiple `n` of 8 elements (Blosc format version 2
-    /// leaves blocks of other sizes as they are; later versions leave the rest in place).
+    /// leaves blocks of other sizes as they are; later versions leave the rest in place). Without
+    /// `back`, the planes are left in `planes` rather than interleaved back into `block`.
     ///
     /// Eight elements at a time: bits `kk` of byte `j` of elements `8g..8g + 8` are byte `g` of bit
     /// row `j * 8 + kk`, so the eight rows' bytes `g` are an 8 x 8 bit matrix whose transpose holds
@@ -1181,7 +1271,7 @@ avx2_rows! {
     /// The matrices of `BIT_LANES` x 8 consecutive groups are built together, from 8 bytes of each
     /// row in each lane (an 8 x 8 byte transpose), and transposed together: operations on whole
     /// arrays of lanes, which the AVX2 build runs in vector registers.
-    fn bit_unshuffle[](block: &mut [u8], planes: &mut [u8], typesize: usize, version: u8) {
+    fn bit_unshuffle[](block: &mut [u8], planes: &mut [u8], typesize: usize, version: u8, back: bool) {
         const BIT_LANES: usize = 4;
         let bsize = block.len();
         let nelems = bsize / typesize;
@@ -1229,7 +1319,9 @@ avx2_rows! {
             }
         }
         // The bytes past the last 8 elements are left in place.
-        interleave(planes, block, typesize, n);
+        if back {
+            interleave(planes, block, typesize, n);
+        }
     }
 }
 
@@ -1547,6 +1639,52 @@ fn scatter_strided(
     }
 }
 
+/// The part of a chunk (C order, shape `cshape`, at `origin`) inside the region of shape `shape` at
+/// `start` that the `count` elements from element `first` of the chunk make, placed in the
+/// region's buffer `out` (C order, elements of `size` bytes) as [`Place`] says: `write` is called
+/// with each run of `out` they go to, which it fills.
+#[allow(clippy::too_many_arguments)]
+fn place_elements(
+    origin: &[usize],
+    cshape: &[usize],
+    (first, count): (usize, usize),
+    out: &mut [u8],
+    start: &[usize],
+    shape: &[usize],
+    size: usize,
+    write: &mut dyn FnMut(usize, &mut [u8]),
+) {
+    let nd = cshape.len();
+    let row = cshape[nd - 1].max(1);
+    let (lo, hi) = (origin[nd - 1].max(start[nd - 1]), (origin[nd - 1] + row).min(start[nd - 1] + shape[nd - 1]));
+    let outer = &cshape[..nd - 1];
+    // The row of the chunk's elements holding element `first`, and its index along each outer dimension.
+    let mut r = first / row;
+    let mut idx = unravel(r, outer);
+    let end = first + count;
+    while r * row < end {
+        let inside = (0..nd - 1).all(|d| (start[d]..start[d] + shape[d]).contains(&(origin[d] + idx[d])));
+        // The row's elements within the range and the region.
+        let (a, b) = ((r * row).max(first).max(r * row + lo - origin[nd - 1]), (r * row + row).min(end).min(r * row + hi - origin[nd - 1]));
+        if inside && a < b {
+            let mut o = 0usize;
+            for d in 0..nd - 1 {
+                o = o * shape[d] + (origin[d] + idx[d] - start[d]);
+            }
+            o = o * shape[nd - 1] + (origin[nd - 1] + a - r * row - start[nd - 1]);
+            write(a - first, &mut out[o * size..(o + b - a) * size]);
+        }
+        r += 1;
+        for d in (0..nd - 1).rev() {
+            idx[d] += 1;
+            if idx[d] < outer[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+}
+
 /// Byte ranges of a shard closer than this are fetched in one request. Inner chunks are stored in
 /// C order, so a window narrower than its shard leaves whole inner chunks between its rows. A gap of
 /// 4 KiB, smaller than an inner chunk of real data, leaves those out of the read, as GDAL 3.13.3
@@ -1726,6 +1864,10 @@ fn check_chunks(a: &Array, allow_big: bool) -> Result<()> {
 /// shape.
 type Put<'a> = dyn Fn(&[u8], &[usize], &[usize], &[usize]) + Sync + 'a;
 
+/// [`Place`] for the chunk of shape `cshape` at origin `origin` (given after the elements'
+/// range), where a read puts its chunks' elements without a buffer of the chunk to copy from.
+type PlaceChunk<'a> = dyn Fn(&[usize], &[usize], usize, usize, &mut dyn FnMut(usize, &mut [u8])) + Sync + 'a;
+
 /// The position of the chunk at grid position `idx` in the array's grid, in C order: its key in
 /// [`crate::block_cache`]. `None` past the address space.
 fn chunk_slot(a: &Array, idx: &[usize]) -> Option<usize> {
@@ -1785,7 +1927,7 @@ fn decode_chunk(
     region: Option<(&[usize], &[usize])>,
     cancel: Option<&crate::cancel::Cancellation>,
     wanted: &(dyn Fn(&[usize], &[usize]) -> bool + Sync),
-    put: &Put,
+    (put, place): (&Put, Option<&PlaceChunk>),
 ) -> Result<()> {
     if let Some(c) = cancel {
         c.check()?;
@@ -1850,13 +1992,31 @@ fn decode_chunk(
         }
         let raw = if a.kept_remotely { a.node.get_document(&key) } else { a.node.get(&key, Range::Whole) };
         let Some(raw) = raw.map_err(err)? else { return Ok(()) };
-        let buf = chunk_buffer(p, raw, &a.chunks, a.data_type, &fill, allow_big).map_err(|e| {
+        let forget = |e: Error| {
             // Not kept for the next open: the server may answer well once it recovers.
             if a.kept_remotely {
                 a.node.forget_document(&key);
             }
             err(e)
-        })?;
+        };
+        // A byte-shuffled Blosc chunk read whole is unshuffled into the output's rows, not into a
+        // buffer of the chunk that is copied there.
+        let size = a.data_type.size_bytes();
+        if let Some(place) = place
+            && let [Codec::Blosc] = p.codecs[..]
+            && !a.chunks.is_empty()
+            && p.order.is_none()
+            && p.little_endian
+            && !p.converts(a.data_type)
+            && !keeps(&origin, &a.chunks)
+            && element_count(&a.chunks).is_ok_and(|n| blosc_places(&raw, n, size))
+        {
+            p.check_chunk_size(&a.chunks, a.data_type, allow_big).map_err(err)?;
+            blosc_place(&raw, size, &mut |first, count, write| place(&origin, &a.chunks, first, count, write)).map_err(forget)?;
+            recycle(raw);
+            return Ok(());
+        }
+        let buf = chunk_buffer(p, raw, &a.chunks, a.data_type, &fill, allow_big).map_err(forget)?;
         put(&buf.bytes, &buf.strides, &origin, &a.chunks);
         keep(0, &origin, &a.chunks, buf);
         return Ok(());
@@ -2072,6 +2232,11 @@ fn fill_region(
             scatter_strided(bytes, strides, origin, cshape, &mut o, start, shape, size);
         }
     };
+    let place = |origin: &[usize], cshape: &[usize], first: usize, count: usize, write: &mut dyn FnMut(usize, &mut [u8])| {
+        if let Ok(mut o) = out.lock() {
+            place_elements(origin, cshape, (first, count), &mut o, start, shape, size, write);
+        }
+    };
     let wanted =
         |iorigin: &[usize], ishape: &[usize]| (0..nd).all(|d| iorigin[d] < start[d] + shape[d] && iorigin[d] + ishape[d] > start[d]);
     let (at_once, inner_at_once, waiting) = read_plan(a, total, requests);
@@ -2081,7 +2246,7 @@ fn fill_region(
             c.check()?;
         }
         let idx: Vec<usize> = unravel(i, &counts).iter().zip(&first).map(|(k, f)| k + f).collect();
-        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, cancel, &wanted, &put)
+        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, cancel, &wanted, (&put, Some(&place)))
     })?;
     if let Some(c) = cancel {
         c.check()?;
@@ -2184,7 +2349,7 @@ fn read_points(a: &Array, sel: &[Vec<usize>], cancel: Option<&crate::cancel::Can
                 }
             }
         };
-        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, cancel, &wanted, &put)
+        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, cancel, &wanted, (&put, None))
     })?;
     if let Some(c) = cancel {
         c.check()?;
@@ -4464,7 +4629,7 @@ mod tests {
     /// [`bit_unshuffle`] of a whole block, into a new buffer.
     fn bit_unshuffled(block: &[u8], typesize: usize, version: u8) -> Vec<u8> {
         let (mut out, mut planes) = (block.to_vec(), vec![0x5A; block.len()]);
-        bit_unshuffle(&mut out, &mut planes, typesize, version);
+        bit_unshuffle(&mut out, &mut planes, typesize, version, true);
         out
     }
 
@@ -4545,6 +4710,77 @@ mod tests {
                 assert!(out[k * bsize..(k + 1) * bsize] == want[..], "shuffle {shuffle:#x}, block {k}");
             }
         }
+    }
+
+    /// A shuffled Blosc chunk placed block by block into a region's rows, in any region of the
+    /// chunk and with blocks ending inside a row, holds the bytes that decoding the chunk and
+    /// copying it there does, and a corrupt stream is the error decoding it is.
+    #[test]
+    fn blosc_blocks_are_unshuffled_into_the_regions_rows() {
+        let (size, cshape, origin) = (4usize, [5usize, 7, 6], [10usize, 0, 12]);
+        let n: usize = cshape.iter().product();
+        let data: Vec<u8> = (0..n * size).map(|i| (i * 37 % 251) as u8).collect();
+        // Unsplit (0x10), LZ4 (compressor 1); blocks of 40 elements and a last one of 10, the
+        // streams stored (a stream as long as its block is stored as it is).
+        let (blocksize, nblocks) = (40 * size, n.div_ceil(40));
+        let chunk = |version: u8, shuffle: u8| {
+            let mut src = vec![version, 1, 1 << 5 | 0x10 | shuffle, size as u8];
+            for v in [n * size, blocksize, 0] {
+                src.extend((v as u32).to_le_bytes());
+            }
+            let mut at = 16 + 4 * nblocks;
+            for b in data.chunks(blocksize) {
+                src.extend((at as u32).to_le_bytes());
+                at += 4 + b.len();
+            }
+            for b in data.chunks(blocksize) {
+                src.extend((b.len() as u32).to_le_bytes());
+                src.extend(b);
+            }
+            src
+        };
+        for (version, shuffle) in [(2, 0x01), (2, 0x04), (3, 0x04)] {
+            let src = chunk(version, shuffle);
+            assert!(blosc_places(&src, n, size));
+            let decoded = blosc_decompress(&src, n * size).unwrap();
+            assert_ne!(decoded, data);
+            // Regions of an array holding the chunk among others: whole, inside, past its ends.
+            for (start, shape) in [
+                ([10usize, 0, 12], [5usize, 7, 6]),
+                ([11, 2, 13], [3, 4, 3]),
+                ([8, 0, 10], [8, 9, 9]),
+                ([12, 6, 17], [2, 1, 3]),
+                ([0, 0, 0], [11, 3, 13]),
+            ] {
+                let len: usize = shape.iter().product::<usize>() * size;
+                let mut want = vec![0xEE; len];
+                scatter(&decoded, &origin, &cshape, &mut want, &start, &shape, size);
+                let mut got = vec![0xEE; len];
+                let mut place = |first: usize, count: usize, write: &mut dyn FnMut(usize, &mut [u8])| {
+                    place_elements(&origin, &cshape, (first, count), &mut got, &start, &shape, size, write)
+                };
+                blosc_place(&src, size, &mut place).unwrap();
+                assert_eq!(got, want, "version {version}, shuffle {shuffle:#x}, region {start:?} {shape:?}");
+            }
+        }
+        // A stream past the chunk's end, and a chunk cut off, are errors as when decoding the chunk.
+        let src = chunk(2, 0x01);
+        let mut past = src.clone();
+        past[16 + 4 * nblocks..][..4].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        let mut none = |_: usize, _: usize, _: &mut dyn FnMut(usize, &mut [u8])| {};
+        for bad_src in [&past[..], &src[..src.len() - 3]] {
+            let a = blosc_place(bad_src, size, &mut none).unwrap_err().to_string();
+            let b = blosc_decompress(bad_src, n * size).unwrap_err().to_string();
+            assert_eq!(a, b);
+        }
+        // Not placed: an element other than the type, no shuffle, an unusual block size.
+        assert!(!blosc_places(&src, n, 2) && !blosc_places(&src, n + 1, size));
+        let mut plain = src.clone();
+        plain[2] &= !0x01;
+        assert!(!blosc_places(&plain, n, size));
+        let mut odd = src.clone();
+        odd[8..12].copy_from_slice(&(blocksize as u32 + 1).to_le_bytes());
+        assert!(!blosc_places(&odd, n, size));
     }
 
     /// A Blosc block split into one stream per byte of its elements is refused when its size is
@@ -4733,10 +4969,19 @@ mod tests {
                         .map(|i| if i < nelems * typesize { block[(i % typesize) * nelems + i / typesize] } else { 0xA5 })
                         .collect();
                     // Both the plain copy and the one dispatched to AVX2 where the CPU has it.
-                    for interleaves in [interleave, interleave_avx2] {
+                    for avx2 in [false, true] {
                         let mut out = vec![0xA5; bsize];
-                        interleaves(&block, &mut out, typesize, nelems);
-                        assert_eq!(out, expected, "{typesize} {nelems} {extra}");
+                        if avx2 {
+                            interleave_avx2(&block, nelems, 0, &mut out, typesize, nelems);
+                        } else {
+                            interleave(&block, &mut out, typesize, nelems);
+                        }
+                        assert_eq!(out, expected, "{typesize} {nelems} {extra} {avx2}");
+                        // From the middle of the planes.
+                        let (from, count) = (nelems / 3, nelems - nelems / 3 - nelems / 5);
+                        let mut part = vec![0xA5; count * typesize];
+                        interleave_from(&block, nelems, from, &mut part, typesize, count);
+                        assert_eq!(part[..], expected[from * typesize..(from + count) * typesize], "{typesize} {nelems} from {from}");
                     }
                 }
             }
@@ -4888,6 +5133,17 @@ mod tests {
             serde_json::from_slice(&std::fs::read(p.join(name).join(file)).unwrap()).unwrap()
         };
         let same = |p: &Path| assert_eq!(read(p).unwrap().raster.data_u16().unwrap(), &values[..], "{}", p.display());
+        // Windows of band 1 (70 x 90), across chunks and blocks that end inside a row.
+        let band_1 = &values[70 * 90..2 * 70 * 90];
+        let windows = |p: &Path| {
+            let mut lazy = crate::LazyRaster::open(p.to_str().unwrap()).unwrap();
+            for (x, y, width, height) in [(0, 0, 70, 90), (5, 7, 33, 40), (69, 89, 1, 1), (0, 30, 70, 11), (0, 40, 64, 40)] {
+                let options = crate::WindowOptions { bands: vec![2], overview: None };
+                let got = lazy.read_window(crate::Window::new(x, y, width, height), &options).unwrap();
+                let want: Vec<u16> = (y..y + height).flat_map(|r| (x..x + width).map(move |c| band_1[r * 70 + c])).collect();
+                assert_eq!(got.raster.data_u16().unwrap(), &want[..], "{} window {x} {y} {width} {height}", p.display());
+            }
+        };
         let blosc = [("COMPRESS", "BLOSC")];
         let p = write("default", &blosc).unwrap();
         assert_eq!(meta(&p, ".zarray")["compressor"], json!({"id": "blosc", "cname": "lz4", "clevel": 5, "shuffle": 1, "blocksize": 0}));
@@ -4909,8 +5165,16 @@ mod tests {
                     )
                     .unwrap();
                     same(&p);
+                    windows(&p);
                 }
             }
+        }
+        // Chunks of 40 x 32 pixels in blocks of 4096 bytes: windows covering some whole.
+        for shuffle in ["BYTE", "BIT"] {
+            let co = [("COMPRESS", "BLOSC"), ("BLOSC_SHUFFLE", shuffle), ("BLOSC_BLOCKSIZE", "4096"), ("BLOCKSIZE", "1,40,32")];
+            let p = write(&format!("chunked{shuffle}"), &co).unwrap();
+            same(&p);
+            windows(&p);
         }
         let p = write("v2bit", &[("COMPRESS", "BLOSC"), ("BLOSC_CNAME", "zlib"), ("BLOSC_SHUFFLE", "BIT"), ("BLOSC_CLEVEL", "3")]).unwrap();
         assert_eq!(meta(&p, ".zarray")["compressor"], json!({"id": "blosc", "cname": "zlib", "clevel": 3, "shuffle": 2, "blocksize": 0}));
@@ -6146,7 +6410,8 @@ mod tests {
         };
         // On the pool, as a read's chunks are: a call from outside it runs serially while
         // another test's call holds the pool.
-        crate::par::install(|| decode_chunk(&a, &[0, 0], false, (crate::par::threads(), false), None, None, &|_, _| true, &put)).unwrap();
+        crate::par::install(|| decode_chunk(&a, &[0, 0], false, (crate::par::threads(), false), None, None, &|_, _| true, (&put, None)))
+            .unwrap();
         let (mut rows, _, most, _) = state.into_inner().unwrap();
         rows.sort();
         assert_eq!(rows, (0..8).map(|r| (r, (r * 8..r * 8 + 8).map(|v| v as u8).collect::<Vec<_>>())).collect::<Vec<_>>());
