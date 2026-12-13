@@ -1381,6 +1381,9 @@ impl ParquetEncoder {
     pub(crate) fn with_options(mut self, options: &ParquetOptions) -> Result<Self> {
         options.check()?;
         self.options = *options;
+        // Resolved now, so that a codec the build cannot write is refused before the output file
+        // is created.
+        self.compression()?;
         Ok(self)
     }
 
@@ -2861,5 +2864,29 @@ mod tests {
         assert_eq!(rows, [10, 10, 5]);
         assert!(meta.row_group(0).columns().iter().all(|c| matches!(c.compression(), Compression::GZIP(_))));
         assert_eq!(read_filtered(dst.to_str().unwrap(), None).unwrap().features.len(), 25);
+    }
+
+    /// Options set as fields, not through `set`, are checked too: an empty row group size is
+    /// refused (it would panic or never finish), and so is a codec this build cannot write, before
+    /// an output file is created or emptied.
+    #[test]
+    fn options_set_as_fields_are_refused_before_writing() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("n", FieldType::Integer));
+        l.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        let empty = ParquetOptions { row_group_size: 0, ..Default::default() };
+        assert!(matches!(to_bytes_with(&l, &empty), Err(Error::InvalidArgument(_))));
+        #[cfg(not(feature = "libzstd"))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, dst) = (dir.path().join("in.parquet"), dir.path().join("out.parquet"));
+            write(&l, src.to_str().unwrap()).unwrap();
+            std::fs::write(&dst, b"existing output").unwrap();
+            let mut options = crate::stream::ConvertOptions::default();
+            options.write.parquet.compression = ParquetCompression::Zstd;
+            let err = crate::stream::convert(src.to_str().unwrap(), dst.to_str().unwrap(), &options).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{err}");
+            assert_eq!(std::fs::read(&dst).unwrap(), b"existing output");
+        }
     }
 }

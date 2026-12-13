@@ -96,8 +96,21 @@ impl ParquetOptions {
         }
     }
 
-    /// Checks the options together: a level only for a codec that has levels, and within its range.
+    /// Checks the options together, before a file is created: a row group of at least one row, a
+    /// codec this build writes (`ZSTD` needs the `libzstd` feature), and a level only for a codec
+    /// that has levels, within its range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a row group of no rows or a level the codec does not take,
+    /// [`Error::Unsupported`] for `ZSTD` in a build without `libzstd`.
     pub fn check(&self) -> Result<()> {
+        if self.row_group_size == 0 {
+            return Err(Error::InvalidArgument("Parquet ROW_GROUP_SIZE must be a positive integer".into()));
+        }
+        if cfg!(not(feature = "libzstd")) && self.compression == ParquetCompression::Zstd {
+            return Err(Error::Unsupported("Parquet ZSTD compression needs a build with the libzstd feature".into()));
+        }
         let Some(level) = self.compression_level else { return Ok(()) };
         match self.levels() {
             Some((low, high, _)) if (low..=high).contains(&level) => Ok(()),
@@ -109,7 +122,8 @@ impl ParquetOptions {
         }
     }
 
-    /// The level to write with: the one set, else GDAL's default of the codec.
+    /// The level to write with: the one set, else the default of GDAL 3.13.3's Parquet driver for
+    /// the codec (a file written with no level is the size of one written with that level).
     pub(crate) fn level(&self) -> i32 {
         self.compression_level.or(self.levels().map(|l| l.2)).unwrap_or(0)
     }
@@ -144,5 +158,6 @@ mod tests {
         o.set("COMPRESSION_LEVEL", "10").unwrap();
         assert!(o.check().is_err(), "GZIP stops at 9");
         assert!(o.set("COMPRESSION_LEVEL", "x").is_err());
+        assert!(ParquetOptions { row_group_size: 0, ..Default::default() }.check().is_err());
     }
 }

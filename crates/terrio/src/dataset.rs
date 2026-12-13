@@ -2630,11 +2630,10 @@ impl VectorWriteOptions {
     /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
     /// ([`GeoJsonOptions::set`]). GeoParquet takes `COMPRESSION` (`NONE`, `SNAPPY`, `GZIP`,
     /// `BROTLI`, `ZSTD` with the `libzstd` feature, `LZ4_RAW`, `LZ4_HADOOP`), `COMPRESSION_LEVEL`
-    /// and `ROW_GROUP_SIZE` ([`ParquetOptions`]). Returns `false` for other names.
+    /// and `ROW_GROUP_SIZE` (`ParquetOptions`). Returns `false` for other names.
     ///
     /// [`TileWriteOptions::set`]: crate::tiles::TileWriteOptions::set
     /// [`XlsxOptions::set_creation`]: crate::drivers::vector::xlsx_options::XlsxOptions::set_creation
-    /// [`ParquetOptions`]: crate::drivers::vector::parquet_options::ParquetOptions
     /// [`CsvOptions::set_creation`]: crate::drivers::vector::csv::CsvOptions::set_creation
     /// [`GeoJsonOptions::set`]: crate::drivers::vector::geojson::GeoJsonOptions::set
     ///
