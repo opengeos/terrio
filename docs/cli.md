@@ -4055,6 +4055,8 @@ INTERLIS 2.3 models. Without it the output is the same as before.
 - A model the file names but `--models` lacks is in `missing_models`, and its classes are imported
   untyped. `IMPORTS` are resolved among the models given; one that is imported but not given makes
   the columns that depend on it text.
+- The models of the header are checked whole: a class with an undefined type or an attribute called
+  `fid` fails the import even when the file has no object of it.
 - A model that is not valid INTERLIS 2.3, or nesting deeper than 32, is an error naming the file
   and line. A type no model defines (or a domain that refers to itself) is an error naming the class
   and attribute, as is a base class no model defines, an attribute called `fid` (the key of the

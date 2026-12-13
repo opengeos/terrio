@@ -1013,4 +1013,18 @@ END M.
         assert_eq!(column(&data, "T.B")[1], ("X".to_string(), wbvector::FieldType::Integer));
         assert_eq!(report.missing_mandatory, 1);
     }
+
+    #[test]
+    fn xtf_import_with_models_lists_a_number_that_the_file_writes_as_a_structure_and_names_a_role_called_fid() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = N : 0 .. 99; END A; CLASS B = END B; \
+                   ASSOCIATION R = fid -- {0..1} A; b -- {0..*} B; END R; END T; END M.";
+        let e = import_with(ili, r#"<M.T BID="b"><M.T.A TID="a"><N>1</N></M.T.A></M.T>"#).err().unwrap().to_string();
+        assert!(e.contains("fid") && e.contains("key"), "{e}");
+        let ili = ili.replace("fid --", "x --");
+        let (_, report) =
+            import_with(&ili, r#"<M.T BID="b"><M.T.A TID="a"><N><M.S><X>1</X></M.S></N></M.T.A><M.T.A TID="c"><N>2</N></M.T.A></M.T>"#)
+                .unwrap();
+        assert_eq!(report.text_columns.len(), 1, "{:?}", report.text_columns);
+        assert_eq!((report.text_columns[0].table.as_str(), report.text_columns[0].column.as_str()), ("T.A", "N"));
+    }
 }

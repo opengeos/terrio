@@ -306,7 +306,7 @@ fn lex(text: &str) -> Res<Lexed> {
                     ["-<#>", "-<>", "..", "--", "->", ":=", "<=", ">=", "==", "!=", "<>", ">>"].into_iter().find(|s| rest.starts_with(s));
                 let (sym, len) = match multi {
                     Some(sym) => (sym, sym.len()),
-                    None => (single(ch).ok_or_else(|| format!("line {line}: the character {ch:?} is not part of the language"))?, 1),
+                    None => (single(ch).ok_or_else(|| format!("line {line}: a character that is not part of the language"))?, 1),
                 };
                 tokens.push((Tok::Sym(sym), line));
                 i += len;

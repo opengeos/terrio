@@ -141,8 +141,10 @@ impl Typing {
         let mut typing = if let Some(c) = catalog.class(qualified) {
             Self::of_class(catalog, c, table, class.geometry.as_deref(), report)?
         } else if let Some((model, topic, association)) = catalog.association(qualified) {
-            let mut columns: Vec<Column> =
-                association.roles.iter().map(|r| Column::new(super::interlis::attribute_column(&r.name), Kind::Text, false)).collect();
+            let mut columns: Vec<Column> = Vec::new();
+            for r in &association.roles {
+                push_column(&mut columns, &association.name, &r.name, Kind::Text, false)?;
+            }
             for a in &association.attributes {
                 let scope = Scope { model, topic: Some(topic) };
                 let kind = match resolve(catalog, scope, a, &association.name, report)? {
@@ -220,8 +222,12 @@ impl Typing {
         report.missing_mandatory += self.missing_geometry;
         for column in &self.columns {
             report.missing_mandatory += column.missing;
-            // A column that the file fills with structures is JSON, not text: nothing to list.
-            if let (Some(example), Kind::Text) = (&column.misfit, column.kind()) {
+            // A text column that the file fills with structures is JSON, not text, and is not listed: a reference
+            // with its basket is one. A number, boolean or date that is a structure in the file is a misfit.
+            let scalar = matches!(column.wanted, Kind::Integer | Kind::Float | Kind::Boolean | Kind::Date | Kind::DateTime);
+            if let Some(example) = &column.misfit
+                && (column.kind() == Kind::Text || (column.json && scalar))
+            {
                 report.text_columns.push(TextColumn {
                     table: self.table.clone(),
                     column: column.name.clone(),
