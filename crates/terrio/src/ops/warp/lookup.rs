@@ -113,6 +113,7 @@ pub struct NearestWarpPlan {
     dst_grid: Grid,
     indices: LookupIndices,
     valid_pixels: usize,
+    kernel_version: KernelVersion,
 }
 
 impl NearestWarpPlan {
@@ -174,8 +175,9 @@ impl NearestWarpPlan {
         t.check_policy()?;
 
         let translation = t.ct.is_none() && is_pixel_translation(&src_grid.geo_transform, &dst_grid.geo_transform);
+        let kernel_version = KernelVersion::default();
         let ctx = WarpContext {
-            kernel_version: KernelVersion::default(),
+            kernel_version,
             grid_invariant: options.grid_invariant,
             periodic_longitude: options.periodic_longitude,
             t: &t,
@@ -217,7 +219,7 @@ impl NearestWarpPlan {
 
         t.check_policy()?;
 
-        Ok(Self { src_grid, dst_grid, indices, valid_pixels })
+        Ok(Self { src_grid, dst_grid, indices, valid_pixels, kernel_version })
     }
 
     /// Source grid dimensions `(width, height)` (i.e. `(cols, rows)`).
@@ -309,7 +311,7 @@ impl NearestWarpPlan {
         if dst_nodata.is_some_and(|v| !is_value_exact_as(v, data_type)) {
             return refused("with a destination nodata value the type cannot hold");
         }
-        let work_type = working_type(KernelVersion::default(), data_type, data_type, &[src_nodata], &[dst_nodata]);
+        let work_type = working_type(self.kernel_version, data_type, data_type, &[src_nodata], &[dst_nodata]);
         if work_type != data_type {
             return refused(&format!("(warp computes it as {work_type:?})"));
         }
@@ -356,8 +358,9 @@ impl NearestWarpPlan {
         // as GDAL's `AvoidNoData()` moves it.
         let moved = dst_nodata.map(|nd| T::from_f64(super::off_nodata(nd.to_f64(), data_type)));
         let nan_nodata = src_nodata.is_some_and(is_nan_element);
+        let is_nodata = |v: T| if nan_nodata { is_nan_element(v) } else { src_nodata == Some(v) };
         let sample = |v: Option<&T>| match v {
-            Some(&v) if (if nan_nodata { !is_nan_element(v) } else { src_nodata != Some(v) }) => match moved {
+            Some(&v) if !is_nodata(v) => match moved {
                 Some(moved) if Some(v) == dst_nodata => moved,
                 _ => v,
             },
@@ -949,8 +952,13 @@ mod warp_lookup {
     #[test]
     fn u64_index_storage_handles_valid_nodata_and_sentinel() {
         let grid = Grid { width: 2, height: 2, geo_transform: [0.0, 1.0, 0.0, 2.0, 0.0, -1.0] };
-        let plan =
-            NearestWarpPlan { src_grid: grid, dst_grid: grid, indices: LookupIndices::U64(vec![3, UNMAPPED_U64, 1, 0]), valid_pixels: 3 };
+        let plan = NearestWarpPlan {
+            src_grid: grid,
+            dst_grid: grid,
+            indices: LookupIndices::U64(vec![3, UNMAPPED_U64, 1, 0]),
+            valid_pixels: 3,
+            kernel_version: KernelVersion::default(),
+        };
         assert_eq!(plan.memory_bytes(), 4 * std::mem::size_of::<u64>());
         assert_eq!(plan.valid_pixel_count(), 3);
 
