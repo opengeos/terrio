@@ -4057,15 +4057,24 @@ impl TiffRows {
                 .and_then(|n| n.checked_mul(3))
                 .and_then(|n| new_chunks.and_then(|m| m.checked_mul(2)).and_then(|m| n.checked_add(m)))
                 .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+            // With several block rows in a flush: their padded mask, and the copy of the caller's
+            // mask the pending rows keep (one block row's flush is counted as before).
             padded
-                .and_then(|n| n.checked_mul(3))
+                .and_then(|n| n.checked_mul(3 * k))
                 .and_then(|n| n.checked_add(self.pending_mask.capacity()))
                 .and_then(|n| n.checked_add(mask_len))
+                .and_then(|n| n.checked_add(if k > 1 { mask_len } else { 0 }))
                 .and_then(|n| indices.and_then(|m| n.checked_add(m)))
         } else {
             Some(0)
         };
         let lzw_scratch = self.lzw_scratch_bytes(k);
+        // The match finder and sequences each thread that deflates keeps.
+        let deflate_scratch = if k > 1 && matches!(self.compression, Compression::Deflate | Compression::LercDeflate) {
+            self.flush_chunks(k).and_then(|chunks| chunks.min(crate::par::threads()).checked_mul(crate::deflate_compress::SCRATCH_BYTES))
+        } else {
+            Some(0)
+        };
         // The compressed chunks of one block row are counted with its `image`.
         let results = if k > 1 { self.flush_results_bytes(k) } else { Some(0) };
         [
@@ -4077,6 +4086,7 @@ impl TiffRows {
             image_indices,
             mask_work,
             lzw_scratch,
+            deflate_scratch,
             Some(1 << 20),
         ]
         .into_iter()
@@ -4149,20 +4159,30 @@ impl TiffRows {
         MOST_CHUNKS_FLUSHED.fetch_max(img.chunks.len(), std::sync::atomic::Ordering::Relaxed);
         let block_row = self.rows_done / self.block_rows;
         let per_plane = self.across * self.rows.div_ceil(self.block_rows);
-        // The chunks of each plane, block row after block row.
-        let slab_per_plane = self.across * h.div_ceil(self.block_rows);
-        for (k, chunk) in img.chunks.iter().enumerate() {
-            // A chunk left out keeps its offset and byte count of 0.
-            if chunk.is_empty() {
-                continue;
-            }
-            let (plane, j) = (k / slab_per_plane, k % slab_per_plane);
-            let idx = plane * per_plane + block_row * self.across + j;
-            self.write_chunk(idx, chunk)?;
+        // Written as a block row at a time wrote them, whatever the rows compressed together: for
+        // each block row its chunks plane after plane, then its mask's.
+        let blocks = h.div_ceil(self.block_rows);
+        let slab_per_plane = self.across * blocks;
+        let mut mask_chunks = match self.mask.is_some() {
+            true => Some(
+                mask_image(&self.pending_mask[..h * cols], cols, h, (self.chunk_w, self.block_rows, self.layout.tile.is_some()))?.chunks,
+            ),
+            false => None,
         }
-        if self.mask.is_some() {
-            let mi = mask_image(&self.pending_mask[..h * cols], cols, h, (self.chunk_w, self.block_rows, self.layout.tile.is_some()))?;
-            self.write_mask_chunks(mi.chunks)?;
+        .map(Vec::into_iter);
+        for b in 0..blocks {
+            for plane in 0..img.chunks.len() / slab_per_plane.max(1) {
+                for j in b * self.across..(b + 1) * self.across {
+                    let chunk = &img.chunks[plane * slab_per_plane + j];
+                    // A chunk left out keeps its offset and byte count of 0.
+                    if !chunk.is_empty() {
+                        self.write_chunk(plane * per_plane + block_row * self.across + j, chunk)?;
+                    }
+                }
+            }
+            if let Some(chunks) = &mut mask_chunks {
+                self.write_mask_chunks(chunks.by_ref().take(self.across).collect())?;
+            }
         }
         self.maybe_write_back()?;
         self.rows_done += h;
@@ -6119,7 +6139,8 @@ mod tests {
         w.write_rows(&slice_rows(&raster.data, 35, 0..16, 65, 1), 16, None).unwrap();
         w.pos = u64::from(u32::MAX);
         assert!(w.write_rows(&slice_rows(&raster.data, 35, 16..35, 65, 1), 19, None).is_err());
-        assert_eq!(w.rows_written(), 35);
+        // A flush of several block rows takes the slab whole; with one thread it is a block row.
+        assert_eq!(w.rows_written(), if crate::par::threads() > 1 { 35 } else { 32 });
         assert!(w.finish().is_err());
     }
 
@@ -6190,6 +6211,48 @@ mod tests {
         })
     }
 
+    /// A flush of several block rows writes the chunks in the order a block row at a time does: for
+    /// each block row its chunks plane after plane, then its mask's, whatever the threads.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_flush_of_several_block_rows_writes_chunks_in_the_order_of_one_at_a_time() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (64, 96);
+            let dir = tempfile::tempdir().unwrap();
+            for (bands, planar, masked) in [(2, true, false), (1, false, true), (2, true, true)] {
+                let data = RasterData::U8((0..cols * rows * bands).map(|i| ((i * 31) % 251) as u8).collect());
+                let config = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+                let mut header = crate::RasterDataset::new(Raster::from_data_native(config, data.clone()).unwrap(), false);
+                header.raster.data = RasterData::U8(Vec::new());
+                let options = crate::RasterWriteOptions {
+                    creation_options: vec![
+                        ("COMPRESS".into(), "DEFLATE".into()),
+                        ("BLOCKYSIZE".into(), "4".into()),
+                        ("INTERLEAVE".into(), if planar { "BAND" } else { "PIXEL" }.into()),
+                    ],
+                    mask: masked.then(Vec::new),
+                    ..Default::default()
+                };
+                let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 5 == 0 { 0 } else { 255 }).collect();
+                let path = dir.path().join(format!("order-{bands}-{masked}.tif"));
+                let write = |per_call: usize| {
+                    let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
+                    for y in (0..rows).step_by(per_call) {
+                        let m = masked.then(|| &mask[y * cols..(y + per_call) * cols]);
+                        w.write_rows(&slice_rows(&data, rows, y..y + per_call, cols, bands), per_call, m).unwrap();
+                    }
+                    w.finish().unwrap();
+                    std::fs::read(&path).unwrap()
+                };
+                let by_block_row = write(4);
+                let slab = write(rows);
+                assert!(by_block_row == slab, "{bands} bands, planar {planar}, mask {masked}");
+            }
+            true
+        })
+    }
+
     /// The compressed chunks a flush holds until it ends are counted in the working set: 2048
     /// strips of a row of 256 UInt16 samples take at least their samples' bytes.
     #[test]
@@ -6214,7 +6277,34 @@ mod tests {
             assert_eq!(w.flush_results_bytes(1), Some(results / rows), "a row");
             // The total holds them besides the input slab (and the rest the check counted before).
             let total = w.row_working_set_bytes(cols * rows, rows, 0, 0, 0, rows).unwrap();
-            total >= slab + results
+            // And the match finder and sequences of the four threads that deflate them.
+            total >= slab + results + 4 * crate::deflate_compress::SCRATCH_BYTES
+        })
+    }
+
+    /// A flush of several block rows counts its mask's buffers: the caller's mask twice (the copy
+    /// the pending rows keep), where a flush of one block row counts it once, as it did.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn the_mask_of_a_flush_is_counted_with_its_copy() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (64, 64);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let mut header =
+                crate::RasterDataset::new(Raster::from_data_native(config, RasterData::U8(vec![0; cols * rows])).unwrap(), false);
+            header.raster.data = RasterData::U8(Vec::new());
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("BLOCKYSIZE".into(), "1".into())],
+                mask: Some(Vec::new()),
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let w = TiffRows::create(dir.path().join("mask.tif").to_str().unwrap(), &header, &options, None).unwrap();
+            let bytes = |mask_len, k| w.row_working_set_bytes(cols * rows, rows, 0, 0, mask_len, k).unwrap();
+            assert_eq!(bytes(1000, 1) - bytes(0, 1), 1000, "one block row");
+            assert_eq!(bytes(1000, 8) - bytes(0, 8), 2000, "eight");
+            true
         })
     }
 
