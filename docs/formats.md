@@ -1724,7 +1724,9 @@ geometry-column options to distinguish it from coordinate-like attributes.
   features. This is a subset of RFC 8142's permitted GeoJSON text types. An empty sequence
   remains valid and contains zero features.
 - **GeoParquet** is written as GeoParquet 1.1: the CRS as PROJJSON (none for EPSG:4326, which
-  the specification makes the default), a `geometry_bbox` covering column, and row groups of
+  the specification makes the default), a `geometry_bbox` covering column (Float32 as GDAL
+  writes it, rounded outward so each box contains its geometry; a bounding-box read still
+  tests the geometry, so its rows are exact), and row groups of
   65536 rows with statistics, Snappy-compressed; the `COMPRESSION` (`ZSTD` needs the `libzstd`
   feature), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
   GDAL's do. Reading with a bounding box (`terrio convert --spat` on a Parquet
