@@ -162,13 +162,16 @@ when the filter has a CRS of its own (`--spat-srs`, `--s-srs`), when the reader 
 range, when the search finds more than 16 MiB of features or would read more than 4 MiB of the
 index (or over 65,536 disjoint runs), when the filter's share of the file's extent estimates over
 32 MiB of feature data (not searched), or when a request of the search fails. This applies to `convert`
-only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox. A conversion
+only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox that does not contain the file's extent. A conversion
 downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
 (a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
 stream read the same copy. With a bbox, the profile pass reads the file again by range requests. A
 read given a spatial filter
 (`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
-reads the index by range requests and fetches only the features found; without one,
+reads the index by range requests and fetches only the features found, unless the filter contains
+the extent in the file's header (every feature is inside it, and GDAL skips the index then too): the
+file is then downloaded without its index and read from the copy, each feature checked against the
+filter. Without a filter,
 `terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
 and reads every feature of the copy into memory, the bytes GDAL reads.
 

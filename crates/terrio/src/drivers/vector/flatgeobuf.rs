@@ -483,8 +483,9 @@ pub(crate) fn is_remote(path: &str) -> bool {
 /// FlatGeobuf's magic number: see [`is_remote`]) with a spatial index, read with
 /// a bbox by range requests: its header, the index nodes on the way a level at a time, then the
 /// features found, each step's ranges fetched together through the block cache. Its layer is named
-/// after the file. `None` for other paths and for a file without an index, which the general
-/// route downloads whole.
+/// after the file. `None` for other paths, for a file without an index, and for a bbox that
+/// contains the header's extent (every feature is inside it: see [`covers_extent`]), which the
+/// general route downloads without its index.
 #[cfg(remote)]
 pub(crate) fn read_remote(path: &str, bbox: (f64, f64, f64, f64)) -> Result<Option<Layer>> {
     use crate::formats::VectorDriver;
@@ -501,7 +502,7 @@ pub(crate) fn read_remote(path: &str, bbox: (f64, f64, f64, f64)) -> Result<Opti
     // parse's Z and M are declared only for an indexed file read here.
     let (prepared, dims) = with_declared_dims(|| PreparedIndex::open(&mut file, len));
     let prepared = prepared?;
-    if prepared.info.index_size == 0 {
+    if prepared.info.index_size == 0 || covers_extent(prepared.info.extent, bbox) {
         return Ok(None);
     }
     dims.into_iter().for_each(|(z, m)| declare(z, m));
@@ -699,6 +700,34 @@ fn index_fits_within<R: std::io::Read + std::io::Seek>(
     Ok(feature_bytes <= limit)
 }
 
+/// Whether `bbox` contains the whole extent a header gives, so that every feature's bounding box
+/// intersects it and the file's index has nothing to select (GDAL skips the index then too). False
+/// without an extent, with one that is not finite, and for a `bbox` with NaN corners.
+fn covers_extent(extent: Option<[f64; 4]>, bbox: (f64, f64, f64, f64)) -> bool {
+    let (x0, y0, x1, y1) = super::corners_extent(bbox);
+    extent.is_some_and(|[ex0, ey0, ex1, ey1]| {
+        [ex0, ey0, ex1, ey1].iter().all(|v| v.is_finite()) && ex0 <= ex1 && ey0 <= ey1 && x0 <= ex0 && y0 <= ey0 && x1 >= ex1 && y1 >= ey1
+    })
+}
+
+/// Whether `bbox` contains the extent in the header of the remote FlatGeobuf file at `path`: a
+/// read of its features in order (see [`crate::stream::remote_flatgeobuf`]) answers it, with no
+/// index. The header is the first bytes of the file, from the cache for the read that follows.
+/// Refused as the read is, before a request; a read that fails is not an answer: `false`.
+#[cfg(remote)]
+pub(crate) fn remote_covers(path: &str, bbox: (f64, f64, f64, f64)) -> bool {
+    if crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector)).is_err()
+        || crate::formats::check_driver_allowed("FlatGeobuf", path, crate::formats::Kind::Vector).is_err()
+    {
+        return false;
+    }
+    let Ok(_scope) = crate::stac::AssetReadPolicy::enter_nested(path) else { return false };
+    let Some(remote) = crate::vfs::Location::parse(path).remote() else { return false };
+    let Ok(mut file) = crate::http::RangeReader::open(&remote) else { return false };
+    let len = file.len();
+    PreparedIndex::open(&mut file, len).is_ok_and(|prepared| prepared.info.index_size > 0 && covers_extent(prepared.info.extent, bbox))
+}
+
 /// The share of a file's extent `bbox` covers, per axis (an axis the extent has no width on counts
 /// whole when `bbox` reaches it): 1 without an extent.
 #[cfg(remote)]
@@ -823,11 +852,12 @@ fn read_impl<R: std::io::Read + std::io::Seek>(
     // The features to read: (fid, offset in the data section, end offset or None for the file's
     // end).
     let wanted = match bbox {
-        Some(bbox) if isize > 0 => index_matches(r, prepared, file_len, bbox, prefetch)?,
+        Some(bbox) if isize > 0 && !covers_extent(header.extent, bbox) => index_matches(r, prepared, file_len, bbox, prefetch)?,
         _ => {
             // Every feature, in order, read through a buffer rather than the data section whole,
-            // and decoded in parallel a chunk of about 8 MiB at a time. Without an index, a bbox
-            // keeps the features whose bounding box intersects it, as the index would find them.
+            // and decoded in parallel a chunk of about 8 MiB at a time. Without an index, or with a
+            // bbox that contains the file's extent, a bbox keeps the features whose bounding box
+            // intersects it, as the index would find them.
             prefetch(&[(data_start, file_len - data_start)])?;
             r.seek(SeekFrom::Start(data_start))?;
             let mut data = std::io::BufReader::with_capacity(1 << 20, &mut *r);
@@ -1668,6 +1698,21 @@ mod tests {
     }
 
     #[cfg(remote)]
+    #[test]
+    fn covers_extent_needs_a_finite_extent_inside_the_bbox() {
+        let extent = Some([0.0, 0.0, 10.0, 20.0]);
+        assert!(covers_extent(extent, (0.0, 0.0, 10.0, 20.0)), "an equal bbox");
+        assert!(covers_extent(extent, (-5.0, -5.0, 50.0, 50.0)));
+        assert!(covers_extent(extent, (50.0, 50.0, -5.0, -5.0)), "corners in any order");
+        assert!(!covers_extent(extent, (0.1, 0.0, 10.0, 20.0)));
+        assert!(!covers_extent(extent, (0.0, 0.0, 10.0, 19.9)));
+        assert!(!covers_extent(None, (-5.0, -5.0, 50.0, 50.0)), "no extent in the header");
+        assert!(!covers_extent(Some([f64::NAN; 4]), (-5.0, -5.0, 50.0, 50.0)));
+        assert!(!covers_extent(Some([0.0, 0.0, f64::INFINITY, 1.0]), (-1.0, -1.0, f64::INFINITY, 2.0)));
+        assert!(!covers_extent(Some([10.0, 0.0, 0.0, 1.0]), (-1.0, -1.0, 11.0, 2.0)), "an inverted extent");
+        assert!(!covers_extent(extent, (f64::NAN, -5.0, 50.0, 50.0)));
+    }
+
     #[test]
     fn extent_share_is_the_covered_part_of_the_extent() {
         let extent = Some([0.0, 0.0, 10.0, 20.0]);
