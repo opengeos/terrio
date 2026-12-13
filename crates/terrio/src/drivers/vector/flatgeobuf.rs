@@ -725,7 +725,10 @@ pub(crate) fn remote_covers(path: &str, bbox: (f64, f64, f64, f64)) -> bool {
     let Some(remote) = crate::vfs::Location::parse(path).remote() else { return false };
     let Ok(mut file) = crate::http::RangeReader::open(&remote) else { return false };
     let len = file.len();
-    PreparedIndex::open(&mut file, len).is_ok_and(|prepared| prepared.info.index_size > 0 && covers_extent(prepared.info.extent, bbox))
+    // The header parsed here only decides the route: the read that follows declares the layer's Z and M.
+    with_declared_dims(|| PreparedIndex::open(&mut file, len))
+        .0
+        .is_ok_and(|prepared| prepared.info.index_size > 0 && covers_extent(prepared.info.extent, bbox))
 }
 
 /// The share of a file's extent `bbox` covers, per axis (an axis the extent has no width on counts
@@ -1697,7 +1700,6 @@ mod tests {
         }
     }
 
-    #[cfg(remote)]
     #[test]
     fn covers_extent_needs_a_finite_extent_inside_the_bbox() {
         let extent = Some([0.0, 0.0, 10.0, 20.0]);
@@ -1713,6 +1715,7 @@ mod tests {
         assert!(!covers_extent(extent, (f64::NAN, -5.0, 50.0, 50.0)));
     }
 
+    #[cfg(remote)]
     #[test]
     fn extent_share_is_the_covered_part_of_the_extent() {
         let extent = Some([0.0, 0.0, 10.0, 20.0]);
@@ -2133,6 +2136,30 @@ mod tests {
         assert!(calls < whole.len() / 4, "{calls} reads for {} features", whole.len());
         let needed: usize = whole.len() * 340;
         assert!(read < 2 * needed, "read {read} bytes for {} features", whole.len());
+    }
+
+    #[test]
+    fn a_bbox_containing_the_extent_scans_without_the_index_and_finds_the_same_features() {
+        let bytes = grid(true);
+        let len = bytes.len() as u64;
+        let extent = PreparedIndex::open(&mut std::io::Cursor::new(&bytes), len).unwrap().info.extent;
+        assert_eq!(extent, Some([0.0, 0.0, 99.0, 99.0]));
+        let whole = parse(&bytes).unwrap();
+        for rect in [(0.0, 0.0, 99.0, 99.0), (-5.0, 200.0, 500.0, -5.0), (0.5, 0.0, 99.0, 99.0)] {
+            let reads = std::cell::Cell::new(0);
+            // A scan reads the data section only, whole: the index is not asked for.
+            let prefetch = |ranges: &[(u64, u64)]| -> Result<()> {
+                reads.set(reads.get() + ranges.len());
+                Ok(())
+            };
+            let (_, layer) = read_filtered(&mut std::io::Cursor::new(&bytes), len, Some(rect), &prefetch).unwrap();
+            let want: Vec<u64> =
+                whole.features.iter().filter(|f| intersects(f, super::super::corners_extent(rect))).map(|f| f.fid).collect();
+            assert_eq!(layer.features.iter().map(|f| f.fid).collect::<Vec<_>>(), want, "{rect:?}");
+            let covering = covers_extent(extent, rect);
+            assert_eq!(covering, rect != (0.5, 0.0, 99.0, 99.0));
+            assert_eq!(reads.get() == 1, covering, "{rect:?}: {} prefetches", reads.get());
+        }
     }
 
     /// The bytes a test server's requests asked for, and how many requests it saw.

@@ -1725,14 +1725,16 @@ fn remote_flatgeobuf_filter_containing_the_extent_skips_the_index() {
     let inside = VectorOpenOptions { spatial_filter: Some((x0 + 1e-6, y0, x1, y1)), ..Default::default() };
     let whole = crate::open_vector(&local, &Default::default()).unwrap().layers.remove(0);
     assert_eq!(whole.features.len(), 3000);
+    // Whether a request, other than the first one for the header's bytes, touches the index.
+    let header_len = fgb::header_len(&bytes).unwrap() as u64;
     let first_index_read = |ranges: &[Option<String>]| {
-        ranges
-            .iter()
-            .flatten()
-            .filter_map(|r| r.strip_prefix("bytes=")?.split('-').next()?.parse::<u64>().ok())
-            .any(|a| (16_384..data_start).contains(&a))
+        ranges.iter().flatten().filter(|r| *r != "bytes=0-16383").any(|r| {
+            let Some((a, b)) = r.strip_prefix("bytes=").and_then(|r| r.split_once('-')) else { return false };
+            let (a, b) = (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap());
+            a < data_start && b >= header_len
+        })
     };
-    for (k, options) in [covering, larger].iter().enumerate() {
+    for (k, options) in [covering.clone(), larger].iter().enumerate() {
         let want = crate::open_vector(&local, options).unwrap().layers.remove(0);
         same_content(&want, &whole);
         let url = format!("{base}/{k}/cut.fgb");
@@ -1760,7 +1762,18 @@ fn remote_flatgeobuf_filter_containing_the_extent_skips_the_index() {
     same_content(&crate::open_vector(&format!("{base}/inside/cut.fgb"), &inside).unwrap().layers[0], &want);
     let ranges = std::mem::take(&mut *seen.lock().unwrap());
     assert!(first_index_read(&ranges), "the index was not read: {ranges:?}");
+    // The check that the filter does not contain the extent costs no request: the header is
+    // fetched once, for the read that follows.
+    assert_eq!(ranges.iter().filter(|r| r.as_deref() == Some("bytes=0-16383")).count(), 1, "{ranges:?}");
+    seen.lock().unwrap().clear();
     same_content(&stream(&format!("{base}/inside/cut.fgb"), &inside), &want);
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(ranges.iter().filter(|r| r.as_deref() == Some("bytes=0-16383")).count() <= 1, "{ranges:?}");
+    // Deciding the route leaves no header behind in the Z and M flags a caller collects.
+    let declared = |options: &VectorOpenOptions| {
+        crate::drivers::vector::flatgeobuf::with_declared_dims(|| stream(&format!("{base}/dims/cut.fgb"), options)).1
+    };
+    assert_eq!(declared(&covering), declared(&VectorOpenOptions::default()));
 }
 
 /// A remote FlatGeobuf at a URL named for no driver (an object key, or a signed URL without an
