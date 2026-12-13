@@ -1616,6 +1616,6 @@ mod tests {
         };
         let data = crate::cog::WindowSource::read(&mut *source, 0, crate::Window { x: 1, y: 2, width: 2, height: 1 }, &[1]).unwrap();
         assert_eq!(data.to_f64_vec(), vec![9.0, 10.0]);
-        probe_first_chunk_at(&path, "grid").unwrap();
+        assert!(!should_probe_first_chunk_at(&path, "grid").unwrap());
     }
 }
