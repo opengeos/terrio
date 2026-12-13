@@ -249,7 +249,8 @@ impl PyFeatureStream {
     /// tagged as GeoArrow extension types with their CRS, and the bounding-box covering column is
     /// left out. Its row groups are decoded in parallel, a window at a time; a URL is read by
     /// range requests. Other formats give the schema `Layer.to_arrow()` gives; a layer with date
-    /// fields is read twice, once to choose their Arrow types.
+    /// fields is read twice, once to choose their Arrow types (a remote FlatGeobuf file without a
+    /// bbox is downloaded once).
     ///
     /// Args:
     ///     requested_schema: A schema capsule the consumer would like. Ignored.
@@ -295,7 +296,12 @@ impl PyFeatureStream {
         let stream = py
             .detach_result(|| -> terrio::Result<ArrowStream> {
                 let profile = if terrio::arrow::ArrowEncoder::needs_profile(reader.layer(), &arrow) {
-                    let mut first = open_reader(&path, &options, Some(&name), columns.as_deref(), arrow.batch_size)?;
+                    // A reader that can start over does so on the copy of a remote file it holds, which is
+                    // then downloaded once.
+                    let mut first = match reader.reopen() {
+                        Some(first) => first?,
+                        None => open_reader(&path, &options, Some(&name), columns.as_deref(), arrow.batch_size)?,
+                    };
                     let mut p = terrio::stream::LayerProfile::new(first.layer());
                     while let Some(c) = first.read_chunk(arrow.batch_size)? {
                         p.add(&c.features);

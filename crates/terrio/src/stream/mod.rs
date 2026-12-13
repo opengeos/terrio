@@ -161,6 +161,8 @@ impl FeatureSource for UrlSource {
 /// A range over live features emitted by a source, after its candidate filtering.
 struct RangedSource {
     inner: Box<dyn FeatureSource>,
+    initial_skip: usize,
+    initial_remaining: Option<usize>,
     skip: usize,
     remaining: Option<usize>,
 }
@@ -198,8 +200,10 @@ impl FeatureSource for RangedSource {
     }
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
-        let (skip, remaining) = (self.skip, self.remaining);
-        Some(self.inner.reopen()?.map(|inner| Box::new(RangedSource { inner, skip, remaining }) as Box<dyn FeatureSource>))
+        let (skip, remaining) = (self.initial_skip, self.initial_remaining);
+        Some(self.inner.reopen()?.map(|inner| {
+            Box::new(RangedSource { inner, initial_skip: skip, initial_remaining: remaining, skip, remaining }) as Box<dyn FeatureSource>
+        }))
     }
 
     /// Not forwarded: `skip` and `max` count the source's rows before any WHERE clause, so a
@@ -218,6 +222,11 @@ struct SelectedFields {
 }
 
 impl FeatureSource for SelectedFields {
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        let (keep, batch) = (self.keep.clone(), self.batch);
+        Some(self.inner.reopen()?.map(|inner| Box::new(SelectedFields { inner, keep, batch }) as Box<dyn FeatureSource>))
+    }
+
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         let Some(chunk) = self.inner.read_chunk(self.batch)? else { return Ok(None) };
         let keep = &self.keep;
@@ -330,8 +339,8 @@ impl FeatureReader {
     }
 
     /// The layer read again from its first feature, without opening the dataset again, when its
-    /// source can (see [`FeatureSource::reopen`]). Called before any feature is read.
-    fn reopen(&self) -> Option<Result<Self>> {
+    /// source can (see `FeatureSource::reopen`).
+    pub fn reopen(&self) -> Option<Result<Self>> {
         let source = self.source.reopen()?;
         Some(source.map(|source| Self {
             list_types: self.list_types.clone(),
@@ -357,7 +366,13 @@ impl FeatureReader {
     /// Limits raw streamed sources once; whole-read fallbacks already kept their range.
     fn with_range(mut self, options: &VectorOpenOptions) -> Self {
         if options.has_range() {
-            self.source = Box::new(RangedSource { inner: self.source, skip: options.skip_features, remaining: options.max_features });
+            self.source = Box::new(RangedSource {
+                inner: self.source,
+                initial_skip: options.skip_features,
+                initial_remaining: options.max_features,
+                skip: options.skip_features,
+                remaining: options.max_features,
+            });
         }
         self
     }
@@ -1432,6 +1447,7 @@ fn remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Re
 
 #[cfg(feature = "flatgeobuf")]
 struct FgbSource {
+    path: String,
     r: BufReader<File>,
     header: fgb::FgbHeader,
     fid: u64,
@@ -1444,6 +1460,10 @@ struct FgbSource {
 impl FeatureSource for FgbSource {
     fn set_batch_bytes(&mut self, bytes: usize) {
         self.batch_bytes = bytes;
+    }
+
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        Some(FgbSource::open(&self.path, self.batch, self.bbox).map(|(_, source)| Box::new(source) as Box<dyn FeatureSource>))
     }
 
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
@@ -1485,14 +1505,21 @@ impl FeatureSource for FgbSource {
 
 #[cfg(feature = "flatgeobuf")]
 fn open_fgb(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Result<(Layer, Box<dyn FeatureSource>)> {
-    let bbox = bbox.map(crate::drivers::vector::corners_extent);
-    let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
-    let file_len = r.get_ref().metadata()?.len();
-    let (_, layer, header) = read_fgb_header(&mut r, file_len)?;
-    r.seek_relative(header.index_size as i64)?;
-    // The features whose bounding box intersects the bbox, as the eager reader keeps them (through
-    // the index when there is one): found while scanning, without the index.
-    Ok((layer, Box::new(FgbSource { r, header, fid: 0, batch, batch_bytes: source_bytes(CHUNK_BYTES), bbox })))
+    let (layer, source) = FgbSource::open(path, batch, bbox.map(crate::drivers::vector::corners_extent))?;
+    Ok((layer, Box::new(source)))
+}
+
+#[cfg(feature = "flatgeobuf")]
+impl FgbSource {
+    /// The features whose bounding box intersects `bbox`, as the eager reader keeps them (through
+    /// the index when there is one): found while scanning, without the index.
+    fn open(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Result<(Layer, Self)> {
+        let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
+        let file_len = r.get_ref().metadata()?.len();
+        let (_, layer, header) = read_fgb_header(&mut r, file_len)?;
+        r.seek_relative(header.index_size as i64)?;
+        Ok((layer, Self { path: path.to_string(), r, header, fid: 0, batch, batch_bytes: source_bytes(CHUNK_BYTES), bbox }))
+    }
 }
 
 /// The header of a FlatGeobuf file of `file_len` bytes, read from its start: its length, layer and
@@ -2787,7 +2814,8 @@ impl ArrowStream {
     }
 
     /// Opens the layer `layer` (or the first) of a dataset as record batches, reading it twice
-    /// when the schema depends on the values (once for the profile).
+    /// when the schema depends on the values (once for the profile; a remote FlatGeobuf file read
+    /// without a spatial filter is downloaded once).
     pub fn open(path: &str, layer: Option<&str>, options: &VectorOpenOptions, arrow: &crate::arrow::ArrowWriteOptions) -> Result<Self> {
         let pick = |mut readers: Vec<FeatureReader>| -> Result<FeatureReader> {
             let i = match layer {
@@ -2803,7 +2831,11 @@ impl ArrowStream {
         let batch = arrow.batch_size.max(1);
         let reader = pick(open_layers(path, options, batch)?)?;
         let profile = if crate::arrow::ArrowEncoder::needs_profile(reader.layer(), arrow) {
-            let mut first = pick(open_layers(path, options, batch)?)?;
+            // A reader reopens on the copy of a remote file it holds: the URL is downloaded once.
+            let mut first = match reader.reopen() {
+                Some(first) => first?,
+                None => pick(open_layers(path, options, batch)?)?,
+            };
             let mut p = LayerProfile::new(first.layer());
             while let Some(c) = first.read_chunk(batch)? {
                 p.add(&c.features);
@@ -3101,8 +3133,12 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         matches!(driver, VectorDriver::GPKG | VectorDriver::FlatGeobuf | VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT);
     let chunk_bytes = if ahead { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES };
     let mut reader = readers.remove(0);
-    // A GML layer is read again without the first pass that found its fields.
-    let again = reader.reopen().transpose()?;
+    // A layer that needs a profile is read again from the source it was opened from (a GML layer
+    // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
+    // before the selection below narrows it; one that cannot is opened again. A layer that needs no
+    // profile is not reopened.
+    let profiled = Translator::new(reader.layer(), &options.translate).is_ok_and(|t| profile_first(driver, t.schema(), &options.write));
+    let again = if profiled { reader.reopen().and_then(Result::ok) } else { None };
     reader.set_chunk_bytes(chunk_bytes);
     select_early(&mut reader, &options.translate)?;
     let mut translator = Translator::new(reader.layer(), &options.translate)?;

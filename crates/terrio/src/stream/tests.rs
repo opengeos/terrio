@@ -69,7 +69,8 @@ fn range_source_stops_decoding_batches_at_its_limit() {
         let calls = Arc::new(AtomicUsize::new(0));
         let rows = sample(10).features.into_iter().map(|feature| vec![feature]).collect();
         let inner = CountedSource { batches: rows, calls: calls.clone() };
-        let mut source = RangedSource { inner: Box::new(inner), skip, remaining: Some(limit) };
+        let mut source =
+            RangedSource { inner: Box::new(inner), initial_skip: skip, initial_remaining: Some(limit), skip, remaining: Some(limit) };
         let mut actual = Vec::new();
         while let Some(batch) = source.next_batch().unwrap() {
             actual.extend(batch);
@@ -1620,6 +1621,53 @@ fn remote_flatgeobuf_without_an_extension_reads_as_one_named_fgb() {
     assert!(err.to_lowercase().contains("flatgeobuf driver is not allowed"), "{err}");
     let ranges = std::mem::take(&mut *seen.lock().unwrap());
     assert!(ranges.len() <= 1 && ranges.iter().all(|r| r.as_deref() == Some("bytes=0-16383")), "{ranges:?}");
+}
+
+/// A remote FlatGeobuf whose Arrow schema depends on the values (a date field, or GeoArrow
+/// geometries) is downloaded once for the pass that chooses the schema and the stream, as the
+/// requests of a plain one: its header, then its features, never its index; the batches are those
+/// of the local file. A reader reopened for a profile reads the same copy.
+#[cfg(all(remote, feature = "flatgeobuf", feature = "parquet"))]
+#[test]
+fn remote_flatgeobuf_arrow_stream_with_a_profile_downloads_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() as u64 + header.index_size;
+    assert!(header.index_size > 0 && data_start > 16_384, "an index past the first request: {data_start}");
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    let once = [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))];
+    for (k, encoding) in [crate::arrow::GeometryEncoding::Wkb, crate::arrow::GeometryEncoding::GeoArrow].into_iter().enumerate() {
+        let options = crate::arrow::ArrowWriteOptions { geometry_encoding: encoding, batch_size: 500, ..Default::default() };
+        assert!(crate::arrow::ArrowEncoder::needs_profile(&sample(1), &options));
+        let want = ArrowStream::open(&local, None, &Default::default(), &options).unwrap();
+        let got = ArrowStream::open(&format!("{base}/{k}/cut.fgb"), None, &Default::default(), &options).unwrap();
+        assert_eq!(got.schema(), want.schema(), "{k}");
+        let (want, got): (Vec<_>, Vec<_>) = (want.map(|b| b.unwrap()).collect(), got.map(|b| b.unwrap()).collect());
+        assert_eq!(got, want, "{k}");
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once, "{k}");
+    }
+    // A reader reopened reads the copy again, from its first feature, without another request.
+    let first = open_layers(&format!("{base}/r/cut.fgb"), &Default::default(), 100).unwrap().remove(0);
+    let again = first.reopen().expect("a FlatGeobuf reader reopens").unwrap();
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once);
+    same_content(&again.read_all().unwrap(), &first.read_all().unwrap());
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Reopening a ranged reader even after consuming it still yields the original range without re-fetching.
+    let ranged_opts = VectorOpenOptions { skip_features: 5, max_features: Some(20), ..Default::default() };
+    let mut ranged = open_layers(&format!("{base}/range/cut.fgb"), &ranged_opts, 10).unwrap().remove(0);
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once);
+    let first_pass = ranged.read_chunk(10).unwrap().unwrap();
+    assert_eq!(first_pass.features.len(), 10);
+    let reopened = ranged.reopen().expect("a ranged FlatGeobuf reader reopens").unwrap();
+    let expected = open_layers(&local, &ranged_opts, 10).unwrap().remove(0).read_all().unwrap();
+    same_content(&reopened.read_all().unwrap(), &expected);
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 /// A remote FlatGeobuf whose header is longer than the first request, without an index, and one
