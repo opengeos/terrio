@@ -613,7 +613,8 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
             && depth == 3
             && let Event::Start(e) | Event::Empty(e) = &event
             && e.local_name().into_inner() == "MODEL"
-            && let Some(name) = xml::element(e, true)?.attr("NAME")
+            // The name is a hint: a header attribute that is malformed does not refuse a file that was read without it.
+            && let Some(name) = xml::element(e, false)?.attr("NAME")
         {
             index.models.push(name.to_string());
         }

@@ -1037,4 +1037,24 @@ END M.
         // Every value of the column is JSON, the text too.
         assert_eq!(value(&data, "T.A", "N", 0), wbvector::FieldValue::Text("\"hi\"".into()));
     }
+
+    #[test]
+    fn xtf_import_with_models_keeps_a_second_geometry_attribute_as_a_json_column() {
+        // The first geometry of the class is its geometry; a second one is data, as the reader keeps it (JSON).
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Pt = COORD 0.0 .. 9.0, 0.0 .. 9.0; \
+                   TOPIC T = CLASS A = G1 : Pt; G2 : Pt; END A; END T; END M.";
+        let body = r#"<M.T BID="b"><M.T.A TID="a"><G1><COORD><C1>1</C1><C2>2</C2></COORD></G1><G2><COORD><C1>3</C1><C2>4</C2></COORD></G2></M.T.A></M.T>"#;
+        let (data, report) = import_with(ili, body).unwrap();
+        assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
+        assert!(column(&data, "T.A").contains(&("G2".to_string(), wbvector::FieldType::Json)));
+        assert_ne!(value(&data, "T.A", "G2", 0), wbvector::FieldValue::Null);
+        let layer = data.layers.iter().find(|l| l.name == "T.A").unwrap();
+        assert!(layer.features[0].geometry.is_some());
+    }
+
+    #[test]
+    fn xtf_import_with_models_reads_a_header_model_that_is_malformed_as_without_models() {
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="x"><MODELS><MODEL NAME="M" NAME="M2" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"><M.T.A TID="1"/></M.T></DATASECTION></TRANSFER>"#;
+        assert!(import_interlis_gpkg_bytes(xtf.as_bytes(), None, &[]).is_ok());
+    }
 }
