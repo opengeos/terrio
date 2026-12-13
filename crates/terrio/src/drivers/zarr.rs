@@ -5600,6 +5600,7 @@ mod tests {
     /// Two directories whose names differ only in bytes that are not UTF-8 are two stores: their
     /// arrays do not share a handle (nor chunks) whatever their names look like in a message.
     #[cfg(unix)]
+    #[cfg_attr(target_os = "macos", ignore = "APFS rejects invalid UTF-8 filenames (EILSEQ)")]
     #[test]
     fn directories_named_with_different_invalid_utf8_do_not_share_chunks() {
         use std::os::unix::ffi::OsStrExt;

@@ -153,7 +153,16 @@ are FlatGeobuf's (an object key without an extension; not a feature service's re
 converted by `terrio convert` or `terrio.convert` to an output written as a stream, or opened by
 `terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
 then its features in one request) to a temporary file, which the conversion or the stream reads a
-chunk of features at a time; `--spat` filters the features as they are read. A conversion
+chunk of features at a time; `--spat` filters the features as they are read. A `convert` of a file
+with an index whose `--spat` rectangle is in the layer's CRS and finds at most 16 MiB of features
+(their sizes in the file, from a search of the index) reads the index by range requests and fetches
+only the features found, as a bbox read does, and holds them in memory; the search's requests are
+served from the cache to that read. The streamed copy is read instead when the file has no index,
+when the filter has a CRS of its own (`--spat-srs`, `--s-srs`), when the reader has a feature
+range, when the search finds more than 16 MiB of features or would read more than 4 MiB of the
+index (or over 65,536 disjoint runs), when the filter's share of the file's extent estimates over
+32 MiB of feature data (not searched), or when a request of the search fails. This applies to `convert`
+only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox. A conversion
 downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
 (a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
 stream read the same copy. With a bbox, the profile pass reads the file again by range requests. A

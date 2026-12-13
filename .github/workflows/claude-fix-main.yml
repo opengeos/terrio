@@ -190,7 +190,7 @@ jobs:
           for _ in $(seq 45); do
             if [ "$RUN_EVENT" = schedule ]; then
               pending=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&event=schedule&per_page=50" \
-                --jq --argjson wf "$RUN_WORKFLOW_ID" '[.workflow_runs[] | select(.workflow_id == $wf) | select(.status != "completed")] | length')
+                | jq --argjson wf "$RUN_WORKFLOW_ID" '[.workflow_runs[] | select(.workflow_id == $wf) | select(.status != "completed")] | length')
             else
               pending=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&event=push&per_page=50" \
                 --jq '[.workflow_runs[] | select(.name == "CI" or .name == "CI (macOS and Windows)" or .name == "CI (npm and conformance)" or .name == "bench") | select(.status != "completed")] | length')
