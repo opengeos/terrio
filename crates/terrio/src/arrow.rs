@@ -171,7 +171,12 @@ impl Native {
             GeometryType::MultiPoint => Self::MultiPoint,
             GeometryType::MultiLineString => Self::MultiLineString,
             GeometryType::MultiPolygon => Self::MultiPolygon,
-            GeometryType::GeometryCollection => return None,
+            GeometryType::GeometryCollection
+            | GeometryType::CircularString
+            | GeometryType::CompoundCurve
+            | GeometryType::CurvePolygon
+            | GeometryType::MultiCurve
+            | GeometryType::MultiSurface => return None,
         })
     }
 

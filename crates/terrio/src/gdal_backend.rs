@@ -1219,14 +1219,17 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
 fn geometry_type(t: OGRwkbGeometryType::Type) -> Option<GeometryType> {
     Some(match gdal::vector::geometry_type_flatten(t) {
         OGRwkbGeometryType::wkbPoint => GeometryType::Point,
-        OGRwkbGeometryType::wkbLineString | OGRwkbGeometryType::wkbCircularString | OGRwkbGeometryType::wkbCompoundCurve => {
-            GeometryType::LineString
-        }
-        OGRwkbGeometryType::wkbPolygon | OGRwkbGeometryType::wkbCurvePolygon => GeometryType::Polygon,
+        OGRwkbGeometryType::wkbLineString => GeometryType::LineString,
+        OGRwkbGeometryType::wkbPolygon => GeometryType::Polygon,
         OGRwkbGeometryType::wkbMultiPoint => GeometryType::MultiPoint,
-        OGRwkbGeometryType::wkbMultiLineString | OGRwkbGeometryType::wkbMultiCurve => GeometryType::MultiLineString,
-        OGRwkbGeometryType::wkbMultiPolygon | OGRwkbGeometryType::wkbMultiSurface => GeometryType::MultiPolygon,
+        OGRwkbGeometryType::wkbMultiLineString => GeometryType::MultiLineString,
+        OGRwkbGeometryType::wkbMultiPolygon => GeometryType::MultiPolygon,
         OGRwkbGeometryType::wkbGeometryCollection => GeometryType::GeometryCollection,
+        OGRwkbGeometryType::wkbCircularString => GeometryType::CircularString,
+        OGRwkbGeometryType::wkbCompoundCurve => GeometryType::CompoundCurve,
+        OGRwkbGeometryType::wkbCurvePolygon => GeometryType::CurvePolygon,
+        OGRwkbGeometryType::wkbMultiCurve => GeometryType::MultiCurve,
+        OGRwkbGeometryType::wkbMultiSurface => GeometryType::MultiSurface,
         _ => return None,
     })
 }
@@ -1402,9 +1405,10 @@ mod limits_tests {
         assert_eq!(out.features[0].attributes, vec![FieldValue::Text(String::new()); 100]);
     }
 
-    /// A compact curved source can expand substantially in GDAL 3.13.3's retained linework.
+    /// Curved geometries from GDAL 3.13.3 are preserved as native terrio curve types and obey
+    /// the retained geometry budget.
     #[test]
-    fn linearized_curves_obey_the_retained_geometry_budget() {
+    fn curved_geometries_are_preserved_and_obey_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("curves.gpkg");
         let driver = gdal::DriverManager::get_driver_by_name("GPKG").unwrap();
@@ -1413,11 +1417,12 @@ mod limits_tests {
             .create_layer(gdal::vector::LayerOptions { name: "curves", ty: OGRwkbGeometryType::wkbCircularString, ..Default::default() })
             .unwrap();
         layer.create_feature(gdal::vector::Geometry::from_wkt("CIRCULARSTRING (1 0,-1 0,1 0)").unwrap()).unwrap();
-        let mut budget = VectorBudget { remaining: 1000, limit: 1000 };
+        let mut budget = VectorBudget { remaining: 100, limit: 100 };
         assert!(matches!(layer_from(&mut layer, "curves", &mut budget), Err(Error::ResourceLimit(_))));
         let mut budget = VectorBudget { remaining: 20000, limit: 20000 };
         let out = layer_from(&mut layer, "curves", &mut budget).unwrap();
-        assert!(out.features[0].geometry.as_ref().unwrap().all_coords().len() > 80);
+        assert_eq!(out.geom_type, Some(GeometryType::CircularString));
+        assert!(matches!(out.features[0].geometry, Some(Geometry::CircularString(ref cs)) if cs.len() == 3));
     }
 
     /// Retained metadata is included in the estimate, with GDAL 3.13.3.

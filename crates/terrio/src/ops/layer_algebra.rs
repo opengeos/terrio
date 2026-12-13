@@ -263,6 +263,8 @@ impl Default for Set {
 }
 impl Set {
     fn from_geometry(g: &Geometry) -> Self {
+        let lin = g.as_linear();
+        let g = lin.as_ref();
         let mut out = Self {
             multi: matches!(g, Geometry::MultiPoint(_) | Geometry::MultiLineString(_) | Geometry::MultiPolygon(_)),
             collection: matches!(g, Geometry::GeometryCollection(_)),
@@ -285,6 +287,11 @@ impl Set {
                     out.extend(Self::from_geometry(g));
                 }
             }
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
         out
     }

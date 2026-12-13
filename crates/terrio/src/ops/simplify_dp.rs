@@ -613,6 +613,9 @@ fn native_polygon(
 
 /// Rebuilds a depth-checked native geometry directly, without line-wide dimensional coercion.
 fn native_geometry(run: &mut Run<'_>, g: &Geometry) -> Geometry {
+    if g.is_curved() {
+        return native_geometry(run, &g.to_linear());
+    }
     let drop = run.collapse == RingCollapse::Drop;
     let empty_point = |c: &crate::vector::Coord| c.x.is_nan() && c.y.is_nan();
     match g {
@@ -643,6 +646,11 @@ fn native_geometry(run: &mut Run<'_>, g: &Geometry) -> Geometry {
                 })
                 .collect(),
         ),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

@@ -579,6 +579,9 @@ impl Parts {
 /// Collects the geometry's coordinates as GDAL's `GDALCollectRingsFromGeometry` does: lines in
 /// reverse order, rings clockwise.
 fn collect(g: &Geometry, p: &mut Parts) {
+    if g.is_curved() {
+        return collect(&g.to_linear(), p);
+    }
     match g {
         Geometry::Point(c) => p.push(std::iter::once((c.x, c.y))),
         Geometry::MultiPoint(cs) => cs.iter().for_each(|c| p.push(std::iter::once((c.x, c.y)))),
@@ -595,6 +598,11 @@ fn collect(g: &Geometry, p: &mut Parts) {
             }
         }
         Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| collect(g, p)),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 
@@ -635,6 +643,8 @@ fn prepare_shape(g: &Geometry, merge: MergeAlg, inv: &[f64; 4], values: usize, o
     if g.is_empty() {
         return;
     }
+    let lin = g.as_linear();
+    let g = lin.as_ref();
     let t = g.geom_type();
     if merge == MergeAlg::Replace
         && matches!(t, GeometryType::MultiLineString | GeometryType::MultiPolygon | GeometryType::GeometryCollection)

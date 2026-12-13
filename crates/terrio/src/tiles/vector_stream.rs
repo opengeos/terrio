@@ -455,6 +455,16 @@ fn geometry_bbox(g: &Geometry) -> Option<Rect> {
                 }
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => {
+            if let Some(bb) = g.bbox() {
+                extend(bb.min_x, bb.min_y);
+                extend(bb.max_x, bb.max_y);
+            }
+        }
     }
     b
 }

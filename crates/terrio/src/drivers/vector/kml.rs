@@ -928,6 +928,9 @@ fn write_polygon(s: &mut String, exterior: &Ring, interiors: &[Ring], flags: &Fl
 }
 
 fn write_geometry(s: &mut String, g: &Geometry, flags: &Flags) {
+    if g.is_curved() {
+        return write_geometry(s, &g.to_linear(), flags);
+    }
     match g {
         Geometry::Point(c) => {
             s.push_str("<Point>");
@@ -970,6 +973,11 @@ fn write_geometry(s: &mut String, g: &Geometry, flags: &Flags) {
             }
             s.push_str("</MultiGeometry>");
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

@@ -869,6 +869,8 @@ pub(crate) fn encode_for_tile(
     let r: Rect = (f.top_x - buffer, f.top_y - f.dim - buffer, f.top_x + f.dim + buffer, f.top_y + buffer);
     let xy = |c: &Coord| (c.x, c.y);
     let simplify = |pts: Vec<Pt>| if tolerance > 0.0 { clip::simplify(&pts, tolerance) } else { pts };
+    let lin = g.as_linear();
+    let g = lin.as_ref();
     Ok(match g {
         Geometry::Point(c) => {
             let p = xy(c);
@@ -928,6 +930,11 @@ pub(crate) fn encode_for_tile(
             encode_polygons(&parts, f, extent)?.map(|out| (mvt::POLYGON, out))
         }
         Geometry::GeometryCollection(_) => None,
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     })
 }
 
@@ -1640,6 +1647,9 @@ pub(crate) fn add_attr_stat(stats: &mut LayerStats, i: usize, v: &FieldValue) {
 }
 
 pub(crate) fn collect_points(g: &Geometry, out: &mut Vec<Pt>) {
+    if g.is_curved() {
+        return collect_points(&g.to_linear(), out);
+    }
     match g {
         Geometry::Point(c) => out.push((c.x, c.y)),
         Geometry::LineString(cs) | Geometry::MultiPoint(cs) => out.extend(cs.iter().map(|c| (c.x, c.y))),
@@ -1647,6 +1657,11 @@ pub(crate) fn collect_points(g: &Geometry, out: &mut Vec<Pt>) {
         Geometry::MultiLineString(ls) => out.extend(ls.iter().flatten().map(|c| (c.x, c.y))),
         Geometry::MultiPolygon(ps) => out.extend(ps.iter().flat_map(|(e, _)| e.0.iter()).map(|c| (c.x, c.y))),
         Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| collect_points(g, out)),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

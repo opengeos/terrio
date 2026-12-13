@@ -217,6 +217,9 @@ impl Geometries {
     }
 
     fn geometry(&mut self, g: &Geometry) {
+        if g.is_curved() {
+            return self.geometry(&g.to_linear());
+        }
         match g {
             Geometry::Point(c) => {
                 self.shape.push(1);
@@ -252,6 +255,11 @@ impl Geometries {
                     self.geometry(g);
                 }
             }
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
     }
 }

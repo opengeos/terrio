@@ -1,6 +1,7 @@
 //! Vector layer helpers and terrio's vector data model: coordinates, rings, geometries,
 //! features, schemas, bounding boxes and layer CRSs.
 
+pub mod curve;
 pub mod error;
 pub mod feature;
 pub mod geometry;
@@ -11,7 +12,7 @@ pub use crate::drivers::vector::geojson::with_declared_geometry_types;
 pub use crate::drivers::vector::shapefile::with_declared_encodings;
 pub use error::{GeoError, VectorResult};
 pub use feature::{Crs, Feature, FieldDef, FieldType, FieldValue, Layer, Schema};
-pub use geometry::{BBox, Coord, Geometry, GeometryType, Ring};
+pub use geometry::{BBox, Coord, Curve, CurveSegment, Geometry, GeometryType, Ring, Surface};
 
 #[cfg(any(feature = "flatgeobuf", feature = "sqlite"))]
 pub mod cursor;
@@ -77,27 +78,27 @@ pub(crate) fn geometry_type_name_of(
     format!("{}{suffix}", t.as_str())
 }
 
-/// The multi-part type covering two types, when one is the multi-part form of the other.
+/// The multi-part or curved type covering two types when they promote cleanly.
 fn promote(a: GeometryType, b: GeometryType) -> Option<GeometryType> {
     use GeometryType as T;
     match (a, b) {
         (T::Point, T::MultiPoint) | (T::MultiPoint, T::Point) => Some(T::MultiPoint),
         (T::LineString, T::MultiLineString) | (T::MultiLineString, T::LineString) => Some(T::MultiLineString),
         (T::Polygon, T::MultiPolygon) | (T::MultiPolygon, T::Polygon) => Some(T::MultiPolygon),
+        (T::LineString | T::CircularString | T::CompoundCurve, T::CircularString | T::CompoundCurve)
+        | (T::CircularString | T::CompoundCurve, T::LineString) => Some(T::CompoundCurve),
+        (T::LineString | T::CircularString | T::CompoundCurve | T::MultiLineString | T::MultiCurve, T::MultiCurve)
+        | (T::MultiCurve, T::LineString | T::CircularString | T::CompoundCurve | T::MultiLineString) => Some(T::MultiCurve),
+        (T::Polygon, T::CurvePolygon) | (T::CurvePolygon, T::Polygon) => Some(T::CurvePolygon),
+        (T::Polygon | T::CurvePolygon | T::MultiPolygon | T::MultiSurface, T::MultiSurface)
+        | (T::MultiSurface, T::Polygon | T::CurvePolygon | T::MultiPolygon) => Some(T::MultiSurface),
         _ => None,
     }
 }
 
 /// Whether a geometry has heights.
 pub fn geometry_has_z(g: &Geometry) -> bool {
-    match g {
-        Geometry::Point(c) => c.z.is_some(),
-        Geometry::LineString(cs) | Geometry::MultiPoint(cs) => cs.first().is_some_and(|c| c.z.is_some()),
-        Geometry::Polygon { exterior, .. } => exterior.0.first().is_some_and(|c| c.z.is_some()),
-        Geometry::MultiLineString(ls) => ls.first().and_then(|l| l.first()).is_some_and(|c| c.z.is_some()),
-        Geometry::MultiPolygon(ps) => ps.first().and_then(|p| p.0.0.first()).is_some_and(|c| c.z.is_some()),
-        Geometry::GeometryCollection(gs) => gs.iter().any(geometry_has_z),
-    }
+    geometry_dims(g).0
 }
 
 /// Encodes a geometry as little-endian ISO WKB (OGC 06-103r4), preserving Z and M dimensions.
@@ -173,7 +174,7 @@ pub(crate) fn geometry_dims(g: &Geometry) -> (bool, bool) {
             Geometry::Point(c) => {
                 check(c);
             }
-            Geometry::LineString(cs) | Geometry::MultiPoint(cs) => {
+            Geometry::LineString(cs) | Geometry::MultiPoint(cs) | Geometry::CircularString(cs) => {
                 let _ = cs.iter().any(&mut check);
             }
             Geometry::Polygon { exterior, interiors } => {
@@ -184,6 +185,18 @@ pub(crate) fn geometry_dims(g: &Geometry) -> (bool, bool) {
             }
             Geometry::MultiPolygon(ps) => {
                 let _ = ps.iter().flat_map(|(e, h)| e.0.iter().chain(h.iter().flat_map(|r| r.0.iter()))).any(&mut check);
+            }
+            Geometry::CompoundCurve(segs) => {
+                let _ = segs.iter().flat_map(|s| s.coords().iter()).any(&mut check);
+            }
+            Geometry::CurvePolygon { exterior, interiors } => {
+                let _ = exterior.all_coords().into_iter().chain(interiors.iter().flat_map(Curve::all_coords)).any(&mut check);
+            }
+            Geometry::MultiCurve(cs) => {
+                let _ = cs.iter().flat_map(Curve::all_coords).any(&mut check);
+            }
+            Geometry::MultiSurface(ss) => {
+                let _ = ss.iter().flat_map(Surface::all_coords).any(&mut check);
             }
             Geometry::GeometryCollection(gs) => {
                 for child in gs {
@@ -202,13 +215,29 @@ pub(crate) fn geometry_dims(g: &Geometry) -> (bool, bool) {
 
 /// The number of coordinates of a geometry.
 pub(crate) fn coord_count(g: &Geometry) -> usize {
+    fn curve_count(c: &Curve) -> usize {
+        match c {
+            Curve::LineString(cs) | Curve::CircularString(cs) => cs.len(),
+            Curve::CompoundCurve(segs) => segs.iter().map(|s| s.coords().len()).sum(),
+        }
+    }
     match g {
         Geometry::Point(_) => 1,
-        Geometry::LineString(cs) | Geometry::MultiPoint(cs) => cs.len(),
+        Geometry::LineString(cs) | Geometry::MultiPoint(cs) | Geometry::CircularString(cs) => cs.len(),
         Geometry::Polygon { exterior, interiors } => exterior.0.len() + interiors.iter().map(|r| r.0.len()).sum::<usize>(),
         Geometry::MultiLineString(ls) => ls.iter().map(Vec::len).sum(),
         Geometry::MultiPolygon(ps) => ps.iter().map(|(e, h)| e.0.len() + h.iter().map(|r| r.0.len()).sum::<usize>()).sum(),
         Geometry::GeometryCollection(gs) => gs.iter().map(coord_count).sum(),
+        Geometry::CompoundCurve(segs) => segs.iter().map(|s| s.coords().len()).sum(),
+        Geometry::CurvePolygon { exterior, interiors } => curve_count(exterior) + interiors.iter().map(curve_count).sum::<usize>(),
+        Geometry::MultiCurve(cs) => cs.iter().map(curve_count).sum(),
+        Geometry::MultiSurface(ss) => ss
+            .iter()
+            .map(|s| match s {
+                Surface::Polygon { exterior, interiors } => exterior.0.len() + interiors.iter().map(|r| r.0.len()).sum::<usize>(),
+                Surface::CurvePolygon { exterior, interiors } => curve_count(exterior) + interiors.iter().map(curve_count).sum::<usize>(),
+            })
+            .sum(),
     }
 }
 
@@ -300,12 +329,21 @@ pub fn reproject_layer_with_options(
     Ok(layer)
 }
 
-/// Applies `f` to every coordinate of a geometry.
+/// Applies `f` to every coordinate (including curve control points) of a geometry.
 pub fn map_coords(g: &mut Geometry, f: &mut dyn FnMut(&mut Coord) -> crate::Result<()>) -> crate::Result<()> {
+    fn map_seg(s: &mut CurveSegment, f: &mut dyn FnMut(&mut Coord) -> crate::Result<()>) -> crate::Result<()> {
+        s.coords_mut().iter_mut().try_for_each(f)
+    }
+    fn map_curve(c: &mut Curve, f: &mut dyn FnMut(&mut Coord) -> crate::Result<()>) -> crate::Result<()> {
+        match c {
+            Curve::LineString(cs) | Curve::CircularString(cs) => cs.iter_mut().try_for_each(f),
+            Curve::CompoundCurve(segs) => segs.iter_mut().try_for_each(|s| map_seg(s, f)),
+        }
+    }
     let mut all = |cs: &mut Vec<Coord>| cs.iter_mut().try_for_each(&mut *f);
     match g {
         Geometry::Point(c) => f(c),
-        Geometry::LineString(cs) | Geometry::MultiPoint(cs) => all(cs),
+        Geometry::LineString(cs) | Geometry::MultiPoint(cs) | Geometry::CircularString(cs) => all(cs),
         Geometry::Polygon { exterior, interiors } => {
             all(&mut exterior.0)?;
             interiors.iter_mut().try_for_each(|r| all(&mut r.0))
@@ -316,6 +354,22 @@ pub fn map_coords(g: &mut Geometry, f: &mut dyn FnMut(&mut Coord) -> crate::Resu
             holes.iter_mut().try_for_each(|r| all(&mut r.0))
         }),
         Geometry::GeometryCollection(gs) => gs.iter_mut().try_for_each(|g| map_coords(g, f)),
+        Geometry::CompoundCurve(segs) => segs.iter_mut().try_for_each(|s| map_seg(s, f)),
+        Geometry::CurvePolygon { exterior, interiors } => {
+            map_curve(exterior, f)?;
+            interiors.iter_mut().try_for_each(|r| map_curve(r, f))
+        }
+        Geometry::MultiCurve(cs) => cs.iter_mut().try_for_each(|c| map_curve(c, f)),
+        Geometry::MultiSurface(ss) => ss.iter_mut().try_for_each(|s| match s {
+            Surface::Polygon { exterior, interiors } => {
+                exterior.0.iter_mut().try_for_each(&mut *f)?;
+                interiors.iter_mut().try_for_each(|r| r.0.iter_mut().try_for_each(&mut *f))
+            }
+            Surface::CurvePolygon { exterior, interiors } => {
+                map_curve(exterior, f)?;
+                interiors.iter_mut().try_for_each(|r| map_curve(r, f))
+            }
+        }),
     }
 }
 

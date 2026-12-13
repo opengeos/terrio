@@ -1045,22 +1045,7 @@ pub(crate) fn authority_axis_order(srs_name: &str) -> bool {
 }
 
 fn swap_xy(g: Geometry) -> Geometry {
-    let sw = |c: Coord| Coord { x: c.y, y: c.x, ..c };
-    let sv = |cs: Vec<Coord>| cs.into_iter().map(sw).collect::<Vec<_>>();
-    let sr = |r: Ring| Ring::new(sv(r.0));
-    match g {
-        Geometry::Point(c) => Geometry::Point(sw(c)),
-        Geometry::LineString(cs) => Geometry::LineString(sv(cs)),
-        Geometry::MultiPoint(cs) => Geometry::MultiPoint(sv(cs)),
-        Geometry::MultiLineString(ls) => Geometry::MultiLineString(ls.into_iter().map(sv).collect()),
-        Geometry::Polygon { exterior, interiors } => {
-            Geometry::Polygon { exterior: sr(exterior), interiors: interiors.into_iter().map(sr).collect() }
-        }
-        Geometry::MultiPolygon(ps) => {
-            Geometry::MultiPolygon(ps.into_iter().map(|(e, hs)| (sr(e), hs.into_iter().map(sr).collect())).collect())
-        }
-        Geometry::GeometryCollection(gs) => Geometry::GeometryCollection(gs.into_iter().map(swap_xy).collect()),
-    }
+    crate::ops::vector_geom::swap_xy(g)
 }
 
 /// Parses a coordinate list: `pos`, `posList`, GML 2 `coordinates` and `coord` elements under an
@@ -1428,6 +1413,13 @@ fn write_geometry(s: &mut String, g: &Geometry, srs: &str, swap: bool, id: &str,
                 s.push_str("</gml:geometryMember>");
             }
             s.push_str("</gml:MultiGeometry>");
+        }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => {
+            write_geometry(s, &g.to_linear(), srs, swap, id, counter);
         }
     }
 }

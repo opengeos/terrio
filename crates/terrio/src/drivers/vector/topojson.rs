@@ -400,6 +400,9 @@ fn field_json(v: &FieldValue, t: FieldType) -> Value {
 }
 
 fn encode(g: &Geometry, add: &mut impl FnMut(&[Coord], bool) -> Value) -> Value {
+    if g.is_curved() {
+        return encode(&g.to_linear(), add);
+    }
     let polygon = |e: &Ring, hs: &[Ring], add: &mut dyn FnMut(&[Coord], bool) -> Value| -> Value {
         Value::Array(std::iter::once(e).chain(hs).map(|r| json!([add(&r.0, true)])).collect())
     };
@@ -417,6 +420,11 @@ fn encode(g: &Geometry, add: &mut impl FnMut(&[Coord], bool) -> Value) -> Value 
         Geometry::GeometryCollection(gs) => {
             json!({"type": "GeometryCollection", "geometries": gs.iter().map(|g| encode(g, add)).collect::<Vec<_>>()})
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

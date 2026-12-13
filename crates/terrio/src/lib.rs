@@ -383,7 +383,7 @@ pub use raster::{DataType, Raster, RasterConfig};
 // Building a `Raster` from its pixels without a nodata fill.
 pub use pixel::{complex_components_from_iter, raster_from_data};
 /// The vector types: layers of features with geometries and attributes.
-pub use vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
+pub use vector::{Curve, CurveSegment, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Surface};
 
 /// A feature's ID as the signed 64-bit integer of its source.
 ///

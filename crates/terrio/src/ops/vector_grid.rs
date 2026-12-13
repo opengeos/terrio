@@ -1708,6 +1708,9 @@ fn visit_coords(g: &Geometry, f: &mut dyn FnMut(&Coord)) {
             f(a);
         }
     };
+    if g.is_curved() {
+        return visit_coords(&g.to_linear(), f);
+    }
     match g {
         Geometry::Point(c) => f(c),
         Geometry::MultiPoint(cs) | Geometry::LineString(cs) => cs.iter().for_each(f),
@@ -1719,6 +1722,11 @@ fn visit_coords(g: &Geometry, f: &mut dyn FnMut(&Coord)) {
             }
         }
         Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| visit_coords(g, f)),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

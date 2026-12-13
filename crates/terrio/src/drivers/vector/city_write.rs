@@ -69,6 +69,13 @@ pub(super) fn flatten<'a>(geometry: &'a Geometry, depth: usize, out: &mut Vec<Pr
                 flatten(g, depth + 1, out)?;
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => {
+            return Err(invalid("City-model output requires linear geometries; linearise curves with set-geom-type --linear first"));
+        }
     }
     Ok(())
 }

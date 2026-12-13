@@ -137,12 +137,18 @@ pub fn driver_extension(d: VectorDriver) -> &'static str {
 
 /// The size of a geometry's WKB encoding.
 fn wkb_size(g: &Geometry) -> u64 {
+    use crate::vector::{Curve, CurveSegment, Surface};
     let (z, m) = crate::vector::geometry_dims(g);
     let coord = 16 + 8 * (u64::from(z) + u64::from(m));
     let ring = |n: usize| 4 + n as u64 * coord;
+    let seg_size = |s: &CurveSegment| 9 + s.coords().len() as u64 * coord;
+    let curve_size = |c: &Curve| match c {
+        Curve::LineString(cs) | Curve::CircularString(cs) => 9 + cs.len() as u64 * coord,
+        Curve::CompoundCurve(segs) => 9 + segs.iter().map(seg_size).sum::<u64>(),
+    };
     match g {
         Geometry::Point(_) => 5 + coord,
-        Geometry::LineString(cs) => 9 + cs.len() as u64 * coord,
+        Geometry::LineString(cs) | Geometry::CircularString(cs) => 9 + cs.len() as u64 * coord,
         Geometry::MultiPoint(cs) => 9 + cs.len() as u64 * (5 + coord),
         Geometry::Polygon { exterior, interiors } => 9 + ring(exterior.0.len()) + interiors.iter().map(|r| ring(r.0.len())).sum::<u64>(),
         Geometry::MultiLineString(ls) => 9 + ls.iter().map(|l| 9 + l.len() as u64 * coord).sum::<u64>(),
@@ -150,6 +156,22 @@ fn wkb_size(g: &Geometry) -> u64 {
             9 + ps.iter().map(|(e, h)| 9 + ring(e.0.len()) + h.iter().map(|r| ring(r.0.len())).sum::<u64>()).sum::<u64>()
         }
         Geometry::GeometryCollection(gs) => 9 + gs.iter().map(wkb_size).sum::<u64>(),
+        Geometry::CompoundCurve(segs) => 9 + segs.iter().map(seg_size).sum::<u64>(),
+        Geometry::CurvePolygon { exterior, interiors } => 9 + curve_size(exterior) + interiors.iter().map(curve_size).sum::<u64>(),
+        Geometry::MultiCurve(cs) => 9 + cs.iter().map(curve_size).sum::<u64>(),
+        Geometry::MultiSurface(ss) => {
+            9 + ss
+                .iter()
+                .map(|s| match s {
+                    Surface::Polygon { exterior, interiors } => {
+                        9 + ring(exterior.0.len()) + interiors.iter().map(|r| ring(r.0.len())).sum::<u64>()
+                    }
+                    Surface::CurvePolygon { exterior, interiors } => {
+                        9 + curve_size(exterior) + interiors.iter().map(curve_size).sum::<u64>()
+                    }
+                })
+                .sum::<u64>()
+        }
     }
 }
 

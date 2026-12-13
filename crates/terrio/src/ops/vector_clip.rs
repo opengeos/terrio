@@ -592,6 +592,9 @@ impl Mask {
         out.extend(lines.into_iter().map(Geometry::LineString));
     }
     pub(super) fn intersection(&self, g: &Geometry, keep_lower: bool, out: &mut Vec<Geometry>) -> Result<()> {
+        if g.is_curved() {
+            return self.intersection(&g.to_linear(), keep_lower, out);
+        }
         match g {
             Geometry::Point(c) => {
                 if self.covers(xy(c)) {
@@ -622,6 +625,11 @@ impl Mask {
                     self.intersection(g, keep_lower, out)?;
                 }
             }
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
         Ok(())
     }
@@ -779,7 +787,7 @@ fn fit_type(parts: Vec<Geometry>, ty: Option<GeometryType>) -> Vec<Geometry> {
     if parts.is_empty() {
         return vec![];
     }
-    match ty {
+    match ty.map(GeometryType::to_linear) {
         Some(T::Point | T::LineString | T::Polygon) => parts.into_iter().filter(|g| Some(g.geom_type()) == ty).collect(),
         Some(T::MultiPoint) => {
             let cs = parts.into_iter().filter_map(|g| if let Geometry::Point(c) = g { Some(c) } else { None }).collect::<Vec<_>>();
@@ -797,6 +805,7 @@ fn fit_type(parts: Vec<Geometry>, ty: Option<GeometryType>) -> Vec<Geometry> {
             if ps.is_empty() { vec![] } else { vec![Geometry::MultiPolygon(ps)] }
         }
         Some(T::GeometryCollection) => vec![Geometry::GeometryCollection(parts)],
+        Some(T::CircularString | T::CompoundCurve | T::CurvePolygon | T::MultiCurve | T::MultiSurface) => unreachable!("linearized above"),
         None => {
             let ty = parts[0].geom_type();
             if parts.iter().all(|g| g.geom_type() == ty) {

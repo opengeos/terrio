@@ -654,6 +654,9 @@ fn write_coords(s: &mut String, cs: &[Coord], close: bool) {
 }
 
 fn write_geometry(s: &mut String, g: &Geometry) {
+    if g.is_curved() {
+        return write_geometry(s, &g.to_linear());
+    }
     match g {
         Geometry::Point(c) => {
             let _ = writeln!(s, "Point {} {}", c.x, c.y);
@@ -694,6 +697,11 @@ fn write_geometry(s: &mut String, g: &Geometry) {
                 write_geometry(s, g);
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

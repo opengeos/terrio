@@ -123,6 +123,9 @@ fn pyogrio_read<'py>(
 /// reads measured geometries without their measures), rings closed, and an empty exterior ring
 /// written as an empty polygon.
 fn iso_wkb(g: &Geometry, out: &mut Vec<u8>) {
+    if g.is_curved() {
+        return iso_wkb(&g.to_linear(), out);
+    }
     let z = terrio::vector::geometry_has_z(g);
     let head = |out: &mut Vec<u8>, code: u32| {
         out.push(1);
@@ -198,5 +201,10 @@ fn iso_wkb(g: &Geometry, out: &mut Vec<u8>) {
                 iso_wkb(g, out);
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }

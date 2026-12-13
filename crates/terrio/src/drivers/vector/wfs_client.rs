@@ -459,10 +459,21 @@ fn ring_heap(r: &Ring) -> usize {
     r.0.capacity().saturating_mul(size_of::<Coord>())
 }
 fn geometry_heap(g: &Geometry) -> usize {
+    use crate::vector::{Curve, CurveSegment, Surface};
     let coords = |v: &Vec<Coord>| v.capacity().saturating_mul(size_of::<Coord>());
+    let seg_heap = |s: &CurveSegment| match s {
+        CurveSegment::LineString(v) | CurveSegment::CircularString(v) => coords(v),
+    };
+    let curve_heap = |c: &Curve| match c {
+        Curve::LineString(v) | Curve::CircularString(v) => coords(v),
+        Curve::CompoundCurve(segs) => segs
+            .capacity()
+            .saturating_mul(size_of::<CurveSegment>())
+            .saturating_add(segs.iter().map(seg_heap).fold(0usize, usize::saturating_add)),
+    };
     match g {
         Geometry::Point(_) => 0,
-        Geometry::LineString(v) | Geometry::MultiPoint(v) => coords(v),
+        Geometry::LineString(v) | Geometry::MultiPoint(v) | Geometry::CircularString(v) => coords(v),
         Geometry::Polygon { exterior, interiors } => ring_heap(exterior)
             .saturating_add(interiors.capacity().saturating_mul(size_of::<Ring>()))
             .saturating_add(interiors.iter().map(ring_heap).fold(0usize, usize::saturating_add)),
@@ -482,6 +493,28 @@ fn geometry_heap(g: &Geometry) -> usize {
             .capacity()
             .saturating_mul(size_of::<Geometry>())
             .saturating_add(v.iter().map(geometry_heap).fold(0usize, usize::saturating_add)),
+        Geometry::CompoundCurve(segs) => segs
+            .capacity()
+            .saturating_mul(size_of::<CurveSegment>())
+            .saturating_add(segs.iter().map(seg_heap).fold(0usize, usize::saturating_add)),
+        Geometry::CurvePolygon { exterior, interiors } => curve_heap(exterior)
+            .saturating_add(interiors.capacity().saturating_mul(size_of::<Curve>()))
+            .saturating_add(interiors.iter().map(curve_heap).fold(0usize, usize::saturating_add)),
+        Geometry::MultiCurve(cs) => {
+            cs.capacity().saturating_mul(size_of::<Curve>()).saturating_add(cs.iter().map(curve_heap).fold(0usize, usize::saturating_add))
+        }
+        Geometry::MultiSurface(ss) => ss.capacity().saturating_mul(size_of::<Surface>()).saturating_add(
+            ss.iter()
+                .map(|s| match s {
+                    Surface::Polygon { exterior, interiors } => ring_heap(exterior)
+                        .saturating_add(interiors.capacity().saturating_mul(size_of::<Ring>()))
+                        .saturating_add(interiors.iter().map(ring_heap).fold(0usize, usize::saturating_add)),
+                    Surface::CurvePolygon { exterior, interiors } => curve_heap(exterior)
+                        .saturating_add(interiors.capacity().saturating_mul(size_of::<Curve>()))
+                        .saturating_add(interiors.iter().map(curve_heap).fold(0usize, usize::saturating_add)),
+                })
+                .fold(0usize, usize::saturating_add),
+        ),
     }
 }
 fn layer_bytes(layer: &Layer) -> usize {

@@ -900,9 +900,13 @@ pub fn parse_geometry_type(s: &str) -> Result<(Option<GeometryType>, bool, bool)
         "MULTILINESTRING" => Some(GeometryType::MultiLineString),
         "MULTIPOLYGON" => Some(GeometryType::MultiPolygon),
         "GEOMETRYCOLLECTION" => Some(GeometryType::GeometryCollection),
-        "CURVE" | "CIRCULARSTRING" | "COMPOUNDCURVE" | "SURFACE" | "CURVEPOLYGON" | "MULTICURVE" | "MULTISURFACE" | "POLYHEDRALSURFACE"
-        | "TIN" | "TRIANGLE" => {
-            return Err(Error::Unsupported(format!("geometry type '{s}': curve and surface types are not supported")));
+        "CIRCULARSTRING" => Some(GeometryType::CircularString),
+        "COMPOUNDCURVE" | "CURVE" => Some(GeometryType::CompoundCurve),
+        "CURVEPOLYGON" | "SURFACE" => Some(GeometryType::CurvePolygon),
+        "MULTICURVE" => Some(GeometryType::MultiCurve),
+        "MULTISURFACE" => Some(GeometryType::MultiSurface),
+        "POLYHEDRALSURFACE" | "TIN" | "TRIANGLE" => {
+            return Err(Error::Unsupported(format!("geometry type '{s}': TIN and polyhedral surface types are not supported")));
         }
         _ => return Err(Error::InvalidArgument(format!("unknown geometry type '{s}'"))),
     };

@@ -1508,6 +1508,9 @@ fn polygon_json(e: &Ring, hs: &[Ring], ccw: bool) -> Value {
 }
 
 fn encode(g: &Geometry, ccw: bool) -> Value {
+    if g.is_curved() {
+        return encode(&g.to_linear(), ccw);
+    }
     match g {
         Geometry::Point(c) => json!({"type": "Point", "coordinates": pos(c)}),
         Geometry::MultiPoint(cs) => json!({"type": "MultiPoint", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
@@ -1523,6 +1526,11 @@ fn encode(g: &Geometry, ccw: bool) -> Value {
         Geometry::GeometryCollection(gs) => {
             json!({"type": "GeometryCollection", "geometries": gs.iter().map(|g| encode(g, ccw)).collect::<Vec<_>>()})
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

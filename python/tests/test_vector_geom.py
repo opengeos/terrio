@@ -144,7 +144,10 @@ def test_swap_xy_and_set_geom_type():
     with pytest.raises(terrio.InvalidArgumentError):
         terrio.set_geom_type(LINES, geometry_type="POINT", multi=True)
     with pytest.raises(terrio.UnsupportedError):
-        terrio.set_geom_type(LINES, geometry_type="CURVEPOLYGON")
+        terrio.set_geom_type(LINES, geometry_type="TIN")
+    curved = terrio.set_geom_type(LINES, curve=True)
+    assert features(curved)[0]["geometry"]["type"] == "LineString"
+    assert curved.geometry_type == "Unknown" or "Curve" in curved.geometry_type or curved.geometry_type == "CompoundCurve"
 
 
 def test_combine_and_sort():
