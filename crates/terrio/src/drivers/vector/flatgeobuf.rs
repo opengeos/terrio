@@ -513,15 +513,35 @@ pub(crate) fn read_remote(path: &str, bbox: (f64, f64, f64, f64)) -> Result<Opti
 
 /// The most feature bytes [`remote_index_selects`] lets a read through the index hold in memory.
 #[cfg(remote)]
-const INDEX_READ_BYTES: f64 = 16.0 * 1024.0 * 1024.0;
+const INDEX_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(all(remote, test))]
+thread_local! {
+    /// A lower limit for a test of the thread.
+    pub(crate) static INDEX_READ_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
 
 /// Whether reading the features of the remote FlatGeobuf file at `path` that intersect `bbox`
 /// through its spatial index ([`read_remote`]) is the right route for a conversion: the file has an
-/// index, and the features found are expected to fit in memory, taking them as the share of the
-/// file's data that `bbox` covers of its extent. A wider filter is better streamed from a copy of
-/// the file, as an unfiltered conversion is. A read that fails is not an answer: `false`.
+/// index, and the features found, which that read holds in memory, take at most 16 MiB (their
+/// sizes in the file, from the index search). Anything else is better streamed from a copy of the
+/// file, as an unfiltered conversion is. A filter that covers more than twice that share of
+/// the file's data, taking the share of its extent as the share of its data, is not searched: the
+/// search would read a large part of the index for nothing. The search's requests are served from
+/// the cache to the read that follows. A read that fails is not an answer: `false`.
 #[cfg(remote)]
 pub(crate) fn remote_index_selects(path: &str, bbox: (f64, f64, f64, f64)) -> bool {
+    #[cfg(test)]
+    let limit = INDEX_READ_LIMIT.get().unwrap_or(INDEX_READ_BYTES);
+    #[cfg(not(test))]
+    let limit = INDEX_READ_BYTES;
+    // Refused as the copy it replaces is, before a request: left to that read to report.
+    if crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector)).is_err()
+        || crate::formats::check_driver_allowed("FlatGeobuf", path, crate::formats::Kind::Vector).is_err()
+    {
+        return false;
+    }
+    let Ok(_scope) = crate::stac::AssetReadPolicy::enter_nested(path) else { return false };
     let Some(remote) = crate::vfs::Location::parse(path).remote() else { return false };
     let Ok(mut file) = crate::http::RangeReader::open(&remote) else { return false };
     let len = file.len();
@@ -530,7 +550,15 @@ pub(crate) fn remote_index_selects(path: &str, bbox: (f64, f64, f64, f64)) -> bo
     if info.index_size == 0 {
         return false;
     }
-    extent_share(info.extent, bbox) * (len - info.header_size - info.index_size) as f64 <= INDEX_READ_BYTES
+    let data = len.saturating_sub(info.header_size.saturating_add(info.index_size));
+    if extent_share(info.extent, bbox) * data as f64 > 2.0 * limit as f64 {
+        return false;
+    }
+    let prefetcher = file.clone();
+    let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(prefetcher.prefetch(ranges)?) };
+    let Ok(wanted) = index_matches(&mut file, &prepared, len, super::corners_extent(bbox), &prefetch) else { return false };
+    let bytes = wanted.iter().fold(0u64, |sum, &(_, off, end)| sum.saturating_add(end.unwrap_or(data).saturating_sub(off)));
+    bytes <= limit
 }
 
 /// The share of a file's extent `bbox` covers, per axis (an axis the extent has no width on counts
@@ -543,6 +571,95 @@ fn extent_share(extent: Option<[f64; 4]>, bbox: (f64, f64, f64, f64)) -> f64 {
         if ehi > elo { (hi.min(ehi) - lo.max(elo)).max(0.0) / (ehi - elo) } else { f64::from(lo <= ehi && hi >= elo) }
     };
     axis(x0, x1, ex0, ex1) * axis(y0, y1, ey0, ey1)
+}
+
+/// A range of `len` bytes at `offset`, checked against the file's size before anything is
+/// allocated.
+fn read_exact_at<R: std::io::Read + std::io::Seek>(r: &mut R, file_len: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
+    use std::io::SeekFrom;
+    // Lengths and offsets come from the file.
+    if offset.checked_add(len).is_none_or(|end| end > file_len) {
+        return Err(bad("truncated file"));
+    }
+    r.seek(SeekFrom::Start(offset))?;
+    let mut b = vec![0u8; usize::try_from(len).map_err(|_| bad("a read too large for this platform"))?];
+    r.read_exact(&mut b)?;
+    Ok(b)
+}
+
+/// The features whose bounding box intersects `(min_x, min_y, max_x, max_y)` (corners in order),
+/// found with the packed R-tree index, by file offset: (fid, offset in the data section, end offset
+/// or None for the file's end). Only the index nodes on the way are read, a level at a time.
+fn index_matches<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    prepared: &PreparedIndex,
+    file_len: u64,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+    prefetch: crate::sparse::Prefetch<'_>,
+) -> Result<Vec<(u64, u64, Option<u64>)>> {
+    let (count, node_size) = (prepared.header.features_count, prepared.header.index_node_size);
+    let index_start = prepared.info.header_size;
+    let mut wanted: Vec<(u64, u64, Option<u64>)> = Vec::new();
+    let levels = level_bounds(count, node_size);
+    let (leaf_start, leaf_end) = levels[0];
+    let ns = node_size as u64;
+    // Nodes to visit at the current level: (first node, end), read a level at a time.
+    let root = *levels.last().unwrap_or(&(0, 1));
+    let mut current: Vec<(u64, u64)> = vec![root];
+    for level in (0..levels.len()).rev() {
+        let is_leaf = level == 0;
+        // Leaves are read with the next item, whose offset ends the last feature found.
+        let ranges: Vec<(u64, u64)> = current
+            .iter()
+            .map(|&(a, b)| {
+                let b = if is_leaf { (b + 1).min(leaf_end) } else { b };
+                (index_start + a * NODE_ITEM_LEN, (b - a) * NODE_ITEM_LEN)
+            })
+            .collect();
+        prefetch(&ranges)?;
+        let mut next = Vec::new();
+        for (&(a, b), &(off, len)) in current.iter().zip(&ranges) {
+            let bytes = read_exact_at(r, file_len, off, len)?;
+            let item = |k: usize| -> (f64, f64, f64, f64, u64) {
+                let c = &bytes[k * 40..k * 40 + 40];
+                let f = |i: usize| f64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+                (f(0), f(1), f(2), f(3), u64::from_le_bytes(c[32..40].try_into().unwrap_or_default()))
+            };
+            for k in 0..(b - a) as usize {
+                let (nx0, ny0, nx1, ny1, offset) = item(k);
+                if nx0 > x1 || ny0 > y1 || nx1 < x0 || ny1 < y0 {
+                    continue;
+                }
+                if is_leaf {
+                    let fid = a + k as u64 - leaf_start;
+                    let end = ((k + 1) * 40 < bytes.len()).then(|| item(k + 1).4);
+                    wanted.push((fid, offset, end));
+                } else {
+                    // `offset` is the index of the child node's first item.
+                    let child_level = levels[level - 1];
+                    if offset < child_level.0 || offset >= child_level.1 {
+                        return Err(bad("an index node points outside its level"));
+                    }
+                    next.push((offset, (offset + ns).min(child_level.1)));
+                }
+            }
+        }
+        // Merge adjacent nodes into runs, to read them together.
+        next.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in next {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        current = merged;
+        if current.is_empty() {
+            break;
+        }
+    }
+    wanted.sort_unstable_by_key(|w| w.1);
+    Ok(wanted)
 }
 
 fn read_impl<R: std::io::Read + std::io::Seek>(
@@ -565,91 +682,17 @@ fn read_impl<R: std::io::Read + std::io::Seek>(
     let mut layer = prepared.layer.clone();
     let header = &prepared.header;
     let info = prepared.info.clone();
-    // Lengths and offsets come from the file: they are checked against its size before anything
-    // is allocated.
-    let mut read_at = |offset: u64, len: u64| -> Result<Vec<u8>> {
-        if offset.checked_add(len).is_none_or(|end| end > file_len) {
-            return Err(bad("truncated file"));
-        }
-        r.seek(SeekFrom::Start(offset))?;
-        let mut b = vec![0u8; usize::try_from(len).map_err(|_| bad("a read too large for this platform"))?];
-        r.read_exact(&mut b)?;
-        Ok(b)
-    };
     let count = header.features_count;
-    let node_size = header.index_node_size;
-    let index_start = info.header_size;
+    let data_start = info.header_size + header.index_size;
     let isize = header.index_size;
-    let data_start = index_start + isize;
     if header_only {
         return Ok((info, layer));
     }
 
     // The features to read: (fid, offset in the data section, end offset or None for the file's
     // end).
-    let mut wanted: Vec<(u64, u64, Option<u64>)> = Vec::new();
-    match bbox {
-        Some((x0, y0, x1, y1)) if isize > 0 => {
-            let levels = level_bounds(count, node_size);
-            let (leaf_start, leaf_end) = levels[0];
-            let ns = node_size as u64;
-            // Nodes to visit at the current level: (first node, end), read a level at a time.
-            let root = *levels.last().unwrap_or(&(0, 1));
-            let mut current: Vec<(u64, u64)> = vec![root];
-            for level in (0..levels.len()).rev() {
-                let is_leaf = level == 0;
-                // Leaves are read with the next item, whose offset ends the last feature found.
-                let ranges: Vec<(u64, u64)> = current
-                    .iter()
-                    .map(|&(a, b)| {
-                        let b = if is_leaf { (b + 1).min(leaf_end) } else { b };
-                        (index_start + a * NODE_ITEM_LEN, (b - a) * NODE_ITEM_LEN)
-                    })
-                    .collect();
-                prefetch(&ranges)?;
-                let mut next = Vec::new();
-                for (&(a, b), &(off, len)) in current.iter().zip(&ranges) {
-                    let bytes = read_at(off, len)?;
-                    let item = |k: usize| -> (f64, f64, f64, f64, u64) {
-                        let c = &bytes[k * 40..k * 40 + 40];
-                        let f = |i: usize| f64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap_or_default());
-                        (f(0), f(1), f(2), f(3), u64::from_le_bytes(c[32..40].try_into().unwrap_or_default()))
-                    };
-                    for k in 0..(b - a) as usize {
-                        let (nx0, ny0, nx1, ny1, offset) = item(k);
-                        if nx0 > x1 || ny0 > y1 || nx1 < x0 || ny1 < y0 {
-                            continue;
-                        }
-                        if is_leaf {
-                            let fid = a + k as u64 - leaf_start;
-                            let end = ((k + 1) * 40 < bytes.len()).then(|| item(k + 1).4);
-                            wanted.push((fid, offset, end));
-                        } else {
-                            // `offset` is the index of the child node's first item.
-                            let child_level = levels[level - 1];
-                            if offset < child_level.0 || offset >= child_level.1 {
-                                return Err(bad("an index node points outside its level"));
-                            }
-                            next.push((offset, (offset + ns).min(child_level.1)));
-                        }
-                    }
-                }
-                // Merge adjacent nodes into runs, to read them together.
-                next.sort_unstable();
-                let mut merged: Vec<(u64, u64)> = Vec::new();
-                for (a, b) in next {
-                    match merged.last_mut() {
-                        Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                        _ => merged.push((a, b)),
-                    }
-                }
-                current = merged;
-                if current.is_empty() {
-                    break;
-                }
-            }
-            wanted.sort_unstable_by_key(|w| w.1);
-        }
+    let wanted = match bbox {
+        Some(bbox) if isize > 0 => index_matches(r, prepared, file_len, bbox, prefetch)?,
         _ => {
             // Every feature, in order, read through a buffer rather than the data section whole,
             // and decoded in parallel a chunk of about 8 MiB at a time. Without an index, a bbox
@@ -695,7 +738,7 @@ fn read_impl<R: std::io::Read + std::io::Seek>(
             check_count(fid, count)?;
             return Ok((info, layer));
         }
-    }
+    };
     let ranges: Vec<(u64, u64)> = wanted
         .iter()
         .map(|&(_, off, end)| {
@@ -704,6 +747,7 @@ fn read_impl<R: std::io::Read + std::io::Seek>(
         })
         .collect();
     prefetch(&ranges)?;
+    let mut read_at = |offset: u64, len: u64| read_exact_at(r, file_len, offset, len);
     // Features next to each other in the file, as a bbox's features mostly are, are read together
     // in runs of at most `RUN_BYTES`, then decoded in parallel. A feature is the bytes its size
     // prefix gives; one that does not fit in its run (or a range too long for one) is read alone.
