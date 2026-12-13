@@ -1825,6 +1825,47 @@ fn remote_flatgeobuf_arrow_stream_with_a_profile_downloads_once() {
     assert!(seen.lock().unwrap().is_empty());
 }
 
+/// A remote FlatGeobuf read for a bbox, through its index, whose Arrow schema depends on the values
+/// is fetched once, even when the features found outgrow the block cache: the pass that chooses the
+/// schema profiles the layer already read, as the stream's batches are those of the local file.
+#[cfg(all(remote, feature = "flatgeobuf", feature = "parquet"))]
+#[test]
+fn remote_flatgeobuf_arrow_stream_with_a_bbox_and_a_profile_fetches_its_features_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("wide.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(3000);
+    layer.features.retain(|f| f.geometry.is_some());
+    for f in &mut layer.features {
+        f.attributes[0] = FieldValue::Text("x".repeat(2000));
+    }
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let size = bytes.len();
+    let (base, seen) = crate::http::test_server(bytes);
+    let options = VectorOpenOptions { spatial_filter: Some((-1000.0, -1000.0, 1000.0, 1000.0)), ..Default::default() };
+    let arrow = crate::arrow::ArrowWriteOptions { batch_size: 500, ..Default::default() };
+    assert!(crate::arrow::ArrowEncoder::needs_profile(&sample(1), &arrow));
+    let want = ArrowStream::open(&local, None, &options, &arrow).unwrap();
+    // The features found are over twice the cache, so a second read would fetch them again.
+    let got = crate::config::with_options(&[("TERRIO_HTTP_CACHE_SIZE", "1048576")], || {
+        ArrowStream::open(&format!("{base}/wide.fgb"), None, &options, &arrow).unwrap()
+    });
+    assert_eq!(got.schema(), want.schema());
+    let (want, got): (Vec<_>, Vec<_>) = (want.map(|b| b.unwrap()).collect(), got.map(|b| b.unwrap()).collect());
+    assert_eq!(got, want);
+    let fetched: usize = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let (a, b) = r.as_deref().expect("a range request").strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+            b.parse::<usize>().unwrap().min(size - 1) + 1 - a.parse::<usize>().unwrap()
+        })
+        .sum();
+    assert!(size > 4 << 20, "features over the cache: {size}");
+    assert!(fetched < size + size / 4, "{fetched} bytes fetched for a {size}-byte file read once");
+}
+
 /// A remote FlatGeobuf whose header is longer than the first request, without an index, and one
 /// that the first request holds whole, convert as streams, each byte fetched once.
 #[cfg(all(remote, feature = "flatgeobuf"))]

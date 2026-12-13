@@ -165,7 +165,8 @@ index (or over 65,536 disjoint runs), when the filter's share of the file's exte
 only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox. A conversion
 downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
 (a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
-stream read the same copy. With a bbox, the profile pass reads the file again by range requests. A
+stream read the same copy. With a bbox, the layer found through the index is read once and the
+profile pass reads it where it is, so its features are fetched once, whatever the block cache holds. A
 read given a spatial filter
 (`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
 reads the index by range requests and fetches only the features found; without one,
