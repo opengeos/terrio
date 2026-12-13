@@ -112,23 +112,6 @@ fn invalid_azure_location(name: &str) -> Option<String> {
     name.starts_with("azure+").then(|| format!("'{}...' is not a dataset name: `azure+` marks terrio's own URLs", &name[..6]))
 }
 
-fn matching_brace(s: &str) -> Option<usize> {
-    let mut depth = 1usize;
-    for (i, b) in s.bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 fn has_url_scheme(path: &str) -> bool {
     path.split_once("://").is_some_and(|(scheme, _)| {
         scheme.len() > 1
@@ -155,7 +138,7 @@ fn is_local_name(path: &str, depth: usize) -> bool {
     }
     if let Some(rest) = path.strip_prefix("/vsizip/") {
         if let Some(after_open) = rest.strip_prefix('{') {
-            return matching_brace(after_open).is_some_and(|close| is_local_name(&after_open[..close], depth - 1));
+            return after_open.split_once('}').is_some_and(|(archive, _)| is_local_name(archive, depth - 1));
         }
         return find_archive_end(rest).is_some_and(|end| is_local_name(&rest[..end], depth - 1));
     }
@@ -2139,6 +2122,7 @@ mod tests {
             ("/vsizip/archive.zip?sig=FAKE/a.tif", "/vsizip/archive.zip?<redacted>"),
             ("/vsizip/data/archive.zip/cut?token=literal.tif", "/vsizip/data/archive.zip/cut?token=literal.tif"),
             ("ept:///vsizip/{/tmp/a.zip}/cut?token=literal/ept.json", "ept:///vsizip/{/tmp/a.zip}/cut?token=literal/ept.json"),
+            ("ept:///vsizip/{/tmp/a{b.zip}/cut?token=literal/ept.json", "ept:///vsizip/{/tmp/a{b.zip}/cut?token=literal/ept.json"),
             (
                 "ept:///vsizip/{https://user:FAKE@example.com/a.zip?sig=FAKE}/cut?token=literal/ept.json",
                 "ept:///vsizip/{https://example.com/a.zip?<redacted>",
