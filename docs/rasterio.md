@@ -38,15 +38,18 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   Reads using PAM nodata overrides, explicitly opened overview levels, subclass hooks or
   other fallback conditions still resample palette indices numerically. Out-of-range integer
   conversions of palette nodata are unsupported for Average/RMS. Other windowed formats terrio
-  supports (such as Zarr, GeoPackage, GRIB, local ENVI, ERDAS Imagine, local non-interlaced PNG and
-  local JPEG) also open as window sources, while formats without a lazy window reader (such as
-  ASCII grids, remote PNG/JPEG and interlaced PNG) are read whole when opened. A numeric netCDF variable or HDF5 dataset named by a local file with a recognized
-  netCDF or HDF5 extension (extensionless files open by content and decode whole) or by an explicit
-  `NETCDF:`/`HDF5:` subdataset name (a remote file is downloaded once per open; with GDAL built,
-  eligible failures fall back to GDAL, which downloads it again, while resource refusals are
-  terminal) is read by window, from the chunks or rows a window covers, except that a full-extent
-  all-bands natural-order window uses the whole decoder, and complex, pixel-interleaved, geolocated,
-  half-float, and other layouts `docs/formats.md` lists are read whole.
+  supports (such as Zarr, GeoPackage tile pyramids, GRIB, local ENVI, ERDAS Imagine, local
+  non-interlaced PNG and local non-CMYK/YCCK JPEG) also open as window sources, while formats
+  without a lazy window reader (such as ASCII grids, GeoPackage gridded coverages, remote PNG/JPEG,
+  interlaced PNG and CMYK/YCCK JPEG) are read whole when opened. A numeric netCDF variable or HDF5
+  dataset named by a local file with a recognized netCDF or HDF5 extension (extensionless files
+  open by content and decode whole) or by an explicit `NETCDF:`/`HDF5:` subdataset name (a remote
+  file is downloaded once per open; with GDAL built, eligible failures fall back to GDAL, which
+  downloads it again, while resource refusals are terminal) is read by window, from the chunks or
+  rows a window covers, except that VRT and STAC sources opened under an eager budget skip the
+  window opener and decode eligible variables whole, a full-extent all-bands natural-order window
+  uses the whole decoder, and complex, pixel-interleaved, geolocated, half-float, and other layouts
+  `docs/formats.md` lists are read whole.
 - **Georeferencing.** Rotated and south-up transforms are read and written (a GeoTIFF
   `ModelTransformationTag`, as GDAL writes them) and warped as GDAL warps them; GCPs (GeoTIFF tie
   points) are read and written, and warped with GDAL's GCP transformers: a homography from 4 or 5

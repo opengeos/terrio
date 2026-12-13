@@ -2336,9 +2336,15 @@ impl LazyRaster {
         // list the files it reads, or an output replacing one of them, is read whole, as before.
         #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
         if let Some(driver @ (RasterDriver::PMTiles | RasterDriver::MBTiles)) = options.driver.or_else(|| RasterDriver::for_extension(path))
-            && !self.keeps_whole_write()
             && self.input_paths().is_ok_and(|inputs| !crate::ops::strips::overwrites(path, &inputs))
         {
+            if self.keeps_whole_write() {
+                // Materialize opted-out sources (netCDF/HDF5) once so the decoder is never read by
+                // strip, then feed the in-memory raster into the archive writer so aligned Web
+                // Mercator grids still copy tile rows instead of allocating a whole-image f64 warp.
+                let mut materialized = Self::from(self.read()?);
+                return crate::tiles::write_raster_lazy(&mut materialized, path, driver, options);
+            }
             return crate::tiles::write_raster_lazy(self, path, driver, options);
         }
         let mut with_block;

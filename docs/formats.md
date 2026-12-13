@@ -691,8 +691,10 @@ GDAL fallback is separate). Under an eager budget (VRT and STAC sources) all eli
 are decoded whole. At open, the lazy reader probes the first raster pixel (and, for non-chunked
 datasets, the final stored sample so truncated contiguous spans fail at open); for a chunked
 dataset whose first-pixel probe did not touch a written chunk and whose chunk count is at most
-16,384, it also probes the first written chunk in chunk-index order so unsupported filters fail at
-open where whole-read fallbacks apply.
+16,384, it also probes at most the first written chunk in chunk-index order. This probe can detect
+unsupported filters at open where whole-read fallbacks apply, but because it does not decode every
+written chunk, filter or decode errors in later unprobed chunks can still surface on a subsequent
+window read.
 
 `terrio::open_raster` decodes HDF5 raster datasets whole. Before decoding, the declared raw and expanded
 pixel buffers are each checked against the address space and the process's usable-memory

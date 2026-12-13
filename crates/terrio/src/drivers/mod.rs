@@ -438,6 +438,7 @@ pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRast
                         LazyAttempt::Opened((*ds).into())
                     }
                     Ok(hdf5::Opened::WholeFailed(e)) => LazyAttempt::WholeFailed(e),
+                    Err(e) if e.is_resource_refusal() => LazyAttempt::WholeFailed(e),
                     Err(_) => LazyAttempt::Fallback,
                 },
                 Kind::NetCdf => match netcdf::open_lazy(&p, &file, selected.as_deref(), keep) {
@@ -452,6 +453,7 @@ pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRast
                         LazyAttempt::Opened((*ds).into())
                     }
                     Ok(netcdf::Opened::WholeFailed(e)) => LazyAttempt::WholeFailed(e),
+                    Err(e) if e.is_resource_refusal() => LazyAttempt::WholeFailed(e),
                     Err(_) => LazyAttempt::Fallback,
                 },
             }
