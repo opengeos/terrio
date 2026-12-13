@@ -1746,13 +1746,19 @@ geometry-column options to distinguish it from coordinate-like attributes.
   tests the geometry, so its rows are exact), and row groups of
   65536 rows with statistics, Snappy-compressed; the `COMPRESSION` (`ZSTD` needs the `libzstd`
   feature), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
-  GDAL's do. `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in
-  GeoArrow's native encoding of GeoParquet 1.1 (coordinates in a struct; the `geo` metadata
-  names `point`, `polygon`...) instead of WKB, with the same covering column: the features must
-  share one geometry type (a type and its multi-part form count as the multi-part type), else
-  the write is refused. `WKT` and `GEOARROW_INTERLEAVED` are refused. Reading with a bounding box (`terrio convert --spat` on a Parquet
+  GDAL's do. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
+  `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's
+  native encoding of GeoParquet 1.1 instead of WKB: the coordinates are in a struct (with Z
+  and M when the features have them), and the `geo` metadata names the type (`point`,
+  `polygon`...). The covering column and the `geo` metadata are those of WKB output. The
+  features must share one geometry type (a type and its multi-part form count as the
+  multi-part type); mixed types and geometry collections are refused before the output is
+  created. As in WKB output, an empty geometry (one with no bounds) is written as null (GDAL
+  keeps it empty). GDAL writes only 2D and Z geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`;
+  terrio also writes M.
+  `WKT` and `GEOARROW_INTERLEAVED` are refused.
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every
   object type and field type, in their charset, and seamless tables; they are written with their
   spatial index, which GDAL uses for spatial filters. Views and DBF-backed tables are not read.

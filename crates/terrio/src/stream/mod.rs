@@ -2008,6 +2008,8 @@ impl FeatureWriter {
             }
             #[cfg(feature = "parquet")]
             (true, VectorDriver::Parquet, p) => {
+                // A GeoArrow column is streamed only with a profile (see `profile_first`).
+                debug_assert!(p.is_some() || options.parquet.geometry_encoding == Default::default());
                 let empty;
                 let profile = match p {
                     Some(p) => p,

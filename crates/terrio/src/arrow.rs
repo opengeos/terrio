@@ -485,15 +485,26 @@ pub(crate) fn native_data_type(kind: Native, z: bool, m: bool, layout: Coordinat
 
 /// Builds a native geometry column from features.
 pub(crate) fn native_column(features: &[Feature], kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> Result<ArrayRef> {
+    native_column_of(features.iter().map(|f| f.geometry.as_ref()), kind, z, m, layout)
+}
+
+/// Builds a native geometry column from geometries, `None` being a null.
+pub(crate) fn native_column_of<'a>(
+    geometries: impl ExactSizeIterator<Item = Option<&'a Geometry>>,
+    kind: Native,
+    z: bool,
+    m: bool,
+    layout: CoordinateLayout,
+) -> Result<ArrayRef> {
     let depth = kind.levels().len();
     let mut coords = CoordBuf::new(z, m);
     // Offsets of each list level, outermost first.
     let mut offsets: Vec<Vec<usize>> = vec![vec![0]; depth];
-    let mut valid = Vec::with_capacity(features.len());
+    let mut valid = Vec::with_capacity(geometries.len());
     let nan = Coord { x: f64::NAN, y: f64::NAN, z: None, m: None };
-    for f in features {
-        valid.push(f.geometry.is_some());
-        let Some(g) = &f.geometry else {
+    for g in geometries {
+        valid.push(g.is_some());
+        let Some(g) = g else {
             if kind == Native::Point {
                 coords.push(&nan);
             }
