@@ -1952,7 +1952,7 @@ impl ObjectFetcher {
     /// Readers that ask for the same range of an object at once, whatever their fetcher (the
     /// threads of a read, or readers of one file, reading windows that share a chunk), send one
     /// request between them, except under a STAC asset read policy, whose consent each read checks,
-    /// and for a fetcher that expects a validator.
+    /// and for a fetcher that expects a validator or a cache key.
     pub(crate) fn get(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
         // Not shared: under a STAC asset read policy (its consent is checked by each read), nor by a
         // fetcher that expects a validator or a cache key (a response of another version, or sent
@@ -5951,6 +5951,8 @@ pub(crate) mod tests {
     /// what it returns, a missing object included; once it is answered, a reader requests it again.
     #[test]
     fn object_reads_in_flight_are_shared_while_they_last() {
+        // `clear_cache` of another test would take the flight between the readers.
+        let _serial = cache_test_guard();
         let calls = AtomicU64::new(0);
         let (started, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
         let first = |object: Option<Vec<u8>>| {
@@ -5987,6 +5989,8 @@ pub(crate) mod tests {
     /// whose request failed gets its own error.
     #[test]
     fn a_reader_requests_an_object_whose_request_in_flight_failed() {
+        // `clear_cache` of another test would take the flight between the readers.
+        let _serial = cache_test_guard();
         let (started, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
         std::thread::scope(|s| {
             let a = s.spawn(|| {
@@ -6013,6 +6017,8 @@ pub(crate) mod tests {
     /// the object itself while the first request is still out.
     #[test]
     fn a_wait_for_an_object_in_flight_ends_at_the_readers_timeout() {
+        // `clear_cache` of another test would take the flight between the readers.
+        let _serial = cache_test_guard();
         let release = std::sync::Barrier::new(2);
         let started = std::sync::Barrier::new(2);
         std::thread::scope(|s| {
