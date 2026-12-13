@@ -4024,7 +4024,7 @@ INTERLIS 2.3 models. Without it the output is the same as before.
 - Columns are `INTEGER`, `REAL`, `BOOLEAN`, `DATE`, `DATETIME` or `TEXT` as the attribute's type
   says; structures, `BAG` and `LIST` are JSON. Enumerations stay text. `MANDATORY`, on the attribute or on its domain, is only
   reported (`missing_mandatory`, a missing geometry included), not a `NOT NULL`.
-- A class of the models named in the file's header with no objects is an empty table, with a
+- A class of the models named in the file's header or by its objects, with no objects, is an empty table, with a
   geometry column when the model gives it one (`empty_tables`). Abstract classes get none.
 - No value is changed or dropped, except that an empty element is undefined (manual 2.8.1): NULL in
   a typed column, and the empty text in a text column, as without `--models`. A number is stored as a
@@ -4039,6 +4039,8 @@ INTERLIS 2.3 models. Without it the output is the same as before.
 - A column that is text because of a misfit (`text_columns`) is not the type of the same column
   in a delivery without one, so appending that delivery to an earlier typed GeoPackage with
   `ogr2ogr -append` fails. Cast the column, or type the earlier one the same way.
+- Names are case-sensitive in INTERLIS (manual 2.2.2), so attributes that differ only in capitals are
+  two columns, each typed as the model says; GeoPackage numbers the second (`name_1`).
 - A field the model lacks is kept as text (`unknown_fields`). A class it does not define is a table
   as without models (`unknown_classes`).
 - A model the file names but `--models` lacks is in `missing_models`, and its classes are imported

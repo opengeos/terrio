@@ -882,10 +882,7 @@ END M.
                 .to_string()
         };
         let e = import("DOMAIN E = 1 .. 2;");
-        assert!(
-            e.contains("the type D of T.C.a is not defined by the models given") || e.contains("the type D of C.a is not defined"),
-            "{e}"
-        );
+        assert!(e.contains("the type D of C.a is not defined by the models given"), "{e}");
         let e = import("DOMAIN D = D;");
         assert!(e.contains("the type of C.a is") && !e.contains("not defined"), "{e}");
     }
@@ -992,5 +989,18 @@ END M.
         // The second object lacks the three.
         let (_, report) = import_with(ili, body).unwrap();
         assert_eq!(report.missing_mandatory, 3);
+    }
+
+    #[test]
+    fn xtf_import_with_models_keeps_two_attributes_that_differ_only_in_case_each_typed_as_the_model_says() {
+        // Names are case-sensitive (manual 2.2.2); SQLite columns are not, so the writer numbers the second.
+        let ili =
+            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = Name : 0 .. 99; name : TEXT; END A; END T; END M.";
+        let (data, report) = import_with(ili, r#"<M.T BID="b"><M.T.A TID="a"><Name>7</Name><name>x</name></M.T.A></M.T>"#).unwrap();
+        assert!(report.unknown_fields.is_empty() && report.text_columns.is_empty(), "{report:?}");
+        use wbvector::FieldType::{Integer, Text};
+        let types: Vec<_> = column(&data, "T.A").into_iter().map(|(_, t)| t).collect();
+        assert_eq!(types, [Text, Integer, Text]);
+        assert_eq!(value(&data, "T.A", "Name", 0), wbvector::FieldValue::Integer(7));
     }
 }

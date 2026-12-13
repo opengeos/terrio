@@ -280,16 +280,18 @@ fn resolve(catalog: &Catalog, scope: Scope<'_>, attribute: &Attribute, owner: &s
     }
 }
 
-/// Adds the column of an attribute of the model. A name that is already a column is the same
-/// column (SQLite names do not tell capitals apart), except when the rename of an attribute called
-/// `TID` made it (`TID_1`): then two attributes of the model are written to one column, which is
-/// refused as `Collected::claim` refuses it for the file. `fid` is the key of the table, not a column.
+/// Adds the column of an attribute of the model. Names are case-sensitive (manual 2.2.2), so `Name`
+/// and `name` are two attributes and two columns, each typed as the model says (the GeoPackage writer
+/// numbers the second, as it does for a field of the file). A name that is already a column is the
+/// same attribute written again, except when the rename of an attribute called `TID` made it
+/// (`TID_1`): then two attributes of the model are written to one column, which is refused as
+/// `Collected::claim` refuses it for the file. `fid` is the key of the table, not a column.
 fn push_column(columns: &mut Vec<Column>, owner: &str, attribute: &str, kind: Kind, mandatory: bool) -> Result<()> {
     let name = super::interlis::attribute_column(attribute);
     if name.eq_ignore_ascii_case("fid") {
         return Err(invalid(format!("{owner}.{attribute} is called fid, which is the key of the GeoPackage table")));
     }
-    if columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+    if columns.iter().any(|c| c.name == name) {
         if name.eq_ignore_ascii_case("TID_1") {
             return Err(invalid(format!("two attributes of {owner} are both written to the column {name}")));
         }
