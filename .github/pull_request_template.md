@@ -2,7 +2,7 @@
 Thanks for contributing to terrio. docs/contributing.md has the setup and the checks to run.
 
 Title: type(scope): summary, as in `fix(vrt): read fractional windows`. The changelog groups
-feat, fix and perf pull requests, then the other types; ci, chore, build and test ones stay out.
+feat, fix and perf pull requests, then the other types; ci, chore, build, test and release ones stay out.
 
 Do not edit CHANGELOG.md: the release pull request writes it from the first paragraph below.
 -->
@@ -12,7 +12,7 @@ First paragraph, the changelog entry: what a user sees change, written for users
 commands, functions and options, and the surfaces that have them (Rust, CLI and MCP, Python,
 JavaScript/WASM). For a fix, say what happened before; for performance, give the numbers.
 
-Then "Closes #123" or "Part of #123" on a line of its own.
+Then "Closes #123" or "Part of #123" in a paragraph of its own, after a blank line.
 -->
 
 

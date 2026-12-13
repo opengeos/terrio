@@ -1805,7 +1805,7 @@ this is not a claim of mathematical exactness. Winkel Tripel retains the CRS
 default `lat_1=0`; an explicit `lat_1=acos(2/pi)` in degrees is used to compare
 with the operation oracle. The separate default test guards this distinction.
 
-With GDAL's Python bindings and NumPy available, run:
+With GDAL's Python bindings, NumPy, and PyYAML (`pip install pyyaml`) available, run:
 
 ```sh
 python -m unittest discover -s scripts/tests -v

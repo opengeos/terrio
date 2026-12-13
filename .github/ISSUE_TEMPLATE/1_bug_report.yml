@@ -24,6 +24,7 @@ body:
         The smallest command or code that shows it, in a code block, with the input:
         attach a small file (zip it first), link one that is public, or give a command that creates one.
         If you cannot share the file, paste the output of `terrio info FILE` (or `terrio info --json FILE`).
+        Remove credentials first: keys, SAS tokens, bearer tokens and signed query strings in URLs.
       placeholder: |
         ```sh
         terrio convert input.tif output.tif --co COMPRESS=DEFLATE

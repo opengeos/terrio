@@ -36,6 +36,14 @@ def test_filled_template_gives_the_authors_first_paragraph():
     assert draft_changelog().first_paragraph(body) == entry
 
 
+def test_filled_sections_without_opening_entry_give_no_changelog_entry():
+    template = TEMPLATE.read_text()
+    body = template.replace("## Validation\n", "## Validation\n\nRan pytest.\n")
+    assert draft_changelog().first_paragraph(body) == ""
+    legacy = "## Summary\n\nAdds a flag.\n\n## Validation\n\nRan pytest.\n"
+    assert draft_changelog().first_paragraph(legacy) == "Adds a flag."
+
+
 def forms():
     return {
         path.name: yaml.safe_load(path.read_text())
@@ -69,4 +77,5 @@ def test_issue_forms_list_the_same_surfaces():
         for field in form["body"]
         if field.get("id") == "surface"
     }
+    assert len(surfaces) == 4, surfaces  # bug, GDAL difference, performance, feature request
     assert len(set(map(tuple, surfaces.values()))) == 1, surfaces
