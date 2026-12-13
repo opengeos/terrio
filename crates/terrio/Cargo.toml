@@ -156,8 +156,8 @@ sqlite = ["dep:memmap2"]
 ## every ZSTD GeoTIFF chunk itself, Float16, complex and WhiteIsZero samples included: the `tiff`
 ## crate is built without its Zstandard (zstd 0.13, whose streaming decoder has known advisories),
 ## so ZSTD datum grids, which terrio-crs reads with the crate, are not read (PROJ's are
-## DEFLATE-compressed).
-libzstd = ["dep:zstd"]
+## DEFLATE-compressed). Also the `ZSTD` compression of GeoParquet written with `COMPRESSION=ZSTD`.
+libzstd = ["dep:zstd", "parquet?/zstd"]
 ## Open any format GDAL reads, through the same data model, when terrio has no driver for it.
 gdal = ["dep:gdal", "dep:gdal-sys", "dep:chrono"]
 ## Raster pixels as `ndarray` arrays without copying them: borrowed and mutable views, owned

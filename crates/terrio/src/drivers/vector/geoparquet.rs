@@ -18,6 +18,7 @@
 use super::datetime::{format_date, format_datetime, parse_date, parse_datetime};
 use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows};
 use super::geoparquet_zstd::{self, SharedInput};
+use super::parquet_options::{ParquetCompression, ParquetOptions};
 use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
 use crate::{Error, Result};
@@ -35,6 +36,7 @@ use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::arrow_writer::{ArrowLeafColumn, ArrowRowGroupWriterFactory, compute_leaves};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
+use parquet::basic::{BrotliLevel, Compression, GzipLevel};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use serde_json::{Value, json};
@@ -1274,21 +1276,31 @@ pub(crate) fn declared_type(types: &[&str]) -> Option<GeometryType> {
     }
 }
 
-/// Writes a layer as GeoParquet.
+#[cfg(test)]
+/// Writes a layer as GeoParquet, with the default [`ParquetOptions`].
 pub fn write(layer: &Layer, path: &str) -> Result<()> {
-    std::fs::write(path, to_bytes(layer)?)?;
+    write_with(layer, path, &ParquetOptions::default())
+}
+
+/// Writes a layer as GeoParquet.
+pub fn write_with(layer: &Layer, path: &str, options: &ParquetOptions) -> Result<()> {
+    std::fs::write(path, to_bytes_with(layer, options)?)?;
     Ok(())
 }
 
-const BATCH: usize = 65536;
+#[cfg(test)]
+/// Encodes a layer as a GeoParquet file, with the default [`ParquetOptions`].
+pub fn to_bytes(layer: &Layer) -> Result<Vec<u8>> {
+    to_bytes_with(layer, &ParquetOptions::default())
+}
 
 /// Encodes a layer as a GeoParquet file.
-pub fn to_bytes(layer: &Layer) -> Result<Vec<u8>> {
+pub fn to_bytes_with(layer: &Layer, options: &ParquetOptions) -> Result<Vec<u8>> {
     let profile = if ParquetEncoder::needs_profile(layer) { LayerProfile::of(layer) } else { LayerProfile::new(layer) };
-    let enc = ParquetEncoder::new(layer, &profile);
+    let enc = ParquetEncoder::new(layer, &profile).with_options(options)?;
     let mut buf = Vec::new();
     let mut writer = enc.writer(&mut buf)?;
-    for chunk in layer.features.chunks(BATCH) {
+    for chunk in layer.features.chunks(enc.options.row_group_size) {
         enc.write(&mut writer, chunk)?;
     }
     writer.close()?;
@@ -1307,6 +1319,7 @@ pub(crate) struct ParquetEncoder {
     bbox_fields: Fields,
     schema: Arc<Schema>,
     crs: Option<Value>,
+    options: ParquetOptions,
 }
 
 /// A record batch, and what its geometries hold for the `geo` metadata.
@@ -1360,16 +1373,44 @@ impl ParquetEncoder {
         let mut schema_fields: Vec<Field> = fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect();
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
         schema_fields.push(Field::new("geometry_bbox", DataType::Struct(bbox_fields.clone()), true));
-        Self { kinds, bbox_fields, schema: Arc::new(Schema::new(schema_fields)), crs: geo_crs(layer) }
+        Self { kinds, bbox_fields, schema: Arc::new(Schema::new(schema_fields)), crs: geo_crs(layer), options: ParquetOptions::default() }
+    }
+
+    /// The encoder with the compression and row group size of `options`, GDAL's layer creation
+    /// options of the Parquet driver (Snappy and 65,536 rows by default).
+    pub(crate) fn with_options(mut self, options: &ParquetOptions) -> Result<Self> {
+        options.check()?;
+        self.options = *options;
+        Ok(self)
+    }
+
+    fn compression(&self) -> Result<Compression> {
+        let o = &self.options;
+        let level = o.level();
+        let bad = |e: parquet::errors::ParquetError| perr(&e);
+        Ok(match o.compression {
+            ParquetCompression::None => Compression::UNCOMPRESSED,
+            ParquetCompression::Snappy => Compression::SNAPPY,
+            ParquetCompression::Gzip => Compression::GZIP(GzipLevel::try_new(level as u32).map_err(bad)?),
+            ParquetCompression::Brotli => Compression::BROTLI(BrotliLevel::try_new(level as u32).map_err(bad)?),
+            #[cfg(feature = "libzstd")]
+            ParquetCompression::Zstd => Compression::ZSTD(parquet::basic::ZstdLevel::try_new(level).map_err(bad)?),
+            #[cfg(not(feature = "libzstd"))]
+            ParquetCompression::Zstd => {
+                return Err(Error::Unsupported("Parquet ZSTD compression needs a build with the libzstd feature".into()));
+            }
+            ParquetCompression::Lz4Raw => Compression::LZ4_RAW,
+            ParquetCompression::Lz4Hadoop => Compression::LZ4,
+        })
     }
 
     /// A Parquet writer of the file into `out`.
     pub(crate) fn writer<W: std::io::Write + Send>(&self, out: W) -> Result<ParquetFileWriter<W>> {
         let props = WriterProperties::builder()
-            .set_compression(parquet::basic::Compression::SNAPPY)
-            // GDAL's default row group size: with the covering column's statistics, readers skip
-            // the row groups outside a bounding-box filter.
-            .set_max_row_group_row_count(Some(BATCH))
+            .set_compression(self.compression()?)
+            // GDAL's default row group size is 65,536: with the covering column's statistics,
+            // readers skip the row groups outside a bounding-box filter.
+            .set_max_row_group_row_count(Some(self.options.row_group_size))
             .build();
         // ArrowWriter sets up the file (its `ARROW:schema` metadata included); its row groups
         // are encoded here, their columns in parallel.
@@ -1382,6 +1423,7 @@ impl ParquetEncoder {
             pending: Vec::new(),
             rows: 0,
             groups: 0,
+            row_group_size: self.options.row_group_size,
             crs: self.crs.clone(),
             geo: GeoStats::default(),
         })
@@ -1397,7 +1439,7 @@ impl ParquetEncoder {
 
     /// The record batches of features, of at most the row group size.
     pub(crate) fn batches(&self, features: &[Feature]) -> Result<Vec<EncodedBatch>> {
-        features.chunks(BATCH).map(|chunk| self.batch(chunk)).collect()
+        features.chunks(self.options.row_group_size).map(|chunk| self.batch(chunk)).collect()
     }
 
     fn batch(&self, chunk: &[Feature]) -> Result<EncodedBatch> {
@@ -1442,7 +1484,7 @@ impl ParquetEncoder {
     }
 }
 
-/// A Parquet file being written in row groups of [`BATCH`] rows, as `ArrowWriter` writes them
+/// A Parquet file being written in row groups of at most `row_group_size` rows, as `ArrowWriter` writes them
 /// (each batch written to the column writers in turn), the columns of a row group encoded in
 /// parallel.
 pub(crate) struct ParquetFileWriter<W: std::io::Write + Send> {
@@ -1452,6 +1494,7 @@ pub(crate) struct ParquetFileWriter<W: std::io::Write + Send> {
     pending: Vec<RecordBatch>,
     rows: usize,
     groups: usize,
+    row_group_size: usize,
     /// The `crs` of the `geo` metadata (see `geo_metadata`).
     crs: Option<Value>,
     geo: GeoStats,
@@ -1462,11 +1505,11 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
     pub(crate) fn push(&mut self, (mut batch, geo): EncodedBatch) -> Result<()> {
         self.geo.merge(&geo);
         while batch.num_rows() > 0 {
-            let take = batch.num_rows().min(BATCH - self.rows);
+            let take = batch.num_rows().min(self.row_group_size - self.rows);
             self.pending.push(batch.slice(0, take));
             self.rows += take;
             batch = batch.slice(take, batch.num_rows() - take);
-            if self.rows == BATCH {
+            if self.rows == self.row_group_size {
                 self.flush_group()?;
             }
         }
@@ -2729,5 +2772,94 @@ mod tests {
         let gtypes: Vec<&str> =
             geo_json["columns"]["geometry"]["geometry_types"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(gtypes, vec!["LineString ZM", "Point M"]);
+    }
+
+    /// `COMPRESSION` and `ROW_GROUP_SIZE` set the codec of every column chunk and the rows of the
+    /// row groups (the footer keeps no level); whatever the codec the rows read back are those
+    /// written, and the default is
+    /// Snappy in groups of 65,536 rows.
+    #[test]
+    fn write_options_set_the_codec_and_the_row_group_size() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("n", FieldType::Text));
+        for i in 0..25u64 {
+            let (x, y) = (i as f64, (i * 2) as f64);
+            l.push(Feature { fid: i, geometry: Some(Geometry::point(x, y)), attributes: vec![FieldValue::Text(format!("row {i}"))] });
+        }
+        let layout = |options: &ParquetOptions| {
+            let bytes = to_bytes_with(&l, options).unwrap();
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap();
+            let meta = builder.metadata().clone();
+            let codecs: Vec<_> = meta.row_group(0).columns().iter().map(|c| c.compression()).collect();
+            let rows: Vec<_> = meta.row_groups().iter().map(|g| g.num_rows()).collect();
+            let back = parse(bytes, "t").unwrap();
+            assert_eq!(back.features.len(), 25);
+            for (a, b) in back.features.iter().zip(&l.features) {
+                assert_eq!((&a.geometry, &a.attributes), (&b.geometry, &b.attributes));
+            }
+            (codecs, rows)
+        };
+        let (codecs, rows) = layout(&ParquetOptions::default());
+        assert!(codecs.iter().all(|c| *c == Compression::SNAPPY), "{codecs:?}");
+        assert_eq!(rows, [25]);
+        let mut o = ParquetOptions::default();
+        o.set("ROW_GROUP_SIZE", "10").unwrap();
+        assert_eq!(layout(&o).1, [10, 10, 5]);
+        for (name, level, expected) in [
+            ("NONE", None, Compression::UNCOMPRESSED),
+            ("GZIP", None, Compression::GZIP(GzipLevel::try_new(9).unwrap())),
+            ("GZIP", Some("3"), Compression::GZIP(GzipLevel::try_new(3).unwrap())),
+            ("BROTLI", None, Compression::BROTLI(BrotliLevel::try_new(8).unwrap())),
+            ("LZ4_RAW", None, Compression::LZ4_RAW),
+            ("LZ4_HADOOP", None, Compression::LZ4),
+        ] {
+            let mut o = ParquetOptions::default();
+            o.set("COMPRESSION", name).unwrap();
+            if let Some(level) = level {
+                o.set("COMPRESSION_LEVEL", level).unwrap();
+            }
+            let (codecs, _) = layout(&o);
+            // A footer does not keep the level.
+            assert!(codecs.iter().all(|c| std::mem::discriminant(c) == std::mem::discriminant(&expected)), "{name}: {codecs:?}");
+        }
+        #[cfg(feature = "libzstd")]
+        {
+            let mut o = ParquetOptions::default();
+            o.set("COMPRESSION", "ZSTD").unwrap();
+            let (codecs, _) = layout(&o);
+            assert!(codecs.iter().all(|c| matches!(c, Compression::ZSTD(_))), "{codecs:?}");
+        }
+        #[cfg(not(feature = "libzstd"))]
+        {
+            let mut o = ParquetOptions::default();
+            o.set("COMPRESSION", "ZSTD").unwrap();
+            assert!(matches!(to_bytes_with(&l, &o), Err(Error::Unsupported(_))));
+        }
+    }
+
+    /// `terrio convert` and the Python and JavaScript writers stream a layer to GeoParquet with the
+    /// same options as the whole-layer write: the row groups and codec follow them.
+    #[test]
+    fn streamed_conversion_takes_the_write_options() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("n", FieldType::Integer));
+        for i in 0..25u64 {
+            l.push(Feature { fid: i, geometry: Some(Geometry::point(i as f64, 0.0)), attributes: vec![FieldValue::Integer(i as i64)] });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("in.parquet"), dir.path().join("out.parquet"));
+        write(&l, src.to_str().unwrap()).unwrap();
+        let mut options = crate::stream::ConvertOptions::default();
+        options
+            .write
+            .set_creation_options("out.parquet", [("ROW_GROUP_SIZE", "10"), ("COMPRESSION", "GZIP"), ("COMPRESSION_LEVEL", "4")])
+            .unwrap();
+        crate::stream::convert(src.to_str().unwrap(), dst.to_str().unwrap(), &options).unwrap();
+        let builder = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&dst).unwrap()).unwrap();
+        let meta = builder.metadata();
+        let rows: Vec<_> = meta.row_groups().iter().map(|g| g.num_rows()).collect();
+        assert_eq!(rows, [10, 10, 5]);
+        assert!(meta.row_group(0).columns().iter().all(|c| matches!(c.compression(), Compression::GZIP(_))));
+        assert_eq!(read_filtered(dst.to_str().unwrap(), None).unwrap().features.len(), 25);
     }
 }

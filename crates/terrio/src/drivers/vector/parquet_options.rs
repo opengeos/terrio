@@ -1,0 +1,148 @@
+//! The options of the GeoParquet writer, whatever a build includes.
+
+use crate::{Error, Result};
+
+/// The compression of the column chunks of a written GeoParquet file (GDAL's `COMPRESSION`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ParquetCompression {
+    /// `NONE` (or `UNCOMPRESSED`).
+    None,
+    /// `SNAPPY`.
+    #[default]
+    Snappy,
+    /// `GZIP`.
+    Gzip,
+    /// `BROTLI`.
+    Brotli,
+    /// `ZSTD`. Written only by builds with the `libzstd` feature.
+    Zstd,
+    /// `LZ4_RAW`.
+    Lz4Raw,
+    /// `LZ4_HADOOP`.
+    Lz4Hadoop,
+}
+
+/// Options for writing GeoParquet files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParquetOptions {
+    /// The compression of the column chunks (`COMPRESSION`). Snappy by default, as GDAL.
+    pub compression: ParquetCompression,
+    /// The compression level (`COMPRESSION_LEVEL`) of GZIP (1 to 9), BROTLI (0 to 11) or ZSTD
+    /// (-131072 to 22). By default GDAL's: 9, 8 and 9.
+    pub compression_level: Option<i32>,
+    /// The most rows of a row group (`ROW_GROUP_SIZE`): 65,536 by default, as GDAL.
+    pub row_group_size: usize,
+}
+
+impl Default for ParquetOptions {
+    fn default() -> Self {
+        Self { compression: ParquetCompression::default(), compression_level: None, row_group_size: 65_536 }
+    }
+}
+
+impl ParquetOptions {
+    /// Sets a layer creation option, as GDAL names it. Returns `false` for other names.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a value the option refuses. Where GDAL warns and goes on
+    /// with its default (a `ROW_GROUP_SIZE` that is not a positive integer, a `COMPRESSION_LEVEL`
+    /// out of range) terrio refuses, as it does the names GDAL refuses (an unknown `COMPRESSION`
+    /// and a `COMPRESSION_LEVEL` for a codec with no levels).
+    pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
+        match key.to_ascii_uppercase().as_str() {
+            "COMPRESSION" => {
+                self.compression = match value.to_ascii_uppercase().as_str() {
+                    "NONE" | "UNCOMPRESSED" => ParquetCompression::None,
+                    "SNAPPY" => ParquetCompression::Snappy,
+                    "GZIP" => ParquetCompression::Gzip,
+                    "BROTLI" => ParquetCompression::Brotli,
+                    "ZSTD" => ParquetCompression::Zstd,
+                    "LZ4_RAW" => ParquetCompression::Lz4Raw,
+                    "LZ4_HADOOP" => ParquetCompression::Lz4Hadoop,
+                    _ => {
+                        return Err(Error::InvalidArgument(format!(
+                            "unknown Parquet COMPRESSION '{value}' (NONE, SNAPPY, GZIP, BROTLI, ZSTD, LZ4_RAW, LZ4_HADOOP)"
+                        )));
+                    }
+                }
+            }
+            "COMPRESSION_LEVEL" => {
+                self.compression_level = Some(
+                    value
+                        .trim()
+                        .parse()
+                        .map_err(|_| Error::InvalidArgument(format!("Parquet COMPRESSION_LEVEL '{value}' is not an integer")))?,
+                )
+            }
+            "ROW_GROUP_SIZE" => {
+                self.row_group_size = match value.trim().parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return Err(Error::InvalidArgument(format!("Parquet ROW_GROUP_SIZE '{value}' is not a positive integer"))),
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The level range of the codec, `(lowest, highest, default)`, or `None` when it has no levels.
+    fn levels(&self) -> Option<(i32, i32, i32)> {
+        match self.compression {
+            ParquetCompression::Gzip => Some((1, 9, 9)),
+            ParquetCompression::Brotli => Some((0, 11, 8)),
+            ParquetCompression::Zstd => Some((-131072, 22, 9)),
+            _ => None,
+        }
+    }
+
+    /// Checks the options together: a level only for a codec that has levels, and within its range.
+    pub fn check(&self) -> Result<()> {
+        let Some(level) = self.compression_level else { return Ok(()) };
+        match self.levels() {
+            Some((low, high, _)) if (low..=high).contains(&level) => Ok(()),
+            Some((low, high, _)) => Err(Error::InvalidArgument(format!(
+                "Parquet COMPRESSION_LEVEL {level} is outside {low} to {high} for {:?}",
+                self.compression
+            ))),
+            None => Err(Error::InvalidArgument(format!("Parquet {:?} compression has no COMPRESSION_LEVEL", self.compression))),
+        }
+    }
+
+    /// The level to write with: the one set, else GDAL's default of the codec.
+    pub(crate) fn level(&self) -> i32 {
+        self.compression_level.or(self.levels().map(|l| l.2)).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_follow_gdal_names_and_defaults() {
+        let mut o = ParquetOptions::default();
+        assert_eq!((o.compression, o.row_group_size), (ParquetCompression::Snappy, 65_536));
+        assert!(o.set("compression", "uncompressed").unwrap());
+        assert_eq!(o.compression, ParquetCompression::None);
+        assert!(o.set("COMPRESSION", "Zstd").unwrap());
+        assert!(o.set("ROW_GROUP_SIZE", "10000").unwrap());
+        assert_eq!((o.compression, o.row_group_size, o.level()), (ParquetCompression::Zstd, 10_000, 9));
+        assert!(!o.set("GEOMETRY_ENCODING", "WKB").unwrap());
+        for (k, v) in [("COMPRESSION", "BOGUS"), ("ROW_GROUP_SIZE", "0"), ("ROW_GROUP_SIZE", "-5"), ("ROW_GROUP_SIZE", "abc")] {
+            assert!(o.set(k, v).is_err(), "{k}={v}");
+        }
+    }
+
+    #[test]
+    fn a_level_needs_a_codec_with_levels_in_range() {
+        let mut o = ParquetOptions::default();
+        o.set("COMPRESSION_LEVEL", "3").unwrap();
+        assert!(o.check().is_err(), "Snappy has no levels");
+        o.set("COMPRESSION", "GZIP").unwrap();
+        o.check().unwrap();
+        o.set("COMPRESSION_LEVEL", "10").unwrap();
+        assert!(o.check().is_err(), "GZIP stops at 9");
+        assert!(o.set("COMPRESSION_LEVEL", "x").is_err());
+    }
+}

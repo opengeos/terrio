@@ -83,6 +83,7 @@ pub mod mapinfo;
 pub mod oapif;
 #[cfg(feature = "osm")]
 pub mod osm;
+pub mod parquet_options;
 pub(crate) mod profile;
 pub(crate) mod projjson;
 pub mod shapefile;
@@ -238,7 +239,7 @@ pub(crate) fn write(layer: &Layer, path: &str, driver: VectorDriver, options: &V
         VectorDriver::GeoJSONSeq => std::fs::write(path, geojson::to_seq_string(layer, &options.geojson)?)?,
         VectorDriver::CSV => csv::write(layer, path, &options.csv)?,
         #[cfg(feature = "parquet")]
-        VectorDriver::Parquet => geoparquet::write(layer, path)?,
+        VectorDriver::Parquet => geoparquet::write_with(layer, path, &options.parquet)?,
         VectorDriver::Shapefile => shapefile::write(layer, path)?,
         VectorDriver::GML => gml::write(layer, path)?,
         VectorDriver::GPX => gpx::write(layer, path)?,
@@ -386,7 +387,7 @@ pub(crate) fn write_bytes(layers: &[Layer], driver: VectorDriver, options: &Vect
         #[cfg(feature = "xlsx")]
         VectorDriver::XLSX => xlsx::to_bytes(layers, &options.xlsx)?,
         #[cfg(feature = "parquet")]
-        VectorDriver::Parquet => geoparquet::to_bytes(first)?,
+        VectorDriver::Parquet => geoparquet::to_bytes_with(first, &options.parquet)?,
         // Without its schema file: readers infer the field types.
         VectorDriver::GML => gml::to_string(first, "")?.into_bytes(),
         _ => return Ok(None),

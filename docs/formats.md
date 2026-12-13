@@ -1705,7 +1705,9 @@ geometry-column options to distinguish it from coordinate-like attributes.
   remains valid and contains zero features.
 - **GeoParquet** is written as GeoParquet 1.1: the CRS as PROJJSON (none for EPSG:4326, which
   the specification makes the default), a `geometry_bbox` covering column, and row groups of
-  65536 rows with statistics. Reading with a bounding box (`terrio convert --spat` on a Parquet
+  65536 rows with statistics, Snappy-compressed; the `COMPRESSION` (`ZSTD` needs the `libzstd`
+  feature), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
+  GDAL's do. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every
