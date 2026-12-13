@@ -17,6 +17,7 @@
 
 use super::datetime::{format_date, format_datetime, parse_date, parse_datetime};
 use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows};
+use super::geoparquet_column_order::ColumnOrderWriter;
 use super::geoparquet_zstd::{self, SharedInput};
 use super::parquet_options::{ParquetCompression, ParquetOptions};
 use super::profile::LayerProfile;
@@ -1424,8 +1425,12 @@ impl ParquetEncoder {
             .build();
         // ArrowWriter sets up the file (its `ARROW:schema` metadata included); its row groups
         // are encoded here, their columns in parallel.
-        let arrow = ArrowWriter::try_new(out, self.schema.clone(), Some(props)).map_err(|e| perr(&e))?;
-        let (writer, factory) = arrow.into_serialized_writer().map_err(|e| perr(&e))?;
+        // The columns' order is declared as the Arrow C++ readers (GDAL, pyarrow) know it,
+        // or they drop the min/max statistics of the covering columns.
+        let arrow = ArrowWriter::try_new(ColumnOrderWriter::new(out), self.schema.clone(), Some(props)).map_err(|e| perr(&e))?;
+        let (mut writer, factory) = arrow.into_serialized_writer().map_err(|e| perr(&e))?;
+        let columns = writer.schema_descr().num_columns();
+        writer.inner_mut().set_columns(columns);
         Ok(ParquetFileWriter {
             writer,
             factory,
@@ -1516,7 +1521,7 @@ fn f32_above(v: f64) -> f32 {
 /// (each batch written to the column writers in turn), the columns of a row group encoded in
 /// parallel.
 pub(crate) struct ParquetFileWriter<W: std::io::Write + Send> {
-    writer: SerializedFileWriter<W>,
+    writer: SerializedFileWriter<ColumnOrderWriter<W>>,
     factory: ArrowRowGroupWriterFactory,
     schema: Arc<Schema>,
     pending: Vec<RecordBatch>,
@@ -1589,7 +1594,7 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
         self.flush_group()?;
         let geo = geo_metadata(self.crs.take(), &self.geo);
         self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string()));
-        self.writer.into_inner().map_err(|e| perr(&e))
+        self.writer.into_inner().map_err(|e| perr(&e))?.finish().map_err(|e| perr(&e))
     }
 }
 
@@ -2800,6 +2805,116 @@ mod tests {
         let gtypes: Vec<&str> =
             geo_json["columns"]["geometry"]["geometry_types"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(gtypes, vec!["LineString ZM", "Point M"]);
+    }
+
+    /// The covering column's chunks carry min/max statistics in every row group, and the footer
+    /// declares the column order Arrow C++ (GDAL, pyarrow) understands for them: with the
+    /// `parquet` crate's `IEEE_754_TOTAL_ORDER` those readers drop the statistics and cannot skip
+    /// row groups by a bounding box. The footer's other columns keep their order.
+    #[test]
+    fn covering_columns_declare_the_type_defined_order_with_statistics() {
+        use parquet::basic::ColumnOrder;
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("n", FieldType::Integer));
+        for i in 0..40u64 {
+            let ring = vec![Coord::xy(i as f64, 0.0), Coord::xy(i as f64 + 1.0, 0.0), Coord::xy(i as f64, 1.0), Coord::xy(i as f64, 0.0)];
+            l.push(Feature { fid: i, geometry: Some(Geometry::polygon(ring, vec![])), attributes: vec![FieldValue::Integer(i as i64)] });
+        }
+        let mut options = ParquetOptions::default();
+        options.set("ROW_GROUP_SIZE", "10").unwrap();
+        let bytes = to_bytes_with(&l, &options).unwrap();
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().metadata().clone();
+        assert_eq!(meta.num_row_groups(), 4);
+        let orders = meta.file_metadata().column_orders().unwrap();
+        let descr = meta.file_metadata().schema_descr();
+        let mut covering = 0;
+        for (i, order) in orders.iter().enumerate() {
+            assert!(!matches!(order, ColumnOrder::IEEE_754_TOTAL_ORDER), "column {}", descr.column(i).path());
+            if descr.column(i).path().parts()[0] == "geometry_bbox" {
+                covering += 1;
+                for (g, rg) in meta.row_groups().iter().enumerate() {
+                    let stats = rg.column(i).statistics().unwrap();
+                    assert!(stats.min_bytes_opt().is_some() && stats.max_bytes_opt().is_some(), "row group {g}");
+                }
+            }
+        }
+        assert_eq!(covering, 4);
+        // The row groups' bounds are still read from them.
+        let bounds = group_bboxes(&meta, Some([2, 3, 4, 5]));
+        assert_eq!(bounds[1], Some([10.0, 0.0, 20.0, 1.0]));
+        let back = parse(bytes, "t").unwrap();
+        assert_eq!(back.features.len(), 40);
+    }
+
+    /// A table of 130 Float columns (a list of 133 column orders, whose Thrift size takes two
+    /// bytes) keeps every Float chunk's min/max and declares no `IEEE_754_TOTAL_ORDER`.
+    #[test]
+    fn wide_tables_keep_their_float_statistics() {
+        use parquet::basic::ColumnOrder;
+        let mut l = Layer::new("t").with_epsg(4326);
+        for c in 0..130 {
+            l.add_field(FieldDef::new(format!("f{c}"), if c == 7 { FieldType::Text } else { FieldType::Float }));
+        }
+        for i in 0..20u64 {
+            let ring = vec![Coord::xy(i as f64, 0.0), Coord::xy(i as f64 + 1.0, 0.0), Coord::xy(i as f64, 1.0), Coord::xy(i as f64, 0.0)];
+            let attributes = (0..130)
+                .map(|c| if c == 7 { FieldValue::Text(format!("t{i}")) } else { FieldValue::Float(i as f64 + c as f64 / 8.0) })
+                .collect();
+            l.push(Feature { fid: i, geometry: Some(Geometry::polygon(ring, vec![])), attributes });
+        }
+        let bytes = to_bytes(&l).unwrap();
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().metadata().clone();
+        let orders = meta.file_metadata().column_orders().unwrap();
+        assert_eq!(orders.len(), 130 + 1 + 4);
+        assert!(orders.iter().all(|o| !matches!(o, ColumnOrder::IEEE_754_TOTAL_ORDER)));
+        let mut floats = 0;
+        for (i, column) in meta.row_group(0).columns().iter().enumerate() {
+            if matches!(column.column_type(), parquet::basic::Type::FLOAT | parquet::basic::Type::DOUBLE) {
+                floats += 1;
+                let stats = column.statistics().unwrap();
+                assert!(stats.min_bytes_opt().is_some() && stats.max_bytes_opt().is_some(), "column {i}");
+            }
+        }
+        assert_eq!(floats, 129 + 4);
+        let back = parse(bytes, "t").unwrap();
+        assert_eq!(back.features.len(), 20);
+        for (a, b) in back.features.iter().zip(&l.features) {
+            assert_eq!(a.attributes, b.attributes);
+        }
+    }
+
+    /// The min/max written for Float columns: NaN is left out of the bounds of a chunk that has
+    /// other values, -0.0 is a minimum and +0.0 a maximum, and a chunk of only NaN keeps NaN
+    /// bounds (which Arrow C++ ignores). The bounds read back are what readers prune with.
+    #[test]
+    fn float_bounds_of_nan_and_signed_zero_are_pinned() {
+        use parquet::file::statistics::Statistics;
+        let nan = f64::NAN;
+        let groups: [[f64; 4]; 5] = [[1.0, nan, -2.0, 3.0], [-0.0, 0.0, -0.0, 0.0], [nan; 4], [0.0; 4], [-0.0; 4]];
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("v", FieldType::Float));
+        for (i, v) in groups.iter().flatten().enumerate() {
+            let ring = vec![Coord::xy(i as f64, 0.0), Coord::xy(i as f64 + 1.0, 0.0), Coord::xy(i as f64, 1.0), Coord::xy(i as f64, 0.0)];
+            l.push(Feature { fid: i as u64, geometry: Some(Geometry::polygon(ring, vec![])), attributes: vec![FieldValue::Float(*v)] });
+        }
+        let mut options = ParquetOptions::default();
+        options.set("ROW_GROUP_SIZE", "4").unwrap();
+        let bytes = to_bytes_with(&l, &options).unwrap();
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap().metadata().clone();
+        let bounds: Vec<(u64, u64)> = meta
+            .row_groups()
+            .iter()
+            .map(|g| match g.column(0).statistics().unwrap() {
+                Statistics::Double(s) => (s.min_opt().unwrap().to_bits(), s.max_opt().unwrap().to_bits()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let bits = |a: f64, b: f64| (a.to_bits(), b.to_bits());
+        assert_eq!(bounds[0], bits(-2.0, 3.0));
+        assert_eq!(bounds[1], bits(-0.0, 0.0));
+        assert_eq!(bounds[3], bits(0.0, 0.0));
+        assert_eq!(bounds[4], bits(-0.0, -0.0));
+        assert!(f64::from_bits(bounds[2].0).is_nan() && f64::from_bits(bounds[2].1).is_nan());
     }
 
     /// `COMPRESSION` and `ROW_GROUP_SIZE` set the codec of every column chunk and the rows of the
