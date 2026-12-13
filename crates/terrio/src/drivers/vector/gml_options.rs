@@ -29,16 +29,35 @@ pub enum GmlSwapCoordinates {
     No,
 }
 
+/// Parses GDAL-style boolean option values (`YES`/`TRUE`/`ON`/`1`, `NO`/`FALSE`/`OFF`/`0`),
+/// expecting an already-trimmed uppercase string.
+fn parse_gml_bool(upper: &str) -> Option<bool> {
+    match upper {
+        "YES" | "TRUE" | "ON" | "1" => Some(true),
+        "NO" | "FALSE" | "OFF" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Shared axis-swap decision for both layer open options and standalone geometry read options.
+fn swaps_with(mode: GmlSwapCoordinates, invert_axis_order_if_lat_long: bool, authority_north_east: bool) -> bool {
+    match mode {
+        GmlSwapCoordinates::Auto => authority_north_east && invert_axis_order_if_lat_long,
+        GmlSwapCoordinates::Yes => true,
+        GmlSwapCoordinates::No => false,
+    }
+}
+
 impl GmlSwapCoordinates {
     /// Parses `AUTO`, `YES`/`TRUE`/`1` or `NO`/`FALSE`/`0`, case-insensitively.
     pub fn parse(value: &str) -> Result<Self> {
         let upper = value.trim().to_ascii_uppercase();
         match upper.as_str() {
             "AUTO" => Ok(Self::Auto),
-            _ => match crate::tiles::parse_bool(&upper) {
-                Ok(true) => Ok(Self::Yes),
-                Ok(false) => Ok(Self::No),
-                Err(_) => Err(Error::InvalidArgument(format!("SWAP_COORDINATES must be AUTO, YES or NO, not '{value}'"))),
+            _ => match parse_gml_bool(&upper) {
+                Some(true) => Ok(Self::Yes),
+                Some(false) => Ok(Self::No),
+                None => Err(Error::InvalidArgument(format!("SWAP_COORDINATES must be AUTO, YES or NO, not '{value}'"))),
             },
         }
     }
@@ -89,7 +108,13 @@ impl GmlSrsNameFormat {
         match self {
             Self::Short => format!("{authority}:{code}"),
             Self::OgcUrn => format!("urn:ogc:def:crs:{authority}::{code}"),
-            Self::OgcUrl => format!("http://www.opengis.net/def/crs/{authority}/0/{code}"),
+            Self::OgcUrl => {
+                if let Some(version) = authority.strip_prefix("IAU_") {
+                    format!("http://www.opengis.net/def/crs/IAU/{version}/{code}")
+                } else {
+                    format!("http://www.opengis.net/def/crs/{authority}/0/{code}")
+                }
+            }
         }
     }
 }
@@ -112,7 +137,7 @@ pub enum GmlCompoundCurve {
     CompositeCurve,
     /// A single `<gml:Curve>` with `<gml:segments>` containing `<gml:LineStringSegment>` and
     /// `<gml:ArcString>` elements (and `<gml:Ring><gml:curveMember><gml:Curve><gml:segments>...</gml:segments></gml:Curve></gml:curveMember></gml:Ring>`
-    /// on `CurvePolygon` boundaries), matching XPlanGML source files.
+    /// on `CurvePolygon` boundaries).
     Curve,
 }
 
@@ -176,7 +201,7 @@ impl GmlWriteOptions {
 pub struct GmlGeometryOptions {
     /// `gml:id` attribute of the root geometry element (GDAL's `GMLID`). Nested geometry and
     /// curve members receive `{id}.0`, `{id}.1`, ... . When `None`, `gml:id` attributes are
-    /// omitted. An empty string is refused with [`Error::InvalidArgument`].
+    /// omitted. Must be a valid XML NCName when supplied, or [`Error::InvalidArgument`] is returned.
     pub gml_id: Option<String>,
     /// Whether to emit `xmlns:gml="http://www.opengis.net/gml/3.2"` on the root element
     /// (GDAL's `NAMESPACE_DECL=YES`).
@@ -215,11 +240,7 @@ impl GmlGeometryReadOptions {
     /// Whether coordinates are swapped, given whether the geometry's `srsName` declares
     /// north/east authority axis order.
     pub(crate) fn swaps(&self, authority_north_east: bool) -> bool {
-        match self.swap_coordinates {
-            GmlSwapCoordinates::Auto => authority_north_east && self.invert_axis_order_if_lat_long,
-            GmlSwapCoordinates::Yes => true,
-            GmlSwapCoordinates::No => false,
-        }
+        swaps_with(self.swap_coordinates, self.invert_axis_order_if_lat_long, authority_north_east)
     }
 }
 
@@ -284,16 +305,16 @@ impl GmlOpenOptions {
             "SWAP_COORDINATES" | "GML_SWAP_COORDINATES" => {
                 self.swap_coordinates = match upper.as_str() {
                     "AUTO" => GmlSwapCoordinates::Auto,
-                    _ => match crate::tiles::parse_bool(&upper) {
-                        Ok(true) => GmlSwapCoordinates::Yes,
-                        Ok(false) => GmlSwapCoordinates::No,
-                        Err(_) => return Err(Error::InvalidArgument(format!("{key} must be AUTO, YES or NO, not '{value}'"))),
+                    _ => match parse_gml_bool(&upper) {
+                        Some(true) => GmlSwapCoordinates::Yes,
+                        Some(false) => GmlSwapCoordinates::No,
+                        None => return Err(Error::InvalidArgument(format!("{key} must be AUTO, YES or NO, not '{value}'"))),
                     },
                 }
             }
             "INVERT_AXIS_ORDER_IF_LAT_LONG" | "GML_INVERT_AXIS_ORDER_IF_LAT_LONG" => {
-                self.invert_axis_order_if_lat_long = crate::tiles::parse_bool(&upper)
-                    .map_err(|_| Error::InvalidArgument(format!("{key} must be YES or NO, not '{value}'")))?;
+                self.invert_axis_order_if_lat_long =
+                    parse_gml_bool(&upper).ok_or_else(|| Error::InvalidArgument(format!("{key} must be YES or NO, not '{value}'")))?;
             }
             "GML_FIELDTYPES" => {
                 self.field_types = match upper.as_str() {
@@ -314,11 +335,7 @@ impl GmlOpenOptions {
     /// Whether a layer's coordinates are swapped, as GDAL decides it. `authority_north_east`
     /// tells whether its `srsName` declares authority axis order for a north/east CRS.
     pub(crate) fn swaps(&self, authority_north_east: bool) -> bool {
-        match self.swap_coordinates {
-            GmlSwapCoordinates::Auto => authority_north_east && self.invert_axis_order_if_lat_long,
-            GmlSwapCoordinates::Yes => true,
-            GmlSwapCoordinates::No => false,
-        }
+        swaps_with(self.swap_coordinates, self.invert_axis_order_if_lat_long, authority_north_east)
     }
 
     /// Whether the axis convention declared by each geometry decides the swap, so that a layer

@@ -508,9 +508,11 @@ impl Geometry {
         crate::drivers::vector::wkt::format(self)
     }
 
-    /// Parses a geometry from WKT / ISO WKT text (including circular-arc curve types).
+    /// Parses a geometry from WKT / ISO WKT text (including circular-arc curve types and empty
+    /// non-point geometries).
     pub fn from_wkt(wkt: &str) -> crate::Result<Self> {
-        crate::drivers::vector::wkt::parse(wkt).ok_or_else(|| crate::Error::InvalidData("invalid or unsupported WKT geometry".into()))
+        crate::drivers::vector::wkt::parse_including_empty(wkt)
+            .ok_or_else(|| crate::Error::InvalidData("invalid or unsupported WKT geometry".into()))
     }
 
     // ── GML ───────────────────────────────────────────────────────────────────

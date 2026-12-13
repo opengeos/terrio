@@ -2763,7 +2763,7 @@ impl VectorWriteOptions {
         let mut set = self.clone();
         for (key, value) in options {
             let key = key.as_ref();
-            if !names.insert(key.to_ascii_uppercase()) {
+            if !names.insert(key.trim().to_ascii_uppercase()) {
                 return Err(Error::InvalidArgument(format!("duplicate layer creation option '{key}' (names are case-insensitive)")));
             }
             if !set.set_creation_option(path, key, value.as_ref())? {

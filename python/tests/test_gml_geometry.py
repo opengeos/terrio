@@ -251,3 +251,14 @@ def test_geometry_gml_matches_gdal():
             assert bytes(parsed_by_gdal.ExportToIsoWkb()) == g_terrio.to_wkb(), (
                 f"terrio({cc_mode})->GDAL mismatch for {wkt}: {terrio_gml}"
             )
+
+
+def test_geometry_empty_wkt_roundtrip_and_invalid_gml_id():
+    empty_line = terrio.Geometry.from_wkt("LINESTRING EMPTY")
+    assert empty_line.is_empty
+    assert empty_line.to_wkt() == "LINESTRING EMPTY"
+    assert terrio.Geometry.from_wkt(terrio.Geometry.from_wkb(empty_line.to_wkb()).to_wkt()).to_wkt() == "LINESTRING EMPTY"
+    pt = terrio.Geometry.from_wkt("POINT (1 2)")
+    for bad in ("", "1abc", "a b", "a:b", "a\x00b"):
+        with pytest.raises(ValueError):
+            pt.to_gml(gml_id=bad)

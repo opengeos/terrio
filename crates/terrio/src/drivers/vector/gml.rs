@@ -1062,37 +1062,49 @@ pub(crate) fn parse_srs_name(name: &str) -> Result<SpatialRef> {
 /// Short identifiers, legacy EPSG URLs and OGC CRS84/CRS27/CRS83 retain XY.
 pub(crate) fn authority_axis_order(srs_name: &str) -> bool {
     let s = srs_name.to_ascii_lowercase();
-    (s.starts_with("urn:") || s.contains("/def/crs/")) && ["epsg", "esri", "iau_2015"].iter().any(|authority| s.contains(authority))
+    (s.starts_with("urn:") || s.contains("/def/crs/"))
+        && ["epsg", "esri", "iau_2015", "/def/crs/iau/", ":iau:"].iter().any(|authority| s.contains(authority))
 }
 
 fn swap_xy(g: Geometry) -> Geometry {
     crate::ops::vector_geom::swap_xy(g)
 }
 
-/// Parses a coordinate list: `pos`, `posList`, GML 2 `coordinates` and `coord` elements under an
-/// element, in document order.
-fn coords(e: &Element, dim: usize) -> Vec<Coord> {
-    coords_inner(e, dim, false)
+/// Inherited coordinate dimension and whether an ancestor explicitly declared `srsDimension`.
+#[derive(Clone, Copy)]
+struct DimCtx {
+    dim: usize,
+    explicit: bool,
 }
 
-fn coords_inner(e: &Element, dim: usize, explicit_dim: bool) -> Vec<Coord> {
-    let explicit = e.attr("srsDimension").is_some();
-    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
-    let explicit_dim = explicit_dim || explicit;
+impl DimCtx {
+    fn inherit(self, e: &Element) -> Self {
+        match e.attr("srsDimension").and_then(|d| d.parse().ok()) {
+            Some(dim) => Self { dim, explicit: true },
+            None => self,
+        }
+    }
+}
+
+/// Parses a coordinate list: `pos`, `posList`, GML 2 `coordinates` and `coord` elements under an
+/// element, in document order.
+fn coords(e: &Element, ctx: DimCtx) -> Vec<Coord> {
+    let ctx = ctx.inherit(e);
     let mut out = Vec::new();
     match e.name.as_str() {
         "pos" => {
-            let nums: Vec<f64> = e.text.split_ascii_whitespace().filter_map(|t| t.parse().ok()).collect();
-            // A single <gml:pos> with three numbers and no explicit srsDimension is 3D, matching
-            // GDAL's OGR_G_CreateFromGML / OGR_G_ExportToGML.
-            let dim = if !explicit_dim && dim == 2 && nums.len() == 3 { 3 } else { dim.max(2) };
+            let tokens: Vec<&str> = e.text.split_ascii_whitespace().collect();
+            let nums: Vec<f64> = tokens.iter().filter_map(|t| t.parse().ok()).collect();
+            // A single <gml:pos> with three valid numbers and no explicit srsDimension is 3D,
+            // matching GDAL's OGR_G_CreateFromGML / OGR_G_ExportToGML.
+            let dim = if !ctx.explicit && ctx.dim == 2 && tokens.len() == 3 && nums.len() == 3 { 3 } else { ctx.dim.max(2) };
             for c in nums.chunks_exact(dim) {
                 out.push(Coord { x: c[0], y: c[1], z: (dim > 2).then(|| c[2]), m: None });
             }
         }
         "posList" => {
             let nums: Vec<f64> = e.text.split_ascii_whitespace().filter_map(|t| t.parse().ok()).collect();
-            let dim = if dim < 2 { 2 } else { dim };
+            let dim = if ctx.dim < 2 { 2 } else { ctx.dim };
             for c in nums.chunks_exact(dim) {
                 out.push(Coord { x: c[0], y: c[1], z: (dim > 2).then(|| c[2]), m: None });
             }
@@ -1118,11 +1130,55 @@ fn coords_inner(e: &Element, dim: usize, explicit_dim: bool) -> Vec<Coord> {
         }
         _ => {
             for c in &e.children {
-                out.extend(coords_inner(c, dim, explicit_dim));
+                out.extend(coords(c, ctx));
             }
         }
     }
     out
+}
+
+/// Strictly validates that every coordinate token under a standalone GML geometry parses as a
+/// finite `f64`, rejecting malformed tokens before dimension inference or coordinate decoding.
+fn validate_geometry_coords(e: &Element) -> Result<()> {
+    match e.name.as_str() {
+        "pos" | "posList" => {
+            for tok in e.text.split_ascii_whitespace() {
+                if tok.parse::<f64>().ok().filter(|v| v.is_finite()).is_none() {
+                    return Err(Error::InvalidData(format!("GML: invalid coordinate value '{tok}' in <{}>", e.name)));
+                }
+            }
+        }
+        "coordinates" => {
+            let cs = e.attr("cs").unwrap_or(",");
+            let ts = e.attr("ts").unwrap_or(" ");
+            let decimal = e.attr("decimal").unwrap_or(".");
+            let tuples: Vec<&str> =
+                if ts.trim().is_empty() { e.text.split_whitespace().collect() } else { e.text.split(ts).map(str::trim).collect() };
+            for t in tuples.into_iter().filter(|t| !t.is_empty()) {
+                for n in t.split(cs) {
+                    let s = n.trim().replace(decimal, ".");
+                    if s.parse::<f64>().ok().filter(|v| v.is_finite()).is_none() {
+                        return Err(Error::InvalidData(format!("GML: invalid coordinate value '{}' in <coordinates>", n.trim())));
+                    }
+                }
+            }
+        }
+        "coord" => {
+            for k in ["X", "Y", "Z"] {
+                if let Some(t) = e.child_text(k)
+                    && t.trim().parse::<f64>().ok().filter(|v| v.is_finite()).is_none()
+                {
+                    return Err(Error::InvalidData(format!("GML: invalid coordinate value '{}' in <{k}>", t.trim())));
+                }
+            }
+        }
+        _ => {
+            for c in &e.children {
+                validate_geometry_coords(c)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn stitch_linestring(segments: Vec<Vec<Coord>>) -> Vec<Coord> {
@@ -1138,20 +1194,20 @@ fn stitch_linestring(segments: Vec<Vec<Coord>>) -> Vec<Coord> {
     out
 }
 
-fn parse_curve_segment(e: &Element, dim: usize) -> Option<CurveSegment> {
-    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+fn parse_curve_segment(e: &Element, ctx: DimCtx) -> Option<CurveSegment> {
+    let ctx = ctx.inherit(e);
     match e.name.as_str() {
-        "LineStringSegment" | "LineString" => Some(CurveSegment::LineString(coords(e, dim))),
+        "LineStringSegment" | "LineString" => Some(CurveSegment::LineString(coords(e, ctx))),
         "Arc" => {
-            let cs = coords(e, dim);
+            let cs = coords(e, ctx);
             (cs.len() == 3).then_some(CurveSegment::CircularString(cs))
         }
         "ArcString" => {
-            let cs = coords(e, dim);
+            let cs = coords(e, ctx);
             crate::vector::curve::is_valid_circular_string_len(cs.len()).then_some(CurveSegment::CircularString(cs))
         }
         "Circle" => {
-            let cs = coords(e, dim);
+            let cs = coords(e, ctx);
             if cs.len() == 3 {
                 Some(CurveSegment::CircularString(crate::vector::curve::circle_from_three_points(&cs[0], &cs[1], &cs[2])))
             } else {
@@ -1159,7 +1215,7 @@ fn parse_curve_segment(e: &Element, dim: usize) -> Option<CurveSegment> {
             }
         }
         "CircleByCenterPoint" => {
-            let center = coords(e, dim).into_iter().next()?;
+            let center = coords(e, ctx).into_iter().next()?;
             let radius: f64 = e.child_text("radius")?.trim().parse().ok()?;
             if !radius.is_finite() || radius <= 0.0 {
                 return None;
@@ -1167,7 +1223,7 @@ fn parse_curve_segment(e: &Element, dim: usize) -> Option<CurveSegment> {
             Some(CurveSegment::CircularString(crate::vector::curve::circle_by_center_point(&center, radius)))
         }
         "ArcByCenterPoint" => {
-            let center = coords(e, dim).into_iter().next()?;
+            let center = coords(e, ctx).into_iter().next()?;
             let radius: f64 = e.child_text("radius")?.trim().parse().ok()?;
             let start_deg: f64 = e.child_text("startAngle")?.trim().parse().ok()?;
             let end_deg: f64 = e.child_text("endAngle")?.trim().parse().ok()?;
@@ -1208,15 +1264,15 @@ fn collapse_segments(segs: Vec<CurveSegment>) -> Option<Curve> {
     Some(Curve::CompoundCurve(segs))
 }
 
-fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
-    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+fn parse_curve_element(e: &Element, ctx: DimCtx) -> Option<Curve> {
+    let ctx = ctx.inherit(e);
     match e.name.as_str() {
-        "LineString" | "LinearRing" => Some(Curve::LineString(coords(e, dim))),
+        "LineString" | "LinearRing" => Some(Curve::LineString(coords(e, ctx))),
         "Curve" => {
             if let Some(segments) = e.child("segments") {
                 let mut segs = Vec::new();
                 for child in &segments.children {
-                    let Some(seg) = parse_curve_segment(child, dim) else {
+                    let Some(seg) = parse_curve_segment(child, ctx) else {
                         crate::warnings::warn(format!("GML: ignoring curve with unsupported or invalid {} segment", child.name));
                         return None;
                     };
@@ -1227,7 +1283,7 @@ fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
                 }
                 return None;
             }
-            Some(Curve::LineString(coords(e, dim)))
+            Some(Curve::LineString(coords(e, ctx)))
         }
         "CompositeCurve" => {
             let mut segs = Vec::new();
@@ -1237,7 +1293,7 @@ fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
                     && let Some(child) = m.children.first()
                 {
                     saw_member = true;
-                    let curve = parse_curve_element(child, dim)?;
+                    let curve = parse_curve_element(child, ctx)?;
                     match curve {
                         Curve::LineString(cs) => segs.push(CurveSegment::LineString(cs)),
                         Curve::CircularString(cs) => segs.push(CurveSegment::CircularString(cs)),
@@ -1250,10 +1306,10 @@ fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
             } else if saw_member {
                 None
             } else {
-                Some(Curve::LineString(coords(e, dim)))
+                Some(Curve::LineString(coords(e, ctx)))
             }
         }
-        "Arc" | "ArcString" | "Circle" | "ArcByCenterPoint" | "CircleByCenterPoint" | "LineStringSegment" => parse_curve_segment(e, dim)
+        "Arc" | "ArcString" | "Circle" | "ArcByCenterPoint" | "CircleByCenterPoint" | "LineStringSegment" => parse_curve_segment(e, ctx)
             .map(|s| match s {
                 CurveSegment::LineString(cs) => Curve::LineString(cs),
                 CurveSegment::CircularString(cs) => Curve::CircularString(cs),
@@ -1262,16 +1318,16 @@ fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
     }
 }
 
-fn boundary_curve(e: &Element, dim: usize) -> Option<Curve> {
-    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+fn boundary_curve(e: &Element, ctx: DimCtx) -> Option<Curve> {
+    let ctx = ctx.inherit(e);
     if let Some(ring_el) = e.child("Ring") {
-        let rdim = ring_el.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+        let rctx = ctx.inherit(ring_el);
         let mut segs = Vec::new();
         for m in &ring_el.children {
             if m.name == "curveMember"
                 && let Some(child) = m.children.first()
             {
-                let curve = parse_curve_element(child, rdim)?;
+                let curve = parse_curve_element(child, rctx)?;
                 match curve {
                     Curve::LineString(cs) => segs.push(CurveSegment::LineString(cs)),
                     Curve::CircularString(cs) => segs.push(CurveSegment::CircularString(cs)),
@@ -1281,15 +1337,15 @@ fn boundary_curve(e: &Element, dim: usize) -> Option<Curve> {
         }
         return collapse_segments(segs);
     }
-    Some(Curve::LineString(coords(e, dim)))
+    Some(Curve::LineString(coords(e, ctx)))
 }
 
-fn polygon_or_curve_surface(e: &Element, dim: usize) -> Option<Surface> {
-    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
-    let exterior = e.child("exterior").or_else(|| e.child("outerBoundaryIs")).and_then(|x| boundary_curve(x, dim))?;
+fn polygon_or_curve_surface(e: &Element, ctx: DimCtx) -> Option<Surface> {
+    let ctx = ctx.inherit(e);
+    let exterior = e.child("exterior").or_else(|| e.child("outerBoundaryIs")).and_then(|x| boundary_curve(x, ctx))?;
     let mut interiors = Vec::new();
     for x in e.children.iter().filter(|c| c.name == "interior" || c.name == "innerBoundaryIs") {
-        let Some(ring) = boundary_curve(x, dim) else {
+        let Some(ring) = boundary_curve(x, ctx) else {
             crate::warnings::warn("GML: ignoring polygon with invalid interior ring".into());
             return None;
         };
@@ -1312,13 +1368,13 @@ fn polygon_or_curve_surface(e: &Element, dim: usize) -> Option<Surface> {
 }
 
 /// The geometries held by the member properties of a multi-geometry.
-fn members(e: &Element, dim: usize) -> Vec<Geometry> {
+fn members(e: &Element, ctx: DimCtx) -> Vec<Geometry> {
     let mut out = Vec::new();
     for m in &e.children {
         if m.name.ends_with("Members") {
-            out.extend(m.children.iter().filter_map(|g| geometry(g, dim)));
+            out.extend(m.children.iter().filter_map(|g| geometry_with_dim(g, ctx)));
         } else if m.name.ends_with("Member") {
-            out.extend(m.children.first().and_then(|g| geometry(g, dim)));
+            out.extend(m.children.first().and_then(|g| geometry_with_dim(g, ctx)));
         }
     }
     out
@@ -1327,21 +1383,25 @@ fn members(e: &Element, dim: usize) -> Vec<Geometry> {
 /// Parses a GML geometry element, preserving circular-arc curves (`CircularString`,
 /// `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`).
 pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
-    let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
+    geometry_with_dim(e, DimCtx { dim, explicit: false })
+}
+
+fn geometry_with_dim(e: &Element, ctx: DimCtx) -> Option<Geometry> {
+    let ctx = ctx.inherit(e);
     Some(match e.name.as_str() {
-        "Point" => Geometry::Point(coords(e, dim).into_iter().next()?),
-        "LineString" | "LinearRing" => Geometry::LineString(coords(e, dim)),
+        "Point" => Geometry::Point(coords(e, ctx).into_iter().next()?),
+        "LineString" | "LinearRing" => Geometry::LineString(coords(e, ctx)),
         "Curve" | "CompositeCurve" | "Arc" | "ArcString" | "Circle" | "ArcByCenterPoint" | "CircleByCenterPoint" => {
-            parse_curve_element(e, dim)?.into_geometry()
+            parse_curve_element(e, ctx)?.into_geometry()
         }
-        "Polygon" => polygon_or_curve_surface(e, dim)?.into_geometry(),
+        "Polygon" => polygon_or_curve_surface(e, ctx)?.into_geometry(),
         "Surface" => {
             let patches: Vec<&Element> =
                 e.child("patches").map(|p| p.children.iter().filter(|c| c.name == "PolygonPatch").collect()).unwrap_or_default();
             if patches.len() > 1 {
                 let mut surfaces = Vec::with_capacity(patches.len());
                 for p in patches {
-                    let Some(s) = polygon_or_curve_surface(p, dim) else {
+                    let Some(s) = polygon_or_curve_surface(p, ctx) else {
                         crate::warnings::warn("GML: ignoring surface with invalid PolygonPatch".into());
                         return None;
                     };
@@ -1362,12 +1422,12 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
                 }
             } else {
                 let target = patches.into_iter().next().or_else(|| e.find("PolygonPatch")).unwrap_or(e);
-                polygon_or_curve_surface(target, dim)?.into_geometry()
+                polygon_or_curve_surface(target, ctx)?.into_geometry()
             }
         }
-        "OrientableSurface" => geometry(e.find("Polygon").or_else(|| e.find("Surface"))?, dim)?,
+        "OrientableSurface" => geometry_with_dim(e.find("Polygon").or_else(|| e.find("Surface"))?, ctx)?,
         "MultiPoint" => Geometry::MultiPoint(
-            members(e, dim)
+            members(e, ctx)
                 .into_iter()
                 .flat_map(|g| match g {
                     Geometry::Point(c) => vec![c],
@@ -1377,7 +1437,7 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
                 .collect(),
         ),
         "MultiLineString" | "MultiCurve" => {
-            let parts = members(e, dim);
+            let parts = members(e, ctx);
             let has_curve = parts.iter().any(Geometry::is_curved);
             if has_curve {
                 let curves = parts
@@ -1406,7 +1466,7 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
             }
         }
         "MultiPolygon" | "MultiSurface" | "CompositeSurface" => {
-            let parts = members(e, dim);
+            let parts = members(e, ctx);
             let has_curve = parts.iter().any(Geometry::is_curved);
             if has_curve {
                 let surfaces = parts
@@ -1435,9 +1495,217 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
                 )
             }
         }
-        "MultiGeometry" | "GeometryCollection" => Geometry::GeometryCollection(members(e, dim)),
+        "MultiGeometry" | "GeometryCollection" => Geometry::GeometryCollection(members(e, ctx)),
         _ => return None,
     })
+}
+
+fn resolve_geometry_srs(name: &str) -> Result<Option<SpatialRef>> {
+    let upper = name.trim().to_ascii_uppercase();
+    if upper.starts_with("URN:OGC:DEF:CRS,") || (upper.starts_with("EPSG:") && upper.contains('+')) {
+        return Ok(Some(parse_srs_name(name)?));
+    }
+    match parse_srs_name(name) {
+        Ok(srs) => Ok(Some(srs)),
+        Err(_) => {
+            let shown = crate::vsi::redact_diagnostic_location(name);
+            let shown: String = shown.chars().take(120).flat_map(char::escape_debug).collect();
+            crate::warnings::warn(format!("GML srsName '{shown}' cannot be resolved; reading geometry without axis normalization"));
+            Ok(None)
+        }
+    }
+}
+
+fn srs_dim_and_swap(name: &str, options: &GmlGeometryReadOptions) -> Result<(usize, bool)> {
+    let srs = resolve_geometry_srs(name)?;
+    let dim = if srs.as_ref().is_some_and(|s| s.compound_parts().is_some()) { 3 } else { 2 };
+    let authority_north_east = authority_axis_order(name) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
+    Ok((dim, options.swaps(authority_north_east)))
+}
+
+fn validate_descendant_swaps(node: &Element, expected_swap: bool, options: &GmlGeometryReadOptions) -> Result<()> {
+    for child in &node.children {
+        if let Some(name) = child.attr("srsName") {
+            let (dim, swap) = srs_dim_and_swap(name, options)?;
+            if dim == 3 {
+                validate_geometry_dimensions(child, dim)?;
+            }
+            if swap != expected_swap {
+                return Err(Error::InvalidData("GML: mixed srsName axis conventions within a single geometry are not supported".into()));
+            }
+        }
+        validate_descendant_swaps(child, expected_swap, options)?;
+    }
+    Ok(())
+}
+
+fn parse_geometry_node(
+    node: &Element,
+    inherited_dim: DimCtx,
+    inherited_swap: Option<bool>,
+    options: &GmlGeometryReadOptions,
+) -> Result<Option<Geometry>> {
+    let (dim, my_swap) = if let Some(name) = node.attr("srsName") {
+        let (srs_dim, swap) = srs_dim_and_swap(name, options)?;
+        if srs_dim == 3 {
+            validate_geometry_dimensions(node, srs_dim)?;
+        }
+        let base = if srs_dim == 3 { DimCtx { dim: 3, explicit: false } } else { DimCtx { dim: 2, explicit: inherited_dim.explicit } };
+        (base.inherit(node), Some(swap))
+    } else {
+        (inherited_dim.inherit(node), inherited_swap)
+    };
+    let parse_members = |parent: &Element| -> Result<Vec<Geometry>> {
+        let mut out = Vec::new();
+        for m in &parent.children {
+            if m.name.ends_with("Members") {
+                for g in &m.children {
+                    if let Some(parsed) = parse_geometry_node(g, dim, my_swap, options)? {
+                        out.push(parsed);
+                    }
+                }
+            } else if m.name.ends_with("Member")
+                && let Some(g) = m.children.first()
+                && let Some(parsed) = parse_geometry_node(g, dim, my_swap, options)?
+            {
+                out.push(parsed);
+            }
+        }
+        Ok(out)
+    };
+    match node.name.as_str() {
+        "MultiPoint" => {
+            let parts = parse_members(node)?;
+            Ok(Some(Geometry::MultiPoint(
+                parts
+                    .into_iter()
+                    .flat_map(|g| match g {
+                        Geometry::Point(c) => vec![c],
+                        Geometry::MultiPoint(cs) => cs,
+                        _ => vec![],
+                    })
+                    .collect(),
+            )))
+        }
+        "MultiLineString" | "MultiCurve" => {
+            let parts = parse_members(node)?;
+            let has_curve = parts.iter().any(Geometry::is_curved);
+            if has_curve {
+                let curves = parts
+                    .into_iter()
+                    .flat_map(|g| match g {
+                        Geometry::LineString(cs) => vec![Curve::LineString(cs)],
+                        Geometry::CircularString(cs) => vec![Curve::CircularString(cs)],
+                        Geometry::CompoundCurve(segs) => vec![Curve::CompoundCurve(segs)],
+                        Geometry::MultiLineString(ls) => ls.into_iter().map(Curve::LineString).collect(),
+                        Geometry::MultiCurve(cs) => cs,
+                        _ => vec![],
+                    })
+                    .collect();
+                Ok(Some(Geometry::MultiCurve(curves)))
+            } else {
+                Ok(Some(Geometry::MultiLineString(
+                    parts
+                        .into_iter()
+                        .flat_map(|g| match g {
+                            Geometry::LineString(cs) => vec![cs],
+                            Geometry::MultiLineString(ls) => ls,
+                            _ => vec![],
+                        })
+                        .collect(),
+                )))
+            }
+        }
+        "MultiPolygon" | "MultiSurface" | "CompositeSurface" => {
+            let parts = parse_members(node)?;
+            let has_curve = parts.iter().any(Geometry::is_curved);
+            if has_curve {
+                let surfaces = parts
+                    .into_iter()
+                    .flat_map(|g| match g {
+                        Geometry::Polygon { exterior, interiors } => vec![Surface::Polygon { exterior, interiors }],
+                        Geometry::CurvePolygon { exterior, interiors } => vec![Surface::CurvePolygon { exterior, interiors }],
+                        Geometry::MultiPolygon(ps) => {
+                            ps.into_iter().map(|(exterior, interiors)| Surface::Polygon { exterior, interiors }).collect()
+                        }
+                        Geometry::MultiSurface(ss) => ss,
+                        _ => vec![],
+                    })
+                    .collect();
+                Ok(Some(Geometry::MultiSurface(surfaces)))
+            } else {
+                Ok(Some(Geometry::MultiPolygon(
+                    parts
+                        .into_iter()
+                        .flat_map(|g| match g {
+                            Geometry::Polygon { exterior, interiors } => vec![(exterior, interiors)],
+                            Geometry::MultiPolygon(ps) => ps,
+                            _ => vec![],
+                        })
+                        .collect(),
+                )))
+            }
+        }
+        "MultiGeometry" | "GeometryCollection" => Ok(Some(Geometry::GeometryCollection(parse_members(node)?))),
+        "OrientableSurface" => {
+            let Some(child) = node.find("Polygon").or_else(|| node.find("Surface")) else {
+                return Ok(None);
+            };
+            parse_geometry_node(child, dim, my_swap, options)
+        }
+        _ => {
+            let (leaf_dim, swap) = match my_swap {
+                Some(s) => {
+                    validate_descendant_swaps(node, s, options)?;
+                    (dim, s)
+                }
+                None => match srs_name_of(node) {
+                    Some(name) => {
+                        let (srs_dim, s) = srs_dim_and_swap(name, options)?;
+                        if srs_dim == 3 {
+                            validate_geometry_dimensions(node, srs_dim)?;
+                        }
+                        validate_descendant_swaps(node, s, options)?;
+                        let leaf_dim = if srs_dim == 3 && !dim.explicit { DimCtx { dim: 3, explicit: false } } else { dim };
+                        (leaf_dim, s)
+                    }
+                    None => (dim, options.swaps(false)),
+                },
+            };
+            let Some(geom) = geometry_with_dim(node, leaf_dim) else {
+                return Ok(None);
+            };
+            Ok(Some(if swap { swap_xy(geom) } else { geom }))
+        }
+    }
+}
+
+/// Returns whether `s` is a valid XML 1.0 NCName (required for `xs:ID` / `gml:id`).
+fn is_xml_ncname(s: &str) -> bool {
+    let is_name_start = |c: char| {
+        matches!(
+            c,
+            'A'..='Z'
+                | '_'
+                | 'a'..='z'
+                | '\u{C0}'..='\u{D6}'
+                | '\u{D8}'..='\u{F6}'
+                | '\u{F8}'..='\u{2FF}'
+                | '\u{370}'..='\u{37D}'
+                | '\u{37F}'..='\u{1FFF}'
+                | '\u{200C}'..='\u{200D}'
+                | '\u{2070}'..='\u{218F}'
+                | '\u{2C00}'..='\u{2FEF}'
+                | '\u{3001}'..='\u{D7FF}'
+                | '\u{F900}'..='\u{FDCF}'
+                | '\u{FDF0}'..='\u{FFFD}'
+                | '\u{10000}'..='\u{EFFFF}'
+        )
+    };
+    let is_name_char =
+        |c: char| is_name_start(c) || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}');
+    let mut chars = s.chars();
+    chars.next().is_some_and(is_name_start) && chars.all(is_name_char)
 }
 
 /// Parses a single GML 2 or GML 3.2 geometry element (such as `<gml:Point>`, `<gml:Curve>`,
@@ -1449,51 +1717,23 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
 /// matching [`read_with_options`] and round-tripping with [`format_geometry`]. Set
 /// `options.swap_coordinates = GmlSwapCoordinates::No` to keep file-order coordinates.
 pub fn parse_geometry(gml: &str, options: &GmlGeometryReadOptions) -> Result<Geometry> {
-    let root = xml::parse(gml)?;
-    let srs_name = srs_name_of(&root);
-    let srs = match srs_name {
-        Some(name)
-            if {
-                let upper = name.trim().to_ascii_uppercase();
-                upper.starts_with("URN:OGC:DEF:CRS,") || (upper.starts_with("EPSG:") && upper.contains('+'))
-            } =>
-        {
-            Some(parse_srs_name(name)?)
-        }
-        Some(name) => match parse_srs_name(name) {
-            Ok(srs) => Some(srs),
-            Err(_) => {
-                let shown = crate::vsi::redact_diagnostic_location(name);
-                let shown: String = shown.chars().take(120).flat_map(char::escape_debug).collect();
-                crate::warnings::warn(format!("GML srsName '{shown}' cannot be resolved; reading geometry without axis normalization"));
-                None
-            }
-        },
-        None => None,
-    };
-    let dim = if srs.as_ref().is_some_and(|s| s.compound_parts().is_some()) { 3 } else { 2 };
-    if dim == 3 {
-        validate_geometry_dimensions(&root, dim)?;
-    }
-    let authority_north_east =
-        srs_name.is_some_and(authority_axis_order) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
-    let swap = options.swaps(authority_north_east);
-    let geom =
-        geometry(&root, dim).ok_or_else(|| Error::InvalidData(format!("GML: unsupported or invalid geometry element <{}>", root.name)))?;
-    Ok(if swap { swap_xy(geom) } else { geom })
+    let root = xml::parse_strict(gml)?;
+    validate_geometry_coords(&root)?;
+    parse_geometry_node(&root, DimCtx { dim: 2, explicit: false }, None, options)?
+        .ok_or_else(|| Error::InvalidData(format!("GML: unsupported or invalid geometry element <{}>", root.name)))
 }
 
 /// Formats a single [`Geometry`] as a GML 3.2 element (matching GDAL 3.13.3's `OGR_G_ExportToGML`
 /// with `FORMAT=GML32`).
 pub fn format_geometry(geom: &Geometry, options: &GmlGeometryOptions) -> Result<String> {
     if let Some(id) = options.gml_id.as_deref()
-        && id.is_empty()
+        && !is_xml_ncname(id)
     {
-        return Err(Error::InvalidArgument("GML: gml_id must not be empty".into()));
+        return Err(Error::InvalidArgument("GML: gml_id must be a valid XML NCName".into()));
     }
     let (srs, swap) = match options.crs.as_ref() {
         Some(reference) => {
-            let authority = spatial_ref_authority(reference);
+            let authority = spatial_ref_authority(reference, reference.epsg, false);
             resolve_srs_attr(authority, reference.is_unknown(), options.srs_name_format, "geometry")?
         }
         None => (String::new(), false),
@@ -1585,12 +1825,12 @@ fn xsd(layer: &Layer) -> String {
     s
 }
 
-fn spatial_ref_authority(reference: &SpatialRef) -> Option<(&str, u32)> {
+fn spatial_ref_authority(reference: &SpatialRef, epsg_fallback: Option<u32>, prefer_epsg_fallback: bool) -> Option<(&str, u32)> {
     match reference.authority() {
         // A refused ESRI claim must not fall back to a nested geographic EPSG identifier.
         Some(("ESRI", _)) => reference.trusted_esri().map(|code| ("ESRI", code)),
-        Some((authority, code)) => Some((authority, code)),
-        None => reference.epsg.map(|code| ("EPSG", code)),
+        Some((authority, code)) if !(prefer_epsg_fallback && authority == "EPSG") => Some((authority, code)),
+        _ => epsg_fallback.map(|code| ("EPSG", code)),
     }
     // A horizontal code alone cannot name a retained compound definition.
     .filter(|(authority, code)| {
@@ -1636,18 +1876,7 @@ pub fn to_string(layer: &Layer, schema: &str) -> Result<String> {
 pub fn to_string_with_options(layer: &Layer, schema: &str, options: &GmlWriteOptions) -> Result<String> {
     let name = element_name(&layer.name);
     let reference = SpatialRef::from_layer(layer);
-    let authority = match reference.authority() {
-        // A refused ESRI claim must not fall back to a nested geographic EPSG identifier.
-        Some(("ESRI", _)) => reference.trusted_esri().map(|code| ("ESRI", code)),
-        Some((authority, code)) if authority != "EPSG" => Some((authority, code)),
-        _ => super::naming_epsg(layer).map(|code| ("EPSG", code)),
-    }
-    // A horizontal code alone cannot name a retained compound definition.
-    .filter(|(authority, code)| {
-        reference.compound_parts().is_none_or(|parts| {
-            SpatialRef::parse_literal(&format!("{authority}:{code}")).ok().and_then(|s| s.compound_parts()) == Some(parts)
-        })
-    });
+    let authority = spatial_ref_authority(&reference, super::naming_epsg(layer), true);
     let (srs, swap) = resolve_srs_attr(authority, reference.is_unknown(), options.srs_name_format, "layer")?;
     let fields = written_fields(layer);
     let mut s = String::new();
@@ -2736,18 +2965,103 @@ mod tests {
         let gdal_3d = r#"<gml:Point gml:id="z1"><gml:pos>1 2 3.5</gml:pos></gml:Point>"#;
         assert_eq!(Geometry::from_gml(gdal_3d).unwrap(), Geometry::point_z(1.0, 2.0, 3.5));
 
-        // Escaping gml:id, omitting gml:id when None, rejecting empty gml:id
-        let escaped = pt.to_gml(&GmlGeometryOptions { gml_id: Some("a&b\"c".into()), ..Default::default() }).unwrap();
-        assert!(escaped.contains(r#"gml:id="a&amp;b&quot;c""#), "{escaped}");
+        // Valid NCNames are accepted, None omits gml:id, invalid NCNames (empty, NUL, spaces,
+        // leading digit, colons, XML metachars) are rejected with InvalidArgument.
+        let valid_id = pt.to_gml(&GmlGeometryOptions { gml_id: Some("_id-1.2".into()), ..Default::default() }).unwrap();
+        assert!(valid_id.contains(r#"gml:id="_id-1.2""#), "{valid_id}");
         let no_id = pt.to_gml(&GmlGeometryOptions::default()).unwrap();
         assert_eq!(no_id, "<gml:Point><gml:pos>12.24 43.56</gml:pos></gml:Point>");
-        assert!(matches!(
-            pt.to_gml(&GmlGeometryOptions { gml_id: Some(String::new()), ..Default::default() }),
-            Err(Error::InvalidArgument(_))
-        ));
+        for bad_id in ["", "a\0b", "1abc", "a b", "a:b", "a&b\"c"] {
+            assert!(
+                matches!(
+                    pt.to_gml(&GmlGeometryOptions { gml_id: Some(bad_id.into()), ..Default::default() }),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "expected InvalidArgument for gml_id={bad_id:?}"
+            );
+        }
 
-        // Invalid XML and non-geometry elements return InvalidData
+        // Invalid XML, multiple roots, non-geometry elements, and invalid coordinate tokens fail.
         assert!(matches!(Geometry::from_gml("<not-a-geom/>"), Err(Error::InvalidData(_))));
         assert!(matches!(Geometry::from_gml("not xml"), Err(Error::InvalidData(_))));
+        assert!(matches!(Geometry::from_gml("<Point><pos>1 2</pos></Point><Point><pos>3 4</pos></Point>"), Err(Error::InvalidData(_))));
+        assert!(matches!(Geometry::from_gml("<Point><pos>12 invalid 43 7</pos></Point>"), Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    fn standalone_gml_iau_url_mixed_member_srs_and_inherited_srs_dimension() {
+        // IAU_2015 OGC_URL emits a parser-recognized versioned URL and round-trips CRS + XY.
+        let iau = SpatialRef::parse_literal("IAU_2015:49900").unwrap();
+        assert!(iau.has_north_east_axis_order());
+        let pt = Geometry::point(12.24, 43.56);
+        let iau_url_xml = pt
+            .to_gml(&GmlGeometryOptions { crs: Some(iau.clone()), srs_name_format: GmlSrsNameFormat::OgcUrl, ..Default::default() })
+            .unwrap();
+        assert_eq!(
+            iau_url_xml,
+            r#"<gml:Point srsName="http://www.opengis.net/def/crs/IAU/2015/49900"><gml:pos>43.56 12.24</gml:pos></gml:Point>"#
+        );
+        assert_eq!(Geometry::from_gml(&iau_url_xml).unwrap(), pt);
+        // HTTPS versioned IAU URL is also recognized as authority axis order.
+        let https_iau = r#"<gml:Point srsName="https://www.opengis.net/def/crs/IAU/2015/49900"><gml:pos>43.56 12.24</gml:pos></gml:Point>"#;
+        assert_eq!(Geometry::from_gml(https_iau).unwrap(), pt);
+        assert_eq!(
+            Geometry::from_gml_with_options(
+                https_iau,
+                &GmlGeometryReadOptions { swap_coordinates: GmlSwapCoordinates::No, invert_axis_order_if_lat_long: true },
+            )
+            .unwrap(),
+            Geometry::point(43.56, 12.24)
+        );
+        // Layer round-trip with IAU_2015 + OGC_URL preserves CRS identity and XY.
+        let mut layer = Layer::new("mars");
+        iau.apply_to_layer(&mut layer);
+        layer.push(Feature { fid: 0, geometry: Some(pt.clone()), attributes: vec![] });
+        let gml = to_string_with_options(&layer, "", &GmlWriteOptions { srs_name_format: GmlSrsNameFormat::OgcUrl, ..Default::default() })
+            .unwrap();
+        assert!(gml.contains("http://www.opengis.net/def/crs/IAU/2015/49900"), "{gml}");
+        let back = parse(&xml::parse(&gml).unwrap(), None).unwrap();
+        assert_eq!(SpatialRef::from_layer(&back[0]).authority(), Some(("IAU_2015", 49900)));
+        assert_eq!(back[0].features[0].geometry.as_ref(), Some(&pt));
+
+        // Mixed child srsName conventions: child 1 inherits URN swap, child 2 keeps short XY.
+        let mixed = r#"<gml:MultiPoint srsName="urn:ogc:def:crs:EPSG::4326">
+            <gml:pointMember><gml:Point><gml:pos>43 12</gml:pos></gml:Point></gml:pointMember>
+            <gml:pointMember><gml:Point srsName="EPSG:4326"><gml:pos>12 43</gml:pos></gml:Point></gml:pointMember>
+        </gml:MultiPoint>"#;
+        assert_eq!(Geometry::from_gml(mixed).unwrap(), Geometry::MultiPoint(vec![Coord::xy(12.0, 43.0), Coord::xy(12.0, 43.0)]));
+
+        // Explicit ancestor srsDimension="2" prevents 3D inference on a descendant <gml:pos>.
+        let explicit_2d = r#"<gml:MultiPoint srsDimension="2">
+            <gml:pointMember><gml:Point><gml:pos>1 2 3</gml:pos></gml:Point></gml:pointMember>
+        </gml:MultiPoint>"#;
+        assert_eq!(Geometry::from_gml(explicit_2d).unwrap(), Geometry::MultiPoint(vec![Coord::xy(1.0, 2.0)]));
+
+        // Duplicate GML creation options with whitespace padding fail atomically.
+        let mut write_opts = crate::VectorWriteOptions::default();
+        let err = write_opts.set_creation_options("out.gml", [("COMPOUND_CURVE", "CURVE"), (" COMPOUND_CURVE ", "COMPOSITE_CURVE")]);
+        assert!(matches!(err, Err(Error::InvalidArgument(_))), "{err:?}");
+        assert_eq!(write_opts.gml.compound_curve, GmlCompoundCurve::CompositeCurve);
+
+        // Concrete empty geometries round-trip through WKB -> WKT -> Geometry::from_wkt.
+        for empty in [
+            Geometry::LineString(Vec::new()),
+            Geometry::Polygon { exterior: crate::vector::Ring::new(Vec::new()), interiors: Vec::new() },
+            Geometry::MultiPoint(Vec::new()),
+            Geometry::MultiLineString(Vec::new()),
+            Geometry::MultiPolygon(Vec::new()),
+            Geometry::GeometryCollection(Vec::new()),
+            Geometry::CircularString(Vec::new()),
+            Geometry::CompoundCurve(Vec::new()),
+            Geometry::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() },
+            Geometry::MultiCurve(Vec::new()),
+            Geometry::MultiSurface(Vec::new()),
+        ] {
+            let wkb = empty.to_wkb();
+            let decoded = Geometry::from_wkb(&wkb).unwrap();
+            let wkt = decoded.to_wkt();
+            assert_eq!(Geometry::from_wkt(&wkt).unwrap(), empty, "round-trip failed for {wkt}");
+        }
+        assert!(Geometry::from_wkt("NOT_A_GEOM (1 2)").is_err());
     }
 }

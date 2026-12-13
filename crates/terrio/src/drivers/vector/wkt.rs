@@ -271,6 +271,41 @@ pub fn parse(text: &str) -> Option<Geometry> {
     (p.i == p.s.len()).then_some(g).flatten()
 }
 
+/// Parses a WKT geometry, preserving concrete empty geometries (such as `LINESTRING EMPTY`,
+/// `POLYGON EMPTY`, `MULTIPOINT EMPTY`, `GEOMETRYCOLLECTION EMPTY`, and curved empty types) so
+/// `WKB -> WKT -> Geometry` round-trips for every empty geometry `Geometry` can represent.
+/// Returns `None` for malformed WKT and `POINT EMPTY` (which `Geometry::Point` cannot represent).
+pub fn parse_including_empty(text: &str) -> Option<Geometry> {
+    let text = text.trim();
+    let text = match split_srid_prefix(text) {
+        Some((_, geometry)) => geometry?,
+        None => text,
+    };
+    let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
+    let (tag, g) = p.geometry_typed()?;
+    p.skip_ws();
+    if p.i != p.s.len() {
+        return None;
+    }
+    match g {
+        Some(geom) => Some(geom),
+        None => match tag.as_str() {
+            "LINESTRING" => Some(Geometry::LineString(Vec::new())),
+            "POLYGON" => Some(Geometry::Polygon { exterior: Ring::new(Vec::new()), interiors: Vec::new() }),
+            "MULTIPOINT" => Some(Geometry::MultiPoint(Vec::new())),
+            "MULTILINESTRING" => Some(Geometry::MultiLineString(Vec::new())),
+            "MULTIPOLYGON" => Some(Geometry::MultiPolygon(Vec::new())),
+            "GEOMETRYCOLLECTION" => Some(Geometry::GeometryCollection(Vec::new())),
+            "CIRCULARSTRING" => Some(Geometry::CircularString(Vec::new())),
+            "COMPOUNDCURVE" => Some(Geometry::CompoundCurve(Vec::new())),
+            "CURVEPOLYGON" => Some(Geometry::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() }),
+            "MULTICURVE" => Some(Geometry::MultiCurve(Vec::new())),
+            "MULTISURFACE" => Some(Geometry::MultiSurface(Vec::new())),
+            _ => None,
+        },
+    }
+}
+
 const MAX_DEPTH: usize = 64;
 
 struct Parser<'a> {
