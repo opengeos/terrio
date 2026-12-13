@@ -556,9 +556,147 @@ pub(crate) fn remote_index_selects(path: &str, bbox: (f64, f64, f64, f64)) -> bo
     }
     let prefetcher = file.clone();
     let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(prefetcher.prefetch(ranges)?) };
-    let Ok(wanted) = index_matches(&mut file, &prepared, len, super::corners_extent(bbox), &prefetch) else { return false };
-    let bytes = wanted.iter().fold(0u64, |sum, &(_, off, end)| sum.saturating_add(end.unwrap_or(data).saturating_sub(off)));
-    bytes <= limit
+    index_fits_within(&mut file, &prepared, len, data, super::corners_extent(bbox), limit, &prefetch).unwrap_or(false)
+}
+
+/// Bounded index-probe constants: read at most `PROBE_RUN_ITEMS` (160 KiB) per chunk, prefetch at
+/// most `PROBE_PREFETCH_BATCH` chunks at a time, and stop traversing once either accumulated
+/// feature bytes exceed `limit` or probed index bytes / disjoint runs exceed the traversal budget.
+#[cfg(remote)]
+const PROBE_RUN_ITEMS: u64 = 4096;
+#[cfg(remote)]
+const PROBE_PREFETCH_BATCH: usize = 8;
+#[cfg(remote)]
+const MAX_PROBE_RUNS: usize = 65_536;
+
+#[cfg(remote)]
+fn merge_runs(runs: &mut Vec<(u64, u64)>) {
+    runs.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in runs.drain(..) {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    *runs = merged;
+}
+
+/// Returns whether the features whose bounding box intersects `(x0, y0, x1, y1)` total at most
+/// `limit` bytes in the data section, while keeping probe memory and I/O bounded. Unlike
+/// [`index_matches`], node runs are read in bounded chunks, disjoint runs are capped, and leaf
+/// traversal stops as soon as the running feature-byte sum exceeds `limit` without retaining match
+/// entries.
+#[cfg(remote)]
+fn index_fits_within<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    prepared: &PreparedIndex,
+    file_len: u64,
+    data_len: u64,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+    limit: u64,
+    prefetch: crate::sparse::Prefetch<'_>,
+) -> Result<bool> {
+    let (count, node_size) = (prepared.header.features_count, prepared.header.index_node_size);
+    let index_start = prepared.info.header_size;
+    let levels = level_bounds(count, node_size);
+    let (_, leaf_end) = levels[0];
+    let ns = node_size as u64;
+    let max_probe_index_bytes = limit.clamp(256 * 1024, 4 * 1024 * 1024);
+    let mut probed_index_bytes: u64 = 0;
+    let mut feature_bytes: u64 = 0;
+    let root = *levels.last().unwrap_or(&(0, 1));
+    let mut current: Vec<(u64, u64)> = vec![root];
+    for level in (0..levels.len()).rev() {
+        if current.is_empty() {
+            break;
+        }
+        let is_leaf = level == 0;
+        let mut next: Vec<(u64, u64)> = Vec::new();
+        // Split each run into bounded chunks and prefetch a small batch at a time.
+        let mut run_idx = 0;
+        let mut run_pos = current[0].0;
+        let mut batch: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(PROBE_PREFETCH_BATCH);
+        let mut batch_ranges: Vec<(u64, u64)> = Vec::with_capacity(PROBE_PREFETCH_BATCH);
+        while run_idx < current.len() {
+            batch.clear();
+            batch_ranges.clear();
+            while run_idx < current.len() && batch.len() < PROBE_PREFETCH_BATCH {
+                let (_, run_end) = current[run_idx];
+                let chunk_end = (run_pos + PROBE_RUN_ITEMS).min(run_end);
+                let read_end = if is_leaf { (chunk_end + 1).min(leaf_end) } else { chunk_end };
+                let off = index_start + run_pos * NODE_ITEM_LEN;
+                let len = (read_end - run_pos) * NODE_ITEM_LEN;
+                if probed_index_bytes.saturating_add(len) > max_probe_index_bytes {
+                    if batch.is_empty() {
+                        return Ok(false);
+                    }
+                    break;
+                }
+                probed_index_bytes = probed_index_bytes.saturating_add(len);
+                batch.push((run_pos, chunk_end, off, len));
+                batch_ranges.push((off, len));
+                if chunk_end < run_end {
+                    run_pos = chunk_end;
+                } else {
+                    run_idx += 1;
+                    if run_idx < current.len() {
+                        run_pos = current[run_idx].0;
+                    }
+                }
+            }
+            prefetch(&batch_ranges)?;
+            for &(a, b, off, len) in &batch {
+                let bytes = read_exact_at(r, file_len, off, len)?;
+                let item = |k: usize| -> (f64, f64, f64, f64, u64) {
+                    let c = &bytes[k * 40..k * 40 + 40];
+                    let f = |i: usize| f64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+                    (f(0), f(1), f(2), f(3), u64::from_le_bytes(c[32..40].try_into().unwrap_or_default()))
+                };
+                for k in 0..(b - a) as usize {
+                    let (nx0, ny0, nx1, ny1, offset) = item(k);
+                    if nx0 > x1 || ny0 > y1 || nx1 < x0 || ny1 < y0 {
+                        continue;
+                    }
+                    if is_leaf {
+                        let end = ((k + 1) * 40 < bytes.len()).then(|| item(k + 1).4);
+                        feature_bytes = feature_bytes.saturating_add(end.unwrap_or(data_len).saturating_sub(offset));
+                        if feature_bytes > limit {
+                            return Ok(false);
+                        }
+                    } else {
+                        let child_level = levels[level - 1];
+                        if offset < child_level.0 || offset >= child_level.1 {
+                            return Err(bad("an index node points outside its level"));
+                        }
+                        let c_end = (offset + ns).min(child_level.1);
+                        match next.last_mut() {
+                            Some(last) if offset >= last.0 && offset <= last.1 => last.1 = last.1.max(c_end),
+                            _ => next.push((offset, c_end)),
+                        }
+                        if next.len() > MAX_PROBE_RUNS {
+                            merge_runs(&mut next);
+                            if next.len() > MAX_PROBE_RUNS {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+            if run_idx < current.len() && batch.len() < PROBE_PREFETCH_BATCH {
+                // Stopped filling the batch because the next chunk exceeded `max_probe_index_bytes`.
+                return Ok(false);
+            }
+        }
+        if !is_leaf {
+            merge_runs(&mut next);
+            current = next;
+            if current.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(feature_bytes <= limit)
 }
 
 /// The share of a file's extent `bbox` covers, per axis (an axis the extent has no width on counts
@@ -1548,6 +1686,58 @@ mod tests {
         // A file of points on one line has no width there.
         assert_eq!(extent_share(Some([5.0, 0.0, 5.0, 10.0]), (4.0, 0.0, 6.0, 5.0)), 0.5);
         assert_eq!(extent_share(Some([5.0, 0.0, 5.0, 10.0]), (6.0, 0.0, 7.0, 5.0)), 0.0);
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn bounded_index_probe_stops_early_on_dense_cluster_with_outlier() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+        struct CountingCursor {
+            inner: Cursor<Vec<u8>>,
+            bytes_read: u64,
+        }
+        impl Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n as u64;
+                Ok(n)
+            }
+        }
+        impl Seek for CountingCursor {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let mut layer = Layer::new("cluster");
+        // 10,000 points clustered at (0, 0) plus one distant outlier so extent_share is tiny.
+        for i in 0..10_000u64 {
+            layer.push(Feature { fid: i, geometry: Some(Geometry::point(0.0, 0.0)), attributes: vec![] });
+        }
+        layer.push(Feature { fid: 10_000, geometry: Some(Geometry::point(1_000_000.0, 1_000_000.0)), attributes: vec![] });
+        let bytes = to_bytes(&layer).unwrap();
+        let file_len = bytes.len() as u64;
+        let mut cursor = Cursor::new(bytes.clone());
+        let prepared = PreparedIndex::open(&mut cursor, file_len).unwrap();
+        let data_len = file_len.saturating_sub(prepared.info.header_size.saturating_add(prepared.info.index_size));
+        assert!(extent_share(prepared.info.extent, (-1.0, -1.0, 1.0, 1.0)) < 1e-6);
+
+        let no_prefetch = |_: &[(u64, u64)]| -> Result<()> { Ok(()) };
+        let mut small = CountingCursor { inner: Cursor::new(bytes.clone()), bytes_read: 0 };
+        let fits_small = index_fits_within(&mut small, &prepared, file_len, data_len, (-1.0, -1.0, 1.0, 1.0), 1024, &no_prefetch).unwrap();
+        assert!(!fits_small, "10,000 features must exceed a 1 KiB limit");
+        // Early exit stops after the first bounded leaf chunk instead of reading the entire ~400 KiB leaf level.
+        assert!(
+            small.bytes_read < prepared.info.index_size,
+            "probe read {} bytes of {}-byte index instead of stopping early",
+            small.bytes_read,
+            prepared.info.index_size
+        );
+
+        let mut generous = CountingCursor { inner: Cursor::new(bytes), bytes_read: 0 };
+        let fits_large =
+            index_fits_within(&mut generous, &prepared, file_len, data_len, (-1.0, -1.0, 1.0, 1.0), INDEX_READ_BYTES, &no_prefetch)
+                .unwrap();
+        assert!(fits_large, "10,000 points fit well under 16 MiB");
     }
 
     #[cfg(remote)]
