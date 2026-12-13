@@ -1190,10 +1190,6 @@ fn collapse_segments(segs: Vec<CurveSegment>) -> Option<Curve> {
     Some(Curve::CompoundCurve(segs))
 }
 
-fn is_curve_segment_tag(name: &str) -> bool {
-    matches!(name, "LineStringSegment" | "LineString" | "Arc" | "ArcString" | "Circle" | "CircleByCenterPoint" | "ArcByCenterPoint")
-}
-
 fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
     let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
     match e.name.as_str() {
@@ -1202,13 +1198,11 @@ fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
             if let Some(segments) = e.child("segments") {
                 let mut segs = Vec::new();
                 for child in &segments.children {
-                    if is_curve_segment_tag(&child.name) {
-                        let Some(seg) = parse_curve_segment(child, dim) else {
-                            crate::warnings::warn(format!("GML: ignoring curve with invalid {} segment", child.name));
-                            return None;
-                        };
-                        segs.push(seg);
-                    }
+                    let Some(seg) = parse_curve_segment(child, dim) else {
+                        crate::warnings::warn(format!("GML: ignoring curve with unsupported or invalid {} segment", child.name));
+                        return None;
+                    };
+                    segs.push(seg);
                 }
                 if !segs.is_empty() {
                     return collapse_segments(segs);
@@ -2373,5 +2367,19 @@ mod tests {
         </gml:FeatureCollection>"#;
         let bad_patch_layers = parse(&xml::parse(bad_patch).unwrap(), None).unwrap();
         assert!(bad_patch_layers[0].features[0].geometry.is_none());
+
+        // An unsupported curve segment (e.g. Spline) between two LineStringSegments must not
+        // be silently dropped and stitched across the gap.
+        let unsupported_seg = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="urn:test">
+          <gml:featureMember><app:BadSpline gml:id="bs1"><app:geom>
+            <gml:Curve srsDimension="2"><gml:segments>
+              <gml:LineStringSegment><gml:posList>0 0 1 0</gml:posList></gml:LineStringSegment>
+              <gml:Spline><gml:posList>1 0 1.5 1 2 0</gml:posList></gml:Spline>
+              <gml:LineStringSegment><gml:posList>2 0 3 0</gml:posList></gml:LineStringSegment>
+            </gml:segments></gml:Curve>
+          </app:geom></app:BadSpline></gml:featureMember>
+        </gml:FeatureCollection>"#;
+        let unsupported_layers = parse(&xml::parse(unsupported_seg).unwrap(), None).unwrap();
+        assert!(unsupported_layers[0].features[0].geometry.is_none());
     }
 }

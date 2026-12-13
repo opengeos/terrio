@@ -386,6 +386,10 @@ pub fn arc_by_center_point(center: &Coord, radius: f64, start_rad: f64, end_rad:
 /// `(p0, p1, p2, p3, p0)` where `p3` is the midpoint of the closing arc from `p2` back to `p0`,
 /// closing the circle (matching GDAL's `gml:Circle` parser).
 pub fn circle_from_three_points(p0: &Coord, p1: &Coord, p2: &Coord) -> Vec<Coord> {
+    // If p0 and p2 already coincide in XY, (p0, p1, p2) is already a closed 3-point full circle.
+    if (p0.x - p2.x).abs() <= 1e-12 && (p0.y - p2.y).abs() <= 1e-12 {
+        return vec![p0.clone(), p1.clone(), p2.clone()];
+    }
     let Some(arc) = ArcParams::from_three_points(p0, p1, p2) else {
         return vec![p0.clone(), p1.clone(), p2.clone()];
     };
@@ -470,5 +474,9 @@ mod tests {
         assert!(is_valid_circular_string_len(3));
         assert!(!is_valid_circular_string_len(4));
         assert!(is_valid_circular_string_len(5));
+
+        // Circle with p0 == p2 in XY stays a clean 3-point full circle rather than appending a zero-length tail.
+        let closed = circle_from_three_points(&Coord::xy(0.0, 0.0), &Coord::xy(2.0, 0.0), &Coord::xy(0.0, 0.0));
+        assert_eq!(closed.len(), 3);
     }
 }
