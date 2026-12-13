@@ -133,7 +133,7 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
     if !report.missing_models.is_empty() {
         println!(
             "Models not given, so their classes are imported untyped and what depends on them is text: {}",
-            report.missing_models.join(", ")
+            report.missing_models.iter().map(|m| format!("{m:?}")).collect::<Vec<_>>().join(", ")
         );
     }
     if !report.unknown_classes.is_empty() {

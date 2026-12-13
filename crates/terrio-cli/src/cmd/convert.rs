@@ -72,7 +72,8 @@ pub struct Args {
     /// ID_FIELD, ID_TYPE; GeoPackage: FID, the primary key column (default fid); GeoJSONSeq:
     /// ID_FIELD, ID_TYPE; GML: SRSNAME_FORMAT=SHORT|OGC_URN|OGC_URL,
     /// COMPOUND_CURVE=COMPOSITE_CURVE|CURVE; GeoParquet: COMPRESSION=NONE|SNAPPY|GZIP|BROTLI|ZSTD|LZ4_RAW|LZ4_HADOOP (ZSTD
-    /// in builds with the libzstd feature), COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536); vector tiles:
+    /// in builds with the libzstd feature), COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536),
+    /// GEOMETRY_ENCODING=WKB|GEOARROW (a native GeoArrow column of the features' one geometry type); vector tiles:
     /// MINZOOM, MAXZOOM, EXTENT, BUFFER, SIMPLIFICATION,
     /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE).
     #[arg(long = "lco", value_name = "KEY=VALUE")]

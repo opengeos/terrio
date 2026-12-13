@@ -22,6 +22,18 @@ pub enum ParquetCompression {
     Lz4Hadoop,
 }
 
+/// The encoding of the geometry column of a written GeoParquet file (GDAL's `GEOMETRY_ENCODING`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ParquetGeometryEncoding {
+    /// `WKB`: well-known binary, any geometry types.
+    #[default]
+    Wkb,
+    /// `GEOARROW` (`GEOARROW_STRUCT`): the GeoArrow native encoding of GeoParquet 1.1, with the
+    /// coordinates in a struct. The features must share one geometry type (a type and its
+    /// multi-part form count as the multi-part form), as GDAL needs a declared one.
+    GeoArrow,
+}
+
 /// Options for writing GeoParquet files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParquetOptions {
@@ -32,11 +44,18 @@ pub struct ParquetOptions {
     pub compression_level: Option<i32>,
     /// The most rows of a row group (`ROW_GROUP_SIZE`): 65,536 by default, as GDAL.
     pub row_group_size: usize,
+    /// The encoding of the geometry column (`GEOMETRY_ENCODING`): WKB by default, as GDAL.
+    pub geometry_encoding: ParquetGeometryEncoding,
 }
 
 impl Default for ParquetOptions {
     fn default() -> Self {
-        Self { compression: ParquetCompression::default(), compression_level: None, row_group_size: 65_536 }
+        Self {
+            compression: ParquetCompression::default(),
+            compression_level: None,
+            row_group_size: 65_536,
+            geometry_encoding: ParquetGeometryEncoding::default(),
+        }
     }
 }
 
@@ -48,7 +67,9 @@ impl ParquetOptions {
     /// [`Error::InvalidArgument`] for a value the option refuses. Where GDAL warns and goes on
     /// with its default (a `ROW_GROUP_SIZE` that is not a positive integer, a `COMPRESSION_LEVEL`
     /// out of range) terrio refuses, as it does the names GDAL refuses (an unknown `COMPRESSION`
-    /// and a `COMPRESSION_LEVEL` for a codec with no levels).
+    /// or `GEOMETRY_ENCODING` and a `COMPRESSION_LEVEL` for a codec with no levels).
+    /// [`Error::Unsupported`] for the `GEOMETRY_ENCODING` values GDAL has that terrio does not
+    /// write: `WKT` and `GEOARROW_INTERLEAVED`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
         match key.to_ascii_uppercase().as_str() {
             "COMPRESSION" => {
@@ -79,6 +100,18 @@ impl ParquetOptions {
                 self.row_group_size = match value.trim().parse::<usize>() {
                     Ok(n) if n > 0 => n,
                     _ => return Err(Error::InvalidArgument(format!("Parquet ROW_GROUP_SIZE '{value}' is not a positive integer"))),
+                }
+            }
+            "GEOMETRY_ENCODING" => {
+                self.geometry_encoding = match value.to_ascii_uppercase().as_str() {
+                    "WKB" => ParquetGeometryEncoding::Wkb,
+                    "GEOARROW" | "GEOARROW_STRUCT" => ParquetGeometryEncoding::GeoArrow,
+                    "WKT" | "GEOARROW_INTERLEAVED" => {
+                        return Err(Error::Unsupported(format!("Parquet GEOMETRY_ENCODING={value} is not written (WKB, GEOARROW)")));
+                    }
+                    _ => {
+                        return Err(Error::InvalidArgument(format!("unknown Parquet GEOMETRY_ENCODING '{value}' (WKB, GEOARROW)")));
+                    }
                 }
             }
             _ => return Ok(false),
@@ -142,7 +175,14 @@ mod tests {
         assert!(o.set("COMPRESSION", "Zstd").unwrap());
         assert!(o.set("ROW_GROUP_SIZE", "10000").unwrap());
         assert_eq!((o.compression, o.row_group_size, o.level()), (ParquetCompression::Zstd, 10_000, 9));
-        assert!(!o.set("GEOMETRY_ENCODING", "WKB").unwrap());
+        assert!(!o.set("NO_SUCH_OPTION", "WKB").unwrap());
+        assert!(o.set("geometry_encoding", "geoarrow_struct").unwrap());
+        assert_eq!(o.geometry_encoding, ParquetGeometryEncoding::GeoArrow);
+        assert!(o.set("GEOMETRY_ENCODING", "WKB").unwrap());
+        assert_eq!(o.geometry_encoding, ParquetGeometryEncoding::Wkb);
+        for (k, v) in [("GEOMETRY_ENCODING", "BOGUS"), ("GEOMETRY_ENCODING", "WKT"), ("GEOMETRY_ENCODING", "GEOARROW_INTERLEAVED")] {
+            assert!(o.set(k, v).is_err(), "{k}={v}");
+        }
         for (k, v) in [("COMPRESSION", "BOGUS"), ("ROW_GROUP_SIZE", "0"), ("ROW_GROUP_SIZE", "-5"), ("ROW_GROUP_SIZE", "abc")] {
             assert!(o.set(k, v).is_err(), "{k}={v}");
         }
