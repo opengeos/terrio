@@ -385,6 +385,87 @@ pub fn mosaic_to_path(paths: &[String], o: &MosaicOptions, path: &str, options: 
     copy_in_strips(&vrt, &copies, &mut lazy, path, options, rows)
 }
 
+/// Constructs a [`super::vrt::SourceRead`] for `src` from `ds`, shared by the strip and whole
+/// mosaic paths so both compute identical coordinates and resampling parameters.
+fn source_read<'a>(
+    ds: &RasterDataset,
+    src: &VrtSource,
+    values: super::BandView<'a>,
+    valid: Option<&'a [bool]>,
+    row0: usize,
+) -> super::vrt::SourceRead<'a> {
+    super::vrt::SourceRead {
+        values,
+        valid,
+        width: ds.raster.cols,
+        height: ds.raster.rows,
+        row0,
+        src_type: ds.raster.data_type,
+        src_rect: src.src_rect,
+        dst_rect: src.dst_rect,
+        resampling: src.resampling,
+        working_float: src.complex,
+        invalid_value: None,
+        within_rects: true,
+    }
+}
+
+/// Allocates a unique sibling staging path preserving `dst`'s extension so an existing GeoTIFF or
+/// COG is only replaced after the strip writer finishes cleanly.
+fn sibling_stage_path(dst: &str, options: &crate::RasterWriteOptions) -> Option<String> {
+    let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(dst));
+    if !matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog)) {
+        return None;
+    }
+    let crate::vfs::Location::Local(dst_path) = crate::vfs::Location::parse(dst) else {
+        return None;
+    };
+    if !dst_path.exists() {
+        return None;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = dst_path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let stem = dst_path.file_stem().and_then(|s| s.to_str()).unwrap_or("mosaic");
+    let ext = dst_path.extension().and_then(|e| e.to_str());
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = match ext {
+            Some(ext) => format!(".{stem}.terrio-stage-{pid}-{n}.{ext}"),
+            None => format!(".{stem}.terrio-stage-{pid}-{n}"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate.to_str().map(str::to_owned);
+        }
+    }
+    None
+}
+
+/// Replaces `dst` (and its `.aux.xml` sidecar if present) with the finished staged file.
+fn publish_staged(staged: &str, dst: &str) -> Result<()> {
+    let mut staged_aux = std::ffi::OsString::from(staged);
+    staged_aux.push(".aux.xml");
+    let mut dst_aux = std::ffi::OsString::from(dst);
+    dst_aux.push(".aux.xml");
+    if let Err(e) = std::fs::rename(staged, dst) {
+        let _ = std::fs::remove_file(staged);
+        let _ = std::fs::remove_file(&staged_aux);
+        return Err(Error::Io(e));
+    }
+    let staged_aux_path = std::path::Path::new(&staged_aux);
+    let dst_aux_path = std::path::Path::new(&dst_aux);
+    if staged_aux_path.exists() {
+        if let Err(e) = std::fs::rename(staged_aux_path, dst_aux_path) {
+            let _ = std::fs::remove_file(staged_aux_path);
+            return Err(Error::Io(e));
+        }
+    } else if dst_aux_path.exists() {
+        let _ = std::fs::remove_file(dst_aux_path);
+    }
+    Ok(())
+}
+
 /// Writes a mosaic of resampled sources in strips of `rows` rows, each pixel computed as
 /// [`vrt_from_memory`] computes it for the whole mosaic ([`SourceRead::read_rows`]), whatever the
 /// strips: each source band is read by the rows a strip needs ([`SourceRead::source_rows`]),
@@ -401,7 +482,6 @@ fn resampled_in_strips(
     options: &crate::RasterWriteOptions,
     rows: usize,
 ) -> Result<()> {
-    use super::vrt::SourceRead;
     let (w, h, nbands) = (vrt.width, vrt.height, vrt.bands.len());
     let data_type = vrt.bands[0].data_type;
     let grid = Grid { width: w, height: h, geo_transform: vrt.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
@@ -418,41 +498,40 @@ fn resampled_in_strips(
             draws.push((b, k, src));
         }
     }
-    // A source's read, without its values (rows from `row0`).
-    let geometry = |k: usize, src: &VrtSource| {
-        let ds = sources[k].ds;
-        SourceRead {
-            values: super::BandView::F64(&[]),
-            valid: None,
-            width: ds.raster.cols,
-            height: ds.raster.rows,
-            row0: 0,
-            src_type: ds.raster.data_type,
-            src_rect: src.src_rect,
-            dst_rect: src.dst_rect,
-            resampling: src.resampling,
-            working_float: src.complex,
-            invalid_value: None,
-            within_rects: true,
-        }
-    };
-    let mut out = super::strips::StripWriter::create(&header, path, options)?;
+    let staged = sibling_stage_path(path, options);
+    let write_path = staged.as_deref().unwrap_or(path);
+    let mut out = super::strips::StripWriter::create(&header, write_path, options)?;
     let span = |i: usize| (i * rows, ((i + 1) * rows).min(h));
     super::strips::pipelined(
         h.div_ceil(rows),
-        // The source rows each draw uses for the strip.
+        // The source rows each draw uses for the strip, sharing identical source/band/row-range
+        // reads across repeated draws within the strip.
         |i| {
             let (y0, y1) = span(i);
-            let mut reads = Vec::new();
+            let mut unique: Vec<RasterDataset> = Vec::new();
+            let mut seen: std::collections::HashMap<(usize, usize, usize, usize), usize> = std::collections::HashMap::new();
+            let mut strip_draws = Vec::new();
             for (d, (_, k, src)) in draws.iter().enumerate() {
-                let Some(needed) = geometry(*k, src).source_rows(w, h, y0..y1) else { continue };
-                let window = crate::Window::new(0, needed.start, sources[*k].ds.raster.cols, needed.len());
-                let read = crate::WindowOptions { bands: vec![src.band], ..Default::default() };
-                reads.push((d, needed.start, lazy[*k].read_window(window, &read)?));
+                let Some(needed) = source_read(sources[*k].ds, src, super::BandView::F64(&[]), None, 0).source_rows(w, h, y0..y1) else {
+                    continue;
+                };
+                let key = (*k, src.band, needed.start, needed.len());
+                let idx = if let Some(&existing) = seen.get(&key) {
+                    existing
+                } else {
+                    let window = crate::Window::new(0, needed.start, sources[*k].ds.raster.cols, needed.len());
+                    let read = crate::WindowOptions { bands: vec![src.band], ..Default::default() };
+                    let ds = lazy[*k].read_window(window, &read)?;
+                    let idx = unique.len();
+                    unique.push(ds);
+                    seen.insert(key, idx);
+                    idx
+                };
+                strip_draws.push((d, needed.start, idx));
             }
-            Ok(reads)
+            Ok((unique, strip_draws))
         },
-        |i, reads| {
+        |i, (unique, strip_draws)| {
             let (y0, y1) = span(i);
             let n = w * (y1 - y0);
             let mut data = RasterData::new_filled(data_type, n * nbands, 0.0);
@@ -463,11 +542,12 @@ fn resampled_in_strips(
                 });
             }
             // In the sources' order: later ones on top.
-            for (d, row0, ds) in &reads {
+            for (d, row0, idx) in &strip_draws {
                 let (b, k, src) = draws[*d];
+                let ds = &unique[*idx];
                 let values = super::BandView::of(&ds.raster, 0);
                 let valid: Option<Vec<bool>> = src.nodata.map(|nd| values.valid(nd));
-                let read = SourceRead { values, valid: valid.as_deref(), row0: *row0, ..geometry(k, src) };
+                let read = source_read(sources[k].ds, src, values, valid.as_deref(), *row0);
                 crate::pixel::with_data!(&mut data, v => {
                     read.read_rows(w, h, y0..y1, &mut v[b * n..(b + 1) * n], |x| super::convert_value(x, data_type) as _)?;
                 });
@@ -475,7 +555,11 @@ fn resampled_in_strips(
             out.write(data, y1 - y0)
         },
     )?;
-    out.finish()
+    out.finish()?;
+    if let Some(staged) = staged {
+        publish_staged(&staged, path)?;
+    }
+    Ok(())
 }
 
 /// Writes a mosaic whose sources are all copied pixel for pixel, in strips of `rows` rows.
@@ -596,7 +680,6 @@ fn copy_plan(sources: &[MosaicSource], o: &MosaicOptions) -> Result<Option<(VrtD
 
 /// Reads a VRT whose sources are already open.
 fn vrt_from_memory(vrt: &VrtDataset, sources: &[MosaicSource]) -> Result<RasterDataset> {
-    use super::vrt::SourceRead;
     let n = vrt.width * vrt.height;
     // The output in its type, the values converted as they are stored.
     let data_type = vrt.bands[0].data_type;
@@ -614,20 +697,7 @@ fn vrt_from_memory(vrt: &VrtDataset, sources: &[MosaicSource]) -> Result<RasterD
                 .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?;
             let values = super::BandView::of(&ds.raster, src.band - 1);
             let valid: Option<Vec<bool>> = src.nodata.map(|nd| values.valid(nd));
-            let read = SourceRead {
-                values,
-                valid: valid.as_deref(),
-                width: ds.raster.cols,
-                height: ds.raster.rows,
-                row0: 0,
-                src_type: ds.raster.data_type,
-                src_rect: src.src_rect,
-                dst_rect: src.dst_rect,
-                resampling: src.resampling,
-                working_float: src.complex,
-                invalid_value: None,
-                within_rects: true,
-            };
+            let read = source_read(ds, src, values, valid.as_deref(), 0);
             crate::pixel::with_data!(&mut out, v => {
                 read.read(vrt.width, vrt.height, &mut v[b * n..(b + 1) * n], |x| super::convert_value(x, data_type) as _)?;
             });
@@ -1073,5 +1143,50 @@ mod tests {
             let source = &built.bands[0].sources[0];
             assert_eq!((source.src_rect, source.dst_rect), ([0.0, 0.0, 8.0, 4.0], [-4.0, 0.0, 16.0, 8.0]));
         }
+    }
+
+    /// Resampled strips handle multi-band sources (band > 1), deduplicate identical repeated-band
+    /// reads within a strip, and preserve an existing output GeoTIFF if a source read fails.
+    #[test]
+    fn resampled_strips_support_multiband_repeated_bands_and_preserve_existing_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let grid = Grid { width: 8, height: 8, geo_transform: [0.0, 1.0, 0.0, 8.0, 0.0, -1.0] };
+        let b1: Vec<f64> = (0..64).map(f64::from).collect();
+        let b2: Vec<f64> = (0..64).map(|i| 100.0 + f64::from(i)).collect();
+        let b3: Vec<f64> = (0..64).map(|i| 200.0 + f64::from(i)).collect();
+        let ds = super::super::build_raster(grid, vec![b1, b2, b3], DataType::F32, None, &SpatialRef::default(), |x, _| x).unwrap();
+        let src_path = dir.path().join("multi.tif").to_string_lossy().into_owned();
+        crate::write_raster_dataset(&ds, &src_path, &Default::default()).unwrap();
+
+        // Multi-band with repeated band 3 and band 2 resampled by bilinear onto 2 m pixels.
+        let o = MosaicOptions {
+            bands: vec![3, 2, 3],
+            resolution: ResolutionStrategy::User(2.0, 2.0),
+            resampling: Resampling::Bilinear,
+            ..Default::default()
+        };
+        let sources = [MosaicSource { path: src_path.clone(), ds: &ds }];
+        let expected = mosaic(&sources, &o).unwrap().raster.data.to_f64_vec();
+        let out_path = dir.path().join("out.tif").to_string_lossy().into_owned();
+        let vrt = build_vrt(&sources, &o, None).unwrap();
+        let mut lazy = vec![crate::open_raster_lazy(&src_path).unwrap()];
+        resampled_in_strips(&vrt, &sources, &mut lazy, &out_path, &Default::default(), 2).unwrap();
+        let written = crate::open_raster(&out_path).unwrap().raster.data.to_f64_vec();
+        assert_eq!(written, expected);
+
+        // Trigger a deterministic source read failure after StripWriter::create and verify the
+        // existing output GeoTIFF on disk is preserved unchanged with no leftover staged files.
+        let existing_bytes = std::fs::read(&out_path).unwrap();
+        let mut failing_vrt = vrt.clone();
+        failing_vrt.bands[0].sources[0].band = 99;
+        let res = resampled_in_strips(&failing_vrt, &sources, &mut lazy, &out_path, &Default::default(), 2);
+        assert!(res.is_err(), "expected out-of-range source band read to fail");
+        assert_eq!(std::fs::read(&out_path).unwrap(), existing_bytes, "existing output must be preserved on error");
+        let staged_leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".terrio-stage-"))
+            .collect();
+        assert!(staged_leftovers.is_empty(), "staged files must be removed on failure: {staged_leftovers:?}");
     }
 }

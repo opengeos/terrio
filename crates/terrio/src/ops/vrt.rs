@@ -1832,7 +1832,7 @@ fn resampling_scratch_bytes(s: &SourceRead, ratio: (f64, f64), out: (usize, usiz
 fn area_footprint(s: &SourceRead, r: usize, fy: f64, ry: f64) -> (f64, f64) {
     let [_, by0, _, by1] = s.src_bounds();
     let y0 = fy + r as f64 * ry;
-    ((y0).max(by0), (y0 + ry).min(by1))
+    (y0.max(by0), (y0 + ry).min(by1))
 }
 
 /// The source rows `[start, stop)` an area method reads for the footprint rows `[y0, y1)`.
