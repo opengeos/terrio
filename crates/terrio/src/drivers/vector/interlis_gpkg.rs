@@ -256,8 +256,11 @@ fn empty_tables(
     taken: &[Layer],
     report: &mut InterlisImport,
 ) -> Result<Vec<(Layer, Typing)>> {
-    // SQLite names are not case sensitive.
+    // SQLite names are not case sensitive, INTERLIS ones are (manual 2.2.2): two classes of the models
+    // that differ only in case cannot both be a table. A class that differs in case from a table of the
+    // file only is not typed by it, and the file's class is listed in `unknown_classes`.
     let mut names: BTreeSet<String> = taken.iter().map(|l| l.name.to_lowercase()).collect();
+    let mut classes_of_models: BTreeMap<String, String> = BTreeMap::new();
     let mut out = Vec::new();
     // The models of the header, and those the objects name (a header may be left out).
     let used = classes.iter().filter_map(|c| c.qualified.as_deref()?.split('.').next());
@@ -268,12 +271,18 @@ fn empty_tables(
                 // The table is named after the topic that defines the class, as the objects' tables are.
                 let owner = class.topic.map_or(topic.name.as_str(), |t| t.name.as_str());
                 let table = format!("{owner}.{}", class.class.name);
-                if names.insert(table.to_lowercase()) {
-                    let mut typing = Typing::of_empty_class(catalog, class, &table, report)?;
-                    typing.finish(report);
-                    out.push((typing.schema(&table), typing));
-                    report.empty_tables += 1;
+                if let Some(other) = classes_of_models.insert(table.to_lowercase(), table.clone()).filter(|o| *o != table) {
+                    return Err(Error::InvalidData(format!(
+                        "INTERLIS model: the tables '{other}' and '{table}' differ only in case, which a GeoPackage does not tell apart"
+                    )));
                 }
+                if !names.insert(table.to_lowercase()) {
+                    continue;
+                }
+                let mut typing = Typing::of_empty_class(catalog, class, &table, report)?;
+                typing.finish(report);
+                out.push((typing.schema(&table), typing));
+                report.empty_tables += 1;
             }
         }
     }
@@ -1221,8 +1230,18 @@ END M.
             <M.T.P TID="1"/><M.T.A TID="a"/><M.T.L><x REF="1"/><y REF="a"/></M.T.L></M.T></DATASECTION></TRANSFER>"#;
         let files = vec![("m.ili".to_string(), ili.as_bytes().to_vec())];
         let e = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &files).err().map(|e| e.to_string());
-        // The error names the table, and a file import writes nothing when it fails.
         assert!(e.is_some_and(|e| e.contains("T.L__link")));
+        // A file import writes nothing when it fails.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+            std::fs::write(path("a.xtf"), xtf).unwrap();
+            std::fs::write(path("m.ili"), ili).unwrap();
+            let e = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None, &[path("m.ili")]).err().map(|e| e.to_string());
+            assert!(e.is_some_and(|e| e.contains("T.L__link")));
+            assert!(!dir.path().join("a.gpkg").exists());
+        }
     }
 
     #[test]
@@ -1314,8 +1333,52 @@ END M.
     }
 
     #[test]
-    fn xtf_import_with_models_reads_a_header_model_that_is_malformed_as_without_models() {
+    fn xtf_import_reads_a_header_model_that_is_malformed_as_without_models() {
         let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="x"><MODELS><MODEL NAME="M" NAME="M2" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"><M.T.A TID="1"/></M.T></DATASECTION></TRANSFER>"#;
         assert!(import_interlis_gpkg_bytes(xtf.as_bytes(), None, &[]).is_ok());
+    }
+
+    #[test]
+    fn xtf_import_with_models_reads_a_header_model_that_is_malformed_as_one_the_file_does_not_name() {
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="x"><MODELS><MODEL NAME="M" NAME="M2" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"><M.T.A TID="1"><N>7</N></M.T.A></M.T></DATASECTION></TRANSFER>"#;
+        let ili =
+            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = N : 0 .. 99; END A; CLASS E = END E; END T; END M.";
+        let files = vec![("m.ili".to_string(), ili.as_bytes().to_vec())];
+        let (bytes, report) = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &files).unwrap();
+        let file = tempfile::Builder::new().suffix(".gpkg").tempfile().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let data = crate::open_vector(file.path().to_str().unwrap(), &Default::default()).unwrap();
+        // The model of the objects types them, and its other class gets its empty table.
+        assert_eq!(value(&data, "T.A", "N", 0), wbvector::FieldValue::Integer(7));
+        assert!(data.layers.iter().any(|l| l.name == "T.E") && report.empty_tables == 1 && report.missing_models.is_empty());
+    }
+
+    #[test]
+    fn xtf_import_with_models_refuses_two_classes_whose_tables_differ_only_in_case() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS Parcel = END Parcel; CLASS parcel = END parcel; END T; END M.";
+        let files = vec![("m.ili".to_string(), ili.as_bytes().to_vec())];
+        let header = r#"<HEADERSECTION VERSION="2.3" SENDER="x"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>"#;
+        for body in [r#"<M.T BID="b"/>"#, r#"<M.T BID="b"><M.T.Parcel TID="1"/></M.T>"#] {
+            let xtf =
+                format!(r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3">{header}<DATASECTION>{body}</DATASECTION></TRANSFER>"#);
+            let e = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &files).err().map(|e| e.to_string());
+            assert!(e.is_some_and(|e| e.contains("differ only in case")), "body: {body}");
+        }
+    }
+
+    #[test]
+    fn xtf_import_refuses_a_reserved_table_name_and_writes_nothing() {
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.gpkg_x BID="b"><M.gpkg_x.A TID="1"/></M.gpkg_x></DATASECTION></TRANSFER>"#;
+        let e = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &[]).err().map(|e| e.to_string());
+        assert!(e.is_some_and(|e| e.contains("reserved GeoPackage table name")));
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, dst) = (dir.path().join("a.xtf"), dir.path().join("a.gpkg"));
+            std::fs::write(&src, xtf).unwrap();
+            let e = import_interlis_gpkg(src.to_str().unwrap(), dst.to_str().unwrap(), None, &[]).err().map(|e| e.to_string());
+            assert!(e.is_some_and(|e| e.contains("reserved GeoPackage table name")));
+            assert!(!dst.exists());
+        }
     }
 }
