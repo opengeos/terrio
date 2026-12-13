@@ -1482,7 +1482,9 @@ impl ParquetEncoder {
             }
             valid.push(bb.is_some());
             let b = bb.map_or([0.0; 4], |b| [b.min_x, b.min_y, b.max_x, b.max_y]);
-            // The covering is Float32 as GDAL writes it, rounded outward so it contains the geometry.
+            // The covering is Float32 as GDAL writes it, rounded outward so it contains the geometry (a
+            // value past the Float32 range gives an infinite bound on its side, which keeps containing it
+            // but cannot prune: readers ignore non-finite bounds).
             let b = [f32_below(b[0]), f32_below(b[1]), f32_above(b[2]), f32_above(b[3])];
             for (builder, v) in bounds.iter_mut().zip(b) {
                 builder.append_value(v);
@@ -1496,13 +1498,15 @@ impl ParquetEncoder {
     }
 }
 
-/// The largest `f32` that is at most `v`.
+/// The largest `f32` that is at most `v`: GDAL 3.13.3 writes its covering minimums as float32
+/// that contain the geometry (observed on its output, at most one step below this).
 fn f32_below(v: f64) -> f32 {
     let f = v as f32;
     if f64::from(f) > v { f.next_down() } else { f }
 }
 
-/// The smallest `f32` that is at least `v`.
+/// The smallest `f32` that is at least `v`: GDAL 3.13.3 writes its covering maximums as float32
+/// that contain the geometry (observed on its output, at most one step above this).
 fn f32_above(v: f64) -> f32 {
     let f = v as f32;
     if f64::from(f) < v { f.next_up() } else { f }
@@ -2858,6 +2862,46 @@ mod tests {
             let mut o = ParquetOptions::default();
             o.set("COMPRESSION", "ZSTD").unwrap();
             assert!(matches!(to_bytes_with(&l, &o), Err(Error::Unsupported(_))));
+        }
+    }
+
+    /// A bounding-box read returns the features whose geometry meets the box: the covering, rounded
+    /// outward to Float32 (0.5 at 5,000,000), may reach a box that its geometry does not.
+    #[test]
+    fn bbox_reads_are_exact_where_the_float32_step_is_coarse() {
+        let c = |x: f64, y: f64| Coord { x, y, z: None, m: None };
+        let mut l = Layer::new("t").with_epsg(32631);
+        l.add_field(FieldDef::new("n", FieldType::Integer));
+        // Feature 0 ends at x = 5000000.1, y = 6000000.1; feature 1 is far away.
+        for (i, (x, y)) in [(5_000_000.0, 6_000_000.0), (5_100_000.0, 6_100_000.0)].into_iter().enumerate() {
+            let ring = vec![c(x, y), c(x + 0.1, y), c(x + 0.1, y + 0.1), c(x, y)];
+            l.push(Feature {
+                fid: i as u64,
+                geometry: Some(Geometry::polygon(ring, vec![])),
+                attributes: vec![FieldValue::Integer(i as i64)],
+            });
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&l, path).unwrap();
+        // 0.3 beyond the feature's xmax, then beyond its ymax, then touching it, then overlapping it.
+        for (rect, expected) in [
+            ((5_000_000.4, 5_999_999.0, 5_000_001.0, 6_000_001.0), 0),
+            ((4_999_999.0, 6_000_000.4, 5_000_001.0, 6_000_001.0), 0),
+            ((5_000_000.1, 6_000_000.1, 5_000_001.0, 6_000_001.0), 1),
+            ((5_000_000.05, 6_000_000.05, 5_000_001.0, 6_000_001.0), 1),
+        ] {
+            assert_eq!(read_filtered(path, Some(rect)).unwrap().len(), expected, "read_filtered {rect:?}");
+            for columns in [None, Some(vec!["n".to_string()])] {
+                let mut s = ParquetStream::open(|| open_file(path), "t", None, Some(rect), 64, None, columns.as_deref()).unwrap();
+                if columns.is_some() {
+                    s.skip_geometry().unwrap();
+                }
+                assert_eq!(s.read_all().unwrap().len(), expected, "stream {columns:?} {rect:?}");
+                let options = crate::arrow::GeoParquetReadOptions { bbox: Some(rect), columns, ..Default::default() };
+                let rows: usize = crate::arrow::open_geoparquet(path, &options).unwrap().map(|b| b.unwrap().num_rows()).sum();
+                assert_eq!(rows, expected, "arrow {:?} {rect:?}", options.columns);
+            }
         }
     }
 
