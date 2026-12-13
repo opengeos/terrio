@@ -1862,8 +1862,20 @@ fn decode_chunk(
             Some(h) if h.len() as u64 == to - from => h,
             _ => {
                 let have = held.map_or(0, <[u8]>::len);
-                let Some(b) = a.node.get(&key, Range::At(from + have as u64, to - from - have as u64))? else { return Ok(()) };
-                fetched = if have == 0 { b } else { [held.unwrap_or_default(), &b].concat() };
+                // A server that ignores ranges cannot finish a run: it is asked for whole.
+                let rest =
+                    (have > 0).then(|| a.node.get(&key, Range::At(from + have as u64, to - from - have as u64))).and_then(Result::ok);
+                fetched = match (rest, held) {
+                    (Some(Some(b)), Some(h)) => [h, &b].concat(),
+                    (Some(None), _) => return Ok(()),
+                    _ => {
+                        if let Some(c) = cancel {
+                            c.check()?;
+                        }
+                        let Some(b) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
+                        b
+                    }
+                };
                 &fetched
             }
         };

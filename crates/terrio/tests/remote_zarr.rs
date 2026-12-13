@@ -881,6 +881,22 @@ fn a_server_ignoring_ranges_still_serves_a_whole_shard_read() {
     }
 }
 
+/// The same server, a shard of one inner chunk of 2 MiB: the first MiB it answered with is not
+/// the start of a run that a range can finish, so the run is asked for whole, as without it.
+#[test]
+fn a_server_ignoring_ranges_still_serves_an_inner_chunk_past_the_shard_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let value = write_u16_shard(dir.path(), "a", 1024, 1024);
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let mut r = terrio::open_raster_lazy(&format!("ZARR:\"{url}/w.zarr\":/a")).unwrap();
+    counter.ignore_ranges.store(true, Ordering::SeqCst);
+    let all = r.read().unwrap();
+    counter.ignore_ranges.store(false, Ordering::SeqCst);
+    for (row, col) in [(0, 0), (1023, 1023), (500, 70)] {
+        assert_eq!(all.raster.get(0, row as isize, col as isize), value(row, col) as f64, "{row} {col}");
+    }
+}
+
 #[test]
 fn float16_and_value_codecs() {
     let dir = tempfile::tempdir().unwrap();
