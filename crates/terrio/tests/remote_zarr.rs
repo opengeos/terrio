@@ -1101,6 +1101,40 @@ fn coordinate_arrays_are_fetched_together_and_kept_for_reopens() {
     }
 }
 
+/// A coordinate chunk that is missing, or arrives as something else than a chunk (an error page
+/// sent with 200), at one open is requested again by the next: the process-wide cache keeps
+/// neither, so that the store is read with its geotransform once the server answers well.
+#[test]
+fn a_coordinate_chunk_that_was_missing_or_corrupt_is_requested_again() {
+    // Alone in its process (see `coordinate_arrays_are_fetched_together_and_kept_for_reopens`).
+    if !on_two_threads("a_coordinate_chunk_that_was_missing_or_corrupt_is_requested_again") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ds = raster(700, 500, 1);
+    for name in ["v2.zarr", "v3.zarr"] {
+        let store = write_zarr(dir.path(), name, &ds, if name == "v3.zarr" { &[("FORMAT", "ZARR_V3")] } else { &[] });
+        let local = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+        let chunk = store.join("X").join(if name == "v3.zarr" { "c/0" } else { "0" });
+        let good = std::fs::read(&chunk).unwrap();
+        let (url, _counter) = serve(dir.path().to_path_buf());
+        let remote = format!("{url}/{name}");
+        for (what, bad) in [("an error page", Some(b"<html>try later</html>".to_vec())), ("a missing chunk", None)] {
+            terrio::http::clear_cache();
+            match &bad {
+                Some(page) => std::fs::write(&chunk, page).unwrap(),
+                None => std::fs::remove_file(&chunk).unwrap(),
+            }
+            let broken = terrio::open_raster_lazy(&remote).unwrap();
+            assert_ne!(broken.geo_transform(), local.geo_transform(), "{name}: {what}");
+            std::fs::write(&chunk, &good).unwrap();
+            let fixed = terrio::open_raster_lazy(&remote).unwrap();
+            assert_eq!(fixed.geo_transform(), local.geo_transform(), "{name}: {what}: not requested again");
+        }
+        terrio::http::clear_cache();
+    }
+}
+
 /// A store opened before it exists (a reader polling for a producer's store) is found once it is
 /// written: the documents an open found missing are not kept when it found no Zarr metadata.
 #[test]

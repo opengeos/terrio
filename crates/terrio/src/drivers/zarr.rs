@@ -1768,7 +1768,13 @@ fn decode_chunk(
         }
         let raw = if a.kept_remotely { a.node.get_document(&key) } else { a.node.get(&key, Range::Whole) };
         let Some(raw) = raw.map_err(err)? else { return Ok(()) };
-        let buf = chunk_buffer(p, raw, &a.chunks, a.data_type, &fill, allow_big).map_err(err)?;
+        let buf = chunk_buffer(p, raw, &a.chunks, a.data_type, &fill, allow_big).map_err(|e| {
+            // Not kept for the next open: the server may answer well once it recovers.
+            if a.kept_remotely {
+                a.node.forget_document(&key);
+            }
+            err(e)
+        })?;
         put(&buf.bytes, &buf.strides, &origin, &a.chunks);
         keep(0, &origin, &a.chunks, buf);
         return Ok(());
@@ -2732,7 +2738,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         let mut g = group.clone();
         while let Some(n) = g {
             if let Ok(a) = read_array(&n.join(name)) {
-                return Some(Array { kept_remotely: true, ..a });
+                return Some(a);
             }
             g = n.parent();
         }
@@ -2763,7 +2769,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     if gt.is_none() {
         // The two arrays fetched together on a remote store (one round trip, not two).
         let coord = |d: usize| -> Option<Vec<f64>> {
-            let a = sibling(array.dims.get(d)?)?;
+            let a = Array { kept_remotely: true, ..sibling(array.dims.get(d)?)? };
             (a.shape == [array.shape[d]]).then(|| read_all_f64(&a)).flatten()
         };
         let both =
