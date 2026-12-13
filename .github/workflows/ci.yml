@@ -220,6 +220,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: fsfe/reuse-action@v6
 
+  # The pull request template and the issue forms: the unfilled template gives the changelog
+  # drafter no entry, and the forms follow GitHub's schema (GitHub reports a broken form only once
+  # it is on main). Cheap, so it runs on every pull request.
+  templates:
+    name: PR template and issue forms
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m pip install pytest pyyaml
+      - run: python3 -m pytest -v scripts/tests/test_github_templates.py
+
   # Known vulnerabilities (RustSec advisories) in the crates Cargo.lock and fuzz/Cargo.lock (the
   # lockfile of the fuzz targets, a workspace of their own) pin, on every pull request and push:
   # advisories are published without the code changing. Unmaintained and unsound crates are listed
@@ -716,7 +727,7 @@ jobs:
           # The reference for the raster and vector comparisons: GDAL 3.12.2 and PROJ 9.8.1 (the
           # EPSG points come from GDAL 3.13.3 and PROJ 9.9.0, below). rasterio comes from pip (with
           # its bundled GDAL), as conda-forge has none for GDAL 3.12.2 with PROJ 9.8.
-          create-args: gdal=${{ env.GDAL_REFERENCE_VERSION }} libgdal-core=${{ env.GDAL_REFERENCE_VERSION }} proj=9.8.1 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest maturin pyproj pdal laspy lazrs-python pyarrow geopandas shapely
+          create-args: gdal=${{ env.GDAL_REFERENCE_VERSION }} libgdal-core=${{ env.GDAL_REFERENCE_VERSION }} proj=9.8.1 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest pyyaml maturin pyproj pdal laspy lazrs-python pyarrow geopandas shapely
           cache-environment: true
       - name: Benchmark harness regression tests
         shell: micromamba-shell {0}

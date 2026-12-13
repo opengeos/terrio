@@ -1,8 +1,8 @@
 <!--
 Thanks for contributing to terrio. docs/contributing.md has the setup and the checks to run.
 
-Title: type(scope): summary, as in `fix(vrt): read fractional windows`. feat, fix and perf pull
-requests go in the changelog; ci, chore, build and test ones stay out.
+Title: type(scope): summary, as in `fix(vrt): read fractional windows`. The changelog groups
+feat, fix and perf pull requests, then the other types; ci, chore, build and test ones stay out.
 
 Do not edit CHANGELOG.md: the release pull request writes it from the first paragraph below.
 -->

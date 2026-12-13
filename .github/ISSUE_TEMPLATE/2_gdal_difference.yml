@@ -109,3 +109,5 @@ body:
     attributes:
       label: Platform
       placeholder: e.g. Ubuntu 24.04 x86_64, macOS 15 arm64, Windows 11 x86_64
+    validations:
+      required: true

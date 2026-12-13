@@ -1,10 +1,10 @@
 """The pull request template leaves the changelog entry to the author, and the issue forms follow
-GitHub's form schema."""
+GitHub's form schema. Run on every pull request by the `templates` job of ci.yml."""
 
 import importlib.util
 from pathlib import Path
 
-import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / ".github" / "pull_request_template.md"
@@ -36,7 +36,6 @@ def test_filled_template_gives_the_authors_first_paragraph():
 
 
 def forms():
-    yaml = pytest.importorskip("yaml")
     return {
         path.name: yaml.safe_load(path.read_text())
         for path in sorted(FORMS.glob("*.yml"))
