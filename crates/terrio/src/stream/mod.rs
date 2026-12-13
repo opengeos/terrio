@@ -3073,6 +3073,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
             && !options.open.has_range()
             && crate::drivers::vector::flatgeobuf::remote_index_selects(src, bbox)
         {
+            debug_assert!(options.open.spatial_filter.is_none(), "remote_flatgeobuf routes only unfiltered reads");
             let open = VectorOpenOptions { spatial_filter: Some(bbox), ..options.open.clone() };
             return convert_whole(src, dst, &ConvertOptions { open, ..options.clone() });
         }

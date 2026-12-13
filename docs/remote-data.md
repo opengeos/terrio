@@ -159,8 +159,9 @@ with an index whose `--spat` rectangle is in the layer's CRS and finds at most 1
 only the features found, as a bbox read does, and holds them in memory; the search's requests are
 served from the cache to that read. The streamed copy is read instead when the file has no index,
 when the filter has a CRS of its own (`--spat-srs`, `--s-srs`), when the reader has a feature
-range, when the search finds more than 16 MiB (a filter covering over twice that share of the
-file's extent is not searched), or when a request of the search fails. This applies to `convert`
+range, when the search finds more than 16 MiB of features or would read more than 4 MiB of the
+index (or over 65,536 disjoint runs), when the filter's share of the file's extent estimates over
+32 MiB of feature data (not searched), or when a request of the search fails. This applies to `convert`
 only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox. A conversion
 downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
 (a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the

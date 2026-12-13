@@ -523,12 +523,13 @@ thread_local! {
 
 /// Whether reading the features of the remote FlatGeobuf file at `path` that intersect `bbox`
 /// through its spatial index ([`read_remote`]) is the right route for a conversion: the file has an
-/// index, and the features found, which that read holds in memory, take at most 16 MiB (their
-/// sizes in the file, from the index search). Anything else is better streamed from a copy of the
-/// file, as an unfiltered conversion is. A filter that covers more than twice that share of
-/// the file's data, taking the share of its extent as the share of its data, is not searched: the
-/// search would read a large part of the index for nothing. The search's requests are served from
-/// the cache to the read that follows. A read that fails is not an answer: `false`.
+/// index, and the bounded index probe reads at most 4 MiB of index nodes (and at most
+/// `MAX_PROBE_RUNS` disjoint runs) while finding at most 16 MiB of features (their sizes in the
+/// file). Anything else is better streamed from a copy of the file, as an unfiltered conversion is.
+/// A filter whose extent share times the file's data size exceeds twice the 16 MiB limit (32 MiB)
+/// is not searched: the search would read a large part of the index for nothing. The search's
+/// requests are served from the cache to the read that follows. A read that fails is not an answer:
+/// `false`.
 #[cfg(remote)]
 pub(crate) fn remote_index_selects(path: &str, bbox: (f64, f64, f64, f64)) -> bool {
     #[cfg(test)]
@@ -569,7 +570,6 @@ const PROBE_PREFETCH_BATCH: usize = 8;
 #[cfg(remote)]
 const MAX_PROBE_RUNS: usize = 65_536;
 
-#[cfg(remote)]
 fn merge_runs(runs: &mut Vec<(u64, u64)>) {
     runs.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::new();
@@ -783,15 +783,8 @@ fn index_matches<R: std::io::Read + std::io::Seek>(
             }
         }
         // Merge adjacent nodes into runs, to read them together.
-        next.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (a, b) in next {
-            match merged.last_mut() {
-                Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
-        current = merged;
+        merge_runs(&mut next);
+        current = next;
         if current.is_empty() {
             break;
         }
