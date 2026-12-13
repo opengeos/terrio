@@ -8610,9 +8610,10 @@ mod tests {
         let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
         crate::par::alone(120, move || {
             LazyRaster::open(&src).unwrap().write(&free_path, &options).unwrap();
-            crate::vsi::tests::set_limit(libc::RLIMIT_RSS, 64 << 20);
-            let written = LazyRaster::open(&src).unwrap().write(&capped_path, &options);
-            crate::vsi::tests::set_limit(libc::RLIMIT_RSS, libc::RLIM_INFINITY);
+            let written = {
+                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+                LazyRaster::open(&src).unwrap().write(&capped_path, &options)
+            };
             written.unwrap();
             assert_eq!(std::fs::read(&free_path).unwrap(), std::fs::read(&capped_path).unwrap());
             assert!(crate::open_raster_lazy(&capped_path).unwrap().overviews().len() >= 2, "the overviews are copied");

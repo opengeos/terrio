@@ -5238,6 +5238,8 @@ impl CogWriter {
     /// Adds compressed rows of tiles of level `i` to its spools.
     fn add(&mut self, i: usize, rows: usize, (img, mask): CogImages) -> Result<()> {
         img.report_clipping();
+        // The bytes added to the spools, with their leaders and trailers.
+        let mut added: u64 = img.chunks.iter().map(|c| c.len() as u64 + 8).sum();
         let l = &mut self.levels[i];
         let per_plane = l.cols.div_ceil(self.tile) * rows.div_ceil(self.tile);
         // Each plane's chunks (in plane order), framed by their leaders and trailers as they are
@@ -5262,12 +5264,13 @@ impl CogWriter {
                 out.spool.write_all(&chunk)?;
                 out.spool.write_all(&chunk_trailer(&chunk))?;
                 out.sizes.push(chunk.len() as u64);
+                added += chunk.len() as u64 + 8;
             }
             if out.tags.is_empty() {
                 out.tags = mask.tags;
             }
         }
-        self.write_back_spools(img.chunks.iter().map(|c| c.len() as u64 + 8).sum())
+        self.write_back_spools(added)
     }
 
     /// Writes the spools' pages to the device once `added` bytes more than the limit allows since the
@@ -6452,6 +6455,41 @@ mod tests {
         assert_eq!(queued_most(1 << 20, Some(64 << 20)), 3);
     }
 
+    /// The bytes added to the spools since their pages were written to the device are those of the
+    /// image's chunks and of the mask's, with their leaders and trailers.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_masked_cogs_spools_count_the_mask_bytes_written_back() {
+        let (cols, rows, slab) = (1024, 1024, 512);
+        let values: Vec<u8> = (0..cols * rows).map(|i| (i * 7 % 251) as u8).collect();
+        let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 5 == 0 { 0 } else { 255 }).collect();
+        let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let raster = Raster::from_data_native(config, RasterData::U8(values.clone())).unwrap();
+        let opts = TiffOptions { cog: true, tile_size: Some(256), overview_count: Some(0), mask: Some(mask.clone()), ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("masked.tif");
+        let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+        // Never written back, so that what is counted is what the spools hold.
+        cog.write_back = Some(u64::MAX);
+        let n = slab * cols;
+        for k in 0..rows / slab {
+            let m = Some(mask[k * n..(k + 1) * n].to_vec());
+            cog.write_rows_masked(RasterData::U8(values[k * n..(k + 1) * n].to_vec()), slab, m).unwrap();
+        }
+        while !cog.in_flight.is_empty() {
+            cog.land().unwrap();
+        }
+        let held: u64 = cog
+            .levels
+            .iter()
+            .flat_map(|l| l.spools.iter().chain(l.mask.iter().map(|m| &m.spool)))
+            .map(|s| s.metadata().unwrap().len())
+            .sum();
+        let masks: u64 = cog.levels.iter().flat_map(|l| l.mask.iter()).map(|m| m.spool.metadata().unwrap().len()).sum();
+        assert!(masks > 0, "the mask's tiles are spooled");
+        assert_eq!(cog.unsynced, held);
+    }
+
     /// A wide COG written under a memory limit compresses its rows of tiles one at a time, none
     /// queued behind the one compressing, and the file is the one written without the limit (8 MiB
     /// slabs under 64 MiB, as the 32 MiB slabs of a 32768-pixel UInt16 raster under 256 MiB).
@@ -6472,17 +6510,18 @@ mod tests {
             };
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("limited.tif");
-            crate::vsi::tests::set_limit(libc::RLIMIT_RSS, 64 << 20);
-            let written = (|| {
-                let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
-                assert_eq!(cog.queued_most, 0);
-                for k in 0..rows / slab {
-                    cog.write_rows(RasterData::U16(values[k * slab * cols..(k + 1) * slab * cols].to_vec()), slab)?;
-                    assert!(cog.in_flight.is_empty(), "no row of tiles is left compressing behind the call");
-                }
-                cog.finish()
-            })();
-            crate::vsi::tests::set_limit(libc::RLIMIT_RSS, libc::RLIM_INFINITY);
+            let written = {
+                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+                (|| {
+                    let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
+                    assert_eq!(cog.queued_most, 0);
+                    for k in 0..rows / slab {
+                        cog.write_rows(RasterData::U16(values[k * slab * cols..(k + 1) * slab * cols].to_vec()), slab)?;
+                        assert!(cog.in_flight.is_empty(), "no row of tiles is left compressing behind the call");
+                    }
+                    cog.finish()
+                })()
+            };
             written.unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), encode(&raster, &opts).unwrap());
             true
