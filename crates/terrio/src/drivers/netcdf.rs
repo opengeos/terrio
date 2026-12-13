@@ -527,13 +527,20 @@ pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: B
         );
     }
     let mut window = NcWindow { file: f, path: path.to_path_buf(), plan, inputs: vec![name.to_string()], _keep: keep };
-    // The first pixel, and the first chunk that was written (whose filters decode it; see
-    // `hdf5::probe_first_chunk`), are read now, so that chunks the reader cannot decode (a filter it
-    // lacks) are refused at open, where the whole read's fallbacks apply, not at the first window.
-    // Classic variables have no chunks.
+    // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
+    // written chunk in chunk-index order, are decoded through `window.file` at open so unsupported
+    // filters fail here where whole-read fallbacks apply, without decoding a written first chunk
+    // twice. Classic variables have no chunks.
+    let before = window.file.chunk_cache_stats();
     crate::cog::WindowSource::read(&mut window, 0, crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1])?;
-    if !matches!(window.file.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5) {
-        super::hdf5::probe_first_chunk_at(path, &window.plan.name)?;
+    let after = window.file.chunk_cache_stats();
+    let decoded_written_chunk = before.zip(after).is_some_and(|(b, a)| a.misses > b.misses || a.hits > b.hits);
+    if !decoded_written_chunk
+        && !matches!(window.file.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5)
+        && super::hdf5::should_probe_first_chunk_at(path, &window.plan.name)?
+        && let Some(first) = window.file.iter_variable_chunks(&window.plan.name).map_err(|e| err(path, e))?.next()
+    {
+        first.map_err(|e| err(path, e))?;
     }
     Ok(Opened::Window(Box::new(ds), Box::new(window)))
 }
@@ -1110,6 +1117,10 @@ impl crate::cog::WindowSource for NcWindow {
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
         self.read_with_cancel(level, window, bands, None)
+    }
+
+    fn keeps_whole_write(&self) -> bool {
+        true
     }
 
     fn read_with_cancel(

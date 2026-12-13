@@ -598,19 +598,25 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
 /// first pixel alone.
 const MAX_PROBED_CHUNKS: u64 = 16_384;
 
-/// Decodes the first written chunk in chunk-index order of a chunked dataset, so that a filter the
-/// reader lacks is refused at open (a dataset whose first chunk holds its fill value passes a
-/// first-pixel read). Contiguous datasets, and datasets of more than [`MAX_PROBED_CHUNKS`] chunks,
-/// are not probed; any other failure, an unreadable chunk index included, is the open's.
-fn probe_first_chunk(dataset: &hdf5_reader::dataset::Dataset, path: &Path) -> Result<()> {
-    let Some(chunk) = dataset.chunks() else { return Ok(()) };
+/// Whether `dataset` is chunked and within [`MAX_PROBED_CHUNKS`] chunks so its first written chunk
+/// should be decoded at open.
+fn should_probe_chunks(dataset: &hdf5_reader::dataset::Dataset) -> bool {
+    let Some(chunk) = dataset.chunks() else { return false };
     let count = dataset
         .shape()
         .iter()
         .zip(&chunk)
         .try_fold(1u64, |n, (&size, &chunk)| n.checked_mul(size.div_ceil(u64::from(chunk).max(1))))
         .unwrap_or(u64::MAX);
-    if count > MAX_PROBED_CHUNKS {
+    count <= MAX_PROBED_CHUNKS
+}
+
+/// Decodes the first written chunk in chunk-index order of a chunked dataset, so that a filter the
+/// reader lacks is refused at open (a dataset whose first chunk holds its fill value passes a
+/// first-pixel read). Contiguous datasets, and datasets of more than [`MAX_PROBED_CHUNKS`] chunks,
+/// are not probed; any other failure, an unreadable chunk index included, is the open's.
+fn probe_first_chunk(dataset: &hdf5_reader::dataset::Dataset, path: &Path) -> Result<()> {
+    if !should_probe_chunks(dataset) {
         return Ok(());
     }
     if let Some(first) = dataset.iter_chunks().map_err(|e| err(path, e))?.next() {
@@ -619,11 +625,11 @@ fn probe_first_chunk(dataset: &hdf5_reader::dataset::Dataset, path: &Path) -> Re
     Ok(())
 }
 
-/// [`probe_first_chunk`] for the dataset `/name` of the file at `path` (a netCDF-4 variable), which
-/// is opened through the offset-aware file handle so user-block files are probed without copying.
-pub(crate) fn probe_first_chunk_at(path: &Path, name: &str) -> Result<()> {
+/// Whether dataset `/name` of the file at `path` (a netCDF-4 variable) is chunked and within
+/// [`MAX_PROBED_CHUNKS`], without decoding any chunk bytes.
+pub(crate) fn should_probe_first_chunk_at(path: &Path, name: &str) -> Result<bool> {
     let file = open_file(path)?;
-    probe_first_chunk(&file.dataset(&format!("/{name}")).map_err(|e| err(path, e))?, path)
+    Ok(should_probe_chunks(&file.dataset(&format!("/{name}")).map_err(|e| err(path, e))?))
 }
 
 fn read_selected(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>, by_window: bool) -> Result<Read> {
@@ -1022,6 +1028,10 @@ impl crate::cog::WindowSource for Hdf5Window {
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
         self.read_with_cancel(level, window, bands, None)
+    }
+
+    fn keeps_whole_write(&self) -> bool {
+        true
     }
 
     fn read_with_cancel(

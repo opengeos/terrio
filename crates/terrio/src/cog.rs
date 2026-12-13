@@ -545,6 +545,11 @@ pub(crate) trait WindowSource: Send + Sync {
     fn reads_by_window(&self) -> bool {
         false
     }
+    /// Whether [`LazyRaster::write`] should keep whole-read routing even when a sidecar mask is
+    /// present (for lazy readers that intentionally opt out of strip writes).
+    fn keeps_whole_write(&self) -> bool {
+        false
+    }
     /// Reads a window of some bands (numbered from 1) of a level (0 for full resolution, `i + 1`
     /// for overview `i`), band after band.
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData>;
@@ -757,6 +762,12 @@ impl WindowSource for SharedRaster {
     }
     fn reads_by_window(&self) -> bool {
         self.lock().is_ok_and(|reader| reader.reads_by_window())
+    }
+    fn keeps_whole_write(&self) -> bool {
+        self.lock().is_ok_and(|reader| match &reader.inner {
+            Inner::Source(_, s) => s.keeps_whole_write(),
+            _ => false,
+        })
     }
     fn row_alignment(&mut self) -> Option<usize> {
         self.lock().ok().and_then(|mut reader| reader.row_alignment())
@@ -2392,7 +2403,7 @@ impl LazyRaster {
         let can_stream = can_stream
             && match &self.inner {
                 Inner::Tiff(t) => t.file.is_some() || t.backing_file.is_some() || t.zip.is_some(),
-                Inner::Source(_, s) => source_mask || s.reads_by_window(),
+                Inner::Source(_, s) => (source_mask && !s.keeps_whole_write()) || s.reads_by_window(),
                 _ => false,
             };
         if !can_stream {

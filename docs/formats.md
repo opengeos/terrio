@@ -676,17 +676,20 @@ CRS, and NISAR's coordinates its geotransform, as GDAL 3.13 reads them.
 A window of a netCDF variable or HDF5 dataset, named by a local file with a recognized netCDF or
 HDF5 extension (extensionless files open by content and decode whole) or by an explicit
 `NETCDF:"file":variable` or `HDF5:"file"://dataset` name (a remote file is downloaded once per
-open; with GDAL built, a variable terrio refuses is handed to GDAL, which downloads it again), is
-read from the chunks it covers, or the rows of a contiguous variable, not from the whole
-variable: the lazy openers (`terrio.rio.open`, `LazyRaster::open`) do so for a plain numeric
-variable in the standard layout (the last two dimensions as rows and columns). Complex,
-pixel-interleaved, half-float and geolocated variables, HDF-EOS fields with their own dimension
-order, HDF5 datasets that are not two- or three-dimensional (zero-, one- or more than
-three-dimensional), character variables of netCDF-4 files (refused at open) and netCDF
-variables of fewer than two dimensions are decoded whole, as
-`terrio::open_raster` decodes every variable. Under an eager budget (VRT and STAC sources) all of
-them are. A variable whose first written chunk the reader cannot decode (a filter it lacks) is refused at
-open, as the whole read refuses it (not checked for datasets of more than 16,384 chunks).
+open; with GDAL built, eligible failures fall back to GDAL, which downloads it again, while
+resource refusals are terminal), is read from the chunks it covers, or the rows of a contiguous
+variable, not from the whole variable: the lazy openers (`terrio.rio.open`, `LazyRaster::open`) do
+so for a plain numeric variable in the standard layout (the last two dimensions as rows and
+columns), except that a full-extent window requesting all bands in their natural order still takes
+the whole-dataset decoder and its whole-read memory check. Complex, pixel-interleaved, half-float
+and geolocated variables, HDF-EOS fields with their own dimension order, HDF5 datasets that are
+one-dimensional or have more than three dimensions, and netCDF variables of fewer than two
+dimensions are decoded whole, as `terrio::open_raster` decodes every variable. Explicitly named
+scalar (zero-dimensional) HDF5 datasets and character variables of netCDF-4 files are refused at
+open rather than decoded whole. Under an eager budget (VRT and STAC sources) all eligible variables
+are decoded whole. A variable whose first written chunk the reader cannot decode (a filter it lacks)
+is refused at open, as the whole read refuses it (not checked for datasets of more than 16,384
+chunks).
 
 `terrio::open_raster` decodes HDF5 raster datasets whole. Before decoding, the declared raw and expanded
 pixel buffers are each checked against the address space and the process's usable-memory
