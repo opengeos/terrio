@@ -1752,13 +1752,14 @@ geometry-column options to distinguish it from coordinate-like attributes.
   `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's
   native encoding of GeoParquet 1.1 instead of WKB: the coordinates are in a struct (with Z
   and M when the features have them), and the `geo` metadata names the type (`point`,
-  `polygon`...). The covering column and the `geo` metadata are those of WKB output. The
-  features must share one geometry type (a type and its multi-part form count as the
-  multi-part type); mixed types and geometry collections are refused before the output is
-  created. As in WKB output, an empty geometry (one with no bounds) is written as null (GDAL
-  keeps it empty). GDAL writes only 2D and Z geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`;
-  terrio also writes M.
-  `WKT` and `GEOARROW_INTERLEAVED` are refused.
+  `polygon`...). The covering column is that of WKB output. The features must share one
+  geometry type (a type and its multi-part form count as the multi-part type) and the same
+  dimensions; mixed types, geometry collections and features that differ in Z or in M are
+  refused before the output is created. The `geo` metadata lists the stored type
+  (`MultiPolygon` for polygons beside multipolygons), where GDAL lists each feature's own.
+  As in WKB output, an empty geometry (one with no bounds) is written as null (GDAL keeps it
+  empty). GDAL writes only 2D and Z geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`; terrio
+  also writes M. `WKT` and `GEOARROW_INTERLEAVED` are refused.
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every
   object type and field type, in their charset, and seamless tables; they are written with their
   spatial index, which GDAL uses for spatial filters. Views and DBF-backed tables are not read.

@@ -215,7 +215,7 @@ impl Native {
         }
     }
 
-    fn geometry_type(self) -> GeometryType {
+    pub(crate) fn geometry_type(self) -> GeometryType {
         match self {
             Self::Point => GeometryType::Point,
             Self::LineString => GeometryType::LineString,
