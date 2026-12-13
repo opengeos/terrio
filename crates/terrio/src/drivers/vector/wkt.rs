@@ -256,19 +256,48 @@ pub(crate) fn split_srid_prefix(text: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
-/// Parses a WKT geometry such as `POINT (1 2)`, `MULTIPOLYGON Z (((...)))`, or
-/// `CIRCULARSTRING (0 0, 1 1, 2 0)`, with an optional EWKT `SRID=4326;` prefix.
-/// Returns `None` for empty geometries and text that is not WKT.
-pub fn parse(text: &str) -> Option<Geometry> {
+fn parse_typed(text: &str) -> Option<(String, Option<Geometry>)> {
     let text = text.trim();
     let text = match split_srid_prefix(text) {
         Some((_, geometry)) => geometry?,
         None => text,
     };
     let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
-    let g = p.geometry()?;
+    let typed = p.geometry_typed()?;
     p.skip_ws();
-    (p.i == p.s.len()).then_some(g).flatten()
+    (p.i == p.s.len()).then_some(typed)
+}
+
+/// Parses a WKT geometry such as `POINT (1 2)`, `MULTIPOLYGON Z (((...)))`, or
+/// `CIRCULARSTRING (0 0, 1 1, 2 0)`, with an optional EWKT `SRID=4326;` prefix.
+/// Returns `None` for empty geometries and text that is not WKT.
+pub fn parse(text: &str) -> Option<Geometry> {
+    parse_typed(text)?.1
+}
+
+/// Parses a WKT geometry, preserving concrete empty geometries (such as `LINESTRING EMPTY`,
+/// `POLYGON EMPTY`, `MULTIPOINT EMPTY`, `GEOMETRYCOLLECTION EMPTY`, and curved empty types) so
+/// `WKB -> WKT -> Geometry` round-trips for every empty geometry `Geometry` can represent.
+/// Returns `None` for malformed WKT and `POINT EMPTY` (which `Geometry::Point` cannot represent).
+pub fn parse_including_empty(text: &str) -> Option<Geometry> {
+    let (tag, g) = parse_typed(text)?;
+    match g {
+        Some(geom) => Some(geom),
+        None => match tag.as_str() {
+            "LINESTRING" => Some(Geometry::LineString(Vec::new())),
+            "POLYGON" => Some(Geometry::Polygon { exterior: Ring::new(Vec::new()), interiors: Vec::new() }),
+            "MULTIPOINT" => Some(Geometry::MultiPoint(Vec::new())),
+            "MULTILINESTRING" => Some(Geometry::MultiLineString(Vec::new())),
+            "MULTIPOLYGON" => Some(Geometry::MultiPolygon(Vec::new())),
+            "GEOMETRYCOLLECTION" => Some(Geometry::GeometryCollection(Vec::new())),
+            "CIRCULARSTRING" => Some(Geometry::CircularString(Vec::new())),
+            "COMPOUNDCURVE" => Some(Geometry::CompoundCurve(Vec::new())),
+            "CURVEPOLYGON" => Some(Geometry::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() }),
+            "MULTICURVE" => Some(Geometry::MultiCurve(Vec::new())),
+            "MULTISURFACE" => Some(Geometry::MultiSurface(Vec::new())),
+            _ => None,
+        },
+    }
 }
 
 const MAX_DEPTH: usize = 64;

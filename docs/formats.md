@@ -1149,6 +1149,23 @@ layer's CRS: override it with `--s-srs` in the same conversion that reprojects w
 does not reproject). Without a schema,
 a number written with a leading zero (`0025`) is text, as in GDAL.
 
+### GML write options and geometry-level GML
+
+GML 3.2 output takes two layer creation options through `terrio convert --lco`, Python's `options`
+on `write_vector` / `Layer.write` / `Layer.to_bytes`, JavaScript's `creationOptions`, and Rust's
+`VectorWriteOptions::gml` (`terrio::GmlWriteOptions`):
+
+| Option | Values | Meaning |
+|---|---|---|
+| `SRSNAME_FORMAT` | `OGC_URN` (default), `OGC_URL`, `SHORT` | How `srsName` is formatted (`urn:ogc:def:crs:EPSG::25832`, `http://www.opengis.net/def/crs/EPSG/0/25832`, or `EPSG:25832`). `OGC_URN` and `OGC_URL` swap XY for north/east authority CRSs; `SHORT` keeps traditional GIS XY order. |
+| `COMPOUND_CURVE` | `COMPOSITE_CURVE` (default), `CURVE` | `COMPOSITE_CURVE` writes `CompoundCurve` geometries as `<gml:CompositeCurve>` of `<gml:curveMember>`s (and curved polygon rings as multiple `<gml:curveMember>`s), matching GDAL 3.13.3. `CURVE` writes a single `<gml:Curve>` with `<gml:segments>` (`<gml:LineStringSegment>` and `<gml:ArcString>`). |
+
+Single GML geometry elements can also be parsed and formatted directly without a layer wrapper:
+
+- **Rust**: `Geometry::from_gml(&str)`, `Geometry::from_gml_with_options(&str, &GmlGeometryReadOptions)`, and `Geometry::to_gml(&GmlGeometryOptions)` (with `gml_id`, `namespace_decl`, `crs`, `srs_name_format`, and `compound_curve`).
+- **Python**: `terrio.Geometry.from_gml(...)`, `terrio.Geometry.from_wkb(...)`, `terrio.Geometry.from_wkt(...)`, and `geom.to_gml(...)`, `geom.to_wkb()`, `geom.to_wkt()`.
+- **JavaScript / WebAssembly**: `Geometry.fromGml(...)`, `Geometry.fromWkb(...)`, `Geometry.fromWkt(...)`, and `geom.toGml(...)`, `geom.toWkb()`, `geom.toWkt()`.
+
 ### GML list properties
 
 GML properties are typed as GDAL's GML reader types them. A property the `.xsd` next to the file

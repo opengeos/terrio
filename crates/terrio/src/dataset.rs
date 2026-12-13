@@ -2681,6 +2681,8 @@ pub struct VectorWriteOptions {
     pub tiles: crate::tiles::TileWriteOptions,
     /// How to write GeoParquet files: the compression and the row group size.
     pub parquet: crate::drivers::vector::parquet_options::ParquetOptions,
+    /// How to write GML 3.2 files: `srsName` format and `CompoundCurve` encoding.
+    pub gml: crate::GmlWriteOptions,
     /// How to write KMZ archives: the files, such as icon images, packed with the documents.
     pub kmz: crate::drivers::vector::kml::KmzOptions,
     /// How to write XLSX workbooks: the geometry columns, a macro-enabled workbook.
@@ -2729,6 +2731,9 @@ impl VectorWriteOptions {
             Some(VectorDriver::Parquet) => {
                 Ok(self.parquet.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
             }
+            Some(VectorDriver::GML) => {
+                Ok(self.gml.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
+            }
             _ => Ok(self.csv.set_creation(key, value)? || self.geojson.set(key, value)?),
         }
     }
@@ -2758,7 +2763,7 @@ impl VectorWriteOptions {
         let mut set = self.clone();
         for (key, value) in options {
             let key = key.as_ref();
-            if !names.insert(key.to_ascii_uppercase()) {
+            if !names.insert(key.trim().to_ascii_uppercase()) {
                 return Err(Error::InvalidArgument(format!("duplicate layer creation option '{key}' (names are case-insensitive)")));
             }
             if !set.set_creation_option(path, key, value.as_ref())? {
@@ -2889,6 +2894,9 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     }
     if options.parquet != Default::default() && driver != Some(VectorDriver::Parquet) {
         return Err(Error::InvalidArgument("the Parquet write options apply to Parquet output".into()));
+    }
+    if options.gml != Default::default() && driver != Some(VectorDriver::GML) {
+        return Err(Error::InvalidArgument("the GML write options apply to GML output".into()));
     }
     let xlsx = &options.xlsx;
     if (xlsx.geometry != crate::CsvGeometry::None || xlsx.macro_enabled || xlsx.has_layout()) && driver != Some(VectorDriver::XLSX) {
@@ -3345,6 +3353,15 @@ mod tests {
         parquet.set_creation_options("out.parquet", [("RFC7946", "YES"), ("SEPARATOR", "TAB"), ("ROW_GROUP_SIZE", "7")]).unwrap();
         assert_eq!(parquet.parquet.row_group_size, 7);
         assert!(parquet.set_creation_options("out.parquet", [("NO_SUCH_OPTION", "1")]).is_err());
+        let mut gml = VectorWriteOptions::default();
+        gml.set_creation_options("out.gml", [("SRSNAME_FORMAT", "SHORT"), ("COMPOUND_CURVE", "CURVE")]).unwrap();
+        assert_eq!(gml.gml.srs_name_format, crate::GmlSrsNameFormat::Short);
+        assert_eq!(gml.gml.compound_curve, crate::GmlCompoundCurve::Curve);
+        gml.set_creation_options("out.gml", [("RFC7946", "YES"), ("COMPOUND_CURVE", "COMPOSITE_CURVE")]).unwrap();
+        assert_eq!(gml.gml.compound_curve, crate::GmlCompoundCurve::CompositeCurve);
+        assert!(gml.set_creation_options("out.gml", [("COMPOUND_CURVE", "BOGUS")]).is_err());
+        assert!(gml.set_creation_options("out.gml", [("SRSNAME_FORMAT", "BOGUS")]).is_err());
+        assert!(csv.set_creation_options("points.csv", [("COMPOUND_CURVE", "CURVE")]).is_err());
         assert!(csv.set_creation_options("points.csv", [("ROW_GROUP_SIZE", "10")]).is_err());
         // CSV's open options do nothing on a write: they are not layer creation options.
         let open_only = csv.set_creation_options("points.csv", [("X_POSSIBLE_NAMES", "lon")]).unwrap_err();

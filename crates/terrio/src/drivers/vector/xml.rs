@@ -146,6 +146,13 @@ pub fn parse(text: &str) -> Result<Element> {
     parse_with_limits(text, usize::MAX, MAX_DEPTH, false)
 }
 
+/// Parses a well-formed XML document or fragment with exactly one root element. Nesting is
+/// bounded at [`MAX_DEPTH`] levels. Undeclared namespace prefixes are still allowed so embedded
+/// fragments (such as `<gml:Point>` without `xmlns:gml`) parse cleanly.
+pub fn parse_strict(text: &str) -> Result<Element> {
+    parse_with_limits(text, usize::MAX, MAX_DEPTH, true)
+}
+
 /// Parse legacy XML with a caller-specific element bound and a 256-level nesting bound.
 pub fn parse_limited(text: &str, max_elements: usize) -> Result<Element> {
     parse_with_limits(text, max_elements, 256, false)

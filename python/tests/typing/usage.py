@@ -167,6 +167,20 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     collection: dict[str, Any] = layer.to_geojson()
     geo: dict[str, Any] = layer.__geo_interface__
     wkb: list[bytes | None] = layer.to_wkb()
+    geom: terrio.Geometry = terrio.Geometry.from_gml(
+        "<gml:Point><gml:pos>1 2</gml:pos></gml:Point>"
+    )
+    geom_wkb: bytes = geom.to_wkb()
+    geom_wkt: str = terrio.Geometry.from_wkb(geom_wkb).to_wkt()
+    geom_gml: str = terrio.Geometry.from_wkt(geom_wkt).to_gml(
+        crs="EPSG:25832",
+        srs_name_format="ogc_urn",
+        gml_id="g1",
+        namespace_decl=True,
+        compound_curve="curve",
+    )
+    print(geom.geometry_type, geom.is_curved, geom.is_empty, geom.has_z, geom.bounds, len(geom_gml))
+    _ = geom.to_linear(4.0).to_curve()
     columns: dict[str, list[Any]] = layer.columns()
     print(fields, collection["type"], geo["type"], len(wkb), sorted(columns))
     reprojected = layer.to_crs("EPSG:4326")
