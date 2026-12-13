@@ -32,8 +32,3 @@ after, with the command and the machine. Say which checks you could not run. -->
 ## Limitations
 
 <!-- Known differences from GDAL, cases left unsupported, follow-up work. Delete if none. -->
-
-## AI assistance
-
-<!-- Optional: the tools that wrote or reviewed code or text here, and what you checked
-yourself. -->
