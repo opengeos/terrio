@@ -181,6 +181,49 @@ pub(crate) fn add_type_name(names: &mut Vec<String>, t: GeometryType, z: bool, m
     }
 }
 
+/// What the geometries with bounds hold: those an empty geometry (no bounding box, written as
+/// null by GeoParquet) is left out of.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoundedProfile {
+    /// The type these geometries share (see [`GeometryProfile::shared`]).
+    pub shared: Option<Option<GeometryType>>,
+    /// Some coordinate has a Z value.
+    pub any_z: bool,
+    /// Some geometry has no Z values.
+    pub missing_z: bool,
+    /// Some coordinate has an M value.
+    pub has_m: bool,
+    /// Some geometry has no M values.
+    pub missing_m: bool,
+}
+
+impl BoundedProfile {
+    fn add(&mut self, t: GeometryType, z: bool, m: bool) {
+        self.shared = Some(match self.shared {
+            None => Some(t),
+            Some(None) => None,
+            Some(Some(a)) => shared_type(a, t),
+        });
+        self.any_z |= z;
+        self.missing_z |= !z;
+        self.has_m |= m;
+        self.missing_m |= !m;
+    }
+
+    fn merge(&mut self, o: &BoundedProfile) {
+        self.shared = match (self.shared, o.shared) {
+            (None, s) => s,
+            (s, None) => s,
+            (Some(Some(a)), Some(Some(b))) => Some(shared_type(a, b)),
+            _ => Some(None),
+        };
+        self.any_z |= o.any_z;
+        self.missing_z |= o.missing_z;
+        self.has_m |= o.has_m;
+        self.missing_m |= o.missing_m;
+    }
+}
+
 /// What the geometries of a layer hold.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GeometryProfile {
@@ -211,6 +254,8 @@ pub struct GeometryProfile {
     pub bbox: Option<[f64; 4]>,
     /// Bitmask of GeoPackage extended curve geometry types present in the geometries.
     pub extended_geom_types: u8,
+    /// What the geometries with bounds hold.
+    pub bounded: BoundedProfile,
 }
 
 /// GeoPackage dimension declaration: prohibited (0), mandatory (1), optional (2).
@@ -357,6 +402,7 @@ impl LayerProfile {
             (a, b) => a.or(b),
         };
         g.extended_geom_types |= h.extended_geom_types;
+        g.bounded.merge(&h.bounded);
     }
 
     fn add_seq(&mut self, features: &[Feature]) {
@@ -393,6 +439,7 @@ impl LayerProfile {
             add_type_name(&mut g.type_names, t, az, am);
             match geom.bbox() {
                 Some(b) => {
+                    g.bounded.add(t, az, am);
                     g.bbox = Some(match g.bbox {
                         None => [b.min_x, b.min_y, b.max_x, b.max_y],
                         Some(a) => [a[0].min(b.min_x), a[1].min(b.min_y), a[2].max(b.max_x), a[3].max(b.max_y)],

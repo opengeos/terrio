@@ -366,9 +366,14 @@ fn crs_metadata(layer: &Layer) -> String {
 /// The native type a layer's geometries can be written as: their shared type, a mix of a type
 /// and its multi-part form counting as the multi-part form.
 pub(crate) fn native_type(layer: &Layer, profile: &LayerProfile) -> Result<Native> {
-    let t = match profile.features_type() {
+    native_type_of(layer, profile.features_type(), profile.no_geometry())
+}
+
+/// [`native_type`] for the type the geometries share (`None` for a mix) and whether there are none.
+pub(crate) fn native_type_of(layer: &Layer, shared: Option<GeometryType>, no_geometry: bool) -> Result<Native> {
+    let t = match shared {
         Some(t) => Some(t),
-        None if profile.no_geometry() => layer.geom_type,
+        None if no_geometry => layer.geom_type,
         None => {
             return Err(Error::Unsupported(format!(
                 "layer '{}' mixes geometry types, which GeoArrow's native encodings cannot hold: use WKB",

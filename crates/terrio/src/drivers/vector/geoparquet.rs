@@ -23,7 +23,7 @@ use super::geoparquet_column_order::ColumnOrderWriter;
 use super::geoparquet_zstd::{self, SharedInput};
 use super::parquet_options::{ParquetCompression, ParquetGeometryEncoding, ParquetOptions};
 use super::profile::LayerProfile;
-use crate::arrow::{CoordinateLayout, Native, native_column_of, native_data_type, native_type};
+use crate::arrow::{CoordinateLayout, Native, native_column_of, native_data_type, native_type_of};
 use crate::crs::SpatialRef;
 use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
@@ -1411,7 +1411,9 @@ impl ParquetEncoder {
         options.check()?;
         self.options = *options;
         if options.geometry_encoding == ParquetGeometryEncoding::GeoArrow {
-            let g = &profile.geometry;
+            // Empty geometries (no bounds) are written as null: only the others set the type and
+            // the dimensions.
+            let g = &profile.geometry.bounded;
             if g.any_z && g.missing_z || g.has_m && g.missing_m {
                 return Err(Error::Unsupported(format!(
                     "layer '{}' mixes geometries with and without {}, which one GeoArrow column cannot hold: use WKB",
@@ -1419,7 +1421,8 @@ impl ParquetEncoder {
                     if g.any_z && g.missing_z { "Z values" } else { "M values" }
                 )));
             }
-            let (kind, z, m) = (native_type(layer, profile)?, g.any_z, g.has_m);
+            let kind = native_type_of(layer, g.shared.flatten(), g.shared.is_none())?;
+            let (z, m) = (g.any_z, g.has_m);
             let mut fields: Vec<Field> = self.schema.fields().iter().map(|f| f.as_ref().clone()).collect();
             let geometry = fields.len() - 2;
             fields[geometry] = Field::new("geometry", native_data_type(kind, z, m, CoordinateLayout::Separated), true);
@@ -1534,8 +1537,9 @@ impl ParquetEncoder {
                 builder.append_value(v);
             }
         }
+        // Listed when features are written, as the reader restores the layer's type from it.
         if let Some((kind, z, m)) = self.native
-            && valid.contains(&true)
+            && !chunk.is_empty()
         {
             super::profile::add_type_name(&mut geo.type_names, kind.geometry_type(), z, m);
         }
@@ -3291,6 +3295,41 @@ mod tests {
             assert_eq!((&wkb.features[0].geometry, &wkb.features[1].geometry), (&Some(a), &Some(b)));
             assert!(matches!(to_bytes_with(&l, &native), Err(Error::Unsupported(_))));
         }
+    }
+
+    /// Empty geometries (no bounds), which are written as null, do not take part in choosing the
+    /// column's type or its dimensions: a Z layer with an empty 2D polygon, or a polygon layer with
+    /// an empty linestring, is written with nulls, and a layer of only empty geometries keeps its
+    /// declared type in `geometry_types`.
+    #[test]
+    fn geoarrow_geometry_encoding_ignores_empty_geometries_in_the_type_and_dimensions() {
+        let mut native = ParquetOptions::default();
+        native.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
+        let ring = |z: Option<f64>| {
+            vec![Coord { x: 0.0, y: 0.0, z, m: None }, Coord { x: 1.0, y: 0.0, z, m: None }, Coord { x: 1.0, y: 1.0, z, m: None }]
+        };
+        // Enough features for the profile to be merged from parts.
+        let many: Vec<Geometry> = (0..9000)
+            .map(|i| if i % 4097 == 4096 { Geometry::polygon(vec![], vec![]) } else { Geometry::polygon(ring(Some(1.0)), vec![]) })
+            .collect();
+        let layers: [(&str, Vec<Geometry>); 3] = [
+            ("empty 2D polygon in a Z layer", vec![Geometry::polygon(ring(Some(1.0)), vec![]), Geometry::polygon(vec![], vec![])]),
+            ("empty polygons among many Z polygons", many),
+            ("empty linestring in a polygon layer", vec![Geometry::polygon(ring(None), vec![]), Geometry::LineString(vec![])]),
+        ];
+        for (what, geometries) in layers {
+            let mut l = Layer::new("t").with_epsg(4326);
+            for (i, g) in geometries.iter().enumerate() {
+                l.push(Feature { fid: i as u64, geometry: Some(g.clone()), attributes: vec![] });
+            }
+            let back = parse(to_bytes_with(&l, &native).unwrap_or_else(|e| panic!("{what}: {e}")), "t").unwrap();
+            assert!(back.features[0].geometry.is_some() && back.features.iter().skip(1).any(|f| f.geometry.is_none()), "{what}");
+        }
+        let mut only_empty = Layer::new("t").with_epsg(4326);
+        only_empty.geom_type = Some(GeometryType::Polygon);
+        only_empty.push(Feature { fid: 0, geometry: Some(Geometry::polygon(vec![], vec![])), attributes: vec![] });
+        let back = parse(to_bytes_with(&only_empty, &native).unwrap(), "t").unwrap();
+        assert_eq!((back.features[0].geometry.clone(), back.geom_type), (None, Some(GeometryType::Polygon)));
     }
 
     /// An empty geometry (no bounds) is null in WKB output; a GeoArrow column holds it as null too,
