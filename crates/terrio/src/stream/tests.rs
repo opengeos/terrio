@@ -69,7 +69,8 @@ fn range_source_stops_decoding_batches_at_its_limit() {
         let calls = Arc::new(AtomicUsize::new(0));
         let rows = sample(10).features.into_iter().map(|feature| vec![feature]).collect();
         let inner = CountedSource { batches: rows, calls: calls.clone() };
-        let mut source = RangedSource { inner: Box::new(inner), skip, remaining: Some(limit) };
+        let mut source =
+            RangedSource { inner: Box::new(inner), initial_skip: skip, initial_remaining: Some(limit), skip, remaining: Some(limit) };
         let mut actual = Vec::new();
         while let Some(batch) = source.next_batch().unwrap() {
             actual.extend(batch);
@@ -1597,6 +1598,17 @@ fn remote_flatgeobuf_arrow_stream_with_a_profile_downloads_once() {
     let again = first.reopen().expect("a FlatGeobuf reader reopens").unwrap();
     assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once);
     same_content(&again.read_all().unwrap(), &first.read_all().unwrap());
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Reopening a ranged reader even after consuming it still yields the original range without re-fetching.
+    let ranged_opts = VectorOpenOptions { skip_features: 5, max_features: Some(20), ..Default::default() };
+    let mut ranged = open_layers(&format!("{base}/range/cut.fgb"), &ranged_opts, 10).unwrap().remove(0);
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once);
+    let first_pass = ranged.read_chunk(10).unwrap().unwrap();
+    assert_eq!(first_pass.features.len(), 10);
+    let reopened = ranged.reopen().expect("a ranged FlatGeobuf reader reopens").unwrap();
+    let expected = open_layers(&local, &ranged_opts, 10).unwrap().remove(0).read_all().unwrap();
+    same_content(&reopened.read_all().unwrap(), &expected);
     assert!(seen.lock().unwrap().is_empty());
 }
 

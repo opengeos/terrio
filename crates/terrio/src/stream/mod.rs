@@ -161,6 +161,8 @@ impl FeatureSource for UrlSource {
 /// A range over live features emitted by a source, after its candidate filtering.
 struct RangedSource {
     inner: Box<dyn FeatureSource>,
+    initial_skip: usize,
+    initial_remaining: Option<usize>,
     skip: usize,
     remaining: Option<usize>,
 }
@@ -198,8 +200,10 @@ impl FeatureSource for RangedSource {
     }
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
-        let (skip, remaining) = (self.skip, self.remaining);
-        Some(self.inner.reopen()?.map(|inner| Box::new(RangedSource { inner, skip, remaining }) as Box<dyn FeatureSource>))
+        let (skip, remaining) = (self.initial_skip, self.initial_remaining);
+        Some(self.inner.reopen()?.map(|inner| {
+            Box::new(RangedSource { inner, initial_skip: skip, initial_remaining: remaining, skip, remaining }) as Box<dyn FeatureSource>
+        }))
     }
 
     /// Not forwarded: `skip` and `max` count the source's rows before any WHERE clause, so a
@@ -335,7 +339,7 @@ impl FeatureReader {
     }
 
     /// The layer read again from its first feature, without opening the dataset again, when its
-    /// source can (see `FeatureSource::reopen`). Called before any feature is read.
+    /// source can (see `FeatureSource::reopen`).
     pub fn reopen(&self) -> Option<Result<Self>> {
         let source = self.source.reopen()?;
         Some(source.map(|source| Self {
@@ -362,7 +366,13 @@ impl FeatureReader {
     /// Limits raw streamed sources once; whole-read fallbacks already kept their range.
     fn with_range(mut self, options: &VectorOpenOptions) -> Self {
         if options.has_range() {
-            self.source = Box::new(RangedSource { inner: self.source, skip: options.skip_features, remaining: options.max_features });
+            self.source = Box::new(RangedSource {
+                inner: self.source,
+                initial_skip: options.skip_features,
+                initial_remaining: options.max_features,
+                skip: options.skip_features,
+                remaining: options.max_features,
+            });
         }
         self
     }
