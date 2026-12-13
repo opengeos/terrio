@@ -2769,7 +2769,9 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     if gt.is_none() {
         // The two arrays fetched together on a remote store (one round trip, not two).
         let coord = |d: usize| -> Option<Vec<f64>> {
-            let a = Array { kept_remotely: true, ..sibling(array.dims.get(d)?)? };
+            let a = sibling(array.dims.get(d)?)?;
+            // A shard is read as before: only an unsharded chunk is kept.
+            let a = Array { kept_remotely: a.pipeline.shard.is_none(), ..a };
             (a.shape == [array.shape[d]]).then(|| read_all_f64(&a)).flatten()
         };
         // A read the batch did not run (a fork, a revoked STAC consent) is an error of the open; a

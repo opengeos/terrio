@@ -1135,6 +1135,54 @@ fn a_coordinate_chunk_that_was_missing_or_corrupt_is_requested_again() {
     }
 }
 
+/// A coordinate array stored as one shard with an outer codec (`sharding_indexed`, then `gzip`)
+/// is fetched as before, whole each time: only the chunks of unsharded coordinate arrays are kept
+/// in the process-wide cache, so a shard rewritten on the server is read as it is by the next open.
+#[test]
+fn a_sharded_coordinate_array_is_not_kept_for_reopens() {
+    // Alone in its process (see `coordinate_arrays_are_fetched_together_and_kept_for_reopens`).
+    if !on_two_threads("a_sharded_coordinate_array_is_not_kept_for_reopens") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_zarr(dir.path(), "v3.zarr", &raster(700, 500, 1), &[("FORMAT", "ZARR_V3")]);
+    let x = store.join("X");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(x.join("zarr.json")).unwrap()).unwrap();
+    meta["codecs"] = serde_json::json!([
+        {"name": "sharding_indexed", "configuration": {
+            "chunk_shape": [700],
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
+            "index_location": "end"}},
+        {"name": "gzip", "configuration": {"level": 1}}
+    ]);
+    std::fs::write(x.join("zarr.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    // The coordinates 500005 + 10 i, shifted by `shift`.
+    let write_shard = |shift: f64| {
+        let values: Vec<u8> = (0..700).flat_map(|i| (500005.0 + shift + 10.0 * i as f64).to_le_bytes()).collect();
+        let mut index = Vec::new();
+        index.extend(0u64.to_le_bytes());
+        index.extend((values.len() as u64).to_le_bytes());
+        let crc = crc32c(&index);
+        let shard = [values, index, crc.to_vec()].concat();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&shard).unwrap();
+        std::fs::write(x.join("c/0"), gz.finish().unwrap()).unwrap();
+    };
+    write_shard(0.0);
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let local = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+    assert_eq!(local.geo_transform()[0], 500000.0);
+    terrio::http::clear_cache();
+    let remote = format!("{url}/v3.zarr");
+    assert_eq!(terrio::open_raster_lazy(&remote).unwrap().geo_transform(), local.geo_transform());
+    counter.take_paths();
+    write_shard(1000.0);
+    let rewritten = terrio::open_raster_lazy(&remote).unwrap();
+    assert_eq!(rewritten.geo_transform()[0], 501000.0, "the old shard was kept: {:?}", counter.take_paths());
+    terrio::http::clear_cache();
+}
+
 /// A store opened before it exists (a reader polling for a producer's store) is found once it is
 /// written: the documents an open found missing are not kept when it found no Zarr metadata.
 #[test]
