@@ -1852,8 +1852,10 @@ fn unrecognized_local_format_error(path: &str, raster_err: &Error, with_fallback
     let message = raster_err.to_string();
     let already_named = message.contains(&format!("'{shown}': format not recognized"));
     Error::Unsupported(match (with_fallback_hint, already_named) {
-        (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it"),
-        (true, false) => format!("'{shown}': format not recognized ({message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it)"),
+        (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES enables content-based vector fallback detection"),
+        (true, false) => format!(
+            "'{shown}': format not recognized ({message}; TERRIO_WBVECTOR_FALLBACK=YES enables content-based vector fallback detection)"
+        ),
         (false, true) => message,
         (false, false) => format!("'{shown}': format not recognized ({message})"),
     })

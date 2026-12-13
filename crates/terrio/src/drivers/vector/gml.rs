@@ -1277,7 +1277,11 @@ fn polygon_or_curve_surface(e: &Element, dim: usize) -> Option<Surface> {
     let exterior = e.child("exterior").or_else(|| e.child("outerBoundaryIs")).and_then(|x| boundary_curve(x, dim))?;
     let mut interiors = Vec::new();
     for x in e.children.iter().filter(|c| c.name == "interior" || c.name == "innerBoundaryIs") {
-        interiors.push(boundary_curve(x, dim)?);
+        let Some(ring) = boundary_curve(x, dim) else {
+            crate::warnings::warn("GML: ignoring polygon with invalid interior ring".into());
+            return None;
+        };
+        interiors.push(ring);
     }
     let is_linear = matches!(exterior, Curve::LineString(_)) && interiors.iter().all(|r| matches!(r, Curve::LineString(_)));
     if is_linear {
@@ -1323,7 +1327,14 @@ pub fn geometry(e: &Element, dim: usize) -> Option<Geometry> {
             let patches: Vec<&Element> =
                 e.child("patches").map(|p| p.children.iter().filter(|c| c.name == "PolygonPatch").collect()).unwrap_or_default();
             if patches.len() > 1 {
-                let surfaces: Vec<Surface> = patches.into_iter().map(|p| polygon_or_curve_surface(p, dim)).collect::<Option<_>>()?;
+                let mut surfaces = Vec::with_capacity(patches.len());
+                for p in patches {
+                    let Some(s) = polygon_or_curve_surface(p, dim) else {
+                        crate::warnings::warn("GML: ignoring surface with invalid PolygonPatch".into());
+                        return None;
+                    };
+                    surfaces.push(s);
+                }
                 if surfaces.iter().all(|s| matches!(s, Surface::Polygon { .. })) {
                     Geometry::MultiPolygon(
                         surfaces

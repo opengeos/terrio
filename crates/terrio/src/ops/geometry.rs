@@ -54,7 +54,7 @@ pub fn singleparts(layer: &Layer) -> Layer {
         T::MultiPoint => Some(T::Point),
         T::MultiLineString => Some(T::LineString),
         T::MultiPolygon => Some(T::Polygon),
-        T::MultiCurve => Some(T::CompoundCurve),
+        T::MultiCurve => None,
         T::MultiSurface => Some(T::CurvePolygon),
         T::GeometryCollection => None,
         t => Some(t),
@@ -65,6 +65,22 @@ pub fn singleparts(layer: &Layer) -> Layer {
         for geometry in parts {
             out.features.push(Feature { fid: out.features.len() as u64 + 1, geometry, attributes: f.attributes.clone() });
         }
+    }
+    if layer.geom_type == Some(T::MultiCurve) {
+        let mut uniform: Option<T> = None;
+        let mut mixed = false;
+        for g in out.features.iter().filter_map(|f| f.geometry.as_ref()) {
+            let gt = g.geom_type();
+            match uniform {
+                None => uniform = Some(gt),
+                Some(prev) if prev != gt => {
+                    mixed = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        out.geom_type = if mixed { None } else { uniform };
     }
     out
 }

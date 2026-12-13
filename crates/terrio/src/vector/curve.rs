@@ -15,6 +15,10 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 /// `OGR_ARC_STEPSIZE` default of 4.0 degrees).
 pub const DEFAULT_ARC_STEP_DEG: f64 = 4.0;
 
+/// Minimum allowed angular step in degrees when linearising circular arcs (prevents overflow and
+/// runaway allocations when callers pass near-zero step sizes to [`Geometry::to_linear_with_step`]).
+pub const MIN_ARC_STEP_DEG: f64 = 1e-3;
+
 /// Parameters of a circular arc defined by three control points `(p0, p1, p2)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArcParams {
@@ -170,7 +174,11 @@ fn lerp_opt(a: Option<f64>, b: Option<f64>, t: f64) -> Option<f64> {
 /// When `include_start` is `false`, `p0` is omitted (for chaining contiguous arcs without
 /// duplicating shared endpoints).
 pub fn linearize_arc(p0: &Coord, p1: &Coord, p2: &Coord, max_angle_step_deg: f64, include_start: bool, out: &mut Vec<Coord>) {
-    let step_deg = if max_angle_step_deg.is_finite() && max_angle_step_deg > 0.0 { max_angle_step_deg } else { DEFAULT_ARC_STEP_DEG };
+    let step_deg = if max_angle_step_deg.is_finite() && max_angle_step_deg > 0.0 {
+        max_angle_step_deg.max(MIN_ARC_STEP_DEG)
+    } else {
+        DEFAULT_ARC_STEP_DEG
+    };
     let Some(arc) = ArcParams::from_three_points(p0, p1, p2) else {
         // Collinear or degenerate: emit straight polyline segments p0 -> p1 -> p2.
         if include_start {

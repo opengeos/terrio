@@ -981,8 +981,14 @@ pub fn combine(layer: &Layer, options: &CombineOptions) -> Result<Layer> {
         }
         let parts = if options.keep_nested || !src_collection { vec![g.clone()] } else { members(g.clone()) };
         if out_type != GeometryType::GeometryCollection {
-            let want = single(out_type);
-            if let Some(bad) = parts.iter().find(|p| p.geom_type() != want) {
+            let member_ok = |p: &Geometry| match out_type {
+                GeometryType::MultiCurve => {
+                    matches!(p.geom_type(), GeometryType::LineString | GeometryType::CircularString | GeometryType::CompoundCurve)
+                }
+                GeometryType::MultiSurface => matches!(p.geom_type(), GeometryType::Polygon | GeometryType::CurvePolygon),
+                _ => p.geom_type() == single(out_type),
+            };
+            if let Some(bad) = parts.iter().find(|p| !member_ok(p)) {
                 return Err(Error::InvalidArgument(format!(
                     "feature {}: cannot add a {} to a {} (the layer declares {}); combine to a geometry collection by converting the layer first with set-geom-type --geometry-type GEOMETRY",
                     f.fid,
@@ -1436,5 +1442,25 @@ mod tests {
         let simp_poly = apply(&poly_l, &GeometryOp::Simplify { tolerance: 0.01 }).unwrap();
         assert_eq!(simp_poly.geom_type, Some(GeometryType::Polygon));
         assert!(matches!(simp_poly.features[0].geometry, Some(Geometry::Polygon { .. })));
+
+        // combine accepts curve-family members: CircularString -> MultiCurve and Polygon in CurvePolygon -> MultiSurface.
+        let combined_arcs = combine(&l, &CombineOptions::default()).unwrap();
+        assert_eq!(combined_arcs.geom_type, Some(GeometryType::MultiCurve));
+        assert!(matches!(&combined_arcs.features[0].geometry, Some(Geometry::MultiCurve(cs)) if cs.len() == 1));
+
+        let mut mixed_surfaces = layer(&[
+            ("a", Some(Geometry::polygon(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0), Coord::xy(1.0, 1.0)], Vec::new()))),
+            (
+                "b",
+                Some(Geometry::CurvePolygon {
+                    exterior: Curve::CircularString(vec![Coord::xy(2.0, 0.0), Coord::xy(4.0, 0.0), Coord::xy(2.0, 0.0)]),
+                    interiors: Vec::new(),
+                }),
+            ),
+        ]);
+        mixed_surfaces.geom_type = Some(GeometryType::CurvePolygon);
+        let combined_surfaces = combine(&mixed_surfaces, &CombineOptions::default()).unwrap();
+        assert_eq!(combined_surfaces.geom_type, Some(GeometryType::MultiSurface));
+        assert!(matches!(&combined_surfaces.features[0].geometry, Some(Geometry::MultiSurface(ss)) if ss.len() == 2));
     }
 }
