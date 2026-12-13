@@ -691,6 +691,27 @@ fn integer_unary_operations_and_comparisons_match_the_interpreter() {
     }
 }
 
+/// Boolean results of floating-point inputs holding NaN, with and without nodata, written to
+/// integer and floating-point output types: 0 or 1, never a NaN, as the interpreter writes them.
+#[test]
+fn float_comparisons_with_nan_match_the_interpreter() {
+    let mut rng = Rng(23);
+    for dt in [DataType::F32, DataType::F64] {
+        for with_nodata in [false, true] {
+            let (a, b) = (raster(&mut rng, dt, 67, 70, with_nodata), raster(&mut rng, dt, 67, 70, with_nodata));
+            let inputs = [input("A", &a), input("B", &b)];
+            for out in [DataType::U8, DataType::I16, DataType::F32, DataType::F64] {
+                for hide_nodata in [false, true] {
+                    for calc in ["A < B", "A == A", "A != A", "(A > 0) & (B > 0)", "~(A > 0)", "where(A > 0, A > 1, B > 1)"] {
+                        let o = CalcOptions { calc: vec![calc.into()], output_type: Some(out), hide_nodata, ..Default::default() };
+                        assert!(check(&inputs, &o), "{calc} of {dt:?} to {out:?} did not compile");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Every band of one input, each with its own nodata value, with a band of another.
 #[test]
 fn all_bands_match_the_interpreter() {
