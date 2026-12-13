@@ -1433,6 +1433,29 @@ pub(crate) fn set_limit(resource: libc::__rlimit_resource_t, bytes: u64) {
     assert_eq!(unsafe { libc::setrlimit(resource, &limit) }, 0, "a soft limit of {bytes} bytes under a hard limit of {}", limit.rlim_max);
 }
 
+/// The calling process's resident-set soft limit, set for as long as the guard lives and restored
+/// to what it was when it drops, a failed assertion included.
+#[cfg(target_os = "linux")]
+pub(crate) struct RssLimit(libc::rlim_t);
+
+#[cfg(target_os = "linux")]
+impl RssLimit {
+    pub(crate) fn set(bytes: u64) -> Self {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `limit` is a valid rlimit, written by the call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_RSS, &mut limit) }, 0);
+        set_limit(libc::RLIMIT_RSS, bytes);
+        Self(limit.rlim_cur)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RssLimit {
+    fn drop(&mut self) {
+        set_limit(libc::RLIMIT_RSS, self.0);
+    }
+}
+
 /// The address space the calling process has mapped (`VmSize`).
 #[cfg(target_os = "linux")]
 fn mapped_bytes() -> u64 {
