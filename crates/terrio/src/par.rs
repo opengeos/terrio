@@ -756,13 +756,13 @@ impl Pool {
         without_stealing(|| self.0.install(f))
     }
 
-    /// Whether an outside call now would run serially ([`Pool::enter`]): another holds the pool, or
-    /// the outside callers and decode workers fill it.
+    /// Whether an outside call now would not work on the pool: another holds it, or the outside
+    /// callers and decode workers leave it fewer than two threads (as [`pool_for`] counts them).
     fn contended(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         {
             let busy = other_outside_callers().saturating_add(crate::geotiff::active_decode_workers());
-            busy >= self.0.current_num_threads() || OUTSIDE_ON_POOL.load(std::sync::atomic::Ordering::Relaxed)
+            busy.saturating_add(1) >= self.0.current_num_threads() || OUTSIDE_ON_POOL.load(std::sync::atomic::Ordering::Relaxed)
         }
         #[cfg(target_family = "wasm")]
         {
@@ -1998,6 +1998,7 @@ mod tests {
     /// a strip's tiles in a writer thread, while the reader's call held the pool, took the whole
     /// strip on the writer's thread.) With a pool of 4 threads the call enters it serially; with 2,
     /// the holder leaves it no second thread and the call does not enter it at all.
+    #[cfg(all(threads, not(target_family = "wasm")))]
     fn a_coarse_call_that_began_serially_goes_on_the_pool_when_it_is_free(threads: usize) -> bool {
         use std::sync::atomic::{AtomicBool, Ordering};
         crate::set_max_threads(threads).unwrap();
