@@ -446,6 +446,22 @@ multi = terrio.set_geom_type("roads.gpkg", multi=True, dim="XYZ")
 ordered = terrio.sort(multi, method="strtree")
 ```
 
+For per-geometry codecs (such as XPlanGML and JSON-FG) without layer wrappers, `terrio.Geometry`
+and the WKB-in/WKB-out functions (`gml_to_wkb`, `wkb_to_gml`, `geojson_to_wkb`, `wkb_to_geojson`,
+`reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`, `is_curved_wkb`, `wkb_bounds`, `to_multi_wkb`,
+`to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`) preserve circular-arc curves and Z/M dimensions.
+The WKB functions accept either a single `bytes` (or `str`) payload or a sequence / Arrow binary
+array (processed in parallel with the GIL released).
+
+```python
+wkb = terrio.gml_to_wkb(gml_fragment)
+fg_json = terrio.wkb_to_geojson(wkb, allow_curve=True)
+wkb_25832 = terrio.reproject_wkb(wkb, "EPSG:31467", "EPSG:25832", only_best=True)
+ewkb = terrio.wkb_to_ewkb(wkb_25832, srid=25832)
+multi_wkb = terrio.to_multi_wkb(wkb_25832)
+bbox = terrio.wkb_bounds(wkb_25832)  # exact arc bounds
+```
+
 ## Operations
 
 The operations take the command-line options as keyword arguments. Inputs are paths or objects

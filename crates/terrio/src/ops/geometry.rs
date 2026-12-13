@@ -256,3 +256,66 @@ impl Centroid {
         self.sums.iter().rev().find(|s| s.2 > 0.0).map(|&(x, y, w)| Coord::xy(self.origin.0 + x / w, self.origin.1 + y / w))
     }
 }
+
+fn tag_feature_error(index: usize, err: Error) -> Error {
+    let msg = format!("feature {index}: {err}");
+    match err {
+        Error::InvalidArgument(_) => Error::InvalidArgument(msg),
+        Error::InvalidData(_) => Error::InvalidData(msg),
+        Error::Crs(_) => Error::Crs(msg),
+        Error::Unsupported(_) => Error::Unsupported(msg),
+        _ => Error::InvalidData(msg),
+    }
+}
+
+/// Applies `f` in parallel over optional items, preserving `None` entries and reporting the
+/// lowest failing index on error (matching [`crate::ops::simplify_dp::simplify_wkb_many`]).
+pub fn map_opt_many<I, T, F>(items: &[Option<I>], f: F) -> Result<Vec<Option<T>>>
+where
+    I: Sync,
+    T: Send,
+    F: Fn(&I) -> Result<T> + Sync,
+{
+    let results: Vec<Result<Option<T>>> = crate::par::map_range(items.len(), |i| match &items[i] {
+        Some(item) => f(item).map(Some).map_err(|e| tag_feature_error(i, e)),
+        None => Ok(None),
+    });
+    results.into_iter().collect()
+}
+
+/// Encodes `geometry` as ISO WKB when `srid` is `None`, or PostGIS EWKB with `srid` when `Some`.
+pub fn encode_wkb_optional_srid(geometry: &Geometry, srid: Option<i32>) -> Vec<u8> {
+    match srid {
+        Some(code) => geometry.to_ewkb(Some(code)),
+        None => geometry.to_wkb(),
+    }
+}
+
+/// Reprojects WKB/EWKB geometries in parallel using a single [`crate::crs::Transformer`],
+/// preserving circular-arc control points and Z/M dimensions.
+///
+/// Writes ISO WKB when `srid` is `None`, or PostGIS EWKB with `srid` when `Some`.
+pub fn reproject_wkb_many<B: AsRef<[u8]> + Sync>(
+    items: &[Option<B>],
+    src: &crate::crs::SpatialRef,
+    dst: &crate::crs::SpatialRef,
+    options: &crate::crs::TransformOptions,
+    srid: Option<i32>,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    if !src.is_unknown() && src.same_as(dst) {
+        return map_opt_many(items, |bytes| {
+            let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
+            Ok(encode_wkb_optional_srid(&geom, srid))
+        });
+    }
+    let t = crate::crs::Transformer::with_options(src, dst, options)?;
+    let out = map_opt_many(items, |bytes| {
+        let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
+        let projected = t.transform_geometry_unchecked(&geom)?;
+        Ok(encode_wkb_optional_srid(&projected, srid))
+    });
+    t.flush_warnings();
+    let out = out?;
+    t.check_policy()?;
+    Ok(out)
+}

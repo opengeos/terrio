@@ -179,8 +179,38 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
         namespace_decl=True,
         compound_curve="curve",
     )
-    print(geom.geometry_type, geom.is_curved, geom.is_empty, geom.has_z, geom.bounds, len(geom_gml))
-    _ = geom.to_linear(4.0).to_curve()
+    print(
+        geom.geometry_type,
+        geom.is_curved,
+        geom.is_empty,
+        geom.has_z,
+        geom.has_m,
+        geom.bounds,
+        len(geom_gml),
+    )
+    _ = geom.to_linear(4.0).to_curve().to_multi().to_single().force_to("MultiPoint")
+    fg_json: str = geom.to_jsonfg()
+    gj_json: str = terrio.Geometry.from_geojson(fg_json).to_geojson(
+        allow_curve=False, rfc7946=True, max_angle_step_deg=4.0
+    )
+    ewkb_bytes: bytes = geom.to_ewkb(25832)
+    ewkb_geom, ewkb_srid = terrio.Geometry.from_ewkb(ewkb_bytes)
+    _ = ewkb_geom.reproject("EPSG:25832", "EPSG:4326", only_best=False)
+    wkb1: bytes = terrio.gml_to_wkb(geom_gml, srid=25832)
+    gml1: str = terrio.wkb_to_gml(wkb1, crs="EPSG:25832", compound_curve="curve")
+    wkb2: bytes = terrio.geojson_to_wkb(gj_json)
+    gj1: str = terrio.wkb_to_geojson(wkb2, allow_curve=True)
+    wkb3: bytes = terrio.reproject_wkb(wkb2, "EPSG:25832", "EPSG:4326", only_best=False)
+    wkb4: bytes = terrio.to_linear_wkb(terrio.to_curve_wkb(wkb3))
+    wkb5: bytes = terrio.to_single_wkb(terrio.to_multi_wkb(wkb4))
+    wkb6: bytes = terrio.wkb_to_ewkb(terrio.force_to_wkb(wkb5, "MultiPoint"), srid=4326)
+    curved1: bool = terrio.is_curved_wkb(wkb6)
+    bounds1 = terrio.wkb_bounds(wkb6)
+    wkb_batch: list[bytes | None] = terrio.geojson_to_wkb([gj1, None])
+    gml_batch: list[str | None] = terrio.wkb_to_gml(wkb_batch)
+    curved_batch: list[bool | None] = terrio.is_curved_wkb(wkb_batch)
+    bounds_batch = terrio.wkb_bounds(wkb_batch)
+    print(ewkb_srid, len(gml1), curved1, bounds1, len(gml_batch), curved_batch, bounds_batch)
     columns: dict[str, list[Any]] = layer.columns()
     print(fields, collection["type"], geo["type"], len(wkb), sorted(columns))
     reprojected = layer.to_crs("EPSG:4326")

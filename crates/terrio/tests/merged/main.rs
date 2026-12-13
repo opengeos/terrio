@@ -50,6 +50,8 @@ mod geocentric;
 mod geojson_lists;
 #[path = "../geolocation_warp.rs"]
 mod geolocation_warp;
+#[path = "../geometry_api.rs"]
+mod geometry_api;
 #[path = "../geopackage.rs"]
 mod geopackage;
 #[path = "../geoparquet_arrow.rs"]

@@ -1,15 +1,176 @@
-//! Single-geometry parsing and serialization (`Geometry`: GML 3.2, WKB, WKT, curve conversion).
+//! Single-geometry class (`Geometry`) and WKB-in/WKB-out functions for GML 3.2, GeoJSON /
+//! JSON-FG, PostGIS EWKB, reprojection, curve conversion, bounds, and single <-> multi.
 
+use crate::simplify_wkb::{collect_arrow_binary, export_binary_arrow, read_array};
 use crate::{PyResultExt, invalid, with_warnings};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
-use terrio::crs::SpatialRef;
-use terrio::{Geometry, GmlCompoundCurve, GmlGeometryOptions, GmlGeometryReadOptions, GmlSrsNameFormat, GmlSwapCoordinates};
+use pyo3::types::{PyByteArray, PyBytes, PyList, PyString, PyTuple};
+use terrio::arrow::arrow_schema::Field;
+use terrio::crs::{SpatialRef, TransformOptions};
+use terrio::ops::geometry::{encode_wkb_optional_srid, map_opt_many, reproject_wkb_many};
+use terrio::ops::vector_geom::GeometryTypeSpec;
+use terrio::{
+    GeoJsonGeometryOptions, Geometry, GmlCompoundCurve, GmlGeometryOptions, GmlGeometryReadOptions, GmlSrsNameFormat, GmlSwapCoordinates,
+};
 
-/// Registers the `Geometry` class on the module.
+/// Registers `Geometry` and the WKB-in/WKB-out geometry functions on the module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGeometry>()?;
+    m.add_function(wrap_pyfunction!(gml_to_wkb, m)?)?;
+    m.add_function(wrap_pyfunction!(wkb_to_gml, m)?)?;
+    m.add_function(wrap_pyfunction!(geojson_to_wkb, m)?)?;
+    m.add_function(wrap_pyfunction!(wkb_to_geojson, m)?)?;
+    m.add_function(wrap_pyfunction!(reproject_wkb, m)?)?;
+    m.add_function(wrap_pyfunction!(to_linear_wkb, m)?)?;
+    m.add_function(wrap_pyfunction!(to_curve_wkb, m)?)?;
+    m.add_function(wrap_pyfunction!(is_curved_wkb, m)?)?;
+    m.add_function(wrap_pyfunction!(wkb_bounds, m)?)?;
+    m.add_function(wrap_pyfunction!(to_multi_wkb, m)?)?;
+    m.add_function(wrap_pyfunction!(to_single_wkb, m)?)?;
+    m.add_function(wrap_pyfunction!(force_to_wkb, m)?)?;
+    m.add_function(wrap_pyfunction!(wkb_to_ewkb, m)?)?;
     Ok(())
+}
+
+/// Extracts a single `bytes` / `bytearray` value if `obj` is one.
+fn as_single_bytes(obj: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Some(b.as_bytes().to_vec());
+    }
+    if let Ok(b) = obj.cast::<PyByteArray>() {
+        return Some(b.to_vec());
+    }
+    None
+}
+
+enum WkbInput {
+    Single(Vec<u8>),
+    Arrow(Field, Vec<Option<Vec<u8>>>),
+    Seq(Vec<Option<Vec<u8>>>),
+}
+
+fn read_wkb_input(obj: &Bound<'_, PyAny>) -> PyResult<WkbInput> {
+    if let Some(bytes) = as_single_bytes(obj) {
+        return Ok(WkbInput::Single(bytes));
+    }
+    if let Some((field, array)) = read_array(obj)? {
+        let items = collect_arrow_binary(&array, field.data_type())?;
+        return Ok(WkbInput::Arrow(field, items));
+    }
+    if obj.is_instance_of::<PyString>() {
+        return Err(invalid("wkb must be bytes, an Arrow binary array, or a sequence of bytes"));
+    }
+    let mut owned = Vec::new();
+    for item in obj.try_iter().map_err(|_| invalid("wkb must be bytes, an Arrow binary array, or a sequence of bytes"))? {
+        let item = item?;
+        if item.is_none() {
+            owned.push(None);
+        } else if let Some(b) = as_single_bytes(&item) {
+            owned.push(Some(b));
+        } else {
+            return Err(invalid("wkb sequence must hold bytes or None"));
+        }
+    }
+    Ok(WkbInput::Seq(owned))
+}
+
+enum StrInput {
+    Single(String),
+    Seq(Vec<Option<String>>),
+}
+
+fn read_str_input(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<StrInput> {
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(StrInput::Single(s.to_str()?.to_owned()));
+    }
+    let mut owned = Vec::new();
+    for item in obj.try_iter().map_err(|_| invalid(format!("{name} must be a str or a sequence of str")))? {
+        let item = item?;
+        if item.is_none() {
+            owned.push(None);
+        } else if let Ok(s) = item.cast::<PyString>() {
+            owned.push(Some(s.to_str()?.to_owned()));
+        } else {
+            return Err(invalid(format!("{name} sequence must hold str or None")));
+        }
+    }
+    Ok(StrInput::Seq(owned))
+}
+
+fn bytes_list<'py>(py: Python<'py>, items: Vec<Option<Vec<u8>>>) -> PyResult<Bound<'py, PyAny>> {
+    let list = PyList::empty(py);
+    for item in items {
+        match item {
+            Some(b) => list.append(PyBytes::new(py, &b))?,
+            None => list.append(py.None())?,
+        }
+    }
+    Ok(list.into_any())
+}
+
+fn str_list<'py>(py: Python<'py>, items: Vec<Option<String>>) -> PyResult<Bound<'py, PyAny>> {
+    let list = PyList::empty(py);
+    for item in items {
+        match item {
+            Some(s) => list.append(s)?,
+            None => list.append(py.None())?,
+        }
+    }
+    Ok(list.into_any())
+}
+
+fn run_wkb_to_wkb<'py, F>(py: Python<'py>, wkb: &Bound<'py, PyAny>, f: F) -> PyResult<Bound<'py, PyAny>>
+where
+    F: Fn(&[u8]) -> terrio::Result<Vec<u8>> + Send + Sync,
+{
+    match read_wkb_input(wkb)? {
+        WkbInput::Single(bytes) => {
+            let out = with_warnings(py, move || f(&bytes))?;
+            Ok(PyBytes::new(py, &out).into_any())
+        }
+        WkbInput::Arrow(field, items) => {
+            let out = with_warnings(py, move || map_opt_many(&items, |b| f(b)))?;
+            export_binary_arrow(py, field, out)
+        }
+        WkbInput::Seq(items) => {
+            let out = with_warnings(py, move || map_opt_many(&items, |b| f(b)))?;
+            bytes_list(py, out)
+        }
+    }
+}
+
+fn parse_gml_write_options(
+    crs: Option<&str>,
+    srs_name_format: &str,
+    gml_id: Option<String>,
+    namespace_decl: bool,
+    compound_curve: &str,
+) -> PyResult<GmlGeometryOptions> {
+    Ok(GmlGeometryOptions {
+        gml_id,
+        namespace_decl,
+        crs: crs.map(SpatialRef::parse_literal).transpose().py()?,
+        srs_name_format: GmlSrsNameFormat::parse(srs_name_format).py()?,
+        compound_curve: GmlCompoundCurve::parse(compound_curve).py()?,
+    })
+}
+
+fn parse_geojson_options(allow_curve: bool, rfc7946: bool, max_angle_step_deg: Option<f64>) -> PyResult<GeoJsonGeometryOptions> {
+    if let Some(step) = max_angle_step_deg
+        && (!step.is_finite() || step <= 0.0)
+    {
+        return Err(invalid("max_angle_step_deg must be a positive finite number"));
+    }
+    Ok(GeoJsonGeometryOptions { allow_curve, rfc7946, max_angle_step_deg })
+}
+
+fn validate_step(max_angle_step_deg: Option<f64>) -> PyResult<Option<f64>> {
+    if let Some(step) = max_angle_step_deg
+        && (!step.is_finite() || step <= 0.0)
+    {
+        return Err(invalid("max_angle_step_deg must be a positive finite number"));
+    }
+    Ok(max_angle_step_deg)
 }
 
 /// A single vector geometry (OGC Simple Features and ISO SQL/MM circular-arc curve types).
@@ -44,6 +205,21 @@ impl PyGeometry {
         Ok(Self { inner })
     }
 
+    /// Parses a single GeoJSON or JSON-FG geometry JSON string (including `CircularString`,
+    /// `CompoundCurve`, `CurvePolygon`, `MultiCurve`, and `MultiSurface`), raising `ValueError`
+    /// with a descriptive reason on invalid input (matching GDAL's `OGR_G_CreateGeometryFromJson`).
+    ///
+    /// Args:
+    ///     geojson: The GeoJSON or JSON-FG geometry JSON text.
+    ///
+    /// Returns:
+    ///     Geometry: The decoded geometry.
+    #[staticmethod]
+    fn from_geojson(geojson: &str) -> PyResult<Self> {
+        let inner = Geometry::from_geojson(geojson).py()?;
+        Ok(Self { inner })
+    }
+
     /// Decodes a geometry from ISO WKB or EWKB bytes, preserving circular-arc curves and Z/M.
     ///
     /// Args:
@@ -55,6 +231,19 @@ impl PyGeometry {
     fn from_wkb(data: &[u8]) -> PyResult<Self> {
         let inner = Geometry::from_wkb(data).map_err(terrio::Error::from).py()?;
         Ok(Self { inner })
+    }
+
+    /// Decodes a geometry and optional SRID from ISO WKB or PostGIS EWKB bytes.
+    ///
+    /// Args:
+    ///     data: The WKB or EWKB bytes.
+    ///
+    /// Returns:
+    ///     tuple[Geometry, int | None]: The decoded geometry and embedded SRID (or `None`).
+    #[staticmethod]
+    fn from_ewkb(data: &[u8]) -> PyResult<(Self, Option<i32>)> {
+        let (inner, srid) = Geometry::from_ewkb(data).map_err(terrio::Error::from).py()?;
+        Ok((Self { inner }, srid))
     }
 
     /// Parses a geometry from WKT / ISO WKT text (including circular-arc curve types).
@@ -99,15 +288,36 @@ impl PyGeometry {
         namespace_decl: bool,
         compound_curve: &str,
     ) -> PyResult<String> {
-        let options = GmlGeometryOptions {
-            gml_id,
-            namespace_decl,
-            crs: crs.map(SpatialRef::parse_literal).transpose().py()?,
-            srs_name_format: GmlSrsNameFormat::parse(srs_name_format).py()?,
-            compound_curve: GmlCompoundCurve::parse(compound_curve).py()?,
-        };
+        let options = parse_gml_write_options(crs, srs_name_format, gml_id, namespace_decl, compound_curve)?;
         let geom = self.inner.clone();
         with_warnings(py, move || geom.to_gml(&options))
+    }
+
+    /// Serializes this geometry to a GeoJSON or JSON-FG JSON string (matching GDAL's
+    /// `OGR_G_ExportToJson`).
+    ///
+    /// Args:
+    ///     allow_curve: When `True` (GDAL's `ALLOW_CURVE=YES`), emit JSON-FG curve geometries
+    ///         (`CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`).
+    ///         When `False` (default), linearize curves to RFC 7946 GeoJSON types.
+    ///     rfc7946: Enforce RFC 7946 polygon ring winding (exterior CCW, holes CW; default `False`).
+    ///     max_angle_step_deg: Maximum angular step in degrees when linearizing arcs.
+    ///
+    /// Returns:
+    ///     str: The GeoJSON or JSON-FG geometry JSON string.
+    #[pyo3(signature = (*, allow_curve=false, rfc7946=false, max_angle_step_deg=None))]
+    fn to_geojson(&self, allow_curve: bool, rfc7946: bool, max_angle_step_deg: Option<f64>) -> PyResult<String> {
+        let options = parse_geojson_options(allow_curve, rfc7946, max_angle_step_deg)?;
+        self.inner.to_geojson(&options).py()
+    }
+
+    /// Serializes this geometry to a JSON-FG JSON string, preserving circular-arc curve types
+    /// (shorthand for `to_geojson(allow_curve=True)`).
+    ///
+    /// Returns:
+    ///     str: The JSON-FG geometry JSON string.
+    fn to_jsonfg(&self) -> PyResult<String> {
+        self.inner.to_jsonfg().py()
     }
 
     /// Encodes this geometry as little-endian ISO WKB bytes, preserving circular-arc curves and
@@ -117,6 +327,19 @@ impl PyGeometry {
     ///     bytes: The ISO WKB payload.
     fn to_wkb<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &self.inner.to_wkb())
+    }
+
+    /// Encodes this geometry as little-endian PostGIS EWKB bytes with an optional SRID on the
+    /// outermost header, preserving circular-arc curves and Z/M dimensions.
+    ///
+    /// Args:
+    ///     srid: Optional integer SRID (e.g. `25832`). Omitted from the header when `None`.
+    ///
+    /// Returns:
+    ///     bytes: The PostGIS EWKB payload.
+    #[pyo3(signature = (srid=None))]
+    fn to_ewkb<'py>(&self, py: Python<'py>, srid: Option<i32>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.to_ewkb(srid))
     }
 
     /// Formats this geometry as ISO WKT text (including circular-arc curve types).
@@ -137,13 +360,8 @@ impl PyGeometry {
     ///     Geometry: The linearized geometry.
     #[pyo3(signature = (max_angle_step_deg=None))]
     fn to_linear(&self, max_angle_step_deg: Option<f64>) -> PyResult<Self> {
-        let inner = match max_angle_step_deg {
-            Some(step) => {
-                if !step.is_finite() || step <= 0.0 {
-                    return Err(invalid("max_angle_step_deg must be a positive finite number"));
-                }
-                self.inner.to_linear_with_step(step)
-            }
+        let inner = match validate_step(max_angle_step_deg)? {
+            Some(step) => self.inner.to_linear_with_step(step),
             None => self.inner.to_linear(),
         };
         Ok(Self { inner })
@@ -157,6 +375,84 @@ impl PyGeometry {
     ///     Geometry: The curved geometry.
     fn to_curve(&self) -> Self {
         Self { inner: self.inner.to_curve() }
+    }
+
+    /// Promotes a single-part geometry to its multi-part counterpart, preserving circular arcs and
+    /// Z/M dimensions (`CircularString` / `CompoundCurve` -> `MultiCurve`, `CurvePolygon` ->
+    /// `MultiSurface`, etc.).
+    ///
+    /// Returns:
+    ///     Geometry: The multi-part geometry.
+    fn to_multi(&self) -> Self {
+        Self { inner: self.inner.to_multi() }
+    }
+
+    /// Unwraps a single-member multi-part geometry to its single-part member, preserving circular
+    /// arcs and Z/M dimensions. Multi-part geometries with two or more members remain unchanged.
+    ///
+    /// Returns:
+    ///     Geometry: The single-part geometry (or unchanged multi-part geometry).
+    fn to_single(&self) -> Self {
+        Self { inner: self.inner.to_single() }
+    }
+
+    /// Converts this geometry toward `geometry_type` (such as `"MultiCurve"`, `"CurvePolygon"`,
+    /// `"MultiPolygon"`), matching GDAL's `OGRGeometryFactory::forceTo` while preserving existing
+    /// Z/M dimensions and circular arcs when the target supports them.
+    ///
+    /// Args:
+    ///     geometry_type: Target OGC / ISO SQL/MM geometry type name.
+    ///
+    /// Returns:
+    ///     Geometry: The converted geometry.
+    fn force_to(&self, geometry_type: &str) -> PyResult<Self> {
+        let spec = GeometryTypeSpec::parse(geometry_type).py()?;
+        let inner = match spec.base {
+            Some(target) => self.inner.force_to(target),
+            None => self.inner.clone(),
+        };
+        Ok(Self { inner })
+    }
+
+    /// Reprojects every coordinate (including circular-arc control points) from `src_crs` to
+    /// `dst_crs`.
+    ///
+    /// Args:
+    ///     src_crs: Source CRS definition (e.g. `"EPSG:31467"`).
+    ///     dst_crs: Target CRS definition (e.g. `"EPSG:25832"`).
+    ///     s_coord_epoch: Optional source coordinate epoch (decimal year).
+    ///     t_coord_epoch: Optional target coordinate epoch (decimal year).
+    ///     allow_ballpark: Whether to allow ballpark datum operations (`None` uses default).
+    ///     only_best: Require the best operation assuming all grids were available (default `False`).
+    ///     promote_to_3d: Treat 2D CRS heights as ellipsoidal heights during datum transforms.
+    ///
+    /// Returns:
+    ///     Geometry: The reprojected geometry.
+    #[pyo3(signature = (src_crs, dst_crs, *, s_coord_epoch=None, t_coord_epoch=None, allow_ballpark=None, only_best=false, promote_to_3d=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn reproject(
+        &self,
+        py: Python<'_>,
+        src_crs: &str,
+        dst_crs: &str,
+        s_coord_epoch: Option<f64>,
+        t_coord_epoch: Option<f64>,
+        allow_ballpark: Option<bool>,
+        only_best: bool,
+        promote_to_3d: bool,
+    ) -> PyResult<Self> {
+        let src = SpatialRef::parse_literal(src_crs).py()?;
+        let dst = SpatialRef::parse_literal(dst_crs).py()?;
+        let opts = TransformOptions {
+            source_coordinate_epoch: s_coord_epoch,
+            target_coordinate_epoch: t_coord_epoch,
+            allow_ballpark,
+            only_best,
+            promote_to_3d,
+        };
+        let geom = self.inner.clone();
+        let inner = with_warnings(py, move || geom.reproject(&src, &dst, &opts))?;
+        Ok(Self { inner })
     }
 
     /// The geometry type name (`"Point"`, `"CircularString"`, `"CompoundCurve"`,
@@ -184,6 +480,12 @@ impl PyGeometry {
         self.inner.has_z()
     }
 
+    /// Whether any coordinate has an M (measure) value.
+    #[getter]
+    fn has_m(&self) -> bool {
+        self.inner.has_m()
+    }
+
     /// Exact axis-aligned bounding box `(min_x, min_y, max_x, max_y)`, including circular-arc
     /// cardinal extrema, or `None` when empty.
     #[getter]
@@ -198,4 +500,311 @@ impl PyGeometry {
     fn __repr__(&self) -> String {
         format!("<terrio.Geometry {}>", self.inner.geom_type().as_str())
     }
+}
+
+/// Parses one GML 2 / 3.2 geometry element (`str`) or a sequence of GML strings into ISO WKB
+/// (or PostGIS EWKB when `srid` is set), preserving circular arcs.
+#[pyfunction]
+#[pyo3(signature = (gml, *, swap_coordinates="auto", invert_axis_order_if_lat_long=true, srid=None))]
+fn gml_to_wkb<'py>(
+    py: Python<'py>,
+    gml: &Bound<'py, PyAny>,
+    swap_coordinates: &str,
+    invert_axis_order_if_lat_long: bool,
+    srid: Option<i32>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let options =
+        GmlGeometryReadOptions { swap_coordinates: GmlSwapCoordinates::parse(swap_coordinates).py()?, invert_axis_order_if_lat_long };
+    match read_str_input(gml, "gml")? {
+        StrInput::Single(s) => {
+            let out = with_warnings(py, move || {
+                let geom = Geometry::from_gml_with_options(&s, &options)?;
+                Ok(encode_wkb_optional_srid(&geom, srid))
+            })?;
+            Ok(PyBytes::new(py, &out).into_any())
+        }
+        StrInput::Seq(items) => {
+            let out = with_warnings(py, move || {
+                map_opt_many(&items, |s| {
+                    let geom = Geometry::from_gml_with_options(s, &options)?;
+                    Ok(encode_wkb_optional_srid(&geom, srid))
+                })
+            })?;
+            bytes_list(py, out)
+        }
+    }
+}
+
+/// Formats one WKB/EWKB geometry (`bytes`), a sequence of `bytes | None`, or an Arrow binary
+/// array into GML 3.2 geometry element(s).
+#[pyfunction]
+#[pyo3(signature = (wkb, *, crs=None, srs_name_format="ogc_urn", gml_id=None, namespace_decl=false, compound_curve="composite_curve"))]
+fn wkb_to_gml<'py>(
+    py: Python<'py>,
+    wkb: &Bound<'py, PyAny>,
+    crs: Option<&str>,
+    srs_name_format: &str,
+    gml_id: Option<String>,
+    namespace_decl: bool,
+    compound_curve: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let options = parse_gml_write_options(crs, srs_name_format, gml_id, namespace_decl, compound_curve)?;
+    match read_wkb_input(wkb)? {
+        WkbInput::Single(bytes) => {
+            let out = with_warnings(py, move || {
+                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                geom.to_gml(&options)
+            })?;
+            Ok(PyString::new(py, &out).into_any())
+        }
+        WkbInput::Arrow(_, items) | WkbInput::Seq(items) => {
+            let out = with_warnings(py, move || {
+                map_opt_many(&items, |b| {
+                    let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+                    geom.to_gml(&options)
+                })
+            })?;
+            str_list(py, out)
+        }
+    }
+}
+
+/// Parses one GeoJSON / JSON-FG geometry string (`str`) or a sequence of JSON strings into ISO WKB
+/// (or PostGIS EWKB when `srid` is set), preserving circular arcs.
+#[pyfunction]
+#[pyo3(signature = (geojson, *, srid=None))]
+fn geojson_to_wkb<'py>(py: Python<'py>, geojson: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+    match read_str_input(geojson, "geojson")? {
+        StrInput::Single(s) => {
+            let out = with_warnings(py, move || {
+                let geom = Geometry::from_geojson(&s)?;
+                Ok(encode_wkb_optional_srid(&geom, srid))
+            })?;
+            Ok(PyBytes::new(py, &out).into_any())
+        }
+        StrInput::Seq(items) => {
+            let out = with_warnings(py, move || {
+                map_opt_many(&items, |s| {
+                    let geom = Geometry::from_geojson(s)?;
+                    Ok(encode_wkb_optional_srid(&geom, srid))
+                })
+            })?;
+            bytes_list(py, out)
+        }
+    }
+}
+
+/// Formats one WKB/EWKB geometry (`bytes`), a sequence of `bytes | None`, or an Arrow binary
+/// array into GeoJSON or JSON-FG (`allow_curve=True`) JSON string(s).
+#[pyfunction]
+#[pyo3(signature = (wkb, *, allow_curve=false, rfc7946=false, max_angle_step_deg=None))]
+fn wkb_to_geojson<'py>(
+    py: Python<'py>,
+    wkb: &Bound<'py, PyAny>,
+    allow_curve: bool,
+    rfc7946: bool,
+    max_angle_step_deg: Option<f64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let options = parse_geojson_options(allow_curve, rfc7946, max_angle_step_deg)?;
+    match read_wkb_input(wkb)? {
+        WkbInput::Single(bytes) => {
+            let out = with_warnings(py, move || {
+                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                geom.to_geojson(&options)
+            })?;
+            Ok(PyString::new(py, &out).into_any())
+        }
+        WkbInput::Arrow(_, items) | WkbInput::Seq(items) => {
+            let out = with_warnings(py, move || {
+                map_opt_many(&items, |b| {
+                    let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+                    geom.to_geojson(&options)
+                })
+            })?;
+            str_list(py, out)
+        }
+    }
+}
+
+/// Reprojects one WKB/EWKB geometry (`bytes`), a sequence of `bytes | None`, or an Arrow binary
+/// array from `src_crs` to `dst_crs` in parallel, preserving circular-arc control points and Z/M.
+#[pyfunction]
+#[pyo3(signature = (wkb, src_crs, dst_crs, *, s_coord_epoch=None, t_coord_epoch=None, allow_ballpark=None, only_best=false, promote_to_3d=false, srid=None))]
+#[allow(clippy::too_many_arguments)]
+fn reproject_wkb<'py>(
+    py: Python<'py>,
+    wkb: &Bound<'py, PyAny>,
+    src_crs: &str,
+    dst_crs: &str,
+    s_coord_epoch: Option<f64>,
+    t_coord_epoch: Option<f64>,
+    allow_ballpark: Option<bool>,
+    only_best: bool,
+    promote_to_3d: bool,
+    srid: Option<i32>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let src = SpatialRef::parse_literal(src_crs).py()?;
+    let dst = SpatialRef::parse_literal(dst_crs).py()?;
+    let opts = TransformOptions {
+        source_coordinate_epoch: s_coord_epoch,
+        target_coordinate_epoch: t_coord_epoch,
+        allow_ballpark,
+        only_best,
+        promote_to_3d,
+    };
+    match read_wkb_input(wkb)? {
+        WkbInput::Single(bytes) => {
+            let out = with_warnings(py, move || {
+                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                let projected = geom.reproject(&src, &dst, &opts)?;
+                Ok(encode_wkb_optional_srid(&projected, srid))
+            })?;
+            Ok(PyBytes::new(py, &out).into_any())
+        }
+        WkbInput::Arrow(field, items) => {
+            let out = with_warnings(py, move || reproject_wkb_many(&items, &src, &dst, &opts, srid))?;
+            export_binary_arrow(py, field, out)
+        }
+        WkbInput::Seq(items) => {
+            let out = with_warnings(py, move || reproject_wkb_many(&items, &src, &dst, &opts, srid))?;
+            bytes_list(py, out)
+        }
+    }
+}
+
+/// Linearizes circular arcs in one WKB/EWKB geometry (`bytes`), a sequence, or an Arrow binary
+/// array, returning ISO WKB (or EWKB when `srid` is set).
+#[pyfunction]
+#[pyo3(signature = (wkb, max_angle_step_deg=None, *, srid=None))]
+fn to_linear_wkb<'py>(
+    py: Python<'py>,
+    wkb: &Bound<'py, PyAny>,
+    max_angle_step_deg: Option<f64>,
+    srid: Option<i32>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let step = validate_step(max_angle_step_deg)?;
+    run_wkb_to_wkb(py, wkb, move |b| {
+        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        let lin = match step {
+            Some(s) => geom.to_linear_with_step(s),
+            None => geom.to_linear(),
+        };
+        Ok(encode_wkb_optional_srid(&lin, srid))
+    })
+}
+
+/// Promotes linear WKB/EWKB geometry/geometries to their curved counterparts.
+#[pyfunction]
+#[pyo3(signature = (wkb, *, srid=None))]
+fn to_curve_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+    run_wkb_to_wkb(py, wkb, move |b| {
+        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        Ok(encode_wkb_optional_srid(&geom.to_curve(), srid))
+    })
+}
+
+/// Returns whether one WKB/EWKB geometry (`bytes`) is curved, or a `list[bool | None]` for a
+/// sequence or Arrow binary array.
+#[pyfunction]
+fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    match read_wkb_input(wkb)? {
+        WkbInput::Single(bytes) => {
+            let curved = Geometry::from_wkb(&bytes).map_err(terrio::Error::from).py()?.is_curved();
+            Ok(curved.into_pyobject(py)?.to_owned().into_any())
+        }
+        WkbInput::Arrow(_, items) | WkbInput::Seq(items) => {
+            let out =
+                with_warnings(py, move || map_opt_many(&items, |b| Ok(Geometry::from_wkb(b).map_err(terrio::Error::from)?.is_curved())))?;
+            let list = PyList::empty(py);
+            for item in out {
+                match item {
+                    Some(v) => list.append(v)?,
+                    None => list.append(py.None())?,
+                }
+            }
+            Ok(list.into_any())
+        }
+    }
+}
+
+/// Returns the exact axis-aligned bounding box `(min_x, min_y, max_x, max_y)` (including
+/// circular-arc cardinal extrema) of one WKB/EWKB geometry (`bytes`), or a list of bounds for a
+/// sequence or Arrow binary array. Empty or `None` geometries produce `None`.
+#[pyfunction]
+fn wkb_bounds<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    match read_wkb_input(wkb)? {
+        WkbInput::Single(bytes) => {
+            let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from).py()?;
+            match geom.bbox() {
+                Some(b) => Ok(PyTuple::new(py, [b.min_x, b.min_y, b.max_x, b.max_y])?.into_any()),
+                None => Ok(py.None().into_bound(py)),
+            }
+        }
+        WkbInput::Arrow(_, items) | WkbInput::Seq(items) => {
+            let out = with_warnings(py, move || {
+                map_opt_many(&items, |b| {
+                    let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+                    Ok(geom.bbox().map(|bb| (bb.min_x, bb.min_y, bb.max_x, bb.max_y)))
+                })
+            })?;
+            let list = PyList::empty(py);
+            for item in out {
+                match item.flatten() {
+                    Some((x0, y0, x1, y1)) => list.append(PyTuple::new(py, [x0, y0, x1, y1])?)?,
+                    None => list.append(py.None())?,
+                }
+            }
+            Ok(list.into_any())
+        }
+    }
+}
+
+/// Promotes single-part WKB/EWKB geometry/geometries to their multi-part counterparts, preserving
+/// circular arcs and Z/M dimensions.
+#[pyfunction]
+#[pyo3(signature = (wkb, *, srid=None))]
+fn to_multi_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+    run_wkb_to_wkb(py, wkb, move |b| {
+        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        Ok(encode_wkb_optional_srid(&geom.to_multi(), srid))
+    })
+}
+
+/// Unwraps single-member multi-part WKB/EWKB geometry/geometries to their single-part member,
+/// preserving circular arcs and Z/M dimensions.
+#[pyfunction]
+#[pyo3(signature = (wkb, *, srid=None))]
+fn to_single_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+    run_wkb_to_wkb(py, wkb, move |b| {
+        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        Ok(encode_wkb_optional_srid(&geom.to_single(), srid))
+    })
+}
+
+/// Converts WKB/EWKB geometry/geometries toward `geometry_type` (such as `"MultiCurve"`,
+/// `"CurvePolygon"`, `"MultiPolygon"`), matching GDAL's `OGRGeometryFactory::forceTo`.
+#[pyfunction]
+#[pyo3(signature = (wkb, geometry_type, *, srid=None))]
+fn force_to_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, geometry_type: &str, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+    let spec = GeometryTypeSpec::parse(geometry_type).py()?;
+    let target = spec.base;
+    run_wkb_to_wkb(py, wkb, move |b| {
+        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        let converted = match target {
+            Some(t) => geom.force_to(t),
+            None => geom,
+        };
+        Ok(encode_wkb_optional_srid(&converted, srid))
+    })
+}
+
+/// Re-encodes ISO WKB or EWKB geometry/geometries as little-endian PostGIS EWKB with an optional
+/// SRID on the outermost header.
+#[pyfunction]
+#[pyo3(signature = (wkb, srid=None))]
+fn wkb_to_ewkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+    run_wkb_to_wkb(py, wkb, move |b| {
+        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        Ok(geom.to_ewkb(srid))
+    })
 }

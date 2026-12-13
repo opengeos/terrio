@@ -434,6 +434,120 @@ impl Geometry {
         self.all_coords().iter().any(|c| c.has_z())
     }
 
+    /// Returns `true` if any coordinate in the geometry has an M (measure) value.
+    pub fn has_m(&self) -> bool {
+        self.all_coords().iter().any(|c| c.has_m())
+    }
+
+    /// Promotes a single-part geometry to its multi-part counterpart, preserving circular arcs and
+    /// Z/M dimensions (`Point` -> `MultiPoint`, `LineString` -> `MultiLineString`, `Polygon` ->
+    /// `MultiPolygon`, `CircularString` / `CompoundCurve` -> `MultiCurve`, `CurvePolygon` ->
+    /// `MultiSurface`).
+    ///
+    /// Empty single geometries become empty multi geometries of the corresponding type; geometries
+    /// that are already multi-part or collections are returned unchanged.
+    pub fn to_multi(&self) -> Self {
+        match self {
+            Self::Point(c) => Self::MultiPoint(vec![c.clone()]),
+            Self::LineString(cs) => {
+                if cs.is_empty() {
+                    Self::MultiLineString(Vec::new())
+                } else {
+                    Self::MultiLineString(vec![cs.clone()])
+                }
+            }
+            Self::Polygon { exterior, interiors } => {
+                if exterior.is_empty() && interiors.iter().all(Ring::is_empty) {
+                    Self::MultiPolygon(Vec::new())
+                } else {
+                    Self::MultiPolygon(vec![(exterior.clone(), interiors.clone())])
+                }
+            }
+            Self::CircularString(cs) => {
+                if cs.is_empty() {
+                    Self::MultiCurve(Vec::new())
+                } else {
+                    Self::MultiCurve(vec![Curve::CircularString(cs.clone())])
+                }
+            }
+            Self::CompoundCurve(segs) => {
+                if segs.is_empty() || segs.iter().all(CurveSegment::is_empty) {
+                    Self::MultiCurve(Vec::new())
+                } else {
+                    Self::MultiCurve(vec![Curve::CompoundCurve(segs.clone())])
+                }
+            }
+            Self::CurvePolygon { exterior, interiors } => {
+                if exterior.is_empty() && interiors.iter().all(Curve::is_empty) {
+                    Self::MultiSurface(Vec::new())
+                } else {
+                    Self::MultiSurface(vec![Surface::CurvePolygon { exterior: exterior.clone(), interiors: interiors.clone() }])
+                }
+            }
+            Self::MultiPoint(_)
+            | Self::MultiLineString(_)
+            | Self::MultiPolygon(_)
+            | Self::GeometryCollection(_)
+            | Self::MultiCurve(_)
+            | Self::MultiSurface(_) => self.clone(),
+        }
+    }
+
+    /// Unwraps a single-member multi-part geometry or `GeometryCollection` to its single-part
+    /// member, preserving circular arcs and Z/M dimensions (`MultiCurve([CircularString])` ->
+    /// `CircularString`, `MultiCurve([CompoundCurve])` -> `CompoundCurve`,
+    /// `MultiSurface([CurvePolygon])` -> `CurvePolygon`, etc.).
+    ///
+    /// Multi-part geometries with two or more members are returned unchanged. Empty multi-part
+    /// geometries become empty single geometries (`MultiLineString` -> `LineString`,
+    /// `MultiPolygon` -> `Polygon`, `MultiCurve` -> `CompoundCurve`, `MultiSurface` ->
+    /// `CurvePolygon`), except empty `MultiPoint` and `GeometryCollection` which remain unchanged.
+    pub fn to_single(&self) -> Self {
+        match self {
+            Self::MultiPoint(cs) if cs.len() == 1 => Self::Point(cs[0].clone()),
+            Self::MultiLineString(ls) if ls.is_empty() => Self::LineString(Vec::new()),
+            Self::MultiLineString(ls) if ls.len() == 1 => Self::LineString(ls[0].clone()),
+            Self::MultiPolygon(ps) if ps.is_empty() => Self::Polygon { exterior: Ring::new(Vec::new()), interiors: Vec::new() },
+            Self::MultiPolygon(ps) if ps.len() == 1 => Self::Polygon { exterior: ps[0].0.clone(), interiors: ps[0].1.clone() },
+            Self::MultiCurve(cs) if cs.is_empty() => Self::CompoundCurve(Vec::new()),
+            Self::MultiCurve(cs) if cs.len() == 1 => cs[0].clone().into_geometry(),
+            Self::MultiSurface(ss) if ss.is_empty() => {
+                Self::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() }
+            }
+            Self::MultiSurface(ss) if ss.len() == 1 => ss[0].clone().into_geometry(),
+            Self::GeometryCollection(gs) if gs.len() == 1 => gs[0].clone(),
+            _ => self.clone(),
+        }
+    }
+
+    /// Converts this geometry toward `target`, matching GDAL 3.13.3's `OGRGeometryFactory::forceTo`
+    /// while preserving existing Z/M dimensions and circular arcs when the target supports them.
+    ///
+    /// Conversions that cannot be performed leave the geometry unchanged.
+    pub fn force_to(&self, target: GeometryType) -> Self {
+        let spec = crate::ops::vector_geom::GeometryTypeSpec { base: Some(target), z: self.has_z(), m: self.has_m() };
+        crate::ops::vector_geom::force_to(self.clone(), spec)
+    }
+
+    /// Reprojects every coordinate (including circular-arc control points) from `src` to `dst`
+    /// using `options`.
+    ///
+    /// When reprojecting many geometries between the same CRSs, construct one
+    /// [`crate::crs::Transformer`] and call [`crate::crs::Transformer::transform_geometry`] to
+    /// reuse the coordinate operation pipeline.
+    pub fn reproject(
+        &self,
+        src: &crate::crs::SpatialRef,
+        dst: &crate::crs::SpatialRef,
+        options: &crate::crs::TransformOptions,
+    ) -> crate::Result<Self> {
+        if !src.is_unknown() && src.same_as(dst) {
+            return Ok(self.clone());
+        }
+        let t = crate::crs::Transformer::with_options(src, dst, options)?;
+        t.transform_geometry(self)
+    }
+
     /// Returns `true` if geometry has no coordinates/components.
     pub fn is_empty(&self) -> bool {
         match self {
@@ -544,7 +658,38 @@ impl Geometry {
         crate::drivers::vector::gml::format_geometry(self, options)
     }
 
-    // ── ISO WKB encode / decode ───────────────────────────────────────────────
+    // ── GeoJSON / JSON-FG ─────────────────────────────────────────────────────
+
+    /// Parses a single GeoJSON or JSON-FG geometry string into a [`Geometry`], returning a
+    /// descriptive error when invalid (matching GDAL 3.13.3's `OGR_G_CreateGeometryFromJson`).
+    ///
+    /// Supports both plain RFC 7946 GeoJSON geometry types (`Point`, `MultiPoint`, `LineString`,
+    /// `MultiLineString`, `Polygon`, `MultiPolygon`, `GeometryCollection`) and JSON-FG
+    /// circular-arc curve types (`CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`,
+    /// `MultiSurface`).
+    pub fn from_geojson(json: &str) -> crate::Result<Self> {
+        crate::drivers::vector::geojson::parse_geometry(json)
+    }
+
+    /// Serializes this geometry to a GeoJSON or JSON-FG JSON string (matching GDAL 3.13.3's
+    /// `OGR_G_ExportToJson`).
+    ///
+    /// With default options (`allow_curve: false`), curved geometries are linearized to plain
+    /// GeoJSON types; set `options.allow_curve = true` (or call [`to_jsonfg`](Self::to_jsonfg))
+    /// to emit JSON-FG curve geometries (`CircularString`, `CompoundCurve`, `CurvePolygon`,
+    /// `MultiCurve`, `MultiSurface`).
+    pub fn to_geojson(&self, options: &crate::GeoJsonGeometryOptions) -> crate::Result<String> {
+        crate::drivers::vector::geojson::format_geometry(self, options)
+    }
+
+    /// Serializes this geometry to a JSON-FG geometry string, preserving circular-arc curve types
+    /// (`CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`), matching
+    /// GDAL 3.13.3's `OGR_G_ExportToJson(["ALLOW_CURVE=YES"])`.
+    pub fn to_jsonfg(&self) -> crate::Result<String> {
+        self.to_geojson(&crate::GeoJsonGeometryOptions { allow_curve: true, ..Default::default() })
+    }
+
+    // ── ISO WKB / EWKB encode / decode ────────────────────────────────────────
 
     /// Encode to ISO WKB (little-endian), preserving Z and M dimensions.
     pub fn to_wkb(&self) -> Vec<u8> {
@@ -555,6 +700,23 @@ impl Geometry {
     pub fn from_wkb(data: &[u8]) -> Result<Self> {
         crate::drivers::vector::wkb::from_wkb(data)
             .ok_or_else(|| GeoError::InvalidWkb { offset: 0, msg: "invalid or unsupported WKB geometry".into() })
+    }
+
+    /// Encode to little-endian PostGIS EWKB, preserving circular-arc curves, Z/M dimensions, and
+    /// an optional SRID on the outermost geometry header.
+    pub fn to_ewkb(&self, srid: Option<i32>) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::drivers::vector::wkb::write_ewkb(&mut out, self, srid);
+        out
+    }
+
+    /// Decode from ISO WKB or PostGIS EWKB, returning `(geometry, srid)`.
+    ///
+    /// `srid` is `Some(srid)` when the outermost EWKB header carries the SRID flag
+    /// (`0x2000_0000`), and `None` otherwise. Rejects invalid byte orders and trailing bytes.
+    pub fn from_ewkb(data: &[u8]) -> Result<(Self, Option<i32>)> {
+        crate::drivers::vector::wkb::from_ewkb(data)
+            .ok_or_else(|| GeoError::InvalidWkb { offset: 0, msg: "invalid or unsupported EWKB geometry".into() })
     }
 
     // ── GeoPackage WKB (GP header + ISO WKB) ─────────────────────────────────

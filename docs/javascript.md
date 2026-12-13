@@ -339,6 +339,10 @@ camelCase options. So do `zonalStats`, `makeValid`, `checkGeometry`, `clipVector
 `pipeline`, `retile`, `planRetile`, `rasterIndex`, `vectorIndex`, `rpftocCreate` and `vsiStat`.
 `takeWarnings` returns the warnings collected so far.
 
+`Geometry` parses, formats, converts, and reprojects single geometries without a layer wrapper
+(`fromGml`, `fromGeojson`, `fromWkb`, `ewkbSrid`, `fromWkt`, `toGml`, `toGeojson`, `toJsonfg`,
+`toWkb`, `toEwkb`, `toWkt`, `toLinear`, `toCurve`, `toMulti`, `toSingle`, `forceTo`, `reproject`).
+
 `pipeline` discards saved output destinations in GDALG JSON by default, retaining
 in-memory materialization. `{allowSavedOutputs: true}` retains the destinations of
 an explicitly trusted definition for `outputNames` and `outputBytes()`. Explicit

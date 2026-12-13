@@ -12,7 +12,9 @@ pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
         pos: 0,
         depth: 0,
         exact: false,
+        strict_order: false,
         dimensions: (false, false),
+        srid: None,
         #[cfg(feature = "sqlite")]
         budget: None,
         #[cfg(feature = "sqlite")]
@@ -21,8 +23,31 @@ pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
     .geometry()
 }
 
-/// Appends a geometry as little-endian ISO WKB (OGC 06-103r4): type codes 1..=7 for 2D,
-/// 1001..=1007 for Z, 2001..=2007 for M, and 3001..=3007 for ZM.
+/// Decodes little-endian or big-endian ISO WKB or PostGIS EWKB, returning `(geometry, srid)`.
+///
+/// Rejects invalid byte-order markers and trailing bytes. `srid` is `Some(srid)` when the
+/// outermost EWKB header sets the SRID flag (`0x2000_0000`), and `None` for ISO WKB or EWKB
+/// without an embedded SRID.
+pub(crate) fn from_ewkb(b: &[u8]) -> Option<(Geometry, Option<i32>)> {
+    let mut reader = Wkb {
+        b,
+        pos: 0,
+        depth: 0,
+        exact: false,
+        strict_order: true,
+        dimensions: (false, false),
+        srid: None,
+        #[cfg(feature = "sqlite")]
+        budget: None,
+        #[cfg(feature = "sqlite")]
+        budget_error: None,
+    };
+    let geom = reader.geometry()?;
+    (reader.pos == b.len()).then_some((geom, reader.srid))
+}
+
+/// Appends a geometry as little-endian ISO WKB (OGC 06-103r4): type codes 1..=7 (and 8..=12 for
+/// ISO SQL/MM curves) for 2D, +1000 for Z, +2000 for M, and +3000 for ZM.
 ///
 /// Dimensions follow all coordinates in the geometry (missing Z or M ordinates in mixed
 /// coordinate sequences, including GeometryCollection members, are encoded as `0.0`). Polygon
@@ -30,16 +55,32 @@ pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
 /// empty polygons are written with zero rings.
 pub(crate) fn write_iso_wkb(out: &mut Vec<u8>, geometry: &Geometry) {
     let (z, m) = crate::vector::geometry_dims(geometry);
-    write_iso_wkb_dims(out, geometry, z, m);
+    write_wkb_dims(out, geometry, z, m, false, None);
 }
 
-fn write_iso_wkb_dims(out: &mut Vec<u8>, geometry: &Geometry, z: bool, m: bool) {
+/// Appends a geometry as little-endian PostGIS EWKB: base type codes 1..=12 with high-bit flags
+/// `0x8000_0000` (Z), `0x4000_0000` (M), and (on the outermost geometry header only when `srid`
+/// is `Some`) `0x2000_0000` followed by the 4-byte little-endian SRID.
+pub(crate) fn write_ewkb(out: &mut Vec<u8>, geometry: &Geometry, srid: Option<i32>) {
+    let (z, m) = crate::vector::geometry_dims(geometry);
+    write_wkb_dims(out, geometry, z, m, true, srid);
+}
+
+fn write_wkb_dims(out: &mut Vec<u8>, geometry: &Geometry, z: bool, m: bool, ewkb: bool, srid: Option<i32>) {
     fn count(out: &mut Vec<u8>, n: usize) {
         out.extend_from_slice(&(n as u32).to_le_bytes());
     }
-    fn header(out: &mut Vec<u8>, kind: u32, z: bool, m: bool) {
+    fn header(out: &mut Vec<u8>, kind: u32, z: bool, m: bool, ewkb: bool, srid: Option<i32>) {
         out.push(1);
-        out.extend_from_slice(&(kind + 1000 * u32::from(z) + 2000 * u32::from(m)).to_le_bytes());
+        let code = if ewkb {
+            kind | if z { 0x8000_0000 } else { 0 } | if m { 0x4000_0000 } else { 0 } | if srid.is_some() { 0x2000_0000 } else { 0 }
+        } else {
+            kind + 1000 * u32::from(z) + 2000 * u32::from(m)
+        };
+        out.extend_from_slice(&code.to_le_bytes());
+        if ewkb && let Some(s) = srid {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
     }
     fn coord(out: &mut Vec<u8>, c: &Coord, z: bool, m: bool) {
         out.extend_from_slice(&c.x.to_le_bytes());
@@ -78,49 +119,49 @@ fn write_iso_wkb_dims(out: &mut Vec<u8>, geometry: &Geometry, z: bool, m: bool) 
             ring(out, hole, z, m);
         }
     }
-    fn write_segment(out: &mut Vec<u8>, seg: &CurveSegment, z: bool, m: bool) {
+    fn write_segment(out: &mut Vec<u8>, seg: &CurveSegment, z: bool, m: bool, ewkb: bool) {
         match seg {
             CurveSegment::LineString(cs) => {
-                header(out, 2, z, m);
+                header(out, 2, z, m, ewkb, None);
                 line(out, cs, z, m);
             }
             CurveSegment::CircularString(cs) => {
-                header(out, 8, z, m);
+                header(out, 8, z, m, ewkb, None);
                 line(out, cs, z, m);
             }
         }
     }
-    fn write_curve(out: &mut Vec<u8>, c: &Curve, z: bool, m: bool) {
+    fn write_curve(out: &mut Vec<u8>, c: &Curve, z: bool, m: bool, ewkb: bool) {
         match c {
             Curve::LineString(cs) => {
-                header(out, 2, z, m);
+                header(out, 2, z, m, ewkb, None);
                 line(out, cs, z, m);
             }
             Curve::CircularString(cs) => {
-                header(out, 8, z, m);
+                header(out, 8, z, m, ewkb, None);
                 line(out, cs, z, m);
             }
             Curve::CompoundCurve(segs) => {
-                header(out, 9, z, m);
+                header(out, 9, z, m, ewkb, None);
                 count(out, segs.len());
                 for seg in segs {
-                    write_segment(out, seg, z, m);
+                    write_segment(out, seg, z, m, ewkb);
                 }
             }
         }
     }
-    fn write_curve_polygon(out: &mut Vec<u8>, exterior: &Curve, interiors: &[Curve], z: bool, m: bool) {
+    fn write_curve_polygon(out: &mut Vec<u8>, exterior: &Curve, interiors: &[Curve], z: bool, m: bool, ewkb: bool) {
         if exterior.is_empty() && interiors.iter().all(Curve::is_empty) {
             count(out, 0);
             return;
         }
         count(out, 1 + interiors.len());
-        write_curve(out, exterior, z, m);
+        write_curve(out, exterior, z, m, ewkb);
         for hole in interiors {
-            write_curve(out, hole, z, m);
+            write_curve(out, hole, z, m, ewkb);
         }
     }
-    header(out, geometry.geom_type().wkb_type(), z, m);
+    header(out, geometry.geom_type().wkb_type(), z, m, ewkb, srid);
     match geometry {
         Geometry::Point(c) => coord(out, c, z, m),
         Geometry::LineString(cs) | Geometry::CircularString(cs) => line(out, cs, z, m),
@@ -128,41 +169,41 @@ fn write_iso_wkb_dims(out: &mut Vec<u8>, geometry: &Geometry, z: bool, m: bool) 
         Geometry::MultiPoint(cs) => {
             count(out, cs.len());
             for c in cs {
-                header(out, 1, z, m);
+                header(out, 1, z, m, ewkb, None);
                 coord(out, c, z, m);
             }
         }
         Geometry::MultiLineString(lines) => {
             count(out, lines.len());
             for cs in lines {
-                header(out, 2, z, m);
+                header(out, 2, z, m, ewkb, None);
                 line(out, cs, z, m);
             }
         }
         Geometry::MultiPolygon(parts) => {
             count(out, parts.len());
             for (shell, holes) in parts {
-                header(out, 3, z, m);
+                header(out, 3, z, m, ewkb, None);
                 polygon(out, shell, holes, z, m);
             }
         }
         Geometry::GeometryCollection(children) => {
             count(out, children.len());
             for child in children {
-                write_iso_wkb_dims(out, child, z, m);
+                write_wkb_dims(out, child, z, m, ewkb, None);
             }
         }
         Geometry::CompoundCurve(segs) => {
             count(out, segs.len());
             for seg in segs {
-                write_segment(out, seg, z, m);
+                write_segment(out, seg, z, m, ewkb);
             }
         }
-        Geometry::CurvePolygon { exterior, interiors } => write_curve_polygon(out, exterior, interiors, z, m),
+        Geometry::CurvePolygon { exterior, interiors } => write_curve_polygon(out, exterior, interiors, z, m, ewkb),
         Geometry::MultiCurve(curves) => {
             count(out, curves.len());
             for c in curves {
-                write_curve(out, c, z, m);
+                write_curve(out, c, z, m, ewkb);
             }
         }
         Geometry::MultiSurface(surfaces) => {
@@ -170,12 +211,12 @@ fn write_iso_wkb_dims(out: &mut Vec<u8>, geometry: &Geometry, z: bool, m: bool) 
             for s in surfaces {
                 match s {
                     Surface::Polygon { exterior, interiors } => {
-                        header(out, 3, z, m);
+                        header(out, 3, z, m, ewkb, None);
                         polygon(out, exterior, interiors, z, m);
                     }
                     Surface::CurvePolygon { exterior, interiors } => {
-                        header(out, 10, z, m);
-                        write_curve_polygon(out, exterior, interiors, z, m);
+                        header(out, 10, z, m, ewkb, None);
+                        write_curve_polygon(out, exterior, interiors, z, m, ewkb);
                     }
                 }
             }
@@ -188,7 +229,17 @@ fn write_iso_wkb_dims(out: &mut Vec<u8>, geometry: &Geometry, z: bool, m: bool) 
 /// per-member dimension declarations, so they are refused.
 #[cfg(feature = "sqlite")]
 pub(super) fn from_wkb_exact(b: &[u8], budget: &mut DecodeBudget) -> crate::Result<Option<(Geometry, (bool, bool))>> {
-    let mut reader = Wkb { b, pos: 0, depth: 0, exact: true, dimensions: (false, false), budget: Some(budget), budget_error: None };
+    let mut reader = Wkb {
+        b,
+        pos: 0,
+        depth: 0,
+        exact: true,
+        strict_order: true,
+        dimensions: (false, false),
+        srid: None,
+        budget: Some(budget),
+        budget_error: None,
+    };
     let geometry = reader.geometry();
     if let Some(error) = reader.budget_error {
         return Err(error);
@@ -207,7 +258,9 @@ struct Wkb<'a> {
     /// Collections entered.
     depth: u32,
     exact: bool,
+    strict_order: bool,
     dimensions: (bool, bool),
+    srid: Option<i32>,
     #[cfg(feature = "sqlite")]
     budget: Option<&'a mut DecodeBudget>,
     #[cfg(feature = "sqlite")]
@@ -295,7 +348,7 @@ impl Wkb<'_> {
 
     fn geometry(&mut self) -> Option<Geometry> {
         let order = self.bytes::<1>()?[0];
-        if self.exact && order > 1 {
+        if (self.exact || self.strict_order) && order > 1 {
             return None;
         }
         let le = order == 1;
@@ -331,7 +384,10 @@ impl Wkb<'_> {
             }
         }
         if has_srid {
-            let _srid = self.u32(le)?;
+            let srid = self.u32(le)?;
+            if self.depth == 0 {
+                self.srid = Some(srid as i32);
+            }
         }
         Some(match base {
             1 => Geometry::Point(self.coord(le, z, m)?),
