@@ -330,23 +330,17 @@ fn column_kind(profile: &LayerProfile, i: usize, t: FieldType) -> Kind {
     }
 }
 
-/// The GeoArrow extension metadata of a layer's geometry column: its CRS as PROJJSON (or, for
-/// what cannot be converted, an authority code or the WKT). `{}` for an unknown CRS.
-fn crs_metadata(layer: &Layer) -> String {
-    let srs = SpatialRef::from_layer(layer);
+fn crs_metadata_for(srs: &SpatialRef, epsg: Option<u32>) -> serde_json::Value {
     if srs.is_unknown() {
-        return "{}".into();
+        return json!({});
     }
-    // As GDAL's Arrow streams: the EPSG definition of the code the CRS is identified as (an ESRI
-    // `.prj` included), otherwise the stored definition.
-    let epsg = crate::drivers::vector::naming_epsg(layer);
     let wkt = match epsg.and_then(|c| SpatialRef::from_epsg(c).ok()) {
         Some(s) => crate::drivers::wkt::gdal_wkt(&s),
         None => srs.to_file_wkt(),
     };
     // An ESRI CRS keeps its ESRI code, as PROJ identifies it.
     let esri = srs.esri.filter(|_| epsg.is_none());
-    let meta = match wkt.as_deref().and_then(|w| crate::drivers::vector::projjson::from_wkt1(w, epsg)) {
+    match wkt.as_deref().and_then(|w| crate::drivers::vector::projjson::from_wkt1(w, epsg)) {
         Some(mut projjson) => {
             if let Some(code) = esri {
                 projjson["id"] = json!({"authority": "ESRI", "code": code});
@@ -359,8 +353,23 @@ fn crs_metadata(layer: &Layer) -> String {
             (None, None, Some(w)) => json!({"crs": w}),
             (None, None, None) => json!({}),
         },
-    };
-    meta.to_string()
+    }
+}
+
+/// Encodes a [`SpatialRef`] as the JSON object stored in GeoArrow's `ARROW:extension:metadata`
+/// (`{"crs": ..., "crs_type": ...}`, or `{}` when unknown).
+pub fn crs_metadata_value(srs: &SpatialRef) -> serde_json::Value {
+    crs_metadata_for(srs, srs.epsg)
+}
+
+/// The GeoArrow extension metadata of a layer's geometry column: its CRS as PROJJSON (or, for
+/// what cannot be converted, an authority code or the WKT). `{}` for an unknown CRS.
+fn crs_metadata(layer: &Layer) -> String {
+    let srs = SpatialRef::from_layer(layer);
+    // As GDAL's Arrow streams: the EPSG definition of the code the CRS is identified as (an ESRI
+    // `.prj` included), otherwise the stored definition.
+    let epsg = crate::drivers::vector::naming_epsg(layer);
+    crs_metadata_for(&srs, epsg).to_string()
 }
 
 /// The native type a layer's geometries can be written as: their shared type, a mix of a type
