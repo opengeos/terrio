@@ -3135,8 +3135,12 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         matches!(driver, VectorDriver::GPKG | VectorDriver::FlatGeobuf | VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT);
     let chunk_bytes = if ahead { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES };
     let mut reader = readers.remove(0);
-    // A GML layer is read again without the first pass that found its fields.
-    let again = reader.reopen().transpose()?;
+    // A layer that needs a profile is read again from the source it was opened from (a GML layer
+    // without the first pass that found its fields, a remote FlatGeobuf file from its one download),
+    // before the selection below narrows it; one that cannot is opened again. A layer that needs no
+    // profile is not reopened.
+    let profiled = Translator::new(reader.layer(), &options.translate).is_ok_and(|t| profile_first(driver, t.schema(), &options.write));
+    let again = if profiled { reader.reopen().and_then(Result::ok) } else { None };
     reader.set_chunk_bytes(chunk_bytes);
     select_early(&mut reader, &options.translate)?;
     let mut translator = Translator::new(reader.layer(), &options.translate)?;
