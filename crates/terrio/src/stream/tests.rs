@@ -1450,23 +1450,55 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
         ..Default::default()
     };
     assert!(!can_convert_stream(&format!("{base}/cut.fgb"), dir.path().join("f.geojsonl").to_str().unwrap(), &filtered));
-    // `--spat` (the translator's filter, as the CLI and Python set it for FlatGeobuf) filters the
-    // streamed copy: the same requests, and the local file's filtered output.
+    // `--spat` (the translator's filter, as the CLI and Python set it for FlatGeobuf) on a file with
+    // an index reads the index nodes on the way and the features found, not the file: the local
+    // file's filtered output, from fewer bytes than the file and none of its data section at once.
+    let fetched = |ranges: &[Option<String>], len: usize| -> usize {
+        ranges
+            .iter()
+            .map(|r| {
+                let (a, b) = r.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                b.parse::<usize>().unwrap().min(len - 1) + 1 - a.parse::<usize>().unwrap()
+            })
+            .sum()
+    };
     let spat = ConvertOptions {
         translate: VectorTranslateOptions { spatial_filter: Some((-100.0, -20.0, -90.0, 50.0)), ..Default::default() },
         ..Default::default()
     };
     let url = format!("{base}/spat/cut.fgb");
-    let (want, got) = (dir.path().join("spat-local.geojsonl"), dir.path().join("spat-url.geojsonl"));
-    assert!(can_convert_stream(&url, got.to_str().unwrap(), &spat));
-    convert(&local, want.to_str().unwrap(), &spat).unwrap();
-    convert(&url, got.to_str().unwrap(), &spat).unwrap();
-    let (want, got) = (std::fs::read(want).unwrap(), std::fs::read(got).unwrap());
-    assert_eq!(want, got);
-    let kept = want.iter().filter(|&&b| b == b'\n').count();
-    assert!(kept > 0 && kept < 4000, "the filter kept {kept} features");
-    let ranges = std::mem::take(&mut *seen.lock().unwrap());
-    assert_eq!(ranges, [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))]);
+    for ext in ["geojsonl", "fgb"] {
+        let (want, got) = (dir.path().join(format!("spat-local.{ext}")), dir.path().join(format!("spat-url.{ext}")));
+        assert!(can_convert_stream(&url, got.to_str().unwrap(), &spat));
+        convert(&local, want.to_str().unwrap(), &spat).unwrap();
+        convert(&url, got.to_str().unwrap(), &spat).unwrap();
+        let (want, got) = (std::fs::read(want).unwrap(), std::fs::read(got).unwrap());
+        assert_eq!(want, got, "{ext}");
+        if ext == "geojsonl" {
+            let kept = want.iter().filter(|&&b| b == b'\n').count();
+            assert!(kept > 0 && kept < 4000, "the filter kept {kept} features");
+        }
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        let read = fetched(&ranges, bytes.len());
+        assert!(read * 4 < bytes.len() * 3, "{ext}: a filtered conversion fetched {read} of {} bytes", bytes.len());
+        assert!(ranges.len() <= 12, "{ext}: {} requests", ranges.len());
+        assert!(!ranges.contains(&Some(format!("bytes={data_start}-{}", bytes.len() - 1))), "{ext}: the data section was copied");
+    }
+    // Without an index the filter is applied to the streamed copy, as to a conversion that is not
+    // filtered: the file in full, and the local file's filtered output.
+    let plain = dir.path().join("plain.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.last_mut().unwrap().geometry = None;
+    crate::write_vector(&[layer], &plain, &Default::default()).unwrap();
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    assert_eq!(fgb::parse_header(&plain_bytes).unwrap().1.index_size, 0);
+    let (plain_base, plain_seen) = crate::http::test_server(plain_bytes.clone());
+    let (want, got) = (dir.path().join("plain-local.geojsonl"), dir.path().join("plain-url.geojsonl"));
+    convert(&plain, want.to_str().unwrap(), &spat).unwrap();
+    convert(&format!("{plain_base}/plain.fgb"), got.to_str().unwrap(), &spat).unwrap();
+    assert_eq!(std::fs::read(want).unwrap(), std::fs::read(got).unwrap());
+    let ranges = std::mem::take(&mut *plain_seen.lock().unwrap());
+    assert!(ranges.len() <= 4 && fetched(&ranges, plain_bytes.len()) <= plain_bytes.len() + 16_384, "{ranges:?}");
     // A file the allowed drivers refuse is not downloaded.
     crate::config::push_scope(std::collections::HashMap::from([("TERRIO_ALLOWED_DRIVERS".to_string(), Some("GTiff".to_string()))]));
     let refused = convert(&format!("{base}/refused/cut.fgb"), dir.path().join("refused.geojsonl").to_str().unwrap(), &Default::default());

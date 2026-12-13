@@ -3062,9 +3062,20 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         return convert_whole(src, dst, options);
     }
     // A remote FlatGeobuf is downloaded once without its index, then read from the copy (twice for
-    // outputs that need a profile).
+    // outputs that need a profile), unless the conversion is filtered by a rectangle in the layer's
+    // CRS that selects a small part of a file with an index: then the features are those
+    // `open_vector` reads through it (the index nodes on the way and the features found), translated
+    // and written as it does.
     #[cfg(all(remote, feature = "flatgeobuf"))]
     if remote_flatgeobuf(src, &options.open) {
+        let t = &options.translate;
+        if let Some(bbox) = t.spatial_filter.filter(|_| t.spatial_filter_srs.is_none() && t.src_srs.is_none())
+            && !options.open.has_range()
+            && crate::drivers::vector::flatgeobuf::remote_index_selects(src, bbox)
+        {
+            let open = VectorOpenOptions { spatial_filter: Some(bbox), ..options.open.clone() };
+            return convert_whole(src, dst, &ConvertOptions { open, ..options.clone() });
+        }
         let copy = flatgeobuf_copy(src)?;
         return convert(copy.as_str(), dst, options).map_err(|e| crate::dataset::naming_resolved_dataset(e, src, &copy));
     }

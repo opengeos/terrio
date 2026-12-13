@@ -511,6 +511,40 @@ pub(crate) fn read_remote(path: &str, bbox: (f64, f64, f64, f64)) -> Result<Opti
     Ok(Some(crate::dataset::fix_layer(layer, &name, VectorDriver::FlatGeobuf)))
 }
 
+/// The most feature bytes [`remote_index_selects`] lets a read through the index hold in memory.
+#[cfg(remote)]
+const INDEX_READ_BYTES: f64 = 16.0 * 1024.0 * 1024.0;
+
+/// Whether reading the features of the remote FlatGeobuf file at `path` that intersect `bbox`
+/// through its spatial index ([`read_remote`]) is the right route for a conversion: the file has an
+/// index, and the features found are expected to fit in memory, taking them as the share of the
+/// file's data that `bbox` covers of its extent. A wider filter is better streamed from a copy of
+/// the file, as an unfiltered conversion is. A read that fails is not an answer: `false`.
+#[cfg(remote)]
+pub(crate) fn remote_index_selects(path: &str, bbox: (f64, f64, f64, f64)) -> bool {
+    let Some(remote) = crate::vfs::Location::parse(path).remote() else { return false };
+    let Ok(mut file) = crate::http::RangeReader::open(&remote) else { return false };
+    let len = file.len();
+    let Ok(prepared) = PreparedIndex::open(&mut file, len) else { return false };
+    let info = &prepared.info;
+    if info.index_size == 0 {
+        return false;
+    }
+    extent_share(info.extent, bbox) * (len - info.header_size - info.index_size) as f64 <= INDEX_READ_BYTES
+}
+
+/// The share of a file's extent `bbox` covers, per axis (an axis the extent has no width on counts
+/// whole when `bbox` reaches it): 1 without an extent.
+#[cfg(remote)]
+fn extent_share(extent: Option<[f64; 4]>, bbox: (f64, f64, f64, f64)) -> f64 {
+    let (x0, y0, x1, y1) = super::corners_extent(bbox);
+    let Some([ex0, ey0, ex1, ey1]) = extent else { return 1.0 };
+    let axis = |lo: f64, hi: f64, elo: f64, ehi: f64| {
+        if ehi > elo { (hi.min(ehi) - lo.max(elo)).max(0.0) / (ehi - elo) } else { f64::from(lo <= ehi && hi >= elo) }
+    };
+    axis(x0, x1, ex0, ex1) * axis(y0, y1, ey0, ey1)
+}
+
 fn read_impl<R: std::io::Read + std::io::Seek>(
     r: &mut R,
     file_len: u64,
@@ -1456,6 +1490,20 @@ mod tests {
             let names: Vec<_> = schema.layers.iter().map(|l| l.name.clone()).collect();
             assert_eq!(names, opened.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(), "{query}");
         }
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn extent_share_is_the_covered_part_of_the_extent() {
+        let extent = Some([0.0, 0.0, 10.0, 20.0]);
+        assert_eq!(extent_share(extent, (2.0, 0.0, 7.0, 20.0)), 0.5);
+        assert_eq!(extent_share(extent, (-5.0, -5.0, 50.0, 50.0)), 1.0);
+        assert_eq!(extent_share(extent, (11.0, 0.0, 12.0, 20.0)), 0.0);
+        assert_eq!(extent_share(extent, (7.0, 20.0, 2.0, 0.0)), 0.5, "corners in any order");
+        assert_eq!(extent_share(None, (0.0, 0.0, 1.0, 1.0)), 1.0);
+        // A file of points on one line has no width there.
+        assert_eq!(extent_share(Some([5.0, 0.0, 5.0, 10.0]), (4.0, 0.0, 6.0, 5.0)), 0.5);
+        assert_eq!(extent_share(Some([5.0, 0.0, 5.0, 10.0]), (6.0, 0.0, 7.0, 5.0)), 0.0);
     }
 
     #[cfg(remote)]
