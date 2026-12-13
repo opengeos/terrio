@@ -1096,7 +1096,7 @@ fn coords(e: &Element, ctx: DimCtx) -> Vec<Coord> {
             let tokens: Vec<&str> = e.text.split_ascii_whitespace().collect();
             let nums: Vec<f64> = tokens.iter().filter_map(|t| t.parse().ok()).collect();
             // A single <gml:pos> with three valid numbers and no explicit srsDimension is 3D,
-            // matching GDAL's OGR_G_CreateFromGML / OGR_G_ExportToGML.
+            // matching GDAL 3.13.3 for both GML layer reads and OGR_G_CreateFromGML.
             let dim = if !ctx.explicit && ctx.dim == 2 && tokens.len() == 3 && nums.len() == 3 { 3 } else { ctx.dim.max(2) };
             for c in nums.chunks_exact(dim) {
                 out.push(Coord { x: c[0], y: c[1], z: (dim > 2).then(|| c[2]), m: None });
@@ -1306,7 +1306,8 @@ fn parse_curve_element(e: &Element, ctx: DimCtx) -> Option<Curve> {
                 if !segs.is_empty() {
                     return collapse_segments(segs);
                 }
-                return None;
+                // Match CompositeCurve and GDAL 3.13.3: an empty <gml:segments/> decodes as an empty LineString.
+                return Some(Curve::LineString(Vec::new()));
             }
             Some(Curve::LineString(coords(e, ctx)))
         }
@@ -1541,25 +1542,53 @@ fn resolve_geometry_srs(name: &str) -> Result<Option<SpatialRef>> {
     }
 }
 
-fn srs_dim_and_swap(name: &str, options: &GmlGeometryReadOptions) -> Result<(usize, bool)> {
-    let srs = resolve_geometry_srs(name)?;
-    let dim = if srs.as_ref().is_some_and(|s| s.compound_parts().is_some()) { 3 } else { 2 };
-    let authority_north_east = authority_axis_order(name) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
-    Ok((dim, options.swaps(authority_north_east)))
+/// Axis-swap state inherited from an ancestor or declared on the current geometry element.
+#[derive(Clone, Copy)]
+enum InheritedSwap {
+    /// No `srsName` seen on this element or its ancestors.
+    None,
+    /// An `srsName` was seen, but could not be resolved (warning already emitted).
+    Unresolved,
+    /// An `srsName` resolved with this swap decision.
+    Resolved(bool),
 }
 
-fn validate_descendant_swaps(node: &Element, expected_swap: bool, options: &GmlGeometryReadOptions) -> Result<()> {
+fn srs_dim_and_swap(name: &str, options: &GmlGeometryReadOptions) -> Result<(usize, Option<bool>)> {
+    let srs = resolve_geometry_srs(name)?;
+    let dim = if srs.as_ref().is_some_and(|s| s.compound_parts().is_some()) { 3 } else { 2 };
+    let swap = srs.as_ref().map(|resolved| {
+        let authority_north_east = authority_axis_order(name) && resolved.has_north_east_axis_order();
+        options.swaps(authority_north_east)
+    });
+    Ok((dim, swap))
+}
+
+fn collect_descendant_srs(
+    node: &Element,
+    expected_swap: &mut Option<bool>,
+    has_compound_3d: &mut bool,
+    options: &GmlGeometryReadOptions,
+) -> Result<()> {
     for child in &node.children {
         if let Some(name) = child.attr("srsName") {
             let (dim, swap) = srs_dim_and_swap(name, options)?;
             if dim == 3 {
+                *has_compound_3d = true;
                 validate_geometry_dimensions(child, dim)?;
             }
-            if swap != expected_swap {
-                return Err(Error::InvalidData("GML: mixed srsName axis conventions within a leaf geometry are not supported".into()));
+            if let Some(actual) = swap {
+                match *expected_swap {
+                    Some(expected) if expected != actual => {
+                        return Err(Error::InvalidData(
+                            "GML: mixed srsName axis conventions within a leaf geometry are not supported".into(),
+                        ));
+                    }
+                    None => *expected_swap = Some(actual),
+                    Some(_) => {}
+                }
             }
         }
-        validate_descendant_swaps(child, expected_swap, options)?;
+        collect_descendant_srs(child, expected_swap, has_compound_3d, options)?;
     }
     Ok(())
 }
@@ -1567,7 +1596,7 @@ fn validate_descendant_swaps(node: &Element, expected_swap: bool, options: &GmlG
 fn parse_geometry_node(
     node: &Element,
     inherited_dim: DimCtx,
-    inherited_swap: Option<bool>,
+    inherited_swap: InheritedSwap,
     options: &GmlGeometryReadOptions,
 ) -> Result<Option<Geometry>> {
     let (dim, my_swap) = if let Some(name) = node.attr("srsName") {
@@ -1576,7 +1605,11 @@ fn parse_geometry_node(
             validate_geometry_dimensions(node, srs_dim)?;
         }
         let base = if srs_dim == 3 { DimCtx { dim: 3, explicit: false } } else { DimCtx { dim: 2, explicit: inherited_dim.explicit } };
-        (base.inherit(node), Some(swap))
+        let next_swap = match swap {
+            Some(s) => InheritedSwap::Resolved(s),
+            None => InheritedSwap::Unresolved,
+        };
+        (base.inherit(node), next_swap)
     } else {
         (inherited_dim.inherit(node), inherited_swap)
     };
@@ -1679,23 +1712,22 @@ fn parse_geometry_node(
             parse_geometry_node(child, dim, my_swap, options)
         }
         _ => {
-            let (leaf_dim, swap) = match my_swap {
-                Some(s) => {
-                    validate_descendant_swaps(node, s, options)?;
-                    (dim, s)
-                }
-                None => match srs_name_of(node) {
-                    Some(name) => {
-                        let (srs_dim, s) = srs_dim_and_swap(name, options)?;
-                        if srs_dim == 3 {
-                            validate_geometry_dimensions(node, srs_dim)?;
-                        }
-                        validate_descendant_swaps(node, s, options)?;
-                        let leaf_dim = if srs_dim == 3 && !dim.explicit { DimCtx { dim: 3, explicit: false } } else { dim };
-                        (leaf_dim, s)
-                    }
-                    None => (dim, options.swaps(false)),
-                },
+            let mut expected = match my_swap {
+                InheritedSwap::Resolved(s) => Some(s),
+                InheritedSwap::Unresolved | InheritedSwap::None => None,
+            };
+            let mut has_compound_3d = false;
+            collect_descendant_srs(node, &mut expected, &mut has_compound_3d, options)?;
+            let leaf_dim = if matches!(my_swap, InheritedSwap::None) && has_compound_3d && !dim.explicit {
+                validate_geometry_dimensions(node, 3)?;
+                DimCtx { dim: 3, explicit: false }
+            } else {
+                dim
+            };
+            let swap = match my_swap {
+                InheritedSwap::Resolved(s) => s,
+                InheritedSwap::Unresolved => options.swaps(false),
+                InheritedSwap::None => expected.unwrap_or_else(|| options.swaps(false)),
             };
             validate_geometry_coords(node, leaf_dim)?;
             let Some(geom) = geometry_with_dim(node, leaf_dim) else {
@@ -1744,7 +1776,7 @@ fn is_xml_ncname(s: &str) -> bool {
 /// `options.swap_coordinates = GmlSwapCoordinates::No` to keep file-order coordinates.
 pub fn parse_geometry(gml: &str, options: &GmlGeometryReadOptions) -> Result<Geometry> {
     let root = xml::parse_strict(gml)?;
-    parse_geometry_node(&root, DimCtx { dim: 2, explicit: false }, None, options)?
+    parse_geometry_node(&root, DimCtx { dim: 2, explicit: false }, InheritedSwap::None, options)?
         .ok_or_else(|| Error::InvalidData(format!("GML: unsupported or invalid geometry element <{}>", root.name)))
 }
 
@@ -3093,5 +3125,66 @@ mod tests {
             assert_eq!(Geometry::from_wkt(&wkt).unwrap(), empty, "round-trip failed for {wkt}");
         }
         assert!(Geometry::from_wkt("NOT_A_GEOM (1 2)").is_err());
+    }
+
+    #[test]
+    fn gml_layer_iau_url_pos3_empty_compound_curve_and_unresolved_descendant_srs() {
+        // Third-party GML layer with IAU OGC URL and URN swaps north/east -> XY, matching GDAL 3.13.3.
+        for srs in ["http://www.opengis.net/def/crs/IAU/2015/49900", "urn:ogc:def:crs:IAU:2015:49900"] {
+            let doc = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml/3.2">
+  <ogr:featureMember>
+    <ogr:pts gml:id="pts.0">
+      <ogr:geometryProperty>
+        <gml:Point srsName="{srs}" gml:id="pts.geom.0"><gml:pos>10 20</gml:pos></gml:Point>
+      </ogr:geometryProperty>
+    </ogr:pts>
+  </ogr:featureMember>
+</ogr:FeatureCollection>"#
+            );
+            let layers = parse(&xml::parse(&doc).unwrap(), None).unwrap();
+            assert_eq!(SpatialRef::from_layer(&layers[0]).authority(), Some(("IAU_2015", 49900)));
+            assert_eq!(layers[0].features[0].geometry, Some(Geometry::point(20.0, 10.0)), "srs={srs}");
+        }
+
+        // Layer-level 3-value <gml:pos> under a 2D CRS without explicit srsDimension preserves Z,
+        // matching GDAL 3.13.3's OGR GML layer reader and OGR_G_CreateFromGML.
+        let pos3_doc = r#"<?xml version="1.0" encoding="utf-8"?>
+<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml/3.2">
+  <ogr:featureMember>
+    <ogr:pts gml:id="pts.0">
+      <ogr:geometryProperty>
+        <gml:Point srsName="EPSG:4326" gml:id="pts.geom.0"><gml:pos>1 2 3</gml:pos></gml:Point>
+      </ogr:geometryProperty>
+    </ogr:pts>
+  </ogr:featureMember>
+</ogr:FeatureCollection>"#;
+        let layers = parse(&xml::parse(pos3_doc).unwrap(), None).unwrap();
+        assert_eq!(layers[0].features[0].geometry, Some(Geometry::point_z(1.0, 2.0, 3.0)));
+
+        // Empty CompoundCurve matches GDAL 3.13.3: writes empty CompositeCurve or Curve/segments
+        // and reads back as empty LineString in both modes.
+        let empty_cc = Geometry::CompoundCurve(Vec::new());
+        for mode in [GmlCompoundCurve::CompositeCurve, GmlCompoundCurve::Curve] {
+            let xml = empty_cc.to_gml(&GmlGeometryOptions { compound_curve: mode, ..Default::default() }).unwrap();
+            assert_eq!(Geometry::from_gml(&xml).unwrap(), Geometry::LineString(Vec::new()), "mode={mode:?} xml={xml}");
+        }
+
+        // Unresolvable descendant srsName under a north/east URN leaf warns instead of failing as
+        // mixed axis conventions, while a conflicting resolved descendant still fails.
+        let unresolved_child = r#"<gml:Polygon srsName="urn:ogc:def:crs:EPSG::4326">
+            <gml:exterior><gml:LinearRing srsName="UNKNOWN:999"><gml:posList>43 12 43 13 44 13 43 12</gml:posList></gml:LinearRing></gml:exterior>
+        </gml:Polygon>"#;
+        let poly = Geometry::from_gml(unresolved_child).unwrap();
+        match poly {
+            Geometry::Polygon { exterior, .. } => assert_eq!(exterior.coords()[0], Coord::xy(12.0, 43.0)),
+            other => panic!("expected Polygon, got {other:?}"),
+        }
+
+        let conflicting_child = r#"<gml:Polygon srsName="urn:ogc:def:crs:EPSG::4326">
+            <gml:exterior><gml:LinearRing srsName="EPSG:4326"><gml:posList>12 43 13 43 13 44 12 43</gml:posList></gml:LinearRing></gml:exterior>
+        </gml:Polygon>"#;
+        assert!(matches!(Geometry::from_gml(conflicting_child), Err(Error::InvalidData(_))));
     }
 }
