@@ -1951,13 +1951,22 @@ impl ObjectFetcher {
     ///
     /// Readers that ask for the same range of an object at once, whatever their fetcher (the
     /// threads of a read, or readers of one file, reading windows that share a chunk), send one
-    /// request between them, except under a STAC asset read policy, whose consent each read checks.
+    /// request between them, except under a STAC asset read policy, whose consent each read checks,
+    /// and for a fetcher that expects a validator.
     pub(crate) fn get(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
-        if crate::stac::AssetReadPolicy::current().is_some() {
+        // Not shared: under a STAC asset read policy (its consent is checked by each read), nor by a
+        // fetcher that expects a validator or a cache key (a response of another version, or sent
+        // under other settings, must fail its read or be known to it: its open decides).
+        if crate::stac::AssetReadPolicy::current().is_some() || self.expected_validator.get().is_some() || self.expected_key.get().is_some()
+        {
             return self.get_as(remote, range, FetchKind::Object);
         }
-        let id = self.scoped(|| format!("{} {range:?}", self.client(remote).cache_key()));
-        share_object_read(id, || self.get_as(remote, range, FetchKind::Object))
+        // One client names the request and sends it.
+        let client = self.scoped(|| self.client(remote));
+        let id = (client.cache_key(), format!("{range:?} {}", client.options.user_agent));
+        share_object_read(id, self.options.timeout.unwrap_or(WAIT_IN_FLIGHT), || {
+            self.scoped(|| self.get_with_client(client, remote, range, FetchKind::Object))
+        })
     }
 
     /// [`ObjectFetcher::get`] of a small metadata document (a Zarr store's `zarr.json` or
@@ -2029,7 +2038,11 @@ impl ObjectFetcher {
     }
 
     fn get_with_options(&self, remote: &Remote, range: ByteRange, kind: FetchKind) -> Result<Option<Vec<u8>>> {
-        let mut client = self.client(remote);
+        self.get_with_client(self.client(remote), remote, range, kind)
+    }
+
+    /// [`ObjectFetcher::get_with_options`] with the client that sends the request.
+    fn get_with_client(&self, mut client: Client, remote: &Remote, range: ByteRange, kind: FetchKind) -> Result<Option<Vec<u8>>> {
         let header = match range {
             ByteRange::Whole => None,
             ByteRange::At(_, 0) | ByteRange::Suffix(0) => return Ok(Some(Vec::new())),
@@ -2912,10 +2925,16 @@ impl Drop for Claim {
 /// What the readers of one object range wait for ([`share_object_read`]).
 enum ObjectRead {
     Pending,
-    /// The request failed, or its thread panicked: each waiting reader requests it itself.
+    /// The request failed, or its thread panicked, or every reader has taken the object: a reader
+    /// that finds it so requests the object itself.
     Failed,
-    /// The object, `None` when it is missing.
-    Done(Option<Vec<u8>>),
+    /// The object, `None` when it is missing, and how many of the readers (the request's and
+    /// those waiting for it) have yet to take it: the last takes the bytes themselves when no other
+    /// reader still copies them, so that readers hold no more buffers than without sharing.
+    Done {
+        object: Option<Arc<Vec<u8>>>,
+        left: usize,
+    },
 }
 
 /// An object read in flight, and the readers waiting for it.
@@ -2933,7 +2952,9 @@ static OBJECT_FLIGHTS: Mutex<ObjectFlights> = Mutex::new(ObjectFlights { pid: 0,
 
 struct ObjectFlights {
     pid: u32,
-    reads: BTreeMap<String, Arc<ObjectFlight>>,
+    /// By the request's cache key ([`Client::cache_key`]) and, as its settings go, the range and
+    /// the User-Agent.
+    reads: BTreeMap<(String, String), Arc<ObjectFlight>>,
 }
 
 /// [`OBJECT_FLIGHTS`], emptied first in a process that did not fill it (a forked child).
@@ -2949,20 +2970,39 @@ fn object_flights() -> std::sync::MutexGuard<'static, ObjectFlights> {
 }
 
 impl ObjectFlight {
-    /// The object once the request in flight is answered: `None` when it failed, after
-    /// [`WAIT_IN_FLIGHT`], when a fork begins or when the read is cancelled, so that the reader
-    /// requests the object itself, as it would have without the other reader.
-    fn wait(&self) -> Option<Option<Vec<u8>>> {
-        let until = Instant::now().checked_add(WAIT_IN_FLIGHT);
+    /// Takes the object from a read that is done: `None` when it is not (any more).
+    fn take(read: &mut ObjectRead) -> Option<Option<Arc<Vec<u8>>>> {
+        let ObjectRead::Done { object, left } = read else { return None };
+        let mine = object.clone();
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            *read = ObjectRead::Failed;
+        }
+        Some(mine)
+    }
+
+    /// The bytes of an object taken ([`ObjectFlight::take`]): the buffer itself for the last
+    /// reader that holds it, else a copy.
+    fn owned(object: Option<Arc<Vec<u8>>>) -> Option<Vec<u8>> {
+        object.map(|bytes| Arc::try_unwrap(bytes).unwrap_or_else(|shared| shared.as_ref().clone()))
+    }
+
+    /// The object once the request in flight is answered: `None` when it failed, after `limit`
+    /// (the reader's timeout, or [`WAIT_IN_FLIGHT`] without one), when a fork begins or when the
+    /// read is cancelled, so that the reader requests the object itself, as it would have without
+    /// the other reader.
+    fn wait(&self, limit: Duration) -> Option<Option<Vec<u8>>> {
+        let until = Instant::now().checked_add(limit);
         let cancel = CANCEL_READS.with_borrow(Clone::clone);
         let mut read = self.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            match &*read {
-                ObjectRead::Done(object) => return Some(object.clone()),
-                ObjectRead::Failed => return None,
-                ObjectRead::Pending => {}
+            if let ObjectRead::Done { .. } = &*read {
+                // Copied under the lock: the readers take their copies one at a time, so that
+                // not all of them hold a large object at once besides what they decode of it.
+                let object = Self::take(&mut read)?;
+                return Some(Self::owned(object));
             }
-            if cancel.iter().any(|flag| flag.load(Ordering::SeqCst)) || crate::par::fork_pending() {
+            if matches!(*read, ObjectRead::Failed) || cancel.iter().any(|flag| flag.load(Ordering::SeqCst)) || crate::par::fork_pending() {
                 return None;
             }
             let left = match until {
@@ -2977,24 +3017,33 @@ impl ObjectFlight {
 /// The request of an object range that [`OBJECT_FLIGHTS`] lists; it leaves the list when it
 /// drops, on success, failure or panic, and the readers waiting for it go on.
 struct ObjectLead {
-    id: String,
+    id: (String, String),
     flight: Arc<ObjectFlight>,
 }
 
 impl ObjectLead {
-    /// Takes the request out of the list and gives the readers waiting for it the object, if it
-    /// was read (a copy is made only when a reader waits).
-    fn finish(self, object: Option<&Option<Vec<u8>>>) {
+    /// Takes the request out of the list, gives the readers waiting for it the object if it was
+    /// read (shared, not copied, unless a reader waits), and returns the result.
+    fn finish(self, result: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
         let waiting = {
             let mut flights = object_flights();
             if flights.reads.get(&self.id).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
                 flights.reads.remove(&self.id);
             }
-            Arc::strong_count(&self.flight) > 1
+            Arc::strong_count(&self.flight) - 1
         };
-        if let (true, Some(object)) = (waiting, object) {
-            *self.flight.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ObjectRead::Done(object.clone());
-        }
+        let object = match result {
+            Ok(object) if waiting > 0 => object,
+            result => return result,
+        };
+        let shared = object.map(Arc::new);
+        let mut read = self.flight.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *read = ObjectRead::Done { object: shared, left: waiting + 1 };
+        self.flight.done.notify_all();
+        // The request's own reader copies first, as the waiting readers do after it (see
+        // [`ObjectFlight::wait`]).
+        let mine = ObjectFlight::take(&mut read);
+        Ok(ObjectFlight::owned(mine.flatten()))
     }
 }
 
@@ -3016,8 +3065,8 @@ impl Drop for ObjectLead {
 }
 
 /// Reads the object range `id` with `fetch`, or takes what another reader's request for it, in
-/// flight now, returns.
-fn share_object_read(id: String, fetch: impl FnOnce() -> Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+/// flight now, returns, waiting `limit` at most.
+fn share_object_read(id: (String, String), limit: Duration, fetch: impl FnOnce() -> Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
     let (flight, waiting) = {
         let mut flights = object_flights();
         match flights.reads.get(&id).cloned() {
@@ -3030,15 +3079,14 @@ fn share_object_read(id: String, fetch: impl FnOnce() -> Result<Option<Vec<u8>>>
         }
     };
     if waiting {
-        return match flight.wait() {
+        return match flight.wait(limit) {
             Some(object) => Ok(object),
             None => fetch(),
         };
     }
     let lead = ObjectLead { id, flight };
     let result = fetch();
-    lead.finish(result.as_ref().ok());
-    result
+    lead.finish(result)
 }
 
 /// Whether a test holds [`cache_test_guard`]: the process-wide cache then drops nothing.
@@ -3120,6 +3168,7 @@ fn path_options_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<String, B
 /// readers opened before it decoded.
 pub fn clear_cache() {
     s3_regions().clear();
+    object_flights().reads.clear();
     let mut cache = file_cache();
     cache.files.clear();
     cache.missing.clear();
@@ -3309,6 +3358,8 @@ impl FileCache {
     /// [`ObjectFetcher::forget_document`], [`ObjectFetcher::record_change`]), for the document
     /// reads in flight.
     fn record_forgotten(&mut self, written: WrittenMatcher) {
+        // A read that starts after it does not join the request in flight for the object.
+        object_flights().reads.retain(|(key, _), _| !written(key));
         self.writes += 1;
         self.written.push_back((self.writes, written));
         if self.written.len() > WRITES_MAX {
@@ -5903,7 +5954,7 @@ pub(crate) mod tests {
         let calls = AtomicU64::new(0);
         let (started, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
         let first = |object: Option<Vec<u8>>| {
-            share_object_read("shared-read-a".into(), || {
+            share_object_read(("shared-read-a".into(), String::new()), WAIT_IN_FLIGHT, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 started.wait();
                 go.wait();
@@ -5913,10 +5964,12 @@ pub(crate) mod tests {
         std::thread::scope(|s| {
             let a = s.spawn(|| first(None));
             started.wait();
-            let b = s.spawn(|| share_object_read("shared-read-a".into(), || panic!("requested while in flight")));
+            let b = s.spawn(|| {
+                share_object_read(("shared-read-a".into(), String::new()), WAIT_IN_FLIGHT, || panic!("requested while in flight"))
+            });
             // The second reader is waiting once it has taken the flight (it holds one more reference).
             let until = Instant::now() + Duration::from_secs(10);
-            while object_flights().reads.get("shared-read-a").is_none_or(|f| Arc::strong_count(f) < 3) {
+            while object_flights().reads.get(&("shared-read-a".to_string(), String::new())).is_none_or(|f| Arc::strong_count(f) < 3) {
                 assert!(Instant::now() < until, "the second reader did not wait");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -5925,8 +5978,8 @@ pub(crate) mod tests {
             assert_eq!(b.join().unwrap().unwrap(), None);
         });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(!object_flights().reads.contains_key("shared-read-a"));
-        let again = share_object_read("shared-read-a".into(), || Ok(Some(vec![1, 2])));
+        assert!(!object_flights().reads.contains_key(&("shared-read-a".to_string(), String::new())));
+        let again = share_object_read(("shared-read-a".into(), String::new()), WAIT_IN_FLIGHT, || Ok(Some(vec![1, 2])));
         assert_eq!(again.unwrap(), Some(vec![1, 2]));
     }
 
@@ -5937,16 +5990,16 @@ pub(crate) mod tests {
         let (started, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
         std::thread::scope(|s| {
             let a = s.spawn(|| {
-                share_object_read("shared-read-b".into(), || {
+                share_object_read(("shared-read-b".into(), String::new()), WAIT_IN_FLIGHT, || {
                     started.wait();
                     go.wait();
                     Err(Error::Http("first failed".into()))
                 })
             });
             started.wait();
-            let b = s.spawn(|| share_object_read("shared-read-b".into(), || Ok(Some(vec![7]))));
+            let b = s.spawn(|| share_object_read(("shared-read-b".into(), String::new()), WAIT_IN_FLIGHT, || Ok(Some(vec![7]))));
             let until = Instant::now() + Duration::from_secs(10);
-            while object_flights().reads.get("shared-read-b").is_none_or(|f| Arc::strong_count(f) < 3) {
+            while object_flights().reads.get(&("shared-read-b".to_string(), String::new())).is_none_or(|f| Arc::strong_count(f) < 3) {
                 assert!(Instant::now() < until, "the second reader did not wait");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -5954,6 +6007,111 @@ pub(crate) mod tests {
             assert!(a.join().unwrap().is_err());
             assert_eq!(b.join().unwrap().unwrap(), Some(vec![7]));
         });
+    }
+
+    /// A reader waits for a request in flight no longer than its own timeout: after it, it requests
+    /// the object itself while the first request is still out.
+    #[test]
+    fn a_wait_for_an_object_in_flight_ends_at_the_readers_timeout() {
+        let release = std::sync::Barrier::new(2);
+        let started = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                share_object_read(("shared-read-c".into(), String::new()), WAIT_IN_FLIGHT, || {
+                    started.wait();
+                    release.wait();
+                    Ok(Some(vec![1]))
+                })
+            });
+            started.wait();
+            let begun = Instant::now();
+            let b = share_object_read(("shared-read-c".into(), String::new()), Duration::from_millis(100), || Ok(Some(vec![2])));
+            assert_eq!(b.unwrap(), Some(vec![2]), "its own request, the first still out");
+            assert!(begun.elapsed() < Duration::from_secs(10));
+            release.wait();
+            assert_eq!(a.join().unwrap().unwrap(), Some(vec![1]));
+        });
+    }
+
+    /// A fetcher that expects the validator of its file's open sends its own requests: a response
+    /// of another version of the file than its open read fails its read, which another reader's
+    /// response must not hide.
+    #[cfg(feature = "grib")]
+    #[test]
+    fn a_fetcher_expecting_a_validator_does_not_share_requests() {
+        let _serial = cache_test_guard();
+        let (url, count) = serve(test_data(), Mode::Slow);
+        let first = ObjectFetcher::new();
+        let second = ObjectFetcher::new();
+        second.expect_validator("\"v1\"".into());
+        let remote = Remote::Url(url);
+        let opened = count.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| first.get(&remote, ByteRange::At(100, 50)).unwrap());
+            wait_for_request(&count, opened);
+            let b = s.spawn(|| second.get(&remote, ByteRange::At(100, 50)).unwrap());
+            assert_eq!(a.join().unwrap().unwrap(), test_data()[100..150]);
+            assert_eq!(b.join().unwrap().unwrap(), test_data()[100..150]);
+        });
+        assert_eq!(count.load(Ordering::SeqCst) - opened, 2);
+    }
+
+    /// A read that starts after its object was written, or after the cache was cleared, sends its
+    /// own request rather than join one sent before.
+    #[test]
+    fn reads_after_a_write_do_not_join_a_request_sent_before_it() {
+        let _serial = cache_test_guard();
+        for clear in [false, true] {
+            let id = ("http://h/written/chunk 0123".to_string(), "At(0, 8)".to_string());
+            let started = std::sync::Barrier::new(2);
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            std::thread::scope(|s| {
+                let leader = s.spawn(|| {
+                    share_object_read(id.clone(), WAIT_IN_FLIGHT, || {
+                        started.wait();
+                        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                        Ok(Some(vec![1]))
+                    })
+                });
+                started.wait();
+                if clear {
+                    clear_cache();
+                } else {
+                    forget_object(&Remote::Url("http://h/written/chunk".into()));
+                }
+                let begun = Instant::now();
+                let own = share_object_read(id.clone(), WAIT_IN_FLIGHT, || Ok(Some(vec![9])));
+                assert_eq!(own.unwrap(), Some(vec![9]), "clear: {clear}");
+                assert!(begun.elapsed() < Duration::from_secs(5), "clear: {clear}");
+                release.send(()).unwrap();
+                assert_eq!(leader.join().unwrap().unwrap(), Some(vec![1]));
+            });
+        }
+    }
+
+    /// The readers of one range that a fetcher's request settings (the User-Agent) tell apart send
+    /// their own requests.
+    #[test]
+    fn requests_with_another_user_agent_are_not_shared() {
+        let _serial = cache_test_guard();
+        let (url, count) = serve(test_data(), Mode::Slow);
+        let first = ObjectFetcher::new();
+        let mut options = HttpOptions::from_env();
+        options.user_agent = "another/1".into();
+        let mut second = ObjectFetcher::new();
+        second.agent = agent(&options);
+        second.options = options;
+        let remote = Remote::Url(url);
+        let opened = count.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| first.get(&remote, ByteRange::At(100, 50)).unwrap());
+            wait_for_request(&count, opened);
+            let b = s.spawn(|| second.get(&remote, ByteRange::At(100, 50)).unwrap());
+            assert_eq!(a.join().unwrap().unwrap(), test_data()[100..150]);
+            assert_eq!(b.join().unwrap().unwrap(), test_data()[100..150]);
+        });
+        assert_eq!(count.load(Ordering::SeqCst) - opened, 2);
     }
 
     /// Returns once the server has received a request more than the `seen` it had.

@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use terrio::{Window, WindowOptions};
 
-/// Serves the files of `root` on a local port, each answer waiting `delay` (a distant server),
-/// and records the paths requested. Returns the base URL and the paths.
-fn serve(root: PathBuf, delay: std::time::Duration) -> (String, Arc<Mutex<Vec<String>>>) {
+/// Serves the files of `root` on a local port, and records the paths requested. Returns the base
+/// URL and the paths. A chunk is answered once `gate` reaches `need` (the readers have all started
+/// their reads, whatever the load of the machine), and `margin` later, so that a reader that is
+/// slow to ask is still in time.
+fn serve(root: PathBuf, gate: Arc<AtomicU64>, need: u64, margin: std::time::Duration) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let paths = Arc::new(Mutex::new(Vec::new()));
@@ -20,7 +22,7 @@ fn serve(root: PathBuf, delay: std::time::Duration) -> (String, Arc<Mutex<Vec<St
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let (root, seen) = (root.clone(), seen.clone());
+            let (root, seen, gate) = (root.clone(), seen.clone(), gate.clone());
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
@@ -35,7 +37,13 @@ fn serve(root: PathBuf, delay: std::time::Duration) -> (String, Arc<Mutex<Vec<St
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
                 seen.lock().unwrap().push(path.clone());
-                std::thread::sleep(delay);
+                if path.contains("/c/") {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while gate.load(Ordering::SeqCst) < need && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    std::thread::sleep(margin);
+                }
                 let file = root.join(&path);
                 let Ok(body) = std::fs::read(&file).map_err(|_| ()).and_then(|d| if file.is_file() { Ok(d) } else { Err(()) }) else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -82,18 +90,20 @@ fn write_store(dir: &std::path::Path) {
 fn threads_reading_the_same_chunks_at_once_request_each_once() {
     let dir = tempfile::tempdir().unwrap();
     write_store(dir.path());
-    let (url, paths) = serve(dir.path().to_path_buf(), std::time::Duration::from_millis(400));
-    let name = format!("ZARR:\"{url}/s.zarr\":/a");
     let threads = 4;
+    let started = Arc::new(AtomicU64::new(0));
+    let (url, paths) = serve(dir.path().to_path_buf(), started.clone(), threads as u64, std::time::Duration::from_millis(500));
+    let name = format!("ZARR:\"{url}/s.zarr\":/a");
     let barrier = Arc::new(Barrier::new(threads));
     let reads = Arc::new(AtomicU64::new(0));
     let results: Vec<Vec<f64>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|_| {
-                let (name, barrier, reads) = (name.clone(), barrier.clone(), reads.clone());
+                let (name, barrier, reads, started) = (name.clone(), barrier.clone(), reads.clone(), started.clone());
                 scope.spawn(move || {
                     let mut r = terrio::open_raster_lazy(&name).unwrap();
                     barrier.wait();
+                    started.fetch_add(1, Ordering::SeqCst);
                     let w = r.read_window(Window::new(10, 10, 100, 100), &WindowOptions::default()).unwrap();
                     reads.fetch_add(1, Ordering::SeqCst);
                     (0..100).flat_map(|row| (0..100).map(move |col| (row, col))).map(|(row, col)| w.raster.get(0, row, col)).collect()
