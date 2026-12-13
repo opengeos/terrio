@@ -1795,7 +1795,12 @@ fn decode_chunk(
             if i == 0 {
                 return a.shard_index(&key, count, range, stamp);
             }
-            *head.lock().map_err(|_| bad("a shard fetch panicked"))? = a.node.get(&key, Range::At(0, MAX_RUN as u64))?;
+            // Not needed: a failed request leaves the read as it is without it.
+            if let Ok(Some(start)) = a.node.get(&key, Range::At(0, MAX_RUN as u64))
+                && let Ok(mut h) = head.lock()
+            {
+                *h = Some(start);
+            }
             Ok(None)
         })
         .map_err(err)?;
@@ -1850,14 +1855,15 @@ fn decode_chunk(
         }
         let (s, e, to) = runs[r];
         let from = chosen[s].0;
-        // A run inside the head fetched with the index is not fetched again.
-        let held = head.as_deref().and_then(|h| h.get(usize::try_from(from).ok()?..usize::try_from(to).ok()?));
+        // The part of the run inside the head fetched with the index is not fetched again.
+        let held = head.as_deref().and_then(|h| h.get(usize::try_from(from).ok()?..usize::try_from(to).ok()?.min(h.len())));
         let fetched;
         let bytes: &[u8] = match held {
-            Some(h) => h,
-            None => {
-                let Some(b) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
-                fetched = b;
+            Some(h) if h.len() as u64 == to - from => h,
+            _ => {
+                let have = held.map_or(0, <[u8]>::len);
+                let Some(b) = a.node.get(&key, Range::At(from + have as u64, to - from - have as u64))? else { return Ok(()) };
+                fetched = if have == 0 { b } else { [held.unwrap_or_default(), &b].concat() };
                 &fetched
             }
         };
