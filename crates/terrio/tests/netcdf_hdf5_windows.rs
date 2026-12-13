@@ -586,17 +586,24 @@ fn a_netcdf4_character_variable_is_refused_at_open() {
     }
 }
 
-/// An HDF5 file with a user block (512 bytes before the superblock, written by h5py) is read whole
-/// at open, its copy in memory dropped, as before; its values are the whole read's.
+/// An HDF5 file with a user block (512 bytes before the superblock, written by h5py) opens by
+/// window through `hdf5-reader`'s offset-aware file handle without copying the file; its values
+/// and sub-window reads match the whole read's.
 #[test]
-fn a_file_with_a_user_block_is_read_whole() {
+fn a_file_with_a_user_block_is_read_by_window() {
     let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf5_user_block.h5");
     for name in ["d", "chunked"] {
         let subdataset = format!("HDF5:\"{}\"://{name}", file.display());
         let eager = terrio::open_raster(&subdataset).unwrap();
         let mut lazy = LazyRaster::open(&subdataset).unwrap();
-        assert!(!lazy.is_lazy(), "{subdataset}");
+        assert!(lazy.is_lazy(), "{subdataset}");
+        let sub = lazy.read_window(terrio::Window { x: 2, y: 1, width: 3, height: 2 }, &Default::default()).unwrap();
+        let expected_sub: Vec<f64> = [0usize, 1]
+            .into_iter()
+            .flat_map(|b| (1..3).flat_map(move |y| (2..5).map(move |x| (((b * 48 + y * 8 + x) * 13 + 1) % 100) as f64)))
+            .collect();
+        assert!(same(&sub.raster.data.to_f64_vec(), &expected_sub), "{subdataset} window");
         assert!(same(&lazy.read().unwrap().raster.data.to_f64_vec(), &eager.raster.data.to_f64_vec()), "{subdataset}");
         let expected: Vec<f64> = (0..2 * 6 * 8).map(|i| ((i * 13 + 1) % 100) as f64).collect();
         assert!(same(&eager.raster.data.to_f64_vec(), &expected), "{subdataset}");
