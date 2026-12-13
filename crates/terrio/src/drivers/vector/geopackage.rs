@@ -140,6 +140,7 @@ const COVERAGE_SQL: &str = "CREATE TABLE gpkg_2d_gridded_coverage_ancillary (id 
 const TILE_ANCILLARY_SQL: &str = "CREATE TABLE gpkg_2d_gridded_tile_ancillary (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,tpudt_name TEXT NOT NULL,tpudt_id INTEGER NOT NULL,scale REAL NOT NULL DEFAULT 1.0,offset REAL NOT NULL DEFAULT 0.0,min REAL DEFAULT NULL,max REAL DEFAULT NULL,mean REAL DEFAULT NULL,std_dev REAL DEFAULT NULL,CONSTRAINT fk_g2dgtat_name FOREIGN KEY (tpudt_name) REFERENCES gpkg_contents(table_name),UNIQUE (tpudt_name, tpudt_id))";
 const COVERAGE_EXTENSION: &str = "http://docs.opengeospatial.org/is/17-066r1/17-066r1.html";
 pub(super) const METADATA_EXTENSION: &str = "http://www.geopackage.org/spec120/#extension_metadata";
+pub(super) const GEOM_TYPES_EXTENSION: &str = "http://www.geopackage.org/spec120/#extension_geometry_types";
 pub(super) const DATA_COLUMNS_SQL: &str = "CREATE TABLE gpkg_data_columns (table_name TEXT NOT NULL,column_name TEXT NOT NULL,name TEXT,title TEXT,description TEXT,mime_type TEXT,constraint_name TEXT,PRIMARY KEY (table_name,column_name),UNIQUE (table_name,name))";
 pub(super) const DATA_COLUMN_CONSTRAINTS_SQL: &str = "CREATE TABLE gpkg_data_column_constraints (constraint_name TEXT NOT NULL,constraint_type TEXT NOT NULL,value TEXT,min NUMERIC,min_is_inclusive BOOLEAN,max NUMERIC,max_is_inclusive BOOLEAN,description TEXT,UNIQUE (constraint_name,constraint_type,value))";
 pub(super) const JSON_MIME_TYPE: &str = "application/json";
@@ -471,6 +472,7 @@ pub(crate) struct LayerColumns {
     pub type_name: String,
     pub z_hint: i64,
     pub m_hint: i64,
+    pub extended_types: u8,
     fid_field: Option<usize>,
     kept: Vec<usize>,
     json_columns: Vec<String>,
@@ -816,6 +818,8 @@ impl Builder {
             cols.z_hint = 2;
         }
         cols.m_hint = super::profile::dimension_hint(has_m, missing_m);
+        cols.extended_types =
+            layer.features.iter().filter_map(|f| f.geometry.as_ref()).fold(0u8, |mask, g| mask | super::profile::extended_geom_mask(g));
 
         // Rows (with each geometry's bounds) are encoded in parallel, then combined in order.
         let encoded = crate::par::map_range(layer.len(), |n| {
@@ -931,7 +935,18 @@ impl Builder {
             kept.push(i);
         }
         sql.push(')');
-        Ok(LayerColumns { sql, spatial, srs_id, type_name, z_hint: i64::from(has_z), m_hint: 0, fid_field, kept, json_columns })
+        Ok(LayerColumns {
+            sql,
+            spatial,
+            srs_id,
+            type_name,
+            z_hint: i64::from(has_z),
+            m_hint: 0,
+            extended_types: 0,
+            fid_field,
+            kept,
+            json_columns,
+        })
     }
 
     /// Records a layer's table and its metadata: `gpkg_contents` with the extent,
@@ -992,6 +1007,16 @@ impl Builder {
                 Value::Int(cols.z_hint),
                 Value::Int(cols.m_hint),
             ]);
+            const EXTENDED_DECLS: &[&str] =
+                &["CIRCULARSTRING", "COMPOUNDCURVE", "CURVEPOLYGON", "MULTICURVE", "MULTISURFACE", "CURVE", "SURFACE"];
+            if EXTENDED_DECLS.contains(&cols.type_name.as_str()) {
+                let ext = format!("gpkg_geom_{}", cols.type_name);
+                self.extension(Some(name), Some("geom"), &ext, GEOM_TYPES_EXTENSION, "read-write");
+            }
+            for ext_name in super::profile::extended_geom_names(cols.extended_types) {
+                let ext = format!("gpkg_geom_{ext_name}");
+                self.extension(Some(name), Some("geom"), &ext, GEOM_TYPES_EXTENSION, "read-write");
+            }
         }
         self.ogr_contents.push(vec![Value::Text(name.into()), Value::Int(count as i64)]);
         self.objects.extend(feature_count_triggers(name));
@@ -1625,5 +1650,62 @@ mod tests {
         std::fs::write(&path, b"existing").unwrap();
         assert!(write(&layers, path.to_str().unwrap()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn curved_geometries_roundtrip_and_pass_gpkg_validation() {
+        use crate::drivers::vector::wkt;
+        let cases = [
+            ("circ", GeometryType::CircularString, "CIRCULARSTRING (1 0, 0 1, 0 -1)"),
+            ("circ_z", GeometryType::CircularString, "CIRCULARSTRING Z (0 0 10, 1 1 20, 2 0 30)"),
+            ("comp", GeometryType::CompoundCurve, "COMPOUNDCURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0))"),
+            (
+                "cpoly",
+                GeometryType::CurvePolygon,
+                "CURVEPOLYGON (COMPOUNDCURVE ((0 0, 4 0), CIRCULARSTRING (4 0, 5 1, 4 2), (4 2, 0 2, 0 0)), (1 0.5, 2 0.5, 2 1.5, 1 1.5, 1 0.5))",
+            ),
+            ("mcurve", GeometryType::MultiCurve, "MULTICURVE ((0 0, 1 1), CIRCULARSTRING (1 1, 2 2, 3 1))"),
+            (
+                "msurf",
+                GeometryType::MultiSurface,
+                "MULTISURFACE (((0 0, 1 0, 1 1, 0 0)), CURVEPOLYGON (CIRCULARSTRING (10 0, 12 0, 10 0)))",
+            ),
+        ];
+        let mut layers = Vec::new();
+        for (name, gt, text) in cases {
+            let mut l = Layer::new(name).with_geom_type(gt).with_epsg(32632);
+            l.add_field(FieldDef::new("label", FieldType::Text));
+            let g = wkt::parse(text).unwrap();
+            l.add_feature(Some(g), &[("label", FieldValue::Text(name.into()))]).unwrap();
+            layers.push(l);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("curves.gpkg");
+        let path_str = path.to_str().unwrap();
+        write(&layers, path_str).unwrap();
+
+        // Streamed and whole-layer writers must produce identical schema, extensions, and rows.
+        let whole_path = dir.path().join("curves_whole.gpkg");
+        std::fs::write(&whole_path, to_bytes(&layers).unwrap()).unwrap();
+        assert_eq!(contents(path_str), contents(whole_path.to_str().unwrap()));
+
+        // OGC GeoPackage validation must pass with zero violations.
+        let report = crate::validate_gpkg(path_str, &Default::default()).unwrap();
+        assert!(report.is_valid, "GPKG violations: {:?}", report.errors);
+
+        // Read back and verify exact geometry types, control points, and spatial filter on arc bulge.
+        let ds = crate::open_vector(path_str, &Default::default()).unwrap();
+        assert_eq!(ds.layers.len(), cases.len());
+        for (got, expected) in ds.layers.iter().zip(&layers) {
+            assert_eq!(got.geom_type, expected.geom_type, "layer {}", expected.name);
+            assert_eq!(got.features[0].geometry, expected.features[0].geometry, "layer {}", expected.name);
+        }
+        // Spatial filter hitting only the (-1, 0) bulge of the 3/4 circle (control points are (1,0), (0,1), (0,-1)).
+        let filtered = crate::open_vector(
+            path_str,
+            &crate::VectorOpenOptions { layers: vec!["circ".into()], spatial_filter: Some((-1.05, -0.1, -0.9, 0.1)), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(filtered.layers[0].len(), 1, "R-tree must include exact circular arc envelope at (-1, 0)");
     }
 }

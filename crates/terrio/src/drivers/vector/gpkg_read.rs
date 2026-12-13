@@ -363,6 +363,11 @@ fn geometry_type(name: &str) -> Option<GeometryType> {
         "MULTILINESTRING" => GeometryType::MultiLineString,
         "MULTIPOLYGON" => GeometryType::MultiPolygon,
         "GEOMETRYCOLLECTION" => GeometryType::GeometryCollection,
+        "CIRCULARSTRING" => GeometryType::CircularString,
+        "COMPOUNDCURVE" | "CURVE" => GeometryType::CompoundCurve,
+        "CURVEPOLYGON" | "SURFACE" => GeometryType::CurvePolygon,
+        "MULTICURVE" => GeometryType::MultiCurve,
+        "MULTISURFACE" => GeometryType::MultiSurface,
         _ => return None,
     })
 }

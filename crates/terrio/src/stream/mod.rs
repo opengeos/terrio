@@ -2145,6 +2145,7 @@ fn settled_columns(
     let mut cols = builder.layer_columns(schema, all_none, declared, g.any_z, None, small)?;
     cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
     cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
+    cols.extended_types = g.extended_geom_types;
     if preserve && declared.is_none() && g.any_z {
         cols.z_hint = 2;
     }

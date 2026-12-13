@@ -100,6 +100,52 @@ impl FieldProfile {
     }
 }
 
+/// Bitmask of OGC GeoPackage extended geometry types (`CIRCULARSTRING`, `COMPOUNDCURVE`,
+/// `CURVEPOLYGON`, `MULTICURVE`, `MULTISURFACE`) appearing in `g` or any nested member.
+pub(crate) fn extended_geom_mask(g: &crate::vector::Geometry) -> u8 {
+    use crate::vector::{Curve, CurveSegment, Geometry, Surface};
+    const CIRC: u8 = 1 << 0;
+    const COMP: u8 = 1 << 1;
+    const CPOLY: u8 = 1 << 2;
+    const MCURVE: u8 = 1 << 3;
+    const MSURF: u8 = 1 << 4;
+    fn seg_mask(s: &CurveSegment) -> u8 {
+        match s {
+            CurveSegment::LineString(_) => 0,
+            CurveSegment::CircularString(_) => CIRC,
+        }
+    }
+    fn curve_mask(c: &Curve) -> u8 {
+        match c {
+            Curve::LineString(_) => 0,
+            Curve::CircularString(_) => CIRC,
+            Curve::CompoundCurve(segs) => segs.iter().fold(COMP, |m, s| m | seg_mask(s)),
+        }
+    }
+    match g {
+        Geometry::CircularString(_) => CIRC,
+        Geometry::CompoundCurve(segs) => segs.iter().fold(COMP, |m, s| m | seg_mask(s)),
+        Geometry::CurvePolygon { exterior, interiors } => interiors.iter().fold(CPOLY | curve_mask(exterior), |m, r| m | curve_mask(r)),
+        Geometry::MultiCurve(cs) => cs.iter().fold(MCURVE, |m, c| m | curve_mask(c)),
+        Geometry::MultiSurface(ss) => ss.iter().fold(MSURF, |m, s| {
+            m | match s {
+                Surface::Polygon { .. } => 0,
+                Surface::CurvePolygon { exterior, interiors } => {
+                    interiors.iter().fold(CPOLY | curve_mask(exterior), |acc, r| acc | curve_mask(r))
+                }
+            }
+        }),
+        Geometry::GeometryCollection(gs) => gs.iter().fold(0, |m, child| m | extended_geom_mask(child)),
+        _ => 0,
+    }
+}
+
+/// Names of the GeoPackage extended geometry types set in `mask`.
+pub(crate) fn extended_geom_names(mask: u8) -> Vec<&'static str> {
+    const NAMES: [&str; 5] = ["CIRCULARSTRING", "COMPOUNDCURVE", "CURVEPOLYGON", "MULTICURVE", "MULTISURFACE"];
+    NAMES.iter().enumerate().filter_map(|(i, &name)| (mask & (1 << i) != 0).then_some(name)).collect()
+}
+
 /// The type two geometry types share, single and multi-part forms counting as the multi-part
 /// type: `None` when they differ.
 fn shared_type(a: GeometryType, b: GeometryType) -> Option<GeometryType> {
@@ -109,6 +155,13 @@ fn shared_type(a: GeometryType, b: GeometryType) -> Option<GeometryType> {
         (T::Point | T::MultiPoint, T::Point | T::MultiPoint) => Some(T::MultiPoint),
         (T::LineString | T::MultiLineString, T::LineString | T::MultiLineString) => Some(T::MultiLineString),
         (T::Polygon | T::MultiPolygon, T::Polygon | T::MultiPolygon) => Some(T::MultiPolygon),
+        (T::LineString | T::CircularString | T::CompoundCurve, T::CircularString | T::CompoundCurve)
+        | (T::CircularString | T::CompoundCurve, T::LineString) => Some(T::CompoundCurve),
+        (T::LineString | T::CircularString | T::CompoundCurve | T::MultiLineString | T::MultiCurve, T::MultiCurve)
+        | (T::MultiCurve, T::LineString | T::CircularString | T::CompoundCurve | T::MultiLineString) => Some(T::MultiCurve),
+        (T::Polygon, T::CurvePolygon) | (T::CurvePolygon, T::Polygon) => Some(T::CurvePolygon),
+        (T::Polygon | T::CurvePolygon | T::MultiPolygon | T::MultiSurface, T::MultiSurface)
+        | (T::MultiSurface, T::Polygon | T::CurvePolygon | T::MultiPolygon) => Some(T::MultiSurface),
         _ => None,
     }
 }
@@ -156,6 +209,8 @@ pub struct GeometryProfile {
     pub type_names: Vec<String>,
     /// The extent `[min_x, min_y, max_x, max_y]`.
     pub bbox: Option<[f64; 4]>,
+    /// Bitmask of GeoPackage extended curve geometry types present in the geometries.
+    pub extended_geom_types: u8,
 }
 
 /// GeoPackage dimension declaration: prohibited (0), mandatory (1), optional (2).
@@ -168,13 +223,20 @@ pub(crate) fn dimension_hint(present: bool, missing: bool) -> i64 {
     }
 }
 
-// A concrete GeoPackage declaration permits its base type and subtypes. Among
-// the seven linear types, only GeometryCollection has concrete subtypes.
+// A concrete GeoPackage declaration permits its base type and subtypes (OGC GeoPackage 1.4).
 #[cfg(feature = "sqlite")]
 fn assignable(actual: &str, declared: GeometryType) -> bool {
     let actual = actual.strip_suffix(" ZM").or_else(|| actual.strip_suffix(" Z")).or_else(|| actual.strip_suffix(" M")).unwrap_or(actual);
     actual == declared.as_str()
-        || (declared == GeometryType::GeometryCollection && matches!(actual, "MultiPoint" | "MultiLineString" | "MultiPolygon"))
+        || match declared {
+            GeometryType::GeometryCollection => {
+                matches!(actual, "MultiPoint" | "MultiLineString" | "MultiPolygon" | "MultiCurve" | "MultiSurface")
+            }
+            GeometryType::CurvePolygon => matches!(actual, "Polygon" | "CurvePolygon"),
+            GeometryType::MultiCurve => matches!(actual, "MultiLineString" | "MultiCurve"),
+            GeometryType::MultiSurface => matches!(actual, "MultiPolygon" | "MultiSurface"),
+            _ => false,
+        }
 }
 
 #[cfg(feature = "sqlite")]
@@ -294,6 +356,7 @@ impl LayerProfile {
             (Some(a), Some(b)) => Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]),
             (a, b) => a.or(b),
         };
+        g.extended_geom_types |= h.extended_geom_types;
     }
 
     fn add_seq(&mut self, features: &[Feature]) {
@@ -326,6 +389,7 @@ impl LayerProfile {
             g.has_m |= am;
             g.missing_m |= !am;
             g.non_point |= !matches!(geom, crate::vector::Geometry::Point(_));
+            g.extended_geom_types |= extended_geom_mask(geom);
             add_type_name(&mut g.type_names, t, az, am);
             match geom.bbox() {
                 Some(b) => {
