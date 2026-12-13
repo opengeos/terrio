@@ -334,7 +334,13 @@ impl Parser<'_> {
         let g = match tag.as_str() {
             "POINT" => Geometry::Point(self.coords(dims)?.into_iter().next()?),
             "LINESTRING" => Geometry::LineString(self.coords(dims)?),
-            "CIRCULARSTRING" => Geometry::CircularString(self.coords(dims)?),
+            "CIRCULARSTRING" => {
+                let cs = self.coords(dims)?;
+                if !crate::vector::curve::is_valid_circular_string_len(cs.len()) {
+                    return None;
+                }
+                Geometry::CircularString(cs)
+            }
             "POLYGON" => {
                 let (exterior, interiors) = self.polygon(dims)?;
                 Geometry::Polygon { exterior, interiors }
@@ -555,6 +561,8 @@ mod tests {
         };
         assert_eq!(gs.len(), 2);
         assert_eq!(parse("POINT EMPTY"), None);
+        assert_eq!(parse("CIRCULARSTRING (0 0, 1 1)"), None);
+        assert_eq!(parse("CIRCULARSTRING (0 0, 1 1, 2 0, 3 1)"), None);
         assert_eq!(parse("hello"), None);
         assert_eq!(parse("POINT (1 2) junk"), None);
         // What is written parses back.

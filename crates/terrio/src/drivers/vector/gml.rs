@@ -274,22 +274,37 @@ fn geometry_child(prop: &Element) -> Option<&Element> {
     prop.children.iter().find(|c| GEOMETRIES.contains(&c.name.as_str()))
 }
 
+/// Reads a GML file permissively for `TERRIO_WBVECTOR_FALLBACK=YES`, skipping per-layer CRS
+/// uniformity checks and naming a single layer after the file stem.
+pub(crate) fn read_permissive_fallback(path: &str) -> Result<Vec<Layer>> {
+    let bytes = std::fs::read(path)?;
+    let root = xml::parse(&xml::decode(&bytes))?;
+    let mut layers = parse_impl(&root, None, None, &GmlOpenOptions::default(), false)?;
+    if layers.len() == 1
+        && let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str())
+        && !stem.is_empty()
+    {
+        layers[0].name = stem.to_string();
+    }
+    Ok(layers)
+}
+
 /// Parses a GML document into layers.
 #[cfg(test)]
 pub fn parse(root: &Element, xsd: Option<&Element>) -> Result<Vec<Layer>> {
-    parse_impl(root, xsd, None, &GmlOpenOptions::default())
+    parse_impl(root, xsd, None, &GmlOpenOptions::default(), true)
 }
 
 /// Parses a GML document into layers with open options. `xsd` is the application schema; the
 /// options' `xsd` location is not read here.
 pub fn parse_with_options(root: &Element, xsd: Option<&Element>, options: &GmlOpenOptions) -> Result<Vec<Layer>> {
-    parse_impl(root, xsd, None, options)
+    parse_impl(root, xsd, None, options, true)
 }
 
 /// A WFS page, under the strict schema DescribeFeatureType gave. The WFS driver does not take
 /// the GML open options.
 pub(crate) fn parse_with_schema(root: &Element, schema: &ApplicationSchema<'_>) -> Result<Vec<Layer>> {
-    parse_impl(root, None, Some(schema), &GmlOpenOptions::default())
+    parse_impl(root, None, Some(schema), &GmlOpenOptions::default(), true)
 }
 
 fn parse_impl(
@@ -297,6 +312,7 @@ fn parse_impl(
     xsd: Option<&Element>,
     compiled: Option<&ApplicationSchema<'_>>,
     options: &GmlOpenOptions,
+    strict_crs: bool,
 ) -> Result<Vec<Layer>> {
     let mut groups: Vec<(String, Vec<FeatureRef<'_>>)> = Vec::new();
     for feature in feature_refs(root) {
@@ -322,9 +338,11 @@ fn parse_impl(
         plan.declare_list_types();
         // One layer uses one coordinate convention. Refuse conflicting declarations,
         // including nested geometry members, before applying its shared XY normalization.
-        for raw in &raws {
-            if let Some(node) = raw.geometry {
-                plan.check_geometry(node)?;
+        if strict_crs {
+            for raw in &raws {
+                if let Some(node) = raw.geometry {
+                    plan.check_geometry(node)?;
+                }
             }
         }
         plan.warn_file_order(crate::warnings::warn);
@@ -1106,13 +1124,20 @@ fn parse_curve_segment(e: &Element, dim: usize) -> Option<CurveSegment> {
     let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
     match e.name.as_str() {
         "LineStringSegment" | "LineString" => Some(CurveSegment::LineString(coords(e, dim))),
-        "Arc" | "ArcString" => Some(CurveSegment::CircularString(coords(e, dim))),
+        "Arc" => {
+            let cs = coords(e, dim);
+            (cs.len() == 3).then_some(CurveSegment::CircularString(cs))
+        }
+        "ArcString" => {
+            let cs = coords(e, dim);
+            crate::vector::curve::is_valid_circular_string_len(cs.len()).then_some(CurveSegment::CircularString(cs))
+        }
         "Circle" => {
             let cs = coords(e, dim);
             if cs.len() == 3 {
                 Some(CurveSegment::CircularString(crate::vector::curve::circle_from_three_points(&cs[0], &cs[1], &cs[2])))
             } else {
-                Some(CurveSegment::CircularString(cs))
+                crate::vector::curve::is_valid_circular_string_len(cs.len()).then_some(CurveSegment::CircularString(cs))
             }
         }
         "CircleByCenterPoint" => {

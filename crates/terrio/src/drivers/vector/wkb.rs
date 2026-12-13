@@ -366,7 +366,13 @@ impl Wkb<'_> {
                 _ => None,
             })?),
             7 => Geometry::GeometryCollection(self.members(le, Some)?),
-            8 => Geometry::CircularString(self.coords(le, z, m)?),
+            8 => {
+                let cs = self.coords(le, z, m)?;
+                if !crate::vector::curve::is_valid_circular_string_len(cs.len()) {
+                    return None;
+                }
+                Geometry::CircularString(cs)
+            }
             9 => Geometry::CompoundCurve(self.members(le, |g| match g {
                 Geometry::LineString(cs) => Some(CurveSegment::LineString(cs)),
                 Geometry::CircularString(cs) => Some(CurveSegment::CircularString(cs)),
@@ -604,5 +610,26 @@ mod tests {
             let mut budget = limits.decode_budget(gc_wkb.len()).unwrap();
             assert_eq!(from_wkb_exact(&gc_wkb, &mut budget).unwrap(), Some((expected_gc, (true, true))));
         }
+    }
+
+    #[test]
+    fn rejects_circular_string_with_invalid_point_count() {
+        // 2-point CircularString (WKB type 8, little-endian, 2 points) is invalid per ISO SQL/MM.
+        let mut two_pts = vec![1u8];
+        two_pts.extend_from_slice(&8u32.to_le_bytes());
+        two_pts.extend_from_slice(&2u32.to_le_bytes());
+        for v in [0.0f64, 0.0, 1.0, 1.0] {
+            two_pts.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(from_wkb(&two_pts), None);
+
+        // 4-point CircularString is also invalid (even count).
+        let mut four_pts = vec![1u8];
+        four_pts.extend_from_slice(&8u32.to_le_bytes());
+        four_pts.extend_from_slice(&4u32.to_le_bytes());
+        for v in [0.0f64, 0.0, 1.0, 1.0, 2.0, 0.0, 3.0, 1.0] {
+            four_pts.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(from_wkb(&four_pts), None);
     }
 }

@@ -211,6 +211,12 @@ pub fn linearize_arc(p0: &Coord, p1: &Coord, p2: &Coord, max_angle_step_deg: f64
     out.push(p2.clone());
 }
 
+/// Returns whether `len` is a valid ISO SQL/MM `CircularString` control-point count:
+/// either 0 (empty) or an odd integer `>= 3` (`3, 5, 7, ...`).
+pub fn is_valid_circular_string_len(len: usize) -> bool {
+    len == 0 || (len >= 3 && len % 2 == 1)
+}
+
 /// Linearises a `CircularString` into a `LineString` coordinate sequence.
 pub fn linearize_circular_string(coords: &[Coord], max_angle_step_deg: f64) -> Vec<Coord> {
     if coords.len() < 3 {
@@ -358,7 +364,10 @@ pub fn circle_by_center_point(center: &Coord, radius: f64) -> Vec<Coord> {
 }
 
 /// Builds a 3-point `CircularString` from center, radius, and start/end angles in radians,
-/// matching GDAL's GML `ArcByCenterPoint` conversion.
+/// matching GDAL 3.13.3's GML `ArcByCenterPoint` conversion (`gml2ogrgeometry.cpp`):
+/// the arc sweeps linearly from `start_rad` to `end_rad` (counter-clockwise when
+/// `end_rad > start_rad`, clockwise when `end_rad < start_rad`; arcs crossing 0° use
+/// continuous angles such as `-10°` to `10°` or `350°` to `370°`).
 pub fn arc_by_center_point(center: &Coord, radius: f64, start_rad: f64, end_rad: f64) -> Vec<Coord> {
     let mid_rad = 0.5 * (start_rad + end_rad);
     let pt = |a: f64| Coord { x: center.x + radius * a.cos(), y: center.y + radius * a.sin(), z: center.z, m: center.m };
@@ -426,5 +435,32 @@ mod tests {
         assert_eq!(pts.len(), 92);
         // Starts at (0,0), CCW moves toward negative y first (matches GDAL 3.13.3).
         assert!(pts[1].y < 0.0, "{:?}", pts[1]);
+    }
+
+    #[test]
+    fn arc_by_center_point_matches_gdal_linear_angle_sweep() {
+        let c = Coord::xy(0.0, 0.0);
+        // (90 deg -> 0 deg): clockwise 90 deg arc through 45 deg.
+        let cw = arc_by_center_point(&c, 10.0, 90.0_f64.to_radians(), 0.0);
+        assert!((cw[1].x - 10.0 * std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+        assert!((cw[1].y - 10.0 * std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+        // (350 deg -> 10 deg): clockwise 340 deg arc through 180 deg = (-10, 0), matching GDAL 3.13.3.
+        let wide_cw = arc_by_center_point(&c, 10.0, 350.0_f64.to_radians(), 10.0_f64.to_radians());
+        assert!((wide_cw[1].x - -10.0).abs() < 1e-12);
+        assert!(wide_cw[1].y.abs() < 1e-12);
+        // (-10 deg -> 10 deg): counter-clockwise 20 deg arc through 0 deg = (10, 0).
+        let across_zero = arc_by_center_point(&c, 10.0, (-10.0_f64).to_radians(), 10.0_f64.to_radians());
+        assert!((across_zero[1].x - 10.0).abs() < 1e-12);
+        assert!(across_zero[1].y.abs() < 1e-12);
+    }
+
+    #[test]
+    fn circular_string_length_validation() {
+        assert!(is_valid_circular_string_len(0));
+        assert!(!is_valid_circular_string_len(1));
+        assert!(!is_valid_circular_string_len(2));
+        assert!(is_valid_circular_string_len(3));
+        assert!(!is_valid_circular_string_len(4));
+        assert!(is_valid_circular_string_len(5));
     }
 }

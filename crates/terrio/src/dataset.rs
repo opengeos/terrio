@@ -1820,13 +1820,22 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
             read_vector_local(path, VectorDriver::KMZ, options).map(Dataset::Vector)
         }
         Err(raster_err) => match detect_fallback_vector_driver(path) {
-            Some(driver) => {
+            Some((driver, resolved_path)) => {
                 // Found by its content (an XML element anywhere in its first 4 KiB, a SQLite
                 // database as a GeoPackage...): read only if the driver of that format is allowed.
                 if let Err(refused) = crate::formats::check_driver_allowed(driver.name(), path, crate::formats::Kind::Vector) {
                     return Err(reader_error.unwrap_or(refused));
                 }
-                match read_vector_local(path, driver, options) {
+                let result = if driver == VectorDriver::GML && reader_error.is_some() {
+                    crate::drivers::vector::gml::read_permissive_fallback(&resolved_path).and_then(|layers| {
+                        let mut layers = select_layers(layers, &resolved_path, options)?;
+                        layers.iter_mut().for_each(|l| options.keep_range(l));
+                        Ok(VectorDataset::new(layers, VectorDriver::GML))
+                    })
+                } else {
+                    read_vector_local(&resolved_path, driver, options)
+                };
+                match result {
                     Ok(ds) => Ok(Dataset::Vector(ds)),
                     Err(e) => Err(reader_error.unwrap_or(e)),
                 }
@@ -1851,13 +1860,16 @@ fn unrecognized_local_format_error(path: &str, raster_err: &Error, with_fallback
 }
 
 /// Sniffs a local file with an unrecognized extension for the vector formats that
-/// `TERRIO_WBVECTOR_FALLBACK=YES` detects by content (FlatGeobuf, GeoPackage/SQLite, KML, GPX,
-/// GML, GeoJSON, TopoJSON, or an extensionless shapefile base path).
-fn detect_fallback_vector_driver(path: &str) -> Option<VectorDriver> {
+/// `TERRIO_WBVECTOR_FALLBACK=YES` detects by content (FlatGeobuf, GeoPackage/SQLite, Shapefile,
+/// KML, GPX, GML, MapInfo MIF, GeoJSON, TopoJSON, or an extensionless shapefile base path).
+fn detect_fallback_vector_driver(path: &str) -> Option<(VectorDriver, String)> {
     use std::io::Read;
     let p = Path::new(path);
-    if p.extension().is_none() && p.with_extension("shp").exists() {
-        return Some(VectorDriver::Shapefile);
+    if p.extension().is_none() {
+        let shp = p.with_extension("shp");
+        if shp.exists() {
+            return Some((VectorDriver::Shapefile, shp.to_string_lossy().into_owned()));
+        }
     }
     if !p.is_file() {
         return None;
@@ -1867,26 +1879,46 @@ fn detect_fallback_vector_driver(path: &str) -> Option<VectorDriver> {
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
     if buf.len() >= 8 && buf[..3] == *b"fgb" && buf[4..7] == *b"fgb" {
-        return Some(VectorDriver::FlatGeobuf);
+        return Some((VectorDriver::FlatGeobuf, path.to_string()));
     }
     if buf.starts_with(b"SQLite format 3\0") {
-        return Some(VectorDriver::GPKG);
+        return Some((VectorDriver::GPKG, path.to_string()));
+    }
+    if buf.len() >= 4 && buf[..4] == [0x00, 0x00, 0x27, 0x0A] {
+        return Some((VectorDriver::Shapefile, path.to_string()));
     }
     let txt = String::from_utf8_lossy(&buf).to_ascii_lowercase();
     if txt.contains("<kml") {
-        return Some(VectorDriver::KML);
+        return Some((VectorDriver::KML, path.to_string()));
     }
     if txt.contains("<gpx") {
-        return Some(VectorDriver::GPX);
+        return Some((VectorDriver::GPX, path.to_string()));
     }
     if txt.contains("<gml") || txt.contains("opengis.net/gml") {
-        return Some(VectorDriver::GML);
+        return Some((VectorDriver::GML, path.to_string()));
     }
-    if p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")) {
-        if txt.contains("\"type\"") && txt.contains("\"topology\"") {
-            return Some(VectorDriver::TopoJSON);
+    let trimmed = txt.trim_start();
+    if trimmed.starts_with("version") && (trimmed.contains("columns") || trimmed.contains("\ndata")) {
+        return Some((VectorDriver::MapInfo, path.to_string()));
+    }
+    if trimmed.starts_with('{') && trimmed.contains("\"type\"") {
+        if trimmed.contains("\"topology\"") {
+            return Some((VectorDriver::TopoJSON, path.to_string()));
         }
-        return Some(VectorDriver::GeoJSON);
+        const GEOJSON_TYPES: &[&str] = &[
+            "\"featurecollection\"",
+            "\"feature\"",
+            "\"point\"",
+            "\"linestring\"",
+            "\"polygon\"",
+            "\"multipoint\"",
+            "\"multilinestring\"",
+            "\"multipolygon\"",
+            "\"geometrycollection\"",
+        ];
+        if GEOJSON_TYPES.iter().any(|t| trimmed.contains(t)) {
+            return Some((VectorDriver::GeoJSON, path.to_string()));
+        }
     }
     None
 }
@@ -4508,5 +4540,20 @@ mod raster_profile_tests {
         assert_eq!(retyped.band_metadata.len(), 2);
         assert_eq!(retyped.band_metadata[0].description.as_deref(), Some("band_one"));
         assert_eq!(retyped.band_metadata[1].description.as_deref(), Some("band_one"));
+    }
+
+    #[test]
+    fn fallback_sniffer_ignores_plain_json_and_detects_untyped_geojson() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("config.json");
+        std::fs::write(&plain, r#"{"hello":"world","count":42}"#).unwrap();
+        assert_eq!(detect_fallback_vector_driver(plain.to_str().unwrap()), None);
+
+        let untyped = dir.path().join("payload.dat");
+        std::fs::write(&untyped, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        assert_eq!(
+            detect_fallback_vector_driver(untyped.to_str().unwrap()),
+            Some((VectorDriver::GeoJSON, untyped.to_string_lossy().into_owned()))
+        );
     }
 }

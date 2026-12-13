@@ -1296,7 +1296,19 @@ pub fn write(layer: &Layer, path: &str, options: &GeoJsonOptions) -> Result<()> 
 /// failing on unnamed CRSs (used for in-memory GeoJSON / `__geo_interface__` exports).
 pub fn to_feature_collection_string(layer: &Layer) -> String {
     let fields = layer.schema.fields();
-    let features: Vec<Value> = layer.features.iter().map(|f| feature_json(f, fields, false, None)).collect();
+    let features: Vec<Value> = layer
+        .features
+        .iter()
+        .map(|f| {
+            let mut obj = feature_json(f, fields, false, None);
+            if fields.is_empty()
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("properties".into(), Value::Null);
+            }
+            obj
+        })
+        .collect();
     json!({
         "type": "FeatureCollection",
         "features": features,
