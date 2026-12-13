@@ -2062,18 +2062,18 @@ impl ObjectFetcher {
         {
             // Decided before the lock is taken, from the settings the key was made of.
             let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
+            // Copy eligible responses outside the global cache lock, and skip oversized bodies
+            // before allocating a cache copy that `FileCache::store` would immediately discard.
+            let whole: Option<Arc<[u8]>> =
+                (fetched.status == 200 && fetched.data.len() as u64 <= self.options.cache_size).then(|| fetched.data.as_slice().into());
             let mut cache = file_cache();
             if cache.document_epoch == *epoch && !cache.read_written_since(*writes, key, &client.visited) {
                 match fetched.status {
                     200 => {
-                        let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
-                        cache.store(
-                            source,
-                            fetched.data.len() as u64,
-                            Slot::Whole,
-                            fetched.data.as_slice().into(),
-                            self.options.cache_size,
-                        );
+                        if let Some(data) = whole {
+                            let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
+                            cache.store(source, fetched.data.len() as u64, Slot::Whole, data, self.options.cache_size);
+                        }
                     }
                     404 => cache.store_missing(key),
                     403 if anonymous => cache.store_missing(key),
