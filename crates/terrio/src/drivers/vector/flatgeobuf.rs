@@ -1535,7 +1535,8 @@ mod tests {
         assert_eq!(schema.layers[0].geometry_fields[0].geometry_type, "GeometryZ");
     }
 
-    #[cfg(remote)]
+    // Without the GDAL backend: a build with it may route the open through GDAL.
+    #[cfg(all(remote, not(feature = "gdal")))]
     #[test]
     fn remote_flatgeobuf_without_extension_reports_declared_z() {
         // A remote FlatGeobuf named for no driver is recognised by its first bytes: it opens, and
