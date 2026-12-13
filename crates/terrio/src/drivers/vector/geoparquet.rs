@@ -12,7 +12,7 @@
 //! `geometry_types` metadata. Geometries may be WKB or GeoArrow native encodings.
 //!
 //! The writer follows GeoParquet 1.1 as GDAL writes it: WKB geometries in a `geometry` column, a
-//! `geometry_bbox` covering column, Snappy compression, and the `geo` metadata with the geometry
+//! `geometry_bbox` covering column (Float32, rounded outward), Snappy compression, and the `geo` metadata with the geometry
 //! types, bounds and CRS.
 
 use super::datetime::{format_date, format_datetime, parse_date, parse_datetime};
@@ -23,7 +23,7 @@ use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
 use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
-use arrow_array::builder::{BinaryBuilder, Float64Builder, StringBuilder};
+use arrow_array::builder::{BinaryBuilder, Float32Builder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Date64Type, Decimal128Type, Decimal256Type, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
@@ -1376,7 +1376,7 @@ impl ParquetEncoder {
     pub(crate) fn new(layer: &Layer, profile: &LayerProfile) -> Self {
         let fields = layer.schema.fields();
         let kinds: Vec<Kind> = fields.iter().enumerate().map(|(i, f)| column_kind(profile, i, f)).collect();
-        let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float64, false)).collect();
+        let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float32, false)).collect();
         let mut schema_fields: Vec<Field> = fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect();
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
         schema_fields.push(Field::new("geometry_bbox", DataType::Struct(bbox_fields.clone()), true));
@@ -1456,7 +1456,7 @@ impl ParquetEncoder {
         // The columns, built in parallel.
         let mut columns: Vec<ArrayRef> = crate::par::map_range(self.kinds.len(), |i| self.kinds[i].build(chunk, i));
         let mut wkb = BinaryBuilder::new();
-        let mut bounds = [Float64Builder::new(), Float64Builder::new(), Float64Builder::new(), Float64Builder::new()];
+        let mut bounds = [Float32Builder::new(), Float32Builder::new(), Float32Builder::new(), Float32Builder::new()];
         let mut valid = Vec::with_capacity(chunk.len());
         let mut geo = GeoStats::default();
         // Each geometry's bounds, ISO WKB, type and Z/M dimensions, computed in parallel.
@@ -1482,6 +1482,8 @@ impl ParquetEncoder {
             }
             valid.push(bb.is_some());
             let b = bb.map_or([0.0; 4], |b| [b.min_x, b.min_y, b.max_x, b.max_y]);
+            // The covering is Float32 as GDAL writes it, rounded outward so it contains the geometry.
+            let b = [f32_below(b[0]), f32_below(b[1]), f32_above(b[2]), f32_above(b[3])];
             for (builder, v) in bounds.iter_mut().zip(b) {
                 builder.append_value(v);
             }
@@ -1492,6 +1494,18 @@ impl ParquetEncoder {
         columns.push(Arc::new(bbox));
         Ok((RecordBatch::try_new(self.schema.clone(), columns).map_err(|e| perr(&e))?, geo))
     }
+}
+
+/// The largest `f32` that is at most `v`.
+fn f32_below(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) > v { f.next_down() } else { f }
+}
+
+/// The smallest `f32` that is at least `v`.
+fn f32_above(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) < v { f.next_up() } else { f }
 }
 
 /// A Parquet file being written in row groups of at most `row_group_size` rows, as `ArrowWriter` writes them
@@ -2845,6 +2859,74 @@ mod tests {
             o.set("COMPRESSION", "ZSTD").unwrap();
             assert!(matches!(to_bytes_with(&l, &o), Err(Error::Unsupported(_))));
         }
+    }
+
+    /// The covering bbox is Float32 as GDAL writes it, and each box contains its geometry: the
+    /// minimums round down and the maximums up (never to the nearest), so the row group statistics
+    /// of the covering columns cannot prune a row group that holds a matching geometry.
+    #[test]
+    fn covering_bbox_is_float32_and_contains_its_geometry() {
+        for v in [0.1, -0.1, 28624.14, -28624.14, 0.5, -3.0, 1e-30, 16777217.0, 3.4e38, -3.4e38] {
+            let (lo, hi) = (f32_below(v), f32_above(v));
+            assert!(f64::from(lo) <= v && v <= f64::from(hi), "{v}");
+            assert!(f64::from(lo.next_up()) > v || f64::from(lo) == v, "{v} is not the tightest minimum");
+            assert!(f64::from(hi.next_down()) < v || f64::from(hi) == v, "{v} is not the tightest maximum");
+        }
+        // Past the f32 range the bound is infinite or the largest float: it still contains the value.
+        assert_eq!(f32_below(-1e39), f32::NEG_INFINITY);
+        assert_eq!(f32_below(1e39), f32::MAX);
+        assert_eq!(f32_above(1e39), f32::INFINITY);
+        assert_eq!(f32_above(-1e39), f32::MIN);
+        let c = |x: f64, y: f64| Coord { x, y, z: None, m: None };
+        let mut l = Layer::new("t").with_epsg(4326);
+        let mut extents = Vec::new();
+        for i in 0..6u64 {
+            // The last two features sit far from the others, in a row group of their own.
+            let (x, y) = if i < 4 { (0.1 + i as f64 * 0.37, -0.3 - i as f64 * 0.11) } else { (100.7 + i as f64, 45.3) };
+            let ring = vec![c(x, y), c(x + 0.123_456_7, y), c(x + 0.123_456_7, y + 0.234_567_8), c(x, y)];
+            extents.push([x, y, x + 0.123_456_7, y + 0.234_567_8]);
+            l.push(Feature { fid: i, geometry: Some(Geometry::polygon(ring, vec![])), attributes: vec![] });
+        }
+        let mut o = ParquetOptions::default();
+        o.set("ROW_GROUP_SIZE", "4").unwrap();
+        let bytes = bytes::Bytes::from(to_bytes_with(&l, &o).unwrap());
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap();
+        let meta = builder.metadata().clone();
+        let mut rows = 0;
+        for batch in builder.build().unwrap() {
+            let batch = batch.unwrap();
+            let s = batch.column_by_name("geometry_bbox").unwrap().as_struct();
+            let col = |n: &str| {
+                let a = s.column_by_name(n).unwrap();
+                assert_eq!(a.data_type(), &DataType::Float32, "{n}");
+                a.as_primitive::<Float32Type>().values().to_vec()
+            };
+            let (x0, y0, x1, y1) = (col("xmin"), col("ymin"), col("xmax"), col("ymax"));
+            for i in 0..batch.num_rows() {
+                let e = extents[rows + i];
+                assert!(f64::from(x0[i]) <= e[0] && f64::from(y0[i]) <= e[1], "row {}", rows + i);
+                assert!(f64::from(x1[i]) >= e[2] && f64::from(y1[i]) >= e[3], "row {}", rows + i);
+            }
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 6);
+        // The row group bounds, read from the Float32 statistics, contain their geometries.
+        let leaves = covering_leaves(&meta, &file_geo(&meta));
+        let groups = group_bboxes(&meta, leaves);
+        assert_eq!(groups.len(), 2);
+        for (g, rows) in groups.iter().zip([0..4, 4..6]) {
+            let g = g.expect("a covering bound");
+            for e in &extents[rows] {
+                assert!(g[0] <= e[0] && g[1] <= e[1] && g[2] >= e[2] && g[3] >= e[3], "group {g:?} does not contain {e:?}");
+            }
+        }
+        // A box that touches a geometry's exact extent keeps it, and one past it does not.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&l, path).unwrap();
+        let [_, _, x1, y1] = extents[5];
+        assert_eq!(read_filtered(path, Some((x1, y1, x1 + 1.0, y1 + 1.0))).unwrap().len(), 1);
+        assert_eq!(read_filtered(path, Some((x1 + 1e-3, y1, x1 + 1.0, y1 + 1.0))).unwrap().len(), 0);
     }
 
     /// `terrio convert` and the Python and JavaScript writers stream a layer to GeoParquet with the
