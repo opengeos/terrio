@@ -20,7 +20,7 @@ differences:
 
 ```sh
 cargo build --release -p terrio-cli --bin terrio -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output
-python scripts/conformance.py ../terrio-data --terrio "${CARGO_TARGET_DIR:-target}/release/terrio" --baseline scripts/conformance-baseline.json --output target/conformance-current.md --json target/conformance-current.json
+python scripts/conformance.py ../terrio-data --terrio "${CARGO_TARGET_DIR:-target}/release/terrio" --baseline scripts/conformance-baseline.json --output "${CARGO_TARGET_DIR:-target}/conformance-current.md" --json "${CARGO_TARGET_DIR:-target}/conformance-current.json"
 ```
 
 ## Historical report
