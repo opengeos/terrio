@@ -1129,9 +1129,9 @@ JUnit cases to pass before declaring agreement.
 CI passes `--baseline scripts/conformance-baseline.json`: suite errors, unexpected suite skips
 and new differing cases fail the run. Known skips and differences remain visible in the report.
 A subset run checks only its selected suites. Local `--strict` runs fail on any differing case,
-including a known difference, but that option alone does not fail on skipped suites or suite
-errors. Inspect those statuses as well; a case reported as **not compared** supplies no claim
-of equality with the reference.
+including a known difference, but that option alone does not fail on skipped suites (suite errors
+exit non-zero in every run). Inspect skipped statuses as well; a case reported as **not compared**
+supplies no claim of equality with the reference.
 
 Complex TIFF writes are checked with
 `python scripts/conformance.py DATA --only complex-writes --strict`, using current
@@ -1318,12 +1318,13 @@ The live API can change; record the cached snapshot when reporting its results.
 `scripts/conformance.py` runs every comparison below in one go (and the EPSG accuracy test) and
 writes a Markdown report: for each suite and each format or operation, how many cases were
 compared and how many came out identical, within tolerance or different, with the details of the
-cases that are not identical. The [Conformance](conformance.md) page is that report.
+cases that are not identical. The [Conformance](conformance.md) page preserves a historical
+snapshot of that report; write fresh local reports to a new file under `target/`:
 
 ```sh
 cargo build --release
 cargo build --release -p terrio --example xlsx_workbook
-python scripts/conformance.py ../terrio-data --output docs/conformance.md
+python scripts/conformance.py ../terrio-data --output target/conformance-current.md
 python scripts/conformance.py ../terrio-data --only ops,dem-calc   # some suites
 python scripts/conformance.py ../terrio-data --remote --strict     # remote COGs too; fail on a difference
 ```

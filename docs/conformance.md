@@ -12,12 +12,15 @@ artifact contains Markdown and JSON results. Check the run's commit and selected
 a PR subset is not a full conformance run. See [Testing Against GDAL](testing.md) for reference
 versions, triggers and baseline-gate semantics.
 
-To generate a fresh report with the current checkout and matching reference environment,
-write to a new report file and review its errors, skips and differences:
+To generate a fresh report with the current checkout and matching reference environment (with
+the Python bindings installed via `maturin develop --release -m python/Cargo.toml` for suites
+that exercise them), write to a new report file under `target/` (not `--output docs/conformance.md`,
+which would overwrite this note and the archived snapshot below) and review its errors, skips and
+differences:
 
 ```sh
 cargo build --release -p terrio-cli --bin terrio -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output
-python scripts/conformance.py ../terrio-data --terrio "${CARGO_TARGET_DIR:-target}/release/terrio" --baseline scripts/conformance-baseline.json --output conformance-current.md --json conformance-current.json
+python scripts/conformance.py ../terrio-data --terrio "${CARGO_TARGET_DIR:-target}/release/terrio" --baseline scripts/conformance-baseline.json --output target/conformance-current.md --json target/conformance-current.json
 ```
 
 ## Historical report
