@@ -62,6 +62,8 @@ pub mod geoparquet;
 #[cfg(feature = "parquet")]
 pub(crate) mod geoparquet_arrow;
 #[cfg(feature = "parquet")]
+mod geoparquet_column_order;
+#[cfg(feature = "parquet")]
 mod geoparquet_zstd;
 pub mod gml;
 #[cfg(feature = "sqlite")]
@@ -241,7 +243,7 @@ pub(crate) fn write(layer: &Layer, path: &str, driver: VectorDriver, options: &V
         #[cfg(feature = "parquet")]
         VectorDriver::Parquet => geoparquet::write_with(layer, path, &options.parquet)?,
         VectorDriver::Shapefile => shapefile::write(layer, path)?,
-        VectorDriver::GML => gml::write(layer, path)?,
+        VectorDriver::GML => gml::write_with_options(layer, path, &options.gml)?,
         VectorDriver::GPX => gpx::write(layer, path)?,
         VectorDriver::KML => kml::write_styled(std::slice::from_ref(layer), &options.style_table, path)?,
         VectorDriver::KMZ => kml::write_kmz_styled(std::slice::from_ref(layer), &options.style_table, path, &options.kmz)?,
@@ -389,7 +391,7 @@ pub(crate) fn write_bytes(layers: &[Layer], driver: VectorDriver, options: &Vect
         #[cfg(feature = "parquet")]
         VectorDriver::Parquet => geoparquet::to_bytes_with(first, &options.parquet)?,
         // Without its schema file: readers infer the field types.
-        VectorDriver::GML => gml::to_string(first, "")?.into_bytes(),
+        VectorDriver::GML => gml::to_string_with_options(first, "", &options.gml)?.into_bytes(),
         _ => return Ok(None),
     }))
 }

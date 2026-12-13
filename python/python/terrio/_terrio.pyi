@@ -32,6 +32,7 @@ __all__ = [
     "import_interlis_gpkg",
     "Raster",
     "GeoTiffWriter",
+    "Geometry",
     "Layer",
     "VectorDataset",
     "ArrowArray",
@@ -491,6 +492,45 @@ class Raster:
     def __array__(
         self, dtype: DTypeLike | None = None, copy: bool | None = None
     ) -> NDArray[Any]: ...
+
+@final
+class Geometry:
+    """A single vector geometry (OGC Simple Features and ISO SQL/MM circular-arc curve types)."""
+
+    @staticmethod
+    def from_gml(
+        gml: str,
+        *,
+        swap_coordinates: Literal["auto", "yes", "no"] | str = "auto",
+        invert_axis_order_if_lat_long: bool = True,
+    ) -> Geometry: ...
+    @staticmethod
+    def from_wkb(data: bytes) -> Geometry: ...
+    @staticmethod
+    def from_wkt(wkt: str) -> Geometry: ...
+    def to_gml(
+        self,
+        *,
+        crs: str | None = None,
+        srs_name_format: Literal["short", "ogc_urn", "ogc_url"] | str = "ogc_urn",
+        gml_id: str | None = None,
+        namespace_decl: bool = False,
+        compound_curve: Literal["composite_curve", "curve"] | str = "composite_curve",
+    ) -> str: ...
+    def to_wkb(self) -> bytes: ...
+    def to_wkt(self) -> str: ...
+    def to_linear(self, max_angle_step_deg: float | None = None) -> Geometry: ...
+    def to_curve(self) -> Geometry: ...
+    @property
+    def geometry_type(self) -> str: ...
+    @property
+    def is_curved(self) -> bool: ...
+    @property
+    def is_empty(self) -> bool: ...
+    @property
+    def has_z(self) -> bool: ...
+    @property
+    def bounds(self) -> _Bounds | None: ...
 
 @final
 class Layer:

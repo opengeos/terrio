@@ -508,6 +508,42 @@ impl Geometry {
         crate::drivers::vector::wkt::format(self)
     }
 
+    /// Parses a geometry from WKT / ISO WKT text (including circular-arc curve types and empty
+    /// non-point geometries).
+    pub fn from_wkt(wkt: &str) -> crate::Result<Self> {
+        crate::drivers::vector::wkt::parse_including_empty(wkt)
+            .ok_or_else(|| crate::Error::InvalidData("invalid or unsupported WKT geometry".into()))
+    }
+
+    // ── GML ───────────────────────────────────────────────────────────────────
+
+    /// Parses a single GML 2 or GML 3.2 geometry element (such as `<gml:Point>`, `<gml:Curve>`,
+    /// `<gml:Polygon>`, `<gml:Surface>`, `<gml:MultiCurve>`, `<gml:MultiSurface>`) into a
+    /// [`Geometry`], preserving circular-arc curves.
+    ///
+    /// Authority-order `srsName` values (OGC URNs and modern OGC URLs) with north/east axes are
+    /// normalized to traditional GIS XY order, matching [`to_gml`](Self::to_gml) and the GML
+    /// layer reader. Use [`from_gml_with_options`](Self::from_gml_with_options) with
+    /// [`GmlSwapCoordinates::No`](crate::GmlSwapCoordinates::No) to keep file-order coordinates.
+    pub fn from_gml(gml: &str) -> crate::Result<Self> {
+        crate::drivers::vector::gml::parse_geometry(gml, &crate::GmlGeometryReadOptions::default())
+    }
+
+    /// Parses a single GML 2 or GML 3.2 geometry element with coordinate-axis options.
+    pub fn from_gml_with_options(gml: &str, options: &crate::GmlGeometryReadOptions) -> crate::Result<Self> {
+        crate::drivers::vector::gml::parse_geometry(gml, options)
+    }
+
+    /// Serializes this geometry to a GML 3.2 element (matching GDAL 3.13.3's
+    /// `OGR_G_ExportToGML` with `FORMAT=GML32`).
+    ///
+    /// Set `options.compound_curve = GmlCompoundCurve::Curve` to encode `CompoundCurve`
+    /// geometries and curved polygon boundaries as a single `<gml:Curve>` with `<gml:segments>`
+    /// instead of `<gml:CompositeCurve>` / multiple `<gml:curveMember>` elements.
+    pub fn to_gml(&self, options: &crate::GmlGeometryOptions) -> crate::Result<String> {
+        crate::drivers::vector::gml::format_geometry(self, options)
+    }
+
     // ── ISO WKB encode / decode ───────────────────────────────────────────────
 
     /// Encode to ISO WKB (little-endian), preserving Z and M dimensions.

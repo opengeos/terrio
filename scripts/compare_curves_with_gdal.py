@@ -22,13 +22,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 from osgeo import gdal, ogr, osr
 
@@ -502,6 +501,36 @@ def run_suite(terrio_bin: str, work: Path) -> list[dict]:
             cases.append({"name": f"gml-write-{layer_name}", "status": DIFFERS, "reason": err.strip() or out.strip()})
         else:
             cases.append(compare_layers(f"gml-write-{layer_name}", gml_out, gdal_curves, layer=None, gdal_layer=layer_name, coord_tol=1e-7))
+
+    # 3b. GML write with --lco COMPOUND_CURVE=CURVE (single gml:Curve with gml:segments, no CompositeCurve)
+    gml_ns = "{http://www.opengis.net/gml/3.2}"
+    for layer_name in ("compound_curves", "curve_polygons", "multi_curves", "multi_surfaces"):
+        gml_out = work / f"written_curve_{layer_name}.gml"
+        rc, out, err = run_cmd([terrio_bin, "convert", str(gdal_curves), str(gml_out), "--layer", layer_name, "--lco", "COMPOUND_CURVE=CURVE"])
+        if rc != 0:
+            cases.append({"name": f"gml-write-curve-{layer_name}", "status": DIFFERS, "reason": err.strip() or out.strip()})
+            continue
+        text = gml_out.read_text(encoding="utf-8")
+        if "CompositeCurve" in text:
+            cases.append({"name": f"gml-write-curve-{layer_name}", "status": DIFFERS, "reason": "output still contains CompositeCurve"})
+            continue
+        if layer_name == "curve_polygons":
+            try:
+                root = ET.fromstring(text)
+            except ET.ParseError as exc:
+                cases.append({"name": f"gml-write-curve-{layer_name}", "status": DIFFERS, "reason": f"invalid XML: {exc}"})
+                continue
+            rings = root.findall(f".//{gml_ns}exterior/{gml_ns}Ring")
+            bad_ring = None
+            for ring in rings:
+                members = ring.findall(f"{gml_ns}curveMember")
+                if len(members) != 1 or members[0].find(f"{gml_ns}Curve/{gml_ns}segments") is None:
+                    bad_ring = f"expected 1 curveMember with Curve/segments, got {len(members)}"
+                    break
+            if not rings or bad_ring is not None:
+                cases.append({"name": f"gml-write-curve-{layer_name}", "status": DIFFERS, "reason": bad_ring or "no exterior gml:Ring found"})
+                continue
+        cases.append(compare_layers(f"gml-write-curve-{layer_name}", gml_out, gdal_curves, layer=None, gdal_layer=layer_name, coord_tol=1e-7))
 
     # 4. set-geom-type --linear, --curve, --multi, --single, --geometry-type vs gdal vector set-geom-type
     for layer_name in ("circular_strings", "compound_curves", "curve_polygons", "multi_curves", "multi_surfaces"):
