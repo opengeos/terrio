@@ -7,8 +7,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use terrio::vector::{FieldValue, Geometry};
 use terrio::{VectorOpenOptions, formats::VectorDriver};
-use wbvector::{FieldValue, Geometry};
 
 fn parameter<'a>(target: &'a str, key: &str) -> Option<&'a str> {
     target.split_once('?')?.1.split('&').find_map(|p| p.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v))
@@ -743,7 +743,7 @@ fn schema_namespace_aliases_preserve_fields_and_empty_geometry_types() {
     let ds = terrio::open_vector(&source, &Default::default()).unwrap();
     for layer in &ds.layers {
         assert_eq!(layer.schema.fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["gml_id", "name", "rank"]);
-        assert_eq!(layer.geom_type, Some(wbvector::GeometryType::Point));
+        assert_eq!(layer.geom_type, Some(terrio::vector::GeometryType::Point));
         assert!(layer.schema.fields()[0].nullable);
     }
     assert_eq!(ds.layers[1].features.len(), 0);
@@ -778,9 +778,9 @@ fn anonymous_application_schemas_preserve_nonempty_and_empty_layers() {
     assert!(ds.layers[1].features.is_empty());
     for layer in &ds.layers {
         assert_eq!(layer.schema.fields().len(), 3);
-        assert_eq!(layer.geom_type, Some(wbvector::GeometryType::Point));
+        assert_eq!(layer.geom_type, Some(terrio::vector::GeometryType::Point));
         assert!(layer.schema.fields()[0].nullable);
-        assert_eq!(layer.schema.fields()[2].field_type, wbvector::FieldType::Integer);
+        assert_eq!(layer.schema.fields()[2].field_type, terrio::vector::FieldType::Integer);
     }
 }
 
@@ -1045,7 +1045,7 @@ fn unsigned_long_values_and_empty_response_crs_are_preserved() {
     for layer in ["roads", "empty"] {
         let dataset = terrio::open_vector(&source, &VectorOpenOptions { layers: vec![layer.into()], ..Default::default() }).unwrap();
         let layer = &dataset.layers[0];
-        assert_eq!(layer.schema.fields()[2].field_type, wbvector::FieldType::Text);
+        assert_eq!(layer.schema.fields()[2].field_type, terrio::vector::FieldType::Text);
         assert!(layer.schema.fields()[0].nullable);
         if !layer.features.is_empty() {
             assert_eq!(layer.features[0].attributes[2], FieldValue::Text("18446744073709551615".into()));

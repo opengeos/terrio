@@ -669,7 +669,7 @@ fn footprint(location: &str, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> terrio::
     let ring = vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)];
     l.push(terrio::Feature {
         fid: 1,
-        geometry: Some(terrio::Geometry::polygon(ring.into_iter().map(|(x, y)| wbvector::Coord::xy(x, y)).collect(), vec![])),
+        geometry: Some(terrio::Geometry::polygon(ring.into_iter().map(|(x, y)| terrio::vector::Coord::xy(x, y)).collect(), vec![])),
         attributes: vec![terrio::FieldValue::Text(location.into())],
     });
     l

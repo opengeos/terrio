@@ -147,7 +147,7 @@ impl Extent {
         Ok(Self { bounds: None, rows: BufWriter::new(spill()?), count: 0 })
     }
 
-    pub(crate) fn add(&mut self, id: i64, bbox: Option<wbvector::BBox>) -> Result<()> {
+    pub(crate) fn add(&mut self, id: i64, bbox: Option<crate::vector::BBox>) -> Result<()> {
         if let Some(b) = bbox {
             self.bounds = Some(match self.bounds {
                 None => [b.min_x, b.min_y, b.max_x, b.max_y],

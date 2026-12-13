@@ -1,6 +1,6 @@
 use super::*;
 use crate::ops::vector_filter::VectorTranslateOptions;
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry};
+use crate::vector::{Coord, FieldDef, FieldType, FieldValue, Geometry};
 
 #[test]
 fn failed_shapefile_conversion_removes_only_normalized_components() {
@@ -616,8 +616,40 @@ fn drop_geometry_rewrites_short_wide_and_multibyte_records_and_rejects_non_null_
 #[test]
 fn xtf_stream_non_resource_refusal_falls_back_to_gdal_and_resource_refusal_is_terminal() {
     let dir = tempfile::tempdir().unwrap();
-    let arc_xtf = dir.path().join("arc.xtf").to_string_lossy().into_owned();
+    let bad_xtf = dir.path().join("unsupported_seg.xtf").to_string_lossy().into_owned();
     let xtf = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3">"#,
+        r#"<HEADERSECTION VERSION="2.3" SENDER="t"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>"#,
+        r#"<DATASECTION><M.T BID="b1"><M.T.A TID="1"><G><POLYLINE>"#,
+        r#"<COORD><C1>0</C1><C2>0</C2></COORD>"#,
+        r#"<CUSTOMSEG><C1>10</C1><C2>0</C2></CUSTOMSEG>"#,
+        r#"</POLYLINE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#,
+    );
+    std::fs::write(&bad_xtf, xtf).unwrap();
+
+    // Native stream reader refuses unknown line segment forms with a non-resource error.
+    let err = crate::drivers::vector::interlis::open_stream(&bad_xtf).err().expect("native stream must refuse unknown segment");
+    assert!(!err.is_resource_refusal(), "expected non-resource refusal, got {err:?}");
+
+    // `gdal_fallback` retries non-resource refusals from `interlis::open_stream` ...
+    let mut retried = false;
+    let fallback: crate::Result<()> = crate::dataset::gdal_fallback(&bad_xtf, Err(err), |_| {
+        retried = true;
+        Ok(())
+    });
+    assert!(retried && fallback.is_ok(), "non-resource refusal should reach GDAL fallback");
+
+    // ... while `ResourceLimit` refusals (such as the 256 MiB object cap) remain terminal.
+    let limit_err = crate::Error::ResourceLimit("INTERLIS: an object exceeds 268435456 bytes".into());
+    let terminal: crate::Result<()> = crate::dataset::gdal_fallback(&bad_xtf, Err(limit_err), |_| {
+        panic!("resource refusal must not fall back to GDAL");
+    });
+    assert!(matches!(terminal, Err(crate::Error::ResourceLimit(_))));
+
+    // End-to-end: ARC transfers now read natively through `open_layers`, matching `open_vector`.
+    let arc_xtf = dir.path().join("arc.xtf").to_string_lossy().into_owned();
+    let arc_xml = concat!(
         r#"<?xml version="1.0" encoding="UTF-8"?>"#,
         r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3">"#,
         r#"<HEADERSECTION VERSION="2.3" SENDER="t"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>"#,
@@ -626,39 +658,15 @@ fn xtf_stream_non_resource_refusal_falls_back_to_gdal_and_resource_refusal_is_te
         r#"<ARC><C1>10</C1><C2>0</C2><A1>5</A1><A2>5</A2></ARC>"#,
         r#"</POLYLINE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#,
     );
-    std::fs::write(&arc_xtf, xtf).unwrap();
-
-    // Native stream reader refuses ARC segments with a non-resource error.
-    let err = crate::drivers::vector::interlis::open_stream(&arc_xtf).err().expect("native stream must refuse ARC");
-    assert!(!err.is_resource_refusal(), "expected non-resource refusal, got {err:?}");
-
-    // `gdal_fallback` retries non-resource refusals from `interlis::open_stream` ...
-    let mut retried = false;
-    let fallback: crate::Result<()> = crate::dataset::gdal_fallback(&arc_xtf, Err(err), |_| {
-        retried = true;
-        Ok(())
-    });
-    assert!(retried && fallback.is_ok(), "non-resource refusal should reach GDAL fallback");
-
-    // ... while `ResourceLimit` refusals (such as the 256 MiB object cap) remain terminal.
-    let limit_err = crate::Error::ResourceLimit("INTERLIS: an object exceeds 268435456 bytes".into());
-    let terminal: crate::Result<()> = crate::dataset::gdal_fallback(&arc_xtf, Err(limit_err), |_| {
-        panic!("resource refusal must not fall back to GDAL");
-    });
-    assert!(matches!(terminal, Err(crate::Error::ResourceLimit(_))));
-
-    // End-to-end: when GDAL's Interlis 2 driver is linked, `open_layers` reads the ARC transfer
-    // via GDAL fallback, matching `open_vector`.
-    if crate::gdal_backend::has_driver("Interlis 2") {
-        let whole = crate::open_vector(&arc_xtf, &Default::default()).unwrap();
-        let mut readers = open_layers(&arc_xtf, &Default::default(), 16).unwrap();
-        assert_eq!(readers.len(), whole.layers.len());
-        let mut streamed_count = 0;
-        while let Some(chunk) = readers[0].read_chunk(16).unwrap() {
-            streamed_count += chunk.features.len();
-        }
-        assert_eq!(streamed_count, whole.layers[0].features.len());
+    std::fs::write(&arc_xtf, arc_xml).unwrap();
+    let whole = crate::open_vector(&arc_xtf, &Default::default()).unwrap();
+    let mut readers = open_layers(&arc_xtf, &Default::default(), 16).unwrap();
+    assert_eq!(readers.len(), whole.layers.len());
+    let mut streamed_count = 0;
+    while let Some(chunk) = readers[0].read_chunk(16).unwrap() {
+        streamed_count += chunk.features.len();
     }
+    assert_eq!(streamed_count, whole.layers[0].features.len());
 }
 
 /// OpenStreetMap PBF files convert as streams like whole conversions (with `TERRIO_TEST_DATA`).
@@ -955,7 +963,7 @@ fn geopackage_streams_register_optional_measures_across_chunks() {
         Feature {
             fid: 1,
             attributes: vec![],
-            geometry: Some(Geometry::Point(wbvector::Coord { m: Some(3.), ..wbvector::Coord::xy(1., 2.) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { m: Some(3.), ..crate::vector::Coord::xy(1., 2.) })),
         },
         Feature { fid: 2, attributes: vec![], geometry: Some(Geometry::point(4., 5.)) },
     ];
@@ -992,11 +1000,11 @@ fn geopackage_streams_register_optional_heights_across_chunks() {
         Feature {
             fid: 1,
             attributes: vec![],
-            geometry: Some(Geometry::Point(wbvector::Coord { z: Some(3.), ..wbvector::Coord::xy(1., 2.) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { z: Some(3.), ..crate::vector::Coord::xy(1., 2.) })),
         },
         Feature { fid: 2, attributes: vec![], geometry: Some(Geometry::point(4., 5.)) },
     ];
-    layer.geom_type = Some(wbvector::GeometryType::Point);
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
     let check = |path: &str| {
         let db = crate::drivers::sqlite::Db::new(std::fs::read(path).unwrap()).unwrap();
         let table = db.table("gpkg_geometry_columns").unwrap();
@@ -1032,14 +1040,14 @@ fn geopackage_streams_without_a_profile_declare_as_with_one() {
     mixed.add_field(FieldDef::new("n", FieldType::Integer));
     for k in 0..23u64 {
         let geometry = match k % 3 {
-            0 => Some(Geometry::Point(wbvector::Coord { m: Some(3.), ..wbvector::Coord::xy(k as f64, 2.) })),
-            1 => Some(Geometry::LineString(vec![wbvector::Coord::xy(0., 0.), wbvector::Coord::xy(1., k as f64)])),
+            0 => Some(Geometry::Point(crate::vector::Coord { m: Some(3.), ..crate::vector::Coord::xy(k as f64, 2.) })),
+            1 => Some(Geometry::LineString(vec![crate::vector::Coord::xy(0., 0.), crate::vector::Coord::xy(1., k as f64)])),
             _ => None,
         };
         mixed.push(Feature { fid: k, geometry, attributes: vec![FieldValue::Integer(k as i64)] });
     }
     let mut no_geometry = Layer::new("declared");
-    no_geometry.geom_type = Some(wbvector::GeometryType::Polygon);
+    no_geometry.geom_type = Some(crate::vector::GeometryType::Polygon);
     no_geometry.add_field(FieldDef::new("n", FieldType::Integer));
     for k in 0..4 {
         no_geometry.push(Feature { fid: k, geometry: None, attributes: vec![FieldValue::Integer(1 << 40)] });
@@ -1049,7 +1057,7 @@ fn geopackage_streams_without_a_profile_declare_as_with_one() {
         let z = (k >= 10).then_some(k as f64);
         late_z.push(Feature {
             fid: k,
-            geometry: Some(Geometry::Point(wbvector::Coord { z, ..wbvector::Coord::xy(k as f64, 1.) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { z, ..crate::vector::Coord::xy(k as f64, 1.) })),
             attributes: vec![],
         });
     }
@@ -1094,7 +1102,7 @@ fn geopackage_writes_preserving_declared_types_keep_an_existing_output_on_a_mism
     let path = dir.path().join("kept.gpkg").to_string_lossy().into_owned();
     std::fs::write(&path, b"existing").unwrap();
     let mut layer = polygons(3);
-    layer.geom_type = Some(wbvector::GeometryType::Point);
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
     let options = VectorWriteOptions { preserve_declared_geometry_type: true, ..Default::default() };
     assert!(profile_first(VectorDriver::GPKG, &layer, &options));
     let profile = LayerProfile::of(&layer);
@@ -1134,8 +1142,8 @@ fn geopackage_streams_register_z_found_after_the_first_coordinate() {
         fid: 1,
         attributes: vec![],
         geometry: Some(Geometry::LineString(vec![
-            wbvector::Coord::xy(0., 0.),
-            wbvector::Coord { z: Some(12.), ..wbvector::Coord::xy(1., 1.) },
+            crate::vector::Coord::xy(0., 0.),
+            crate::vector::Coord { z: Some(12.), ..crate::vector::Coord::xy(1., 1.) },
         ])),
     });
     let mut writer = FeatureWriter::create(&path, &layer, Some(&LayerProfile::of(&layer)), &Default::default()).unwrap();
@@ -1161,7 +1169,7 @@ fn geopackage_streams_preserve_measures_and_register_them() {
         .unwrap();
     }
     for preserve in [false, true] {
-        layer.geom_type = if preserve { None } else { Some(wbvector::GeometryType::Polygon) };
+        layer.geom_type = if preserve { None } else { Some(crate::vector::GeometryType::Polygon) };
         let check = |path: &str| {
             let back = crate::open_vector(path, &Default::default()).unwrap();
             same_content(&layer, &back.layers[0]);
@@ -1210,7 +1218,7 @@ fn geojson_streams_take_gdals_default_crs() {
 fn geopackage_streams_reject_incompatible_preserved_types() {
     let directory = tempfile::tempdir().unwrap();
     let mut layer = polygons(1);
-    layer.geom_type = Some(wbvector::GeometryType::Point);
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
     let options = VectorWriteOptions { preserve_declared_geometry_type: true, ..Default::default() };
     let single = directory.path().join("bad.gpkg").to_string_lossy().into_owned();
     assert!(FeatureWriter::create(&single, &layer, Some(&LayerProfile::of(&layer)), &options).is_err());
@@ -1704,7 +1712,7 @@ fn remote_flatgeobuf_streams_long_headers_and_small_files() {
     let schema = DeclaredSchema {
         name: Some("long".into()),
         description: Some("d".repeat(40_000)),
-        geometry: Some(DeclaredGeometry { kind: Some(wbvector::GeometryType::Point), ..Default::default() }),
+        geometry: Some(DeclaredGeometry { kind: Some(crate::vector::GeometryType::Point), ..Default::default() }),
         ..Default::default()
     };
     let options = FlatGeobufWriteOptions { index: FlatGeobufIndex::Disabled, ..Default::default() };
@@ -1997,7 +2005,7 @@ fn remote_geojson_streams_what_the_whole_read_reads() {
 #[test]
 fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
     let mut t = Layer::new("t");
-    t.crs = Some(wbvector::Crs::new().with_epsg(4326));
+    t.crs = Some(crate::vector::Crs::new().with_epsg(4326));
     t.add_field(FieldDef::new("id", FieldType::Integer));
     t.add_field(FieldDef::new("name", FieldType::Text));
     // A field named as `id` qualified by the table's name: `t.id` in a query is `id`.

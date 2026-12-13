@@ -22,8 +22,8 @@ use super::gpkg_update::{self as gu, Database, Encoded, UpdateMode};
 use super::sqlite::{self as w, SchemaObject, Table};
 use crate::drivers::sqlite::{self as r, Db};
 use crate::drivers::sqlite_edit::{Editor, NotInPlace};
+use crate::vector::Layer;
 use crate::{Error, Result};
-use wbvector::Layer;
 
 /// The tables describing layers, read whole and rewritten when they change.
 const SMALL_TABLES: [&str; 9] = [
@@ -657,7 +657,7 @@ impl Rtree {
 mod tests {
     use super::super::gpkg_read;
     use super::*;
-    use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry};
+    use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry};
 
     fn layer(name: &str, n: u64, x0: f64) -> Layer {
         let mut l = Layer::new(name).with_epsg(32633);

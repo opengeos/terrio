@@ -13,10 +13,10 @@ use super::clip::{self, Pt, Rect};
 use super::mvt::{self, MvtFeature, MvtLayer, MvtValue, TileGeom};
 use super::repair::{IPt, Polygon};
 use super::{MAX_GM, TileArchive, TileOpenOptions, TileWriteOptions};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, HashMap};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// The size of a tile at zoom `z`, in metres.
 pub(crate) fn tile_dim(z: u8) -> f64 {
@@ -285,7 +285,7 @@ impl Builder {
 /// Retypes a field of a layer (values read so far are converted).
 fn widen_field(l: &mut Layer, i: usize, t: FieldType) {
     let name = l.schema.fields()[i].name.clone();
-    let mut schema = wbvector::Schema::new();
+    let mut schema = crate::vector::Schema::new();
     for (j, f) in l.schema.fields().iter().enumerate() {
         schema.add_field(if j == i { FieldDef::new(name.clone(), t) } else { f.clone() });
     }
@@ -869,6 +869,8 @@ pub(crate) fn encode_for_tile(
     let r: Rect = (f.top_x - buffer, f.top_y - f.dim - buffer, f.top_x + f.dim + buffer, f.top_y + buffer);
     let xy = |c: &Coord| (c.x, c.y);
     let simplify = |pts: Vec<Pt>| if tolerance > 0.0 { clip::simplify(&pts, tolerance) } else { pts };
+    let lin = g.as_linear();
+    let g = lin.as_ref();
     Ok(match g {
         Geometry::Point(c) => {
             let p = xy(c);
@@ -928,6 +930,11 @@ pub(crate) fn encode_for_tile(
             encode_polygons(&parts, f, extent)?.map(|out| (mvt::POLYGON, out))
         }
         Geometry::GeometryCollection(_) => None,
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     })
 }
 
@@ -1031,7 +1038,7 @@ pub(crate) struct LayerMetaInput<'a> {
     pub description: &'a str,
     pub min_zoom: u8,
     pub max_zoom: u8,
-    pub schema: &'a wbvector::Schema,
+    pub schema: &'a crate::vector::Schema,
     pub stats: &'a LayerStats,
 }
 
@@ -1226,7 +1233,7 @@ fn cut_layers(layers: &[Layer], o: &TileWriteOptions) -> Result<CutLayers> {
     let web = crate::crs::SpatialRef::from_epsg(3857)?;
     let mut tiles: BTreeMap<(u8, u32, u32), Vec<MvtLayer>> = BTreeMap::new();
     let mut env: Option<Rect> = None;
-    let mut meta_records: Vec<(String, String, u8, u8, wbvector::Schema, LayerStats)> = Vec::with_capacity(layers.len());
+    let mut meta_records: Vec<(String, String, u8, u8, crate::vector::Schema, LayerStats)> = Vec::with_capacity(layers.len());
     let mut archive_min: Option<u8> = None;
     let mut archive_max: Option<u8> = None;
     for layer in layers {
@@ -1640,6 +1647,9 @@ pub(crate) fn add_attr_stat(stats: &mut LayerStats, i: usize, v: &FieldValue) {
 }
 
 pub(crate) fn collect_points(g: &Geometry, out: &mut Vec<Pt>) {
+    if g.is_curved() {
+        return collect_points(&g.to_linear(), out);
+    }
     match g {
         Geometry::Point(c) => out.push((c.x, c.y)),
         Geometry::LineString(cs) | Geometry::MultiPoint(cs) => out.extend(cs.iter().map(|c| (c.x, c.y))),
@@ -1647,6 +1657,11 @@ pub(crate) fn collect_points(g: &Geometry, out: &mut Vec<Pt>) {
         Geometry::MultiLineString(ls) => out.extend(ls.iter().flatten().map(|c| (c.x, c.y))),
         Geometry::MultiPolygon(ps) => out.extend(ps.iter().flat_map(|(e, _)| e.0.iter()).map(|c| (c.x, c.y))),
         Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| collect_points(g, out)),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

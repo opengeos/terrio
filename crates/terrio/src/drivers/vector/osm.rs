@@ -27,9 +27,9 @@ use crate::{Error, Result};
 // (Pb/pb_fields/unzigzag) and OSM member/relation model.
 #[path = "osm_pbf.rs"]
 mod pbf;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use pbf::{Object as OsmObj, Tags};
 use std::collections::HashMap;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 const CLOSED_WAYS_ARE_POLYGONS: &[&str] = &[
     "aeroway",
@@ -159,7 +159,7 @@ impl Spec {
     }
 
     /// A feature's attributes from its id and tags.
-    fn attributes(&self, schema: &wbvector::Schema, id: i64, is_way: bool, tags: &[(&str, &str)]) -> Vec<FieldValue> {
+    fn attributes(&self, schema: &crate::vector::Schema, id: i64, is_way: bool, tags: &[(&str, &str)]) -> Vec<FieldValue> {
         let mut attrs = vec![FieldValue::Null; schema.len()];
         let id_field = if is_way { "osm_way_id" } else { "osm_id" };
         if let Some(i) = schema.field_index(id_field) {
@@ -400,7 +400,7 @@ fn relation_features<'a>(
     wanted: &[bool; 5],
     way: &(dyn Fn(i64) -> Option<MemberWay<'a>> + Sync),
     node: &(dyn Fn(i64) -> Option<Coord> + Sync),
-    schemas: &[wbvector::Schema],
+    schemas: &[crate::vector::Schema],
     out: &mut dyn FnMut(usize, Feature),
 ) -> std::collections::HashSet<i64> {
     let built = crate::par::map_range(relations.len(), |i| relation_feature(&relations[i], wanted, way, node, schemas));
@@ -421,7 +421,7 @@ fn relation_feature<'a>(
     wanted: &[bool; 5],
     way: &(dyn Fn(i64) -> Option<MemberWay<'a>> + Sync),
     node: &(dyn Fn(i64) -> Option<Coord> + Sync),
-    schemas: &[wbvector::Schema],
+    schemas: &[crate::vector::Schema],
 ) -> (Option<(usize, Feature)>, Vec<i64>) {
     let mut outer = Vec::new();
     let rtype = r.tags.iter().find(|(k, _)| k.as_ref() == "type").map(|(_, v)| v.as_ref());
@@ -1111,7 +1111,7 @@ struct Block {
 
 /// A block of a sorted file, its points built when wanted, its ways decoded when `ways`; its
 /// relations are not decoded (those wanted are read before, see [`read_sorted_pbf`]).
-fn read_block(span: &[u8], points: bool, ways: bool, schema: &wbvector::Schema) -> Result<Block> {
+fn read_block(span: &[u8], points: bool, ways: bool, schema: &crate::vector::Schema) -> Result<Block> {
     let mut b = Block {
         nodes: Vec::new(),
         points: Vec::new(),
@@ -1217,7 +1217,7 @@ fn way_out(
     nodes: &NodeStore,
     wanted: &[bool; 5],
     members: &std::collections::HashSet<i64>,
-    schema: &wbvector::Schema,
+    schema: &crate::vector::Schema,
 ) -> WayOut {
     let id = w.id;
     let tags = tag_list(&w.tags);
@@ -1415,7 +1415,7 @@ pub(crate) fn read_sorted_pbf_until(
         return Ok(false);
     }
     let unsorted = || Error::InvalidData(UNSORTED.into());
-    let schemas: Vec<wbvector::Schema> = SPECS.iter().map(|s| s.layer().schema).collect();
+    let schemas: Vec<crate::vector::Schema> = SPECS.iter().map(|s| s.layer().schema).collect();
     let need_relations = wanted[2] || wanted[3] || wanted[4];
     // Nodes are kept, and ways decoded, for the layers other than `points`.
     let need_ways = need_relations || wanted[1];

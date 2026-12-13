@@ -10,7 +10,7 @@
 //!
 //! - rasters become a [`RasterDataset`] read into memory: every band, with the geotransform, the
 //!   CRS, the nodata value of the first band, and the dataset's metadata (subdatasets included);
-//! - vector layers become [`wbvector::Layer`]s, with their schema, geometries (curves
+//! - vector layers become [`crate::vector::Layer`]s, with their schema, geometries (curves
 //!   linearized) and CRS.
 //!
 //! The other way, [`write_raster`] and [`write_vector`] write terrio's rasters and vector layers
@@ -44,12 +44,12 @@ use crate::dataset::{VectorDataset, VectorOpenOptions, finish_vector};
 use crate::drivers::common;
 use crate::formats::{RasterDriver, VectorDriver};
 use crate::raster::RasterData;
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::vfs::Location;
 use crate::{Dataset, Error, RasterDataset, Result};
 use gdal::raster::GdalDataType;
 use gdal::vector::{FieldValue as GdalValue, LayerAccess, LayerCaps, OGRFieldType, OGRwkbGeometryType};
 use gdal::{Dataset as GdalDataset, DatasetOptions, DriverManager, GdalOpenFlags, Metadata};
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// The prefix that sends a path to GDAL rather than terrio's own drivers: `GDAL:file.hdf`.
 pub const PREFIX: &str = "GDAL:";
@@ -536,6 +536,11 @@ fn ogr_geometry_type(layer: &Layer) -> OGRwkbGeometryType::Type {
         Some(GeometryType::MultiLineString) => W::wkbMultiLineString,
         Some(GeometryType::MultiPolygon) => W::wkbMultiPolygon,
         Some(GeometryType::GeometryCollection) => W::wkbGeometryCollection,
+        Some(GeometryType::CircularString) => W::wkbCircularString,
+        Some(GeometryType::CompoundCurve) => W::wkbCompoundCurve,
+        Some(GeometryType::CurvePolygon) => W::wkbCurvePolygon,
+        Some(GeometryType::MultiCurve) => W::wkbMultiCurve,
+        Some(GeometryType::MultiSurface) => W::wkbMultiSurface,
         None => return W::wkbUnknown,
     };
     let (mut has_z, mut has_m) = (false, false);
@@ -1219,14 +1224,17 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
 fn geometry_type(t: OGRwkbGeometryType::Type) -> Option<GeometryType> {
     Some(match gdal::vector::geometry_type_flatten(t) {
         OGRwkbGeometryType::wkbPoint => GeometryType::Point,
-        OGRwkbGeometryType::wkbLineString | OGRwkbGeometryType::wkbCircularString | OGRwkbGeometryType::wkbCompoundCurve => {
-            GeometryType::LineString
-        }
-        OGRwkbGeometryType::wkbPolygon | OGRwkbGeometryType::wkbCurvePolygon => GeometryType::Polygon,
+        OGRwkbGeometryType::wkbLineString => GeometryType::LineString,
+        OGRwkbGeometryType::wkbPolygon => GeometryType::Polygon,
         OGRwkbGeometryType::wkbMultiPoint => GeometryType::MultiPoint,
-        OGRwkbGeometryType::wkbMultiLineString | OGRwkbGeometryType::wkbMultiCurve => GeometryType::MultiLineString,
-        OGRwkbGeometryType::wkbMultiPolygon | OGRwkbGeometryType::wkbMultiSurface => GeometryType::MultiPolygon,
+        OGRwkbGeometryType::wkbMultiLineString => GeometryType::MultiLineString,
+        OGRwkbGeometryType::wkbMultiPolygon => GeometryType::MultiPolygon,
         OGRwkbGeometryType::wkbGeometryCollection => GeometryType::GeometryCollection,
+        OGRwkbGeometryType::wkbCircularString => GeometryType::CircularString,
+        OGRwkbGeometryType::wkbCompoundCurve => GeometryType::CompoundCurve,
+        OGRwkbGeometryType::wkbCurvePolygon => GeometryType::CurvePolygon,
+        OGRwkbGeometryType::wkbMultiCurve => GeometryType::MultiCurve,
+        OGRwkbGeometryType::wkbMultiSurface => GeometryType::MultiSurface,
         _ => return None,
     })
 }
@@ -1402,9 +1410,10 @@ mod limits_tests {
         assert_eq!(out.features[0].attributes, vec![FieldValue::Text(String::new()); 100]);
     }
 
-    /// A compact curved source can expand substantially in GDAL 3.13.3's retained linework.
+    /// Curved geometries from GDAL 3.13.3 are preserved as native terrio curve types and obey
+    /// the retained geometry budget.
     #[test]
-    fn linearized_curves_obey_the_retained_geometry_budget() {
+    fn curved_geometries_are_preserved_and_obey_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("curves.gpkg");
         let driver = gdal::DriverManager::get_driver_by_name("GPKG").unwrap();
@@ -1413,11 +1422,12 @@ mod limits_tests {
             .create_layer(gdal::vector::LayerOptions { name: "curves", ty: OGRwkbGeometryType::wkbCircularString, ..Default::default() })
             .unwrap();
         layer.create_feature(gdal::vector::Geometry::from_wkt("CIRCULARSTRING (1 0,-1 0,1 0)").unwrap()).unwrap();
-        let mut budget = VectorBudget { remaining: 1000, limit: 1000 };
+        let mut budget = VectorBudget { remaining: 100, limit: 100 };
         assert!(matches!(layer_from(&mut layer, "curves", &mut budget), Err(Error::ResourceLimit(_))));
         let mut budget = VectorBudget { remaining: 20000, limit: 20000 };
         let out = layer_from(&mut layer, "curves", &mut budget).unwrap();
-        assert!(out.features[0].geometry.as_ref().unwrap().all_coords().len() > 80);
+        assert_eq!(out.geom_type, Some(GeometryType::CircularString));
+        assert!(matches!(out.features[0].geometry, Some(Geometry::CircularString(ref cs)) if cs.len() == 3));
     }
 
     /// Retained metadata is included in the estimate, with GDAL 3.13.3.
@@ -1609,12 +1619,12 @@ mod tests {
         let zm_path = dir.path().join("zm.gpkg");
         let zm_str = zm_path.to_str().unwrap();
         let mut zm_layer = crate::Layer::new("tracks");
-        zm_layer.geom_type = Some(wbvector::GeometryType::LineString);
+        zm_layer.geom_type = Some(crate::vector::GeometryType::LineString);
         zm_layer.push(crate::Feature {
             fid: 1,
-            geometry: Some(wbvector::Geometry::LineString(vec![
-                wbvector::Coord { x: 1.0, y: 2.0, z: Some(10.0), m: Some(100.5) },
-                wbvector::Coord { x: 3.0, y: 4.0, z: Some(20.0), m: Some(200.25) },
+            geometry: Some(crate::vector::Geometry::LineString(vec![
+                crate::vector::Coord { x: 1.0, y: 2.0, z: Some(10.0), m: Some(100.5) },
+                crate::vector::Coord { x: 3.0, y: 4.0, z: Some(20.0), m: Some(200.25) },
             ])),
             attributes: Vec::new(),
         });
@@ -1622,7 +1632,7 @@ mod tests {
         check_gpkg_zm(zm_str, 1, 1);
         let back_zm = super::open_vector(zm_str, &crate::VectorOpenOptions::default()).unwrap();
         match back_zm.layers[0].features[0].geometry.as_ref() {
-            Some(wbvector::Geometry::LineString(coords)) => {
+            Some(crate::vector::Geometry::LineString(coords)) => {
                 assert_eq!(coords.len(), 2);
                 assert_eq!((coords[0].z, coords[0].m), (Some(10.0), Some(100.5)));
                 assert_eq!((coords[1].z, coords[1].m), (Some(20.0), Some(200.25)));
@@ -1634,12 +1644,12 @@ mod tests {
         let m_path = dir.path().join("m_only.gpkg");
         let m_str = m_path.to_str().unwrap();
         let mut m_layer = crate::Layer::new("tracks");
-        m_layer.geom_type = Some(wbvector::GeometryType::LineString);
+        m_layer.geom_type = Some(crate::vector::GeometryType::LineString);
         m_layer.push(crate::Feature {
             fid: 1,
-            geometry: Some(wbvector::Geometry::LineString(vec![
-                wbvector::Coord { x: 1.0, y: 2.0, z: None, m: Some(42.5) },
-                wbvector::Coord { x: 3.0, y: 4.0, z: None, m: Some(84.75) },
+            geometry: Some(crate::vector::Geometry::LineString(vec![
+                crate::vector::Coord { x: 1.0, y: 2.0, z: None, m: Some(42.5) },
+                crate::vector::Coord { x: 3.0, y: 4.0, z: None, m: Some(84.75) },
             ])),
             attributes: Vec::new(),
         });
@@ -1647,7 +1657,7 @@ mod tests {
         check_gpkg_zm(m_str, 0, 1);
         let back_m = super::open_vector(m_str, &crate::VectorOpenOptions::default()).unwrap();
         match back_m.layers[0].features[0].geometry.as_ref() {
-            Some(wbvector::Geometry::LineString(coords)) => {
+            Some(crate::vector::Geometry::LineString(coords)) => {
                 assert_eq!(coords.len(), 2);
                 assert_eq!((coords[0].z, coords[0].m), (None, Some(42.5)));
                 assert_eq!((coords[1].z, coords[1].m), (None, Some(84.75)));

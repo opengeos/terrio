@@ -20,8 +20,8 @@
 //! The colormap stops are sampled from matplotlib's viridis, magma, inferno and plasma (CC0) and
 //! ColorBrewer's RdBu and RdYlGn (Apache-2.0). See `NOTICE`.
 
+use crate::vector::{Geometry, Layer};
 use crate::{DataType, Error, FloatReadOptions, LazyRaster, Result, Window};
-use wbvector::{Geometry, Layer};
 
 /// The longest side of an image when no size is asked for, by default.
 pub const DEFAULT_MAX_SIZE: usize = 1024;
@@ -935,7 +935,7 @@ impl Renderer {
 mod tests {
     use super::*;
     use crate::raster::RasterConfig;
-    use wbvector::{Feature, FieldDef, FieldType, FieldValue};
+    use crate::vector::{Feature, FieldDef, FieldType, FieldValue};
 
     fn raster(cols: usize, rows: usize, bands: usize, nodata: f64, values: Vec<f64>) -> LazyRaster {
         let config = RasterConfig { cols, rows, bands, data_type: DataType::F64, nodata, ..Default::default() };
@@ -1274,8 +1274,8 @@ mod tests {
         assert!(renderer.region(Window::new(3, 0, 2, 1), 2, 1).is_err());
     }
 
-    fn ring(points: &[(f64, f64)]) -> Vec<wbvector::Coord> {
-        points.iter().map(|&(x, y)| wbvector::Coord::xy(x, y)).collect()
+    fn ring(points: &[(f64, f64)]) -> Vec<crate::vector::Coord> {
+        points.iter().map(|&(x, y)| crate::vector::Coord::xy(x, y)).collect()
     }
 
     fn square_layer() -> Layer {

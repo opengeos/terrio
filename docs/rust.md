@@ -26,7 +26,7 @@ println!("{}", terrio::info::info(&ds, &Default::default()).to_text());
 - `terrio::open(path)` detects the format and returns a raster or a vector dataset.
 - `terrio::open_raster(path)` returns a `RasterDataset`: a `terrio::Raster` (band-major typed
   pixels, georeferencing, CRS) with its driver and whether nodata is declared.
-- `terrio::open_vector(path, &VectorOpenOptions)` returns a `VectorDataset` of `wbvector::Layer`s.
+- `terrio::open_vector(path, &VectorOpenOptions)` returns a `VectorDataset` of `terrio::Layer`s.
 - `terrio::list_layers(path)` lists layers without reading features where the format allows.
 - `terrio::open_raster_lazy(path)` opens a GeoTIFF or COG by its header; `read_window` decodes only
   the tiles a window touches, from full resolution or an overview. The decoded tiles are cached
@@ -840,13 +840,10 @@ only with it.
 
 terrio is heading for a stable 1.0 API. What to rely on, and the decisions behind it:
 
-- **The data model is `terrio::Raster` and `wbvector::Layer`.** Rasters are `terrio::Raster`s
-  (adapted from `wbraster`, owned in `terrio`) and vector layers are `wbvector::Layer`s,
-  re-exported by terrio (`terrio::Raster`, `terrio::Layer`, `terrio::raster::RasterData`,
-  `terrio::vector::Coord`...). Wrapping vector layers in terrio types would copy every coordinate
-  through the bindings and operations for no gain, so terrio exposes `wbvector` types as they are:
-  use them through terrio's re-exports rather than depending on `wbvector` yourself, so that the
-  versions always match.
+- **The data model is `terrio::Raster` and `terrio::Layer`.** Rasters are `terrio::Raster`s
+  (adapted from `wbraster`, owned in `terrio`) and vector layers are `terrio::Layer`s (adapted from
+  `wbvector`, owned in `terrio`), re-exported by terrio (`terrio::Raster`, `terrio::Layer`,
+  `terrio::raster::RasterData`, `terrio::vector::Coord`, `terrio::vector::Curve`...).
 - **Options structs** (`RasterWriteOptions`, `WarpOptions`, `PointReadOptions`...) all implement
   `Default`: build them with `..Default::default()`. New options are added as new fields with a
   default that keeps the old behaviour, which is not considered a breaking change.

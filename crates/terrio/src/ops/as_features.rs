@@ -11,8 +11,8 @@
 //! pixel squares (rings from the top-left corner down the left edge, as GDAL draws them), in the
 //! raster's CRS, or none.
 
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, RasterDataset, Result};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// The geometry of each feature.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

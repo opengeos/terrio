@@ -23,8 +23,8 @@
 //! an error if it fails to converge. Face traversal retains the JTS order, which
 //! matters when hull erosion has equal-size, equal-area candidates.
 use super::simplify::orient;
+use crate::vector::Coord;
 use crate::{Error, Result};
-use wbvector::Coord;
 
 type P = (f64, f64);
 #[derive(Clone, Copy)]

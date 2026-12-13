@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! CityGML encoding regressions. GDAL 3.13.3 is an informational cross-reader.
+use terrio::vector::{FieldValue, Geometry};
 use terrio::{VectorDataset, formats::VectorDriver};
-use wbvector::{FieldValue, Geometry};
 
 #[path = "support/citygml.rs"]
 mod data;

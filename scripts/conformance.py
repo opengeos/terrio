@@ -63,6 +63,9 @@ Suites:
     flatgeobuf-output fixed-schema writes, unindexed order and spatial filters vs GDAL (osgeo)
     vector-geom       simplify, segmentize, hulls, swap-xy, set-geom-type, combine and sort vs
                       gdal vector and GEOS (compare_vector_geom_with_gdal.py)
+    curves            RFC 49 circular-arc curves in GML/XPlanGML, GeoPackage, GeoParquet,
+                      INTERLIS, reprojection and set-geom-type vs GDAL 3.13.3
+                      (compare_curves_with_gdal.py)
     arrow             Arrow and GeoArrow export and import (compare_arrow_with_gdal.py)
     gpkg              GeoPackage updates and R-tree filters (compare_gpkg_with_gdal.py)
     gpkg-tiles        GeoPackage PNG, JPEG and WebP tile pyramids by window and overview
@@ -4830,6 +4833,84 @@ def suite_vector_geom(ctx):
     return s
 
 
+def suite_curves(ctx):
+    """RFC 49 circular-arc curves in GML/XPlanGML, GeoPackage, GeoParquet, INTERLIS and set-geom-type."""
+    s = Suite(
+        "curves",
+        "Curved geometries (RFC 49)",
+        "GDAL 3.13.3 (OGR, ogr2ogr, gdal vector)",
+        "GML 3.2 / XPlanGML curves (Arc, ArcString, Circle, CircleByCenterPoint, ArcByCenterPoint, "
+        "CompositeCurve, Polygon/Ring, Surface/PolygonPatch, MultiCurve, MultiSurface), GeoPackage "
+        "round-trips with gpkg_extensions registration and exact arc R-tree envelopes, GML export "
+        "read back by GDAL, set-geom-type (--linear, --curve, --multi, --single, --geometry-type), "
+        "EPSG:25832 -> EPSG:4326 control-point reprojection, GeoParquet WKB round-trips, GeoJSON "
+        "linearization and INTERLIS 2.3 ARC import. Exact ISO WKB for lossless round-trips; "
+        "<= 1e-6 m for linearized UTM arcs (GDAL's unshifted circumcenter rounds ~2e-7 m at 5700 km) "
+        "and trig-derived GML center-point arcs; <= 1e-8 deg for reprojected control points.",
+    )
+    if missing_modules("osgeo"):
+        s.skipped = "needs osgeo"
+        return s
+    if not shutil.which("gdal") or not shutil.which("ogr2ogr"):
+        s.skipped = "needs gdal and ogr2ogr (GDAL >= 3.12)"
+        return s
+    from osgeo import gdal
+
+    if int(gdal.VersionInfo("VERSION_NUM")) < 3120000:
+        s.skipped = "needs GDAL >= 3.12 for gdal vector set-geom-type"
+        return s
+    with tempfile.TemporaryDirectory(prefix="terrio-curves-") as tmp:
+        report = os.path.join(tmp, "report.json")
+        code, out, err = run(
+            [
+                sys.executable,
+                str(SCRIPTS / "compare_curves_with_gdal.py"),
+                "--terrio",
+                ctx.terrio,
+                "--work-dir",
+                os.path.join(tmp, "outputs"),
+                "--json",
+                report,
+            ]
+        )
+        if code != 0 and not os.path.isfile(report):
+            s.error = tail(err or out)
+            return s
+        try:
+            results = json.loads(Path(report).read_text())["cases"]
+        except (OSError, KeyError, json.JSONDecodeError) as e:
+            s.error = str(e)
+            return s
+        for r in results:
+            name = r["name"]
+            group = next(
+                (
+                    g
+                    for g in (
+                        "gml-read",
+                        "gml-write",
+                        "gpkg",
+                        "set-geom-type",
+                        "reproject",
+                        "geoparquet",
+                        "geojson",
+                        "interlis",
+                    )
+                    if name.startswith(g)
+                ),
+                "curves",
+            )
+            detail = ""
+            if r["status"] != IDENTICAL:
+                detail = ", ".join(
+                    f"{k} {v:.3g}" if isinstance(v, float) else f"{k} {v}"
+                    for k, v in r.items()
+                    if k not in ("name", "status")
+                )
+            s.cases.append(Case(group, name, r["status"], detail))
+    return s
+
+
 def suite_vector_clip(ctx):
     """Vector clipping on real county, road and place features."""
     suite = Suite("vector-clip", "Vector clipping", "GDAL 3.13.3 gdal vector clip",
@@ -5340,6 +5421,7 @@ SUITES = OrderedDict(
         ("coverage-simplify", suite_coverage_simplify),
         ("coverage-clean", suite_coverage_clean),
         ("vector-geom", suite_vector_geom),
+        ("curves", suite_curves),
         ("vector-clip", suite_vector_clip),
         ("vector-dataset", suite_vector_dataset),
         ("schema-dimensions", suite_schema_dimensions),

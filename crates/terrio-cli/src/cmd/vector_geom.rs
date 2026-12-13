@@ -130,7 +130,9 @@ pub struct SetGeomTypeArgs {
     #[command(flatten)]
     output: VectorOutput,
     /// Force geometries and the layer to this type: POINT, LINESTRING, POLYGON, MULTIPOINT,
-    /// MULTILINESTRING, MULTIPOLYGON, GEOMETRYCOLLECTION or GEOMETRY, with an optional Z, M or ZM.
+    /// MULTILINESTRING, MULTIPOLYGON, GEOMETRYCOLLECTION, CIRCULARSTRING, COMPOUNDCURVE,
+    /// CURVEPOLYGON, MULTICURVE, MULTISURFACE, CURVE, SURFACE or GEOMETRY, with an optional
+    /// Z, M or ZM.
     #[arg(long = "geometry-type", value_name = "TYPE", conflicts_with_all = ["multi", "single", "linear", "curve", "dim"])]
     geometry_type: Option<String>,
     /// Force single-part types to multi-part ones.
@@ -139,10 +141,10 @@ pub struct SetGeomTypeArgs {
     /// Force multi-part types to single-part ones.
     #[arg(long)]
     single: bool,
-    /// Convert curve geometries to linear ones (terrio's geometries are all linear).
+    /// Convert curve geometries to linear ones.
     #[arg(long, conflicts_with = "curve")]
     linear: bool,
-    /// Convert linear geometries to curves (not supported: terrio has no curve geometries).
+    /// Convert linear geometries to curves.
     #[arg(long)]
     curve: bool,
     /// Force the coordinate dimensions: XY, XYZ, XYM or XYZM (added Z and M values are 0).

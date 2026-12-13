@@ -348,6 +348,9 @@ impl Measure {
     }
 
     fn geometry(&mut self, g: &Geometry, dims: (bool, bool), depth: usize) -> Result<()> {
+        if g.is_curved() {
+            return self.geometry(&g.to_linear(), dims, depth);
+        }
         if depth == 32 {
             return Err(row_error(self.row, "geometry collections exceed the supported nesting depth"));
         }
@@ -383,6 +386,11 @@ impl Measure {
                 }
                 Ok(())
             }
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
     }
 }

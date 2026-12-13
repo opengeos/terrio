@@ -13,8 +13,8 @@
 
 use crate::crs::{SpatialRef, TransformOptions};
 use crate::ops::vector_schema::{self as vs, OgrType};
+use crate::vector::{Feature, FieldValue, Layer};
 use crate::{Error, Result};
-use wbvector::{Feature, FieldValue, Layer};
 
 /// How output layers are made from source layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -218,7 +218,7 @@ fn merge(
     }
     let mut fields: Vec<Out> = Vec::new();
     let source_types: Vec<Vec<OgrType>> = layers.iter().map(|l| (0..l.schema.len()).map(|i| vs::ogr_type(l, i)).collect()).collect();
-    let merge_into = |f: &mut Out, t: OgrType, def: &wbvector::FieldDef| {
+    let merge_into = |f: &mut Out, t: OgrType, def: &crate::vector::FieldDef| {
         f.t = vs::merge_types(f.t, t);
         if f.width != def.width || f.precision != def.precision {
             f.width = 0;
@@ -270,7 +270,7 @@ fn merge(
         t.apply_to_layer(&mut out);
     }
     if let Some(sf) = source_field {
-        out.add_field(wbvector::FieldDef::new(sf, wbvector::FieldType::Text));
+        out.add_field(crate::vector::FieldDef::new(sf, crate::vector::FieldType::Text));
     }
     for f in &fields {
         out.add_field(vs::field_def(&f.name, f.t, f.width, f.precision));
@@ -313,7 +313,7 @@ fn merge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{FieldDef, FieldType, Geometry};
+    use crate::vector::{FieldDef, FieldType, Geometry};
 
     fn layer(name: &str, fields: &[(&str, FieldType)], rows: &[Vec<FieldValue>]) -> Layer {
         let mut l = Layer::new(name).with_epsg(4326);
@@ -393,8 +393,8 @@ mod tests {
     #[test]
     fn mixed_declared_geometry_types_are_not_misreported() {
         let mut sources = sources();
-        sources[0].layers[0].geom_type = Some(wbvector::GeometryType::Point);
-        sources[0].layers[1].geom_type = Some(wbvector::GeometryType::LineString);
+        sources[0].layers[0].geom_type = Some(crate::vector::GeometryType::Point);
+        sources[0].layers[1].geom_type = Some(crate::vector::GeometryType::LineString);
         let out = concat(&sources, &ConcatOptions { mode: ConcatMode::Single, ..Default::default() }).unwrap();
         assert_eq!(out[0].geom_type, None);
     }

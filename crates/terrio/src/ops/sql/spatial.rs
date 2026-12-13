@@ -76,7 +76,7 @@ pub(super) fn evaluate(name: &str, args: &[Expr], f: &Feature) -> Value {
         "ST_LENGTH" => Value::Float(length(&g)),
         "ST_CENTROID" => topology::to_geo(&g)
             .centroid()
-            .map(|p| Value::Geometry(Box::new(Geometry::Point(wbvector::Coord::xy(p.x(), p.y())))))
+            .map(|p| Value::Geometry(Box::new(Geometry::Point(crate::vector::Coord::xy(p.x(), p.y())))))
             .unwrap_or(Value::Null),
         "ST_INTERSECTS" => match geometry(&args[1], f) {
             Some(b) => Value::Int(topology::to_geo(&g).intersects(&topology::to_geo(&b)) as i64),
@@ -98,7 +98,7 @@ pub(super) fn evaluate(name: &str, args: &[Expr], f: &Feature) -> Value {
 }
 
 fn length(g: &Geometry) -> f64 {
-    let line = |cs: &[wbvector::Coord]| cs.windows(2).map(|p| (p[1].x - p[0].x).hypot(p[1].y - p[0].y)).sum::<f64>();
+    let line = |cs: &[crate::vector::Coord]| cs.windows(2).map(|p| (p[1].x - p[0].x).hypot(p[1].y - p[0].y)).sum::<f64>();
     match g {
         Geometry::LineString(cs) => line(cs),
         Geometry::MultiLineString(ls) => ls.iter().map(|cs| line(cs)).sum(),

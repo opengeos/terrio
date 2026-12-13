@@ -236,12 +236,12 @@ fn overlays_polygon_attributes() {
     let mut layer = Layer::new("zones");
     layer.add_field(FieldDef::new("name", FieldType::Text));
     layer.add_field(FieldDef::new("zone", FieldType::Integer));
-    let square = |x0: f64, holes: Vec<Vec<wbvector::Coord>>| {
+    let square = |x0: f64, holes: Vec<Vec<terrio::vector::Coord>>| {
         let ring = [(x0, 0.0), (x0 + 10.0, 0.0), (x0 + 10.0, 10.0), (x0, 10.0), (x0, 0.0)];
-        Geometry::polygon(ring.iter().map(|&(x, y)| wbvector::Coord::xy(x, y)).collect(), holes)
+        Geometry::polygon(ring.iter().map(|&(x, y)| terrio::vector::Coord::xy(x, y)).collect(), holes)
     };
-    let hole: Vec<wbvector::Coord> =
-        [(2.0, 2.0), (4.0, 2.0), (4.0, 4.0), (2.0, 4.0), (2.0, 2.0)].iter().map(|&(x, y)| wbvector::Coord::xy(x, y)).collect();
+    let hole: Vec<terrio::vector::Coord> =
+        [(2.0, 2.0), (4.0, 2.0), (4.0, 4.0), (2.0, 4.0), (2.0, 2.0)].iter().map(|&(x, y)| terrio::vector::Coord::xy(x, y)).collect();
     for (k, g) in [square(0.0, vec![hole]), square(5.0, vec![])].into_iter().enumerate() {
         let attributes = vec![FieldValue::Text(format!("{}7", k + 1)), FieldValue::Integer(k as i64 + 3)];
         layer.push(terrio::Feature { fid: k as u64, geometry: Some(g), attributes });

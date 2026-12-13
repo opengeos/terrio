@@ -4,7 +4,7 @@
 //! ESRIJSON regressions, against the behavior of GDAL 3.13.3's ESRIJSON driver.
 
 use terrio::formats::VectorDriver;
-use wbvector::{FieldValue, Geometry};
+use terrio::vector::{FieldValue, Geometry};
 
 const PAGE: &str = r#"{
   "objectIdFieldName": "OBJECTID",

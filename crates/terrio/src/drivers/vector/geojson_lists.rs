@@ -14,7 +14,7 @@
 
 //! The list fields of GeoJSON features, typed as GDAL's GeoJSON reader types them: integer,
 //! 64-bit integer, real, string and boolean lists, which terrio holds as JSON arrays
-//! ([`wbvector::FieldType::Json`] text) and records the OGR types of
+//! ([`crate::vector::FieldType::Json`] text) and records the OGR types of
 //! ([`crate::VectorDataset::ogr_type`]).
 //!
 //! GDAL types a field from its values in feature order: each value has a type of its own
@@ -34,8 +34,8 @@
 //! string list, which GDAL holds as set, not null.
 
 use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
+use crate::vector::FieldValue;
 use serde_json::Value;
-use wbvector::FieldValue;
 
 /// The type of a GeoJSON field as GDAL's reader holds it while it reads the features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

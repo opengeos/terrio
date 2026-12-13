@@ -17,8 +17,8 @@
 //! features or arcs.
 
 use super::featureservice::{self, Field};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 use crate::{Error, Result};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("ESRIPBF: {message}"))
@@ -798,7 +798,7 @@ mod tests {
         assert_eq!(l.name, "lakes");
         assert_eq!((l.features[0].fid, l.features[1].fid), (7, 8));
         assert_eq!(l.crs_epsg(), Some(3857));
-        assert_eq!(l.geom_type, Some(wbvector::GeometryType::LineString));
+        assert_eq!(l.geom_type, Some(crate::vector::GeometryType::LineString));
         assert_eq!(
             cells(&l, 0),
             [
@@ -913,7 +913,7 @@ mod tests {
         let bytes = answer(&[quantized(0), message(15, &geometry(&[], &[1, 2]))]);
         let l = parse(&bytes, "x").unwrap();
         assert!(matches!(&l.features[0].geometry, Some(Geometry::Point(c)) if (c.x, c.y) == (11.0, 98.0)));
-        assert_eq!(l.geom_type, Some(wbvector::GeometryType::Point));
+        assert_eq!(l.geom_type, Some(crate::vector::GeometryType::Point));
     }
 
     #[test]
