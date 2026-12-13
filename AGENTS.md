@@ -11,14 +11,14 @@ optional backend and a reference for conformance testing.
   surfaces. CLI commands also supply the MCP interface.
 - Preserve lazy window/overview reads for large or remote rasters. Measure files
   opened or bytes transferred when changing I/O behavior.
-- Attribute algorithm ports and copied code with SPDX headers (REUSE) and in the applicable
-  `NOTICE` files; see "Credit what you port" in `docs/contributing.md`.
+- Before porting or adapting code, read "Credit what you port" in
+  `docs/contributing.md` for permitted sources, license boundaries and attribution.
 - Name identifiers, including tests, after behavior (`Float32Terrain`,
   `slope_f32`). Record a reference GDAL version in a doc comment. Version numbers
   belong in names only when a public selector chooses that version, such as
   `KernelVersion::Gdal313`.
-- Read `docs/testing.md` for validation and `ROADMAP.md` for planned scope. Read
-  `docs/gdal-parity-recommendations.md` when working on GDAL feature parity.
+- Read `docs/testing.md` for validation and `ROADMAP.md` for current planned scope,
+  including GDAL feature parity.
 
 ## Builds and worktrees
 

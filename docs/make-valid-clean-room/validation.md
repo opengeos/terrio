@@ -1,5 +1,10 @@
 # Validation report — independent tile repair kernel
 
+> **Historical standalone validation (2026-10-30).** The results and outstanding
+> work below describe the isolated delivery before integration. See
+> [Independent tile polygon repair](../make-valid-implementation.md) for subsequent
+> production integration and validation. The original report is preserved below.
+
 Date 2026-10-30. Reference runtime: Shapely 2.2.0, GEOS 3.14.1
 (`3.14.1-CAPI-1.20.5`, libgeos sha256 bbe7a60a…912a, libgeos_c 2166c0a8…ec93),
 NumPy 2.5.4, Python 3.13 (sandbox), Linux x86-64. Production encoder
