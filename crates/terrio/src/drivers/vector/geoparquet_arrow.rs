@@ -764,7 +764,7 @@ pub(crate) fn wkb_bbox(b: &[u8]) -> Option<[f64; 4]> {
 /// Whether a WKB geometry intersects `rect`, as GDAL 3.13.3's spatial filter tests it. Walks
 /// nested collections iteratively without a recursion depth limit and only decodes individual
 /// leaf geometries (Point, LineString, Polygon) whose bounding box straddles `rect`.
-fn wkb_meets(b: &[u8], rect: (f64, f64, f64, f64)) -> bool {
+pub(super) fn wkb_meets(b: &[u8], rect: (f64, f64, f64, f64)) -> bool {
     let (x0, y0, x1, y1) = rect;
     let mut hit = false;
     let ok = wkb_visit(b, |leaf, leaf_bb| {

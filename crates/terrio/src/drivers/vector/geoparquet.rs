@@ -718,19 +718,10 @@ impl ParquetStream {
     /// The features of the next record batch, decoded in parallel; `None` at the end.
     pub(crate) fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         loop {
-            let Some(mut features) = self.next_decoded()? else { return Ok(None) };
-            // As GDAL 3.13.3's filter: a Float32 covering can touch a rectangle that its geometry does
-            // not, and a bounding box one that the geometry does not intersect.
-            if let Some((x0, y0, x1, y1)) = self.geometry_rect.filter(|_| self.geom_index.is_some()) {
-                features.retain(|f| f.geometry.as_ref().is_some_and(|g| geometry_meets(g, (x0, y0, x1, y1))));
-                if features.is_empty() {
-                    continue;
-                }
+            let Some(features) = self.next_decoded()? else { return Ok(None) };
+            if !features.is_empty() {
+                return Ok(Some(features));
             }
-            if self.drop_geometry {
-                features.iter_mut().for_each(|f| f.geometry = None);
-            }
-            return Ok(Some(features));
         }
     }
 
@@ -752,13 +743,41 @@ impl ParquetStream {
             })
             .collect();
         let (columns, encoding, fids, first) = (&self.columns, self.encoding.as_str(), &self.fids, self.fid);
-        let features = crate::par::map_range(batch.num_rows(), |row| {
-            let geometry = geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding));
+        let rect = self.geometry_rect.filter(|_| self.geom_index.is_some());
+        let drop_geometry = self.drop_geometry;
+        let features: Vec<Feature> = crate::par::map_range(batch.num_rows(), |row| {
+            // As GDAL 3.13.3's filter: a Float32 covering can touch a rectangle that its geometry
+            // does not, and a bounding box one that the geometry does not intersect. For WKB, test
+            // the raw bytes iteratively so collections deeper than the recursive decoder's limit
+            // are not turned into spatial rejections.
+            let geometry = if let Some(rect) = rect {
+                if encoding == "wkb" {
+                    let ok =
+                        geoms.as_ref().and_then(|g| blob(g.as_ref(), row)).is_some_and(|b| super::geoparquet_arrow::wkb_meets(b, rect));
+                    if !ok {
+                        return None;
+                    }
+                    if drop_geometry { None } else { geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding)) }
+                } else {
+                    let decoded = geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding));
+                    if !decoded.as_ref().is_some_and(|g| geometry_meets(g, rect)) {
+                        return None;
+                    }
+                    if drop_geometry { None } else { decoded }
+                }
+            } else if drop_geometry {
+                None
+            } else {
+                geoms.as_ref().and_then(|g| geometry(g.as_ref(), row, encoding))
+            };
             let attributes = columns.iter().zip(&arrays).map(|(c, a)| value(a.as_ref(), row, c.field_type)).collect();
             let n = first + row as u64;
             let id = fids.as_ref().and_then(|f| f.get(n as usize).copied()).unwrap_or(n);
-            Feature { fid: id, geometry, attributes }
-        });
+            Some(Feature { fid: id, geometry, attributes })
+        })
+        .into_iter()
+        .flatten()
+        .collect();
         self.fid += batch.num_rows() as u64;
         Ok(Some(features))
     }

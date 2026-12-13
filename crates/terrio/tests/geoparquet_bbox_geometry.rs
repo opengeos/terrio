@@ -224,48 +224,91 @@ fn arrow_bbox_read_handles_collections_deeper_than_decoder_limit() {
         w.write(&batch).unwrap();
         w.close().unwrap();
 
+        let path = file.path().to_str().unwrap();
         let options = GeoParquetReadOptions { bbox: Some(BOX), ..Default::default() };
-        let batches = open_geoparquet(file.path().to_str().unwrap(), &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let batches = open_geoparquet(path, &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         let ids: Vec<i64> =
             batches.iter().flat_map(|b| b.column_by_name("id").unwrap().as_primitive::<Int64Type>().values().to_vec()).collect();
-        assert_eq!(ids, [0, 1], "{label}");
+        assert_eq!(ids, [0, 1], "arrow {label}");
+
+        // The feature stream reader must also keep the intersecting depth-65 rows rather than
+        // dropping them when the recursive WKB decoder returns None.
+        let vopts = VectorOpenOptions { spatial_filter: Some(BOX), ..Default::default() };
+        let stream_ids: Vec<i64> = terrio::stream::open_layers(path, &vopts, 64)
+            .unwrap()
+            .remove(0)
+            .read_all()
+            .unwrap()
+            .features
+            .into_iter()
+            .map(|f| match f.attributes[0] {
+                FieldValue::Integer(i) => i,
+                ref other => panic!("expected integer id, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(stream_ids, [0, 1], "stream {label}");
     }
 }
 
-/// A finite line segment crossing the query box at large coordinate scale (1e200, where raw
-/// orientation cross-products overflow f64) is kept by both the eager and Arrow bbox readers.
+/// Extreme coordinate scales (1e200 crossing lines, 1e300 triangles enclosing tiny 1e-100 boxes,
+/// and 1e308 lines passing just below tiny 1e-100 boxes) must neither overflow nor underflow the
+/// exact spatial predicate in eager or Arrow bbox reads.
 #[test]
 fn large_scale_crossing_line_is_not_dropped_by_orientation_overflow() {
-    let s = 1e200_f64;
-    let mut wkb = vec![1, 2, 0, 0, 0, 2, 0, 0, 0];
-    for &(x, y) in &[(0.0, 0.0), (3.0 * s, 3.0 * s)] {
-        wkb.extend(x.to_le_bytes());
-        wkb.extend(y.to_le_bytes());
-    }
-    let geometry: ArrayRef = Arc::new(BinaryArray::from_iter_values([wkb.as_slice()]));
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("geometry", DataType::Binary, true)]));
-    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![0])), geometry]).unwrap();
-    let geo = serde_json::json!({
-        "version": "1.1.0", "primary_column": "geometry",
-        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["LineString"]}},
-    });
-    let props = parquet::file::properties::WriterProperties::builder()
-        .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
-        .build();
-    let file = tempfile::Builder::new().prefix("bbox-large-scale").suffix(".parquet").tempfile().unwrap();
-    let mut w = parquet::arrow::ArrowWriter::try_new(file.reopen().unwrap(), schema, Some(props)).unwrap();
-    w.write(&batch).unwrap();
-    w.close().unwrap();
+    let wkb_line = |pts: &[(f64, f64)]| {
+        let mut wkb = vec![1, 2, 0, 0, 0];
+        wkb.extend((pts.len() as u32).to_le_bytes());
+        for &(x, y) in pts {
+            wkb.extend(x.to_le_bytes());
+            wkb.extend(y.to_le_bytes());
+        }
+        wkb
+    };
+    let wkb_poly = |ring: &[(f64, f64)]| {
+        let mut wkb = vec![1, 3, 0, 0, 0, 1, 0, 0, 0];
+        wkb.extend((ring.len() as u32).to_le_bytes());
+        for &(x, y) in ring {
+            wkb.extend(x.to_le_bytes());
+            wkb.extend(y.to_le_bytes());
+        }
+        wkb
+    };
+    let check = |name: &str, wkb: Vec<u8>, query: (f64, f64, f64, f64), expect_kept: bool| {
+        let geometry: ArrayRef = Arc::new(BinaryArray::from_iter_values([wkb.as_slice()]));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("geometry", DataType::Binary, true)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![0])), geometry]).unwrap();
+        let geo = serde_json::json!({
+            "version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "geometry_types": []}},
+        });
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
+            .build();
+        let file = tempfile::Builder::new().prefix("bbox-extreme").suffix(".parquet").tempfile().unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(file.reopen().unwrap(), schema, Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
 
-    let path = file.path().to_str().unwrap();
-    let query = (s, s, 2.0 * s, 2.0 * s);
-    let ds = terrio::open_vector(path, &VectorOpenOptions { spatial_filter: Some(query), ..Default::default() }).unwrap();
-    assert_eq!(ds.layers[0].features.len(), 1);
-    let batches = open_geoparquet(path, &GeoParquetReadOptions { bbox: Some(query), ..Default::default() })
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    let ids: Vec<i64> =
-        batches.iter().flat_map(|b| b.column_by_name("id").unwrap().as_primitive::<Int64Type>().values().to_vec()).collect();
-    assert_eq!(ids, [0]);
+        let path = file.path().to_str().unwrap();
+        let expected_len = usize::from(expect_kept);
+        let ds = terrio::open_vector(path, &VectorOpenOptions { spatial_filter: Some(query), ..Default::default() }).unwrap();
+        assert_eq!(ds.layers[0].features.len(), expected_len, "eager {name}");
+        let batches = open_geoparquet(path, &GeoParquetReadOptions { bbox: Some(query), ..Default::default() })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let ids: Vec<i64> =
+            batches.iter().flat_map(|b| b.column_by_name("id").unwrap().as_primitive::<Int64Type>().values().to_vec()).collect();
+        assert_eq!(ids.len(), expected_len, "arrow {name}");
+    };
+
+    let s = 1e200_f64;
+    check("1e200 crossing line", wkb_line(&[(0.0, 0.0), (3.0 * s, 3.0 * s)]), (s, s, 2.0 * s, 2.0 * s), true);
+    check(
+        "1e300 triangle enclosing 1e-100 box",
+        wkb_poly(&[(0.0, 0.0), (1e300, 1e300), (0.0, 1e300), (0.0, 0.0)]),
+        (2e-101, 1e-100, 3e-101, 2e-100),
+        true,
+    );
+    check("1e308 line below 1e-100 box", wkb_line(&[(-1e308, 0.0), (1e308, 1e-100)]), (-1.0, 7e-101, 1.0, 8e-101), false);
 }

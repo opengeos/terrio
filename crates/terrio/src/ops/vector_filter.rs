@@ -502,36 +502,80 @@ fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> Inside {
     let mut inside = false;
     for i in 0..n {
         let (a, b) = (ring[i], ring[(i + 1) % n]);
-        if orientation(a, b, (x, y)) == 0.0 && x >= a.0.min(b.0) && x <= a.0.max(b.0) && y >= a.1.min(b.1) && y <= a.1.max(b.1) {
+        let o = orientation(a, b, (x, y));
+        if o == 0.0 && x >= a.0.min(b.0) && x <= a.0.max(b.0) && y >= a.1.min(b.1) && y <= a.1.max(b.1) {
             return Inside::Boundary;
         }
-        if (a.1 > y) != (b.1 > y) {
-            let t = if (b.1 - a.1).is_finite() { (y - a.1) / (b.1 - a.1) } else { (y * 0.5 - a.1 * 0.5) / (b.1 * 0.5 - a.1 * 0.5) };
-            let x_at_y = if (b.0 - a.0).is_finite() { a.0 + (b.0 - a.0) * t } else { (a.0 * 0.5 + (b.0 * 0.5 - a.0 * 0.5) * t) * 2.0 };
-            if x < x_at_y {
-                inside = !inside;
-            }
+        // Horizontal ray to +infinity crosses edge (a, b) iff (x, y) lies strictly to its left,
+        // i.e. orientation(a, b, (x, y)) > 0 for an upward edge (b.y > a.y) and < 0 for downward.
+        if (a.1 > y) != (b.1 > y) && ((b.1 > a.1 && o > 0.0) || (a.1 > b.1 && o < 0.0)) {
+            inside = !inside;
         }
     }
     if inside { Inside::In } else { Inside::Out }
 }
 
-fn orientation(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
-    let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-    if cross.is_finite() {
-        return cross;
+/// Splits a finite nonzero `f64` into `(mantissa, exponent)` with `1.0 <= mantissa.abs() < 2.0`
+/// and `v == mantissa * 2^exponent`.
+fn split_f64(v: f64) -> (f64, i32) {
+    let bits = v.to_bits();
+    let sign = bits & (1u64 << 63);
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    if exp == 0 {
+        let (m, e) = split_f64(v * f64::from_bits((1023 + 54) << 52));
+        return (m, e - 54);
     }
-    if ![a.0, a.1, b.0, b.1, c.0, c.1].into_iter().all(f64::is_finite) {
-        return cross;
-    }
-    let scale = [a.0, a.1, b.0, b.1, c.0, c.1].into_iter().map(f64::abs).fold(0.0_f64, f64::max);
-    if scale == 0.0 {
+    let m = f64::from_bits(sign | (1023u64 << 52) | (bits & ((1u64 << 52) - 1)));
+    (m, exp - 1023)
+}
+
+/// Exact sign (`-1.0`, `0.0`, or `1.0`) of `a * b - c * d` for finite `f64`s, avoiding both
+/// overflow and underflow across the full IEEE 754 binary64 range.
+fn diff_of_products_sign(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let z1 = a == 0.0 || b == 0.0;
+    let z2 = c == 0.0 || d == 0.0;
+    if z1 && z2 {
         return 0.0;
     }
-    let (ax, ay) = (a.0 / scale, a.1 / scale);
-    let (bx, by) = (b.0 / scale - ax, b.1 / scale - ay);
-    let (cx, cy) = (c.0 / scale - ax, c.1 / scale - ay);
-    bx * cy - by * cx
+    if z1 {
+        return if (c < 0.0) == (d < 0.0) { -1.0 } else { 1.0 };
+    }
+    if z2 {
+        return if (a < 0.0) == (b < 0.0) { 1.0 } else { -1.0 };
+    }
+    let neg1 = (a < 0.0) != (b < 0.0);
+    let neg2 = (c < 0.0) != (d < 0.0);
+    if neg1 != neg2 {
+        return if neg1 { -1.0 } else { 1.0 };
+    }
+    let norm_prod = |u: f64, v: f64| {
+        let (mu, eu) = split_f64(u.abs());
+        let (mv, ev) = split_f64(v.abs());
+        let hi = mu * mv;
+        let lo = mu.mul_add(mv, -hi);
+        if hi >= 2.0 { (eu + ev + 1, hi * 0.5, lo * 0.5) } else { (eu + ev, hi, lo) }
+    };
+    let (e1, hi1, lo1) = norm_prod(a, b);
+    let (e2, hi2, lo2) = norm_prod(c, d);
+    let ord = e1.cmp(&e2).then_with(|| hi1.total_cmp(&hi2)).then_with(|| lo1.total_cmp(&lo2));
+    match (ord, neg1) {
+        (std::cmp::Ordering::Equal, _) => 0.0,
+        (std::cmp::Ordering::Greater, false) | (std::cmp::Ordering::Less, true) => 1.0,
+        (std::cmp::Ordering::Less, false) | (std::cmp::Ordering::Greater, true) => -1.0,
+    }
+}
+
+fn orientation(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    if ![a.0, a.1, b.0, b.1, c.0, c.1].into_iter().all(f64::is_finite) {
+        return (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    }
+    let diff_pair = |u1: f64, u2: f64, o: f64| {
+        let (d1, d2) = (u1 - o, u2 - o);
+        if d1.is_finite() && d2.is_finite() { (d1, d2) } else { (u1 * 0.5 - o * 0.5, u2 * 0.5 - o * 0.5) }
+    };
+    let (dx1, dx2) = diff_pair(b.0, c.0, a.0);
+    let (dy1, dy2) = diff_pair(b.1, c.1, a.1);
+    diff_of_products_sign(dx1, dy2, dy1, dx2)
 }
 
 /// Whether two closed segments share a point.
