@@ -4078,14 +4078,15 @@ impl TiffRows {
         };
         let lzw_scratch = self.lzw_scratch_bytes(k);
         // The match finder and sequences each thread that deflates keeps.
-        // The mask's tiles are always deflated, whatever the image's codec, after its chunks.
+        // The mask's tiles are always deflated, whatever the image's codec, after its chunks; work
+        // stealing may run the two phases on different threads, so both counts add up to the pool.
         let deflaters =
             if matches!(self.compression, Compression::Deflate | Compression::LercDeflate) { self.flush_chunks(k) } else { Some(0) };
         let mask_deflaters = if self.mask.is_some() { self.across.checked_mul(k) } else { Some(0) };
         let deflate_scratch = if k > 1 {
-            deflaters
-                .zip(mask_deflaters)
-                .and_then(|(image, mask)| image.max(mask).min(crate::par::threads()).checked_mul(crate::deflate_compress::SCRATCH_BYTES))
+            deflaters.zip(mask_deflaters).and_then(|(image, mask)| {
+                image.saturating_add(mask).min(crate::par::threads()).checked_mul(crate::deflate_compress::SCRATCH_BYTES)
+            })
         } else {
             Some(0)
         };
