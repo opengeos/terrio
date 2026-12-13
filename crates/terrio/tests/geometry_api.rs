@@ -266,3 +266,153 @@ fn geometry_reproject_and_transformer_preserve_arcs() {
     // Same CRS returns identical geometry.
     assert_eq!(arc.reproject(&utm, &utm, &opts).unwrap(), arc);
 }
+
+#[test]
+fn jsonfg_rejects_measures_and_non_finite_linearization_and_applies_rfc7946_to_curves() {
+    // Unsupported `measures` member is rejected at top level and inside collections.
+    let top = Geometry::from_geojson(r#"{"type":"Point","coordinates":[1,2],"measures":[7]}"#);
+    assert!(matches!(top, Err(Error::InvalidData(_))), "expected InvalidData for top-level measures, got {top:?}");
+    let nested =
+        Geometry::from_geojson(r#"{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[1,2],"measures":[7]}]}"#);
+    assert!(matches!(nested, Err(Error::InvalidData(_))), "expected InvalidData for nested measures, got {nested:?}");
+
+    // Finite curved inputs whose linearization produces non-finite Z must be rejected.
+    let overflow_arc =
+        Geometry::CircularString(vec![Coord::xyz(0.0, 0.0, 1e308), Coord::xyz(1.0, 1.0, -1e308), Coord::xyz(2.0, 0.0, 1e308)]);
+    let err = overflow_arc.to_geojson(&GeoJsonGeometryOptions::default());
+    assert!(matches!(err, Err(Error::InvalidData(_))), "expected InvalidData on non-finite linearized Z, got {err:?}");
+    // Preserving the curve keeps finite control points valid.
+    assert!(overflow_arc.to_jsonfg().is_ok());
+
+    // RFC 7946 winding applies to preserved CurvePolygon and MultiSurface without linearizing.
+    let cw_curve_poly = Geometry::CurvePolygon {
+        exterior: Curve::LineString(vec![
+            Coord::xy(0.0, 0.0),
+            Coord::xy(0.0, 4.0),
+            Coord::xy(4.0, 4.0),
+            Coord::xy(4.0, 0.0),
+            Coord::xy(0.0, 0.0),
+        ]),
+        interiors: vec![Curve::CircularString(vec![
+            Coord::xy(1.0, 2.0),
+            Coord::xy(2.0, 1.0),
+            Coord::xy(3.0, 2.0),
+            Coord::xy(2.0, 3.0),
+            Coord::xy(1.0, 2.0),
+        ])],
+    };
+    let opts = GeoJsonGeometryOptions { allow_curve: true, rfc7946: true, max_angle_step_deg: None };
+    let encoded = cw_curve_poly.to_geojson(&opts).unwrap();
+    let decoded = Geometry::from_geojson(&encoded).unwrap();
+    let Geometry::CurvePolygon { exterior: _, interiors } = &decoded else {
+        panic!("expected CurvePolygon, got {decoded:?}");
+    };
+    assert!(matches!(interiors[0], Curve::CircularString(_)), "hole should stay CircularString");
+    let Geometry::Polygon { exterior: lin_ext, interiors: lin_int } = decoded.to_linear() else {
+        panic!("expected linearized Polygon");
+    };
+    assert!(lin_ext.signed_area() > 0.0, "CurvePolygon exterior should be CCW");
+    assert!(lin_int[0].signed_area() < 0.0, "CurvePolygon hole should be CW");
+
+    let ms = Geometry::MultiSurface(vec![Surface::CurvePolygon {
+        exterior: Curve::LineString(vec![
+            Coord::xy(0.0, 0.0),
+            Coord::xy(0.0, 4.0),
+            Coord::xy(4.0, 4.0),
+            Coord::xy(4.0, 0.0),
+            Coord::xy(0.0, 0.0),
+        ]),
+        interiors: Vec::new(),
+    }]);
+    let ms_decoded = Geometry::from_geojson(&ms.to_geojson(&opts).unwrap()).unwrap();
+    assert_eq!(ms_decoded.geom_type(), GeometryType::MultiSurface);
+    let Geometry::MultiPolygon(polys) = ms_decoded.to_linear() else {
+        panic!("expected linearized MultiPolygon");
+    };
+    assert!(polys[0].0.signed_area() > 0.0, "MultiSurface CurvePolygon exterior should be CCW");
+}
+
+#[test]
+fn force_to_preserves_original_curve_on_failure_and_honours_explicit_spec_dims() {
+    use terrio::ops::vector_geom::GeometryTypeSpec;
+
+    let open_arc = Geometry::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 1.0), Coord::xy(2.0, 0.0)]);
+    assert_eq!(open_arc.force_to(GeometryType::Polygon), open_arc);
+    assert_eq!(open_arc.force_to(GeometryType::MultiPolygon), open_arc);
+
+    // Explicit Z/M dimension suffixes promote coordinates; unsuffixed preserves source dimensions.
+    let pt2d = Geometry::point(1.0, 2.0);
+    let mpz = pt2d.force_to_spec(GeometryTypeSpec::parse("MultiPointZ").unwrap());
+    assert_eq!(mpz.geom_type(), GeometryType::MultiPoint);
+    assert!(mpz.has_z());
+    assert!(!mpz.has_m());
+
+    let pt3d = Geometry::point_z(1.0, 2.0, 9.0);
+    let mp_keep = pt3d.force_to_spec(GeometryTypeSpec::parse("MultiPoint").unwrap());
+    assert_eq!(mp_keep, Geometry::MultiPoint(vec![Coord::xyz(1.0, 2.0, 9.0)]));
+}
+
+#[test]
+fn map_opt_many_preserves_terminal_errors_and_worker_warnings() {
+    use terrio::GmlGeometryReadOptions;
+    use terrio::ops::geometry::map_opt_many;
+
+    let err = map_opt_many(&[Some(1u8), Some(2u8)], |&v| if v == 2 { Err(Error::ResourceLimit("budget exceeded".into())) } else { Ok(v) })
+        .unwrap_err();
+    assert!(err.is_resource_refusal(), "ResourceLimit must remain a resource refusal: {err:?}");
+    assert!(err.to_string().contains("feature 1"));
+
+    let dec_err = map_opt_many(&[Some(1u8)], |_| Err::<u8, _>(Error::DecodedLimitExceeded { resource: "tile", limit: 16 })).unwrap_err();
+    assert!(dec_err.is_resource_refusal(), "DecodedLimitExceeded must remain a resource refusal: {dec_err:?}");
+
+    // Worker warnings from parallel GML parsing reach the caller thread on both success and failure.
+    let warn_gml = r#"<gml:Point xmlns:gml="http://www.opengis.net/gml/3.2" srsName=""><gml:pos>1 2</gml:pos></gml:Point>"#;
+    let _ = terrio::warnings::take();
+    let batch_ok = map_opt_many(&[Some(warn_gml), Some(warn_gml), None, Some(warn_gml)], |s| {
+        Geometry::from_gml_with_options(s, &GmlGeometryReadOptions::default())
+    })
+    .unwrap();
+    assert_eq!(batch_ok.len(), 4);
+    assert!(!terrio::warnings::take().is_empty(), "expected GML warning from worker threads");
+
+    let _ = terrio::warnings::take();
+    let batch_err = map_opt_many(&[Some(warn_gml), Some("<gml:NotAGeom/>")], |s| {
+        Geometry::from_gml_with_options(s, &GmlGeometryReadOptions::default())
+    });
+    assert!(batch_err.is_err());
+    assert!(!terrio::warnings::take().is_empty(), "expected GML warning even when another item fails");
+}
+
+#[test]
+fn reproject_same_crs_respects_coordinate_epoch_motion() {
+    use terrio::ops::geometry::reproject_wkb_many;
+
+    // EPSG:8252 (NAD83(CSRS)v6 geographic) has a point-motion operation (datum 1197).
+    // With only_best=true and no velocity grid installed, differing epochs must not take the
+    // identity shortcut and instead consult the transformer (matching Transformer::with_options).
+    let crs = SpatialRef::from_epsg(8252).unwrap();
+    let pt = Geometry::point(-75.0, 45.0);
+    let equal_opts = TransformOptions {
+        source_coordinate_epoch: Some(2010.0),
+        target_coordinate_epoch: Some(2010.0),
+        only_best: true,
+        ..Default::default()
+    };
+    assert_eq!(pt.reproject(&crs, &crs, &equal_opts).unwrap(), pt);
+
+    let diff_opts = TransformOptions {
+        source_coordinate_epoch: Some(2010.0),
+        target_coordinate_epoch: Some(2020.0),
+        only_best: true,
+        ..Default::default()
+    };
+    let direct = Transformer::with_options(&crs, &crs, &diff_opts).and_then(|t| t.transform_geometry(&pt));
+    let single = pt.reproject(&crs, &crs, &diff_opts);
+    let batch = reproject_wkb_many(&[Some(pt.to_wkb())], &crs, &crs, &diff_opts, None);
+    assert_eq!(single.is_ok(), direct.is_ok(), "Geometry::reproject must match Transformer::with_options for epoch motion");
+    assert_eq!(batch.is_ok(), direct.is_ok(), "reproject_wkb_many must match Transformer::with_options for epoch motion");
+    if let (Ok(expected), Ok(got_single), Ok(got_batch)) = (direct, single, batch) {
+        assert_eq!(got_single, expected);
+        assert_eq!(Geometry::from_wkb(got_batch[0].as_deref().unwrap()).unwrap(), expected);
+    }
+}

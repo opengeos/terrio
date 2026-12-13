@@ -234,7 +234,7 @@ pub(super) fn from_wkb_exact(b: &[u8], budget: &mut DecodeBudget) -> crate::Resu
         pos: 0,
         depth: 0,
         exact: true,
-        strict_order: true,
+        strict_order: false,
         dimensions: (false, false),
         srid: None,
         budget: Some(budget),

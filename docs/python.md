@@ -446,7 +446,7 @@ multi = terrio.set_geom_type("roads.gpkg", multi=True, dim="XYZ")
 ordered = terrio.sort(multi, method="strtree")
 ```
 
-For per-geometry codecs (such as XPlanGML and JSON-FG) without layer wrappers, `terrio.Geometry`
+For per-geometry codecs (such as GML and JSON-FG) without layer wrappers, `terrio.Geometry`
 and the WKB-in/WKB-out functions (`gml_to_wkb`, `wkb_to_gml`, `geojson_to_wkb`, `wkb_to_geojson`,
 `reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`, `is_curved_wkb`, `wkb_bounds`, `to_multi_wkb`,
 `to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`) preserve circular-arc curves and Z/M dimensions.

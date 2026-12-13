@@ -332,6 +332,34 @@ fn column_kind(profile: &LayerProfile, i: usize, t: FieldType) -> Kind {
 
 /// The GeoArrow extension metadata of a layer's geometry column: its CRS as PROJJSON (or, for
 /// what cannot be converted, an authority code or the WKT). `{}` for an unknown CRS.
+/// Encodes a [`SpatialRef`] as the JSON object stored in GeoArrow's `ARROW:extension:metadata`
+/// (`{"crs": ..., "crs_type": ...}`, or `{}` when unknown).
+pub fn crs_metadata_value(srs: &SpatialRef) -> serde_json::Value {
+    if srs.is_unknown() {
+        return json!({});
+    }
+    let epsg = srs.epsg;
+    let wkt = match epsg.and_then(|c| SpatialRef::from_epsg(c).ok()) {
+        Some(s) => crate::drivers::wkt::gdal_wkt(&s),
+        None => srs.to_file_wkt(),
+    };
+    let esri = srs.esri.filter(|_| epsg.is_none());
+    match wkt.as_deref().and_then(|w| crate::drivers::vector::projjson::from_wkt1(w, epsg)) {
+        Some(mut projjson) => {
+            if let Some(code) = esri {
+                projjson["id"] = json!({"authority": "ESRI", "code": code});
+            }
+            json!({"crs": projjson, "crs_type": "projjson"})
+        }
+        None => match (epsg, esri, wkt) {
+            (Some(code), _, _) => json!({"crs": format!("EPSG:{code}"), "crs_type": "authority_code"}),
+            (None, Some(code), _) => json!({"crs": format!("ESRI:{code}"), "crs_type": "authority_code"}),
+            (None, None, Some(w)) => json!({"crs": w}),
+            (None, None, None) => json!({}),
+        },
+    }
+}
+
 fn crs_metadata(layer: &Layer) -> String {
     let srs = SpatialRef::from_layer(layer);
     if srs.is_unknown() {

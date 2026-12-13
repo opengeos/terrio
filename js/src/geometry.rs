@@ -192,10 +192,7 @@ impl JsGeometry {
     #[wasm_bindgen(js_name = forceTo)]
     pub fn force_to(&self, geometry_type: &str) -> Result<JsGeometry, JsError> {
         let spec = GeometryTypeSpec::parse(geometry_type).map_err(js_err)?;
-        let Some(target) = spec.base else {
-            return Ok(Self { inner: self.inner.clone() });
-        };
-        Ok(Self { inner: self.inner.force_to(target) })
+        Ok(Self { inner: self.inner.force_to_spec(spec) })
     }
 
     /// Reprojects every coordinate (including circular-arc control points) from `srcCrs` to `dstCrs`.

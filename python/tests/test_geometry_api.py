@@ -245,3 +245,54 @@ def test_wkb_arrow_array_roundtrip() -> None:
 
     chunked = pa.chunked_array([pa.array([arc_wkb]), pa.array([None, pt_wkb])])
     assert terrio.is_curved_wkb(chunked) == [True, None, False]
+
+    # GeoArrow CRS metadata on an Arrow column is updated to dst_crs while preserving unrelated keys.
+    geo_field = pa.field(
+        "geometry",
+        pa.binary(),
+        metadata={
+            b"ARROW:extension:name": b"geoarrow.wkb",
+            b"ARROW:extension:metadata": json.dumps(
+                {"crs": "EPSG:25832", "edges": "planar"}
+            ).encode(),
+            b"custom_key": b"keep_me",
+        },
+    )
+    geo_values = pa.array([arc_wkb, pt_wkb], type=pa.binary())
+
+    class _GeoArrowColumn:
+        def __arrow_c_array__(self, requested_schema=None):
+            return geo_field.__arrow_c_schema__(), geo_values.__arrow_c_array__(requested_schema)[1]
+
+    reproj_geoarrow = terrio.reproject_wkb(_GeoArrowColumn(), "EPSG:25832", "EPSG:4326")
+    schema_capsule, _ = reproj_geoarrow.__arrow_c_array__()
+    schema_out = pa.Field._import_from_c_capsule(schema_capsule)
+    meta = {k.decode(): v.decode() for k, v in (schema_out.metadata or {}).items()}
+    assert meta.get("custom_key") == "keep_me"
+    ext_meta = json.loads(meta["ARROW:extension:metadata"])
+    assert ext_meta.get("edges") == "planar"
+    assert "25832" not in json.dumps(ext_meta.get("crs"))
+    assert "4326" in json.dumps(ext_meta.get("crs"))
+
+
+def test_force_to_explicit_dims_and_batch_worker_warnings() -> None:
+    import warnings
+
+    pt = terrio.Geometry.from_wkt("POINT (1 2)")
+    mpz = pt.force_to("MultiPointZ")
+    assert mpz.geometry_type == "MultiPoint"
+    assert mpz.has_z is True
+    assert terrio.Geometry.from_wkb(terrio.force_to_wkb(pt.to_wkb(), "MultiPointZ")).has_z is True
+
+    warn_gml = '<gml:Point xmlns:gml="http://www.opengis.net/gml/3.2" srsName=""><gml:pos>1 2</gml:pos></gml:Point>'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = terrio.gml_to_wkb([warn_gml, warn_gml])
+        assert len(out) == 2
+    assert any(issubclass(w.category, UserWarning) for w in caught)
+
+    with warnings.catch_warnings(record=True) as caught_err:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError):
+            terrio.gml_to_wkb([warn_gml, "<gml:Bad/>"])
+    assert any(issubclass(w.category, UserWarning) for w in caught_err)

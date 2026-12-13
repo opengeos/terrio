@@ -264,23 +264,47 @@ fn tag_feature_error(index: usize, err: Error) -> Error {
         Error::InvalidData(_) => Error::InvalidData(msg),
         Error::Crs(_) => Error::Crs(msg),
         Error::Unsupported(_) => Error::Unsupported(msg),
-        _ => Error::InvalidData(msg),
+        Error::ResourceLimit(_) => Error::ResourceLimit(msg),
+        Error::Http(_) => Error::Http(msg),
+        Error::Tls(_) => Error::Tls(msg),
+        Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), msg)),
+        other => other,
     }
 }
 
-/// Applies `f` in parallel over optional items, preserving `None` entries and reporting the
-/// lowest failing index on error (matching [`crate::ops::simplify_dp::simplify_wkb_many`]).
+/// Applies `f` in parallel over optional items, preserving `None` entries, forwarding any warnings
+/// recorded on worker threads back to the caller thread (even when an item fails), and reporting
+/// the lowest failing index on error (matching [`crate::ops::simplify_dp::simplify_wkb_many`]).
 pub fn map_opt_many<I, T, F>(items: &[Option<I>], f: F) -> Result<Vec<Option<T>>>
 where
     I: Sync,
     T: Send,
     F: Fn(&I) -> Result<T> + Sync,
 {
-    let results: Vec<Result<Option<T>>> = crate::par::map_range(items.len(), |i| match &items[i] {
-        Some(item) => f(item).map(Some).map_err(|e| tag_feature_error(i, e)),
-        None => Ok(None),
+    let results: Vec<(Result<Option<T>>, Vec<String>)> = crate::par::map_range(items.len(), |i| match &items[i] {
+        Some(item) => {
+            let (res, warns) = crate::warnings::capture(|| f(item));
+            (res.map(Some).map_err(|e| tag_feature_error(i, e)), warns)
+        }
+        None => (Ok(None), Vec::new()),
     });
-    results.into_iter().collect()
+    let mut out = Vec::with_capacity(results.len());
+    let mut first_err: Option<Error> = None;
+    for (res, warns) in results {
+        for warning in warns {
+            crate::warnings::warn(warning);
+        }
+        match res {
+            Ok(v) if first_err.is_none() => out.push(v),
+            Ok(_) => {}
+            Err(e) if first_err.is_none() => first_err = Some(e),
+            Err(_) => {}
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 /// Encodes `geometry` as ISO WKB when `srid` is `None`, or PostGIS EWKB with `srid` when `Some`.
@@ -302,7 +326,11 @@ pub fn reproject_wkb_many<B: AsRef<[u8]> + Sync>(
     options: &crate::crs::TransformOptions,
     srid: Option<i32>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
-    if !src.is_unknown() && src.same_as(dst) {
+    let same_epoch = match (options.source_coordinate_epoch, options.target_coordinate_epoch) {
+        (Some(from), Some(to)) => from == to,
+        _ => true,
+    };
+    if !src.is_unknown() && src.same_as(dst) && same_epoch {
         return map_opt_many(items, |bytes| {
             let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
             Ok(encode_wkb_optional_srid(&geom, srid))

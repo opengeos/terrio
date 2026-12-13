@@ -618,10 +618,38 @@ pub fn force_to(g: Geometry, target: GeometryTypeSpec) -> Geometry {
         }
     }
     let converted = match tt {
-        T::LineString => force_to_line_string(if g.is_curved() { g.to_linear() } else { g }),
-        T::Polygon => force_to_polygon(if g.is_curved() { g.to_linear() } else { g }),
-        T::MultiPolygon => force_to_multi_polygon(if g.is_curved() { g.to_linear() } else { g }),
-        T::MultiLineString => force_to_multi_line_string(if g.is_curved() { g.to_linear() } else { g }),
+        T::LineString => {
+            if g.is_curved() {
+                let candidate = force_to_line_string(g.to_linear());
+                if is_subclass(candidate.geom_type(), tt) { candidate } else { g }
+            } else {
+                force_to_line_string(g)
+            }
+        }
+        T::Polygon => {
+            if g.is_curved() {
+                let candidate = force_to_polygon(g.to_linear());
+                if is_subclass(candidate.geom_type(), tt) { candidate } else { g }
+            } else {
+                force_to_polygon(g)
+            }
+        }
+        T::MultiPolygon => {
+            if g.is_curved() {
+                let candidate = force_to_multi_polygon(g.to_linear());
+                if is_subclass(candidate.geom_type(), tt) { candidate } else { g }
+            } else {
+                force_to_multi_polygon(g)
+            }
+        }
+        T::MultiLineString => {
+            if g.is_curved() {
+                let candidate = force_to_multi_line_string(g.to_linear());
+                if is_subclass(candidate.geom_type(), tt) { candidate } else { g }
+            } else {
+                force_to_multi_line_string(g)
+            }
+        }
         T::MultiPoint => force_to_multi_point(g),
         T::CompoundCurve => match g {
             Geometry::LineString(cs) => Geometry::CompoundCurve(vec![CurveSegment::LineString(cs)]),

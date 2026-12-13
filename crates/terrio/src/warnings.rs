@@ -44,3 +44,15 @@ pub fn take() -> Vec<String> {
     }
     WARNINGS.try_with(|w| std::mem::take(&mut *w.borrow_mut())).unwrap_or_default()
 }
+
+/// Runs `f` and returns its result alongside the warnings recorded during `f` on this thread,
+/// leaving any warnings already queued on this thread before `f` ran intact.
+pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let prior = take();
+    let out = f();
+    let raised = take();
+    for message in prior {
+        warn(message);
+    }
+    (out, raised)
+}

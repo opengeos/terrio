@@ -407,11 +407,7 @@ impl PyGeometry {
     ///     Geometry: The converted geometry.
     fn force_to(&self, geometry_type: &str) -> PyResult<Self> {
         let spec = GeometryTypeSpec::parse(geometry_type).py()?;
-        let inner = match spec.base {
-            Some(target) => self.inner.force_to(target),
-            None => self.inner.clone(),
-        };
-        Ok(Self { inner })
+        Ok(Self { inner: self.inner.force_to_spec(spec) })
     }
 
     /// Reprojects every coordinate (including circular-arc control points) from `src_crs` to
@@ -662,8 +658,9 @@ fn reproject_wkb<'py>(
             Ok(PyBytes::new(py, &out).into_any())
         }
         WkbInput::Arrow(field, items) => {
+            let updated_field = update_geoarrow_crs_metadata(field, &dst);
             let out = with_warnings(py, move || reproject_wkb_many(&items, &src, &dst, &opts, srid))?;
-            export_binary_arrow(py, field, out)
+            export_binary_arrow(py, updated_field, out)
         }
         WkbInput::Seq(items) => {
             let out = with_warnings(py, move || reproject_wkb_many(&items, &src, &dst, &opts, srid))?;
@@ -787,15 +784,47 @@ fn to_single_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32
 #[pyo3(signature = (wkb, geometry_type, *, srid=None))]
 fn force_to_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, geometry_type: &str, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
     let spec = GeometryTypeSpec::parse(geometry_type).py()?;
-    let target = spec.base;
     run_wkb_to_wkb(py, wkb, move |b| {
         let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
-        let converted = match target {
-            Some(t) => geom.force_to(t),
-            None => geom,
-        };
-        Ok(encode_wkb_optional_srid(&converted, srid))
+        Ok(encode_wkb_optional_srid(&geom.force_to_spec(spec), srid))
     })
+}
+
+/// Replaces GeoArrow CRS metadata on `field` with `dst` while preserving unrelated metadata keys.
+fn update_geoarrow_crs_metadata(field: Field, dst: &SpatialRef) -> Field {
+    let mut metadata = field.metadata().clone();
+    let is_geoarrow =
+        metadata.get(terrio::arrow::EXTENSION_NAME).is_some_and(|name| name.starts_with("geoarrow.") || name.starts_with("ogc."));
+    let has_ext_meta = metadata.contains_key(terrio::arrow::EXTENSION_METADATA);
+    let has_terrio_meta = metadata.contains_key("terrio:geoarrow:metadata");
+    if !is_geoarrow && !has_ext_meta && !has_terrio_meta {
+        return field;
+    }
+    let update_json = |raw: Option<&String>| -> String {
+        let mut obj = raw
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.remove("crs");
+        obj.remove("crs_type");
+        if let Some(dst_obj) = terrio::arrow::crs_metadata_value(dst).as_object() {
+            for (k, v) in dst_obj {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::Value::Object(obj).to_string()
+    };
+    if is_geoarrow || has_ext_meta {
+        let updated = update_json(metadata.get(terrio::arrow::EXTENSION_METADATA));
+        metadata.insert(terrio::arrow::EXTENSION_METADATA.to_string(), updated.clone());
+        if has_terrio_meta {
+            metadata.insert("terrio:geoarrow:metadata".to_string(), updated);
+        }
+    } else if has_terrio_meta {
+        let updated = update_json(metadata.get("terrio:geoarrow:metadata"));
+        metadata.insert("terrio:geoarrow:metadata".to_string(), updated);
+    }
+    field.with_metadata(metadata)
 }
 
 /// Re-encodes ISO WKB or EWKB geometry/geometries as little-endian PostGIS EWKB with an optional

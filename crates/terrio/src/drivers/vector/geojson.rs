@@ -1399,6 +1399,9 @@ fn parse_geometry_depth(value: &Value, depth: usize) -> Result<Geometry> {
     let Some(obj) = value.as_object() else {
         return Err(Error::InvalidData("GeoJSON/JSON-FG: geometry must be a JSON object".into()));
     };
+    if obj.contains_key("measures") {
+        return Err(Error::InvalidData("GeoJSON/JSON-FG: 'measures' member is not supported".into()));
+    }
     let Some(kind) = obj.get("type").and_then(Value::as_str) else {
         return Err(Error::InvalidData("GeoJSON/JSON-FG: missing or non-string 'type' member".into()));
     };
@@ -1561,10 +1564,15 @@ pub fn geometry_to_value(geometry: &Geometry, options: &GeoJsonGeometryOptions) 
     {
         return Err(Error::InvalidArgument("max_angle_step_deg must be a positive finite number".into()));
     }
+    validate_finite_geometry(geometry)?;
+    encode_with_options(geometry, options, true)
+}
+
+fn validate_finite_geometry(geometry: &Geometry) -> Result<()> {
     if geometry.all_coords().iter().any(|c| !c.x.is_finite() || !c.y.is_finite() || c.z.is_some_and(|z| !z.is_finite())) {
         return Err(Error::InvalidData("GeoJSON/JSON-FG: non-finite coordinate cannot be serialized to JSON".into()));
     }
-    Ok(encode_with_options(geometry, options))
+    Ok(())
 }
 
 /// Serializes a single [`Geometry`] as a GeoJSON or JSON-FG JSON string (matching GDAL 3.13.3's
@@ -1833,24 +1841,60 @@ fn encode_curve(c: &Curve, close_linear_ring: bool) -> Value {
     }
 }
 
-fn encode_curve_polygon(exterior: &Curve, interiors: &[Curve]) -> Value {
+fn reverse_curve_segment(seg: &CurveSegment) -> CurveSegment {
+    match seg {
+        CurveSegment::LineString(cs) => CurveSegment::LineString(cs.iter().rev().cloned().collect()),
+        CurveSegment::CircularString(cs) => CurveSegment::CircularString(cs.iter().rev().cloned().collect()),
+    }
+}
+
+fn reverse_curve(c: &Curve) -> Curve {
+    match c {
+        Curve::LineString(cs) => Curve::LineString(cs.iter().rev().cloned().collect()),
+        Curve::CircularString(cs) => Curve::CircularString(cs.iter().rev().cloned().collect()),
+        Curve::CompoundCurve(segs) => Curve::CompoundCurve(segs.iter().rev().map(reverse_curve_segment).collect()),
+    }
+}
+
+fn curve_ring_signed_area(c: &Curve) -> f64 {
+    let pts = match c {
+        Curve::LineString(cs) => cs.clone(),
+        Curve::CircularString(cs) => crate::vector::curve::linearize_circular_string(cs, crate::vector::curve::DEFAULT_ARC_STEP_DEG),
+        Curve::CompoundCurve(segs) => crate::vector::curve::linearize_compound_curve(segs, crate::vector::curve::DEFAULT_ARC_STEP_DEG),
+    };
+    Ring(pts).signed_area()
+}
+
+fn encode_curve_ring(c: &Curve, exterior: bool, ccw: bool) -> Value {
+    if ccw && !c.is_empty() && (curve_ring_signed_area(c) > 0.0) != exterior {
+        let rev = reverse_curve(c);
+        return encode_curve(&rev, true);
+    }
+    encode_curve(c, true)
+}
+
+fn encode_curve_polygon(exterior: &Curve, interiors: &[Curve], ccw: bool) -> Value {
     if exterior.is_empty() && interiors.iter().all(Curve::is_empty) {
         return json!({"type": "CurvePolygon", "geometries": []});
     }
-    let rings: Vec<Value> = std::iter::once(encode_curve(exterior, true)).chain(interiors.iter().map(|h| encode_curve(h, true))).collect();
+    let rings: Vec<Value> =
+        std::iter::once(encode_curve_ring(exterior, true, ccw)).chain(interiors.iter().map(|h| encode_curve_ring(h, false, ccw))).collect();
     json!({"type": "CurvePolygon", "geometries": rings})
 }
 
-fn encode_with_options(g: &Geometry, options: &GeoJsonGeometryOptions) -> Value {
+fn encode_with_options(g: &Geometry, options: &GeoJsonGeometryOptions, validate_linearized: bool) -> Result<Value> {
     if !options.allow_curve && g.is_curved() {
         let linear = match options.max_angle_step_deg {
             Some(step) => g.to_linear_with_step(step),
             None => g.to_linear(),
         };
-        return encode_with_options(&linear, options);
+        if validate_linearized {
+            validate_finite_geometry(&linear)?;
+        }
+        return encode_with_options(&linear, options, validate_linearized);
     }
     let ccw = options.rfc7946;
-    match g {
+    Ok(match g {
         Geometry::Point(c) => json!({"type": "Point", "coordinates": pos(c)}),
         Geometry::MultiPoint(cs) => json!({"type": "MultiPoint", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
         Geometry::LineString(cs) => json!({"type": "LineString", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
@@ -1862,15 +1906,16 @@ fn encode_with_options(g: &Geometry, options: &GeoJsonGeometryOptions) -> Value 
         Geometry::MultiPolygon(ps) => {
             json!({"type": "MultiPolygon", "coordinates": ps.iter().map(|(e, h)| polygon_json(e, h, ccw)).collect::<Vec<_>>()})
         }
-        Geometry::GeometryCollection(gs) => {
-            json!({"type": "GeometryCollection", "geometries": gs.iter().map(|g| encode_with_options(g, options)).collect::<Vec<_>>()})
-        }
+        Geometry::GeometryCollection(gs) => json!({
+            "type": "GeometryCollection",
+            "geometries": gs.iter().map(|g| encode_with_options(g, options, validate_linearized)).collect::<Result<Vec<_>>>()?,
+        }),
         Geometry::CircularString(cs) => json!({"type": "CircularString", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
         Geometry::CompoundCurve(segs) => json!({
             "type": "CompoundCurve",
             "geometries": segs.iter().map(encode_curve_segment).collect::<Vec<_>>(),
         }),
-        Geometry::CurvePolygon { exterior, interiors } => encode_curve_polygon(exterior, interiors),
+        Geometry::CurvePolygon { exterior, interiors } => encode_curve_polygon(exterior, interiors, ccw),
         Geometry::MultiCurve(curves) => json!({
             "type": "MultiCurve",
             "geometries": curves.iter().map(|c| encode_curve(c, false)).collect::<Vec<_>>(),
@@ -1883,15 +1928,16 @@ fn encode_with_options(g: &Geometry, options: &GeoJsonGeometryOptions) -> Value 
                     Surface::Polygon { exterior, interiors } => {
                         json!({"type": "Polygon", "coordinates": polygon_json(exterior, interiors, ccw)})
                     }
-                    Surface::CurvePolygon { exterior, interiors } => encode_curve_polygon(exterior, interiors),
+                    Surface::CurvePolygon { exterior, interiors } => encode_curve_polygon(exterior, interiors, ccw),
                 })
                 .collect::<Vec<_>>(),
         }),
-    }
+    })
 }
 
 fn encode(g: &Geometry, ccw: bool) -> Value {
-    encode_with_options(g, &GeoJsonGeometryOptions { allow_curve: false, rfc7946: ccw, max_angle_step_deg: None })
+    encode_with_options(g, &GeoJsonGeometryOptions { allow_curve: false, rfc7946: ccw, max_angle_step_deg: None }, false)
+        .expect("geojson encode is infallible when validate_linearized is false")
 }
 
 #[cfg(test)]

@@ -529,6 +529,22 @@ impl Geometry {
         crate::ops::vector_geom::force_to(self.clone(), spec)
     }
 
+    /// Converts this geometry toward `spec`, preserving existing Z/M dimensions when `spec` does
+    /// not name explicit Z/M dimensions and applying `spec`'s Z/M dimensions when it does.
+    ///
+    /// Conversions that cannot be performed leave the geometry's type unchanged.
+    pub fn force_to_spec(&self, spec: crate::ops::vector_geom::GeometryTypeSpec) -> Self {
+        let Some(base) = spec.base else {
+            return self.clone();
+        };
+        let resolved = if spec.z || spec.m {
+            spec
+        } else {
+            crate::ops::vector_geom::GeometryTypeSpec { base: Some(base), z: self.has_z(), m: self.has_m() }
+        };
+        crate::ops::vector_geom::force_to(self.clone(), resolved)
+    }
+
     /// Reprojects every coordinate (including circular-arc control points) from `src` to `dst`
     /// using `options`.
     ///
@@ -541,7 +557,11 @@ impl Geometry {
         dst: &crate::crs::SpatialRef,
         options: &crate::crs::TransformOptions,
     ) -> crate::Result<Self> {
-        if !src.is_unknown() && src.same_as(dst) {
+        let same_epoch = match (options.source_coordinate_epoch, options.target_coordinate_epoch) {
+            (Some(from), Some(to)) => from == to,
+            _ => true,
+        };
+        if !src.is_unknown() && src.same_as(dst) && same_epoch {
             return Ok(self.clone());
         }
         let t = crate::crs::Transformer::with_options(src, dst, options)?;
