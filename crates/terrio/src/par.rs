@@ -1326,7 +1326,7 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
 }
 
 /// Maps a coarse range in order with scratch owned by each Rayon work piece.
-/// The serial fallback reuses one scratch value; no state outlives this call.
+/// The serial fallback reuses one scratch value per serial stretch; no state outlives this call.
 pub(crate) fn map_range_init_coarse<S, R: Send>(
     n: usize,
     init: impl Fn() -> S + Sync + Send,
@@ -1337,7 +1337,7 @@ pub(crate) fn map_range_init_coarse<S, R: Send>(
     // after, and a call of many pieces should not stay on its thread to the end.
     #[cfg(threads)]
     if n > 1 {
-        let mut done: Vec<R> = Vec::with_capacity(n);
+        let mut done: Vec<R> = Vec::new();
         let mut scratch = None;
         while done.len() < n {
             let (start, rest) = (done.len(), n - done.len());
@@ -1346,7 +1346,7 @@ pub(crate) fn map_range_init_coarse<S, R: Send>(
                 done.push(f(scratch, start));
                 continue;
             };
-            done.extend(p.run(|parallel| match (parallel, cap) {
+            let part = p.run(|parallel| match (parallel, cap) {
                 (true, None) => (start..n).into_par_iter().map_init(&init, &f).collect(),
                 (true, Some(limit)) if rest > 1 => map_range_init_bounded(rest, limit, &init, &|s, i| f(s, start + i)),
                 (true, _) => {
@@ -1365,7 +1365,13 @@ pub(crate) fn map_range_init_coarse<S, R: Send>(
                     }
                     part
                 }
-            }));
+            });
+            // The first pool result is the accumulator, as it was the whole result before.
+            if done.is_empty() {
+                done = part;
+            } else {
+                done.extend(part);
+            }
         }
         return done;
     }

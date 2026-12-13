@@ -3969,12 +3969,26 @@ impl TiffRows {
         if self.compression != Compression::Lzw {
             return Some(0);
         }
+        self.flush_chunks(rows, pending_rows)
+            .and_then(|chunks| chunks.min(crate::par::threads()).checked_mul(super::tiff_lzw::Encoder::SCRATCH_BYTES))
+    }
+
+    /// The chunks a flush of `rows` rows after `pending_rows` pending ones compresses together.
+    fn flush_chunks(&self, rows: usize, pending_rows: usize) -> Option<usize> {
         let planes = if self.layout.planar { self.bands.checked_div(self.layout.parts) } else { Some(1) };
         let block_rows = rows.saturating_add(pending_rows).div_ceil(self.block_rows).clamp(1, self.flush_rows() / self.block_rows);
-        planes
-            .and_then(|planes| self.across.checked_mul(planes))
-            .and_then(|chunks| chunks.checked_mul(block_rows))
-            .and_then(|chunks| chunks.min(crate::par::threads()).checked_mul(super::tiff_lzw::Encoder::SCRATCH_BYTES))
+        planes.and_then(|planes| self.across.checked_mul(planes)).and_then(|chunks| chunks.checked_mul(block_rows))
+    }
+
+    /// The most bytes the compressed chunks of such a flush take, all held until it ends: each in
+    /// the buffer its encoder wrote it in ([`encoder_bytes`]), of its chunk's padded samples.
+    fn flush_results_bytes(&self, rows: usize, pending_rows: usize) -> Option<usize> {
+        let chunks = self.flush_chunks(rows, pending_rows)?;
+        let padded = self.chunk_w.checked_mul(self.across)?.checked_mul(self.block_rows)?;
+        let block_row = padded.checked_mul(self.bands)?.checked_mul(self.data_type.size_bytes())?;
+        let planes = if self.layout.planar { self.bands.checked_div(self.layout.parts)? } else { 1 };
+        let raw = block_row / self.across.checked_mul(planes)?.max(1);
+        chunks.checked_mul(encoder_bytes(self.compression, raw).0)
     }
 
     /// Admit the retained input, one block row's scratch, concurrent LZW encoders and the index arrays (GDAL 3.13.3).
@@ -3990,6 +4004,20 @@ impl TiffRows {
         pending_rows: usize,
         mask_len: usize,
     ) -> Result<()> {
+        let bytes = self.row_working_set_bytes(data_len, rows, pending_len, pending_rows, mask_len);
+        crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF input slab and block-row working set are too large to allocate".into())
+            .map(|_| ())
+            .map_err(Error::ResourceLimit)
+    }
+
+    fn row_working_set_bytes(
+        &self,
+        data_len: usize,
+        rows: usize,
+        pending_len: usize,
+        pending_rows: usize,
+        mask_len: usize,
+    ) -> Option<usize> {
         let size = self.data_type.size_bytes();
         let pixels = self.cols.checked_mul(self.block_rows.min(self.rows));
         let row = pixels.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
@@ -4017,21 +4045,19 @@ impl TiffRows {
             Some(0)
         };
         let lzw_scratch = self.lzw_scratch_bytes(rows, pending_rows);
-        let bytes = [
+        [
             data_len.checked_mul(size),
             pending_len.checked_mul(size),
             row.and_then(|n| n.checked_mul(2)),
             image.and_then(|n| n.checked_mul(2)),
+            self.flush_results_bytes(rows, pending_rows),
             image_indices,
             mask_work,
             lzw_scratch,
             Some(1 << 20),
         ]
         .into_iter()
-        .try_fold(0usize, |total, bytes| total.checked_add(bytes?));
-        crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF input slab and block-row working set are too large to allocate".into())
-            .map(|_| ())
-            .map_err(Error::ResourceLimit)
+        .try_fold(0usize, |total, bytes| total.checked_add(bytes?))
     }
 
     /// Appends `rows` rows: the remainder of a block row, or whole block rows (at most
@@ -6141,9 +6167,37 @@ mod tests {
         })
     }
 
+    /// The compressed chunks a flush holds until it ends are counted in the working set: 2048
+    /// strips of a row of 256 UInt16 samples take at least their samples' bytes.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn the_compressed_chunks_of_a_flush_are_counted_in_its_working_set() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (256, 2048);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let raster = Raster::from_data_native(config, RasterData::U16(vec![0; cols * rows])).unwrap();
+            let mut header = crate::RasterDataset::new(raster, false);
+            header.raster.data = RasterData::U16(Vec::new());
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("COMPRESS".into(), "DEFLATE".into()), ("BLOCKYSIZE".into(), "1".into())],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let w = TiffRows::create(dir.path().join("results.tif").to_str().unwrap(), &header, &options, None).unwrap();
+            let slab = cols * rows * 2;
+            let results = w.flush_results_bytes(rows, 0).unwrap();
+            assert!(results >= slab, "{results} bytes for {slab} bytes of samples");
+            assert_eq!(w.flush_results_bytes(1, 0), Some(results / rows), "a row");
+            // The total holds them besides the input slab (and the rest the check counted before).
+            let total = w.row_working_set_bytes(cols * rows, rows, 0, 0, 0).unwrap();
+            total >= slab + results
+        })
+    }
+
     /// The scratch of the LZW encoders a flush runs at once is counted for every chunk of the
     /// block rows it compresses together, up to a thread each: strips of a row, 2048 in a flush,
-    /// need four encoders' with four threads, not the one of their single chunk across.
+    /// need four encoders, one a thread, not the one of their single chunk across.
     #[test]
     #[cfg(all(threads, not(target_family = "wasm")))]
     fn the_lzw_scratch_of_a_flush_counts_an_encoder_a_thread() {
