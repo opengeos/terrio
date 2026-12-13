@@ -64,6 +64,13 @@ fn edges(g: &Geometry) -> BTreeSet<(Point, Point)> {
                 result.extend(edges(g));
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => {
+            result.extend(edges(&g.to_linear()));
+        }
     }
     result
 }

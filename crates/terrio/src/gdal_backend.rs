@@ -536,6 +536,11 @@ fn ogr_geometry_type(layer: &Layer) -> OGRwkbGeometryType::Type {
         Some(GeometryType::MultiLineString) => W::wkbMultiLineString,
         Some(GeometryType::MultiPolygon) => W::wkbMultiPolygon,
         Some(GeometryType::GeometryCollection) => W::wkbGeometryCollection,
+        Some(GeometryType::CircularString) => W::wkbCircularString,
+        Some(GeometryType::CompoundCurve) => W::wkbCompoundCurve,
+        Some(GeometryType::CurvePolygon) => W::wkbCurvePolygon,
+        Some(GeometryType::MultiCurve) => W::wkbMultiCurve,
+        Some(GeometryType::MultiSurface) => W::wkbMultiSurface,
         None => return W::wkbUnknown,
     };
     let (mut has_z, mut has_m) = (false, false);

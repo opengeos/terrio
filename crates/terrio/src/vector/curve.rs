@@ -183,7 +183,9 @@ pub fn linearize_arc(p0: &Coord, p1: &Coord, p2: &Coord, max_angle_step_deg: f64
 
     let sweep = arc.a2 - arc.a0;
     let sweep_deg = sweep.abs().to_degrees();
-    let n_segs = ((sweep_deg / step_deg).ceil() as usize).max(2);
+    // Match GDAL 3.13.3 OGRGeometryFactory::curveToLineString vertex count (even, >= 8).
+    let n_pts = (((((sweep_deg / step_deg + 0.5).floor() as usize) / 2) + 1) * 2).max(8);
+    let n_segs = n_pts - 1;
     let step = sweep / (n_segs as f64);
 
     if include_start {
@@ -412,13 +414,16 @@ mod tests {
             assert!((r - 1.0).abs() < 1e-12, "radius {r}");
         }
         assert!((pts[1].z.unwrap() - (10.0 + 20.0 / 45.0)).abs() < 1e-12);
+        // 3/4 circle (270 deg) => 70 points (matches GDAL 3.13.3).
+        let q3 = vec![Coord::xy(1.0, 0.0), Coord::xy(0.0, 1.0), Coord::xy(0.0, -1.0)];
+        assert_eq!(linearize_circular_string(&q3, DEFAULT_ARC_STEP_DEG).len(), 70);
     }
 
     #[test]
     fn full_circle_sweeps_counter_clockwise() {
         let cs = vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(0.0, 0.0)];
         let pts = linearize_circular_string(&cs, DEFAULT_ARC_STEP_DEG);
-        assert!(pts.len() >= 90);
+        assert_eq!(pts.len(), 92);
         // Starts at (0,0), CCW moves toward negative y first (matches GDAL 3.13.3).
         assert!(pts[1].y < 0.0, "{:?}", pts[1]);
     }
