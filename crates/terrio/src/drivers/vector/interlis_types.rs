@@ -12,7 +12,7 @@
 //! counted, not enforced: a value that is missing is not an error, as the file is written as it is
 //! read.
 
-use super::ili::{Attribute, Catalog, ClassRef, Kind, Scope};
+use super::ili::{Attribute, Catalog, ClassRef, Kind, Scope, Unresolved};
 use super::interlis::ClassName;
 use super::interlis_gpkg::{InterlisImport, TextColumn};
 use crate::{Error, Result};
@@ -298,6 +298,8 @@ impl Typing {
 fn resolve(catalog: &Catalog, scope: Scope<'_>, attribute: &Attribute, owner: &str, report: &mut InterlisImport) -> Result<Kind> {
     match catalog.kind(scope, &attribute.ty) {
         Ok(kind) => Ok(kind),
+        // A structure of the type that is not valid: its own error.
+        Err(Unresolved { error: Some(message), .. }) => Err(Error::InvalidData(message)),
         Err(e) if !e.missing.is_empty() => {
             add_missing(report, e.missing);
             Ok(Kind::Text)

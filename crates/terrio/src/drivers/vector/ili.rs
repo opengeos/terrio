@@ -1231,7 +1231,6 @@ impl Parser {
 pub(crate) const MAX_MODEL_BYTES: u64 = 16 << 20;
 
 /// The largest size of all the model files read together, which are held in memory before they are parsed.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const MAX_MODELS_BYTES: u64 = 128 << 20;
 
 /// Whether a path is a regular file; an error when it cannot be told.
@@ -1332,6 +1331,8 @@ pub(crate) struct Unresolved {
     pub missing: Vec<String>,
     /// The name cannot be resolved because of a limit or a cycle, not because nothing defines it.
     pub limit: bool,
+    /// A structure the name leads to is not valid (an attribute twice, a base class no model defines): the error.
+    pub error: Option<String>,
 }
 
 enum Defined<'a> {
@@ -1394,8 +1395,16 @@ impl Catalog {
 
     /// The models of `.ili` files given as (name, bytes), which `IMPORTS` are resolved among.
     pub(crate) fn from_files(files: &[(String, Vec<u8>)]) -> Result<Self> {
+        Self::from_files_within(files, MAX_MODELS_BYTES)
+    }
+
+    /// [`Catalog::from_files`] with a cap on the size of all the files together.
+    fn from_files_within(files: &[(String, Vec<u8>)], limit: u64) -> Result<Self> {
         if let Some((name, _)) = files.iter().find(|(_, b)| b.len() as u64 > MAX_MODEL_BYTES) {
             return Err(Error::InvalidData(format!("{name}: larger than {} MiB", MAX_MODEL_BYTES >> 20)));
+        }
+        if files.iter().map(|(_, b)| b.len() as u64).sum::<u64>() > limit {
+            return Err(Error::InvalidData(format!("the model files are over {} MiB in all", limit >> 20)));
         }
         let mut catalog = Self::default();
         let mut sources: Vec<&str> = Vec::new();
@@ -1538,7 +1547,7 @@ impl Catalog {
                 _ => Vec::new(),
             };
             missing.sort();
-            Unresolved { name: name.to_string(), missing, limit: false }
+            Unresolved { name: name.to_string(), missing, limit: false, error: None }
         })
     }
 
@@ -1809,7 +1818,12 @@ impl Catalog {
 
     fn kind_at(&self, scope: Scope<'_>, ty: &Type, depth: usize) -> std::result::Result<Kind, Unresolved> {
         if depth > MAX_NESTING {
-            return Err(Unresolved { name: format!("a domain (nested deeper than {MAX_NESTING})"), missing: Vec::new(), limit: true });
+            return Err(Unresolved {
+                name: format!("a domain (nested deeper than {MAX_NESTING})"),
+                missing: Vec::new(),
+                limit: true,
+                error: None,
+            });
         }
         Ok(match ty {
             Type::Boolean => Kind::Boolean,
@@ -1861,7 +1875,7 @@ impl Catalog {
                         Defined::Structure(_) => return Ok(Named::Structure),
                     }
                 }
-                Err(Unresolved { name: format!("{name} (it extends itself)"), missing: Vec::new(), limit: true })
+                Err(Unresolved { name: format!("{name} (it extends itself)"), missing: Vec::new(), limit: true, error: None })
             }
         }
     }
@@ -1876,7 +1890,12 @@ impl Catalog {
         memo: &mut HashMap<*const Class, bool>,
     ) -> std::result::Result<bool, Unresolved> {
         if depth > MAX_NESTING {
-            return Err(Unresolved { name: format!("a structure (nested deeper than {MAX_NESTING})"), missing: Vec::new(), limit: true });
+            return Err(Unresolved {
+                name: format!("a structure (nested deeper than {MAX_NESTING})"),
+                missing: Vec::new(),
+                limit: true,
+                error: None,
+            });
         }
         match ty {
             Type::Geometry => Ok(true),
@@ -1901,9 +1920,25 @@ impl Catalog {
                         if let Some(&known) = memo.get(&key) {
                             return Ok(known);
                         }
+                        // A structure that is not valid is an error, not a type that is not geometry.
                         let attributes = match self.attributes(class) {
                             Ok(a) => a,
-                            Err(_) => return Ok(false),
+                            Err(Error::InvalidData(m)) => {
+                                return Err(Unresolved {
+                                    name: class.class.name.clone(),
+                                    missing: Vec::new(),
+                                    limit: false,
+                                    error: Some(m),
+                                });
+                            }
+                            Err(e) => {
+                                return Err(Unresolved {
+                                    name: class.class.name.clone(),
+                                    missing: Vec::new(),
+                                    limit: false,
+                                    error: Some(e.to_string()),
+                                });
+                            }
                         };
                         if attributes.is_empty() {
                             return Ok(false);
@@ -2044,6 +2079,28 @@ mod tests {
         assert!(Catalog::load_within(std::slice::from_ref(&path), 1 << 20).is_ok());
         let e = Catalog::load_within(&[path], 100).err().unwrap().to_string();
         assert!(e.contains("in all"), "{e}");
+    }
+
+    #[test]
+    fn ili_the_model_files_given_as_bytes_are_bounded_together() {
+        let file =
+            |name: &str| (name.to_string(), format!("INTERLIS 2.3; MODEL {name} (en) AT \"u\" VERSION \"1\" = END {name}.").into_bytes());
+        assert!(Catalog::from_files_within(&[file("A"), file("B")], 1 << 20).is_ok());
+        let e = Catalog::from_files_within(&[file("A"), file("B")], 100).err().unwrap().to_string();
+        assert!(e.contains("in all"), "{e}");
+    }
+
+    #[test]
+    fn ili_a_structure_that_is_not_valid_is_an_error_where_it_is_used() {
+        let used = |body: &str| {
+            let c = catalog(&format!("TOPIC T = {body} CLASS C = s : S; END C; END T;"));
+            let r = &c.attributes(c.class("M.T.C").unwrap()).unwrap()[0];
+            c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty)
+        };
+        // 2.5.4: an attribute twice; a base no model defines (2.5.3).
+        assert!(used("STRUCTURE S = X : TEXT; X : TEXT; END S;").unwrap_err().error.unwrap().contains("twice"));
+        assert!(used("STRUCTURE S EXTENDS Nothing = END S;").unwrap_err().error.unwrap().contains("Nothing"));
+        assert_eq!(used("STRUCTURE S = X : TEXT; END S;").unwrap(), Kind::Json);
     }
 
     #[test]
@@ -2423,11 +2480,14 @@ mod tests {
         let m = &c.models[0];
         let at = Scope { model: m, topic: m.topics.first() };
         let unresolved = |name: &str| c.kind(at, &Type::Named(name.into())).unwrap_err();
-        assert_eq!(unresolved("Missing"), Unresolved { name: "Missing".into(), missing: vec!["More".into()], limit: false });
-        assert_eq!(unresolved("Other.Dom"), Unresolved { name: "Other.Dom".into(), missing: vec!["Other".into()], limit: false });
+        assert_eq!(unresolved("Missing"), Unresolved { name: "Missing".into(), missing: vec!["More".into()], limit: false, error: None });
+        assert_eq!(
+            unresolved("Other.Dom"),
+            Unresolved { name: "Other.Dom".into(), missing: vec!["Other".into()], limit: false, error: None }
+        );
         assert_eq!(
             unresolved("Typo.Dom"),
-            Unresolved { name: "Typo.Dom".into(), missing: vec![], limit: false },
+            Unresolved { name: "Typo.Dom".into(), missing: vec![], limit: false, error: None },
             "no import brings it: an error"
         );
         let plain = catalog(SMALL);

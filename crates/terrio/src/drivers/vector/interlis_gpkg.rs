@@ -1002,6 +1002,14 @@ END M.
     }
 
     #[test]
+    fn xtf_import_with_models_refuses_a_structure_of_a_class_that_defines_an_attribute_twice() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = STRUCTURE S = X : TEXT; X : TEXT; END S; \
+                   CLASS C = s : S; END C; END T; END M.";
+        let e = import_with(ili, r#"<M.T BID="b"><M.T.C TID="a"/></M.T>"#).err().unwrap().to_string();
+        assert!(e.contains("twice") && e.contains('S'), "{e}");
+    }
+
+    #[test]
     fn xtf_import_with_models_puts_the_tid_of_an_association_first() {
         let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS P = END P; CLASS A = END A; \
                    ASSOCIATION L = x -- {*} P; y -- {*} A; n : 0 .. 99; END L; END T; END M.";
