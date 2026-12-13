@@ -733,50 +733,60 @@ fn buffer(n: usize, what: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The most buffers a thread keeps between chunks, and the largest capacity it keeps.
-const SPARE_BUFFERS: usize = 3;
+/// The spare buffers kept between chunks, in all: at most [`SPARE_BUFFERS`] of at most
+/// [`SPARE_KEPT`] bytes each and [`SPARE_TOTAL`] bytes together.
+const SPARE_BUFFERS: usize = 16;
 const SPARE_KEPT: usize = 8 << 20;
+const SPARE_TOTAL: usize = 32 << 20;
 
-thread_local! {
-    /// This thread's buffers of chunks it has read and decoded, empty, for the next chunk: a
-    /// chunk's file and its decoded bytes are each allocated and freed in turn, and the allocator
-    /// returns such blocks to the kernel at every free, so that each chunk faults its pages in
-    /// again (22,700 faults, 30 ms of a 75 ms read of a 64 MB array). A thread's buffers are
-    /// those of the chunk it holds, so the memory kept is at most what a chunk in flight holds,
-    /// and a buffer over [`SPARE_KEPT`] is not kept at all.
-    static SPARE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+/// Emptied buffers of chunks that were read and decoded, kept for the next chunk. A chunk's file
+/// and its decoded bytes are each allocated and freed in turn, and the allocator returns such
+/// blocks to the kernel at every free, so that each chunk faulted its pages in again (22,700
+/// faults, 30 ms of a 75 ms read of a 64 MB array). The pool is shared by the threads (a lock
+/// taken for a few instructions, never waited for), so what an idle process keeps is bounded by
+/// [`SPARE_TOTAL`] whatever the number of threads, and a buffer is only reused for a chunk it
+/// is at most twice as large as, so that a small chunk does not hold (or, in the block cache,
+/// count for) a large buffer.
+struct Spares(std::sync::Mutex<Vec<Vec<u8>>>);
 
-/// An empty buffer of at least `n` bytes of capacity from this thread's spares, the smallest that
-/// holds them, or `None`.
-pub(super) fn spare(n: usize) -> Option<Vec<u8>> {
-    SPARE
-        .try_with(|s| {
-            let mut s = s.try_borrow_mut().ok()?;
-            let best = s.iter().enumerate().filter(|(_, v)| v.capacity() >= n).min_by_key(|(_, v)| v.capacity())?.0;
-            Some(s.swap_remove(best))
-        })
-        .ok()
-        .flatten()
-}
+static SPARE: Spares = Spares(std::sync::Mutex::new(Vec::new()));
 
-/// Keeps `v`'s allocation for this thread's next chunk, unless it is empty or over [`SPARE_KEPT`];
-/// past [`SPARE_BUFFERS`] kept, the smallest is dropped.
-pub(super) fn recycle(mut v: Vec<u8>) {
-    if v.capacity() == 0 || v.capacity() > SPARE_KEPT {
-        return;
+impl Spares {
+    /// An empty buffer of at least `n` and at most `2n` bytes of capacity, the smallest there
+    /// is, or `None`.
+    fn take(&self, n: usize) -> Option<Vec<u8>> {
+        let mut s = self.0.try_lock().ok()?;
+        let best =
+            s.iter().enumerate().filter(|(_, v)| (n..=n.saturating_mul(2)).contains(&v.capacity())).min_by_key(|(_, v)| v.capacity())?.0;
+        Some(s.swap_remove(best))
     }
-    v.clear();
-    // A thread that is ending, or a buffer being recycled from inside a borrow, drops it.
-    let _ = SPARE.try_with(|s| {
-        if let Ok(mut s) = s.try_borrow_mut() {
-            s.push(v);
-            if s.len() > SPARE_BUFFERS {
-                let smallest = s.iter().enumerate().min_by_key(|(_, v)| v.capacity()).map_or(0, |(i, _)| i);
-                s.swap_remove(smallest);
-            }
+
+    /// Keeps `v`'s allocation, emptied, unless it has no capacity, is over [`SPARE_KEPT`], or the
+    /// pool is busy; past [`SPARE_BUFFERS`] or [`SPARE_TOTAL`] the smallest buffers go (those of
+    /// smaller chunks than the ones being read are the ones that no longer fit).
+    fn give(&self, mut v: Vec<u8>) {
+        if v.capacity() == 0 || v.capacity() > SPARE_KEPT {
+            return;
         }
-    });
+        v.clear();
+        let Ok(mut s) = self.0.try_lock() else { return };
+        s.push(v);
+        let mut total: usize = s.iter().map(Vec::capacity).sum();
+        while s.len() > SPARE_BUFFERS || total > SPARE_TOTAL {
+            let smallest = s.iter().enumerate().min_by_key(|(_, v)| v.capacity()).map_or(0, |(i, _)| i);
+            total -= s.swap_remove(smallest).capacity();
+        }
+    }
+}
+
+/// A spare buffer for a chunk of `n` bytes ([`Spares::take`]).
+pub(super) fn spare(n: usize) -> Option<Vec<u8>> {
+    SPARE.take(n)
+}
+
+/// Keeps a released buffer for a later chunk ([`Spares::give`]).
+pub(super) fn recycle(v: Vec<u8>) {
+    SPARE.give(v);
 }
 
 /// A copy of `b`, allocated fallibly.
@@ -3963,33 +3973,39 @@ pub(crate) fn write_with(
 mod tests {
     use super::*;
 
-    /// A thread keeps the allocations of the chunk buffers it releases for the next chunk: the
-    /// smallest that holds the size asked, at most [`SPARE_BUFFERS`] of them, none over
-    /// [`SPARE_KEPT`], each empty.
+    /// The pool keeps released buffers for chunks of about their size: the smallest that holds
+    /// the size asked and is at most twice it (a small chunk takes no large buffer), at most
+    /// [`SPARE_BUFFERS`] of them and [`SPARE_TOTAL`] bytes, none over [`SPARE_KEPT`], each empty.
     #[test]
     fn spare_chunk_buffers_are_reused_and_bounded() {
-        while spare(0).is_some() {}
-        let (small, large) = (Vec::<u8>::with_capacity(1 << 10), Vec::<u8>::with_capacity(1 << 16));
-        let (small_at, large_at) = (small.as_ptr(), large.as_ptr());
-        recycle(small);
-        recycle(large);
-        assert!(spare(1 << 17).is_none());
-        let mut got = spare(1 << 9).unwrap();
-        assert_eq!(got.as_ptr(), small_at, "the smallest buffer that holds the size");
-        assert!(got.is_empty());
+        let pool = Spares(std::sync::Mutex::new(Vec::new()));
+        pool.give(Vec::with_capacity(1 << 20));
+        assert!(pool.take(4096).is_none(), "a 4 KiB chunk does not take a 1 MiB buffer");
+        assert!(pool.take(2 << 20).is_none(), "nor a chunk that the buffer does not hold");
+        let mut got = pool.take(600 << 10).unwrap();
+        assert!(got.capacity() >= 1 << 20 && got.is_empty());
         got.extend_from_slice(&[7; 100]);
-        recycle(got);
-        assert!(spare(1 << 12).is_some_and(|b| b.as_ptr() == large_at));
-        while spare(0).is_some() {}
-        recycle(Vec::with_capacity(SPARE_KEPT + 1));
-        recycle(Vec::new());
-        assert!(spare(0).is_none(), "a buffer over the cap, or without capacity, is not kept");
-        for i in 0..SPARE_BUFFERS + 2 {
-            recycle(Vec::with_capacity((i + 1) << 10));
+        pool.give(got);
+        pool.give(Vec::with_capacity(1 << 12));
+        assert_eq!(pool.take(3000).unwrap().capacity(), 1 << 12, "the smallest that fits");
+        assert!(pool.take(3000).is_none());
+        assert!(pool.take(1 << 20).unwrap().is_empty());
+
+        pool.give(Vec::with_capacity(SPARE_KEPT + 1));
+        pool.give(Vec::new());
+        assert!(pool.take(0).is_none(), "a buffer over the cap, or without capacity, is not kept");
+        for _ in 0..SPARE_BUFFERS + 4 {
+            pool.give(Vec::with_capacity(1 << 10));
         }
-        let kept = std::iter::from_fn(|| spare(0)).map(|b| b.capacity()).collect::<Vec<_>>();
-        assert_eq!(kept.len(), SPARE_BUFFERS);
-        assert!(kept.iter().all(|&c| c >= 3 << 10), "the smallest are dropped: {kept:?}");
+        assert_eq!(pool.0.lock().unwrap().len(), SPARE_BUFFERS);
+        pool.give(Vec::with_capacity(1 << 11));
+        assert_eq!(pool.0.lock().unwrap().len(), SPARE_BUFFERS);
+        assert!(pool.0.lock().unwrap().iter().any(|v| v.capacity() >= 1 << 11), "a larger buffer displaces a smaller one");
+        pool.0.lock().unwrap().clear();
+        for _ in 0..SPARE_TOTAL / SPARE_KEPT + 3 {
+            pool.give(Vec::with_capacity(SPARE_KEPT));
+        }
+        assert_eq!(pool.0.lock().unwrap().len(), SPARE_TOTAL / SPARE_KEPT, "idle memory is bounded in all");
     }
 
     /// Chunks decoded and read through a thread's spare buffers give the bytes of those read
@@ -3998,7 +4014,6 @@ mod tests {
     fn decoding_into_a_spare_buffer_gives_the_same_bytes() {
         let data: Vec<u8> = (0..70_000u32).map(|i| (i * 31 % 251) as u8).collect();
         let packed = zrip::compress(&data, 3).unwrap();
-        while spare(0).is_some() {}
         let fresh = decompress(&Codec::Zstd, packed.clone(), data.len()).unwrap();
         assert_eq!(fresh, data);
         recycle(vec![0xAA; data.len() + 4096]);
