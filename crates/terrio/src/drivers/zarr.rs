@@ -729,9 +729,58 @@ fn v3_pipeline(codecs: &Value, nd: usize, stored: Option<Stored>) -> Result<Pipe
 /// An empty buffer with room for `n` bytes, allocated fallibly (its size comes from a store's
 /// metadata: an allocation that fails is an error for that store, not the end of the process).
 fn buffer(n: usize, what: &str) -> Result<Vec<u8>> {
+    if let Some(spare) = spare(n) {
+        return Ok(spare);
+    }
     let mut out = Vec::new();
     crate::dataset::fallible::reserve(&mut out, n, what)?;
     Ok(out)
+}
+
+/// The most buffers a thread keeps between chunks, and the largest capacity it keeps.
+const SPARE_BUFFERS: usize = 3;
+const SPARE_KEPT: usize = 8 << 20;
+
+thread_local! {
+    /// This thread's buffers of chunks it has read and decoded, empty, for the next chunk: a
+    /// chunk's file and its decoded bytes are each allocated and freed in turn, and the allocator
+    /// returns such blocks to the kernel at every free, so that each chunk faults its pages in
+    /// again (22,700 faults, 30 ms of a 75 ms read of a 64 MB array). A thread's buffers are
+    /// those of the chunk it holds, so the memory kept is at most what a chunk in flight holds,
+    /// and a buffer over [`SPARE_KEPT`] is not kept at all.
+    static SPARE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An empty buffer of at least `n` bytes of capacity from this thread's spares, the smallest that
+/// holds them, or `None`.
+pub(super) fn spare(n: usize) -> Option<Vec<u8>> {
+    SPARE
+        .try_with(|s| {
+            let mut s = s.try_borrow_mut().ok()?;
+            let best = s.iter().enumerate().filter(|(_, v)| v.capacity() >= n).min_by_key(|(_, v)| v.capacity())?.0;
+            Some(s.swap_remove(best))
+        })
+        .ok()
+        .flatten()
+}
+
+/// Keeps `v`'s allocation for this thread's next chunk, unless it is empty or over [`SPARE_KEPT`];
+/// past [`SPARE_BUFFERS`] kept, the smallest is dropped.
+pub(super) fn recycle(mut v: Vec<u8>) {
+    if v.capacity() == 0 || v.capacity() > SPARE_KEPT {
+        return;
+    }
+    v.clear();
+    // A thread that is ending, or a buffer being recycled from inside a borrow, drops it.
+    let _ = SPARE.try_with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.push(v);
+            if s.len() > SPARE_BUFFERS {
+                let smallest = s.iter().enumerate().min_by_key(|(_, v)| v.capacity()).map_or(0, |(i, _)| i);
+                s.swap_remove(smallest);
+            }
+        }
+    });
 }
 
 /// A copy of `b`, allocated fallibly.
@@ -862,7 +911,7 @@ fn gunzip(b: &[u8], most: usize) -> Result<Vec<u8>> {
 /// of whatever a small chunk expands to, and a size the chunk states past `most` is refused
 /// before it is allocated.
 fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
-    Ok(match codec {
+    let out = match codec {
         Codec::Zlib => inflated(&b, most, false, "zlib: a chunk")?.0,
         Codec::Gzip => gunzip(&b, most)?,
         Codec::Zstd => zstd_decode(&b, most)?,
@@ -879,9 +928,11 @@ fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
         Codec::Crc32c => {
             let mut out = b;
             out.truncate(out.len().saturating_sub(4));
-            out
+            return Ok(out);
         }
-    })
+    };
+    recycle(b);
+    Ok(out)
 }
 
 /// The bytes past a block's end that `zrip` keeps room for in its output, which a buffer it
@@ -948,6 +999,9 @@ fn blosc_decompress(src: &[u8], most: usize) -> Result<Vec<u8>> {
     let large = size > BLOSC_SCRATCH_KEPT;
     let mut out = if large {
         crate::dataset::fallible::filled(nbytes, 0u8, "a Blosc chunk")?
+    } else if let Some(mut spare) = spare(nbytes) {
+        spare.resize(nbytes, 0);
+        spare
     } else {
         crate::dataset::fallible::filled_now(nbytes, 0u8, "a Blosc chunk")?
     };
@@ -1755,6 +1809,9 @@ fn decode_chunk(
                 (a.id, stamp),
                 kept_per_array(),
             );
+        } else {
+            // Placed and not kept: its allocation serves this thread's next chunk.
+            recycle(buf.bytes);
         }
     };
     let Some(shard) = p.shard.as_ref().filter(|_| p.codecs.is_empty()) else {
@@ -3965,6 +4022,51 @@ pub(crate) fn write_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread keeps the allocations of the chunk buffers it releases for the next chunk: the
+    /// smallest that holds the size asked, at most [`SPARE_BUFFERS`] of them, none over
+    /// [`SPARE_KEPT`], each empty.
+    #[test]
+    fn spare_chunk_buffers_are_reused_and_bounded() {
+        while spare(0).is_some() {}
+        let (small, large) = (Vec::<u8>::with_capacity(1 << 10), Vec::<u8>::with_capacity(1 << 16));
+        let (small_at, large_at) = (small.as_ptr(), large.as_ptr());
+        recycle(small);
+        recycle(large);
+        assert!(spare(1 << 17).is_none());
+        let mut got = spare(1 << 9).unwrap();
+        assert_eq!(got.as_ptr(), small_at, "the smallest buffer that holds the size");
+        assert!(got.is_empty());
+        got.extend_from_slice(&[7; 100]);
+        recycle(got);
+        assert!(spare(1 << 12).is_some_and(|b| b.as_ptr() == large_at));
+        while spare(0).is_some() {}
+        recycle(Vec::with_capacity(SPARE_KEPT + 1));
+        recycle(Vec::new());
+        assert!(spare(0).is_none(), "a buffer over the cap, or without capacity, is not kept");
+        for i in 0..SPARE_BUFFERS + 2 {
+            recycle(Vec::with_capacity((i + 1) << 10));
+        }
+        let kept = std::iter::from_fn(|| spare(0)).map(|b| b.capacity()).collect::<Vec<_>>();
+        assert_eq!(kept.len(), SPARE_BUFFERS);
+        assert!(kept.iter().all(|&c| c >= 3 << 10), "the smallest are dropped: {kept:?}");
+    }
+
+    /// Chunks decoded and read through a thread's spare buffers give the bytes of those read
+    /// through fresh ones, whatever stale bytes a spare holds.
+    #[test]
+    fn decoding_into_a_spare_buffer_gives_the_same_bytes() {
+        let data: Vec<u8> = (0..70_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let packed = zrip::compress(&data, 3).unwrap();
+        while spare(0).is_some() {}
+        let fresh = decompress(&Codec::Zstd, packed.clone(), data.len()).unwrap();
+        assert_eq!(fresh, data);
+        recycle(vec![0xAA; data.len() + 4096]);
+        let reused = decompress(&Codec::Zstd, packed, data.len()).unwrap();
+        assert_eq!(reused, data);
+        recycle(reused);
+        assert_eq!(decompress(&Codec::Crc32c, [data.as_slice(), &[0; 4]].concat(), data.len()).unwrap(), data);
+    }
 
     /// `proj:projjson` with a NUL (`\u0000`) in its name (EPSG:32631's PROJ 9.8.1 PROJJSON without its code) is
     /// read as without it: the WKT built from it has the name cut at the NUL.
