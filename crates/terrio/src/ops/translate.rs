@@ -812,7 +812,9 @@ fn write_lazy(
         header = src.copy_header(header);
     }
     // Under a memory limit the strips are read in turn on this thread and none waits behind the one
-    // the writer compresses (two strips in flight, not four); the file is the same.
+    // the writer compresses (two strips in flight, not four); the file is the same. A GeoTIFF
+    // too: measured on the 2 GiB 32768-wide UInt16 file, main was killed at 256 MiB and at 512 MiB
+    // took 355 MiB in 4-9 s, against 242-260 MiB in 3.5-6 s in turn.
     let in_turn = super::strips::strips_in_turn(crate::usable_memory());
     let mut out = super::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref(), usize::from(!in_turn))?;
     out.write_masked(data, rows, first_mask)?;
@@ -2411,6 +2413,9 @@ mod tests {
             let written = {
                 let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
                 assert!(super::super::strips::strips_in_turn(crate::usable_memory()));
+                // The thread cap applies too, where the pool is larger than the cap.
+                let pool = crate::par::pool_threads();
+                assert!(pool <= 2 || super::super::strips::memory_threads(crate::usable_memory(), pool).is_some());
                 write(&capped_path)
             };
             written.unwrap();
