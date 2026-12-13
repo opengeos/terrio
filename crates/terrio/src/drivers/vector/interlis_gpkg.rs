@@ -61,7 +61,8 @@ pub struct InterlisImport {
     pub missing_mandatory: usize,
 }
 
-/// A column that is text where the model declares another type.
+/// A column that is text where the model declares another type, or a structure where it declares
+/// text (`expected` is `text`: the file writes a structure in a text attribute, manual 3.3.11.2).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TextColumn {
     /// The table.

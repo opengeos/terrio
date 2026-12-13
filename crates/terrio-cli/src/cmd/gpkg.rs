@@ -140,7 +140,7 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
         for (count, what) in [
             (report.empty_tables, "Empty tables for classes without objects"),
             (report.unknown_fields.len(), "Fields the model does not have, kept as text"),
-            (report.text_columns.len(), "Columns kept as text because a value does not fit the type of the model"),
+            (report.text_columns.len(), "Columns that are not of the type of the model because a value does not fit it"),
             (report.missing_mandatory, "Values of MANDATORY attributes the file does not have"),
         ] {
             if count > 0 {
@@ -151,10 +151,29 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
             println!("  not in the model: {field}");
         }
         for c in &report.text_columns {
-            println!("  text, not {}: {}.{} (for example {:?})", c.expected, c.table, c.column, c.example);
+            println!("  {}", text_column(c));
         }
     }
     Ok(())
+}
+
+/// What a column is and what the model says: text where the model says another type, or, for a text attribute
+/// that the file writes as a structure, a structure.
+fn text_column(c: &terrio::TextColumn) -> String {
+    let is = if c.expected == "text" { "structure" } else { "text" };
+    format!("{is}, not {}: {}.{} (for example {:?})", c.expected, c.table, c.column, c.example)
+}
+
+#[cfg(test)]
+mod text_column_tests {
+    use super::text_column;
+
+    #[test]
+    fn a_text_attribute_written_as_a_structure_is_not_called_text() {
+        let column = |expected| terrio::TextColumn { table: "T".into(), column: "c".into(), expected, example: "x".into() };
+        assert_eq!(text_column(&column("integer")), "text, not integer: T.c (for example \"x\")");
+        assert_eq!(text_column(&column("text")), "structure, not text: T.c (for example \"x\")");
+    }
 }
 
 #[cfg(test)]
