@@ -38,8 +38,9 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   Reads using PAM nodata overrides, explicitly opened overview levels, subclass hooks or
   other fallback conditions still resample palette indices numerically. Out-of-range integer
   conversions of palette nodata are unsupported for Average/RMS. Other windowed formats terrio
-  supports (such as Zarr, GeoPackage tile pyramids, GRIB, local ENVI, local ERDAS Imagine, local
-  non-interlaced PNG and local non-CMYK/YCCK JPEG) also open as window sources, while formats
+  supports (such as Zarr, GeoPackage tile pyramids (remote ones of at most 256 KiB are read whole),
+  GRIB, local ENVI, local ERDAS Imagine, local non-interlaced PNG and local non-CMYK/YCCK JPEG)
+  also open as window sources, while formats
   without a lazy window reader (such as ASCII grids, GeoPackage gridded coverages, remote PNG/JPEG,
   interlaced PNG and CMYK/YCCK JPEG) are read whole when opened. A numeric netCDF variable or HDF5
   dataset named by a local file with a recognized netCDF or HDF5 extension (extensionless files

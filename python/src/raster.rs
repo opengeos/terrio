@@ -73,7 +73,7 @@ fn absolutize_reader_path(path: &str) -> String {
         let parsed = if let Some(quoted) = rest.strip_prefix('"') { quoted.split_once("\":") } else { rest.rsplit_once(':') };
         if let Some((file, var)) = parsed
             && let Some(abs) = absolutize_local(file)
-            && !abs.contains('"')
+            && !abs.contains("\":")
         {
             return format!("{}\"{abs}\":{var}", &path[..7]);
         }
@@ -85,7 +85,7 @@ fn absolutize_reader_path(path: &str) -> String {
         };
         if let Some((file, dataset)) = parsed
             && let Some(abs) = absolutize_local(file)
-            && !abs.contains('"')
+            && !abs.contains("\":")
         {
             return format!("{}\"{abs}\":{dataset}", &path[..5]);
         }

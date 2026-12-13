@@ -721,16 +721,38 @@ fn a_lazy_raster_lists_the_file_as_it_was_named() {
 fn a_variable_larger_than_the_memory_opens_by_window_and_is_refused_whole() {
     let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf5_sparse_large.h5");
-    if std::env::var_os("TERRIO_SPARSE_CHILD").is_none() {
+    let parse_as_limits = || -> (Option<u64>, Option<u64>) {
+        let text = std::fs::read_to_string("/proc/self/limits").unwrap_or_default();
+        let Some(rest) = text.lines().find_map(|l| l.strip_prefix("Max address space")) else {
+            return (None, None);
+        };
+        let mut tokens = rest.split_whitespace();
+        let soft = tokens.next().and_then(|v| v.parse::<u64>().ok());
+        let hard = tokens.next().and_then(|v| v.parse::<u64>().ok());
+        (soft, hard)
+    };
+    if let Some(expected_kib) = std::env::var("TERRIO_SPARSE_CHILD").ok().and_then(|v| v.parse::<u64>().ok()) {
+        let (soft, _) = parse_as_limits();
+        assert!(
+            soft.is_some_and(|s| s <= expected_kib * 1024),
+            "expected effective address-space soft limit <= {} bytes, got {soft:?}",
+            expected_kib * 1024
+        );
+    } else {
         let test = "a_variable_larger_than_the_memory_opens_by_window_and_is_refused_whole";
+        let (_, hard) = parse_as_limits();
         // 4 GiB: the raw and decoded buffers of a whole read would not fit together; 2 GiB: even
-        // the raw dataset does not fit.
-        for limit_kib in [4_194_304, 2_097_152] {
+        // the raw dataset does not fit. Skip any case whose requested limit exceeds an inherited
+        // hard address-space limit.
+        for limit_kib in [4_194_304u64, 2_097_152] {
+            if hard.is_some_and(|h| limit_kib * 1024 > h) {
+                continue;
+            }
             let status = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(format!("ulimit -v {limit_kib} && exec \"$0\" --exact {test}"))
                 .arg(std::env::current_exe().unwrap())
-                .env("TERRIO_SPARSE_CHILD", "1")
+                .env("TERRIO_SPARSE_CHILD", limit_kib.to_string())
                 .status()
                 .unwrap();
             assert!(status.success(), "the child under a {limit_kib} KiB limit failed");

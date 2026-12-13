@@ -1152,8 +1152,12 @@ impl Plan {
                 })
             };
             if unique_runs.len() == 1 && unique.len() == bands.len() {
-                // A permutation of a single contiguous run: decode the run once into the output
-                // buffer and permute its planes in place with no second buffer.
+                // A permutation of a single contiguous run: decode the run once (raw + typed
+                // buffers coexist inside `read_variable_slice`) and permute its planes in place
+                // with no second output buffer.
+                let peak = n.checked_mul(size_of::<T>()).and_then(|b| b.checked_mul(2));
+                crate::dataset::fallible::check_usable(peak, || format!("netCDF variable {}: window slice", self.name))
+                    .map_err(Error::ResourceLimit)?;
                 if let Some(c) = cancel {
                     c.check()?;
                 }
@@ -1170,11 +1174,13 @@ impl Plan {
                     }
                 }
             } else {
-                // The result buffer and the largest coalesced slice coexist while scattering.
+                // The preallocated result buffer coexists with the decoder's raw and typed slice
+                // buffers (`2 * max_run` planes) while scattering.
                 let max_run = unique_runs.iter().map(|&(i, j)| j - i).max().unwrap_or(0);
                 let output_bytes = n.checked_mul(size_of::<T>());
-                let slice_bytes = max_run.checked_mul(plane_len).and_then(|v| v.checked_mul(size_of::<T>()));
-                let peak = output_bytes.and_then(|o| slice_bytes.and_then(|s| o.checked_add(s)));
+                let decoder_bytes =
+                    max_run.checked_mul(plane_len).and_then(|v| v.checked_mul(size_of::<T>())).and_then(|b| b.checked_mul(2));
+                let peak = output_bytes.and_then(|o| decoder_bytes.and_then(|d| o.checked_add(d)));
                 crate::dataset::fallible::check_usable(peak, || format!("netCDF variable {}: window band scatter", self.name))
                     .map_err(Error::ResourceLimit)?;
                 crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;
@@ -1197,16 +1203,39 @@ impl Plan {
             }
             return Ok(out);
         }
+        let plane_len = w.width * w.height;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut i = 0;
         while i < bands.len() {
-            if let Some(c) = cancel {
-                c.check()?;
-            }
             let mut j = i + 1;
             if self.leading.len() == 1 {
                 while j < bands.len() && bands[j] == bands[j - 1] + 1 {
                     j += 1;
                 }
+            }
+            runs.push((i, j));
+            i = j;
+        }
+        // Account for the live output buffer alongside the decoder's raw and typed buffers for
+        // each coalesced run before decoding.
+        let output_bytes = n.checked_mul(size_of::<T>());
+        let mut cap_bytes: Option<usize> = Some(0);
+        for (idx, &(i, j)) in runs.iter().enumerate() {
+            let typed_bytes = (j - i).checked_mul(plane_len).and_then(|v| v.checked_mul(size_of::<T>()));
+            let decoder_bytes = typed_bytes.and_then(|b| b.checked_mul(2));
+            let decode_peak = cap_bytes.and_then(|c| decoder_bytes.and_then(|d| c.checked_add(d)));
+            crate::dataset::fallible::check_usable(decode_peak, || format!("netCDF variable {}: window slice", self.name))
+                .map_err(Error::ResourceLimit)?;
+            if idx > 0 {
+                let extend_peak = output_bytes.and_then(|o| typed_bytes.and_then(|t| o.checked_add(t)));
+                crate::dataset::fallible::check_usable(extend_peak, || format!("netCDF variable {}: window slice", self.name))
+                    .map_err(Error::ResourceLimit)?;
+            }
+            cap_bytes = if idx == 0 { typed_bytes } else { output_bytes };
+        }
+        for &(i, j) in &runs {
+            if let Some(c) = cancel {
+                c.check()?;
             }
             // The indices of band `bands[i]` along the leading dimensions.
             let mut rest = bands[i] - 1;
@@ -1236,7 +1265,6 @@ impl Plan {
                 }
                 out.extend(a.iter().copied());
             }
-            i = j;
         }
         if let Some(c) = cancel {
             c.check()?;
@@ -1766,16 +1794,20 @@ mod tests {
             panic!("expected netCDF file to open by window");
         };
         let w = crate::Window { x: 0, y: 0, width: cols, height: rows };
-        // Single-run permutation [3, 2, 1] (18 MiB) fits under a 24 MiB ceiling in place.
+        // Single-run permutation [3, 2, 1] (18 MiB raw + 18 MiB typed = 36 MiB) fits under 36 MiB.
         let got_rev =
-            crate::dataset::fallible::with_usable_memory(Some(24 << 20), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 2, 1]))
+            crate::dataset::fallible::with_usable_memory(Some(36 << 20), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 2, 1]))
                 .unwrap();
         let RasterData::F32(vals) = got_rev else { panic!("expected F32") };
         assert_eq!((vals[0], vals[plane], vals[2 * plane]), (3.0, 2.0, 1.0));
-        // Scatter [3, 1, 2, 3] (24 MiB output + 18 MiB slice = 42 MiB) is refused under 24 MiB.
-        let scatter_err = crate::dataset::fallible::with_usable_memory(Some(24 << 20), || {
-            crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1, 2, 3])
-        });
+        // Ascending multi-run [1, 3] (12 MiB output; 6 MiB live + 6 MiB raw + 6 MiB typed = 18 MiB)
+        // is refused under 17 MiB.
+        let asc_err =
+            crate::dataset::fallible::with_usable_memory(Some(17 << 20), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3]));
+        assert!(matches!(asc_err, Err(Error::ResourceLimit(_))), "{asc_err:?}");
+        // Scatter [3, 1] (12 MiB output + 6 MiB raw + 6 MiB typed = 24 MiB) is refused under 23 MiB.
+        let scatter_err =
+            crate::dataset::fallible::with_usable_memory(Some(23 << 20), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1]));
         assert!(matches!(scatter_err, Err(Error::ResourceLimit(_))), "{scatter_err:?}");
     }
 }

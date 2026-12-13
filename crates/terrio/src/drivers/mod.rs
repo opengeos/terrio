@@ -380,9 +380,10 @@ pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
 /// Opens a netCDF variable or an HDF5 dataset to be read by window: a window is read from the
 /// chunks (or the rows of a contiguous variable) it covers alone. A subdataset name
 /// (`NETCDF:"file.nc":variable`, `HDF5:"file.h5"://dataset`, whose file, if remote, is downloaded
-/// whole once), or the name of a local file with a netCDF or HDF5 extension (its first variable or dataset). `None` for anything else, and when the file
-/// cannot be opened for windows, which the whole read opens (or refuses). A variable that cannot
-/// be read by window is read whole, as the whole read does.
+/// whole once), or the name of a local file with a netCDF or HDF5 extension (its first variable or
+/// dataset). `None` for anything else, and when the file cannot be opened for windows, which the
+/// whole read opens (or refuses). A variable that cannot be read by window is read whole, as the
+/// whole read does.
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRaster>> {
     enum Kind {

@@ -1000,15 +1000,16 @@ impl Hdf5Window {
             }
             positions.keys().copied().collect()
         };
-        let mut unique_runs: Vec<(usize, usize)> = Vec::new();
-        if !in_slice_order {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let src_bands = if in_slice_order { bands } else { unique.as_slice() };
+        {
             let mut i = 0;
-            while i < unique.len() {
+            while i < src_bands.len() {
                 let mut j = i + 1;
-                while p.has_band_dimension() && j < unique.len() && unique[j] == unique[j - 1] + 1 {
+                while p.has_band_dimension() && j < src_bands.len() && src_bands[j] == src_bands[j - 1] + 1 {
                     j += 1;
                 }
-                unique_runs.push((i, j));
+                runs.push((i, j));
                 i = j;
             }
         }
@@ -1017,14 +1018,20 @@ impl Hdf5Window {
             ($t:ty) => {{
                 let mut out: Vec<$t> = Vec::new();
                 let n = fallible::len(&[w.width, w.height, bands.len()], "an HDF5 window")?;
+                let raw_elem = p.t.element_size();
+                let typed_elem = size_of::<$t>();
                 if !in_slice_order {
-                    if unique_runs.len() == 1 && unique.len() == bands.len() {
+                    if runs.len() == 1 && unique.len() == bands.len() {
                         // A permutation of a single contiguous run: decode the run once into the
-                        // output buffer and permute its planes in place with no second buffer.
+                        // output buffer (raw + typed buffers coexist inside `read_slice`) and
+                        // permute its planes in place with no second output buffer.
+                        let raw_bytes = dataset_bytes(&[n], Some(raw_elem), &self.plan.path)?;
+                        let typed_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
+                        checked_peak_bytes(&[raw_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
                         if let Some(c) = cancel {
                             c.check()?;
                         }
-                        let (i, j) = unique_runs[0];
+                        let (i, j) = runs[0];
                         let mut selections = Vec::with_capacity(3);
                         if p.has_band_dimension() {
                             selections.push(range(unique[i] - 1, j - i));
@@ -1053,14 +1060,19 @@ impl Hdf5Window {
                     } else {
                         // Decode each distinct band once (still coalescing consecutive bands into
                         // one slice) and copy its decoded plane into every requested position.
-                        // The result buffer and the largest coalesced slice coexist while scattering.
-                        let max_run = unique_runs.iter().map(|&(i, j)| j - i).max().unwrap_or(0);
-                        let output_bytes = dataset_bytes(&[n], Some(size_of::<$t>()), &self.plan.path)?;
-                        let slice_bytes = dataset_bytes(&[max_run, plane_len], Some(size_of::<$t>()), &self.plan.path)?;
-                        checked_peak_bytes(&[output_bytes, slice_bytes], fallible::usable_memory(), &self.plan.path)?;
+                        // The result buffer coexists with the decoder's raw and typed slice buffers.
+                        let max_run = runs.iter().map(|&(i, j)| j - i).max().unwrap_or(0);
+                        let output_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
+                        let slice_raw_bytes = dataset_bytes(&[max_run, plane_len], Some(raw_elem), &self.plan.path)?;
+                        let slice_typed_bytes = dataset_bytes(&[max_run, plane_len], Some(typed_elem), &self.plan.path)?;
+                        checked_peak_bytes(
+                            &[output_bytes, slice_raw_bytes, slice_typed_bytes],
+                            fallible::usable_memory(),
+                            &self.plan.path,
+                        )?;
                         fallible::reserve(&mut out, n, "an HDF5 window")?;
                         out.resize(n, 0 as $t);
-                        for &(i, j) in &unique_runs {
+                        for &(i, j) in &runs {
                             if let Some(c) = cancel {
                                 c.check()?;
                             }
@@ -1088,16 +1100,23 @@ impl Hdf5Window {
                         }
                     }
                 } else {
-                    let mut i = 0;
-                    while i < bands.len() {
+                    // Account for the live output buffer alongside the decoder's raw and typed
+                    // buffers for each coalesced run before decoding.
+                    let output_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
+                    let mut cap_bytes = 0usize;
+                    for (idx, &(i, j)) in runs.iter().enumerate() {
+                        let r = j - i;
+                        let raw_bytes = dataset_bytes(&[r, plane_len], Some(raw_elem), &self.plan.path)?;
+                        let typed_bytes = dataset_bytes(&[r, plane_len], Some(typed_elem), &self.plan.path)?;
+                        checked_peak_bytes(&[cap_bytes, raw_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
+                        if idx > 0 {
+                            checked_peak_bytes(&[output_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
+                        }
+                        cap_bytes = if idx == 0 { typed_bytes } else { output_bytes };
+                    }
+                    for &(i, j) in &runs {
                         if let Some(c) = cancel {
                             c.check()?;
-                        }
-                        // Bands that follow one another are one slice, so that a chunk holding several
-                        // of them is decoded once.
-                        let mut j = i + 1;
-                        while p.has_band_dimension() && j < bands.len() && bands[j] == bands[j - 1] + 1 {
-                            j += 1;
                         }
                         let mut selections = Vec::with_capacity(3);
                         if p.has_band_dimension() {
@@ -1123,7 +1142,6 @@ impl Hdf5Window {
                             }
                             out.extend(a.iter().copied());
                         }
-                        i = j;
                     }
                 }
                 if let Some(c) = cancel {
@@ -1818,16 +1836,26 @@ mod tests {
         let expected: Vec<f64> =
             req.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
         assert_eq!(got, expected);
-        // Descending order without duplicates reuses the single coalesced buffer in place.
+        // Descending order without duplicates reuses the single coalesced buffer in place:
+        // raw (48 B) + typed (48 B) = 96 B.
         let rev = [3, 2, 1];
         let got_rev =
-            fallible::with_usable_memory(Some(64), || crate::cog::WindowSource::read(&mut *source, 0, w, &rev)).unwrap().to_f64_vec();
+            fallible::with_usable_memory(Some(96), || crate::cog::WindowSource::read(&mut *source, 0, w, &rev)).unwrap().to_f64_vec();
         let expected_rev: Vec<f64> =
             rev.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
         assert_eq!(got_rev, expected_rev);
-        // Scattering into a separate output buffer (64 B output + 48 B coalesced slice = 112 B)
-        // is refused when usable memory fits the output (80 B) but not both buffers together.
-        let scatter_err = fallible::with_usable_memory(Some(80), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1, 2, 3]));
-        assert!(matches!(scatter_err, Err(Error::ResourceLimit(_))), "{scatter_err:?}");
+        // Ascending multi-run [1, 3] (32 B output, 16 B per plane) holds 16 B live + 16 B raw +
+        // 16 B typed = 48 B during the second slice.
+        assert!(matches!(
+            fallible::with_usable_memory(Some(47), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3])),
+            Err(Error::ResourceLimit(_))
+        ));
+        assert!(fallible::with_usable_memory(Some(48), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3])).is_ok());
+        // Scattering [3, 1] preallocates 32 B output + 16 B raw + 16 B typed = 64 B.
+        assert!(matches!(
+            fallible::with_usable_memory(Some(63), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1])),
+            Err(Error::ResourceLimit(_))
+        ));
+        assert!(fallible::with_usable_memory(Some(64), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1])).is_ok());
     }
 }
