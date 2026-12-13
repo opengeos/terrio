@@ -375,8 +375,8 @@ pub fn arc_by_center_point(center: &Coord, radius: f64, start_rad: f64, end_rad:
 }
 
 /// Converts a 3-point `gml:Circle (p0, p1, p2)` into a 5-point closed `CircularString`
-/// `(p0, p1, p2, p3, p0)` where `p3` is the point opposite `p1` across the circle center,
-/// matching GDAL's `gml:Circle` parser.
+/// `(p0, p1, p2, p3, p0)` where `p3` is the midpoint of the closing arc from `p2` back to `p0`,
+/// closing the circle (matching GDAL's `gml:Circle` parser).
 pub fn circle_from_three_points(p0: &Coord, p1: &Coord, p2: &Coord) -> Vec<Coord> {
     let Some(arc) = ArcParams::from_three_points(p0, p1, p2) else {
         return vec![p0.clone(), p1.clone(), p2.clone()];

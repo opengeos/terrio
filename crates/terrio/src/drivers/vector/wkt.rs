@@ -116,7 +116,15 @@ fn write_geometry(s: &mut String, g: &Geometry, z: bool, m: bool) {
                     s.push(',');
                 }
                 match surf {
-                    Surface::Polygon { exterior, interiors } => write_polygon(s, exterior, interiors, z, m),
+                    Surface::Polygon { exterior, interiors } => {
+                        if exterior.0.is_empty() {
+                            s.push_str("POLYGON");
+                            s.push_str(dim_suffix(z, m));
+                            s.push_str(" EMPTY");
+                        } else {
+                            write_polygon(s, exterior, interiors, z, m);
+                        }
+                    }
                     Surface::CurvePolygon { exterior, interiors } => {
                         s.push_str("CURVEPOLYGON");
                         s.push_str(dim_suffix(z, m));
@@ -146,12 +154,24 @@ fn write_compound_curve_body(s: &mut String, segs: &[CurveSegment], z: bool, m: 
             s.push(',');
         }
         match seg {
-            CurveSegment::LineString(cs) => write_coords(s, cs, false, z, m),
+            CurveSegment::LineString(cs) => {
+                if cs.is_empty() {
+                    s.push_str("LINESTRING");
+                    s.push_str(dim_suffix(z, m));
+                    s.push_str(" EMPTY");
+                } else {
+                    write_coords(s, cs, false, z, m);
+                }
+            }
             CurveSegment::CircularString(cs) => {
                 s.push_str("CIRCULARSTRING");
                 s.push_str(dim_suffix(z, m));
-                s.push(' ');
-                write_coords(s, cs, false, z, m);
+                if cs.is_empty() {
+                    s.push_str(" EMPTY");
+                } else {
+                    s.push(' ');
+                    write_coords(s, cs, false, z, m);
+                }
             }
         }
     }
@@ -160,18 +180,34 @@ fn write_compound_curve_body(s: &mut String, segs: &[CurveSegment], z: bool, m: 
 
 fn write_curve_member(s: &mut String, c: &Curve, z: bool, m: bool) {
     match c {
-        Curve::LineString(cs) => write_coords(s, cs, false, z, m),
+        Curve::LineString(cs) => {
+            if cs.is_empty() {
+                s.push_str("LINESTRING");
+                s.push_str(dim_suffix(z, m));
+                s.push_str(" EMPTY");
+            } else {
+                write_coords(s, cs, false, z, m);
+            }
+        }
         Curve::CircularString(cs) => {
             s.push_str("CIRCULARSTRING");
             s.push_str(dim_suffix(z, m));
-            s.push(' ');
-            write_coords(s, cs, false, z, m);
+            if cs.is_empty() {
+                s.push_str(" EMPTY");
+            } else {
+                s.push(' ');
+                write_coords(s, cs, false, z, m);
+            }
         }
         Curve::CompoundCurve(segs) => {
             s.push_str("COMPOUNDCURVE");
             s.push_str(dim_suffix(z, m));
-            s.push(' ');
-            write_compound_curve_body(s, segs, z, m);
+            if segs.is_empty() {
+                s.push_str(" EMPTY");
+            } else {
+                s.push(' ');
+                write_compound_curve_body(s, segs, z, m);
+            }
         }
     }
 }
@@ -310,6 +346,10 @@ impl Parser<'_> {
     }
 
     fn geometry_inner(&mut self) -> Option<Option<Geometry>> {
+        self.geometry_typed().map(|(_, g)| g)
+    }
+
+    fn geometry_typed(&mut self) -> Option<(String, Option<Geometry>)> {
         let kind = self.word();
         let mut dims = Dims { z: false, m: false };
         let mut tag = kind;
@@ -329,7 +369,7 @@ impl Parser<'_> {
             return None;
         }
         let Some(dims) = self.parse_dims_after_kind(dims)? else {
-            return Some(None);
+            return Some((tag, None));
         };
         let g = match tag.as_str() {
             "POINT" => Geometry::Point(self.coords(dims)?.into_iter().next()?),
@@ -379,7 +419,7 @@ impl Parser<'_> {
             "MULTISURFACE" => Geometry::MultiSurface(self.list(|p| p.surface_member(dims))?),
             _ => return None,
         };
-        Some(Some(g))
+        Some((tag, Some(g)))
     }
 
     fn compound_curve_segments(&mut self, dims: Dims) -> Option<Vec<CurveSegment>> {
@@ -387,10 +427,11 @@ impl Parser<'_> {
             if p.peek() == Some(b'(') {
                 return Some(CurveSegment::LineString(p.coords(dims)?));
             }
-            let g = p.geometry()?.unwrap_or_else(|| Geometry::LineString(Vec::new()));
-            match g {
-                Geometry::LineString(cs) => Some(CurveSegment::LineString(cs)),
-                Geometry::CircularString(cs) => Some(CurveSegment::CircularString(cs)),
+            match p.geometry_typed()? {
+                (_, Some(Geometry::LineString(cs))) => Some(CurveSegment::LineString(cs)),
+                (_, Some(Geometry::CircularString(cs))) => Some(CurveSegment::CircularString(cs)),
+                (t, None) if t == "LINESTRING" => Some(CurveSegment::LineString(Vec::new())),
+                (t, None) if t == "CIRCULARSTRING" => Some(CurveSegment::CircularString(Vec::new())),
                 _ => None,
             }
         })
@@ -400,11 +441,13 @@ impl Parser<'_> {
         if self.peek() == Some(b'(') {
             return Some(Curve::LineString(self.coords(dims)?));
         }
-        let g = self.geometry()??;
-        match g {
-            Geometry::LineString(cs) => Some(Curve::LineString(cs)),
-            Geometry::CircularString(cs) => Some(Curve::CircularString(cs)),
-            Geometry::CompoundCurve(segs) => Some(Curve::CompoundCurve(segs)),
+        match self.geometry_typed()? {
+            (_, Some(Geometry::LineString(cs))) => Some(Curve::LineString(cs)),
+            (_, Some(Geometry::CircularString(cs))) => Some(Curve::CircularString(cs)),
+            (_, Some(Geometry::CompoundCurve(segs))) => Some(Curve::CompoundCurve(segs)),
+            (t, None) if t == "LINESTRING" => Some(Curve::LineString(Vec::new())),
+            (t, None) if t == "CIRCULARSTRING" => Some(Curve::CircularString(Vec::new())),
+            (t, None) if t == "COMPOUNDCURVE" => Some(Curve::CompoundCurve(Vec::new())),
             _ => None,
         }
     }
@@ -414,10 +457,13 @@ impl Parser<'_> {
             let (exterior, interiors) = self.polygon(dims)?;
             return Some(Surface::Polygon { exterior, interiors });
         }
-        let g = self.geometry()??;
-        match g {
-            Geometry::Polygon { exterior, interiors } => Some(Surface::Polygon { exterior, interiors }),
-            Geometry::CurvePolygon { exterior, interiors } => Some(Surface::CurvePolygon { exterior, interiors }),
+        match self.geometry_typed()? {
+            (_, Some(Geometry::Polygon { exterior, interiors })) => Some(Surface::Polygon { exterior, interiors }),
+            (_, Some(Geometry::CurvePolygon { exterior, interiors })) => Some(Surface::CurvePolygon { exterior, interiors }),
+            (t, None) if t == "POLYGON" => Some(Surface::Polygon { exterior: Ring::default(), interiors: Vec::new() }),
+            (t, None) if t == "CURVEPOLYGON" => {
+                Some(Surface::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() })
+            }
             _ => None,
         }
     }
@@ -577,7 +623,9 @@ mod tests {
             "CURVEPOLYGON (CIRCULARSTRING (0 0,2 0,0 0))",
             "CURVEPOLYGON (COMPOUNDCURVE ((0 0,4 0),CIRCULARSTRING (4 0,5 1,4 2),(4 2,0 2,0 0)),(1 0.5,2 0.5,2 1.5,1 1.5,1 0.5))",
             "MULTICURVE ((0 0,1 1),CIRCULARSTRING (1 1,2 2,3 1),COMPOUNDCURVE ((3 1,4 1),CIRCULARSTRING (4 1,5 2,6 1)))",
+            "MULTICURVE (COMPOUNDCURVE EMPTY,CIRCULARSTRING EMPTY,LINESTRING EMPTY,(0 0,1 1))",
             "MULTISURFACE (((0 0,1 0,1 1,0 0)),CURVEPOLYGON (CIRCULARSTRING (10 0,12 0,10 0)))",
+            "MULTISURFACE (POLYGON EMPTY,CURVEPOLYGON EMPTY,CURVEPOLYGON (CIRCULARSTRING (10 0,12 0,10 0)))",
         ] {
             let g = parse(wkt).unwrap();
             assert_eq!(format(&g), wkt);

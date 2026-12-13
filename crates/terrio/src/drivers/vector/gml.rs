@@ -1190,6 +1190,10 @@ fn collapse_segments(segs: Vec<CurveSegment>) -> Option<Curve> {
     Some(Curve::CompoundCurve(segs))
 }
 
+fn is_curve_segment_tag(name: &str) -> bool {
+    matches!(name, "LineStringSegment" | "LineString" | "Arc" | "ArcString" | "Circle" | "CircleByCenterPoint" | "ArcByCenterPoint")
+}
+
 fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
     let dim = e.attr("srsDimension").and_then(|d| d.parse().ok()).unwrap_or(dim);
     match e.name.as_str() {
@@ -1198,23 +1202,30 @@ fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
             if let Some(segments) = e.child("segments") {
                 let mut segs = Vec::new();
                 for child in &segments.children {
-                    if let Some(seg) = parse_curve_segment(child, dim) {
+                    if is_curve_segment_tag(&child.name) {
+                        let Some(seg) = parse_curve_segment(child, dim) else {
+                            crate::warnings::warn(format!("GML: ignoring curve with invalid {} segment", child.name));
+                            return None;
+                        };
                         segs.push(seg);
                     }
                 }
                 if !segs.is_empty() {
                     return collapse_segments(segs);
                 }
+                return None;
             }
             Some(Curve::LineString(coords(e, dim)))
         }
         "CompositeCurve" => {
             let mut segs = Vec::new();
+            let mut saw_member = false;
             for m in &e.children {
                 if m.name == "curveMember"
                     && let Some(child) = m.children.first()
-                    && let Some(curve) = parse_curve_element(child, dim)
                 {
+                    saw_member = true;
+                    let curve = parse_curve_element(child, dim)?;
                     match curve {
                         Curve::LineString(cs) => segs.push(CurveSegment::LineString(cs)),
                         Curve::CircularString(cs) => segs.push(CurveSegment::CircularString(cs)),
@@ -1222,7 +1233,13 @@ fn parse_curve_element(e: &Element, dim: usize) -> Option<Curve> {
                     }
                 }
             }
-            if !segs.is_empty() { collapse_segments(segs) } else { Some(Curve::LineString(coords(e, dim))) }
+            if !segs.is_empty() {
+                collapse_segments(segs)
+            } else if saw_member {
+                None
+            } else {
+                Some(Curve::LineString(coords(e, dim)))
+            }
         }
         "Arc" | "ArcString" | "Circle" | "ArcByCenterPoint" | "CircleByCenterPoint" | "LineStringSegment" => parse_curve_segment(e, dim)
             .map(|s| match s {
@@ -1241,8 +1258,8 @@ fn boundary_curve(e: &Element, dim: usize) -> Option<Curve> {
         for m in &ring_el.children {
             if m.name == "curveMember"
                 && let Some(child) = m.children.first()
-                && let Some(curve) = parse_curve_element(child, rdim)
             {
+                let curve = parse_curve_element(child, rdim)?;
                 match curve {
                     Curve::LineString(cs) => segs.push(CurveSegment::LineString(cs)),
                     Curve::CircularString(cs) => segs.push(CurveSegment::CircularString(cs)),
@@ -2304,5 +2321,19 @@ mod tests {
         for (i, (orig, rt)) in l.features.iter().zip(&back.features).enumerate() {
             assert_eq!(rt.geometry, orig.geometry, "feature {i} round-trip mismatch");
         }
+
+        // A Curve containing a malformed 2-point Arc alongside a LineStringSegment must not
+        // silently drop the Arc and stitch a partial curve across the gap.
+        let bad_arc = r#"<gml:FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="urn:test">
+          <gml:featureMember><app:Bad gml:id="b1"><app:geom>
+            <gml:Curve srsDimension="2"><gml:segments>
+              <gml:LineStringSegment><gml:posList>0 0 1 0</gml:posList></gml:LineStringSegment>
+              <gml:Arc><gml:posList>1 0 2 0</gml:posList></gml:Arc>
+              <gml:LineStringSegment><gml:posList>2 0 3 0</gml:posList></gml:LineStringSegment>
+            </gml:segments></gml:Curve>
+          </app:geom></app:Bad></gml:featureMember>
+        </gml:FeatureCollection>"#;
+        let bad_layers = parse(&xml::parse(bad_arc).unwrap(), None).unwrap();
+        assert!(bad_layers[0].features[0].geometry.is_none());
     }
 }
