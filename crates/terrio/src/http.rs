@@ -1948,8 +1948,16 @@ impl ObjectFetcher {
 
     /// Fetches an object, or part of it. `None` when the object does not exist (status 404, or
     /// 403 as S3 answers anonymous requests for missing keys; a signed request's 403 is an error).
+    ///
+    /// Readers that ask for the same range of an object at once, whatever their fetcher (the
+    /// threads of a read, or readers of one file, reading windows that share a chunk), send one
+    /// request between them, except under a STAC asset read policy, whose consent each read checks.
     pub(crate) fn get(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
-        self.get_as(remote, range, FetchKind::Object)
+        if crate::stac::AssetReadPolicy::current().is_some() {
+            return self.get_as(remote, range, FetchKind::Object);
+        }
+        let id = self.scoped(|| format!("{} {range:?}", self.client(remote).cache_key()));
+        share_object_read(id, || self.get_as(remote, range, FetchKind::Object))
     }
 
     /// [`ObjectFetcher::get`] of a small metadata document (a Zarr store's `zarr.json` or
@@ -2901,6 +2909,138 @@ impl Drop for Claim {
     }
 }
 
+/// What the readers of one object range wait for ([`share_object_read`]).
+enum ObjectRead {
+    Pending,
+    /// The request failed, or its thread panicked: each waiting reader requests it itself.
+    Failed,
+    /// The object, `None` when it is missing.
+    Done(Option<Vec<u8>>),
+}
+
+/// An object read in flight, and the readers waiting for it.
+struct ObjectFlight {
+    read: Mutex<ObjectRead>,
+    done: std::sync::Condvar,
+}
+
+/// The object reads in flight ([`ObjectFetcher::get`]), by the object's URL, the settings of its
+/// request and its range: a reader that asks for the same range while one is requesting it (the
+/// threads of a read of a Zarr array, or the readers of one file, reading windows that share a
+/// chunk) waits for that request rather than send its own. Nothing is kept once the request is
+/// answered. The registry names the process that filled it: a forked child empties it.
+static OBJECT_FLIGHTS: Mutex<ObjectFlights> = Mutex::new(ObjectFlights { pid: 0, reads: BTreeMap::new() });
+
+struct ObjectFlights {
+    pid: u32,
+    reads: BTreeMap<String, Arc<ObjectFlight>>,
+}
+
+/// [`OBJECT_FLIGHTS`], emptied first in a process that did not fill it (a forked child).
+fn object_flights() -> std::sync::MutexGuard<'static, ObjectFlights> {
+    crate::par::fork_safe();
+    let mut guard = OBJECT_FLIGHTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pid = std::process::id();
+    if guard.pid != pid {
+        guard.pid = pid;
+        guard.reads.clear();
+    }
+    guard
+}
+
+impl ObjectFlight {
+    /// The object once the request in flight is answered: `None` when it failed, after
+    /// [`WAIT_IN_FLIGHT`], when a fork begins or when the read is cancelled, so that the reader
+    /// requests the object itself, as it would have without the other reader.
+    fn wait(&self) -> Option<Option<Vec<u8>>> {
+        let until = Instant::now().checked_add(WAIT_IN_FLIGHT);
+        let cancel = CANCEL_READS.with_borrow(Clone::clone);
+        let mut read = self.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match &*read {
+                ObjectRead::Done(object) => return Some(object.clone()),
+                ObjectRead::Failed => return None,
+                ObjectRead::Pending => {}
+            }
+            if cancel.iter().any(|flag| flag.load(Ordering::SeqCst)) || crate::par::fork_pending() {
+                return None;
+            }
+            let left = match until {
+                Some(until) => until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?.min(CANCEL_POLL),
+                None => CANCEL_POLL,
+            };
+            read = self.done.wait_timeout(read, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+}
+
+/// The request of an object range that [`OBJECT_FLIGHTS`] lists; it leaves the list when it
+/// drops, on success, failure or panic, and the readers waiting for it go on.
+struct ObjectLead {
+    id: String,
+    flight: Arc<ObjectFlight>,
+}
+
+impl ObjectLead {
+    /// Takes the request out of the list and gives the readers waiting for it the object, if it
+    /// was read (a copy is made only when a reader waits).
+    fn finish(self, object: Option<&Option<Vec<u8>>>) {
+        let waiting = {
+            let mut flights = object_flights();
+            if flights.reads.get(&self.id).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+                flights.reads.remove(&self.id);
+            }
+            Arc::strong_count(&self.flight) > 1
+        };
+        if let (true, Some(object)) = (waiting, object) {
+            *self.flight.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ObjectRead::Done(object.clone());
+        }
+    }
+}
+
+impl Drop for ObjectLead {
+    fn drop(&mut self) {
+        {
+            let mut flights = object_flights();
+            if flights.reads.get(&self.id).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+                flights.reads.remove(&self.id);
+            }
+        }
+        let mut read = self.flight.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*read, ObjectRead::Pending) {
+            *read = ObjectRead::Failed;
+        }
+        drop(read);
+        self.flight.done.notify_all();
+    }
+}
+
+/// Reads the object range `id` with `fetch`, or takes what another reader's request for it, in
+/// flight now, returns.
+fn share_object_read(id: String, fetch: impl FnOnce() -> Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+    let (flight, waiting) = {
+        let mut flights = object_flights();
+        match flights.reads.get(&id).cloned() {
+            Some(flight) => (flight, true),
+            None => {
+                let flight = Arc::new(ObjectFlight { read: Mutex::new(ObjectRead::Pending), done: std::sync::Condvar::new() });
+                flights.reads.insert(id.clone(), flight.clone());
+                (flight, false)
+            }
+        }
+    };
+    if waiting {
+        return match flight.wait() {
+            Some(object) => Ok(object),
+            None => fetch(),
+        };
+    }
+    let lead = ObjectLead { id, flight };
+    let result = fetch();
+    lead.finish(result.as_ref().ok());
+    result
+}
+
 /// Whether a test holds [`cache_test_guard`]: the process-wide cache then drops nothing.
 #[cfg(test)]
 static EVICTION_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2953,6 +3093,7 @@ impl Drop for CacheTestGuard {
 pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(file_cache()));
     held.push(Box::new(in_flight()));
+    held.push(Box::new(object_flights()));
     held.push(Box::new(stats(&HOST_STATS)));
     held.push(Box::new(stats(&FILE_STATS)));
     held.push(Box::new(path_options_write()));
@@ -5752,6 +5893,66 @@ pub(crate) mod tests {
             drop(fork);
             drop(claim);
             waited < Duration::from_secs(5)
+        });
+    }
+
+    /// Readers that ask for an object range while another reader's request for it is in flight take
+    /// what it returns, a missing object included; once it is answered, a reader requests it again.
+    #[test]
+    fn object_reads_in_flight_are_shared_while_they_last() {
+        let calls = AtomicU64::new(0);
+        let (started, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        let first = |object: Option<Vec<u8>>| {
+            share_object_read("shared-read-a".into(), || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                started.wait();
+                go.wait();
+                Ok(object)
+            })
+        };
+        std::thread::scope(|s| {
+            let a = s.spawn(|| first(None));
+            started.wait();
+            let b = s.spawn(|| share_object_read("shared-read-a".into(), || panic!("requested while in flight")));
+            // The second reader is waiting once it has taken the flight (it holds one more reference).
+            let until = Instant::now() + Duration::from_secs(10);
+            while object_flights().reads.get("shared-read-a").is_none_or(|f| Arc::strong_count(f) < 3) {
+                assert!(Instant::now() < until, "the second reader did not wait");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            go.wait();
+            assert_eq!(a.join().unwrap().unwrap(), None);
+            assert_eq!(b.join().unwrap().unwrap(), None);
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!object_flights().reads.contains_key("shared-read-a"));
+        let again = share_object_read("shared-read-a".into(), || Ok(Some(vec![1, 2])));
+        assert_eq!(again.unwrap(), Some(vec![1, 2]));
+    }
+
+    /// A reader waiting for a request in flight that fails requests the object itself, and the one
+    /// whose request failed gets its own error.
+    #[test]
+    fn a_reader_requests_an_object_whose_request_in_flight_failed() {
+        let (started, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                share_object_read("shared-read-b".into(), || {
+                    started.wait();
+                    go.wait();
+                    Err(Error::Http("first failed".into()))
+                })
+            });
+            started.wait();
+            let b = s.spawn(|| share_object_read("shared-read-b".into(), || Ok(Some(vec![7]))));
+            let until = Instant::now() + Duration::from_secs(10);
+            while object_flights().reads.get("shared-read-b").is_none_or(|f| Arc::strong_count(f) < 3) {
+                assert!(Instant::now() < until, "the second reader did not wait");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            go.wait();
+            assert!(a.join().unwrap().is_err());
+            assert_eq!(b.join().unwrap().unwrap(), Some(vec![7]));
         });
     }
 

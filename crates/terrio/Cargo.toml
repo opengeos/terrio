@@ -420,6 +420,10 @@ name = "remote_zarr"
 path = "tests/remote_zarr.rs"
 
 [[test]]
+name = "remote_zarr_inflight"
+path = "tests/remote_zarr_inflight.rs"
+
+[[test]]
 name = "shapefile_remote"
 path = "tests/shapefile_remote.rs"
 
