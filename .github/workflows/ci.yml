@@ -221,15 +221,18 @@ jobs:
       - uses: fsfe/reuse-action@v6
 
   # The pull request template and the issue forms: the unfilled template gives the changelog
-  # drafter no entry, and the forms follow GitHub's schema (GitHub reports a broken form only once
-  # it is on main). Cheap, so it runs on every pull request.
+  # drafter no entry, and the forms have the structure GitHub's schema requires (a subset of it:
+  # GitHub reports a broken form only once it is on main). Cheap, so it runs on every pull request.
   templates:
     name: PR template and issue forms
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: python3 -m pip install pytest pyyaml
-      - run: python3 -m pytest -v scripts/tests/test_github_templates.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest pyyaml
+      - run: python -m pytest -v scripts/tests/test_github_templates.py
 
   # Known vulnerabilities (RustSec advisories) in the crates Cargo.lock and fuzz/Cargo.lock (the
   # lockfile of the fuzz targets, a workspace of their own) pin, on every pull request and push:

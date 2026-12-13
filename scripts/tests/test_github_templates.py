@@ -28,10 +28,11 @@ def test_unfilled_template_gives_no_changelog_entry():
 
 def test_filled_template_gives_the_authors_first_paragraph():
     entry = "`terrio warp` keeps the input's nodata value."
-    body = TEMPLATE.read_text().replace(
-        "-->\n\n\n\n## Changes", f"-->\n\n{entry}\n\nCloses #1.\n\n## Changes", 1
+    template = TEMPLATE.read_text()
+    assert template.count("\n## Changes\n") == 1, "the template's Changes heading moved"
+    body = template.replace(
+        "\n## Changes\n", f"\n{entry}\n\nCloses #1.\n\n## Changes\n"
     )
-    assert body != TEMPLATE.read_text()
     assert draft_changelog().first_paragraph(body) == entry
 
 
