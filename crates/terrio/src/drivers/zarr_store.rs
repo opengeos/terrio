@@ -589,6 +589,13 @@ impl Node {
         self.store.get(&join_key(&self.key, rel), range)
     }
 
+    /// [`Node::get`] of a whole object a reader of the store needs on every open (a coordinate
+    /// array's chunk): on a remote store through the process-wide cache of remote files, as a
+    /// metadata document is, so that a reopen of the store does not fetch it again.
+    pub(crate) fn get_document(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        self.store.read(&join_key(&self.key, rel), Range::Whole, ReadKind::Document)
+    }
+
     /// What identifies the local file at `rel` below the node as it is now, for the chunks kept
     /// decoded from it: a number that changes when the file does (its identity, size and times,
     /// where the system tells them: its length and modification time elsewhere than on Unix), or

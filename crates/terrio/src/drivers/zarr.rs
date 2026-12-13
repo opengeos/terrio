@@ -322,6 +322,10 @@ struct Array {
     /// This open array, among those sharing `cache`: it places the chunks it kept itself as they
     /// were, and those of the others only from a file still as it was.
     id: u64,
+    /// Whether an unsharded chunk of a remote store is fetched through the process-wide cache of
+    /// remote files, as its metadata documents are ([`Node::get_document`]): a coordinate array,
+    /// small and read whole by every open of the store.
+    kept_remotely: bool,
 }
 
 /// An open array's identity in [`crate::block_cache`]: the chunks it decoded are dropped with the
@@ -587,6 +591,7 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
             shard_indexes: ShardIndexes::default(),
             cache: CacheHandle::of(node, &m),
             id: crate::block_cache::new_handle(),
+            kept_remotely: false,
         }));
     }
     let m = match (v2, node.json("zarr.json")?) {
@@ -638,6 +643,7 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
         shard_indexes: ShardIndexes::default(),
         cache: CacheHandle::of(node, &m),
         id: crate::block_cache::new_handle(),
+        kept_remotely: false,
     }))
 }
 
@@ -1760,7 +1766,8 @@ fn decode_chunk(
         if keeps(&origin, &a.chunks) {
             stamp_now();
         }
-        let Some(raw) = a.node.get(&key, Range::Whole).map_err(err)? else { return Ok(()) };
+        let raw = if a.kept_remotely { a.node.get_document(&key) } else { a.node.get(&key, Range::Whole) };
+        let Some(raw) = raw.map_err(err)? else { return Ok(()) };
         let buf = chunk_buffer(p, raw, &a.chunks, a.data_type, &fill, allow_big).map_err(err)?;
         put(&buf.bytes, &buf.strides, &origin, &a.chunks);
         keep(0, &origin, &a.chunks, buf);
@@ -2725,7 +2732,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         let mut g = group.clone();
         while let Some(n) = g {
             if let Ok(a) = read_array(&n.join(name)) {
-                return Some(a);
+                return Some(Array { kept_remotely: true, ..a });
             }
             g = n.parent();
         }
@@ -2754,11 +2761,14 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         }
     }
     if gt.is_none() {
+        // The two arrays fetched together on a remote store (one round trip, not two).
         let coord = |d: usize| -> Option<Vec<f64>> {
             let a = sibling(array.dims.get(d)?)?;
             (a.shape == [array.shape[d]]).then(|| read_all_f64(&a)).flatten()
         };
-        if let (Some(x), Some(y)) = (coord(xd), coord(yd))
+        let both =
+            crate::par::map_waiting(2, if waits(&array) { 2 } else { 1 }, |i| Ok(coord(if i == 0 { xd } else { yd }))).unwrap_or_default();
+        if let [Some(x), Some(y)] = &both[..]
             && cols > 1
             && rows > 1
         {
