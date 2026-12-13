@@ -657,6 +657,23 @@ fn large_rasters_match_the_interpreter() {
     assert!(!check(&[input("A", &a), input("B", &b)], &o("A ** B")));
 }
 
+/// Integer results of every type (the ends of its range included) written to every output type,
+/// narrower ones clamping: the same pixels as the interpreter writes.
+#[test]
+fn integer_results_convert_to_every_output_type_like_the_interpreter() {
+    let mut rng = Rng(11);
+    for dt in TYPES.into_iter().filter(|t| !matches!(t, DataType::F32 | DataType::F64)) {
+        let (a, b) = (raster(&mut rng, dt, 67, 70, false), raster(&mut rng, dt, 67, 70, true));
+        let inputs = [input("A", &a), input("B", &b)];
+        for out in TYPES {
+            for calc in ["A", "A + B", "A * B - 3"] {
+                let o = CalcOptions { calc: vec![calc.into()], output_type: Some(out), ..Default::default() };
+                assert!(check(&inputs, &o), "{calc} of {dt:?} to {out:?} did not compile");
+            }
+        }
+    }
+}
+
 /// Every band of one input, each with its own nodata value, with a band of another.
 #[test]
 fn all_bands_match_the_interpreter() {

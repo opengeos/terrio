@@ -1816,6 +1816,34 @@ mod tests {
         }
     }
 
+    #[cfg(remote)]
+    #[test]
+    fn remote_open_without_bbox_reads_every_feature_without_the_index() {
+        // Reading a URL's features in order needs none of its spatial index: the download leaves it
+        // out, and the layer is the one a local read gives.
+        for index in [true, false] {
+            let bytes = grid(index);
+            let size = bytes.len();
+            let index_size = read_header(&mut std::io::Cursor::new(&bytes), size as u64).unwrap().0.index_size as usize;
+            assert_eq!(index_size > 0, index);
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("grid.fgb");
+            std::fs::write(&local, &bytes).unwrap();
+            let expected = crate::open_vector(local.to_str().unwrap(), &Default::default()).unwrap();
+            let (base, seen) = crate::http::test_server(bytes);
+            let (remote, declared) = crate::dataset::open_vector_declared(&format!("{base}/grid.fgb"), &Default::default()).unwrap();
+            let (l, r) = (&expected.layers[0], &remote.layers[0]);
+            assert_eq!((r.name.as_str(), r.crs_epsg(), r.features.len()), ("grid", Some(4326), 10_000));
+            assert_eq!(declared, [Some((false, false))]);
+            assert_eq!(format!("{:?} {:?} {:?}", r.schema, r.geom_type, r.crs), format!("{:?} {:?} {:?}", l.schema, l.geom_type, l.crs));
+            for (r, l) in r.features.iter().zip(&l.features) {
+                assert_eq!((r.fid, &r.geometry, &r.attributes), (l.fid, &l.geometry, &l.attributes));
+            }
+            let (fetched, _) = fetched(&seen, size);
+            assert!(fetched + index_size <= size + (1 << 17), "index: {index}, fetched {fetched} of {size} bytes, index {index_size}");
+        }
+    }
+
     fn sample() -> Layer {
         let mut l = Layer::new("sample").with_epsg(4326);
         l.add_field(FieldDef::new("name", FieldType::Text));

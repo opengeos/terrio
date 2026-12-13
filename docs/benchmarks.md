@@ -809,10 +809,15 @@ other than `id` are not compared. A missing `id`, no `id` field or another CRS m
 `DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (each buffer sample and its
 comparison take a minute or more): request it by name.
 
-`clip` differs from GDAL in a known way: a line inside the box that crosses itself is split at the
-crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio. In the author's run the
-105 clipped `id`s (of 105,480 features) that differ were such lines, with the same length as GDAL's
-parts; the harness does not check the length, so the case is labeled `DIFFER` and not ranked.
+`clip` matches GDAL's parts `id` for `id` within 1e-9, relative, on this fixture: in the author's run
+of the case 0 of the 105,480 clipped features differed (`values: exact`), and `terrio.clip_vector`
+against `gdal vector clip` on the 384 self-crossing lines of the fixture and 3,000 others, compared in
+the order of the parts, differed on none. A line that crosses itself is split at the crossing, as GDAL's
+GEOS overlay splits it; terrio's clip splits it likewise, and so does a line that touches itself or the
+box edge at a vertex. It is not a claim of parity on every input. Known differences: where a line ends
+exactly on the box edge from outside, GDAL keeps a lone point in a single-type layer and terrio drops it
+(2 of 36,000 ids of random float lines); and degenerate lines may differ, such as three or more segments
+through one point (the node can land a last bit apart) and collinear overlaps (the order of the pieces).
 `clip_polygons` matches GDAL's parts `id` for `id` after GEOS's normalization (all 104,923 clipped
 `id`s, checked with `terrio vector-clip` against `gdal vector clip`).
 
@@ -1090,7 +1095,13 @@ the process had 32 threads, and with `OMP_NUM_THREADS=1` or `OPENBLAS_NUM_THREAD
 a fresh worker's first window read took 3 ms instead of 3 to 20. With both set to 1 in the run's
 environment, local GeoTIFF reads took the Rust time (x0.98 over 24 cases), the Rust times did not
 change, and GDAL's, whose bindings import NumPy too, fell (terrio over GDAL x1.41 before, x1.26
-after): set them for local timings. In one process, a repeated window read through `terrio.rio`
+after): `run` now sets both to 1 for its workers. A value exported in the environment
+overrides that default. Anyone timing outside `run`, with an ad hoc script, should set
+`OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1` too. The four Zarr Zstandard stores' single
+`window` reads took x1.03 to x2.56 GDAL's time before and x0.58 to x0.81 after, and their whole
+reads x0.81 to x1.44 before and x0.64 to x0.82 after (load 18 to 21, 7 samples; provisional).
+Results from before this change are not comparable with later ones for local multi-thread reads:
+it changes both tools' baselines. In one process, a repeated window read through `terrio.rio`
 or `terrio.open_raster` costs 0.02 to 0.2 ms besides the reader. GeoParquet's `where` took 1.2 to
 2.6 times the Rust time, but the first `pyarrow.table()` of a process imports pandas (about 110 ms
 here); a second `pyarrow.table(terrio.sql(...))` took 57 ms against the Rust read's 68. Whole Zarr
@@ -1215,8 +1226,13 @@ Liechtenstein's 24,070 geometries with their rings in another order or orientati
 normalized), so those cases match by sum and count only. terrio decodes what the layer read needs:
 the nodes for `points`, the nodes and ways for `lines`, and for the other layers all nodes and ways,
 plus their relations. On Luxembourg, in one sample, its `points` read took 0.5 times GDAL's time and
-0.8 times its peak memory, and read the file once; `multipolygons` also reads back the candidate
-areas it spills to a temporary file (95 MB). Not measured: unsorted PBF
+0.8 times its peak memory, and read the file once. The layers built from relations
+(`multilinestrings`, `multipolygons`, `other_relations`) are handed out through `open_stream` as
+their relations are built, not held whole; `multipolygons` also reads back the candidate areas it
+spills to a temporary file (43 MB). On Luxembourg, in five samples, the streamed `multipolygons` read
+peaked at 469-490 MB, against 870 MB for `eager` (`open_vector`), which still holds the layer whole,
+and GDAL's 556 MB. Its first batch comes only after the pass over the nodes and ways (0.4 s of a
+0.9 s read), not from the start of the file. Not measured: unsorted PBF
 files (terrio reads them by another path), OSM XML, LZ4 or Zstandard blobs, and other `osmconf.ini`
 configurations.
 
@@ -1360,14 +1376,23 @@ whole 2 GiB array), and GDAL copies the chunks in 11.8 s at 130 MB and is killed
 under 256 MiB GDAL is killed on both.
 
 `geoparquet-large`'s reads return about as many rows as GeoParquet's: 3,941 polygons in a bbox,
-64,694 in 16, and 3,996 rows for `where`, which reads every row group of the 1.9 GB file. Uncapped,
-terrio peaks at 150–303 MB locally and 197–689 MB over HTTP (689 at `threads8`), GDAL at 432–6,203
-MB and 547–6,288 MB (`where` the highest). Under a 256 MiB cap GDAL is killed in every case. terrio
-completes every local case (150–304 MB under the cap) and, over HTTP, `bbox` and `where` (199–273
-MB); it is killed over HTTP on the 16 bboxes through one handle or threads, which read 426–468 MiB
-over HTTP against 316 MiB locally. terrio's 16 bboxes return one polygon more than GDAL's: its
-covering bbox (float32, rounded outward) meets the box, its geometry does not, and GDAL tests the
-geometry.
+64,694 in 16, and 3,996 rows for `where`, which reads every row group of the 1.9 GB file. Peak
+memory is the worker's peak resident set (MiB, `VmHWM`), which includes about 60-80 MiB of mapped
+libraries that a cgroup reclaims; bytes read are MB. Uncapped, terrio peaks at 150-252 MiB locally
+and 186-437 MiB over HTTP (437 at `threads8`), GDAL at 434-6,155 MiB and 544-6,281 MiB (`where`
+the highest). Under a 256 MiB cap GDAL is killed in every case. terrio completes every local case
+(149-253 MiB) and, over HTTP, `bbox`, `where`, the 16 bboxes through one handle and `threads1`
+(186-323 MiB, which is below the cap as the cgroup counts it); it is killed over HTTP on
+`threads2`, `threads4` and `threads8` (342-437 MiB uncapped, against the local reads' 236-252).
+The build before was killed on all five 16-bbox cases over HTTP (342-702 MiB uncapped). A bbox
+read of a file larger than the HTTP cache (64 MiB by default) fetches the data pages that hold its
+rows, as the local read reads them, not whole column chunks: the 16 bboxes read 262 MB over HTTP
+(207 requests) and 323 MB locally, where whole chunks read 490 MB (258 requests) over HTTP. A file
+the cache holds is read by whole chunks as before, which later bboxes of its row groups find in the
+cache: fetching their pages instead took 1.0 s instead of 0.57 s for the 16 bboxes of a 54 MB
+file. The memory of each decoded window goes back to the system when it is done. terrio's 16
+bboxes return one polygon more than GDAL's: its covering bbox (float32, rounded outward) meets
+the box, its geometry does not, and GDAL tests the geometry.
 
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install

@@ -55,10 +55,17 @@ pub(crate) struct Store {
     /// The root of a remote store is a Zarr v3 node: v2 documents (`.zarray`, `.zattrs`,
     /// `.zgroup`) are missing without being requested, as a v3 hierarchy holds v3 nodes.
     v3: bool,
+    /// How long before a read a local file's newest time must be for [`Node::stamp`] to give one.
+    settle: std::time::Duration,
     /// The child names listed so far of remote keys.
     #[cfg(remote)]
     listings: Mutex<HashMap<String, Vec<String>>>,
 }
+
+/// How long before a read a local chunk file's newest time must be for another array to place the
+/// chunk it kept ([`Node::stamp`]). In tests, 0 (files written and read at once count as settled)
+/// unless a test opens its node with `Node::local_with_settle`.
+const STAMP_SETTLE: std::time::Duration = if cfg!(test) { std::time::Duration::ZERO } else { std::time::Duration::from_secs(2) };
 
 /// A node (group, array or object) of a store: its key, `""` for the store's root.
 #[derive(Clone)]
@@ -147,6 +154,7 @@ impl Store {
             consolidated: None,
             cache: Mutex::new(HashMap::new()),
             v3: false,
+            settle: STAMP_SETTLE,
             #[cfg(remote)]
             listings: Mutex::new(HashMap::new()),
         }
@@ -424,6 +432,16 @@ impl Node {
     /// Opens a local directory: the store is rooted at its outermost ancestor that is a Zarr node,
     /// so that the groups above it are found.
     pub(crate) fn local(path: &Path) -> Node {
+        Self::local_settling(path, STAMP_SETTLE)
+    }
+
+    /// [`Node::local`] whose chunk files must be `settle` old for [`Node::stamp`] to give one.
+    #[cfg(test)]
+    pub(crate) fn local_with_settle(path: &Path, settle: std::time::Duration) -> Node {
+        Self::local_settling(path, settle)
+    }
+
+    fn local_settling(path: &Path, settle: std::time::Duration) -> Node {
         // Paths in memory stay as they are: on Windows, `absolute` would prefix the drive.
         let path = if crate::memfs::is_virtual(path) {
             path.to_path_buf()
@@ -440,6 +458,7 @@ impl Node {
         let mut store = Store::new(Backend::Local(root.clone()), root.display().to_string());
         // Local files are read as they are found: unreadable metadata is reported when used.
         let _ = store.load_consolidated("");
+        store.settle = settle;
         Node { store: Arc::new(store), key }
     }
 
@@ -570,6 +589,42 @@ impl Node {
         self.store.get(&join_key(&self.key, rel), range)
     }
 
+    /// What identifies the local file at `rel` below the node as it is now, for the chunks kept
+    /// decoded from it: a number that changes when the file does (its identity, size and times,
+    /// where the system tells them: its length and modification time elsewhere than on Unix), or
+    /// `Some(0)` for a store that is not a local directory on the disk (nothing tells that a
+    /// chunk changed there). `None` for a local file that is missing, whose metadata cannot be
+    /// read, or whose newest time is less than the store's settle time (2 seconds) before now: a later rewrite of the
+    /// same size within a tick of the file system's clock (a few milliseconds on some, up to 2
+    /// seconds on others) could leave its times as they are. A chunk is kept with the stamp of
+    /// its file taken before the file was read, and is served only while the stamp is the same.
+    pub(crate) fn stamp(&self, rel: &str) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let Backend::Local(root) = &self.store.backend else { return Some(0) };
+        let key = join_key(&self.key, rel);
+        if crate::memfs::is_virtual(root) {
+            return Some(0);
+        }
+        if !safe_key(&key, true, false) {
+            return None;
+        }
+        let m = std::fs::metadata(root.join(key)).ok()?;
+        let mut newest = m.modified().ok()?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        m.len().hash(&mut h);
+        newest.hash(&mut h);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()).hash(&mut h);
+            if let Ok(after) = u64::try_from(m.ctime()) {
+                newest = newest.max(std::time::UNIX_EPOCH + std::time::Duration::new(after, m.ctime_nsec() as u32));
+            }
+        }
+        let settled = newest.checked_add(self.store.settle).is_some_and(|t| t <= std::time::SystemTime::now());
+        settled.then(|| h.finish() | 1)
+    }
+
     /// The names of the child nodes: the subdirectories of a local store, the nodes the
     /// consolidated metadata lists, or else the "subdirectories" an object store lists (Amazon
     /// S3, Google Cloud Storage, Azure Blob Storage; none for a plain HTTP server).
@@ -618,6 +673,24 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A missing file or one that cannot be read has no stamp, so nothing is kept from it or placed
+    /// for it; a settled one has a stamp that changes with its times and size.
+    #[test]
+    fn a_stamp_needs_a_file_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("zarr.json"), "{}").unwrap();
+        let f = dir.path().join("c0");
+        std::fs::write(&f, [1u8; 8]).unwrap();
+        let node = Node::local(dir.path());
+        assert_eq!(node.stamp("missing"), None);
+        assert_eq!(node.stamp("../escape"), None);
+        let first = node.stamp("c0").expect("a file settled in tests");
+        assert_ne!(first, 0);
+        assert_eq!(node.stamp("c0"), Some(first));
+        std::fs::write(&f, [1u8; 9]).unwrap();
+        assert_ne!(node.stamp("c0"), Some(first));
+    }
 
     #[test]
     fn joins_keys() {
