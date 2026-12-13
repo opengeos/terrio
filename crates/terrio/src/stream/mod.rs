@@ -358,14 +358,17 @@ impl FeatureReader {
     /// values (see [`crate::arrow::ArrowEncoder::needs_profile`]), read before any feature is.
     /// A layer read whole is profiled where it is. Otherwise the layer is read again, from the
     /// copy of a remote file the reader holds (downloaded once) when it can start over (see
-    /// [`FeatureSource::reopen`]), else from the reader `open_again` opens, `batch` features at a time.
+    /// `FeatureSource::reopen`), else from the reader `open_again` opens, `batch` features at a time.
+    /// A reader wrapped to select fields or to give a feature range holds its layer in its source,
+    /// not as the reader itself: it is read again.
     ///
     /// # Errors
     ///
     /// If reading the layer again fails.
     pub fn profile(&self, batch: usize, open_again: impl FnOnce() -> Result<Self>) -> Result<LayerProfile> {
         // A layer read whole (a remote FlatGeobuf file read through its index, for a bbox) is not
-        // read again, which would fetch its features again once they pass the block cache.
+        // read again, which would fetch its features again once they pass the block cache. A
+        // wrapped reader (selected fields, a feature range) does not show them, and is read again.
         if self.buffer.is_empty()
             && let Some(features) = self.source.unread()
         {
@@ -2856,8 +2859,8 @@ impl ArrowStream {
 
     /// Opens the layer `layer` (or the first) of a dataset as record batches, reading it twice
     /// when the schema depends on the values (once for the profile), except a remote FlatGeobuf
-    /// file (downloaded once without a spatial filter) and a layer read whole (profiled where it
-    /// is).
+    /// file (downloaded once without a spatial filter) and a layer read whole and not wrapped
+    /// (profiled where it is).
     pub fn open(path: &str, layer: Option<&str>, options: &VectorOpenOptions, arrow: &crate::arrow::ArrowWriteOptions) -> Result<Self> {
         let pick = |mut readers: Vec<FeatureReader>| -> Result<FeatureReader> {
             let i = match layer {

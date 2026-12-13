@@ -1705,6 +1705,8 @@ fn remote_flatgeobuf_opens_as_a_stream_without_its_index() {
 #[cfg(all(remote, feature = "flatgeobuf"))]
 #[test]
 fn remote_flatgeobuf_without_an_extension_reads_as_one_named_fgb() {
+    // Its requests count the cache's hits: other tests' small budgets must not evict its entries.
+    let _cache = crate::http::cache_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
     let mut layer = sample(4000);
@@ -1831,6 +1833,8 @@ fn remote_flatgeobuf_arrow_stream_with_a_profile_downloads_once() {
 #[cfg(all(remote, feature = "flatgeobuf", feature = "parquet"))]
 #[test]
 fn remote_flatgeobuf_arrow_stream_with_a_bbox_and_a_profile_fetches_its_features_once() {
+    // The cache must drop the blocks of the first read, as it does when the features outgrow it.
+    let _cache = crate::http::cache_eviction_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().join("wide.fgb").to_string_lossy().into_owned();
     let mut layer = sample(3000);

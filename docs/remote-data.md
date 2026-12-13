@@ -166,7 +166,9 @@ only: `terrio.open_stream` and `terrio.open_vector` read through the index with 
 downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
 (a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
 stream read the same copy. With a bbox, the layer found through the index is read once and the
-profile pass reads it where it is, so its features are fetched once, whatever the block cache holds. A
+profile pass reads it where it is, so its features are fetched once, whatever the block cache holds;
+a stream with `columns`, or a feature range, still profiles through a second read, which the block
+cache serves only while the features found fit in it. A
 read given a spatial filter
 (`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
 reads the index by range requests and fetches only the features found; without one,
