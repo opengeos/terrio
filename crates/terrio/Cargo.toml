@@ -470,6 +470,11 @@ name = "whole_read_memory"
 path = "tests/whole_read_memory.rs"
 
 [[test]]
+name = "hugepage_top_pad"
+path = "tests/hugepage_top_pad.rs"
+harness = false
+
+[[test]]
 name = "lazy_png_jpeg_memory"
 path = "tests/lazy_png_jpeg_memory.rs"
 
