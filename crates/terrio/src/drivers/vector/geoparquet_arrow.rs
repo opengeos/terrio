@@ -15,6 +15,7 @@ use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchReader}
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, RowSelection};
+use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::reader::ChunkReader;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -29,7 +30,9 @@ pub struct GeoParquetReadOptions {
     /// Only the rows whose bounding box intersects `(min_x, min_y, max_x, max_y)`, in the file's
     /// CRS: whole row groups are skipped by covering or native geometry statistics, and rows by covering
     /// values (or by their geometries' bounding boxes without one). With a covering column, the
-    /// other columns are fetched only for the row groups with rows in the rectangle. An inverted
+    /// other columns are fetched only for the row groups with rows in the rectangle. A remote read
+    /// of a file larger than its cache (`TERRIO_HTTP_CACHE_SIZE`) and with a sound offset index
+    /// also fetches only the pages of those rows; a local read reads the pages it decodes. An inverted
     /// rectangle (its corners swapped) is taken by its corners' extent.
     pub bbox: Option<(f64, f64, f64, f64)>,
     /// The most rows in a batch.
@@ -44,6 +47,21 @@ impl Default for GeoParquetReadOptions {
 
 /// Decodes the rows of a row group (all of them, or a selection) into record batches.
 pub(crate) type DecodeGroup = Box<dyn Fn(usize, Option<RowSelection>) -> Result<Vec<RecordBatch>> + Send + Sync>;
+
+/// Whether `pages` (a column chunk's offset index) describe the chunk at `start` of `len` bytes: its
+/// data pages laid end to end, the last ending where the chunk does, and a dictionary page, if
+/// any, before the first. An index that does not is wrong, or the chunk holds more than pages.
+pub(crate) fn pages_fill_chunk(pages: &[PageLocation], start: u64, len: u64) -> bool {
+    let (Some(first), Some(last)) = (pages.first(), pages.last()) else { return false };
+    let at = |p: &PageLocation| match (u64::try_from(p.offset), u64::try_from(p.compressed_page_size)) {
+        (Ok(offset), Ok(size)) if size > 0 => offset.checked_add(size).map(|end| (offset, end)),
+        _ => None,
+    };
+    let (Some((first_start, _)), Some((_, last_end))) = (at(first), at(last)) else { return false };
+    first_start >= start
+        && start.checked_add(len) == Some(last_end)
+        && pages.windows(2).all(|w| matches!((at(&w[0]), at(&w[1])), (Some((_, end)), Some((next, _))) if end == next))
+}
 
 /// Announces the byte ranges `(offset, length)` about to be read, to a reader that fetches them
 /// (a remote file's block cache), with the most bytes worth announcing at once.
@@ -104,6 +122,12 @@ pub(crate) struct GroupWindows {
     decode: DecodeGroup,
     /// The byte ranges of the column chunks read in each row group of the file.
     ranges: Vec<Vec<(u64, u64)>>,
+    /// The bytes of the file's column chunks.
+    file_bytes: u64,
+    /// The file's metadata, whose offset index (when it has one) locates the pages of those
+    /// column chunks, and the leaf columns of the chunks, in the order of `ranges`.
+    meta: Option<Arc<parquet::file::metadata::ParquetMetaData>>,
+    leaves: Vec<usize>,
     /// The bytes the columns read take decoded (uncompressed), in each row group of the file.
     decoded: Vec<u64>,
     prefetch: Option<Prefetcher>,
@@ -140,7 +164,7 @@ impl GroupWindows {
     pub(crate) fn new(
         groups: impl IntoIterator<Item = (usize, Option<RowSelection>)>,
         decode: DecodeGroup,
-        meta: &parquet::file::metadata::ParquetMetaData,
+        meta: &Arc<parquet::file::metadata::ParquetMetaData>,
         mask: &ProjectionMask,
         prefetch: Option<Prefetcher>,
     ) -> Self {
@@ -149,6 +173,9 @@ impl GroupWindows {
             ready: VecDeque::new(),
             decode,
             ranges: Vec::new(),
+            file_bytes: 0,
+            meta: None,
+            leaves: Vec::new(),
             decoded: Vec::new(),
             prefetch,
             announced: 0,
@@ -166,13 +193,16 @@ impl GroupWindows {
     /// Takes the row groups to read the columns of `mask` from now on, as their decoder does:
     /// the ranges announced and the decoded bytes of a window. `false`, changing nothing, when
     /// batches decoded with the earlier columns are held.
-    pub(crate) fn set_mask(&mut self, meta: &parquet::file::metadata::ParquetMetaData, mask: &ProjectionMask) -> bool {
+    pub(crate) fn set_mask(&mut self, meta: &Arc<parquet::file::metadata::ParquetMetaData>, mask: &ProjectionMask) -> bool {
         if !self.ready.is_empty() {
             return false;
         }
         let read =
             |rg: &parquet::file::metadata::RowGroupMetaData| (0..rg.num_columns()).filter(|&i| mask.leaf_included(i)).collect::<Vec<_>>();
         self.ranges = meta.row_groups().iter().map(|rg| read(rg).into_iter().map(|i| rg.column(i).byte_range()).collect()).collect();
+        self.leaves = (0..meta.row_groups().first().map_or(0, |rg| rg.num_columns())).filter(|&i| mask.leaf_included(i)).collect();
+        self.meta = Some(meta.clone());
+        self.file_bytes = meta.row_groups().iter().fold(0u64, |t, rg| t.saturating_add(rg.compressed_size().max(0) as u64));
         self.decoded = meta
             .row_groups()
             .iter()
@@ -297,9 +327,52 @@ impl GroupWindows {
         prefetch(ranges)
     }
 
-    /// The byte ranges of the column chunks read in the row groups left.
+    /// Whether the ranges announced are the pages of the rows read, not whole column chunks: with
+    /// a prefetcher, when the file is larger than the cache it fills. A file the cache holds
+    /// is better announced whole: its chunks stay cached for the reads after, as whole chunks
+    /// did, which fetched them in fewer requests (a smaller file's 16 bboxes took 1.0 s instead of
+    /// 0.57 s fetching pages), where in a larger file the chunks are evicted before a later read
+    /// reaches them and the pages are the bytes the read needs.
+    fn narrows(&self) -> bool {
+        self.prefetch.as_ref().is_some_and(|p| self.file_bytes > p.1.saturating_mul(2))
+    }
+
+    /// The byte ranges read in row group `g` when only the rows of `rows` are (all by default): the
+    /// pages of the column chunks that hold them, with a dictionary page, when the file has a
+    /// sound offset index and [`Self::narrows`]; whole column chunks otherwise.
+    fn read_ranges(&self, g: usize, rows: Option<&RowSelection>) -> Vec<(u64, u64)> {
+        let (Some(rows), Some(meta)) = (rows, &self.meta) else { return self.ranges[g].clone() };
+        if !self.narrows() {
+            return self.ranges[g].clone();
+        }
+        let index = meta.page_index_for_row_group(g);
+        let mut out = Vec::with_capacity(self.ranges[g].len());
+        for (k, &(start, len)) in self.ranges[g].iter().enumerate() {
+            let pages = self.leaves.get(k).and_then(|&leaf| index.offset_index(leaf)).map_or(&[][..], |o| o.page_locations().as_slice());
+            // An index that does not describe its chunk is not trusted: the whole chunk is announced.
+            if !pages_fill_chunk(pages, start, len) {
+                out.push((start, len));
+                continue;
+            }
+            // The pages of the rows and the dictionary page before them, those next to each other
+            // as one range.
+            let first = pages[0].offset as u64;
+            let dictionary = (first > start).then_some(first - start).map(|n| start..start + n);
+            let mut merged: Vec<std::ops::Range<u64>> = Vec::new();
+            for r in dictionary.into_iter().chain(rows.scan_ranges(pages)) {
+                match merged.last_mut() {
+                    Some(last) if last.end == r.start => last.end = r.end,
+                    _ => merged.push(r),
+                }
+            }
+            out.extend(merged.into_iter().map(|r| (r.start, r.end - r.start)));
+        }
+        out
+    }
+
+    /// The byte ranges read in the row groups left (see [`Self::read_ranges`]).
     pub(crate) fn ranges_left(&self) -> Vec<(u64, u64)> {
-        self.groups.iter().flat_map(|(g, _)| self.ranges[*g].iter().copied()).collect()
+        self.groups.iter().flat_map(|(g, rows)| self.read_ranges(*g, rows.as_ref())).collect()
     }
 
     /// The next batch, decoding the next window of row groups when the batches held are out. After
@@ -329,14 +402,19 @@ impl GroupWindows {
                 continue;
             }
             // Footer lengths, saturated: a corrupt footer's cannot overflow.
-            let bytes = |g: usize| self.ranges[g].iter().fold(0u64, |t, r| t.saturating_add(r.1));
+            // The pages of a row group's selected rows, not its whole column chunks, when the file
+            // has an offset index.
+            let bytes = |i: usize| {
+                let (g, rows) = &self.groups[i];
+                self.read_ranges(*g, rows.as_ref()).iter().fold(0u64, |t, r| t.saturating_add(r.1))
+            };
             let budget = self.prefetch.as_ref().map_or(u64::MAX, |p| p.1);
             // within the bytes the prefetcher takes at once and the decoded bytes a window holds
             // (sums checked: a row group whose sum overflows goes to the next window).
             let (mut n, mut total, mut decoded) = (0, 0u64, 0u64);
             while n < self.window.min(chosen) {
                 let g = self.groups[n].0;
-                let (t, d) = (total.checked_add(bytes(g)), decoded.checked_add(self.decoded[g]));
+                let (t, d) = (total.checked_add(bytes(n)), decoded.checked_add(self.decoded[g]));
                 if n > 0 && !(t.is_some_and(|t| t <= budget) && d.is_some_and(|d| d <= DECODED_WINDOW_BYTES)) {
                     break;
                 }
@@ -351,12 +429,12 @@ impl GroupWindows {
                     false => self.ahead.saturating_mul(2).clamp(total, budget.max(total)),
                 };
                 let (mut end, mut size) = (0, 0u64);
-                while end < chosen && (end < n || size.saturating_add(bytes(self.groups[end].0)) <= limit) {
-                    size = size.saturating_add(bytes(self.groups[end].0));
+                while end < chosen && (end < n || size.saturating_add(bytes(end)) <= limit) {
+                    size = size.saturating_add(bytes(end));
                     end += 1;
                 }
                 let ranges = |upto: usize| -> Vec<(u64, u64)> {
-                    self.groups.range(..upto).flat_map(|(g, _)| self.ranges[*g].iter().copied()).collect()
+                    self.groups.range(..upto).flat_map(|(g, rows)| self.read_ranges(*g, rows.as_ref())).collect()
                 };
                 // A failed read-ahead fails only the reads of its row groups: the window is
                 // announced alone again, and so are the windows after it.
@@ -364,8 +442,9 @@ impl GroupWindows {
                     if end == n {
                         return Err(e);
                     }
+                    let mut alone = ranges(n);
                     (end, size, self.no_read_ahead) = (n, total, true);
-                    self.prefetch(&mut ranges(n))?;
+                    self.prefetch(&mut alone)?;
                 }
                 (self.announced, self.ahead) = (end, size);
             }
@@ -380,6 +459,11 @@ impl GroupWindows {
                 decode(window[i].0, window[i].1.clone())
             }) {
                 self.ready.extend(batches?);
+            }
+            // A remote read holds the responses of its read-ahead beside the decoded row groups; a local
+            // one gains little from the trim, which costs it 5-15% of a short read.
+            if self.prefetch.is_some() {
+                crate::ops::zonal::release_freed_memory();
             }
         }
         Ok(self.ready.pop_front())
@@ -445,6 +529,7 @@ impl GeoParquetBatches {
             Some((c, members)) => (rect, Filter::Covering(c, members)),
             None => (rect, geom_index.map_or(Filter::None, |g| Filter::Geometry(file_schema.field(g).name().clone()))),
         });
+        let geometry_filter = geom_index.map(|g| Filter::Geometry(file_schema.field(g).name().clone()));
         let mut read: Vec<usize> = wanted.clone();
         if let Some((_, Filter::Covering(c, _) | Filter::Geometry(c))) = &filter {
             read.extend(index(c));
@@ -588,8 +673,12 @@ impl GeoParquetBatches {
             let mut batches = Vec::new();
             for batch in read_group(g, &main_mask, selection)? {
                 let batch = batch.map_err(|e| err(&e))?;
-                let keep = match &filter {
-                    Some((rect, f)) if !selected => Some(f.rows(&batch, *rect, &encoding)?),
+                // Rows picked by their covering bounding box must also meet the rectangle by
+                // their geometry's own, as GDAL tests it: a Float32 covering can touch a
+                // rectangle that its geometry does not.
+                let keep = match (&filter, &geometry_filter) {
+                    (Some((rect, f)), _) if !selected => Some(f.rows(&batch, *rect, &encoding)?),
+                    (Some((rect, Filter::Covering(..))), Some(g)) => Some(g.rows(&batch, *rect, &encoding)?),
                     _ => None,
                 };
                 let columns: Vec<ArrayRef> = output_indices
@@ -665,20 +754,23 @@ impl Filter {
             Filter::Geometry(g) => {
                 let a = batch.column_by_name(g).ok_or_else(|| perr(&"no geometry column"))?;
                 let a = a.as_ref();
-                let inside = |b: [f64; 4]| b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0;
+                let rect = (x0, y0, x1, y1);
                 let keep: Vec<bool> = match (encoding, a.data_type()) {
                     ("wkb", DataType::Binary) => {
                         let a = a.as_binary::<i32>();
-                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_bbox(a.value(i)).is_some_and(inside))
+                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_meets(a.value(i), rect))
                     }
                     ("wkb", DataType::LargeBinary) => {
                         let a = a.as_binary::<i64>();
-                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_bbox(a.value(i)).is_some_and(inside))
+                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_meets(a.value(i), rect))
                     }
+                    ("wkb", DataType::BinaryView) => {
+                        let a = a.as_binary_view();
+                        crate::par::map_range(a.len(), |i| !a.is_null(i) && wkb_meets(a.value(i), rect))
+                    }
+                    ("wkb", _) => crate::par::map_range(a.len(), |i| super::geoparquet::blob(a, i).is_some_and(|b| wkb_meets(b, rect))),
                     _ => crate::par::map_range(a.len(), |i| {
-                        super::geoparquet::geometry(a, i, encoding)
-                            .and_then(|g| g.bbox())
-                            .is_some_and(|b| inside([b.min_x, b.min_y, b.max_x, b.max_y]))
+                        super::geoparquet::geometry(a, i, encoding).is_some_and(|g| super::geoparquet::geometry_meets(&g, rect))
                     }),
                 };
                 Ok(keep.into_iter().map(Some).collect())
@@ -738,79 +830,126 @@ fn geoarrow_field(f: &Field, col: &Value) -> Field {
 }
 
 /// The bounding box `[min_x, min_y, max_x, max_y]` of a WKB geometry (ISO or extended), read
-/// without decoding it; `None` when it is empty or malformed.
+/// iteratively without decoding it; `None` when it is empty or malformed.
+#[cfg(test)]
 pub(crate) fn wkb_bbox(b: &[u8]) -> Option<[f64; 4]> {
     let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut at = 0;
-    wkb_extend(b, &mut at, &mut bb, 0)?;
+    wkb_visit(b, |_, leaf_bb| {
+        if let Some(l) = leaf_bb {
+            bb[0] = bb[0].min(l[0]);
+            bb[1] = bb[1].min(l[1]);
+            bb[2] = bb[2].max(l[2]);
+            bb[3] = bb[3].max(l[3]);
+        }
+    })?;
     (bb[0] <= bb[2] && bb[1] <= bb[3]).then_some(bb)
 }
 
-/// Extends `bb` by the geometry at `at`, moving past it.
-fn wkb_extend(b: &[u8], at: &mut usize, bb: &mut [f64; 4], depth: u32) -> Option<()> {
-    if depth > 32 {
-        return None;
-    }
-    let le = match *b.get(*at)? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    *at += 1;
-    let word = |at: &mut usize| -> Option<u32> {
-        let s: [u8; 4] = b.get(*at..*at + 4)?.try_into().ok()?;
-        *at += 4;
-        Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
-    };
-    let raw = word(at)?;
-    if raw & 0x2000_0000 != 0 {
-        *at += 4; // an EWKB SRID
-    }
-    let code = raw & 0x0FFF_FFFF;
-    let (kind, dims) = (code % 1000, code / 1000);
-    let z = raw & 0x8000_0000 != 0 || dims == 1 || dims == 3;
-    let m = raw & 0x4000_0000 != 0 || dims == 2 || dims == 3;
-    let size = 8 * (2 + usize::from(z) + usize::from(m));
-    let points = |at: &mut usize, n: u32, bb: &mut [f64; 4]| -> Option<()> {
-        let end = at.checked_add((n as usize).checked_mul(size)?)?;
-        let coords = b.get(*at..end)?;
-        for p in coords.chunks_exact(size) {
-            let f = |s: &[u8]| -> f64 {
-                let s: [u8; 8] = s.try_into().unwrap_or_default();
-                if le { f64::from_le_bytes(s) } else { f64::from_be_bytes(s) }
-            };
-            let (x, y) = (f(&p[0..8]), f(&p[8..16]));
-            if !x.is_nan() && !y.is_nan() {
-                bb[0] = bb[0].min(x);
-                bb[1] = bb[1].min(y);
-                bb[2] = bb[2].max(x);
-                bb[3] = bb[3].max(y);
-            }
+/// Whether a WKB geometry intersects `rect`, as GDAL 3.13.3's spatial filter tests it. Walks
+/// nested collections iteratively without a recursion depth limit and only decodes individual
+/// leaf geometries (Point, LineString, Polygon) whose bounding box straddles `rect`.
+pub(super) fn wkb_meets(b: &[u8], rect: (f64, f64, f64, f64)) -> bool {
+    let (x0, y0, x1, y1) = rect;
+    let mut hit = false;
+    let ok = wkb_visit(b, |leaf, leaf_bb| {
+        if hit {
+            return;
         }
-        *at = end;
-        Some(())
-    };
-    match kind {
-        1 => points(at, 1, bb),
-        2 => {
-            let n = word(at)?;
-            points(at, n, bb)
+        let Some(lb) = leaf_bb else { return };
+        if lb[0] > x1 || lb[2] < x0 || lb[1] > y1 || lb[3] < y0 {
+            return;
         }
-        3 => {
-            for _ in 0..word(at)? {
-                let n = word(at)?;
-                points(at, n, bb)?;
+        if lb[0] >= x0 && lb[2] <= x1 && lb[1] >= y0 && lb[3] <= y1 {
+            hit = true;
+            return;
+        }
+        if let Some(g) = super::wkb::from_wkb(leaf) {
+            hit = super::geoparquet::geometry_meets(&g, rect);
+        }
+    });
+    ok.is_some() && hit
+}
+
+/// Visits every leaf WKB geometry (Point, LineString, Polygon) inside `b` iteratively, validating
+/// nested Multi* / GeometryCollection headers along the way. Returns `None` if `b` is malformed.
+fn wkb_visit(b: &[u8], mut f: impl FnMut(&[u8], Option<[f64; 4]>)) -> Option<()> {
+    let mut at = 0usize;
+    let mut remaining = 1usize;
+    while remaining > 0 {
+        remaining -= 1;
+        let start = at;
+        let le = match *b.get(at)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        at += 1;
+        let word = |at: &mut usize| -> Option<u32> {
+            let s: [u8; 4] = b.get(*at..*at + 4)?.try_into().ok()?;
+            *at += 4;
+            Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
+        };
+        let raw = word(&mut at)?;
+        if raw & 0x2000_0000 != 0 {
+            b.get(at..at + 4)?;
+            at += 4; // an EWKB SRID
+        }
+        let code = raw & 0x0FFF_FFFF;
+        let (kind, dims) = (code % 1000, code / 1000);
+        let z = raw & 0x8000_0000 != 0 || dims == 1 || dims == 3;
+        let m = raw & 0x4000_0000 != 0 || dims == 2 || dims == 3;
+        let size = 8 * (2 + usize::from(z) + usize::from(m));
+        let points = |at: &mut usize, n: u32, bb: &mut [f64; 4]| -> Option<()> {
+            let end = at.checked_add((n as usize).checked_mul(size)?)?;
+            let coords = b.get(*at..end)?;
+            for p in coords.chunks_exact(size) {
+                let f = |s: &[u8]| -> f64 {
+                    let s: [u8; 8] = s.try_into().unwrap_or_default();
+                    if le { f64::from_le_bytes(s) } else { f64::from_be_bytes(s) }
+                };
+                let (x, y) = (f(&p[0..8]), f(&p[8..16]));
+                if !x.is_nan() && !y.is_nan() {
+                    bb[0] = bb[0].min(x);
+                    bb[1] = bb[1].min(y);
+                    bb[2] = bb[2].max(x);
+                    bb[3] = bb[3].max(y);
+                }
             }
+            *at = end;
             Some(())
-        }
-        4..=7 => {
-            for _ in 0..word(at)? {
-                wkb_extend(b, at, bb, depth + 1)?;
+        };
+        match kind {
+            1..=3 => {
+                let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                match kind {
+                    1 => points(&mut at, 1, &mut bb)?,
+                    2 => {
+                        let n = word(&mut at)?;
+                        points(&mut at, n, &mut bb)?;
+                    }
+                    3 => {
+                        for _ in 0..word(&mut at)? {
+                            let n = word(&mut at)?;
+                            points(&mut at, n, &mut bb)?;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let leaf_bb = (bb[0] <= bb[2] && bb[1] <= bb[3]).then_some(bb);
+                f(&b[start..at], leaf_bb);
             }
-            Some(())
+            4..=7 => {
+                let n = word(&mut at)? as usize;
+                remaining = remaining.checked_add(n)?;
+                // Every nested WKB geometry is at least 5 bytes (byte order + 4-byte type).
+                if remaining > (b.len() - at) / 5 {
+                    return None;
+                }
+            }
+            _ => return None,
         }
-        _ => None,
     }
+    Some(())
 }
 
 #[cfg(test)]
@@ -1000,6 +1139,14 @@ mod tests {
     /// last points of each row group are far apart, so that every row group's statistics overlap
     /// any rectangle; `(1510, -1, 1599.5, 1)` has rows in row group 3 alone.
     fn sparse_rows_file() -> Vec<u8> {
+        sparse_rows_file_in_pages(None, false, true)
+    }
+
+    /// [`sparse_rows_file`], its column chunks cut into data pages of `page_rows` rows, without
+    /// dictionaries (a dictionary page holds every value of its chunk) unless `dictionary`, which
+    /// limits them to 8 KiB (a chunk's first pages use one, the others are plain), and with an
+    /// offset index when `offset_index`.
+    fn sparse_rows_file_in_pages(page_rows: Option<usize>, dictionary: bool, offset_index: bool) -> Vec<u8> {
         use arrow_array::{BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray};
         use arrow_schema::{DataType, Field, Fields, Schema};
         use std::sync::Arc;
@@ -1033,12 +1180,18 @@ mod tests {
         let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {
             "encoding": "WKB", "geometry_types": ["Point"],
             "covering": {"bbox": {"xmin": ["bbox", "xmin"], "ymin": ["bbox", "ymin"], "xmax": ["bbox", "xmax"], "ymax": ["bbox", "ymax"]}}}}});
-        let props = parquet::file::properties::WriterProperties::builder()
+        let mut props = parquet::file::properties::WriterProperties::builder()
             .set_max_row_group_row_count(Some(500))
-            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
-            .build();
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]));
+        if let Some(rows) = page_rows {
+            props = props.set_data_page_row_count_limit(rows).set_write_batch_size(rows).set_dictionary_enabled(dictionary);
+            if dictionary {
+                props = props.set_dictionary_page_size_limit(8192);
+            }
+        }
+        props = props.set_offset_index_disabled(!offset_index);
         let mut data = Vec::new();
-        let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props)).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props.build())).unwrap();
         w.write(&batch).unwrap();
         w.close().unwrap();
         data
@@ -1085,6 +1238,181 @@ mod tests {
                 assert!(fetched <= 2 * 4096, "row group {g}: {fetched} of {len} bytes fetched: {requested:?}");
             }
         }
+    }
+
+    /// A remote bbox read of `data` (`sparse_rows_file_in_pages`'s) over the rows `rows` of row group
+    /// `group`, which checks the rows read, with a cache of `cache` bytes: the bytes of the group's
+    /// text chunk its requests cover, and the chunk's length.
+    #[cfg(remote)]
+    fn remote_bbox_text_bytes(data: Vec<u8>, cache: &str, group: usize, rows: std::ops::RangeInclusive<i64>) -> (u64, u64) {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
+            .unwrap()
+            .metadata()
+            .clone();
+        let (base, seen) = crate::http::test_server(data);
+        let options =
+            GeoParquetReadOptions { bbox: Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0)), ..Default::default() };
+        let got: Vec<RecordBatch> =
+            crate::config::with_options(&[("TERRIO_HTTP_BLOCK_SIZE", "4096"), ("TERRIO_HTTP_CACHE_SIZE", cache)], || {
+                open_geoparquet(&format!("{base}/paged.parquet"), &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+            });
+        let ids: Vec<i64> = got.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+        assert_eq!(ids, rows.clone().collect::<Vec<_>>());
+        let text = got.iter().flat_map(|b| b.column(1).as_any().downcast_ref::<StringArray>().unwrap().iter().flatten().map(str::to_owned));
+        assert!(text.zip(rows).all(|(t, i)| t == format!("{i:0>200}")));
+        let (start, len) = meta.row_group(group).column(1).byte_range();
+        let fetched: u64 = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let (a, b) = r.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap() + 1)
+            })
+            .map(|(a, b)| b.min(start + len).saturating_sub(a.max(start)))
+            .sum();
+        (fetched, len)
+    }
+
+    /// The rectangles of `remote_bbox_text_bytes`: rows 10 to 99 of row group 3, which are in its
+    /// first four pages of 25 rows (about 5 KB of text each), and rows 110 to 139 of row group 5, in
+    /// its fifth to ninth.
+    const PAGE_RECTANGLES: [(usize, std::ops::RangeInclusive<i64>); 2] = [(3, 1510..=1599), (5, 2610..=2639)];
+
+    /// Remote bbox reads of a file larger than its cache, with an offset index, fetch the data pages
+    /// that hold the rows in each rectangle, not the whole column chunks of their row groups: the
+    /// rows are those the chunks hold, and the pages' blocks cross the wire.
+    #[cfg(remote)]
+    #[test]
+    fn remote_bbox_reads_fetch_only_the_pages_of_the_rows_in_them() {
+        let data = sparse_rows_file_in_pages(Some(25), false, true);
+        for (group, rows) in PAGE_RECTANGLES {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows);
+            assert!(fetched * 2 < len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        }
+    }
+
+    /// Dictionary-encoded chunks (the usual encoding of strings) are read as well: the dictionary
+    /// page is fetched with the pages of the rows, and the other pages are not.
+    #[cfg(remote)]
+    #[test]
+    fn remote_bbox_reads_of_dictionary_encoded_chunks_fetch_the_dictionary_and_the_pages_of_the_rows() {
+        let data = sparse_rows_file_in_pages(Some(25), true, true);
+        for (group, rows) in PAGE_RECTANGLES {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows);
+            assert!(fetched * 2 < len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        }
+    }
+
+    /// A file without an offset index is announced by whole chunks, and its rows are those a local
+    /// read gives.
+    #[cfg(remote)]
+    #[test]
+    fn a_file_without_an_offset_index_is_announced_by_its_whole_chunks() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{Int64Array, RecordBatch};
+        let data = sparse_rows_file_in_pages(Some(25), false, false);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &data).unwrap();
+        for (group, rows) in PAGE_RECTANGLES {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "262144", group, rows.clone());
+            assert!(fetched >= len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+            let options =
+                GeoParquetReadOptions { bbox: Some((*rows.start() as f64, -1.0, *rows.end() as f64 + 0.5, 1.0)), ..Default::default() };
+            let local: Vec<RecordBatch> =
+                open_geoparquet(file.path().to_str().unwrap(), &options).unwrap().collect::<Result<_, _>>().unwrap();
+            let ids: Vec<i64> =
+                local.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+            assert_eq!(ids, rows.collect::<Vec<_>>());
+        }
+    }
+
+    /// A file the cache holds is announced whole, as before: its chunks stay cached for later reads.
+    #[cfg(remote)]
+    #[test]
+    fn a_file_the_cache_holds_is_announced_by_its_whole_chunks() {
+        let data = sparse_rows_file_in_pages(Some(25), false, true);
+        for (group, rows) in PAGE_RECTANGLES {
+            let (fetched, len) = remote_bbox_text_bytes(data.clone(), "67108864", group, rows);
+            assert!(fetched >= len, "row group {group}: {fetched} of the {len} bytes of the text chunk fetched");
+        }
+    }
+
+    /// An offset index that is wrong about one page is not trusted: the chunk is announced whole, where
+    /// that of the file as written is announced by its pages. (The pages are decoded from the index
+    /// by the `parquet` crate and by `geoparquet_zstd`, which trusts it only when it is sound.)
+    #[test]
+    fn a_wrong_offset_index_is_announced_whole() {
+        use parquet::arrow::ProjectionMask;
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+        use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+        use std::sync::Arc;
+        let data = sparse_rows_file_in_pages(Some(25), false, true);
+        let read = |data: &[u8]| {
+            let meta = Arc::new(
+                ParquetMetaDataReader::new()
+                    .with_page_index_policy(PageIndexPolicy::Required)
+                    .parse_and_finish(&bytes::Bytes::from(data.to_vec()))
+                    .unwrap(),
+            );
+            let rows = RowSelection::from(vec![RowSelector::skip(10), RowSelector::select(90), RowSelector::skip(400)]);
+            let windows = super::GroupWindows::new(
+                [(3, Some(rows.clone()))],
+                Box::new(|_, _| Ok(Vec::new())),
+                &meta,
+                &ProjectionMask::all(),
+                Some((Box::new(|_: &[(u64, u64)]| Ok(())), 1)),
+            );
+            (windows.read_ranges(3, Some(&rows)), meta.row_group(3).column(1).byte_range(), meta)
+        };
+        let (ranges, (start, len), meta) = read(&data);
+        let text = |ranges: &[(u64, u64)]| ranges.iter().filter(|r| r.0 >= start && r.0 < start + len).map(|r| r.1).sum::<u64>();
+        assert!(text(&ranges) * 2 < len, "{} of the {len} bytes of the text chunk announced", text(&ranges));
+        // The size of the third page of the text chunk, a zigzag varint after the offset's (thrift's
+        // compact protocol), changed by one as a writer's bug would.
+        let zigzag = |v: i64| {
+            let mut z = ((v << 1) ^ (v >> 63)) as u64;
+            let mut out = Vec::new();
+            while z >= 0x80 {
+                out.push((z & 0x7f) as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+            out
+        };
+        let index = meta.page_index_for_row_group(3);
+        let page = &index.offset_index(1).unwrap().page_locations()[2];
+        let size = zigzag(i64::from(page.compressed_page_size));
+        let pattern: Vec<u8> = [vec![0x16], zigzag(page.offset), vec![0x15], size.clone()].concat();
+        let mut wrong = data.clone();
+        let at = wrong.windows(pattern.len()).rposition(|w| w == pattern).expect("the page's entry in the offset index");
+        wrong[at + pattern.len() - size.len()] ^= 0x02;
+        let (ranges, (_, same_len), _) = read(&wrong);
+        assert_eq!(same_len, len);
+        assert_eq!(text(&ranges), len, "the text chunk is announced whole");
+    }
+
+    #[test]
+    fn offset_indexes_that_do_not_describe_their_chunk_are_refused() {
+        let page = |offset: i64, size: i32| parquet::file::page_index::offset_index::PageLocation {
+            offset,
+            compressed_page_size: size,
+            first_row_index: 0,
+        };
+        let whole = [page(110, 40), page(150, 50)];
+        assert!(super::pages_fill_chunk(&whole, 100, 100)); // a dictionary page of 10 bytes first
+        assert!(super::pages_fill_chunk(&whole, 110, 90));
+        assert!(!super::pages_fill_chunk(&[], 100, 100));
+        assert!(!super::pages_fill_chunk(&[page(110, 41), page(150, 50)], 100, 100)); // a page overlaps the next
+        assert!(!super::pages_fill_chunk(&[page(110, 39), page(150, 50)], 100, 100)); // a gap
+        assert!(!super::pages_fill_chunk(&whole, 100, 99)); // ends past the chunk
+        assert!(!super::pages_fill_chunk(&whole, 100, 101)); // ends short of it
+        assert!(!super::pages_fill_chunk(&whole, 120, 80)); // starts before it
+        assert!(!super::pages_fill_chunk(&[page(110, 0), page(110, 90)], 100, 100));
+        assert!(!super::pages_fill_chunk(&[page(-1, 40)], 0, 39));
+        assert!(!super::pages_fill_chunk(&[page(i64::MAX, 40)], 0, 1));
     }
 
     /// The ids a bbox read of `sparse_rows_file` gives, its covering column announced to
@@ -1345,6 +1673,9 @@ mod tests {
                     Ok(vec![RecordBatch::try_from_iter([("g", Arc::new(Int32Array::from(vec![g as i32])) as ArrayRef)]).unwrap()])
                 }),
                 ranges: vec![vec![(0, u64::MAX), (0, u64::MAX)]; 3],
+                file_bytes: 0,
+                meta: None,
+                leaves: Vec::new(),
                 decoded: vec![u64::MAX; 3],
                 prefetch: Some((Box::new(|_: &[(u64, u64)]| Ok(())), u64::MAX)),
                 announced: 0,
@@ -1386,6 +1717,9 @@ mod tests {
                     Ok(vec![RecordBatch::try_from_iter([("g", Arc::new(Int32Array::from(vec![g as i32])) as ArrayRef)]).unwrap()])
                 }),
                 ranges: (0..16).map(|g| vec![(g * 100, 100)]).collect(),
+                file_bytes: 0,
+                meta: None,
+                leaves: Vec::new(),
                 decoded: vec![1; 16],
                 prefetch: Some((
                     Box::new(move |r: &[(u64, u64)]| {
@@ -1444,6 +1778,9 @@ mod tests {
             ready: Default::default(),
             decode: Box::new(move |g, _| Ok(vec![batch(g)])),
             ranges: (0..4).map(|g| vec![(g * 100, 100)]).collect(),
+            file_bytes: 0,
+            meta: None,
+            leaves: Vec::new(),
             decoded: vec![1; 4],
             prefetch: Some((
                 Box::new(move |r: &[(u64, u64)]| {
@@ -1480,6 +1817,9 @@ mod tests {
             ready: Default::default(),
             decode: Box::new(move |g, _| if g == 1 { Err(perr(&"broken")) } else { Ok(vec![batch(g)]) }),
             ranges: vec![Vec::new(); 3],
+            file_bytes: 0,
+            meta: None,
+            leaves: Vec::new(),
             decoded: vec![0; 3],
             prefetch: None,
             announced: 0,
@@ -1513,6 +1853,9 @@ mod tests {
                     Ok(vec![batch.clone()])
                 }),
                 ranges: vec![Vec::new(); decoded.len()],
+                file_bytes: 0,
+                meta: None,
+                leaves: Vec::new(),
                 decoded: decoded.to_vec(),
                 prefetch: None,
                 announced: 0,

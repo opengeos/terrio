@@ -153,12 +153,14 @@ converted by `terrio convert` or `terrio.convert` to an output written as a stre
 `terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
 then its features in one request) to a temporary file, which the conversion or the stream reads a
 chunk of features at a time; `--spat` filters the features as they are read. A conversion
-downloads it once. A stream whose Arrow schema depends on the values (a geometry encoding other
-than WKB, or date fields) opens the URL twice, once to profile the layer, each time from a copy
-of its own. A read given a spatial filter
+downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
+(a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
+stream read the same copy. With a bbox, the profile pass reads the file again by range requests. A
+read given a spatial filter
 (`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
 reads the index by range requests and fetches only the features found; without one,
-`terrio.open_vector` of a FlatGeobuf URL downloads the whole file first.
+`terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
+and reads every feature of the copy into memory, the bytes GDAL reads.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is
@@ -190,7 +192,8 @@ whatever the number of cores (natively; in WebAssembly, as many as the thread po
 when their chunks would take more than half the memory the process can use, and none more once
 one fails. Reads running at once (threads of a Python program, a tile server) each have their
 own. In a sharded v3 array, a window reads each shard's index, then the inner chunks it needs,
-nearby ones in one range request. Missing chunks read as the fill value. A store is recognized by
+nearby ones in one range request; a window covering every inner chunk of a shard asks for the
+first MiB of the shard together with its index, so that a shard under 1 MiB takes one round. Missing chunks read as the fill value. A store is recognized by
 a path component ending in `.zarr`, or named as GDAL names it: `ZARR:"store"` or `ZARR:"store":/group/array`, the store a URL, an `s3://`, `gs://`
 or `az://` object or a `/vsicurl/`, `/vsis3/`, `/vsigs/` or `/vsiaz/` name. A path may also name
 an array or a group inside the store (`.../S2A_....zarr/measurements/reflectance/r10m/b02`); the
@@ -592,9 +595,20 @@ first: under the default 64 MiB, 16 MiB; under 512 MiB, 128 MiB. A cache size of
 read keeps none of the chunks it covers whole (a later window overlapping such chunks reads them
 again), and a read whose decoded values take more than a quarter of the array's share (or of the
 cache, when smaller) keeps none at all (a decimated read: the values of the window it
-samples): the largest reads, such as that of a whole array, add nothing to the cache. An open
-array's kept chunks are those it read: chunks rewritten in the store meanwhile are read anew by an
-array opened after the change.
+samples): the largest reads, such as that of a whole array, add nothing to the cache. The arrays
+open at once of one array in a local directory (a dataset per thread) share what they keep, and
+that share: a chunk one decoded is placed from memory by the others, and the chunks go with the last
+of them. A chunk is kept with the identity, size and change and modification times of its file
+(its length and modification time elsewhere than on Unix) and placed only while the file has them:
+a chunk rewritten since is read anew by the others, as is a shard's index. An array places the
+chunks it kept itself as it read them, as when it is the only one open. A chunk kept from a file
+whose newest time is less than 2 seconds before the read is not shared: the others read it from the
+file, so that a rewrite of the same size within a tick of the file system's
+clock (a few milliseconds on the common ones, up to 2 seconds on others) cannot leave them a chunk
+served from memory. A file system whose clock differs from the reader's by more than that (a
+network share) weakens the
+guarantee by the difference. Arrays of a store in memory or a remote store keep their own, as
+before.
 
 Lazy GRIB reads keep the bands they decode in the same cache, alongside the decoded chunks of other
 formats and files: they all make room for one another, the least recently used first. A read shares

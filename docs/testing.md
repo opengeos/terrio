@@ -262,17 +262,33 @@ such as "unexpected token" remain intact when no credential parameter is present
 The same policy applies to schemeless `#` fragments. Bare schemeless suffixes
 without a `name=value` credential parameter remain literal filenames or keys;
 queries and fragments of locations with a URL scheme are always redacted.
+An object whose key holds a `?` or `#` (terrio reads `s3://bucket/dem.tif?X-Amz-Signature=...`
+as such a key) is requested with them percent-encoded (`%3F`, `%23`).
+`cargo test -p terrio --lib without_what_follows` checks that the HTTP layer's messages name its
+request URL without what follows them, and that the errors of its copy and batched deletion, and a
+copy report's entries, name it as the rest of terrio does (`s3://bucket/dem.tif?<redacted>`).
 A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.open`,
 `terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
 errors name the file without its query; the whole exception chain is checked. The native
 regressions are `cargo test -p terrio --lib the_error_of_a_remote_file_names_it_without_its_query`.
+`cargo test -p terrio --lib outputs_without` writes to outputs that are not local (URLs
+with a query or a password, a `/vsis3/` name) and to names whose query hides the extension,
+through the raster, vector, in-memory, streamed vector and point cloud writers, and creates point
+cloud files in a directory that does not exist: each error names the output without its userinfo,
+query and fragment, and a local name, `?` included, as given.
+`test_write_errors_redact_output_credentials` writes through `terrio.rio.open` to remote outputs,
+with and without a driver, and checks the whole exception chain.
+`cargo test -p terrio --lib refused_locations_are_named` opens EPT datasets in a remote archive and
+in a byte range of a URL, which the EPT reader refuses, and checks that the refusal names them so.
 `cargo test -p terrio --lib locations_without` opens missing names that terrio reads as local
 paths but that are written as locations (URLs of schemes terrio does not read, such as `ftp://`
-and `gcs://`, and `/vsi` prefixes it does not read, such as `/vsis3_streaming/`), and an `az://`
-location whose account name is not valid, through `open`, `open_raster` (eager and lazy),
-`open_vector` and `info::info_path` (on Unix, without the `gdal` feature). It checks that each
-error names the location without its userinfo, query and fragment, and that a local file name,
-`?` and `#` included, is shown as given.
+and `gcs://`, and `/vsi` prefixes it does not read, such as `/vsis3_streaming/`): alone, with
+the extension of a reader that words its own errors (JPEG 2000, netCDF, HDF5, Arc/Info grid,
+SRTM tile, Zarr store), or wrapped in a subdataset name (`NETCDF:"gcs://...":var`,
+`GTIFF_DIR:1:...`). It also opens an `az://` location whose account name is not valid. The
+opens are `open`, `open_raster` (eager and lazy), `open_vector` and `info::info_path` (on Unix,
+without the `gdal` feature). It checks that each error names the location without its userinfo,
+query and fragment, and that a local file name, `?` and `#` included, is shown as given.
 
 ## Configuration alias precedence
 

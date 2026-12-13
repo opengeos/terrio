@@ -319,26 +319,80 @@ struct Array {
     shard_indexes: ShardIndexes,
     /// The array's decoded chunks in [`crate::block_cache`] ([`decode_chunk`]).
     cache: CacheHandle,
+    /// This open array, among those sharing `cache`: it places the chunks it kept itself as they
+    /// were, and those of the others only from a file still as it was.
+    id: u64,
+    /// Whether an unsharded chunk of a remote store is fetched through the process-wide cache of
+    /// remote files, as its metadata documents are ([`Node::get_document`]): a coordinate array,
+    /// small and read whole by every open of the store.
+    kept_remotely: bool,
 }
 
-/// An open array's identity in [`crate::block_cache`]: the chunks it decoded are dropped with it.
+/// An open array's identity in [`crate::block_cache`]: the chunks it decoded are dropped with the
+/// last open array that has it ([`CacheHandle::of`] shares it among the arrays open at once of a
+/// local store's array).
+#[derive(Debug, Clone)]
+struct CacheHandle(u64, std::sync::Arc<CacheOwner>);
+
+/// Drops the chunks of a [`CacheHandle`] with its last holder.
 #[derive(Debug)]
-struct CacheHandle(u64);
+struct CacheOwner(u64);
 
-impl Default for CacheHandle {
-    fn default() -> Self {
-        Self(crate::block_cache::new_handle())
-    }
-}
-
-impl Drop for CacheHandle {
+impl Drop for CacheOwner {
     fn drop(&mut self) {
         crate::block_cache::remove_handle(self.0);
     }
 }
 
+impl Default for CacheHandle {
+    fn default() -> Self {
+        let id = crate::block_cache::new_handle();
+        Self(id, std::sync::Arc::new(CacheOwner(id)))
+    }
+}
+
+/// What [`CacheHandle::of`] shares a handle by: the store's directory (as the path, not its lossy
+/// name), the node's key and its metadata document.
+type SharedKey = (std::path::PathBuf, String, String);
+
+/// The handles of the arrays open now whose chunks are shared, by [`CacheHandle::of`]'s key.
+static SHARED_HANDLES: std::sync::Mutex<Option<std::collections::HashMap<SharedKey, std::sync::Weak<CacheOwner>>>> =
+    std::sync::Mutex::new(None);
+
+/// Holds the lock of [`SHARED_HANDLES`] across a fork, for [`crate::par`]: the forking thread takes
+/// it before the process is copied and lets it go after, so that the child never starts with it
+/// held by a thread it does not have.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
+    crate::par::fork_safe();
+    held.push(Box::new(SHARED_HANDLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+}
+
+impl CacheHandle {
+    /// The handle of the array at `node` whose metadata document is `meta`: the one the arrays
+    /// open now with the same document at the same place in a local directory share, so that
+    /// several readers of one array (a dataset per thread) decode each chunk once between them,
+    /// within the cache's size. Another reader's own for any other store (a store in memory, a
+    /// remote one, whose objects nothing tells changed), and for an array whose document differs.
+    /// A chunk another reader kept is checked against its file ([`Node::stamp`]).
+    fn of(node: &Node, meta: &Value) -> Self {
+        let Some(root) = node.local_root().filter(|r| !crate::memfs::is_virtual(r)) else { return Self::default() };
+        let key = (root.to_path_buf(), node.store_and_key().1.to_string(), meta.to_string());
+        crate::par::fork_safe();
+        let mut shared = SHARED_HANDLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = shared.get_or_insert_with(Default::default);
+        if let Some(owner) = shared.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Self(owner.0, owner);
+        }
+        shared.retain(|_, w| w.strong_count() > 0);
+        let handle = Self::default();
+        shared.insert(key, std::sync::Arc::downgrade(&handle.1));
+        handle
+    }
+}
+
 /// Parsed shard indexes and the bytes their entries take, at most [`SHARD_INDEX_CACHE_BYTES`].
-type ShardIndexes = std::sync::Mutex<(std::collections::HashMap<String, ShardIndex>, usize)>;
+type ShardIndexes = std::sync::Mutex<(std::collections::HashMap<String, (u64, ShardIndex)>, usize)>;
 
 /// A parsed shard index (see [`parse_index`]).
 type ShardIndex = std::sync::Arc<[Option<(u64, u64)>]>;
@@ -357,10 +411,14 @@ impl Array {
     }
 
     /// The index of the shard `key`, of `count` entries read from `range`, read once while the
-    /// array is open, as zarrita keeps them: a later window, or a strip of a window, in
-    /// the same shard fetches only its inner chunks. `None` when the shard is missing.
-    fn shard_index(&self, key: &str, count: usize, range: Range) -> Result<Option<ShardIndex>> {
-        if let Some(index) = self.shard_indexes.lock().ok().and_then(|c| c.0.get(key).cloned()) {
+    /// array is open, as zarrita keeps them: a later window, or a strip of a window, in the same
+    /// shard fetches only its inner chunks. It is read again when the shard has changed since
+    /// (`stamp`, [`Node::stamp`]); with no stamp (a shard changed less than the store's settle
+    /// time ago) the index the array has is used as it is: indexes are each array's own, never
+    /// shared. `None` when the shard is missing.
+    fn shard_index(&self, key: &str, count: usize, range: Range, stamp: Option<u64>) -> Result<Option<ShardIndex>> {
+        let want = stamp.unwrap_or(0);
+        if let Some(index) = self.cached_shard_index(key, stamp) {
             return Ok(Some(index));
         }
         let Some(bytes) = self.node.get(key, range)? else { return Ok(None) };
@@ -370,19 +428,28 @@ impl Array {
         let index: ShardIndex = parse_index(&bytes[..count * 16]).into();
         // Kept unless another window read it meanwhile, which counted its bytes.
         if let Ok(mut c) = self.shard_indexes.lock()
-            && !c.0.contains_key(key)
+            && c.0.get(key).is_none_or(|(s, _)| stamp.is_some() && *s != want)
         {
             let size = count * std::mem::size_of::<Option<(u64, u64)>>();
             // Dropped all at once when full: an LRU would suit windows wandering over many shards.
             if size <= SHARD_INDEX_CACHE_BYTES {
+                if c.0.remove(key).is_some() {
+                    c.1 -= size;
+                }
                 if c.1 + size > SHARD_INDEX_CACHE_BYTES {
                     *c = Default::default();
                 }
-                c.0.insert(key.to_string(), index.clone());
+                c.0.insert(key.to_string(), (want, index.clone()));
                 c.1 += size;
             }
         }
         Ok(Some(index))
+    }
+
+    /// The index of the shard `key` this array already has ([`Array::shard_index`]).
+    fn cached_shard_index(&self, key: &str, stamp: Option<u64>) -> Option<ShardIndex> {
+        let want = stamp.unwrap_or(0);
+        self.shard_indexes.lock().ok().and_then(|c| c.0.get(key).filter(|(s, _)| stamp.is_none() || *s == want).map(|(_, i)| i.clone()))
     }
 
     /// The fill value as one little-endian element.
@@ -526,7 +593,9 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
             dims,
             attrs,
             shard_indexes: ShardIndexes::default(),
-            cache: CacheHandle::default(),
+            cache: CacheHandle::of(node, &m),
+            id: crate::block_cache::new_handle(),
+            kept_remotely: false,
         }));
     }
     let m = match (v2, node.json("zarr.json")?) {
@@ -576,7 +645,9 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
         dims,
         attrs: m["attributes"].clone(),
         shard_indexes: ShardIndexes::default(),
-        cache: CacheHandle::default(),
+        cache: CacheHandle::of(node, &m),
+        id: crate::block_cache::new_handle(),
+        kept_remotely: false,
     }))
 }
 
@@ -664,9 +735,58 @@ fn v3_pipeline(codecs: &Value, nd: usize, stored: Option<Stored>) -> Result<Pipe
 /// An empty buffer with room for `n` bytes, allocated fallibly (its size comes from a store's
 /// metadata: an allocation that fails is an error for that store, not the end of the process).
 fn buffer(n: usize, what: &str) -> Result<Vec<u8>> {
+    if let Some(spare) = spare(n) {
+        return Ok(spare);
+    }
     let mut out = Vec::new();
     crate::dataset::fallible::reserve(&mut out, n, what)?;
     Ok(out)
+}
+
+/// The most buffers a thread keeps between chunks, and the largest capacity it keeps.
+const SPARE_BUFFERS: usize = 3;
+const SPARE_KEPT: usize = 8 << 20;
+
+thread_local! {
+    /// This thread's buffers of chunks it has read and decoded, empty, for the next chunk: a
+    /// chunk's file and its decoded bytes are each allocated and freed in turn, and the allocator
+    /// returns such blocks to the kernel at every free, so that each chunk faults its pages in
+    /// again (22,700 faults, 30 ms of a 75 ms read of a 64 MB array). A thread's buffers are
+    /// those of the chunk it holds, so the memory kept is at most what a chunk in flight holds,
+    /// and a buffer over [`SPARE_KEPT`] is not kept at all.
+    static SPARE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An empty buffer of at least `n` bytes of capacity from this thread's spares, the smallest that
+/// holds them, or `None`.
+pub(super) fn spare(n: usize) -> Option<Vec<u8>> {
+    SPARE
+        .try_with(|s| {
+            let mut s = s.try_borrow_mut().ok()?;
+            let best = s.iter().enumerate().filter(|(_, v)| v.capacity() >= n).min_by_key(|(_, v)| v.capacity())?.0;
+            Some(s.swap_remove(best))
+        })
+        .ok()
+        .flatten()
+}
+
+/// Keeps `v`'s allocation for this thread's next chunk, unless it is empty or over [`SPARE_KEPT`];
+/// past [`SPARE_BUFFERS`] kept, the smallest is dropped.
+pub(super) fn recycle(mut v: Vec<u8>) {
+    if v.capacity() == 0 || v.capacity() > SPARE_KEPT {
+        return;
+    }
+    v.clear();
+    // A thread that is ending, or a buffer being recycled from inside a borrow, drops it.
+    let _ = SPARE.try_with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.push(v);
+            if s.len() > SPARE_BUFFERS {
+                let smallest = s.iter().enumerate().min_by_key(|(_, v)| v.capacity()).map_or(0, |(i, _)| i);
+                s.swap_remove(smallest);
+            }
+        }
+    });
 }
 
 /// A copy of `b`, allocated fallibly.
@@ -797,7 +917,7 @@ fn gunzip(b: &[u8], most: usize) -> Result<Vec<u8>> {
 /// of whatever a small chunk expands to, and a size the chunk states past `most` is refused
 /// before it is allocated.
 fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
-    Ok(match codec {
+    let out = match codec {
         Codec::Zlib => inflated(&b, most, false, "zlib: a chunk")?.0,
         Codec::Gzip => gunzip(&b, most)?,
         Codec::Zstd => zstd_decode(&b, most)?,
@@ -814,9 +934,11 @@ fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
         Codec::Crc32c => {
             let mut out = b;
             out.truncate(out.len().saturating_sub(4));
-            out
+            return Ok(out);
         }
-    })
+    };
+    recycle(b);
+    Ok(out)
 }
 
 /// The bytes past a block's end that `zrip` keeps room for in its output, which a buffer it
@@ -883,6 +1005,9 @@ fn blosc_decompress(src: &[u8], most: usize) -> Result<Vec<u8>> {
     let large = size > BLOSC_SCRATCH_KEPT;
     let mut out = if large {
         crate::dataset::fallible::filled(nbytes, 0u8, "a Blosc chunk")?
+    } else if let Some(mut spare) = spare(nbytes) {
+        spare.resize(nbytes, 0);
+        spare
     } else {
         crate::dataset::fallible::filled_now(nbytes, 0u8, "a Blosc chunk")?
     };
@@ -1654,42 +1779,112 @@ fn decode_chunk(
     // Keyed by the chunk's place in the grid and an inner chunk's in its shard's index (0 unsharded).
     let slot = chunk_slot(a, idx);
     let cache_key = |inner: usize| Some((slot?, u32::try_from(inner).ok()?));
+    // The chunk's file as it is now ([`Node::stamp`]), taken once and before the file is read, and
+    // only when a chunk may be placed from the cache or kept (an unsharded chunk of a read that
+    // does neither, such as a whole array's, asks the file system nothing; a shard is asked once,
+    // for its index): a kept chunk is placed only if its file is still
+    // as it was, which another reader of the array's chunks ([`CacheHandle::of`]) may have kept long
+    // ago. `None`: the chunk is neither kept nor placed.
+    let stamped = std::sync::OnceLock::new();
+    let stamp_now = || *stamped.get_or_init(|| a.node.stamp(&key));
     // Places the chunk from the cache into the output through `put`, if it is there: whether it was.
     let place_cached = |pipeline: &Pipeline, inner: usize, origin: &[usize], cshape: &[usize]| {
         let Some(chunk) = cache_key(inner).and_then(|(s, i)| crate::block_cache::get(a.cache.0, s, i)) else { return false };
         let tiff::decoder::DecodingResult::U8(bytes) = &chunk.samples else { return false };
+        // Its own, as it kept it; another array's only from a file as it was and settled.
+        if chunk.owner != a.id && stamp_now().is_none_or(|s| chunk.stamp != s) {
+            return false;
+        }
         put(bytes, &stored_strides(pipeline, cshape), origin, cshape);
         true
     };
+    let keeps = |origin: &[usize], cshape: &[usize]| region.is_some_and(|r| partly_covered(a, r, origin, cshape));
     let keep = |inner: usize, origin: &[usize], cshape: &[usize], buf: Decoded| {
+        // Kept with the stamp taken before the read; none taken, or `None` (a file changed less than
+        // the store's settle time ago), leaves 0, which no other array places.
         if let Some((s, i)) = cache_key(inner)
-            && region.is_some_and(|r| partly_covered(a, r, origin, cshape))
+            && keeps(origin, cshape)
         {
-            // A placeholder image size: the cache counts a chunk's bytes, and Zarr reads never
-            // use the size.
-            let len = buf.bytes.len();
-            crate::block_cache::insert_within(a.cache.0, s, i, tiff::decoder::DecodingResult::U8(buf.bytes), (len, 1), kept_per_array());
+            let stamp = stamped.get().copied().flatten().unwrap_or(0);
+            // The chunk's bytes are counted by the cache: Zarr reads never use an image size.
+            crate::block_cache::insert_stamped(
+                a.cache.0,
+                s,
+                i,
+                tiff::decoder::DecodingResult::U8(buf.bytes),
+                (a.id, stamp),
+                kept_per_array(),
+            );
+        } else {
+            // Placed and not kept: its allocation serves this thread's next chunk.
+            recycle(buf.bytes);
         }
     };
     let Some(shard) = p.shard.as_ref().filter(|_| p.codecs.is_empty()) else {
         if place_cached(p, 0, &origin, &a.chunks) {
             return Ok(());
         }
-        let Some(raw) = a.node.get(&key, Range::Whole).map_err(err)? else { return Ok(()) };
-        let buf = chunk_buffer(p, raw, &a.chunks, a.data_type, &fill, allow_big).map_err(err)?;
+        if keeps(&origin, &a.chunks) {
+            stamp_now();
+        }
+        let raw = if a.kept_remotely { a.node.get_document(&key) } else { a.node.get(&key, Range::Whole) };
+        let Some(raw) = raw.map_err(err)? else { return Ok(()) };
+        let buf = chunk_buffer(p, raw, &a.chunks, a.data_type, &fill, allow_big).map_err(|e| {
+            // Not kept for the next open: the server may answer well once it recovers.
+            if a.kept_remotely {
+                a.node.forget_document(&key);
+            }
+            err(e)
+        })?;
         put(&buf.bytes, &buf.strides, &origin, &a.chunks);
         keep(0, &origin, &a.chunks, buf);
         return Ok(());
     };
     let (count, index_len) = shard.index_len(&a.chunks).map_err(err)?;
     let range = if shard.index_at_start { Range::At(0, index_len as u64) } else { Range::Suffix(index_len as u64) };
-    let Some(index) = a.shard_index(&key, count, range).map_err(err)? else { return Ok(()) };
+    // The shard as it is now, before its index is read: that index, and the inner chunks kept
+    // from it, are of the shard that has this stamp.
+    let stamp = stamp_now();
     let inner_grid: Vec<usize> = a.chunks.iter().zip(&shard.chunks).map(|(c, i)| c.div_ceil(*i)).collect();
+    let inner_origin =
+        |j: usize| -> Vec<usize> { unravel(j, &inner_grid).iter().zip(&shard.chunks).zip(&origin).map(|((i, c), o)| o + i * c).collect() };
+    // A shard from a server, read in all its inner chunks, whose index this array has not read:
+    // the first bytes of the shard (all of it when it is smaller) are fetched at the same time as
+    // its index, rather than after it, so that a small shard takes one round. Its first runs are
+    // served from them. A window leaving inner chunks out fetches the index, then only its runs.
+    let head = std::sync::Mutex::new(None);
+    let whole = waiting
+        && inner_at_once >= 2
+        && a.cached_shard_index(&key, stamp).is_none()
+        && (0..count).all(|j| {
+            let o = inner_origin(j);
+            o.iter().zip(&a.shape).any(|(o, n)| o >= n) || wanted(&o, &shard.chunks)
+        });
+    let index = if whole {
+        let first = crate::par::map_waiting(2, 2, |i| {
+            if i == 0 {
+                return a.shard_index(&key, count, range, stamp);
+            }
+            // Not needed: a failed request leaves the read as it is without it.
+            if let Ok(Some(start)) = a.node.get(&key, Range::At(0, MAX_RUN as u64))
+                && let Ok(mut h) = head.lock()
+            {
+                *h = Some(start);
+            }
+            Ok(None)
+        })
+        .map_err(err)?;
+        first.into_iter().next().flatten()
+    } else {
+        a.shard_index(&key, count, range, stamp).map_err(err)?
+    };
+    let Some(index) = index else { return Ok(()) };
+    let head = head.into_inner().map_err(|_| bad("a shard fetch panicked"))?;
     // The inner chunks wanted and not cached, by offset in the shard: (offset, end, origin, index).
     let mut chosen: Vec<(u64, u64, Vec<usize>, usize)> = Vec::new();
     for (j, entry) in index.iter().enumerate() {
         let Some((o, l)) = *entry else { continue };
-        let iorigin: Vec<usize> = unravel(j, &inner_grid).iter().zip(&shard.chunks).zip(&origin).map(|((i, c), o)| o + i * c).collect();
+        let iorigin = inner_origin(j);
         if wanted(&iorigin, &shard.chunks) && !place_cached(&shard.inner, j, &iorigin, &shard.chunks) {
             if !allow_big && l > MAX_CHUNK_BYTES as u64 {
                 return Err(limited(format!("Zarr shard inner chunk of {l} bytes exceeds {MAX_CHUNK_BYTES} byte limit")));
@@ -1730,7 +1925,30 @@ fn decode_chunk(
         }
         let (s, e, to) = runs[r];
         let from = chosen[s].0;
-        let Some(bytes) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
+        // The part of the run inside the head fetched with the index is not fetched again.
+        let held = head.as_deref().and_then(|h| h.get(usize::try_from(from).ok()?..usize::try_from(to).ok()?.min(h.len())));
+        let fetched;
+        let bytes: &[u8] = match held {
+            Some(h) if h.len() as u64 == to - from => h,
+            _ => {
+                let have = held.map_or(0, <[u8]>::len);
+                // A server that ignores ranges cannot finish a run: it is asked for whole.
+                let rest =
+                    (have > 0).then(|| a.node.get(&key, Range::At(from + have as u64, to - from - have as u64))).and_then(Result::ok);
+                fetched = match (rest, held) {
+                    (Some(Some(b)), Some(h)) => [h, &b].concat(),
+                    (Some(None), _) => return Ok(()),
+                    _ => {
+                        if let Some(c) = cancel {
+                            c.check()?;
+                        }
+                        let Some(b) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
+                        b
+                    }
+                };
+                &fetched
+            }
+        };
         let one = |(o, end, iorigin, j): &(u64, u64, Vec<usize>, usize)| -> Result<()> {
             if let Some(c) = cancel {
                 c.check()?;
@@ -2499,6 +2717,17 @@ struct ZarrSource {
     /// Whether its header lists the arrays of the group it was opened by (`SUBDATASET_*` items),
     /// which the whole read ([`read_node`]) does not give.
     lists_subdatasets: bool,
+    /// Redacts location-written local store paths in chunk-read errors after lazy open.
+    redaction: Option<std::sync::Arc<LocalRedaction>>,
+}
+
+impl ZarrSource {
+    fn redact(&self, err: Error) -> Error {
+        match &self.redaction {
+            Some(r) => r.apply(err),
+            None => err,
+        }
+    }
 }
 
 impl crate::cog::WindowSource for ZarrSource {
@@ -2555,7 +2784,7 @@ impl crate::cog::WindowSource for ZarrSource {
         if !window.fits(w, h) {
             return Err(bad(format!("window outside the {w}x{h} level")));
         }
-        l.read_with_cancel(window, bands, cancel)
+        l.read_with_cancel(window, bands, cancel).map_err(|e| self.redact(e))
     }
 
     fn read_for_resampling_with_cancel(
@@ -2581,7 +2810,7 @@ impl crate::cog::WindowSource for ZarrSource {
         cancel: Option<&crate::cancel::Cancellation>,
     ) -> Result<Option<RasterData>> {
         let l = self.levels.get(level).ok_or_else(|| bad(format!("no overview {}", level.saturating_sub(1))))?;
-        l.read_sampled_with_cancel(cols, rows, bands, cancel).map(Some)
+        l.read_sampled_with_cancel(cols, rows, bands, cancel).map(Some).map_err(|e| self.redact(e))
     }
 }
 
@@ -2666,11 +2895,17 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         }
     }
     if gt.is_none() {
+        // The two arrays fetched together on a remote store (one round trip, not two).
         let coord = |d: usize| -> Option<Vec<f64>> {
             let a = sibling(array.dims.get(d)?)?;
+            // A shard is read as before: only an unsharded chunk is kept.
+            let a = Array { kept_remotely: a.pipeline.shard.is_none(), ..a };
             (a.shape == [array.shape[d]]).then(|| read_all_f64(&a)).flatten()
         };
-        if let (Some(x), Some(y)) = (coord(xd), coord(yd))
+        // A read the batch did not run (a fork, a revoked STAC consent) is an error of the open; a
+        // coordinate array that cannot be read, as on a read of it alone, leaves no geotransform.
+        let both = crate::par::map_waiting(2, if waits(&array) { 2 } else { 1 }, |i| Ok(coord(if i == 0 { xd } else { yd })))?;
+        if let [Some(x), Some(y)] = &both[..]
             && cols > 1
             && rows > 1
         {
@@ -2750,7 +2985,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
     levels.insert(0, Level { array, xd, yd, bds, south_up });
-    Ok((header, ZarrSource { levels, lists_subdatasets }))
+    Ok((header, ZarrSource { levels, lists_subdatasets, redaction: None }))
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
@@ -2827,9 +3062,139 @@ fn axes(a: &Array, attrs: &[&Value]) -> (usize, usize) {
     (find(X_NAMES, nd - 1), find(Y_NAMES, nd - 2))
 }
 
+/// Redacts local Zarr store paths written as locations (such as `ftp://user:pw@h/a.zarr`) from
+/// error messages while keeping any `ZARR:"store":/array` child suffix intact.
+struct LocalRedaction {
+    patterns: Vec<(String, String)>,
+}
+
+/// Applies a relative Zarr selector (such as `/../missing`) to an already-redacted base location
+/// (such as `ftp://h/root.zarr`), returning the normalized redacted target (`ftp://h/missing`).
+fn join_redacted_selector(shown: &str, selector: &str) -> String {
+    let (origin, path_part) = if let Some(pos) = shown.find("://") {
+        let host_end = shown[pos + 3..].find('/').map_or(shown.len(), |i| pos + 3 + i);
+        (&shown[..host_end], &shown[host_end..])
+    } else {
+        ("", shown)
+    };
+    let mut segments: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+    for part in selector.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            p => segments.push(p),
+        }
+    }
+    let rebuilt = if origin.is_empty() {
+        if shown.starts_with('/') { format!("/{}", segments.join("/")) } else { segments.join("/") }
+    } else if segments.is_empty() {
+        origin.to_string()
+    } else {
+        format!("{origin}/{}", segments.join("/"))
+    };
+    crate::vfs::shown_local_path(&rebuilt).into_owned()
+}
+
+impl LocalRedaction {
+    /// Builds a redactor for `base_node`, which corresponds to the user-supplied local `path`
+    /// before any `ZARR:"store":/array` child `.join(array)` suffix. Returns `None` when `path`
+    /// is shown verbatim.
+    fn new(base_node: &Node, selected: Option<(&Node, &str)>, path: &Path) -> Option<Self> {
+        let given = path.to_string_lossy();
+        let shown = crate::vfs::shown_local_path(&given);
+        if shown == given {
+            return None;
+        }
+        let full = base_node.display();
+        let (store, key) = base_node.store_and_key();
+        // `full` matches `base_node.display()` and leaves any joined `/array` suffix intact.
+        // Only include `store` or `key` when it can carry credentials or signed queries from `path`
+        // so short non-secret names are not replaced across unrelated message text.
+        let mut patterns: Vec<(String, String)> = Vec::new();
+        let mut push_unique = |cand: &str, repl: &str, override_existing: bool| {
+            if cand.is_empty() {
+                return;
+            }
+            if let Some((_, existing)) = patterns.iter_mut().find(|(p, _)| p == cand) {
+                if override_existing {
+                    *existing = repl.to_string();
+                }
+            } else {
+                patterns.push((cand.to_string(), repl.to_string()));
+            }
+        };
+        let may_carry_credentials = |cand: &str| {
+            crate::vfs::shown_local_path(cand) != cand
+                || cand.contains("://")
+                || cand.contains('@')
+                || cand.contains('?')
+                || cand.contains('#')
+        };
+        for cand in [full.as_str(), store, key, given.as_ref()] {
+            if cand == full.as_str() || cand == given.as_ref() || (key.is_empty() && cand == store) || may_carry_credentials(cand) {
+                push_unique(cand, &shown, false);
+            }
+        }
+        // When a parent-relative selector (such as `../missing` or `..`) normalizes above
+        // `base_node`, normalize against the original path before redacting query/userinfo so
+        // diagnostics name the actual redacted target and override any base store mapping on
+        // equal patterns, while keeping descendant `/array` suffixes intact for child selectors.
+        if let Some((sel, selector)) = selected {
+            let sel_full = sel.display();
+            let is_descendant = sel_full == full || sel_full.strip_prefix(full.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            if !is_descendant {
+                let sel_shown = join_redacted_selector(&given, selector);
+                push_unique(&sel_full, &sel_shown, true);
+                let (sel_store, sel_key) = sel.store_and_key();
+                if may_carry_credentials(sel_key) {
+                    push_unique(sel_key, &sel_shown, true);
+                }
+                if may_carry_credentials(sel_store) {
+                    push_unique(sel_store, &shown, false);
+                }
+            }
+        }
+        patterns.sort_unstable_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+        Some(Self { patterns })
+    }
+
+    /// Replaces any matched pattern in a single left-to-right pass (longest match first) so text
+    /// inserted by an earlier replacement is never re-matched.
+    fn apply(&self, err: Error) -> Error {
+        match err {
+            Error::InvalidData(m) => {
+                let mut out = String::with_capacity(m.len());
+                let mut rest = m.as_str();
+                while !rest.is_empty() {
+                    if let Some((pat, repl)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
+                        out.push_str(repl);
+                        rest = &rest[pat.len()..];
+                    } else if let Some(ch) = rest.chars().next() {
+                        out.push(ch);
+                        rest = &rest[ch.len_utf8()..];
+                    }
+                }
+                Error::InvalidData(out)
+            }
+            e => e,
+        }
+    }
+}
+
+fn redact_local_error(redaction: &Option<std::sync::Arc<LocalRedaction>>, err: Error) -> Error {
+    match redaction {
+        Some(r) => r.apply(err),
+        None => err,
+    }
+}
+
 /// Reads a local Zarr store or array as a raster.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
-    read_node(&Node::local(path))
+    let node = Node::local(path);
+    let redaction = LocalRedaction::new(&node, None, path).map(std::sync::Arc::new);
+    read_node(&node).map_err(|e| redact_local_error(&redaction, e))
 }
 
 fn read_node(node: &Node) -> Result<RasterDataset> {
@@ -2871,25 +3236,34 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Opens the node a dataset name designates (see [`parse_name`]).
-fn open_name(store: &str, array: Option<&str>) -> Result<Node> {
+/// Opens the node a dataset name designates (see [`parse_name`]), returning a redactor for
+/// local stores written as locations so open and lazy chunk-read errors do not leak credentials.
+fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::sync::Arc<LocalRedaction>>)> {
     let loc = crate::vfs::Location::parse(store);
-    let node = match &loc {
+    let (base, local_path) = match &loc {
         crate::vfs::Location::Local(p) => {
             if !is_zarr(p) {
-                return Err(bad(format!("{} is not a Zarr store", p.display())));
+                return Err(bad(format!("{} is not a Zarr store", crate::vfs::shown_path(p))));
             }
-            Node::local(p)
+            (Node::local(p), Some(p.as_path()))
         }
         // Named as given (`az://`, `s3://`...), so that its subdatasets' names open the same way.
         #[cfg(remote)]
-        crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => Node::remote_named(&loc, store)?,
-        _ => return Err(Error::Unsupported(format!("Zarr stores at '{store}' are not supported"))),
+        crate::vfs::Location::Url(_) | crate::vfs::Location::S3 { .. } => (Node::remote_named(&loc, store)?, None),
+        _ => return Err(Error::Unsupported(format!("Zarr stores at '{}' are not supported", crate::vfs::shown_local_path(store)))),
     };
-    Ok(match array {
-        Some(a) => node.join(a.trim_start_matches('/')),
-        None => node,
-    })
+    let (node, redaction) = match array {
+        Some(a) => {
+            let selected = base.join(a.trim_start_matches('/'));
+            let redaction = local_path.and_then(|p| LocalRedaction::new(&base, Some((&selected, a)), p)).map(std::sync::Arc::new);
+            (selected, redaction)
+        }
+        None => {
+            let redaction = local_path.and_then(|p| LocalRedaction::new(&base, None, p)).map(std::sync::Arc::new);
+            (base, redaction)
+        }
+    };
+    Ok((node, redaction))
 }
 
 /// Opens a Zarr store, group or array read by window, chunks read when a window needs them:
@@ -2898,10 +3272,13 @@ fn open_name(store: &str, array: Option<&str>) -> Result<Node> {
 pub(crate) fn open_lazy(name: &str) -> Option<Result<crate::LazyRaster>> {
     let (store, array) = parse_name(name)?;
     // A local store is found by its layout whatever its name: read only if Zarr is allowed.
-    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(|node| {
-        let (header, source) = open_node(&node, true)?;
-        Ok(crate::LazyRaster::from_source(header, Box::new(source)))
-    }))
+    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(
+        |(node, redaction)| {
+            let (header, mut source) = open_node(&node, true).map_err(|e| redact_local_error(&redaction, e))?;
+            source.redaction = redaction;
+            Ok(crate::LazyRaster::from_source(header, Box::new(source)))
+        },
+    ))
 }
 
 /// Opens an array (or the single array of a group) of a store whose objects the caller fetches,
@@ -2922,7 +3299,7 @@ pub(crate) fn open_named(name: &str) -> Option<Result<RasterDataset>> {
     Some(
         super::check_recognised(RasterDriver::Zarr, name)
             .and_then(|()| open_name(&store, array.as_deref()))
-            .and_then(|node| read_node(&node)),
+            .and_then(|(node, redaction)| read_node(&node).map_err(|e| redact_local_error(&redaction, e))),
     )
 }
 
@@ -3818,6 +4195,51 @@ pub(crate) fn write_with(
 mod tests {
     use super::*;
 
+    /// A thread keeps the allocations of the chunk buffers it releases for the next chunk: the
+    /// smallest that holds the size asked, at most [`SPARE_BUFFERS`] of them, none over
+    /// [`SPARE_KEPT`], each empty.
+    #[test]
+    fn spare_chunk_buffers_are_reused_and_bounded() {
+        while spare(0).is_some() {}
+        let (small, large) = (Vec::<u8>::with_capacity(1 << 10), Vec::<u8>::with_capacity(1 << 16));
+        let (small_at, large_at) = (small.as_ptr(), large.as_ptr());
+        recycle(small);
+        recycle(large);
+        assert!(spare(1 << 17).is_none());
+        let mut got = spare(1 << 9).unwrap();
+        assert_eq!(got.as_ptr(), small_at, "the smallest buffer that holds the size");
+        assert!(got.is_empty());
+        got.extend_from_slice(&[7; 100]);
+        recycle(got);
+        assert!(spare(1 << 12).is_some_and(|b| b.as_ptr() == large_at));
+        while spare(0).is_some() {}
+        recycle(Vec::with_capacity(SPARE_KEPT + 1));
+        recycle(Vec::new());
+        assert!(spare(0).is_none(), "a buffer over the cap, or without capacity, is not kept");
+        for i in 0..SPARE_BUFFERS + 2 {
+            recycle(Vec::with_capacity((i + 1) << 10));
+        }
+        let kept = std::iter::from_fn(|| spare(0)).map(|b| b.capacity()).collect::<Vec<_>>();
+        assert_eq!(kept.len(), SPARE_BUFFERS);
+        assert!(kept.iter().all(|&c| c >= 3 << 10), "the smallest are dropped: {kept:?}");
+    }
+
+    /// Chunks decoded and read through a thread's spare buffers give the bytes of those read
+    /// through fresh ones, whatever stale bytes a spare holds.
+    #[test]
+    fn decoding_into_a_spare_buffer_gives_the_same_bytes() {
+        let data: Vec<u8> = (0..70_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let packed = zrip::compress(&data, 3).unwrap();
+        while spare(0).is_some() {}
+        let fresh = decompress(&Codec::Zstd, packed.clone(), data.len()).unwrap();
+        assert_eq!(fresh, data);
+        recycle(vec![0xAA; data.len() + 4096]);
+        let reused = decompress(&Codec::Zstd, packed, data.len()).unwrap();
+        assert_eq!(reused, data);
+        recycle(reused);
+        assert_eq!(decompress(&Codec::Crc32c, [data.as_slice(), &[0; 4]].concat(), data.len()).unwrap(), data);
+    }
+
     /// `proj:projjson` with a NUL (`\u0000`) in its name (EPSG:32631's PROJ 9.8.1 PROJJSON without its code) is
     /// read as without it: the WKT built from it has the name cut at the NUL.
     #[test]
@@ -4264,6 +4686,40 @@ mod tests {
             let (header, _) = open_node(&Node::local(&p), false).unwrap();
             assert_eq!(header.band_color_interp(1), "Alpha");
             assert_eq!(header.band_color_interp(2), "Undefined");
+        }
+    }
+
+    /// A Zarr array reads with Undefined bands, as in GDAL 3.13.3, and a GeoTIFF or COG converted
+    /// from it, streamed or whole, has its first band Gray and the others Undefined, as GDAL's
+    /// `gdal_translate` writes it (GDAL 3.13.3: `Gray` first, for one band and for 3 UInt16
+    /// bands). Values are unchanged.
+    #[test]
+    fn a_converted_zarr_first_band_is_gray() {
+        let dir = tempfile::tempdir().unwrap();
+        for (bands, tile) in [(1usize, None), (1, Some(16u32)), (3, None), (3, Some(16))] {
+            let samples: Vec<u16> = (0..bands * 20 * 20).map(|i| i as u16).collect();
+            let r = common::make_raster(20, 20, bands, RasterData::U16(samples.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None)
+                .unwrap();
+            let store = dir.path().join(format!("{bands}-{tile:?}.zarr"));
+            // As GDAL's stores, which have no COLOR_INTERPRETATION unless given.
+            let colors = vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }; bands];
+            write_with(&r, None, &store, None, &[("FORMAT".into(), "ZARR_V3".into())], &colors).unwrap();
+            let store = store.to_str().unwrap();
+            let header = crate::open_raster_by_window(store).unwrap().header();
+            assert_eq!((1..=bands).map(|b| header.band_color_interp(b)).collect::<Vec<_>>(), vec!["Undefined"; bands]);
+            let expected: Vec<&str> = (0..bands).map(|b| if b == 0 { "Gray" } else { "Undefined" }).collect();
+            for (name, driver) in [("GTiff", RasterDriver::GTiff), ("COG", RasterDriver::Cog)] {
+                let options = crate::RasterWriteOptions { driver: Some(driver), tile_size: tile, ..Default::default() };
+                let streamed = dir.path().join(format!("{bands}-{tile:?}-{name}.tif"));
+                crate::open_raster_by_window(store).unwrap().write(streamed.to_str().unwrap(), &options).unwrap();
+                let whole = dir.path().join(format!("{bands}-{tile:?}-{name}-whole.tif"));
+                crate::write_raster_dataset(&crate::open_raster(store).unwrap(), whole.to_str().unwrap(), &options).unwrap();
+                for path in [&streamed, &whole] {
+                    let back = crate::open_raster(path.to_str().unwrap()).unwrap();
+                    assert_eq!((1..=bands).map(|b| back.band_color_interp(b)).collect::<Vec<_>>(), expected, "{path:?}");
+                    assert_eq!(back.raster.data_u16().unwrap(), samples.as_slice(), "{path:?}");
+                }
+            }
         }
     }
 
@@ -4943,7 +5399,9 @@ mod tests {
         read_region(&a, &[10, 10], &[40, 40]).unwrap();
         assert!(kept(&a, 0, 0) && kept(&a, 3, 1));
         assert!(!kept(&a, 1, 1) && !kept(&a, 2, 2));
-        // 126 x 126 elements (31752 bytes, more than 16 KiB): none kept.
+        // 126 x 126 elements (31752 bytes, more than 16 KiB): none kept (by an array open alone:
+        // one open at the same time would share the chunks the first kept).
+        drop(a);
         let a = read_array(&Node::local(&p)).unwrap();
         read_region(&a, &[1, 1], &[126, 126]).unwrap();
         assert!((0..64).all(|i| !kept(&a, i / 8, i % 8)));
@@ -5000,6 +5458,220 @@ mod tests {
         let a = read_array(&Node::local(&p)).unwrap();
         read_region(&a, &[256, 256], &[1536, 4096]).unwrap();
         assert!(crate::block_cache::contains(a.cache.0, 0, 0) && !crate::block_cache::contains(a.cache.0, 16 + 1, 0));
+    }
+
+    /// The arrays open at once of one local array share their kept chunks: a chunk one decoded is
+    /// placed from memory by the others, whose values are those of a read of their own, a chunk
+    /// whose file changed since is read anew, an array with another metadata document keeps its
+    /// own, and the chunks are dropped with the last of them.
+    #[test]
+    fn arrays_open_at_once_share_their_kept_chunks() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shared.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        let meta = |fill: u8| {
+            format!(
+                r#"{{"zarr_format": 3, "node_type": "array", "shape": [8, 16], "data_type": "uint8",
+                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [8, 8]}}}},
+                "chunk_key_encoding": {{"name": "default", "configuration": {{"separator": "/"}}}}, "fill_value": {fill},
+                "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}"#
+            )
+        };
+        std::fs::write(p.join("zarr.json"), meta(0)).unwrap();
+        // A chunk file of `v`, stamped as modified `secs` seconds after the epoch's tick below.
+        let write = |x: usize, v: u8, secs: u64| {
+            let f = std::fs::File::create(p.join(format!("c/0/{x}"))).unwrap();
+            std::io::Write::write_all(&mut &f, &[v; 64]).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + secs)).unwrap();
+        };
+        write(0, 7, 0);
+        write(1, 9, 0);
+        let node = Node::local(&p);
+        let (a, b) = (read_array(&node).unwrap(), read_array(&node).unwrap());
+        assert_eq!(a.cache.0, b.cache.0, "one handle for the arrays open of the same document");
+        // A window over part of both chunks: the first array keeps them, the second has them.
+        let (start, shape) = (&[2usize, 4][..], &[4usize, 8][..]);
+        let row = |l: u8, r: u8| [[l; 4], [r; 4]].concat();
+        assert_eq!(read_region(&a, start, shape).unwrap(), row(7, 9).repeat(4));
+        assert!(crate::block_cache::contains(b.cache.0, 0, 0) && crate::block_cache::contains(b.cache.0, 1, 0));
+        assert_eq!(read_region(&b, start, shape).unwrap(), row(7, 9).repeat(4));
+        // A chunk rewritten since (modified later) does not match the stamp it was kept with: the
+        // second array reads it anew and replaces the shared entry, which the first then places,
+        // its stamp being the file's.
+        write(1, 5, 10);
+        assert_eq!(read_region(&b, start, shape).unwrap(), row(7, 5).repeat(4));
+        assert_eq!(read_region(&a, start, shape).unwrap(), row(7, 5).repeat(4));
+        // Another metadata document, another handle; the chunks go with the last of the arrays.
+        std::fs::write(p.join("zarr.json"), meta(1)).unwrap();
+        // (a store keeps the documents it read: a new one reads the changed document)
+        let other = read_array(&Node::local(&p)).unwrap();
+        assert_ne!(other.cache.0, a.cache.0);
+        let id = a.cache.0;
+        drop(a);
+        assert!(crate::block_cache::contains(id, 0, 0), "kept while an array of the handle is open");
+        drop(b);
+        assert!(!crate::block_cache::contains(id, 0, 0) && !crate::block_cache::contains(id, 1, 0));
+        assert_eq!(read_array(&Node::local(&p)).unwrap().cache.0, other.cache.0);
+    }
+
+    /// A shard rewritten with another layout is read by every array open at once through its new
+    /// index: an array that kept the old index re-reads it, and never keeps for the others what
+    /// the old index decoded from the new file.
+    #[test]
+    fn a_shard_rewritten_in_another_layout_is_read_through_its_new_index() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shard.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [2, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [1, 8],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_location": "end"}}]}"#,
+        )
+        .unwrap();
+        // Two inner chunks of 8 bytes: rows 0 and 1 in the shard's order `first`, then the index.
+        let write = |rows: [(u8, u64); 2], secs: u64| {
+            let mut shard: Vec<u8> = Vec::new();
+            let mut index = [(0u64, 0u64); 2];
+            for (value, row) in rows.iter() {
+                index[*row as usize] = (shard.len() as u64, 8);
+                shard.extend_from_slice(&[*value; 8]);
+            }
+            for (o, l) in index {
+                shard.extend_from_slice(&o.to_le_bytes());
+                shard.extend_from_slice(&l.to_le_bytes());
+            }
+            let f = std::fs::File::create(p.join("c/0/0")).unwrap();
+            std::io::Write::write_all(&mut &f, &shard).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + secs)).unwrap();
+        };
+        write([(1, 0), (2, 1)], 0);
+        let node = Node::local(&p);
+        let (a, b) = (read_array(&node).unwrap(), read_array(&node).unwrap());
+        // Row 0 only: the first array keeps its inner chunk, and the shard's index.
+        assert_eq!(read_region(&a, &[0, 2], &[1, 4]).unwrap(), [1u8; 4]);
+        // Rewritten with the rows swapped in the file: row 0 is 7s, row 1 is 9s, the same size.
+        write([(9, 1), (7, 0)], 10);
+        // Row 1, which the first array has not kept, is decoded through the index of the new shard.
+        assert_eq!(read_region(&a, &[1, 2], &[1, 4]).unwrap(), [9u8; 4], "the array that kept the old index");
+        assert_eq!(read_region(&b, &[0, 2], &[2, 4]).unwrap(), [[7u8; 4], [9; 4]].concat(), "the array that did not");
+    }
+
+    /// An array keeps and places the chunks it read whatever the age of their file, as before
+    /// arrays shared them; another array places them only from a file changed at least 2 seconds
+    /// before it was read and still as it was: a file system's timestamps may not tell a later
+    /// change within their tick from it.
+    #[test]
+    fn a_chunk_modified_just_now_is_kept_by_its_array_only() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("fresh.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 16], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(p.join("c/0/0"), [3u8; 64]).unwrap();
+        std::fs::write(p.join("c/0/1"), [4u8; 64]).unwrap();
+        // The node settles files after 2 seconds, so the files just written are not settled yet.
+        let node = Node::local_with_settle(&p, std::time::Duration::from_secs(2));
+        let (a, b) = (read_array(&node).unwrap(), read_array(&node).unwrap());
+        let window = (&[2usize, 4][..], &[4usize, 8][..]);
+        let row = |l: u8, r: u8| [[l; 4], [r; 4]].concat().repeat(4);
+        assert_eq!(read_region(&a, window.0, window.1).unwrap(), row(3, 4));
+        assert!(crate::block_cache::contains(a.cache.0, 0, 0), "kept by the array that read it, as on a settled file");
+        assert_eq!(read_region(&a, window.0, window.1).unwrap(), row(3, 4));
+        // Rewritten in the same tick, the same size: the array that read it still has it kept, the
+        // other, which cannot tell the file from the one it kept, reads the file.
+        std::fs::write(p.join("c/0/0"), [6u8; 64]).unwrap();
+        assert_eq!(read_region(&b, window.0, window.1).unwrap(), row(6, 4));
+        assert_eq!(node.stamp("c/0/0"), None);
+    }
+
+    /// Two directories whose names differ only in bytes that are not UTF-8 are two stores: their
+    /// arrays do not share a handle (nor chunks) whatever their names look like in a message.
+    #[cfg(unix)]
+    #[test]
+    fn directories_named_with_different_invalid_utf8_do_not_share_chunks() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let meta = r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#;
+        let store = |byte: u8| {
+            let p = dir.path().join(std::ffi::OsStr::from_bytes(&[b's', byte, b'.', b'z']));
+            std::fs::create_dir_all(p.join("c/0")).unwrap();
+            std::fs::write(p.join("zarr.json"), meta).unwrap();
+            std::fs::write(p.join("c/0/0"), [byte; 64]).unwrap();
+            p
+        };
+        let (p1, p2) = (store(0x80), store(0x81));
+        assert_eq!(p1.display().to_string(), p2.display().to_string(), "the names look alike");
+        let (a, b) = (read_array(&Node::local(&p1)).unwrap(), read_array(&Node::local(&p2)).unwrap());
+        assert_ne!(a.cache.0, b.cache.0, "one handle for two stores");
+        assert_eq!(read_region(&a, &[2, 2], &[2, 2]).unwrap(), [0x80u8; 4]);
+        assert_eq!(read_region(&b, &[2, 2], &[2, 2]).unwrap(), [0x81u8; 4]);
+    }
+
+    /// A dataset per thread over one local array reads what one reader does, the chunks being
+    /// decoded and kept by whichever thread comes first.
+    #[test]
+    fn a_dataset_per_thread_reads_the_values_of_one_reader() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("threads.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [4, 64, 64], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 16, 16]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+        )
+        .unwrap();
+        for b in 0..4usize {
+            for y in 0..4usize {
+                std::fs::create_dir_all(p.join(format!("c/{b}/{y}"))).unwrap();
+                for x in 0..4usize {
+                    let chunk: Vec<u8> = (0..256).map(|i| (b * 61 + y * 17 + x * 5 + i) as u8).collect();
+                    std::fs::write(p.join(format!("c/{b}/{y}/{x}")), chunk).unwrap();
+                }
+            }
+        }
+        let windows: Vec<[usize; 2]> = (0..12).map(|i| [(i * 5) % 40 + 3, (i * 11) % 40 + 7]).collect();
+        let read = |a: &Array, w: &[usize; 2]| read_region(a, &[0, w[0], w[1]], &[4, 20, 20]).unwrap();
+        let alone: Vec<Vec<u8>> = {
+            let a = read_array(&Node::local(&p)).unwrap();
+            windows.iter().map(|w| read(&a, w)).collect()
+        };
+        crate::block_cache::clear();
+        let threads: Vec<Vec<Vec<u8>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|t| {
+                    let (p, windows) = (&p, &windows);
+                    s.spawn(move || {
+                        let a = read_array(&Node::local(p)).unwrap();
+                        windows.iter().skip(t).step_by(4).map(|w| read(&a, w)).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (t, got) in threads.iter().enumerate() {
+            for (k, values) in got.iter().enumerate() {
+                assert_eq!(values, &alone[t + 4 * k], "window {}", t + 4 * k);
+            }
+        }
     }
 
     /// Chunks stored in Fortran order (v2, little- and big-endian) and transposed (v3: by the
@@ -5521,6 +6193,127 @@ mod tests {
         // Uncancelled sampled read still succeeds and preserves sparse chunk selection.
         let ok = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), None).unwrap();
         assert!(ok.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_error_redacts_complete_node_path_when_root_is_an_ancestor_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let ancestor = dir.path().join("ftp:");
+        std::fs::create_dir_all(&ancestor).unwrap();
+        std::fs::write(ancestor.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let node = Node::local(&ancestor).join("user:FAKE-TOKEN@127.0.0.1/missing.zarr");
+        let redaction =
+            LocalRedaction::new(&node, None, Path::new("ftp://user:FAKE-TOKEN@127.0.0.1/missing.zarr")).map(std::sync::Arc::new);
+        let err = read_node(&node).unwrap_err();
+        let redacted = redact_local_error(&redaction, err);
+        let msg = redacted.to_string();
+        assert!(msg.contains("ftp://127.0.0.1/missing.zarr"), "expected redacted location: {msg}");
+        assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
+
+        // Also cover Store::json errors that format the node-relative key separately from store.name.
+        let bad_leaf = ancestor.join("user:FAKE-TOKEN@127.0.0.1/missing.zarr");
+        std::fs::create_dir_all(&bad_leaf).unwrap();
+        std::fs::write(bad_leaf.join(".zarray"), "{not json").unwrap();
+        let err = read_node(&node).unwrap_err();
+        let redacted = redact_local_error(&redaction, err);
+        let msg = redacted.to_string();
+        assert!(msg.contains("ftp://127.0.0.1/missing.zarr"), "expected redacted location: {msg}");
+        assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
+
+        // Replacing `full` must not re-match `key` ("a.zarr") inside the inserted `shown` string.
+        let host_group = dir.path().join("host_only/ftp:/user:FAKE-TOKEN@h");
+        std::fs::create_dir_all(&host_group).unwrap();
+        std::fs::write(host_group.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let leaf_node = Node::local(&host_group).join("a.zarr");
+        let leaf_redaction = LocalRedaction::new(&leaf_node, None, Path::new("ftp://user:FAKE-TOKEN@h/a.zarr")).map(std::sync::Arc::new);
+        let err = read_node(&leaf_node).unwrap_err();
+        let redacted = redact_local_error(&leaf_redaction, err);
+        let msg = redacted.to_string();
+        assert!(msg.starts_with("Zarr: ftp://h/a.zarr:"), "unexpected double replacement: {msg}");
+        assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
+
+        // For `ZARR:"<store>":/arr`, redacting the store prefix preserves the `/arr` suffix and
+        // also redacts chunk-read errors on a lazy `ZarrSource`.
+        let store_dir = dir.path().join("zarr_child/ftp:/user:FAKE-TOKEN@h/a.zarr");
+        let arr_dir = store_dir.join("arr");
+        std::fs::create_dir_all(&arr_dir).unwrap();
+        std::fs::write(store_dir.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(
+            arr_dir.join(".zarray"),
+            r#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f4","compressor":{"id":"gzip","level":1},"fill_value":0.0,"order":"C","filters":null}"#,
+        )
+        .unwrap();
+        std::fs::write(arr_dir.join("0.0"), b"not valid gzip").unwrap();
+        let base_node = Node::local(&store_dir);
+        let child_node = base_node.join("arr");
+        let store_redaction = LocalRedaction::new(&base_node, Some((&child_node, "/arr")), Path::new("ftp://user:FAKE-TOKEN@h/a.zarr"))
+            .map(std::sync::Arc::new);
+        let (header, mut source) = open_node(&child_node, true).unwrap();
+        source.redaction = store_redaction;
+        let lazy_err = crate::cog::WindowSource::read(&mut source, 0, crate::Window::full(header.raster.cols, header.raster.rows), &[1])
+            .unwrap_err()
+            .to_string();
+        assert!(lazy_err.contains("ftp://h/a.zarr/arr/0.0"), "expected preserved array and chunk suffix: {lazy_err}");
+        assert!(!lazy_err.contains("FAKE-TOKEN") && !lazy_err.contains("user:"), "leaked credentials: {lazy_err}");
+
+        // Parent-relative selectors (`../missing`) that normalize above the base store node must
+        // preserve the normalized selected target (`ftp://h/missing`) without leaking credentials.
+        let parent_root = dir.path().join("zarr_parent/ftp:");
+        let parent_host = parent_root.join("user:FAKE-TOKEN@h");
+        let parent_store = parent_host.join("root.zarr");
+        std::fs::create_dir_all(&parent_store).unwrap();
+        std::fs::write(parent_root.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(parent_host.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(parent_store.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let parent_base = Node::local(&parent_store);
+        let escaped = parent_base.join("../missing");
+        let parent_redaction =
+            LocalRedaction::new(&parent_base, Some((&escaped, "/../missing")), Path::new("ftp://user:FAKE-TOKEN@h/root.zarr"))
+                .map(std::sync::Arc::new);
+        let escaped_err = redact_local_error(&parent_redaction, read_node(&escaped).unwrap_err()).to_string();
+        assert!(escaped_err.contains("ftp://h/missing"), "expected normalized target: {escaped_err}");
+        assert!(!escaped_err.contains("FAKE-TOKEN") && !escaped_err.contains("user:"), "leaked credentials: {escaped_err}");
+
+        // Selecting `/..` when the parent group is the store root must override the base store
+        // mapping so diagnostics name `ftp://h` instead of `ftp://h/root.zarr`.
+        let root_host = dir.path().join("zarr_parent_root/ftp:/user:FAKE-TOKEN@h");
+        let root_store = root_host.join("root.zarr");
+        std::fs::create_dir_all(&root_store).unwrap();
+        std::fs::write(root_host.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(root_store.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        let root_base = Node::local(&root_store);
+        let root_escaped = root_base.join("..");
+        let root_redaction = LocalRedaction::new(&root_base, Some((&root_escaped, "/..")), Path::new("ftp://user:FAKE-TOKEN@h/root.zarr"))
+            .map(std::sync::Arc::new);
+        let root_err = redact_local_error(&root_redaction, read_node(&root_escaped).unwrap_err()).to_string();
+        assert!(root_err.contains("ftp://h:") && !root_err.contains("root.zarr"), "expected store-root target: {root_err}");
+        assert!(!root_err.contains("FAKE-TOKEN") && !root_err.contains("user:"), "leaked credentials: {root_err}");
+
+        // Signed-query ancestor stores (normalized paths containing `?` or `#` without `://` or `@`)
+        // must also be redacted when Store::json formats the store name and relative key separately,
+        // and parent-relative selectors normalize against the original path before query redaction.
+        {
+            let query_root = dir.path().join("zarr_query/ftp:/h/root.zarr?sig=FAKE-SIG");
+            let query_child = query_root.join("child");
+            std::fs::create_dir_all(&query_child).unwrap();
+            std::fs::write(query_root.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+            std::fs::write(query_child.join(".zarray"), "{not json").unwrap();
+            let query_node = Node::local(&query_child);
+            let query_redaction =
+                LocalRedaction::new(&query_node, None, Path::new("ftp://h/root.zarr?sig=FAKE-SIG/child")).map(std::sync::Arc::new);
+            let query_err = redact_local_error(&query_redaction, read_node(&query_node).unwrap_err()).to_string();
+            assert!(query_err.contains("ftp://h/root.zarr"), "expected redacted store location: {query_err}");
+            assert!(!query_err.contains("FAKE-SIG") && !query_err.contains("sig="), "leaked signed query: {query_err}");
+
+            let query_escaped = query_node.join("../missing");
+            let query_esc_redaction =
+                LocalRedaction::new(&query_node, Some((&query_escaped, "/../missing")), Path::new("ftp://h/root.zarr?sig=FAKE-SIG/child"))
+                    .map(std::sync::Arc::new);
+            let query_esc_err = redact_local_error(&query_esc_redaction, read_node(&query_escaped).unwrap_err()).to_string();
+            assert!(query_esc_err.contains("ftp://h/root.zarr") && !query_esc_err.contains("ftp://h/missing"), "{query_esc_err}");
+            assert!(!query_esc_err.contains("FAKE-SIG") && !query_esc_err.contains("sig="), "leaked signed query: {query_esc_err}");
+        }
     }
 
     #[test]

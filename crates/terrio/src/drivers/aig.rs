@@ -66,7 +66,8 @@ fn resolve_grid_dir(path: &str) -> RasterResult<String> {
     if p.exists() {
         return Ok(path.to_string());
     }
-    Err(RasterError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, format!("grid directory not found: {path}"))))
+    let shown = crate::vfs::shown_local_path(path);
+    Err(RasterError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, format!("grid directory not found: {shown}"))))
 }
 
 struct HdrAdf {
