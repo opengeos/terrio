@@ -21,9 +21,9 @@
 use super::geojson_lists::{self, State, Typing};
 use crate::crs::SpatialRef;
 use crate::ops::vector_schema::OgrType;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use serde_json::{Map, Value, json};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 /// Options for writing GeoJSON and GeoJSON text sequences.
 #[derive(Debug, Clone, Default)]
@@ -1292,6 +1292,30 @@ pub fn write(layer: &Layer, path: &str, options: &GeoJsonOptions) -> Result<()> 
     Ok(())
 }
 
+/// Encodes a layer as a GeoJSON FeatureCollection in its current CRS without reprojecting or
+/// failing on unnamed CRSs (used for in-memory GeoJSON / `__geo_interface__` exports).
+pub fn to_feature_collection_string(layer: &Layer) -> String {
+    let fields = layer.schema.fields();
+    let features: Vec<Value> = layer
+        .features
+        .iter()
+        .map(|f| {
+            let mut obj = feature_json(f, fields, false, None);
+            if fields.is_empty()
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("properties".into(), Value::Null);
+            }
+            obj
+        })
+        .collect();
+    json!({
+        "type": "FeatureCollection",
+        "features": features,
+    })
+    .to_string()
+}
+
 /// Encodes a layer as a GeoJSON FeatureCollection.
 pub fn to_string(layer: &Layer, options: &GeoJsonOptions) -> Result<String> {
     let mut w = CollectionEncoder::new(layer, options)?;
@@ -1496,6 +1520,9 @@ fn polygon_json(e: &Ring, hs: &[Ring], ccw: bool) -> Value {
 }
 
 fn encode(g: &Geometry, ccw: bool) -> Value {
+    if g.is_curved() {
+        return encode(&g.to_linear(), ccw);
+    }
     match g {
         Geometry::Point(c) => json!({"type": "Point", "coordinates": pos(c)}),
         Geometry::MultiPoint(cs) => json!({"type": "MultiPoint", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
@@ -1511,6 +1538,11 @@ fn encode(g: &Geometry, ccw: bool) -> Value {
         Geometry::GeometryCollection(gs) => {
             json!({"type": "GeometryCollection", "geometries": gs.iter().map(|g| encode(g, ccw)).collect::<Vec<_>>()})
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

@@ -1,18 +1,27 @@
-//! Well-known text geometries.
+//! Well-known text geometries (OGC Simple Features and ISO SQL/MM curved geometries).
 
+use crate::vector::{Coord, Curve, CurveSegment, Geometry, Ring, Surface};
 use std::fmt::Write as _;
-use wbvector::{Coord, Geometry, Ring};
 
-/// Formats a geometry as WKT the way GDAL does: `POINT (1 2)`, `POLYGON Z ((...))`, with closed
-/// rings.
+/// Formats a geometry as ISO WKT the way GDAL does: `POINT (1 2)`, `POLYGON Z ((...))`,
+/// `CIRCULARSTRING (0 0,1 1,2 0)`, with closed rings.
 pub fn format(g: &Geometry) -> String {
     let mut s = String::new();
-    let z = crate::vector::geometry_has_z(g);
-    write_geometry(&mut s, g, z);
+    let (z, m) = crate::vector::geometry_dims(g);
+    write_geometry(&mut s, g, z, m);
     s
 }
 
-fn write_geometry(s: &mut String, g: &Geometry, z: bool) {
+fn dim_suffix(z: bool, m: bool) -> &'static str {
+    match (z, m) {
+        (false, false) => "",
+        (true, false) => " Z",
+        (false, true) => " M",
+        (true, true) => " ZM",
+    }
+}
+
+fn write_geometry(s: &mut String, g: &Geometry, z: bool, m: bool) {
     let name = match g {
         Geometry::Point(_) => "POINT",
         Geometry::LineString(_) => "LINESTRING",
@@ -21,22 +30,31 @@ fn write_geometry(s: &mut String, g: &Geometry, z: bool) {
         Geometry::MultiLineString(_) => "MULTILINESTRING",
         Geometry::MultiPolygon(_) => "MULTIPOLYGON",
         Geometry::GeometryCollection(_) => "GEOMETRYCOLLECTION",
+        Geometry::CircularString(_) => "CIRCULARSTRING",
+        Geometry::CompoundCurve(_) => "COMPOUNDCURVE",
+        Geometry::CurvePolygon { .. } => "CURVEPOLYGON",
+        Geometry::MultiCurve(_) => "MULTICURVE",
+        Geometry::MultiSurface(_) => "MULTISURFACE",
     };
     s.push_str(name);
-    if z && !matches!(g, Geometry::GeometryCollection(_)) {
-        s.push_str(" Z");
+    if !matches!(g, Geometry::GeometryCollection(_)) {
+        s.push_str(dim_suffix(z, m));
+    }
+    if g.is_empty() && !matches!(g, Geometry::Point(_)) {
+        s.push_str(" EMPTY");
+        return;
     }
     s.push(' ');
     match g {
-        Geometry::Point(c) => write_coords(s, std::slice::from_ref(c), false, z),
-        Geometry::LineString(cs) => write_coords(s, cs, false, z),
+        Geometry::Point(c) => write_coords(s, std::slice::from_ref(c), false, z, m),
+        Geometry::LineString(cs) | Geometry::CircularString(cs) => write_coords(s, cs, false, z, m),
         Geometry::MultiPoint(cs) => {
             s.push('(');
             for (i, c) in cs.iter().enumerate() {
                 if i > 0 {
                     s.push(',');
                 }
-                write_coords(s, std::slice::from_ref(c), false, z);
+                write_coords(s, std::slice::from_ref(c), false, z, m);
             }
             s.push(')');
         }
@@ -46,18 +64,18 @@ fn write_geometry(s: &mut String, g: &Geometry, z: bool) {
                 if i > 0 {
                     s.push(',');
                 }
-                write_coords(s, l, false, z);
+                write_coords(s, l, false, z, m);
             }
             s.push(')');
         }
-        Geometry::Polygon { exterior, interiors } => write_polygon(s, exterior, interiors, z),
+        Geometry::Polygon { exterior, interiors } => write_polygon(s, exterior, interiors, z, m),
         Geometry::MultiPolygon(ps) => {
             s.push('(');
             for (i, (e, h)) in ps.iter().enumerate() {
                 if i > 0 {
                     s.push(',');
                 }
-                write_polygon(s, e, h, z);
+                write_polygon(s, e, h, z, m);
             }
             s.push(')');
         }
@@ -67,25 +85,145 @@ fn write_geometry(s: &mut String, g: &Geometry, z: bool) {
                 if i > 0 {
                     s.push(',');
                 }
-                write_geometry(s, g, z);
+                write_geometry(s, g, z, m);
+            }
+            s.push(')');
+        }
+        Geometry::CompoundCurve(segs) => write_compound_curve_body(s, segs, z, m),
+        Geometry::CurvePolygon { exterior, interiors } => {
+            s.push('(');
+            write_curve_member(s, exterior, z, m);
+            for hole in interiors {
+                s.push(',');
+                write_curve_member(s, hole, z, m);
+            }
+            s.push(')');
+        }
+        Geometry::MultiCurve(curves) => {
+            s.push('(');
+            for (i, c) in curves.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                write_curve_member(s, c, z, m);
+            }
+            s.push(')');
+        }
+        Geometry::MultiSurface(surfaces) => {
+            s.push('(');
+            for (i, surf) in surfaces.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                match surf {
+                    Surface::Polygon { exterior, interiors } => {
+                        if exterior.0.is_empty() {
+                            s.push_str("POLYGON");
+                            s.push_str(dim_suffix(z, m));
+                            s.push_str(" EMPTY");
+                        } else {
+                            write_polygon(s, exterior, interiors, z, m);
+                        }
+                    }
+                    Surface::CurvePolygon { exterior, interiors } => {
+                        s.push_str("CURVEPOLYGON");
+                        s.push_str(dim_suffix(z, m));
+                        if exterior.is_empty() {
+                            s.push_str(" EMPTY");
+                        } else {
+                            s.push_str(" (");
+                            write_curve_member(s, exterior, z, m);
+                            for hole in interiors {
+                                s.push(',');
+                                write_curve_member(s, hole, z, m);
+                            }
+                            s.push(')');
+                        }
+                    }
+                }
             }
             s.push(')');
         }
     }
 }
 
-fn write_polygon(s: &mut String, exterior: &Ring, interiors: &[Ring], z: bool) {
+fn write_compound_curve_body(s: &mut String, segs: &[CurveSegment], z: bool, m: bool) {
+    s.push('(');
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        match seg {
+            CurveSegment::LineString(cs) => {
+                if cs.is_empty() {
+                    s.push_str("LINESTRING");
+                    s.push_str(dim_suffix(z, m));
+                    s.push_str(" EMPTY");
+                } else {
+                    write_coords(s, cs, false, z, m);
+                }
+            }
+            CurveSegment::CircularString(cs) => {
+                s.push_str("CIRCULARSTRING");
+                s.push_str(dim_suffix(z, m));
+                if cs.is_empty() {
+                    s.push_str(" EMPTY");
+                } else {
+                    s.push(' ');
+                    write_coords(s, cs, false, z, m);
+                }
+            }
+        }
+    }
+    s.push(')');
+}
+
+fn write_curve_member(s: &mut String, c: &Curve, z: bool, m: bool) {
+    match c {
+        Curve::LineString(cs) => {
+            if cs.is_empty() {
+                s.push_str("LINESTRING");
+                s.push_str(dim_suffix(z, m));
+                s.push_str(" EMPTY");
+            } else {
+                write_coords(s, cs, false, z, m);
+            }
+        }
+        Curve::CircularString(cs) => {
+            s.push_str("CIRCULARSTRING");
+            s.push_str(dim_suffix(z, m));
+            if cs.is_empty() {
+                s.push_str(" EMPTY");
+            } else {
+                s.push(' ');
+                write_coords(s, cs, false, z, m);
+            }
+        }
+        Curve::CompoundCurve(segs) => {
+            s.push_str("COMPOUNDCURVE");
+            s.push_str(dim_suffix(z, m));
+            if segs.is_empty() {
+                s.push_str(" EMPTY");
+            } else {
+                s.push(' ');
+                write_compound_curve_body(s, segs, z, m);
+            }
+        }
+    }
+}
+
+fn write_polygon(s: &mut String, exterior: &Ring, interiors: &[Ring], z: bool, m: bool) {
     s.push('(');
     for (i, r) in std::iter::once(exterior).chain(interiors).enumerate() {
         if i > 0 {
             s.push(',');
         }
-        write_coords(s, &r.0, true, z);
+        write_coords(s, &r.0, true, z, m);
     }
     s.push(')');
 }
 
-fn write_coords(s: &mut String, cs: &[Coord], close: bool, z: bool) {
+fn write_coords(s: &mut String, cs: &[Coord], close: bool, z: bool, m: bool) {
     s.push('(');
     let first = (close && crate::vector::ring_needs_closing(cs)).then(|| &cs[0]);
     for (i, c) in cs.iter().chain(first).enumerate() {
@@ -95,6 +233,9 @@ fn write_coords(s: &mut String, cs: &[Coord], close: bool, z: bool) {
         let _ = write!(s, "{} {}", c.x, c.y);
         if z {
             let _ = write!(s, " {}", c.z.unwrap_or(0.0));
+        }
+        if m {
+            let _ = write!(s, " {}", c.m.unwrap_or(0.0));
         }
     }
     s.push(')');
@@ -115,18 +256,48 @@ pub(crate) fn split_srid_prefix(text: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
-/// Parses a WKT geometry such as `POINT (1 2)` or `MULTIPOLYGON Z (((...)))`, with an optional
-/// EWKT `SRID=4326;` prefix. Returns `None` for empty geometries and text that is not WKT.
-pub fn parse(text: &str) -> Option<Geometry> {
+fn parse_typed(text: &str) -> Option<(String, Option<Geometry>)> {
     let text = text.trim();
     let text = match split_srid_prefix(text) {
         Some((_, geometry)) => geometry?,
         None => text,
     };
     let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
-    let g = p.geometry()?;
+    let typed = p.geometry_typed()?;
     p.skip_ws();
-    (p.i == p.s.len()).then_some(g).flatten()
+    (p.i == p.s.len()).then_some(typed)
+}
+
+/// Parses a WKT geometry such as `POINT (1 2)`, `MULTIPOLYGON Z (((...)))`, or
+/// `CIRCULARSTRING (0 0, 1 1, 2 0)`, with an optional EWKT `SRID=4326;` prefix.
+/// Returns `None` for empty geometries and text that is not WKT.
+pub fn parse(text: &str) -> Option<Geometry> {
+    parse_typed(text)?.1
+}
+
+/// Parses a WKT geometry, preserving concrete empty geometries (such as `LINESTRING EMPTY`,
+/// `POLYGON EMPTY`, `MULTIPOINT EMPTY`, `GEOMETRYCOLLECTION EMPTY`, and curved empty types) so
+/// `WKB -> WKT -> Geometry` round-trips for every empty geometry `Geometry` can represent.
+/// Returns `None` for malformed WKT and `POINT EMPTY` (which `Geometry::Point` cannot represent).
+pub fn parse_including_empty(text: &str) -> Option<Geometry> {
+    let (tag, g) = parse_typed(text)?;
+    match g {
+        Some(geom) => Some(geom),
+        None => match tag.as_str() {
+            "LINESTRING" => Some(Geometry::LineString(Vec::new())),
+            "POLYGON" => Some(Geometry::Polygon { exterior: Ring::new(Vec::new()), interiors: Vec::new() }),
+            "MULTIPOINT" => Some(Geometry::MultiPoint(Vec::new())),
+            "MULTILINESTRING" => Some(Geometry::MultiLineString(Vec::new())),
+            "MULTIPOLYGON" => Some(Geometry::MultiPolygon(Vec::new())),
+            "GEOMETRYCOLLECTION" => Some(Geometry::GeometryCollection(Vec::new())),
+            "CIRCULARSTRING" => Some(Geometry::CircularString(Vec::new())),
+            "COMPOUNDCURVE" => Some(Geometry::CompoundCurve(Vec::new())),
+            "CURVEPOLYGON" => Some(Geometry::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() }),
+            "MULTICURVE" => Some(Geometry::MultiCurve(Vec::new())),
+            "MULTISURFACE" => Some(Geometry::MultiSurface(Vec::new())),
+            _ => None,
+        },
+    }
 }
 
 const MAX_DEPTH: usize = 64;
@@ -185,25 +356,7 @@ impl Parser<'_> {
         out
     }
 
-    fn geometry_inner(&mut self) -> Option<Option<Geometry>> {
-        let kind = self.word();
-        let mut dims = Dims { z: false, m: false };
-        let mut tag = kind;
-        if !is_kind(&tag) {
-            // Joined forms such as POINTZ.
-            for suffix in ["ZM", "Z", "M"] {
-                if let Some(base) = tag.strip_suffix(suffix)
-                    && is_kind(base)
-                {
-                    dims = Dims { z: suffix.contains('Z'), m: suffix.contains('M') };
-                    tag = base.to_string();
-                    break;
-                }
-            }
-        }
-        if !is_kind(&tag) {
-            return None;
-        }
+    fn parse_dims_after_kind(&mut self, mut dims: Dims) -> Option<Option<Dims>> {
         let save = self.i;
         match self.word().as_str() {
             "ZM" => dims = Dims { z: true, m: true },
@@ -218,9 +371,45 @@ impl Parser<'_> {
             return Some(None);
         }
         self.i = save;
+        Some(Some(dims))
+    }
+
+    fn geometry_inner(&mut self) -> Option<Option<Geometry>> {
+        self.geometry_typed().map(|(_, g)| g)
+    }
+
+    fn geometry_typed(&mut self) -> Option<(String, Option<Geometry>)> {
+        let kind = self.word();
+        let mut dims = Dims { z: false, m: false };
+        let mut tag = kind;
+        if !is_kind(&tag) {
+            // Joined forms such as POINTZ or CIRCULARSTRINGZ.
+            for suffix in ["ZM", "Z", "M"] {
+                if let Some(base) = tag.strip_suffix(suffix)
+                    && is_kind(base)
+                {
+                    dims = Dims { z: suffix.contains('Z'), m: suffix.contains('M') };
+                    tag = base.to_string();
+                    break;
+                }
+            }
+        }
+        if !is_kind(&tag) {
+            return None;
+        }
+        let Some(dims) = self.parse_dims_after_kind(dims)? else {
+            return Some((tag, None));
+        };
         let g = match tag.as_str() {
             "POINT" => Geometry::Point(self.coords(dims)?.into_iter().next()?),
             "LINESTRING" => Geometry::LineString(self.coords(dims)?),
+            "CIRCULARSTRING" => {
+                let cs = self.coords(dims)?;
+                if !crate::vector::curve::is_valid_circular_string_len(cs.len()) {
+                    return None;
+                }
+                Geometry::CircularString(cs)
+            }
             "POLYGON" => {
                 let (exterior, interiors) = self.polygon(dims)?;
                 Geometry::Polygon { exterior, interiors }
@@ -249,9 +438,63 @@ impl Parser<'_> {
             "MULTILINESTRING" => Geometry::MultiLineString(self.list(|p| p.coords(dims))?),
             "MULTIPOLYGON" => Geometry::MultiPolygon(self.list(|p| p.polygon(dims))?),
             "GEOMETRYCOLLECTION" => Geometry::GeometryCollection(self.list(|p| p.geometry())?.into_iter().flatten().collect()),
+            "COMPOUNDCURVE" => Geometry::CompoundCurve(self.compound_curve_segments(dims)?),
+            "CURVEPOLYGON" => {
+                let mut rings = self.list(|p| p.curve_member(dims))?.into_iter();
+                let exterior = rings.next()?;
+                Geometry::CurvePolygon { exterior, interiors: rings.collect() }
+            }
+            "MULTICURVE" => Geometry::MultiCurve(self.list(|p| p.curve_member(dims))?),
+            "MULTISURFACE" => Geometry::MultiSurface(self.list(|p| p.surface_member(dims))?),
             _ => return None,
         };
-        Some(Some(g))
+        Some((tag, Some(g)))
+    }
+
+    fn compound_curve_segments(&mut self, dims: Dims) -> Option<Vec<CurveSegment>> {
+        self.list(|p| {
+            if p.peek() == Some(b'(') {
+                return Some(CurveSegment::LineString(p.coords(dims)?));
+            }
+            match p.geometry_typed()? {
+                (_, Some(Geometry::LineString(cs))) => Some(CurveSegment::LineString(cs)),
+                (_, Some(Geometry::CircularString(cs))) => Some(CurveSegment::CircularString(cs)),
+                (t, None) if t == "LINESTRING" => Some(CurveSegment::LineString(Vec::new())),
+                (t, None) if t == "CIRCULARSTRING" => Some(CurveSegment::CircularString(Vec::new())),
+                _ => None,
+            }
+        })
+    }
+
+    fn curve_member(&mut self, dims: Dims) -> Option<Curve> {
+        if self.peek() == Some(b'(') {
+            return Some(Curve::LineString(self.coords(dims)?));
+        }
+        match self.geometry_typed()? {
+            (_, Some(Geometry::LineString(cs))) => Some(Curve::LineString(cs)),
+            (_, Some(Geometry::CircularString(cs))) => Some(Curve::CircularString(cs)),
+            (_, Some(Geometry::CompoundCurve(segs))) => Some(Curve::CompoundCurve(segs)),
+            (t, None) if t == "LINESTRING" => Some(Curve::LineString(Vec::new())),
+            (t, None) if t == "CIRCULARSTRING" => Some(Curve::CircularString(Vec::new())),
+            (t, None) if t == "COMPOUNDCURVE" => Some(Curve::CompoundCurve(Vec::new())),
+            _ => None,
+        }
+    }
+
+    fn surface_member(&mut self, dims: Dims) -> Option<Surface> {
+        if self.peek() == Some(b'(') {
+            let (exterior, interiors) = self.polygon(dims)?;
+            return Some(Surface::Polygon { exterior, interiors });
+        }
+        match self.geometry_typed()? {
+            (_, Some(Geometry::Polygon { exterior, interiors })) => Some(Surface::Polygon { exterior, interiors }),
+            (_, Some(Geometry::CurvePolygon { exterior, interiors })) => Some(Surface::CurvePolygon { exterior, interiors }),
+            (t, None) if t == "POLYGON" => Some(Surface::Polygon { exterior: Ring::default(), interiors: Vec::new() }),
+            (t, None) if t == "CURVEPOLYGON" => {
+                Some(Surface::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() })
+            }
+            _ => None,
+        }
     }
 
     fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
@@ -337,7 +580,21 @@ pub fn looks_like(text: &str) -> bool {
 }
 
 fn is_kind(s: &str) -> bool {
-    matches!(s, "POINT" | "LINESTRING" | "POLYGON" | "MULTIPOINT" | "MULTILINESTRING" | "MULTIPOLYGON" | "GEOMETRYCOLLECTION")
+    matches!(
+        s,
+        "POINT"
+            | "LINESTRING"
+            | "POLYGON"
+            | "MULTIPOINT"
+            | "MULTILINESTRING"
+            | "MULTIPOLYGON"
+            | "GEOMETRYCOLLECTION"
+            | "CIRCULARSTRING"
+            | "COMPOUNDCURVE"
+            | "CURVEPOLYGON"
+            | "MULTICURVE"
+            | "MULTISURFACE"
+    )
 }
 
 #[cfg(test)]
@@ -346,7 +603,14 @@ mod tests {
 
     #[test]
     fn joined_dimension_suffixes_look_like_wkt() {
-        for text in ["POINTZ (1 2 3)", "LINESTRINGM (0 0 1, 1 1 2)", "polygonzm ((0 0 0 0, 1 0 0 0, 1 1 0 0, 0 0 0 0))", "POINTZ(1 2 3)"] {
+        for text in [
+            "POINTZ (1 2 3)",
+            "LINESTRINGM (0 0 1, 1 1 2)",
+            "polygonzm ((0 0 0 0, 1 0 0 0, 1 1 0 0, 0 0 0 0))",
+            "POINTZ(1 2 3)",
+            "CIRCULARSTRINGZ (0 0 1, 1 1 2, 2 0 3)",
+            "COMPOUNDCURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0))",
+        ] {
             assert!(looks_like(text), "{text}");
         }
         assert!(!looks_like("POINTS (1 2)"));
@@ -372,6 +636,8 @@ mod tests {
         };
         assert_eq!(gs.len(), 2);
         assert_eq!(parse("POINT EMPTY"), None);
+        assert_eq!(parse("CIRCULARSTRING (0 0, 1 1)"), None);
+        assert_eq!(parse("CIRCULARSTRING (0 0, 1 1, 2 0, 3 1)"), None);
         assert_eq!(parse("hello"), None);
         assert_eq!(parse("POINT (1 2) junk"), None);
         // What is written parses back.
@@ -380,6 +646,15 @@ mod tests {
             "POLYGON Z ((0 0 1,4 0 1,4 4 1,0 0 1))",
             "MULTIPOINT ((1 2),(3 4))",
             "GEOMETRYCOLLECTION (POINT (1 2),LINESTRING (0 0,1 1))",
+            "CIRCULARSTRING (0 0,1 1,2 0)",
+            "CIRCULARSTRING Z (0 0 10,1 1 20,2 0 30)",
+            "COMPOUNDCURVE ((0 0,1 0),CIRCULARSTRING (1 0,2 1,3 0))",
+            "CURVEPOLYGON (CIRCULARSTRING (0 0,2 0,0 0))",
+            "CURVEPOLYGON (COMPOUNDCURVE ((0 0,4 0),CIRCULARSTRING (4 0,5 1,4 2),(4 2,0 2,0 0)),(1 0.5,2 0.5,2 1.5,1 1.5,1 0.5))",
+            "MULTICURVE ((0 0,1 1),CIRCULARSTRING (1 1,2 2,3 1),COMPOUNDCURVE ((3 1,4 1),CIRCULARSTRING (4 1,5 2,6 1)))",
+            "MULTICURVE (COMPOUNDCURVE EMPTY,CIRCULARSTRING EMPTY,LINESTRING EMPTY,(0 0,1 1))",
+            "MULTISURFACE (((0 0,1 0,1 1,0 0)),CURVEPOLYGON (CIRCULARSTRING (10 0,12 0,10 0)))",
+            "MULTISURFACE (POLYGON EMPTY,CURVEPOLYGON EMPTY,CURVEPOLYGON (CIRCULARSTRING (10 0,12 0,10 0)))",
         ] {
             let g = parse(wkt).unwrap();
             assert_eq!(format(&g), wkt);

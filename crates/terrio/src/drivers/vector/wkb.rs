@@ -2,7 +2,7 @@
 
 #[cfg(feature = "sqlite")]
 use crate::vector::cursor::DecodeBudget;
-use wbvector::{Coord, Geometry, Ring};
+use crate::vector::{Coord, Curve, CurveSegment, Geometry, Ring, Surface};
 
 /// Decodes supported WKB and EWKB directly, allocating coordinate vectors at their final size.
 /// Unlike `Geometry::from_wkb`, this skips EWKB SRIDs and rejects reserved type bits explicitly.
@@ -78,10 +78,52 @@ fn write_iso_wkb_dims(out: &mut Vec<u8>, geometry: &Geometry, z: bool, m: bool) 
             ring(out, hole, z, m);
         }
     }
+    fn write_segment(out: &mut Vec<u8>, seg: &CurveSegment, z: bool, m: bool) {
+        match seg {
+            CurveSegment::LineString(cs) => {
+                header(out, 2, z, m);
+                line(out, cs, z, m);
+            }
+            CurveSegment::CircularString(cs) => {
+                header(out, 8, z, m);
+                line(out, cs, z, m);
+            }
+        }
+    }
+    fn write_curve(out: &mut Vec<u8>, c: &Curve, z: bool, m: bool) {
+        match c {
+            Curve::LineString(cs) => {
+                header(out, 2, z, m);
+                line(out, cs, z, m);
+            }
+            Curve::CircularString(cs) => {
+                header(out, 8, z, m);
+                line(out, cs, z, m);
+            }
+            Curve::CompoundCurve(segs) => {
+                header(out, 9, z, m);
+                count(out, segs.len());
+                for seg in segs {
+                    write_segment(out, seg, z, m);
+                }
+            }
+        }
+    }
+    fn write_curve_polygon(out: &mut Vec<u8>, exterior: &Curve, interiors: &[Curve], z: bool, m: bool) {
+        if exterior.is_empty() && interiors.iter().all(Curve::is_empty) {
+            count(out, 0);
+            return;
+        }
+        count(out, 1 + interiors.len());
+        write_curve(out, exterior, z, m);
+        for hole in interiors {
+            write_curve(out, hole, z, m);
+        }
+    }
     header(out, geometry.geom_type().wkb_type(), z, m);
     match geometry {
         Geometry::Point(c) => coord(out, c, z, m),
-        Geometry::LineString(cs) => line(out, cs, z, m),
+        Geometry::LineString(cs) | Geometry::CircularString(cs) => line(out, cs, z, m),
         Geometry::Polygon { exterior, interiors } => polygon(out, exterior, interiors, z, m),
         Geometry::MultiPoint(cs) => {
             count(out, cs.len());
@@ -108,6 +150,34 @@ fn write_iso_wkb_dims(out: &mut Vec<u8>, geometry: &Geometry, z: bool, m: bool) 
             count(out, children.len());
             for child in children {
                 write_iso_wkb_dims(out, child, z, m);
+            }
+        }
+        Geometry::CompoundCurve(segs) => {
+            count(out, segs.len());
+            for seg in segs {
+                write_segment(out, seg, z, m);
+            }
+        }
+        Geometry::CurvePolygon { exterior, interiors } => write_curve_polygon(out, exterior, interiors, z, m),
+        Geometry::MultiCurve(curves) => {
+            count(out, curves.len());
+            for c in curves {
+                write_curve(out, c, z, m);
+            }
+        }
+        Geometry::MultiSurface(surfaces) => {
+            count(out, surfaces.len());
+            for s in surfaces {
+                match s {
+                    Surface::Polygon { exterior, interiors } => {
+                        header(out, 3, z, m);
+                        polygon(out, exterior, interiors, z, m);
+                    }
+                    Surface::CurvePolygon { exterior, interiors } => {
+                        header(out, 10, z, m);
+                        write_curve_polygon(out, exterior, interiors, z, m);
+                    }
+                }
             }
         }
     }
@@ -296,6 +366,42 @@ impl Wkb<'_> {
                 _ => None,
             })?),
             7 => Geometry::GeometryCollection(self.members(le, Some)?),
+            8 => {
+                let cs = self.coords(le, z, m)?;
+                if !crate::vector::curve::is_valid_circular_string_len(cs.len()) {
+                    return None;
+                }
+                Geometry::CircularString(cs)
+            }
+            9 => Geometry::CompoundCurve(self.members(le, |g| match g {
+                Geometry::LineString(cs) => Some(CurveSegment::LineString(cs)),
+                Geometry::CircularString(cs) => Some(CurveSegment::CircularString(cs)),
+                _ => None,
+            })?),
+            10 => {
+                let rings = self.members(le, |g| match g {
+                    Geometry::LineString(cs) => Some(Curve::LineString(cs)),
+                    Geometry::CircularString(cs) => Some(Curve::CircularString(cs)),
+                    Geometry::CompoundCurve(segs) => Some(Curve::CompoundCurve(segs)),
+                    _ => None,
+                })?;
+                let mut iter = rings.into_iter();
+                match iter.next() {
+                    None => Geometry::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() },
+                    Some(exterior) => Geometry::CurvePolygon { exterior, interiors: iter.collect() },
+                }
+            }
+            11 => Geometry::MultiCurve(self.members(le, |g| match g {
+                Geometry::LineString(cs) => Some(Curve::LineString(cs)),
+                Geometry::CircularString(cs) => Some(Curve::CircularString(cs)),
+                Geometry::CompoundCurve(segs) => Some(Curve::CompoundCurve(segs)),
+                _ => None,
+            })?),
+            12 => Geometry::MultiSurface(self.members(le, |g| match g {
+                Geometry::Polygon { exterior, interiors } => Some(Surface::Polygon { exterior, interiors }),
+                Geometry::CurvePolygon { exterior, interiors } => Some(Surface::CurvePolygon { exterior, interiors }),
+                _ => None,
+            })?),
             _ => return None,
         })
     }
@@ -504,5 +610,26 @@ mod tests {
             let mut budget = limits.decode_budget(gc_wkb.len()).unwrap();
             assert_eq!(from_wkb_exact(&gc_wkb, &mut budget).unwrap(), Some((expected_gc, (true, true))));
         }
+    }
+
+    #[test]
+    fn rejects_circular_string_with_invalid_point_count() {
+        // 2-point CircularString (WKB type 8, little-endian, 2 points) is invalid per ISO SQL/MM.
+        let mut two_pts = vec![1u8];
+        two_pts.extend_from_slice(&8u32.to_le_bytes());
+        two_pts.extend_from_slice(&2u32.to_le_bytes());
+        for v in [0.0f64, 0.0, 1.0, 1.0] {
+            two_pts.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(from_wkb(&two_pts), None);
+
+        // 4-point CircularString is also invalid (even count).
+        let mut four_pts = vec![1u8];
+        four_pts.extend_from_slice(&8u32.to_le_bytes());
+        four_pts.extend_from_slice(&4u32.to_le_bytes());
+        for v in [0.0f64, 0.0, 1.0, 1.0, 2.0, 0.0, 3.0, 1.0] {
+            four_pts.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(from_wkb(&four_pts), None);
     }
 }

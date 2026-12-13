@@ -7,8 +7,8 @@
 //! vector input.
 
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result};
-use wbvector::{Coord, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// Options of [`make_point`].
 #[derive(Debug, Clone, Default)]
@@ -85,7 +85,7 @@ pub fn make_point(layer: &Layer, o: &MakePointOptions) -> Result<Layer> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Feature, FieldDef};
+    use crate::vector::{Feature, FieldDef};
 
     fn layer() -> Layer {
         let mut l = Layer::new("t").with_epsg(32613);

@@ -126,5 +126,5 @@ fn inline_geometries_take_the_layer_and_feature_range_options() {
 fn lists_take_wkt_strings() {
     let layer = super::parse_geometries(r#"["POINT (1 2)", {"type": "Point", "coordinates": [3, 4]}]"#, "g").unwrap();
     assert_eq!(layer.features.len(), 2);
-    assert_eq!(layer.features[0].geometry, Some(wbvector::Geometry::point(1.0, 2.0)));
+    assert_eq!(layer.features[0].geometry, Some(crate::vector::Geometry::point(1.0, 2.0)));
 }

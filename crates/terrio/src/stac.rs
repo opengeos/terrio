@@ -1371,7 +1371,7 @@ fn read_pages(mut doc: Value, mut cur: Request, max_items: usize, out: &mut Item
 }
 
 /// The footprints of items as a vector layer, read as GDAL reads STAC GeoJSON.
-fn footprints(items: &[(Value, String)], name: &str) -> Result<wbvector::Layer> {
+fn footprints(items: &[(Value, String)], name: &str) -> Result<crate::vector::Layer> {
     let features: Vec<&Value> = items.iter().map(|(v, _)| v).collect();
     let fc = json!({"type": "FeatureCollection", "features": features});
     let bytes = serde_json::to_vec(&fc).map_err(bad)?;

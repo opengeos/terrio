@@ -2866,9 +2866,11 @@ PATHS["zarr-write"] = [
 class GeoParquetWrite:
     """GeoParquet writes of the GeoParquet fixtures, one per geometry type.
 
-    terrio's GeoParquet writer takes no options: it writes WKB with a covering bbox column,
-    Snappy compression and row groups of 65536 rows, in the features' order. GDAL is given the
-    same (`gdal.VectorTranslate` with `layerCreationOptions`). The time is the write call's, from
+    terrio writes WKB with a covering bbox column, Snappy compression and row groups of 65536
+    rows, in the features' order, unless a case's `CASE_LCO` sets the `COMPRESSION`,
+    `COMPRESSION_LEVEL` or `ROW_GROUP_SIZE` layer creation option (`ZSTD` needs a terrio built
+    with its `libzstd` feature, so it has no case). GDAL is given the same (`gdal.VectorTranslate`
+    with `layerCreationOptions`). The time is the write call's, from
     the source loaded in memory beforehand (terrio's `open_vector`, a GDAL `MEM` copy). After each terrio sample, the
     output is compared with GDAL's reference: every feature's attributes and normalized geometry,
     field names and types and the CRS (`benchmark_validation.compare_vectors`), then the row and
@@ -2885,6 +2887,14 @@ class GeoParquetWrite:
         "polygon_wkb_snappy_rg64k_bbox": "poly_wkb_rg64k_zstd_bbox_sorted",
         "point_wkb_snappy_rg64k_bbox": "point_wkb_rg64k_zstd_bbox_sorted",
         "line_wkb_snappy_rg64k_bbox": "line_wkb_rg64k_zstd_bbox_sorted",
+        "polygon_wkb_gzip_rg64k_bbox": "poly_wkb_rg64k_zstd_bbox_sorted",
+        "polygon_wkb_none_rg64k_bbox": "poly_wkb_rg64k_zstd_bbox_sorted",
+        "polygon_wkb_snappy_rg10k_bbox": "poly_wkb_rg64k_zstd_bbox_sorted",
+    }
+    CASE_LCO = {  # name: the layer creation options that differ from the defaults, for both writers
+        "polygon_wkb_gzip_rg64k_bbox": ["COMPRESSION=GZIP"],
+        "polygon_wkb_none_rg64k_bbox": ["COMPRESSION=NONE"],
+        "polygon_wkb_snappy_rg10k_bbox": ["ROW_GROUP_SIZE=10000"],
     }
     ACCESS = ["write"]
     COMPARES_OUTPUT = True  # `check` compares the written file with GDAL's: the worker hashes no values
@@ -2900,7 +2910,13 @@ class GeoParquetWrite:
         Returns:
             Its `codec`, `dtype` and `layout`.
         """
-        return {"codec": "WKB/SNAPPY", "dtype": GeoParquet.FIXTURES[cls.FIXTURES[name]][0], "layout": "rg 65536/bbox/source order"}
+        lco = dict(o.split("=", 1) for o in cls.CASE_LCO.get(name, []))
+        rows = lco.get("ROW_GROUP_SIZE", "65536")
+        return {
+            "codec": f"WKB/{lco.get('COMPRESSION', 'SNAPPY')}",
+            "dtype": GeoParquet.FIXTURES[cls.FIXTURES[name]][0],
+            "layout": f"rg {rows}/bbox/source order",
+        }
 
     @staticmethod
     def make(out: Path) -> None:
@@ -2912,17 +2928,20 @@ class GeoParquetWrite:
         GeoParquet.make(out)
 
     @classmethod
-    def gdal_write(cls, ds, dst: Path) -> None:
+    def gdal_write(cls, ds, dst: Path, case_lco: tuple = ()) -> None:
         """Writes a vector dataset with GDAL, as terrio writes it.
 
         Args:
             ds: The GDAL dataset, or its path.
             dst: The output path.
+            case_lco: The case's layer creation options, which replace the same names of `LCO`.
         """
         from osgeo import gdal
 
         gdal.UseExceptions()
-        gdal.VectorTranslate(str(dst), ds, format=cls.GDAL_FORMAT, layerCreationOptions=cls.LCO)
+        names = {o.split("=", 1)[0] for o in case_lco}
+        lco = [o for o in cls.LCO if o.split("=", 1)[0] not in names] + list(case_lco)
+        gdal.VectorTranslate(str(dst), ds, format=cls.GDAL_FORMAT, layerCreationOptions=lco)
 
     @classmethod
     def meta(cls, path: Path, access: str) -> dict:
@@ -2941,10 +2960,11 @@ class GeoParquetWrite:
         src = path.with_name(cls.FIXTURES[path.stem] + cls.EXT)
         out = _writes_dir(path.parent)
         ref = out / f"gdal-reference{cls.OUT}"
-        _spawned(cls.gdal_write, str(src), ref)
+        case_lco = tuple(cls.CASE_LCO.get(path.stem, []))
+        _spawned(cls.gdal_write, str(src), ref, case_lco)
         md = pq.ParquetFile(src).metadata
         return {
-            "src": str(src), "out": str(out), "ref": str(ref), "n": md.num_rows, "gdal_out_bytes": ref.stat().st_size,
+            "case_lco": case_lco, "src": str(src), "out": str(out), "ref": str(ref), "n": md.num_rows, "gdal_out_bytes": ref.stat().st_size,
             "need_bytes": sum(md.row_group(g).total_byte_size for g in range(md.num_row_groups)),
         }
 
@@ -3007,7 +3027,8 @@ class GeoParquetWrite:
                 return terrio.open_vector(p)
 
             def write(v, dst):
-                terrio.write_vector(v, str(dst), driver=cls.DRIVER)
+                options = dict(o.split("=", 1) for o in meta["case_lco"]) or None
+                terrio.write_vector(v, str(dst), driver=cls.DRIVER, options=options)
         else:
             from osgeo import gdal
 
@@ -3016,7 +3037,8 @@ class GeoParquetWrite:
             def load(p):
                 return gdal.VectorTranslate("", p, format="MEM")
 
-            write = cls.gdal_write
+            def write(ds, dst):
+                cls.gdal_write(ds, dst, meta["case_lco"])
 
         held = {}
 

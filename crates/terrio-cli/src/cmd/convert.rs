@@ -40,7 +40,7 @@ pub struct Args {
     /// GeoTIFF/COG tile size.
     #[arg(long)]
     tile_size: Option<u32>,
-    /// Write BigTIFF.
+    /// Write BigTIFF, whatever `--co BIGTIFF` says (BIGTIFF=YES).
     #[arg(long)]
     bigtiff: bool,
     /// Convert only this window of a raster: first column, first row, width and height (in the
@@ -70,7 +70,9 @@ pub struct Args {
     /// XLSX: GEOMETRY=AS_XY|AS_WKT|NONE, HEADER_STYLE=BOLD, FREEZE_HEADER=YES, AUTOFILTER=YES,
     /// COLUMN_WIDTH=AUTO|<n>, DATE_FORMAT, DATETIME_FORMAT, CREATION_TIME; GeoJSON: RFC7946=YES,
     /// ID_FIELD, ID_TYPE; GeoPackage: FID, the primary key column (default fid); GeoJSONSeq:
-    /// ID_FIELD, ID_TYPE; vector tiles:
+    /// ID_FIELD, ID_TYPE; GML: SRSNAME_FORMAT=SHORT|OGC_URN|OGC_URL,
+    /// COMPOUND_CURVE=COMPOSITE_CURVE|CURVE; GeoParquet: COMPRESSION=NONE|SNAPPY|GZIP|BROTLI|ZSTD|LZ4_RAW|LZ4_HADOOP (ZSTD
+    /// in builds with the libzstd feature), COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536); vector tiles:
     /// MINZOOM, MAXZOOM, EXTENT, BUFFER, SIMPLIFICATION,
     /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE).
     #[arg(long = "lco", value_name = "KEY=VALUE")]

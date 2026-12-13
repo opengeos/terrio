@@ -636,6 +636,7 @@ impl Node {
             return None;
         }
         let m = std::fs::metadata(root.join(key)).ok()?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut newest = m.modified().ok()?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         m.len().hash(&mut h);

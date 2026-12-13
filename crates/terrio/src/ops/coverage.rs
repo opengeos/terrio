@@ -24,6 +24,7 @@
 //! distances use the layer's coordinate units. Each input polygon must itself be
 //! valid. Indexed segment interactions detect overlaps, unmatched shared nodes
 //! and narrow gaps; matching edges are classified before intersection tests.
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, Geometry, GeometryType, Layer, Result};
 use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
 use geo::algorithm::line_intersection::{LineIntersection, line_intersection};
@@ -32,7 +33,6 @@ use geo::{BoundingRect, Winding};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::collections::HashMap;
-use wbvector::{Coord, Ring};
 
 type C = geo::Coord<f64>;
 type Index = RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>;

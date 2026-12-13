@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet};
 use super::{geopackage::JSON_MIME_TYPE, wkb::from_wkb};
 use crate::drivers::sqlite::{self, Db, Value};
 use crate::ops::sql::BoundExpression;
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result};
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("GeoPackage: {msg}"))
@@ -363,6 +363,11 @@ fn geometry_type(name: &str) -> Option<GeometryType> {
         "MULTILINESTRING" => GeometryType::MultiLineString,
         "MULTIPOLYGON" => GeometryType::MultiPolygon,
         "GEOMETRYCOLLECTION" => GeometryType::GeometryCollection,
+        "CIRCULARSTRING" => GeometryType::CircularString,
+        "COMPOUNDCURVE" | "CURVE" => GeometryType::CompoundCurve,
+        "CURVEPOLYGON" | "SURFACE" => GeometryType::CurvePolygon,
+        "MULTICURVE" => GeometryType::MultiCurve,
+        "MULTISURFACE" => GeometryType::MultiSurface,
         _ => return None,
     })
 }
@@ -834,7 +839,7 @@ impl Tables for IndexedLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::Ring;
+    use crate::vector::Ring;
 
     /// GDAL 3.13.3 feature order, schema and CRS remain unchanged by native paging.
     #[test]
@@ -1277,7 +1282,7 @@ mod tests {
 
     #[test]
     fn summarizes_as_reading_does() {
-        use wbvector::Coord;
+        use crate::vector::Coord;
         let mut l = Layer::new("mixed").with_epsg(4326);
         l.add_field(FieldDef::new("name", FieldType::Text));
         for i in 0..500u64 {
@@ -1352,7 +1357,7 @@ mod tests {
         l.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Text(marker.into())] });
         l.push(Feature {
             fid: 2,
-            geometry: Some(Geometry::line_string(vec![wbvector::Coord::xy(0.0, 0.0), wbvector::Coord::xy(1.0, 1.0)])),
+            geometry: Some(Geometry::line_string(vec![crate::vector::Coord::xy(0.0, 0.0), crate::vector::Coord::xy(1.0, 1.0)])),
             attributes: vec![FieldValue::Text("b".into())],
         });
         let mut bytes = super::super::geopackage::to_bytes(&[l]).unwrap();
@@ -1384,7 +1389,7 @@ mod tests {
 
     #[test]
     fn reads_what_terrio_writes() {
-        use wbvector::Coord;
+        use crate::vector::Coord;
         let mut l = Layer::new("my \"layer\"").with_epsg(32633);
         l.add_field(FieldDef::new("name", FieldType::Text));
         l.add_field(FieldDef::new("n", FieldType::Integer));

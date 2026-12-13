@@ -13,8 +13,8 @@
 //! clockwise, and only the corners where a boundary turns are kept.
 
 use crate::raster::DataType;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, RasterDataset, Result};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// Options for [`polygonize`], named after `gdal_polygonize`'s.
 #[derive(Debug, Clone)]

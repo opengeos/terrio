@@ -34,8 +34,8 @@
 use super::hull;
 use super::simplify;
 use super::simplify_dp::{self, RingCollapse};
+use crate::vector::{Coord, Curve, CurveSegment, Ring, Surface};
 use crate::{Error, Feature, FieldValue, Geometry, GeometryType, Layer, Result};
-use wbvector::{Coord, Ring};
 
 /// Options of the concave hull ([`GeometryOp::ConcaveHull`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,8 +69,9 @@ pub struct GeometryTypeSpec {
 
 impl GeometryTypeSpec {
     /// Parses an OGC geometry type name, with an optional `Z`, `M`, `ZM` or `25D` suffix.
-    /// Curve and surface types (`CIRCULARSTRING`, `CURVEPOLYGON`, `TIN`...) are not supported:
-    /// terrio has no curve geometries.
+    /// Supports Simple Features and ISO SQL/MM curve types (`CIRCULARSTRING`, `COMPOUNDCURVE`,
+    /// `CURVEPOLYGON`, `MULTICURVE`, `MULTISURFACE`). 3D mesh/surface types (`TIN`,
+    /// `POLYHEDRALSURFACE`, `TRIANGLE`) are not supported.
     pub fn parse(s: &str) -> Result<Self> {
         let up = s.trim().to_ascii_uppercase().replace(' ', "");
         let (base, z, m) = if let Some(b) = up.strip_suffix("ZM") {
@@ -93,9 +94,13 @@ impl GeometryTypeSpec {
             "MULTILINESTRING" => Some(GeometryType::MultiLineString),
             "MULTIPOLYGON" => Some(GeometryType::MultiPolygon),
             "GEOMETRYCOLLECTION" => Some(GeometryType::GeometryCollection),
-            "CIRCULARSTRING" | "COMPOUNDCURVE" | "CURVEPOLYGON" | "MULTICURVE" | "MULTISURFACE" | "CURVE" | "SURFACE" | "TRIANGLE"
-            | "TIN" | "POLYHEDRALSURFACE" => {
-                return Err(Error::Unsupported(format!("geometry type '{s}': terrio has no curve or surface geometries")));
+            "CIRCULARSTRING" => Some(GeometryType::CircularString),
+            "COMPOUNDCURVE" | "CURVE" => Some(GeometryType::CompoundCurve),
+            "CURVEPOLYGON" | "SURFACE" => Some(GeometryType::CurvePolygon),
+            "MULTICURVE" => Some(GeometryType::MultiCurve),
+            "MULTISURFACE" => Some(GeometryType::MultiSurface),
+            "TRIANGLE" | "TIN" | "POLYHEDRALSURFACE" => {
+                return Err(Error::Unsupported(format!("geometry type '{s}': terrio has no TIN or polyhedral surface geometries")));
             }
             _ => return Err(Error::InvalidArgument(format!("unknown geometry type '{s}'"))),
         };
@@ -148,9 +153,10 @@ pub struct SetGeomTypeOptions {
     pub multi: bool,
     /// `--single`: multi-part types become single-part ones.
     pub single: bool,
-    /// `--linear`: curve types become linear (terrio's geometries are all linear already).
+    /// `--linear`: curve types become linear (interpolating circular arcs as GDAL does).
     pub linear: bool,
-    /// `--curve`: not supported (terrio has no curve geometries).
+    /// `--curve`: linear types become their curved counterparts (`CompoundCurve`, `CurvePolygon`,
+    /// `MultiCurve`, `MultiSurface`), matching GDAL's `--curve`.
     pub curve: bool,
     /// `--dim`: force the coordinate dimensions (added Z and M values are 0).
     pub dim: Option<Dimension>,
@@ -176,9 +182,6 @@ impl SetGeomTypeOptions {
         if self.layer_only && self.feature_only {
             return Err(Error::InvalidArgument("--layer-only and --feature-only are mutually exclusive".into()));
         }
-        if self.curve {
-            return Err(Error::Unsupported("--curve: terrio has no curve geometries".into()));
-        }
         Ok(())
     }
 
@@ -188,6 +191,11 @@ impl SetGeomTypeOptions {
             return spec;
         }
         let mut out = t;
+        if self.linear {
+            out.base = out.base.map(GeometryType::to_linear);
+        } else if self.curve {
+            out.base = out.base.map(GeometryType::to_curve);
+        }
         if self.multi {
             out.base = out.base.map(promote);
         } else if self.single {
@@ -209,6 +217,8 @@ fn promote(t: GeometryType) -> GeometryType {
         GeometryType::Point => GeometryType::MultiPoint,
         GeometryType::LineString => GeometryType::MultiLineString,
         GeometryType::Polygon => GeometryType::MultiPolygon,
+        GeometryType::CircularString | GeometryType::CompoundCurve => GeometryType::MultiCurve,
+        GeometryType::CurvePolygon => GeometryType::MultiSurface,
         t => t,
     }
 }
@@ -218,6 +228,8 @@ fn single(t: GeometryType) -> GeometryType {
         GeometryType::MultiPoint => GeometryType::Point,
         GeometryType::MultiLineString => GeometryType::LineString,
         GeometryType::MultiPolygon => GeometryType::Polygon,
+        GeometryType::MultiCurve => GeometryType::CompoundCurve,
+        GeometryType::MultiSurface => GeometryType::CurvePolygon,
         t => t,
     }
 }
@@ -311,10 +323,14 @@ impl GeometryOp {
     }
 
     /// The declared geometry type of a layer of type `t` after the operation.
+    /// Operations that linearize curved inputs (`Simplify`, `SimplifyDouglasPeucker`, `Segmentize`)
+    /// demote declared curve types to their linear counterparts (`LineString`, `Polygon`,
+    /// `MultiLineString`, `MultiPolygon`).
     pub fn layer_type(&self, t: Option<GeometryType>) -> Option<GeometryType> {
         match self {
             Self::ConvexHull => None,
             Self::ConcaveHull(_) => t.filter(|t| matches!(t, GeometryType::Polygon | GeometryType::MultiPolygon)),
+            Self::Simplify { .. } | Self::SimplifyDouglasPeucker { .. } | Self::Segmentize { .. } => t.map(GeometryType::to_linear),
             Self::SetGeomType(o) if !o.feature_only => o.convert_type(GeometryTypeSpec { base: t, z: false, m: false }).base,
             _ => t,
         }
@@ -324,16 +340,19 @@ impl GeometryOp {
     /// `None` drops the feature (`set-geom-type --skip`).
     pub fn apply_geometry(&self, g: Geometry, layer_type: Option<GeometryType>) -> Result<Option<Geometry>> {
         Ok(Some(match self {
-            Self::Simplify { tolerance } => simplify::simplify_preserve_topology(&g, *tolerance)?,
-            Self::SimplifyDouglasPeucker { tolerance, collapse } => simplify_dp::simplify_douglas_peucker(&g, *tolerance, *collapse)?,
-            Self::Segmentize { max_length } => simplify::segmentize(&g, *max_length)?,
-            Self::ConvexHull => hull::convex_hull(&g)?,
+            Self::Simplify { tolerance } => simplify::simplify_preserve_topology(g.as_linear().as_ref(), *tolerance)?,
+            Self::SimplifyDouglasPeucker { tolerance, collapse } => {
+                simplify_dp::simplify_douglas_peucker(g.as_linear().as_ref(), *tolerance, *collapse)?
+            }
+            Self::Segmentize { max_length } => simplify::segmentize(g.as_linear().as_ref(), *max_length)?,
+            Self::ConvexHull => hull::convex_hull(g.as_linear().as_ref())?,
             Self::ConcaveHull(o) => {
-                let h = match g {
+                let lin = g.as_linear();
+                let h = match lin.as_ref() {
                     Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => {
-                        hull::concave_hull_of_polygons(&g, o.ratio, o.tight, o.allow_holes)?
+                        hull::concave_hull_of_polygons(lin.as_ref(), o.ratio, o.tight, o.allow_holes)?
                     }
-                    _ => hull::concave_hull(&g, o.ratio, o.allow_holes)?,
+                    _ => hull::concave_hull(lin.as_ref(), o.ratio, o.allow_holes)?,
                 };
                 match self.layer_type(layer_type) {
                     Some(t) => force_to(h, GeometryTypeSpec::flat(t)),
@@ -345,6 +364,13 @@ impl GeometryOp {
                 if o.layer_only {
                     return Ok(Some(g));
                 }
+                let g = if o.linear {
+                    g.to_linear()
+                } else if o.curve {
+                    g.to_curve()
+                } else {
+                    g
+                };
                 let target = o.convert_type(GeometryTypeSpec::of(&g));
                 let out = force_to(g, target);
                 if o.skip && target.base.is_some() {
@@ -393,13 +419,24 @@ pub fn apply(layer: &Layer, op: &GeometryOp) -> Result<Layer> {
 
 fn any_coord(g: &Geometry, predicate: &impl Fn(&Coord) -> bool) -> bool {
     let ring = |r: &Ring| r.0.iter().any(predicate);
+    let curve = |c: &Curve| match c {
+        Curve::LineString(cs) | Curve::CircularString(cs) => cs.iter().any(predicate),
+        Curve::CompoundCurve(segs) => segs.iter().any(|s| s.coords().iter().any(predicate)),
+    };
     match g {
         Geometry::Point(c) => predicate(c),
-        Geometry::LineString(cs) | Geometry::MultiPoint(cs) => cs.iter().any(predicate),
+        Geometry::LineString(cs) | Geometry::MultiPoint(cs) | Geometry::CircularString(cs) => cs.iter().any(predicate),
         Geometry::MultiLineString(ls) => ls.iter().any(|cs| cs.iter().any(predicate)),
         Geometry::Polygon { exterior, interiors } => ring(exterior) || interiors.iter().any(ring),
         Geometry::MultiPolygon(ps) => ps.iter().any(|(e, holes)| ring(e) || holes.iter().any(ring)),
         Geometry::GeometryCollection(gs) => gs.iter().any(|g| any_coord(g, predicate)),
+        Geometry::CompoundCurve(segs) => segs.iter().any(|s| s.coords().iter().any(predicate)),
+        Geometry::CurvePolygon { exterior, interiors } => curve(exterior) || interiors.iter().any(curve),
+        Geometry::MultiCurve(cs) => cs.iter().any(curve),
+        Geometry::MultiSurface(ss) => ss.iter().any(|s| match s {
+            Surface::Polygon { exterior, interiors } => ring(exterior) || interiors.iter().any(ring),
+            Surface::CurvePolygon { exterior, interiors } => curve(exterior) || interiors.iter().any(curve),
+        }),
     }
 }
 
@@ -410,9 +447,19 @@ fn is_empty(g: &Geometry) -> bool {
 fn map_coords(g: Geometry, f: &impl Fn(Coord) -> Coord) -> Geometry {
     let line = |cs: Vec<Coord>| cs.into_iter().map(f).collect::<Vec<_>>();
     let ring = |r: Ring| Ring(line(r.0));
+    let seg = |s: CurveSegment| match s {
+        CurveSegment::LineString(cs) => CurveSegment::LineString(line(cs)),
+        CurveSegment::CircularString(cs) => CurveSegment::CircularString(line(cs)),
+    };
+    let curve = |c: Curve| match c {
+        Curve::LineString(cs) => Curve::LineString(line(cs)),
+        Curve::CircularString(cs) => Curve::CircularString(line(cs)),
+        Curve::CompoundCurve(segs) => Curve::CompoundCurve(segs.into_iter().map(seg).collect()),
+    };
     match g {
         Geometry::Point(c) => Geometry::Point(f(c)),
         Geometry::LineString(cs) => Geometry::LineString(line(cs)),
+        Geometry::CircularString(cs) => Geometry::CircularString(line(cs)),
         Geometry::MultiPoint(cs) => Geometry::MultiPoint(line(cs)),
         Geometry::MultiLineString(ls) => Geometry::MultiLineString(ls.into_iter().map(line).collect()),
         Geometry::Polygon { exterior, interiors } => {
@@ -422,6 +469,23 @@ fn map_coords(g: Geometry, f: &impl Fn(Coord) -> Coord) -> Geometry {
             Geometry::MultiPolygon(ps.into_iter().map(|(e, h)| (ring(e), h.into_iter().map(ring).collect())).collect())
         }
         Geometry::GeometryCollection(gs) => Geometry::GeometryCollection(gs.into_iter().map(|g| map_coords(g, f)).collect()),
+        Geometry::CompoundCurve(segs) => Geometry::CompoundCurve(segs.into_iter().map(seg).collect()),
+        Geometry::CurvePolygon { exterior, interiors } => {
+            Geometry::CurvePolygon { exterior: curve(exterior), interiors: interiors.into_iter().map(curve).collect() }
+        }
+        Geometry::MultiCurve(cs) => Geometry::MultiCurve(cs.into_iter().map(curve).collect()),
+        Geometry::MultiSurface(ss) => Geometry::MultiSurface(
+            ss.into_iter()
+                .map(|s| match s {
+                    Surface::Polygon { exterior, interiors } => {
+                        Surface::Polygon { exterior: ring(exterior), interiors: interiors.into_iter().map(ring).collect() }
+                    }
+                    Surface::CurvePolygon { exterior, interiors } => {
+                        Surface::CurvePolygon { exterior: curve(exterior), interiors: interiors.into_iter().map(curve).collect() }
+                    }
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -445,12 +509,25 @@ fn with_dims(g: Geometry, t: GeometryTypeSpec) -> Geometry {
 }
 
 fn is_collection(t: GeometryType) -> bool {
-    matches!(t, GeometryType::MultiPoint | GeometryType::MultiLineString | GeometryType::MultiPolygon | GeometryType::GeometryCollection)
+    matches!(
+        t,
+        GeometryType::MultiPoint
+            | GeometryType::MultiLineString
+            | GeometryType::MultiPolygon
+            | GeometryType::MultiCurve
+            | GeometryType::MultiSurface
+            | GeometryType::GeometryCollection
+    )
 }
 
 /// Whether type `t` is `sup` or one of its subtypes (OGR's `OGR_GT_IsSubClassOf`).
 fn is_subclass(t: GeometryType, sup: GeometryType) -> bool {
-    t == sup || (sup == GeometryType::GeometryCollection && is_collection(t))
+    use GeometryType as T;
+    t == sup
+        || (sup == T::GeometryCollection && is_collection(t))
+        || (sup == T::MultiCurve && t == T::MultiLineString)
+        || (sup == T::MultiSurface && t == T::MultiPolygon)
+        || (sup == T::CurvePolygon && t == T::Polygon)
 }
 
 /// The parts of a collection, one level down.
@@ -459,6 +536,8 @@ fn members(g: Geometry) -> Vec<Geometry> {
         Geometry::MultiPoint(cs) => cs.into_iter().map(Geometry::Point).collect(),
         Geometry::MultiLineString(ls) => ls.into_iter().map(Geometry::LineString).collect(),
         Geometry::MultiPolygon(ps) => ps.into_iter().map(|(exterior, interiors)| Geometry::Polygon { exterior, interiors }).collect(),
+        Geometry::MultiCurve(cs) => cs.into_iter().map(Curve::into_geometry).collect(),
+        Geometry::MultiSurface(ss) => ss.into_iter().map(Surface::into_geometry).collect(),
         Geometry::GeometryCollection(gs) => gs,
         g => vec![g],
     }
@@ -472,11 +551,16 @@ fn empty_of(t: GeometryType) -> Geometry {
         GeometryType::MultiLineString => Geometry::MultiLineString(Vec::new()),
         GeometryType::MultiPolygon => Geometry::MultiPolygon(Vec::new()),
         GeometryType::GeometryCollection => Geometry::GeometryCollection(Vec::new()),
+        GeometryType::CircularString => Geometry::CircularString(Vec::new()),
+        GeometryType::CompoundCurve => Geometry::CompoundCurve(Vec::new()),
+        GeometryType::CurvePolygon => Geometry::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() },
+        GeometryType::MultiCurve => Geometry::MultiCurve(Vec::new()),
+        GeometryType::MultiSurface => Geometry::MultiSurface(Vec::new()),
     }
 }
 
-/// Converts a geometry to a type, as OGR's `OGRGeometryFactory::forceTo` does for linear
-/// geometries (`gdal vector set-geom-type`): conversions that cannot be made leave the type
+/// Converts a geometry to a type, as OGR's `OGRGeometryFactory::forceTo` does
+/// (`gdal vector set-geom-type`): conversions that cannot be made leave the type
 /// unchanged, though the target's dimensions may still be applied, as OGR does. Empty
 /// geometries become empty geometries of the target type (an empty point is an empty
 /// multipoint: terrio cannot represent empty points).
@@ -505,6 +589,15 @@ pub fn force_to(g: Geometry, target: GeometryTypeSpec) -> Geometry {
             (T::MultiPoint, Geometry::Point(c)) => Geometry::MultiPoint(vec![c]),
             (T::MultiLineString, Geometry::LineString(l)) => Geometry::MultiLineString(vec![l]),
             (T::MultiPolygon, Geometry::Polygon { exterior, interiors }) => Geometry::MultiPolygon(vec![(exterior, interiors)]),
+            (T::MultiCurve, Geometry::LineString(cs)) => Geometry::MultiCurve(vec![Curve::LineString(cs)]),
+            (T::MultiCurve, Geometry::CircularString(cs)) => Geometry::MultiCurve(vec![Curve::CircularString(cs)]),
+            (T::MultiCurve, Geometry::CompoundCurve(segs)) => Geometry::MultiCurve(vec![Curve::CompoundCurve(segs)]),
+            (T::MultiSurface, Geometry::Polygon { exterior, interiors }) => {
+                Geometry::MultiSurface(vec![Surface::Polygon { exterior, interiors }])
+            }
+            (T::MultiSurface, Geometry::CurvePolygon { exterior, interiors }) => {
+                Geometry::MultiSurface(vec![Surface::CurvePolygon { exterior, interiors }])
+            }
             (_, g) => Geometry::GeometryCollection(vec![g]),
         };
         return with_dims(multi, target);
@@ -525,11 +618,44 @@ pub fn force_to(g: Geometry, target: GeometryTypeSpec) -> Geometry {
         }
     }
     let converted = match tt {
-        T::LineString => force_to_line_string(g),
-        T::Polygon => force_to_polygon(g),
-        T::MultiPolygon => force_to_multi_polygon(g),
-        T::MultiLineString => force_to_multi_line_string(g),
+        T::LineString => force_to_line_string(if g.is_curved() { g.to_linear() } else { g }),
+        T::Polygon => force_to_polygon(if g.is_curved() { g.to_linear() } else { g }),
+        T::MultiPolygon => force_to_multi_polygon(if g.is_curved() { g.to_linear() } else { g }),
+        T::MultiLineString => force_to_multi_line_string(if g.is_curved() { g.to_linear() } else { g }),
         T::MultiPoint => force_to_multi_point(g),
+        T::CompoundCurve => match g {
+            Geometry::LineString(cs) => Geometry::CompoundCurve(vec![CurveSegment::LineString(cs)]),
+            Geometry::CircularString(cs) => Geometry::CompoundCurve(vec![CurveSegment::CircularString(cs)]),
+            Geometry::CompoundCurve(_) => g,
+            other => other,
+        },
+        T::CurvePolygon => match g {
+            Geometry::Polygon { exterior, interiors } => Geometry::CurvePolygon {
+                exterior: crate::vector::curve::ring_to_closed_curve(&exterior),
+                interiors: interiors.iter().map(crate::vector::curve::ring_to_closed_curve).collect(),
+            },
+            Geometry::CurvePolygon { .. } => g,
+            Geometry::CircularString(cs) => Geometry::CurvePolygon { exterior: Curve::CircularString(cs), interiors: Vec::new() },
+            Geometry::CompoundCurve(segs) => Geometry::CurvePolygon { exterior: Curve::CompoundCurve(segs), interiors: Vec::new() },
+            other => other,
+        },
+        T::MultiCurve => match g {
+            Geometry::MultiLineString(ls) => Geometry::MultiCurve(ls.into_iter().map(Curve::LineString).collect()),
+            Geometry::LineString(cs) => Geometry::MultiCurve(vec![Curve::LineString(cs)]),
+            Geometry::CircularString(cs) => Geometry::MultiCurve(vec![Curve::CircularString(cs)]),
+            Geometry::CompoundCurve(segs) => Geometry::MultiCurve(vec![Curve::CompoundCurve(segs)]),
+            Geometry::MultiCurve(_) => g,
+            other => other,
+        },
+        T::MultiSurface => match g {
+            Geometry::MultiPolygon(ps) => {
+                Geometry::MultiSurface(ps.into_iter().map(|(exterior, interiors)| Surface::Polygon { exterior, interiors }).collect())
+            }
+            Geometry::Polygon { exterior, interiors } => Geometry::MultiSurface(vec![Surface::Polygon { exterior, interiors }]),
+            Geometry::CurvePolygon { exterior, interiors } => Geometry::MultiSurface(vec![Surface::CurvePolygon { exterior, interiors }]),
+            Geometry::MultiSurface(_) => g,
+            other => other,
+        },
         _ => return g,
     };
     with_dims(converted, target)
@@ -540,6 +666,8 @@ fn single_member(g: &Geometry) -> Option<Geometry> {
         Geometry::MultiPoint(cs) => cs.len(),
         Geometry::MultiLineString(ls) => ls.len(),
         Geometry::MultiPolygon(ps) => ps.len(),
+        Geometry::MultiCurve(cs) => cs.len(),
+        Geometry::MultiSurface(ss) => ss.len(),
         Geometry::GeometryCollection(gs) => gs.len(),
         _ => 1,
     };
@@ -853,8 +981,14 @@ pub fn combine(layer: &Layer, options: &CombineOptions) -> Result<Layer> {
         }
         let parts = if options.keep_nested || !src_collection { vec![g.clone()] } else { members(g.clone()) };
         if out_type != GeometryType::GeometryCollection {
-            let want = single(out_type);
-            if let Some(bad) = parts.iter().find(|p| p.geom_type() != want) {
+            let member_ok = |p: &Geometry| match out_type {
+                GeometryType::MultiCurve => {
+                    matches!(p.geom_type(), GeometryType::LineString | GeometryType::CircularString | GeometryType::CompoundCurve)
+                }
+                GeometryType::MultiSurface => matches!(p.geom_type(), GeometryType::Polygon | GeometryType::CurvePolygon),
+                _ => p.geom_type() == single(out_type),
+            };
+            if let Some(bad) = parts.iter().find(|p| !member_ok(p)) {
                 return Err(Error::InvalidArgument(format!(
                     "feature {}: cannot add a {} to a {} (the layer declares {}); combine to a geometry collection by converting the layer first with set-geom-type --geometry-type GEOMETRY",
                     f.fid,
@@ -922,6 +1056,27 @@ fn force_to_typed(parts: Vec<Geometry>, t: GeometryType) -> Geometry {
                 .into_iter()
                 .filter_map(|p| match p {
                     Geometry::Polygon { exterior, interiors } => Some((exterior, interiors)),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        GeometryType::MultiCurve => Geometry::MultiCurve(
+            parts
+                .into_iter()
+                .filter_map(|p| match p {
+                    Geometry::LineString(cs) => Some(Curve::LineString(cs)),
+                    Geometry::CircularString(cs) => Some(Curve::CircularString(cs)),
+                    Geometry::CompoundCurve(segs) => Some(Curve::CompoundCurve(segs)),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        GeometryType::MultiSurface => Geometry::MultiSurface(
+            parts
+                .into_iter()
+                .filter_map(|p| match p {
+                    Geometry::Polygon { exterior, interiors } => Some(Surface::Polygon { exterior, interiors }),
+                    Geometry::CurvePolygon { exterior, interiors } => Some(Surface::CurvePolygon { exterior, interiors }),
                     _ => None,
                 })
                 .collect(),
@@ -1061,7 +1216,12 @@ mod tests {
         assert_eq!(p("POINTM").unwrap(), GeometryTypeSpec { base: Some(GeometryType::Point), z: false, m: true });
         assert_eq!(p("GEOMETRY").unwrap().base, None);
         assert_eq!(p("GEOMETRYZ").unwrap(), GeometryTypeSpec { base: None, z: true, m: false });
-        assert!(matches!(p("CURVEPOLYGON"), Err(Error::Unsupported(_))));
+        assert_eq!(p("CIRCULARSTRING").unwrap().base, Some(GeometryType::CircularString));
+        assert_eq!(p("COMPOUNDCURVE Z").unwrap(), GeometryTypeSpec { base: Some(GeometryType::CompoundCurve), z: true, m: false });
+        assert_eq!(p("CURVEPOLYGON").unwrap().base, Some(GeometryType::CurvePolygon));
+        assert_eq!(p("MULTICURVE").unwrap().base, Some(GeometryType::MultiCurve));
+        assert_eq!(p("MULTISURFACE").unwrap().base, Some(GeometryType::MultiSurface));
+        assert!(matches!(p("TIN"), Err(Error::Unsupported(_))));
         assert!(p("BLOB").is_err());
     }
 
@@ -1138,7 +1298,7 @@ mod tests {
             ..Default::default()
         });
         assert!(bad.validate().is_err());
-        assert!(GeometryOp::SetGeomType(SetGeomTypeOptions { curve: true, ..Default::default() }).validate().is_err());
+        assert!(GeometryOp::SetGeomType(SetGeomTypeOptions { curve: true, ..Default::default() }).validate().is_ok());
     }
 
     #[test]
@@ -1257,5 +1417,50 @@ mod tests {
             Coord::xyz(0.0, 0.0, 0.0),
         ]);
         assert_eq!(force_to_polygon(unclosed_3d.clone()), unclosed_3d);
+    }
+
+    #[test]
+    fn simplify_and_segmentize_linearize_curved_layers_and_declared_types() {
+        let mut l = layer(&[("arc", Some(Geometry::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 1.0), Coord::xy(2.0, 0.0)])))]);
+        l.geom_type = Some(GeometryType::CircularString);
+        let simp = apply(&l, &GeometryOp::Simplify { tolerance: 0.01 }).unwrap();
+        assert_eq!(simp.geom_type, Some(GeometryType::LineString));
+        assert!(matches!(simp.features[0].geometry, Some(Geometry::LineString(_))));
+
+        let seg = apply(&l, &GeometryOp::Segmentize { max_length: 0.5 }).unwrap();
+        assert_eq!(seg.geom_type, Some(GeometryType::LineString));
+        assert!(matches!(seg.features[0].geometry, Some(Geometry::LineString(_))));
+
+        let mut poly_l = layer(&[(
+            "circle",
+            Some(Geometry::CurvePolygon {
+                exterior: Curve::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(0.0, 0.0)]),
+                interiors: Vec::new(),
+            }),
+        )]);
+        poly_l.geom_type = Some(GeometryType::CurvePolygon);
+        let simp_poly = apply(&poly_l, &GeometryOp::Simplify { tolerance: 0.01 }).unwrap();
+        assert_eq!(simp_poly.geom_type, Some(GeometryType::Polygon));
+        assert!(matches!(simp_poly.features[0].geometry, Some(Geometry::Polygon { .. })));
+
+        // combine accepts curve-family members: CircularString -> MultiCurve and Polygon in CurvePolygon -> MultiSurface.
+        let combined_arcs = combine(&l, &CombineOptions::default()).unwrap();
+        assert_eq!(combined_arcs.geom_type, Some(GeometryType::MultiCurve));
+        assert!(matches!(&combined_arcs.features[0].geometry, Some(Geometry::MultiCurve(cs)) if cs.len() == 1));
+
+        let mut mixed_surfaces = layer(&[
+            ("a", Some(Geometry::polygon(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0), Coord::xy(1.0, 1.0)], Vec::new()))),
+            (
+                "b",
+                Some(Geometry::CurvePolygon {
+                    exterior: Curve::CircularString(vec![Coord::xy(2.0, 0.0), Coord::xy(4.0, 0.0), Coord::xy(2.0, 0.0)]),
+                    interiors: Vec::new(),
+                }),
+            ),
+        ]);
+        mixed_surfaces.geom_type = Some(GeometryType::CurvePolygon);
+        let combined_surfaces = combine(&mixed_surfaces, &CombineOptions::default()).unwrap();
+        assert_eq!(combined_surfaces.geom_type, Some(GeometryType::MultiSurface));
+        assert!(matches!(&combined_surfaces.features[0].geometry, Some(Geometry::MultiSurface(ss)) if ss.len() == 2));
     }
 }

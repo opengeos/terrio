@@ -348,6 +348,18 @@ fn geometry_value(bytes: &[u8], column: &GeometryColumn, budget: &mut DecodeBudg
 /// representable types, only GeometryCollection has subtypes: the three multipart types.
 fn assignable(actual: GeometryType, declared: GeometryType) -> bool {
     actual == declared
-        || (declared == GeometryType::GeometryCollection
-            && matches!(actual, GeometryType::MultiPoint | GeometryType::MultiLineString | GeometryType::MultiPolygon))
+        || match declared {
+            GeometryType::GeometryCollection => matches!(
+                actual,
+                GeometryType::MultiPoint
+                    | GeometryType::MultiLineString
+                    | GeometryType::MultiPolygon
+                    | GeometryType::MultiCurve
+                    | GeometryType::MultiSurface
+            ),
+            GeometryType::CurvePolygon => actual == GeometryType::Polygon,
+            GeometryType::MultiCurve => actual == GeometryType::MultiLineString,
+            GeometryType::MultiSurface => actual == GeometryType::MultiPolygon,
+            _ => false,
+        }
 }

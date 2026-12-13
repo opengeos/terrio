@@ -18,10 +18,10 @@
 use super::in_wgs84;
 use super::kml_style;
 use super::xml::{self, Element};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 const FIXED: &[(&str, FieldType)] = &[
     ("id", FieldType::Text),
@@ -382,7 +382,7 @@ fn collect_containers<'a>(e: &'a Element, out: &mut Vec<LayerContainer<'a>>) {
 /// A container's bounds as libkml's `GetFeatureBounds` computes them, which LIBKML reports as
 /// the layer's extent: the placemarks and ground overlays of the container and of every container
 /// nested in it (whose features are layers of their own). `None` when nothing has bounds.
-fn container_bounds(e: &Element) -> Option<wbvector::BBox> {
+fn container_bounds(e: &Element) -> Option<crate::vector::BBox> {
     let boxes = e.children.iter().filter_map(|c| {
         let b = if is_container(c) {
             container_bounds(c)
@@ -395,7 +395,7 @@ fn container_bounds(e: &Element) -> Option<wbvector::BBox> {
         }?;
         Some((b.min_x, b.min_y, b.max_x, b.max_y))
     });
-    crate::vector::extent_of(boxes).map(|(min_x, min_y, max_x, max_y)| wbvector::BBox { min_x, min_y, max_x, max_y })
+    crate::vector::extent_of(boxes).map(|(min_x, min_y, max_x, max_y)| crate::vector::BBox { min_x, min_y, max_x, max_y })
 }
 
 fn simple_field_type(t: &str) -> FieldType {
@@ -928,6 +928,9 @@ fn write_polygon(s: &mut String, exterior: &Ring, interiors: &[Ring], flags: &Fl
 }
 
 fn write_geometry(s: &mut String, g: &Geometry, flags: &Flags) {
+    if g.is_curved() {
+        return write_geometry(s, &g.to_linear(), flags);
+    }
     match g {
         Geometry::Point(c) => {
             s.push_str("<Point>");
@@ -970,6 +973,11 @@ fn write_geometry(s: &mut String, g: &Geometry, flags: &Flags) {
             }
             s.push_str("</MultiGeometry>");
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 
