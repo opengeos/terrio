@@ -2494,6 +2494,17 @@ struct ZarrSource {
     /// Whether its header lists the arrays of the group it was opened by (`SUBDATASET_*` items),
     /// which the whole read ([`read_node`]) does not give.
     lists_subdatasets: bool,
+    /// Redacts location-written local store paths in chunk-read errors after lazy open.
+    redaction: Option<std::sync::Arc<LocalRedaction>>,
+}
+
+impl ZarrSource {
+    fn redact(&self, err: Error) -> Error {
+        match &self.redaction {
+            Some(r) => r.apply(err),
+            None => err,
+        }
+    }
 }
 
 impl crate::cog::WindowSource for ZarrSource {
@@ -2550,7 +2561,7 @@ impl crate::cog::WindowSource for ZarrSource {
         if !window.fits(w, h) {
             return Err(bad(format!("window outside the {w}x{h} level")));
         }
-        l.read_with_cancel(window, bands, cancel)
+        l.read_with_cancel(window, bands, cancel).map_err(|e| self.redact(e))
     }
 
     fn read_for_resampling_with_cancel(
@@ -2576,7 +2587,7 @@ impl crate::cog::WindowSource for ZarrSource {
         cancel: Option<&crate::cancel::Cancellation>,
     ) -> Result<Option<RasterData>> {
         let l = self.levels.get(level).ok_or_else(|| bad(format!("no overview {}", level.saturating_sub(1))))?;
-        l.read_sampled_with_cancel(cols, rows, bands, cancel).map(Some)
+        l.read_sampled_with_cancel(cols, rows, bands, cancel).map(Some).map_err(|e| self.redact(e))
     }
 }
 
@@ -2745,7 +2756,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
     levels.insert(0, Level { array, xd, yd, bds, south_up });
-    Ok((header, ZarrSource { levels, lists_subdatasets }))
+    Ok((header, ZarrSource { levels, lists_subdatasets, redaction: None }))
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
@@ -2822,39 +2833,81 @@ fn axes(a: &Array, attrs: &[&Value]) -> (usize, usize) {
     (find(X_NAMES, nd - 1), find(Y_NAMES, nd - 2))
 }
 
-fn redact_local_error(node: &Node, path: &Path, err: Error) -> Error {
-    // Errors name the node by its absolute store path and/or key; a name written as a location is
-    // named as shown instead, without its credentials. Replace in a single left-to-right pass
-    // (longest match first) so text inserted by an earlier replacement is never re-matched.
-    let given = path.to_string_lossy();
-    let shown = crate::vfs::shown_local_path(&given);
-    match err {
-        Error::InvalidData(m) if shown != given => {
-            let full = node.display();
-            let (store, key) = node.store_and_key();
-            let mut patterns: Vec<&str> = [full.as_str(), store, key].into_iter().filter(|p| !p.is_empty()).collect();
-            patterns.sort_unstable_by_key(|p| std::cmp::Reverse(p.len()));
-            let mut out = String::with_capacity(m.len());
-            let mut rest = m.as_str();
-            while !rest.is_empty() {
-                if let Some(pat) = patterns.iter().find(|&&p| rest.starts_with(p)) {
-                    out.push_str(&shown);
-                    rest = &rest[pat.len()..];
-                } else if let Some(ch) = rest.chars().next() {
-                    out.push(ch);
-                    rest = &rest[ch.len_utf8()..];
-                }
-            }
-            Error::InvalidData(out)
+/// Redacts local Zarr store paths written as locations (such as `ftp://user:pw@h/a.zarr`) from
+/// error messages while keeping any `ZARR:"store":/array` child suffix intact.
+struct LocalRedaction {
+    shown: String,
+    patterns: Vec<String>,
+}
+
+impl LocalRedaction {
+    /// Builds a redactor for `base_node`, which corresponds to the user-supplied local `path`
+    /// before any `ZARR:"store":/array` child `.join(array)` suffix. Returns `None` when `path`
+    /// is shown verbatim.
+    fn new(base_node: &Node, path: &Path) -> Option<Self> {
+        let given = path.to_string_lossy();
+        let shown = crate::vfs::shown_local_path(&given);
+        if shown == given {
+            return None;
         }
-        e => e,
+        let full = base_node.display();
+        let (store, key) = base_node.store_and_key();
+        // `full` matches `base_node.display()` and leaves any joined `/array` suffix intact.
+        // Only include `store` or `key` when it can carry credentials from `path` so short
+        // non-secret names are not replaced across unrelated message text.
+        let mut patterns: Vec<String> = Vec::new();
+        for cand in [full.as_str(), store, key, given.as_ref()] {
+            if !cand.is_empty()
+                && (cand == full.as_str()
+                    || cand == given.as_ref()
+                    || (key.is_empty() && cand == store)
+                    || crate::vfs::shown_local_path(cand) != cand
+                    || cand.contains("://")
+                    || cand.contains('@'))
+                && !patterns.iter().any(|p| p == cand)
+            {
+                patterns.push(cand.to_string());
+            }
+        }
+        patterns.sort_unstable_by_key(|p| std::cmp::Reverse(p.len()));
+        Some(Self { shown: shown.into_owned(), patterns })
+    }
+
+    /// Replaces any matched pattern in a single left-to-right pass (longest match first) so text
+    /// inserted by an earlier replacement is never re-matched.
+    fn apply(&self, err: Error) -> Error {
+        match err {
+            Error::InvalidData(m) => {
+                let mut out = String::with_capacity(m.len());
+                let mut rest = m.as_str();
+                while !rest.is_empty() {
+                    if let Some(pat) = self.patterns.iter().find(|p| rest.starts_with(p.as_str())) {
+                        out.push_str(&self.shown);
+                        rest = &rest[pat.len()..];
+                    } else if let Some(ch) = rest.chars().next() {
+                        out.push(ch);
+                        rest = &rest[ch.len_utf8()..];
+                    }
+                }
+                Error::InvalidData(out)
+            }
+            e => e,
+        }
+    }
+}
+
+fn redact_local_error(redaction: &Option<std::sync::Arc<LocalRedaction>>, err: Error) -> Error {
+    match redaction {
+        Some(r) => r.apply(err),
+        None => err,
     }
 }
 
 /// Reads a local Zarr store or array as a raster.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let node = Node::local(path);
-    read_node(&node).map_err(|e| redact_local_error(&node, path, e))
+    let redaction = LocalRedaction::new(&node, path).map(std::sync::Arc::new);
+    read_node(&node).map_err(|e| redact_local_error(&redaction, e))
 }
 
 fn read_node(node: &Node) -> Result<RasterDataset> {
@@ -2896,16 +2949,18 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Opens the node a dataset name designates (see [`parse_name`]), returning the local path when
-/// opened from the local filesystem so error messages can redact location-written names.
-fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::path::PathBuf>)> {
+/// Opens the node a dataset name designates (see [`parse_name`]), returning a redactor for
+/// local stores written as locations so open and lazy chunk-read errors do not leak credentials.
+fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::sync::Arc<LocalRedaction>>)> {
     let loc = crate::vfs::Location::parse(store);
-    let (node, local) = match &loc {
+    let (base, redaction) = match &loc {
         crate::vfs::Location::Local(p) => {
             if !is_zarr(p) {
                 return Err(bad(format!("{} is not a Zarr store", crate::vfs::shown_path(p))));
             }
-            (Node::local(p), Some(p.clone()))
+            let base = Node::local(p);
+            let redaction = LocalRedaction::new(&base, p).map(std::sync::Arc::new);
+            (base, redaction)
         }
         // Named as given (`az://`, `s3://`...), so that its subdatasets' names open the same way.
         #[cfg(remote)]
@@ -2913,10 +2968,10 @@ fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::path
         _ => return Err(Error::Unsupported(format!("Zarr stores at '{}' are not supported", crate::vfs::shown_local_path(store)))),
     };
     let node = match array {
-        Some(a) => node.join(a.trim_start_matches('/')),
-        None => node,
+        Some(a) => base.join(a.trim_start_matches('/')),
+        None => base,
     };
-    Ok((node, local))
+    Ok((node, redaction))
 }
 
 /// Opens a Zarr store, group or array read by window, chunks read when a window needs them:
@@ -2925,13 +2980,13 @@ fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::path
 pub(crate) fn open_lazy(name: &str) -> Option<Result<crate::LazyRaster>> {
     let (store, array) = parse_name(name)?;
     // A local store is found by its layout whatever its name: read only if Zarr is allowed.
-    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(|(node, local)| {
-        let (header, source) = open_node(&node, true).map_err(|e| match &local {
-            Some(p) => redact_local_error(&node, p, e),
-            None => e,
-        })?;
-        Ok(crate::LazyRaster::from_source(header, Box::new(source)))
-    }))
+    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(
+        |(node, redaction)| {
+            let (header, mut source) = open_node(&node, true).map_err(|e| redact_local_error(&redaction, e))?;
+            source.redaction = redaction;
+            Ok(crate::LazyRaster::from_source(header, Box::new(source)))
+        },
+    ))
 }
 
 /// Opens an array (or the single array of a group) of a store whose objects the caller fetches,
@@ -2949,12 +3004,11 @@ pub(crate) fn open_objects(objects: std::sync::Arc<crate::sparse::SparseObjects>
 /// Zarr dataset name.
 pub(crate) fn open_named(name: &str) -> Option<Result<RasterDataset>> {
     let (store, array) = parse_name(name)?;
-    Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(|(node, local)| {
-        read_node(&node).map_err(|e| match &local {
-            Some(p) => redact_local_error(&node, p, e),
-            None => e,
-        })
-    }))
+    Some(
+        super::check_recognised(RasterDriver::Zarr, name)
+            .and_then(|()| open_name(&store, array.as_deref()))
+            .and_then(|(node, redaction)| read_node(&node).map_err(|e| redact_local_error(&redaction, e))),
+    )
 }
 
 /// The CRS of a GDAL `_CRS` attribute: its stored WKT, then its URL or PROJJSON identifier.
@@ -5413,8 +5467,9 @@ mod tests {
         std::fs::create_dir_all(&ancestor).unwrap();
         std::fs::write(ancestor.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
         let node = Node::local(&ancestor).join("user:FAKE-TOKEN@127.0.0.1/missing.zarr");
+        let redaction = LocalRedaction::new(&node, Path::new("ftp://user:FAKE-TOKEN@127.0.0.1/missing.zarr")).map(std::sync::Arc::new);
         let err = read_node(&node).unwrap_err();
-        let redacted = redact_local_error(&node, Path::new("ftp://user:FAKE-TOKEN@127.0.0.1/missing.zarr"), err);
+        let redacted = redact_local_error(&redaction, err);
         let msg = redacted.to_string();
         assert!(msg.contains("ftp://127.0.0.1/missing.zarr"), "expected redacted location: {msg}");
         assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
@@ -5424,7 +5479,7 @@ mod tests {
         std::fs::create_dir_all(&bad_leaf).unwrap();
         std::fs::write(bad_leaf.join(".zarray"), "{not json").unwrap();
         let err = read_node(&node).unwrap_err();
-        let redacted = redact_local_error(&node, Path::new("ftp://user:FAKE-TOKEN@127.0.0.1/missing.zarr"), err);
+        let redacted = redact_local_error(&redaction, err);
         let msg = redacted.to_string();
         assert!(msg.contains("ftp://127.0.0.1/missing.zarr"), "expected redacted location: {msg}");
         assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
@@ -5434,11 +5489,35 @@ mod tests {
         std::fs::create_dir_all(&host_group).unwrap();
         std::fs::write(host_group.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
         let leaf_node = Node::local(&host_group).join("a.zarr");
+        let leaf_redaction = LocalRedaction::new(&leaf_node, Path::new("ftp://user:FAKE-TOKEN@h/a.zarr")).map(std::sync::Arc::new);
         let err = read_node(&leaf_node).unwrap_err();
-        let redacted = redact_local_error(&leaf_node, Path::new("ftp://user:FAKE-TOKEN@h/a.zarr"), err);
+        let redacted = redact_local_error(&leaf_redaction, err);
         let msg = redacted.to_string();
         assert!(msg.starts_with("Zarr: ftp://h/a.zarr:"), "unexpected double replacement: {msg}");
         assert!(!msg.contains("FAKE-TOKEN") && !msg.contains("user:"), "leaked credentials: {msg}");
+
+        // For `ZARR:"<store>":/arr`, redacting the store prefix preserves the `/arr` suffix and
+        // also redacts chunk-read errors on a lazy `ZarrSource`.
+        let store_dir = dir.path().join("zarr_child/ftp:/user:FAKE-TOKEN@h/a.zarr");
+        let arr_dir = store_dir.join("arr");
+        std::fs::create_dir_all(&arr_dir).unwrap();
+        std::fs::write(store_dir.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+        std::fs::write(
+            arr_dir.join(".zarray"),
+            r#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f4","compressor":{"id":"gzip","level":1},"fill_value":0.0,"order":"C","filters":null}"#,
+        )
+        .unwrap();
+        std::fs::write(arr_dir.join("0.0"), b"not valid gzip").unwrap();
+        let base_node = Node::local(&store_dir);
+        let store_redaction = LocalRedaction::new(&base_node, Path::new("ftp://user:FAKE-TOKEN@h/a.zarr")).map(std::sync::Arc::new);
+        let child_node = base_node.join("arr");
+        let (header, mut source) = open_node(&child_node, true).unwrap();
+        source.redaction = store_redaction;
+        let lazy_err = crate::cog::WindowSource::read(&mut source, 0, crate::Window::full(header.raster.cols, header.raster.rows), &[1])
+            .unwrap_err()
+            .to_string();
+        assert!(lazy_err.contains("ftp://h/a.zarr/arr/0.0"), "expected preserved array and chunk suffix: {lazy_err}");
+        assert!(!lazy_err.contains("FAKE-TOKEN") && !lazy_err.contains("user:"), "leaked credentials: {lazy_err}");
     }
 
     #[test]
