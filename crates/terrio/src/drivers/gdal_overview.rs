@@ -139,6 +139,22 @@ pub(crate) fn ovr_block(source_block: Option<(usize, usize)>) -> usize {
     }
 }
 
+/// The smallest block [`memory_block`] shrinks to.
+const OVR_BLOCK_MIN: usize = 32;
+
+/// The block size to compute overviews in: `block`, or under a memory limit (`usable` bytes) the
+/// largest power-of-two fraction of it, down to [`OVR_BLOCK_MIN`], whose block row (`row_bytes` of
+/// its size) takes at most a quarter of the memory. The overviews are the same whatever the block
+/// size: each value is computed alone.
+pub(crate) fn memory_block(block: usize, usable: Option<u64>, row_bytes: impl Fn(usize) -> usize) -> usize {
+    let Some(usable) = usable else { return block };
+    let mut block = block;
+    while block > OVR_BLOCK_MIN && row_bytes(block) as u64 > usable / 4 {
+        block /= 2;
+    }
+    block
+}
+
 /// `GDALGetOvrWorkDataType`: the type the source values are read as (`None`: their own).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Work {
@@ -2412,6 +2428,25 @@ mod tests {
         assert_eq!(cog_sizes(4, 2, 512, Some(5)), [(2, 1), (1, 1)]);
         assert!(cog_sizes(512, 512, 512, None).is_empty());
         assert!(cog_sizes(5000, 10, 512, Some(0)).is_empty());
+    }
+
+    /// The first overview of a 32768 x 32768 UInt16 raster read in blocks of 512 rows takes about
+    /// 440 MB for each block row; under a 256 MiB limit its blocks shrink until a block row takes at
+    /// most a quarter of the usable memory, and without a limit (or with plenty) they stay.
+    #[test]
+    fn overview_blocks_shrink_until_a_block_row_fits_a_quarter_of_the_memory() {
+        let bytes = |block: usize| {
+            Plan::new(Method::Average, (32768, 32768), (16384, 16384), 1, block, DataType::U16).block_row_bytes(1, DataType::U16)
+        };
+        assert!((400 << 20..500 << 20).contains(&bytes(512)), "{} bytes", bytes(512));
+        let usable = 256 << 20;
+        let block = memory_block(512, Some(usable), bytes);
+        assert_eq!(block, 64);
+        assert!(bytes(block) as u64 <= usable / 4 && bytes(2 * block) as u64 > usable / 4);
+        assert_eq!(memory_block(512, None, bytes), 512);
+        assert_eq!(memory_block(512, Some(8 << 30), bytes), 512);
+        assert_eq!(memory_block(128, Some(8 << 30), bytes), 128);
+        assert_eq!(memory_block(512, Some(1 << 20), bytes), OVR_BLOCK_MIN);
     }
 
     /// `GDALNoDataMaskBand` compares Float32 and Float64 values with the nodata value as GDAL
