@@ -2929,15 +2929,43 @@ fn axes(a: &Array, attrs: &[&Value]) -> (usize, usize) {
 /// Redacts local Zarr store paths written as locations (such as `ftp://user:pw@h/a.zarr`) from
 /// error messages while keeping any `ZARR:"store":/array` child suffix intact.
 struct LocalRedaction {
-    shown: String,
-    patterns: Vec<String>,
+    patterns: Vec<(String, String)>,
+}
+
+/// Applies a relative Zarr selector (such as `/../missing`) to an already-redacted base location
+/// (such as `ftp://h/root.zarr`), returning the normalized redacted target (`ftp://h/missing`).
+fn join_redacted_selector(shown: &str, selector: &str) -> String {
+    let (origin, path_part) = if let Some(pos) = shown.find("://") {
+        let host_end = shown[pos + 3..].find('/').map_or(shown.len(), |i| pos + 3 + i);
+        (&shown[..host_end], &shown[host_end..])
+    } else {
+        ("", shown)
+    };
+    let mut segments: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+    for part in selector.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            p => segments.push(p),
+        }
+    }
+    let rebuilt = if origin.is_empty() {
+        if shown.starts_with('/') { format!("/{}", segments.join("/")) } else { segments.join("/") }
+    } else if segments.is_empty() {
+        origin.to_string()
+    } else {
+        format!("{origin}/{}", segments.join("/"))
+    };
+    crate::vfs::shown_local_path(&rebuilt).into_owned()
 }
 
 impl LocalRedaction {
     /// Builds a redactor for `base_node`, which corresponds to the user-supplied local `path`
     /// before any `ZARR:"store":/array` child `.join(array)` suffix. Returns `None` when `path`
     /// is shown verbatim.
-    fn new(base_node: &Node, selected_node: Option<&Node>, path: &Path) -> Option<Self> {
+    fn new(base_node: &Node, selected: Option<(&Node, &str)>, path: &Path) -> Option<Self> {
         let given = path.to_string_lossy();
         let shown = crate::vfs::shown_local_path(&given);
         if shown == given {
@@ -2946,39 +2974,47 @@ impl LocalRedaction {
         let full = base_node.display();
         let (store, key) = base_node.store_and_key();
         // `full` matches `base_node.display()` and leaves any joined `/array` suffix intact.
-        // Only include `store` or `key` when it can carry credentials from `path` so short
-        // non-secret names are not replaced across unrelated message text.
-        let mut patterns: Vec<String> = Vec::new();
-        let mut push_unique = |cand: &str| {
-            if !cand.is_empty() && !patterns.iter().any(|p| p == cand) {
-                patterns.push(cand.to_string());
+        // Only include `store` or `key` when it can carry credentials or signed queries from `path`
+        // so short non-secret names are not replaced across unrelated message text.
+        let mut patterns: Vec<(String, String)> = Vec::new();
+        let mut push_unique = |cand: &str, repl: &str| {
+            if !cand.is_empty() && !patterns.iter().any(|(p, _)| p == cand) {
+                patterns.push((cand.to_string(), repl.to_string()));
             }
         };
-        let may_carry_credentials = |cand: &str| crate::vfs::shown_local_path(cand) != cand || cand.contains("://") || cand.contains('@');
+        let may_carry_credentials = |cand: &str| {
+            crate::vfs::shown_local_path(cand) != cand
+                || cand.contains("://")
+                || cand.contains('@')
+                || cand.contains('?')
+                || cand.contains('#')
+        };
         for cand in [full.as_str(), store, key, given.as_ref()] {
             if cand == full.as_str() || cand == given.as_ref() || (key.is_empty() && cand == store) || may_carry_credentials(cand) {
-                push_unique(cand);
+                push_unique(cand, &shown);
             }
         }
         // When a parent-relative selector (such as `../missing`) normalizes above `base_node`,
-        // include the normalized selected path so diagnostics naming it cannot leak credentials,
-        // while keeping descendant `/array` suffixes intact for child selectors.
-        if let Some(sel) = selected_node {
+        // map the normalized selected path to its own redacted target so diagnostics name the
+        // actual target without leaking credentials, while keeping descendant `/array` suffixes
+        // intact for child selectors.
+        if let Some((sel, selector)) = selected {
             let sel_full = sel.display();
             let is_descendant = sel_full == full || sel_full.strip_prefix(full.as_str()).is_some_and(|rest| rest.starts_with('/'));
             if !is_descendant {
-                push_unique(&sel_full);
+                let sel_shown = join_redacted_selector(&shown, selector);
+                push_unique(&sel_full, &sel_shown);
                 let (sel_store, sel_key) = sel.store_and_key();
                 if may_carry_credentials(sel_key) {
-                    push_unique(sel_key);
+                    push_unique(sel_key, &sel_shown);
                 }
                 if may_carry_credentials(sel_store) {
-                    push_unique(sel_store);
+                    push_unique(sel_store, &shown);
                 }
             }
         }
-        patterns.sort_unstable_by_key(|p| std::cmp::Reverse(p.len()));
-        Some(Self { shown: shown.into_owned(), patterns })
+        patterns.sort_unstable_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+        Some(Self { patterns })
     }
 
     /// Replaces any matched pattern in a single left-to-right pass (longest match first) so text
@@ -2989,8 +3025,8 @@ impl LocalRedaction {
                 let mut out = String::with_capacity(m.len());
                 let mut rest = m.as_str();
                 while !rest.is_empty() {
-                    if let Some(pat) = self.patterns.iter().find(|p| rest.starts_with(p.as_str())) {
-                        out.push_str(&self.shown);
+                    if let Some((pat, repl)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
+                        out.push_str(repl);
                         rest = &rest[pat.len()..];
                     } else if let Some(ch) = rest.chars().next() {
                         out.push(ch);
@@ -3076,7 +3112,7 @@ fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::sync
     let (node, redaction) = match array {
         Some(a) => {
             let selected = base.join(a.trim_start_matches('/'));
-            let redaction = local_path.and_then(|p| LocalRedaction::new(&base, Some(&selected), p)).map(std::sync::Arc::new);
+            let redaction = local_path.and_then(|p| LocalRedaction::new(&base, Some((&selected, a)), p)).map(std::sync::Arc::new);
             (selected, redaction)
         }
         None => {
@@ -6023,8 +6059,8 @@ mod tests {
         std::fs::write(arr_dir.join("0.0"), b"not valid gzip").unwrap();
         let base_node = Node::local(&store_dir);
         let child_node = base_node.join("arr");
-        let store_redaction =
-            LocalRedaction::new(&base_node, Some(&child_node), Path::new("ftp://user:FAKE-TOKEN@h/a.zarr")).map(std::sync::Arc::new);
+        let store_redaction = LocalRedaction::new(&base_node, Some((&child_node, "/arr")), Path::new("ftp://user:FAKE-TOKEN@h/a.zarr"))
+            .map(std::sync::Arc::new);
         let (header, mut source) = open_node(&child_node, true).unwrap();
         source.redaction = store_redaction;
         let lazy_err = crate::cog::WindowSource::read(&mut source, 0, crate::Window::full(header.raster.cols, header.raster.rows), &[1])
@@ -6034,7 +6070,7 @@ mod tests {
         assert!(!lazy_err.contains("FAKE-TOKEN") && !lazy_err.contains("user:"), "leaked credentials: {lazy_err}");
 
         // Parent-relative selectors (`../missing`) that normalize above the base store node must
-        // also have their normalized path redacted rather than leaking credentials.
+        // preserve the normalized selected target (`ftp://h/missing`) without leaking credentials.
         let parent_root = dir.path().join("zarr_parent/ftp:");
         let parent_host = parent_root.join("user:FAKE-TOKEN@h");
         let parent_store = parent_host.join("root.zarr");
@@ -6045,9 +6081,28 @@ mod tests {
         let parent_base = Node::local(&parent_store);
         let escaped = parent_base.join("../missing");
         let parent_redaction =
-            LocalRedaction::new(&parent_base, Some(&escaped), Path::new("ftp://user:FAKE-TOKEN@h/root.zarr")).map(std::sync::Arc::new);
+            LocalRedaction::new(&parent_base, Some((&escaped, "/../missing")), Path::new("ftp://user:FAKE-TOKEN@h/root.zarr"))
+                .map(std::sync::Arc::new);
         let escaped_err = redact_local_error(&parent_redaction, read_node(&escaped).unwrap_err()).to_string();
+        assert!(escaped_err.contains("ftp://h/missing"), "expected normalized target: {escaped_err}");
         assert!(!escaped_err.contains("FAKE-TOKEN") && !escaped_err.contains("user:"), "leaked credentials: {escaped_err}");
+
+        // Signed-query ancestor stores (normalized paths containing `?` or `#` without `://` or `@`)
+        // must also be redacted when Store::json formats the store name and relative key separately.
+        #[cfg(unix)]
+        {
+            let query_root = dir.path().join("zarr_query/ftp:/h/root.zarr?sig=FAKE-SIG");
+            let query_child = query_root.join("child");
+            std::fs::create_dir_all(&query_child).unwrap();
+            std::fs::write(query_root.join(".zgroup"), r#"{"zarr_format": 2}"#).unwrap();
+            std::fs::write(query_child.join(".zarray"), "{not json").unwrap();
+            let query_node = Node::local(&query_child);
+            let query_redaction =
+                LocalRedaction::new(&query_node, None, Path::new("ftp://h/root.zarr?sig=FAKE-SIG/child")).map(std::sync::Arc::new);
+            let query_err = redact_local_error(&query_redaction, read_node(&query_node).unwrap_err()).to_string();
+            assert!(query_err.contains("ftp://h/root.zarr"), "expected redacted store location: {query_err}");
+            assert!(!query_err.contains("FAKE-SIG") && !query_err.contains("sig="), "leaked signed query: {query_err}");
+        }
     }
 
     #[test]
