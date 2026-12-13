@@ -14,7 +14,7 @@
 
 use super::ili::{Attribute, Catalog, ClassRef, Kind, Scope, Unresolved};
 use super::interlis::ClassName;
-use super::interlis_gpkg::{InterlisImport, TextColumn};
+use super::interlis_gpkg::{ExpectedType, InterlisImport, TextColumn, UnknownField};
 use crate::{Error, Result};
 use wbvector::{Feature, FieldDef, FieldType, FieldValue, Layer};
 
@@ -89,15 +89,15 @@ fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("INTERLIS model: {message}"))
 }
 
-fn expected(kind: Kind) -> &'static str {
+fn expected(kind: Kind) -> ExpectedType {
     match kind {
-        Kind::Integer => "integer",
-        Kind::Float => "real",
-        Kind::Boolean => "boolean",
-        Kind::Date => "date",
-        Kind::DateTime => "date and time",
-        Kind::Json => "structure",
-        Kind::Text | Kind::Geometry => "text",
+        Kind::Integer => ExpectedType::Integer,
+        Kind::Float => ExpectedType::Real,
+        Kind::Boolean => ExpectedType::Boolean,
+        Kind::Date => ExpectedType::Date,
+        Kind::DateTime => ExpectedType::DateTime,
+        Kind::Json => ExpectedType::Structure,
+        Kind::Text | Kind::Geometry => ExpectedType::Text,
     }
 }
 
@@ -188,7 +188,7 @@ impl Typing {
                     let geometry_field = class.geometry.as_deref() == Some(field.name.as_str())
                         || typing.model_geometry.as_deref() == Some(field.name.as_str());
                     if field.name != "TID" && !geometry_field {
-                        report.unknown_fields.push(format!("{table}.{}", field.name));
+                        report.unknown_fields.push(UnknownField { table: table.to_string(), field: field.name.clone() });
                     }
                     let kind = if field.field_type == FieldType::Json { Kind::Json } else { Kind::Text };
                     let mut column = Column::new(&field.name, kind, false);
@@ -238,7 +238,7 @@ impl Typing {
         // The geometry field of the class holds only what the reader could not read as geometry:
         // nothing for the empty ones, which are an undefined geometry, and a column to list otherwise.
         for column in self.columns.iter().filter(|c| c.geometry_field && c.seen) {
-            report.unknown_fields.push(format!("{}.{}", self.table, column.name));
+            report.unknown_fields.push(UnknownField { table: self.table.clone(), field: column.name.clone() });
         }
         self.columns.retain(|c| !c.geometry_field || c.seen);
         report.missing_mandatory += self.missing_geometry;

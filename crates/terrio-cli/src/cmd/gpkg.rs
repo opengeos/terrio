@@ -160,8 +160,8 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
 /// What a column is and what the model says: text where the model says another type, or, for a text attribute
 /// that the file writes as a structure, a structure.
 fn text_column(c: &terrio::TextColumn) -> String {
-    let is = if c.expected == "text" { "structure" } else { "text" };
-    format!("{is}, not {}: {}.{} (for example {:?})", c.expected, c.table, c.column, c.example)
+    let is = if c.expected == terrio::ExpectedType::Text { "structure" } else { "text" };
+    format!("{is}, not {}: {}.{} (for example {:?})", c.expected.name(), c.table, c.column, c.example)
 }
 
 #[cfg(test)]
@@ -171,8 +171,8 @@ mod text_column_tests {
     #[test]
     fn a_text_attribute_written_as_a_structure_is_not_called_text() {
         let column = |expected| terrio::TextColumn { table: "T".into(), column: "c".into(), expected, example: "x".into() };
-        assert_eq!(text_column(&column("integer")), "text, not integer: T.c (for example \"x\")");
-        assert_eq!(text_column(&column("text")), "structure, not text: T.c (for example \"x\")");
+        assert_eq!(text_column(&column(terrio::ExpectedType::Integer)), "text, not integer: T.c (for example \"x\")");
+        assert_eq!(text_column(&column(terrio::ExpectedType::Text)), "structure, not text: T.c (for example \"x\")");
     }
 }
 

@@ -49,8 +49,8 @@ pub struct InterlisImport {
     /// With models: the tables of classes that no model given defines, written as without models.
     pub unknown_classes: Vec<String>,
     /// With models: the fields of the file that the model of their class does not have, kept as
-    /// text or JSON, as `Table.field`.
-    pub unknown_fields: Vec<String>,
+    /// text or JSON.
+    pub unknown_fields: Vec<UnknownField>,
     /// With models: the columns where a value does not fit the type of the model, which are text
     /// (JSON for structures), with the first such value.
     pub text_columns: Vec<TextColumn>,
@@ -61,17 +61,74 @@ pub struct InterlisImport {
     pub missing_mandatory: usize,
 }
 
-/// A column that is text where the model declares another type, or a structure where it declares
-/// text (`expected` is `text`: the file writes a structure in a text attribute, manual 3.3.11.2).
+/// A field of the file that the model of its class does not have.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnknownField {
+    /// The table.
+    pub table: String,
+    /// The field.
+    pub field: String,
+}
+
+impl std::fmt::Display for UnknownField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.table, self.field)
+    }
+}
+
+/// The type the model declares for a column that is not written with it. The JSON names are
+/// `integer`, `real`, `boolean`, `date`, `date and time`, `structure` and `text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum ExpectedType {
+    /// An integer.
+    #[serde(rename = "integer")]
+    Integer,
+    /// A real number.
+    #[serde(rename = "real")]
+    Real,
+    /// A boolean.
+    #[serde(rename = "boolean")]
+    Boolean,
+    /// A date.
+    #[serde(rename = "date")]
+    Date,
+    /// A date and time.
+    #[serde(rename = "date and time")]
+    DateTime,
+    /// A structure.
+    #[serde(rename = "structure")]
+    Structure,
+    /// The model declares text, and the file writes a structure there (manual 3.3.11.2: a text is
+    /// a string), so the column is JSON.
+    #[serde(rename = "text")]
+    Text,
+}
+
+impl ExpectedType {
+    /// The name the report uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Integer => "integer",
+            Self::Real => "real",
+            Self::Boolean => "boolean",
+            Self::Date => "date",
+            Self::DateTime => "date and time",
+            Self::Structure => "structure",
+            Self::Text => "text",
+        }
+    }
+}
+
+/// A column that is text where the model declares another type, or a structure (JSON) where it
+/// declares text.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TextColumn {
     /// The table.
     pub table: String,
     /// The column.
     pub column: String,
-    /// The type the model declares: `integer`, `real`, `boolean`, `date`, `date and time` or
-    /// `structure`.
-    pub expected: &'static str,
+    /// The type the model declares.
+    pub expected: ExpectedType,
     /// A value that does not fit it (up to 80 characters).
     pub example: String,
 }
@@ -778,7 +835,7 @@ END M.
         // Nothing is dropped or changed: the values are as written.
         assert_eq!(value(&data, "T.Person", "Age", 0), wbvector::FieldValue::Text("31".into()));
         assert_eq!(value(&data, "T.Person", "Mass", 1), wbvector::FieldValue::Text("0.1234567890123456789".into()));
-        let listed: Vec<_> = report.text_columns.iter().map(|c| (c.column.as_str(), c.expected, c.example.as_str())).collect();
+        let listed: Vec<_> = report.text_columns.iter().map(|c| (c.column.as_str(), c.expected.name(), c.example.as_str())).collect();
         assert_eq!(
             listed,
             [
@@ -796,7 +853,7 @@ END M.
         let body = r#"<M.T BID="b"><M.T.Person TID="a"><Name>Ana</Name><Extra>1</Extra></M.T.Person><M.T.Stranger TID="s"><V>1</V></M.T.Stranger></M.T>
             <Z.U BID="c"><Z.U.Other TID="o"><V>2</V></Z.U.Other></Z.U>"#;
         let (data, report) = typed(&transfer(body));
-        assert_eq!(report.unknown_fields, ["T.Person.Extra"]);
+        assert_eq!(report.unknown_fields.iter().map(ToString::to_string).collect::<Vec<_>>(), ["T.Person.Extra"]);
         assert_eq!(value(&data, "T.Person", "Extra", 0), wbvector::FieldValue::Text("1".into()));
         assert_eq!(report.unknown_classes, ["T.Stranger"]);
         assert_eq!(
