@@ -1586,7 +1586,7 @@ fn remote_flatgeobuf_without_an_extension_reads_as_one_named_fgb() {
         readers.into_iter().next().unwrap().read_all().unwrap()
     };
     let filtered = VectorOpenOptions { spatial_filter: Some((-100.0, -20.0, -90.0, 50.0)), ..Default::default() };
-    for (k, options) in [VectorOpenOptions::default(), filtered].iter().enumerate() {
+    for (k, options) in [VectorOpenOptions::default(), filtered.clone()].iter().enumerate() {
         let named = read(&format!("{base}/{k}/cut.fgb?token=a"), options);
         let named_ranges = std::mem::take(&mut *seen.lock().unwrap());
         for url in [format!("{base}/{k}/cut"), format!("{base}/{k}/cut?token=a"), format!("{base}/{k}/key.v2")] {
@@ -1609,6 +1609,29 @@ fn remote_flatgeobuf_without_an_extension_reads_as_one_named_fgb() {
         convert(&url, converted.to_str().unwrap(), &Default::default()).unwrap();
         assert_eq!(std::fs::read(expected).unwrap(), std::fs::read(converted).unwrap(), "{url}");
     }
+    // Appending `.fgb` to `/key.v2` preserves the original `key` source-stem alias for layer selection.
+    let by_stem = VectorOpenOptions { layers: vec!["key".into()], ..Default::default() };
+    let stem_url = format!("{base}/stem/key.v2");
+    assert_eq!(crate::open_vector(&stem_url, &by_stem).unwrap().layers[0].features.len(), want.layers[0].features.len());
+    assert_eq!(read(&stem_url, &by_stem).features.len(), want.layers[0].features.len());
+    let stem_out = dir.path().join("stem.geojsonl");
+    let stem_convert = ConvertOptions { open: by_stem, ..Default::default() };
+    convert(&stem_url, stem_out.to_str().unwrap(), &stem_convert).unwrap();
+    assert!(!std::fs::read(&stem_out).unwrap().is_empty());
+
+    // An unindexed unnamed remote FlatGeobuf still supports bbox reads via open_vector and open_layers.
+    let unindexed_local = dir.path().join("unindexed.fgb").to_string_lossy().into_owned();
+    let mut unindexed_layer = sample(200);
+    unindexed_layer.features.last_mut().unwrap().geometry = None;
+    crate::write_vector(&[unindexed_layer], &unindexed_local, &Default::default()).unwrap();
+    let unindexed_bytes = std::fs::read(&unindexed_local).unwrap();
+    assert_eq!(fgb::parse_header(&unindexed_bytes).unwrap().1.index_size, 0);
+    let (unindexed_base, _) = crate::http::test_server(unindexed_bytes);
+    let unindexed_want = crate::open_vector(&unindexed_local, &filtered).unwrap().layers.remove(0);
+    let unindexed_url = format!("{unindexed_base}/no-ext");
+    same_content(&crate::open_vector(&unindexed_url, &filtered).unwrap().layers[0], &unindexed_want);
+    same_content(&read(&unindexed_url, &filtered), &unindexed_want);
+
     seen.lock().unwrap().clear();
     // A file that is not FlatGeobuf keeps the route its name gave it.
     let (other, _) = crate::http::test_server(b"not a vector format".to_vec());
