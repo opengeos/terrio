@@ -144,7 +144,9 @@ impl Typing {
         let mut typing = if let Some(c) = catalog.class(qualified) {
             Self::of_class(catalog, c, table, class.geometry.as_deref(), report)?
         } else if let Some((model, topic, association)) = catalog.association(qualified) {
-            let mut columns: Vec<Column> = Vec::new();
+            // The objects of an association have a `TID` only when the file gives one; it comes first, as in the reader.
+            let mut columns: Vec<Column> =
+                schema.schema.fields().iter().filter(|f| f.name == "TID").map(|f| Column::new(&f.name, Kind::Text, false)).collect();
             for r in &association.roles {
                 push_column(&mut columns, &association.name, &r.name, Kind::Text, false, true)?;
             }
@@ -290,24 +292,22 @@ fn resolve(catalog: &Catalog, scope: Scope<'_>, attribute: &Attribute, owner: &s
 
 /// Adds the column of an attribute of the model. Names are case-sensitive (manual 2.2.2), so `Name`
 /// and `name` are two attributes and two columns, each typed as the model says (the GeoPackage writer
-/// numbers the second, as it does for a field of the file). A name that is already a column is the
-/// same attribute written again, except when the rename of an attribute called `TID` made it
-/// (`TID_1`): then two attributes of the model are written to one column, which is refused as
-/// `Collected::claim` refuses it for the file. `fid` is the key of the table, not a column.
+/// numbers the second, as it does for a field of the file). A name that is already a column is an
+/// error: within the domain of a name each name has one definition (manual, glossary «Domain of a
+/// name»), and an embedded role is written like an attribute of its class (3.3.9.1). That covers
+/// `TID_1`, where the rename of an attribute called `TID` made the clash, as `Collected::claim`
+/// refuses it for the file. `fid` is the key of the table, not a column.
 fn push_column(columns: &mut Vec<Column>, owner: &str, attribute: &str, kind: Kind, mandatory: bool, reference: bool) -> Result<()> {
     let name = super::interlis::attribute_column(attribute);
     if name.eq_ignore_ascii_case("fid") {
         return Err(invalid(format!("{owner}.{attribute} is called fid, which is the key of the GeoPackage table")));
     }
     if columns.iter().any(|c| c.name == name) {
-        if name.eq_ignore_ascii_case("TID_1") {
-            return Err(invalid(format!("two attributes of {owner} are both written to the column {name}")));
-        }
-    } else {
-        let mut column = Column::new(name, kind, mandatory);
-        column.reference = reference;
-        columns.push(column);
+        return Err(invalid(format!("two attributes of {owner} are both written to the column {name}")));
     }
+    let mut column = Column::new(name, kind, mandatory);
+    column.reference = reference;
+    columns.push(column);
     Ok(())
 }
 

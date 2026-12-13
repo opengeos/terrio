@@ -4063,7 +4063,8 @@ INTERLIS 2.3 models. Without it the output is the same as before.
 - A model that is not valid INTERLIS 2.3, or nesting deeper than 32, is an error naming the file
   and line. A type no model defines (or a domain that refers to itself) is an error naming the class
   and attribute, as is a base class no model defines, an attribute called `fid` (the key of the
-  table) and two attributes that end in one column (`TID` and `TID_1`). The output is not written.
+  table) and two attributes of a class that end in one column (the same name twice, as an attribute and an embedded
+  role, or `TID` and `TID_1`; manual glossary «Domain of a name»). The output is not written.
 
 ## GeoPackage repacking
 

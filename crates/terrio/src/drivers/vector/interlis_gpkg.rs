@@ -963,6 +963,21 @@ END M.
         assert!(e.contains("T") && e.contains("fid") && e.contains("key"), "{e}");
         let e = import_with(&model("TID : TEXT; TID_1 : TEXT;"), body).err().unwrap().to_string();
         assert!(e.contains("TID_1") && e.contains("both"), "{e}");
+        // Within a class a name has one definition: an attribute and an embedded role of one name are an error.
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS P = END P; CLASS A = parcel : 0 .. 99; END A; \
+                   ASSOCIATION R = parcel -- {0..1} P; a -- {0..*} A; END R; END T; END M.";
+        let e = import_with(ili, r#"<M.T BID="b"><M.T.A TID="a"/></M.T>"#).err().unwrap().to_string();
+        assert!(e.contains("parcel") && e.contains("both"), "{e}");
+    }
+
+    #[test]
+    fn xtf_import_with_models_puts_the_tid_of_an_association_first() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS P = END P; CLASS A = END A; \
+                   ASSOCIATION L = x -- {*} P; y -- {*} A; n : 0 .. 99; END L; END T; END M.";
+        let body = r#"<M.T BID="b"><M.T.P TID="1"/><M.T.A TID="a"/><M.T.L TID="l"><x REF="1"/><y REF="a"/><n>7</n></M.T.L></M.T>"#;
+        let (data, _) = import_with(ili, body).unwrap();
+        let names: Vec<_> = column(&data, "T.L").into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names[0], "TID", "{names:?}");
     }
 
     #[test]
