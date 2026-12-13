@@ -112,22 +112,51 @@ fn invalid_azure_location(name: &str) -> Option<String> {
     name.starts_with("azure+").then(|| format!("'{}...' is not a dataset name: `azure+` marks terrio's own URLs", &name[..6]))
 }
 
+fn has_url_scheme(path: &str) -> bool {
+    path.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    })
+}
+
+fn has_vsi_prefix(path: &str) -> bool {
+    path.strip_prefix("/vsi")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+/// Whether `path` names a local file directly or through local `/vsizip/`, `/vsisubfile/`, or
+/// `ept:///` wrappers (as opposed to a remote URL or other `/vsi` location). Exhausting `depth`
+/// conservatively returns `false` so deeply nested adversarial inputs still go through redaction.
+fn is_local_name(path: &str, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    if let Some(rest) = path.strip_prefix("ept://") {
+        return rest.starts_with('/') && is_local_name(rest, depth - 1);
+    }
+    if let Some(rest) = path.strip_prefix("/vsizip/") {
+        if let Some(after_open) = rest.strip_prefix('{') {
+            return after_open.split_once('}').is_some_and(|(archive, _)| is_local_name(archive, depth - 1));
+        }
+        return find_archive_end(rest).is_some_and(|end| is_local_name(&rest[..end], depth - 1));
+    }
+    if let Some(rest) = path.strip_prefix("/vsisubfile/") {
+        return parse_subfile_spec(rest).is_ok_and(|(_, _, target)| is_local_name(target, depth - 1));
+    }
+    !has_url_scheme(path) && !has_vsi_prefix(path)
+}
+
 /// How an error names `path`, which [`Location::parse`] reads as a local path: as given, unless it
 /// is written as a location, a URL (`ftp://...`, whose scheme has two characters or more, unlike a
 /// drive letter) or a `/vsi<name>/` virtual file system prefix (`/vsis3_streaming/...`). Such a
 /// name is shown as [`crate::vsi::redact_diagnostic_location`] shows locations, without the
-/// userinfo, query or fragment that may hold its credentials.
+/// userinfo, query or fragment that may hold its credentials. Local archive and subfile wrappers
+/// (`/vsizip/{/tmp/a.zip}/member?q`, `/vsisubfile/...`, `ept:///...`) keep literal local archive
+/// and member names while remote archive locations are redacted whole.
 pub(crate) fn shown_local_path(path: &str) -> std::borrow::Cow<'_, str> {
-    let url = path.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.len() > 1
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    });
-    let vsi = path
-        .strip_prefix("/vsi")
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    if url || vsi { crate::vsi::redact_diagnostic_location(path) } else { path.into() }
+    if is_local_name(path, MAX_SUBFILE_DEPTH) { path.into() } else { crate::vsi::redact_diagnostic_location(path) }
 }
 
 /// Maximum nesting depth for `/vsisubfile/` layers, preventing stack overflow on adversarial
@@ -2091,6 +2120,16 @@ mod tests {
             ("/vsicurl_streaming/https://example.com/a.tif?x=FAKE", "/vsicurl_streaming/https://example.com/a.tif?<redacted>"),
             ("/vsicurl/https://user:FAKE@example.com/a.tif", "/vsicurl/https://example.com/a.tif"),
             ("/vsizip/archive.zip?sig=FAKE/a.tif", "/vsizip/archive.zip?<redacted>"),
+            ("/vsizip/data/archive.zip/cut?token=literal.tif", "/vsizip/data/archive.zip/cut?token=literal.tif"),
+            ("ept:///vsizip/{/tmp/a.zip}/cut?token=literal/ept.json", "ept:///vsizip/{/tmp/a.zip}/cut?token=literal/ept.json"),
+            ("ept:///vsizip/{/tmp/a{b.zip}/cut?token=literal/ept.json", "ept:///vsizip/{/tmp/a{b.zip}/cut?token=literal/ept.json"),
+            (
+                "ept:///vsizip/{https://user:FAKE@example.com/a.zip?sig=FAKE}/cut?token=literal/ept.json",
+                "ept:///vsizip/{https://example.com/a.zip?<redacted>",
+            ),
+            ("/vsizip/https://user:FAKE@example.com/a.zip/member.tif?sig=FAKE", "/vsizip/https://example.com/a.zip/member.tif?<redacted>"),
+            ("ept://user:FAKE@example.com/ept.json?sig=FAKE", "ept://example.com/ept.json?<redacted>"),
+            ("/vsisubfile/0_10,/tmp/cut?token=literal.tif", "/vsisubfile/0_10,/tmp/cut?token=literal.tif"),
             (
                 "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?sig=FAKE",
                 "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?<redacted>",

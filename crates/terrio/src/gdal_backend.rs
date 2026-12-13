@@ -442,13 +442,15 @@ pub fn write_vector(
     for (k, v) in dataset_options {
         options.set_name_value(k, v).map_err(gdal_err)?;
     }
-    let c_path = std::ffi::CString::new(path).map_err(|_| Error::InvalidArgument(format!("invalid path '{path}'")))?;
+    let shown = crate::vfs::shown_local_path(path);
+    let c_path = std::ffi::CString::new(path).map_err(|_| Error::InvalidArgument(format!("invalid path '{shown}'")))?;
     // SAFETY: GDALCreate with no bands and an unknown band type creates a vector dataset; the
     // returned handle is owned by the `Dataset`, which closes it.
     let mut ds = unsafe {
         let h = gdal_sys::GDALCreate(target.c_driver(), c_path.as_ptr(), 0, 0, 0, gdal_sys::GDALDataType::GDT_Unknown, options.as_ptr());
         if h.is_null() {
-            return Err(Error::InvalidData(format!("GDAL cannot create '{path}': {}", last_error().unwrap_or_default())));
+            let detail = last_error().unwrap_or_default();
+            return Err(Error::InvalidData(format!("GDAL cannot create '{shown}': {}", crate::vsi::redact_diagnostic_location(&detail))));
         }
         GdalDataset::from_c_dataset(h)
     };
@@ -464,7 +466,7 @@ pub fn write_vector(
     ds.flush_cache().map_err(gdal_err)?;
     drop(ds);
     if let Some(e) = last_failure() {
-        return Err(Error::InvalidData(format!("GDAL: writing '{path}': {e}")));
+        return Err(Error::InvalidData(format!("GDAL: writing '{shown}': {}", crate::vsi::redact_diagnostic_location(&e))));
     }
     Ok(())
 }
