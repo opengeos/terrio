@@ -2772,8 +2772,9 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
             let a = Array { kept_remotely: true, ..sibling(array.dims.get(d)?)? };
             (a.shape == [array.shape[d]]).then(|| read_all_f64(&a)).flatten()
         };
-        let both =
-            crate::par::map_waiting(2, if waits(&array) { 2 } else { 1 }, |i| Ok(coord(if i == 0 { xd } else { yd }))).unwrap_or_default();
+        // A read the batch did not run (a fork, a revoked STAC consent) is an error of the open; a
+        // coordinate array that cannot be read, as on a read of it alone, leaves no geotransform.
+        let both = crate::par::map_waiting(2, if waits(&array) { 2 } else { 1 }, |i| Ok(coord(if i == 0 { xd } else { yd })))?;
         if let [Some(x), Some(y)] = &both[..]
             && cols > 1
             && rows > 1
