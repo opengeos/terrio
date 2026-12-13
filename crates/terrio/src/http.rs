@@ -1961,9 +1961,13 @@ impl ObjectFetcher {
         {
             return self.get_as(remote, range, FetchKind::Object);
         }
-        // One client names the request and sends it.
-        let client = self.scoped(|| self.client(remote));
-        let id = (client.cache_key(), format!("{range:?} {}", client.options.user_agent));
+        // One client names the request and sends it; build the cache key inside `self.scoped` so
+        // per-dataset S3 endpoint options (AWS_S3_ENDPOINT) are reflected in the sharing key.
+        let (client, id) = self.scoped(|| {
+            let client = self.client(remote);
+            let id = (client.cache_key(), format!("{range:?} {}", client.options.user_agent));
+            (client, id)
+        });
         share_object_read(id, self.options.timeout.unwrap_or(WAIT_IN_FLIGHT), || {
             self.scoped(|| self.get_with_client(client, remote, range, FetchKind::Object))
         })
