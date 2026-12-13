@@ -776,7 +776,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
         }
         buf.clear();
     }
-    // An import that reads the file for its models may take a file of empty baskets (3.2.5); a reader of layers may not.
+    // An indexed import may take a file of empty baskets (3.2.5); `begin` refuses it when no models are given. A reader of layers may not.
     if layers.is_empty() && !(index.is_some() && baskets > 0) {
         return Err(invalid("no objects found"));
     }

@@ -150,7 +150,12 @@ impl Typing {
             return Ok(None);
         }
         let mut typing = if let Some(c) = catalog.class(qualified) {
-            Self::of_class(catalog, c, table, class.geometry.as_deref(), report)?
+            let mut typing = Self::of_class(catalog, c, table, class.geometry.as_deref(), report)?;
+            // As for an association: objects the file gives no `TID` have none (a class may be `NO OID`, 2.5.3); `TID` comes first.
+            if !schema.schema.fields().iter().any(|f| f.name == "TID") {
+                typing.columns.remove(0);
+            }
+            typing
         } else if let Some((model, topic, association)) = catalog.association(qualified) {
             let parts = catalog.association_parts(model, topic, association)?;
             // The objects of an association have a `TID` only when the file gives one; it comes first, as in the reader.

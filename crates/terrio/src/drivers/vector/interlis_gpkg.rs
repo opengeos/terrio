@@ -1334,6 +1334,18 @@ END M.
     }
 
     #[test]
+    fn xtf_import_with_models_gives_no_tid_column_to_objects_that_carry_none() {
+        let ili =
+            "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS A = N : 0 .. 99; END A; CLASS E = END E; END T; END M.";
+        let body = r#"<M.T BID="b"><M.T.A><N>7</N></M.T.A></M.T>"#;
+        let (data, _) = import_with(ili, body).unwrap();
+        assert!(!column(&data, "T.A").iter().any(|(n, _)| n == "TID"));
+        assert_eq!(value(&data, "T.A", "N", 0), crate::vector::FieldValue::Integer(7));
+        // A class with no object keeps the identifier the model gives it.
+        assert!(column(&data, "T.E").iter().any(|(n, _)| n == "TID"));
+    }
+
+    #[test]
     fn xtf_import_reads_a_header_model_that_is_malformed_as_without_models() {
         let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="x"><MODELS><MODEL NAME="M" NAME="M2" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"><M.T.A TID="1"/></M.T></DATASECTION></TRANSFER>"#;
         assert!(import_interlis_gpkg_bytes(xtf.as_bytes(), None, &[]).is_ok());

@@ -131,7 +131,10 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
         println!("Not related, as the file does not say what they join: {}", report.unrelated.join(", "));
     }
     if !report.missing_models.is_empty() {
-        println!("Models not given, so what depends on them is text: {}", report.missing_models.join(", "));
+        println!(
+            "Models not given, so their classes are imported untyped and what depends on them is text: {}",
+            report.missing_models.join(", ")
+        );
     }
     if !report.unknown_classes.is_empty() {
         println!("Classes no model given types, written as without the model: {}", report.unknown_classes.join(", "));
