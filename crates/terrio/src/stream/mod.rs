@@ -116,6 +116,11 @@ trait FeatureSource: Send {
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
         None
     }
+
+    /// The features not yet read, when the source holds them in memory.
+    fn unread(&self) -> Option<&[Feature]> {
+        None
+    }
 }
 
 /// The features of a source that reads a local copy of a remote file, which lives as long as the
@@ -349,6 +354,39 @@ impl FeatureReader {
         }))
     }
 
+    /// The profile of all the features this reader gives, for a writer whose types depend on the
+    /// values (see [`crate::arrow::ArrowEncoder::needs_profile`]), read before any feature is.
+    /// A layer read whole is profiled where it is. Otherwise the layer is read again, from the
+    /// copy of a remote file the reader holds (downloaded once) when it can start over (see
+    /// `FeatureSource::reopen`), else from the reader `open_again` opens, `batch` features at a time.
+    /// A reader wrapped to select fields or to give a feature range holds its layer in its source,
+    /// not as the reader itself: it is read again.
+    ///
+    /// # Errors
+    ///
+    /// If reading the layer again fails.
+    pub fn profile(&self, batch: usize, open_again: impl FnOnce() -> Result<Self>) -> Result<LayerProfile> {
+        // A layer read whole (a remote FlatGeobuf file read through its index, for a bbox) is not
+        // read again, which would fetch its features again once they pass the block cache. A
+        // wrapped reader (selected fields, a feature range) does not show them, and is read again.
+        if self.buffer.is_empty()
+            && let Some(features) = self.source.unread()
+        {
+            let mut p = LayerProfile::new(&self.layer);
+            p.add(features);
+            return Ok(p);
+        }
+        let mut first = match self.reopen() {
+            Some(first) => first?,
+            None => open_again()?,
+        };
+        let mut p = LayerProfile::new(first.layer());
+        while let Some(c) = first.read_chunk(batch)? {
+            p.add(&c.features);
+        }
+        Ok(p)
+    }
+
     /// Keeps the local copy of a remote file this reader reads until the reader is dropped; its
     /// errors name `url`.
     fn keeping(mut self, copy: &std::sync::Arc<crate::vfs::LocalPath>, url: &std::sync::Arc<str>) -> Self {
@@ -520,6 +558,10 @@ impl FeatureSource for MemorySource {
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
         let batch: Vec<Feature> = self.features.by_ref().take(self.batch).collect();
         Ok((!batch.is_empty()).then_some(batch))
+    }
+
+    fn unread(&self) -> Option<&[Feature]> {
+        Some(self.features.as_slice())
     }
 }
 
@@ -2828,8 +2870,9 @@ impl ArrowStream {
     }
 
     /// Opens the layer `layer` (or the first) of a dataset as record batches, reading it twice
-    /// when the schema depends on the values (once for the profile; a remote FlatGeobuf file read
-    /// without a spatial filter is downloaded once).
+    /// when the schema depends on the values (once for the profile), except a remote FlatGeobuf
+    /// file (downloaded once without a spatial filter) and a layer read whole and not wrapped
+    /// (profiled where it is).
     pub fn open(path: &str, layer: Option<&str>, options: &VectorOpenOptions, arrow: &crate::arrow::ArrowWriteOptions) -> Result<Self> {
         let pick = |mut readers: Vec<FeatureReader>| -> Result<FeatureReader> {
             let i = match layer {
@@ -2845,16 +2888,7 @@ impl ArrowStream {
         let batch = arrow.batch_size.max(1);
         let reader = pick(open_layers(path, options, batch)?)?;
         let profile = if crate::arrow::ArrowEncoder::needs_profile(reader.layer(), arrow) {
-            // A reader reopens on the copy of a remote file it holds: the URL is downloaded once.
-            let mut first = match reader.reopen() {
-                Some(first) => first?,
-                None => pick(open_layers(path, options, batch)?)?,
-            };
-            let mut p = LayerProfile::new(first.layer());
-            while let Some(c) = first.read_chunk(batch)? {
-                p.add(&c.features);
-            }
-            Some(p)
+            Some(reader.profile(batch, || pick(open_layers(path, options, batch)?))?)
         } else {
             None
         };

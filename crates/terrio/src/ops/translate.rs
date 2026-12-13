@@ -699,6 +699,11 @@ pub fn translate_lazy_to_file(
     if o.assign_ullr.is_none() {
         src.keep_unreferenced(&mut options, path);
     }
+    // A COG's writer compresses with a thread's buffers each: under a memory limit, with as many
+    // threads as the limit holds (the file is the same, written more slowly).
+    if options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path)) == Some(crate::formats::RasterDriver::Cog) {
+        return super::strips::with_memory_threads(|| write_lazy(src, o, overview, path, &options, None));
+    }
     write_lazy(src, o, overview, path, &options, None)
 }
 
@@ -806,20 +811,29 @@ fn write_lazy(
     if copy.is_some() {
         header = src.copy_header(header);
     }
-    let mut out = super::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref(), 1)?;
+    // Under a memory limit the strips are read in turn on this thread and none waits behind the one
+    // the writer compresses (two strips in flight, not four); the file is the same. A GeoTIFF
+    // too: measured on the 2 GiB 32768-wide UInt16 file, main was killed at 256 MiB and at 512 MiB
+    // took 355 MiB in 4-9 s, against 242-260 MiB in 3.5-6 s in turn.
+    let in_turn = super::strips::strips_in_turn(crate::usable_memory());
+    let mut out = super::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref(), usize::from(!in_turn))?;
     out.write_masked(data, rows, first_mask)?;
     let rest = (oh - rows).div_ceil(rows);
-    super::strips::pipelined(
-        rest,
-        |i| {
-            let y = (i + 1) * rows;
-            let h = rows.min(oh - y);
-            let data = read.rows(src, y, h)?.raster.data;
-            let mask = source_mask.then(|| read.mask_rows(src, y, h)).transpose()?;
-            Ok((data, h, mask))
-        },
-        |_, (data, h, mask)| out.write_masked(data, h, mask),
-    )?;
+    let mut strip = |i: usize| {
+        let y = (i + 1) * rows;
+        let h = rows.min(oh - y);
+        let data = read.rows(src, y, h)?.raster.data;
+        let mask = source_mask.then(|| read.mask_rows(src, y, h)).transpose()?;
+        Ok((data, h, mask))
+    };
+    if in_turn {
+        for i in 0..rest {
+            let (data, h, mask) = strip(i)?;
+            out.write_masked(data, h, mask)?;
+        }
+    } else {
+        super::strips::pipelined(rest, strip, |_, (data, h, mask)| out.write_masked(data, h, mask))?;
+    }
     if let Some(copy) = &copy {
         src.write_overviews(copy, &mut out, source_mask)?;
     }
@@ -2369,6 +2383,46 @@ mod tests {
                 assert_eq!(out.raster.data.to_f64_vec(), copied, "{m:?} {window:?}");
             }
         }
+    }
+
+    /// A COG translated under a memory limit, its strips read in turn with fewer threads, is the
+    /// file translated without the limit: its pixels and the overviews computed for it.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_cog_translated_under_a_memory_limit_is_the_file_translated_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (4096usize, 2048usize);
+        let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
+        let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let ds = RasterDataset::new(Raster::from_data_native(cfg, RasterData::U16(values)).unwrap(), false);
+        let src = dir.path().join("src.tif").to_str().unwrap().to_string();
+        let options = crate::RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::Cog),
+            compression: Some("DEFLATE".into()),
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, &src, &options).unwrap();
+        let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
+        let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
+        crate::par::alone(120, move || {
+            let write = |out: &str| {
+                let mut lazy = crate::open_raster_lazy(&src).unwrap();
+                translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, out, &options)
+            };
+            write(&free_path).unwrap();
+            let written = {
+                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+                assert!(super::super::strips::strips_in_turn(crate::usable_memory()));
+                // The thread cap applies too, where the pool is larger than the cap.
+                let pool = crate::par::pool_threads();
+                assert!(pool <= 2 || super::super::strips::memory_threads(crate::usable_memory(), pool).is_some());
+                write(&capped_path)
+            };
+            written.unwrap();
+            assert_eq!(std::fs::read(&free_path).unwrap(), std::fs::read(&capped_path).unwrap());
+            assert!(crate::open_raster_lazy(&capped_path).unwrap().overviews().len() >= 2, "the overviews are copied");
+            true
+        });
     }
 
     /// GDAL 3.12+ `gdal_translate` preserves a source's `GMF_PER_DATASET` mask across plain

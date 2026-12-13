@@ -47,6 +47,22 @@ pub(crate) fn memory_threads(usable: Option<u64>, pool: usize) -> Option<usize> 
     Some(threads.max(2)).filter(|&t| t < pool)
 }
 
+/// Runs `write`, a COG write, on the threads [`memory_threads`] allows the process (all the pool's
+/// when memory is no limit).
+pub(crate) fn with_memory_threads<R>(write: impl FnOnce() -> R) -> R {
+    match memory_threads(crate::usable_memory(), crate::par::pool_threads()) {
+        Some(threads) => crate::par::with_thread_limit(threads, write),
+        None => write(),
+    }
+}
+
+/// Whether a process that can use `usable` bytes reads its strips one at a time, each handed to
+/// the writer's thread without another read ahead or queued behind it: strips are then a sixteenth
+/// of the memory it can use or less ([`strip_bytes`]), too many in flight.
+pub(crate) fn strips_in_turn(usable: Option<u64>) -> bool {
+    usable.is_some_and(|m| strip_bytes(Some(m)) < STRIP_BYTES)
+}
+
 /// At most this many bytes of values in a row of the input's blocks that strips are aligned to: a
 /// taller row of blocks (4096-row blocks of a wide raster) is read in strips of about the usual
 /// size, decoding again the blocks a strip edge splits, rather than a whole row of blocks at a time.
@@ -691,6 +707,17 @@ mod tests {
         assert_eq!(strip_bytes(Some(4 << 20)), 1 << 20);
         // Still a whole row of the input's blocks: 512 rows of 64 KiB, whatever the budget.
         assert_eq!(rows_of(strip_bytes(Some(256 << 20)), 32768, 1, 2, Some(512)), 512);
+    }
+
+    /// Strips are read in turn, with none queued behind the one compressing, when they are smaller
+    /// than the usual 64 MB for the memory the process can use: under 1 GiB.
+    #[test]
+    fn strips_are_read_in_turn_under_a_memory_limit() {
+        assert!(!strips_in_turn(None));
+        assert!(!strips_in_turn(Some(64 << 30)));
+        assert!(!strips_in_turn(Some(1 << 30)));
+        assert!(strips_in_turn(Some(512 << 20)));
+        assert!(strips_in_turn(Some(256 << 20)));
     }
 
     /// A COG write under a memory limit takes the threads whose buffers fit an eighth of it (8 of a
