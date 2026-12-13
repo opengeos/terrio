@@ -1939,7 +1939,10 @@ pub fn needs_profile(driver: VectorDriver, layer: &Layer) -> bool {
 /// [`needs_profile`], and for a GeoPackage whose declared geometry type is preserved, so that a
 /// feature of another type is refused before an existing output is replaced.
 fn profile_first(driver: VectorDriver, layer: &Layer, options: &VectorWriteOptions) -> bool {
-    needs_profile(driver, layer) || driver == VectorDriver::GPKG && options.preserve_declared_geometry_type
+    needs_profile(driver, layer)
+        || driver == VectorDriver::GPKG && options.preserve_declared_geometry_type
+        // A GeoArrow geometry column takes its type from the features.
+        || driver == VectorDriver::Parquet && options.parquet.geometry_encoding != Default::default()
 }
 
 /// A vector layer written as a stream of features.
@@ -2005,8 +2008,15 @@ impl FeatureWriter {
             }
             #[cfg(feature = "parquet")]
             (true, VectorDriver::Parquet, p) => {
-                let enc =
-                    geoparquet::ParquetEncoder::new(&schema, p.unwrap_or(&LayerProfile::new(&schema))).with_options(&options.parquet)?;
+                let empty;
+                let profile = match p {
+                    Some(p) => p,
+                    None => {
+                        empty = LayerProfile::new(&schema);
+                        &empty
+                    }
+                };
+                let enc = geoparquet::ParquetEncoder::new(&schema, profile).with_options(&options.parquet, &schema, profile)?;
                 let writer = enc.writer(BufWriter::with_capacity(1 << 20, File::create(path)?))?;
                 Box::new(ParquetSink::new(writer, enc))
             }

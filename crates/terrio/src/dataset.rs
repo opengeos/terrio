@@ -2679,7 +2679,7 @@ pub struct VectorWriteOptions {
     pub geojson: crate::drivers::vector::geojson::GeoJsonOptions,
     /// How to write vector tiles (PMTiles, MBTiles, MVT): zoom levels, buffer, simplification.
     pub tiles: crate::tiles::TileWriteOptions,
-    /// How to write GeoParquet files: the compression and the row group size.
+    /// How to write GeoParquet files: the compression, the row group size and the geometry encoding.
     pub parquet: crate::drivers::vector::parquet_options::ParquetOptions,
     /// How to write GML 3.2 files: `srsName` format and `CompoundCurve` encoding.
     pub gml: crate::GmlWriteOptions,
@@ -2702,8 +2702,9 @@ impl VectorWriteOptions {
     /// [`fid_column`](Self::fid_column)), and other formats CSV's
     /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
     /// ([`GeoJsonOptions::set`]). GeoParquet takes `COMPRESSION` (`NONE`, `SNAPPY`, `GZIP`,
-    /// `BROTLI`, `ZSTD` with the `libzstd` feature, `LZ4_RAW`, `LZ4_HADOOP`), `COMPRESSION_LEVEL`
-    /// and `ROW_GROUP_SIZE` (`ParquetOptions`), and, like other formats, accepts and ignores
+    /// `BROTLI`, `ZSTD` with the `libzstd` feature, `LZ4_RAW`, `LZ4_HADOOP`), `COMPRESSION_LEVEL`,
+    /// `ROW_GROUP_SIZE` and `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` for a native GeoArrow column of
+    /// the type of the features; `ParquetOptions`), and, like other formats, accepts and ignores
     /// CSV's and GeoJSON's names. Returns `false` for other names.
     ///
     /// [`TileWriteOptions::set`]: crate::tiles::TileWriteOptions::set
@@ -3349,6 +3350,11 @@ mod tests {
         assert!(parquet.set_creation_options("out.parquet", [("COMPRESSION_LEVEL", "5"), ("COMPRESSION", "SNAPPY")]).is_err());
         assert!(parquet.set_creation_options("out.parquet", [("ROW_GROUP_SIZE", "0")]).is_err());
         assert!(parquet.set_creation_options("out.parquet", [("COMPRESSION", "BOGUS")]).is_err());
+        parquet.set_creation_options("out.parquet", [("GEOMETRY_ENCODING", "geoarrow")]).unwrap();
+        assert_eq!(parquet.parquet.geometry_encoding, crate::drivers::vector::parquet_options::ParquetGeometryEncoding::GeoArrow);
+        assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_ENCODING", "BOGUS")]).is_err());
+        assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_ENCODING", "WKT")]).is_err());
+        assert!(csv.set_creation_options("points.csv", [("GEOMETRY_ENCODING", "GEOARROW")]).is_err());
         // Other formats' names are accepted and ignored on a GeoParquet output, as on any other.
         parquet.set_creation_options("out.parquet", [("RFC7946", "YES"), ("SEPARATOR", "TAB"), ("ROW_GROUP_SIZE", "7")]).unwrap();
         assert_eq!(parquet.parquet.row_group_size, 7);

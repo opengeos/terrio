@@ -539,7 +539,7 @@ impl PyLayer {
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
-    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL` or `ROW_GROUP_SIZE` (`ZSTD` needs a build with the `libzstd` feature), or vector tile `MAXZOOM`. A name no
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE` or `GEOMETRY_ENCODING` (`ZSTD` needs a build with the `libzstd` feature), or vector tile `MAXZOOM`. A name no
     ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
     ///         XLSX, GeoParquet and vector tiles take the CSV and GeoJSON names, each for its own format).
     ///     style_table: KML and KMZ output: shared styles, by id, as OGR style strings, for the
@@ -586,7 +586,7 @@ impl PyLayer {
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
-    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL` or `ROW_GROUP_SIZE` (`ZSTD` needs a build with the `libzstd` feature), or vector tile `MAXZOOM`. A name no
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE` or `GEOMETRY_ENCODING` (`ZSTD` needs a build with the `libzstd` feature), or vector tile `MAXZOOM`. A name no
     ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
     ///         XLSX, GeoParquet and vector tiles take the CSV and GeoJSON names, each for its own format).
     ///
@@ -698,7 +698,7 @@ impl PyVectorDataset {
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
-    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL` or `ROW_GROUP_SIZE` (`ZSTD` needs a build with the `libzstd` feature), or vector tile `MAXZOOM`. A name no
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE` or `GEOMETRY_ENCODING` (`ZSTD` needs a build with the `libzstd` feature), or vector tile `MAXZOOM`. A name no
     ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
     ///         XLSX, GeoParquet and vector tiles take the CSV and GeoJSON names, each for its own format).
     #[allow(clippy::too_many_arguments)]

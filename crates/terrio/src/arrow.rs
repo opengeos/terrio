@@ -153,7 +153,7 @@ fn arrow_err(e: impl std::fmt::Display) -> Error {
 
 /// The GeoArrow native geometry types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Native {
+pub(crate) enum Native {
     Point,
     LineString,
     Polygon,
@@ -192,7 +192,7 @@ impl Native {
         })
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Point => "point",
             Self::LineString => "linestring",
@@ -365,7 +365,7 @@ fn crs_metadata(layer: &Layer) -> String {
 
 /// The native type a layer's geometries can be written as: their shared type, a mix of a type
 /// and its multi-part form counting as the multi-part form.
-fn native_type(layer: &Layer, profile: &LayerProfile) -> Result<Native> {
+pub(crate) fn native_type(layer: &Layer, profile: &LayerProfile) -> Result<Native> {
     let t = match profile.features_type() {
         Some(t) => Some(t),
         None if profile.no_geometry() => layer.geom_type,
@@ -475,7 +475,7 @@ impl CoordBuf {
 }
 
 /// The data type of a native geometry column.
-fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> DataType {
+pub(crate) fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> DataType {
     let mut t = CoordBuf::data_type(z, m, layout);
     for name in kind.levels().iter().rev() {
         t = DataType::List(Arc::new(Field::new(*name, t, false)));
@@ -484,7 +484,7 @@ fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) ->
 }
 
 /// Builds a native geometry column from features.
-fn native_column(features: &[Feature], kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> Result<ArrayRef> {
+pub(crate) fn native_column(features: &[Feature], kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> Result<ArrayRef> {
     let depth = kind.levels().len();
     let mut coords = CoordBuf::new(z, m);
     // Offsets of each list level, outermost first.
