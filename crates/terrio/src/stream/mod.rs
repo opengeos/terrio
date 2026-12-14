@@ -601,9 +601,8 @@ pub fn open_layers(path: &str, options: &VectorOpenOptions, batch: usize) -> Res
 fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     options.oapif.validate_source(path)?;
     let batch = batch.max(1);
-    // A GeoJSON, GeoJSON text sequence or CSV file at a URL is read as a stream from a local copy,
-    // and so is a remote FlatGeobuf read without a spatial filter, copied without its index.
-    // A remote FlatGeobuf is read in place, its features as they arrive.
+    // A remote FlatGeobuf is read in place, its features as they arrive; a GeoJSON, GeoJSON text
+    // sequence or CSV file at a URL is read as a stream from a local copy.
     #[cfg(all(remote, feature = "flatgeobuf"))]
     if remote_flatgeobuf(path, options) {
         let rect = options.spatial_filter.map(crate::drivers::vector::corners_extent);
