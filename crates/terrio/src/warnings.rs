@@ -5,27 +5,46 @@
 //! warnings to the caller for reporting, as the streamed TIFF writer does when joined.
 
 use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 
 /// The most warnings kept: older ones are dropped.
-const MAX: usize = 100;
+const MAX: usize = 10_000;
+
+#[derive(Default)]
+struct WarningQueue {
+    list: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl WarningQueue {
+    fn push(&mut self, message: String) {
+        if self.seen.contains(&message) {
+            return;
+        }
+        if self.list.len() == MAX
+            && let Some(evicted) = self.list.pop_front()
+        {
+            self.seen.remove(&evicted);
+        }
+        self.seen.insert(message.clone());
+        self.list.push_back(message);
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        self.seen.clear();
+        self.list.drain(..).collect()
+    }
+}
 
 thread_local! {
-    static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static WARNINGS: RefCell<WarningQueue> = RefCell::new(WarningQueue::default());
 }
 
 /// Records a warning on this thread (once: a repeated one is not recorded again). A warning
 /// raised while the thread's locals are destroyed (by a `Transformer` dropped from a caller's
 /// `thread_local!`) is dropped: there is no list left to keep it, nor anyone to take it.
 pub(crate) fn warn(message: String) {
-    let _ = WARNINGS.try_with(|w| {
-        let mut w = w.borrow_mut();
-        if !w.contains(&message) {
-            if w.len() == MAX {
-                w.remove(0);
-            }
-            w.push(message);
-        }
-    });
+    let _ = WARNINGS.try_with(|w| w.borrow_mut().push(message));
 }
 
 /// Takes the warnings recorded on this thread since the last call, including standalone CRS
@@ -42,7 +61,7 @@ pub fn take() -> Vec<String> {
     for message in terrio_crs::take_warnings() {
         warn(crate::vsi::redact_diagnostic_location(&message).into_owned());
     }
-    WARNINGS.try_with(|w| std::mem::take(&mut *w.borrow_mut())).unwrap_or_default()
+    WARNINGS.try_with(|w| w.borrow_mut().take()).unwrap_or_default()
 }
 
 /// Runs `f` and returns its result alongside the warnings recorded during `f` on this thread,

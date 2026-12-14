@@ -1166,17 +1166,17 @@ formatted, transformed, and converted without a layer wrapper:
 - **Rust**: `Geometry::from_gml`, `Geometry::from_gml_with_options`, `Geometry::to_gml`,
   `Geometry::from_geojson`, `Geometry::to_geojson` (`GeoJsonGeometryOptions`), `Geometry::to_jsonfg`,
   `Geometry::from_wkb`, `Geometry::to_wkb`, `Geometry::from_ewkb`, `Geometry::to_ewkb`,
-  `Geometry::to_multi`, `Geometry::to_single`, `Geometry::force_to`, `Geometry::reproject`, and
-  `Transformer::transform_geometry`.
+  `Geometry::is_curved`, `Geometry::has_arcs`, `Geometry::to_multi`, `Geometry::to_single`,
+  `Geometry::force_to`, `Geometry::reproject`, and `Transformer::transform_geometry`.
 - **Python**: `terrio.Geometry` (`from_gml`, `from_geojson`, `from_wkb`, `from_ewkb`, `from_wkt`,
   `to_gml`, `to_geojson`, `to_jsonfg`, `to_wkb`, `to_ewkb`, `to_wkt`, `to_linear`, `to_curve`,
-  `to_multi`, `to_single`, `force_to`, `reproject`, `bounds`, `is_curved`, `has_z`, `has_m`) plus
-  WKB-in/WKB-out functions (`gml_to_wkb`, `wkb_to_gml`, `geojson_to_wkb`, `wkb_to_geojson`,
-  `reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`, `is_curved_wkb`, `wkb_bounds`, `to_multi_wkb`,
-  `to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`).
+  `to_multi`, `to_single`, `force_to`, `reproject`, `bounds`, `is_curved`, `has_arcs`, `has_z`,
+  `has_m`) plus WKB-in/WKB-out functions (`gml_to_wkb`, `wkb_to_gml`, `geojson_to_wkb`,
+  `wkb_to_geojson`, `reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`, `is_curved_wkb`, `wkb_bounds`,
+  `to_multi_wkb`, `to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`).
 - **JavaScript / WebAssembly**: `Geometry` (`fromGml`, `fromGeojson`, `fromWkb`, `ewkbSrid`,
   `fromWkt`, `toGml`, `toGeojson`, `toJsonfg`, `toWkb`, `toEwkb`, `toWkt`, `toLinear`, `toCurve`,
-  `toMulti`, `toSingle`, `forceTo`, `reproject`, `bounds`, `isCurved`, `hasZ`, `hasM`).
+  `toMulti`, `toSingle`, `forceTo`, `reproject`, `bounds`, `isCurved`, `hasArcs`, `hasZ`, `hasM`).
 
 ### GML list properties
 
