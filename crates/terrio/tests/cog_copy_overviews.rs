@@ -8,7 +8,7 @@
 use terrio::formats::RasterDriver;
 use terrio::ops::Resampling;
 use terrio::ops::overview::{OverviewOptions, OverviewSelection, add_overviews};
-use terrio::ops::translate::{TranslateOptions, translate_lazy_to_file};
+use terrio::ops::translate::{Size, TranslateOptions, translate_lazy_to_file};
 use terrio::{DataType, RasterDataset, RasterWriteOptions, Window, WindowOptions};
 
 /// A UInt16 raster of `cols` x `rows`, georeferenced, whose values vary on every scale.
@@ -173,19 +173,20 @@ fn a_masked_source_copies_the_masks_of_its_overviews() {
 }
 
 #[test]
-fn translate_copies_overviews_when_it_changes_nothing() {
+fn translate_copies_overviews_of_a_copy_and_of_a_window() {
     let dir = tempfile::tempdir().unwrap();
     let src = source(dir.path(), &sample(601, 431), &[2, 4, 8]);
     let (src_sizes, src_levels) = levels(&src);
     let out = dir.path().join("out.tif").to_string_lossy().into_owned();
     let mut lazy = terrio::open_raster_lazy(&src).unwrap();
     translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, &out, &cog(&[])).unwrap();
-    assert_eq!(levels(&out), (src_sizes, src_levels));
-    // With a window, GDAL's translate has no source overviews to give the COG.
+    assert_eq!(levels(&out), (src_sizes.clone(), src_levels));
+    // With a window, GDAL 3.13.3's translate gives the COG the virtual overviews of its VRT: the
+    // source's levels, at the sizes of the source's own (a size within a pixel of them keeps them).
     let options = TranslateOptions { src_win: Some((0.0, 0.0, 600.0, 430.0)), ..Default::default() };
     let mut lazy = terrio::open_raster_lazy(&src).unwrap();
     translate_lazy_to_file(&mut lazy, &options, OverviewSelection::Auto, &out, &cog(&[])).unwrap();
-    assert_eq!(levels(&out).0, vec![(300, 215)]);
+    assert_eq!(levels(&out).0, src_sizes);
 }
 
 #[test]
@@ -423,6 +424,48 @@ fn a_cog_written_in_place_keeps_overviews_wider_than_its_image() {
     assert_eq!(sizes, vec![(64, 48)]);
     terrio::open_raster_lazy(&path).unwrap().write(&path, &cog(&[])).unwrap();
     assert_eq!(levels(&path), (sizes, source_levels));
+}
+
+/// A resized translate copies the source's overviews as GDAL's VRT gives them, with a sample width
+/// that keeps the values of the widest level, written in strips or whole (average resampling).
+#[test]
+fn a_resized_translate_keeps_virtual_overviews_wider_than_its_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = nine_bit_source_with_a_wider_overview(dir.path());
+    let expected = levels(&path);
+    for (name, resampling) in [("strips.tif", Resampling::Nearest), ("whole.tif", Resampling::Average)] {
+        let out = dir.path().join(name).to_string_lossy().into_owned();
+        let options =
+            TranslateOptions { out_size: Some((Size::Pixels(128), Size::Pixels(96))), resampling: Some(resampling), ..Default::default() };
+        let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+        translate_lazy_to_file(&mut lazy, &options, OverviewSelection::Auto, &out, &cog(&[])).unwrap();
+        let got = levels(&out);
+        assert_eq!(got.0, expected.0, "{name}");
+        assert_eq!(got.1[1], expected.1[1], "{name}: the overview keeps its 12-bit values");
+    }
+}
+
+/// A retyped output does not take the width of the source's wider overview: 8-bit samples are not
+/// stored on 12 bits.
+#[test]
+fn a_retyped_translate_does_not_inherit_a_wider_overview_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = nine_bit_source_with_a_wider_overview(dir.path());
+    for (name, resampling) in [("strips.tif", Resampling::Nearest), ("whole.tif", Resampling::Average)] {
+        let out = dir.path().join(name).to_string_lossy().into_owned();
+        let options = TranslateOptions {
+            out_size: Some((Size::Pixels(128), Size::Pixels(96))),
+            output_type: Some(DataType::U8),
+            resampling: Some(resampling),
+            ..Default::default()
+        };
+        let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+        translate_lazy_to_file(&mut lazy, &options, OverviewSelection::Auto, &out, &cog(&[])).unwrap();
+        let written = terrio::open_raster_lazy(&out).unwrap();
+        assert_eq!(written.data_type(), DataType::U8, "{name}");
+        assert!(written.level_sample_bits(None).is_none_or(|bits| bits <= 8), "{name}: {:?}", written.level_sample_bits(None));
+        assert!(written.level_sample_bits(Some(0)).is_none_or(|bits| bits <= 8), "{name}: {:?}", written.level_sample_bits(Some(0)));
+    }
 }
 
 #[test]
