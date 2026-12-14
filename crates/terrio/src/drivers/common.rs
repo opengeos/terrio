@@ -1236,25 +1236,12 @@ pub(crate) fn write_band_pam(
     Ok(())
 }
 
-/// Writes the CRS to a `.aux.xml` sidecar, as GDAL does for formats without a CRS of their own.
-/// Without a CRS, the sidecar is removed instead (see [`write_pam_with`]).
-#[allow(dead_code)]
-pub(crate) fn write_pam(path: &Path, crs: &CrsInfo) -> Result<()> {
-    write_pam_with(path, Some(crs), None, 0)
-}
-
-/// Writes a `.aux.xml` sidecar with a CRS and a nodata value for each of `bands` bands. When there
-/// is nothing to record, a sidecar already there is removed instead: it describes an image written
-/// earlier at `path`, and its CRS or nodata value would be read as the new image's. The sidecar is
-/// named after the whole file name, so no other image shares it.
-#[allow(dead_code)]
-pub(crate) fn write_pam_with(path: &Path, crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) -> Result<()> {
-    write_pam_with_bands(path, crs, nodata, bands, &[], &[], &[])
-}
-
 /// Writes a `.aux.xml` sidecar with CRS, nodata, dataset metadata items, band descriptions,
 /// scales, offsets, units, metadata items, category names, raster attribute tables and optional
-/// band-1 color table. Removes any stale sidecar when there is nothing to record.
+/// band-1 color table. When there is nothing to record, a sidecar already there is removed
+/// instead: it describes an image written earlier at `path`, and its CRS or nodata value would be
+/// read as the new image's. The sidecar is named after the whole file name, so no other image
+/// shares it.
 pub(crate) fn write_pam_with_bands(
     path: &Path,
     crs: Option<&CrsInfo>,
@@ -1302,13 +1289,6 @@ fn pam_cleanup_error(path: &Path, cleanup: std::io::Error) -> Error {
             )),
         },
     }
-}
-
-/// The text of a `.aux.xml` sidecar with a CRS and a nodata value for each of `bands` bands;
-/// `None` when there is nothing to record.
-#[allow(dead_code)]
-pub(crate) fn pam_xml(crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) -> Option<String> {
-    pam_xml_with_bands(crs, nodata, bands, &[], &[], &[])
 }
 
 /// The dataset metadata items a sidecar records: not terrio's own (`TERRIO#`) nor the
