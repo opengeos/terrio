@@ -237,6 +237,7 @@ pub fn write_xyz<W: Write>(raster: &mut LazyRaster, out: &mut W, options: &XyzOp
 /// successful reads and an explicit flush. The caller must reject input aliases.
 #[cfg(not(target_family = "wasm"))]
 pub fn write_xyz_file(raster: &mut LazyRaster, path: &std::path::Path, options: &XyzOptions) -> Result<u64> {
+    crate::dataset::ensure_local_output_path(path)?;
     let resolved =
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) { Some(std::fs::canonicalize(path)?) } else { None };
     let path = resolved.as_deref().unwrap_or(path);

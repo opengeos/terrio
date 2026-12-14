@@ -739,6 +739,7 @@ impl DatasetIndex {
     /// hard-link aliases are detected too).
     #[cfg(fs)]
     pub fn write(&self, path: &str, options: &crate::VectorWriteOptions, overwrite: bool) -> Result<()> {
+        crate::dataset::ensure_local_output(path)?;
         if self.needs_output_resolution() {
             return self.resolved_for_output(path)?.write(path, options, overwrite);
         }
