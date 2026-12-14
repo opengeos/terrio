@@ -568,11 +568,17 @@ fn translate_pixels(
             Some(maximum) if !src_nodata.is_some_and(|nd| value == nd || (value.is_nan() && nd.is_nan())) => value.clamp(0.0, maximum),
             _ => value,
         };
+        // Float64 values stored as Float32 saturate at its largest value, infinities included, as
+        // `GDALCopyWords` stores them (GDAL 3.13.3); rescaled values (`-scale`) are not saturated.
+        let saturate = !complex && r.data_type == DataType::F64 && out_type == DataType::F32;
         // Written in the output's type, converted as they are stored.
         crate::pixel::with_data!(&mut out, v => {
             let band = &mut v[k * n..(k + 1) * n];
             band.iter_mut().for_each(|x| *x = fill as _);
-            read.read_with_retained(ow, oh, band, retained, |x| convert_value(scaled(packed(x)), out_type) as _)?;
+            read.read_with_retained(ow, oh, band, retained, |x| {
+                let x = scaled(packed(x));
+                convert_value(if saturate { x.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) } else { x }, out_type) as _
+            })?;
         });
     }
     let grid = Grid { width: ow, height: oh, geo_transform: gt };
@@ -2150,6 +2156,57 @@ mod tests {
 
     fn bits(d: &RasterDataset, o: &TranslateOptions) -> Vec<u32> {
         translate(d, o).unwrap().raster.data.to_f64_vec().iter().map(|v| (*v as f32).to_bits()).collect()
+    }
+
+    /// A Float64 raster of values beyond Float32's range and infinities, to Float32: GDAL 3.13.3's
+    /// `gdal_translate -ot Float32` stores the largest Float32 value (of the value's sign) for each,
+    /// infinities included, whatever the resampling, and keeps NaN. A rescaled output (`-scale`)
+    /// keeps them infinite, and a Float32 source keeps its infinities.
+    #[test]
+    fn float64_values_beyond_float32_saturate_to_its_largest() {
+        let values = [1e39, -1e39, 1e300, -1e300, 3.402_823_6e38, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.5, f64::from(f32::MAX)];
+        let float32 = |data_type, data: &[f64]| {
+            let cfg = RasterConfig {
+                cols: data.len(),
+                rows: 1,
+                bands: 1,
+                x_min: 0.0,
+                y_min: 0.0,
+                cell_size: 1.0,
+                cell_size_y: Some(1.0),
+                nodata: -9999.0,
+                data_type,
+                crs: crate::raster::CrsInfo::default(),
+                metadata: vec![],
+            };
+            RasterDataset::new(Raster::from_data(cfg, data.to_vec()).unwrap(), false)
+        };
+        let to_f32 = TranslateOptions { output_type: Some(DataType::F32), ..Default::default() };
+        let max = f64::from(f32::MAX);
+        let expected = [max, -max, max, -max, max, max, -max, f64::NAN, 0.5, max];
+        let same = |actual: Vec<f64>, expected: &[f64]| {
+            assert!(actual.iter().zip(expected).all(|(a, e)| a == e || (a.is_nan() && e.is_nan())), "{actual:?} against {expected:?}");
+        };
+        let source = float32(DataType::F64, &values);
+        same(translate(&source, &to_f32).unwrap().raster.data.to_f64_vec(), &expected);
+        // Resampled by nearest neighbour or bilinear to a larger size (each pixel in four),
+        // and by average to a smaller one.
+        let size = |w, h| Some((Size::Pixels(w), Size::Pixels(h)));
+        for resampling in [Resampling::Nearest, Resampling::Bilinear] {
+            let o = TranslateOptions { out_size: size(values.len() * 2, 2), resampling: Some(resampling), ..to_f32.clone() };
+            let out = translate(&source, &o).unwrap().raster.data.to_f64_vec();
+            assert!(out.iter().all(|v| v.is_nan() || v.abs() <= max), "{resampling:?}: {out:?}");
+        }
+        let o = TranslateOptions { out_size: size(5, 1), resampling: Some(Resampling::Average), ..to_f32.clone() };
+        let out = translate(&source, &o).unwrap().raster.data.to_f64_vec();
+        assert!(out.iter().all(|v| v.is_nan() || v.abs() <= max), "{out:?}");
+        // Rescaled values are not saturated.
+        let scaled = TranslateOptions { scale: Some(Scale { src: Some((0.0, 1.0)), dst: Some((0.0, 1.0)) }), ..to_f32.clone() };
+        let out = translate(&float32(DataType::F64, &[1e39, f64::INFINITY]), &scaled).unwrap().raster.data.to_f64_vec();
+        assert!(out.iter().all(|v| v.is_infinite()), "{out:?}");
+        // A Float32 source keeps its infinities.
+        let infinities = [f64::INFINITY, f64::NEG_INFINITY, 1.5];
+        same(translate(&float32(DataType::F32, &infinities), &to_f32).unwrap().raster.data.to_f64_vec(), &infinities);
     }
 
     #[test]
