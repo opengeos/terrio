@@ -786,12 +786,13 @@ def suite_cog_copy_overviews(ctx):
                   "GeoTIFFs built by GDAL with overviews at gdaladdo's sizes (including factors 3 and 9, more levels than a COG "
                   "computes, masks and an external .ovr), converted by GDAL and by terrio (convert and Raster.write): level "
                   "sizes, every sample, masks, nodata, georeferencing, metadata and the recorded overview resampling exact, with "
-                  "OVERVIEW_COUNT and OVERVIEWS=FORCE_USE_EXISTING, IGNORE_EXISTING and NONE.")
+                  "OVERVIEW_COUNT and OVERVIEWS=FORCE_USE_EXISTING, IGNORE_EXISTING and NONE. Resized, windowed and retyped "
+                  "translations copy the virtual overviews of GDAL's VRT: level sizes and every sample exact.")
     missing = missing_modules("terrio", "numpy", "osgeo")
     if missing:
         suite.skipped = "needs " + ", ".join(missing)
         return suite
-    code, out, err = run([sys.executable, str(SCRIPTS / "compare_cog_copy_overviews_with_gdal.py"), "--json"])
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_cog_copy_overviews_with_gdal.py"), "--terrio", ctx.terrio, "--json"])
     try:
         rows = json.loads(out)
     except json.JSONDecodeError:
@@ -799,7 +800,7 @@ def suite_cog_copy_overviews(ctx):
         return suite
     for row in rows:
         suite.cases.append(Case("COG copy", row["name"], IDENTICAL if row["status"] == "identical" else DIFFERS, row["detail"]))
-    if len(rows) < 15 or code and not any(case.status == DIFFERS for case in suite.cases):
+    if len(rows) < 25 or code and not any(case.status == DIFFERS for case in suite.cases):
         suite.error = tail(err or out) or "incomplete COG overview-copy comparisons"
     return suite
 
