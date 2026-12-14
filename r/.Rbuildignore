@@ -1,11 +1,11 @@
 ^ARCHITECTURE_AND_SPEC\.md$
 ^README\.Rmd$
-^cran-comments\.md$
 ^tools$
 ^\.github$
 ^src/rust/\.cargo$
 ^src/rust/target$
 ^src/rust/vendor$
+^src/rust/engine$
 ^src/\.cargo$
 ^\.cargo$
 ^src/Makevars$

@@ -2,28 +2,148 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 #
-# Generate pruned src/rust/vendor.tar.xz, inst/AUTHORS, and inst/COPYRIGHTS for CRAN offline builds.
+# Stage an isolated standalone offline R source tarball (`terrio_<version>.tar.gz`)
+# from the monorepo checkout without modifying any tracked repository files.
 
-rust_dir <- normalizePath("src/rust", mustWork = TRUE)
 `%||%` <- function(a, b) if (is.null(a)) b else a
-vendor_dir <- file.path(rust_dir, "vendor")
-archive_path <- file.path(rust_dir, "vendor.tar.xz")
 
-unlink(vendor_dir, recursive = TRUE)
+args <- commandArgs(trailingOnly = TRUE)
+out_arg <- grep("^--out-dir=", args, value = TRUE)
+out_dir <- if (length(out_arg)) sub("^--out-dir=", "", out_arg[1L]) else tempdir()
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+out_dir <- normalizePath(out_dir, mustWork = TRUE)
 
+r_dir <- if (file.exists("DESCRIPTION") && dir.exists("../crates/terrio")) {
+  normalizePath(".", mustWork = TRUE)
+} else if (file.exists("r/DESCRIPTION") && dir.exists("crates/terrio")) {
+  normalizePath("r", mustWork = TRUE)
+} else {
+  stop("Run `vendor.R` from either the `terrio` repository root or `r/`.", call. = FALSE)
+}
+repo_root <- normalizePath(file.path(r_dir, ".."), mustWork = TRUE)
+
+stage_root <- tempfile("terrio_vendor_stage_")
+dir.create(stage_root, recursive = TRUE)
+on.exit(unlink(stage_root, recursive = TRUE), add = TRUE)
+
+stage_pkg <- file.path(stage_root, "terrio")
+dir.create(stage_pkg, recursive = TRUE)
+
+# Copy clean R package files into staging (excluding build outputs)
+r_entries <- list.files(r_dir, all.files = TRUE, no.. = TRUE)
+r_entries <- setdiff(r_entries, c(".Rproj.user", ".Rhistory", ".RData"))
+for (ent in r_entries) {
+  file.copy(file.path(r_dir, ent), stage_pkg, recursive = TRUE)
+}
+unlink(
+  c(
+    file.path(stage_pkg, "src", "Makevars"),
+    file.path(stage_pkg, "src", "Makevars.win"),
+    Sys.glob(file.path(stage_pkg, "src", "*.o")),
+    Sys.glob(file.path(stage_pkg, "src", "*.so")),
+    Sys.glob(file.path(stage_pkg, "src", "*.dll")),
+    file.path(stage_pkg, "src", "rust", "target"),
+    file.path(stage_pkg, "src", "rust", "vendor"),
+    file.path(stage_pkg, "src", "rust", "engine"),
+    file.path(stage_pkg, "src", "rust", ".cargo")
+  ),
+  recursive = TRUE
+)
+
+# Package local `crates/terrio` and `crates/terrio-crs` via `cargo package --no-verify`
+# so Cargo materializes all `*.workspace = true` fields into standalone manifests.
+stage_rust <- file.path(stage_pkg, "src", "rust")
+stage_engine <- file.path(stage_rust, "engine")
+dir.create(stage_engine, recursive = TRUE)
+pkg_target <- file.path(stage_root, "pkg_target")
+
+pkg_status <- system2(
+  "cargo",
+  c(
+    "package", "--no-verify", "--allow-dirty", "--locked", "--offline",
+    "--manifest-path", file.path(repo_root, "Cargo.toml"),
+    "--target-dir", pkg_target,
+    "-p", "terrio-crs", "-p", "terrio"
+  ),
+  stdout = FALSE
+)
+if (pkg_status != 0L) {
+  pkg_status <- system2(
+    "cargo",
+    c(
+      "package", "--no-verify", "--allow-dirty", "--locked",
+      "--manifest-path", file.path(repo_root, "Cargo.toml"),
+      "--target-dir", pkg_target,
+      "-p", "terrio-crs", "-p", "terrio"
+    ),
+    stdout = FALSE
+  )
+}
+if (pkg_status != 0L) {
+  stop("cargo package --no-verify failed for local terrio crates with exit code ", pkg_status, call. = FALSE)
+}
+
+crate_archives <- Sys.glob(file.path(pkg_target, "package", "*.crate"))
+for (arch in crate_archives) {
+  utils::untar(arch, exdir = stage_engine)
+}
+terrio_unpacked <- Sys.glob(file.path(stage_engine, "terrio-[0-9]*"))[1L]
+crs_unpacked <- Sys.glob(file.path(stage_engine, "terrio-crs-[0-9]*"))[1L]
+invisible(file.rename(terrio_unpacked, file.path(stage_engine, "terrio")))
+invisible(file.rename(crs_unpacked, file.path(stage_engine, "terrio-crs")))
+
+for (cname in c("terrio", "terrio-crs")) {
+  cpath <- file.path(stage_engine, cname)
+  unlink(file.path(cpath, c("tests", "benches", "examples", ".github", "Cargo.toml.orig", ".cargo_vcs_info.json")), recursive = TRUE)
+  ctoml <- file.path(cpath, "Cargo.toml")
+  clines <- readLines(ctoml, warn = FALSE, encoding = "UTF-8")
+  clines <- clines[!grepl("^\\s*readme\\s*=", clines)]
+  keep_line <- rep(TRUE, length(clines))
+  drop_sec <- FALSE
+  for (li in seq_along(clines)) {
+    ln <- clines[li]
+    if (grepl("^\\s*\\[", ln)) {
+      drop_sec <- grepl("^\\s*(\\[\\[bench\\]\\]|\\[\\[test\\]\\]|\\[(target\\..*\\.)?dev-dependencies(\\.|\\]))", ln)
+    }
+    if (drop_sec) keep_line[li] <- FALSE
+  }
+  clines <- clines[keep_line]
+  if (identical(cname, "terrio")) {
+    hdr_idx <- grep("^\\s*\\[dependencies\\.terrio-crs\\]\\s*$", clines)
+    if (length(hdr_idx)) {
+      i0 <- hdr_idx[1L]
+      clines <- append(clines, 'path = "../terrio-crs"', after = i0)
+    } else {
+      clines <- sub('^(\\s*terrio-crs\\s*=\\s*\\{)', '\\1 path = "../terrio-crs",', clines)
+    }
+  }
+  writeLines(clines, ctoml, useBytes = TRUE)
+}
+
+# Repoint ONLY the staged R crate manifest at `engine/terrio`
+r_toml <- file.path(stage_rust, "Cargo.toml")
+r_toml_lines <- readLines(r_toml, warn = FALSE, encoding = "UTF-8")
+r_toml_lines <- sub('path\\s*=\\s*"\\.\\./\\.\\./\\.\\./crates/terrio"', 'path = "engine/terrio"', r_toml_lines)
+writeLines(r_toml_lines, r_toml, useBytes = TRUE)
+
+# Refresh ONLY the staged lockfile offline after stripping engine `[dev-dependencies]`
+lock_status <- system2("cargo", c("update", "--offline", "-w", "--manifest-path", r_toml), stdout = FALSE)
+if (lock_status != 0L) {
+  lock_status <- system2("cargo", c("update", "-w", "--manifest-path", r_toml), stdout = FALSE)
+}
+if (lock_status != 0L) {
+  stop("Failed to synchronize staged Cargo.lock with pruned engine manifest.", call. = FALSE)
+}
+
+vendor_dir <- file.path(stage_rust, "vendor")
 status <- system2(
   "cargo",
-  c("vendor", "--locked", shQuote(vendor_dir), "--manifest-path", shQuote(file.path(rust_dir, "Cargo.toml"))),
+  c("vendor", "--locked", vendor_dir, "--manifest-path", r_toml),
   stdout = FALSE
 )
 if (status != 0L) {
-  unlink(vendor_dir, recursive = TRUE)
-  stop("cargo vendor --locked failed with exit code ", status, call. = FALSE)
+  stop("cargo vendor --locked failed in staging directory with exit code ", status, call. = FALSE)
 }
-
-crates <- sort(list.dirs(vendor_dir, full.names = TRUE, recursive = FALSE))
-entries <- character(0)
-license_counts <- list()
 
 extract_field <- function(lines, key) {
   hit <- grep(paste0("^\\s*", key, "\\s*="), lines, value = TRUE)
@@ -61,6 +181,21 @@ extract_authors <- function(lines, crate_name, repo) {
   sprintf("%s contributors", crate_name)
 }
 
+annotate_license_choice <- function(lic) {
+  if (grepl("\\bOR\\b", lic) && grepl("\\bMIT\\b", lic)) {
+    return(sprintf("%s [selected: MIT]", lic))
+  }
+  lic
+}
+
+has_jsonlite <- requireNamespace("jsonlite", quietly = TRUE)
+crates <- c(
+  file.path(stage_engine, c("terrio", "terrio-crs")),
+  sort(list.dirs(vendor_dir, full.names = TRUE, recursive = FALSE))
+)
+entries <- character(0)
+license_counts <- list()
+
 for (crate_path in crates) {
   toml_path <- file.path(crate_path, "Cargo.toml")
   if (!file.exists(toml_path)) next
@@ -70,103 +205,89 @@ for (crate_path in crates) {
   lic <- extract_field(lines, "license")
   if (!nzchar(lic)) {
     lic_file <- extract_field(lines, "license-file")
-    lic <- if (nzchar(lic_file)) paste0("file:", lic_file) else "MIT OR Apache-2.0"
+    if (!nzchar(lic_file)) {
+      stop(sprintf("Missing `license` / `license-file` metadata in vendored crate '%s'; explicit audit required.", nm), call. = FALSE)
+    }
+    lic <- paste0("file:", lic_file)
   }
+  lic_recorded <- annotate_license_choice(lic)
   repo <- extract_field(lines, "repository")
   auth <- extract_authors(lines, nm, repo)
 
-  entries <- c(entries, sprintf("- %s %s (%s): %s", nm, ver, lic, auth))
-  license_counts[[lic]] <- (license_counts[[lic]] %||% 0L) + 1L
+  entries <- c(entries, sprintf("- %s %s (%s): %s", nm, ver, lic_recorded, auth))
+  license_counts[[lic_recorded]] <- (license_counts[[lic_recorded]] %||% 0L) + 1L
 
-  # Prune non-compiled test/bench/example directories (never prune doc/docs due to include_str!)
   prune_dirs <- file.path(crate_path, c("tests", "benches", "examples", ".github"))
+  pruned_any <- any(dir.exists(prune_dirs))
   unlink(prune_dirs[dir.exists(prune_dirs)], recursive = TRUE)
 
-  # Rewrite .cargo-checksum.json with empty file map so Cargo accepts pruned crate
   csum_path <- file.path(crate_path, ".cargo-checksum.json")
-  if (file.exists(csum_path)) {
-    raw_csum <- paste(readLines(csum_path, warn = FALSE), collapse = "")
-    pkg_hash <- regmatches(raw_csum, regexpr('"package"\\s*:\\s*"[0-9a-fA-F]+"', raw_csum))
-    if (length(pkg_hash) == 1L && nzchar(pkg_hash)) {
-      writeLines(sprintf('{"files":{},%s}', pkg_hash), csum_path, useBytes = TRUE)
+  if (pruned_any && file.exists(csum_path)) {
+    if (has_jsonlite) {
+      csum_obj <- jsonlite::fromJSON(csum_path, simplifyVector = FALSE)
+      if (is.list(csum_obj$files) && length(csum_obj$files)) {
+        keep_mask <- vapply(
+          names(csum_obj$files),
+          function(rel) file.exists(file.path(crate_path, rel)),
+          logical(1L)
+        )
+        csum_obj$files <- csum_obj$files[keep_mask]
+      }
+      writeLines(jsonlite::toJSON(csum_obj, auto_unbox = TRUE), csum_path, useBytes = TRUE)
     } else {
-      writeLines('{"files":{},"package":null}', csum_path, useBytes = TRUE)
+      raw_csum <- paste(readLines(csum_path, warn = FALSE), collapse = "")
+      pkg_hash <- regmatches(raw_csum, regexpr('"package"\\s*:\\s*"[0-9a-fA-F]+"', raw_csum))
+      if (length(pkg_hash) == 1L && nzchar(pkg_hash)) {
+        writeLines(sprintf('{"files":{},%s}', pkg_hash), csum_path, useBytes = TRUE)
+      }
     }
   }
 }
 
-engine_license <- "MIT AND MPL-2.0 AND Apache-2.0"
-terrio_vendor_toml <- file.path(vendor_dir, "terrio", "Cargo.toml")
-if (file.exists(terrio_vendor_toml)) {
-  tl <- extract_field(readLines(terrio_vendor_toml, warn = FALSE, encoding = "UTF-8"), "license")
-  if (nzchar(tl)) engine_license <- tl
-}
-
-notice_terrio <- file.path(vendor_dir, "terrio", "NOTICE")
-notice_crs <- file.path(vendor_dir, "terrio-crs", "NOTICE")
-
-authors_lines <- c(
-  "Authors of vendored Rust crates included in terrio:",
-  "",
-  entries
-)
 lic_summary <- sprintf("  * %s (%d crate(s))", names(license_counts), unlist(license_counts))
+base_copyrights <- readLines(file.path(stage_pkg, "inst", "COPYRIGHTS"), warn = FALSE, encoding = "UTF-8")
 copyrights_lines <- c(
-  "Copyright and license summary for R package 'terrio':",
+  base_copyrights,
   "",
-  "- R package bindings ('terrio'):",
-  "  Copyright (c) 2026 Qiusheng Wu and Terrio contributors (MIT).",
-  "",
-  sprintf("- Upstream 'terrio' Rust geospatial engine (%s):", engine_license),
-  "  Copyright (c) 2026 Qiusheng Wu and Terrio contributors.",
-  "  Upstream 'terrio' includes pure-Rust ports and adaptations from GDAL, PROJ,",
-  "  exactextract (Apache-2.0), and c-blosc/FastLZ (BSD-3-Clause/MIT);",
-  "  see installed NOTICE.terrio and NOTICE.terrio-crs files (inst/NOTICE.terrio,",
-  "  inst/NOTICE.terrio-crs).",
-  "",
-  "- License distribution across vendored Rust crates (full attribution in inst/AUTHORS):",
+  "5. License distribution across bundled Rust crates (full list in inst/AUTHORS):",
   sort(lic_summary)
 )
 
-tmp_notice_terrio <- if (file.exists(notice_terrio)) readLines(notice_terrio, warn = FALSE, encoding = "UTF-8") else NULL
-tmp_notice_crs <- if (file.exists(notice_crs)) readLines(notice_crs, warn = FALSE, encoding = "UTF-8") else NULL
+dir.create(file.path(stage_pkg, "inst"), showWarnings = FALSE)
+writeLines(c("Authors of bundled Rust crates included in terrio:", "", entries), file.path(stage_pkg, "inst", "AUTHORS"), useBytes = TRUE)
+writeLines(copyrights_lines, file.path(stage_pkg, "inst", "COPYRIGHTS"), useBytes = TRUE)
+file.copy(file.path(repo_root, "crates", "terrio", "NOTICE"), file.path(stage_pkg, "inst", "NOTICE.terrio"), overwrite = TRUE)
+file.copy(file.path(repo_root, "crates", "terrio-crs", "NOTICE"), file.path(stage_pkg, "inst", "NOTICE.terrio-crs"), overwrite = TRUE)
 
 Sys.setenv(COPYFILE_DISABLE = "1")
-tmp_archive_name <- "vendor.tar.xz.tmp"
-tmp_archive_path <- file.path(rust_dir, tmp_archive_name)
-unlink(tmp_archive_path, force = TRUE)
-
-old_wd <- setwd(rust_dir)
-tar_args <- c("--owner=0", "--group=0", "--numeric-owner", "-cJf", tmp_archive_name, "vendor")
-tar_status <- system2("tar", tar_args)
+archive_path <- file.path(stage_rust, "vendor.tar.xz")
+old_wd <- setwd(stage_rust)
+tar_status <- system2("tar", c("--owner=0", "--group=0", "--numeric-owner", "-cJf", "vendor.tar.xz", "vendor", "engine"))
 if (tar_status != 0L) {
-  unlink(tmp_archive_name, force = TRUE)
-  # Fallback for non-GNU tar implementations lacking --owner/--numeric-owner
-  tar_status <- system2("tar", c("-cJf", tmp_archive_name, "vendor"))
+  unlink("vendor.tar.xz", force = TRUE)
+  tar_status <- system2("tar", c("-cJf", "vendor.tar.xz", "vendor", "engine"))
 }
-unlink("vendor", recursive = TRUE)
+unlink(c("vendor", "engine"), recursive = TRUE)
 setwd(old_wd)
 
-if (tar_status != 0L || !file.exists(tmp_archive_path)) {
-  unlink(tmp_archive_path, force = TRUE)
-  stop("tar -cJf vendor.tar.xz failed; previous archive and attribution files left intact.", call. = FALSE)
-}
-if (!file.rename(tmp_archive_path, archive_path)) {
-  if (!file.copy(tmp_archive_path, archive_path, overwrite = TRUE)) {
-    unlink(tmp_archive_path, force = TRUE)
-    stop("Failed to publish vendor.tar.xz from temporary archive.", call. = FALSE)
-  }
-  unlink(tmp_archive_path, force = TRUE)
+if (tar_status != 0L || !file.exists(archive_path)) {
+  stop("Failed to create staged vendor.tar.xz archive.", call. = FALSE)
 }
 
-dir.create("inst", showWarnings = FALSE)
-writeLines(authors_lines, "inst/AUTHORS", useBytes = TRUE)
-writeLines(copyrights_lines, "inst/COPYRIGHTS", useBytes = TRUE)
-if (!is.null(tmp_notice_terrio)) writeLines(tmp_notice_terrio, "inst/NOTICE.terrio", useBytes = TRUE)
-if (!is.null(tmp_notice_crs)) writeLines(tmp_notice_crs, "inst/NOTICE.terrio-crs", useBytes = TRUE)
+r_bin <- file.path(R.home("bin"), "R")
+old_wd2 <- setwd(out_dir)
+build_status <- system2(r_bin, c("CMD", "build", "--no-manual", stage_pkg))
+setwd(old_wd2)
+if (build_status != 0L) {
+  stop("R CMD build failed for staged standalone package.", call. = FALSE)
+}
 
+pkg_ver <- read.dcf(file.path(stage_pkg, "DESCRIPTION"), fields = "Version")[1L, 1L]
+tarball <- file.path(out_dir, sprintf("terrio_%s.tar.gz", pkg_ver))
 message(sprintf(
-  "Created src/rust/vendor.tar.xz (%.2f MB), inst/AUTHORS, inst/COPYRIGHTS, and NOTICE files (%d crates).",
+  "Built standalone offline source tarball: %s (%.2f MiB; vendor.tar.xz = %.2f MiB across %d crates).",
+  tarball,
+  file.info(tarball)$size / 1024^2,
   file.info(archive_path)$size / 1024^2,
   length(entries)
 ))

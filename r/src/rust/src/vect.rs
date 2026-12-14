@@ -19,12 +19,11 @@ use crate::sparse::TrSparse;
 pub struct TrVect {
     pub(crate) ds: VectorDataset,
     pub(crate) layer_idx: usize,
-    pub(crate) path: Option<String>,
 }
 
 impl TrVect {
     pub(crate) fn from_layer(layer: Layer, driver: VectorDriver) -> Self {
-        Self { ds: VectorDataset::new(vec![layer], driver), layer_idx: 0, path: None }
+        Self { ds: VectorDataset::new(vec![layer], driver), layer_idx: 0 }
     }
 
     pub(crate) fn active_layer(&self) -> savvy::Result<&Layer> {
@@ -59,10 +58,27 @@ fn select_opened_layer_index(ds: &VectorDataset, requested_layer: &str) -> savvy
     Err(savvy::Error::new(format!("Layer '{requested_layer}' not found")))
 }
 
+fn bbox_intersects_geom(geom: &Geometry, filter: (f64, f64, f64, f64)) -> bool {
+    let Some(bb) = geom.bbox() else {
+        return false;
+    };
+    let (q_xmin, q_ymin, q_xmax, q_ymax) = filter;
+    if bb.max_y < q_ymin || bb.min_y > q_ymax {
+        return false;
+    }
+    if q_xmin <= q_xmax {
+        if bb.min_x <= bb.max_x { bb.max_x >= q_xmin && bb.min_x <= q_xmax } else { bb.max_x >= q_xmin || bb.min_x <= q_xmax }
+    } else if bb.min_x <= bb.max_x {
+        bb.max_x >= q_xmin || bb.min_x <= q_xmax
+    } else {
+        true
+    }
+}
+
 fn post_filter_and_slice_dataset(ds: &mut VectorDataset, filter: Option<(f64, f64, f64, f64)>, skip: usize, max_features: Option<usize>) {
     for lyr in &mut ds.layers {
         if let Some(flt) = filter {
-            lyr.features.retain(|f| f.geometry.as_ref().is_some_and(|g| crate::arrow_ffi::bbox_intersects_geom(g, flt)));
+            lyr.features.retain(|f| f.geometry.as_ref().is_some_and(|g| bbox_intersects_geom(g, flt)));
         }
         if skip > 0 {
             if skip >= lyr.features.len() {
@@ -121,7 +137,7 @@ impl TrVect {
             post_filter_and_slice_dataset(&mut ds, filter, skip_n, max_opt);
         }
         let idx = select_opened_layer_index(&ds, layer)?;
-        Ok(Self { ds, layer_idx: idx, path: Some(path.to_string()) })
+        Ok(Self { ds, layer_idx: idx })
     }
 
     pub fn open_bytes(raw: RawSexp, name: &str, layer: &str, bbox: RealSexp, skip: i32, max_features: i32) -> savvy::Result<Self> {
@@ -142,7 +158,7 @@ impl TrVect {
             post_filter_and_slice_dataset(&mut ds, filter, skip_n, max_opt);
         }
         let idx = select_opened_layer_index(&ds, layer)?;
-        Ok(Self { ds, layer_idx: idx, path: None })
+        Ok(Self { ds, layer_idx: idx })
     }
 
     pub fn from_text(text: &str, name: &str, crs: &str) -> savvy::Result<Self> {
@@ -262,16 +278,6 @@ impl TrVect {
         Ok(Self::from_layer(layer, VectorDriver::GeoJSON))
     }
 
-    pub fn source_path(&self) -> savvy::Result<Sexp> {
-        let mut out = OwnedStringSexp::new(1)?;
-        if let Some(p) = &self.path {
-            out.set_elt(0, p)?;
-        } else {
-            out.set_elt(0, "")?;
-        }
-        Ok(out.into())
-    }
-
     pub fn layer_names(&self) -> savvy::Result<Sexp> {
         let mut out = OwnedStringSexp::new(self.ds.layers.len())?;
         for (i, l) in self.ds.layers.iter().enumerate() {
@@ -290,7 +296,7 @@ impl TrVect {
     // Return a new `TrVect` pointing at `layer` without mutating the original object.
     pub fn with_active_layer(&self, layer: &str) -> savvy::Result<Self> {
         let idx = select_layer_index(&self.ds, layer)?;
-        Ok(Self { ds: VectorDataset::new(self.ds.layers.clone(), self.ds.driver), layer_idx: idx, path: self.path.clone() })
+        Ok(Self { ds: VectorDataset::new(self.ds.layers.clone(), self.ds.driver), layer_idx: idx })
     }
 
     pub fn driver_name(&self) -> savvy::Result<Sexp> {

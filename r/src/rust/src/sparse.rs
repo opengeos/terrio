@@ -20,31 +20,17 @@ pub struct TrSparse {
 #[savvy]
 impl TrSparse {
     pub fn new(len_bytes: f64, block_size: f64) -> savvy::Result<Self> {
-        if !len_bytes.is_finite() || len_bytes < 0.0 || len_bytes.fract() != 0.0 || len_bytes > MAX_EXACT_F64_BYTES {
-            return Err(savvy::Error::new("SparseFile length must be a non-negative integral byte count (<= 2^53 - 1)"));
-        }
-        let len = len_bytes as u64;
-        let inner = if block_size.is_finite() && block_size >= 1024.0 {
-            if block_size.fract() != 0.0 || block_size > MAX_EXACT_F64_BYTES {
-                return Err(savvy::Error::new("SparseFile block_size must be a positive integral byte count"));
-            }
-            SparseFile::with_block_size(len, block_size as u64)
-        } else {
+        let len = checked_u64(len_bytes, "SparseFile length")?;
+        let inner = if block_size == 0.0 {
             SparseFile::new(len)
+        } else {
+            let blk = checked_u64(block_size, "SparseFile block_size")?;
+            if blk < 1024 {
+                return Err(savvy::Error::new("SparseFile block_size must be 0 (default) or an integer >= 1024"));
+            }
+            SparseFile::with_block_size(len, blk)
         };
         Ok(Self { inner, pending_lengths: Mutex::new(HashMap::new()) })
-    }
-
-    pub fn len_bytes(&self) -> savvy::Result<Sexp> {
-        let mut out = OwnedRealSexp::new(1)?;
-        out.set_elt(0, self.inner.len() as f64)?;
-        Ok(out.into())
-    }
-
-    pub fn has_missing(&self) -> savvy::Result<Sexp> {
-        let mut out = savvy::OwnedLogicalSexp::new(1)?;
-        out.set_elt(0, self.inner.has_missing())?;
-        Ok(out.into())
     }
 
     // Pop coalesced `(offset, length)` byte ranges requested by the last read attempt.
@@ -68,16 +54,16 @@ impl TrSparse {
 
     // Insert fetched bytes starting at 0-based `offset`, rejecting incomplete short fetches.
     pub fn insert(&self, offset: f64, data: RawSexp) -> savvy::Result<()> {
-        if !offset.is_finite() || offset < 0.0 || offset.fract() != 0.0 || offset > MAX_EXACT_F64_BYTES {
-            return Err(savvy::Error::new("Byte offset must be a non-negative integer"));
-        }
-        let off = offset as u64;
-        let expected_opt = self.pending_lengths.lock().map_err(|_| savvy::Error::new("Poisoned TrSparse pending lock"))?.remove(&off);
+        let off = checked_u64(offset, "Byte offset")?;
         let got = data.len() as u64;
-        if let Some(req_len) = expected_opt
-            && got < req_len
         {
-            return Err(savvy::Error::new(format!("Incomplete byte-range fetch at offset {off}: expected {req_len} bytes, got {got}")));
+            let mut guard = self.pending_lengths.lock().map_err(|_| savvy::Error::new("Poisoned TrSparse pending lock"))?;
+            if let Some(req_len) = guard.get(&off).copied()
+                && got < req_len
+            {
+                return Err(savvy::Error::new(format!("Incomplete byte-range fetch at offset {off}: expected {req_len} bytes, got {got}")));
+            }
+            guard.remove(&off);
         }
         self.inner.insert(off, data.as_slice());
         Ok(())
@@ -95,13 +81,6 @@ impl TrSparse {
         out.set_name_and_value(1, "num_requests", r)?;
         Ok(out.into())
     }
-
-    pub fn trim(&self, max_bytes: f64) -> savvy::Result<()> {
-        if max_bytes.is_finite() && max_bytes >= 0.0 {
-            self.inner.trim(max_bytes as u64);
-        }
-        Ok(())
-    }
 }
 
 #[savvy]
@@ -113,12 +92,6 @@ pub struct TrSparseObjects {
 impl TrSparseObjects {
     pub fn new() -> savvy::Result<Self> {
         Ok(Self { inner: Arc::new(SparseObjects::new()) })
-    }
-
-    pub fn has_missing(&self) -> savvy::Result<Sexp> {
-        let mut out = savvy::OwnedLogicalSexp::new(1)?;
-        out.set_elt(0, self.inner.has_missing())?;
-        Ok(out.into())
     }
 
     pub fn missing_requests(&self) -> savvy::Result<Sexp> {
@@ -169,11 +142,18 @@ impl TrSparseObjects {
     }
 }
 
+fn checked_u64(val: f64, label: &str) -> savvy::Result<u64> {
+    if !val.is_finite() || val < 0.0 || val.fract() != 0.0 || val > MAX_EXACT_F64_BYTES {
+        return Err(savvy::Error::new(format!("{label} must be a non-negative integral byte count (<= 2^53 - 1)")));
+    }
+    Ok(val as u64)
+}
+
 fn parse_obj_range(kind: &str, offset: f64, length: f64) -> savvy::Result<ObjectRange> {
     match kind {
         "whole" => Ok(ObjectRange::Whole),
-        "at" => Ok(ObjectRange::At(offset.max(0.0) as u64, length.max(0.0) as u64)),
-        "suffix" => Ok(ObjectRange::Suffix(length.max(0.0) as u64)),
+        "at" => Ok(ObjectRange::At(checked_u64(offset, "ObjectRange offset")?, checked_u64(length, "ObjectRange length")?)),
+        "suffix" => Ok(ObjectRange::Suffix(checked_u64(length, "ObjectRange suffix length")?)),
         _ => Err(savvy::Error::new(format!("Unknown ObjectRange kind: '{kind}'"))),
     }
 }

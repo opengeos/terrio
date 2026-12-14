@@ -121,16 +121,8 @@ tr_rast <- function(
   if (inherits(x, "terrio_rast")) {
     return(x)
   }
-  if (inherits(x, "terrio_arrow_source")) {
-    if (is.na(x$file_size)) {
-      stop("Could not open Arrow FileSystem raster object '", x$path, "'.", call. = FALSE)
-    }
-    sp <- TrSparse$new(x$file_size, 65536.0)
-    h <- .tr_sparse_drive(sp, x$fetch_fn, function() TrRast$from_sparse(sp))
-    return(.new_terrio_rast(h, path = x$path, sparse = sp, fetch_fn = x$fetch_fn))
-  }
   if (inherits(x, "SpatRaster")) {
-    return(as_rterrio(x))
+    return(as_terrio(x))
   }
   if (is.raw(x)) {
     nm <- as.character(name)[1L]
@@ -217,45 +209,35 @@ tr_rast <- function(
   stop(sprintf("Cannot construct `terrio_rast` from object of class '%s'.", class(x)[1L]), call. = FALSE)
 }
 
-#' Pack an In-Memory 'terrio' Object for `saveRDS()` Persistence
+#' Pack a 'terrio' Object into Embedded Bytes for `saveRDS()` Persistence
 #'
-#' Snapshots an in-memory `terrio_rast` or `terrio_vect` into compressed
-#' embedded `raw` bytes so the external pointer is transparently rehydrated
-#' after `saveRDS()` and `readRDS()`.
+#' Returns a new byte-backed `terrio_rast` or `terrio_vect` containing
+#' compressed embedded `raw` bytes (`DEFLATE` GeoTIFF for rasters, `FlatGeobuf`
+#' for vectors) with an independent in-memory handle. The returned object works
+#' immediately in the active R session without mutating `x` and transparently
+#' rehydrates its external pointer after `saveRDS()` and `readRDS()`.
 #'
 #' @param x A `terrio_rast` or `terrio_vect`.
-#' @return `x` (invisibly updated in place with embedded rehydration bytes).
+#' @return A new byte-backed `terrio_rast` or `terrio_vect`.
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(1:9, 3, 3), crs = "EPSG:4326")
-#' tr_pack(r)
+#' rp <- tr_pack(r)
 #' tf <- tempfile(fileext = ".rds")
-#' saveRDS(r, tf)
+#' saveRDS(rp, tf)
 #' r2 <- readRDS(tf)
 #' dim(r2)
 #' unlink(tf)
 tr_pack <- function(x) {
   if (inherits(x, "terrio_rast")) {
-    x$raw <- tr_write_bytes(x, name = "packed.tif", compress = "DEFLATE")
-    x$raw_name <- "packed.tif"
-    x$names_override <- NULL
-    x$crs_override <- NULL
-    x$fetch_fn <- NULL
-    x$sparse <- NULL
-    x$fetch_obj_fn <- NULL
-    x$sparse_objs <- NULL
-    return(invisible(x))
+    raw_bytes <- tr_write_bytes(x, name = "packed.tif", compress = "DEFLATE")
+    h_new <- TrRast$open_bytes(raw_bytes, "packed.tif", TRUE)
+    return(.new_terrio_rast(h_new, raw = raw_bytes, raw_name = "packed.tif"))
   }
   if (inherits(x, "terrio_vect")) {
-    x$raw <- tr_write_bytes(x, name = "packed.fgb", driver = "FlatGeobuf")
-    x$raw_name <- "packed.fgb"
-    x$open_layer <- ""
-    x$active_layer <- ""
-    x$bbox <- numeric()
-    x$skip <- 0L
-    x$max_features <- -1L
-    x$crs_override <- NULL
-    return(invisible(x))
+    raw_bytes <- tr_write_bytes(x, name = "packed.fgb", driver = "FlatGeobuf")
+    h_new <- TrVect$open_bytes(raw_bytes, "packed.fgb", "", numeric(), 0L, -1L)
+    return(.new_terrio_vect(h_new, raw = raw_bytes, raw_name = "packed.fgb"))
   }
   stop("`tr_pack()` supports `terrio_rast` and `terrio_vect`.", call. = FALSE)
 }
@@ -475,7 +457,7 @@ tr_ext <- function(x) {
   } else if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$extent()
   } else if (inherits(x, "terrio_tiles")) {
-    x$handle$info()$extent
+    .tiles_handle(x)$info()$extent
   } else if (is.numeric(x) && length(x) == 4L) {
     as.double(x)
   } else {
@@ -577,14 +559,15 @@ tr_info <- function(x, stats = FALSE) {
   } else if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$info_json()
   } else if (inherits(x, "terrio_tiles")) {
-    return(x$handle$info())
+    return(.tiles_handle(x)$info())
   } else if (inherits(x, "terrio_cube")) {
+    ch <- .cube_handle(x)
     return(list(
-      driver = x$handle$driver_name(),
-      active_array = x$handle$active_array(),
-      arrays = x$handle$array_paths(),
-      dims = structure(x$handle$shape(), names = x$handle$dim_names()),
-      data_type = x$handle$data_type()
+      driver = ch$driver_name(),
+      active_array = ch$active_array(),
+      arrays = ch$array_paths(),
+      dims = structure(ch$shape(), names = ch$dim_names()),
+      data_type = ch$data_type()
     ))
   } else if (is.character(x) && length(x) == 1L) {
     p <- if (file.exists(x)) normalizePath(x, mustWork = TRUE) else x
@@ -842,20 +825,43 @@ tr_write <- function(
   } else {
     path
   }
+  keep_staged <- FALSE
   if (use_staging) {
     on.exit(
-      if (file.exists(write_target) || dir.exists(write_target)) unlink(write_target, recursive = TRUE),
+      if (!keep_staged && (file.exists(write_target) || dir.exists(write_target))) {
+        unlink(write_target, recursive = TRUE)
+      },
       add = TRUE
     )
   }
 
   commit_staged <- function() {
     if (!use_staging) return(invisible(path))
+    backup_path <- NULL
     if (dir.exists(path) || file.exists(path)) {
-      unlink(path, recursive = TRUE)
+      parent_dir <- dirname(normalizePath(path, mustWork = FALSE))
+      backup_path <- tempfile(pattern = paste0(".terrio_bak_", basename(path), "_"), tmpdir = parent_dir)
+      if (!file.rename(path, backup_path)) {
+        stop(sprintf("Failed to back up existing target '%s' before staged replacement.", path), call. = FALSE)
+      }
     }
     if (!file.rename(write_target, path)) {
-      stop(sprintf("Failed to replace '%s' from staged output '%s'.", path, write_target), call. = FALSE)
+      if (!is.null(backup_path)) {
+        if (!file.rename(backup_path, path)) {
+          keep_staged <<- TRUE
+          stop(
+            sprintf(
+              "Failed to replace '%s'; original backup preserved at '%s' and staged output preserved at '%s'.",
+              path, backup_path, write_target
+            ),
+            call. = FALSE
+          )
+        }
+      }
+      stop(sprintf("Failed to replace '%s' from staged output '%s'; original target restored.", path, write_target), call. = FALSE)
+    }
+    if (!is.null(backup_path) && (file.exists(backup_path) || dir.exists(backup_path))) {
+      unlink(backup_path, recursive = TRUE)
     }
     invisible(path)
   }
@@ -881,15 +887,11 @@ tr_write <- function(
     return(commit_staged())
   }
   if (inherits(x, "terrio_vect")) {
-    if (.is_parquet_path(path)) {
-      .write_geoparquet_arrow(x, write_target)
-      return(commit_staged())
-    }
     .vect_handle(x)$write_path(write_target, drv, co$keys, co$vals, isTRUE(all_layers))
     return(commit_staged())
   }
   if (inherits(x, "terrio_cube")) {
-    x$handle$write_zarr(write_target)
+    .cube_handle(x)$write_zarr(write_target)
     return(commit_staged())
   }
   stop(sprintf("`tr_write()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)

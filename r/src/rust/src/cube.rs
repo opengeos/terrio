@@ -23,7 +23,6 @@ struct CubeState {
     ds: Arc<terrio::multidim::Dataset>,
     array_path: String,
     view: terrio::multidim::View,
-    attrs_json: String,
     fill_value: Option<f64>,
     is_view_modified: bool,
 }
@@ -53,16 +52,12 @@ fn extract_fill_value(attrs: &serde_json::Value) -> Option<f64> {
 }
 
 #[cfg(feature = "zarr")]
-fn pick_default_array(
-    ds: &terrio::multidim::Dataset,
-    requested: &str,
-) -> savvy::Result<(String, terrio::multidim::View, String, Option<f64>)> {
+fn pick_default_array(ds: &terrio::multidim::Dataset, requested: &str) -> savvy::Result<(String, terrio::multidim::View, Option<f64>)> {
     if !requested.trim().is_empty() {
         let arr = ds.array(requested).map_err(to_err)?;
         let fill = extract_fill_value(&arr.info.attributes);
-        let attrs = serde_json::to_string(&arr.info.attributes).unwrap_or_else(|_| "{}".to_string());
         let path = arr.info.path.clone();
-        return Ok((path, arr.view(), attrs, fill));
+        return Ok((path, arr.view(), fill));
     }
     let all = ds.root.arrays_recursive();
     // Prefer the highest-dimensional data array over 1D coordinate vectors
@@ -72,8 +67,7 @@ fn pick_default_array(
         .ok_or_else(|| savvy::Error::new("Zarr dataset contains no readable arrays"))?;
     let path = chosen.info.path.clone();
     let fill = extract_fill_value(&chosen.info.attributes);
-    let attrs = serde_json::to_string(&chosen.info.attributes).unwrap_or_else(|_| "{}".to_string());
-    Ok((path, chosen.view(), attrs, fill))
+    Ok((path, chosen.view(), fill))
 }
 
 #[cfg(feature = "zarr")]
@@ -89,8 +83,8 @@ impl TrCube {
         {
             let ds = Arc::new(terrio::multidim::open(path).map_err(to_err)?);
             let is_view_modified = !array.trim().is_empty();
-            let (array_path, view, attrs_json, fill_value) = pick_default_array(&ds, array)?;
-            Ok(Self { state: CubeState { ds, array_path, view, attrs_json, fill_value, is_view_modified } })
+            let (array_path, view, fill_value) = pick_default_array(&ds, array)?;
+            Ok(Self { state: CubeState { ds, array_path, view, fill_value, is_view_modified } })
         }
         #[cfg(not(feature = "zarr"))]
         {
@@ -118,10 +112,8 @@ impl TrCube {
     pub fn select_array(&self, array: &str) -> savvy::Result<Self> {
         #[cfg(feature = "zarr")]
         {
-            let (array_path, view, attrs_json, fill_value) = pick_default_array(&self.state.ds, array)?;
-            Ok(Self {
-                state: CubeState { ds: Arc::clone(&self.state.ds), array_path, view, attrs_json, fill_value, is_view_modified: true },
-            })
+            let (array_path, view, fill_value) = pick_default_array(&self.state.ds, array)?;
+            Ok(Self { state: CubeState { ds: Arc::clone(&self.state.ds), array_path, view, fill_value, is_view_modified: true } })
         }
         #[cfg(not(feature = "zarr"))]
         {
@@ -200,19 +192,6 @@ impl TrCube {
         }
     }
 
-    pub fn attributes_json(&self) -> savvy::Result<Sexp> {
-        #[cfg(feature = "zarr")]
-        {
-            let mut out = OwnedStringSexp::new(1)?;
-            out.set_elt(0, &self.state.attrs_json)?;
-            Ok(out.into())
-        }
-        #[cfg(not(feature = "zarr"))]
-        {
-            Err(savvy::Error::new("zarr feature disabled"))
-        }
-    }
-
     // Non-mutating hyperslab slice by name returning a new `TrCube` view.
     #[allow(unused_variables)]
     pub fn slice_dim(&self, dimension: &str, start_0based: i32, count: i32, step: i32) -> savvy::Result<Self> {
@@ -227,7 +206,6 @@ impl TrCube {
                     ds: Arc::clone(&self.state.ds),
                     array_path: self.state.array_path.clone(),
                     view: new_view,
-                    attrs_json: self.state.attrs_json.clone(),
                     fill_value: self.state.fill_value,
                     is_view_modified: true,
                 },
@@ -254,7 +232,6 @@ impl TrCube {
                     ds: Arc::clone(&self.state.ds),
                     array_path: self.state.array_path.clone(),
                     view: new_view,
-                    attrs_json: self.state.attrs_json.clone(),
                     fill_value: self.state.fill_value,
                     is_view_modified: true,
                 },
@@ -280,7 +257,6 @@ impl TrCube {
                     ds: Arc::clone(&self.state.ds),
                     array_path: self.state.array_path.clone(),
                     view: new_view,
-                    attrs_json: self.state.attrs_json.clone(),
                     fill_value: self.state.fill_value,
                     is_view_modified: true,
                 },
@@ -306,7 +282,6 @@ impl TrCube {
                     ds: Arc::clone(&self.state.ds),
                     array_path: self.state.array_path.clone(),
                     view: new_view,
-                    attrs_json: self.state.attrs_json.clone(),
                     fill_value: self.state.fill_value,
                     is_view_modified: true,
                 },
@@ -336,7 +311,6 @@ impl TrCube {
                     ds: Arc::clone(&self.state.ds),
                     array_path: self.state.array_path.clone(),
                     view: new_view,
-                    attrs_json: self.state.attrs_json.clone(),
                     fill_value: self.state.fill_value,
                     is_view_modified: true,
                 },

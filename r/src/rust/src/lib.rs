@@ -4,8 +4,6 @@
 //! R bindings for pure-Rust `terrio` via `savvy`.
 
 mod adapter;
-mod arrow_ffi;
-mod c_api;
 mod cube;
 mod ops;
 mod rast;
@@ -17,11 +15,6 @@ use std::ffi::{c_int, c_void};
 use savvy::{OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedStringSexp, Sexp, ffi::DllInfo, savvy, savvy_init};
 use terrio::formats::{RasterDriver, VectorDriver};
 
-pub use arrow_ffi::{
-    tr_alloc_arrow_stream_impl, tr_base64_encode_impl, tr_etag_validator_impl, tr_geoparquet_meta_build_impl,
-    tr_geoparquet_meta_parse_impl, tr_move_arrow_stream_impl, tr_vect_choose_geom_col_impl, tr_vect_export_arrow_stream_impl,
-    tr_vect_import_arrow_stream_impl,
-};
 pub use cube::{TrCube, TrTiles};
 pub use ops::{
     tr_contour_impl, tr_crop_bbox_impl, tr_crop_vect_impl, tr_dem_impl, tr_project_xy_impl, tr_rasterize_impl, tr_sample_impl,
@@ -33,8 +26,6 @@ pub use vect::{TrVect, tr_info_path_impl, tr_list_layers_impl};
 
 #[savvy_init]
 fn terrio_init_hook(_dll: *mut DllInfo) -> savvy::Result<()> {
-    c_api::register_callables();
-
     #[cfg(not(target_family = "wasm"))]
     {
         let mut cap: Option<usize> = None;
@@ -151,14 +142,5 @@ pub fn tr_drivers_impl(available_only: bool) -> savvy::Result<Sexp> {
     out.set_name_and_value(3, "extensions", exts)?;
     out.set_name_and_value(4, "read", can_read)?;
     out.set_name_and_value(5, "write", can_write)?;
-    Ok(out.into())
-}
-
-// Internal C-ABI round-trip self-test (`R_GetCCallable("terrio", "terrio_abi_v1")`).
-#[savvy]
-pub fn tr_abi_self_test_impl(tmp_tif: &str) -> savvy::Result<Sexp> {
-    c_api::self_test_c_abi(tmp_tif).map_err(savvy::Error::new)?;
-    let mut out = OwnedLogicalSexp::new(1)?;
-    out.set_elt(0, true)?;
     Ok(out.into())
 }

@@ -32,6 +32,11 @@ tr_crop <- function(r, y, mask = FALSE, snap = c("near", "in", "out"), touches =
     h <- .with_rast_io(r, function(rh) tr_crop_bbox_impl(rh, ext, snap))
     return(.new_terrio_rast(h))
   }
+  if (inherits(y, "bbox")) {
+    ext <- as.double(c(y[["xmin"]], y[["xmax"]], y[["ymin"]], y[["ymax"]]))
+    h <- .with_rast_io(r, function(rh) tr_crop_bbox_impl(rh, ext, snap))
+    return(.new_terrio_rast(h))
+  }
   if (is.numeric(y) && length(y) == 4L) {
     h <- .with_rast_io(r, function(rh) tr_crop_bbox_impl(rh, as.double(y), snap))
     return(.new_terrio_rast(h))
@@ -47,8 +52,8 @@ tr_crop <- function(r, y, mask = FALSE, snap = c("near", "in", "out"), touches =
 #'
 #' Reprojects, resamples, and aligns a `terrio_rast` to a target coordinate
 #' reference system, pixel resolution, bounding extent, or output grid dimension
-#' using pure-Rust `terrio-crs` (matching GDAL 3.13 transformations across 6,458
-#' EPSG codes without `libproj` or `libgdal`).
+#' using pure-Rust `terrio-crs` (matching GDAL 3.13 transformations without
+#' `libproj` or `libgdal`).
 #'
 #' @param r A `terrio_rast`.
 #' @param crs Target CRS string (`"EPSG:3857"`, WKT, PROJ, PROJJSON), or a
@@ -278,7 +283,7 @@ tr_sample <- function(
     bind = FALSE) {
   orig_df <- NULL
   if (inherits(pts, c("sf", "sfc", "SpatVector", "wk_wkb"))) {
-    pts <- as_rterrio(pts)
+    pts <- as_terrio(pts)
   }
   if (inherits(pts, "terrio_vect")) {
     if (is.null(crs)) {

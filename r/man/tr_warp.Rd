@@ -42,8 +42,8 @@ A warped \code{terrio_rast}.
 \description{
 Reprojects, resamples, and aligns a \code{terrio_rast} to a target coordinate
 reference system, pixel resolution, bounding extent, or output grid dimension
-using pure-Rust \code{terrio-crs} (matching GDAL 3.13 transformations across 6,458
-EPSG codes without \code{libproj} or \code{libgdal}).
+using pure-Rust \code{terrio-crs} (matching GDAL 3.13 transformations without
+\code{libproj} or \code{libgdal}).
 }
 \examples{
 r <- tr_rast(matrix(runif(64), 8, 8), ext = c(-100, -98, 18, 20), crs = "EPSG:4326")
