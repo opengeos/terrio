@@ -909,7 +909,7 @@ mod tests {
         assert!(std::fs::read_dir(dir.path()).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().contains("terrio-lock")));
     }
 
-    /// The lock is the file's, whatever the link it is updated through. A lock file left by a run
+    /// The lock is the file's, whatever the symbolic link it is updated through. A lock file left by a run
     /// that was killed does not stop an update, nor does a place where none can be made.
     #[cfg(unix)]
     #[test]
