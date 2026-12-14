@@ -27,8 +27,8 @@ impl FlatGeobufOptions {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a `SPATIAL_INDEX` other than `YES`/`NO` (or `TRUE`/`FALSE`,
-    /// `ON`/`OFF`, `1`/`0`): GDAL warns and writes the index. An empty `TITLE` or `DESCRIPTION`
+    /// [`Error::InvalidArgument`] for a `SPATIAL_INDEX` that is not a boolean (`YES`/`NO`, `TRUE`/`FALSE`,
+    /// `ON`/`OFF` or `1`/`0` are accepted, as GDAL's boolean options do): GDAL warns and writes the index. An empty `TITLE` or `DESCRIPTION`
     /// leaves the header without one, as GDAL.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
         let text = || Some(value.to_string()).filter(|v| !v.is_empty());
@@ -64,6 +64,10 @@ mod tests {
         assert_eq!(o.title, None);
         assert!(o.set("SPATIAL_INDEX", "YES").unwrap());
         assert!(o.spatial_index);
+        for (value, indexed) in [("false", false), ("OFF", false), ("0", false), ("TRUE", true), ("on", true), ("1", true)] {
+            assert!(o.set("SPATIAL_INDEX", value).unwrap());
+            assert_eq!(o.spatial_index, indexed, "{value}");
+        }
         assert!(o.set("SPATIAL_INDEX", "maybe").is_err());
         assert!(!o.set("TEMPORARY_DIR", "/tmp").unwrap());
     }
