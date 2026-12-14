@@ -763,8 +763,17 @@ pub enum WriteMode {
 }
 
 /// Writes layers, appending to or overwriting the layers of an existing output as `mode` says.
+///
+/// One append or overwrite of a file runs at a time: another started meanwhile fails, as it would
+/// drop the changes of the first (unless the folder is one where no lock file can be created).
 pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWriteOptions, mode: WriteMode) -> Result<()> {
-    if mode == WriteMode::Create || !std::path::Path::new(path).exists() {
+    if mode == WriteMode::Create {
+        return crate::write_vector(layers, path, options);
+    }
+    // Before looking for the file, which another append may be creating.
+    #[cfg(fs)]
+    let _lock = crate::update_lock::UpdateLock::beside(path)?;
+    if !std::path::Path::new(path).exists() {
         return crate::write_vector(layers, path, options);
     }
 
@@ -799,7 +808,7 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
     // Tile archives get the layers' features added to their tiles.
     #[cfg(all(feature = "tiles", fs))]
     if matches!(driver, Some(crate::formats::VectorDriver::MBTiles | crate::formats::VectorDriver::PMTiles)) {
-        return crate::tiles::update_vector(path, layers, &options.tiles, mode == WriteMode::Overwrite);
+        return crate::tiles::update_vector_locked(path, layers, &options.tiles, mode == WriteMode::Overwrite);
     }
     let mut existing = crate::open_vector(path, &Default::default())?;
     existing.resolve_styles();
@@ -861,6 +870,76 @@ mod tests {
             assert!(matches!(result, Err(crate::Error::Unsupported(m)) if m.contains("XLSX")));
             assert_eq!(std::fs::read(path).unwrap(), before);
         }
+    }
+
+    /// Appends started together each add their features or fail: none is reported done and lost,
+    /// also when the file is not there yet.
+    #[cfg(fs)]
+    #[test]
+    fn appends_at_the_same_time_lose_no_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut layer = Layer::new("a");
+        layer.add_field(FieldDef::new("id", FieldType::Integer));
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        let options = VectorWriteOptions::default();
+        for (round, name) in ["a.geojson", "a.csv", "a.shp"].iter().cycle().take(30).enumerate() {
+            let path = dir.path().join(format!("{round}{name}"));
+            let path = path.to_str().unwrap();
+            let existing = round % 2;
+            if existing == 1 {
+                write_vector_with_mode(std::slice::from_ref(&layer), path, &options, WriteMode::Create).unwrap();
+            }
+            let start = std::sync::Barrier::new(4);
+            let append = || {
+                start.wait();
+                write_vector_with_mode(std::slice::from_ref(&layer), path, &options, WriteMode::Append)
+            };
+            let results: Vec<_> = std::thread::scope(|s| {
+                let runs: Vec<_> = (0..4).map(|_| s.spawn(append)).collect();
+                runs.into_iter().map(|run| run.join().unwrap()).collect()
+            });
+            for error in results.iter().filter_map(|r| r.as_ref().err()) {
+                assert!(error.to_string().contains("is being updated by another"), "{path}: {error}");
+            }
+            let done = results.iter().filter(|r| r.is_ok()).count();
+            assert!(done > 0, "{path}");
+            let written = crate::open_vector(path, &Default::default()).unwrap().layers[0].features.len();
+            assert_eq!(written, existing + done, "{path}");
+        }
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().contains("terrio-lock")));
+    }
+
+    /// The lock is the file's, whatever the link it is updated through. A lock file left by a run
+    /// that was killed does not stop an update, nor does a place where none can be made.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_is_refused_while_another_holds_the_file() {
+        use crate::update_lock::UpdateLock;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.geojson").to_string_lossy().into_owned();
+        let link = dir.path().join("link.geojson").to_string_lossy().into_owned();
+        let layers = [Layer::new("a")];
+        crate::write_vector(&layers, &path, &Default::default()).unwrap();
+        std::os::unix::fs::symlink("a.geojson", &link).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let held = UpdateLock::beside(&path).unwrap().unwrap();
+        for mode in [WriteMode::Append, WriteMode::Overwrite] {
+            let error = write_vector_with_mode(&layers, &link, &Default::default(), mode).unwrap_err().to_string();
+            assert!(error.contains("is being updated by another"), "{error}");
+        }
+        // Tile archives take the same lock, before they read the file.
+        #[cfg(feature = "tiles")]
+        {
+            let error = crate::tiles::update_vector(&path, &layers, &Default::default(), false).unwrap_err().to_string();
+            assert!(error.contains("is being updated by another"), "{error}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(held);
+        std::fs::write(dir.path().join(".a.geojson.terrio-lock"), "").unwrap();
+        write_vector_with_mode(&layers, &link, &Default::default(), WriteMode::Append).unwrap();
+        // No lock file can be made: the update runs without one.
+        assert!(UpdateLock::beside(dir.path().join("none/a.geojson").to_str().unwrap()).unwrap().is_none());
+        assert!(UpdateLock::beside("/dev/null").unwrap().is_none());
     }
 
     #[test]

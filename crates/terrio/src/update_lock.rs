@@ -1,0 +1,97 @@
+//! The lock of an update that reads a file or a dataset and writes it back: two at once would each
+//! start from the same content, and the one that ends last would drop what the other added.
+
+use crate::{Error, Result};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// What the name of the lock file beside a file ends with.
+pub(crate) const SUFFIX: &str = ".terrio-lock";
+
+/// A lock held through a lock file, which is removed when the lock is dropped. The system releases
+/// it when the process ends, so an interrupted update leaves no lock held (on Unix, it can leave
+/// the lock file, which the next update takes).
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct UpdateLock {
+    path: PathBuf,
+    _file: File,
+}
+
+impl UpdateLock {
+    /// Takes the lock through the file at `path`. Fails with [`io::ErrorKind::WouldBlock`] when
+    /// another update holds it.
+    #[cfg(unix)]
+    pub(crate) fn take(path: PathBuf) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        for _ in 0..16 {
+            let file = OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
+            if let Err(e) = file.try_lock().map_err(io::Error::from) {
+                if e.kind() != io::ErrorKind::WouldBlock {
+                    // No locks on this file system: no lock file left behind.
+                    let _ = std::fs::remove_file(&path);
+                }
+                return Err(e);
+            }
+            // The file locked must still be the one at the path: an update finishing removes its
+            // lock file, and a lock on the removed file would lock nothing.
+            let held = file.metadata()?;
+            if std::fs::metadata(&path).is_ok_and(|m| m.ino() == held.ino() && m.dev() == held.dev()) {
+                return Ok(Self { path, _file: file });
+            }
+        }
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    /// As on Unix, with a file that no one else can open while it is open here, and that the
+    /// system removes when it is closed.
+    #[cfg(windows)]
+    pub(crate) fn take(path: PathBuf) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        match OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&path)
+        {
+            Ok(file) => Ok(Self { path, _file: file }),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn take(_path: PathBuf) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Locks the file at `path`, there or about to be created, for an update, through a hidden
+    /// file beside it. `None` where that file cannot be created or locked (a folder that cannot be
+    /// written to, a file system without locks): the update then runs unlocked.
+    pub(crate) fn beside(path: &str) -> Result<Option<Self>> {
+        // Every symbolic link to a file shares its lock.
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        // Not beside a device or a pipe.
+        if std::fs::metadata(&target).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+            return Ok(None);
+        }
+        let Some(name) = Path::new(&target).file_name() else { return Ok(None) };
+        let mut lock = std::ffi::OsString::from(".");
+        lock.push(name);
+        lock.push(SUFFIX);
+        match Self::take(target.with_file_name(lock)) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(Error::InvalidArgument(format!(
+                "'{path}' is being updated by another append or overwrite: run this one again once it has finished"
+            ))),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        // Removed while still locked, so that no other update locks it in between.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}

@@ -625,16 +625,26 @@ fn replace_file(path: &str, bytes: &[u8]) -> Result<()> {
 
 /// Adds a raster to a local PMTiles or MBTiles archive of image tiles: see
 /// [`update_raster_bytes`]. The archive is rewritten, and replaced once complete.
+/// Fails while another update of the archive runs.
 #[cfg(fs)]
 pub fn update_raster(path: &str, ds: &crate::RasterDataset, o: &TileWriteOptions) -> Result<()> {
+    let _lock = crate::update_lock::UpdateLock::beside(path)?;
     let bytes = update_raster_bytes(std::fs::read(path)?, ds, o)?;
     replace_file(path, &bytes)
 }
 
 /// Adds vector layers to a local PMTiles or MBTiles archive of vector tiles: see
 /// [`update_vector_bytes`]. The archive is rewritten, and replaced once complete.
+/// Fails while another update of the archive runs.
 #[cfg(fs)]
 pub fn update_vector(path: &str, layers: &[crate::vector::Layer], o: &TileWriteOptions, overwrite: bool) -> Result<()> {
+    let _lock = crate::update_lock::UpdateLock::beside(path)?;
+    update_vector_locked(path, layers, o, overwrite)
+}
+
+/// [`update_vector`] for a caller that holds the archive's lock.
+#[cfg(fs)]
+pub(crate) fn update_vector_locked(path: &str, layers: &[crate::vector::Layer], o: &TileWriteOptions, overwrite: bool) -> Result<()> {
     let bytes = update_vector_bytes(std::fs::read(path)?, layers, o, overwrite)?;
     replace_file(path, &bytes)
 }

@@ -21,7 +21,7 @@
 //! the root down, the points of each child in memory or in a temporary file of their own: memory
 //! stays bounded whatever the number of points appended (the hierarchy is held whole, and a node
 //! of the deepest level takes all the points that reach it, as the writer's do). A lock file
-//! (`.terrio-ept-append.lock`, locked with `flock` on Unix) keeps to one append at a time.
+//! (`.terrio-ept-append.lock`) keeps to one append at a time.
 
 use super::copc::{VoxelKey, gps_offset, scramble};
 use super::ept::{EptDataType, EptDimension};
@@ -29,6 +29,7 @@ use super::las::{LasHeader, Layout};
 use super::values::{ValueType, Values};
 use super::{PointCloud, PointWriteOptions};
 use crate::crs::SpatialRef;
+use crate::update_lock::UpdateLock;
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -312,74 +313,26 @@ pub struct EptAppender {
     /// Whether the source being written is of a LAS point format of 0 to 5.
     legacy: bool,
     /// The dataset's lock, held until the appender is dropped.
-    _lock: Lock,
+    _lock: UpdateLock,
 }
 
 /// The lock file of an append: one append at a time.
 const LOCK: &str = ".terrio-ept-append.lock";
 
-/// A dataset locked for an append. On Unix, an advisory lock (`flock`) on its lock file, held
-/// by the open file: the system releases it when the process ends, so an interrupted append
-/// leaves no lock held, and two appends cannot both take one left over. Elsewhere, the lock file
-/// itself, created only if absent. The file is removed when the lock is dropped.
-struct Lock {
-    path: PathBuf,
-    _file: std::fs::File,
-}
-
-impl Lock {
-    /// Locks a dataset; fails when another append holds it.
-    fn take(dir: &Path) -> Result<Self> {
-        let path = dir.join(LOCK);
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            use std::os::unix::fs::MetadataExt;
-            let busy = || {
-                Error::InvalidArgument(format!(
-                    "'{}' is being appended to by another process ('{}'): one append at a time",
-                    dir.display(),
-                    path.display()
-                ))
-            };
-            for _ in 0..16 {
-                let file =
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(|e| io_err(&path, e))?;
-                // SAFETY: `flock` on a file descriptor this function owns, which stays open as
-                // long as the returned lock.
-                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                    let e = std::io::Error::last_os_error();
-                    return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) { busy() } else { io_err(&path, e) });
-                }
-                // The file locked must still be the one at the path: an append finishing removes
-                // its lock file, and a lock on the removed file would lock nothing.
-                let held = file.metadata().map_err(|e| io_err(&path, e))?;
-                if std::fs::metadata(&path).is_ok_and(|m| m.ino() == held.ino() && m.dev() == held.dev()) {
-                    return Ok(Lock { path, _file: file });
-                }
-            }
-            Err(Error::InvalidArgument(format!("'{}': could not lock the dataset ('{}')", dir.display(), path.display())))
+/// Locks a dataset for an append; fails when another append holds it.
+fn lock_dataset(dir: &Path) -> Result<UpdateLock> {
+    let path = dir.join(LOCK);
+    UpdateLock::take(path.clone()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            Error::InvalidArgument(format!(
+                "'{}' is being appended to by another process ('{}'): one append at a time",
+                dir.display(),
+                path.display()
+            ))
+        } else {
+            io_err(&path, e)
         }
-        #[cfg(not(unix))]
-        {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => Ok(Lock { path, _file: file }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Error::InvalidArgument(format!(
-                    "'{}' is locked by another append ('{}'): remove the file if no append is running",
-                    dir.display(),
-                    path.display()
-                ))),
-                Err(e) => Err(io_err(&path, e)),
-            }
-        }
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // Removed while still locked, so that no other append locks it in between.
-        let _ = std::fs::remove_file(&self.path);
-    }
+    })
 }
 
 impl std::fmt::Debug for EptAppender {
@@ -542,7 +495,7 @@ impl EptAppender {
         // Refuse before taking the lock, so a disallowed append creates no lock file. Check
         // committed staged metadata too, then recheck under the lock in case another append finished.
         check_append_drivers(&dir, path)?;
-        let lock = Lock::take(&dir)?;
+        let lock = lock_dataset(&dir)?;
         let staged = check_append_drivers(&dir, path)?;
         recover(&dir, &staged)?;
         let json = read_json(&dir.join("ept.json"))?;

@@ -544,6 +544,10 @@ fn looks_partitioned(root: &std::path::Path, scheme: PartitionScheme, driver: Ve
                 }
             } else if kind.is_file() && (scheme == PartitionScheme::Flat || depth >= 1) {
                 let path = entry.path();
+                // Left by an append that was killed: not a file of the user's.
+                if entry.file_name().to_string_lossy().ends_with(crate::update_lock::SUFFIX) {
+                    continue;
+                }
                 let accepted = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
                     ext.eq_ignore_ascii_case(driver_extension(driver))
                         || (driver == VectorDriver::Shapefile
@@ -677,7 +681,9 @@ mod tests {
         let root = tmp.path().join("parts");
         let options = PartitionOptions { feature_limit: Some(1), ..Default::default() };
         let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GPKG), ..Default::default() };
-        partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Create).unwrap();
+        let written = partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Create).unwrap();
+        // An append that was killed leaves its lock file.
+        std::fs::write(std::path::Path::new(&written[0]).with_file_name(".part.gpkg.terrio-lock"), "").unwrap();
         partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Overwrite).unwrap();
     }
 
