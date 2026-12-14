@@ -5163,9 +5163,9 @@ PATHS["warped-vrt"] = [
 def compare_arrays(out, ref, tol: float) -> dict:
     """A DataArray reprojected by terrio or odc-geo against rioxarray's, pixel by pixel.
 
-    The shape, type and pixel centres (to 1e-6 pixel) must match. NaN agrees with NaN. Each tool rounds the edge of the source's footprint its own way: pixels
-    that are NaN in one array only count as differing, and as beyond the tolerance when they are
-    more than 1 in 100,000.
+    The shape, type and pixel centres (to 1e-6 pixel) must match. NaN agrees with NaN. Each tool
+    rounds the edge of the source's footprint its own way: pixels that are NaN in one array only
+    count as differing, and as beyond the tolerance when they are more than 1 in 100,000.
 
     Args:
         out: The tool's output, a DataArray.
@@ -5180,8 +5180,11 @@ def compare_arrays(out, ref, tol: float) -> dict:
     res = {"n": int(ref.size), "tol": tol, "mismatch": ""}
     if (out.shape, out.dtype) != (ref.shape, ref.dtype):
         res["mismatch"] = f"{out.dtype} {out.shape} vs {ref.dtype} {ref.shape}"
-    elif any(np.abs(a - b).max() > 1e-6 * abs(b[1] - b[0]) for a, b in ((out[o].values, ref[r].values) for o, r in zip(out.dims, ref.dims, strict=True))):
-        res["mismatch"] = "pixel centres"
+    else:
+        for dim, ref_dim in zip(out.dims, ref.dims, strict=True):  # odc-geo names them after the CRS
+            centres, expected = out[dim].values, ref[ref_dim].values
+            if np.abs(centres - expected).max() > 1e-6 * abs(expected[1] - expected[0]):
+                res["mismatch"] = "pixel centres"
     if res["mismatch"]:
         return {**res, "differing": res["n"], "beyond_tol": res["n"], "max_diff": math.inf}
     out, ref = out.values, ref.values
