@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "python", "js", "js/fetch", "js/zarr", "js/cog", "js/geoparquet", "js/crs-bindings", "js/crs"]
 
 [workspace.package]
-version = "0.13.1"
+version = "0.14.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"
@@ -14,8 +14,8 @@ authors = ["Qiusheng Wu <giswqs@gmail.com>"]
 [workspace.dependencies]
 # Memory-mapped reads of SQLite files (GeoPackage, MBTiles), native builds only.
 memmap2 = "0.9"
-terrio = { path = "crates/terrio", version = "0.13.1" }
-terrio-crs = { path = "crates/terrio-crs", version = "0.3.3", default-features = false }
+terrio = { path = "crates/terrio", version = "0.14.0" }
+terrio-crs = { path = "crates/terrio-crs", version = "0.4.0", default-features = false }
 # For the Python package (not published to crates.io), so without a version to keep in step.
 terrio-cli = { path = "crates/terrio-cli" }
 
@@ -109,6 +109,8 @@ same-file = "1.0.6"
 tar = { version = "0.4", default-features = false }
 # POSIX file locks for in-place SQLite updates (Unix).
 libc = "0.2"
+# Already in the tree, through `tempfile`.
+rustix = { version = "1", features = ["fs"] }
 # Deflate through flate2 and zlib-rs only: `deflate` adds zopfli, which zip uses only for
 # compression levels above 9, and terrio never sets a level.
 zip = { version = "9.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

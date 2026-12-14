@@ -296,13 +296,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # The tests run on optimized dependencies, with their debug assertions and overflow checks kept:
+      # terrio's own crates, compiled at each run, are not optimized, which would take longer than
+      # it saves.
+      - run: printf '\n[profile.dev.package."*"]\nopt-level = 3\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The cache's own key does not cover that file.
+          key: optimized-dependencies
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo nextest run --workspace --no-fail-fast
+      # Tests over 30 s (.config/nextest.toml) become notices of this check. The matcher does not
+      # read coloured lines.
+      - run: echo "::add-matcher::.github/nextest-slow.json"
+      - run: cargo nextest run --workspace --no-fail-fast --color never
         env:
           TERRIO_SQLITE_REFERENCE_PYTHON: python3
       # The `ndarray` feature, off by default: its module and its tests (floating-point reads as

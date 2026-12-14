@@ -1,0 +1,14 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "nextest-slow",
+      "severity": "notice",
+      "pattern": [
+        {
+          "regexp": "^\\s+(SLOW \\[ *[\\d.]+s\\] .+)$",
+          "message": 1
+        }
+      ]
+    }
+  ]
+}

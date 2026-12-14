@@ -623,13 +623,24 @@ fn replace_file(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Reads an archive to write it anew. SQLite would apply a pending write-ahead log of the old
+/// file to the new one, so such an MBTiles file is refused.
+#[cfg(fs)]
+fn read_for_update(path: &str) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(b"SQLite format 3\0") {
+        crate::drivers::sqlite_edit::ensure_no_wal(std::path::Path::new(path))?;
+    }
+    Ok(bytes)
+}
+
 /// Adds a raster to a local PMTiles or MBTiles archive of image tiles: see
 /// [`update_raster_bytes`]. The archive is rewritten, and replaced once complete.
 /// Fails while another update of the archive runs.
 #[cfg(fs)]
 pub fn update_raster(path: &str, ds: &crate::RasterDataset, o: &TileWriteOptions) -> Result<()> {
     let _lock = crate::update_lock::UpdateLock::beside(path)?;
-    let bytes = update_raster_bytes(std::fs::read(path)?, ds, o)?;
+    let bytes = update_raster_bytes(read_for_update(path)?, ds, o)?;
     replace_file(path, &bytes)
 }
 
@@ -645,7 +656,7 @@ pub fn update_vector(path: &str, layers: &[crate::vector::Layer], o: &TileWriteO
 /// [`update_vector`] for a caller that holds the archive's lock.
 #[cfg(fs)]
 pub(crate) fn update_vector_locked(path: &str, layers: &[crate::vector::Layer], o: &TileWriteOptions, overwrite: bool) -> Result<()> {
-    let bytes = update_vector_bytes(std::fs::read(path)?, layers, o, overwrite)?;
+    let bytes = update_vector_bytes(read_for_update(path)?, layers, o, overwrite)?;
     replace_file(path, &bytes)
 }
 

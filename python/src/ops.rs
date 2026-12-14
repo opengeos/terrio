@@ -2273,7 +2273,8 @@ impl PyRegionWarp {
     }
 
     /// The source window `(x, y, width, height)` a region `(x, y, width, height)` of the grid
-    /// reads, or None when the region cannot be transformed. Empty outside the source.
+    /// reads, or None when the region cannot be transformed. Empty outside the source. A large
+    /// region's window may hold a margin around what its kernels read.
     ///
     /// Computed without the GIL: transforming a large region's pixels can take a sizable share
     /// of a `WarpedVRT` read, during which other Python threads keep running.

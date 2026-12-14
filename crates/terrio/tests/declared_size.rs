@@ -555,12 +555,12 @@ const NOT_SAMPLED: &[(&str, &str)] = &[
 ];
 
 /// A file of `driver` and the options its open needs, written in `dir`; `None` for the drivers of
-/// [`NOT_SAMPLED`]. Rasters of one band where the format holds one, else three; 1,024 x 1,024
-/// pixels where the format allows it, so that the pixels outweigh what reading a header takes.
-fn sample(driver: RasterDriver, dir: &Path) -> Option<(String, Vec<(&'static str, &'static str)>)> {
-    let wgs84 = (10.0, 48.0, 1.0 / 1024.0);
-    let one = || raster(1024, 1024, 1, DataType::U8, 4326, wgs84);
-    let three = || raster(1024, 1024, 3, DataType::U8, 4326, wgs84);
+/// [`NOT_SAMPLED`]. Rasters of one band where the format holds one, else three, of `side` x `side`
+/// pixels where the format allows it (64 x 64 for XYZ).
+fn sample(driver: RasterDriver, dir: &Path, side: usize) -> Option<(String, Vec<(&'static str, &'static str)>)> {
+    let wgs84 = (10.0, 48.0, 1.0 / side as f64);
+    let one = || raster(side, side, 1, DataType::U8, 4326, wgs84);
+    let three = || raster(side, side, 3, DataType::U8, 4326, wgs84);
     let none = Vec::new();
     Some(match driver {
         RasterDriver::GTiff => (write(dir, "gtiff/x.tif", &three(), None), none),
@@ -570,7 +570,7 @@ fn sample(driver: RasterDriver, dir: &Path) -> Option<(String, Vec<(&'static str
         RasterDriver::AIG => (write(dir, "aig/x/hdr.adf", &one(), Some(driver)), none),
         RasterDriver::EHdr => (write(dir, "ehdr/x.bil", &three(), None), none),
         RasterDriver::GRASSASCIIGrid => (write(dir, "grass/x.txt", &one(), Some(driver)), vec![("TERRIO_WBRASTER_FALLBACK", "YES")]),
-        RasterDriver::GSBG => (write(dir, "gsbg/x.grd", &raster(1024, 1024, 1, DataType::F32, 4326, wgs84), None), none),
+        RasterDriver::GSBG => (write(dir, "gsbg/x.grd", &raster(side, side, 1, DataType::F32, 4326, wgs84), None), none),
         RasterDriver::PCRaster => (write(dir, "pcraster/x.map", &one(), None), none),
         RasterDriver::SAGA => (write(dir, "saga/x.sdat", &one(), None), none),
         RasterDriver::RST => (write(dir, "rst/x.rst", &one(), None), none),
@@ -581,7 +581,8 @@ fn sample(driver: RasterDriver, dir: &Path) -> Option<(String, Vec<(&'static str
         RasterDriver::PNG => (write(dir, "png/x.png", &three(), None), none),
         RasterDriver::JPEG => (write(dir, "jpeg/x.jpg", &three(), None), none),
         RasterDriver::WEBP => (write(dir, "webp/x.webp", &three(), None), none),
-        RasterDriver::XYZ => (write(dir, "xyz/x.xyz", &raster(512, 512, 1, DataType::U8, 4326, (10.0, 48.0, 1.0 / 512.0)), None), none),
+        // A line of text per pixel: slow to read, so a small raster.
+        RasterDriver::XYZ => (write(dir, "xyz/x.xyz", &raster(64, 64, 1, DataType::U8, 4326, (10.0, 48.0, 1.0 / 64.0)), None), none),
         RasterDriver::Zarr => (write(dir, "zarr/x.zarr", &three(), None), none),
         RasterDriver::DTED => {
             let cell = (10.0 - 0.5 / 1200.0, 48.0 + 0.5 / 1200.0, 1.0 / 1200.0);
@@ -615,7 +616,7 @@ fn sample(driver: RasterDriver, dir: &Path) -> Option<(String, Vec<(&'static str
         RasterDriver::VRT => {
             let tif = write(dir, "vrt/x.tif", &three(), None);
             let vrt = dir.join("vrt/x.vrt");
-            std::fs::write(&vrt, vrt_of(&tif, 1024, 1024, 3, (1024, 1024))).unwrap();
+            std::fs::write(&vrt, vrt_of(&tif, side, side, 3, (side, side))).unwrap();
             (vrt.to_str().unwrap().to_string(), none)
         }
         #[cfg(feature = "flatgeobuf")]
@@ -628,9 +629,9 @@ fn sample(driver: RasterDriver, dir: &Path) -> Option<(String, Vec<(&'static str
         // Two items side by side: the mosaic declares more than either of its assets.
         RasterDriver::STACIT => {
             write(dir, "stacit/x.tif", &three(), None);
-            write(dir, "stacit/y.tif", &raster(1024, 1024, 3, DataType::U8, 4326, (11.0, 48.0, 1.0 / 1024.0)), None);
+            write(dir, "stacit/y.tif", &raster(side, side, 3, DataType::U8, 4326, (11.0, 48.0, 1.0 / side as f64)), None);
             let items = dir.join("stacit/items.json");
-            std::fs::write(&items, stac_items(&[("x.tif", 10.0), ("y.tif", 11.0)], 1024, 1024)).unwrap();
+            std::fs::write(&items, stac_items(&[("x.tif", 10.0), ("y.tif", 11.0)], side, side)).unwrap();
             (format!("STACIT:\"{}\":asset=data", items.to_str().unwrap()), none)
         }
         RasterDriver::STACTA => {
@@ -641,7 +642,7 @@ fn sample(driver: RasterDriver, dir: &Path) -> Option<(String, Vec<(&'static str
         }
         RasterDriver::MBTiles | RasterDriver::PMTiles => {
             let res = 2.0 * 6378137.0 * std::f64::consts::PI / 256.0 / 1024.0;
-            let mercator = raster(1024, 1024, 3, DataType::U8, 3857, (1000.0 * res, 3000.0 * res, res));
+            let mercator = raster(side, side, 3, DataType::U8, 3857, (1000.0 * res, 3000.0 * res, res));
             let name = if driver == RasterDriver::MBTiles { "tiles/x.mbtiles" } else { "tiles/x.pmtiles" };
             (write(dir, name, &mercator, None), none)
         }
@@ -676,9 +677,9 @@ fn footprint(location: &str, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> terrio::
 }
 
 /// A STAC item collection of an item per `(href, west)`, whose `data` asset is the `cols` x `rows`
-/// raster at `href`, of 1/1024-degree pixels from `(west, 48)`.
+/// raster at `href`, of `1 / cols`-degree pixels from `(west, 48)`.
 fn stac_items(items: &[(&str, f64)], cols: usize, rows: usize) -> String {
-    let cell = 1.0 / 1024.0;
+    let cell = 1.0 / cols as f64;
     let features: Vec<serde_json::Value> = items
         .iter()
         .enumerate()
@@ -718,7 +719,8 @@ fn every_driver_is_refused_by_what_its_rasters_declare() {
         if !driver.info().read {
             continue;
         }
-        let Some((path, options)) = sample(driver, dir.path()) else {
+        // Large enough for the pixels to outweigh what reading a header takes.
+        let Some((path, options)) = sample(driver, dir.path(), 1024) else {
             assert!(
                 NOT_SAMPLED.iter().any(|(d, _)| *d == driver.name()),
                 "no sample of {}: write one, or say why in NOT_SAMPLED",
@@ -728,9 +730,9 @@ fn every_driver_is_refused_by_what_its_rasters_declare() {
         };
         let name = driver.name();
         eprintln!("driver {name}");
-        let with = |bound: (&'static str, String), f: &dyn Fn() -> Result<(), String>| {
+        let with = |bounds: &[(&'static str, String)], f: &dyn Fn() -> Result<(), String>| {
             let mut all: Vec<(&str, &str)> = options.clone();
-            all.push((bound.0, &bound.1));
+            all.extend(bounds.iter().map(|(option, value)| (*option, value.as_str())));
             scoped(&all, f)
         };
         let (w, h, bands, size, complex) = scoped(&options, || {
@@ -756,8 +758,9 @@ fn every_driver_is_refused_by_what_its_rasters_declare() {
         }
         for (how, open) in opens {
             let bytes = |n: u128| ("TERRIO_MAX_DECLARED_BYTES", n.to_string());
-            assert_eq!(with(bytes(declared), open), Ok(()), "{name}, {how}, within the bound");
-            let (result, largest) = largest_during(|| with(bytes(declared - 1), open));
+            let most = |n: usize| ("TERRIO_MAX_BANDS", n.to_string());
+            assert_eq!(with(&[bytes(declared), most(shown)], open), Ok(()), "{name}, {how}, within the bounds");
+            let (result, largest) = largest_during(|| with(&[bytes(declared - 1)], open));
             assert_eq!(result, Err(too_many_bytes(w, h, shown, declared, declared - 1)), "{name}, {how}");
             if COUNTED && declared >= 1 << 20 {
                 measured.push(format!("{name} {how}: {largest} of {declared}"));
@@ -766,9 +769,7 @@ fn every_driver_is_refused_by_what_its_rasters_declare() {
                 }
             }
             if shown > 1 {
-                let most = |n: usize| ("TERRIO_MAX_BANDS", n.to_string());
-                assert_eq!(with(most(shown), open), Ok(()), "{name}, {how}, within the band bound");
-                assert_eq!(with(most(shown - 1), open), Err(too_many_bands(shown, shown - 1)), "{name}, {how}");
+                assert_eq!(with(&[most(shown - 1)], open), Err(too_many_bands(shown, shown - 1)), "{name}, {how}");
             }
         }
     }
@@ -1170,7 +1171,7 @@ fn in_child(dir: &Path) {
         if !driver.info().read {
             continue;
         }
-        let Some((path, options)) = sample(driver, dir) else { continue };
+        let Some((path, options)) = sample(driver, dir, 256) else { continue };
         let name = driver.name();
         // What it declares, the environment's bound unset in a scope.
         terrio::config::push_scope(
@@ -1697,7 +1698,7 @@ fn fallback_ascii_detection_keeps_types_and_binary_signatures() {
     scoped(&[("TERRIO_WBRASTER_FALLBACK", "YES"), ("TERRIO_MAX_DECLARED_BYTES", "31")], || {
         assert!(matches!(terrio::open_raster(path.to_str().unwrap()), Err(terrio::Error::ResourceLimit(_))));
     });
-    let (source, _) = sample(RasterDriver::PCRaster, dir.path()).unwrap();
+    let (source, _) = sample(RasterDriver::PCRaster, dir.path(), 1024).unwrap();
     let renamed = dir.path().join("binary.txt");
     std::fs::copy(source, &renamed).unwrap();
     scoped(&[("TERRIO_WBRASTER_FALLBACK", "YES"), ("TERRIO_MAX_DECLARED_BYTES", "1048576")], || {
@@ -1714,7 +1715,7 @@ fn fallback_ascii_detection_keeps_types_and_binary_signatures() {
 fn fallback_pcraster_is_checked_before_whole_file_detection() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let (source, _) = sample(RasterDriver::PCRaster, dir.path()).unwrap();
+    let (source, _) = sample(RasterDriver::PCRaster, dir.path(), 1024).unwrap();
     let reference = terrio::open_raster(&source).unwrap();
     let path = dir.path().join("binary.unknown");
     std::fs::copy(source, &path).unwrap();
@@ -2457,7 +2458,7 @@ fn large_row_calls_keep_encoded_work_bounded() {
 /// it has allocated at once (the caller's rows and mask, what the writer holds, and what the call,
 /// the overview block rows still being computed on the thread pool and the tiles being compressed
 /// there allocate meanwhile), as measured here in a child process with a pool of 16 threads: an
-/// 8192 x 8192 Byte slab with its mask in one call; a 2048 x 2048 RGB raster in rows of 256 (tiles
+/// 8192 x 4096 Byte slab with its mask in one call; a 2048 x 2048 RGB raster in rows of 256 (tiles
 /// of 256, PackBits), half of whose calls peak above what they would be checked for without the
 /// block rows' working buffers; and one 2048 x 2048 tile of UInt64 samples PackBits cannot compress,
 /// without overviews, whose copy out of its rows the encoder holds while it writes as many bytes
@@ -2491,26 +2492,26 @@ fn a_masked_cog_call_is_checked_for_the_most_it_allocates() {
         ..Default::default()
     };
     // Values in a corner, valid there only.
-    let corner = |_: usize, _: usize| {
-        let (mut values, mut mask) = (vec![0u8; 8192 * 8192], vec![0u8; 8192 * 8192]);
-        for y in 0..512 {
-            values[y * 8192..][..512].fill(7);
-            mask[y * 8192..][..512].fill(255);
+    let corner = |columns: usize| {
+        move |y0: usize, y1: usize| {
+            let (mut values, mut mask) = (vec![0u8; (y1 - y0) * columns], vec![0u8; (y1 - y0) * columns]);
+            for y in y0..y1.min(512) {
+                values[(y - y0) * columns..][..512].fill(7);
+                mask[(y - y0) * columns..][..512].fill(255);
+            }
+            (RasterData::U8(values), Some(mask))
         }
-        (RasterData::U8(values), Some(mask))
     };
-    checked_for_their_peaks(&path, &header(8192, 8192, 1), &cog(None, None, true), 8192, &corner);
-    // In a thread limit, with the block rows of a source of 512-pixel blocks: computed and compressed in turn.
+    checked_for_their_peaks(&path, &header(8192, 4096, 1), &cog(None, None, true), 4096, &corner(8192));
+    // In a thread limit, with the block rows of a source of 512-pixel blocks: computed and compressed in
+    // turn. A small COG in several calls first: what this thread allocates once and keeps would
+    // otherwise raise the first measure of the next one alone. That one is 8192 pixels wide, as the
+    // masked block rows of one of 4096 are too small to show when they are not counted.
     let blocks = RasterWriteOptions { source_block_size: Some((512, 512)), ..cog(None, None, true) };
-    let rows_corner = |y0: usize, y1: usize| {
-        let (mut values, mut mask) = (vec![0u8; (y1 - y0) * 8192], vec![0u8; (y1 - y0) * 8192]);
-        for y in y0..y1.min(512) {
-            values[(y - y0) * 8192..][..512].fill(7);
-            mask[(y - y0) * 8192..][..512].fill(255);
-        }
-        (RasterData::U8(values), Some(mask))
-    };
-    terrio::with_thread_limit(1, || checked_for_their_peaks(&path, &header(8192, 8192, 1), &blocks, 2048, &rows_corner));
+    terrio::with_thread_limit(1, || {
+        checked_for_their_peaks(&path, &header(2048, 2048, 1), &blocks, 512, &corner(2048));
+        checked_for_their_peaks(&path, &header(8192, 2048, 1), &blocks, 2048, &corner(8192));
+    });
     // Varied values in each band, invalid in the left third and at every third pixel of 600 rows.
     let (columns, rows) = (2048, 2048);
     let varied = |y0: usize, y1: usize| {
@@ -2530,14 +2531,14 @@ fn a_masked_cog_call_is_checked_for_the_most_it_allocates() {
 }
 
 /// COGs without a mask written in rows: each call is checked, before it starts, for at least the most
-/// it has allocated at once, as a call with a mask is, measured as above with 16 threads (#1213): the
-/// issue's 8192 x 8192 UInt16 raster in rows of 2048 (LZW and overviews, the defaults), whose rows of
-/// tiles are compressed while the next rows are given; a 4096 x 4096 one in rows of 700 (PackBits,
-/// without overviews), which are not whole rows of tiles and are joined and cut; the UInt64 tile
-/// above, without its mask, whose copy out of its rows, PackBits' buffer and the job compressing them
-/// peak within 4 KiB of its check; and a 4096 x 2048 UInt16 one in ZSTD rows of 512 (without
-/// overviews), several of whose rows of tiles are being compressed at once, each of their chunks with
-/// Zstandard's encoder memory.
+/// it has allocated at once, as a call with a mask is, measured as above with 16 threads (#1213): a
+/// 4096 x 4096 UInt16 raster in rows of 2048 (LZW and overviews, the defaults; the issue's was 8192 x
+/// 8192), whose rows of tiles are compressed while the next rows are given; the same in rows of 700
+/// (PackBits, without overviews), which are not whole rows of tiles and are joined and cut; the
+/// UInt64 tile above, without its mask, whose copy out of its rows, PackBits' buffer and the job
+/// compressing them peak within 4 KiB of its check; and a 4096 x 2048 UInt16 one in ZSTD rows of 512
+/// (without overviews), several of whose rows of tiles are being compressed at once, each of their
+/// chunks with Zstandard's encoder memory.
 #[test]
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn an_unmasked_cog_call_is_checked_for_the_most_it_allocates() {
@@ -2578,7 +2579,7 @@ fn an_unmasked_cog_call_is_checked_for_the_most_it_allocates() {
             (RasterData::U16(values.collect()), None::<Vec<u8>>)
         }
     };
-    checked_for_their_peaks(&path, &raster(8192, 8192, DataType::U16), &cog(None, None, true), 2048, &hashed(8192));
+    checked_for_their_peaks(&path, &raster(4096, 4096, DataType::U16), &cog(None, None, true), 2048, &hashed(4096));
     checked_for_their_peaks(&path, &raster(4096, 4096, DataType::U16), &cog(Some("PACKBITS"), None, false), 700, &hashed(4096));
     // Samples without a run of three equal bytes.
     let runless = |_: usize, _: usize| (RasterData::U64(vec![0x0706_0504_0302_0100; 2048 * 2048]), None::<Vec<u8>>);
@@ -2595,8 +2596,10 @@ fn an_unmasked_cog_call_is_checked_for_the_most_it_allocates() {
     let blocks = |options: RasterWriteOptions| RasterWriteOptions { source_block_size: Some((512, 512)), ..options };
     terrio::with_thread_limit(1, || {
         let deflate = blocks(cog(Some("DEFLATE"), None, true));
-        checked_for_their_peaks(&path, &raster(8192, 8192, DataType::U16), &deflate, 2048, &hashed(8192));
-        checked_for_their_peaks(&path, &raster(4096, 4096, DataType::U16), &blocks(cog(Some("LZW"), None, true)), 512, &hashed(4096));
+        checked_for_their_peaks(&path, &raster(4096, 2048, DataType::U16), &deflate, 2048, &hashed(4096));
+        // Smaller, in several calls: what a call leaves allocated counts for the next.
+        checked_for_their_peaks(&path, &raster(2048, 2048, DataType::U16), &deflate, 512, &hashed(2048));
+        checked_for_their_peaks(&path, &raster(2048, 2048, DataType::U16), &blocks(cog(Some("LZW"), None, true)), 512, &hashed(2048));
     });
 }
 

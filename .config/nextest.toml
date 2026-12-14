@@ -1,0 +1,4 @@
+# Tests over 30 seconds are marked SLOW and listed after the run's summary. They still pass.
+[profile.default]
+slow-timeout = "30s"
+final-status-level = "slow"

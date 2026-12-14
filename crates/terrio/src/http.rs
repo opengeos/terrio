@@ -1142,7 +1142,7 @@ impl Client {
                 Err(e) if attempt < self.options.max_retry && transient(&e) => {
                     self.check_cancelled()?;
                     retry_warning(0, &self.url, self.options.retry_delay, attempt);
-                    self.backoff(&mut attempt)?;
+                    self.backoff(&mut attempt, Duration::ZERO)?;
                     continue;
                 }
                 Err(e) => return Err(http_error(&url, e)),
@@ -1204,10 +1204,16 @@ impl Client {
                 // A refused signed request, returned to a caller that handles it.
                 403 if self.refused_ok => return Ok(response),
                 429 | 500 | 502 | 503 | 504 if attempt < self.options.max_retry => {
+                    // A `Retry-After` (at most a minute) is the least wait; the backoff is never shorter.
+                    let asked = header("retry-after")
+                        .as_deref()
+                        .and_then(retry_after_seconds)
+                        .map_or(Duration::ZERO, |s| Duration::from_secs(s.min(60)));
                     record_discarded(&self.url, &self.stats_name(), response, 0);
                     self.check_cancelled()?;
-                    retry_warning(status, &self.url, self.options.retry_delay, attempt);
-                    self.backoff(&mut attempt)?
+                    let wait = asked.max(self.options.retry_delay.saturating_mul(1 << attempt.min(16)));
+                    retry_warning(status, &self.url, wait, 0);
+                    self.backoff(&mut attempt, asked)?
                 }
                 400..=599 if self.service_errors => return Ok(response),
                 _ => {
@@ -1224,10 +1230,11 @@ impl Client {
         }
     }
 
-    /// Waits before a retry, for longer at each `attempt`. The wait ends early, with an error,
-    /// when the client's requests are cancelled (see [`Client::cancel`]).
-    fn backoff(&self, attempt: &mut u32) -> Result<()> {
-        let delay = self.options.retry_delay.saturating_mul(1 << (*attempt).min(16));
+    /// Waits before a retry, for longer at each `attempt` and at least `asked` (a server's
+    /// `Retry-After`). The wait ends early, with an error, when the client's requests are
+    /// cancelled (see [`Client::cancel`]).
+    fn backoff(&self, attempt: &mut u32, asked: Duration) -> Result<()> {
+        let delay = self.options.retry_delay.saturating_mul(1 << (*attempt).min(16)).max(asked);
         if self.cancel.is_some() || CANCEL_READS.with_borrow(|flags| !flags.is_empty()) {
             let until = Instant::now() + delay;
             while let Some(left) = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
@@ -1363,7 +1370,7 @@ impl Client {
                 Err(ref e) if !is_tls_io(e) && attempt < self.options.max_retry => {
                     self.check_cancelled()?;
                     retry_warning(status, &self.url, self.options.retry_delay, attempt);
-                    self.backoff(&mut attempt)?;
+                    self.backoff(&mut attempt, Duration::ZERO)?;
                     continue;
                 }
                 Err(e) => return Err(http_io_error(&self.url, e)),
@@ -6777,6 +6784,88 @@ pub(crate) mod tests {
         assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
         let name = format!("/vsicurl/{url}");
         assert!(fetch_stats_by_file().iter().all(|(n, _)| n != &name), "{:?}", fetch_stats_by_file());
+    }
+
+    /// A server answering 429 with `retry_after` as the header's value until `busy` has passed
+    /// since its first request, then 206 with 100 bytes; with the times its requests came.
+    fn serve_busy(retry_after: &'static str, busy: Duration) -> (String, Arc<Mutex<Vec<Instant>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/busy", listener.local_addr().unwrap());
+        let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let seen = times.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let mut seen = seen.lock().unwrap();
+                seen.push(Instant::now());
+                let answer = if seen[0].elapsed() < busy {
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}",
+                        "x".repeat(100)
+                    )
+                };
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        (url, times)
+    }
+
+    /// A range read waits as long as a 429's `Retry-After` asks, though its own retries would all
+    /// come and fail before: 1 ms, 2 ms and 4 ms, against a server busy for a second.
+    #[test]
+    fn a_range_read_waits_for_retry_after() {
+        let (url, times) = serve_busy("1", Duration::from_millis(900));
+        let mut client = Client::new(&Remote::Url(url), HttpOptions { max_retry: 3, ..options() });
+        let fetched = client.fetch_range_limited(Some("bytes=0-99".to_string()), None).unwrap();
+        assert_eq!(fetched.data.len(), 100);
+        let times = times.lock().unwrap();
+        assert_eq!(times.len(), 2, "one 429, then the retry");
+        assert!(times[1] - times[0] >= Duration::from_secs(1), "retried after {:?}", times[1] - times[0]);
+    }
+
+    /// `Retry-After: 0` is no wait of its own: the retry delay still applies, and each 429 counts
+    /// as an attempt, so a server saying 0 does not use the attempts up at once.
+    #[test]
+    fn a_retry_after_of_zero_keeps_the_retry_delay() {
+        let (url, times) = serve_busy("0", Duration::from_secs(60));
+        let opts = HttpOptions { max_retry: 2, retry_delay: Duration::from_millis(100), ..options() };
+        let mut client = Client::new(&Remote::Url(url), opts);
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        let times = times.lock().unwrap();
+        assert_eq!(times.len(), 3, "the first request and two retries");
+        assert!(times[2] - times[0] >= Duration::from_millis(300), "asked again after {:?}", times[2] - times[0]);
+    }
+
+    /// A cancelled read does not sit out a long `Retry-After`.
+    #[test]
+    fn a_cancel_ends_a_retry_after_wait() {
+        let (url, times) = serve_busy("60", Duration::from_secs(600));
+        let mut client = Client::new(&Remote::Url(url), HttpOptions { max_retry: 3, ..options() });
+        let flag = Arc::new(AtomicBool::new(false));
+        client.cancel = Some(flag.clone());
+        let asked = times.clone();
+        let canceller = std::thread::spawn(move || {
+            while asked.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let error = client.fetch_range_limited(Some("bytes=0-99".to_string()), None).err().expect("cancelled");
+        canceller.join().unwrap();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+        assert_eq!(times.lock().unwrap().len(), 1, "no retry after the cancel");
     }
 
     /// A server that reads each request's head (and a declared body) and answers it with `answer`
