@@ -5753,36 +5753,41 @@ mod tests {
     /// cache, and none of those it covers whole; a larger read keeps none.
     #[test]
     fn reads_keep_the_chunks_they_cover_in_part_while_small() {
-        let _guard = crate::block_cache::tests::cache_test_guard(64 << 10);
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("k.zarr");
-        std::fs::create_dir_all(&p).unwrap();
-        std::fs::write(
-            p.join("zarr.json"),
-            r#"{"zarr_format": 3, "node_type": "array", "shape": [128, 128], "data_type": "uint16",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
-        )
-        .unwrap();
-        for y in 0..8 {
-            std::fs::create_dir_all(p.join(format!("c/{y}"))).unwrap();
-            for x in 0..8 {
-                std::fs::write(p.join(format!("c/{y}/{x}")), vec![1u8; 16 * 16 * 2]).unwrap();
+        // In a process of its own: the cache holds 64 KiB, so a chunk another test of the process
+        // reads (the guard serializes only the tests that take it) would evict the kept ones.
+        crate::par::alone(60, || {
+            let _guard = crate::block_cache::tests::cache_test_guard(64 << 10);
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("k.zarr");
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("zarr.json"),
+                r#"{"zarr_format": 3, "node_type": "array", "shape": [128, 128], "data_type": "uint16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+            )
+            .unwrap();
+            for y in 0..8 {
+                std::fs::create_dir_all(p.join(format!("c/{y}"))).unwrap();
+                for x in 0..8 {
+                    std::fs::write(p.join(format!("c/{y}/{x}")), vec![1u8; 16 * 16 * 2]).unwrap();
+                }
             }
-        }
-        let kept = |a: &Array, y: usize, x: usize| crate::block_cache::contains(a.cache.0, y * 8 + x, 0);
-        // 40 x 40 elements (3200 bytes): its edge chunks kept, its inner ones not.
-        let a = read_array(&Node::local(&p)).unwrap();
-        read_region(&a, &[10, 10], &[40, 40]).unwrap();
-        assert!(kept(&a, 0, 0) && kept(&a, 3, 1));
-        assert!(!kept(&a, 1, 1) && !kept(&a, 2, 2));
-        // 126 x 126 elements (31752 bytes, more than 16 KiB): none kept (by an array open alone:
-        // one open at the same time would share the chunks the first kept).
-        drop(a);
-        let a = read_array(&Node::local(&p)).unwrap();
-        read_region(&a, &[1, 1], &[126, 126]).unwrap();
-        assert!((0..64).all(|i| !kept(&a, i / 8, i % 8)));
+            let kept = |a: &Array, y: usize, x: usize| crate::block_cache::contains(a.cache.0, y * 8 + x, 0);
+            // 40 x 40 elements (3200 bytes): its edge chunks kept, its inner ones not.
+            let a = read_array(&Node::local(&p)).unwrap();
+            read_region(&a, &[10, 10], &[40, 40]).unwrap();
+            assert!(kept(&a, 0, 0) && kept(&a, 3, 1));
+            assert!(!kept(&a, 1, 1) && !kept(&a, 2, 2));
+            // 126 x 126 elements (31752 bytes, more than 16 KiB): none kept (by an array open alone:
+            // one open at the same time would share the chunks the first kept).
+            drop(a);
+            let a = read_array(&Node::local(&p)).unwrap();
+            read_region(&a, &[1, 1], &[126, 126]).unwrap();
+            assert!((0..64).all(|i| !kept(&a, i / 8, i % 8)));
+            true
+        });
     }
 
     /// Under the default 64 MiB cache, an open array keeps at most [`KEPT_PER_ARRAY`] bytes of
