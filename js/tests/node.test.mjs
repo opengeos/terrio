@@ -6670,6 +6670,32 @@ test("importInterlisGpkg types the columns with models", { skip: needs("sqlite")
   assert.equal(report.text_columns[0].example, "x");
 });
 
+test("importInterlisGpkg writes the layout of ili2gpkg", { skip: needs("sqlite") }, () => {
+  const enc = (t) => new TextEncoder().encode(t);
+  const xtf = enc(
+    '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s">' +
+      '<MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>' +
+      '<DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>',
+  );
+  const model = enc(
+    'INTERLIS 2.3;\nMODEL M (en) AT "u" VERSION "1" =\n TOPIC T =\n /** Las cajas */\n !!@ ili2db.dispName="Caja"\n CLASS C = Nota : TEXT*20; Calc (TRANSIENT) : TEXT := Nota; UNIQUE Nota; END C; END T;\nEND M.\n',
+  );
+  const { data, report } = terrio.importInterlisGpkg(xtf, undefined, { "m.ili": model }, true);
+  assert.equal(report.tables, 1);
+  // Not checked with validateGpkg: the files of ili2gpkg do not pass it either.
+  const rows = (name) => {
+    const ds = terrio.openVector(data, "a.gpkg", { layers: [name] });
+    const found = ds.toGeoJSON().features.map((f) => f.properties);
+    ds.free();
+    return found;
+  };
+  assert.deepEqual(rows("T_ILI2DB_CLASSNAME"), [{ IliName: "M.T.C", SqlName: "t_c" }]);
+  assert.ok(rows("T_ILI2DB_TABLE_PROP").some((r) => r.setting === "Caja"));
+  // The comment is in the text of the model and, as the description of the table, in gpkg_contents.
+  assert.equal(new TextDecoder().decode(data).split("Las cajas").length - 1, 2);
+  assert.equal(rows("T_ILI2DB_MODEL")[0].content, new TextDecoder().decode(model));
+});
+
 test("Geometry parses, formats, converts, and reprojects GML, JSON-FG, and EWKB", () => {
   const handles = [];
   const track = (g) => {

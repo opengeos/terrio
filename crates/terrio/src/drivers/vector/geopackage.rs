@@ -98,12 +98,18 @@ fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The current time in ISO 8601, or the Unix epoch where there is no clock.
-pub(super) fn now() -> String {
+/// The milliseconds since the Unix epoch, or 0 where there is no clock.
+pub(super) fn now_ms() -> i64 {
     #[cfg(not(target_family = "wasm"))]
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     #[cfg(target_family = "wasm")]
     let ms = 0;
+    ms
+}
+
+/// The current time in ISO 8601, or the Unix epoch where there is no clock.
+pub(super) fn now() -> String {
+    let ms = now_ms();
     let s = super::datetime::format_datetime(ms - ms % 1000, true);
     s.replace('Z', ".000Z")
 }
@@ -773,38 +779,6 @@ impl Builder {
             quote(name)
         );
         self.tables.push(Table { name: name.into(), sql, rows, autoindexes: vec![] });
-        Ok(())
-    }
-
-    /// Adds an empty attribute table declared by its own statement, with one index.
-    pub(super) fn add_declared_table(&mut self, sql: String, index: sqlite::Index) -> Result<()> {
-        let name = index.table.clone();
-        // SQLite places tables and indexes in the same schema namespace.
-        if self.names.iter().any(|n| n.eq_ignore_ascii_case(&name))
-            || self.names.iter().any(|n| n.eq_ignore_ascii_case(&index.name))
-            || name.eq_ignore_ascii_case(&index.name)
-        {
-            return Err(Error::InvalidArgument(format!(
-                "table '{}' or index '{}' collides with an existing schema name",
-                name, index.name
-            )));
-        }
-        self.names.push(name.clone());
-        self.names.push(index.name.clone());
-        self.contents.push(vec![
-            Value::Text(name.clone()),
-            Value::Text("attributes".into()),
-            Value::Text(name.clone()),
-            Value::Null,
-            Value::Text(now()),
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-        ]);
-        self.tables.push(Table { name, sql, rows: Vec::new(), autoindexes: vec![] });
-        self.indexes.push(index);
         Ok(())
     }
 

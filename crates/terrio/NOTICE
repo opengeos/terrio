@@ -1514,6 +1514,9 @@ crates/terrio/src/drivers/vector/projjson.rs come from the same dataset.
 crates/terrio-crs/src/projjson_db.tsv.zst is derived from the same dataset (EPSG v12.029), through
 PROJ 9.7.1's database, under the same terms; the EPSG method and parameter names and codes in
 crates/terrio-crs/src/projjson_gdal.rs come from it too.
+The seven EPSG reference system names and definitions in
+crates/terrio/src/drivers/vector/ili2db/spatial_ref_sys.tsv, which `ili2gpkg` puts in every
+GeoPackage it creates, come from the same dataset.
 The EPSG names, areas of use and projection method names in
 crates/terrio-crs/data/crs_catalog.tsv.zst are derived from the same dataset (EPSG v13.102),
 through PROJ 9.9.0's database and GDAL (scripts/gen_crs_catalog.py), under the same terms.

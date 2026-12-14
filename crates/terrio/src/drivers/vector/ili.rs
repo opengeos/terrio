@@ -45,8 +45,8 @@ pub(crate) struct Model {
     /// Classes and structures outside any topic.
     pub classes: Vec<Class>,
     pub topics: Vec<Topic>,
-    /// Whether the model declares external `CONSTRAINTS OF` blocks.
-    pub has_constraints: bool,
+    /// A `VIEW`, `GRAPHIC`, `SIGN` or `REFSYSTEM` definition of the model, which is skipped.
+    pub unmapped: Option<&'static str>,
     /// A hash of what the model says, without comments or layout: two models with the same name are the
     /// same when this is (a collision, 2^-64, would keep the first). The tokens are not kept: they are
     /// several times the size of the file.
@@ -68,8 +68,6 @@ pub(crate) struct Topic {
     pub extends: Option<String>,
     /// `OID AS` or `BASKET OID AS`: the objects or baskets of the topic have explicit identifiers.
     pub has_oid: bool,
-    /// Whether the topic declares external `CONSTRAINTS OF` blocks.
-    pub has_constraints: bool,
     pub domains: Vec<Domain>,
     /// Classes and structures.
     pub classes: Vec<Class>,
@@ -86,9 +84,10 @@ pub(crate) struct Class {
     pub extends: Option<String>,
     /// `OID AS`: the class gives its objects identifiers of a type.
     pub has_oid: bool,
-    /// Whether the class declares constraints (`UNIQUE`, `CONSTRAINT`, `EXISTENCE`, `SET`,
-    /// `MANDATORY`, or `NO`) skipped by the parser.
-    pub has_constraints: bool,
+    /// The text of the `/** */` comments before the class.
+    pub description: Option<String>,
+    /// The `!!@ ili2db.dispName` before the class.
+    pub display_name: Option<String>,
     pub attributes: Vec<Attribute>,
 }
 
@@ -114,6 +113,8 @@ pub(crate) struct Attribute {
     /// `(TRANSIENT)`: computed attribute not stored in transfer tables.
     pub transient: bool,
     pub ty: Type,
+    /// The `!!@ ili2db.dispName` before the attribute.
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,7 +148,7 @@ pub(crate) enum Type {
     /// types and text alignments: values written as text.
     Text,
     /// `TEXT` and `MTEXT`, with the length of `*n`; values written as text.
-    String(Option<u32>),
+    String(Option<u32>, bool),
     Boolean,
     /// `integer`: the bounds are whole numbers, written without scaling.
     Numeric {
@@ -171,10 +172,20 @@ pub(crate) enum Type {
 type Res<T> = std::result::Result<T, String>;
 
 #[derive(Debug)]
+enum Note {
+    /// The text of a `/** */` comment.
+    Documentation(String),
+    /// The value of `!!@ ili2db.dispName`.
+    DisplayName(String),
+}
+
+#[derive(Debug)]
 struct Lexed {
     tokens: Vec<(Tok, u32)>,
     /// The line where the text ends.
     end: u32,
+    /// The comments that reach the database, with the index of the token that follows each.
+    notes: Vec<(usize, Note)>,
 }
 
 fn is_blank(c: char) -> bool {
@@ -204,6 +215,7 @@ fn lex(text: &str) -> Res<Lexed> {
     let c: Vec<char> = text.chars().collect();
     let (mut i, mut line) = (0usize, 1u32);
     let mut tokens: Vec<(Tok, u32)> = Vec::new();
+    let mut notes: Vec<(usize, Note)> = Vec::new();
     while i < c.len() {
         let ch = c[i];
         let next = c.get(i + 1).copied();
@@ -217,6 +229,7 @@ fn lex(text: &str) -> Res<Lexed> {
             '/' if next == Some('*') => {
                 let opened = line;
                 i += 2;
+                let start = i;
                 loop {
                     match (c.get(i), c.get(i + 1)) {
                         (Some('*'), Some('/')) => break,
@@ -227,12 +240,22 @@ fn lex(text: &str) -> Res<Lexed> {
                         (None, _) => return Err(format!("line {opened}: a /* comment does not end")),
                     }
                 }
+                if c.get(start) == Some(&'*') && i > start {
+                    notes.push((tokens.len(), Note::Documentation(documentation(&c[start + 1..i]))));
+                }
                 i += 2;
             }
-            // A line comment, which includes `!!@` annotations: they say nothing of the data.
+            // A line comment, which includes `!!@` annotations: of those, only the display name reaches
+            // a database.
             '!' if next == Some('!') => {
+                let start = i;
                 while i < c.len() && c[i] != '\n' {
                     i += 1;
+                }
+                if c.get(start + 2) == Some(&'@')
+                    && let Some(name) = display_name(&c[start + 3..i])
+                {
+                    notes.push((tokens.len(), Note::DisplayName(name)));
                 }
             }
             // An explanation, `// ... //` (manual 2.2.6), is a comment too.
@@ -341,7 +364,42 @@ fn lex(text: &str) -> Res<Lexed> {
             }
         }
     }
-    Ok(Lexed { tokens, end: line })
+    Ok(Lexed { tokens, end: line, notes })
+}
+
+/// The `ili2db.dispName` of the `key=value; ...` pairs of a `!!@` annotation, as `ili2gpkg` reads
+/// it: a quoted value keeps its backslashes, and an empty one is no name.
+fn display_name(body: &[char]) -> Option<String> {
+    let text: String = body.iter().collect();
+    let mut rest = text.trim();
+    while let Some((key, after)) = rest.split_once('=') {
+        let after = after.trim_start();
+        let (value, next) = match after.strip_prefix('"') {
+            Some(quoted) => {
+                let mut escaped = false;
+                let end = quoted.find(|c| {
+                    let close = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    close
+                })?;
+                (&quoted[..end], quoted[end + 1..].split_once(';').map_or("", |p| p.1))
+            }
+            None => after.split_once(';').map_or((after.trim_end(), ""), |(v, n)| (v.trim_end(), n)),
+        };
+        if key.trim() == "ili2db.dispName" {
+            return (!value.is_empty()).then(|| value.to_string());
+        }
+        rest = next.trim_start();
+    }
+    None
+}
+
+/// The text of a `/** */` comment as `ili2gpkg` keeps it: each line without its indentation and its
+/// leading `*`, and no empty line at either end.
+fn documentation(body: &[char]) -> String {
+    let text: String = body.iter().collect();
+    let lines: Vec<&str> = text.lines().map(|l| l.trim().strip_prefix('*').map_or(l.trim(), str::trim)).collect();
+    lines.join("\n").trim_matches('\n').to_string()
 }
 
 /// Four hexadecimal digits from `at`: the value, and the characters used (4).
@@ -364,6 +422,9 @@ struct Parser {
     t: Vec<(Tok, u32)>,
     end: u32,
     i: usize,
+    notes: Vec<(usize, Note)>,
+    /// The first definition of the model being read that may reach a database and is not kept.
+    unmapped: Option<&'static str>,
 }
 
 impl Parser {
@@ -520,7 +581,9 @@ impl Parser {
 
     fn model(&mut self) -> Res<Model> {
         let first = self.i;
+        self.unmapped = None;
         let mut model = self.model_body()?;
+        model.unmapped = self.unmapped;
         let mut hasher = std::hash::DefaultHasher::new();
         self.t[first..self.i].iter().for_each(|t| t.0.hash(&mut hasher));
         model.digest = hasher.finish();
@@ -581,7 +644,7 @@ impl Parser {
                         model.topics.push(topic);
                     }
                     "STRUCTURE" | "CLASS" => model.classes.push(self.class()?),
-                    _ => self.definition(&mut model.domains, &mut model.has_constraints)?,
+                    _ => self.definition(&mut model.domains)?,
                 },
                 Some(_) => return self.fail("unexpected token in a model"),
             }
@@ -589,7 +652,7 @@ impl Parser {
     }
 
     /// A definition that a model and a topic share: domains, and what does not describe data.
-    fn definition(&mut self, domains: &mut Vec<Domain>, has_constraints: &mut bool) -> Res<()> {
+    fn definition(&mut self, domains: &mut Vec<Domain>) -> Res<()> {
         let Some(Tok::Id(k)) = self.peek() else { return self.fail("unexpected token") };
         match k.as_str() {
             "DOMAIN" => {
@@ -598,14 +661,18 @@ impl Parser {
             }
             "UNIT" | "PARAMETER" => self.section(),
             "LINE" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "FORM") => self.section(),
-            "FUNCTION" | "SIGN" | "REFSYSTEM" => self.skip_statement(),
+            "FUNCTION" => self.skip_statement(),
+            "SIGN" | "REFSYSTEM" => {
+                self.unmapped = self.unmapped.or(Some("SIGN and REFSYSTEM baskets"));
+                self.skip_statement()
+            }
             "VIEW" | "GRAPHIC" => {
+                self.unmapped = self.unmapped.or(Some("VIEW and GRAPHIC definitions"));
                 self.i += 1;
                 let name = self.ident()?;
                 self.skip_to_end(&name)
             }
             "CONSTRAINTS" => {
-                *has_constraints = true;
                 let start = self.line();
                 while !(self.is_kw("END") && matches!(self.peek_at(1), Some(Tok::Sym(";")))) {
                     if self.peek().is_none() {
@@ -711,7 +778,7 @@ impl Parser {
                     "DEPENDS" => self.skip_statement()?,
                     "STRUCTURE" | "CLASS" => topic.classes.push(self.class()?),
                     "ASSOCIATION" => topic.associations.push(self.association()?),
-                    _ => self.definition(&mut topic.domains, &mut topic.has_constraints)?,
+                    _ => self.definition(&mut topic.domains)?,
                 },
                 Some(_) => return self.fail("unexpected token in a topic"),
             }
@@ -720,8 +787,17 @@ impl Parser {
 
     fn class(&mut self) -> Res<Class> {
         let is_structure = self.is_kw("STRUCTURE");
+        let docs: Vec<&str> = self
+            .notes_here()
+            .filter_map(|n| match n {
+                Note::Documentation(d) if !d.is_empty() => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        let description = (!docs.is_empty()).then(|| docs.join("\n"));
+        let display_name = self.display_name_here();
         self.i += 1;
-        let mut class = Class { name: self.ident()?, is_structure, ..Default::default() };
+        let mut class = Class { name: self.ident()?, is_structure, description, display_name, ..Default::default() };
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL"])?;
         class.is_abstract = flags.iter().any(|f| f == "ABSTRACT");
         class.extended = flags.iter().any(|f| f == "EXTENDED");
@@ -749,12 +825,7 @@ impl Parser {
                         class.has_oid = true;
                         self.skip_statement()?;
                     }
-                    // `NO OID` declares objects without identifiers, not a constraint.
-                    "NO" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "OID") => self.skip_statement()?,
-                    "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
-                        class.has_constraints = true;
-                        self.skip_statement()?;
-                    }
+                    "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
                     "ATTRIBUTE" => self.i += 1,
                     // Parameters have the form of attributes and are not part of the data.
                     "PARAMETER" => {
@@ -774,7 +845,24 @@ impl Parser {
         }
     }
 
+    /// The notes before the current token.
+    fn notes_here(&self) -> impl Iterator<Item = &Note> {
+        // The notes are in the order of the tokens they precede.
+        let from = self.notes.partition_point(|n| n.0 < self.i);
+        self.notes[from..].iter().take_while(|n| n.0 == self.i).map(|n| &n.1)
+    }
+
+    /// The last display name before the current token.
+    fn display_name_here(&self) -> Option<String> {
+        let names = self.notes_here().filter_map(|n| match n {
+            Note::DisplayName(name) => Some(name.clone()),
+            Note::Documentation(_) => None,
+        });
+        names.last()
+    }
+
     fn attribute(&mut self) -> Res<Attribute> {
+        let display_name = self.display_name_here();
         let name = self.ident()?;
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
         let extended = flags.iter().any(|f| f == "EXTENDED");
@@ -793,7 +881,7 @@ impl Parser {
             }
         }
         self.expect_sym(";")?;
-        Ok(Attribute { name, mandatory, only_mandatory, extended, transient, ty })
+        Ok(Attribute { name, mandatory, only_mandatory, extended, transient, ty, display_name })
     }
 
     fn association(&mut self) -> Res<Association> {
@@ -939,7 +1027,7 @@ impl Parser {
                 "TEXT" | "MTEXT" => {
                     self.i += 1;
                     let max = if self.eat_sym("*") { Some(self.count()?) } else { None };
-                    Ok(Type::String(max))
+                    Ok(Type::String(max, k == "MTEXT"))
                 }
                 "NAME" | "URI" | "HALIGNMENT" | "VALIGNMENT" => {
                     self.i += 1;
@@ -1269,7 +1357,7 @@ impl Parser {
 pub(crate) const MAX_MODEL_BYTES: u64 = 16 << 20;
 
 /// The largest size of all the model files read together, which are held in memory before they are parsed.
-const MAX_MODELS_BYTES: u64 = 128 << 20;
+pub(crate) const MAX_MODELS_BYTES: u64 = 128 << 20;
 
 /// Whether a path is a regular file; an error when it cannot be told.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -1300,7 +1388,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Model>> {
     let text = xml::decode(bytes);
     let fail = |e: String| Error::InvalidData(format!("INTERLIS model: {e}"));
     let lexed = lex(&text).map_err(fail)?;
-    let mut parser = Parser { t: lexed.tokens, end: lexed.end, i: 0 };
+    let mut parser = Parser { t: lexed.tokens, end: lexed.end, i: 0, notes: lexed.notes, unmapped: None };
     parser.models().map_err(fail)
 }
 
@@ -1413,6 +1501,8 @@ enum Defined<'a> {
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub models: Vec<Model>,
+    /// For each model, the file it was read from and how many models that file holds.
+    pub origins: Vec<(usize, usize)>,
 }
 
 impl Catalog {
@@ -1427,6 +1517,12 @@ impl Catalog {
     /// [`Catalog::load`] with a cap on the size of all the files together.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn load_within(paths: &[String], limit: u64) -> Result<Self> {
+        Self::from_files(&Self::read_files(paths, limit)?)
+    }
+
+    /// The files of [`Catalog::load`] as (name, bytes), for what needs the text of a model.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn read_files(paths: &[String], limit: u64) -> Result<Vec<(String, Vec<u8>)>> {
         let mut files = Vec::new();
         for path in paths {
             let path = std::path::Path::new(path);
@@ -1459,7 +1555,7 @@ impl Catalog {
             }
             named.push((f.display().to_string(), bytes));
         }
-        Self::from_files(&named)
+        Ok(named)
     }
 
     /// The models of `.ili` files given as (name, bytes), which `IMPORTS` are resolved among.
@@ -1477,8 +1573,10 @@ impl Catalog {
         }
         let mut catalog = Self::default();
         let mut sources: Vec<&str> = Vec::new();
-        for (name, bytes) in files {
-            for model in parse(bytes).map_err(|e| Error::InvalidData(format!("{name}: {e}")))? {
+        for (file, (name, bytes)) in files.iter().enumerate() {
+            let parsed = parse(bytes).map_err(|e| Error::InvalidData(format!("{name}: {e}")))?;
+            let count = parsed.len();
+            for model in parsed {
                 match catalog.models.iter().position(|m| m.name == model.name) {
                     // The same model twice (copies of one file) is kept once.
                     Some(at) if catalog.models[at].digest == model.digest => {}
@@ -1494,6 +1592,7 @@ impl Catalog {
                     None => {
                         sources.push(name);
                         catalog.models.push(model);
+                        catalog.origins.push((file, count));
                     }
                 }
             }
@@ -1895,7 +1994,7 @@ impl Catalog {
             Type::Numeric { integer: false } => Kind::Float,
             Type::Geometry => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
-            Type::Text | Type::String(_) | Type::Enumeration => Kind::Text,
+            Type::Text | Type::String(..) | Type::Enumeration => Kind::Text,
             Type::Named(name) => match self.named(scope, name)? {
                 Named::Domain(scope, ty) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,
@@ -2100,7 +2199,7 @@ mod tests {
     }
 
     fn catalog(body: &str) -> Catalog {
-        Catalog { models: vec![one(body)] }
+        Catalog { models: vec![one(body)], ..Default::default() }
     }
 
     fn error(text: &str) -> String {
@@ -2263,7 +2362,7 @@ mod tests {
         assert_eq!(m.imports.iter().map(|i| (i.model.as_str(), i.unqualified)).collect::<Vec<_>>(), [("A", false), ("B", true)]);
         assert_eq!((m.domains.len(), m.classes.len(), m.topics.len()), (1, 1, 1));
         assert!(m.topics[0].is_abstract && m.topics[0].classes[0].is_abstract);
-        let c = Catalog { models: vec![m] };
+        let c = Catalog { models: vec![m], ..Default::default() };
         let class = c.class("M.T.Predio").unwrap();
         let attributes: Vec<_> = c.attributes(class).unwrap().iter().map(|r| (r.attribute.name.clone(), r.attribute.mandatory)).collect();
         assert_eq!(attributes, [("Id".to_string(), true), ("Numero".to_string(), false)], "the base first, a redefinition in place");
@@ -2368,7 +2467,7 @@ mod tests {
     #[test]
     fn ili_a_mandatory_text_domain_is_text() {
         let m = one("DOMAIN X = MANDATORY TEXT*10; DOMAIN Y EXTENDS X = MANDATORY;");
-        assert_eq!(m.domains[0].ty, Some(Type::String(Some(10))));
+        assert_eq!(m.domains[0].ty, Some(Type::String(Some(10), false)));
         assert_eq!(m.domains[1].ty, None, "the type of its base");
         assert_eq!(domain_kind("DOMAIN D = MANDATORY TEXT*10;"), Kind::Text);
         assert_eq!(domain_kind("DOMAIN B = 1 .. 9; DOMAIN D EXTENDS B = MANDATORY;"), Kind::Integer);

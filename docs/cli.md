@@ -4032,12 +4032,24 @@ and other virtual paths, which `convert` reads, are not.
 ### The layout of ili2gpkg
 
 `--ili2db` (with `--models`) writes, instead of the above, the GeoPackage that `ili2gpkg
---schemaimport --nameByTopic --createBasketCol --createFk --createFkIdx` declares for the model the
-file names. It is a first step: only the empty tables of classes with `TEXT` and `MTEXT` attributes,
-with `T_Id`, `T_basket` and its index, and no `T_ILI2DB_*` system tables, so ili2gpkg cannot read the
-file yet. Anything else is an error, among it objects in the file, `--epsg`, other types, inheritance,
-associations, structures, domains, `OID AS`, imports other than `INTERLIS`, and names that ili2gpkg
-would shorten or change.
+--schemaimport --nameByTopic --createBasketCol --createFk --createFkIdx --createEnumTabs` creates for
+the model the file names: the GeoPackage tables with ili2gpkg's spatial reference systems, the tables
+of the classes, the `T_ILI2DB_*` system tables that describe the mapping and `T_KEY_OBJECT`. ili2gpkg
+can import data into the result and export it. `/** */` comments before a class describe its table,
+and `!!@ ili2db.dispName` names a class or an attribute, as in ili2gpkg.
+
+It is a first step: the transfer file must be empty (baskets are not recorded), and only classes with
+`TEXT` and `MTEXT` attributes are written. Anything else is an error, among it objects in the file,
+`--epsg`, other types, inheritance, associations, structures, domains, `OID AS`, imports other than
+`INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
+shorten or change. The model file must hold one model, in UTF-8 without a byte order mark.
+Constraints are accepted without being checked, and a `TRANSIENT` attribute has no column, as in
+ili2gpkg.
+
+The result differs from ili2gpkg's only in the dates, the program named in the `sender` setting, the
+order of the rows of the system tables and the order of the columns of their composite keys, which
+ili2gpkg does not repeat either. In the WebAssembly builds, which have no clock, the dates are the
+Unix epoch. As ili2gpkg's, the file does not pass `gpkg-validate`.
 
 ### With the models
 
