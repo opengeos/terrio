@@ -24,8 +24,9 @@ pub(crate) fn strip_rows(width: usize, bands: usize, value_size: usize, block: O
 /// would hold a single block (a 32768-pixel-wide image in strips of 1024 rows), it is decoded on
 /// one thread while the others wait for it, so a strip is made of two blocks (up to twice the usual
 /// bytes) and a read decodes both at once. `block_width` is `None` for any other source, which keeps
-/// [`strip_rows`]. Not in turn under a memory limit, where strips are small and few are held
-/// ([`strips_in_turn`]).
+/// [`strip_rows`], as does a process whose memory limit is under 3 GiB for 64 MiB blocks (the doubled
+/// strips in flight must fit an eighth of it; [`strips_in_turn`] reads below 1 GiB in turn), and
+/// WebAssembly, which decodes on one thread.
 pub(crate) fn strip_rows_of_blocks(
     width: usize,
     bands: usize,
@@ -47,7 +48,15 @@ fn strip_rows_of_blocks_within(
     let rows = rows_of(strip_bytes(usable), width, bands, value_size, block);
     let row = width.saturating_mul(bands.max(1)).saturating_mul(value_size);
     match block.zip(block_width) {
-        Some((h, bw)) if rows == h && width.div_ceil(bw.max(1)) < 2 && h.saturating_mul(row) <= STRIP_BYTES && !strips_in_turn(usable) => {
+        // About 3 strips are in flight (read, queued, written), twice as big once doubled: they
+        // must fit an eighth of the memory a limit leaves. WebAssembly has no threads to decode with.
+        Some((h, bw))
+            if rows == h
+                && width.div_ceil(bw.max(1)) < 2
+                && h.saturating_mul(row) <= strip_bytes(usable)
+                && usable.is_none_or(|m| (6 * h as u64).saturating_mul(row as u64) <= m / 8)
+                && !cfg!(target_family = "wasm") =>
+        {
             2 * h
         }
         _ => rows,
@@ -779,6 +788,11 @@ mod tests {
         // One 64 MiB block per strip: two, decoded together.
         assert_eq!(wide(None, 32768), 2048);
         assert_eq!(wide(Some(64 << 30), 32768), 2048);
+        // A memory limit holds the doubled strips (about 3 of 128 MiB) in an eighth of it: 3 GiB.
+        assert_eq!(wide(Some(4 << 30), 32768), 2048);
+        assert_eq!(wide(Some(3 << 30), 32768), 2048);
+        assert_eq!(wide(Some((3 << 30) - 1), 32768), 1024);
+        assert_eq!(wide(Some(1 << 30), 32768), 1024);
         // Tiles across the image are decoded in parallel already; blocks of 512 rows fill a strip.
         assert_eq!(wide(None, 1024), 1024);
         assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(512), Some(32768)), 1024);
