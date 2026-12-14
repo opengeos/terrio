@@ -74,6 +74,16 @@ for call in refused:
         assert "this build" in str(error), error
     else:
         raise AssertionError("expected this build to refuse the call")
+
+# Pyodide reads no VRT files, so copying to one is refused.
+import terrio.rio.shutil
+from terrio.rio.errors import RasterioIOError
+try:
+    terrio.rio.shutil.copy("/tmp/t.tif", "/tmp/t.vrt")
+except RasterioIOError as error:
+    assert "WebAssembly" in str(error), error
+else:
+    raise AssertionError("expected copying to a VRT to be refused")
 f"terrio {terrio.__version__} in Pyodide: ok"
 `);
 console.log(result);
