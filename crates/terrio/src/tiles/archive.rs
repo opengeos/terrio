@@ -624,11 +624,14 @@ fn replace_file(path: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Reads an archive to write it anew. SQLite would apply a pending write-ahead log of the old
-/// file to the new one, so such a file is refused.
+/// file to the new one, so such an MBTiles file is refused.
 #[cfg(fs)]
 fn read_for_update(path: &str) -> Result<Vec<u8>> {
-    crate::drivers::sqlite_edit::ensure_no_wal(std::path::Path::new(path))?;
-    Ok(std::fs::read(path)?)
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(b"SQLite format 3\0") {
+        crate::drivers::sqlite_edit::ensure_no_wal(std::path::Path::new(path))?;
+    }
+    Ok(bytes)
 }
 
 /// Adds a raster to a local PMTiles or MBTiles archive of image tiles: see

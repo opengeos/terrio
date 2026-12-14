@@ -497,3 +497,17 @@ fn readers_refuse_a_pending_write_ahead_log() {
         }
     }
 }
+
+/// Only SQLite keeps a write-ahead log: a file so named beside a PMTiles archive is not one.
+#[cfg(feature = "tiles")]
+#[test]
+fn a_pmtiles_archive_is_updated_beside_a_file_named_like_a_write_ahead_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.pmtiles");
+    let path = path.to_str().unwrap();
+    let mut layer = Layer::new("a").with_epsg(4326);
+    layer.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: Vec::new() });
+    terrio::write_vector(std::slice::from_ref(&layer), path, &Default::default()).unwrap();
+    std::fs::write(format!("{path}-wal"), b"unrelated").unwrap();
+    write_vector_with_mode(&[layer], path, &Default::default(), WriteMode::Append).unwrap();
+}
