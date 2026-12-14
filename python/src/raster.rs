@@ -138,9 +138,10 @@ pub(crate) fn absolutize_reader_path(path: &str) -> (String, bool) {
             }
             return (path.to_owned(), !is_relative_local(file));
         }
-    } else if trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("ZARR:") {
+    } else if let Some(rest) = trimmed.get(..5).filter(|p| p.eq_ignore_ascii_case("ZARR:")).map(|_| &trimmed[5..])
+        && !rest.is_empty()
+    {
         let prefix = &trimmed[..5];
-        let rest = &trimmed[5..];
         if let Some(quoted) = rest.strip_prefix('"') {
             if let Some((store, after)) = quoted.split_once('"') {
                 if let Some(abs) = absolutize_local(store) {

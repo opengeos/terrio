@@ -188,3 +188,24 @@ def test_spare_readers_support_zarr_selectors(tmp_path, monkeypatch):
             got = raster.read(window=(0, 0, 8, 8))
         np.testing.assert_array_equal(got, np.full((1, 8, 8), 7, dtype="float32"))
         assert len(raster._readers) == 1
+
+
+def test_spare_readers_support_non_ascii_relative_path(tmp_path, monkeypatch):
+    """Non-ASCII filenames whose UTF-8 bytes span prefix boundaries do not panic on lazy open."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    pixels_a = np.full((1, 16, 16), 7, dtype="float32")
+    pixels_b = np.full((1, 16, 16), 99, dtype="float32")
+    name = "abcd\u00e9.tif"  # byte 5 falls inside the 2-byte UTF-8 sequence for 'é'
+    terrio.Raster.from_array(pixels_a, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(str(dir_a / name))
+    terrio.Raster.from_array(pixels_b, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(str(dir_b / name))
+
+    monkeypatch.chdir(dir_a)
+    raster = terrio.open_raster(name, lazy=True)
+    monkeypatch.chdir(dir_b)
+    with own_reader_held(raster):
+        got = raster.read(window=(0, 0, 8, 8))
+    np.testing.assert_array_equal(got, np.full((1, 8, 8), 7, dtype="float32"))
+    assert len(raster._readers) == 1
