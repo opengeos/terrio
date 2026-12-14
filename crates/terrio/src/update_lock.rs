@@ -24,9 +24,11 @@ impl UpdateLock {
     /// another update holds it.
     #[cfg(unix)]
     pub(crate) fn take(path: PathBuf) -> io::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // In a shared folder, someone else may have put a link or a pipe there.
+        const FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
         for _ in 0..16 {
-            let file = OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
+            let file = OpenOptions::new().write(true).create(true).truncate(false).custom_flags(FLAGS).open(&path)?;
             if let Err(e) = file.try_lock().map_err(io::Error::from) {
                 // After any other error, another update may hold the lock on this file.
                 if e.kind() == io::ErrorKind::Unsupported {
@@ -94,5 +96,19 @@ impl Drop for UpdateLock {
     fn drop(&mut self) {
         // Removed while still locked, so that no other update locks it in between.
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_at_the_lock_file_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lock, elsewhere) = (dir.path().join("lock"), dir.path().join("elsewhere"));
+        std::os::unix::fs::symlink(&elsewhere, &lock).unwrap();
+        assert!(UpdateLock::take(lock).is_err());
+        assert!(!elsewhere.exists());
     }
 }
