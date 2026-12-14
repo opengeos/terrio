@@ -180,12 +180,13 @@ fn translate_copies_overviews_when_it_changes_nothing() {
     let out = dir.path().join("out.tif").to_string_lossy().into_owned();
     let mut lazy = terrio::open_raster_lazy(&src).unwrap();
     translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, &out, &cog(&[])).unwrap();
-    assert_eq!(levels(&out), (src_sizes, src_levels));
-    // With a window, GDAL's translate has no source overviews to give the COG.
+    assert_eq!(levels(&out), (src_sizes.clone(), src_levels));
+    // With a window, GDAL 3.13.3's translate gives the COG the virtual overviews of its VRT: the
+    // source's levels, at the sizes of the source's own (a size within a pixel of them keeps them).
     let options = TranslateOptions { src_win: Some((0.0, 0.0, 600.0, 430.0)), ..Default::default() };
     let mut lazy = terrio::open_raster_lazy(&src).unwrap();
     translate_lazy_to_file(&mut lazy, &options, OverviewSelection::Auto, &out, &cog(&[])).unwrap();
-    assert_eq!(levels(&out).0, vec![(300, 215)]);
+    assert_eq!(levels(&out).0, src_sizes);
 }
 
 #[test]
