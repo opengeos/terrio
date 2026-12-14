@@ -325,19 +325,25 @@ struct Counting;
 // SAFETY: every call is forwarded to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
-        grow(layout.size());
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
+            grow(layout.size());
+        }
+        ptr
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        LARGEST.fetch_max(new_size, Ordering::Relaxed);
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-        grow(new_size);
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() {
+            LARGEST.fetch_max(new_size, Ordering::Relaxed);
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+            grow(new_size);
+        }
+        new_ptr
     }
 }
 
@@ -387,8 +393,8 @@ fn a_window_reads_only_what_it_covers() {
         assert!(largest < whole_bytes / 2, "{path}: a window of 800 samples asked for {largest} bytes at once");
         assert!(same(&values, &cut(&eager, window, &[1])), "{path}");
         // One slice: no reservation of the window's size comes before the reader decodes it, so
-        // the peak is what the reader holds (a classic variable's values are read in place; a
-        // netCDF-4 one's raw bytes and decoded values coexist, a deflated one's chunk besides),
+        // the peak is what the reader holds (both positional-storage classic and netCDF-4 hold the
+        // window's raw bytes and decoded values together; a deflated one's chunk besides),
         // which a reservation would have raised by the window's size.
         let wide = Window { x: 0, y: 100, width: size, height: 64 };
         let bytes = wide.width * wide.height * 4;
@@ -397,7 +403,7 @@ fn a_window_reads_only_what_it_covers() {
             lazy.read_window(wide, &WindowOptions::default()).unwrap();
         });
         let most = if path.ends_with("classic.nc") {
-            bytes + bytes / 4
+            2 * bytes + bytes / 4
         } else if path.contains("deflate") {
             2 * bytes + bytes / 2
         } else {
@@ -667,7 +673,7 @@ fn a_file_with_a_user_block_is_read_by_window() {
         let subdataset = format!("HDF5:\"{}\"://{name}", file.display());
         let eager = terrio::open_raster(&subdataset).unwrap();
         let mut lazy = LazyRaster::open(&subdataset).unwrap();
-        assert!(lazy.is_lazy(), "{subdataset}");
+        assert_eq!(lazy.is_lazy(), cfg!(any(unix, windows)), "{subdataset}");
         let sub = lazy.read_window(terrio::Window { x: 2, y: 1, width: 3, height: 2 }, &Default::default()).unwrap();
         let expected_sub: Vec<f64> = [0usize, 1]
             .into_iter()
@@ -915,4 +921,52 @@ fn shared_netcdf_or_hdf5_writes_geotiff_identically() {
         let orig = terrio::open_raster(src).unwrap();
         assert!(same_data(&written.raster.data, &orig.raster.data), "{src}");
     }
+}
+
+/// Truncating a classic netCDF file in place after opening it lazily returns an error on a
+/// subsequent window read rather than faulting on a retained memory map.
+#[test]
+fn truncating_classic_netcdf_after_open_returns_error() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::F32, ..Default::default() };
+    let vals: Vec<f32> = (0..64 * 64).map(|i| i as f32).collect();
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::F32(vals)).unwrap(), false);
+    let path = write(dir.path(), "classic_trunc.nc", &ds, &[("FORMAT", "NC")], None);
+    let mut lazy = LazyRaster::open(&path).unwrap();
+    assert!(lazy.is_lazy());
+    // Truncate the backing file in place before reading a window past the truncated end.
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(64).unwrap();
+    let res = lazy.read_window(terrio::Window { x: 0, y: 32, width: 32, height: 16 }, &Default::default());
+    assert!(res.is_err(), "truncated classic netCDF window must return an I/O error");
+}
+
+/// A tall narrow window of a classic netCDF file batches row slices so `netcdf-reader`'s span plan
+/// stays bounded instead of allocating one span record per row all at once, while returning exact
+/// pixels (including repeated bands).
+#[test]
+fn tall_narrow_classic_netcdf_window_batches_row_spans() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let rows = 20_000usize;
+    let cols = 2usize;
+    let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let vals: Vec<u8> = (0..rows * cols).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(vals.clone())).unwrap(), false);
+    let path = write(dir.path(), "tall.nc", &ds, &[("FORMAT", "NC")], None);
+    let mut lazy = LazyRaster::open(&path).unwrap();
+    assert!(lazy.is_lazy());
+    let opts = terrio::WindowOptions { bands: vec![1, 1], ..Default::default() };
+    let mut win_out = None;
+    let peak = peak_allocation_during(|| {
+        win_out = Some(lazy.read_window(terrio::Window { x: 1, y: 0, width: 1, height: rows }, &opts).unwrap());
+    });
+    let win = win_out.unwrap();
+    let expected_band: Vec<u8> = (0..rows).map(|r| vals[r * cols + 1]).collect();
+    let mut expected = expected_band.clone();
+    expected.extend_from_slice(&expected_band);
+    assert!(same_data(&win.raster.data, &RasterData::U8(expected)));
+    // Batched span plans stay well under 2 MiB (without batching, 20,000 rows x 24+ B per span
+    // plus repeated decoding would grow linearly with row count).
+    assert!(peak < 2 << 20, "peak allocation {peak} bytes exceeded 2 MiB for 20,000-row narrow classic window");
 }

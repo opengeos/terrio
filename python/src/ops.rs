@@ -187,12 +187,12 @@ fn open_vrt(py: Python<'_>, xml: &str, sources: &Bound<'_, PyDict>) -> PyResult<
 #[pyo3(signature = (path, lazy=false))]
 fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'py, PyRaster>> {
     if lazy {
-        let resolved = crate::raster::absolutize_reader_path(path);
+        let (resolved, can_reopen) = crate::raster::absolutize_reader_path(path);
         let r = crate::with_warnings(py, || terrio::open_raster_lazy(&resolved))?;
-        let reopens = r.is_lazy();
+        let reopens = r.is_lazy() && can_reopen;
         let r = Bound::new(py, PyRaster { inner: r })?;
         // Reads that overlap open more readers of the path (a raster read whole into memory once
-        // is not opened again).
+        // is not opened again, nor when a relative path could not be pinned unambiguously).
         if reopens {
             r.setattr(pyo3::intern!(py, "_readers"), crate::raster::Readers::new(&resolved))?;
         }

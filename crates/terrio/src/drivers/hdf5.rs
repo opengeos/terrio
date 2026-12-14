@@ -1808,13 +1808,23 @@ mod tests {
         bytes.extend_from_slice(&super::super::hdf5_write::encode(&f));
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(signature_offset(&path), Some(512));
-        let Opened::Window(_, mut source) = open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).unwrap() else {
-            panic!("expected user-block HDF5 file to open by window");
-        };
-        let data = crate::cog::WindowSource::read(&mut *source, 0, crate::Window { x: 1, y: 2, width: 2, height: 1 }, &[1]).unwrap();
-        assert_eq!(data.to_f64_vec(), vec![9.0, 10.0]);
-        let storage: hdf5_reader::storage::DynStorage = std::sync::Arc::new(hdf5_reader::storage::FileStorage::open(&path).unwrap());
-        assert_eq!(chunk_probe_in_storage(storage, &path, "grid").unwrap(), ChunkProbe::NotChunked);
+        match open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).unwrap() {
+            Opened::Window(_, mut source) if cfg!(any(unix, windows)) => {
+                let data =
+                    crate::cog::WindowSource::read(&mut *source, 0, crate::Window { x: 1, y: 2, width: 2, height: 1 }, &[1]).unwrap();
+                assert_eq!(data.to_f64_vec(), vec![9.0, 10.0]);
+                let storage: hdf5_reader::storage::DynStorage =
+                    std::sync::Arc::new(hdf5_reader::storage::FileStorage::open(&path).unwrap());
+                assert_eq!(chunk_probe_in_storage(storage, &path, "grid").unwrap(), ChunkProbe::NotChunked);
+            }
+            Opened::Whole(ds) if !cfg!(any(unix, windows)) => {
+                let vals = ds.raster.data.to_f64_vec();
+                assert_eq!(&vals[2 * 4 + 1..2 * 4 + 3], &[9.0, 10.0]);
+            }
+            Opened::Window(..) => panic!("only positional-storage targets open user-block HDF5 lazily"),
+            Opened::Whole(..) => panic!("Unix/Windows must open user-block HDF5 by window"),
+            Opened::WholeFailed(e) => panic!("unexpected whole-read failure: {e}"),
+        }
     }
 
     #[test]

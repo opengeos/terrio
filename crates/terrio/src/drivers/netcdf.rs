@@ -518,24 +518,17 @@ pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: B
         Whole(Box<RasterDataset>),
         WholeFailed(Error),
     }
-    // Classic/Offset64/CDF-5 files open via `NcFile::open` so `netcdf-reader` memory-maps them
-    // without an extra slice buffer (they never need an HDF5 handle). NetCDF-4 files keep one
-    // `FileStorage` handle shared across `NcFile`, auxiliary HDF5 metadata reads, and open-time
-    // layout classification so atomic path replacements cannot cause a mismatched reopen.
+    // Keep one positional `FileStorage` handle for both classic (CDF-1/2/5) and NetCDF-4 files:
+    // classic files stay range-backed instead of retaining a memory map across caller operations
+    // (avoiding SIGBUS if the file is truncated in place), and NetCDF-4 shares the handle across
+    // `NcFile`, auxiliary HDF5 metadata reads, and open-time layout classification so atomic path
+    // replacements cannot cause a mismatched reopen.
     let (storage, f) = {
-        use std::io::Read as _;
-        let mut raw = std::fs::File::open(path).map_err(|e| err(path, e))?;
-        let mut magic = [0u8; 4];
-        let n = raw.read(&mut magic).map_err(|e| err(path, e))?;
-        if n == 4 && matches!(&magic, b"CDF\x01" | b"CDF\x02" | b"CDF\x05") {
-            drop(raw);
-            (None, NcFile::open(path).map_err(|e| err(path, e))?)
-        } else {
-            let storage: hdf5_reader::storage::DynStorage =
-                std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?);
-            let f = NcFile::from_storage(storage.clone()).map_err(|e| err(path, e))?;
-            (Some(storage), f)
-        }
+        let raw = std::fs::File::open(path).map_err(|e| err(path, e))?;
+        let storage: hdf5_reader::storage::DynStorage =
+            std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?);
+        let f = NcFile::from_storage(storage.clone()).map_err(|e| err(path, e))?;
+        (Some(storage), f)
     };
     let pending = with_parsed(
         &f,
@@ -1108,6 +1101,65 @@ impl Plan {
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
         let mut out = Vec::new();
         let n = crate::dataset::fallible::len(&[w.width, w.height, bands.len()], "a netCDF window")?;
+        // For classic netCDF, `netcdf-reader` builds one span record per non-adjacent row; batch
+        // large non-contiguous selections so the span plan stays bounded alongside the pixel buffers.
+        const CLASSIC_ROW_BATCH: usize = 8192;
+        let is_classic = !matches!(f.format(), netcdf_reader::NcFormat::Nc4 | netcdf_reader::NcFormat::Nc4Classic);
+        let classic_spans = if is_classic {
+            if w.width < self.cols {
+                bands.len().saturating_mul(w.height)
+            } else if w.height < self.rows {
+                bands.len()
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        if classic_spans > CLASSIC_ROW_BATCH {
+            let batch_rows = CLASSIC_ROW_BATCH.min(w.height);
+            let output_bytes = n.checked_mul(size_of::<T>());
+            let batch_decoder_bytes =
+                batch_rows.checked_mul(w.width).and_then(|v| v.checked_mul(size_of::<T>())).and_then(|b| b.checked_mul(2));
+            let span_bytes = batch_rows.checked_mul(32);
+            let peak = output_bytes
+                .and_then(|o| batch_decoder_bytes.and_then(|d| o.checked_add(d)))
+                .and_then(|s| span_bytes.and_then(|sp| s.checked_add(sp)));
+            crate::dataset::fallible::check_usable(peak, || format!("netCDF variable {}: window slice", self.name))
+                .map_err(Error::ResourceLimit)?;
+            crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;
+            let plane_len = w.width * w.height;
+            let mut seen: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+            for (pos, &band) in bands.iter().enumerate() {
+                if let Some(&prev_pos) = seen.get(&band) {
+                    let start = prev_pos * plane_len;
+                    out.extend_from_within(start..start + plane_len);
+                    continue;
+                }
+                seen.insert(band, pos);
+                let mut rest = band - 1;
+                let mut at = vec![0; self.leading.len()];
+                for (k, size) in self.leading.iter().enumerate().rev() {
+                    at[k] = rest % size;
+                    rest /= size;
+                }
+                for row_off in (0..w.height).step_by(batch_rows) {
+                    if let Some(c) = cancel {
+                        c.check()?;
+                    }
+                    let bh = (w.height - row_off).min(batch_rows);
+                    let mut selections: Vec<_> = at.iter().map(|&a| range(a, 1)).collect();
+                    selections.push(range(first_row + row_off, bh));
+                    selections.push(range(w.x, w.width));
+                    let a = f.read_variable_slice::<T>(&self.name, &NcSliceInfo { selections }).map_err(|e| err(path, e))?;
+                    out.extend(a.iter().copied());
+                }
+            }
+            if let Some(c) = cancel {
+                c.check()?;
+            }
+            return Ok(out);
+        }
         let in_slice_order = bands.windows(2).all(|w| w[0] < w[1]);
         if !in_slice_order {
             // Sort and deduplicate reordered or repeated bands so consecutive bands still coalesce

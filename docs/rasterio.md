@@ -38,7 +38,8 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   Reads using PAM nodata overrides, explicitly opened overview levels, subclass hooks or
   other fallback conditions still resample palette indices numerically. Out-of-range integer
   conversions of palette nodata are unsupported for Average/RMS. Other windowed formats terrio
-  supports (such as Zarr, GeoPackage tile pyramids (remote ones of at most 256 KiB are read whole),
+  supports (such as Zarr, GeoPackage tile pyramids named by `.gpkg` paths or `GPKG:` selectors
+  (remote ones of at most 256 KiB are read whole),
   GRIB, local ENVI, local ERDAS Imagine, local non-interlaced PNG and local non-CMYK/YCCK JPEG)
   also open as window sources, while formats
   without a lazy window reader (such as ASCII grids, GeoPackage gridded coverages, remote PNG/JPEG,
@@ -49,7 +50,9 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   downloads it again, while resource refusals are terminal) is read by window, from the chunks or
   rows a window covers, except that VRT and STAC sources opened under an eager budget skip the
   window opener and decode eligible variables whole, a full-extent all-bands natural-order window
-  uses the whole decoder, and complex, pixel-interleaved, geolocated, half-float, and other layouts
+  uses the whole decoder, user-block HDF5 files on targets other than Unix and Windows (such as
+  WASI) are copied and decoded whole at open so the copy is not retained, and complex,
+  pixel-interleaved, geolocated, half-float, and other layouts
   `docs/formats.md` lists are read whole (while unsupported inputs it lists, such as numeric scalar
   datasets, are refused by the native reader at open, with an eligible GDAL fallback when built).
 - **Georeferencing.** Rotated and south-up transforms are read and written (a GeoTIFF

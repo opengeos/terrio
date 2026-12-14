@@ -58,7 +58,13 @@ const MAX_SPARE_READERS: usize = 4;
 /// absolute path so spare readers opened after a working-directory change still target the same
 /// file; remote URLs, `/vsi` paths, archive members, and other selectors are kept as given.
 /// Recognized selectors are checked before an ordinary local file, matching `drivers::open_lazy`.
-pub(crate) fn absolutize_reader_path(path: &str) -> String {
+/// Returns `(resolved_path, can_reopen_safely)`: the second element is `false` when a relative
+/// local path could not be pinned to an unambiguous absolute `Location::Local` path (for example
+/// when the working directory contains an archive delimiter such as `.zip!`), in which case
+/// path-based spare readers must not be enabled.
+pub(crate) fn absolutize_reader_path(path: &str) -> (String, bool) {
+    let is_relative_local =
+        |p: &str| matches!(terrio::vfs::Location::parse(p), terrio::vfs::Location::Local(local) if local.is_relative() && local.exists());
     let absolutize_local = |p: &str| -> Option<String> {
         match terrio::vfs::Location::parse(p) {
             terrio::vfs::Location::Local(local) if local.is_relative() && local.exists() => std::path::absolute(local)
@@ -73,13 +79,14 @@ pub(crate) fn absolutize_reader_path(path: &str) -> String {
         if let Some((file, var)) = parsed {
             if let Some(abs) = absolutize_local(file) {
                 if !abs.contains("\":") {
-                    return format!("{}\"{abs}\":{var}", &path[..7]);
+                    return (format!("{}\"{abs}\":{var}", &path[..7]), true);
                 }
                 if !abs.starts_with('"') && !var.contains(':') {
-                    return format!("{}{abs}:{var}", &path[..7]);
+                    return (format!("{}{abs}:{var}", &path[..7]), true);
                 }
+                return (path.to_owned(), false);
             }
-            return path.to_owned();
+            return (path.to_owned(), !is_relative_local(file));
         }
     } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("HDF5:")).map(|_| &path[5..]) {
         let parsed = if let Some(quoted) = rest.strip_prefix('"') {
@@ -90,19 +97,20 @@ pub(crate) fn absolutize_reader_path(path: &str) -> String {
         if let Some((file, dataset)) = parsed {
             if let Some(abs) = absolutize_local(file) {
                 if !abs.contains("\":") {
-                    return format!("{}\"{abs}\":{dataset}", &path[..5]);
+                    return (format!("{}\"{abs}\":{dataset}", &path[..5]), true);
                 }
                 if !abs.starts_with('"') && !abs.contains(":/") && dataset.starts_with('/') {
-                    return format!("{}{abs}:{dataset}", &path[..5]);
+                    return (format!("{}{abs}:{dataset}", &path[..5]), true);
                 }
+                return (path.to_owned(), false);
             }
-            return path.to_owned();
+            return (path.to_owned(), !is_relative_local(file));
         }
     }
     if let Some(abs) = absolutize_local(path) {
-        return abs;
+        return (abs, true);
     }
-    path.to_owned()
+    (path.to_owned(), !is_relative_local(path))
 }
 
 impl Readers {
@@ -111,7 +119,7 @@ impl Readers {
     /// directory changes opens the same file; URLs, `/vsi` paths, archive members and other
     /// selectors are kept as given.
     pub(crate) fn new(path: &str) -> Self {
-        let path = absolutize_reader_path(path);
+        let (path, _) = absolutize_reader_path(path);
         let mut options = terrio::config::ThreadOptions::capture();
         // Freeze the resolved limit, including an unset value, for readers opened later.
         let limit = "TERRIO_TIFF_MAX_CHUNK_BYTES";
