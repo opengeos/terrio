@@ -1,9 +1,9 @@
 //! Planar centroids, multipart splitting and vertex extraction. Coordinates stay in the input
 //! CRS; reproject geographic data first when a centroid in linear units is needed.
 
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Result};
 use std::borrow::Cow;
-use wbvector::{Coord, Ring};
 
 /// One planar, two-dimensional centroid per input feature. Polygon centroids are weighted by
 /// area (subtracting holes), line centroids by length, and point centroids equally. Collections
@@ -54,6 +54,8 @@ pub fn singleparts(layer: &Layer) -> Layer {
         T::MultiPoint => Some(T::Point),
         T::MultiLineString => Some(T::LineString),
         T::MultiPolygon => Some(T::Polygon),
+        T::MultiCurve => None,
+        T::MultiSurface => Some(T::CurvePolygon),
         T::GeometryCollection => None,
         t => Some(t),
     });
@@ -63,6 +65,22 @@ pub fn singleparts(layer: &Layer) -> Layer {
         for geometry in parts {
             out.features.push(Feature { fid: out.features.len() as u64 + 1, geometry, attributes: f.attributes.clone() });
         }
+    }
+    if layer.geom_type == Some(T::MultiCurve) {
+        let mut uniform: Option<T> = None;
+        let mut mixed = false;
+        for g in out.features.iter().filter_map(|f| f.geometry.as_ref()) {
+            let gt = g.geom_type();
+            match uniform {
+                None => uniform = Some(gt),
+                Some(prev) if prev != gt => {
+                    mixed = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        out.geom_type = if mixed { None } else { uniform };
     }
     out
 }
@@ -124,10 +142,20 @@ pub fn vertices(layer: &Layer) -> Layer {
             };
             match g {
                 Geometry::Point(c) => emit(std::slice::from_ref(c), None),
-                Geometry::LineString(cs) => emit(cs, None),
+                Geometry::LineString(cs) | Geometry::CircularString(cs) => emit(cs, None),
+                Geometry::CompoundCurve(segs) => {
+                    let pts: Vec<Coord> = segs.iter().flat_map(|s| s.coords().iter().cloned()).collect();
+                    emit(&pts, None);
+                }
                 Geometry::Polygon { exterior, interiors } => {
                     for (ring, r) in std::iter::once(exterior).chain(interiors).enumerate() {
                         emit(&r.0, Some(ring));
+                    }
+                }
+                Geometry::CurvePolygon { exterior, interiors } => {
+                    for (ring, c) in std::iter::once(exterior).chain(interiors).enumerate() {
+                        let pts: Vec<Coord> = c.all_coords().into_iter().cloned().collect();
+                        emit(&pts, Some(ring));
                     }
                 }
                 _ => unreachable!("explode returns simple geometries"),
@@ -197,6 +225,9 @@ impl Centroid {
     }
 
     fn geometry(&mut self, g: &Geometry) {
+        if g.is_curved() {
+            return self.geometry(&g.to_linear());
+        }
         match g {
             Geometry::Point(c) => self.add(0, c.x - self.origin.0, c.y - self.origin.1, 1.0),
             Geometry::MultiPoint(cs) => cs.iter().for_each(|c| self.add(0, c.x - self.origin.0, c.y - self.origin.1, 1.0)),
@@ -213,10 +244,103 @@ impl Centroid {
                 }
             }
             Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| self.geometry(g)),
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
     }
 
     fn point(&self) -> Option<Coord> {
         self.sums.iter().rev().find(|s| s.2 > 0.0).map(|&(x, y, w)| Coord::xy(self.origin.0 + x / w, self.origin.1 + y / w))
     }
+}
+
+fn tag_feature_error(index: usize, err: Error) -> Error {
+    let msg = format!("feature {index}: {err}");
+    match err {
+        Error::InvalidArgument(_) => Error::InvalidArgument(msg),
+        Error::InvalidData(_) => Error::InvalidData(msg),
+        Error::Crs(_) => Error::Crs(msg),
+        Error::Unsupported(_) => Error::Unsupported(msg),
+        Error::Vector(_) => Error::InvalidData(msg),
+        Error::ResourceLimit(_) => Error::ResourceLimit(msg),
+        Error::Http(_) => Error::Http(msg),
+        Error::Tls(_) => Error::Tls(msg),
+        Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), msg)),
+        other => other,
+    }
+}
+
+/// Applies `f` in parallel over optional items, preserving `None` entries, forwarding any warnings
+/// recorded on worker threads back to the caller thread (even when an item fails), and reporting
+/// the lowest failing index on error (matching [`crate::ops::simplify_dp::simplify_wkb_many`]).
+pub fn map_opt_many<I, T, F>(items: &[Option<I>], f: F) -> Result<Vec<Option<T>>>
+where
+    I: Sync,
+    T: Send,
+    F: Fn(&I) -> Result<T> + Sync,
+{
+    let results: Vec<(Result<Option<T>>, Vec<String>)> = crate::par::map_range(items.len(), |i| match &items[i] {
+        Some(item) => {
+            let (res, warns) = crate::warnings::capture(|| f(item));
+            (res.map(Some).map_err(|e| tag_feature_error(i, e)), warns)
+        }
+        None => (Ok(None), Vec::new()),
+    });
+    let mut out = Vec::with_capacity(results.len());
+    let mut first_err: Option<Error> = None;
+    for (res, warns) in results {
+        for warning in warns {
+            crate::warnings::warn(warning);
+        }
+        match res {
+            Ok(v) if first_err.is_none() => out.push(v),
+            Ok(_) => {}
+            Err(e) if first_err.is_none() => first_err = Some(e),
+            Err(_) => {}
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(out)
+}
+
+/// Encodes `geometry` as ISO WKB when `srid` is `None`, or PostGIS EWKB with `srid` when `Some`.
+pub fn encode_wkb_optional_srid(geometry: &Geometry, srid: Option<i32>) -> Vec<u8> {
+    match srid {
+        Some(code) => geometry.to_ewkb(Some(code)),
+        None => geometry.to_wkb(),
+    }
+}
+
+/// Reprojects WKB/EWKB geometries in parallel using a single [`crate::crs::Transformer`],
+/// preserving circular-arc control points and Z/M dimensions.
+///
+/// Writes ISO WKB when `srid` is `None`, or PostGIS EWKB with `srid` when `Some`.
+pub fn reproject_wkb_many<B: AsRef<[u8]> + Sync>(
+    items: &[Option<B>],
+    src: &crate::crs::SpatialRef,
+    dst: &crate::crs::SpatialRef,
+    options: &crate::crs::TransformOptions,
+    srid: Option<i32>,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    if crate::vector::geometry::is_identity_transform(src, dst, options) {
+        return map_opt_many(items, |bytes| {
+            let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
+            Ok(encode_wkb_optional_srid(&geom, srid))
+        });
+    }
+    let t = crate::crs::Transformer::with_options(src, dst, options)?;
+    let out = map_opt_many(items, |bytes| {
+        let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
+        let projected = t.transform_geometry_unchecked(&geom)?;
+        Ok(encode_wkb_optional_srid(&projected, srid))
+    });
+    t.flush_warnings();
+    let out = out?;
+    t.check_policy()?;
+    Ok(out)
 }

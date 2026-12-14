@@ -976,7 +976,7 @@ fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value]) -> Resu
                 }
                 let mut fields = layer.schema.fields().to_vec();
                 fields[index] = field.clone();
-                let mut schema = wbvector::Schema::new();
+                let mut schema = crate::vector::Schema::new();
                 for field in fields {
                     schema.add_field(field);
                 }

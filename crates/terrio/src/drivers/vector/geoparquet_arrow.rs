@@ -589,7 +589,7 @@ impl GeoParquetBatches {
 
         let batch_size = options.batch_size.max(1);
         let out = schema.clone();
-        let encoding = primary_col["encoding"].as_str().unwrap_or("WKB").to_ascii_lowercase();
+        let encoding = super::geoparquet::geo_encoding(&primary_col);
         let (window_meta, window_mask) = (pmeta.clone(), main_mask.clone());
         let read_meta = pmeta.clone();
         let read_group = move |g: usize, mask: &ProjectionMask, selection: Option<RowSelection>| {
@@ -809,7 +809,7 @@ fn floats(a: &dyn Array) -> Result<Vec<f64>> {
 /// A geometry column's field, tagged with its GeoArrow extension type and its CRS (OGC:CRS84
 /// when the GeoParquet metadata names none, as the specification says).
 fn geoarrow_field(f: &Field, col: &Value) -> Field {
-    let encoding = col["encoding"].as_str().unwrap_or("WKB").to_ascii_lowercase();
+    let encoding = super::geoparquet::geo_encoding(col);
     let mut ext = serde_json::Map::new();
     match col.get("crs") {
         None => {
@@ -973,7 +973,7 @@ mod tests {
     }
 
     use super::wkb_bbox;
-    use wbvector::{Coord, Geometry, Ring};
+    use crate::vector::{Coord, Geometry, Ring};
 
     #[test]
     fn repeated_columns_retain_positions_types_and_generated_selection_names() {
@@ -1100,12 +1100,12 @@ mod tests {
 
         // `open_vector` and `open_stream` read a URL in place too, not downloaded whole.
         let url = format!("{base}/points_by_features.parquet");
-        let ids = |layer: &wbvector::Layer| -> Vec<i64> {
+        let ids = |layer: &crate::vector::Layer| -> Vec<i64> {
             layer
                 .features
                 .iter()
                 .map(|f| match f.attributes[0] {
-                    wbvector::FieldValue::Integer(i) => i,
+                    crate::vector::FieldValue::Integer(i) => i,
                     ref v => panic!("{v:?}"),
                 })
                 .collect()

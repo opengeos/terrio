@@ -567,12 +567,12 @@ fn manifests(
                 fid: layer.features.len() as u64 + 1,
                 attributes: vec![crate::FieldValue::Text(name.clone())],
                 geometry: Some(crate::Geometry::Polygon {
-                    exterior: wbvector::Ring(vec![
-                        wbvector::Coord::xy(g[0], g[3]),
-                        wbvector::Coord::xy(x, g[3]),
-                        wbvector::Coord::xy(x, y),
-                        wbvector::Coord::xy(g[0], y),
-                        wbvector::Coord::xy(g[0], g[3]),
+                    exterior: crate::vector::Ring(vec![
+                        crate::vector::Coord::xy(g[0], g[3]),
+                        crate::vector::Coord::xy(x, g[3]),
+                        crate::vector::Coord::xy(x, y),
+                        crate::vector::Coord::xy(g[0], y),
+                        crate::vector::Coord::xy(g[0], g[3]),
                     ]),
                     interiors: Vec::new(),
                 }),

@@ -1491,7 +1491,7 @@ mod tests {
         let shp = format!("{root}/roads.shp");
         let prj = format!("{root}/roads.prj");
         let mut layer = crate::Layer::new("roads");
-        layer.add_feature(Some(wbvector::Geometry::point(1., 2.)), &[]).unwrap();
+        layer.add_feature(Some(crate::vector::Geometry::point(1., 2.)), &[]).unwrap();
         crate::drivers::vector::shapefile::write(&layer, &shp).unwrap();
         put(&prj, b"shared projection");
         assert!(delete(&csv, None).unwrap_err().to_string().contains("shared"));

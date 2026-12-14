@@ -1,0 +1,68 @@
+name: Feature or format request
+description: A format, option, operation or binding terrio does not have yet.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [roadmap](https://terrio.dev/roadmap/) and the [open issues](https://github.com/opengeos/terrio/issues?q=is%3Aissue+label%3Aenhancement) first: it may be planned.
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of request
+      options:
+        - A file format or driver
+        - An option of a format terrio has
+        - An operation or command
+        - Something that exists in one interface but not another
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: request
+    attributes:
+      label: What you would like
+      description: |
+        Name it as GDAL does where GDAL has it: the driver's short name, the creation or open option, the command and its arguments.
+        terrio follows GDAL's names, so this says exactly what is meant.
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What it is for
+      description: What you are trying to do, and what you do today without it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: data
+    attributes:
+      label: Sample data
+      description: For a format, a small public file or a link to its specification helps most.
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where you would use it
+      multiple: true
+      options:
+        - Command line (terrio)
+        - MCP server (terrio mcp)
+        - Python package
+        - JavaScript / WebAssembly (terrio-js)
+        - Rust crate (terrio)
+        - Web app or playground
+
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you work on it?
+      description: You do not need to know Rust; [Contributing](https://terrio.dev/contributing/) starts from installing it.
+      options:
+        - I would like to open a pull request
+        - I would like to, with some guidance
+        - Not at the moment

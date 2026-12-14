@@ -2618,6 +2618,6 @@ mod tests {
         });
         let l = super::super::xlsx::parse(bytes, &[], &Default::default()).unwrap().remove(0);
         assert_eq!(l.schema.fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["name", "when"]);
-        assert_eq!(l.features[0].attributes[1], wbvector::FieldValue::Date("2024-01-02".into()));
+        assert_eq!(l.features[0].attributes[1], crate::vector::FieldValue::Date("2024-01-02".into()));
     }
 }

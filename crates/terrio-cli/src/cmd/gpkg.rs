@@ -91,12 +91,27 @@ pub struct InterlisImportArgs {
     /// The EPSG code of the geometries, which the file does not declare (not reprojected).
     #[arg(long)]
     epsg: Option<u32>,
+    /// An INTERLIS model (`.ili` file) or a directory of them; repeat it for several. With the
+    /// models the columns have the types of the model and the classes without objects get empty
+    /// tables.
+    #[arg(long = "models", value_name = "PATH")]
+    models: Vec<String>,
     /// Print what was written as JSON.
     #[arg(long)]
     json: bool,
 }
+/// Refuses `--models` in a restricted MCP tool call: a model path is read as given, outside the
+/// driver allow-list.
+fn check_mcp_models(models: &[String], restricted: bool) -> terrio::Result<()> {
+    if restricted && !models.is_empty() {
+        return Err(terrio::Error::InvalidArgument("--models is not accepted in MCP tool calls".into()));
+    }
+    Ok(())
+}
+
 pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
-    let report = super::quiet(|| terrio::import_interlis_gpkg(&args.input, &args.output, args.epsg))?;
+    check_mcp_models(&args.models, super::is_mcp_restricted())?;
+    let report = super::quiet(|| terrio::import_interlis_gpkg(&args.input, &args.output, args.epsg, &args.models))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| terrio::Error::InvalidData(e.to_string()))?);
         return Ok(());
@@ -115,5 +130,65 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
     if !report.unrelated.is_empty() {
         println!("Not related, as the file does not say what they join: {}", report.unrelated.join(", "));
     }
+    if !report.missing_models.is_empty() {
+        println!(
+            "Models not given, so their classes are imported untyped and what depends on them is text: {}",
+            report.missing_models.iter().map(|m| format!("{m:?}")).collect::<Vec<_>>().join(", ")
+        );
+    }
+    if !report.unknown_classes.is_empty() {
+        println!("Classes no model given types, written as without the model: {}", report.unknown_classes.join(", "));
+    }
+    if !args.models.is_empty() {
+        for (count, what) in [
+            (report.empty_tables, "Empty tables for classes without objects"),
+            (report.unknown_fields.len(), "Fields the model does not have, kept as the file has them"),
+            (report.text_columns.len(), "Columns that are not of the type of the model because a value does not fit it"),
+            (report.missing_mandatory, "Values of MANDATORY attributes the file does not have"),
+        ] {
+            if count > 0 {
+                println!("{what}: {count}");
+            }
+        }
+        for field in &report.unknown_fields {
+            println!("  not in the model: {field}");
+        }
+        for c in &report.text_columns {
+            println!("  {}", text_column(c));
+        }
+    }
     Ok(())
+}
+
+/// What a column is written with and what the model says.
+fn text_column(c: &terrio::TextColumn) -> String {
+    format!("{}, not {}: {}.{} (for example {:?})", c.written.name(), c.expected.name(), c.table, c.column, c.example)
+}
+
+#[cfg(test)]
+mod text_column_tests {
+    use super::text_column;
+
+    #[test]
+    fn a_column_is_called_what_it_is_written_with() {
+        use terrio::ColumnType::{Integer, Structure, Text};
+        let column =
+            |expected, written| terrio::TextColumn { table: "T".into(), column: "c".into(), expected, written, example: "x".into() };
+        assert_eq!(text_column(&column(Integer, Text)), "text, not integer: T.c (for example \"x\")");
+        assert_eq!(text_column(&column(Text, Structure)), "structure, not text: T.c (for example \"x\")");
+        assert_eq!(text_column(&column(Integer, Structure)), "structure, not integer: T.c (for example \"x\")");
+    }
+}
+
+#[cfg(test)]
+mod mcp_models_tests {
+    use super::check_mcp_models;
+
+    #[test]
+    fn models_are_refused_only_in_a_restricted_mcp_call() {
+        let models = vec!["m.ili".to_string()];
+        assert!(check_mcp_models(&models, true).is_err());
+        assert!(check_mcp_models(&models, false).is_ok());
+        assert!(check_mcp_models(&[], true).is_ok());
+    }
 }

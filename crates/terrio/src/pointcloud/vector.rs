@@ -2,8 +2,8 @@
 
 use super::{Dimension, PointCloud, ValueType, Values};
 use crate::crs::SpatialRef;
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result};
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// How to turn points into a vector layer.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -73,7 +73,7 @@ pub fn from_layer(layer: &Layer) -> Result<PointCloud> {
     let mut attrs: Vec<Vec<f64>> = vec![Vec::new(); numeric.len()];
     let z_field = numeric.iter().position(|&k| fields[k].name.eq_ignore_ascii_case("z"));
     for f in &layer.features {
-        let coords: Vec<wbvector::Coord> = match &f.geometry {
+        let coords: Vec<crate::vector::Coord> = match &f.geometry {
             Some(Geometry::Point(c)) => vec![c.clone()],
             Some(Geometry::MultiPoint(cs)) => cs.clone(),
             _ => continue,

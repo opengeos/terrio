@@ -17,8 +17,8 @@ use super::select::{Poly, polys_of, set_value};
 use super::xyz;
 use crate::crs::{SpatialRef, Transformer};
 use crate::pointcloud::{Dimension, PointCloud, Values};
+use crate::vector::{FieldValue, Layer};
 use crate::{Error, RasterDataset, Result};
-use wbvector::{FieldValue, Layer};
 
 /// The pixel of a raster a point is in, as GDAL and PDAL find it: the floor of the point's
 /// position through the inverse geotransform (`GDALInvGeoTransform`), `None` outside.

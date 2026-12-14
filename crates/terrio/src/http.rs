@@ -29,7 +29,7 @@
 //! | `TERRIO_HTTP_MAX_RETRY` | `GDAL_HTTP_MAX_RETRY` | 3 |
 //! | `TERRIO_HTTP_RETRY_DELAY` (seconds, doubled at each retry) | `GDAL_HTTP_RETRY_DELAY` | 0.5 |
 //! | `TERRIO_HTTP_BLOCK_SIZE` (bytes) | `CPL_VSIL_CURL_CHUNK_SIZE` | 65536 |
-//! | `TERRIO_HTTP_CACHE_SIZE` (bytes): the block cache of each open file, and the process-wide cache | `CPL_VSIL_CURL_CACHE_SIZE` | 67108864 |
+//! | `TERRIO_HTTP_CACHE_SIZE` (bytes): the block cache of each open file, and the process-wide cache | `CPL_VSIL_CURL_CACHE_SIZE` | 67108864; in a process that can use less than 1 GiB (a cgroup's memory limit) the open files share an eighth of that memory, and the process-wide cache has a quarter of that again |
 //! | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 //! | `TERRIO_HTTP_CAINFO` (PEM bundle added to Mozilla roots) | `GDAL_HTTP_CAINFO` | none |
 //! | `TERRIO_HTTP_UNSAFESSL=YES`: do not verify TLS certificates or hostnames (curl's `CURLOPT_SSL_VERIFYPEER=0` and `CURLOPT_SSL_VERIFYHOST=0`, which GDAL sets for it); takes precedence over a CA bundle, and its connections and cached bytes never share a pool or cache entry with verified ones | `GDAL_HTTP_UNSAFESSL` | off |
@@ -1948,8 +1948,29 @@ impl ObjectFetcher {
 
     /// Fetches an object, or part of it. `None` when the object does not exist (status 404, or
     /// 403 as S3 answers anonymous requests for missing keys; a signed request's 403 is an error).
+    ///
+    /// Readers that ask for the same range of an object at once, whatever their fetcher (the
+    /// threads of a read, or readers of one file, reading windows that share a chunk), send one
+    /// request between them, except under a STAC asset read policy, whose consent each read checks,
+    /// and for a fetcher that expects a validator or a cache key.
     pub(crate) fn get(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
-        self.get_as(remote, range, FetchKind::Object)
+        // Not shared: under a STAC asset read policy (its consent is checked by each read), nor by a
+        // fetcher that expects a validator or a cache key (a response of another version, or sent
+        // under other settings, must fail its read or be known to it: its open decides).
+        if crate::stac::AssetReadPolicy::current().is_some() || self.expected_validator.get().is_some() || self.expected_key.get().is_some()
+        {
+            return self.get_as(remote, range, FetchKind::Object);
+        }
+        // One client names the request and sends it; build the cache key inside `self.scoped` so
+        // per-dataset S3 endpoint options (AWS_S3_ENDPOINT) are reflected in the sharing key.
+        let (client, id) = self.scoped(|| {
+            let client = self.client(remote);
+            let id = (client.cache_key(), format!("{range:?} {}", client.options.user_agent));
+            (client, id)
+        });
+        share_object_read(id, self.options.timeout.unwrap_or(WAIT_IN_FLIGHT), || {
+            self.scoped(|| self.get_with_client(client, remote, range, FetchKind::Object))
+        })
     }
 
     /// [`ObjectFetcher::get`] of a small metadata document (a Zarr store's `zarr.json` or
@@ -2021,7 +2042,11 @@ impl ObjectFetcher {
     }
 
     fn get_with_options(&self, remote: &Remote, range: ByteRange, kind: FetchKind) -> Result<Option<Vec<u8>>> {
-        let mut client = self.client(remote);
+        self.get_with_client(self.client(remote), remote, range, kind)
+    }
+
+    /// [`ObjectFetcher::get_with_options`] with the client that sends the request.
+    fn get_with_client(&self, mut client: Client, remote: &Remote, range: ByteRange, kind: FetchKind) -> Result<Option<Vec<u8>>> {
         let header = match range {
             ByteRange::Whole => None,
             ByteRange::At(_, 0) | ByteRange::Suffix(0) => return Ok(Some(Vec::new())),
@@ -2901,6 +2926,177 @@ impl Drop for Claim {
     }
 }
 
+/// What the readers of one object range wait for ([`share_object_read`]).
+enum ObjectRead {
+    Pending,
+    /// The request failed, or its thread panicked, or every reader has taken the object: a reader
+    /// that finds it so requests the object itself.
+    Failed,
+    /// The object, `None` when it is missing, and how many of the readers (the request's and
+    /// those waiting for it) have yet to take it: the last takes the bytes themselves when no other
+    /// reader still copies them, so that readers hold no more buffers than without sharing.
+    Done {
+        object: Option<Arc<Vec<u8>>>,
+        left: usize,
+    },
+}
+
+/// An object read in flight, and the readers waiting for it.
+struct ObjectFlight {
+    read: Mutex<ObjectRead>,
+    done: std::sync::Condvar,
+}
+
+/// The object reads in flight ([`ObjectFetcher::get`]), by the object's URL, the settings of its
+/// request and its range: a reader that asks for the same range while one is requesting it (the
+/// threads of a read of a Zarr array, or the readers of one file, reading windows that share a
+/// chunk) waits for that request rather than send its own. Nothing is kept once the request is
+/// answered. The registry names the process that filled it: a forked child empties it.
+static OBJECT_FLIGHTS: Mutex<ObjectFlights> = Mutex::new(ObjectFlights { pid: 0, reads: BTreeMap::new() });
+
+struct ObjectFlights {
+    pid: u32,
+    /// By the request's cache key ([`Client::cache_key`]) and, as its settings go, the range and
+    /// the User-Agent.
+    reads: BTreeMap<(String, String), Arc<ObjectFlight>>,
+}
+
+/// [`OBJECT_FLIGHTS`], emptied first in a process that did not fill it (a forked child).
+fn object_flights() -> std::sync::MutexGuard<'static, ObjectFlights> {
+    crate::par::fork_safe();
+    let mut guard = OBJECT_FLIGHTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pid = std::process::id();
+    if guard.pid != pid {
+        guard.pid = pid;
+        guard.reads.clear();
+    }
+    guard
+}
+
+impl ObjectFlight {
+    /// Takes the object from a read that is done: `None` when it is not (any more).
+    fn take(read: &mut ObjectRead) -> Option<Option<Arc<Vec<u8>>>> {
+        let ObjectRead::Done { object, left } = read else { return None };
+        let mine = object.clone();
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            *read = ObjectRead::Failed;
+        }
+        Some(mine)
+    }
+
+    /// The bytes of an object taken ([`ObjectFlight::take`]): the buffer itself for the last
+    /// reader that holds it, else a copy.
+    fn owned(object: Option<Arc<Vec<u8>>>) -> Option<Vec<u8>> {
+        object.map(|bytes| Arc::try_unwrap(bytes).unwrap_or_else(|shared| shared.as_ref().clone()))
+    }
+
+    /// The object once the request in flight is answered: `None` when it failed, after `limit`
+    /// (the reader's timeout, or [`WAIT_IN_FLIGHT`] without one), when a fork begins or when the
+    /// read is cancelled, so that the reader requests the object itself, as it would have without
+    /// the other reader.
+    fn wait(&self, limit: Duration) -> Option<Option<Vec<u8>>> {
+        let until = Instant::now().checked_add(limit);
+        let cancel = CANCEL_READS.with_borrow(Clone::clone);
+        let mut read = self.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let ObjectRead::Done { .. } = &*read {
+                // Copied under the lock: the readers take their copies one at a time, so that
+                // not all of them hold a large object at once besides what they decode of it.
+                let object = Self::take(&mut read)?;
+                return Some(Self::owned(object));
+            }
+            if matches!(*read, ObjectRead::Failed) || cancel.iter().any(|flag| flag.load(Ordering::SeqCst)) || crate::par::fork_pending() {
+                return None;
+            }
+            let left = match until {
+                Some(until) => until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?.min(CANCEL_POLL),
+                None => CANCEL_POLL,
+            };
+            read = self.done.wait_timeout(read, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+}
+
+/// The request of an object range that [`OBJECT_FLIGHTS`] lists; it leaves the list when it
+/// drops, on success, failure or panic, and the readers waiting for it go on.
+struct ObjectLead {
+    id: (String, String),
+    flight: Arc<ObjectFlight>,
+}
+
+impl ObjectLead {
+    /// Takes the request out of the list, gives the readers waiting for it the object if it was
+    /// read (shared, not copied, unless a reader waits), and returns the result.
+    fn finish(self, result: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+        let waiting = {
+            let mut flights = object_flights();
+            if flights.reads.get(&self.id).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+                flights.reads.remove(&self.id);
+            }
+            Arc::strong_count(&self.flight) - 1
+        };
+        let object = match result {
+            Ok(object) if waiting > 0 => object,
+            result => return result,
+        };
+        let shared = object.map(Arc::new);
+        let mut read = self.flight.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *read = ObjectRead::Done { object: shared, left: waiting + 1 };
+        self.flight.done.notify_all();
+        // The request's own reader copies first, as the waiting readers do after it (see
+        // [`ObjectFlight::wait`]).
+        let mine = ObjectFlight::take(&mut read);
+        Ok(ObjectFlight::owned(mine.flatten()))
+    }
+}
+
+impl Drop for ObjectLead {
+    fn drop(&mut self) {
+        {
+            let mut flights = object_flights();
+            if flights.reads.get(&self.id).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+                flights.reads.remove(&self.id);
+            }
+        }
+        let mut read = self.flight.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*read, ObjectRead::Pending) {
+            *read = ObjectRead::Failed;
+        }
+        drop(read);
+        self.flight.done.notify_all();
+    }
+}
+
+/// Reads the object range `id` with `fetch`, or takes what another reader's request for it, in
+/// flight now, returns, waiting `limit` at most.
+fn share_object_read(id: (String, String), limit: Duration, fetch: impl FnOnce() -> Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+    let (flight, waiting) = {
+        let mut flights = object_flights();
+        match flights.reads.get(&id).cloned() {
+            Some(flight) => (flight, true),
+            None => {
+                let flight = Arc::new(ObjectFlight { read: Mutex::new(ObjectRead::Pending), done: std::sync::Condvar::new() });
+                flights.reads.insert(id.clone(), flight.clone());
+                (flight, false)
+            }
+        }
+    };
+    if waiting {
+        let object = flight.wait(limit);
+        // A reader that gives up holds no reference to the flight while it requests the object
+        // itself: the request in flight would count it as waiting and keep its object for it.
+        drop(flight);
+        return match object {
+            Some(object) => Ok(object),
+            None => fetch(),
+        };
+    }
+    let lead = ObjectLead { id, flight };
+    let result = fetch();
+    lead.finish(result)
+}
+
 /// Whether a test holds [`cache_test_guard`]: the process-wide cache then drops nothing.
 #[cfg(test)]
 static EVICTION_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2953,6 +3149,7 @@ impl Drop for CacheTestGuard {
 pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(file_cache()));
     held.push(Box::new(in_flight()));
+    held.push(Box::new(object_flights()));
     held.push(Box::new(stats(&HOST_STATS)));
     held.push(Box::new(stats(&FILE_STATS)));
     held.push(Box::new(path_options_write()));
@@ -2979,6 +3176,7 @@ fn path_options_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<String, B
 /// readers opened before it decoded.
 pub fn clear_cache() {
     s3_regions().clear();
+    object_flights().reads.clear();
     let mut cache = file_cache();
     cache.files.clear();
     cache.missing.clear();
@@ -3168,6 +3366,8 @@ impl FileCache {
     /// [`ObjectFetcher::forget_document`], [`ObjectFetcher::record_change`]), for the document
     /// reads in flight.
     fn record_forgotten(&mut self, written: WrittenMatcher) {
+        // A read that starts after it does not join the request in flight for the object.
+        object_flights().reads.retain(|(key, _), _| !written(key));
         self.writes += 1;
         self.written.push_back((self.writes, written));
         if self.written.len() > WRITES_MAX {
@@ -3407,6 +3607,18 @@ impl RequestWindow {
     }
 }
 
+/// The bytes of file blocks a process that can use `usable` bytes holds in the caches of its open
+/// remote files, shared by them ([`Shared::cache_blocks`]): an eighth of `usable` when that is
+/// under 1 GiB (a memory limit, a cgroup's), and a quarter of that for the process-wide cache. Each open file caches up to 64 MiB, so without a limit on all of
+/// them 8 threads reading ranges of a file larger than its cache held 100 MiB more than one
+/// thread did, killing a read under 256 MiB. `None` when memory is no limit.
+fn block_budget(usable: Option<u64>) -> Option<u64> {
+    usable.filter(|&m| m < 1 << 30).map(|m| m / 8)
+}
+
+/// How many remote files are open: the readers a memory limit's block budget is shared by.
+static OPEN_FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 struct Shared {
     client: Client,
     /// The file's key in the process-wide cache.
@@ -3420,6 +3632,9 @@ struct Shared {
     len: u64,
     block_size: u64,
     max_blocks: usize,
+    /// Under a memory limit, the blocks all the open files' caches hold at most together
+    /// ([`block_budget`]).
+    memory_blocks: Option<u64>,
     /// The size of the process-wide cache.
     shared_budget: u64,
     /// The blocks this reader claimed in [`IN_FLIGHT`] for the fetch under way (sorted): those
@@ -3509,7 +3724,9 @@ impl RangeReader {
         let is_subfile = offset > 0 || limit.is_some();
         let block_size = options.block_size.max(1);
         let max_blocks = (options.cache_size / block_size).max(16) as usize;
-        let shared_budget = options.cache_size;
+        let budget = block_budget(crate::usable_memory());
+        let shared_budget = budget.map_or(options.cache_size, |b| options.cache_size.min(b / 4));
+        let memory_blocks = budget.map(|b| b / block_size);
         // GDAL_INGESTED_BYTES_AT_OPEN: a whole header in the first request, in whole blocks.
         let mut first_len = first_read_override.map_or_else(
             || options.ingested_bytes_at_open.map_or(FIRST_READ.min(block_size), |n| n.max(block_size).div_ceil(block_size) * block_size),
@@ -3533,6 +3750,7 @@ impl RangeReader {
         } else {
             file_key
         };
+        OPEN_FILES.fetch_add(1, Ordering::Relaxed);
         let mut shared = Shared {
             client,
             key,
@@ -3541,6 +3759,7 @@ impl RangeReader {
             len: 0,
             block_size,
             max_blocks,
+            memory_blocks,
             shared_budget,
             claimed: Vec::new(),
             blocks: HashMap::new(),
@@ -3860,12 +4079,35 @@ impl RangeReader {
         self.lock()?.copy_to(out)
     }
 
+    /// Streams the reader from byte `from` to its end into `out`: the bytes held from there, then
+    /// the rest in one request.
+    pub(crate) fn copy_from(&self, from: u64, out: &mut dyn io::Write) -> Result<()> {
+        self.lock()?.copy_from(from, out)
+    }
+
     fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, Shared>> {
         self.shared.lock().map_err(|_| io::Error::other("the HTTP block cache is poisoned"))
     }
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        OPEN_FILES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Shared {
+    /// The blocks this reader's cache holds at most: its size, or under a memory limit its share
+    /// of the open files' budget when that is less (never under 16 blocks). A file open alone has
+    /// the whole budget (a scan of a large file reads best with a large cache); with others open
+    /// each is counted twice but the first, as readers on other threads decode as well as fetch, so
+    /// that together they cache less as they are more (all of it for one, half of it for many).
+    fn cache_blocks(&self) -> usize {
+        let open = OPEN_FILES.load(Ordering::Relaxed).max(1) as u64;
+        let share = self.memory_blocks.map_or(usize::MAX, |b| (b / (2 * open - 1)).max(16) as usize);
+        self.max_blocks.min(share)
+    }
+
     /// Cached blocks between two runs of missing ones that a request fetches again to join them.
     const PLAN_GAP: u64 = 2;
 
@@ -4027,14 +4269,14 @@ impl Shared {
     /// A batch of a prefetch after its first, and the least a first batch may take: half the
     /// cache's blocks, so that the batch being read stays while the next one is fetched.
     fn half_cache(&self) -> u64 {
-        (self.max_blocks / 2).max(1) as u64
+        (self.cache_blocks() / 2).max(1) as u64
     }
 
     /// The most blocks a prefetch's whole plan may fetch to be fetched in one batch: the room
     /// left in the cache, never less than half the cache, so that the cache holds at most its
     /// size and a half while the batch is stored.
     fn fit_budget(&self) -> u64 {
-        (self.max_blocks.saturating_sub(self.blocks.len()) as u64).max(self.half_cache())
+        (self.cache_blocks().saturating_sub(self.blocks.len()) as u64).max(self.half_cache())
     }
 
     /// Before a prefetch whose plan fits in the cache beside the cached blocks its `ranges`
@@ -4050,11 +4292,11 @@ impl Shared {
         let bs = self.block_size;
         let covered = |b: u64| ranges.iter().any(|&(off, len)| len > 0 && b >= off / bs && b <= (off.saturating_add(len) - 1) / bs);
         let need = Self::fetched_blocks(plan) as usize;
-        if need + self.blocks.keys().filter(|&&b| covered(b)).count() > self.max_blocks {
+        if need + self.blocks.keys().filter(|&&b| covered(b)).count() > self.cache_blocks() {
             return false;
         }
         let mut kept = Vec::new();
-        while self.blocks.len() + need > self.max_blocks
+        while self.blocks.len() + need > self.cache_blocks()
             && let Some(old) = self.order.pop_front()
         {
             if covered(old) {
@@ -4070,7 +4312,7 @@ impl Shared {
     /// Drops the oldest blocks until the cache is within its size. Called before a read or a
     /// prefetch, never during one, so that the blocks being read stay.
     fn evict(&mut self) {
-        while self.order.len() > self.max_blocks
+        while self.order.len() > self.cache_blocks()
             && let Some(old) = self.order.pop_front()
         {
             self.blocks.remove(&old);
@@ -5755,6 +5997,219 @@ pub(crate) mod tests {
         });
     }
 
+    /// Readers that ask for an object range while another reader's request for it is in flight take
+    /// what it returns, a missing object included; once it is answered, a reader requests it again.
+    #[test]
+    fn object_reads_in_flight_are_shared_while_they_last() {
+        // `clear_cache` of another test would take the flight between the readers.
+        let _serial = cache_test_guard();
+        let calls = AtomicU64::new(0);
+        let (started, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        let first = |object: Option<Vec<u8>>| {
+            share_object_read(("shared-read-a".into(), String::new()), WAIT_IN_FLIGHT, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                started.wait();
+                go.wait();
+                Ok(object)
+            })
+        };
+        std::thread::scope(|s| {
+            let a = s.spawn(|| first(None));
+            started.wait();
+            let b = s.spawn(|| {
+                share_object_read(("shared-read-a".into(), String::new()), WAIT_IN_FLIGHT, || panic!("requested while in flight"))
+            });
+            // The second reader is waiting once it has taken the flight (it holds one more reference).
+            let until = Instant::now() + Duration::from_secs(10);
+            while object_flights().reads.get(&("shared-read-a".to_string(), String::new())).is_none_or(|f| Arc::strong_count(f) < 3) {
+                assert!(Instant::now() < until, "the second reader did not wait");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            go.wait();
+            assert_eq!(a.join().unwrap().unwrap(), None);
+            assert_eq!(b.join().unwrap().unwrap(), None);
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!object_flights().reads.contains_key(&("shared-read-a".to_string(), String::new())));
+        let again = share_object_read(("shared-read-a".into(), String::new()), WAIT_IN_FLIGHT, || Ok(Some(vec![1, 2])));
+        assert_eq!(again.unwrap(), Some(vec![1, 2]));
+    }
+
+    /// A reader waiting for a request in flight that fails requests the object itself, and the one
+    /// whose request failed gets its own error.
+    #[test]
+    fn a_reader_requests_an_object_whose_request_in_flight_failed() {
+        // `clear_cache` of another test would take the flight between the readers.
+        let _serial = cache_test_guard();
+        let (started, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                share_object_read(("shared-read-b".into(), String::new()), WAIT_IN_FLIGHT, || {
+                    started.wait();
+                    go.wait();
+                    Err(Error::Http("first failed".into()))
+                })
+            });
+            started.wait();
+            let b = s.spawn(|| share_object_read(("shared-read-b".into(), String::new()), WAIT_IN_FLIGHT, || Ok(Some(vec![7]))));
+            let until = Instant::now() + Duration::from_secs(10);
+            while object_flights().reads.get(&("shared-read-b".to_string(), String::new())).is_none_or(|f| Arc::strong_count(f) < 3) {
+                assert!(Instant::now() < until, "the second reader did not wait");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            go.wait();
+            assert!(a.join().unwrap().is_err());
+            assert_eq!(b.join().unwrap().unwrap(), Some(vec![7]));
+        });
+    }
+
+    /// A reader waits for a request in flight no longer than its own timeout: after it, it requests
+    /// the object itself while the first request is still out.
+    #[test]
+    fn a_wait_for_an_object_in_flight_ends_at_the_readers_timeout() {
+        // `clear_cache` of another test would take the flight between the readers.
+        let _serial = cache_test_guard();
+        let release = std::sync::Barrier::new(2);
+        let started = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                share_object_read(("shared-read-c".into(), String::new()), WAIT_IN_FLIGHT, || {
+                    started.wait();
+                    release.wait();
+                    Ok(Some(vec![1]))
+                })
+            });
+            started.wait();
+            let begun = Instant::now();
+            let b = share_object_read(("shared-read-c".into(), String::new()), Duration::from_millis(100), || Ok(Some(vec![2])));
+            assert_eq!(b.unwrap(), Some(vec![2]), "its own request, the first still out");
+            assert!(begun.elapsed() < Duration::from_secs(10));
+            release.wait();
+            assert_eq!(a.join().unwrap().unwrap(), Some(vec![1]));
+        });
+    }
+
+    /// A reader that gave up waiting does not count as waiting for the request in flight when it ends:
+    /// the object it returns is the request's own buffer, not a copy kept for the reader.
+    #[test]
+    fn a_reader_that_gave_up_waiting_holds_nothing_of_the_request_in_flight() {
+        // `clear_cache` of another test would take the flight between the readers.
+        let _serial = cache_test_guard();
+        let id = ("http://h/gave-up/chunk 0123".to_string(), "At(0, 8)".to_string());
+        let started = std::sync::Barrier::new(2);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (fetching, fetching_seen) = std::sync::mpsc::channel::<()>();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (wait, finished) = (Mutex::new(wait), Mutex::new(finished));
+        let sent = Mutex::new(Some(vec![1u8; 1000]));
+        let address = sent.lock().unwrap().as_ref().unwrap().as_ptr();
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| {
+                share_object_read(id.clone(), WAIT_IN_FLIGHT, || {
+                    started.wait();
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    Ok(sent.lock().unwrap().take())
+                })
+            });
+            started.wait();
+            let reader = s.spawn(|| {
+                share_object_read(id.clone(), Duration::from_millis(50), || {
+                    fetching.send(()).unwrap();
+                    let _ = finished.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    Ok(Some(vec![2]))
+                })
+            });
+            // The reader gave up and requests the object itself; the request in flight then ends.
+            fetching_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+            release.send(()).unwrap();
+            let sent = leader.join().unwrap().unwrap().unwrap();
+            assert_eq!(sent.as_ptr(), address, "no copy was made for a reader that does not wait");
+            finish.send(()).unwrap();
+            assert_eq!(reader.join().unwrap().unwrap(), Some(vec![2]));
+        });
+    }
+
+    /// A fetcher that expects the validator of its file's open sends its own requests: a response
+    /// of another version of the file than its open read fails its read, which another reader's
+    /// response must not hide.
+    #[cfg(feature = "grib")]
+    #[test]
+    fn a_fetcher_expecting_a_validator_does_not_share_requests() {
+        let _serial = cache_test_guard();
+        let (url, count) = serve(test_data(), Mode::Slow);
+        let first = ObjectFetcher::new();
+        let second = ObjectFetcher::new();
+        second.expect_validator("\"v1\"".into());
+        let remote = Remote::Url(url);
+        let opened = count.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| first.get(&remote, ByteRange::At(100, 50)).unwrap());
+            wait_for_request(&count, opened);
+            let b = s.spawn(|| second.get(&remote, ByteRange::At(100, 50)).unwrap());
+            assert_eq!(a.join().unwrap().unwrap(), test_data()[100..150]);
+            assert_eq!(b.join().unwrap().unwrap(), test_data()[100..150]);
+        });
+        assert_eq!(count.load(Ordering::SeqCst) - opened, 2);
+    }
+
+    /// A read that starts after its object was written, or after the cache was cleared, sends its
+    /// own request rather than join one sent before.
+    #[test]
+    fn reads_after_a_write_do_not_join_a_request_sent_before_it() {
+        let _serial = cache_test_guard();
+        for clear in [false, true] {
+            let id = ("http://h/written/chunk 0123".to_string(), "At(0, 8)".to_string());
+            let started = std::sync::Barrier::new(2);
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            std::thread::scope(|s| {
+                let leader = s.spawn(|| {
+                    share_object_read(id.clone(), WAIT_IN_FLIGHT, || {
+                        started.wait();
+                        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                        Ok(Some(vec![1]))
+                    })
+                });
+                started.wait();
+                if clear {
+                    clear_cache();
+                } else {
+                    forget_object(&Remote::Url("http://h/written/chunk".into()));
+                }
+                let begun = Instant::now();
+                let own = share_object_read(id.clone(), WAIT_IN_FLIGHT, || Ok(Some(vec![9])));
+                assert_eq!(own.unwrap(), Some(vec![9]), "clear: {clear}");
+                assert!(begun.elapsed() < Duration::from_secs(5), "clear: {clear}");
+                release.send(()).unwrap();
+                assert_eq!(leader.join().unwrap().unwrap(), Some(vec![1]));
+            });
+        }
+    }
+
+    /// The readers of one range that a fetcher's request settings (the User-Agent) tell apart send
+    /// their own requests.
+    #[test]
+    fn requests_with_another_user_agent_are_not_shared() {
+        let _serial = cache_test_guard();
+        let (url, count) = serve(test_data(), Mode::Slow);
+        let first = ObjectFetcher::new();
+        let mut options = HttpOptions::from_env();
+        options.user_agent = "another/1".into();
+        let mut second = ObjectFetcher::new();
+        second.agent = agent(&options);
+        second.options = options;
+        let remote = Remote::Url(url);
+        let opened = count.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| first.get(&remote, ByteRange::At(100, 50)).unwrap());
+            wait_for_request(&count, opened);
+            let b = s.spawn(|| second.get(&remote, ByteRange::At(100, 50)).unwrap());
+            assert_eq!(a.join().unwrap().unwrap(), test_data()[100..150]);
+            assert_eq!(b.join().unwrap().unwrap(), test_data()[100..150]);
+        });
+        assert_eq!(count.load(Ordering::SeqCst) - opened, 2);
+    }
+
     /// Returns once the server has received a request more than the `seen` it had.
     fn wait_for_request(count: &AtomicU64, seen: u64) {
         let until = Instant::now() + Duration::from_secs(10);
@@ -6583,6 +7038,50 @@ pub(crate) mod tests {
             assert_eq!(read_range(&mut r, off, len as usize), data[off as usize..(off + len) as usize]);
         }
         assert_eq!(gate.ranges_asked().len(), 9, "the runs were all prefetched");
+    }
+
+    /// A process under a memory limit of less than 1 GiB holds an eighth of it in the blocks of its
+    /// open files; from 1 GiB up, or without a limit, they are bounded by their caches alone.
+    #[test]
+    fn file_blocks_are_an_eighth_of_a_memory_limit() {
+        assert_eq!(block_budget(None), None);
+        assert_eq!(block_budget(Some(64 << 30)), None);
+        assert_eq!(block_budget(Some(1 << 30)), None);
+        assert_eq!(block_budget(Some(512 << 20)), Some(64 << 20));
+        assert_eq!(block_budget(Some(256 << 20)), Some(32 << 20));
+    }
+
+    /// Under a memory limit the open files share a budget for their blocks: each caches its share
+    /// of it (the whole budget for one file alone), more as others close, and every one still reads the file's bytes through its smaller
+    /// cache. In a process of its own whose limit, 4 MiB, leaves 512 KiB (128 blocks of 4 KiB) for
+    /// the open files' caches, of 256 blocks each without it.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn open_files_share_the_blocks_a_memory_limit_holds() {
+        crate::par::alone(120, || {
+            let data = test_data();
+            let (url, _) = serve(data.clone(), Mode::Ranges);
+            let limit = crate::vsi::tests::RssLimit::set(4 << 20);
+            assert_eq!(block_budget(crate::usable_memory()), Some(512 << 10));
+            let mut files: Vec<RangeReader> =
+                (0..4).map(|_| RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap()).collect();
+            let blocks = |r: &RangeReader| r.shared.lock().unwrap().cache_blocks();
+            assert_eq!(blocks(&files[0]), 18, "128 blocks for 4 files: counted 7");
+            for file in &mut files {
+                for off in (0..data.len()).step_by(16 << 10) {
+                    let len = (16 << 10).min(data.len() - off);
+                    assert_eq!(read_range(file, off as u64, len), data[off..off + len]);
+                }
+                assert!(file.shared.lock().unwrap().blocks.len() <= 18 + 16, "a cache of its share of the budget");
+            }
+            files.truncate(1);
+            assert_eq!(blocks(&files[0]), 128, "the share of the files left");
+            drop(limit);
+            assert_eq!(blocks(&files[0]), 128, "a reader keeps the budget it opened with");
+            let open_free = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+            assert_eq!(blocks(&open_free), 256, "no limit: the cache's size");
+            true
+        });
     }
 
     #[test]

@@ -636,7 +636,7 @@ writes none, with a warning).
 | `--append`, `--overwrite` | vectors, rasters (`--append`) | Add to or replace layers of an existing GeoPackage or vector tile archive; add a raster to a PMTiles or MBTiles archive of image tiles |
 | `--preserve-fid` | GeoPackage vectors | Use parsed feature IDs, including reader-generated IDs, as primary keys |
 | `--oo KEY=VALUE` | vectors | Open options (`X_POSSIBLE_NAMES=...` for CSV/XLSX; `HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW`, `RANGE` for XLSX; `ZOOM_LEVEL`, `CLIP` for tiles; `WFS_*`; `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD` for GML; `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF...) |
-| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage...) |
+| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage; `SRSNAME_FORMAT=SHORT\|OGC_URN\|OGC_URL` and `COMPOUND_CURVE=COMPOSITE_CURVE\|CURVE` for GML; `COMPRESSION=NONE\|SNAPPY\|GZIP\|BROTLI\|ZSTD\|LZ4_RAW\|LZ4_HADOOP` (`ZSTD` in builds with the `libzstd` feature), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING=WKB\|GEOARROW\|GEOARROW_INTERLEAVED`, `SORT_BY_BBOX=YES` (Hilbert order, whole layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX=NO` and `COVERING_BBOX_NAME` for GeoParquet...) |
 | `--co KEY=VALUE` | rasters | Creation options (GeoTIFF and COG: `ZLEVEL`, `ZSTD_LEVEL`...; COG: `LEVEL`; PNG: `ZLEVEL`; Zarr; netCDF: `FORMAT=NC4`, `COMPRESS=DEFLATE`, `ZLEVEL`, `CHUNKING`; PMTiles and MBTiles: `TILE_FORMAT=WEBP`...) |
 | `--minzoom N`, `--maxzoom N` | both | Zoom levels of PMTiles, MBTiles and MVT outputs |
 | `--kmz-resource PATH[=FILE]` | vectors | Pack an icon or companion file into a KMZ archive |
@@ -3499,16 +3499,20 @@ and multipolygon layers keep their declared type and hulls are forced to it, whi
 several polygons into one invalid polygon in a layer declared POLYGON; other layers' type
 becomes unknown.
 
-`set-geom-type` ports OGR's `forceTo` for linear geometries: `--geometry-type TYPE` (POINT,
-LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, GEOMETRYCOLLECTION or GEOMETRY,
-with an optional Z, M, ZM or 25D suffix), or a combination of `--multi`/`--single`, `--linear`
-and `--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that cannot be made leave
-the geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
+`set-geom-type` ports OGR's `forceTo` for linear and circular-arc curve geometries:
+`--geometry-type TYPE` (`POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`,
+`MULTIPOLYGON`, `GEOMETRYCOLLECTION`, `CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`,
+`MULTICURVE`, `MULTISURFACE`, `CURVE`, `SURFACE` or `GEOMETRY`, with an optional `Z`, `M`, `ZM`
+or `25D` suffix), or a combination of `--multi`/`--single`, `--linear`/`--curve` and
+`--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that cannot be made leave the
+geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
 features. `--layer-only` changes only the declared layer type, `--feature-only` only the
-geometries. terrio has no curve geometries: `--curve` and curve or surface types are refused,
-and `--linear` changes nothing. GeoPackage writers, WKB exports and GeoArrow exports store M
-values (writers for formats without measure support drop them, and Shapefile ZIP writing refuses
-M coordinates), and the declared Z/M of a layer follows its geometries.
+geometries. `--linear` approximates circular arcs at GDAL's default 4° step; `--curve` promotes
+linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`, `MULTICURVE` or `MULTISURFACE`.
+Polyhedral/TIN types (`TIN`, `TRIANGLE`, `POLYHEDRALSURFACE`) are refused. GeoPackage writers,
+WKB exports and GeoArrow exports store M values (writers for formats without measure support drop
+them, and Shapefile ZIP writing refuses M coordinates), and the declared Z/M of a layer follows
+its geometries.
 
 `combine` collects each group's geometries into one feature: without `--group-by` the whole
 layer (an empty layer produces no features, as in GDAL), otherwise one feature per combination of the fields' values (repeat or comma-separate).
@@ -3993,7 +3997,8 @@ creation can succeed with an empty output if every selected route fails.
 terrio interlis-import transfer.xtf cadastre.gpkg --epsg 9377 --json
 ```
 
-Writes an INTERLIS 2.3 transfer file (XTF) as a GeoPackage, read without the `.ili` model. The
+Writes an INTERLIS 2.3 transfer file (XTF) as a GeoPackage. Without `--models` it is read without
+the `.ili` model and every value is text (see [With the models](#with-the-models) below). The
 tables of the classes are those of `terrio convert` (see [INTERLIS](formats.md#interlis)); the
 references are also recorded as relations of the
 [Related Tables extension](https://docs.ogc.org/is/18-000/18-000.html), in
@@ -4011,12 +4016,73 @@ their references, references inside structures, and classes without `TID` with o
 two reference fields in the file. Two objects with the same `TID` are an
 error. `--epsg` sets the CRS of the geometries, without reprojecting. The output is replaced only
 when the import succeeds, and a pending write-ahead log or hot journal beside it is refused;
-memory grows with the number of objects. As with `convert`, an attribute named `fid`, the key
+memory grows with the number of objects. The driver allow-list applies to the input, as in `convert`;
+it does not cover the `--models` paths, which are read as given, so a model path is as trusted as
+any other path the command is given. A model file must be a regular file of at most 16 MiB, all of them together at most 128 MiB, and
+`--models` is refused in restricted MCP tool calls. An attribute named `TID` in the file is written to
+the column `TID_1`, with or without `--models`, as `TID` is the identifier of the object; two attributes
+that both end up in `TID_1` (in one object or in two objects of a class) are an error.
+As with `convert`, an attribute named `fid`, the key
 column, is an error.
 
 GDAL names a relationship after its two tables, so of several relations between the same two
 tables it lists one; all of them are in `gpkgext_relations`. The input is a local file: `/vsizip/`
 and other virtual paths, which `convert` reads, are not.
+
+### With the models
+
+`--models PATH` (repeatable; each a `.ili` file or a directory of them) types the tables with the
+INTERLIS 2.3 models. Without it the output is the same as before.
+
+- The report (`--json`) always has the keys `missing_models`, `unknown_classes`, `unknown_fields`,
+  `text_columns`, `empty_tables` and `missing_mandatory`: empty or zero without `--models`, which
+  leaves the GeoPackage as it was.
+  `unknown_fields` is a list of `{table, field}` and `text_columns` a list of `{table, column, expected,
+  written, example}`: `expected` is the type of the model (`integer`, `real`, `boolean`, `date`,
+  `date and time`, `structure` or `text`) and `written` is what the column is, `text` or `structure` (JSON).
+- Columns are `INTEGER`, `REAL`, `BOOLEAN`, `DATE`, `DATETIME` or `TEXT` as the attribute's type
+  says; structures, `BAG` and `LIST` are JSON. Enumerations stay text. `MANDATORY`, on the attribute or on its domain, is only
+  reported (`missing_mandatory`, a missing geometry included), not a `NOT NULL`.
+- A class of the models named in the file's header or by its objects, with no objects, is an empty table, with a
+  geometry column when the model gives it one (`empty_tables`). Abstract classes get none. A file whose baskets have no
+  objects (manual 3.2.5) is read with `--models`, and gives only these tables; without them it is refused.
+- A value is kept as the file writes it, except as follows (the `LINEATTR` of a line is dropped, as without `--models`).
+  An empty element is undefined (manual 2.8.1): NULL in a typed column, and the empty text in a text column, as without
+  `--models`. A number is stored as its value, not as its text: `+1` is `1`, `1.50` is `1.5`, and `1e2` is `100.0` in a real column (in an integer column an exponent does not fit, so
+  the column is text). If one value does not fit the column's type, the whole column is
+  text (JSON when a value is a structure) and the report lists it with an example (`text_columns`): integers must fit 64 bits, a real
+  must come back digit for digit from a double, a boolean is `true` or `false`, a date is a valid
+  `YYYY-MM-DD` of the years 1582 to 2999 of the manual. A text attribute that some object writes as a structure (manual
+  3.3.11.2: a text is not one) is a JSON column and is listed too, with `written` as `structure` and `expected` as `text`.
+- A date and time is written as the file has it, such as `2020-01-15T17:03:31.892`: an XTF
+  carries no time zone (`INTERLIS.XMLDateTime` has none, manual 2.8.7), so terrio neither adds a `Z` nor converts to UTC. ili2gpkg writes the time with
+  a `Z`, converted to UTC, so the same moment differs by the offset between the two tools.
+- A column that is text because of a misfit (`text_columns`) is not the type of the same column
+  in a delivery without one, so appending that delivery to an earlier typed GeoPackage with
+  `ogr2ogr -append` fails. Cast the column, or type the earlier one the same way.
+- Names are case-sensitive in INTERLIS (manual 2.2.2), so attributes that differ only in capitals are
+  two columns, each typed as the model says; GeoPackage numbers the second (`name_1`).
+- A field the model lacks is kept as the file has it, text or JSON (`unknown_fields`). A class that no model given
+  types is a table as without models (`unknown_classes`): one the models do not define, or one that two models
+  both define under the same `Topic.Class` name, which the file's table cannot tell apart.
+- A model the file names but `--models` lacks is in `missing_models`, and its classes are imported
+  untyped. `IMPORTS` are resolved among the models given; one that is imported but not given makes
+  the columns that depend on it text.
+- The models of the header are checked whole: a class with an undefined type or an attribute called
+  `fid` fails the import even when the file has no object of it, and so do two classes of one model whose
+  tables would differ only in case (`Parcel` and `parcel`), which a GeoPackage does not tell apart.
+- The models are read for what the columns need, not validated (use `ili2c` for that). A syntax error,
+  nesting deeper than 32 or a name over 256 characters is an error naming the file and line, and so is what would
+  otherwise leave a column typed by a guess, each with its clause of the manual (2.2.5, 2.5.3, 2.5.4, 2.6.1, 2.8):
+  a property the construct does not admit (`ABSTRAKT`), `EXTENDED` together with `EXTENDS`, an extension that
+  does not say `(EXTENDED)`, a class that is `(EXTENDED)` with no class to extend, an attribute defined twice, and
+  `MANDATORY` alone with no attribute to extend (also in a domain). A type no model defines (or a domain that refers to itself)
+  is an error naming the class and attribute, as is a base class no model defines, an attribute called `fid` (the key
+  of the table) and two attributes of a class that end in one column (the same name twice, as an attribute and an
+  embedded role, or `TID` and `TID_1`; manual glossary «Domain of a name»). Names inside `ALL OF`, `VERTEX`, `WITH`, `FORMAT BASED ON`,
+  `OID`, `RESTRICTION` and `REFERENCE TO` are not looked up, and a name of the predefined model `INTERLIS` that
+  the import does not know is text. An association that extends another has its roles and attributes (2.7.1).
+  The output is not written.
 
 ## GeoPackage repacking
 

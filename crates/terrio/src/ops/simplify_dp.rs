@@ -582,7 +582,7 @@ pub fn simplify_wkb_many<B: AsRef<[u8]> + Sync>(
 }
 
 /// Simplifies native coordinates by retained indices, preserving missing Z and dropping M.
-fn native_line(run: &mut Run<'_>, coordinates: &[wbvector::Coord], ring: bool) -> Option<Vec<wbvector::Coord>> {
+fn native_line(run: &mut Run<'_>, coordinates: &[crate::vector::Coord], ring: bool) -> Option<Vec<crate::vector::Coord>> {
     run.s.pts.clear();
     run.s.pts.extend(coordinates.iter().map(|c| (c.x, c.y)));
     if ring {
@@ -595,15 +595,15 @@ fn native_line(run: &mut Run<'_>, coordinates: &[wbvector::Coord], ring: bool) -
     Some(run.s.keep.iter().map(|&i| native_coord(&coordinates[i])).collect())
 }
 
-fn native_coord(c: &wbvector::Coord) -> wbvector::Coord {
-    wbvector::Coord { x: c.x, y: c.y, z: c.z, m: None }
+fn native_coord(c: &crate::vector::Coord) -> crate::vector::Coord {
+    crate::vector::Coord { x: c.x, y: c.y, z: c.z, m: None }
 }
 
 fn native_polygon(
     run: &mut Run<'_>,
-    exterior: &wbvector::Ring,
-    interiors: &[wbvector::Ring],
-) -> Option<(wbvector::Ring, Vec<wbvector::Ring>)> {
+    exterior: &crate::vector::Ring,
+    interiors: &[crate::vector::Ring],
+) -> Option<(crate::vector::Ring, Vec<crate::vector::Ring>)> {
     use super::simplify::closed_ring;
     use crate::vector::open_ring;
     let exterior = open_ring(native_line(run, &closed_ring(&exterior.0), true)?);
@@ -613,8 +613,11 @@ fn native_polygon(
 
 /// Rebuilds a depth-checked native geometry directly, without line-wide dimensional coercion.
 fn native_geometry(run: &mut Run<'_>, g: &Geometry) -> Geometry {
+    if g.is_curved() {
+        return native_geometry(run, &g.to_linear());
+    }
     let drop = run.collapse == RingCollapse::Drop;
-    let empty_point = |c: &wbvector::Coord| c.x.is_nan() && c.y.is_nan();
+    let empty_point = |c: &crate::vector::Coord| c.x.is_nan() && c.y.is_nan();
     match g {
         Geometry::Point(c) => Geometry::Point(native_coord(c)),
         Geometry::MultiPoint(cs) => Geometry::MultiPoint(cs.iter().filter(|c| !drop || !empty_point(c)).map(native_coord).collect()),
@@ -624,7 +627,7 @@ fn native_geometry(run: &mut Run<'_>, g: &Geometry) -> Geometry {
         ),
         Geometry::Polygon { exterior, interiors } => {
             let (exterior, interiors) =
-                native_polygon(run, exterior, interiors).unwrap_or_else(|| (wbvector::Ring(Vec::new()), Vec::new()));
+                native_polygon(run, exterior, interiors).unwrap_or_else(|| (crate::vector::Ring(Vec::new()), Vec::new()));
             Geometry::Polygon { exterior, interiors }
         }
         Geometry::MultiPolygon(polygons) => {
@@ -643,6 +646,11 @@ fn native_geometry(run: &mut Run<'_>, g: &Geometry) -> Geometry {
                 })
                 .collect(),
         ),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 
@@ -755,7 +763,7 @@ mod tests {
 
     #[test]
     fn native_vertices_preserve_missing_z_and_drop_m() {
-        use wbvector::Coord;
+        use crate::vector::Coord;
         for mut points in [
             vec![Coord::xy(0.0, 0.0), Coord::xyz(1.0, 0.0, 10.0)],
             vec![Coord::xy(0.0, 0.0), Coord::xy(0.5, 0.01), Coord::xy(1.0, 0.0)],
@@ -771,7 +779,7 @@ mod tests {
     fn native_geometry_depth_is_checked_before_any_recursive_traversal() {
         let scenario = || {
             for depth in [32, 50_000] {
-                let mut geometry = Geometry::Point(wbvector::Coord::xy(0.0, 0.0));
+                let mut geometry = Geometry::Point(crate::vector::Coord::xy(0.0, 0.0));
                 for _ in 0..depth {
                     geometry = Geometry::GeometryCollection(vec![geometry]);
                 }

@@ -358,7 +358,7 @@ impl PyLayer {
     /// Returns:
     ///     dict: The FeatureCollection.
     fn to_geojson<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let text = wbvector::geojson::to_string(self.resolved().as_ref());
+        let text = terrio::vector::to_geojson_string(self.resolved().as_ref());
         py.import("json")?.call_method1("loads", (text,))
     }
 
@@ -539,9 +539,13 @@ impl PyLayer {
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
-    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name no
-    ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
-    ///         XLSX and vector tiles take the CSV and GeoJSON names, each for its own format).
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
+    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
+    ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
+    ///         (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         tile `MAXZOOM`. A name no writer of the output takes raises
+    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
+    ///         the CSV and GeoJSON names, each for its own format).
     ///     style_table: KML and KMZ output: shared styles, by id, as OGR style strings, for the
     ///         features whose `OGR_STYLE` is `@id`. By default, the table of the dataset the layer
     ///         came from; other formats get each feature's style.
@@ -586,9 +590,13 @@ impl PyLayer {
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
-    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name no
-    ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
-    ///         XLSX and vector tiles take the CSV and GeoJSON names, each for its own format).
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
+    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
+    ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
+    ///         (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         tile `MAXZOOM`. A name no writer of the output takes raises
+    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
+    ///         the CSV and GeoJSON names, each for its own format).
     ///
     /// Returns:
     ///     bytes: The file's contents. Shapefiles require a `.shp.zip` filename and
@@ -698,9 +706,13 @@ impl PyVectorDataset {
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
-    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name no
-    ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
-    ///         XLSX and vector tiles take the CSV and GeoJSON names, each for its own format).
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
+    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
+    ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
+    ///         (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         tile `MAXZOOM`. A name no writer of the output takes raises
+    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
+    ///         the CSV and GeoJSON names, each for its own format).
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (path, driver=None, *, kmz_resources=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
     fn write(

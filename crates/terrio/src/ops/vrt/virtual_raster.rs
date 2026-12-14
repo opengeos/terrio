@@ -2049,6 +2049,7 @@ fn apply_source_dataset(
         valid: valid.as_deref(),
         width: area.width,
         height: area.height,
+        row0: 0,
         src_type: if kernel.is_some() || mask_band { DataType::F64 } else { ds.raster.data_type },
         src_rect: [rect[0] - area.x as f64, rect[1] - area.y as f64, rect[2], rect[3]],
         dst_rect: [ctx.dst[0] - window.x as f64, ctx.dst[1] - window.y as f64, ctx.dst[2], ctx.dst[3]],
@@ -2686,6 +2687,7 @@ impl Reader {
                     valid: None,
                     width,
                     height,
+                    row0: 0,
                     src_type: data_type,
                     src_rect: if src.src_rect[0].is_nan() { [0., 0., width as f64, height as f64] } else { src.src_rect },
                     dst_rect: [src.dst_rect[0] - window.x as f64, src.dst_rect[1] - window.y as f64, src.dst_rect[2], src.dst_rect[3]],
@@ -7037,22 +7039,22 @@ mod inventory_tests {
             );
             let vrt =
                 VirtualRaster::from_xml(xml).unwrap().into_lazy(dir.path(), HashMap::from([("unrelated-alias".into(), source)])).unwrap();
-            let mut layer = wbvector::Layer::new("tiles");
-            layer.add_field(wbvector::FieldDef::new("location", wbvector::FieldType::Text));
-            let mut feature = wbvector::Feature::with_geometry(
+            let mut layer = crate::vector::Layer::new("tiles");
+            layer.add_field(crate::vector::FieldDef::new("location", crate::vector::FieldType::Text));
+            let mut feature = crate::vector::Feature::with_geometry(
                 0,
-                wbvector::Geometry::polygon(
+                crate::vector::Geometry::polygon(
                     vec![
-                        wbvector::Coord::xy(0., 0.),
-                        wbvector::Coord::xy(1., 0.),
-                        wbvector::Coord::xy(1., 1.),
-                        wbvector::Coord::xy(0., 1.),
+                        crate::vector::Coord::xy(0., 0.),
+                        crate::vector::Coord::xy(1., 0.),
+                        crate::vector::Coord::xy(1., 1.),
+                        crate::vector::Coord::xy(0., 1.),
                     ],
                     vec![],
                 ),
                 1,
             );
-            feature.attributes[0] = wbvector::FieldValue::Text("vrt-alias".into());
+            feature.attributes[0] = crate::vector::FieldValue::Text("vrt-alias".into());
             layer.push(feature);
             let catalog = crate::catalog::RasterCatalog::from_lazy_layer(
                 layer,
@@ -7169,23 +7171,23 @@ mod inventory_tests {
         });
         let run = || -> Result<()> {
             let url = format!("http://{address}/root.vrt");
-            let mut layer = wbvector::Layer::new("tiles");
-            layer.add_field(wbvector::FieldDef::new("location", wbvector::FieldType::Text));
+            let mut layer = crate::vector::Layer::new("tiles");
+            layer.add_field(crate::vector::FieldDef::new("location", crate::vector::FieldType::Text));
             for name in ["a", "b"] {
-                let mut feature = wbvector::Feature::with_geometry(
+                let mut feature = crate::vector::Feature::with_geometry(
                     layer.features.len() as u64,
-                    wbvector::Geometry::polygon(
+                    crate::vector::Geometry::polygon(
                         vec![
-                            wbvector::Coord::xy(0., 0.),
-                            wbvector::Coord::xy(1., 0.),
-                            wbvector::Coord::xy(1., 1.),
-                            wbvector::Coord::xy(0., 1.),
+                            crate::vector::Coord::xy(0., 0.),
+                            crate::vector::Coord::xy(1., 0.),
+                            crate::vector::Coord::xy(1., 1.),
+                            crate::vector::Coord::xy(0., 1.),
                         ],
                         vec![],
                     ),
                     1,
                 );
-                feature.attributes[0] = wbvector::FieldValue::Text(name.into());
+                feature.attributes[0] = crate::vector::FieldValue::Text(name.into());
                 layer.push(feature);
             }
             let options = crate::catalog::CatalogOptions {
@@ -7211,7 +7213,7 @@ mod inventory_tests {
             #[cfg(feature = "sqlite")]
             {
                 for feature in &mut layer.features {
-                    feature.attributes[0] = wbvector::FieldValue::Text(url.clone());
+                    feature.attributes[0] = crate::vector::FieldValue::Text(url.clone());
                 }
                 let index = dir.path().join("remote.gti.gpkg");
                 crate::write_vector(&[layer], index.to_str().unwrap(), &Default::default())?;

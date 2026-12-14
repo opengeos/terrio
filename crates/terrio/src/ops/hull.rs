@@ -25,13 +25,13 @@
 
 use super::simplify::{dist, orient};
 use crate::vector::open_ring;
+use crate::vector::{Coord, Ring};
 use crate::{Error, Geometry, Result};
 use rstar::{
     AABB, Envelope, RTree,
     primitives::{GeomWithData, Rectangle},
 };
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use wbvector::{Coord, Ring};
 
 type P = (f64, f64);
 fn xy(c: &Coord) -> P {

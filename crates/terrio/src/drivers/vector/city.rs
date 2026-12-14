@@ -3,7 +3,7 @@
 
 //! Shared flat fields and expansion accounting for city-model readers.
 use crate::Result;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 pub(super) const CITY_ID: usize = 0;
 pub(super) const LOD: usize = 2;

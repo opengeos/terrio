@@ -29,3 +29,27 @@ fn interlis_import_reports_what_it_wrote_and_fails_without_an_output() {
     assert!(!run(&[&path("none.xtf"), &missing]).status.success());
     assert!(!std::path::Path::new(&missing).exists());
 }
+
+#[test]
+fn interlis_import_types_the_columns_with_models_and_names_what_does_not_fit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name).to_str().unwrap().to_string();
+    let model = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T = CLASS A = N : 0 .. 99; END A; CLASS E = X : TEXT; END E; END T;\nEND M.\n";
+    let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"><M.T.A TID="1"><N>7</N></M.T.A><M.T.A TID="2"><N>x</N></M.T.A></M.T></DATASECTION></TRANSFER>"#;
+    std::fs::write(path("a.xtf"), xtf).unwrap();
+    std::fs::write(path("m.ili"), model).unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_terrio")).arg("interlis-import").args(args).output().unwrap();
+
+    let output = run(&[&path("a.xtf"), &path("a.gpkg"), "--models", &path("m.ili"), "--json"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["empty_tables"], 1);
+    assert_eq!(report["text_columns"][0]["column"], "N");
+    assert_eq!(report["text_columns"][0]["example"], "x");
+
+    // A model that is not valid stops the import and leaves no output.
+    std::fs::write(path("bad.ili"), "INTERLIS 2.3; MODEL").unwrap();
+    let output = run(&[&path("a.xtf"), &path("b.gpkg"), "--models", &path("bad.ili")]);
+    assert!(!output.status.success() && !std::path::Path::new(&path("b.gpkg")).exists());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("line 1"));
+}

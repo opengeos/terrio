@@ -1,0 +1,113 @@
+name: Different result from GDAL
+description: terrio reads, writes or computes something differently from GDAL.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        terrio aims to give GDAL's results. Some differences are deliberate: check [Intentional divergences from GDAL](https://terrio.dev/gdal/#intentional-divergences-from-gdal) first.
+        A report with a file and both commands usually becomes a test that holds GDAL's values.
+
+  - type: textarea
+    id: difference
+    attributes:
+      label: What differs
+      description: What GDAL gives and what terrio gives instead, as precisely as you can (a pixel, a feature, a metadata item).
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: kind
+    attributes:
+      label: Kind of difference
+      options:
+        - label: Pixel or attribute values
+        - label: Geometries
+        - label: Nodata or masks
+        - label: Data types
+        - label: Georeferencing or CRS
+        - label: Metadata
+        - label: File structure (tiling, compression, overviews, layer or field definitions)
+        - label: terrio fails or refuses where GDAL succeeds
+
+  - type: textarea
+    id: terrio-command
+    attributes:
+      label: terrio command or code
+      description: In a code block.
+      placeholder: |
+        ```sh
+        terrio warp input.tif output.tif --t-srs EPSG:3857 -r bilinear
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: gdal-command
+    attributes:
+      label: GDAL command or code
+      description: The GDAL command, or the rasterio, pyogrio or osgeo code, that gives the result you expected.
+      placeholder: |
+        ```sh
+        gdalwarp -t_srs EPSG:3857 -r bilinear input.tif output.tif
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: data
+    attributes:
+      label: Data
+      description: |
+        Attach a small file (zip it first), link one that is public, or give a command that creates one.
+        If you cannot share it, paste `gdalinfo` or `ogrinfo -so` of the input.
+    validations:
+      required: true
+
+  - type: textarea
+    id: outputs
+    attributes:
+      label: Output of both
+      description: For example `gdalinfo -stats` or `ogrinfo` of both outputs, or the values that differ.
+      render: shell
+
+  - type: input
+    id: gdal-version
+    attributes:
+      label: GDAL version
+      description: '`gdalinfo --version`, or `rasterio.__gdal_version__` or `pyogrio.__gdal_version__` in Python.'
+      placeholder: e.g. GDAL 3.13.3
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: terrio version
+      description: '`terrio --version`, `python -c "import terrio; print(terrio.__version__)"` or `version()` in JavaScript.'
+      placeholder: e.g. 0.13.1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where
+      multiple: true
+      options:
+        - Command line (terrio)
+        - MCP server (terrio mcp)
+        - Python package
+        - JavaScript / WebAssembly (terrio-js)
+        - Rust crate (terrio)
+        - Web app or playground
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: e.g. Ubuntu 24.04 x86_64, macOS 15 arm64, Windows 11 x86_64
+    validations:
+      required: true

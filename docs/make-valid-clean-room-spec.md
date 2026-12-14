@@ -1,5 +1,10 @@
 # Independent tile polygon repair: implementer specification
 
+> **Historical approved input (2026-10-29).** The status and instructions below
+> describe the handoff before implementation. The replacement has since landed;
+> see [Independent tile polygon repair](make-valid-implementation.md) for its
+> integration, provenance and validation. The original specification is preserved below.
+
 Version 2, 2026-10-29. Repository baseline:
 `0281ec0add52008c051cd024ab9a23ca855055d7`.
 

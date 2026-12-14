@@ -2,11 +2,11 @@
 use geo::{Area, BooleanOps, HausdorffDistance, Validation};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use terrio::vector::{Coord, Ring};
 use terrio::{
     Feature, Geometry, Layer,
     ops::{hull, simplify, vector_geom},
 };
-use wbvector::{Coord, Ring};
 
 fn decode(hex: &str) -> Geometry {
     let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect::<Vec<_>>();
@@ -63,6 +63,13 @@ fn edges(g: &Geometry) -> BTreeSet<(Point, Point)> {
             for g in gs {
                 result.extend(edges(g));
             }
+        }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => {
+            result.extend(edges(&g.to_linear()));
         }
     }
     result

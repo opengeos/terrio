@@ -1673,13 +1673,13 @@ mod tests {
         #[cfg(remote)]
         {
             let _serial = crate::http::cache_test_guard();
-            let mut layer = wbvector::Layer::new("points");
-            layer.add_field(wbvector::FieldDef::new("name", wbvector::FieldType::Text));
+            let mut layer = crate::vector::Layer::new("points");
+            layer.add_field(crate::vector::FieldDef::new("name", crate::vector::FieldType::Text));
             for i in 0..5000 {
-                layer.push(wbvector::Feature {
+                layer.push(crate::vector::Feature {
                     fid: i,
-                    geometry: Some(wbvector::Geometry::point(i as f64, 0.0)),
-                    attributes: vec![wbvector::FieldValue::Text(format!("row {i} {}", "x".repeat(100)))],
+                    geometry: Some(crate::vector::Geometry::point(i as f64, 0.0)),
+                    attributes: vec![crate::vector::FieldValue::Text(format!("row {i} {}", "x".repeat(100)))],
                 });
             }
             let bytes = crate::drivers::vector::geopackage::to_bytes(&[layer]).unwrap();
@@ -1973,8 +1973,8 @@ mod tests {
 
     #[test]
     fn layers_and_rasters_in_one_file() {
-        let mut layer = wbvector::Layer::new("points").with_epsg(4326);
-        layer.add_feature(Some(wbvector::Geometry::point(1.0, 2.0)), &[]).unwrap();
+        let mut layer = crate::vector::Layer::new("points").with_epsg(4326);
+        layer.add_feature(Some(crate::vector::Geometry::point(1.0, 2.0)), &[]).unwrap();
         let cfg =
             crate::raster::RasterConfig { cols: 300, rows: 2, bands: 1, data_type: DataType::U16, cell_size: 0.5, ..Default::default() };
         let data = RasterData::from_f64_vec(DataType::U16, (0..600).map(f64::from).collect());
@@ -2003,9 +2003,9 @@ mod tests {
     fn a_feature_range_keeps_those_features_of_each_layer() {
         use std::io::Write as _;
         let points = |name: &str, n: u32| {
-            let mut layer = wbvector::Layer::new(name).with_epsg(4326);
+            let mut layer = crate::vector::Layer::new(name).with_epsg(4326);
             for i in 0..n {
-                layer.add_feature(Some(wbvector::Geometry::point(f64::from(i), 0.0)), &[]).unwrap();
+                layer.add_feature(Some(crate::vector::Geometry::point(f64::from(i), 0.0)), &[]).unwrap();
             }
             layer
         };
@@ -2024,9 +2024,9 @@ mod tests {
         zip.finish().unwrap();
         let member = format!("/vsizip/{}/points.gpkg", archive.to_str().unwrap());
         // The x of each layer's points.
-        let xs = |layers: &[wbvector::Layer]| {
-            let x = |f: &wbvector::Feature| match &f.geometry {
-                Some(wbvector::Geometry::Point(c)) => c.x,
+        let xs = |layers: &[crate::vector::Layer]| {
+            let x = |f: &crate::vector::Feature| match &f.geometry {
+                Some(crate::vector::Geometry::Point(c)) => c.x,
                 other => panic!("not a point: {other:?}"),
             };
             layers.iter().map(|l| (l.name.clone(), l.features.iter().map(x).collect::<Vec<_>>())).collect::<Vec<_>>()

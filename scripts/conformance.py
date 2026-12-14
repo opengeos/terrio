@@ -29,6 +29,7 @@ Suites:
     pam-metadata      band descriptions, metadata, scales, offsets and units from .aux.xml
                       sidecars vs gdalinfo -json (compare_pam_metadata_with_gdal.py)
     overviews         source overview selection and HTTP COG bytes vs gdalwarp -ovr
+    bigtiff           BIGTIFF=YES/NO/IF_NEEDED/IF_SAFER at GDAL's thresholds (compare_bigtiff_with_gdal.py)
     supplied-overviews  COG overviews supplied as arrays vs GDAL's OVERVIEWS=FORCE_USE_EXISTING copy
                       (compare_supplied_overviews_with_gdal.py)
     cog-copy-overviews  COG written from a GeoTIFF with overviews vs gdal_translate -of COG, which
@@ -63,6 +64,9 @@ Suites:
     flatgeobuf-output fixed-schema writes, unindexed order and spatial filters vs GDAL (osgeo)
     vector-geom       simplify, segmentize, hulls, swap-xy, set-geom-type, combine and sort vs
                       gdal vector and GEOS (compare_vector_geom_with_gdal.py)
+    curves            RFC 49 circular-arc curves in GML/XPlanGML, GeoPackage, GeoParquet,
+                      INTERLIS, reprojection and set-geom-type vs GDAL 3.13.3
+                      (compare_curves_with_gdal.py)
     arrow             Arrow and GeoArrow export and import (compare_arrow_with_gdal.py)
     gpkg              GeoPackage updates and R-tree filters (compare_gpkg_with_gdal.py)
     gpkg-tiles        GeoPackage PNG, JPEG and WebP tile pyramids by window and overview
@@ -88,7 +92,7 @@ Suites:
     transform-batches  mixed-validity Python batches and Natural Earth points vs GDAL
 
 Usage:
-    python scripts/conformance.py ../terrio-data [--output docs/conformance.md] [--json FILE]
+    python scripts/conformance.py ../terrio-data [--output target/conformance-current.md] [--json FILE]
         [--only SUITE,...] [--skip SUITE,...] [--terrio target/release/terrio] [--jobs N]
         [--remote] [--strict] [--hecras-data DIR]
 
@@ -721,6 +725,33 @@ def suite_deflate(ctx):
         suite.cases.append(Case("Deflate", row["name"], IDENTICAL if row["status"] == "identical" else DIFFERS, row["detail"]))
     if len(rows) < 5 or code and not any(case.status == DIFFERS for case in suite.cases):
         suite.error = tail(err or out) or "incomplete Deflate comparisons"
+    return suite
+
+
+def suite_bigtiff(ctx):
+    """GeoTIFF BIGTIFF creation options against GDAL's GTiff driver, at the sizes its choice changes."""
+    suite = Suite("bigtiff", "BigTIFF creation options", "GDAL GTiff and COG drivers",
+                  "Sparse empty images created by GDAL and by terrio create-raster with BIGTIFF=YES, NO, IF_NEEDED and "
+                  "IF_SAFER on both sides of GDAL's 4.2 GB and 2 GB thresholds (padded tiles, strips, bands, compressed "
+                  "or not): the same TIFF version or the same refusal, terrio's file read by GDAL; a Float32 raster "
+                  "converted with every policy to GeoTIFF and COG, read back by GDAL sample for sample. Not compared: "
+                  "the known difference of compressed rows written as they come (IF_NEEDED), a BigTIFF once they could "
+                  "exceed 4 GiB.")
+    missing = missing_modules("numpy", "osgeo")
+    if missing:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_bigtiff_with_gdal.py"), "--terrio", ctx.terrio, "--json"])
+    try:
+        rows = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    statuses = {"identical": IDENTICAL, "not compared": NOT_COMPARED}
+    for row in rows:
+        suite.cases.append(Case("BIGTIFF", row["name"], statuses.get(row["status"], DIFFERS), row["detail"]))
+    if len(rows) < 33 or (code and not any(case.status == DIFFERS for case in suite.cases)):
+        suite.error = tail(err or out) or "incomplete BIGTIFF comparisons"
     return suite
 
 
@@ -4830,6 +4861,84 @@ def suite_vector_geom(ctx):
     return s
 
 
+def suite_curves(ctx):
+    """RFC 49 circular-arc curves in GML/XPlanGML, GeoPackage, GeoParquet, INTERLIS and set-geom-type."""
+    s = Suite(
+        "curves",
+        "Curved geometries (RFC 49)",
+        "GDAL 3.13.3 (OGR, ogr2ogr, gdal vector)",
+        "GML 3.2 / XPlanGML curves (Arc, ArcString, Circle, CircleByCenterPoint, ArcByCenterPoint, "
+        "CompositeCurve, Polygon/Ring, Surface/PolygonPatch, MultiCurve, MultiSurface), GeoPackage "
+        "round-trips with gpkg_extensions registration and exact arc R-tree envelopes, GML export "
+        "read back by GDAL, set-geom-type (--linear, --curve, --multi, --single, --geometry-type), "
+        "EPSG:25832 -> EPSG:4326 control-point reprojection, GeoParquet WKB round-trips, GeoJSON "
+        "linearization and INTERLIS 2.3 ARC import. Exact ISO WKB for lossless round-trips; "
+        "<= 1e-6 m for linearized UTM arcs (GDAL's unshifted circumcenter rounds ~2e-7 m at 5700 km) "
+        "and trig-derived GML center-point arcs; <= 1e-8 deg for reprojected control points.",
+    )
+    if missing_modules("osgeo"):
+        s.skipped = "needs osgeo"
+        return s
+    if not shutil.which("gdal") or not shutil.which("ogr2ogr"):
+        s.skipped = "needs gdal and ogr2ogr (GDAL >= 3.12)"
+        return s
+    from osgeo import gdal
+
+    if int(gdal.VersionInfo("VERSION_NUM")) < 3120000:
+        s.skipped = "needs GDAL >= 3.12 for gdal vector set-geom-type"
+        return s
+    with tempfile.TemporaryDirectory(prefix="terrio-curves-") as tmp:
+        report = os.path.join(tmp, "report.json")
+        code, out, err = run(
+            [
+                sys.executable,
+                str(SCRIPTS / "compare_curves_with_gdal.py"),
+                "--terrio",
+                ctx.terrio,
+                "--work-dir",
+                os.path.join(tmp, "outputs"),
+                "--json",
+                report,
+            ]
+        )
+        if code != 0 and not os.path.isfile(report):
+            s.error = tail(err or out)
+            return s
+        try:
+            results = json.loads(Path(report).read_text())["cases"]
+        except (OSError, KeyError, json.JSONDecodeError) as e:
+            s.error = str(e)
+            return s
+        for r in results:
+            name = r["name"]
+            group = next(
+                (
+                    g
+                    for g in (
+                        "gml-read",
+                        "gml-write",
+                        "gpkg",
+                        "set-geom-type",
+                        "reproject",
+                        "geoparquet",
+                        "geojson",
+                        "interlis",
+                    )
+                    if name.startswith(g)
+                ),
+                "curves",
+            )
+            detail = ""
+            if r["status"] != IDENTICAL:
+                detail = ", ".join(
+                    f"{k} {v:.3g}" if isinstance(v, float) else f"{k} {v}"
+                    for k, v in r.items()
+                    if k not in ("name", "status")
+                )
+            s.cases.append(Case(group, name, r["status"], detail))
+    return s
+
+
 def suite_vector_clip(ctx):
     """Vector clipping on real county, road and place features."""
     suite = Suite("vector-clip", "Vector clipping", "GDAL 3.13.3 gdal vector clip",
@@ -5280,6 +5389,7 @@ SUITES = OrderedDict(
         ("lerc-writer", suite_lerc_writer),
         ("webp-writer", suite_webp_writer),
         ("deflate", suite_deflate),
+        ("bigtiff", suite_bigtiff),
         ("supplied-overviews", suite_supplied_overviews),
         ("cog-copy-overviews", suite_cog_copy_overviews),
         ("windows", suite_windows),
@@ -5340,6 +5450,7 @@ SUITES = OrderedDict(
         ("coverage-simplify", suite_coverage_simplify),
         ("coverage-clean", suite_coverage_clean),
         ("vector-geom", suite_vector_geom),
+        ("curves", suite_curves),
         ("vector-clip", suite_vector_clip),
         ("vector-dataset", suite_vector_dataset),
         ("schema-dimensions", suite_schema_dimensions),
@@ -5489,16 +5600,13 @@ def markdown(suites, ctx, vers):
             "ECOSTRESS and OPERA, OpenStreetMap and more, with copies GDAL derives in other formats), and "
             "synthetic rasters for the driver round trips. Each case is **identical** to the reference, "
             "**within tolerance** (the suite says which), an **expected rejection**, **not compared**, "
-            "or **differs**. Regenerate this page with:"
+            "or **differs**."
         ),
         "",
         "Warp reference comparisons select `TERRIO_WARP_GRID=GDAL`; the separate warp-grid suite checks the default stable policy.",
         "",
-        "```sh",
-        "cargo build --release",
-        "cargo build --release -p terrio --example xlsx_workbook",
-        "python scripts/conformance.py ../terrio-data --output docs/conformance.md",
-        "```",
+        "See https://terrio.dev/testing/#the-conformance-suite for reference environment and build setup.",
+        "Write fresh reports under the build directory; docs/conformance.md retains a historical snapshot.",
         "",
         f"Generated on {datetime.date.today().isoformat()} with " + ", ".join(f"{name} {v}" for name, v in vers) + ".",
         "",

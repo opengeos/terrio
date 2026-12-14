@@ -1056,6 +1056,25 @@ The [CityJSON 1.1](https://www.cityjson.org/specs/1.1.3/) and
 [2.0 specifications](https://www.cityjson.org/specs/2.0.2/) and their published JSON
 Schemas define conformance. GDAL 3.13.3 has no CityJSON driver.
 
+### Curved geometries
+
+Terrio represents the five ISO SQL/MM (GDAL RFC 49) circular-arc curve geometry types in its
+native vector model (`CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, and
+`MultiSurface`, with XY/XYZ/XYM/XYZM coordinates) and preserves exact circular-arc envelopes and
+control-point reprojection.
+
+- **Lossless curve I/O**: GeoPackage (ISO WKB with automatic `gpkg_geom_*` registration in
+  `gpkg_extensions` and exact arc R-tree envelopes), GML 3.2 / XPlanGML (`gml:Curve`,
+  `gml:CompositeCurve`, `gml:Arc`, `gml:ArcString`, `gml:Circle`, `gml:ArcByCenterPoint`,
+  `gml:CircleByCenterPoint`, `gml:Polygon`/`gml:Surface`/`gml:PolygonPatch` with `gml:Ring`,
+  `gml:MultiCurve`, `gml:MultiSurface`), GeoParquet WKB, ISO WKB / EWKB, ISO WKT / EWKT,
+  and INTERLIS 2.3 `ARC` segments (read).
+- **Linear-only formats** (GeoJSON, Shapefile, FlatGeobuf, KML, GPX, MapInfo, TopoJSON, MVT, etc.):
+  curves are approximated on write at GDAL's default 4° arc step. Use
+  `terrio set-geom-type --linear` or `--curve` (and `--geometry-type`) to convert explicitly.
+- **Explicitly refused**: CityGML/CityJSON writers refuse non-linear curves rather than
+  silently approximating city-model geometry.
+
 ### GML axis order
 
 The simple-feature GML reader normalizes authority-order identifiers (URNs and
@@ -1158,6 +1177,35 @@ layer's CRS: override it with `--s-srs` in the same conversion that reprojects w
 does not reproject). Without a schema,
 a number written with a leading zero (`0025`) is text, as in GDAL.
 
+### GML write options and geometry-level GML
+
+GML 3.2 output takes two layer creation options through `terrio convert --lco`, Python's `options`
+on `write_vector` / `Layer.write` / `Layer.to_bytes`, JavaScript's `creationOptions`, and Rust's
+`VectorWriteOptions::gml` (`terrio::GmlWriteOptions`):
+
+| Option | Values | Meaning |
+|---|---|---|
+| `SRSNAME_FORMAT` | `OGC_URN` (default), `OGC_URL`, `SHORT` | How `srsName` is formatted (`urn:ogc:def:crs:EPSG::25832`, `http://www.opengis.net/def/crs/EPSG/0/25832`, or `EPSG:25832`). `OGC_URN` and `OGC_URL` swap XY for north/east authority CRSs; `SHORT` keeps traditional GIS XY order. |
+| `COMPOUND_CURVE` | `COMPOSITE_CURVE` (default), `CURVE` | `COMPOSITE_CURVE` writes `CompoundCurve` geometries as `<gml:CompositeCurve>` of `<gml:curveMember>`s (and curved polygon rings as multiple `<gml:curveMember>`s), matching GDAL 3.13.3. `CURVE` writes a single `<gml:Curve>` with `<gml:segments>` (`<gml:LineStringSegment>` and `<gml:ArcString>`). |
+
+Single GML, GeoJSON / JSON-FG, ISO WKB, PostGIS EWKB, and WKT geometries can also be parsed,
+formatted, transformed, and converted without a layer wrapper:
+
+- **Rust**: `Geometry::from_gml`, `Geometry::from_gml_with_options`, `Geometry::to_gml`,
+  `Geometry::from_geojson`, `Geometry::to_geojson` (`GeoJsonGeometryOptions`), `Geometry::to_jsonfg`,
+  `Geometry::from_wkb`, `Geometry::to_wkb`, `Geometry::from_ewkb`, `Geometry::to_ewkb`,
+  `Geometry::to_multi`, `Geometry::to_single`, `Geometry::force_to`, `Geometry::reproject`, and
+  `Transformer::transform_geometry`.
+- **Python**: `terrio.Geometry` (`from_gml`, `from_geojson`, `from_wkb`, `from_ewkb`, `from_wkt`,
+  `to_gml`, `to_geojson`, `to_jsonfg`, `to_wkb`, `to_ewkb`, `to_wkt`, `to_linear`, `to_curve`,
+  `to_multi`, `to_single`, `force_to`, `reproject`, `bounds`, `is_curved`, `has_z`, `has_m`) plus
+  WKB-in/WKB-out functions (`gml_to_wkb`, `wkb_to_gml`, `geojson_to_wkb`, `wkb_to_geojson`,
+  `reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`, `is_curved_wkb`, `wkb_bounds`, `to_multi_wkb`,
+  `to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`).
+- **JavaScript / WebAssembly**: `Geometry` (`fromGml`, `fromGeojson`, `fromWkb`, `ewkbSrid`,
+  `fromWkt`, `toGml`, `toGeojson`, `toJsonfg`, `toWkb`, `toEwkb`, `toWkt`, `toLinear`, `toCurve`,
+  `toMulti`, `toSingle`, `forceTo`, `reproject`, `bounds`, `isCurved`, `hasZ`, `hasM`).
+
 ### GML list properties
 
 GML properties are typed as GDAL's GML reader types them. A property the `.xsd` next to the file
@@ -1193,17 +1241,20 @@ to the schema's whitespace facet, as before; GDAL removes leading whitespace.
 
 The `INTERLIS` reader takes INTERLIS 2.3 transfer files (XTF) in UTF-8, by
 `.xtf` or by a `TRANSFER` root in the 2.3 namespace, without their `.ili` model.
-Each class or association is a layer named `Topic.Class`, with `TID` first.
+Each class or association is a layer named `Topic.Class`, with `TID` first (an attribute named
+`TID` is the column `TID_1`, and two attributes that both end up in `TID_1` are an error).
 Simple values are text; a reference is the identifier, or an object when it has a
 `BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
 are always a JSON array of `{"Model.Struct": {...}}`. The first geometry
 attribute of a class supplies the layer's geometry (Point for one `COORD`,
-MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection
-when kinds mix); without the model, layers have no declared geometry type
-(features in one layer may mix types) and no CRS. `ARC`
-segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
-errors. Model validation is not done. To keep the references as GeoPackage
-relations, use [`terrio interlis-import`](cli.md#interlis-import).
+MultiPoint for several, MultiLineString/MultiCurve, MultiPolygon/MultiSurface,
+or GeometryCollection when kinds mix); `ARC` segments (`C1`/`C2`, `A1`/`A2`,
+optional `C3`) are preserved as circular-arc curve geometries. Without the
+model, layers have no declared geometry type (features in one layer may mix
+types) and no CRS. Unknown line forms, `XMLBLBOX`, one-dimensional coordinates
+and incremental transfers are errors. Model validation is not done. To keep the
+references as GeoPackage relations, or to type the columns with the `.ili` models,
+use [`terrio interlis-import`](cli.md#interlis-import).
 
 `terrio convert` and `open_layers` read a local file as a stream: one pass spools
 the objects of each class to a temporary file, from which each layer is read in
@@ -1732,10 +1783,57 @@ geometry-column options to distinguish it from coordinate-like attributes.
   features. This is a subset of RFC 8142's permitted GeoJSON text types. An empty sequence
   remains valid and contains zero features.
 - **GeoParquet** is written as GeoParquet 1.1: the CRS as PROJJSON (none for EPSG:4326, which
-  the specification makes the default), a `geometry_bbox` covering column, and row groups of
-  65536 rows with statistics. Reading with a bounding box (`terrio convert --spat` on a Parquet
+  the specification makes the default), a `geometry_bbox` covering column (Float32 as GDAL
+  writes it, rounded outward so each box contains its geometry; a bounding-box read still
+  tests the geometry, so its rows are exact), and row groups of
+  65536 rows with statistics, Snappy-compressed; the `COMPRESSION` (`ZSTD` needs the `libzstd`
+  feature), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
+  GDAL's do. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
+  `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's
+  native encoding of GeoParquet 1.1 instead of WKB: the coordinates are in a struct (with Z
+  and M when the features have them), and the `geo` metadata names the type (`point`,
+  `polygon`...). The covering column is that of WKB output. The features must share one
+  geometry type (a type and its multi-part form count as the multi-part type) and the same
+  dimensions; mixed types, geometry collections and features that differ in Z or in M are
+  refused before the output is created. Vertices without Z (or M) inside a geometry that has
+  some are written as NaN, where WKB writes 0. The `geo` metadata lists the stored type
+  (`MultiPolygon` for polygons beside multipolygons), where GDAL lists each feature's own.
+  As in WKB output, an empty geometry (one with no bounds) is written as null (GDAL keeps it
+  empty) and takes no part in the type and dimension checks. GDAL writes only 2D and Z
+  geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`; terrio also writes M. `WKT` is refused.
+  `GEOMETRY_ENCODING=GEOARROW_INTERLEAVED` writes the same columns with the coordinates of each
+  vertex in a fixed-size list of 2 (x, y), 3 (plus Z) or 4 (Z and M) doubles instead of a struct,
+  as GDAL 3.13.3 does (it recommends `GEOARROW`); the `geo` metadata then names `geoarrow.point`,
+  `geoarrow.polygon`... where the struct layout has `point`, `polygon`. The restrictions of
+  `GEOARROW` apply. The Arrow field names are GeoArrow's recommended `xy` and `xyz` (`xym` for
+  M alone) and `vertices`/`rings`..., not the `element` of GDAL, which reads and writes the same
+  values; a null geometry stays null, where GDAL writes a point with NaN coordinates. terrio reads
+  the interleaved files of GDAL and of other GeoArrow writers.
+  `GEOMETRY_NAME` names the geometry column (`geometry` by default, and the `geo` metadata's
+  `primary_column`), `WRITE_COVERING_BBOX=NO` leaves out the covering column and its metadata, and
+  `COVERING_BBOX_NAME` names it (`<geometry name>_bbox` by default), as GDAL 3.13.3's do. A name
+  that another column has (a field, or the geometry or covering column) is refused before the
+  output is created, where GDAL writes two columns of one name. Without a source option GDAL keeps
+  the geometry column name of a GeoParquet source (`geom` stays `geom`); terrio
+  writes `geometry` unless `GEOMETRY_NAME` is given. A reader finds both columns through the `geo`
+  metadata; a file with no covering column is read with a bounding box by testing each geometry,
+  and no row group is skipped.
+  `SORT_BY_BBOX=YES` writes the features in the Hilbert order of the centres of their bounding
+  boxes (the code of `terrio vector sort`, on the layer's extent), so that each row group covers a
+  compact area and a bounding-box read skips the others; features with no bounding box go last.
+  Values, CRS, `geo` metadata and covering column are those of an unsorted write; only the order
+  of the rows changes (because GeoParquet does not store feature IDs and readers assign them from
+  row positions, read-back feature IDs change when sorting moves a feature). The whole layer is
+  held in memory to be sorted, about 330 bytes for a point with a few fields and 1.6 KB for a
+  12-vertex polygon, and a streamed conversion (`terrio convert`) to sorted GeoParquet is refused
+  with a resource-limit error once the features read would take more than half the memory the
+  process can use (the sorted write also holds a row group copy, Arrow batches and the encoded
+  file) when a memory limit is known; without a known limit (such as on WebAssembly), the whole
+  layer is held and sorted with no limit. The Python and JavaScript writers, which already hold
+  the layer, do not check it. GDAL 3.13.3 spills to a temporary GeoPackage and orders by the leaves
+  of its R-tree: its order differs, and its row groups are not cut at its leaves.
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every
   object type and field type, in their charset, and seamless tables; they are written with their
   spatial index, which GDAL uses for spatial filters. Views and DBF-backed tables are not read.

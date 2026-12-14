@@ -79,7 +79,7 @@ appearance require a separate future design.
 
 ## Completed: Practical GDAL feature parity
 
-All nine items in [#238](https://github.com/opengeos/terrio/issues/238) are complete
+The items in [#238](https://github.com/opengeos/terrio/issues/238) are complete
 as of 2026-10-24. The [gap analysis](https://terrio.dev/gdal-parity-recommendations/) records the
 supported scope and validation criteria. These additions build on the operations
 and drivers below.

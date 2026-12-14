@@ -4,13 +4,13 @@
 //! CityJSON encoding of the existing flat vector view, according to the published schemas.
 //! GDAL 3.13.3 has no CityJSON writer and is not a conformance reference.
 use super::city_write::{COMMON_FIELDS, Primitive, field, flatten, has_city_fields, json_field, property, xyz};
+use crate::vector::{Coord, FieldValue, Layer};
+#[cfg(test)]
+use crate::vector::{Feature, FieldType, Geometry, Ring};
 use crate::{Error, Result, crs::SpatialRef};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use wbvector::{Coord, FieldValue, Layer};
-#[cfg(test)]
-use wbvector::{Feature, FieldType, Geometry, Ring};
 
 /// The CityJSON version to write. The current default is 2.0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn ordinary_xyz_points_and_lines_become_generic_objects() {
         let mut layer = Layer::new("ordinary");
-        layer.add_field(wbvector::FieldDef::new("label", FieldType::Text));
+        layer.add_field(crate::vector::FieldDef::new("label", FieldType::Text));
         layer.push(Feature {
             fid: 42,
             attributes: vec![FieldValue::Text("point".into())],
@@ -693,9 +693,9 @@ mod tests {
     fn explicit_identity_and_type_fields_enable_typed_layers_without_reader_columns() {
         let mut layer = Layer::new("buildings");
         for name in ["city_id", "city_type", "lod"] {
-            layer.add_field(wbvector::FieldDef::new(name, FieldType::Text));
+            layer.add_field(crate::vector::FieldDef::new(name, FieldType::Text));
         }
-        layer.add_field(wbvector::FieldDef::new("height", FieldType::Float));
+        layer.add_field(crate::vector::FieldDef::new("height", FieldType::Float));
         layer.push(Feature {
             fid: 0,
             attributes: vec![
@@ -760,7 +760,7 @@ mod tests {
     fn ordinary_partial_city_column_pairs_remain_attributes() {
         for name in ["city_id", "city_type"] {
             let mut layer = Layer::new("ordinary");
-            layer.add_field(wbvector::FieldDef::new(name, FieldType::Text));
+            layer.add_field(crate::vector::FieldDef::new(name, FieldType::Text));
             layer.push(Feature { fid: 0, attributes: vec![FieldValue::Text("original".into())], geometry: None });
             let output: Value = serde_json::from_slice(&to_bytes(&[layer], CityJsonVersion::V2_0).unwrap()).unwrap();
             let object = &output["CityObjects"]["_terrio_0_0"];

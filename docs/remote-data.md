@@ -148,19 +148,39 @@ a response cut short fails the read. A bbox read of the whole `.shp` and `.dbf` 
 the bytes GDAL does; fetching only the `.dbf` rows of the records in the box would save bytes, but
 their scattered requests cost more than the bytes they save on a fast link.
 
-A FlatGeobuf file at a URL whose file name ends in `.fgb` (not a feature service's request),
+A FlatGeobuf file at a URL whose file name ends in `.fgb`, or names no format and whose first bytes
+are FlatGeobuf's (an object key without an extension; not a feature service's request),
 converted by `terrio convert` or `terrio.convert` to an output written as a stream, or opened by
-`terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
-then its features in one request) to a temporary file, which the conversion or the stream reads a
-chunk of features at a time; `--spat` filters the features as they are read. A conversion
-downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
-(a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
-stream read the same copy. With a bbox, the profile pass reads the file again by range requests. A
-read given a spatial filter
-(`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
-reads the index by range requests and fetches only the features found; without one,
-`terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
-and reads every feature of the copy into memory, the bytes GDAL reads.
+`terrio.open_stream` without a bbox, is read without its spatial index: its first bytes, then its
+features in one request that starts with the first batch, which a chunk of features at a time takes
+as the features arrive (the transfer stays a few MiB ahead of the decoding), so the first batch comes
+after its own bytes rather than the whole file's; `--spat` filters the features as they are read. A `convert` of a file
+with an index whose `--spat` rectangle is in the layer's CRS and finds at most 16 MiB of features
+(their sizes in the file, from a search of the index) reads the index by range requests and fetches
+only the features found, as a bbox read does, and holds them in memory; the search's requests are
+served from the cache to that read. The streamed features are read instead when the file has no index,
+when the filter has a CRS of its own (`--spat-srs`, `--s-srs`), when the reader has a feature
+range, when the search finds more than 16 MiB of features or would read more than 4 MiB of the
+index (or over 65,536 disjoint runs), when the filter's share of the file's extent estimates over
+32 MiB of feature data (not searched), or when a request of the search fails. This applies to
+`convert` only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox
+that does not contain the file's extent. A conversion to an output that profiles the layer first
+downloads it once to a temporary file, and so does a stream without a bbox whose Arrow schema
+depends on the values (a geometry encoding other than WKB, or date fields), whose first batch comes
+after the whole download: the pass that profiles the layer and the stream read the same copy. With a bbox, the
+layer found through the index is read once and the profile pass reads it where it is, so its
+features are fetched once, whatever the block cache holds; a stream with `columns`, or a feature
+range, still profiles through a second read, which the block cache serves only while the features
+found fit in it. A read given a spatial filter (`VectorOpenOptions::spatial_filter`, the `bbox` of
+`terrio.open_stream` and `terrio.open_vector`) reads the index by range requests and fetches only
+the features found, unless the filter contains the extent in the file's header (every feature is
+inside it, and GDAL skips the index then too): the file is then read without its index, each
+feature checked against the filter (a stream as the features arrive, and so is
+`terrio.open_vector`). Without a filter, `terrio.open_vector` of a FlatGeobuf URL decodes the layer
+from the features as they arrive, as a stream does, in two requests that fetch the header and the
+features but not the index (the bytes GDAL reads, in far fewer requests): the file is neither
+downloaded nor held in memory beside the layer. A file without an index read with a filter is still
+downloaded to a temporary file, which `terrio.open_vector` reads into memory.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is
@@ -396,7 +416,7 @@ The GDAL variable is read when the terrio one is not set.
 | `TERRIO_HTTP_MAX_RETRY` | `GDAL_HTTP_MAX_RETRY` | 3 |
 | `TERRIO_HTTP_RETRY_DELAY` (seconds, doubled each retry) | `GDAL_HTTP_RETRY_DELAY` | 0.5 |
 | `TERRIO_HTTP_BLOCK_SIZE` (bytes) | `CPL_VSIL_CURL_CHUNK_SIZE` | 65536 |
-| `TERRIO_HTTP_CACHE_SIZE` (bytes): the block cache of each open file, and the process-wide cache | `CPL_VSIL_CURL_CACHE_SIZE` | 67108864 |
+| `TERRIO_HTTP_CACHE_SIZE` (bytes): the block cache of each open file, and the process-wide cache | `CPL_VSIL_CURL_CACHE_SIZE` | 67108864; in a process that can use less than 1 GiB (a cgroup's memory limit) the open files share an eighth of that memory, and the process-wide cache has a quarter of that again |
 | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 | `TERRIO_HTTP_CAINFO` (additional PEM CA bundle) | `GDAL_HTTP_CAINFO` | none |
 | `TERRIO_HTTP_UNSAFESSL=YES` (do not verify TLS certificates or hostnames; takes precedence over a CA bundle, and its connections and cached bytes never mix with verified ones) | `GDAL_HTTP_UNSAFESSL` | off |

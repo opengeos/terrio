@@ -386,6 +386,7 @@ impl VrtDataset {
                     valid: valid.as_deref(),
                     width: r.cols,
                     height: r.rows,
+                    row0: 0,
                     src_type: r.data_type,
                     src_rect,
                     dst_rect: src.dst_rect,
@@ -843,6 +844,9 @@ pub(crate) struct SourceRead<'a> {
     pub width: usize,
     /// The source's height.
     pub height: usize,
+    /// The source row `values` (and `valid`) start at: they hold rows `row0..`, the source's
+    /// whole width each ([`SourceRead::source_rows`] tells which rows a read needs).
+    pub row0: usize,
     /// The source's data type (resampled values are rounded to it, as GDAL does).
     /// A `sum` is not: its value goes to the output's type as it is.
     pub src_type: DataType,
@@ -883,25 +887,58 @@ impl SourceRead<'_> {
         retained: usize,
         f: impl Fn(f64) -> T + Sync + Send,
     ) -> Result<()> {
-        let Some(w) = self.window(dw as f64, dh as f64, dw, dh) else { return Ok(()) };
-        let (ow, oh) = (w.out_size.0, w.out_size.1);
-        if ow == 0 || oh == 0 {
-            return Ok(());
-        }
+        self.read_rows_with_retained(dw, dh, 0..dh, out, retained, f)
+    }
+
+    /// The source pixel `(x, y)`'s index in `values`.
+    #[inline]
+    fn at(&self, x: usize, y: usize) -> usize {
+        (y - self.row0) * self.width + x
+    }
+
+    /// The rows `rows` of a read of the whole destination of `dw × dh` pixels ([`Self::read`])
+    /// into `out`, `rows.len()` rows of `dw` pixels: each pixel is computed as the whole read
+    /// computes it, so that reads of consecutive row ranges give the whole read, whatever the
+    /// ranges. `values` need only hold the source rows [`Self::source_rows`] gives for `rows`.
+    pub fn read_rows<T: Send>(
+        &self,
+        dw: usize,
+        dh: usize,
+        rows: std::ops::Range<usize>,
+        out: &mut [T],
+        f: impl Fn(f64) -> T + Sync + Send,
+    ) -> Result<()> {
+        self.read_rows_with_retained(dw, dh, rows, out, 0, f)
+    }
+
+    /// [`Self::read_rows`], accounting for buffers retained by a caller.
+    fn read_rows_with_retained<T: Send>(
+        &self,
+        dw: usize,
+        dh: usize,
+        rows: std::ops::Range<usize>,
+        out: &mut [T],
+        retained: usize,
+        f: impl Fn(f64) -> T + Sync + Send,
+    ) -> Result<()> {
+        // Rows past `out` are not read.
+        let rows = rows.start..rows.end.min(rows.start + out.len() / dw.max(1));
+        let Some((w, ra, rb)) = self.rows_window(dw, dh, &rows) else { return Ok(()) };
+        let ow = w.out_size.0;
         let is_valid = |i: usize| self.valid.is_none_or(|m| m[i]);
         let output_bytes = std::mem::size_of_val(out);
-        // The destination rows the source covers.
-        let start = (w.out_off.1 * dw).min(out.len());
-        let end = ((w.out_off.1 + oh) * dw).min(out.len());
-        let rows = &mut out[start..end];
+        // The destination rows the source covers, among those read: window rows `ra..rb`.
+        let first = w.out_off.1 + ra - rows.start;
+        let lines = &mut out[first * dw..(first + rb - ra) * dw];
         let x0 = w.out_off.0;
         if self.copies(&w) {
             let [c0, r0, c1, r1] = self.copy_span(&w);
-            crate::par::chunks_mut(rows, dw, |r, line| {
+            crate::par::chunks_mut(lines, dw, |k, line| {
+                let r = ra + k;
                 if !(r0..r1).contains(&r) {
                     return;
                 }
-                let row = (w.req_off.1 + r) * self.width + w.req_off.0;
+                let row = self.at(w.req_off.0, w.req_off.1 + r);
                 for c in c0..c1 {
                     if is_valid(row + c) {
                         line[x0 + c] = f(self.values.get(row + c));
@@ -918,22 +955,21 @@ impl SourceRead<'_> {
         }
         let (fx, fy, fw, fh) = (w.dreq_off.0, w.dreq_off.1, w.dreq_size.0, w.dreq_size.1);
         if self.resampling == Resampling::Nearest {
-            const EPS: f64 = 1e-10;
             let incx = fw / ow as f64;
-            let incy = fh / oh as f64;
-            crate::par::chunks_mut(rows, dw, |r, line| {
+            crate::par::chunks_mut(lines, dw, |k, line| {
+                let r = ra + k;
                 if !(r0..r1).contains(&r) {
                     return;
                 }
-                let sy = ((r as f64 + 0.5) * incy + fy + EPS).max(sy0 as f64).min((sy1 - 1) as f64) as usize;
-                let mut sxf = 0.5 * incx + fx + EPS;
+                let sy = self.nearest_row(&w, r);
+                let mut sxf = 0.5 * incx + fx + NEAREST_EPS;
                 for c in 0..ow {
                     let sx = sxf.max(sx0 as f64).min((sx1 - 1) as f64) as usize;
                     sxf += incx;
                     if !(c0..c1).contains(&c) {
                         continue;
                     }
-                    let i = sy * self.width + sx;
+                    let i = self.at(sx, sy);
                     if is_valid(i) {
                         line[x0 + c] = f(self.values.get(i));
                     }
@@ -944,20 +980,22 @@ impl SourceRead<'_> {
         let retained = retained
             .checked_add(output_bytes)
             .ok_or_else(|| Error::ResourceLimit("a resampling working set is too large to allocate".into()))?;
+        let oh = w.out_size.1;
         let res = if self.resampling == Resampling::Average {
-            gdal_average(self, w.req_off, (fx, fy, fw, fh), (ow, oh), retained)
+            gdal_average_with_origin(self, w.req_off, (fx, fy, fw, fh), (ow, oh), None, ra..rb, retained)
         } else {
-            resample_window(self, (fx, fy, fw, fh), (ow, oh), retained)
+            resample_window(self, (fx, fy, fw, fh), (ow, oh), ra..rb, retained)
         }?;
         // A `sum` adds shares of source pixels, which neither the source type's precision nor its
         // range holds: it is passed on as it is, for `f` to store in the output's type.
         let keep = self.working_float || self.resampling == Resampling::Sum;
-        crate::par::chunks_mut(rows, dw, |r, line| {
+        crate::par::chunks_mut(lines, dw, |k, line| {
+            let r = ra + k;
             if !(r0..r1).contains(&r) {
                 return;
             }
             for c in c0..c1 {
-                match res[r * ow + c] {
+                match res[k * ow + c] {
                     Some(v) => line[x0 + c] = f(if keep { v } else { convert_value(v, self.src_type) }),
                     None => {
                         if let Some(v) = self.invalid_value {
@@ -968,6 +1006,64 @@ impl SourceRead<'_> {
             }
         });
         Ok(())
+    }
+
+    /// The window of a whole read of `dw × dh` pixels, and the rows `ra..rb` of its output block
+    /// (from `out_off.1`) among the destination rows `rows`; `None` when it draws none of them.
+    fn rows_window(&self, dw: usize, dh: usize, rows: &std::ops::Range<usize>) -> Option<(Window, usize, usize)> {
+        let w = self.window(dw as f64, dh as f64, dw, dh)?;
+        let (ow, oh) = w.out_size;
+        if ow == 0 || oh == 0 {
+            return None;
+        }
+        let first = w.out_off.1.max(rows.start);
+        let last = (w.out_off.1 + oh).min(rows.end).min(dh);
+        if first >= last {
+            return None;
+        }
+        let off = w.out_off.1;
+        Some((w, first - off, last - off))
+    }
+
+    /// The source row a nearest-neighbour read through `w` samples for its output row `r`, as
+    /// GDAL rounds it, among the source rows the read uses.
+    fn nearest_row(&self, w: &Window, r: usize) -> usize {
+        let [_, sy0, _, sy1] = self.cover();
+        let incy = w.dreq_size.1 / w.out_size.1 as f64;
+        ((r as f64 + 0.5) * incy + w.dreq_off.1 + NEAREST_EPS).max(sy0 as f64).min((sy1 - 1) as f64) as usize
+    }
+
+    /// The source rows a read of the destination rows `rows` of a whole read of `dw × dh`
+    /// pixels ([`Self::read_rows`]) uses: `None` when it uses none. Only the read's geometry is
+    /// used, not `values`. For GDAL's average, these are the rows of the whole read's chunks
+    /// (of about 1024 × 1024 source pixels), whose validity decides how each of their pixels is
+    /// averaged.
+    pub fn source_rows(&self, dw: usize, dh: usize, rows: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let (w, ra, rb) = self.rows_window(dw, dh, &rows)?;
+        let (ow, oh) = w.out_size;
+        let range = if self.copies(&w) {
+            let [_, r0, _, r1] = self.copy_span(&w);
+            w.req_off.1 + ra.max(r0)..w.req_off.1 + rb.min(r1)
+        } else {
+            let [_, r0, _, r1] = self.written(&w);
+            let [sx0, sy0, sx1, sy1] = self.cover();
+            if sx1 <= sx0 || sy1 <= sy0 {
+                return None;
+            }
+            let (fx, fy, fw, fh) = (w.dreq_off.0, w.dreq_off.1, w.dreq_size.0, w.dreq_size.1);
+            match self.resampling {
+                Resampling::Nearest => {
+                    let (a, b) = (ra.max(r0), rb.min(r1));
+                    if a >= b {
+                        return None;
+                    }
+                    self.nearest_row(&w, a)..self.nearest_row(&w, b - 1) + 1
+                }
+                Resampling::Average => gdal_average_rows(self, w.req_off, (fw / ow as f64, fh / oh as f64), (ow, oh), ra..rb),
+                _ => resample_rows(self, (fx, fy, fw, fh), (ow, oh), ra..rb),
+            }
+        };
+        (range.start < range.end).then_some(range)
     }
 
     /// How a read of the whole destination of `dw × dh` pixels copies source pixels, when it
@@ -1239,6 +1335,9 @@ pub(crate) fn src_dst_window(
     })
 }
 
+/// The epsilon of GDAL's nearest-neighbour source positions.
+const NEAREST_EPS: f64 = 1e-10;
+
 /// A read of source pixels one for one ([`SourceRead::plain_copy`]): source pixel
 /// `(src.0 + c, src.1 + r)` goes to destination pixel `(dst_x + c, dst_rows.start + r)`, for `c`
 /// below `cols`.
@@ -1384,33 +1483,45 @@ fn resampling_values(s: &SourceRead, width: usize, height: usize, retained: usiz
     Ok(crate::dataset::fallible::filled(n, None, what)?)
 }
 
+/// The source rows [`gdal_average_with_origin`] reads for the output rows `rows`: those of the
+/// chunks the rows are in, whose validity decides how all their pixels are averaged.
+fn gdal_average_rows(
+    s: &SourceRead,
+    req_off: (usize, usize),
+    ratio: (f64, f64),
+    out: (usize, usize),
+    rows: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let (mut y0, mut y1) = (usize::MAX, 0);
+    for (dst, src) in gdal_chunks(s, req_off, ratio, out, 0) {
+        if dst[1] < rows.end && rows.start < dst[1] + dst[3] {
+            y0 = y0.min(src[1]);
+            y1 = y1.max(src[3]);
+        }
+    }
+    if y0 >= y1 { 0..0 } else { y0..y1 }
+}
+
 /// Averages a source window into `out` pixels with the arithmetic of GDAL's overview code
 /// (`GDALResampleChunk_AverageOrRMS_T()`, through `GDALRasterBand::RasterIOResampled()`): per
 /// chunk, a weighted sum scaled by the pixel count where the chunk has no nodata pixel (and, at a
 /// factor of two, GDAL's sum of quarters in the work type), a sum over the valid pixels otherwise,
-/// in the work type of the source's data type; `None` where no pixel is valid.
-pub(crate) fn gdal_average(
-    s: &SourceRead,
-    req_off: (usize, usize),
-    win: (f64, f64, f64, f64),
-    out: (usize, usize),
-    retained: usize,
-) -> Result<Vec<Option<f64>>> {
-    gdal_average_with_origin(s, req_off, win, out, None, retained)
-}
-
-/// Average with an explicit RasterIO reference frame, preserving virtual-output offsets.
+/// in the work type of the source's data type; `None` where no pixel is valid. `origin` gives an
+/// explicit RasterIO reference frame, preserving virtual-output offsets. Only the output rows
+/// `rows` (of `out.1`) are computed, `rows.len()` rows of `out.0` values, each as for the whole
+/// output.
 pub(crate) fn gdal_average_with_origin(
     s: &SourceRead,
     req_off: (usize, usize),
     win: (f64, f64, f64, f64),
     out: (usize, usize),
     origin: Option<[f64; 8]>,
+    rows: std::ops::Range<usize>,
     retained: usize,
 ) -> Result<Vec<Option<f64>>> {
     let (fx, fy, fw, fh) = win;
     let (ow, oh) = out;
-    let mut res = resampling_values(s, ow, oh, retained)?;
+    let mut res = resampling_values(s, ow, rows.len(), retained)?;
     if ow == 0 || oh == 0 {
         return Ok(res);
     }
@@ -1436,8 +1547,8 @@ pub(crate) fn gdal_average_with_origin(
         Some(nd) if v == wt.cast(nd) => wt.nodata_replacement(nd),
         _ => v,
     };
-    let val = |x: usize, y: usize| wt.cast(s.values.get(y * s.width + x));
-    let valid = |x: usize, y: usize| s.valid.is_none_or(|m| m[y * s.width + x]);
+    let val = |x: usize, y: usize| wt.cast(s.values.get(s.at(x, y)));
+    let valid = |x: usize, y: usize| s.valid.is_none_or(|m| m[s.at(x, y)]);
     // Within its rectangles, a read averages the part of each destination pixel inside them:
     // footprints are clipped to `src_rect`, request-relative `[x0, y0, x1, y1]`, and only the
     // source pixels that meet it are read.
@@ -1449,6 +1560,11 @@ pub(crate) fn gdal_average_with_origin(
     let cover = s.cover();
     for (dst, src) in gdal_chunks(s, req_off, ratio, out, 0) {
         let [dx0, dy0, nx, ny] = dst;
+        // Chunks outside the rows read: the whole output's chunks, so that each pixel is computed
+        // as for the whole output (the chunk's validity decides how it is averaged).
+        if dy0 >= rows.end || dy0 + ny <= rows.start {
+            continue;
+        }
         let [mut cx0, mut cy0, mut cx1, mut cy1] = src;
         if clip.is_some() {
             (cx0, cy0) = (cx0.max(cover[0]), cy0.max(cover[1]));
@@ -1514,7 +1630,7 @@ pub(crate) fn gdal_average_with_origin(
         // Absolute source coordinates of request-relative ones.
         let ax = |x: i64| (x - source_origin.0) as usize;
         let ay = |y: i64| (y - source_origin.1) as usize;
-        for j in dy0..dy0 + ny {
+        for j in dy0.max(rows.start)..(dy0 + ny).min(rows.end) {
             let a = delta.1 + (j as f64 + o[1]) * ratio.1;
             let b = delta.1 + (j as f64 + o[1] + 1.) * ratio.1;
             let (a, b, clipped) = match clip {
@@ -1530,7 +1646,7 @@ pub(crate) fn gdal_average_with_origin(
                 y1 += 1;
             }
             y1 = y1.min(ry1);
-            let line = &mut res[j * ow..(j + 1) * ow];
+            let line = &mut res[(j - rows.start) * ow..(j - rows.start + 1) * ow];
             if spacing_two && !clipped && y1 == y0 + 2 && !masked {
                 // A factor of two without nodata.
                 let (r0, r1) = (ay(y0), ay(y0 + 1));
@@ -1711,20 +1827,79 @@ fn resampling_scratch_bytes(s: &SourceRead, ratio: (f64, f64), out: (usize, usiz
     per_row.checked_mul(workers).filter(|&bytes| bytes <= isize::MAX as usize)
 }
 
+/// The rows `[y0, y1)` of output row `r`'s footprint `fy + r * ry .. + ry` that an area method
+/// reads: within its rectangles, the part inside `src_rect`.
+fn area_footprint(s: &SourceRead, r: usize, fy: f64, ry: f64) -> (f64, f64) {
+    let [_, by0, _, by1] = s.src_bounds();
+    let y0 = fy + r as f64 * ry;
+    (y0.max(by0), (y0 + ry).min(by1))
+}
+
+/// The source rows `[start, stop)` an area method reads for the footprint rows `[y0, y1)`.
+fn area_rows(s: &SourceRead, y0: f64, y1: f64) -> (usize, usize) {
+    let iy0 = (y0 + 1e-8).floor().max(0.0) as usize;
+    let iy1 = ((y1 - 1e-8).ceil() as usize).min(s.height).max(iy0 + 1).min(s.height);
+    (iy0, iy1)
+}
+
+/// A kernel's taps for output pixel `dst` along an axis, on the source pixels `[lo, hi)`: the
+/// first and past-the-last source pixels, and the kernel's scale and centre.
+fn kernel_taps(method: Resampling, dst: usize, ratio: f64, off: f64, lo: usize, hi: usize) -> (usize, usize, f64, f64) {
+    let radius = method.radius().max(1) as f64;
+    let center = (dst as f64 + 0.5) * ratio + off;
+    let scale = if 1.0 / ratio >= 1.0 { 1.0 } else { 1.0 / ratio };
+    let r = radius / scale;
+    let start = ((center - r + 0.5).floor() as i64).max(lo as i64) as usize;
+    let stop = ((center + r + 0.5) as i64).min(hi as i64).max(start as i64) as usize;
+    (start, stop, scale, center)
+}
+
+/// The source rows [`resample_window`] reads for the output rows `rows` (of `out.1`).
+fn resample_rows(s: &SourceRead, win: (f64, f64, f64, f64), out: (usize, usize), rows: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let (_, fy, _, fh) = win;
+    let ry = fh / out.1 as f64;
+    let [_, sy0, _, sy1] = s.cover();
+    let (mut lo, mut hi) = (usize::MAX, 0);
+    for r in rows {
+        let (a, b) = if s.resampling.is_area_based() {
+            let (y0, y1) = area_footprint(s, r, fy, ry);
+            if s.within_rects && y1 <= y0 {
+                continue;
+            }
+            area_rows(s, y0, y1)
+        } else {
+            let (start, stop, _, _) = kernel_taps(s.resampling, r, ry, fy, sy0, sy1);
+            (start, stop)
+        };
+        if a < b {
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+    }
+    if lo >= hi { 0..0 } else { lo..hi }
+}
+
 /// Resamples a floating-point source window to `out` pixels as GDAL's overview code does
 /// (`GDALRasterIOResampled()`): separable convolution kernels stretched when downsampling,
 /// coverage-weighted averages, or the most frequent value. A `sum` adds each valid source pixel
-/// times the share of its area inside the destination pixel.
-fn resample_window(s: &SourceRead, win: (f64, f64, f64, f64), out: (usize, usize), retained: usize) -> Result<Vec<Option<f64>>> {
+/// times the share of its area inside the destination pixel. Only the output rows `rows` (of
+/// `out.1`) are computed, `rows.len()` rows of `out.0` values, each as for the whole output.
+fn resample_window(
+    s: &SourceRead,
+    win: (f64, f64, f64, f64),
+    out: (usize, usize),
+    rows: std::ops::Range<usize>,
+    retained: usize,
+) -> Result<Vec<Option<f64>>> {
     let (fx, fy, fw, fh) = win;
     let (ow, oh) = out;
     let (rx, ry) = (fw / ow as f64, fh / oh as f64);
     let is_valid = |i: usize| s.valid.is_none_or(|m| m[i]);
-    let scratch = resampling_scratch_bytes(s, (rx, ry), out)
+    let scratch = resampling_scratch_bytes(s, (rx, ry), (ow, rows.len()))
         .and_then(|scratch| retained.checked_add(scratch))
         .ok_or_else(|| Error::ResourceLimit("resampling scratch is too large to allocate".into()))?;
-    let mut res = resampling_values(s, ow, oh, scratch)?;
-    if ow == 0 {
+    let mut res = resampling_values(s, ow, rows.len(), scratch)?;
+    if ow == 0 || oh == 0 {
         return Ok(res);
     }
     match s.resampling {
@@ -1738,12 +1913,10 @@ fn resample_window(s: &SourceRead, win: (f64, f64, f64, f64), out: (usize, usize
         | Resampling::Q3
         | Resampling::Sum => {
             // Within its rectangles, a destination pixel takes the part of its area inside them.
-            let [bx0, by0, bx1, by1] = s.src_bounds();
-            crate::par::chunks_mut(&mut res, ow, |r, line| {
+            let [bx0, _, bx1, _] = s.src_bounds();
+            crate::par::chunks_mut(&mut res, ow, |k, line| {
                 let mut vals: Vec<(f64, f64)> = Vec::new();
-                let y0 = fy + r as f64 * ry;
-                let y1 = y0 + ry;
-                let (y0, y1) = (y0.max(by0), y1.min(by1));
+                let (y0, y1) = area_footprint(s, rows.start + k, fy, ry);
                 for (c, cell) in line.iter_mut().enumerate() {
                     let x0 = fx + c as f64 * rx;
                     let x1 = x0 + rx;
@@ -1752,14 +1925,13 @@ fn resample_window(s: &SourceRead, win: (f64, f64, f64, f64), out: (usize, usize
                         continue;
                     }
                     vals.clear();
-                    let iy0 = (y0 + 1e-8).floor().max(0.0) as usize;
-                    let iy1 = ((y1 - 1e-8).ceil() as usize).min(s.height).max(iy0 + 1).min(s.height);
+                    let (iy0, iy1) = area_rows(s, y0, y1);
                     let ix0 = (x0 + 1e-8).floor().max(0.0) as usize;
                     let ix1 = ((x1 - 1e-8).ceil() as usize).min(s.width).max(ix0 + 1).min(s.width);
                     for y in iy0..iy1 {
                         let wy = (y1.min(y as f64 + 1.0) - y0.max(y as f64)).max(0.0);
                         for x in ix0..ix1 {
-                            let i = y * s.width + x;
+                            let i = s.at(x, y);
                             if !is_valid(i) {
                                 continue;
                             }
@@ -1776,14 +1948,9 @@ fn resample_window(s: &SourceRead, win: (f64, f64, f64, f64), out: (usize, usize
             });
         }
         method => {
-            let radius = method.radius().max(1) as f64;
             // A kernel's taps on the source pixels the read uses, `[lo, hi)`.
             let taps = |dst: usize, ratio: f64, off: f64, lo: usize, hi: usize| -> (usize, Vec<f64>) {
-                let center = (dst as f64 + 0.5) * ratio + off;
-                let scale = if 1.0 / ratio >= 1.0 { 1.0 } else { 1.0 / ratio };
-                let r = radius / scale;
-                let start = ((center - r + 0.5).floor() as i64).max(lo as i64) as usize;
-                let stop = ((center + r + 0.5) as i64).min(hi as i64).max(start as i64) as usize;
+                let (start, stop, scale, center) = kernel_taps(method, dst, ratio, off, lo, hi);
                 let w = (start..stop).map(|p| method.weight(scale * (p as f64 - center + 0.5))).collect();
                 (start, w)
             };
@@ -1794,8 +1961,8 @@ fn resample_window(s: &SourceRead, win: (f64, f64, f64, f64), out: (usize, usize
             // the result is rounded to float for them. The sums themselves stay in f64.
             let single = matches!(s.src_type, DataType::U8 | DataType::U16 | DataType::I8 | DataType::I16 | DataType::F32);
             let work = |v: f64| if single { v as f32 as f64 } else { v };
-            crate::par::chunks_mut(&mut res, ow, |r, line| {
-                let (y0, wys) = taps(r, ry, fy, sy0, sy1);
+            crate::par::chunks_mut(&mut res, ow, |k, line| {
+                let (y0, wys) = taps(rows.start + k, ry, fy, sy0, sy1);
                 // GDAL's `GDALResampleChunk_ConvolutionT` filters rows first: each row is the
                 // average of its valid pixels by their horizontal weights, or invalid when it has
                 // none (or too few consecutive ones for a kernel with negative weights). The
@@ -1808,7 +1975,7 @@ fn resample_window(s: &SourceRead, win: (f64, f64, f64, f64), out: (usize, usize
                     let (x0, wxs) = &xt[c];
                     rows.clear();
                     for j in 0..wys.len() {
-                        let row = (y0 + j) * s.width;
+                        let row = s.at(0, y0 + j);
                         let (mut acc, mut wsum) = (0.0, 0.0);
                         // An infinite nodata value (weight 0) makes the row NaN, as GDAL adds
                         // `value * weight * mask` for every pixel.
@@ -2117,6 +2284,7 @@ mod tests {
             valid: None,
             width: 4,
             height: 4,
+            row0: 0,
             src_type: DataType::F32,
             src_rect: [0.0, 0.0, 4.0, 4.0],
             dst_rect: [2.0, 1.0, 4.0, 4.0],
@@ -2153,6 +2321,7 @@ mod tests {
                 valid: Some(&valid),
                 width: 20,
                 height: 20,
+                row0: 0,
                 src_type: DataType::F32,
                 src_rect: [0.0, 0.0, 20.0, 20.0],
                 dst_rect: [0.0, 0.0, 40.0, 40.0],
@@ -2198,6 +2367,7 @@ mod tests {
             valid: None,
             width: 2,
             height: 2,
+            row0: 0,
             src_type: DataType::F32,
             src_rect: [0.0, 0.0, 2.0, 2.0],
             dst_rect: [0.0, 0.0, 4.0, 4.0],
@@ -2216,6 +2386,7 @@ mod tests {
             values: crate::ops::BandView::F64(&values),
             width: 3,
             height: 3,
+            row0: 0,
             src_rect: [0.0, 0.0, 3.0, 3.0],
             dst_rect: [0.0, 0.0, 2.0, 2.0],
             ..r
@@ -2245,6 +2416,7 @@ mod tests {
             valid: None,
             width: 3,
             height: 3,
+            row0: 0,
             src_type: DataType::F64,
             src_rect: [0.0, 0.0, 2.0, 2.0],
             dst_rect: [0.0, 0.0, 2.0, 2.0],
@@ -2289,6 +2461,7 @@ mod tests {
             valid: None,
             width: 1,
             height: 1,
+            row0: 0,
             src_type: DataType::U8,
             src_rect: [0.0, 0.0, 1.0, 1.0],
             dst_rect: [0.0, 0.0, 2.0, 2.0],
@@ -2304,6 +2477,7 @@ mod tests {
             values: crate::ops::BandView::F64(&two_hundreds),
             width: 2,
             height: 2,
+            row0: 0,
             src_rect: [0.0, 0.0, 2.0, 2.0],
             dst_rect: [0.0, 0.0, 1.0, 1.0],
             ..r
@@ -2346,6 +2520,7 @@ mod tests {
                     valid: None,
                     width,
                     height,
+                    row0: 0,
                     src_type: DataType::F64,
                     src_rect,
                     dst_rect,
@@ -2375,6 +2550,7 @@ mod tests {
             valid: None,
             width: 3,
             height: 1,
+            row0: 0,
             src_type: DataType::F64,
             src_rect: [0.0, 0.0, 1.0, 1.0],
             dst_rect: [0.0, 0.0, 2.5 + 1.5e-10, 1.0],

@@ -20,7 +20,7 @@
 //! it has M: with three numbers, the third is M only when the geometry has M and no Z.
 
 use crate::crs::SpatialRef;
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
+use crate::vector::{Coord, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// Numbers the features at `by_position`, which have no object id, by their place in the layer. A
 /// place that another feature's object id holds takes a number after every object id and place, as

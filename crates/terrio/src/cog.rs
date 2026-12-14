@@ -1679,6 +1679,13 @@ impl LazyRaster {
         }
     }
 
+    /// Whether a window read gives exactly the window of the whole raster's samples: a GeoTIFF's,
+    /// or one in memory. Other drivers may compute each window on its own (a VRT that resamples
+    /// pads each window by a fixed margin, as GDAL does), so a window can differ from the whole.
+    pub(crate) fn windows_are_whole_slices(&self) -> bool {
+        matches!(self.inner, Inner::Tiff(_) | Inner::Memory(_))
+    }
+
     /// Whether the pixels are read on demand (a GeoTIFF), rather than already in memory.
     pub fn is_lazy(&self) -> bool {
         matches!(self.inner, Inner::Tiff(_) | Inner::Source(..))
@@ -2334,6 +2341,13 @@ impl LazyRaster {
     /// # Ok::<(), terrio::Error>(())
     /// ```
     pub fn write(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
+        // A COG's writer compresses with a thread's buffers each: under a memory limit, with as
+        // many threads as the limit holds (the file is the same, written more slowly).
+        let cog = options.driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Cog);
+        if cog { crate::ops::strips::with_memory_threads(|| self.write_to(path, options)) } else { self.write_to(path, options) }
+    }
+
+    fn write_to(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
         let context = crate::stac::AssetReadContext::capture(self.asset_policy.clone());
         context.check()?;
         let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
@@ -2460,7 +2474,13 @@ impl LazyRaster {
         {
             header.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
         }
-        let rows = crate::ops::strips::strip_rows(width, bands, value_size, block);
+        // A COG write holds a slab and overview copies besides: its strips stay as they were.
+        // Tiled sources also keep `strip_rows`, even when a single tile covers the full width.
+        let block_width = match &self.inner {
+            Inner::Tiff(t) if driver != Some(RasterDriver::Cog) && !t.levels[0].tiled => Some(t.levels[0].block.0),
+            _ => None,
+        };
+        let rows = crate::ops::strips::strip_rows_of_blocks(width, bands, value_size, block, block_width);
         // Read on this thread, the next strip while the writer's thread compresses the last, and
         // handed to it once it is done (none queued): two strips at a time. Strips of whole rows of
         // a GeoTIFF's blocks read each block once, which the cache would keep for nothing (a VRT's
@@ -4273,6 +4293,8 @@ struct Level {
     reduced: bool,
     /// The tile or strip size.
     block: (usize, usize),
+    /// Whether the image is stored in tiles (rather than strips).
+    tiled: bool,
     /// The level of the `.ovr` file (see [`TiffRaster::ovr`]) this one is, rather than an image
     /// of this file.
     external: Option<usize>,
@@ -4522,6 +4544,7 @@ impl TiffRaster {
         let bits = dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).map_err(tiff_err)?.and_then(|v| v.first().copied()).unwrap_or(1);
         let reduced = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).ok().flatten().unwrap_or(0) & 1 != 0;
         let (cw, ch) = dec.chunk_dimensions();
+        let tiled = dec.get_chunk_type() == tiff::decoder::ChunkType::Tile;
         let mut levels = vec![Level {
             bits,
             ifd: 0,
@@ -4529,6 +4552,7 @@ impl TiffRaster {
             width: w as usize,
             height: h as usize,
             block: (cw as usize, ch as usize),
+            tiled,
             external: None,
             tables: None,
             codec: None,
@@ -4549,6 +4573,7 @@ impl TiffRaster {
                     let (ow, oh) = dec.dimensions().map_err(tiff_err)?;
                     let (cw, ch) = dec.chunk_dimensions();
                     let block = (cw as usize, ch as usize);
+                    let tiled = dec.get_chunk_type() == tiff::decoder::ChunkType::Tile;
                     let bits = dec
                         .find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
                         .map_err(tiff_err)?
@@ -4561,6 +4586,7 @@ impl TiffRaster {
                         width: ow as usize,
                         height: oh as usize,
                         block,
+                        tiled,
                         external: None,
                         tables: None,
                         codec: None,
@@ -4643,6 +4669,7 @@ impl TiffRaster {
                 width: l.width,
                 height: l.height,
                 block: l.block,
+                tiled: l.tiled,
                 external: Some(i),
                 tables: None,
                 codec: None,
@@ -8620,6 +8647,36 @@ mod tests {
 
             // Local file streamed to another path (`by_rows`): still accepted for streaming copy.
             assert!(local.overviews_to_copy(&other_str, &cog_auto).unwrap().is_some());
+            true
+        });
+    }
+
+    /// A COG written from a COG under a memory limit, with the threads and the rows of tiles it
+    /// holds, is the file written without the limit: its pixels and its copied overviews.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_cog_copied_under_a_memory_limit_is_the_file_copied_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.tif");
+        let (cols, rows) = (2048usize, 2048usize);
+        let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
+        let cfg = crate::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let ds = RasterDataset::new(crate::Raster::from_data_native(cfg, crate::raster::RasterData::U16(values)).unwrap(), false);
+        let options =
+            crate::RasterWriteOptions { driver: Some(RasterDriver::Cog), compression: Some("DEFLATE".into()), ..Default::default() };
+        crate::write_raster_dataset(&ds, src.to_str().unwrap(), &options).unwrap();
+        let src = src.to_str().unwrap().to_string();
+        let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
+        let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
+        crate::par::alone(120, move || {
+            LazyRaster::open(&src).unwrap().write(&free_path, &options).unwrap();
+            let written = {
+                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+                LazyRaster::open(&src).unwrap().write(&capped_path, &options)
+            };
+            written.unwrap();
+            assert_eq!(std::fs::read(&free_path).unwrap(), std::fs::read(&capped_path).unwrap());
+            assert!(crate::open_raster_lazy(&capped_path).unwrap().overviews().len() >= 2, "the overviews are copied");
             true
         });
     }

@@ -5,7 +5,7 @@
 
 //! SELECT planning and execution. Input features are borrowed until a result row is emitted.
 use super::*;
-use wbvector::{FieldDef, FieldType};
+use crate::vector::{FieldDef, FieldType};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Item {

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Borrowed flat primitives and metadata conventions shared by city-model encoders.
+use crate::vector::{Coord, Feature, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use serde_json::{Value, json};
-use wbvector::{Coord, Feature, FieldType, FieldValue, Geometry, Layer, Ring};
 
 fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("City-model writer: {message}"))
@@ -68,6 +68,13 @@ pub(super) fn flatten<'a>(geometry: &'a Geometry, depth: usize, out: &mut Vec<Pr
             for g in geometries {
                 flatten(g, depth + 1, out)?;
             }
+        }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => {
+            return Err(invalid("City-model output requires linear geometries; linearise curves with set-geom-type --linear first"));
         }
     }
     Ok(())

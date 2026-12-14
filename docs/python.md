@@ -145,11 +145,12 @@ see [GML open options](formats.md#gml-open-options); and `DATETIME`, `CRS`, `PAG
 and layer creation options in `options`, by their GDAL names, as `terrio convert --lco` takes
 them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
 `GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
-for XLSX; `FID`, the primary key column, for GeoPackage;
+for XLSX; `FID`, the primary key column, for GeoPackage; `SRSNAME_FORMAT` and `COMPOUND_CURVE` for GML; `COMPRESSION`, `COMPRESSION_LEVEL` and
+`ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME` for GeoParquet;
 `MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
 [`--lco`](cli.md#convert)). A name no writer of the output takes, or a name given twice (names
-are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX
-and vector tiles accept both the CSV and the GeoJSON names, and each applies to its own format
+are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX,
+GeoParquet and vector tiles accept both the CSV and the GeoJSON names, and each applies to its own format
 only. On `convert`, `options` holds raster creation options for a raster input and layer
 creation options for a vector input:
 
@@ -445,6 +446,22 @@ multi = terrio.set_geom_type("roads.gpkg", multi=True, dim="XYZ")
 ordered = terrio.sort(multi, method="strtree")
 ```
 
+For per-geometry codecs (such as GML and JSON-FG) without layer wrappers, `terrio.Geometry`
+and the WKB-in/WKB-out functions (`gml_to_wkb`, `wkb_to_gml`, `geojson_to_wkb`, `wkb_to_geojson`,
+`reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`, `is_curved_wkb`, `wkb_bounds`, `to_multi_wkb`,
+`to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`) preserve circular-arc curves and Z/M dimensions.
+The WKB functions accept either a single `bytes` (or `str`) payload or a sequence / Arrow binary
+array (processed in parallel with the GIL released).
+
+```python
+wkb = terrio.gml_to_wkb(gml_fragment)
+fg_json = terrio.wkb_to_geojson(wkb, allow_curve=True)
+wkb_25832 = terrio.reproject_wkb(wkb, "EPSG:31467", "EPSG:25832", only_best=True)
+ewkb = terrio.wkb_to_ewkb(wkb_25832, srid=25832)
+multi_wkb = terrio.to_multi_wkb(wkb_25832)
+bbox = terrio.wkb_bounds(wkb_25832)  # exact arc bounds
+```
+
 ## Operations
 
 The operations take the command-line options as keyword arguments. Inputs are paths or objects
@@ -504,7 +521,9 @@ reject duplicate names that differ only in case, such as `COMPRESS` and
 `compress`, so conflicting aliases cannot depend on a writer's precedence rules.
 `create_raster` requires `dst` whenever file-output options, including `options`, are supplied.
 For GeoTIFF/COG, `compress` overrides `options["COMPRESS"]`, and `bigtiff=True` forces BigTIFF
-even with `options={"BIGTIFF": "NO"}`. Explicit block-size creation options override `tile_size`:
+even with `options={"BIGTIFF": "NO"}`. `options["BIGTIFF"]` takes GDAL's `YES`, `NO`,
+`IF_NEEDED` (the default) and `IF_SAFER`, chosen as GDAL chooses (see `terrio::BigTiffPolicy`).
+Explicit block-size creation options override `tile_size`:
 `BLOCKXSIZE`/`BLOCKYSIZE` for tiled GeoTIFF, or `BLOCKSIZE` for COG. Otherwise `tile_size`
 supplies the tile dimensions. These GeoTIFF/COG precedence rules also apply to `Raster.write`.
 Other formats use their own writer rules; for example, netCDF's `options["COMPRESS"]`
@@ -1105,8 +1124,9 @@ must agree; data pages are not validated. See [CLI supported scope](cli.md#parqu
 leaving the input unchanged. Both preserve encoded table/index records and schema SQL.
 See [supported scope and storage safety](cli.md#geopackage-repacking).
 
-`import_interlis_gpkg(src, dst, *, epsg=None)` imports an INTERLIS 2.3 (XTF) file as a GeoPackage
-with its relations and returns the counts of what was written and left unrelated. See
+`import_interlis_gpkg(src, dst, *, epsg=None, models=None)` imports an INTERLIS 2.3 (XTF) file as a
+GeoPackage with its relations and returns the counts of what was written and left unrelated.
+`models` is a list of `.ili` files or directories (paths, not bytes) that types the columns. See
 [INTERLIS import](cli.md#interlis-import).
 
 ## COG validation

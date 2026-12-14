@@ -39,6 +39,7 @@ use crate::drivers::vector::datetime;
 use crate::drivers::vector::geoparquet as gp;
 use crate::drivers::vector::profile::LayerProfile;
 use crate::vector::open_ring;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use arrow_array::builder::{BinaryBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
@@ -50,7 +51,6 @@ use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 pub use arrow_array;
 pub use arrow_schema;
@@ -153,7 +153,7 @@ fn arrow_err(e: impl std::fmt::Display) -> Error {
 
 /// The GeoArrow native geometry types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Native {
+pub(crate) enum Native {
     Point,
     LineString,
     Polygon,
@@ -171,7 +171,12 @@ impl Native {
             GeometryType::MultiPoint => Self::MultiPoint,
             GeometryType::MultiLineString => Self::MultiLineString,
             GeometryType::MultiPolygon => Self::MultiPolygon,
-            GeometryType::GeometryCollection => return None,
+            GeometryType::GeometryCollection
+            | GeometryType::CircularString
+            | GeometryType::CompoundCurve
+            | GeometryType::CurvePolygon
+            | GeometryType::MultiCurve
+            | GeometryType::MultiSurface => return None,
         })
     }
 
@@ -187,7 +192,7 @@ impl Native {
         })
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Point => "point",
             Self::LineString => "linestring",
@@ -210,7 +215,7 @@ impl Native {
         }
     }
 
-    fn geometry_type(self) -> GeometryType {
+    pub(crate) fn geometry_type(self) -> GeometryType {
         match self {
             Self::Point => GeometryType::Point,
             Self::LineString => GeometryType::LineString,
@@ -325,23 +330,17 @@ fn column_kind(profile: &LayerProfile, i: usize, t: FieldType) -> Kind {
     }
 }
 
-/// The GeoArrow extension metadata of a layer's geometry column: its CRS as PROJJSON (or, for
-/// what cannot be converted, an authority code or the WKT). `{}` for an unknown CRS.
-fn crs_metadata(layer: &Layer) -> String {
-    let srs = SpatialRef::from_layer(layer);
+fn crs_metadata_for(srs: &SpatialRef, epsg: Option<u32>) -> serde_json::Value {
     if srs.is_unknown() {
-        return "{}".into();
+        return json!({});
     }
-    // As GDAL's Arrow streams: the EPSG definition of the code the CRS is identified as (an ESRI
-    // `.prj` included), otherwise the stored definition.
-    let epsg = crate::drivers::vector::naming_epsg(layer);
     let wkt = match epsg.and_then(|c| SpatialRef::from_epsg(c).ok()) {
         Some(s) => crate::drivers::wkt::gdal_wkt(&s),
         None => srs.to_file_wkt(),
     };
     // An ESRI CRS keeps its ESRI code, as PROJ identifies it.
     let esri = srs.esri.filter(|_| epsg.is_none());
-    let meta = match wkt.as_deref().and_then(|w| crate::drivers::vector::projjson::from_wkt1(w, epsg)) {
+    match wkt.as_deref().and_then(|w| crate::drivers::vector::projjson::from_wkt1(w, epsg)) {
         Some(mut projjson) => {
             if let Some(code) = esri {
                 projjson["id"] = json!({"authority": "ESRI", "code": code});
@@ -354,16 +353,36 @@ fn crs_metadata(layer: &Layer) -> String {
             (None, None, Some(w)) => json!({"crs": w}),
             (None, None, None) => json!({}),
         },
-    };
-    meta.to_string()
+    }
+}
+
+/// Encodes a [`SpatialRef`] as the JSON object stored in GeoArrow's `ARROW:extension:metadata`
+/// (`{"crs": ..., "crs_type": ...}`, or `{}` when unknown).
+pub fn crs_metadata_value(srs: &SpatialRef) -> serde_json::Value {
+    crs_metadata_for(srs, srs.epsg)
+}
+
+/// The GeoArrow extension metadata of a layer's geometry column: its CRS as PROJJSON (or, for
+/// what cannot be converted, an authority code or the WKT). `{}` for an unknown CRS.
+fn crs_metadata(layer: &Layer) -> String {
+    let srs = SpatialRef::from_layer(layer);
+    // As GDAL's Arrow streams: the EPSG definition of the code the CRS is identified as (an ESRI
+    // `.prj` included), otherwise the stored definition.
+    let epsg = crate::drivers::vector::naming_epsg(layer);
+    crs_metadata_for(&srs, epsg).to_string()
 }
 
 /// The native type a layer's geometries can be written as: their shared type, a mix of a type
 /// and its multi-part form counting as the multi-part form.
-fn native_type(layer: &Layer, profile: &LayerProfile) -> Result<Native> {
-    let t = match profile.features_type() {
+pub(crate) fn native_type(layer: &Layer, profile: &LayerProfile) -> Result<Native> {
+    native_type_of(layer, profile.features_type(), profile.no_geometry())
+}
+
+/// [`native_type`] for the type the geometries share (`None` for a mix) and whether there are none.
+pub(crate) fn native_type_of(layer: &Layer, shared: Option<GeometryType>, no_geometry: bool) -> Result<Native> {
+    let t = match shared {
         Some(t) => Some(t),
-        None if profile.no_geometry() => layer.geom_type,
+        None if no_geometry => layer.geom_type,
         None => {
             return Err(Error::Unsupported(format!(
                 "layer '{}' mixes geometry types, which GeoArrow's native encodings cannot hold: use WKB",
@@ -470,7 +489,7 @@ impl CoordBuf {
 }
 
 /// The data type of a native geometry column.
-fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> DataType {
+pub(crate) fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> DataType {
     let mut t = CoordBuf::data_type(z, m, layout);
     for name in kind.levels().iter().rev() {
         t = DataType::List(Arc::new(Field::new(*name, t, false)));
@@ -479,16 +498,27 @@ fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) ->
 }
 
 /// Builds a native geometry column from features.
-fn native_column(features: &[Feature], kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> Result<ArrayRef> {
+pub(crate) fn native_column(features: &[Feature], kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> Result<ArrayRef> {
+    native_column_of(features.iter().map(|f| f.geometry.as_ref()), kind, z, m, layout)
+}
+
+/// Builds a native geometry column from geometries, `None` being a null.
+pub(crate) fn native_column_of<'a>(
+    geometries: impl ExactSizeIterator<Item = Option<&'a Geometry>>,
+    kind: Native,
+    z: bool,
+    m: bool,
+    layout: CoordinateLayout,
+) -> Result<ArrayRef> {
     let depth = kind.levels().len();
     let mut coords = CoordBuf::new(z, m);
     // Offsets of each list level, outermost first.
     let mut offsets: Vec<Vec<usize>> = vec![vec![0]; depth];
-    let mut valid = Vec::with_capacity(features.len());
+    let mut valid = Vec::with_capacity(geometries.len());
     let nan = Coord { x: f64::NAN, y: f64::NAN, z: None, m: None };
-    for f in features {
-        valid.push(f.geometry.is_some());
-        let Some(g) = &f.geometry else {
+    for g in geometries {
+        valid.push(g.is_some());
+        let Some(g) = g else {
             if kind == Native::Point {
                 coords.push(&nan);
             }
@@ -776,7 +806,7 @@ fn find_geometry(schema: &Schema) -> Result<Option<GeometryColumn>> {
         let primary = geo["primary_column"].as_str().unwrap_or("geometry");
         if let Some(index) = schema.fields().iter().position(|f| f.name() == primary) {
             let col = &geo["columns"][primary];
-            let encoding = match col["encoding"].as_str().unwrap_or("WKB").to_ascii_lowercase().as_str() {
+            let encoding = match crate::drivers::vector::geoparquet::geo_encoding(col).as_str() {
                 "wkb" => Encoding::Wkb,
                 other => {
                     Encoding::Native(Native::from_name(other).ok_or_else(|| Error::Unsupported(format!("GeoParquet encoding '{other}'")))?)

@@ -20,7 +20,7 @@
 
 //! The list fields of GML features, typed and read as GDAL's GML reader types and reads them:
 //! integer, 64-bit integer, real, string and boolean lists, which terrio holds as JSON arrays
-//! ([`wbvector::FieldType::Json`] text) and records the OGR types of
+//! ([`crate::vector::FieldType::Json`] text) and records the OGR types of
 //! ([`crate::VectorDataset::ogr_type`]).
 //!
 //! A property is a list when the application schema declares it with a `maxOccurs` other than
@@ -36,7 +36,7 @@
 
 use super::super::xml::Element;
 use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
-use wbvector::FieldValue;
+use crate::vector::FieldValue;
 
 /// The text GDAL keeps for an element with `xsi:nil="true"` (`OGR_GML_NULL`).
 const NULL_MARKER: &str = "___OGR_GML_NULL___";

@@ -40,8 +40,10 @@ STAC assets (`STACTA`), GTI raster catalogs and raw-layout rasters can also be o
 (`LazyRaster`), to read windows, overviews and resampled outputs (`read_resampled`) without loading
 the whole image, and GRIB files to read a band at a time.
 
-Vector datasets are `wbvector::Layer`s: features with OGC simple-feature geometries (with Z and
-M), typed attributes and a schema. Point clouds use a columnar `PointCloud` model and chunked
+Vector datasets are `terrio::Layer`s (in `crates/terrio/src/vector/`, adapted from `wbvector`):
+features with OGC simple-feature and ISO SQL/MM circular-arc curve geometries (`CircularString`,
+`CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`, with Z and M), typed attributes and
+a schema. Point clouds use a columnar `PointCloud` model and chunked
 `PointCloudReader`, and multidimensional scientific stores expose hierarchical `multidim::Group`
 and `multidim::Array` views (`MdArray` in JavaScript) alongside their 2D raster views.
 
@@ -56,10 +58,10 @@ locking/recovery policy or crash rollback. New outputs stage privately until suc
 
 ## Building on whitebox_next_gen
 
-The `wbvector` and `wbprojection` crates supply the vector data model, vector fallback codecs and a
-fallback for projections terrio does not compute itself; the raster data model and legacy AIG, DTED,
-GRASS ASCII and PCRaster codecs were adapted from `wbraster` into `crates/terrio/src/` (MIT, see
-`NOTICE`). Testing upstream codecs against GDAL found codecs that decoded wrong pixels or lost
+The `wbprojection` crate supplies a fallback for projections terrio does not compute itself; the
+raster data model and legacy AIG, DTED, GRASS ASCII and PCRaster codecs were adapted from
+`wbraster`, and the vector data model (`Layer`, `Feature`, `Geometry`, `Schema`) was adapted from
+`wbvector` into `crates/terrio/src/` (MIT, see `NOTICE`). Testing upstream codecs against GDAL found codecs that decoded wrong pixels or lost
 georeferencing, so terrio has its own drivers for GeoTIFF, JPEG 2000, GRIB, Zarr, netCDF, HDF5, HFA,
 GeoPackage (on its own SQLite file reader and writer), PMTiles/MBTiles/MVT, the Esri formats, FlatGeobuf, CSV, XLSX,
 GeoJSON, GeoParquet, GML, GPX, KML, CityJSON, CityGML, DWG/DXF, TopoJSON, MapInfo, OSM, WFS,

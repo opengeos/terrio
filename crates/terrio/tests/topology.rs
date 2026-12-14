@@ -1,7 +1,7 @@
 //! Planar topology contracts, measured on known shapes independently of the algorithm.
 use terrio::ops::topology::{self, BufferOptions, CleanOptions, OverlayOperation as Op};
+use terrio::vector::Coord;
 use terrio::{Feature, FieldDef, FieldType, FieldValue as V, Geometry, Layer};
-use wbvector::Coord;
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Geometry {
     Geometry::polygon(vec![Coord::xy(x, y), Coord::xy(x + w, y), Coord::xy(x + w, y + h), Coord::xy(x, y + h), Coord::xy(x, y)], vec![])
@@ -18,7 +18,7 @@ fn layer(shapes: Vec<Option<Geometry>>) -> Layer {
     l
 }
 fn area(g: &Geometry) -> f64 {
-    let ring = |r: &wbvector::Ring| {
+    let ring = |r: &terrio::vector::Ring| {
         r.0.iter().zip(r.0.iter().cycle().skip(1)).take(r.0.len()).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f64>().abs() / 2.
     };
     match g {
@@ -198,7 +198,8 @@ fn cleaning_snaps_deduplicates_closes_and_drops_collapsed_parts() {
     let Some(Geometry::Point(c)) = &snapped.features[0].geometry else { panic!("point") };
     assert_eq!((c.x, c.y, c.z, c.m), (0.5, -0.5, Some(6.), Some(8.)));
     // The empty exterior drops its holes during cleanup, so check all coordinates first.
-    let bad_hole = Geometry::Polygon { exterior: wbvector::Ring(vec![]), interiors: vec![wbvector::Ring(vec![Coord::xy(f64::NAN, 0.)])] };
+    let bad_hole =
+        Geometry::Polygon { exterior: terrio::vector::Ring(vec![]), interiors: vec![terrio::vector::Ring(vec![Coord::xy(f64::NAN, 0.)])] };
     let error = topology::clean(&layer(vec![Some(bad_hole)]), &Default::default()).unwrap_err();
     assert!(matches!(error, terrio::Error::InvalidArgument(_)));
     let unclosed = Geometry::polygon(vec![Coord::xy(0., 0.), Coord::xy(1., 0.), Coord::xy(1., 1.), Coord::xy(0., 1.)], vec![]);

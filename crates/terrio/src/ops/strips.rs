@@ -20,6 +20,49 @@ pub(crate) fn strip_rows(width: usize, bands: usize, value_size: usize, block: O
     rows_of(strip_bytes(crate::usable_memory()), width, bands, value_size, block)
 }
 
+/// [`strip_rows`] for a raster read from a GeoTIFF's blocks of `block_width` pixels: when a strip
+/// would hold a single block (a 32768-pixel-wide image in strips of 1024 rows), it is decoded on
+/// one thread while the others wait for it, so a strip is made of two blocks (up to twice the usual
+/// bytes) and a read decodes both at once. `block_width` is `None` for any other source, which keeps
+/// [`strip_rows`], as does a process whose memory limit is under 3 GiB for 64 MiB blocks (the doubled
+/// strips in flight must fit an eighth of it; [`strips_in_turn`] reads below 1 GiB in turn), and
+/// WebAssembly, which decodes on one thread.
+pub(crate) fn strip_rows_of_blocks(
+    width: usize,
+    bands: usize,
+    value_size: usize,
+    block: Option<usize>,
+    block_width: Option<usize>,
+) -> usize {
+    strip_rows_of_blocks_within(crate::usable_memory(), width, bands, value_size, block, block_width)
+}
+
+fn strip_rows_of_blocks_within(
+    usable: Option<u64>,
+    width: usize,
+    bands: usize,
+    value_size: usize,
+    block: Option<usize>,
+    block_width: Option<usize>,
+) -> usize {
+    let rows = rows_of(strip_bytes(usable), width, bands, value_size, block);
+    let row = width.saturating_mul(bands.max(1)).saturating_mul(value_size);
+    match block.zip(block_width) {
+        // About 3 strips are in flight (read, queued, written), twice as big once doubled: they
+        // must fit an eighth of the memory a limit leaves. WebAssembly has no threads to decode with.
+        Some((h, bw))
+            if rows == h
+                && width.div_ceil(bw.max(1)) < 2
+                && h.saturating_mul(row) <= strip_bytes(usable)
+                && usable.is_none_or(|m| (6 * h as u64).saturating_mul(row as u64) <= m / 8)
+                && !cfg!(target_family = "wasm") =>
+        {
+            2 * h
+        }
+        _ => rows,
+    }
+}
+
 /// The bytes of values per strip when the process can use `usable` bytes: several strips are in
 /// flight at once, so a process under a memory limit (a cgroup's) takes smaller ones.
 fn strip_bytes(usable: Option<u64>) -> usize {
@@ -33,6 +76,34 @@ const SMALL_STRIP_BYTES: usize = 8 << 20;
 /// row of blocks when a row of blocks is larger).
 pub(crate) fn small_strip_rows(width: usize, bands: usize, value_size: usize, block: Option<usize>) -> usize {
     rows_of(SMALL_STRIP_BYTES, width, bands, value_size, block)
+}
+
+/// The bytes a thread takes while it decodes or compresses (a decoded block, the encoder's scratch
+/// and its chunks' buffers): about 3.5 MiB measured on 512-pixel DEFLATE tiles, 4 MiB counted.
+const THREAD_BYTES: usize = 4 << 20;
+
+/// The most threads a COG write uses when the process can use `usable` bytes: those whose
+/// buffers ([`THREAD_BYTES`] each) take an eighth of it, at least 2. `None` when that is no limit
+/// on a pool of `pool` threads.
+pub(crate) fn memory_threads(usable: Option<u64>, pool: usize) -> Option<usize> {
+    let threads = usize::try_from(usable? / 8).unwrap_or(usize::MAX) / THREAD_BYTES;
+    Some(threads.max(2)).filter(|&t| t < pool)
+}
+
+/// Runs `write`, a COG write, on the threads [`memory_threads`] allows the process (all the pool's
+/// when memory is no limit).
+pub(crate) fn with_memory_threads<R>(write: impl FnOnce() -> R) -> R {
+    match memory_threads(crate::usable_memory(), crate::par::pool_threads()) {
+        Some(threads) => crate::par::with_thread_limit(threads, write),
+        None => write(),
+    }
+}
+
+/// Whether a process that can use `usable` bytes reads its strips one at a time, each handed to
+/// the writer's thread without another read ahead or queued behind it: strips are then a sixteenth
+/// of the memory it can use or less ([`strip_bytes`]), too many in flight.
+pub(crate) fn strips_in_turn(usable: Option<u64>) -> bool {
+    usable.is_some_and(|m| strip_bytes(Some(m)) < STRIP_BYTES)
 }
 
 /// At most this many bytes of values in a row of the input's blocks that strips are aligned to: a
@@ -129,6 +200,8 @@ pub(crate) struct StripWriter {
     band_metadata_pam: Option<Vec<crate::BandMetadata>>,
     band1_color_table_pam: Option<Vec<[u8; 4]>>,
     source_mask: bool,
+    /// The thread cap of a COG written under a memory limit, restored when the writer is dropped.
+    _threads: Option<crate::par::ScopedLimitGuard>,
 }
 
 enum Inner {
@@ -189,6 +262,22 @@ impl StripWriter {
         copy: Option<&OverviewCopy>,
         queued: usize,
     ) -> Result<Self> {
+        Self::create_copying_with_reader_extra(header, path, options, source_mask, copy, queued, 0)
+    }
+
+    /// [`StripWriter::create_copying`], also reporting `reader_extra_elem` extra bytes per output
+    /// sample held by the caller's reader while converting or scaling the next strip.
+    pub(crate) fn create_copying_with_reader_extra(
+        header: &RasterDataset,
+        path: &str,
+        options: &RasterWriteOptions,
+        source_mask: bool,
+        copy: Option<&OverviewCopy>,
+        queued: usize,
+        reader_extra_elem: usize,
+    ) -> Result<Self> {
+        // Under a memory limit none wait for the writer's thread, as [`strips_in_turn`] reads them.
+        let queued = if strips_in_turn(crate::usable_memory()) { 0 } else { queued };
         let derived = crate::dataset::color_options(header, path, options);
         let options = derived.as_ref().unwrap_or(options);
         let mut inherited = options.inherited_from(header, options.driver.or_else(|| RasterDriver::for_extension(path)));
@@ -207,11 +296,22 @@ impl StripWriter {
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
         let band1_color_table_pam = crate::dataset::tiff_pam_band1_color_table(header, options).map(<[[u8; 4]]>::to_vec);
         let band_metadata_pam = (pam || has_categories || band1_color_table_pam.is_some()).then(|| options.band_metadata.clone());
-        let tiff = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)?;
+        let mut tiff = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)?;
+        // The caller reads the next strip while the writer's thread makes the call for this one.
+        if let Some(Tiff::Cog(w)) = &mut tiff {
+            w.reads_ahead(reader_extra_elem);
+        }
         if tiff.is_none() && copy.is_some() {
             return Err(Error::Unsupported("copied overviews are written by the COG writer terrio streams".into()));
         }
         if let Some(tiff) = tiff {
+            // A COG compresses (and its caller reads) with a thread's buffers each: under a memory
+            // limit, on as many threads as the limit holds until the writer is finished or dropped
+            // (the file is the same, written more slowly).
+            let threads = matches!(tiff, Tiff::Cog(_))
+                .then(|| memory_threads(crate::usable_memory(), crate::par::pool_threads()))
+                .flatten()
+                .map(crate::par::ScopedLimitGuard::enter);
             let inner = {
                 #[cfg(not(target_family = "wasm"))]
                 {
@@ -251,6 +351,7 @@ impl StripWriter {
                 band_metadata_pam,
                 band1_color_table_pam,
                 source_mask,
+                _threads: threads,
             });
         }
         let mut ds = header.clone();
@@ -267,6 +368,7 @@ impl StripWriter {
             band_metadata_pam: None,
             band1_color_table_pam: None,
             source_mask,
+            _threads: None,
         })
     }
 
@@ -474,7 +576,8 @@ impl Tiff {
 }
 
 /// Runs `work` on `n` strips in order, `read` reading each: on another thread, a strip ahead of
-/// the one worked on (in turn on WebAssembly).
+/// the one worked on (in turn on WebAssembly, and when [`strips_in_turn`]: a process under a
+/// memory limit holds a strip less).
 pub(crate) fn pipelined<R: Send>(
     n: usize,
     mut read: impl FnMut(usize) -> Result<R> + Send,
@@ -488,6 +591,22 @@ pub(crate) fn pipelined<R: Send>(
         Ok(())
     }
     #[cfg(not(target_family = "wasm"))]
+    if strips_in_turn(crate::usable_memory()) {
+        for i in 0..n {
+            work(i, read(i)?)?;
+        }
+        Ok(())
+    } else {
+        pipelined_ahead(n, read, work)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn pipelined_ahead<R: Send>(
+    n: usize,
+    mut read: impl FnMut(usize) -> Result<R> + Send,
+    mut work: impl FnMut(usize, R) -> Result<()>,
+) -> Result<()> {
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         // The caller's scoped thread limit and configuration scopes (such as HTTP headers for a
@@ -532,7 +651,7 @@ pub(crate) fn read_ahead<R: Send>(
     work: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
     #[cfg(not(target_family = "wasm"))]
-    let ahead = READ_AHEAD;
+    let ahead = if strips_in_turn(crate::usable_memory()) { 1 } else { READ_AHEAD };
     #[cfg(target_family = "wasm")]
     let ahead = 1;
     read_ahead_by(ahead, n, read, work)
@@ -679,6 +798,125 @@ mod tests {
         assert_eq!(strip_bytes(Some(4 << 20)), 1 << 20);
         // Still a whole row of the input's blocks: 512 rows of 64 KiB, whatever the budget.
         assert_eq!(rows_of(strip_bytes(Some(256 << 20)), 32768, 1, 2, Some(512)), 512);
+    }
+
+    #[test]
+    fn a_strip_of_one_block_takes_two_unless_read_in_turn() {
+        let wide = |usable, bw| strip_rows_of_blocks_within(usable, 32768, 1, 2, Some(1024), Some(bw));
+        // One 64 MiB block per strip: two, decoded together.
+        assert_eq!(wide(None, 32768), 2048);
+        assert_eq!(wide(Some(64 << 30), 32768), 2048);
+        // A memory limit holds the doubled strips (about 3 of 128 MiB) in an eighth of it: 3 GiB.
+        assert_eq!(wide(Some(4 << 30), 32768), 2048);
+        assert_eq!(wide(Some(3 << 30), 32768), 2048);
+        assert_eq!(wide(Some((3 << 30) - 1), 32768), 1024);
+        assert_eq!(wide(Some(1 << 30), 32768), 1024);
+        // Tiles across the image are decoded in parallel already; blocks of 512 rows fill a strip.
+        assert_eq!(wide(None, 1024), 1024);
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(512), Some(32768)), 1024);
+        // A block over 64 MiB stays alone, and strips read in turn keep their size.
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(2048), Some(32768)), 2048);
+        assert_eq!(wide(Some(512 << 20), 32768), 1024);
+        assert_eq!(strip_rows_of_blocks_within(Some(512 << 20), 32768, 1, 2, Some(256), Some(32768)), 512);
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, None, Some(32768)), 1024);
+        // A COG write, which holds more already, takes none.
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(1024), None), 1024);
+    }
+
+    /// Strips are read in turn, with none queued behind the one compressing, when they are smaller
+    /// than the usual 64 MB for the memory the process can use: under 1 GiB.
+    #[test]
+    fn strips_are_read_in_turn_under_a_memory_limit() {
+        assert!(!strips_in_turn(None));
+        assert!(!strips_in_turn(Some(64 << 30)));
+        assert!(!strips_in_turn(Some(1 << 30)));
+        assert!(strips_in_turn(Some(512 << 20)));
+        assert!(strips_in_turn(Some(256 << 20)));
+    }
+
+    /// A COG write under a memory limit takes the threads whose buffers fit an eighth of it (8 of a
+    /// larger pool in 256 MiB, never fewer than 2), and all of a pool they would not limit.
+    #[test]
+    fn a_cog_write_takes_the_threads_the_memory_it_can_use_holds() {
+        assert_eq!(memory_threads(None, 32), None);
+        assert_eq!(memory_threads(Some(256 << 20), 32), Some(8));
+        assert_eq!(memory_threads(Some(512 << 20), 32), Some(16));
+        assert_eq!(memory_threads(Some(16 << 20), 32), Some(2));
+        assert_eq!(memory_threads(Some(1 << 30), 32), None);
+        assert_eq!(memory_threads(Some(256 << 20), 8), None);
+        assert_eq!(memory_threads(Some(64 << 30), 32), None);
+    }
+
+    /// Under a memory limit, strips are read on the calling thread in turn, none ahead of the one
+    /// worked on; without one, on another thread.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn strips_are_read_on_the_calling_thread_under_a_memory_limit() {
+        let on_reader = || {
+            let caller = std::thread::current().id();
+            let mut readers = Vec::new();
+            pipelined(
+                3,
+                |_| Ok(std::thread::current().id()),
+                |_, reader| {
+                    readers.push(reader != caller);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            readers
+        };
+        assert_eq!(on_reader(), vec![true; 3]);
+        crate::par::alone(60, move || {
+            let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+            on_reader() == vec![false; 3]
+        });
+    }
+
+    /// A COG written in strips by any operation (here, as a mosaic does) under a memory limit is
+    /// the file written without it: its writer takes the memory threads whatever the caller.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_cog_strip_writer_under_a_memory_limit_writes_the_file_written_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (4096usize, 2048usize);
+        let grid = Grid { width: cols, height: rows, geo_transform: [0.0, 10.0, 0.0, 0.0, 0.0, -10.0] };
+        let header = raster_header(grid, DataType::U16, 1, None, &SpatialRef::default()).unwrap();
+        let options = RasterWriteOptions {
+            driver: Some(RasterDriver::Cog),
+            compression: Some("DEFLATE".into()),
+            creation_options: vec![("OVERVIEWS".into(), "NONE".into())],
+            ..Default::default()
+        };
+        let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
+        let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
+        crate::par::alone(120, move || {
+            let write = |path: &str| -> Result<()> {
+                let before = crate::par::threads();
+                let mut out = StripWriter::create(&header, path, &options)?;
+                // The caller's own work (reading, computing) is capped from here to the end.
+                let cap = memory_threads(crate::usable_memory(), crate::par::pool_threads());
+                assert_eq!(crate::par::threads(), cap.map_or(before, |t| t.min(before)));
+                for strip in 0..2 {
+                    let values = (0..cols * rows / 2).map(|i| ((i * 31 + strip * 7919 + i / cols) % 4099) as u16).collect();
+                    out.write(RasterData::U16(values), rows / 2)?;
+                }
+                out.finish()?;
+                assert_eq!(crate::par::threads(), before, "the cap is lifted once the file is written");
+                Ok(())
+            };
+            write(&free_path).unwrap();
+            let written = {
+                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+                // The cap applies where the pool is larger than it.
+                let pool = crate::par::pool_threads();
+                assert!(pool <= 2 || memory_threads(crate::usable_memory(), pool).is_some());
+                write(&capped_path)
+            };
+            written.unwrap();
+            assert_eq!(std::fs::read(&free_path).unwrap(), std::fs::read(&capped_path).unwrap());
+            true
+        });
     }
 
     /// An output gathered whole (a format other than GeoTIFF and COG) that the process cannot hold

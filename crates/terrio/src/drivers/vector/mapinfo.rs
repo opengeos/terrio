@@ -16,10 +16,10 @@
 //! Lambert Azimuthal Equal Area) on the common datums. Writing produces UTF-8 MIF/MID files.
 
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use std::fmt::Write as _;
 use std::path::Path;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 /// Reads a MIF file and the MID file next to it.
 pub fn read(path: &str) -> Result<Layer> {
@@ -654,6 +654,9 @@ fn write_coords(s: &mut String, cs: &[Coord], close: bool) {
 }
 
 fn write_geometry(s: &mut String, g: &Geometry) {
+    if g.is_curved() {
+        return write_geometry(s, &g.to_linear());
+    }
     match g {
         Geometry::Point(c) => {
             let _ = writeln!(s, "Point {} {}", c.x, c.y);
@@ -694,6 +697,11 @@ fn write_geometry(s: &mut String, g: &Geometry) {
                 write_geometry(s, g);
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

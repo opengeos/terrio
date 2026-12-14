@@ -18,11 +18,11 @@ use crate::crs::SpatialRef;
 use crate::formats::{RasterDriver, VectorDriver, extension};
 use crate::ops::vector_schema::OgrType;
 use crate::raster::Raster;
+use crate::vector::Layer;
 use crate::vfs;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
-use wbvector::Layer;
 
 /// A raster dataset read into memory.
 #[derive(Debug, Clone)]
@@ -521,7 +521,7 @@ pub struct VectorDataset {
     /// `RealList`, `StringList` or `IntegerList` of the `Boolean` subtype, and GML properties
     /// that GDAL's GML reader types so (declared with `maxOccurs` other than 1 in the `.xsd`, or
     /// repeated in a feature without one). Their values are JSON arrays of that type
-    /// ([`wbvector::FieldType::Json`] text, null for a null list): 32-bit or 64-bit integers,
+    /// ([`crate::vector::FieldType::Json`] text, null for a null list): 32-bit or 64-bit integers,
     /// booleans, reals or strings, converted as GDAL converts them (a GeoJSON scalar to a list of
     /// one, a null element to 0; GML text as C's `atoi`, `atoll` and `CPLAtof` read it). Other
     /// fields of JSON text, and the lists of other formats, are not listed. Read a field's type
@@ -1021,7 +1021,7 @@ pub(crate) fn typed_field(lists: Option<&BTreeMap<String, OgrType>>, layer: &Lay
         .schema
         .fields()
         .get(i)
-        .filter(|f| f.field_type == wbvector::FieldType::Json)
+        .filter(|f| f.field_type == crate::vector::FieldType::Json)
         .and_then(|f| lists?.get(&f.name).copied())
         .unwrap_or_else(|| crate::ops::vector_schema::ogr_type(layer, i))
 }
@@ -1353,6 +1353,16 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         layers.iter_mut().for_each(|l| options.keep_range(l));
         return Ok(finish_vector(layers, path, VectorDriver::FlatGeobuf));
     }
+    // Any other read of a remote FlatGeobuf whose features are all wanted (without a bbox, or an
+    // indexed file with one that contains its extent) is read as its features arrive, in place, as
+    // `open_layers` reads it: the layer is decoded from the stream, so the file is neither
+    // downloaded nor held in memory beside the layer. An unindexed file read with a bbox is not
+    // (`remote_covers` needs an index): it takes the copy below.
+    #[cfg(all(remote, feature = "flatgeobuf"))]
+    if crate::stream::remote_flatgeobuf(path, options) {
+        let layer = crate::stream::open_remote_flatgeobuf(path, options, 65536)?.read_all()?;
+        return Ok(VectorDataset::new(vec![layer], VectorDriver::FlatGeobuf));
+    }
     // A remote shapefile with a spatial index is read with a bbox by range requests: the index
     // nodes, then the records found and their attribute rows, not the whole files. Its skip and
     // max apply there.
@@ -1377,11 +1387,12 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
         return Ok(finish_vector(vec![reader.read_all()?], shown, VectorDriver::Shapefile));
     }
-    // Any other read of a remote FlatGeobuf needs every feature, not its spatial index, which the
-    // download leaves out (see `stream::flatgeobuf_copy`). The download's parse of the header is
+    // Any other read of a remote FlatGeobuf (an unindexed file with a bbox, or an indexed one whose
+    // bbox read above returned `None` for another reason) is read from a copy, which leaves out the
+    // spatial index (see `stream::flatgeobuf_copy`). The download's parse of the header is
     // not the open's: the read of the copy declares the layer's Z and M.
     #[cfg(all(remote, feature = "flatgeobuf"))]
-    let local = if crate::stream::remote_flatgeobuf(path, options) {
+    let local = if !crate::stream::feature_service(path) && crate::drivers::vector::flatgeobuf::is_remote(path) {
         crate::drivers::vector::flatgeobuf::with_declared_dims(|| crate::stream::flatgeobuf_copy(path)).0?
     } else {
         vfs::resolve(path)?
@@ -1819,22 +1830,28 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
             crate::formats::check_driver_allowed(VectorDriver::KMZ.name(), path, crate::formats::Kind::Vector)?;
             read_vector_local(path, VectorDriver::KMZ, options).map(Dataset::Vector)
         }
-        Err(raster_err) => match wbvector::VectorFormat::detect(path) {
-            Ok(format) => {
+        Err(raster_err) => match detect_fallback_vector_driver(path) {
+            Some((driver, resolved_path)) => {
                 // Found by its content (an XML element anywhere in its first 4 KiB, a SQLite
                 // database as a GeoPackage...): read only if the driver of that format is allowed.
-                let driver = VectorDriver::ALL.iter().find(|d| d.to_wb().as_ref() == Some(&format)).copied();
-                if let Err(refused) =
-                    crate::formats::check_driver_allowed(driver.map_or("unknown", |d| d.name()), path, crate::formats::Kind::Vector)
-                {
+                if let Err(refused) = crate::formats::check_driver_allowed(driver.name(), path, crate::formats::Kind::Vector) {
                     return Err(reader_error.unwrap_or(refused));
                 }
-                match wbvector::read(path) {
-                    Ok(layer) => wbvector_dataset(layer, path, options, driver.unwrap_or(VectorDriver::GeoJSON)),
-                    Err(e) => Err(reader_error.unwrap_or_else(|| e.into())),
+                let result = if driver == VectorDriver::GML && reader_error.is_some() {
+                    crate::drivers::vector::gml::read_permissive_fallback(&resolved_path).and_then(|layers| {
+                        let mut layers = select_layers(layers, &resolved_path, options)?;
+                        layers.iter_mut().for_each(|l| options.keep_range(l));
+                        Ok(VectorDataset::new(layers, VectorDriver::GML))
+                    })
+                } else {
+                    read_vector_local(&resolved_path, driver, options)
+                };
+                match result {
+                    Ok(ds) => Ok(Dataset::Vector(ds)),
+                    Err(e) => Err(reader_error.unwrap_or(e)),
                 }
             }
-            Err(_) => Err(reader_error.unwrap_or_else(|| unrecognized_local_format_error(path, &raster_err, false))),
+            None => Err(reader_error.unwrap_or_else(|| unrecognized_local_format_error(path, &raster_err, false))),
         },
     }
 }
@@ -1846,16 +1863,83 @@ fn unrecognized_local_format_error(path: &str, raster_err: &Error, with_fallback
     let message = raster_err.to_string();
     let already_named = message.contains(&format!("'{shown}': format not recognized"));
     Error::Unsupported(match (with_fallback_hint, already_named) {
-        (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it"),
-        (true, false) => format!("'{shown}': format not recognized ({message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it)"),
+        (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES enables content-based vector fallback detection"),
+        (true, false) => format!(
+            "'{shown}': format not recognized ({message}; TERRIO_WBVECTOR_FALLBACK=YES enables content-based vector fallback detection)"
+        ),
         (false, true) => message,
         (false, false) => format!("'{shown}': format not recognized ({message})"),
     })
 }
 
-/// The dataset of a layer read by the `wbvector` fallback: the range of features `options` asks
+/// Sniffs a local file with an unrecognized extension for the vector formats that
+/// `TERRIO_WBVECTOR_FALLBACK=YES` detects by content (FlatGeobuf, GeoPackage/SQLite, Shapefile,
+/// KML, GPX, GML, MapInfo MIF, GeoJSON, TopoJSON, or an extensionless shapefile base path).
+fn detect_fallback_vector_driver(path: &str) -> Option<(VectorDriver, String)> {
+    use std::io::Read;
+    let p = Path::new(path);
+    if p.extension().is_none() {
+        let shp = p.with_extension("shp");
+        if shp.exists() {
+            return Some((VectorDriver::Shapefile, shp.to_string_lossy().into_owned()));
+        }
+    }
+    if !p.is_file() {
+        return None;
+    }
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if buf.len() >= 8 && buf[..3] == *b"fgb" && buf[4..7] == *b"fgb" {
+        return Some((VectorDriver::FlatGeobuf, path.to_string()));
+    }
+    if buf.starts_with(b"SQLite format 3\0") {
+        return Some((VectorDriver::GPKG, path.to_string()));
+    }
+    if buf.len() >= 4 && buf[..4] == [0x00, 0x00, 0x27, 0x0A] {
+        return Some((VectorDriver::Shapefile, path.to_string()));
+    }
+    let txt = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    if txt.contains("<kml") {
+        return Some((VectorDriver::KML, path.to_string()));
+    }
+    if txt.contains("<gpx") {
+        return Some((VectorDriver::GPX, path.to_string()));
+    }
+    if txt.contains("<gml") || txt.contains("opengis.net/gml") {
+        return Some((VectorDriver::GML, path.to_string()));
+    }
+    let trimmed = txt.trim_start();
+    if trimmed.starts_with("version") && (trimmed.contains("columns") || trimmed.contains("\ndata")) {
+        return Some((VectorDriver::MapInfo, path.to_string()));
+    }
+    if trimmed.starts_with('{') && trimmed.contains("\"type\"") {
+        if trimmed.contains("\"topology\"") {
+            return Some((VectorDriver::TopoJSON, path.to_string()));
+        }
+        const GEOJSON_TYPES: &[&str] = &[
+            "\"featurecollection\"",
+            "\"feature\"",
+            "\"point\"",
+            "\"linestring\"",
+            "\"polygon\"",
+            "\"multipoint\"",
+            "\"multilinestring\"",
+            "\"multipolygon\"",
+            "\"geometrycollection\"",
+        ];
+        if GEOJSON_TYPES.iter().any(|t| trimmed.contains(t)) {
+            return Some((VectorDriver::GeoJSON, path.to_string()));
+        }
+    }
+    None
+}
+
+/// The dataset of a layer read by the optional fallback: the range of features `options` asks
 /// for (`skip_features`, `max_features`), as a driver's read keeps it, and the driver of the format
 /// the fallback found.
+#[cfg(test)]
 fn wbvector_dataset(mut layer: Layer, path: &str, options: &VectorOpenOptions, driver: VectorDriver) -> Result<Dataset> {
     // The optional reader does not assign GeoJSON's default. Keep its established behavior
     // here, without overwriting an explicit null CRS returned by the native JSON readers.
@@ -2033,9 +2117,7 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
     let mut layers = if let Some(layers) = native {
         select_layers(layers, path, options)?
     } else {
-        let format = driver.to_wb().ok_or_else(|| Error::Unsupported(format!("the {} driver cannot read", driver.name())))?;
-        let layer = format.read(path)?;
-        select_layers(vec![layer], path, options)?
+        return Err(Error::Unsupported(format!("the {} driver cannot read", driver.name())));
     };
     // Shapefile reads apply their range directly; other drivers keep the range here.
     if driver != VectorDriver::Shapefile {
@@ -2140,13 +2222,15 @@ pub struct RasterWriteOptions {
     pub compression: Option<String>,
     /// Write GeoTIFF tiles of this size (COG tiles default to 512).
     pub tile_size: Option<u32>,
-    /// Force BigTIFF.
+    /// Force BigTIFF (GeoTIFF and COG), whatever the `BIGTIFF` creation option says: the same as
+    /// `BIGTIFF=YES` (see [`RasterWriteOptions::bigtiff_policy`]).
     pub bigtiff: bool,
     /// Format-specific creation options, as GDAL names them (`KEY`, `VALUE`): Zarr
     /// `FORMAT=ZARR_V2|ZARR_V3`, `COMPRESS=NONE|GZIP|ZSTD` (and `ZLIB`, alias `DEFLATE`, in v2);
     /// netCDF `FORMAT=NC|NC2|NC5`; GeoTIFF `TILED=YES`,
     /// `BLOCKXSIZE`, `BLOCKYSIZE`, `INTERLEAVE=PIXEL|BAND`, `PHOTOMETRIC=MINISBLACK|RGB|PALETTE`,
-    /// `ALPHA=YES`, `BIGTIFF=YES`, `COMPRESS`, and terrio's `GEOREFERENCED=NO` (no geotransform).
+    /// `ALPHA=YES`, `BIGTIFF=YES|NO|IF_NEEDED|IF_SAFER` ([`BigTiffPolicy`]), `COMPRESS`, and
+    /// terrio's `GEOREFERENCED=NO` (no geotransform).
     pub creation_options: Vec<(String, String)>,
     /// Descriptive metadata of each band (GeoTIFF: written to the `GDAL_METADATA` tag).
     pub band_metadata: Vec<BandMetadata>,
@@ -2203,8 +2287,88 @@ pub struct RasterWriteOptions {
     /// The block size `(width, height)` of the raster written, when it is read by blocks: GDAL's
     /// COG driver computes overviews in blocks of that size when it is square (a power of two
     /// from 64 to 4096), of 128 otherwise, and the blocks set how its kernels round. Set by
-    /// [`crate::LazyRaster::write`].
+    /// [`crate::LazyRaster::write`] (the source's block), by the Python `convert`, and by
+    /// `translate_lazy_to_file`, which leaves it unset where `gdal_translate`'s virtual dataset
+    /// does not keep the source's blocks (a resized output, or a window that does not start on a
+    /// block) and takes an overview level's blocks when `-ovr` reads that level alone.
     pub source_block_size: Option<(usize, usize)>,
+}
+
+/// Whether a GeoTIFF or COG is written as a BigTIFF: GDAL's `BIGTIFF` creation option, which
+/// [`RasterWriteOptions::bigtiff_policy`] reads.
+///
+/// GDAL (3.13) decides from the image's uncompressed size, the bands' samples of its padded
+/// tiles (or of its rows, in strips), and terrio makes the same choice. terrio also writes a
+/// BigTIFF where a classic TIFF would not hold the file: with [`BigTiffPolicy::IfNeeded`] or
+/// [`BigTiffPolicy::IfSafer`] when its compressed size is known (an in-memory raster or a COG) or
+/// estimated to exceed 4 GiB, where GDAL writes a classic TIFF and fails once it does. Rows
+/// written as they come are estimated before they are: compressed, a quarter more than the
+/// samples; uncompressed, the padded chunks and a quarter of the mask's, if it has one; both with
+/// the chunks' offsets and byte counts.
+///
+/// Given `BIGTIFF` more than once, the last value counts, as for terrio's other creation options
+/// (GDAL takes the first).
+///
+/// ```
+/// use terrio::BigTiffPolicy;
+///
+/// assert_eq!("if_safer".parse::<BigTiffPolicy>()?, BigTiffPolicy::IfSafer);
+/// assert_eq!(BigTiffPolicy::default().to_string(), "IF_NEEDED");
+/// # Ok::<(), terrio::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BigTiffPolicy {
+    /// `IF_NEEDED`, the default: a BigTIFF when an uncompressed image exceeds 4.2 GB
+    /// (4,200,000,000 bytes), or the file would exceed 4 GiB.
+    #[default]
+    IfNeeded,
+    /// `IF_SAFER`: a BigTIFF when the uncompressed image, compressed or not, exceeds 2 GB
+    /// (2,000,000,000 bytes), or the file would exceed 4 GiB.
+    IfSafer,
+    /// `YES` (or `TRUE`, `ON`, `1`): always a BigTIFF.
+    Yes,
+    /// `NO` (or `FALSE`, `OFF`, `0`): always a classic TIFF. Writing fails, as in GDAL, before any
+    /// pixel is written when an uncompressed image exceeds 4.2 GB, and otherwise once the file
+    /// would exceed 4 GiB.
+    No,
+}
+
+impl BigTiffPolicy {
+    /// The policy of a `BIGTIFF` value, case-insensitive; `None` for other values (which GDAL
+    /// warns about and reads as `YES`, unless they mean no).
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_uppercase().as_str() {
+            "IF_NEEDED" => Self::IfNeeded,
+            "IF_SAFER" => Self::IfSafer,
+            "YES" | "TRUE" | "ON" | "1" => Self::Yes,
+            "NO" | "FALSE" | "OFF" | "0" => Self::No,
+            _ => return None,
+        })
+    }
+
+    /// The option's value, as GDAL names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IfNeeded => "IF_NEEDED",
+            Self::IfSafer => "IF_SAFER",
+            Self::Yes => "YES",
+            Self::No => "NO",
+        }
+    }
+}
+
+impl std::str::FromStr for BigTiffPolicy {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s).ok_or_else(|| Error::InvalidArgument(format!("invalid BIGTIFF '{s}' (YES, NO, IF_NEEDED or IF_SAFER)")))
+    }
+}
+
+impl std::fmt::Display for BigTiffPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// A ground control point: a pixel position and its georeferenced coordinates, as GDAL's
@@ -2607,6 +2771,10 @@ pub struct VectorWriteOptions {
     pub geojson: crate::drivers::vector::geojson::GeoJsonOptions,
     /// How to write vector tiles (PMTiles, MBTiles, MVT): zoom levels, buffer, simplification.
     pub tiles: crate::tiles::TileWriteOptions,
+    /// How to write GeoParquet files: the compression, the row group size and the geometry encoding.
+    pub parquet: crate::drivers::vector::parquet_options::ParquetOptions,
+    /// How to write GML 3.2 files: `srsName` format and `CompoundCurve` encoding.
+    pub gml: crate::GmlWriteOptions,
     /// How to write KMZ archives: the files, such as icon images, packed with the documents.
     pub kmz: crate::drivers::vector::kml::KmzOptions,
     /// How to write XLSX workbooks: the geometry columns, a macro-enabled workbook.
@@ -2625,7 +2793,13 @@ impl VectorWriteOptions {
     /// names, XLSX [`XlsxOptions::set_creation`]'s, GeoPackage `FID` (the primary key column,
     /// [`fid_column`](Self::fid_column)), and other formats CSV's
     /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
-    /// ([`GeoJsonOptions::set`]). Returns `false` for other names.
+    /// ([`GeoJsonOptions::set`]). GeoParquet takes `COMPRESSION` (`NONE`, `SNAPPY`, `GZIP`,
+    /// `BROTLI`, `ZSTD` with the `libzstd` feature, `LZ4_RAW`, `LZ4_HADOOP`), `COMPRESSION_LEVEL`,
+    /// `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` or `GEOARROW_INTERLEAVED` for a native GeoArrow column of
+    /// the type of the features) and `SORT_BY_BBOX` (`YES` writes the rows in the Hilbert order of
+    /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`NO` leaves out
+    /// the covering column) and `COVERING_BBOX_NAME` (`ParquetOptions`), and, like other formats, accepts and ignores
+    /// CSV's and GeoJSON's names. Returns `false` for other names.
     ///
     /// [`TileWriteOptions::set`]: crate::tiles::TileWriteOptions::set
     /// [`XlsxOptions::set_creation`]: crate::drivers::vector::xlsx_options::XlsxOptions::set_creation
@@ -2648,6 +2822,12 @@ impl VectorWriteOptions {
                 }
                 self.fid_column = Some(value.to_string());
                 Ok(true)
+            }
+            Some(VectorDriver::Parquet) => {
+                Ok(self.parquet.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
+            }
+            Some(VectorDriver::GML) => {
+                Ok(self.gml.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
             }
             _ => Ok(self.csv.set_creation(key, value)? || self.geojson.set(key, value)?),
         }
@@ -2678,12 +2858,16 @@ impl VectorWriteOptions {
         let mut set = self.clone();
         for (key, value) in options {
             let key = key.as_ref();
-            if !names.insert(key.to_ascii_uppercase()) {
+            if !names.insert(key.trim().to_ascii_uppercase()) {
                 return Err(Error::InvalidArgument(format!("duplicate layer creation option '{key}' (names are case-insensitive)")));
             }
             if !set.set_creation_option(path, key, value.as_ref())? {
                 return Err(Error::InvalidArgument(format!("unknown layer creation option '{key}'")));
             }
+        }
+        // A level suits the codec whatever the order the options came in.
+        if set.driver.or_else(|| VectorDriver::for_extension(path)) == Some(VectorDriver::Parquet) {
+            set.parquet.check()?;
         }
         *self = set;
         Ok(())
@@ -2778,8 +2962,7 @@ pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) 
         }
         (d, [layer]) => {
             if !crate::drivers::vector::write(layer, path, d, options)? {
-                let format = d.to_wb().ok_or_else(|| Error::Unsupported(format!("the {} driver cannot write", d.name())))?;
-                wbvector::write(layer, path, format)?;
+                return Err(Error::Unsupported(format!("the {} driver cannot write", d.name())));
             }
             Ok(())
         }
@@ -2803,6 +2986,12 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     }
     if options.fid_column.is_some() && driver != Some(VectorDriver::GPKG) {
         return Err(Error::InvalidArgument("the FID layer creation option applies to GPKG output".into()));
+    }
+    if options.parquet != Default::default() && driver != Some(VectorDriver::Parquet) {
+        return Err(Error::InvalidArgument("the Parquet write options apply to Parquet output".into()));
+    }
+    if options.gml != Default::default() && driver != Some(VectorDriver::GML) {
+        return Err(Error::InvalidArgument("the GML write options apply to GML output".into()));
     }
     let xlsx = &options.xlsx;
     if (xlsx.geometry != crate::CsvGeometry::None || xlsx.macro_enabled || xlsx.has_layout()) && driver != Some(VectorDriver::XLSX) {
@@ -2828,6 +3017,35 @@ pub(crate) fn ensure_writable_location(path: &str) -> Result<()> {
 }
 
 impl RasterWriteOptions {
+    /// Whether a GeoTIFF or COG is written as a BigTIFF: [`BigTiffPolicy::Yes`] when
+    /// [`RasterWriteOptions::bigtiff`] is set, otherwise the last `BIGTIFF` creation option
+    /// (names are case-insensitive), and [`BigTiffPolicy::IfNeeded`] without one.
+    ///
+    /// # Errors
+    /// When the `BIGTIFF` value is not one of GDAL's (`YES`, `NO`, `IF_NEEDED`, `IF_SAFER`).
+    ///
+    /// ```
+    /// use terrio::{BigTiffPolicy, RasterWriteOptions};
+    ///
+    /// let options =
+    ///     RasterWriteOptions { creation_options: vec![("BIGTIFF".into(), "IF_SAFER".into())], ..Default::default() };
+    /// assert_eq!(options.bigtiff_policy()?, BigTiffPolicy::IfSafer);
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn bigtiff_policy(&self) -> Result<BigTiffPolicy> {
+        let from_option = self
+            .creation_options
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("BIGTIFF"))
+            .map(|(_, v)| v.parse::<BigTiffPolicy>())
+            .transpose()?;
+        if self.bigtiff {
+            return Ok(BigTiffPolicy::Yes);
+        }
+        Ok(from_option.unwrap_or(BigTiffPolicy::IfNeeded))
+    }
+
     /// Selects a compatible inherited unsigned TIFF width (GDAL 3.13.3 NBITS).
     /// Returns `None` for inconsistent/missing source widths, an explicit NBITS override,
     /// incompatible output options, or nodata outside the stored domain. With uncompressed
@@ -3271,6 +3489,38 @@ mod tests {
         let repeated = csv.set_creation_options("points.csv", [("SEPARATOR", "TAB"), ("separator", "PIPE")]).unwrap_err();
         assert_eq!(csv.csv.separator, Some(b';'), "a refused set leaves the options as they were");
         assert!(repeated.to_string().contains("duplicate layer creation option 'separator'"), "{repeated}");
+        let mut parquet = VectorWriteOptions::default();
+        parquet
+            .set_creation_options("out.parquet", [("COMPRESSION_LEVEL", "5"), ("COMPRESSION", "gzip"), ("ROW_GROUP_SIZE", "1000")])
+            .unwrap();
+        assert_eq!(parquet.parquet.row_group_size, 1000);
+        assert!(parquet.set_creation_options("out.parquet", [("COMPRESSION_LEVEL", "5"), ("COMPRESSION", "SNAPPY")]).is_err());
+        assert!(parquet.set_creation_options("out.parquet", [("ROW_GROUP_SIZE", "0")]).is_err());
+        assert!(parquet.set_creation_options("out.parquet", [("COMPRESSION", "BOGUS")]).is_err());
+        parquet.set_creation_options("out.parquet", [("GEOMETRY_ENCODING", "geoarrow")]).unwrap();
+        assert_eq!(parquet.parquet.geometry_encoding, crate::drivers::vector::parquet_options::ParquetGeometryEncoding::GeoArrow);
+        assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_ENCODING", "BOGUS")]).is_err());
+        assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_ENCODING", "WKT")]).is_err());
+        assert!(csv.set_creation_options("points.csv", [("GEOMETRY_ENCODING", "GEOARROW")]).is_err());
+        parquet.set_creation_options("out.parquet", [("GEOMETRY_NAME", "geom"), ("WRITE_COVERING_BBOX", "NO")]).unwrap();
+        assert_eq!((parquet.parquet.geometry_name.as_str(), parquet.parquet.write_covering_bbox), ("geom", false));
+        assert!(parquet.set_creation_options("out.parquet", [("WRITE_COVERING_BBOX", "MAYBE")]).is_err());
+        assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_NAME", "")]).is_err());
+        assert!(csv.set_creation_options("points.csv", [("COVERING_BBOX_NAME", "bb")]).is_err());
+        // Other formats' names are accepted and ignored on a GeoParquet output, as on any other.
+        parquet.set_creation_options("out.parquet", [("RFC7946", "YES"), ("SEPARATOR", "TAB"), ("ROW_GROUP_SIZE", "7")]).unwrap();
+        assert_eq!(parquet.parquet.row_group_size, 7);
+        assert!(parquet.set_creation_options("out.parquet", [("NO_SUCH_OPTION", "1")]).is_err());
+        let mut gml = VectorWriteOptions::default();
+        gml.set_creation_options("out.gml", [("SRSNAME_FORMAT", "SHORT"), ("COMPOUND_CURVE", "CURVE")]).unwrap();
+        assert_eq!(gml.gml.srs_name_format, crate::GmlSrsNameFormat::Short);
+        assert_eq!(gml.gml.compound_curve, crate::GmlCompoundCurve::Curve);
+        gml.set_creation_options("out.gml", [("RFC7946", "YES"), ("COMPOUND_CURVE", "COMPOSITE_CURVE")]).unwrap();
+        assert_eq!(gml.gml.compound_curve, crate::GmlCompoundCurve::CompositeCurve);
+        assert!(gml.set_creation_options("out.gml", [("COMPOUND_CURVE", "BOGUS")]).is_err());
+        assert!(gml.set_creation_options("out.gml", [("SRSNAME_FORMAT", "BOGUS")]).is_err());
+        assert!(csv.set_creation_options("points.csv", [("COMPOUND_CURVE", "CURVE")]).is_err());
+        assert!(csv.set_creation_options("points.csv", [("ROW_GROUP_SIZE", "10")]).is_err());
         // CSV's open options do nothing on a write: they are not layer creation options.
         let open_only = csv.set_creation_options("points.csv", [("X_POSSIBLE_NAMES", "lon")]).unwrap_err();
         assert!(open_only.to_string().contains("unknown layer creation option 'X_POSSIBLE_NAMES'"), "{open_only}");
@@ -3315,7 +3565,7 @@ mod tests {
         )
         .unwrap();
         let dataset = super::RasterDataset::new(raster.clone(), false);
-        let layer = wbvector::geojson::parse_str(r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let layer = crate::Layer::new("layer");
         let layers = std::slice::from_ref(&layer);
         let dir = tempfile::tempdir().unwrap();
         let local = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
@@ -3467,7 +3717,7 @@ mod tests {
     #[test]
     fn optional_geojson_reader_retains_its_default_crs() {
         use super::{Dataset, VectorDriver, wbvector_dataset};
-        let layer = wbvector::geojson::parse_str(r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let layer = crate::Layer::new("layer");
         assert!(layer.crs_epsg().is_none());
         let Dataset::Vector(dataset) = wbvector_dataset(layer, "points.geojson", &Default::default(), VectorDriver::GeoJSON).unwrap()
         else {
@@ -4199,8 +4449,8 @@ mod content_allow_list_tests {
         for (path, bytes) in [(&payload, &stored), (&xml, &stored), (&deflated_xml, &deflated), (&bare, &stored)] {
             std::fs::write(path, bytes).unwrap();
         }
-        let mut beside = Layer::new("places").with_geom_type(wbvector::GeometryType::Point).with_epsg(4326);
-        beside.add_feature(Some(wbvector::Geometry::point(5.0, 6.0)), &[]).unwrap();
+        let mut beside = Layer::new("places").with_geom_type(crate::vector::GeometryType::Point).with_epsg(4326);
+        beside.add_feature(Some(crate::vector::Geometry::point(5.0, 6.0)), &[]).unwrap();
         write_vector(&[beside], dir.path().join("places.shp").to_str().unwrap(), &VectorWriteOptions::default()).unwrap();
         let open_with = |path: &Path, options: &[(&str, &str)]| with(options, || open(path.to_str().unwrap())).map_err(|e| e.to_string());
         let geometries = |v: &VectorDataset| v.layers[0].features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>();
@@ -4210,7 +4460,7 @@ mod content_allow_list_tests {
         for path in [&payload, &xml, &deflated_xml] {
             let read = open_with(path, &fallback);
             let Ok(Dataset::Vector(v)) = read else { panic!("{path:?} not read as KMZ: {read:?}") };
-            let points = [Some(wbvector::Geometry::point(10.5, 47.25)), Some(wbvector::Geometry::point(11.5, 46.5))];
+            let points = [Some(crate::vector::Geometry::point(10.5, 47.25)), Some(crate::vector::Geometry::point(11.5, 46.5))];
             assert_eq!(geometries(&v), points, "{path:?}");
             assert_eq!((v.layers.len(), v.layers[0].name.as_str(), v.driver), (1, "main", VectorDriver::KMZ), "{path:?}");
         }
@@ -4223,7 +4473,7 @@ mod content_allow_list_tests {
         assert_eq!(listed("KMZ"), Ok(()));
         // The shapefile beside a path without an extension is read instead.
         let Ok(Dataset::Vector(v)) = open_with(&bare, &fallback) else { panic!("the shapefile not read") };
-        assert_eq!(geometries(&v), [Some(wbvector::Geometry::point(5.0, 6.0))]);
+        assert_eq!(geometries(&v), [Some(crate::vector::Geometry::point(5.0, 6.0))]);
     }
 
     /// With `TERRIO_WBVECTOR_FALLBACK=YES`, a KMZ archive named for no driver is read by the KMZ
@@ -4234,11 +4484,14 @@ mod content_allow_list_tests {
     #[test]
     fn the_wbvector_fallback_reads_the_layer_documents_a_kmz_links_to() {
         let layer = |name: &str, points: &[(f64, f64)]| {
-            let mut layer = Layer::new(name).with_geom_type(wbvector::GeometryType::Point).with_epsg(4326);
-            layer.add_field(wbvector::FieldDef::new("name", wbvector::FieldType::Text));
+            let mut layer = Layer::new(name).with_geom_type(crate::vector::GeometryType::Point).with_epsg(4326);
+            layer.add_field(crate::vector::FieldDef::new("name", crate::vector::FieldType::Text));
             for (i, &(x, y)) in points.iter().enumerate() {
                 layer
-                    .add_feature(Some(wbvector::Geometry::point(x, y)), &[("name", wbvector::FieldValue::Text(format!("{name}{i}")))])
+                    .add_feature(
+                        Some(crate::vector::Geometry::point(x, y)),
+                        &[("name", crate::vector::FieldValue::Text(format!("{name}{i}")))],
+                    )
                     .unwrap();
             }
             layer
@@ -4540,5 +4793,20 @@ mod raster_profile_tests {
         assert_eq!(retyped.band_metadata.len(), 2);
         assert_eq!(retyped.band_metadata[0].description.as_deref(), Some("band_one"));
         assert_eq!(retyped.band_metadata[1].description.as_deref(), Some("band_one"));
+    }
+
+    #[test]
+    fn fallback_sniffer_ignores_plain_json_and_detects_untyped_geojson() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("config.json");
+        std::fs::write(&plain, r#"{"hello":"world","count":42}"#).unwrap();
+        assert_eq!(detect_fallback_vector_driver(plain.to_str().unwrap()), None);
+
+        let untyped = dir.path().join("payload.dat");
+        std::fs::write(&untyped, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        assert_eq!(
+            detect_fallback_vector_driver(untyped.to_str().unwrap()),
+            Some((VectorDriver::GeoJSON, untyped.to_string_lossy().into_owned()))
+        );
     }
 }

@@ -339,6 +339,10 @@ camelCase options. So do `zonalStats`, `makeValid`, `checkGeometry`, `clipVector
 `pipeline`, `retile`, `planRetile`, `rasterIndex`, `vectorIndex`, `rpftocCreate` and `vsiStat`.
 `takeWarnings` returns the warnings collected so far.
 
+`Geometry` parses, formats, converts, and reprojects single geometries without a layer wrapper
+(`fromGml`, `fromGeojson`, `fromWkb`, `ewkbSrid`, `fromWkt`, `toGml`, `toGeojson`, `toJsonfg`,
+`toWkb`, `toEwkb`, `toWkt`, `toLinear`, `toCurve`, `toMulti`, `toSingle`, `forceTo`, `reproject`).
+
 `pipeline` discards saved output destinations in GDALG JSON by default, retaining
 in-memory materialization. `{allowSavedOutputs: true}` retains the destinations of
 an explicitly trusted definition for `outputNames` and `outputBytes()`. Explicit
@@ -596,9 +600,11 @@ read only from files, by the command line, Python and Rust). See
 
 `toBytes` takes a vector dataset's layer creation options in `creationOptions`, by their GDAL
 names, as `terrio convert --lco` takes them (CSV `GEOMETRY` and `SEPARATOR`, GeoJSON `RFC7946`,
-XLSX `HEADER_STYLE`, vector tile `MAXZOOM`...). A name no writer of the output takes, or a name
-given twice (names are case-insensitive), is an error; as with `--lco`, outputs other than XLSX
-and vector tiles accept both the CSV and the GeoJSON names, and each applies to its own format
+XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME` (`ZSTD`
+needs a build with the `libzstd` feature, which the WebAssembly package does not have), vector
+tile `MAXZOOM`...). A name no writer of the output takes, or a name given twice (names are
+case-insensitive), is an error; as with `--lco`, outputs other than XLSX, GeoParquet and vector
+tiles accept both the CSV and the GeoJSON names, and each applies to its own format
 only:
 
 ```js
@@ -854,9 +860,10 @@ See [CLI supported scope](cli.md#parquet-metadata-files); no data pages are vali
 Read the in-memory result with `vsiRead(path)`. Encoded records, indexes, rowids and schema SQL
 are retained. See [supported scope](cli.md#geopackage-repacking).
 
-`importInterlisGpkg(bytes, epsg)` imports INTERLIS 2.3 (XTF) bytes, up to 256 MiB, and returns
+`importInterlisGpkg(bytes, epsg, models)` imports INTERLIS 2.3 (XTF) bytes, up to 256 MiB, and returns
 `{ data, report }`: the bytes of a GeoPackage with its relations, and the counts of what was
-written and left unrelated. See [INTERLIS import](cli.md#interlis-import).
+written and left unrelated. `models` is an object of `.ili` file names to `Uint8Array`s that types
+the columns. See [INTERLIS import](cli.md#interlis-import).
 
 ## GeoPackage validation
 

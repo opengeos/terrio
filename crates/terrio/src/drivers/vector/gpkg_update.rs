@@ -20,8 +20,8 @@
 use super::geopackage::{self as gw, Builder};
 use super::sqlite::{self as w, Index, SchemaObject, Table};
 use crate::drivers::sqlite::{self as r, Db};
+use crate::vector::{FieldValue, Layer};
 use crate::{Error, Result};
-use wbvector::{FieldValue, Layer};
 
 /// What to do with the layers of an existing file that have the name of a layer written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +546,13 @@ impl Database {
                 self.set("gpkg_contents", "table_name", name, c, w::Value::Real(v));
             }
         }
+        if enc.extended_types != 0
+            && let Some((geom_col, _, _)) = self.geometry_column(name)
+        {
+            for ext_name in super::profile::extended_geom_names(enc.extended_types) {
+                super::gpkg_edit::add_column_extension(self, name, &geom_col, &format!("gpkg_geom_{ext_name}"), gw::GEOM_TYPES_EXTENSION);
+            }
+        }
         self.set("gpkg_contents", "table_name", name, "last_change", w::Value::Text(gw::now()));
         self.set("gpkg_ogr_contents", "table_name", name, "feature_count", w::Value::Int(total));
     }
@@ -579,6 +586,8 @@ pub(super) struct Encoded {
     pub has_m: bool,
     /// Some non-null encoded geometry has no M values.
     pub missing_m: bool,
+    /// Bitmask of GeoPackage extended curve geometry types present in the appended features.
+    pub extended_types: u8,
 }
 
 pub(super) fn existing_fid(layer: &str, id: i64) -> Error {
@@ -642,6 +651,7 @@ pub(super) fn encode_append(
         let mut missing_z = false;
         let mut m = false;
         let mut missing_m = false;
+        let mut ext_mask = 0u8;
         if let Some(gi) = geom_col {
             values[gi] = match &f.geometry {
                 Some(g) => {
@@ -649,6 +659,7 @@ pub(super) fn encode_append(
                     (z, m) = crate::vector::geometry_dims(g);
                     missing_z = !z;
                     missing_m = !m;
+                    ext_mask = super::profile::extended_geom_mask(g);
                     w::Value::Blob(gw::gpkg_geometry(g, srs_id as i32))
                 }
                 None => w::Value::Null,
@@ -663,15 +674,16 @@ pub(super) fn encode_append(
             }
         }
         let id = if preserve_fid { crate::signed_fid(f) } else { first + k as i64 };
-        (id, values, bbox, z, missing_z, m, missing_m)
+        (id, values, bbox, z, missing_z, m, missing_m, ext_mask)
     });
     let mut bounds: Option<[f64; 4]> = None;
     let mut has_z = false;
     let mut missing_z = false;
     let mut has_m = false;
     let mut missing_m = false;
+    let mut extended_types = 0u8;
     let mut rows = Vec::with_capacity(encoded.len());
-    for (id, values, bbox, z, no_z, m, no_m) in encoded {
+    for (id, values, bbox, z, no_z, m, no_m, ext_mask) in encoded {
         if let Some(b) = bbox {
             bounds = Some(match bounds {
                 None => [b.min_x, b.min_y, b.max_x, b.max_y],
@@ -682,12 +694,13 @@ pub(super) fn encode_append(
         missing_z |= no_z;
         has_m |= m;
         missing_m |= no_m;
+        extended_types |= ext_mask;
         rows.push((id, values));
     }
     if preserve_fid {
         rows.sort_by_key(|(id, _)| *id);
     }
-    Ok(Encoded { rows, geom_col, bounds, has_z, missing_z, has_m, missing_m })
+    Ok(Encoded { rows, geom_col, bounds, has_z, missing_z, has_m, missing_m, extended_types })
 }
 
 /// An envelope `[min_x, max_x, min_y, max_y]` as SQLite's R-tree stores it, rounded outwards to
@@ -769,7 +782,7 @@ pub(super) fn envelope(b: &[u8]) -> Option<[f64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Coord, Feature, FieldDef, FieldType, Geometry};
+    use crate::vector::{Coord, Feature, FieldDef, FieldType, Geometry};
 
     fn update(path: &str, layers: &[Layer], mode: UpdateMode) -> Result<()> {
         update_with_options(path, layers, mode, &Default::default())
@@ -888,7 +901,7 @@ mod tests {
 
     #[test]
     fn append_promotes_measure_flags_without_changing_existing_geometry_types() {
-        let point = |m| Some(wbvector::Geometry::Point(wbvector::Coord { m, ..wbvector::Coord::xy(1., 2.) }));
+        let point = |m| Some(crate::vector::Geometry::Point(crate::vector::Coord { m, ..crate::vector::Coord::xy(1., 2.) }));
         for (first, second, expected) in
             [(point(Some(3.)), point(None), 2), (point(None), point(Some(3.)), 2), (point(Some(3.)), None, 1), (point(None), None, 0)]
         {
@@ -920,7 +933,7 @@ mod tests {
 
     #[test]
     fn append_promotes_height_flags_without_changing_existing_geometry_types() {
-        let point = |z| Some(wbvector::Geometry::Point(wbvector::Coord { z, ..wbvector::Coord::xy(1., 2.) }));
+        let point = |z| Some(crate::vector::Geometry::Point(crate::vector::Coord { z, ..crate::vector::Coord::xy(1., 2.) }));
         for (first, second, expected) in
             [(point(Some(3.)), point(None), 2), (point(None), point(Some(3.)), 2), (point(Some(3.)), None, 1), (point(None), None, 0)]
         {

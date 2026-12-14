@@ -773,15 +773,16 @@ fn topojson_objects_as_layers() {
 #[test]
 fn esrijson_pages_match_the_services_own_geojson() {
     use terrio::FieldValue;
-    use wbvector::Geometry;
+    use terrio::vector::Geometry;
     let Some(dir) = std::env::var_os("TERRIO_TEST_DATA").map(PathBuf::from) else { return };
     // A geometry's parts, each with its holes, as sets of rounded positions: the order of parts and
     // of a ring's vertices may differ, but a hole must stay in its polygon.
     type Ring = std::collections::BTreeSet<(i64, i64)>;
     fn vertices(g: &Option<Geometry>) -> Vec<(Ring, Vec<Ring>)> {
-        let ring =
-            |cs: &[wbvector::Coord]| -> Ring { cs.iter().map(|c| ((c.x * 1e7).round() as i64, (c.y * 1e7).round() as i64)).collect() };
-        let polygon = |e: &wbvector::Ring, hs: &[wbvector::Ring]| {
+        let ring = |cs: &[terrio::vector::Coord]| -> Ring {
+            cs.iter().map(|c| ((c.x * 1e7).round() as i64, (c.y * 1e7).round() as i64)).collect()
+        };
+        let polygon = |e: &terrio::vector::Ring, hs: &[terrio::vector::Ring]| {
             let mut holes: Vec<Ring> = hs.iter().map(|h| ring(h.coords())).collect();
             holes.sort();
             (ring(e.coords()), holes)
@@ -841,7 +842,7 @@ fn esrijson_pages_match_the_services_own_geojson() {
 #[test]
 fn esripbf_pages_match_the_services_own_json() {
     use terrio::FieldValue;
-    use wbvector::{Coord, Geometry};
+    use terrio::vector::{Coord, Geometry};
     let Some(dir) = std::env::var_os("TERRIO_TEST_DATA").map(PathBuf::from) else { return };
     fn vertices(g: &Option<Geometry>) -> Vec<Coord> {
         match g {
@@ -898,7 +899,7 @@ fn esripbf_pages_match_the_services_own_json() {
         let (p, j) = (&quantized.layers[0], &plain.layers[0]);
         assert!(!p.is_empty() && p.len() == j.len(), "{page}: {} and {} features", p.len(), j.len());
         assert_eq!((p.crs_epsg(), p.geom_type), (j.crs_epsg(), j.geom_type), "{page}");
-        let names = |l: &wbvector::Layer| l.schema.fields().iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let names = |l: &terrio::vector::Layer| l.schema.fields().iter().map(|f| f.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(p), names(j), "{page}");
         // The Z and M pages compare something: Z along their lines, and M given and left out.
         let every = || p.features.iter().flat_map(|f| vertices(&f.geometry));

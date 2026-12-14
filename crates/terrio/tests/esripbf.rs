@@ -4,7 +4,7 @@
 //! The protocol buffer of feature-service queries, recognized by its content.
 
 use terrio::formats::VectorDriver;
-use wbvector::{FieldValue, Geometry};
+use terrio::vector::{FieldValue, Geometry};
 
 fn message(field: u8, bytes: &[u8]) -> Vec<u8> {
     assert!(bytes.len() < 128, "a one-byte length");

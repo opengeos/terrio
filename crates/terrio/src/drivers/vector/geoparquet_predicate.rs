@@ -3,13 +3,13 @@
 use super::{Column, ParquetStream, SelectRows, nested, perr, value};
 use crate::Result;
 use crate::ops::sql::Expression;
+use crate::vector::{Feature, FieldValue};
 use arrow_array::BooleanArray;
 use arrow_schema::{DataType, Schema};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::statistics::Statistics;
-use wbvector::{Feature, FieldValue};
 
 /// Bounds in the same representation as decoded attributes. Other types stay unpruned.
 fn bounds(group: &RowGroupMetaData, schema: &Schema, column: &Column) -> Option<(FieldValue, FieldValue)> {
@@ -144,7 +144,7 @@ impl ParquetStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{FieldDef, FieldType, Geometry, Layer};
+    use crate::vector::{FieldDef, FieldType, Geometry, Layer};
 
     #[test]
     fn late_attribute_filters_leave_unread_fids_unchanged() {
@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn sql_on_a_path_matches_the_query_on_the_whole_layer() {
         let mut layer = Layer::new("t");
-        layer.crs = Some(wbvector::Crs::new().with_epsg(4326));
+        layer.crs = Some(crate::vector::Crs::new().with_epsg(4326));
         layer.add_field(FieldDef::new("id", FieldType::Integer));
         layer.add_field(FieldDef::new("name", FieldType::Text));
         for i in 0..50 {

@@ -267,6 +267,18 @@ test("whole-raster toBytes keeps source items before explicit overrides and doma
   assert.equal(cropItems.B, "2");
 });
 
+test("BIGTIFF creation options take GDAL's values: only YES makes a small raster a BigTIFF", () => {
+  const base = terrio.rasterFromArray(new Float32Array(70 * 50).map((_, i) => i), 70, 50, [0, 1, 0, 50, 0, -1], "EPSG:4326");
+  for (const format of ["GTiff", "COG"]) {
+    for (const [BIGTIFF, version] of [["YES", 43], ["NO", 42], ["IF_NEEDED", 42], ["if_safer", 42]]) {
+      const bytes = base.toBytes("b.tif", { format, compress: "DEFLATE", creationOptions: { BIGTIFF } });
+      assert.equal(bytes[2] | (bytes[3] << 8), version, `${format} BIGTIFF=${BIGTIFF}`);
+      assert.deepEqual(terrio.open(bytes, "b.tif").readBand(1), base.readBand(1));
+    }
+    assert.throws(() => base.toBytes("b.tif", { format, creationOptions: { BIGTIFF: "SOMETIMES" } }), /BIGTIFF/);
+  }
+});
+
 test("Zstandard GeoTIFFs with predictors, decoded without the C library", () => {
   // Tiled and in strips, interleaved bands, the horizontal and floating-point predictors.
   const ints = new Int16Array(3 * 70 * 50).map((_, i) => ((i * 37) % 2001) - 1000);
@@ -3904,6 +3916,14 @@ test("vector geometry operations: simplify, segmentize, hulls, swap-xy, set-geom
   const multi = terrio.setGeomType(line, { multi: true }).toGeoJSON();
   assert.equal(multi.features[0].geometry.type, "MultiLineString");
   assert.equal(terrio.setGeomType(line, { geometryType: "POINT", skip: true }).toGeoJSON().features.length, 2);
+  const curved = terrio.setGeomType("CIRCULARSTRING (1 0, 0 1, 0 -1)", {});
+  assert.equal(curved.toGeoJSON().features[0].geometry.type, "LineString");
+  assert.ok(curved.toGeoJSON().features[0].geometry.coordinates.length > 40);
+  const promoted = terrio.setGeomType(line, { curve: true });
+  assert.equal(promoted.toGeoJSON().features[0].geometry.type, "LineString");
+  const linearized = terrio.setGeomType("CIRCULARSTRING (0 0, 1 1, 2 0)", { linear: true }).toGeoJSON();
+  assert.equal(linearized.features[0].geometry.type, "LineString");
+  assert.equal(linearized.features[0].geometry.coordinates.length, 46);
   const groups = terrio.combine(line, { groupBy: ["k"] }).toGeoJSON();
   assert.deepEqual(groups.features.map((f) => f.properties.k), ["a", "b"]);
   assert.equal(groups.features[0].geometry.type, "GeometryCollection");
@@ -6633,4 +6653,96 @@ test("importInterlisGpkg keeps relations", { skip: needs("sqlite") }, () => {
   const { data, report } = terrio.importInterlisGpkg(xtf);
   assert.equal(report.relations, 1);
   assert.ok(terrio.validateGpkg(data).valid);
+});
+
+test("importInterlisGpkg types the columns with models", { skip: needs("sqlite") }, () => {
+  const enc = (t) => new TextEncoder().encode(t);
+  const xtf = enc(
+    '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b">' +
+      '<M.T.A TID="1"><N>7</N></M.T.A><M.T.A TID="2"><N>x</N></M.T.A>' +
+      "</M.T></DATASECTION></TRANSFER>",
+  );
+  const model = enc(
+    'INTERLIS 2.3;\nMODEL M (en) AT "u" VERSION "1" =\n TOPIC T = CLASS A = N : 0 .. 99; END A; END T;\nEND M.\n',
+  );
+  const { report } = terrio.importInterlisGpkg(xtf, undefined, { "m.ili": model });
+  assert.equal(report.text_columns[0].column, "N");
+  assert.equal(report.text_columns[0].example, "x");
+});
+
+test("Geometry parses, formats, converts, and reprojects GML, JSON-FG, and EWKB", () => {
+  const handles = [];
+  const track = (g) => {
+    handles.push(g);
+    return g;
+  };
+  try {
+    const circle = track(terrio.Geometry.fromWkt("CIRCULARSTRING (0 0, 2 0, 0 0)"));
+    assert.equal(circle.geometryType, "CircularString");
+    assert.equal(circle.isCurved, true);
+    assert.equal(circle.isEmpty, false);
+    assert.equal(circle.hasZ, false);
+    assert.equal(circle.hasM, false);
+    assert.equal(circle.bounds.length, 4);
+    assert.ok(Math.abs(circle.bounds[1] - -1) < 1e-9);
+    assert.ok(Math.abs(circle.bounds[3] - 1) < 1e-9);
+
+    const circleXml = circle.toGml({ gmlId: "c1" });
+    assert.equal(
+      circleXml,
+      '<gml:Curve gml:id="c1"><gml:segments><gml:Circle><gml:posList>0 0 1 1 2 0</gml:posList></gml:Circle></gml:segments></gml:Curve>',
+    );
+    const fromGml = track(terrio.Geometry.fromGml(circleXml));
+    assert.equal(fromGml.geometryType, "CircularString");
+
+    const jsonfg = circle.toJsonfg();
+    assert.equal(JSON.parse(jsonfg).type, "CircularString");
+    const fromJsonfg = track(terrio.Geometry.fromGeojson(jsonfg));
+    assert.equal(fromJsonfg.geometryType, "CircularString");
+    const linearJson = JSON.parse(circle.toGeojson({ allowCurve: false }));
+    assert.equal(linearJson.type, "LineString");
+    assert.ok(linearJson.coordinates.length > 4);
+
+    const ewkb = circle.toEwkb(25832);
+    assert.equal(terrio.Geometry.ewkbSrid(ewkb), 25832);
+    assert.equal(terrio.Geometry.ewkbSrid(circle.toWkb()), undefined);
+    const fromEwkb = track(terrio.Geometry.fromWkb(ewkb));
+    assert.equal(fromEwkb.toWkt(), circle.toWkt());
+
+    const multi = track(circle.toMulti());
+    assert.equal(multi.geometryType, "MultiCurve");
+    const single = track(multi.toSingle());
+    assert.equal(single.geometryType, "CircularString");
+    const linear = track(circle.toLinear(15));
+    assert.equal(linear.geometryType, "LineString");
+    assert.equal(linear.isCurved, false);
+    const recurved = track(linear.toCurve());
+    assert.equal(recurved.geometryType, "CompoundCurve");
+
+    const pt = track(terrio.Geometry.fromWkt("POINT M (1 2 9)"));
+    assert.equal(pt.hasM, true);
+    const mpz = track(pt.forceTo("MultiPointZ"));
+    assert.equal(mpz.geometryType, "MultiPoint");
+    assert.equal(mpz.hasZ, true);
+
+    const utm = track(terrio.Geometry.fromWkt("POINT (500000 5700000)"));
+    const wgs = track(utm.reproject("EPSG:32632", "EPSG:4326"));
+    const back = track(wgs.reproject("EPSG:4326", "EPSG:32632"));
+    assert.ok(Math.abs(back.bounds[0] - 500000) < 1e-6);
+    assert.ok(Math.abs(back.bounds[1] - 5700000) < 1e-6);
+
+    const unclosed =
+      '<gml:Polygon xmlns:gml="http://www.opengis.net/gml/3.2">' +
+      "<gml:exterior><gml:LinearRing><gml:posList>0 0 1 0 1 1 0 1</gml:posList></gml:LinearRing></gml:exterior>" +
+      "</gml:Polygon>";
+    assert.throws(
+      () => terrio.Geometry.fromGml(unclosed, { acceptUnclosedRing: false }),
+      /non-closed ring/,
+    );
+    assert.throws(() => circle.toLinear(0), /positive finite/);
+  } finally {
+    for (const g of handles) {
+      g.free();
+    }
+  }
 });
