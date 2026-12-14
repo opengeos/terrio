@@ -277,7 +277,8 @@ request URL without what follows them, and that the errors of its copy and batch
 copy report's entries, name it as the rest of terrio does (`s3://bucket/dem.tif?<redacted>`).
 An error that quotes a service's reply (a refused write, copy, deletion or service request) shows
 the keys and URLs the request names up to their `?` or `#` wherever the reply repeats them, raw,
-XML-escaped, percent-decoded or percent-encoded; each test answers with a reply that does:
+XML-escaped, percent-decoded or percent-encoded, also where echoes overlap or run across the end of
+the quoted excerpt; each test answers with a reply that does:
 `cargo test -p terrio --lib -- quoted_replies refusals_quote`.
 A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.open`,
 `terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose

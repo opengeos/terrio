@@ -2337,22 +2337,40 @@ fn redact(url: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A service's reply quoted in an error: its first 300 bytes, with the request's own `names` shown
-/// as [`echoes_redacted`] shows them. They are redacted before the excerpt is cut, in a wider
-/// window, so that an echo across the excerpt's end is not left in part.
+/// as [`echoes_redacted`] shows them. They are redacted before the excerpt is cut, over as much of
+/// the reply as the excerpt draws from and the longest echo spans, so that an echo across the
+/// excerpt's end is not left in part, however long.
 fn quoted_reply(body: &[u8], names: &[&str]) -> String {
-    let text = echoes_redacted(&String::from_utf8_lossy(&body[..body.len().min(4096)]), names);
-    let end = (0..=text.len().min(300)).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-    text[..end].trim().to_string()
+    let text = String::from_utf8_lossy(body);
+    let needles = echo_needles(names);
+    let longest = needles.iter().map(|(_, needle)| needle.len()).max().unwrap_or(0);
+    let mut window = 4096;
+    loop {
+        let end = (0..=window.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+        let (excerpt, read) = redacted(&text[..end], &echo_spans(&text[..end], &needles), 300);
+        // Each echo that starts in what the excerpt was read from ends within the window.
+        if end == text.len() || read + longest <= end {
+            return excerpt.trim().to_string();
+        }
+        window *= 2;
+    }
 }
 
 /// `text`, a service's reply, without what follows the `?` or `#` of the request's own `names` (an
 /// object key, which may hold one, or a URL, whose query may hold a signature) wherever the reply
 /// repeats them: each echo, raw, XML-escaped, percent-decoded or percent-encoded, is shown up to
 /// its `?` or `#` (`<Key>dem.tif?<redacted></Key>`), as terrio names such an object. A parameter
-/// value long enough to be a credential (8 characters or more) is redacted wherever else the
-/// reply repeats it, however it escapes the parameters around it.
+/// value long enough to be a credential (8 bytes or more) is redacted wherever else the reply
+/// repeats it, however it escapes the parameters around it. Echoes are found in `text` as given,
+/// and those that overlap are redacted as one, whatever the order of `names`.
 fn echoes_redacted(text: &str, names: &[&str]) -> String {
-    let mut text = text.to_string();
+    redacted(text, &echo_spans(text, &echo_needles(names)), usize::MAX).0
+}
+
+/// What [`echoes_redacted`] looks for, in ASCII lowercase, each with the length of the separator
+/// shown before its `<redacted>`.
+fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
+    let mut needles = Vec::new();
     for name in names {
         let Some(at) = name.find(['?', '#']) else { continue };
         let (separator, private) = (&name[at..=at], &name[at + 1..]);
@@ -2364,31 +2382,69 @@ fn echoes_redacted(text: &str, names: &[&str]) -> String {
         let decoded = crate::vsi::listing::percent_decoded(private);
         let sent = crate::vsi::listing::uri_encode(private, false);
         for (separator, form) in [(separator, private), (separator, &escaped), (separator, &decoded), (encoded, &sent)] {
-            text = redact_after(&text, separator, form);
+            needles.push((separator.len(), format!("{separator}{form}").to_ascii_lowercase()));
         }
         for value in private.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)).filter(|v| v.len() >= 8) {
             for form in [value.to_string(), crate::vsi::listing::percent_decoded(value), crate::vsi::listing::uri_encode(value, false)] {
-                text = redact_after(&text, "", &form);
+                needles.push((0, form.to_ascii_lowercase()));
             }
         }
     }
-    text
+    needles.sort_unstable();
+    needles.dedup();
+    needles
 }
 
-/// `text` with each occurrence of `separator` followed by `private`, ASCII case aside, shown as the
-/// separator found and `<redacted>`.
-fn redact_after(text: &str, separator: &str, private: &str) -> String {
-    let needle = format!("{separator}{private}").to_ascii_lowercase();
+/// Where `text` holds the `needles`, ASCII case aside: each occurrence from the end of its
+/// separator to its own end, in order, those that overlap or touch merged.
+fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
     let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    while let Some(at) = lower[copied..].find(&needle).map(|i| copied + i) {
-        out.push_str(&text[copied..at + separator.len()]);
-        out.push_str("<redacted>");
-        copied = at + needle.len();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (separator, needle) in needles {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(needle.as_str()).map(|i| from + i) {
+            let (start, end) = (at + separator, at + needle.len());
+            match spans.last_mut() {
+                Some(last) if last.0 <= start && start <= last.1 => last.1 = last.1.max(end),
+                _ => spans.push((start, end)),
+            }
+            from = at + lower[at..].chars().next().map_or(1, char::len_utf8);
+        }
     }
-    out.push_str(&text[copied..]);
-    out
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// `text` with each of its `spans` (in order, apart) shown as `<redacted>`, cut to `limit` bytes on
+/// a character boundary; with the length of `text` read to write it.
+fn redacted(text: &str, spans: &[(usize, usize)], limit: usize) -> (String, usize) {
+    let (mut out, mut read) = (String::new(), 0);
+    for &(start, end) in spans {
+        if out.len().saturating_add(start - read) >= limit {
+            break;
+        }
+        out.push_str(&text[read..start]);
+        out.push_str("<redacted>");
+        read = end;
+    }
+    let mut cut = read.saturating_add(limit.saturating_sub(out.len())).min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.push_str(&text[read..cut]);
+    let mut end = out.len().min(limit);
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    (out, cut)
 }
 
 /// The first byte and the length of a `bytes=first-last` range.
@@ -5140,7 +5196,10 @@ pub(crate) mod tests {
     /// request's own names (an object key, a URL): each echo, raw, XML-escaped, percent-decoded or
     /// percent-encoded (in either case), is shown up to its `?` or `#`, and a credential-length
     /// value escaped otherwise is redacted; the rest of the reply, a short value elsewhere, and a
-    /// name without a query stay as they are, and no part of a token is left at the excerpt's end.
+    /// name without a query stay as they are. Echoes that overlap (a name's query the start of
+    /// another's, a value the start of another, a value repeated over itself) are redacted whole,
+    /// whatever the names' order, and no part of a token is left at the excerpt's end, also when
+    /// an echo runs past the reply's first 4096 bytes.
     #[test]
     fn quoted_replies_show_the_requests_names_without_what_follows_their_query() {
         let key = "dem.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN";
@@ -5170,12 +5229,35 @@ pub(crate) mod tests {
             ("denied: /c/b.tif?sv=2024&sig=AB+CD=1234", sas, "denied: /c/b.tif?<redacted>"),
             ("<Key>a.tif?v=1</Key><Code>1</Code>", "a.tif?v=1", "<Key>a.tif?<redacted></Key><Code>1</Code>"),
             ("<Code>AccessDenied</Code><Key>plain.tif</Key>", "plain.tif", "<Code>AccessDenied</Code><Key>plain.tif</Key>"),
+            ("<Message>ABABABABAB</Message>", "x.tif?k=ABABABAB", "<Message><redacted></Message>"),
         ] {
             assert_eq!(echoes_redacted(reply, &[name]), quoted, "{reply}");
+        }
+        let (to, from) = ("a.tif?sig=FAKE1234", "b.tif?sig=FAKE1234TAIL5678");
+        let reply = "<Key>b.tif?sig=FAKE1234TAIL5678</Key><Key>a.tif?sig=FAKE1234</Key>";
+        for names in [[to, from], [from, to]] {
+            assert_eq!(echoes_redacted(reply, &names), "<Key>b.tif?<redacted></Key><Key>a.tif?<redacted></Key>", "{names:?}");
+        }
+        for (name, reply, quoted) in [
+            (
+                "/api?a=FAKEFAKE&b=FAKEFAKETAIL",
+                r#"{"url":"/api?a=FAKEFAKE\u0026b=FAKEFAKETAIL"}"#,
+                r#"{"url":"/api?a=<redacted>\u0026b=<redacted>"}"#,
+            ),
+            (
+                "/api?b=FAKEFAKETAIL&a=FAKEFAKE",
+                r#"{"url":"/api?b=FAKEFAKETAIL\u0026a=FAKEFAKE"}"#,
+                r#"{"url":"/api?b=<redacted>\u0026a=<redacted>"}"#,
+            ),
+        ] {
+            assert_eq!(echoes_redacted(reply, &[name]), quoted, "{name}");
         }
         let pad = "x".repeat(300 - 4 - "<Key>".len() - key.find("FAKE").unwrap());
         let quoted = quoted_reply(format!("{pad}<Key>{key}</Key>").as_bytes(), &[key]);
         assert!(quoted.len() <= 300 && quoted.ends_with("<Key>dem.tif?<redacted></Key>") && !quoted.contains("FAKE"), "{quoted}");
+        let long = format!("k.tif?sig=FAKE{}", "A".repeat(5000));
+        let quoted = quoted_reply(format!("<Key>{long}</Key>").repeat(3).as_bytes(), &[&long]);
+        assert_eq!(quoted, "<Key>k.tif?<redacted></Key>".repeat(3));
         let (base, _) = test_routes(vec![(
             "/api".into(),
             401,
