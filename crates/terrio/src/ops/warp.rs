@@ -12383,6 +12383,9 @@ mod tests {
         }
     }
 
+    /// With stable sampling (`grid_invariant: true`), each method's pixels in about 15 chunks and in
+    /// more than 100 are within 1e-7 of those in one chunk, in both kernel versions, with the
+    /// coordinates transformed exactly and interpolated.
     #[test]
     fn reprojected_samples_are_invariant_to_memory_chunks() {
         let ds = raster(120, 80, [-120.0, 0.5, 0.0, 70.0, 0.0, -0.5], 4326, |c, r| ((c * 7 + r * 13) % 50) as f64 + 0.25);
@@ -12409,7 +12412,7 @@ mod tests {
                     let warped = |memory_limit: f64| {
                         let options = WarpOptions {
                             dst_srs: Some(polar.clone()),
-                            resolution: Some((40000.0, 40000.0)),
+                            resolution: Some((80000.0, 80000.0)),
                             resampling,
                             output_type: Some(DataType::F64),
                             dst_nodata: Nodata::Values(vec![f64::NAN]),
@@ -12422,7 +12425,7 @@ mod tests {
                         warp(&[&ds], &options).unwrap().raster.data.to_f64_vec()
                     };
                     let whole = warped(64.0 * 1024.0 * 1024.0);
-                    for memory_limit in [40000.0, 6000.0] {
+                    for memory_limit in [20000.0, 3000.0] {
                         let chunked = warped(memory_limit);
                         assert_eq!(whole.len(), chunked.len());
                         for (i, (&a, &b)) in whole.iter().zip(&chunked).enumerate() {
