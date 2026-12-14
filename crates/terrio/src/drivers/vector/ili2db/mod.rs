@@ -15,7 +15,7 @@ mod tables;
 use std::collections::HashSet;
 
 use self::system::{ClassTable, Column, Source};
-use super::ili::{Catalog, Class, MAX_MODELS_BYTES, Topic, Type};
+use super::ili::{self, Catalog, Class, MAX_MODELS_BYTES, Topic, Type};
 use super::interlis;
 use super::interlis_gpkg::InterlisImport;
 use crate::{Error, Result};
@@ -131,6 +131,11 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         return Err(unsupported("a model file that holds several models"));
     }
     let (path, bytes) = &files[file];
+    // The catalog keeps one of two copies that differ in comments, which the system tables record.
+    let defines = |other: &[u8]| ili::parse(other).is_ok_and(|models| models.iter().any(|m| &m.name == name));
+    if files.iter().any(|(_, other)| other != bytes && defines(other)) {
+        return Err(Error::InvalidData(format!("the model {name} is in two model files that differ")));
+    }
     // `ili2gpkg` keeps the text of the file, and reads neither other encodings nor a byte order mark.
     let Some(content) = std::str::from_utf8(bytes).ok().filter(|c| !c.starts_with('\u{feff}')) else {
         return Err(unsupported("a model file that is not UTF-8 without a byte order mark"));
@@ -316,6 +321,14 @@ mod tests {
             let e = import(topic).err().unwrap().to_string();
             assert!(e.contains("not supported yet"), "{topic}: {e}");
         }
+        // The text of the file is stored, so a second copy has to be the same file.
+        let read = |second: String| {
+            let files = [("a.ili".into(), ili.into()), ("b.ili".into(), second.into_bytes())];
+            import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &files)
+        };
+        assert!(read(ili.to_string()).is_ok());
+        let e = read(ili.replace("CLASS C", "/** Other */ CLASS C")).err().unwrap();
+        assert!(e.to_string().contains("two model files"), "{e}");
     }
 
     #[test]
@@ -343,6 +356,12 @@ mod tests {
             assert!(e.contains(why), "{attribute}: {e}");
         }
         // `ili2gpkg` declares the same tables with or without these.
+        let layout = |bytes: Vec<u8>| {
+            let columns = ["T_ILI2DB_ATTRNAME", "T_ILI2DB_COLUMN_PROP", "T_ILI2DB_TABLE_PROP"].map(|t| rows(&bytes, t));
+            let schema = Db::new(bytes).unwrap().schema().unwrap();
+            (schema.into_iter().map(|r| (r.1, r.4)).collect::<Vec<_>>(), columns)
+        };
+        let plain = layout(import("CLASS C = x : TEXT; END C;").unwrap().0);
         for topic in [
             "CLASS C = NO OID; x : TEXT; END C;",
             "CLASS C = x : TEXT; MANDATORY CONSTRAINT DEFINED(x); CONSTRAINT >= 90% DEFINED(x); END C;",
@@ -350,7 +369,7 @@ mod tests {
             "CLASS C = x : TEXT; EXISTENCE CONSTRAINT x REQUIRED IN M.T.C : x; END C;",
             "CLASS C = x : TEXT; END C; CONSTRAINTS OF C = MANDATORY CONSTRAINT DEFINED(x); END;",
         ] {
-            assert_eq!(import(topic).unwrap().1.tables, 1, "{topic}");
+            assert_eq!(layout(import(topic).unwrap().0), plain, "{topic}");
         }
         // A `TRANSIENT` attribute has no column.
         let (bytes, _) = import("CLASS C = x : TEXT; t (TRANSIENT) : TEXT := x; END C;").unwrap();

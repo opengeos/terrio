@@ -255,7 +255,7 @@ def test_import_interlis_ili2db(tmp_path):
     )
     (tmp_path / "m.ili").write_text(
         'INTERLIS 2.3;\nMODEL M (en) AT "u" VERSION "1" =\n'
-        " TOPIC T =\n /** Las cajas */\n !!@ ili2db.dispName=\"Caja\"\n"
+        ' TOPIC T =\n /** Las cajas */\n !!@ ili2db.dispName="Caja"\n'
         " CLASS C = Nota : MANDATORY TEXT*20;\n"
         "  Calc (TRANSIENT) : TEXT := Nota; UNIQUE Nota; END C; END T;\nEND M.\n"
     )
@@ -277,6 +277,6 @@ def test_import_interlis_ili2db(tmp_path):
         query = "SELECT description FROM gpkg_contents WHERE table_name = 't_c'"
         assert db.execute(query).fetchall() == [("Las cajas",)]
         content = db.execute("SELECT filename, content FROM T_ILI2DB_MODEL")
-        assert content.fetchall() == [("m.ili", (tmp_path / "m.ili").read_text())]
+        assert content.fetchall() == [("m.ili", (tmp_path / "m.ili").read_bytes().decode())]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]

@@ -156,7 +156,7 @@ pub(super) const SYSTEM: &[Declared] = &[
 
 pub(super) const BASKET_INDEX: &str = "CREATE INDEX T_ILI2DB_BASKET_dataset_idx ON t_ili2db_basket ( dataset )";
 
-/// The settings of the flags of the module documentation, but `sender`.
+/// The settings of the flags of the module documentation; the empty `sender` is this program, filled in when written.
 pub(super) const SETTINGS: &[(&str, &str)] = &[
     ("ch.interlis.ili2c.ilidirs", "%ILI_FROM_DB;%XTF_DIR;http://models.interlis.ch/;%JAR_DIR"),
     ("ch.ehi.ili2db.arrayTrafo", "coalesce"),

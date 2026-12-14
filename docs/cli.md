@@ -4042,7 +4042,8 @@ It is a first step: the transfer file must be empty (baskets are not recorded), 
 `TEXT` and `MTEXT` attributes are written. Anything else is an error, among it objects in the file,
 `--epsg`, other types, inheritance, associations, structures, domains, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
-shorten or change. The model file must hold one model, in UTF-8 without a byte order mark.
+shorten or change. The model file must hold one model, in UTF-8 without a byte order mark,
+and no other file given may define that model differently.
 Constraints are accepted without being checked, and a `TRANSIENT` attribute has no column, as in
 ili2gpkg.
 
