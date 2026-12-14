@@ -2676,6 +2676,7 @@ dependencies = [
  "rstar",
  "rust-aec",
  "rust-hdf5",
+ "rustix",
  "rustls",
  "rustls-graviola",
  "rusty_av1d",

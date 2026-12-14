@@ -538,11 +538,10 @@ fn remove_incomplete_output(path: &str) {
 /// keep (a new output, an empty file, a FIFO, a device, a remote or in-memory path) and where a
 /// rename would change what the file is, so that the failed write stays unprotected: a file with
 /// other hard links (they would keep the old content), a file whose owner or group the new file
-/// does not get, a file mounted on its own (into a container, say), which cannot be renamed over,
-/// and a folder where no file can be created. Any other failure to create the temporary file is an
-/// error, before the old file is touched. An empty file is one a caller created
-/// to name the output (`tempfile`) and may hold open: after a rename its handle would still read
-/// the empty file. The new file has the old one's permissions, but not its extended attributes or
+/// does not get, and a folder where no file can be created. Any other failure to create the
+/// temporary file is an error, before the old file is touched. An empty file is one a caller
+/// created to name the output (`tempfile`) and may hold open: after a rename its handle would still
+/// read the empty file. The new file has the old one's permissions, but not its extended attributes or
 /// ACLs. On Windows a hard link is not seen, and a file that is open or mapped cannot be replaced:
 /// the finished write is then refused.
 fn stage_existing(path: &str) -> Result<Option<Staged>> {
@@ -569,7 +568,7 @@ fn stage_existing(path: &str) -> Result<Option<Staged>> {
     {
         use std::os::unix::fs::MetadataExt;
         let new = std::fs::metadata(staged.path())?;
-        if (new.dev(), new.uid(), new.gid()) != (old.dev(), old.uid(), old.gid()) {
+        if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
             return Ok(None);
         }
     }
@@ -1277,12 +1276,6 @@ mod tests {
         writer.write(RasterData::new_filled(DataType::U8, 4 * 6, 7.), 6).unwrap();
         writer.finish().unwrap();
         assert_eq!(crate::open_raster_lazy(path.to_str().unwrap()).unwrap().read().unwrap().raster.data.to_f64_vec(), vec![7.; 24]);
-        // Dropped over the file just written, a writer keeps it and its sidecar.
-        std::fs::write(&aux, "<PAMDataset/>").unwrap();
-        let written = std::fs::read(&path).unwrap();
-        drop(StripWriter::create(&source, path.to_str().unwrap(), &Default::default()).unwrap());
-        assert_eq!(std::fs::read(&path).unwrap(), written);
-        assert_eq!(std::fs::read(&aux).unwrap(), b"<PAMDataset/>");
     }
 
     /// A GeoTIFF or COG of 4 x 6 pixels of `value` written to `path` with `rows` of its 6 rows

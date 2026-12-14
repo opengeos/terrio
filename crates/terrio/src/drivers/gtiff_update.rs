@@ -509,13 +509,20 @@ impl Temporary {
         Err(Error::InvalidData("no temporary file name available".into()))
     }
 
-    /// Puts the temporary file in the place of `target`, in one step.
+    /// Puts the temporary file in the place of `target`, in one step. A file mounted on its own (into
+    /// a container, say) cannot be replaced: the temporary file is copied into it.
     fn persist(mut self, target: &Path) -> Result<()> {
         if exchange(&self.path, target) {
             // The temporary name is now the old file's.
             let _ = std::fs::remove_file(&self.path);
         } else {
-            std::fs::rename(&self.path, target)?;
+            match std::fs::rename(&self.path, target) {
+                Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
+                    std::fs::copy(&self.path, target)?;
+                    return Ok(());
+                }
+                renamed => renamed?,
+            }
         }
         self.keep = true;
         // The rename itself is durable once the directory is synced (best effort).
@@ -535,16 +542,9 @@ impl Temporary {
 /// replacing a file of 950 MB took 2.9 s with the rename and 1.5 s with the exchange.
 #[cfg(target_os = "linux")]
 fn exchange(path: &Path, target: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).ok();
-    let (Some(a), Some(b)) = (name(path), name(target)) else { return false };
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
     // An exchange takes a folder too, which a rename refuses.
-    if !std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
-        return false;
-    }
-    // Called by number: the C library of the oldest Linux the wheels support has no `renameat2`.
-    // SAFETY: both names are NUL-terminated strings that outlive the call.
-    unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) == 0 }
+    std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) && renameat_with(CWD, path, CWD, target, RenameFlags::EXCHANGE).is_ok()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -677,6 +677,20 @@ mod tests {
             ..Default::default()
         };
         super::super::gtiff_write::encode(&r, &opts).unwrap()
+    }
+
+    /// An exchange swaps two files, or changes nothing where the system cannot, and refuses a folder.
+    #[test]
+    fn an_exchange_swaps_two_files_or_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, folder) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("folder"));
+        std::fs::write(&a, "new").unwrap();
+        std::fs::write(&b, "old").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let expected = if exchange(&a, &b) { ("old", "new") } else { ("new", "old") };
+        assert_eq!((std::fs::read_to_string(&a).unwrap().as_str(), std::fs::read_to_string(&b).unwrap().as_str()), expected);
+        assert!(!exchange(&a, &folder) && !exchange(&a, &dir.path().join("missing")));
+        assert!(a.is_file() && folder.is_dir());
     }
 
     #[test]
