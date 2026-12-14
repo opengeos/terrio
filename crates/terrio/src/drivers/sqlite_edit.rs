@@ -1263,6 +1263,7 @@ fn max_journal_replay_bytes(db_len: u64) -> u64 {
 /// A database file's bytes as they were before a transaction a hot journal says was
 /// interrupted (or is under way), without changing the file: what SQLite readers see.
 pub(crate) fn read_consistent(path: &Path) -> Result<Vec<u8>> {
+    ensure_no_wal(path)?;
     let mut data = crate::par::read_file(path)?;
     let journal_path = with_suffix(path, "-journal");
     if let Some(journal) = read_journal(path)?
@@ -1310,9 +1311,11 @@ fn read_journal(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// A main-file-only rewrite cannot incorporate committed frames from a pending WAL.
+/// Refuses a database whose write-ahead log is not empty: the log can hold committed pages that
+/// the database file does not have yet, which a reader or a rewrite of that file alone misses.
 pub(crate) fn ensure_no_wal(path: &Path) -> Result<()> {
-    let wal = with_suffix(path, "-wal");
+    // SQLite names the log after the file a symbolic link points to.
+    let wal = with_suffix(&std::fs::canonicalize(path).unwrap_or_else(|_| path.into()), "-wal");
     match std::fs::symlink_metadata(&wal) {
         Ok(metadata) if !metadata.file_type().is_file() || metadata.len() > 0 => Err(Error::Unsupported(format!(
             "{}: the database has a write-ahead log; open it with SQLite to recover/checkpoint it first",

@@ -62,11 +62,7 @@ const INDEX_CHILDREN: usize = 4;
 impl FileDb {
     /// Opens a database file, reading its header and schema.
     pub(crate) fn open(path: &str) -> Result<Self> {
-        // A database in WAL mode may have pages that only its `-wal` file holds.
-        let wal = std::path::Path::new(&format!("{path}-wal")).metadata().is_ok_and(|m| m.len() > 0);
-        if wal {
-            return Err(Error::Unsupported(format!("'{path}' has a write-ahead log: checkpoint it before streaming")));
-        }
+        crate::drivers::sqlite_edit::ensure_no_wal(std::path::Path::new(path))?;
         let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
         Self::read(Pages::File(file), len, None)
