@@ -605,13 +605,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     // sequence or CSV file at a URL is read as a stream from a local copy.
     #[cfg(all(remote, feature = "flatgeobuf"))]
     if remote_flatgeobuf(path, options) {
-        let rect = options.spatial_filter.map(crate::drivers::vector::corners_extent);
-        let (layer, source) = FgbSource::open_remote(path, batch, rect).map_err(|e| crate::dataset::naming_remote_dataset(e, path))?;
-        let name = flatgeobuf_file_name(&crate::vfs::Location::parse(path));
-        let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
-        crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(shown), false)?;
-        let layer = crate::dataset::fix_layer(layer, &name, VectorDriver::FlatGeobuf);
-        return Ok(vec![FeatureReader::new(layer, Box::new(source)).with_range(options).naming(path)]);
+        return Ok(vec![open_remote_flatgeobuf(path, options, batch)?]);
     }
     let copy = remote_text_copy(path)?;
     if let Some(copy) = copy {
@@ -1690,13 +1684,14 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
     Ok((len as u64, layer, header))
 }
 
-/// Whether [`convert`] and [`open_layers`] read `src` as a remote FlatGeobuf file, its features as
-/// they arrive after its header (named so by its URL's file name, a query string aside, or named for no driver and showing
-/// FlatGeobuf's magic number, and not a feature service's request):
-/// not with a spatial filter, which the whole read answers from the file's index, fetching only its
-/// nodes on the way and the features found, unless the filter contains the extent in the file's
-/// header: the index selects nothing then, and the file is read with the filter applied to each
-/// feature.
+/// Whether [`convert`], [`open_layers`] and `open_vector` read `src` as a remote FlatGeobuf file,
+/// its features as they arrive after its header (named so by its URL's file name, a query string
+/// aside, or named for no driver and showing FlatGeobuf's magic number, and not a feature
+/// service's request): not with a spatial filter, which the whole read answers from the file's
+/// index, fetching only its nodes on the way and the features found, unless the filter contains
+/// the extent in the file's header: the index selects nothing then, and the file is read with the
+/// filter applied to each feature. A file without an index is read this way only with no filter;
+/// with a filter it is downloaded without its index.
 pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
     {
@@ -1709,6 +1704,29 @@ pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool 
         let _ = (src, options);
         false
     }
+}
+
+/// The stream of the features of the remote FlatGeobuf file at `path` (see [`remote_flatgeobuf`]),
+/// read in place as they arrive: [`FgbSource::open_remote`], with the layers, range and filter of
+/// `options`.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+pub(crate) fn open_remote_flatgeobuf(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<FeatureReader> {
+    let rect = options.spatial_filter.map(crate::drivers::vector::corners_extent);
+    let (layer, source) = FgbSource::open_remote(path, batch, rect).map_err(|e| crate::dataset::naming_remote_dataset(e, path))?;
+    let name = flatgeobuf_file_name(&crate::vfs::Location::parse(path));
+    let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+    let declared = layer.name.as_str();
+    let raw_stem = std::path::Path::new(shown).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty());
+    let normalized_stem = std::path::Path::new(&name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty());
+    if let Some(missing) = options
+        .layers
+        .iter()
+        .find(|req| req.as_str() != declared && raw_stem != Some(req.as_str()) && normalized_stem != Some(req.as_str()))
+    {
+        return Err(Error::InvalidArgument(format!("no layer named {missing} (layers: {declared})")));
+    }
+    let layer = crate::dataset::fix_layer(layer, &name, VectorDriver::FlatGeobuf);
+    Ok(FeatureReader::new(layer, Box::new(source)).with_range(options).naming(path))
 }
 
 /// A local copy of a remote FlatGeobuf file for reading its features in order: downloaded as

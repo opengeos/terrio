@@ -806,7 +806,7 @@ fn find_geometry(schema: &Schema) -> Result<Option<GeometryColumn>> {
         let primary = geo["primary_column"].as_str().unwrap_or("geometry");
         if let Some(index) = schema.fields().iter().position(|f| f.name() == primary) {
             let col = &geo["columns"][primary];
-            let encoding = match col["encoding"].as_str().unwrap_or("WKB").to_ascii_lowercase().as_str() {
+            let encoding = match crate::drivers::vector::geoparquet::geo_encoding(col).as_str() {
                 "wkb" => Encoding::Wkb,
                 other => {
                     Encoding::Native(Native::from_name(other).ok_or_else(|| Error::Unsupported(format!("GeoParquet encoding '{other}'")))?)
