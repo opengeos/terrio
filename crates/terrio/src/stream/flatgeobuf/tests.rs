@@ -524,6 +524,50 @@ fn layer_creation_options_set_the_index_title_and_description_whole_and_streamed
     }
 }
 
+/// Chunks that widen the layer from XY to XYZM make the streamed writer re-encode the runs it
+/// spooled earlier; with `SPATIAL_INDEX=NO` the features keep the input order and the file equals
+/// the whole write.
+#[test]
+fn layer_creation_options_without_an_index_survive_a_schema_upgrade_while_streaming() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut layer = scattered(300);
+    for f in &mut layer.features[100..200] {
+        if let Some(Geometry::Point(c)) = &mut f.geometry {
+            (c.z, c.m) = (Some(c.x + c.y), Some(c.x * 2.0));
+        }
+    }
+    let input: Vec<i64> = (0..300).collect();
+    for (k, spatial_index) in ["NO", "YES"].into_iter().enumerate() {
+        let mut options = crate::VectorWriteOptions::default();
+        options.set_creation_options("a.fgb", [("SPATIAL_INDEX", spatial_index)]).unwrap();
+        let whole = dir.path().join(format!("whole{k}.fgb"));
+        crate::write_vector(std::slice::from_ref(&layer), whole.to_str().unwrap(), &options).unwrap();
+        let streamed = dir.path().join(format!("streamed{k}.fgb"));
+        let mut w = FeatureWriter::create(streamed.to_str().unwrap(), &layer, None, &options).unwrap();
+        for chunk in layer.features.chunks(100) {
+            let mut part = layer.clone();
+            part.features = chunk.to_vec();
+            w.write(&part).unwrap();
+        }
+        w.finish().unwrap();
+        let (whole, streamed) = (contents(&whole), contents(&streamed));
+        assert_eq!(whole, streamed, "SPATIAL_INDEX={spatial_index}");
+        let h = header(&streamed);
+        assert!(h.has_z() && h.has_m());
+        assert_eq!(h.index_node_size(), if k == 0 { 0 } else { 16 });
+        assert_eq!(order(&streamed) == input, k == 0, "SPATIAL_INDEX={spatial_index}");
+        let parsed = fgb::parse(&streamed).unwrap();
+        let by_id = |i: i64| parsed.features.iter().find(|f| f.attributes[0] == FieldValue::Integer(i)).unwrap();
+        match (&by_id(150).geometry, &by_id(250).geometry) {
+            (Some(Geometry::Point(upgraded)), Some(Geometry::Point(xy))) => {
+                assert_eq!((upgraded.z, upgraded.m), (Some(upgraded.x + upgraded.y), Some(upgraded.x * 2.0)));
+                assert_eq!((xy.z, xy.m), (Some(0.0), Some(0.0)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 #[test]
 fn layer_creation_options_refuse_bad_values_and_other_outputs() {
     let mut options = crate::VectorWriteOptions::default();
