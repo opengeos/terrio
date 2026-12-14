@@ -54,9 +54,6 @@ pub(crate) struct Readers {
 /// raster.
 const MAX_SPARE_READERS: usize = 4;
 
-/// Resolves a local path (or the local file inside a `NETCDF:`/`HDF5:` subdataset selector) to an
-/// absolute path so spare readers opened after a working-directory change still target the same
-/// file; remote URLs, `/vsi` paths, archive members, and other selectors are kept as given.
 /// Returns `true` when `loc` (or the backing archive/source inside a `Zip` or `Subfile` wrapper)
 /// names a relative local path that would depend on the process's working directory on reopen.
 fn has_relative_local(loc: &terrio::vfs::Location) -> bool {
@@ -68,6 +65,9 @@ fn has_relative_local(loc: &terrio::vfs::Location) -> bool {
     }
 }
 
+/// Resolves a local path (or the local file inside a `NETCDF:`/`HDF5:` subdataset selector) to an
+/// absolute path so spare readers opened after a working-directory change still target the same
+/// file; remote URLs, `/vsi` paths, archive members, and other selectors are kept as given.
 /// Recognized selectors are checked before an ordinary local file, matching `drivers::open_lazy`.
 /// Returns `(resolved_path, can_reopen_safely)`: the second element is `false` when a relative
 /// local path (including a local archive or subfile backing path) could not be pinned to an

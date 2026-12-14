@@ -507,11 +507,6 @@ pub(crate) enum Opened {
     WholeFailed(Error),
 }
 
-/// Opens a variable of a local file (by default the first data variable) to be read by window: the
-/// dataset's header is read, and the pixels of a window are read from the chunks (or the rows of
-/// a contiguous variable) it covers alone. `name` is the file as it was named (a URL, for a copy
-/// downloaded to `path`), which the reader lists as its input; `keep` is held as long as the
-/// reader, for that copy.
 /// Positional file storage with a clearable 64 KiB read-ahead window for small sequential range
 /// reads (such as packed classic netCDF record variables, which `netcdf-reader` 0.13.0 reads one
 /// record per range request). Cleared after open and around each window read so idle readers hold
@@ -598,6 +593,11 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
     }
 }
 
+/// Opens a variable of a local file (by default the first data variable) to be read by window: the
+/// dataset's header is read, and the pixels of a window are read from the chunks (or the rows of
+/// a contiguous variable) it covers alone. `name` is the file as it was named (a URL, for a copy
+/// downloaded to `path`), which the reader lists as its input; `keep` is held as long as the
+/// reader, for that copy.
 pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
     enum Pending {
         Window(Box<RasterDataset>, Plan),
