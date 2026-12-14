@@ -499,10 +499,17 @@ impl Temporary {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name: String = target.file_name().map(|n| n.to_string_lossy().chars().take(50).collect()).unwrap_or_default();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Closed to others until it gets the permissions of the file it replaces.
+        #[cfg(unix)]
+        if target.exists() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
         for _ in 0..1000 {
             let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = dir.join(format!(".{name}.terrio-{}-{n}.tmp", crate::process_id()));
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            match options.open(&path) {
                 Ok(_) => return Ok(Self { path, keep: false, copies: false }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
@@ -667,15 +674,25 @@ pub(crate) fn persist_both(first: Staged, second: Staged) -> Result<()> {
     first.persist()?;
     if let Err(error) = second.persist() {
         match backup {
-            Some(backup) => {
-                let _ = backup.persist(&target);
-            }
+            Some(backup) => put_back(backup, &target).map_err(|e| std::io::Error::other(format!("{error}; {e}")))?,
             None => {
                 let _ = std::fs::remove_file(&target);
             }
         }
         return Err(error);
     }
+    Ok(())
+}
+
+/// Puts the old file back at `target`; when that fails, it stays where it is, as the error tells.
+fn put_back(mut backup: Temporary, target: &Path) -> Result<()> {
+    let saved = backup.path.clone();
+    backup.keep = true;
+    backup.persist(target).map_err(|e| {
+        std::io::Error::other(format!("the old '{}' could not be put back ({e}) and is kept as '{}'", target.display(), saved.display()))
+    })?;
+    // Still there when it was copied into the target.
+    let _ = std::fs::remove_file(saved);
     Ok(())
 }
 
@@ -692,6 +709,48 @@ mod tests {
             ..Default::default()
         };
         super::super::gtiff_write::encode(&r, &opts).unwrap()
+    }
+
+    /// While it is written, the new version of a private file is private too; a new file gets the
+    /// usual permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_is_never_more_open_than_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |m: std::fs::Metadata| m.permissions().mode() & 0o777;
+        let (private, usual) = (dir.path().join("private"), dir.path().join("usual"));
+        for path in [&private, &usual] {
+            std::fs::write(path, b"old").unwrap();
+        }
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let written = replace_file(&private, |f| Ok(mode(f.metadata()?))).unwrap();
+        assert_eq!((written, mode(private.metadata().unwrap())), (0o600, 0o600));
+        let new = dir.path().join("new");
+        replace_file(&new, |_| Ok(())).unwrap();
+        assert_eq!(mode(new.metadata().unwrap()), mode(usual.metadata().unwrap()));
+    }
+
+    /// An old file that cannot be put back is kept, and the error names it.
+    #[test]
+    fn an_old_file_that_cannot_be_put_back_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.tif");
+        let backup = |target: &Path| {
+            let backup = Temporary::next_to(target).unwrap();
+            std::fs::write(&backup.path, b"old").unwrap();
+            (backup.path.clone(), backup)
+        };
+        std::fs::write(&target, b"new").unwrap();
+        let (saved, old) = backup(&target);
+        put_back(old, &target).unwrap();
+        assert_eq!((std::fs::read(&target).unwrap(), saved.exists()), (b"old".to_vec(), false));
+        // A folder that is not empty cannot be replaced.
+        std::fs::create_dir_all(dir.path().join("b.tif/full")).unwrap();
+        let (saved, old) = backup(&dir.path().join("b.tif"));
+        let error = put_back(old, &dir.path().join("b.tif")).unwrap_err().to_string();
+        assert!(error.contains(&saved.display().to_string()), "{error}");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"old");
     }
 
     /// An exchange swaps two files, or changes nothing where the system cannot, and refuses a folder.
