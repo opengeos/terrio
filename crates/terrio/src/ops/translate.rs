@@ -713,24 +713,25 @@ pub fn translate_lazy_to_file(
 
 /// The block size `gdal_translate`'s virtual dataset takes from the source, which GDAL's COG driver
 /// computes overviews in (Cubic and Lanczos read neighbours along a chunk row, so the chunk width
-/// matters): the block of the level read, when the output has the source's size (no `-outsize` or
-/// `-tr`) and its window starts on a block. Otherwise the dataset has 128-pixel blocks (`None`).
-/// An explicit level number (`-ovr 1`) reads that level's blocks and window; `AUTO-n` and `NONE`
-/// keep the full resolution's.
+/// matters): the block of the level `plan_lazy` selects, when the output has the source's size (no
+/// `-outsize` or `-tr`) and its window starts on a block of that level. Otherwise the dataset has
+/// 128-pixel blocks (`None`). Reference: GDAL 3.13.3 (`gdal_translate_lib.cpp`, `gdaloverviewdataset.cpp`).
 fn vrt_source_block(src: &LazyRaster, o: &TranslateOptions, overview: OverviewSelection) -> Option<(usize, usize)> {
     if o.out_size.is_some() || o.resolution.is_some() {
         return None;
     }
     let header = src.header();
-    let (x, y, _, _) = geometry(&header, o).ok()?.win;
+    let full = geometry(&header, o).ok()?;
+    let (x, y, _, _) = full.win;
     let overviews = src.overviews();
-    let level = match (overview, crate::resampled_read::fixed_level(overview, &overviews, header.raster.cols)) {
-        (OverviewSelection::Level(_), Some(Some(i))) => Some(i),
+    let level = match crate::resampled_read::fixed_level(overview, &overviews, full.size.0) {
+        Some(Some(i)) => Some(i),
         _ => None,
     };
     let (x, y) = level.map_or((x, y), |i| {
         let (lw, lh) = overviews[i];
-        (x * lw as f64 / header.raster.cols as f64, y * lh as f64 / header.raster.rows as f64)
+        let (rx, ry) = (header.raster.cols as f64 / lw as f64, header.raster.rows as f64 / lh as f64);
+        (x / rx, y / ry)
     });
     let (bw, bh) = src.level_block_size(level)?;
     (x % bw as f64 == 0.0 && y % bh as f64 == 0.0).then_some((bw, bh))
@@ -2675,5 +2676,26 @@ mod tests {
         assert_eq!(block(&TranslateOptions { resolution: Some((20.0, 20.0)), ..Default::default() }), None);
         let same_size = TranslateOptions { out_size: Some((Size::Pixels(4096), Size::Pixels(2048))), ..Default::default() };
         assert_eq!(block(&same_size), None);
+
+        // `AUTO-1` with a narrow `src_win` selects an overview level via `full.size.0` and uses
+        // that overview's block size (512 on base vs 256 on COG overviews).
+        let cog_path = dir.path().join("cog512.tif").to_string_lossy().into_owned();
+        let cog_opts = crate::RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::Cog),
+            tile_size: Some(256),
+            compression: Some("DEFLATE".into()),
+            ..Default::default()
+        };
+        crate::open_raster_lazy(&src).unwrap().write(&cog_path, &cog_opts).unwrap();
+        let cog_lazy = crate::open_raster_lazy(&cog_path).unwrap();
+        let auto_win = TranslateOptions { src_win: Some((0.0, 0.0, 1024.0, 512.0)), ..Default::default() };
+        assert_eq!(vrt_source_block(&cog_lazy, &auto_win, OverviewSelection::AutoOffset(1)), Some((256, 256)));
+
+        // Division order matches `plan_lazy` (`x / (w / lw)`): for 4099 -> 2050 and
+        // `x = 3071.2507317073173`, `x * 2050.0 / 4099.0 == 1536.0` whereas
+        // `x / (4099.0 / 2050.0) == 1536.0000000000002` (not aligned to 512).
+        let (w, lw, x) = (4099.0f64, 2050.0f64, 3071.2507317073173f64);
+        assert_eq!((x * lw / w) % 512.0, 0.0);
+        assert_ne!((x / (w / lw)) % 512.0, 0.0);
     }
 }
