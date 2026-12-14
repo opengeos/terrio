@@ -923,12 +923,8 @@ impl LazyRaster {
             let sidecar_mask = self.sidecar_mask.as_mut().map(|m| Box::new(m.shared()));
             return Self { inner, sidecar_mask, sidecar_ovr: self.sidecar_ovr.clone(), asset_policy: self.asset_policy.clone() };
         }
-        if let Inner::Source(header, source) = &self.inner
-            && let Some(source) = source.shared_clone()
-        {
-            let inner = Inner::Source(header.clone(), source);
-            let sidecar_mask = self.sidecar_mask.as_mut().map(|m| Box::new(m.shared()));
-            return Self { inner, sidecar_mask, sidecar_ovr: self.sidecar_ovr.clone(), asset_policy: self.asset_policy.clone() };
+        if let Some(cloned) = self.try_clone_open() {
+            return cloned;
         }
         let mut header = self.header();
         if let Inner::Tiff(t) = &self.inner {
