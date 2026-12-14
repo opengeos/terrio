@@ -146,11 +146,11 @@ and layer creation options in `options`, by their GDAL names, as `terrio convert
 them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
 `GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
 for XLSX; `FID`, the primary key column, for GeoPackage; `SRSNAME_FORMAT` and `COMPOUND_CURVE` for GML; `COMPRESSION`, `COMPRESSION_LEVEL` and
-`ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME` for GeoParquet;
+`ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME` for GeoParquet; `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` for FlatGeobuf;
 `MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
 [`--lco`](cli.md#convert)). A name no writer of the output takes, or a name given twice (names
-are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX,
-GeoParquet and vector tiles accept both the CSV and the GeoJSON names, and each applies to its own format
+are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX and
+vector tiles accept both the CSV and the GeoJSON names, and each applies to its own format
 only. On `convert`, `options` holds raster creation options for a raster input and layer
 creation options for a vector input:
 
