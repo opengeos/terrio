@@ -959,7 +959,7 @@ mod tests {
     #[test]
     fn writers_refuse_remote_outputs_before_creating_anything() {
         use std::path::Path;
-        const ROOTS: [&str; 3] = ["s3:", "gs:", "https:"];
+        const ROOTS: [&str; 4] = ["s3:", "gs:", "az:", "https:"];
         for root in ROOTS {
             assert!(!Path::new(root).exists(), "'{root}' exists in the working directory");
         }
@@ -1015,6 +1015,11 @@ mod tests {
         let zip_member = format!("{}/out.zip!store.zarr", dir.path().display());
         let parts_member = format!("{}/parts.zip!parts", dir.path().display());
         let (vsizip_nc, vsisubfile_xyz) = ("/vsizip/out.zip/new.nc", "/vsisubfile/0_100,in.xyz");
+        // Locations whose bucket or account is not valid, which `Location::parse` reads as local
+        // paths (`s3:/user:FAKE-TOKEN@bucket/...` under the working directory).
+        let s3_userinfo_tif = "s3://user:FAKE-TOKEN@bucket/dir/out.tif";
+        let az_userinfo_zarr = "az://user:FAKE-TOKEN@account/container/out.zarr";
+        let s3_userinfo_zip = "s3://user:FAKE-TOKEN@bucket/dir/parts.zip";
         // A remote destination with options a plan refuses: the destination is refused first.
         let no_tiles = raster_tile::TileOptions { max_tiles: 0, ..Default::default() };
         let https_retiled = "https://user:FAKE-TOKEN@example.com/dir/retiled";
@@ -1064,6 +1069,17 @@ mod tests {
                 "https://example.com/dir/retiled",
                 raster_retile::to_directory(&mut [], &Default::default(), Path::new(https_retiled), false).err(),
             ),
+            (
+                "write_raster(s3 userinfo)",
+                "s3://bucket/dir/out.tif",
+                crate::write_raster(&raster, s3_userinfo_tif, &Default::default()).err(),
+            ),
+            ("Dataset::write(az userinfo)", "az://account/container/out.zarr", cube.write(az_userinfo_zarr).err()),
+            (
+                "partition_to_dir(s3 userinfo .zip)",
+                "s3://bucket/dir/parts.zip",
+                partition::partition_to_dir(&[], s3_userinfo_zip, &parts, &geojson, Default::default()).err(),
+            ),
         ];
         for (writer, shown, error) in errors {
             let error = error.unwrap_or_else(|| panic!("{writer} wrote an output that is not local"));
@@ -1073,6 +1089,8 @@ mod tests {
         for root in ROOTS {
             assert!(!Path::new(root).exists(), "a writer created '{root}' in the working directory");
         }
+        // A scheme terrio does not read names a local path, as before.
+        assert!(crate::dataset::ensure_writable_location("ftp://user:FAKE-TOKEN@example.com/out.tif").is_ok());
         // A local output named as an archive is written.
         let mut layer = crate::Layer::new("points");
         layer.push(crate::Feature { fid: 0, geometry: Some(crate::Geometry::point(0.0, 0.0)), attributes: vec![] });

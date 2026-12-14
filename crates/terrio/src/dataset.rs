@@ -2589,7 +2589,7 @@ pub(crate) fn ensure_local_output(path: &str) -> Result<()> {
         vfs::Location::Zip { archive, inner: None } => *archive == vfs::Location::Local(path.into()),
         _ => false,
     };
-    if local_archive { Ok(()) } else { ensure_writable_location(path) }
+    if local_archive && !names_location(path) { Ok(()) } else { ensure_writable_location(path) }
 }
 
 /// [`ensure_local_output`] for a [`std::path::Path`], checked as text: a name that is not UTF-8
@@ -3035,10 +3035,20 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     Err(Error::InvalidArgument("kmz_resources applies to KMZ output".into()))
 }
 
+/// Whether `path` starts with a prefix of the locations terrio reads (URLs, objects, archive
+/// members, byte ranges). [`vfs::Location::parse`] reads such a name as a local path when its
+/// bucket, account or byte range is not valid (`s3://user:password@bucket/...`), but it names no
+/// local output. Other schemes (`ftp://`) name local paths.
+fn names_location(path: &str) -> bool {
+    const PREFIXES: [&str; 11] =
+        ["http://", "https://", "s3://", "gs://", "az://", "/vsicurl/", "/vsis3/", "/vsigs/", "/vsiaz/", "/vsizip/", "/vsisubfile/"];
+    PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+}
+
 /// Refuses an output that is not a local file, named as [`vfs::shown_local_path`] shows a name: a
 /// location without its userinfo, query and fragment.
 pub(crate) fn ensure_writable_location(path: &str) -> Result<()> {
-    if !vfs::Location::parse(path).is_local() {
+    if !vfs::Location::parse(path).is_local() || names_location(path) {
         let shown = vfs::shown_local_path(path);
         return Err(Error::Unsupported(format!("cannot write to '{shown}': only local outputs are supported")));
     }

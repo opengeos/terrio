@@ -69,8 +69,8 @@ support browser and Python callers. Remote Zarr stores retain their existing ran
 ## Snapshots
 
 `Dataset.write(destination)` chooses netCDF-4 for `.nc` and Zarr v2 for `.zarr`. The destination
-must be a new local path: a remote destination (a URL, `s3://`, `/vsis3/`...) is refused before
-anything is written. `_FillValue` must be numeric (or a floating nonfinite marker) and
+must be a new local path: a remote destination (a URL, `s3://`, `/vsis3/`...) or a member of an
+archive is refused before anything is written. `_FillValue` must be numeric (or a floating nonfinite marker) and
 representable in the array's numeric type; an explicitly declared `_FillValue` attribute type
 must match the array type. A fill read with another type, which netCDF-C permits, is written in the
 array type when its value is representable there. Explicit chunk shapes need one positive size per
