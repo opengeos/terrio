@@ -1774,6 +1774,15 @@ geometry-column options to distinguish it from coordinate-like attributes.
   empty) and takes no part in the type and dimension checks. GDAL writes only 2D and Z
   geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`; terrio also writes M. `WKT` and
   `GEOARROW_INTERLEAVED` are refused.
+  `SORT_BY_BBOX=YES` writes the features in the Hilbert order of the centres of their bounding
+  boxes (the code of `terrio vector sort`, on the layer's extent), so that each row group covers a
+  compact area and a bounding-box read skips the others; features with no bounding box go last.
+  Values, CRS, `geo` metadata and covering column are those of an unsorted write; only the order
+  of the rows changes. The whole layer is held in memory to be sorted, about 330 bytes for a
+  point with a few fields and 1.6 KB for a 12-vertex polygon, and a conversion is refused with a
+  resource-limit error once the features read would take more than the memory the process can
+  use (GDAL 3.13.3 spills to a temporary GeoPackage and orders by the leaves of its R-tree: its
+  order differs, and its row groups are not cut at its leaves).
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every
   object type and field type, in their charset, and seamless tables; they are written with their
   spatial index, which GDAL uses for spatial filters. Views and DBF-backed tables are not read.

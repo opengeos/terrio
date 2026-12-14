@@ -540,8 +540,8 @@ impl PyLayer {
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
-    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE` or
-    ///         `GEOMETRY_ENCODING` (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
+    ///         `GEOMETRY_ENCODING` or `SORT_BY_BBOX` (`ZSTD` needs a build with the `libzstd` feature), or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
     ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
@@ -590,8 +590,8 @@ impl PyLayer {
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
-    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE` or
-    ///         `GEOMETRY_ENCODING` (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
+    ///         `GEOMETRY_ENCODING` or `SORT_BY_BBOX` (`ZSTD` needs a build with the `libzstd` feature), or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
     ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
@@ -705,8 +705,8 @@ impl PyVectorDataset {
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
-    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE` or
-    ///         `GEOMETRY_ENCODING` (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
+    ///         `GEOMETRY_ENCODING` or `SORT_BY_BBOX` (`ZSTD` needs a build with the `libzstd` feature), or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
     ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).

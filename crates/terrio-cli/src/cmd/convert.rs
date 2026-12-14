@@ -73,7 +73,8 @@ pub struct Args {
     /// ID_FIELD, ID_TYPE; GML: SRSNAME_FORMAT=SHORT|OGC_URN|OGC_URL,
     /// COMPOUND_CURVE=COMPOSITE_CURVE|CURVE; GeoParquet: COMPRESSION=NONE|SNAPPY|GZIP|BROTLI|ZSTD|LZ4_RAW|LZ4_HADOOP (ZSTD
     /// in builds with the libzstd feature), COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536),
-    /// GEOMETRY_ENCODING=WKB|GEOARROW (a native GeoArrow column of the features' one geometry type); vector tiles:
+    /// GEOMETRY_ENCODING=WKB|GEOARROW (a native GeoArrow column of the features' one geometry type),
+    /// SORT_BY_BBOX=YES (rows in Hilbert order of their bounding boxes; the layer is held in memory, and refused beyond what the process can use); vector tiles:
     /// MINZOOM, MAXZOOM, EXTENT, BUFFER, SIMPLIFICATION,
     /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE).
     #[arg(long = "lco", value_name = "KEY=VALUE")]

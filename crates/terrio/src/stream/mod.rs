@@ -2129,12 +2129,16 @@ impl FeatureWriter {
         };
         crate::dataset::ensure_vector_options_apply(options, Some(driver))?;
         let schema = schema_of(layer);
-        let streamed = !options.preserve_fid && can_write_stream(driver) && (profile.is_some() || !profile_first(driver, &schema, options));
+        // Sorting by bounding box needs every feature before the first is written.
+        let sorted = driver == VectorDriver::Parquet && options.parquet.sort_by_bbox;
+        let streamed =
+            !options.preserve_fid && !sorted && can_write_stream(driver) && (profile.is_some() || !profile_first(driver, &schema, options));
         let sink: Box<dyn FeatureSink> = match (streamed, driver, profile) {
             (false, ..) => Box::new(WholeSink {
                 layer: schema,
                 path: path.to_string(),
                 options: VectorWriteOptions { driver: Some(driver), ..options.clone() },
+                held: 0,
             }),
             (true, VectorDriver::GeoJSON, _) => {
                 let enc = geojson::CollectionEncoder::new(&schema, &options.geojson)?;
@@ -2165,6 +2169,7 @@ impl FeatureWriter {
                         layer: schema,
                         path: path.to_string(),
                         options: VectorWriteOptions { driver: Some(driver), ..options.clone() },
+                        held: 0,
                     }),
                 }
             }
@@ -2716,6 +2721,46 @@ struct WholeSink {
     layer: Layer,
     path: String,
     options: VectorWriteOptions,
+    /// The bytes the collected features are estimated to take, kept only when the output is
+    /// sorted: see `WholeSink::hold`.
+    held: usize,
+}
+
+impl WholeSink {
+    /// Counts `features` as collected, refusing when a GeoParquet output sorted by bounding box
+    /// would hold more than the memory the process can use: it has no way to spill (the other
+    /// outputs written whole are as large as their input, as before).
+    fn hold(&mut self, features: &[Feature], usable: Option<u64>) -> Result<()> {
+        if self.options.driver != Some(VectorDriver::Parquet) || !self.options.parquet.sort_by_bbox {
+            return Ok(());
+        }
+        self.held = features.iter().map(held_bytes).fold(self.held, usize::saturating_add);
+        check_held(self.held, self.layer.features.len() + features.len(), usable)
+    }
+}
+
+/// The bytes a feature held for sorting is estimated to take, with its copies in the row group and
+/// the file: 256 bytes, 40 for each field and the length of its text, 96 for each coordinate. As
+/// measured with GDAL's 2 million points with four fields (about 330 bytes each, estimated 520) and
+/// 400,000 polygons of 12 vertices (about 1,600, estimated 1,580).
+fn held_bytes(f: &Feature) -> usize {
+    let coords = f.geometry.as_ref().map_or(0, crate::vector::coord_count);
+    let fields = f.attributes.iter().map(|v| match v {
+        FieldValue::Text(s) | FieldValue::Date(s) | FieldValue::DateTime(s) => 40 + s.len(),
+        FieldValue::Blob(b) => 40 + b.len(),
+        _ => 40,
+    });
+    fields.fold(256usize.saturating_add(coords.saturating_mul(96)), usize::saturating_add)
+}
+
+/// Refuses `held` bytes (of `count` features) that exceed the memory the process can use.
+fn check_held(held: usize, count: usize, usable: Option<u64>) -> Result<()> {
+    match usable {
+        Some(most) if held as u64 > most => Err(Error::ResourceLimit(format!(
+            "SORT_BY_BBOX holds every feature in memory to sort them: the {count} read so far take about {held} bytes, more than the {most} bytes of memory the process can use"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 impl FeatureSink for WholeSink {
@@ -2723,11 +2768,13 @@ impl FeatureSink for WholeSink {
         false
     }
     fn write(&mut self, chunk: &Layer) -> Result<()> {
+        self.hold(&chunk.features, crate::usable_memory())?;
         self.layer.features.extend(chunk.features.iter().cloned());
         Ok(())
     }
 
     fn write_owned(&mut self, chunk: Layer) -> Result<()> {
+        self.hold(&chunk.features, crate::usable_memory())?;
         self.layer.features.extend(chunk.features);
         Ok(())
     }

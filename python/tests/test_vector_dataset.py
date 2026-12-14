@@ -350,3 +350,37 @@ def test_a_kmz_with_two_entries_of_one_name_is_refused(tmp_path):
         terrio.list_layers(path)
     with open(path, "rb") as f, pytest.raises(terrio.InvalidDataError, match=ambiguous):
         terrio.open_bytes(f.read(), "places.kmz")
+
+
+def test_geoparquet_sort_by_bbox_orders_rows_by_position(tmp_path):
+    # 64 points in a scrambled order: the rows of each group of 8 are neighbours once sorted.
+    order = [(k * 37) % 64 for k in range(64)]
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"n": i},
+                    "geometry": {"type": "Point", "coordinates": [(i % 8) * 10.0, (i // 8) * 10.0]},
+                }
+                for i in order
+            ],
+        },
+        name="grid",
+        crs="EPSG:4326",
+    )
+    plain, sorted_ = str(tmp_path / "plain.parquet"), str(tmp_path / "sorted.parquet")
+    layer.write(plain, options={"ROW_GROUP_SIZE": "8"})
+    layer.write(sorted_, options={"ROW_GROUP_SIZE": "8", "SORT_BY_BBOX": "YES"})
+    plain_n = terrio.open_vector(plain)[0].columns()["n"]
+    sorted_n = terrio.open_vector(sorted_)[0].columns()["n"]
+    assert list(plain_n) == order
+    assert sorted(sorted_n) == sorted(order) and list(sorted_n) != order
+    # Each group of 8 sorted rows lies in a 2 x 4 or 4 x 2 block of the grid.
+    for g in range(0, 64, 8):
+        cells = [(i % 8, i // 8) for i in sorted_n[g : g + 8]]
+        xs, ys = [c[0] for c in cells], [c[1] for c in cells]
+        assert (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) <= 16
+    with pytest.raises(terrio.InvalidArgumentError):
+        layer.write(str(tmp_path / "bad.csv"), options={"SORT_BY_BBOX": "YES"})

@@ -2633,3 +2633,32 @@ fn osm_relation_stream_honours_its_batch_and_cancels_the_thread_when_dropped() {
     drop(source);
     assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
 }
+
+/// A GeoParquet output sorted by bounding box holds every feature, so it is refused, as a
+/// resource limit, once they would not fit the memory the process can use; other outputs written
+/// whole, and unsorted GeoParquet, are not counted.
+#[test]
+fn sorting_by_bbox_refuses_more_features_than_memory_holds() {
+    let feature = |i: u64| Feature {
+        fid: i,
+        geometry: Some(Geometry::point(i as f64, 0.0)),
+        attributes: vec![FieldValue::Integer(i as i64), FieldValue::Text("zone".into())],
+    };
+    let features: Vec<Feature> = (0..100).map(feature).collect();
+    // A point with an integer and a short text: 256 + 96 + 40 + 44 bytes.
+    assert_eq!(held_bytes(&features[0]), 436);
+    let sink = |sorted: bool, driver| {
+        let mut options = VectorWriteOptions { driver: Some(driver), ..Default::default() };
+        options.parquet.sort_by_bbox = sorted;
+        WholeSink { layer: Layer::new("t"), path: String::new(), options, held: 0 }
+    };
+    let mut sorted = sink(true, VectorDriver::Parquet);
+    sorted.hold(&features, Some(43_600)).unwrap();
+    sorted.layer.features.extend(features.iter().cloned());
+    let err = sorted.hold(&features[..1], Some(43_600)).unwrap_err();
+    assert!(matches!(err, Error::ResourceLimit(ref m) if m.contains("SORT_BY_BBOX") && m.contains("101")), "{err}");
+    // Memory of an unknown size is not a limit.
+    sink(true, VectorDriver::Parquet).hold(&features, None).unwrap();
+    sink(false, VectorDriver::Parquet).hold(&features, Some(1)).unwrap();
+    sink(true, VectorDriver::GeoJSON).hold(&features, Some(1)).unwrap();
+}
