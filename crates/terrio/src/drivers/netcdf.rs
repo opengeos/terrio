@@ -507,28 +507,43 @@ pub(crate) enum Opened {
     WholeFailed(Error),
 }
 
+#[derive(Default)]
+struct ReadAheadState {
+    window: Option<(u64, std::sync::Arc<Vec<u8>>)>,
+    last_end: Option<u64>,
+}
+
 /// Positional file storage with a clearable 64 KiB read-ahead window for small sequential range
 /// reads (such as packed classic netCDF record variables, which `netcdf-reader` 0.13.0 reads one
-/// record per range request). Cleared after open and around each window read so idle readers hold
-/// no cache and in-place file truncation surfaces as an I/O error on the next read.
+/// record per range request). Non-adjacent sparse reads (such as a single column across many rows
+/// of a wide classic variable) issue exact range reads so read-ahead does not amplify bytes read.
+/// Cleared after open and around each window read so idle readers hold no cache and in-place file
+/// truncation surfaces as an I/O error on the next read.
 struct ReadAheadStorage {
     inner: hdf5_reader::storage::FileStorage,
     enabled: std::sync::atomic::AtomicBool,
-    window: std::sync::Mutex<Option<(u64, std::sync::Arc<Vec<u8>>)>>,
+    state: std::sync::Mutex<ReadAheadState>,
     #[cfg(test)]
     reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    bytes_read: std::sync::atomic::AtomicU64,
 }
 
 impl ReadAheadStorage {
     const WINDOW_BYTES: usize = 64 * 1024;
+    /// Maximum forward gap (in bytes) between consecutive range requests still treated as an
+    /// adjacent sequential run (covers 0-byte packed records and classic 4-byte record padding).
+    const MAX_ADJACENT_GAP: u64 = 4;
 
     fn new(inner: hdf5_reader::storage::FileStorage) -> Self {
         Self {
             inner,
             enabled: std::sync::atomic::AtomicBool::new(false),
-            window: std::sync::Mutex::new(None),
+            state: std::sync::Mutex::new(ReadAheadState::default()),
             #[cfg(test)]
             reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            bytes_read: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -537,7 +552,9 @@ impl ReadAheadStorage {
     }
 
     fn clear(&self) {
-        *self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.window = None;
+        guard.last_end = None;
     }
 
     #[cfg(test)]
@@ -546,8 +563,14 @@ impl ReadAheadStorage {
     }
 
     #[cfg(test)]
+    fn bytes_read_count(&self) -> u64 {
+        self.bytes_read.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     fn reset_read_count(&self) {
         self.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.bytes_read.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -561,18 +584,36 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
         if !self.enabled.load(std::sync::atomic::Ordering::Relaxed) || len == 0 || len > Self::WINDOW_BYTES {
             #[cfg(test)]
             self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return self.inner.read_range(offset, len);
+            let raw = self.inner.read_range(offset, len)?;
+            #[cfg(test)]
+            self.bytes_read.fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            return Ok(raw);
         }
-        {
-            let guard = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((start, buf)) = guard.as_ref()
+        let req_end = offset.saturating_add(len as u64);
+        let adjacent = {
+            let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((start, buf)) = guard.window.as_ref()
                 && offset >= *start
                 && let Some(rel) = (offset - *start).try_into().ok()
                 && let Some(end) = usize::checked_add(rel, len)
                 && end <= buf.len()
             {
-                return StorageBuffer::from_shared_owner(buf.clone(), rel, len);
+                let buf = buf.clone();
+                guard.last_end = Some(req_end);
+                return StorageBuffer::from_shared_owner(buf, rel, len);
             }
+            guard.last_end.is_some_and(|prev| offset >= prev && offset - prev <= Self::MAX_ADJACENT_GAP)
+        };
+        if !adjacent {
+            #[cfg(test)]
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let raw = self.inner.read_range(offset, len)?;
+            #[cfg(test)]
+            self.bytes_read.fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.window = None;
+            guard.last_end = Some(req_end);
+            return Ok(raw);
         }
         let avail = self.inner.len().saturating_sub(offset).min(Self::WINDOW_BYTES as u64) as usize;
         let fetch = avail.max(len);
@@ -583,12 +624,22 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
             Err(_) if fetch > len => {
                 #[cfg(test)]
                 self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return self.inner.read_range(offset, len);
+                let exact = self.inner.read_range(offset, len)?;
+                #[cfg(test)]
+                self.bytes_read.fetch_add(exact.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.window = None;
+                guard.last_end = Some(req_end);
+                return Ok(exact);
             }
             Err(e) => return Err(e),
         };
+        #[cfg(test)]
+        self.bytes_read.fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let buf = std::sync::Arc::new(raw.as_ref().to_vec());
-        *self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((offset, buf.clone()));
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.window = Some((offset, buf.clone()));
+        guard.last_end = Some(req_end);
         StorageBuffer::from_shared_owner(buf, 0, len)
     }
 }
@@ -1353,23 +1404,31 @@ impl Plan {
             return Ok(out);
         }
         let plane_len = w.width * w.height;
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut i = 0;
-        while i < bands.len() {
-            let mut j = i + 1;
-            if self.leading.len() == 1 {
-                while j < bands.len() && bands[j] == bands[j - 1] + 1 {
-                    j += 1;
+        let single_leading = self.leading.len() == 1;
+        // Generate coalesced adjacent runs on demand (O(1) planner memory) so sparse ascending
+        // band lists cannot allocate an unbudgeted run vector before the peak checks.
+        let runs = || {
+            let mut i = 0;
+            std::iter::from_fn(move || {
+                if i >= bands.len() {
+                    return None;
                 }
-            }
-            runs.push((i, j));
-            i = j;
-        }
+                let start = i;
+                let mut j = i + 1;
+                if single_leading {
+                    while j < bands.len() && bands[j] == bands[j - 1] + 1 {
+                        j += 1;
+                    }
+                }
+                i = j;
+                Some((start, j))
+            })
+        };
         // Account for the live output buffer alongside the decoder's raw and typed buffers for
         // each coalesced run before decoding.
         let output_bytes = n.checked_mul(size_of::<T>());
         let mut cap_bytes: Option<usize> = Some(0);
-        for (idx, &(i, j)) in runs.iter().enumerate() {
+        for (idx, (i, j)) in runs().enumerate() {
             let typed_bytes = (j - i).checked_mul(plane_len).and_then(|v| v.checked_mul(size_of::<T>()));
             let decoder_bytes = typed_bytes.and_then(|b| b.checked_mul(2));
             let decode_peak = cap_bytes.and_then(|c| decoder_bytes.and_then(|d| c.checked_add(d)));
@@ -1385,7 +1444,7 @@ impl Plan {
             }
             cap_bytes = if idx == 0 { typed_bytes } else { output_bytes };
         }
-        for &(i, j) in &runs {
+        for (i, j) in runs() {
             if let Some(c) = cancel {
                 c.check()?;
             }
@@ -1977,9 +2036,10 @@ mod tests {
 
     /// `ReadAheadStorage` coalesces sequential small range reads (such as packed classic netCDF
     /// record variables, which `netcdf-reader` requests one record at a time) into bounded 64 KiB
-    /// positional reads rather than issuing one OS read per record.
+    /// positional reads without amplifying sparse non-adjacent selections (such as a single column
+    /// across wide rows).
     #[test]
-    fn read_ahead_storage_coalesces_sequential_small_reads() {
+    fn read_ahead_storage_coalesces_sequential_and_keeps_sparse_exact() {
         use hdf5_reader::storage::Storage as _;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("packed.bin");
@@ -1995,7 +2055,29 @@ mod tests {
             let got = storage.read_range(off, 4).unwrap();
             assert_eq!(got.as_ref(), &payload[rec * 4..(rec + 1) * 4]);
         }
-        // 400,000 bytes / 64 KiB = 7 positional reads instead of 100,000.
+        // 400,000 bytes / 64 KiB (+ 1 initial exact probe) = 8 positional reads and exact bytes.
         assert!(storage.read_count() <= 16, "expected <= 16 positional reads, got {}", storage.read_count());
+        assert_eq!(storage.bytes_read_count(), payload.len() as u64);
+
+        // A sparse 1-column selection across wide rows (stride 65,536 bytes) must perform exact
+        // 1-byte reads instead of expanding each row to a 64 KiB read-ahead window.
+        let sparse_path = dir.path().join("wide.bin");
+        let (wide_cols, wide_rows) = (65_536usize, 32usize);
+        let mut wide = vec![0u8; wide_cols * wide_rows];
+        for r in 0..wide_rows {
+            wide[r * wide_cols + 17] = (r as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        std::fs::write(&sparse_path, &wide).unwrap();
+        let sparse_storage =
+            ReadAheadStorage::new(hdf5_reader::storage::FileStorage::from_file(std::fs::File::open(&sparse_path).unwrap()).unwrap());
+        sparse_storage.enable();
+        sparse_storage.reset_read_count();
+        for r in 0..wide_rows {
+            let off = (r * wide_cols + 17) as u64;
+            let got = sparse_storage.read_range(off, 1).unwrap();
+            assert_eq!(got.as_ref(), &[wide[r * wide_cols + 17]]);
+        }
+        assert_eq!(sparse_storage.read_count(), wide_rows);
+        assert_eq!(sparse_storage.bytes_read_count(), wide_rows as u64);
     }
 }

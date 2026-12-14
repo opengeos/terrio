@@ -683,9 +683,11 @@ so for a plain numeric variable in the standard layout (the last two dimensions 
 columns), except that a full-extent window requesting all bands in their natural order still takes
 the whole-dataset decoder and its whole-read memory check. Complex, pixel-interleaved, half-float
 and geolocated variables, HDF-EOS fields with their own dimension order, HDF5 datasets that are
-one-dimensional or have more than three dimensions, one-dimensional netCDF variables, and
+one-dimensional or have more than three dimensions, one-dimensional netCDF variables,
 user-block files opened through the HDF5 driver on targets without Unix or Windows positional
-file storage (such as WASI, where the byte-backed copy is released after whole decoding) are
+file storage (such as WASI, where the byte-backed copy is released after whole decoding), and
+netCDF files on targets without Unix or Windows positional file storage (such as WASI, where the
+window opener falls back to eager reading and bounded window allocations are not guaranteed) are
 decoded whole, as `terrio::open_raster` decodes every variable. Explicitly named scalar
 (zero-dimensional) HDF5 datasets, scalar (zero-dimensional) netCDF variables, and character
 variables of netCDF-4 files are refused natively at open rather than decoded whole (an eligible

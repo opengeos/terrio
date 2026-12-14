@@ -5,6 +5,8 @@
 //! rows of a contiguous variable) a window covers, not the whole variable, and gives the values,
 //! nodata, type, georeferencing and metadata that reading it whole gives.
 
+#![cfg(not(target_family = "wasm"))]
+
 use std::path::{Path, PathBuf};
 use terrio::formats::RasterDriver;
 use terrio::raster::RasterData;

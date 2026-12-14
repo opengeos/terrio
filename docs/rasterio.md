@@ -52,8 +52,9 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   rows a window covers, except that VRT and STAC sources opened under an eager budget skip the
   window opener and decode eligible variables whole, a full-extent all-bands natural-order window
   uses the whole decoder, user-block files opened through the HDF5 driver on targets other than
-  Unix and Windows (such as WASI) are copied and decoded whole at open so the copy is not retained,
-  and complex,
+  Unix and Windows (such as WASI) are read whole at open so the byte-backed copy is not retained,
+  netCDF files on targets without Unix or Windows positional file storage (such as WASI) fall back
+  to eager whole reading (so bounded window allocations are not guaranteed there), and complex,
   pixel-interleaved, geolocated, half-float, and other layouts
   `docs/formats.md` lists are read whole (while unsupported inputs it lists, such as numeric scalar
   datasets, are refused by the native reader at open, with an eligible GDAL fallback when built).
