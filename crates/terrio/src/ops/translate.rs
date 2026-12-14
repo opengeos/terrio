@@ -569,8 +569,10 @@ fn translate_pixels(
             _ => value,
         };
         // Float64 values stored as Float32 saturate at its largest value, infinities included, as
-        // `GDALCopyWords` stores them (GDAL 3.13.3); rescaled values (`-scale`) are not saturated.
-        let saturate = !complex && r.data_type == DataType::F64 && out_type == DataType::F32;
+        // `GDALCopyWords` stores them from GDAL 3.13 (3.12.2 stores them as infinities, so the 3.12
+        // profile does); rescaled values (`-scale`) are not saturated. The fill and the nodata
+        // value stay as GDAL keeps them: the fill converted as a cast, the nodata as given.
+        let saturate = modern && !complex && r.data_type == DataType::F64 && out_type == DataType::F32;
         // Written in the output's type, converted as they are stored.
         crate::pixel::with_data!(&mut out, v => {
             let band = &mut v[k * n..(k + 1) * n];
@@ -2160,53 +2162,89 @@ mod tests {
 
     /// A Float64 raster of values beyond Float32's range and infinities, to Float32: GDAL 3.13.3's
     /// `gdal_translate -ot Float32` stores the largest Float32 value (of the value's sign) for each,
-    /// infinities included, whatever the resampling, and keeps NaN. A rescaled output (`-scale`)
-    /// keeps them infinite, and a Float32 source keeps its infinities.
+    /// infinities included, whatever the resampling, and keeps NaN; GDAL 3.12.2 stores infinities.
+    /// A rescaled output (`-scale`) keeps them infinite, a Float32 source keeps its infinities, and
+    /// the nodata value and the fill of a window beyond the raster are not saturated.
     #[test]
-    fn float64_values_beyond_float32_saturate_to_its_largest() {
+    fn float64_values_beyond_float32_saturate_to_its_largest_from_gdal_3_13() {
         let values = [1e39, -1e39, 1e300, -1e300, 3.402_823_6e38, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.5, f64::from(f32::MAX)];
-        let float32 = |data_type, data: &[f64]| {
+        let raster = |data_type, data: &[f64], rows: usize, nodata: f64| {
             let cfg = RasterConfig {
-                cols: data.len(),
-                rows: 1,
+                cols: data.len() / rows,
+                rows,
                 bands: 1,
                 x_min: 0.0,
                 y_min: 0.0,
                 cell_size: 1.0,
                 cell_size_y: Some(1.0),
-                nodata: -9999.0,
+                nodata,
                 data_type,
                 crs: crate::raster::CrsInfo::default(),
                 metadata: vec![],
             };
-            RasterDataset::new(Raster::from_data(cfg, data.to_vec()).unwrap(), false)
+            RasterDataset::new(Raster::from_data(cfg, data.to_vec()).unwrap(), true)
         };
         let to_f32 = TranslateOptions { output_type: Some(DataType::F32), ..Default::default() };
         let max = f64::from(f32::MAX);
-        let expected = [max, -max, max, -max, max, max, -max, f64::NAN, 0.5, max];
+        let nan = f64::NAN;
         let same = |actual: Vec<f64>, expected: &[f64]| {
             assert!(actual.iter().zip(expected).all(|(a, e)| a == e || (a.is_nan() && e.is_nan())), "{actual:?} against {expected:?}");
+            assert_eq!(actual.len(), expected.len());
         };
-        let source = float32(DataType::F64, &values);
-        same(translate(&source, &to_f32).unwrap().raster.data.to_f64_vec(), &expected);
-        // Resampled by nearest neighbour or bilinear to a larger size (each pixel in four),
-        // and by average to a smaller one.
+        let modern = |f: &dyn Fn() -> Vec<f64>| crate::config::with_options(&[("TERRIO_GDAL_COMPAT", "3.13")], f);
+        let source = raster(DataType::F64, &values, 1, -9999.0);
+        same(
+            modern(&|| translate(&source, &to_f32).unwrap().raster.data.to_f64_vec()),
+            &[max, -max, max, -max, max, max, -max, nan, 0.5, max],
+        );
+        // The 3.12 profile stores infinities.
+        let inf = f64::INFINITY;
+        same(
+            crate::config::with_options(&[("TERRIO_GDAL_COMPAT", "3.12")], || {
+                translate(&source, &to_f32).unwrap().raster.data.to_f64_vec()
+            }),
+            &[inf, -inf, inf, -inf, inf, inf, -inf, nan, 0.5, max],
+        );
+        // Two rows of cells holding only overflow, resampled to twice the columns and to one row
+        // (GDAL 3.13.3's values), and with infinities by nearest neighbour.
+        let overflow = [1e39, 1e39, -1e300, -1e300, 1e39, 1e39, -1e300, -1e300];
+        let grid = raster(DataType::F64, &overflow, 2, -9999.0);
         let size = |w, h| Some((Size::Pixels(w), Size::Pixels(h)));
-        for resampling in [Resampling::Nearest, Resampling::Bilinear] {
-            let o = TranslateOptions { out_size: size(values.len() * 2, 2), resampling: Some(resampling), ..to_f32.clone() };
-            let out = translate(&source, &o).unwrap().raster.data.to_f64_vec();
-            assert!(out.iter().all(|v| v.is_nan() || v.abs() <= max), "{resampling:?}: {out:?}");
-        }
-        let o = TranslateOptions { out_size: size(5, 1), resampling: Some(Resampling::Average), ..to_f32.clone() };
-        let out = translate(&source, &o).unwrap().raster.data.to_f64_vec();
-        assert!(out.iter().all(|v| v.is_nan() || v.abs() <= max), "{out:?}");
+        let row = [max, max, max, max, -max, -max, -max, -max];
+        let wide = |resampling, grid: &RasterDataset| {
+            let o = TranslateOptions { out_size: size(8, 2), resampling: Some(resampling), ..to_f32.clone() };
+            modern(&|| translate(grid, &o).unwrap().raster.data.to_f64_vec())
+        };
+        same(wide(Resampling::Nearest, &grid), &[row, row].concat());
+        let blended = [max, max, max, -max, -max, -max, -max, -max];
+        same(wide(Resampling::Bilinear, &grid), &[blended, blended].concat());
+        let o = TranslateOptions { out_size: size(2, 1), resampling: Some(Resampling::Average), ..to_f32.clone() };
+        same(modern(&|| translate(&grid, &o).unwrap().raster.data.to_f64_vec()), &[max, -max]);
+        let infinite = raster(DataType::F64, &[1e39, 1e39, -1e300, f64::INFINITY, 1e39, 1e39, -1e300, f64::NEG_INFINITY], 2, -9999.0);
+        same(
+            wide(Resampling::Nearest, &infinite),
+            &[[max, max, max, max, -max, -max, max, max], [max, max, max, max, -max, -max, -max, -max]].concat(),
+        );
         // Rescaled values are not saturated.
         let scaled = TranslateOptions { scale: Some(Scale { src: Some((0.0, 1.0)), dst: Some((0.0, 1.0)) }), ..to_f32.clone() };
-        let out = translate(&float32(DataType::F64, &[1e39, f64::INFINITY]), &scaled).unwrap().raster.data.to_f64_vec();
+        let rescaled = raster(DataType::F64, &[1e39, f64::INFINITY], 1, -9999.0);
+        let out = modern(&|| translate(&rescaled, &scaled).unwrap().raster.data.to_f64_vec());
         assert!(out.iter().all(|v| v.is_infinite()), "{out:?}");
         // A Float32 source keeps its infinities.
         let infinities = [f64::INFINITY, f64::NEG_INFINITY, 1.5];
-        same(translate(&float32(DataType::F32, &infinities), &to_f32).unwrap().raster.data.to_f64_vec(), &infinities);
+        let f32_source = raster(DataType::F32, &infinities, 1, -9999.0);
+        same(modern(&|| translate(&f32_source, &to_f32).unwrap().raster.data.to_f64_vec()), &infinities);
+        // A nodata value beyond Float32's range is kept as declared, its pixels saturate, and the
+        // fill of a window past the raster is its cast, as GDAL 3.13.3 writes them.
+        let sentinel = [f64::MIN, 1.0, 2.0, f64::MIN];
+        let with_nodata = raster(DataType::F64, &sentinel, 1, f64::MIN);
+        let window = TranslateOptions { src_win: Some((-1.0, 0.0, 6.0, 1.0)), ..to_f32.clone() };
+        let out = modern(&|| {
+            let out = translate(&with_nodata, &window).unwrap();
+            assert_eq!(out.band_nodata(1), Some(f64::MIN));
+            out.raster.data.to_f64_vec()
+        });
+        same(out, &[-f64::INFINITY, -max, 1.0, 2.0, -max, -f64::INFINITY]);
     }
 
     #[test]
