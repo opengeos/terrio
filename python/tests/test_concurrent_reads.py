@@ -93,6 +93,21 @@ def test_overlapping_reads_after_chdir_read_the_file_opened(tmp_path, monkeypatc
     assert len(raster._readers) == 1
 
 
+def test_overlapping_reads_raise_when_a_relative_path_cannot_be_pinned(tmp_path, monkeypatch):
+    """A working directory whose absolute path reads as an archive member (`.zip!`) cannot pin a
+    relative name, so no spare reader is opened: an overlapping read raises rather than risk
+    reopening another file."""
+    cwd = tmp_path / "data.zip!x"
+    cwd.mkdir()
+    write_tiled(tmp_path / "tiled.tif", seed=3)
+    (tmp_path / "tiled.tif").rename(cwd / "tiled.tif")
+    monkeypatch.chdir(cwd)
+    raster = terrio.open_raster("tiled.tif", lazy=True)
+    assert not hasattr(raster, "_readers")
+    with own_reader_held(raster), pytest.raises(RuntimeError):
+        raster.read()
+
+
 def test_a_burst_of_reads_keeps_at_most_four_spare_readers(tmp_path):
     path = tmp_path / "tiled.tif"
     pixels = write_tiled(path)
@@ -143,7 +158,8 @@ def test_spare_readers_keep_the_environment_chunk_limit(tmp_path, monkeypatch):
 
 
 def test_spare_readers_keep_relative_subdataset_selector_after_chdir(tmp_path, monkeypatch):
-    """A relative NETCDF:/HDF5: subdataset selector stays pinned to the directory it was opened in."""
+    """A relative NETCDF:/HDF5: subdataset selector stays pinned to the directory it was opened
+    in."""
     import shutil
 
     dir_a = tmp_path / "a"
@@ -172,15 +188,20 @@ def test_spare_readers_keep_relative_subdataset_selector_after_chdir(tmp_path, m
 
 
 def test_spare_readers_support_zarr_selectors(tmp_path, monkeypatch):
-    """Both absolute and relative ZARR: selectors enable spare readers and stay pinned across chdir."""
+    """Both absolute and relative ZARR: selectors enable spare readers and stay pinned across
+    chdir."""
     dir_a = tmp_path / "a"
     dir_b = tmp_path / "b"
     dir_a.mkdir()
     dir_b.mkdir()
     pixels_a = np.full((1, 16, 16), 7, dtype="float32")
     pixels_b = np.full((1, 16, 16), 99, dtype="float32")
-    terrio.Raster.from_array(pixels_a, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(str(dir_a / "store.zarr"))
-    terrio.Raster.from_array(pixels_b, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(str(dir_b / "store.zarr"))
+    terrio.Raster.from_array(pixels_a, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_a / "store.zarr")
+    )
+    terrio.Raster.from_array(pixels_b, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_b / "store.zarr")
+    )
 
     for selector in (f'ZARR:"{dir_a / "store.zarr"}"', 'ZARR:"store.zarr"'):
         monkeypatch.chdir(dir_a)
@@ -201,8 +222,12 @@ def test_spare_readers_support_non_ascii_relative_path(tmp_path, monkeypatch):
     pixels_a = np.full((1, 16, 16), 7, dtype="float32")
     pixels_b = np.full((1, 16, 16), 99, dtype="float32")
     name = "abcd\u00e9.tif"  # byte 5 falls inside the 2-byte UTF-8 sequence for 'é'
-    terrio.Raster.from_array(pixels_a, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(str(dir_a / name))
-    terrio.Raster.from_array(pixels_b, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(str(dir_b / name))
+    terrio.Raster.from_array(pixels_a, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_a / name)
+    )
+    terrio.Raster.from_array(pixels_b, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_b / name)
+    )
 
     monkeypatch.chdir(dir_a)
     raster = terrio.open_raster(name, lazy=True)

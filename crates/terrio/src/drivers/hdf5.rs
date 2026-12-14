@@ -87,8 +87,9 @@ fn signature_offset(path: &Path) -> Option<u64> {
     None
 }
 
-/// Opens an HDF5 file. `hdf5-reader` locates the superblock after any user block (as JPSS
-/// products have) and wraps the file handle in an offset-aware storage without copying the file.
+/// Opens an HDF5 file. `hdf5-reader` (0.13.0, `Hdf5File::from_storage_impl`) locates the
+/// superblock after any user block (as JPSS products have) and wraps the file handle in an
+/// offset-aware storage (`OffsetStorage`) without copying the file.
 /// On targets without positional file storage (such as WASI), user-block files fall back to
 /// transferring the read file bytes into an owned buffer.
 pub(crate) fn open_file(path: &Path) -> Result<Hdf5File> {
@@ -588,12 +589,13 @@ pub(crate) enum Opened {
 /// window are read from the chunks (or the rows of a contiguous dataset) it covers alone. `keep`
 /// is held as long as the reader, for the file a remote one was downloaded to.
 pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
-    // On targets without positional file storage (such as WASI), `open_file` copies a user-block
-    // file's payload into memory; read whole so the copy is released after decoding instead of
-    // being retained inside `Hdf5Window`.
-    let lazy = cfg!(any(unix, windows)) || !signature_offset(path).is_some_and(|offset| offset > 0);
+    // Read by window on Unix and Windows always; on targets without positional file storage (such
+    // as WASI) only a file without a user block, since `open_file` copies a user-block file into
+    // memory there: it is read whole so the copy is released after decoding instead of being
+    // retained inside `Hdf5Window`.
+    let by_window = cfg!(any(unix, windows)) || !signature_offset(path).is_some_and(|offset| offset > 0);
     let f = open_file(path)?;
-    match read_selected(&f, path, name, subdataset, lazy, true)? {
+    match read_selected(&f, path, name, subdataset, by_window, true)? {
         Read::Window(ds, plan) => {
             let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
             let inputs = vec![name.to_string()];
