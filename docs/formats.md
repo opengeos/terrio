@@ -1774,8 +1774,15 @@ geometry-column options to distinguish it from coordinate-like attributes.
   (`MultiPolygon` for polygons beside multipolygons), where GDAL lists each feature's own.
   As in WKB output, an empty geometry (one with no bounds) is written as null (GDAL keeps it
   empty) and takes no part in the type and dimension checks. GDAL writes only 2D and Z
-  geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`; terrio also writes M. `WKT` and
-  `GEOARROW_INTERLEAVED` are refused.
+  geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`; terrio also writes M. `WKT` is refused.
+  `GEOMETRY_ENCODING=GEOARROW_INTERLEAVED` writes the same columns with the coordinates of each
+  vertex in a fixed-size list of 2 (x, y), 3 (plus Z) or 4 (Z and M) doubles instead of a struct,
+  as GDAL 3.13.3 does (it recommends `GEOARROW`); the `geo` metadata then names `geoarrow.point`,
+  `geoarrow.polygon`... where the struct layout has `point`, `polygon`. The restrictions of
+  `GEOARROW` apply. The Arrow field names are GeoArrow's recommended `xy` and `xyz` (`xym` for
+  M alone) and `vertices`/`rings`..., not the `element` of GDAL, which reads and writes the same
+  values; a null geometry stays null, where GDAL writes a point with NaN coordinates. terrio reads
+  the interleaved files of GDAL and of other GeoArrow writers.
   `GEOMETRY_NAME` names the geometry column (`geometry` by default, and the `geo` metadata's
   `primary_column`), `WRITE_COVERING_BBOX=NO` leaves out the covering column and its metadata, and
   `COVERING_BBOX_NAME` names it (`<geometry name>_bbox` by default), as GDAL 3.13.3's do. A name

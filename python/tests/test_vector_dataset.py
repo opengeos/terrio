@@ -392,7 +392,11 @@ def test_geoparquet_names_the_geometry_and_covering_columns(tmp_path):
         {
             "type": "FeatureCollection",
             "features": [
-                {"type": "Feature", "properties": {"n": 1}, "geometry": {"type": "Point", "coordinates": [1.0, 2.0]}}
+                {
+                    "type": "Feature",
+                    "properties": {"n": 1},
+                    "geometry": {"type": "Point", "coordinates": [1.0, 2.0]},
+                }
             ],
         },
         name="pts",
@@ -413,3 +417,37 @@ def test_geoparquet_names_the_geometry_and_covering_columns(tmp_path):
     for bad in ({"GEOMETRY_NAME": "n"}, {"GEOMETRY_NAME": ""}, {"WRITE_COVERING_BBOX": "MAYBE"}):
         with pytest.raises(terrio.InvalidArgumentError):
             layer.write(str(tmp_path / "bad.parquet"), options=bad)
+
+
+def test_geoparquet_geoarrow_interleaved_keeps_a_vertex_in_a_fixed_size_list(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import json
+
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"n": 1},
+                    "geometry": {"type": "LineString", "coordinates": [[1.0, 2.0], [3.0, 4.0]]},
+                }
+            ],
+        },
+        name="lines",
+        crs="EPSG:4326",
+    )
+    path = str(tmp_path / "interleaved.parquet")
+    layer.write(path, options={"GEOMETRY_ENCODING": "GEOARROW_INTERLEAVED"})
+    table = pq.read_table(path)
+    geometry = table.schema.field("geometry").type
+    assert pa.types.is_list(geometry) and pa.types.is_fixed_size_list(geometry.value_type)
+    assert geometry.value_type.list_size == 2
+    assert table.column("geometry").to_pylist() == [[[1.0, 2.0], [3.0, 4.0]]]
+    geo = json.loads(pq.read_metadata(path).metadata[b"geo"])
+    assert geo["columns"]["geometry"]["encoding"] == "geoarrow.linestring"
+    back = terrio.open_vector(path)[0]
+    assert back.columns()["n"][0] == 1
+    with pytest.raises(terrio.UnsupportedError):
+        layer.write(str(tmp_path / "wkt.parquet"), options={"GEOMETRY_ENCODING": "WKT"})
