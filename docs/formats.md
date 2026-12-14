@@ -1213,7 +1213,8 @@ to the schema's whitespace facet, as before; GDAL removes leading whitespace.
 
 The `INTERLIS` reader takes INTERLIS 2.3 transfer files (XTF) in UTF-8, by
 `.xtf` or by a `TRANSFER` root in the 2.3 namespace, without their `.ili` model.
-Each class or association is a layer named `Topic.Class`, with `TID` first.
+Each class or association is a layer named `Topic.Class`, with `TID` first (an attribute named
+`TID` is the column `TID_1`, and two attributes that both end up in `TID_1` are an error).
 Simple values are text; a reference is the identifier, or an object when it has a
 `BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
 are always a JSON array of `{"Model.Struct": {...}}`. The first geometry
@@ -1224,7 +1225,8 @@ optional `C3`) are preserved as circular-arc curve geometries. Without the
 model, layers have no declared geometry type (features in one layer may mix
 types) and no CRS. Unknown line forms, `XMLBLBOX`, one-dimensional coordinates
 and incremental transfers are errors. Model validation is not done. To keep the
-references as GeoPackage relations, use [`terrio interlis-import`](cli.md#interlis-import).
+references as GeoPackage relations, or to type the columns with the `.ili` models,
+use [`terrio interlis-import`](cli.md#interlis-import).
 
 `terrio convert` and `open_layers` read a local file as a stream: one pass spools
 the objects of each class to a temporary file, from which each layer is read in

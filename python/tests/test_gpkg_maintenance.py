@@ -227,3 +227,19 @@ def test_import_interlis_gpkg(tmp_path):
     report = terrio.import_interlis_gpkg(xtf, tmp_path / "a.gpkg", epsg=9377)
     assert (report["tables"], report["relations"], report["dangling"]) == (2, 1, 0)
     assert terrio.validate_gpkg(tmp_path / "a.gpkg")["valid"]
+
+
+def test_import_interlis_gpkg_with_models(tmp_path):
+    xtf = tmp_path / "a.xtf"
+    xtf.write_text(
+        '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b">'
+        '<M.T.A TID="1"><N>7</N></M.T.A><M.T.A TID="2"><N>x</N></M.T.A>'
+        "</M.T></DATASECTION></TRANSFER>"
+    )
+    (tmp_path / "m.ili").write_text(
+        'INTERLIS 2.3;\nMODEL M (en) AT "u" VERSION "1" =\n'
+        " TOPIC T = CLASS A = N : 0 .. 99; END A; END T;\nEND M.\n"
+    )
+    report = terrio.import_interlis_gpkg(xtf, tmp_path / "a.gpkg", models=[str(tmp_path / "m.ili")])
+    assert report["text_columns"][0]["column"] == "N"
+    assert report["text_columns"][0]["example"] == "x"

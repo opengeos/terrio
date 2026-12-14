@@ -169,14 +169,30 @@ struct Collected {
     fields: Vec<(String, bool)>,
     /// The attribute that holds the layer's geometry.
     geometry: Option<String>,
+    /// The class as the objects name it (`Model.Topic.Class`), and whether objects of two models
+    /// share the layer.
+    qualified: String,
+    mixed: bool,
     index: HashMap<String, usize>,
+    /// The attribute that holds each column (lowercase) and whether it was renamed, to refuse two attributes in one column.
+    claims: HashMap<String, (String, bool)>,
     rows: Rows,
 }
 
 impl Collected {
-    fn new(name: String, spool: bool) -> Result<Self> {
+    fn new(name: String, qualified: String, spool: bool) -> Result<Self> {
         let rows = if spool { Rows::Spool { out: BufWriter::new(super::spill()?), count: 0 } } else { Rows::Memory(Vec::new()) };
-        Ok(Self { name, fields: Vec::new(), geometry: None, index: HashMap::new(), rows })
+        Ok(Self { name, fields: Vec::new(), geometry: None, qualified, mixed: false, index: HashMap::new(), claims: HashMap::new(), rows })
+    }
+
+    /// Records that `attribute` is written to `column`; an error when another attribute is, and one of them was renamed.
+    fn claim(&mut self, column: &str, attribute: &str) -> Result<()> {
+        let renamed = column != attribute;
+        let (other, was_renamed) = self.claims.entry(column.to_lowercase()).or_insert_with(|| (attribute.to_string(), renamed)).clone();
+        if other != attribute && (renamed || was_renamed) {
+            return Err(invalid(format!("the attributes {other} and {attribute} are both written to the column {column}")));
+        }
+        Ok(())
     }
 
     fn field(&mut self, name: &str, json: bool) -> usize {
@@ -281,6 +297,28 @@ pub(crate) struct Index {
     sizes: HashMap<u32, usize>,
     /// The `REF`s inside structures, which stay in their JSON values.
     pub nested: usize,
+    /// The models the header names.
+    pub models: Vec<String>,
+    /// The class of each layer, in the order of the layers.
+    pub classes: Vec<ClassName>,
+}
+
+/// The class a layer holds, as the objects name it.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+pub(crate) struct ClassName {
+    /// `Model.Topic.Class`; `None` when objects of two models share the layer (same topic and
+    /// class names), so that no model describes it.
+    pub qualified: Option<String>,
+    /// The attribute the layer's geometry comes from.
+    pub geometry: Option<String>,
+}
+
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+impl ClassName {
+    /// The model of the class, the first part of its name.
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.qualified.as_deref()?.split('.').next()
+    }
 }
 
 #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
@@ -306,7 +344,9 @@ impl Index {
         if let Some(tid) = object.attr("TID") {
             // `BID` on an object is its original basket, when it is not in it.
             let basket = object.attr("BID").map_or(self.basket, |b| self.basket_id(b));
-            // Unique along the whole transfer, baskets included (reference manual 3.3.7).
+            // Manual 3.3.7: "in connection with the transfer-type 'FULL' all TIDs incl. all BIDs must
+            // be unequivocal along the entire transfer", so one key serves the whole transfer; `UPDATE`
+            // baskets are refused, and `INITIAL` ones need OIDs, unique too.
             if self.objects.insert(tid.into(), Target { layer, fid, basket }).is_some() {
                 return Err(invalid(format!("the TID {tid} identifies two objects")));
             }
@@ -314,7 +354,7 @@ impl Index {
         }
         for child in &object.children {
             if let Some(tid) = child.attr("REF")
-                && let Some(&field) = fields.get(&child.name)
+                && let Some(&field) = fields.get(&attribute_column(&child.name))
             {
                 let basket = child.attr("BID").map(|b| self.basket_id(b));
                 self.references.push(Reference { layer, field: field as u32, fid, tid: tid.into(), basket });
@@ -600,6 +640,8 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
     // Where the object in `open` starts.
     let mut object_at = 0;
     let mut layers: Vec<Collected> = Vec::new();
+    // Baskets without objects are valid (manual 3.2.5).
+    let mut baskets = 0usize;
     let mut by_name: HashMap<String, usize> = HashMap::new();
     loop {
         let before = reader.buffer_position();
@@ -630,6 +672,16 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
                 return Err(Error::ResourceLimit(format!("INTERLIS: an object exceeds {limit} bytes")));
             }
         }
+        if let Some(index) = index.as_deref_mut()
+            && in_header
+            && depth == 3
+            && let Event::Start(e) | Event::Empty(e) = &event
+            && e.local_name().into_inner() == "MODEL"
+            // The name is a hint: a header attribute that is malformed does not refuse a file that was read without it.
+            && let Some(name) = xml::element(e, false)?.attr("NAME")
+        {
+            index.models.push(name.to_string());
+        }
         match &event {
             // The coding is UTF-8 (manual 3.3.3).
             Event::Decl(d) if d.encoding().is_some_and(|e| !e.is_ok_and(|e| e.eq_ignore_ascii_case("UTF-8"))) => {
@@ -648,6 +700,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
                     in_data = local == "DATASECTION";
                 }
                 if in_data && depth == 2 {
+                    baskets += 1;
                     let basket = xml::element(e, true)?;
                     if basket.attr("TID").is_some() {
                         return Err(invalid("an object outside a basket"));
@@ -674,6 +727,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
                 }
             }
             Event::Empty(e) if in_data && depth == 2 => {
+                baskets += 1;
                 let basket = xml::element(e, true)?;
                 if basket.attr("TID").is_some() {
                     return Err(invalid("an object outside a basket"));
@@ -722,8 +776,13 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
         }
         buf.clear();
     }
-    if layers.is_empty() {
+    // An indexed import may take a file of empty baskets (3.2.5); `begin` refuses it when no models are given. A reader of layers may not.
+    if layers.is_empty() && !(index.is_some() && baskets > 0) {
         return Err(invalid("no objects found"));
+    }
+    if let Some(index) = index {
+        index.classes =
+            layers.iter().map(|l| ClassName { qualified: (!l.mixed).then(|| l.qualified.clone()), geometry: l.geometry.clone() }).collect();
     }
     Ok(layers)
 }
@@ -745,12 +804,13 @@ fn add_object(
     let at = match by_name.get(&name) {
         Some(at) => *at,
         None => {
-            layers.push(Collected::new(name.clone(), spool)?);
+            layers.push(Collected::new(name.clone(), object.name.clone(), spool)?);
             by_name.insert(name, layers.len() - 1);
             layers.len() - 1
         }
     };
     let layer = &mut layers[at];
+    layer.mixed |= layer.qualified != object.name;
     let mut geometry_parts = Vec::new();
     let mut attributes = Map::new();
     for attribute in &object.children {
@@ -769,7 +829,9 @@ fn add_object(
     if let Some(tid) = object.attr("TID") {
         values.push((layer.field("TID", false), tid.to_string(), false));
     }
-    for (name, value) in attributes {
+    for (attribute, value) in attributes {
+        let name = attribute_column(&attribute);
+        layer.claim(&name, &attribute)?;
         match value {
             Value::String(v) => values.push((layer.field(&name, false), v, false)),
             v => values.push((layer.field(&name, true), v.to_string(), true)),
@@ -784,6 +846,12 @@ fn add_object(
         index.add(at as u32, fid, object, &layer.index)?;
     }
     layer.push((geometry_parts, values))
+}
+
+/// The column of an attribute. `TID` is the identifier of the object, so an attribute of that name
+/// gets another column instead of overwriting it.
+pub(super) fn attribute_column(name: &str) -> String {
+    if name.eq_ignore_ascii_case("TID") { format!("{name}_1") } else { name.to_string() }
 }
 
 fn incremental() -> Error {
@@ -1590,6 +1658,24 @@ mod tests {
         let err = read(file.to_str().unwrap()).unwrap_err();
         std::fs::remove_file(&file).unwrap();
         assert!(matches!(err, Error::InvalidData(_)), "expected InvalidData, got {err:?}");
+    }
+
+    #[test]
+    fn xtf_an_attribute_named_tid_keeps_the_identifier_and_never_merges_with_another_column() {
+        let wrap = |o: &str| {
+            format!(r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b">{o}</M.T></DATASECTION></TRANSFER>"#)
+        };
+        let layers = parse(wrap(r#"<M.T.A TID="abc"><TID>42</TID></M.T.A>"#).as_bytes()).unwrap();
+        let names: Vec<&str> = layers[0].schema.fields().iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["TID", "TID_1"]);
+        let e = parse(wrap(r#"<M.T.A TID="abc"><TID>1</TID><TID_1>2</TID_1></M.T.A>"#).as_bytes()).err().unwrap().to_string();
+        assert!(e.contains("TID_1"), "{e}");
+        // The same when the two attributes are in different objects of the layer, in either order.
+        for (first, second) in [("TID", "TID_1"), ("TID_1", "TID")] {
+            let xtf = wrap(&format!(r#"<M.T.A TID="a"><{first}>1</{first}></M.T.A><M.T.A TID="b"><{second}>2</{second}></M.T.A>"#));
+            let e = parse(xtf.as_bytes()).err().unwrap().to_string();
+            assert!(e.contains("TID_1"), "{e}");
+        }
     }
 
     #[test]

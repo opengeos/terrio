@@ -2707,9 +2707,16 @@ def blend(
 def gpkg_repack(path: str | os.PathLike[str]) -> dict[str, Any]: ...
 def gpkg_repack_bytes(data: bytes) -> bytes: ...
 def import_interlis_gpkg(
-    src: str | os.PathLike[str], dst: str | os.PathLike[str], *, epsg: int | None = None
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str],
+    *,
+    epsg: int | None = None,
+    models: Sequence[str | os.PathLike[str]] | None = None,
 ) -> dict[str, Any]:
-    """Import an INTERLIS 2.3 (XTF) file as a GeoPackage with Related Tables relations."""
+    """Import an INTERLIS 2.3 (XTF) file as a GeoPackage with Related Tables relations.
+
+    `models` are INTERLIS model files (`.ili`) or directories of them: with them the columns take
+    the types of the model."""
 
 def mosaic_multidim(
     sources: Sequence[MultidimDataset | str | os.PathLike[str] | bytes | dict[str, bytes]],
