@@ -1023,6 +1023,7 @@ mod tests {
         let s3_userinfo_zip = "s3://user:FAKE-TOKEN@bucket/dir/parts.zip";
         let vsis3_streaming_tif = "/vsis3_streaming/bucket/dir/out.tif?X-Amz-Signature=FAKE-TOKEN";
         let subdataset_https_nc = "NETCDF:\"https://user:FAKE-TOKEN@example.com/x.nc\":var";
+        let upper_https_zarr = "HTTPS://user:FAKE-TOKEN@example.com/dir/out.zarr";
         // A remote destination with options a plan refuses: the destination is refused first.
         let no_tiles = raster_tile::TileOptions { max_tiles: 0, ..Default::default() };
         let https_retiled = "https://user:FAKE-TOKEN@example.com/dir/retiled";
@@ -1094,6 +1095,7 @@ mod tests {
                 crate::write_raster(&raster, vsis3_streaming_tif, &Default::default()).err(),
             ),
             ("Dataset::write(subdataset https)", "NETCDF:\"https://example.com/x.nc\":var", cube.write(subdataset_https_nc).err()),
+            ("Dataset::write(uppercase HTTPS)", "HTTPS://example.com/dir/out.zarr", cube.write(upper_https_zarr).err()),
         ];
         for (writer, shown, error) in errors {
             let error = error.unwrap_or_else(|| panic!("{writer} wrote an output that is not local"));

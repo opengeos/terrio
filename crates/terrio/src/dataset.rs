@@ -3043,7 +3043,7 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
 /// schemes (`ftp://`) name local paths.
 fn names_location(path: &str) -> bool {
     const PREFIXES: [&str; 5] = ["http://", "https://", "s3://", "gs://", "az://"];
-    PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+    PREFIXES.iter().any(|prefix| path.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)))
         || (vfs::has_vsi_prefix(path) && !path.starts_with("/vsimem/"))
         || vfs::wraps_location(path)
 }
