@@ -561,6 +561,11 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
+    /// Where the staged file is, to be written.
+    pub(crate) fn path(&self) -> &Path {
+        &self.tmp.path
+    }
+
     /// Renames the staged file over its target.
     pub(crate) fn persist(self) -> Result<()> {
         self.tmp.persist(&self.target)

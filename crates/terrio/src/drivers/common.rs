@@ -1093,18 +1093,34 @@ pub(crate) fn write_band_pam(
     let mut aux = path.as_os_str().to_owned();
     aux.push(".aux.xml");
     let aux = Path::new(&aux);
+    crate::memfs::write(aux, band_pam_xml(&read_pam_bytes(aux)?, nodata, band_metadata, band1_color_table)?)?;
+    Ok(())
+}
+
+/// The `.aux.xml` at `aux`, or an empty one when there is none.
+pub(crate) fn read_pam_bytes(aux: &Path) -> Result<Vec<u8>> {
+    match crate::memfs::read(aux) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(b"<PAMDataset/>".to_vec()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`write_band_pam`]'s sidecar: the `existing` one with the bands' nodata, color table and
+/// category names replaced.
+pub(crate) fn band_pam_xml(
+    existing: &[u8],
+    nodata: Option<&[Option<f64>]>,
+    band_metadata: Option<&[crate::BandMetadata]>,
+    band1_color_table: Option<&[[u8; 4]]>,
+) -> Result<Vec<u8>> {
     use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
-    let existing = match crate::memfs::read(aux) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => b"<PAMDataset/>".to_vec(),
-        Err(e) => return Err(e.into()),
-    };
     let band1_ct = band1_color_table.filter(|t| !t.is_empty());
     let band_count = nodata
         .map_or(0, <[Option<f64>]>::len)
         .max(band_metadata.map_or(0, <[crate::BandMetadata]>::len))
         .max(usize::from(band1_ct.is_some()));
-    let mut reader = quick_xml::Reader::from_reader(existing.as_slice());
+    let mut reader = quick_xml::Reader::from_reader(existing);
     reader.config_mut().expand_empty_elements = true;
     let mut writer = quick_xml::Writer::new(Vec::new());
     let mut depth = 0usize;
@@ -1232,8 +1248,7 @@ pub(crate) fn write_band_pam(
     if depth != 0 || !seen_root {
         return Err(Error::InvalidData("unclosed or missing PAMDataset root".into()));
     }
-    crate::memfs::write(aux, writer.into_inner())?;
-    Ok(())
+    Ok(writer.into_inner())
 }
 
 /// Writes the CRS to a `.aux.xml` sidecar, as GDAL does for formats without a CRS of their own.
