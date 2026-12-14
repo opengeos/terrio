@@ -4795,7 +4795,16 @@ impl CogWriter {
         // the process can use. Keeping horizontal chunk width fixed preserves bit-identical
         // output even for floating-point `Cubic`/`Lanczos` overviews with non-finite values.
         let block = gdal_overview::memory_block(orig_block, crate::usable_memory(), |height| {
-            builds.iter().map(|b| b.plan.with_chunk_height(height).block_row_bytes(raster.bands, raster.data_type)).max().unwrap_or(0)
+            // With a mask the image's block row and the mask's are computed together.
+            builds
+                .iter()
+                .map(|b| {
+                    let image = b.plan.with_chunk_height(height).block_row_bytes(raster.bands, raster.data_type);
+                    let mask = b.mask_plan.with_chunk_height(height).block_row_bytes(1, DataType::U8);
+                    image.saturating_add(if opts.mask.is_some() { mask } else { 0 })
+                })
+                .max()
+                .unwrap_or(0)
         });
         if block != orig_block {
             for build in &mut builds {
@@ -7319,7 +7328,8 @@ mod tests {
 
     /// A COG whose overviews are computed from a source of 512-pixel blocks, written under a memory
     /// limit that a block row of 512 rows would not fit in, is written in smaller blocks and is the
-    /// file written without the limit.
+    /// file written without the limit. With a mask, whose block row is computed with the image's, the
+    /// blocks are smaller still.
     #[test]
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn a_cog_with_computed_overviews_written_under_a_memory_limit_is_the_same_file() {
@@ -7328,32 +7338,45 @@ mod tests {
             let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
             let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
             let raster = Raster::from_data_native(config, RasterData::U16(values.clone())).unwrap();
-            let opts = TiffOptions {
-                cog: true,
-                tile_size: Some(512),
-                compression: Compression::Deflate,
-                source_block: Some((512, 512)),
-                ..Default::default()
-            };
-            let expected = encode(&raster, &opts).unwrap();
+            let mask: Vec<u8> = (0..cols * rows).map(|i| if i % cols < 300 || i % 13 < 5 { 0 } else { 255 }).collect();
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("limited.tif");
-            let (written, block_rows) = {
-                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
-                let mut block_rows = 0;
-                let written = crate::with_thread_limit(2, || {
-                    let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
-                    block_rows = cog.builds[0].plan.rows(0).0;
-                    for k in 0..rows / slab {
-                        cog.write_rows(RasterData::U16(values[k * slab * cols..(k + 1) * slab * cols].to_vec()), slab)?;
-                    }
-                    cog.finish()
-                });
-                (written, block_rows)
-            };
-            written.unwrap();
-            assert!(block_rows < 512, "block rows of {block_rows} rows");
-            assert!(std::fs::read(&path).unwrap() == expected, "the file differs from the one written without the limit");
+            // Without a mask, and with one, whose block row is computed with the image's.
+            let mut rows_by_case = Vec::new();
+            for masked in [false, true] {
+                let opts = TiffOptions {
+                    cog: true,
+                    tile_size: Some(512),
+                    compression: Compression::Deflate,
+                    source_block: Some((512, 512)),
+                    mask: masked.then(|| mask.clone()),
+                    ..Default::default()
+                };
+                let expected = encode(&raster, &opts).unwrap();
+                let (written, block_rows) = {
+                    let _limit = crate::vsi::tests::RssLimit::set(96 << 20);
+                    let mut block_rows = 0;
+                    let written = crate::with_thread_limit(2, || {
+                        let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
+                        block_rows = cog.builds[0].plan.rows(0).0;
+                        for k in 0..rows / slab {
+                            let part = RasterData::U16(values[k * slab * cols..(k + 1) * slab * cols].to_vec());
+                            cog.write_rows_masked(part, slab, masked.then(|| mask[k * slab * cols..(k + 1) * slab * cols].to_vec()))?;
+                        }
+                        cog.finish()
+                    });
+                    (written, block_rows)
+                };
+                written.unwrap();
+                assert!(block_rows < 512, "block rows of {block_rows} rows");
+                println!("masked {masked}: {block_rows} rows");
+                assert!(
+                    std::fs::read(&path).unwrap() == expected,
+                    "masked {masked}: the file differs from the one written without the limit"
+                );
+                rows_by_case.push(block_rows);
+            }
+            assert!(rows_by_case[1] < rows_by_case[0], "{rows_by_case:?}");
             true
         });
     }
