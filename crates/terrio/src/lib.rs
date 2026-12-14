@@ -279,6 +279,10 @@ mod gpkg_validation;
 pub use gpkg_validate::{GpkgRequirement, GpkgValidation, GpkgValidationOptions, GpkgViolation, validate_gpkg, validate_gpkg_bytes};
 mod histogram;
 #[cfg(all(feature = "sqlite", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub use drivers::vector::ili2db::import_interlis_ili2db;
+#[cfg(feature = "sqlite")]
+pub use drivers::vector::ili2db::import_interlis_ili2db_bytes;
+#[cfg(all(feature = "sqlite", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub use drivers::vector::interlis_gpkg::import_interlis_gpkg;
 #[cfg(feature = "sqlite")]
 pub use drivers::vector::interlis_gpkg::{ColumnType, InterlisImport, TextColumn, UnknownField, import_interlis_gpkg_bytes};

@@ -96,6 +96,10 @@ pub struct InterlisImportArgs {
     /// tables.
     #[arg(long = "models", value_name = "PATH")]
     models: Vec<String>,
+    /// Write the layout of ili2gpkg from the models: so far the empty tables of classes with text
+    /// attributes, from a file without objects; anything else is an error.
+    #[arg(long)]
+    ili2db: bool,
     /// Print what was written as JSON.
     #[arg(long)]
     json: bool,
@@ -111,7 +115,8 @@ fn check_mcp_models(models: &[String], restricted: bool) -> terrio::Result<()> {
 
 pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
     check_mcp_models(&args.models, super::is_mcp_restricted())?;
-    let report = super::quiet(|| terrio::import_interlis_gpkg(&args.input, &args.output, args.epsg, &args.models))?;
+    let import = if args.ili2db { terrio::import_interlis_ili2db } else { terrio::import_interlis_gpkg };
+    let report = super::quiet(|| import(&args.input, &args.output, args.epsg, &args.models))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| terrio::Error::InvalidData(e.to_string()))?);
         return Ok(());

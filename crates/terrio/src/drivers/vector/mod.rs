@@ -79,6 +79,8 @@ pub mod gpx;
 pub mod hecras_options;
 #[cfg(feature = "sqlite")]
 pub(crate) mod ili;
+#[cfg(feature = "sqlite")]
+pub(crate) mod ili2db;
 pub(crate) mod interlis;
 #[cfg(feature = "sqlite")]
 pub(crate) mod interlis_gpkg;

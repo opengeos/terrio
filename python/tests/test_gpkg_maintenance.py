@@ -243,3 +243,29 @@ def test_import_interlis_gpkg_with_models(tmp_path):
     report = terrio.import_interlis_gpkg(xtf, tmp_path / "a.gpkg", models=[str(tmp_path / "m.ili")])
     assert report["text_columns"][0]["column"] == "N"
     assert report["text_columns"][0]["example"] == "x"
+
+
+def test_import_interlis_ili2db(tmp_path):
+    xtf = tmp_path / "a.xtf"
+    xtf.write_text(
+        '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3">'
+        '<HEADERSECTION VERSION="2.3" SENDER="s">'
+        '<MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>'
+        '<DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>'
+    )
+    (tmp_path / "m.ili").write_text(
+        'INTERLIS 2.3;\nMODEL M (en) AT "u" VERSION "1" =\n'
+        " TOPIC T = CLASS C = Nota : MANDATORY TEXT*20; END C; END T;\nEND M.\n"
+    )
+    report = terrio.import_interlis_gpkg(
+        xtf, tmp_path / "a.gpkg", models=[str(tmp_path / "m.ili")], ili2db=True
+    )
+    assert report["tables"] == 1
+    with closing(sqlite3.connect(tmp_path / "a.gpkg")) as db:
+        columns = [(r[1], r[2], r[3]) for r in db.execute("PRAGMA table_info(t_c)")]
+        assert columns == [
+            ("T_Id", "INTEGER", 1),
+            ("T_basket", "INTEGER", 1),
+            ("nota", "TEXT(20)", 1),
+        ]
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]

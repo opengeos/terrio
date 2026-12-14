@@ -2714,11 +2714,12 @@ def import_interlis_gpkg(
     *,
     epsg: int | None = None,
     models: Sequence[str | os.PathLike[str]] | None = None,
+    ili2db: bool = False,
 ) -> dict[str, Any]:
     """Import an INTERLIS 2.3 (XTF) file as a GeoPackage with Related Tables relations.
 
     `models` are INTERLIS model files (`.ili`) or directories of them: with them the columns take
-    the types of the model.
+    the types of the model. `ili2db` writes the layout of ili2gpkg instead.
     """
 
 def mosaic_multidim(

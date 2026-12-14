@@ -590,6 +590,8 @@ pub(crate) struct Builder {
     /// Tables already written, each listed before the table of `tables` at its index.
     built: Vec<(usize, BuiltTable)>,
     objects: Vec<SchemaObject>,
+    /// Indexes of `CREATE INDEX` statements.
+    indexes: Vec<sqlite::Index>,
     /// `sqlite_sequence`: the largest id of each AUTOINCREMENT table.
     sequence: Vec<(String, i64)>,
     names: Vec<String>,
@@ -650,6 +652,7 @@ impl Builder {
             tables: Vec::new(),
             built: Vec::new(),
             objects: tile_matrix_triggers(),
+            indexes: Vec::new(),
             sequence: Vec::new(),
             names: Vec::new(),
             custom_srs: 100000,
@@ -770,6 +773,38 @@ impl Builder {
             quote(name)
         );
         self.tables.push(Table { name: name.into(), sql, rows, autoindexes: vec![] });
+        Ok(())
+    }
+
+    /// Adds an empty attribute table declared by its own statement, with one index.
+    pub(super) fn add_declared_table(&mut self, sql: String, index: sqlite::Index) -> Result<()> {
+        let name = index.table.clone();
+        // SQLite places tables and indexes in the same schema namespace.
+        if self.names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            || self.names.iter().any(|n| n.eq_ignore_ascii_case(&index.name))
+            || name.eq_ignore_ascii_case(&index.name)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "table '{}' or index '{}' collides with an existing schema name",
+                name, index.name
+            )));
+        }
+        self.names.push(name.clone());
+        self.names.push(index.name.clone());
+        self.contents.push(vec![
+            Value::Text(name.clone()),
+            Value::Text("attributes".into()),
+            Value::Text(name.clone()),
+            Value::Null,
+            Value::Text(now()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]);
+        self.tables.push(Table { name, sql, rows: Vec::new(), autoindexes: vec![] });
+        self.indexes.push(index);
         Ok(())
     }
 
@@ -1281,7 +1316,7 @@ impl Builder {
         let seq = numbered(sequence.into_iter().map(|(n, max)| vec![Value::Text(n), Value::Int(max)]).collect());
         tables.push(table("sqlite_sequence", "CREATE TABLE sqlite_sequence(name,seq)", seq, vec![]));
         // GeoPackage 1.4: application id "GPKG", user version 10400.
-        sqlite::write_database_parts(&tables, &built, &[], &self.objects, 10400, 0x4750_4B47, base)
+        sqlite::write_database_parts(&tables, &built, &self.indexes, &self.objects, 10400, 0x4750_4B47, base)
     }
 }
 

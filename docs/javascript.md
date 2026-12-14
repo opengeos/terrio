@@ -860,10 +860,11 @@ See [CLI supported scope](cli.md#parquet-metadata-files); no data pages are vali
 Read the in-memory result with `vsiRead(path)`. Encoded records, indexes, rowids and schema SQL
 are retained. See [supported scope](cli.md#geopackage-repacking).
 
-`importInterlisGpkg(bytes, epsg, models)` imports INTERLIS 2.3 (XTF) bytes, up to 256 MiB, and returns
+`importInterlisGpkg(bytes, epsg, models, ili2db)` imports INTERLIS 2.3 (XTF) bytes, up to 256 MiB, and returns
 `{ data, report }`: the bytes of a GeoPackage with its relations, and the counts of what was
 written and left unrelated. `models` is an object of `.ili` file names to `Uint8Array`s that types
-the columns. See [INTERLIS import](cli.md#interlis-import).
+the columns. `ili2db` set to `true` writes the [layout of ili2gpkg](cli.md#the-layout-of-ili2gpkg). See
+[INTERLIS import](cli.md#interlis-import).
 
 ## GeoPackage validation
 

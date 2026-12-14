@@ -45,6 +45,8 @@ pub(crate) struct Model {
     /// Classes and structures outside any topic.
     pub classes: Vec<Class>,
     pub topics: Vec<Topic>,
+    /// Whether the model declares external `CONSTRAINTS OF` blocks.
+    pub has_constraints: bool,
     /// A hash of what the model says, without comments or layout: two models with the same name are the
     /// same when this is (a collision, 2^-64, would keep the first). The tokens are not kept: they are
     /// several times the size of the file.
@@ -61,7 +63,13 @@ pub(crate) struct Import {
 pub(crate) struct Topic {
     pub name: String,
     pub is_abstract: bool,
+    /// `VIEW TOPIC`: declares views rather than ordinary data classes.
+    pub is_view_topic: bool,
     pub extends: Option<String>,
+    /// `OID AS` or `BASKET OID AS`: the objects or baskets of the topic have explicit identifiers.
+    pub has_oid: bool,
+    /// Whether the topic declares external `CONSTRAINTS OF` blocks.
+    pub has_constraints: bool,
     pub domains: Vec<Domain>,
     /// Classes and structures.
     pub classes: Vec<Class>,
@@ -76,6 +84,11 @@ pub(crate) struct Class {
     /// `(EXTENDED)`: the class of the same name in the base topic, extended.
     pub extended: bool,
     pub extends: Option<String>,
+    /// `OID AS`: the class gives its objects identifiers of a type.
+    pub has_oid: bool,
+    /// Whether the class declares constraints (`UNIQUE`, `CONSTRAINT`, `EXISTENCE`, `SET`,
+    /// `MANDATORY`, or `NO`) skipped by the parser.
+    pub has_constraints: bool,
     pub attributes: Vec<Attribute>,
 }
 
@@ -98,6 +111,8 @@ pub(crate) struct Attribute {
     pub only_mandatory: bool,
     /// `(EXTENDED)`: the attribute extends the one of the same name of a base class (manual 2.6.1).
     pub extended: bool,
+    /// `(TRANSIENT)`: computed attribute not stored in transfer tables.
+    pub transient: bool,
     pub ty: Type,
 }
 
@@ -128,9 +143,11 @@ pub(crate) struct Role {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Type {
-    /// `TEXT`, `MTEXT`, `NAME`, `URI`, formatted values, object identifiers, black boxes, class
+    /// `NAME`, `URI`, formatted values, object identifiers, black boxes, class
     /// types and text alignments: values written as text.
     Text,
+    /// `TEXT` and `MTEXT`, with the length of `*n`; values written as text.
+    String(Option<u32>),
     Boolean,
     /// `integer`: the bounds are whole numbers, written without scaling.
     Numeric {
@@ -559,10 +576,12 @@ impl Parser {
                     "TOPIC" => model.topics.push(self.topic()?),
                     "VIEW" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "TOPIC") => {
                         self.i += 1;
-                        model.topics.push(self.topic()?);
+                        let mut topic = self.topic()?;
+                        topic.is_view_topic = true;
+                        model.topics.push(topic);
                     }
                     "STRUCTURE" | "CLASS" => model.classes.push(self.class()?),
-                    _ => self.definition(&mut model.domains)?,
+                    _ => self.definition(&mut model.domains, &mut model.has_constraints)?,
                 },
                 Some(_) => return self.fail("unexpected token in a model"),
             }
@@ -570,7 +589,7 @@ impl Parser {
     }
 
     /// A definition that a model and a topic share: domains, and what does not describe data.
-    fn definition(&mut self, domains: &mut Vec<Domain>) -> Res<()> {
+    fn definition(&mut self, domains: &mut Vec<Domain>, has_constraints: &mut bool) -> Res<()> {
         let Some(Tok::Id(k)) = self.peek() else { return self.fail("unexpected token") };
         match k.as_str() {
             "DOMAIN" => {
@@ -586,6 +605,7 @@ impl Parser {
                 self.skip_to_end(&name)
             }
             "CONSTRAINTS" => {
+                *has_constraints = true;
                 let start = self.line();
                 while !(self.is_kw("END") && matches!(self.peek_at(1), Some(Tok::Sym(";")))) {
                     if self.peek().is_none() {
@@ -684,10 +704,14 @@ impl Parser {
                         self.expect_sym(";")?;
                         return Ok(topic);
                     }
-                    "BASKET" | "OID" | "DEPENDS" => self.skip_statement()?,
+                    "OID" | "BASKET" => {
+                        topic.has_oid = true;
+                        self.skip_statement()?;
+                    }
+                    "DEPENDS" => self.skip_statement()?,
                     "STRUCTURE" | "CLASS" => topic.classes.push(self.class()?),
                     "ASSOCIATION" => topic.associations.push(self.association()?),
-                    _ => self.definition(&mut topic.domains)?,
+                    _ => self.definition(&mut topic.domains, &mut topic.has_constraints)?,
                 },
                 Some(_) => return self.fail("unexpected token in a topic"),
             }
@@ -721,7 +745,16 @@ impl Parser {
                         self.expect_sym(";")?;
                         return Ok(class);
                     }
-                    "OID" | "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
+                    "OID" => {
+                        class.has_oid = true;
+                        self.skip_statement()?;
+                    }
+                    // `NO OID` declares objects without identifiers, not a constraint.
+                    "NO" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "OID") => self.skip_statement()?,
+                    "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
+                        class.has_constraints = true;
+                        self.skip_statement()?;
+                    }
                     "ATTRIBUTE" => self.i += 1,
                     // Parameters have the form of attributes and are not part of the data.
                     "PARAMETER" => {
@@ -743,7 +776,9 @@ impl Parser {
 
     fn attribute(&mut self) -> Res<Attribute> {
         let name = self.ident()?;
-        let extended = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?.iter().any(|f| f == "EXTENDED");
+        let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
+        let extended = flags.iter().any(|f| f == "EXTENDED");
+        let transient = flags.iter().any(|f| f == "TRANSIENT");
         self.expect_sym(":")?;
         let mandatory = self.eat_kw("MANDATORY");
         let only_mandatory = mandatory && (self.is_sym(";") || self.is_sym(":="));
@@ -758,7 +793,7 @@ impl Parser {
             }
         }
         self.expect_sym(";")?;
-        Ok(Attribute { name, mandatory, only_mandatory, extended, ty })
+        Ok(Attribute { name, mandatory, only_mandatory, extended, transient, ty })
     }
 
     fn association(&mut self) -> Res<Association> {
@@ -903,10 +938,8 @@ impl Parser {
             Tok::Id(k) => match k.as_str() {
                 "TEXT" | "MTEXT" => {
                     self.i += 1;
-                    if self.eat_sym("*") {
-                        self.count()?;
-                    }
-                    Ok(Type::Text)
+                    let max = if self.eat_sym("*") { Some(self.count()?) } else { None };
+                    Ok(Type::String(max))
                 }
                 "NAME" | "URI" | "HALIGNMENT" | "VALIGNMENT" => {
                     self.i += 1;
@@ -1862,7 +1895,7 @@ impl Catalog {
             Type::Numeric { integer: false } => Kind::Float,
             Type::Geometry => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
-            Type::Text | Type::Enumeration => Kind::Text,
+            Type::Text | Type::String(_) | Type::Enumeration => Kind::Text,
             Type::Named(name) => match self.named(scope, name)? {
                 Named::Domain(scope, ty) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,
@@ -2335,7 +2368,7 @@ mod tests {
     #[test]
     fn ili_a_mandatory_text_domain_is_text() {
         let m = one("DOMAIN X = MANDATORY TEXT*10; DOMAIN Y EXTENDS X = MANDATORY;");
-        assert_eq!(m.domains[0].ty, Some(Type::Text));
+        assert_eq!(m.domains[0].ty, Some(Type::String(Some(10))));
         assert_eq!(m.domains[1].ty, None, "the type of its base");
         assert_eq!(domain_kind("DOMAIN D = MANDATORY TEXT*10;"), Kind::Text);
         assert_eq!(domain_kind("DOMAIN B = 1 .. 9; DOMAIN D EXTENDS B = MANDATORY;"), Kind::Integer);

@@ -1124,9 +1124,10 @@ must agree; data pages are not validated. See [CLI supported scope](cli.md#parqu
 leaving the input unchanged. Both preserve encoded table/index records and schema SQL.
 See [supported scope and storage safety](cli.md#geopackage-repacking).
 
-`import_interlis_gpkg(src, dst, *, epsg=None, models=None)` imports an INTERLIS 2.3 (XTF) file as a
+`import_interlis_gpkg(src, dst, *, epsg=None, models=None, ili2db=False)` imports an INTERLIS 2.3 (XTF) file as a
 GeoPackage with its relations and returns the counts of what was written and left unrelated.
-`models` is a list of `.ili` files or directories (paths, not bytes) that types the columns. See
+`models` is a list of `.ili` files or directories (paths, not bytes) that types the columns, and
+`ili2db=True` writes the [layout of ili2gpkg](cli.md#the-layout-of-ili2gpkg). See
 [INTERLIS import](cli.md#interlis-import).
 
 ## COG validation
