@@ -911,7 +911,7 @@ impl LazyRaster {
     }
 
     /// A clone of an open window source that reads the file it opened (see
-    /// [`WindowSource::clones_pin_open_file`]), for reads that overlap this raster's own; `None`
+    /// `WindowSource::clones_pin_open_file`), for reads that overlap this raster's own; `None`
     /// for other rasters, which are reopened by name.
     pub fn try_clone_pinned(&mut self) -> Option<Self> {
         let Inner::Source(_, source) = &self.inner else { return None };
