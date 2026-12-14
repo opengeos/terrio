@@ -1,0 +1,49 @@
+Package: terrio
+Type: Package
+Title: Geospatial Raster, Vector, and Cube I/O in Pure 'Rust'
+Version: 0.13.1
+Authors@R: c(
+    person(given = "Angel Luis", family = "Robles Fernandez",
+           role = c("aut", "cre"),
+           email = "a.l.robles.fernandez@gmail.com",
+           comment = c(ORCID = "0000-0002-4674-4270")),
+    person(given = "Qiusheng", family = "Wu",
+           role = c("aut", "cph"),
+           comment = "Author of the upstream 'terrio' Rust library"),
+    person(given = "Terrio contributors",
+           role = c("ctb", "cph")),
+    person(given = "The authors of the dependency Rust crates",
+           role = "ctb",
+           comment = "see inst/AUTHORS file for details"))
+Description: Zero-system-dependency geospatial raster, vector, tile archive,
+    and multidimensional 'Zarr' data input/output and spatial operations powered
+    by pure 'Rust' via 'savvy', requiring no external 'GDAL', 'PROJ', 'GEOS',
+    'HDF5', or 'SQLite' C/C++ system libraries. Supports Cloud Optimized
+    'GeoTIFF' ('COG') windowed streaming, overview pyramids, validation, and
+    caller-driven 'HTTP' range requests, 'Zarr' v2/v3 and 'GeoZarr' cubes,
+    'FlatGeobuf', 'GeoPackage', 'GeoJSON', 'Shapefile', 'PMTiles', and 'MBTiles'
+    archives, coordinate reference system transformations across 6,458 'EPSG'
+    codes, raster warping, polygon masking and rasterization, point sampling,
+    exact fractional-coverage zonal statistics, terrain derivatives, 'Arrow' C
+    Data Interface vector streaming, and a cross-package C callable interface.
+URL: https://terrio.dev, https://github.com/opengeos/terrio
+BugReports: https://github.com/opengeos/terrio/issues
+License: MIT + file LICENSE
+Copyright: file inst/COPYRIGHTS
+Depends: R (>= 4.2.0)
+Suggests:
+    arrow,
+    curl,
+    jsonlite,
+    nanoarrow,
+    sf,
+    spelling,
+    terra (>= 1.7-46),
+    testthat (>= 3.0.0),
+    wk
+SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.90.0)
+Encoding: UTF-8
+Language: en-US
+Roxygen: list(markdown = TRUE)
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.0.0
