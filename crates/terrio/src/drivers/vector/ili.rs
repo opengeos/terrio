@@ -826,6 +826,7 @@ impl Parser {
                         self.skip_statement()?;
                     }
                     "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
+                    // A `!!@` before the keyword is not the attribute's: `ili2gpkg` drops it too.
                     "ATTRIBUTE" => self.i += 1,
                     // Parameters have the form of attributes and are not part of the data.
                     "PARAMETER" => {

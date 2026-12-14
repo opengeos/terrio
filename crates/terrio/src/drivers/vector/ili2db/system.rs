@@ -8,7 +8,7 @@
 
 use super::super::geopackage::{now, now_ms};
 use super::super::sqlite::{Index, Table, Value, write_database_parts};
-use super::tables::{BASKET_INDEX, Declared, GEOPACKAGE, SETTINGS, SYSTEM};
+use super::tables::{BASKET_INDEX, Declared, GEOPACKAGE, SENDER, SETTINGS, SYSTEM};
 use crate::Result;
 
 /// The names and the authority codes of the reference systems `ili2gpkg` puts in every file, with
@@ -118,7 +118,7 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
     let settings = SETTINGS
         .iter()
         .map(|&(tag, value)| {
-            let value = if tag.ends_with(".sender") { format!("terrio-{}", env!("CARGO_PKG_VERSION")) } else { value.to_string() };
+            let value = if tag == SENDER { format!("terrio-{}", env!("CARGO_PKG_VERSION")) } else { value.to_string() };
             vec![text(tag), text(value)]
         })
         .collect();

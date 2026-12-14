@@ -15,7 +15,7 @@ mod tables;
 use std::collections::HashSet;
 
 use self::system::{ClassTable, Column, Source};
-use super::ili::{self, Catalog, Class, MAX_MODELS_BYTES, Topic, Type};
+use super::ili::{self, Catalog, Class, Topic, Type};
 use super::interlis;
 use super::interlis_gpkg::InterlisImport;
 use crate::{Error, Result};
@@ -79,7 +79,7 @@ pub fn import_interlis_ili2db(src: &str, dst: &str, epsg: Option<u32>, models: &
     if crate::stream::same_dataset(src, dst, VectorDriver::GPKG) {
         return Err(Error::InvalidArgument("the source and the output are the same file".into()));
     }
-    let files = Catalog::read_files(models, MAX_MODELS_BYTES)?;
+    let files = Catalog::read_files(models, ili::MAX_MODELS_BYTES)?;
     let (streams, index) = interlis::open_indexed(src)?;
     let (bytes, report) = schema(&files, &index.models, streams.is_empty())?;
 
