@@ -2023,8 +2023,225 @@ impl<R: std::io::Read + std::io::Seek> std::io::Seek for NearSeek<R> {
     }
 }
 
+/// Returns `true` when `loc` (or the backing archive/source inside a `Zip` or `Subfile` wrapper)
+/// names a relative local path that would depend on the process's working directory on reopen.
+fn has_relative_local(loc: &Location) -> bool {
+    match loc {
+        Location::Local(p) => p.is_relative(),
+        Location::Zip { archive, .. } => has_relative_local(archive),
+        Location::Subfile { source, .. } => has_relative_local(source),
+        _ => false,
+    }
+}
+
+/// Splits a `STAC:` / `STACIT:` selector body into `(source, tail)` matching `crate::stac`.
+fn split_stac_source(rest: &str, options_have_equals: bool) -> (&str, Option<&str>, bool) {
+    if let Some(q) = rest.strip_prefix('"')
+        && let Some((src, after)) = q.split_once('"')
+    {
+        return (src, Some(after), true);
+    }
+    if let Some((src, tail)) = rest.rsplit_once(':')
+        && !tail.contains('/')
+        && !tail.is_empty()
+        && (!options_have_equals || tail.contains('='))
+        && !src.is_empty()
+        && !src.ends_with(":/")
+        && src.len() > 1
+    {
+        return (src, Some(tail), false);
+    }
+    (rest, None, false)
+}
+
+/// Resolves a local path for a reader that a language binding reopens later (or the local backing path inside a supported lazy raster selector such
+/// as `NETCDF:`, `HDF5:`, `ZARR:`, `GPKG:`, `GTI:`, `STACTA:`, `STACIT:`, `STAC:`, or
+/// `item.json!asset`) to an absolute path so spare readers opened after a working-directory change
+/// still target the same dataset; remote URLs, `/vsi` paths, and archive members are kept as given.
+/// Recognized selectors are checked before an ordinary local file, matching `LazyRaster::open`.
+/// Returns `(resolved_path, can_reopen_safely)`: the second element is `false` when a relative
+/// local path (including a local archive or subfile backing path) could not be pinned to an
+/// unambiguous absolute `Location::Local` path (for example when the working directory contains an
+/// archive delimiter such as `.zip!`), in which case path-based spare readers must not be enabled.
+#[doc(hidden)]
+pub fn absolutize_reader_path(path: &str) -> (String, bool) {
+    let is_relative_local = |p: &str| has_relative_local(&Location::parse(p));
+    let absolutize_local = |p: &str| -> Option<String> {
+        match Location::parse(p) {
+            Location::Local(local) if local.is_relative() && local.exists() => std::path::absolute(local)
+                .ok()
+                .and_then(|a| a.to_str().map(str::to_owned))
+                .filter(|abs| matches!(Location::parse(abs), Location::Local(_))),
+            _ => None,
+        }
+    };
+    let trimmed = path.trim();
+    if let Some(rest) = path.get(..7).filter(|p| p.eq_ignore_ascii_case("NETCDF:")).map(|_| &path[7..]) {
+        let parsed = if let Some(quoted) = rest.strip_prefix('"') { quoted.split_once("\":") } else { rest.rsplit_once(':') };
+        if let Some((file, var)) = parsed {
+            if let Some(abs) = absolutize_local(file) {
+                if !abs.contains("\":") {
+                    return (format!("{}\"{abs}\":{var}", &path[..7]), true);
+                }
+                if !abs.starts_with('"') && !var.contains(':') {
+                    return (format!("{}{abs}:{var}", &path[..7]), true);
+                }
+                return (path.to_owned(), false);
+            }
+            return (path.to_owned(), !is_relative_local(file));
+        }
+    } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("HDF5:")).map(|_| &path[5..]) {
+        let parsed = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.split_once("\":")
+        } else {
+            rest.find(":/").map(|at| (&rest[..at], &rest[at + 1..]))
+        };
+        if let Some((file, dataset)) = parsed {
+            if let Some(abs) = absolutize_local(file) {
+                if !abs.contains("\":") {
+                    return (format!("{}\"{abs}\":{dataset}", &path[..5]), true);
+                }
+                if !abs.starts_with('"') && !abs.contains(":/") && dataset.starts_with('/') {
+                    return (format!("{}{abs}:{dataset}", &path[..5]), true);
+                }
+                return (path.to_owned(), false);
+            }
+            return (path.to_owned(), !is_relative_local(file));
+        }
+    } else if let Some(rest) = trimmed.get(..5).filter(|p| p.eq_ignore_ascii_case("ZARR:")).map(|_| &trimmed[5..])
+        && !rest.is_empty()
+    {
+        let prefix = &trimmed[..5];
+        if let Some(quoted) = rest.strip_prefix('"') {
+            if let Some((store, after)) = quoted.split_once('"') {
+                if let Some(abs) = absolutize_local(store) {
+                    if !abs.contains('"') {
+                        return (format!("{prefix}\"{abs}\"{after}"), true);
+                    }
+                    return (path.to_owned(), false);
+                }
+                return (path.to_owned(), !is_relative_local(store));
+            }
+        } else {
+            if let Some(abs) = absolutize_local(rest) {
+                if !abs.starts_with('"') {
+                    return (format!("{prefix}{abs}"), true);
+                }
+                if !abs.contains('"') {
+                    return (format!("{prefix}\"{abs}\""), true);
+                }
+                return (path.to_owned(), false);
+            }
+            return (path.to_owned(), !is_relative_local(rest));
+        }
+    } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("GPKG:")).map(|_| &path[5..]) {
+        if let Some((file, table)) = rest.rsplit_once(':')
+            && !file.is_empty()
+            && !table.is_empty()
+        {
+            if let Some(abs) = absolutize_local(file) {
+                return (format!("{}{abs}:{table}", &path[..5]), true);
+            }
+            return (path.to_owned(), !is_relative_local(file));
+        }
+    } else if let Some(file) = path.get(..4).filter(|p| p.eq_ignore_ascii_case("GTI:")).map(|_| &path[4..]) {
+        if let Some(abs) = absolutize_local(file) {
+            return (format!("{}{abs}", &path[..4]), true);
+        }
+        return (path.to_owned(), !is_relative_local(file));
+    } else if let Some(rest) = trimmed.strip_prefix("STACTA:") {
+        if let Some(quoted) = rest.strip_prefix('"') {
+            if let Some((item, after)) = quoted.split_once('"') {
+                if let Some(abs) = absolutize_local(item) {
+                    if !abs.contains('"') {
+                        return (format!("STACTA:\"{abs}\"{after}"), true);
+                    }
+                    return (path.to_owned(), false);
+                }
+                return (path.to_owned(), !is_relative_local(item));
+            }
+        } else if rest.contains("://") {
+            return (path.to_owned(), !is_relative_local(rest));
+        } else {
+            let (item, tail) = rest.split_once(':').map_or((rest, ""), |(i, t)| (i, t));
+            if let Some(abs) = absolutize_local(item) {
+                if !abs.contains('"') {
+                    return (if tail.is_empty() { format!("STACTA:\"{abs}\"") } else { format!("STACTA:\"{abs}\":{tail}") }, true);
+                }
+                return (path.to_owned(), false);
+            }
+            return (path.to_owned(), !is_relative_local(item));
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("STACIT:").or_else(|| trimmed.strip_prefix("stacit:")) {
+        let prefix = &trimmed[..7];
+        let (src, tail, quoted) = split_stac_source(rest, true);
+        if let Some(abs) = absolutize_local(src) {
+            if !abs.contains('"') {
+                return (
+                    match (quoted, tail) {
+                        (true, Some(after)) => format!("{prefix}\"{abs}\"{after}"),
+                        (false, Some(t)) => format!("{prefix}\"{abs}\":{t}"),
+                        _ => format!("{prefix}\"{abs}\""),
+                    },
+                    true,
+                );
+            }
+            return (path.to_owned(), false);
+        }
+        return (path.to_owned(), !is_relative_local(src));
+    } else if let Some(rest) = trimmed.strip_prefix("STAC:").or_else(|| trimmed.strip_prefix("stac:")) {
+        let prefix = &trimmed[..5];
+        let (src, tail, quoted) = split_stac_source(rest, false);
+        if let Some(abs) = absolutize_local(src) {
+            if !abs.contains('"') {
+                return (
+                    match (quoted, tail) {
+                        (true, Some(after)) => format!("{prefix}\"{abs}\"{after}"),
+                        (false, Some(t)) => format!("{prefix}\"{abs}\":{t}"),
+                        _ => format!("{prefix}\"{abs}\""),
+                    },
+                    true,
+                );
+            }
+            return (path.to_owned(), false);
+        }
+        return (path.to_owned(), !is_relative_local(src));
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        for ext in [".json!", ".geojson!"] {
+            if let Some(i) = lower.find(ext) {
+                let (item, asset) = (&trimmed[..i + ext.len() - 1], &trimmed[i + ext.len()..]);
+                if !asset.is_empty() && !asset.contains('/') {
+                    if let Some(abs) = absolutize_local(item) {
+                        if !abs.contains('!') {
+                            return (format!("{abs}!{asset}"), true);
+                        }
+                        return (path.to_owned(), false);
+                    }
+                    return (path.to_owned(), !is_relative_local(item));
+                }
+            }
+        }
+    }
+    if let Some(abs) = absolutize_local(path) {
+        return (abs, true);
+    }
+    (path.to_owned(), !is_relative_local(path))
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// Names that do not depend on the working directory are kept as given and may be reopened;
+    /// relative local names are covered by the Python spare-reader tests, which change directory.
+    #[test]
+    fn absolutize_reader_path_keeps_names_independent_of_the_working_directory() {
+        for name in
+            ["https://example.com/a.tif", "/vsicurl/https://example.com/a.tif", "NETCDF:\"/data/cube.nc\":v", "HDF5:\"/data/a.h5\"://d"]
+        {
+            assert_eq!(absolutize_reader_path(name), (name.to_owned(), true), "{name}");
+        }
+    }
     #[cfg(remote)]
     #[test]
     fn remote_download_names_are_portable_single_components() {

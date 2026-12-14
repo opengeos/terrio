@@ -58,218 +58,13 @@ pub(crate) struct Readers {
 /// raster.
 const MAX_SPARE_READERS: usize = 4;
 
-/// Returns `true` when `loc` (or the backing archive/source inside a `Zip` or `Subfile` wrapper)
-/// names a relative local path that would depend on the process's working directory on reopen.
-fn has_relative_local(loc: &terrio::vfs::Location) -> bool {
-    match loc {
-        terrio::vfs::Location::Local(p) => p.is_relative(),
-        terrio::vfs::Location::Zip { archive, .. } => has_relative_local(archive),
-        terrio::vfs::Location::Subfile { source, .. } => has_relative_local(source),
-        _ => false,
-    }
-}
-
-/// Splits a `STAC:` / `STACIT:` selector body into `(source, tail)` matching `terrio::stac`.
-fn split_stac_source(rest: &str, options_have_equals: bool) -> (&str, Option<&str>, bool) {
-    if let Some(q) = rest.strip_prefix('"')
-        && let Some((src, after)) = q.split_once('"')
-    {
-        return (src, Some(after), true);
-    }
-    if let Some((src, tail)) = rest.rsplit_once(':')
-        && !tail.contains('/')
-        && !tail.is_empty()
-        && (!options_have_equals || tail.contains('='))
-        && !src.is_empty()
-        && !src.ends_with(":/")
-        && src.len() > 1
-    {
-        return (src, Some(tail), false);
-    }
-    (rest, None, false)
-}
-
-/// Resolves a local path (or the local backing path inside a supported lazy raster selector such
-/// as `NETCDF:`, `HDF5:`, `ZARR:`, `GPKG:`, `GTI:`, `STACTA:`, `STACIT:`, `STAC:`, or
-/// `item.json!asset`) to an absolute path so spare readers opened after a working-directory change
-/// still target the same dataset; remote URLs, `/vsi` paths, and archive members are kept as given.
-/// Recognized selectors are checked before an ordinary local file, matching `LazyRaster::open`.
-/// Returns `(resolved_path, can_reopen_safely)`: the second element is `false` when a relative
-/// local path (including a local archive or subfile backing path) could not be pinned to an
-/// unambiguous absolute `Location::Local` path (for example when the working directory contains an
-/// archive delimiter such as `.zip!`), in which case path-based spare readers must not be enabled.
-pub(crate) fn absolutize_reader_path(path: &str) -> (String, bool) {
-    let is_relative_local = |p: &str| has_relative_local(&terrio::vfs::Location::parse(p));
-    let absolutize_local = |p: &str| -> Option<String> {
-        match terrio::vfs::Location::parse(p) {
-            terrio::vfs::Location::Local(local) if local.is_relative() && local.exists() => std::path::absolute(local)
-                .ok()
-                .and_then(|a| a.to_str().map(str::to_owned))
-                .filter(|abs| matches!(terrio::vfs::Location::parse(abs), terrio::vfs::Location::Local(_))),
-            _ => None,
-        }
-    };
-    let trimmed = path.trim();
-    if let Some(rest) = path.get(..7).filter(|p| p.eq_ignore_ascii_case("NETCDF:")).map(|_| &path[7..]) {
-        let parsed = if let Some(quoted) = rest.strip_prefix('"') { quoted.split_once("\":") } else { rest.rsplit_once(':') };
-        if let Some((file, var)) = parsed {
-            if let Some(abs) = absolutize_local(file) {
-                if !abs.contains("\":") {
-                    return (format!("{}\"{abs}\":{var}", &path[..7]), true);
-                }
-                if !abs.starts_with('"') && !var.contains(':') {
-                    return (format!("{}{abs}:{var}", &path[..7]), true);
-                }
-                return (path.to_owned(), false);
-            }
-            return (path.to_owned(), !is_relative_local(file));
-        }
-    } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("HDF5:")).map(|_| &path[5..]) {
-        let parsed = if let Some(quoted) = rest.strip_prefix('"') {
-            quoted.split_once("\":")
-        } else {
-            rest.find(":/").map(|at| (&rest[..at], &rest[at + 1..]))
-        };
-        if let Some((file, dataset)) = parsed {
-            if let Some(abs) = absolutize_local(file) {
-                if !abs.contains("\":") {
-                    return (format!("{}\"{abs}\":{dataset}", &path[..5]), true);
-                }
-                if !abs.starts_with('"') && !abs.contains(":/") && dataset.starts_with('/') {
-                    return (format!("{}{abs}:{dataset}", &path[..5]), true);
-                }
-                return (path.to_owned(), false);
-            }
-            return (path.to_owned(), !is_relative_local(file));
-        }
-    } else if let Some(rest) = trimmed.get(..5).filter(|p| p.eq_ignore_ascii_case("ZARR:")).map(|_| &trimmed[5..])
-        && !rest.is_empty()
-    {
-        let prefix = &trimmed[..5];
-        if let Some(quoted) = rest.strip_prefix('"') {
-            if let Some((store, after)) = quoted.split_once('"') {
-                if let Some(abs) = absolutize_local(store) {
-                    if !abs.contains('"') {
-                        return (format!("{prefix}\"{abs}\"{after}"), true);
-                    }
-                    return (path.to_owned(), false);
-                }
-                return (path.to_owned(), !is_relative_local(store));
-            }
-        } else {
-            if let Some(abs) = absolutize_local(rest) {
-                if !abs.starts_with('"') {
-                    return (format!("{prefix}{abs}"), true);
-                }
-                if !abs.contains('"') {
-                    return (format!("{prefix}\"{abs}\""), true);
-                }
-                return (path.to_owned(), false);
-            }
-            return (path.to_owned(), !is_relative_local(rest));
-        }
-    } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("GPKG:")).map(|_| &path[5..]) {
-        if let Some((file, table)) = rest.rsplit_once(':')
-            && !file.is_empty()
-            && !table.is_empty()
-        {
-            if let Some(abs) = absolutize_local(file) {
-                return (format!("{}{abs}:{table}", &path[..5]), true);
-            }
-            return (path.to_owned(), !is_relative_local(file));
-        }
-    } else if let Some(file) = path.get(..4).filter(|p| p.eq_ignore_ascii_case("GTI:")).map(|_| &path[4..]) {
-        if let Some(abs) = absolutize_local(file) {
-            return (format!("{}{abs}", &path[..4]), true);
-        }
-        return (path.to_owned(), !is_relative_local(file));
-    } else if let Some(rest) = trimmed.strip_prefix("STACTA:") {
-        if let Some(quoted) = rest.strip_prefix('"') {
-            if let Some((item, after)) = quoted.split_once('"') {
-                if let Some(abs) = absolutize_local(item) {
-                    if !abs.contains('"') {
-                        return (format!("STACTA:\"{abs}\"{after}"), true);
-                    }
-                    return (path.to_owned(), false);
-                }
-                return (path.to_owned(), !is_relative_local(item));
-            }
-        } else if rest.contains("://") {
-            return (path.to_owned(), !is_relative_local(rest));
-        } else {
-            let (item, tail) = rest.split_once(':').map_or((rest, ""), |(i, t)| (i, t));
-            if let Some(abs) = absolutize_local(item) {
-                if !abs.contains('"') {
-                    return (if tail.is_empty() { format!("STACTA:\"{abs}\"") } else { format!("STACTA:\"{abs}\":{tail}") }, true);
-                }
-                return (path.to_owned(), false);
-            }
-            return (path.to_owned(), !is_relative_local(item));
-        }
-    } else if let Some(rest) = trimmed.strip_prefix("STACIT:").or_else(|| trimmed.strip_prefix("stacit:")) {
-        let prefix = &trimmed[..7];
-        let (src, tail, quoted) = split_stac_source(rest, true);
-        if let Some(abs) = absolutize_local(src) {
-            if !abs.contains('"') {
-                return (
-                    match (quoted, tail) {
-                        (true, Some(after)) => format!("{prefix}\"{abs}\"{after}"),
-                        (false, Some(t)) => format!("{prefix}\"{abs}\":{t}"),
-                        _ => format!("{prefix}\"{abs}\""),
-                    },
-                    true,
-                );
-            }
-            return (path.to_owned(), false);
-        }
-        return (path.to_owned(), !is_relative_local(src));
-    } else if let Some(rest) = trimmed.strip_prefix("STAC:").or_else(|| trimmed.strip_prefix("stac:")) {
-        let prefix = &trimmed[..5];
-        let (src, tail, quoted) = split_stac_source(rest, false);
-        if let Some(abs) = absolutize_local(src) {
-            if !abs.contains('"') {
-                return (
-                    match (quoted, tail) {
-                        (true, Some(after)) => format!("{prefix}\"{abs}\"{after}"),
-                        (false, Some(t)) => format!("{prefix}\"{abs}\":{t}"),
-                        _ => format!("{prefix}\"{abs}\""),
-                    },
-                    true,
-                );
-            }
-            return (path.to_owned(), false);
-        }
-        return (path.to_owned(), !is_relative_local(src));
-    } else {
-        let lower = trimmed.to_ascii_lowercase();
-        for ext in [".json!", ".geojson!"] {
-            if let Some(i) = lower.find(ext) {
-                let (item, asset) = (&trimmed[..i + ext.len() - 1], &trimmed[i + ext.len()..]);
-                if !asset.is_empty() && !asset.contains('/') {
-                    if let Some(abs) = absolutize_local(item) {
-                        if !abs.contains('!') {
-                            return (format!("{abs}!{asset}"), true);
-                        }
-                        return (path.to_owned(), false);
-                    }
-                    return (path.to_owned(), !is_relative_local(item));
-                }
-            }
-        }
-    }
-    if let Some(abs) = absolutize_local(path) {
-        return (abs, true);
-    }
-    (path.to_owned(), !is_relative_local(path))
-}
-
 impl Readers {
     /// Readers of `path`. A relative local path (including inside a `NETCDF:` or `HDF5:`
     /// subdataset selector) is made absolute now, so that a reader opened after the working
     /// directory changes opens the same file; URLs, `/vsi` paths, archive members and other
     /// selectors are kept as given.
     pub(crate) fn new(path: &str) -> Self {
-        let (path, _) = absolutize_reader_path(path);
+        let (path, _) = terrio::vfs::absolutize_reader_path(path);
         let mut options = terrio::config::ThreadOptions::capture();
         // Freeze the resolved limit, including an unset value, for readers opened later.
         let limit = "TERRIO_TIFF_MAX_CHUNK_BYTES";
@@ -279,6 +74,9 @@ impl Readers {
 
     /// Readers backed by an already-open handle template (for example netCDF or HDF5 window
     /// sources), so spare readers stay on the original file revision instead of reopening by name.
+    /// `path` and `options` are unused here: [`Readers::open`] clones the template's open handle,
+    /// which opens no file and reads no configuration, so it needs neither a name nor the open's
+    /// options.
     pub(crate) fn from_template(template: LazyRaster) -> Self {
         Self {
             path: String::new(),

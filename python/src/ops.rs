@@ -187,12 +187,13 @@ fn open_vrt(py: Python<'_>, xml: &str, sources: &Bound<'_, PyDict>) -> PyResult<
 #[pyo3(signature = (path, lazy=false))]
 fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'py, PyRaster>> {
     if lazy {
-        let (resolved, can_reopen) = crate::raster::absolutize_reader_path(path);
-        // Use the pinned target for the primary open too when resolution succeeded, so a
-        // concurrent `chdir` during the detached native open cannot split primary and spare
-        // readers across different directories.
-        let open_path = if can_reopen { resolved.as_str() } else { path };
-        let mut r = crate::with_warnings(py, || terrio::open_raster_lazy(open_path))?;
+        let (resolved, can_reopen) = terrio::vfs::absolutize_reader_path(path);
+        // The primary opens the name as given, so its file list reports the file as it was named.
+        let mut r = crate::with_warnings(py, || terrio::open_raster_lazy(path))?;
+        // Another thread may `chdir` while the open is detached, binding the primary to another
+        // directory than `resolved`: spare readers reopen the pinned path only when the name still
+        // resolves to it after the open.
+        let can_reopen = can_reopen && terrio::vfs::absolutize_reader_path(path) == (resolved.clone(), true);
         let shared_template = r.try_clone_open();
         let reopens = r.is_lazy() && (shared_template.is_some() || can_reopen);
         let r = Bound::new(py, PyRaster { inner: r })?;
