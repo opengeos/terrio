@@ -291,11 +291,12 @@ See [js/README.md](js/README.md) for the formats available in WebAssembly.
 `scripts/fetch_test_data.sh` downloads real-world files (Natural Earth, USGS 3DEP, Sentinel-2,
 NASA ECOSTRESS and OPERA products, and more) and derives copies in other formats with GDAL.
 `scripts/conformance.py` runs every comparison below and writes the conformance report
-(`docs/conformance.md`, per format and operation: cases identical to GDAL, within tolerance or
-different):
+(per format and operation: cases identical to GDAL, within tolerance or different). See
+[the testing guide](docs/testing.md#the-conformance-suite) for the matching reference environment,
+current Python bindings and required CLI/example builds:
 
 ```sh
-python scripts/conformance.py ../terrio-data --output docs/conformance.md
+python scripts/conformance.py ../terrio-data --terrio "${CARGO_TARGET_DIR:-target}/release/terrio" --output "${CARGO_TARGET_DIR:-target}/conformance-current.md"
 ```
 
 The comparisons, one by one:

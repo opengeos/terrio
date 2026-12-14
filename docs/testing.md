@@ -18,21 +18,29 @@ active edges with the scalar scanline loop, including randomized rings and
 large absolute stripe origins.
 
 GDAL is terrio's reference: drivers and operations are compared with GDAL on real-world files.
-The conformance suites run against GDAL 3.13.3 and PROJ 9.9.0 in `ci-extended.yml`, daily on
-`main` and on pull requests on demand (Run workflow, or a `ci:conformance`, `ci:conformance-subset`
-or `ci:all` label).
-Suites that require GDAL 3.13 run only in a local environment with that version. The Python
+The CI jobs use different reference environments:
+
+| Checks | GDAL / PROJ | When they run |
+|---|---|---|
+| Native GDAL backend and real-data Rust/Python tests (`ci.yml`) | 3.12.2 / 9.8.1 | Daily on `main` and manual runs; PRs selected by changed backend paths or `ci:gdal` / `ci:all` (backend), and `ci:real-data` / `ci:all` (real-data) |
+| Frozen EPSG point generation (`ci.yml`) | 3.13.3 / 9.9.0 | In the real-data job when reference points are not cached |
+| Full conformance (`ci-extended.yml`) | 3.13.3 / 9.9.0 | Daily on `main`, manual runs, or PRs labeled `ci:conformance` or `ci:all` |
+| Conformance subset (`ci-extended.yml`) | 3.13.3 / 9.9.0 | PRs labeled `ci:conformance-subset`, selecting suites from changed paths |
+
+Suites that require GDAL 3.13 run in extended CI or locally with that version. The Python
 tests set `TERRIO_GDAL_COMPAT=3.13` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.13, so that
-terrio reproduces the GDAL they compare with (see [warp](cli.md#warp)). Pull requests
-compare the point cloud filters with PDAL's on `autzen_trim.las` only; pushes to `main` on the
-Madison lidar (4 million points) too (`scripts/compare_pointclouds.py --quick` skips it).
+terrio reproduces the GDAL they compare with (see [warp](cli.md#warp)). Full conformance on
+pull requests compares the point cloud filters with PDAL's on `autzen_trim.las` only;
+scheduled and manual full runs include the Madison lidar (4 million points) too
+(`scripts/compare_pointclouds.py --quick` skips it).
 
 ## terrio-crs on PROJ 9.9.0, the GDAL reference on PROJ 9.8.1
 
-terrio-crs's tables and PROJ references come from PROJ 9.9.0 (EPSG v13.102), while the GDAL
-comparisons run with GDAL 3.12.2 on PROJ 9.8.1, which conda-forge does not build against PROJ 9.9
-(opengeos/terrio#1076). A comparison whose CRS answer depends on the registry or PROJ version is
-handled as follows; none is changed to agree with the older database:
+terrio-crs's tables and PROJ references come from PROJ 9.9.0 (EPSG v13.102). The native
+GDAL backend and real-data Rust/Python jobs retain GDAL 3.12.2 on PROJ 9.8.1
+(opengeos/terrio#1076); extended conformance uses GDAL 3.13.3 on PROJ 9.9.0.
+A comparison whose CRS answer depends on the registry or PROJ version is handled as follows;
+none is changed to agree with the older database:
 - **EPSG points** (`epsg_accuracy`, `epsg_accuracy_grids`): generated with GDAL 3.13.3 on PROJ
   9.9.0 (`scripts/gen_epsg_points.py`); the tests compare terrio with those frozen values.
 - **CRS listing** (`--only crs-list`, `scripts/compare_crs_list_with_gdal.py`): with GDAL on PROJ
@@ -49,7 +57,7 @@ handled as follows; none is changed to agree with the older database:
 - **Frozen GDAL fixtures** (GeoKeys, the PROJJSON, geocentric and projection references): they stay
   on GDAL 3.12.x and PROJ 9.8.1, and none differs because EPSG changed.
 
-Moving all of terrio's GDAL reference to GDAL 3.13.3 on PROJ 9.9.0 is a separate, later decision.
+Moving the remaining GDAL 3.12.2 jobs to GDAL 3.13.3 on PROJ 9.9.0 is a separate decision.
 
 ## Polygon ring vertex preservation
 
@@ -1118,6 +1126,13 @@ JUnit cases to pass before declaring agreement.
 
 ## The conformance suite
 
+CI passes `--baseline scripts/conformance-baseline.json`: suite errors, unexpected suite skips
+and new differing cases fail the run. Known skips and differences remain visible in the report.
+A subset run checks only its selected suites. Local `--strict` runs fail on any differing case,
+including a known difference, but that option alone does not fail on skipped suites (suite errors
+exit non-zero in every run). Inspect skipped statuses as well; a case reported as **not compared**
+supplies no claim of equality with the reference.
+
 Complex TIFF writes are checked with
 `python scripts/conformance.py DATA --only complex-writes --strict`, using current
 bindings and `landsat7.tif`. The suite checks whole/streamed GTiff/COG paths, complex
@@ -1303,12 +1318,20 @@ The live API can change; record the cached snapshot when reporting its results.
 `scripts/conformance.py` runs every comparison below in one go (and the EPSG accuracy test) and
 writes a Markdown report: for each suite and each format or operation, how many cases were
 compared and how many came out identical, within tolerance or different, with the details of the
-cases that are not identical. The [Conformance](conformance.md) page is that report.
+cases that are not identical. The [Conformance](conformance.md) page preserves a historical
+snapshot of that report; write fresh local reports to a new file under `target/`:
+
+Run in an isolated Python environment with GDAL 3.13.3 / PROJ 9.9.0 and the reference
+packages used by [extended CI](https://github.com/opengeos/terrio/blob/main/.github/workflows/ci-extended.yml).
+That workflow lists the micromamba environment, reference packages and data-fetch steps.
+Install those prerequisites first, then build and install this checkout's Python bindings in
+the same environment. New reports go under `CARGO_TARGET_DIR` (or ignored `target/`), leaving
+the historical snapshot unchanged.
 
 ```sh
-cargo build --release
-cargo build --release -p terrio --example xlsx_workbook
-python scripts/conformance.py ../terrio-data --output docs/conformance.md
+cargo build --release -p terrio-cli --bin terrio -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output
+maturin develop --release -m python/Cargo.toml
+python scripts/conformance.py ../terrio-data --terrio "${CARGO_TARGET_DIR:-target}/release/terrio" --baseline scripts/conformance-baseline.json --output "${CARGO_TARGET_DIR:-target}/conformance-current.md" --json "${CARGO_TARGET_DIR:-target}/conformance-current.json"
 python scripts/conformance.py ../terrio-data --only ops,dem-calc   # some suites
 python scripts/conformance.py ../terrio-data --remote --strict     # remote COGs too; fail on a difference
 ```
@@ -1377,7 +1400,7 @@ threshold in the test suite.
 
 ## Results
 
-The [Conformance](conformance.md) page has the full, generated results; in short:
+The [Conformance](conformance.md) page preserves the October 2026 snapshot; in short:
 
 | Area | Agreement with GDAL |
 |---|---|

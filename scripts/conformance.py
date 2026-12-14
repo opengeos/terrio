@@ -92,7 +92,7 @@ Suites:
     transform-batches  mixed-validity Python batches and Natural Earth points vs GDAL
 
 Usage:
-    python scripts/conformance.py ../terrio-data [--output docs/conformance.md] [--json FILE]
+    python scripts/conformance.py ../terrio-data [--output target/conformance-current.md] [--json FILE]
         [--only SUITE,...] [--skip SUITE,...] [--terrio target/release/terrio] [--jobs N]
         [--remote] [--strict] [--hecras-data DIR]
 
@@ -5600,16 +5600,13 @@ def markdown(suites, ctx, vers):
             "ECOSTRESS and OPERA, OpenStreetMap and more, with copies GDAL derives in other formats), and "
             "synthetic rasters for the driver round trips. Each case is **identical** to the reference, "
             "**within tolerance** (the suite says which), an **expected rejection**, **not compared**, "
-            "or **differs**. Regenerate this page with:"
+            "or **differs**."
         ),
         "",
         "Warp reference comparisons select `TERRIO_WARP_GRID=GDAL`; the separate warp-grid suite checks the default stable policy.",
         "",
-        "```sh",
-        "cargo build --release",
-        "cargo build --release -p terrio --example xlsx_workbook",
-        "python scripts/conformance.py ../terrio-data --output docs/conformance.md",
-        "```",
+        "See https://terrio.dev/testing/#the-conformance-suite for reference environment and build setup.",
+        "Write fresh reports under the build directory; docs/conformance.md retains a historical snapshot.",
         "",
         f"Generated on {datetime.date.today().isoformat()} with " + ", ".join(f"{name} {v}" for name, v in vers) + ".",
         "",

@@ -15,7 +15,8 @@ terrio is for reading, writing, converting and reprojecting the common raster an
   one data model, so converting between any two formats is a single call.
 - **GDAL is the reference.** Drivers and operations are compared with GDAL on real files, and
   differences are treated as bugs: the
-  [conformance report](conformance.md) lists over 40,000 comparisons and every one that differs.
+  [October 2026 conformance snapshot](conformance.md) records over 40,000 comparisons
+  and every one that differed. Current CI reports are linked from that page.
   Coordinate transformations use the same operations GDAL picks for each EPSG CRS.
 - **GDAL's command line, reimplemented.** `info`, `convert`, `translate`, `warp`, `mosaic`,
   `rasterize` and `polygonize` take GDAL's options, so existing scripts translate directly.
