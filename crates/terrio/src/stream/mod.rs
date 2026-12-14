@@ -2735,8 +2735,11 @@ impl WholeSink {
         if !self.tracks_held() {
             return Ok(());
         }
-        self.held = features.iter().map(held_bytes).fold(self.held, usize::saturating_add);
-        check_held(self.held, self.layer.features.len() + features.len(), usable)
+        // A refused chunk is not counted, so a later one that fits is still accepted.
+        let held = features.iter().map(held_bytes).fold(self.held, usize::saturating_add);
+        check_held(held, self.layer.features.len() + features.len(), usable)?;
+        self.held = held;
+        Ok(())
     }
 
     fn tracks_held(&self) -> bool {
