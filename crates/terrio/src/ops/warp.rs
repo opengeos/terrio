@@ -4631,8 +4631,8 @@ impl WarpContext<'_> {
     /// with a margin. `None`, for the caller to take that one, for a small or narrow region (a few
     /// corners in a row do not show where the pixels' centres lie), for the other kernels and
     /// georeferencings, where the corners do not follow a smooth transformation (around a pole,
-    /// across a longitude cut, where points fail), and where no pixel seems to reach the source:
-    /// callers skip such a region, so no warp would check it.
+    /// across a longitude cut, where points fail), and where no pixel seems to reach the source: an
+    /// empty window is never warped, so nothing would check it.
     fn sampled_source_window(&self, dx: usize, dy: usize, dw: usize, dh: usize) -> Option<SourceWindow> {
         if !self.grid_invariant
             || self.resampling.is_area_based()
@@ -9095,7 +9095,8 @@ impl RegionWarp {
     /// # Errors
     /// [`Error::InvalidArgument`] when `window` is not the region's, or `data` or `mask` not of its
     /// size. [`Error::Unsupported`] when the window [`RegionWarp::source_window`] estimated for a
-    /// large region misses a pixel the warp reads, which no smooth transformation should cause.
+    /// large region misses a pixel the warp reads, which no smooth transformation should cause:
+    /// without [grid invariance](RegionWarp::with_grid_invariance) the window is not estimated.
     pub fn warp<'a>(
         &self,
         region: (usize, usize, usize, usize),
@@ -9345,7 +9346,8 @@ impl RegionWarp {
             }
             if ctx.missed.load(Ordering::Relaxed) {
                 return Err(Error::Unsupported(format!(
-                    "the source window {window:?} of the region {region:?} misses source pixels it reads: warp smaller regions"
+                    "the source window {window:?} of the region {region:?} misses source pixels it reads: \
+                     warp with `grid_invariant=False` or `TERRIO_WARP_GRID=GDAL`, which read the exact window"
                 )));
             }
             sink.finish();
