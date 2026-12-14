@@ -2654,10 +2654,14 @@ fn sorting_by_bbox_refuses_more_features_than_memory_holds() {
         WholeSink { layer: Layer::new("t"), path: String::new(), options, held: 0 }
     };
     let mut sorted = sink(true, VectorDriver::Parquet);
-    sorted.hold(&features, Some(44_000)).unwrap();
+    // The limit is half the usable memory: 100 features of 440 bytes fit 88,000 exactly.
+    sorted.hold(&features, Some(88_000)).unwrap();
     sorted.layer.features.extend(features.iter().cloned());
-    let err = sorted.hold(&features[..1], Some(44_000)).unwrap_err();
-    assert!(matches!(err, Error::ResourceLimit(ref m) if m.contains("SORT_BY_BBOX") && m.contains("101")), "{err}");
+    let err = sorted.hold(&features[..1], Some(88_000)).unwrap_err();
+    assert!(matches!(err, Error::ResourceLimit(ref m) if m.contains("SORT_BY_BBOX") && m.contains("101") && m.contains("half")), "{err}");
+    // Held bytes between half and all of the usable memory are refused.
+    assert!(check_held(60_000, 1, Some(100_000)).is_err());
+    assert!(check_held(50_000, 1, Some(100_000)).is_ok());
     // Large payloads count their row-group copy: 1500 rows with a 1 MiB blob exceed a 2 GiB limit.
     let big_blob = Feature { fid: 0, geometry: None, attributes: vec![FieldValue::Blob(vec![0u8; 1 << 20])] };
     assert!(check_held(held_bytes(&big_blob).saturating_mul(1500), 1500, Some(2 << 30)).is_err());

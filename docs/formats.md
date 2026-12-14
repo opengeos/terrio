@@ -1783,11 +1783,13 @@ geometry-column options to distinguish it from coordinate-like attributes.
   of the rows changes (because GeoParquet does not store feature IDs and readers assign them from
   row positions, read-back feature IDs change when sorting moves a feature). The whole layer is
   held in memory to be sorted, about 330 bytes for a point with a few fields and 1.6 KB for a
-  12-vertex polygon, and sorted GeoParquet conversion is refused with a resource-limit error once
-  the features read would take more than the memory the process can use when a memory limit is
-  known; without a known limit (such as on WebAssembly), the whole layer is held and sorted with
-  no limit (GDAL 3.13.3 spills to a temporary GeoPackage and orders by the leaves of its R-tree:
-  its order differs, and its row groups are not cut at its leaves).
+  12-vertex polygon, and a streamed conversion (`terrio convert`) to sorted GeoParquet is refused
+  with a resource-limit error once the features read would take more than half the memory the
+  process can use (the sorted write also holds a row group copy, Arrow batches and the encoded
+  file) when a memory limit is known; without a known limit (such as on WebAssembly), the whole
+  layer is held and sorted with no limit. The Python and JavaScript writers, which already hold
+  the layer, do not check it. GDAL 3.13.3 spills to a temporary GeoPackage and orders by the leaves
+  of its R-tree: its order differs, and its row groups are not cut at its leaves.
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every
   object type and field type, in their charset, and seamless tables; they are written with their
   spatial index, which GDAL uses for spatial filters. Views and DBF-backed tables are not read.

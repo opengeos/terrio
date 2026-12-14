@@ -49,8 +49,8 @@ pub struct ParquetOptions {
     /// Whether the features are written in the order of the Hilbert code of the centres of their
     /// bounding boxes (`SORT_BY_BBOX=YES`), so that a row group covers a compact area and a
     /// bounding-box read skips the others. The whole layer is held in memory to be sorted (a
-    /// streamed conversion is refused with [`Error::ResourceLimit`] once the features would not
-    /// fit the memory the process can use). Features with no bounding box go last. Off by
+    /// streamed conversion is refused with [`Error::ResourceLimit`] once the features would take
+    /// more than half the memory the process can use). Features with no bounding box go last. Off by
     /// default, as GDAL.
     pub sort_by_bbox: bool,
 }

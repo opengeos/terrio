@@ -2728,8 +2728,9 @@ struct WholeSink {
 
 impl WholeSink {
     /// Counts `features` as collected, refusing when a GeoParquet output sorted by bounding box
-    /// would hold more than the memory the process can use: it has no way to spill (the other
-    /// outputs written whole are as large as their input, as before).
+    /// would hold more than half the memory the process can use (the sorted write also holds a
+    /// copy of a row group, its Arrow batches and the encoded file): it has no way to spill (the
+    /// other outputs written whole are as large as their input, as before).
     fn hold(&mut self, features: &[Feature], usable: Option<u64>) -> Result<()> {
         if !self.tracks_held() {
             return Ok(());
@@ -2765,11 +2766,11 @@ fn held_bytes(f: &Feature) -> usize {
     fields.fold(256usize.saturating_add(coords.saturating_mul(96)), usize::saturating_add)
 }
 
-/// Refuses `held` bytes (of `count` features) that exceed the memory the process can use.
+/// Refuses `held` bytes (of `count` features) that exceed half the memory the process can use.
 fn check_held(held: usize, count: usize, usable: Option<u64>) -> Result<()> {
     match usable {
-        Some(most) if held as u64 > most => Err(Error::ResourceLimit(format!(
-            "SORT_BY_BBOX holds every feature in memory to sort them: the {count} read so far take about {held} bytes, more than the {most} bytes of memory the process can use"
+        Some(most) if held as u64 > most / 2 => Err(Error::ResourceLimit(format!(
+            "SORT_BY_BBOX holds every feature in memory to sort them: the {count} read so far take about {held} bytes, more than half of the {most} bytes of memory the process can use"
         ))),
         _ => Ok(()),
     }
