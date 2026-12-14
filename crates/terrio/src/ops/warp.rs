@@ -2183,6 +2183,15 @@ fn warp_data_with_storage(
     warp_data_masked(p, sources, o, initial, storage, &[], None)
 }
 
+/// The pixels of a band of an output held in memory, whose `bands` together must fit `usize`: two
+/// sides below `i32::MAX` can exceed it, with one band on a 32-bit target such as WebAssembly.
+fn band_len(width: usize, height: usize, bands: usize) -> Result<usize> {
+    width
+        .checked_mul(height)
+        .filter(|n| n.checked_mul(bands).is_some())
+        .ok_or_else(|| Error::InvalidArgument(format!("output raster too large for memory: {width} x {height}, {bands} band(s)")))
+}
+
 fn warp_data_masked(
     p: &Plan<'_>,
     sources: &[&RasterDataset],
@@ -2193,7 +2202,7 @@ fn warp_data_masked(
     dst_alpha_bits: Option<u16>,
 ) -> Result<RasterDataset> {
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
-    let n = grid.width * grid.height;
+    let n = band_len(grid.width, grid.height, out_bands)?;
     // The output, in its type: chunks are warped into `f64` rows, then stored (the values are
     // already rounded to the type, see `Sink::value`).
     let fill_data = p.fill_data();
@@ -2523,7 +2532,7 @@ fn warp_reader_selected(
     let overview = if working.is_some() { source_overview } else { p.select_overview(0, &info.overviews, o)? };
     let read_options = crate::WindowOptions { bands: selection.map_or_else(Vec::new, |v| v.to_vec()), overview };
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
-    let n = grid.width * grid.height;
+    let n = band_len(grid.width, grid.height, out_bands)?;
     let t = p.transformer(0)?;
     let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
     // Preserve exact sequential tap accumulation when writing directly to typed outputs without
@@ -10648,6 +10657,14 @@ mod tests {
         // A geotransform needs a size, and excludes an extent.
         assert!(warp(&[&ds], &WarpOptions { dst_transform: o.dst_transform, ..Default::default() }).is_err());
         assert!(warp(&[&ds], &WarpOptions { extent: Some((0.0, 0.0, 1.0, 1.0)), ..o.clone() }).is_err());
+    }
+
+    /// Sides below the limit whose product wraps `usize`: one band on a 32-bit target, five on 64.
+    #[test]
+    fn an_output_that_overflows_usize_is_refused() {
+        let side = usize::MAX.isqrt().min(i32::MAX as usize - 1);
+        assert_eq!(band_len(side, side, 1).unwrap(), side * side);
+        assert!(band_len(side, side, 5).unwrap_err().to_string().contains("too large for memory"));
     }
 
     #[test]
