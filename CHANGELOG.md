@@ -18,8 +18,9 @@
   `BLOCKSIZE` with one value, or with a count other than 2 (one band) or 3 (several bands), is
   refused, as GDAL 3.13.3 refuses it (#1769).
 - **Behavior:** a Zarr store without georeferencing now spans (0, 0) to (width, height), as an
-  ungeoreferenced GeoTIFF does; before, it spanned (0, height) to (width, 2 x height). `terrio.convert`
-  writes no geotransform for a source without one, as the CLI and `gdal_translate` do (#1738).
+  ungeoreferenced GeoTIFF does; before, it spanned (0, height) to (width, 2 x height).
+  `terrio.convert` writes no geotransform for a source without one, as the CLI and `gdal_translate`
+  do (#1738).
 - **Behavior:** `Raster.has_transform` returns `bool` (it was `bool | None`), and `terrio.rio.open`
   keeps a real `Affine(1, 0, 0, 0, -1, height)` geotransform instead of replacing it with
   `Affine.identity()` and marking the dataset unreferenced (#1638).
