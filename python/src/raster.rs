@@ -61,9 +61,10 @@ const MAX_SPARE_READERS: usize = 4;
 pub(crate) fn absolutize_reader_path(path: &str) -> String {
     let absolutize_local = |p: &str| -> Option<String> {
         match terrio::vfs::Location::parse(p) {
-            terrio::vfs::Location::Local(local) if local.is_relative() && local.exists() => {
-                std::path::absolute(local).ok().and_then(|a| a.to_str().map(str::to_owned))
-            }
+            terrio::vfs::Location::Local(local) if local.is_relative() && local.exists() => std::path::absolute(local)
+                .ok()
+                .and_then(|a| a.to_str().map(str::to_owned))
+                .filter(|abs| matches!(terrio::vfs::Location::parse(abs), terrio::vfs::Location::Local(_))),
             _ => None,
         }
     };

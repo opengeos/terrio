@@ -591,6 +591,17 @@ pub(crate) enum Opened {
 /// window are read from the chunks (or the rows of a contiguous dataset) it covers alone. `keep`
 /// is held as long as the reader, for the file a remote one was downloaded to.
 pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
+    #[cfg(not(any(unix, windows)))]
+    if signature_offset(path).is_some_and(|offset| offset > 0) {
+        // On targets without positional file storage (such as WASI), `open_file` copies a
+        // user-block file's payload into memory; read whole here so the copy is released after
+        // decoding instead of being retained inside `Hdf5Window`.
+        let f = open_file(path)?;
+        return match read_selected(&f, path, name, subdataset, false)? {
+            Read::Whole(ds) => Ok(Opened::Whole(Box::new(ds))),
+            Read::Window(_, _) => unreachable!("read_selected with lazy=false returns Read::Whole"),
+        };
+    }
     let f = open_file(path)?;
     match read_selected(&f, path, name, subdataset, true)? {
         Read::Window(ds, plan) => {
