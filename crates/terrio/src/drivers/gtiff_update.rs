@@ -510,7 +510,8 @@ impl Temporary {
     }
 
     /// Puts the temporary file in the place of `target`, in one step. A file mounted on its own (into
-    /// a container, say) cannot be replaced: the temporary file is copied into it.
+    /// a container, say) cannot be replaced: the temporary file is copied into it, and stays where
+    /// it is when the copy fails.
     fn persist(mut self, target: &Path) -> Result<()> {
         if exchange(&self.path, target) {
             // The temporary name is now the old file's.
@@ -518,7 +519,11 @@ impl Temporary {
         } else {
             match std::fs::rename(&self.path, target) {
                 Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
-                    std::fs::copy(&self.path, target)?;
+                    if let Err(e) = std::fs::copy(&self.path, target) {
+                        self.keep = true;
+                        let finished = self.path.display();
+                        return Err(std::io::Error::new(e.kind(), format!("{e}; the finished file is kept as '{finished}'")).into());
+                    }
                     return Ok(());
                 }
                 renamed => renamed?,

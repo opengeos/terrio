@@ -1413,6 +1413,24 @@ mod tests {
         assert_eq!(names(dir.path()).len(), 1);
     }
 
+    /// A read-only output is refused, though its folder would let a new file take its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_output_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.tif");
+        write_value(&path, RasterDriver::GTiff, 3.0, 6, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return; // root writes any file
+        }
+        assert!(write_value(&path, RasterDriver::GTiff, 7.0, 6, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(names(dir.path()).len(), 1);
+    }
+
     /// In a folder where no temporary file can be created, the output is written in place.
     #[cfg(unix)]
     #[test]
