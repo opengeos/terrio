@@ -1891,19 +1891,207 @@ fn remote_flatgeobuf_arrow_stream_with_a_profile_downloads_once() {
     let first = open_layers(&format!("{base}/r/cut.fgb"), &Default::default(), 100).unwrap().remove(0);
     let again = first.reopen().expect("a FlatGeobuf reader reopens").unwrap();
     assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once);
+    // And again from the reopened reader, still the same copy.
+    let third = again.reopen().expect("a reader reading a copy reopens").unwrap();
     same_content(&again.read_all().unwrap(), &first.read_all().unwrap());
+    same_content(&third.read_all().unwrap(), &open_layers(&local, &Default::default(), 100).unwrap().remove(0).read_all().unwrap());
     assert!(seen.lock().unwrap().is_empty());
 
-    // Reopening a ranged reader even after consuming it still yields the original range without re-fetching.
+    // Reopening a ranged reader even after consuming it still yields the original range. The
+    // stream reads in place, so the reopened reader reads a copy: one more download, and none after.
     let ranged_opts = VectorOpenOptions { skip_features: 5, max_features: Some(20), ..Default::default() };
     let mut ranged = open_layers(&format!("{base}/range/cut.fgb"), &ranged_opts, 10).unwrap().remove(0);
-    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once);
     let first_pass = ranged.read_chunk(10).unwrap().unwrap();
     assert_eq!(first_pass.features.len(), 10);
     let reopened = ranged.reopen().expect("a ranged FlatGeobuf reader reopens").unwrap();
     let expected = open_layers(&local, &ranged_opts, 10).unwrap().remove(0).read_all().unwrap();
     same_content(&reopened.read_all().unwrap(), &expected);
-    assert!(seen.lock().unwrap().is_empty());
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    let data = Some(format!("bytes={data_start}-{}", bytes.len() - 1));
+    assert_eq!(ranges.iter().filter(|r| **r == data).count(), 2, "{ranges:?}");
+    assert_eq!(ranges.len(), 3, "{ranges:?}");
+}
+
+/// A remote FlatGeobuf whose connection is reset partway through its features fails a conversion
+/// (to outputs written as streams and to those written whole) with the transfer's error and leaves
+/// no partial output behind, as the download that preceded the stream did; a stream fails with the
+/// error too, whatever it had given.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_reset_mid_stream_fails_and_leaves_no_output() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(30_000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() + header.index_size as usize;
+    let cut = data_start + (600 << 10);
+    assert!(bytes.len() > cut + (600 << 10));
+    // Every request for the features is answered with their start, then the connection is closed.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut range = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                    range = v.trim().to_string();
+                }
+            }
+            let (a, b) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+            let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap().min(bytes.len() - 1));
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",
+                b - a + 1,
+                bytes.len()
+            );
+            let end = if a == data_start { cut } else { b + 1 };
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&bytes[a..end]);
+        }
+    });
+    let options = [("GDAL_HTTP_MAX_RETRY", "1"), ("GDAL_HTTP_RETRY_DELAY", "0.001")];
+    crate::config::with_options(&options, || {
+        let outputs = ["gpkg", "csv", "geojsonl", "fgb", "shp"].into_iter().filter(|&e| e != "gpkg" || cfg!(feature = "sqlite"));
+        for (k, ext) in outputs.enumerate() {
+            let url = format!("{base}/{k}/cut.fgb");
+            let dst = dir.path().join(format!("out.{ext}"));
+            let converted = convert(&url, dst.to_str().unwrap(), &Default::default());
+            assert!(converted.is_err(), "{ext}: a reset response converted");
+            assert!(!dst.exists(), "{ext}: a partial output was left");
+        }
+        let url = format!("{base}/stream/cut.fgb");
+        let mut reader = open_layers(&url, &Default::default(), 100).unwrap().remove(0);
+        let failed = std::iter::from_fn(|| reader.read_chunk(100).transpose()).find_map(Result::err);
+        assert!(failed.is_some(), "a reset response streamed to its end");
+    });
+}
+
+/// A remote FlatGeobuf cut short, within its index or right after it, is an error, not an empty or
+/// short layer: the header declares an index the file does not hold, or features it does not.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_cut_short_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() + header.index_size as usize;
+    assert!(header.index_size > 0 && header.features_count > 0);
+    for (k, len) in [data_start - 100, data_start, data_start + 1000].into_iter().enumerate() {
+        let (base, _) = crate::http::test_server(bytes[..len].to_vec());
+        let read = open_layers(&format!("{base}/{k}/cut.fgb"), &Default::default(), 100).and_then(|mut r| r.remove(0).read_all());
+        assert!(read.is_err(), "{len} of {} bytes read without an error", bytes.len());
+    }
+}
+
+/// A remote FlatGeobuf read without a bbox gives its first batch while its features are still
+/// arriving: a server that holds the rest of the response back until the batch is read is not
+/// waited for, the batch is the local file's, and the stream then ends with the same features. The
+/// requests are the header's first bytes, then one for the features, made with the first batch.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_stream_gives_its_first_batch_before_the_download_ends() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(30_000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() + header.index_size as usize;
+    let sent_at_pause = 512 << 10;
+    assert!(bytes.len() > data_start + 2 * sent_at_pause, "{} bytes", bytes.len());
+
+    // Answers ranges; the one for the features stops after `sent_at_pause` bytes until `release`.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (release, timed_out, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (served, flags, count, log) = (bytes.clone(), (release.clone(), timed_out.clone()), sent.clone(), requests.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut range = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                    range = v.trim().to_string();
+                }
+            }
+            log.lock().unwrap().push(range.clone());
+            let (a, b) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+            let (a, b) = (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap().min(served.len() - 1));
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nConnection: close\r\n\r\n",
+                b - a + 1,
+                served.len()
+            );
+            let body = served[a..=b].to_vec();
+            let (flags, count) = (flags.clone(), count.clone());
+            std::thread::spawn(move || {
+                let _ = stream.write_all(head.as_bytes());
+                let first = if a == data_start { body.len().min(sent_at_pause) } else { body.len() };
+                // Counted before it is sent, so that a client that has the bytes sees the count.
+                if a == data_start {
+                    count.fetch_add(first, Ordering::SeqCst);
+                }
+                let _ = stream.write_all(&body[..first]);
+                if a == data_start {
+                    let waited = std::time::Instant::now();
+                    while !flags.0.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(10) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    flags.1.store(!flags.0.load(Ordering::SeqCst), Ordering::SeqCst);
+                    count.fetch_add(body.len() - first, Ordering::SeqCst);
+                    let _ = stream.write_all(&body[first..]);
+                }
+            });
+        }
+    });
+
+    // Opened and dropped unread: the first bytes only, no request for the features.
+    drop(open_layers(&format!("{base}/unread.fgb"), &Default::default(), 100).unwrap());
+    assert_eq!(std::mem::take(&mut *requests.lock().unwrap()), ["bytes=0-16383".to_string()]);
+
+    let url = format!("{base}/cut.fgb");
+    let mut reader = open_layers(&url, &Default::default(), 100).unwrap().remove(0);
+    let first = reader.read_chunk(100).unwrap().unwrap();
+    assert!(!release.load(Ordering::SeqCst) && !timed_out.load(Ordering::SeqCst), "the first batch waited for the download");
+    assert_eq!(sent.load(Ordering::SeqCst), sent_at_pause, "the server held the rest back");
+    let want = open_layers(&local, &Default::default(), 100).unwrap().remove(0).read_all().unwrap();
+    assert_eq!(first.features.len(), 100);
+    for (x, y) in first.features.iter().zip(&want.features) {
+        assert_eq!((x.fid, &x.attributes, &x.geometry), (y.fid, &y.attributes, &y.geometry));
+    }
+    release.store(true, Ordering::SeqCst);
+    let mut got = first;
+    while let Some(chunk) = reader.read_chunk(100).unwrap() {
+        got.features.extend(chunk.features);
+    }
+    same_content(&got, &want);
+    assert_eq!(sent.load(Ordering::SeqCst), bytes.len() - data_start);
+    assert_eq!(*requests.lock().unwrap(), ["bytes=0-16383".to_string(), format!("bytes={data_start}-{}", bytes.len() - 1)]);
 }
 
 /// A remote FlatGeobuf read for a bbox, through its index, whose Arrow schema depends on the values

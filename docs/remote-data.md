@@ -151,31 +151,34 @@ their scattered requests cost more than the bytes they save on a fast link.
 A FlatGeobuf file at a URL whose file name ends in `.fgb`, or names no format and whose first bytes
 are FlatGeobuf's (an object key without an extension; not a feature service's request),
 converted by `terrio convert` or `terrio.convert` to an output written as a stream, or opened by
-`terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
-then its features in one request) to a temporary file, which the conversion or the stream reads a
-chunk of features at a time; `--spat` filters the features as they are read. A `convert` of a file
+`terrio.open_stream` without a bbox, is read without its spatial index: its first bytes, then its
+features in one request that starts with the first batch, which a chunk of features at a time takes
+as the features arrive (the transfer stays a few MiB ahead of the decoding), so the first batch comes
+after its own bytes rather than the whole file's; `--spat` filters the features as they are read. A `convert` of a file
 with an index whose `--spat` rectangle is in the layer's CRS and finds at most 16 MiB of features
 (their sizes in the file, from a search of the index) reads the index by range requests and fetches
 only the features found, as a bbox read does, and holds them in memory; the search's requests are
-served from the cache to that read. The streamed copy is read instead when the file has no index,
+served from the cache to that read. The streamed features are read instead when the file has no index,
 when the filter has a CRS of its own (`--spat-srs`, `--s-srs`), when the reader has a feature
 range, when the search finds more than 16 MiB of features or would read more than 4 MiB of the
 index (or over 65,536 disjoint runs), when the filter's share of the file's extent estimates over
 32 MiB of feature data (not searched), or when a request of the search fails. This applies to
 `convert` only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox
-that does not contain the file's extent. A conversion downloads it once, and so does a stream
-without a bbox whose Arrow schema depends on the values (a geometry encoding other than WKB, or
-date fields): the pass that profiles the layer and the stream read the same copy. With a bbox, the
+that does not contain the file's extent. A conversion to an output that profiles the layer first
+downloads it once to a temporary file, and so does a stream without a bbox whose Arrow schema
+depends on the values (a geometry encoding other than WKB, or date fields), whose first batch comes
+after the whole download: the pass that profiles the layer and the stream read the same copy. With a bbox, the
 layer found through the index is read once and the profile pass reads it where it is, so its
 features are fetched once, whatever the block cache holds; a stream with `columns`, or a feature
 range, still profiles through a second read, which the block cache serves only while the features
 found fit in it. A read given a spatial filter (`VectorOpenOptions::spatial_filter`, the `bbox` of
 `terrio.open_stream` and `terrio.open_vector`) reads the index by range requests and fetches only
 the features found, unless the filter contains the extent in the file's header (every feature is
-inside it, and GDAL skips the index then too): the file is then downloaded without its index and
-read from the copy, each feature checked against the filter. Without a filter, `terrio.open_vector`
-of a FlatGeobuf URL downloads it as `open_stream` does, without its index, and reads every feature
-of the copy into memory, the bytes GDAL reads.
+inside it, and GDAL skips the index then too): the file is then read without its index, each
+feature checked against the filter (a stream as the features arrive, `terrio.open_vector` from a
+copy downloaded without it). Without a filter, `terrio.open_vector` of a FlatGeobuf URL downloads
+the file without its index to a temporary file and reads every feature of the copy into memory,
+the bytes GDAL reads.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is

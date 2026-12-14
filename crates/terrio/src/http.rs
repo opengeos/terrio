@@ -4079,6 +4079,12 @@ impl RangeReader {
         self.lock()?.copy_to(out)
     }
 
+    /// Streams the reader from byte `from` to its end into `out`: the bytes held from there, then
+    /// the rest in one request.
+    pub(crate) fn copy_from(&self, from: u64, out: &mut dyn io::Write) -> Result<()> {
+        self.lock()?.copy_from(from, out)
+    }
+
     fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, Shared>> {
         self.shared.lock().map_err(|_| io::Error::other("the HTTP block cache is poisoned"))
     }

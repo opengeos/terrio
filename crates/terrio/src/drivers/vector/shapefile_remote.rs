@@ -283,8 +283,9 @@ pub(crate) fn summary(path: &str) -> Result<Option<shapefile::Summary>> {
     Ok(summarized.ok().flatten())
 }
 
-/// A file at a URL read from its first byte as it arrives: the first bytes its reader holds from
-/// its open, then the rest in one request, as GDAL 3.13.3's `/vsicurl/` reads a file front to back. A thread copies the response
+/// A file at a URL read from a byte (its first, unless [`Streamed::lazy`] says another) as it
+/// arrives: the first bytes its reader holds from its open, then the rest in one request, as GDAL
+/// 3.13.3's `/vsicurl/` reads a file front to back. A thread copies the response
 /// into a queue of [`QUEUE_PIECES`] pieces of [`QUEUE_PIECE_BYTES`] bytes (2.5 MiB with the one it fills and the one being read);
 /// a read that reaches the end reports the transfer's error, if it failed, rather than the end of
 /// the file, and the read fails (the files are not downloaded then). Dropped, it stops the transfer
@@ -300,6 +301,17 @@ pub(crate) struct Streamed {
     /// message, so that an HTTP or TLS error stays one (a caller tells it apart from a read that
     /// may be tried another way).
     failed: Option<(ErrorVariant, String)>,
+    /// The transfer of a stream opened by [`Streamed::lazy`], until its first read starts it.
+    pending: Option<Pending>,
+}
+
+/// What a transfer needs to start: the file and where to start, the queue's sending end, and the
+/// context (options and STAC asset read policy) of the caller that opened the stream.
+struct Pending {
+    file: RangeReader,
+    from: u64,
+    sender: std::sync::mpsc::SyncSender<Vec<u8>>,
+    context: crate::stac::AssetReadContext,
 }
 
 /// A constructor of an [`Error`] from its message.
@@ -335,24 +347,39 @@ impl std::io::Write for Queue {
 
 impl Streamed {
     fn open(file: RangeReader) -> Result<Self> {
+        let mut stream = Self::lazy(file, 0);
+        stream.start()?;
+        Ok(stream)
+    }
+
+    /// A stream of `file` from byte `from`, whose transfer starts with its first read (or
+    /// never: no request is made for a stream dropped unread). The transfer runs with the scoped
+    /// options and STAC asset read policy in force here, and stops with the cancellation of the
+    /// read that starts it.
+    pub(crate) fn lazy(file: RangeReader, from: u64) -> Self {
         let (sender, pieces) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
-        // The transfer stops with the caller's reads.
-        let cancellation = crate::http::ReadCancellation::current();
-        // And with the caller's scoped options and STAC asset read policy.
         let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
-        let transfer = std::thread::Builder::new().name("terrio-shapefile".into()).spawn(move || {
+        let pending = Some(Pending { file, from, sender, context });
+        Self { pieces, piece: Vec::new(), at: 0, pos: from, transfer: None, failed: None, pending }
+    }
+
+    fn start(&mut self) -> Result<()> {
+        let Some(Pending { file, from, sender, context }) = self.pending.take() else { return Ok(()) };
+        let cancellation = crate::http::ReadCancellation::current();
+        self.transfer = Some(std::thread::Builder::new().name("terrio-remote-stream".into()).spawn(move || {
             let _cancellation = cancellation.as_ref().map(crate::http::ReadCancellation::enter);
             let _context = context.enter()?;
             let mut queue = Queue { pieces: sender, piece: Vec::with_capacity(QUEUE_PIECE_BYTES) };
-            file.copy_to(&mut queue)?;
+            file.copy_from(from, &mut queue)?;
             std::io::Write::flush(&mut queue).map_err(Error::from)
-        })?;
-        Ok(Self { pieces, piece: Vec::new(), at: 0, pos: 0, transfer: Some(transfer), failed: None })
+        })?);
+        Ok(())
     }
 }
 
 impl Read for Streamed {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.start().map_err(std::io::Error::other)?;
         while self.at == self.piece.len() && !buf.is_empty() {
             match self.pieces.recv() {
                 Ok(piece) => (self.piece, self.at) = (piece, 0),
@@ -559,7 +586,7 @@ mod tests {
             let (sender, pieces) = std::sync::mpsc::sync_channel(QUEUE_PIECES);
             drop(sender);
             let transfer = std::thread::spawn(move || Err(failure));
-            let mut file = Streamed { pieces, piece: Vec::new(), at: 0, pos: 0, transfer: Some(transfer), failed: None };
+            let mut file = Streamed { pieces, piece: Vec::new(), at: 0, pos: 0, transfer: Some(transfer), failed: None, pending: None };
             for _ in 0..2 {
                 let error = file.read(&mut [0u8; 8]).unwrap_err();
                 let inner = error.get_ref().and_then(|e| e.downcast_ref::<Error>()).map(|e| format!("{e:?}"));
