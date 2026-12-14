@@ -4684,6 +4684,9 @@ pub(crate) struct CogWriter {
     /// Whether the caller reads the rows of its next call while this one is made (a strip writer's
     /// reader), which the process holds besides the writer's own bytes ([`Self::call_bytes_for`]).
     reads_ahead: bool,
+    /// Extra bytes per output sample the caller's reader holds while producing the next strip (for
+    /// example a wider source-typed strip live during type conversion or scaling).
+    reader_extra_elem: usize,
     /// Whether rows it took failed to be written: a row of tiles failed to be compressed or added
     /// to its level's spools, or rows failed to be resampled or added to a level. The file would
     /// miss them: every later call is refused ([`Self::refuse_failed`]).
@@ -4871,15 +4874,19 @@ impl CogWriter {
             write_back: crate::dataset::fallible::resident_limit().map(|limit| limit / 8),
             unsynced: 0,
             reads_ahead: false,
+            reader_extra_elem: 0,
             failed: false,
             #[cfg(all(test, not(target_family = "wasm")))]
             hold: Default::default(),
         })
     }
 
-    /// The caller reads the rows of its next call while this one is made: a strip writer's reader.
-    pub(crate) fn reads_ahead(&mut self) {
+    /// The caller reads the rows of its next call while this one is made: a strip writer's reader,
+    /// optionally holding `extra_elem` extra bytes per sample (e.g., a source strip during
+    /// conversion).
+    pub(crate) fn reads_ahead(&mut self, extra_elem: usize) {
         self.reads_ahead = true;
+        self.reader_extra_elem = extra_elem;
     }
 
     /// The number of full-resolution rows given so far.
@@ -5532,28 +5539,41 @@ impl CogWriter {
         // the pool has threads. Each thread that deflates (the mask's tiles, or the chunks of a
         // DEFLATE or LERC_DEFLATE COG) keeps Deflate's scratch for the next.
         let (threads, (image, mask)) = (crate::par::threads(), self.chunk_work());
+        let deflate_scratch = if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
+            threads.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
+        } else {
+            0
+        };
         let working = [
             image.saturating_mul(threads.min(most_at_once(|c| c.image_chunks))),
             mask.saturating_mul(threads.min(most_at_once(|c| c.mask_tiles))),
-            if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
-                threads.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
-            } else {
-                0
-            },
         ];
         let compression = sum(&[most_at_once(|c| c.bytes), sum(&working)]);
-        let held = sum(&terms);
+        // Per-thread Deflate scratch persists across calls, so it stays live during both block
+        // work and compression without being double-counted.
+        let held = sum(&terms).saturating_add(deflate_scratch);
         let together = sum(&[held, block_work, compression]);
+        let reader_extra = if self.reads_ahead && level == 0 {
+            rows.saturating_mul(l.cols).saturating_mul(self.bands).saturating_mul(self.reader_extra_elem)
+        } else {
+            0
+        };
         // The block rows are computed and the rows of tiles compressed on the calling thread, one
         // after the other, when no job is on the pool: only the larger of the two is held. A strip
-        // writer's reader holds the next rows (as many as these) while the call is made, besides the
-        // process's own memory ([`CALLER_BASE_BYTES`]); then the writer's bytes, counted so, and
-        // those must fit the memory the process can use. Never more than the sum.
+        // writer's reader holds the next rows (as many as these, plus any source strip held during
+        // conversion) while the call is made, besides the process's own memory
+        // ([`CALLER_BASE_BYTES`]); then the writer's bytes, counted so, and those must fit the
+        // memory the process can use. Never more than the sum for the base output-strip reader.
         let bytes = if self.runs_in_turn() {
             let in_turn = sum(&[held, block_work.max(compression)]);
-            if self.reads_ahead { together.min(sum(&[in_turn, new, CALLER_BASE_BYTES])) } else { in_turn }
+            if self.reads_ahead {
+                let with_reader = together.min(sum(&[in_turn, new, CALLER_BASE_BYTES]));
+                sum(&[with_reader, reader_extra])
+            } else {
+                in_turn
+            }
         } else {
-            together
+            sum(&[together, reader_extra])
         };
         Some(bytes).filter(|&bytes| bytes < usize::MAX)
     }
@@ -8153,6 +8173,51 @@ mod tests {
         assert!(after_partial > 0);
         w.write_level_rows(1, RasterData::F32(vec![0.0; 64 * 8]), 8, None).unwrap();
         w.finish().unwrap();
+    }
+
+    /// In sequential (`runs_in_turn`) mode, retained Deflate scratch stays counted even when
+    /// overview block work dominates compression, and a caller reading ahead a wider source strip
+    /// (e.g. Float64 -> UInt16) adds the source strip bytes without being clamped away.
+    #[test]
+    fn in_turn_call_bytes_keeps_deflate_scratch_and_wider_source_strip() {
+        let cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let mut header = Raster::from_data_native(cfg, RasterData::U16(vec![0])).unwrap();
+        header.cols = 4096;
+        header.rows = 4096;
+        header.data = RasterData::U16(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let plain_opts = TiffOptions {
+            cog: true,
+            tile_size: Some(512),
+            source_block: Some((512, 512)),
+            compression: Compression::None,
+            ..Default::default()
+        };
+        let deflate_opts = TiffOptions { compression: Compression::Deflate, ..plain_opts.clone() };
+        let plain = CogWriter::create(dir.path().join("plain.tif").to_str().unwrap(), &header, &plain_opts).unwrap();
+        let mut deflate = CogWriter::create(dir.path().join("deflate.tif").to_str().unwrap(), &header, &deflate_opts).unwrap();
+        let strip_rows = 512;
+        let strip_bytes = 4096 * strip_rows * std::mem::size_of::<u16>();
+        crate::with_thread_limit(1, || {
+            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            assert!(
+                deflate_bytes >= plain_bytes + crate::deflate_compress::SCRATCH_BYTES,
+                "DEFLATE in-turn admission ({deflate_bytes}) must include retained scratch ({}) over uncompressed ({plain_bytes})",
+                crate::deflate_compress::SCRATCH_BYTES
+            );
+
+            deflate.reads_ahead(0);
+            let same_type = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            deflate.reads_ahead(std::mem::size_of::<f64>());
+            let wider_src = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let expected_extra = 4096 * strip_rows * std::mem::size_of::<f64>();
+            assert_eq!(
+                wider_src - same_type,
+                expected_extra,
+                "wider Float64 source strip ({expected_extra} B) must be added to admission without clamping"
+            );
+        });
     }
 
     /// Supplied overviews are refused where they cannot be written as given: another band count,

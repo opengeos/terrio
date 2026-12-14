@@ -2510,7 +2510,7 @@ fn a_masked_cog_call_is_checked_for_the_most_it_allocates() {
         }
         (RasterData::U8(values), Some(mask))
     };
-    terrio::with_thread_limit(2, || checked_for_their_peaks(&path, &header(8192, 8192, 1), &blocks, 2048, &rows_corner));
+    terrio::with_thread_limit(1, || checked_for_their_peaks(&path, &header(8192, 8192, 1), &blocks, 2048, &rows_corner));
     // Varied values in each band, invalid in the left third and at every third pixel of 600 rows.
     let (columns, rows) = (2048, 2048);
     let varied = |y0: usize, y1: usize| {
@@ -2593,7 +2593,7 @@ fn an_unmasked_cog_call_is_checked_for_the_most_it_allocates() {
     // thread one after the other: a call is checked for the larger of the two, and still for its peak.
     // The overview blocks are those of a source of 512-pixel blocks, which make large block rows.
     let blocks = |options: RasterWriteOptions| RasterWriteOptions { source_block_size: Some((512, 512)), ..options };
-    terrio::with_thread_limit(2, || {
+    terrio::with_thread_limit(1, || {
         let deflate = blocks(cog(Some("DEFLATE"), None, true));
         checked_for_their_peaks(&path, &raster(8192, 8192, DataType::U16), &deflate, 2048, &hashed(8192));
         checked_for_their_peaks(&path, &raster(4096, 4096, DataType::U16), &blocks(cog(Some("LZW"), None, true)), 512, &hashed(4096));
