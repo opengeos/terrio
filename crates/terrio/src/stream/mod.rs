@@ -1690,8 +1690,8 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
 /// service's request): not with a spatial filter, which the whole read answers from the file's
 /// index, fetching only its nodes on the way and the features found, unless the filter contains
 /// the extent in the file's header: the index selects nothing then, and the file is read with the
-/// filter applied to each feature. A file without an index is read so with no filter only: with
-/// one it is downloaded without its index.
+/// filter applied to each feature. A file without an index is read this way only with no filter;
+/// with a filter it is downloaded without its index.
 pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
     {

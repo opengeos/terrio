@@ -177,8 +177,8 @@ the features found, unless the filter contains the extent in the file's header (
 inside it, and GDAL skips the index then too): the file is then read without its index, each
 feature checked against the filter (a stream as the features arrive, and so is
 `terrio.open_vector`). Without a filter, `terrio.open_vector` of a FlatGeobuf URL decodes the layer
-from the features as they arrive, as a stream does, in the same two requests and the bytes GDAL
-reads: the file is neither downloaded nor held in memory beside the layer. A file without an index
+from the features as they arrive, as a stream does, in two requests that fetch the header and the
+features but not the index (the bytes GDAL reads, in far fewer requests): the file is neither downloaded nor held in memory beside the layer. A file without an index
 read with a filter is still downloaded to a temporary file, which `terrio.open_vector` reads into
 memory.
 
