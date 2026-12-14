@@ -2162,7 +2162,9 @@ mod tests {
 
     /// A Float64 raster of values beyond Float32's range and infinities, to Float32: GDAL 3.13.3's
     /// `gdal_translate -ot Float32` stores the largest Float32 value (of the value's sign) for each,
-    /// infinities included, whatever the resampling, and keeps NaN; GDAL 3.12.2 stores infinities.
+    /// infinities included, for a copy and by nearest neighbour, bilinear or average resampling
+    /// (cubic next to NaN and infinite values still differs), and keeps NaN; GDAL 3.12.2 stores
+    /// infinities.
     /// A rescaled output (`-scale`) keeps them infinite, a Float32 source keeps its infinities, and
     /// the nodata value and the fill of a window beyond the raster are not saturated.
     #[test]
