@@ -1010,6 +1010,11 @@ mod tests {
         let gs_index = "gs://bucket/dir/index.gpkg";
         let https_tiles = "https://user:FAKE-TOKEN@example.com/dir/tiles";
         let s3_parts = "s3://bucket/dir/parts?X-Amz-Signature=FAKE-TOKEN";
+        // A member of an archive or a byte range of a file, which these writers would take as a
+        // literal path (an `out.zip!store.zarr` directory, a `/vsizip/out.zip` one).
+        let zip_member = format!("{}/out.zip!store.zarr", dir.path().display());
+        let parts_member = format!("{}/parts.zip!parts", dir.path().display());
+        let (vsizip_nc, vsisubfile_xyz) = ("/vsizip/out.zip/new.nc", "/vsisubfile/0_100,in.xyz");
         let errors = [
             ("Dataset::write(.zarr)", "https://example.com/dir/out.zarr", cube.write(https_zarr).err()),
             ("Dataset::write(.nc)", "https://example.com/dir/out.nc", cube.write(https_nc).err()),
@@ -1033,6 +1038,18 @@ mod tests {
                 "partition_to_dir",
                 "s3://bucket/dir/parts?<redacted>",
                 partition::partition_to_dir(&[], s3_parts, &parts, &geojson, Default::default()).err(),
+            ),
+            ("Dataset::write(zip member)", zip_member.as_str(), cube.write(&zip_member).err()),
+            ("NetcdfWriter::create(/vsizip/)", vsizip_nc, crate::multidim::NetcdfWriter::create(vsizip_nc, &cube).err()),
+            (
+                "write_xyz_file(/vsisubfile/)",
+                vsisubfile_xyz,
+                xyz::write_xyz_file(&mut lazy, Path::new(vsisubfile_xyz), &Default::default()).err(),
+            ),
+            (
+                "partition_to_dir(zip member)",
+                parts_member.as_str(),
+                partition::partition_to_dir(&[], &parts_member, &parts, &geojson, Default::default()).err(),
             ),
         ];
         for (writer, shown, error) in errors {

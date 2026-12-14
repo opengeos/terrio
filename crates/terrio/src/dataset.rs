@@ -2579,12 +2579,17 @@ pub(crate) fn color_options(ds: &RasterDataset, path: &str, options: &RasterWrit
     })
 }
 
-/// Refuses an output that is not on the local file system (a URL, an object, or an archive or
-/// byte range of one) as [`ensure_writable_location`] refuses it, for the writers that create
-/// their output's directory or stage the output beside it. A local file or directory is
-/// accepted whatever its name, an archive's (`index.shp.zip`) included.
+/// Refuses an output that is not a local file or directory, as [`ensure_writable_location`]
+/// refuses it, for the writers that create their output's directory or stage the output beside
+/// it. They also take a local name that reads as an archive (`index.shp.zip`, `parts.zip`), which
+/// they write as a file or directory of that name; a member of an archive (`out.zip!store.zarr`,
+/// `/vsizip/...`) or a byte range (`/vsisubfile/...`) is refused.
 pub(crate) fn ensure_local_output(path: &str) -> Result<()> {
-    if vfs::Location::parse(path).is_local_backed() { Ok(()) } else { ensure_writable_location(path) }
+    let local_archive = match vfs::Location::parse(path) {
+        vfs::Location::Zip { archive, inner: None } => *archive == vfs::Location::Local(path.into()),
+        _ => false,
+    };
+    if local_archive { Ok(()) } else { ensure_writable_location(path) }
 }
 
 /// Writes `raster`, declaring `nodata`. `sidecar`: the band nodata the caller then writes to a
