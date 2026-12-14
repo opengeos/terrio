@@ -4403,6 +4403,19 @@ impl WarpContext<'_> {
         }
     }
 
+    /// Sets `missed` when the kernel at source point `(x, y)` reads source pixels outside chunk
+    /// `c`'s guessed window. Out of line, to keep the sampling loops tight.
+    #[cold]
+    #[inline(never)]
+    fn check_taps(&self, c: &Chunk, (x, y): (f64, f64), scale: Option<(f64, f64)>) {
+        let (x0, y0, x1, y1) = self.tap_box(x, y, scale);
+        let (x0, y0, x1, y1) = (x0.max(0.0), y0.max(0.0), x1.min(self.src_w as f64), y1.min(self.src_h as f64));
+        let (left, top) = (c.sx as f64, c.sy as f64);
+        if x0 < x1 && y0 < y1 && (x0 < left || y0 < top || x1 > left + c.sw as f64 || y1 > top + c.sh as f64) {
+            self.missed.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Whether bilinear and cubic use their fixed four-tap kernels at scales `(xscale, yscale)`.
     #[inline(always)]
     fn is_four_tap(&self, xscale: f64, yscale: f64) -> bool {
@@ -5711,12 +5724,19 @@ impl WarpContext<'_> {
             }
             ys.iter_mut().for_each(|v| *v = y);
             self.transform_row(&mut xs, &mut ys, &mut ok);
-            // Without masks, a guessed window, per-pixel scales or per-pixel outputs besides the
+            // Within a guessed window, a point this far from its sides reads nothing outside it
+            // ([`Self::tap_box`]): only the others are checked.
+            let margin = if self.guessed {
+                let least = scales.iter().flatten().fold(1.0f64, |least, s| least.min(s.0).min(s.1));
+                (self.resampling.radius() as f64 / least).ceil() + 2.0
+            } else {
+                0.0
+            };
+            // Without masks, per-pixel scales or per-pixel outputs besides the
             // bands, a point inside the window on the first try needs none of the general loop's
             // checks: `source_point` would return it unchanged (no retry, no longitude shift) and
             // no validity test applies, so it is sampled here as the general loop samples it.
-            let lean = !self.guessed
-                && scales.is_none()
+            let lean = scales.is_none()
                 && !all_bands
                 && !self.unified_center
                 && k.src.shared_valid.is_none()
@@ -5736,10 +5756,10 @@ impl WarpContext<'_> {
                         && py >= by
                         && px + 1e-10 <= bx + bw
                         && py + 1e-10 <= by + bh
-                        && px >= sxo
-                        && py >= syo
-                        && px + 1e-10 <= sxo + sw
-                        && py + 1e-10 <= syo + sh
+                        && px >= sxo + margin
+                        && py >= syo + margin
+                        && px + 1e-10 <= sxo + sw - margin
+                        && py + 1e-10 <= syo + sh - margin
                         // `source_point` shifts x >= src_w regionally; `1e-10` vanishes past 2^20.
                         && px < self.src_w as f64
                     {
@@ -5756,13 +5776,8 @@ impl WarpContext<'_> {
                     continue;
                 };
                 (xs[i], ys[i]) = (px, py);
-                if self.guessed {
-                    // Every tap inside the source must be in the guessed window.
-                    let b = self.tap_box(px, py, scales.as_ref().map(|s| s[i]));
-                    let (x0, y0, x1, y1) = (b.0.max(0.0), b.1.max(0.0), b.2.min(self.src_w as f64), b.3.min(self.src_h as f64));
-                    if x0 < x1 && y0 < y1 && (x0 < sxo || y0 < syo || x1 > sxo + sw || y1 > syo + sh) {
-                        self.missed.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                if self.guessed && !(px >= sxo + margin && py >= syo + margin && px <= sxo + sw - margin && py <= syo + sh - margin) {
+                    self.check_taps(c, (px, py), scales.as_ref().map(|s| s[i]));
                 }
                 if px < sxo || py < syo || px + 1e-10 > sxo + sw || py + 1e-10 > syo + sh {
                     continue;
@@ -5851,11 +5866,7 @@ impl WarpContext<'_> {
             };
             (xs[i], ys[i]) = (px, py);
             if self.guessed {
-                let b = self.tap_box(px, py, scales.as_ref().map(|s| s[i]));
-                let (x0, y0, x1, y1) = (b.0.max(0.0), b.1.max(0.0), b.2.min(self.src_w as f64), b.3.min(self.src_h as f64));
-                if x0 < x1 && y0 < y1 && (x0 < sxo || y0 < syo || x1 > sxo + sw || y1 > syo + sh) {
-                    self.missed.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+                self.check_taps(c, (px, py), scales.as_ref().map(|s| s[i]));
             }
             if px < sxo || py < syo || px + 1e-10 > sxo + sw || py + 1e-10 > syo + sh {
                 continue;
@@ -9023,8 +9034,8 @@ impl RegionWarp {
     /// grid reads (GDAL's `ComputeSourceWindow()`, with room for the kernel). `None` when the
     /// region cannot be transformed (GDAL then leaves it at its initial value); an empty window
     /// when it falls outside the source or either region dimension is zero. A large region's
-    /// window may hold a margin around what its kernels read, of a few pixels where the two grids'
-    /// pixels are of similar sizes.
+    /// window may hold a margin around what its kernels read: usually a few pixels, more where the
+    /// output is much coarser or the transformation stretches it.
     pub fn source_window(&self, region: (usize, usize, usize, usize)) -> Option<(usize, usize, usize, usize)> {
         // An unusable source scale (see [`Self::with_src_scale`]) transforms nothing.
         if !self.t.src_scale_valid() {
