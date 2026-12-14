@@ -1776,6 +1776,15 @@ geometry-column options to distinguish it from coordinate-like attributes.
   empty) and takes no part in the type and dimension checks. GDAL writes only 2D and Z
   geometries unless `OGR_PARQUET_ALLOW_ALL_DIMS=YES`; terrio also writes M. `WKT` and
   `GEOARROW_INTERLEAVED` are refused.
+  `GEOMETRY_NAME` names the geometry column (`geometry` by default, and the `geo` metadata's
+  `primary_column`), `WRITE_COVERING_BBOX=NO` leaves out the covering column and its metadata, and
+  `COVERING_BBOX_NAME` names it (`<geometry name>_bbox` by default), as GDAL 3.13.3's do. A name
+  that another column has (a field, or the geometry or covering column) is refused before the
+  output is created, where GDAL writes two columns of one name. Without a source option GDAL keeps
+  the geometry column name of a GeoParquet source (`geom` stays `geom`); terrio
+  writes `geometry` unless `GEOMETRY_NAME` is given. A reader finds both columns through the `geo`
+  metadata; a file with no covering column is read with a bounding box by testing each geometry,
+  and no row group is skipped.
   `SORT_BY_BBOX=YES` writes the features in the Hilbert order of the centres of their bounding
   boxes (the code of `terrio vector sort`, on the layer's extent), so that each row group covers a
   compact area and a bounding-box read skips the others; features with no bounding box go last.

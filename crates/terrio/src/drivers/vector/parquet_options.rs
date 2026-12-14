@@ -35,7 +35,7 @@ pub enum ParquetGeometryEncoding {
 }
 
 /// Options for writing GeoParquet files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParquetOptions {
     /// The compression of the column chunks (`COMPRESSION`). Snappy by default, as GDAL.
     pub compression: ParquetCompression,
@@ -53,6 +53,16 @@ pub struct ParquetOptions {
     /// more than half the memory the process can use). Features with no bounding box go last. Off by
     /// default, as GDAL.
     pub sort_by_bbox: bool,
+    /// The name of the geometry column, also the `primary_column` of the `geo` metadata
+    /// (`GEOMETRY_NAME`): `geometry` by default, as GDAL.
+    pub geometry_name: String,
+    /// Whether the covering bounding-box column and its `geo` metadata are written
+    /// (`WRITE_COVERING_BBOX`): on by default, as GDAL 3.13.3. Without it a bounding-box read still
+    /// returns the same features, but cannot skip row groups.
+    pub write_covering_bbox: bool,
+    /// The name of the covering column (`COVERING_BBOX_NAME`): `<geometry name>_bbox` when `None`,
+    /// as GDAL. Ignored without [`write_covering_bbox`](Self::write_covering_bbox).
+    pub covering_bbox_name: Option<String>,
 }
 
 impl Default for ParquetOptions {
@@ -63,6 +73,9 @@ impl Default for ParquetOptions {
             row_group_size: 65_536,
             geometry_encoding: ParquetGeometryEncoding::default(),
             sort_by_bbox: false,
+            geometry_name: "geometry".into(),
+            write_covering_bbox: true,
+            covering_bbox_name: None,
         }
     }
 }
@@ -76,6 +89,9 @@ impl ParquetOptions {
     /// with its default (a `ROW_GROUP_SIZE` that is not a positive integer, a `COMPRESSION_LEVEL`
     /// out of range) terrio refuses, as it does the names GDAL refuses (an unknown `COMPRESSION`
     /// or `GEOMETRY_ENCODING` and a `COMPRESSION_LEVEL` for a codec with no levels).
+    /// An empty `GEOMETRY_NAME` and a `WRITE_COVERING_BBOX` other than `YES`/`NO` (or `TRUE`/`FALSE`,
+    /// `ON`/`OFF`, `1`/`0`) are refused too; GDAL writes a column with no name and treats any other
+    /// value as `YES`.
     /// [`Error::Unsupported`] for the `GEOMETRY_ENCODING` values GDAL has that terrio does not
     /// write: `WKT` and `GEOARROW_INTERLEAVED`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
@@ -123,9 +139,25 @@ impl ParquetOptions {
                 }
             }
             "SORT_BY_BBOX" => self.sort_by_bbox = matches!(value.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"),
+            "GEOMETRY_NAME" if value.is_empty() => return Err(Error::InvalidArgument("Parquet GEOMETRY_NAME is empty".into())),
+            "GEOMETRY_NAME" => self.geometry_name = value.to_string(),
+            "WRITE_COVERING_BBOX" => {
+                self.write_covering_bbox = match value.to_ascii_uppercase().as_str() {
+                    "YES" | "TRUE" | "ON" | "1" => true,
+                    "NO" | "FALSE" | "OFF" | "0" => false,
+                    _ => return Err(Error::InvalidArgument(format!("Parquet WRITE_COVERING_BBOX '{value}' is not YES or NO"))),
+                }
+            }
+            // An empty name is the default, as in GDAL.
+            "COVERING_BBOX_NAME" => self.covering_bbox_name = Some(value.to_string()).filter(|n| !n.is_empty()),
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// The name of the covering column, or `None` when it is not written.
+    pub(crate) fn covering_name(&self) -> Option<String> {
+        self.write_covering_bbox.then(|| self.covering_bbox_name.clone().unwrap_or_else(|| format!("{}_bbox", self.geometry_name)))
     }
 
     /// The level range of the codec, `(lowest, highest, default)`, or `None` when it has no levels.
@@ -185,6 +217,20 @@ mod tests {
         assert!(o.set("ROW_GROUP_SIZE", "10000").unwrap());
         assert_eq!((o.compression, o.row_group_size, o.level()), (ParquetCompression::Zstd, 10_000, 9));
         assert!(!o.set("NO_SUCH_OPTION", "WKB").unwrap());
+        assert_eq!((o.geometry_name.as_str(), o.covering_name().as_deref()), ("geometry", Some("geometry_bbox")));
+        assert!(o.set("geometry_name", "geom").unwrap());
+        assert_eq!(o.covering_name().as_deref(), Some("geom_bbox"));
+        assert!(o.set("COVERING_BBOX_NAME", "bb").unwrap());
+        assert_eq!(o.covering_name().as_deref(), Some("bb"));
+        assert!(o.set("COVERING_BBOX_NAME", "").unwrap());
+        assert_eq!(o.covering_name().as_deref(), Some("geom_bbox"));
+        assert!(o.set("write_covering_bbox", "no").unwrap());
+        assert_eq!(o.covering_name(), None);
+        assert!(o.set("WRITE_COVERING_BBOX", "YES").unwrap());
+        for (k, v) in [("GEOMETRY_NAME", ""), ("WRITE_COVERING_BBOX", "maybe")] {
+            assert!(o.set(k, v).is_err(), "{k}={v}");
+        }
+        let mut o = ParquetOptions::default();
         assert!(!o.sort_by_bbox);
         assert!(o.set("sort_by_bbox", "yes").unwrap());
         assert!(o.sort_by_bbox);

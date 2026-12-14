@@ -384,3 +384,32 @@ def test_geoparquet_sort_by_bbox_orders_rows_by_position(tmp_path):
         assert (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) <= 16
     with pytest.raises(terrio.InvalidArgumentError):
         layer.write(str(tmp_path / "bad.csv"), options={"SORT_BY_BBOX": "YES"})
+
+
+def test_geoparquet_names_the_geometry_and_covering_columns(tmp_path):
+    pq = pytest.importorskip("pyarrow.parquet")
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {"n": 1}, "geometry": {"type": "Point", "coordinates": [1.0, 2.0]}}
+            ],
+        },
+        name="pts",
+        crs="EPSG:4326",
+    )
+
+    def written(name, options):
+        path = str(tmp_path / name)
+        layer.write(path, options=options)
+        return pq.ParquetFile(path).schema_arrow.names, path
+
+    assert written("default.parquet", {})[0] == ["n", "geometry", "geometry_bbox"]
+    assert written("geom.parquet", {"GEOMETRY_NAME": "geom"})[0] == ["n", "geom", "geom_bbox"]
+    assert written("bb.parquet", {"COVERING_BBOX_NAME": "bb"})[0] == ["n", "geometry", "bb"]
+    names, path = written("none.parquet", {"GEOMETRY_NAME": "geom", "WRITE_COVERING_BBOX": "NO"})
+    assert names == ["n", "geom"]
+    assert terrio.open_vector(path)[0].columns()["n"][0] == 1
+    for bad in ({"GEOMETRY_NAME": "n"}, {"GEOMETRY_NAME": ""}, {"WRITE_COVERING_BBOX": "MAYBE"}):
+        with pytest.raises(terrio.InvalidArgumentError):
+            layer.write(str(tmp_path / "bad.parquet"), options=bad)
