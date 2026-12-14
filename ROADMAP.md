@@ -32,7 +32,7 @@ all geospatial algorithms to `crates/terrio` and targeting both native R and Web
 - [ ] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
       `Cargo.lock` files during `R CMD INSTALL`, support `R CMD check`, and accurately
       document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
-- [ ] Minimal v1 R API (`tr_*` S3 classes with copy-on-modify semantics and consistent
+- [ ] Minimal initial R API (`tr_*` S3 classes with copy-on-modify semantics and consistent
       extent/bbox coordinate ordering): raster/vector I/O (`tr_rast`, `tr_vect`, `tr_write`,
       `tr_info`, `tr_drivers`, `tr_version`), metadata & lazy window/overview reads (`tr_ext`,
       `tr_res`, `tr_crs`, `tr_window`, `tr_values`, `dim`, `names`, `as.array`, `as.matrix`,
