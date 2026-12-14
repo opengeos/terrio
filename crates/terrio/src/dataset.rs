@@ -2785,7 +2785,7 @@ impl VectorWriteOptions {
     /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
     /// ([`GeoJsonOptions::set`]). GeoParquet takes `COMPRESSION` (`NONE`, `SNAPPY`, `GZIP`,
     /// `BROTLI`, `ZSTD` with the `libzstd` feature, `LZ4_RAW`, `LZ4_HADOOP`), `COMPRESSION_LEVEL`,
-    /// `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` for a native GeoArrow column of
+    /// `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` or `GEOARROW_INTERLEAVED` for a native GeoArrow column of
     /// the type of the features) and `SORT_BY_BBOX` (`YES` writes the rows in the Hilbert order of
     /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`NO` leaves out
     /// the covering column) and `COVERING_BBOX_NAME` (`ParquetOptions`), and, like other formats, accepts and ignores
