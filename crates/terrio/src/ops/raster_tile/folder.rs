@@ -931,6 +931,7 @@ fn encode_webp(ds: &RasterDataset) -> Result<Vec<u8>> {
 /// tiles; `resume` trusts their contents and does not verify that options match.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub fn to_directory(source: &mut dyn WarpSource, options: &TileOptions, output: &std::path::Path, resume: bool) -> Result<TileReport> {
+    crate::dataset::ensure_local_output_path(output)?;
     // Validate before creating output directories.
     let info = source.info()?;
     let (planned, _) = plan(&info.raster, options)?;

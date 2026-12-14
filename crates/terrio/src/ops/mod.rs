@@ -1015,6 +1015,9 @@ mod tests {
         let zip_member = format!("{}/out.zip!store.zarr", dir.path().display());
         let parts_member = format!("{}/parts.zip!parts", dir.path().display());
         let (vsizip_nc, vsisubfile_xyz) = ("/vsizip/out.zip/new.nc", "/vsisubfile/0_100,in.xyz");
+        // A remote destination with options a plan refuses: the destination is refused first.
+        let no_tiles = raster_tile::TileOptions { max_tiles: 0, ..Default::default() };
+        let https_retiled = "https://user:FAKE-TOKEN@example.com/dir/retiled";
         let errors = [
             ("Dataset::write(.zarr)", "https://example.com/dir/out.zarr", cube.write(https_zarr).err()),
             ("Dataset::write(.nc)", "https://example.com/dir/out.nc", cube.write(https_nc).err()),
@@ -1050,6 +1053,16 @@ mod tests {
                 "partition_to_dir(zip member)",
                 parts_member.as_str(),
                 partition::partition_to_dir(&[], &parts_member, &parts, &geojson, Default::default()).err(),
+            ),
+            (
+                "raster_tile::to_directory",
+                "https://example.com/dir/tiles",
+                raster_tile::to_directory(&mut lazy, &no_tiles, Path::new(https_tiles), false).err(),
+            ),
+            (
+                "raster_retile::to_directory",
+                "https://example.com/dir/retiled",
+                raster_retile::to_directory(&mut [], &Default::default(), Path::new(https_retiled), false).err(),
             ),
         ];
         for (writer, shown, error) in errors {
