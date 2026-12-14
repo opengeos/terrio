@@ -2677,19 +2677,48 @@ mod tests {
         let same_size = TranslateOptions { out_size: Some((Size::Pixels(4096), Size::Pixels(2048))), ..Default::default() };
         assert_eq!(block(&same_size), None);
 
-        // `AUTO-1` with a narrow `src_win` selects an overview level via `full.size.0` and uses
-        // that overview's block size (512 on base vs 256 on COG overviews).
-        let cog_path = dir.path().join("cog512.tif").to_string_lossy().into_owned();
-        let cog_opts = crate::RasterWriteOptions {
-            driver: Some(crate::formats::RasterDriver::Cog),
-            tile_size: Some(256),
-            compression: Some("DEFLATE".into()),
-            ..Default::default()
-        };
-        crate::open_raster_lazy(&src).unwrap().write(&cog_path, &cog_opts).unwrap();
-        let cog_lazy = crate::open_raster_lazy(&cog_path).unwrap();
-        let auto_win = TranslateOptions { src_win: Some((0.0, 0.0, 1024.0, 512.0)), ..Default::default() };
-        assert_eq!(vrt_source_block(&cog_lazy, &auto_win, OverviewSelection::AutoOffset(1)), Some((256, 256)));
+        // A source whose base blocks are 512 and whose overviews' are 256 (GDAL's `GDAL_TIFF_OVR_BLOCKSIZE`).
+        // `gdal_translate -of VRT` of GDAL 3.13.3 gives a block of 512 for `AUTO`, `AUTO-1`, `AUTO-2` and
+        // `NONE` of the whole raster (they select no overview), 256 for `-ovr 0`/`1`, and for `AUTO-1` of a
+        // window as narrow as the first overview (it selects that overview: 256 on a block of it, 128 off
+        // one), 128 with `-outsize`.
+        struct LevelBlocks;
+        impl crate::cog::WindowSource for LevelBlocks {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                vec![(2048, 1024), (1024, 512), (512, 256)]
+            }
+            fn block_size(&self) -> Option<(usize, usize)> {
+                Some((512, 512))
+            }
+            fn level_block_size(&self, overview: Option<usize>) -> Option<(usize, usize)> {
+                Some(if overview.is_some() { (256, 256) } else { (512, 512) })
+            }
+            fn read(&mut self, _: usize, _: crate::Window, _: &[usize]) -> Result<RasterData> {
+                unreachable!("only the block sizes are read")
+            }
+        }
+        let levels = crate::LazyRaster::from_source(lazy.header(), Box::new(LevelBlocks));
+        let with = |o: &TranslateOptions, overview| vrt_source_block(&levels, o, overview);
+        let plain = TranslateOptions::default();
+        assert_eq!(levels.block_size(), Some((512, 512)));
+        for overview in
+            [OverviewSelection::Auto, OverviewSelection::AutoOffset(1), OverviewSelection::AutoOffset(2), OverviewSelection::None]
+        {
+            assert_eq!(with(&plain, overview), Some((512, 512)), "{overview:?}");
+        }
+        assert_eq!(with(&plain, OverviewSelection::Level(0)), Some((256, 256)));
+        assert_eq!(with(&plain, OverviewSelection::Level(1)), Some((256, 256)));
+        // A window of the first overview's width selects it for `AUTO-1`; its offsets are those of the level.
+        let window = |x, y| TranslateOptions { src_win: Some((x, y, 1024.0, 512.0)), ..Default::default() };
+        assert_eq!(with(&window(0.0, 0.0), OverviewSelection::AutoOffset(1)), Some((256, 256)));
+        assert_eq!(with(&window(512.0, 512.0), OverviewSelection::AutoOffset(1)), Some((256, 256)));
+        assert_eq!(with(&window(256.0, 256.0), OverviewSelection::AutoOffset(1)), None);
+        assert_eq!(with(&window(256.0, 256.0), OverviewSelection::Level(0)), None);
+        assert_eq!(with(&window(256.0, 256.0), OverviewSelection::Auto), None);
+        let wide = TranslateOptions { src_win: Some((0.0, 0.0, 3000.0, 1500.0)), ..Default::default() };
+        assert_eq!(with(&wide, OverviewSelection::AutoOffset(1)), Some((512, 512)));
+        let resized = TranslateOptions { out_size: Some((Size::Pixels(2048), Size::Pixels(1024))), ..Default::default() };
+        assert_eq!(with(&resized, OverviewSelection::AutoOffset(1)), None);
 
         // Division order matches `plan_lazy` (`x / (w / lw)`): for 4099 -> 2050 and
         // `x = 3071.2507317073173`, `x * 2050.0 / 4099.0 == 1536.0` whereas
