@@ -1353,6 +1353,16 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         layers.iter_mut().for_each(|l| options.keep_range(l));
         return Ok(finish_vector(layers, path, VectorDriver::FlatGeobuf));
     }
+    // Any other read of a remote FlatGeobuf whose features are all wanted (without a bbox, or an
+    // indexed file with one that contains its extent) is read as its features arrive, in place, as
+    // `open_layers` reads it: the layer is decoded from the stream, so the file is neither
+    // downloaded nor held in memory beside the layer. An unindexed file read with a bbox is not
+    // (`remote_covers` needs an index): it takes the copy below.
+    #[cfg(all(remote, feature = "flatgeobuf"))]
+    if crate::stream::remote_flatgeobuf(path, options) {
+        let layer = crate::stream::open_remote_flatgeobuf(path, options, 65536)?.read_all()?;
+        return Ok(VectorDataset::new(vec![layer], VectorDriver::FlatGeobuf));
+    }
     // A remote shapefile with a spatial index is read with a bbox by range requests: the index
     // nodes, then the records found and their attribute rows, not the whole files. Its skip and
     // max apply there.
@@ -1377,10 +1387,10 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
         return Ok(finish_vector(vec![reader.read_all()?], shown, VectorDriver::Shapefile));
     }
-    // Any other read of a remote FlatGeobuf (without a bbox, or an unindexed file whose bbox read
-    // above returned `None`) needs every feature, not its spatial index, which the download leaves
-    // out (see `stream::flatgeobuf_copy`). The download's parse of the header is not the open's:
-    // the read of the copy declares the layer's Z and M.
+    // Any other read of a remote FlatGeobuf (an unindexed file with a bbox, or an indexed one whose
+    // bbox read above returned `None` for another reason) is read from a copy, which leaves out the
+    // spatial index (see `stream::flatgeobuf_copy`). The download's parse of the header is
+    // not the open's: the read of the copy declares the layer's Z and M.
     #[cfg(all(remote, feature = "flatgeobuf"))]
     let local = if !crate::stream::feature_service(path) && crate::drivers::vector::flatgeobuf::is_remote(path) {
         crate::drivers::vector::flatgeobuf::with_declared_dims(|| crate::stream::flatgeobuf_copy(path)).0?
@@ -2785,7 +2795,7 @@ impl VectorWriteOptions {
     /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
     /// ([`GeoJsonOptions::set`]). GeoParquet takes `COMPRESSION` (`NONE`, `SNAPPY`, `GZIP`,
     /// `BROTLI`, `ZSTD` with the `libzstd` feature, `LZ4_RAW`, `LZ4_HADOOP`), `COMPRESSION_LEVEL`,
-    /// `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` for a native GeoArrow column of
+    /// `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` or `GEOARROW_INTERLEAVED` for a native GeoArrow column of
     /// the type of the features) and `SORT_BY_BBOX` (`YES` writes the rows in the Hilbert order of
     /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`NO` leaves out
     /// the covering column) and `COVERING_BBOX_NAME` (`ParquetOptions`), and, like other formats, accepts and ignores

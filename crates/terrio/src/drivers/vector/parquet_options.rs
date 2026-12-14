@@ -32,6 +32,10 @@ pub enum ParquetGeometryEncoding {
     /// coordinates in a struct. The features must share one geometry type (a type and its
     /// multi-part form count as the multi-part form), as GDAL needs a declared one.
     GeoArrow,
+    /// `GEOARROW_INTERLEAVED`: GeoArrow native geometries with the coordinates of a vertex
+    /// together in a fixed-size list (`geoarrow.point` and the like in the `geo` metadata), as
+    /// GDAL writes them, though it recommends `GEOARROW`. The same restrictions as `GEOARROW`.
+    GeoArrowInterleaved,
 }
 
 /// Options for writing GeoParquet files.
@@ -92,8 +96,8 @@ impl ParquetOptions {
     /// An empty `GEOMETRY_NAME` and a `WRITE_COVERING_BBOX` other than `YES`/`NO` (or `TRUE`/`FALSE`,
     /// `ON`/`OFF`, `1`/`0`) are refused too; GDAL writes a column with no name and treats any other
     /// value as `YES`.
-    /// [`Error::Unsupported`] for the `GEOMETRY_ENCODING` values GDAL has that terrio does not
-    /// write: `WKT` and `GEOARROW_INTERLEAVED`.
+    /// [`Error::Unsupported`] for the `GEOMETRY_ENCODING` value GDAL has that terrio does not
+    /// write: `WKT`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
         match key.to_ascii_uppercase().as_str() {
             "COMPRESSION" => {
@@ -130,11 +134,16 @@ impl ParquetOptions {
                 self.geometry_encoding = match value.to_ascii_uppercase().as_str() {
                     "WKB" => ParquetGeometryEncoding::Wkb,
                     "GEOARROW" | "GEOARROW_STRUCT" => ParquetGeometryEncoding::GeoArrow,
-                    "WKT" | "GEOARROW_INTERLEAVED" => {
-                        return Err(Error::Unsupported(format!("Parquet GEOMETRY_ENCODING={value} is not written (WKB, GEOARROW)")));
+                    "GEOARROW_INTERLEAVED" => ParquetGeometryEncoding::GeoArrowInterleaved,
+                    "WKT" => {
+                        return Err(Error::Unsupported(format!(
+                            "Parquet GEOMETRY_ENCODING={value} is not written (WKB, GEOARROW, GEOARROW_INTERLEAVED)"
+                        )));
                     }
                     _ => {
-                        return Err(Error::InvalidArgument(format!("unknown Parquet GEOMETRY_ENCODING '{value}' (WKB, GEOARROW)")));
+                        return Err(Error::InvalidArgument(format!(
+                            "unknown Parquet GEOMETRY_ENCODING '{value}' (WKB, GEOARROW, GEOARROW_INTERLEAVED)"
+                        )));
                     }
                 }
             }
@@ -240,7 +249,9 @@ mod tests {
         assert_eq!(o.geometry_encoding, ParquetGeometryEncoding::GeoArrow);
         assert!(o.set("GEOMETRY_ENCODING", "WKB").unwrap());
         assert_eq!(o.geometry_encoding, ParquetGeometryEncoding::Wkb);
-        for (k, v) in [("GEOMETRY_ENCODING", "BOGUS"), ("GEOMETRY_ENCODING", "WKT"), ("GEOMETRY_ENCODING", "GEOARROW_INTERLEAVED")] {
+        assert!(o.set("GEOMETRY_ENCODING", "geoarrow_interleaved").unwrap());
+        assert_eq!(o.geometry_encoding, ParquetGeometryEncoding::GeoArrowInterleaved);
+        for (k, v) in [("GEOMETRY_ENCODING", "BOGUS"), ("GEOMETRY_ENCODING", "WKT")] {
             assert!(o.set(k, v).is_err(), "{k}={v}");
         }
         for (k, v) in [("COMPRESSION", "BOGUS"), ("ROW_GROUP_SIZE", "0"), ("ROW_GROUP_SIZE", "-5"), ("ROW_GROUP_SIZE", "abc")] {

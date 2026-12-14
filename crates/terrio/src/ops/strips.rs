@@ -262,6 +262,20 @@ impl StripWriter {
         copy: Option<&OverviewCopy>,
         queued: usize,
     ) -> Result<Self> {
+        Self::create_copying_with_reader_extra(header, path, options, source_mask, copy, queued, 0)
+    }
+
+    /// [`StripWriter::create_copying`], also reporting `reader_extra_elem` extra bytes per output
+    /// sample held by the caller's reader while converting or scaling the next strip.
+    pub(crate) fn create_copying_with_reader_extra(
+        header: &RasterDataset,
+        path: &str,
+        options: &RasterWriteOptions,
+        source_mask: bool,
+        copy: Option<&OverviewCopy>,
+        queued: usize,
+        reader_extra_elem: usize,
+    ) -> Result<Self> {
         // Under a memory limit none wait for the writer's thread, as [`strips_in_turn`] reads them.
         let queued = if strips_in_turn(crate::usable_memory()) { 0 } else { queued };
         let derived = crate::dataset::color_options(header, path, options);
@@ -282,7 +296,11 @@ impl StripWriter {
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
         let band1_color_table_pam = crate::dataset::tiff_pam_band1_color_table(header, options).map(<[[u8; 4]]>::to_vec);
         let band_metadata_pam = (pam || has_categories || band1_color_table_pam.is_some()).then(|| options.band_metadata.clone());
-        let tiff = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)?;
+        let mut tiff = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)?;
+        // The caller reads the next strip while the writer's thread makes the call for this one.
+        if let Some(Tiff::Cog(w)) = &mut tiff {
+            w.reads_ahead(reader_extra_elem);
+        }
         if tiff.is_none() && copy.is_some() {
             return Err(Error::Unsupported("copied overviews are written by the COG writer terrio streams".into()));
         }
@@ -633,7 +651,7 @@ pub(crate) fn read_ahead<R: Send>(
     work: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
     #[cfg(not(target_family = "wasm"))]
-    let ahead = READ_AHEAD;
+    let ahead = if strips_in_turn(crate::usable_memory()) { 1 } else { READ_AHEAD };
     #[cfg(target_family = "wasm")]
     let ahead = 1;
     read_ahead_by(ahead, n, read, work)
