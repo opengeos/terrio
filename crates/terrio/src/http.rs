@@ -2347,9 +2347,9 @@ fn quoted_reply(body: &[u8], names: &[&str]) -> String {
     let mut window = 4096;
     loop {
         let end = (0..=window.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-        let (excerpt, read) = redacted(&text[..end], &echo_spans(&text[..end], &needles), 300);
+        let (excerpt, consumed) = redacted(&text[..end], &echo_spans(&text[..end], &needles), 300);
         // Each echo that starts in what the excerpt was read from ends within the window.
-        if end == text.len() || read + longest <= end {
+        if end == text.len() || consumed + longest <= end {
             return excerpt.trim().to_string();
         }
         window *= 2;
@@ -2378,7 +2378,8 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
             continue;
         }
         let encoded = if separator == "?" { "%3F" } else { "%23" };
-        let escaped = private.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let escaped =
+            private.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
         let decoded = crate::vsi::listing::percent_decoded(private);
         let sent = crate::vsi::listing::uri_encode(private, false);
         for (separator, form) in [(separator, private), (separator, &escaped), (separator, &decoded), (encoded, &sent)] {
@@ -2425,13 +2426,18 @@ fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
 /// `text` with each of its `spans` (in order, apart) shown as `<redacted>`, cut to `limit` bytes on
 /// a character boundary; with the length of `text` read to write it.
 fn redacted(text: &str, spans: &[(usize, usize)], limit: usize) -> (String, usize) {
+    const MARKER: &str = "<redacted>";
     let (mut out, mut read) = (String::new(), 0);
     for &(start, end) in spans {
         if out.len().saturating_add(start - read) >= limit {
             break;
         }
+        if out.len().saturating_add(start - read).saturating_add(MARKER.len()) > limit {
+            out.push_str(&text[read..start]);
+            return (out, start);
+        }
         out.push_str(&text[read..start]);
-        out.push_str("<redacted>");
+        out.push_str(MARKER);
         read = end;
     }
     let mut cut = read.saturating_add(limit.saturating_sub(out.len())).min(text.len());
@@ -2439,11 +2445,6 @@ fn redacted(text: &str, spans: &[(usize, usize)], limit: usize) -> (String, usiz
         cut -= 1;
     }
     out.push_str(&text[read..cut]);
-    let mut end = out.len().min(limit);
-    while !out.is_char_boundary(end) {
-        end -= 1;
-    }
-    out.truncate(end);
     (out, cut)
 }
 
@@ -5255,6 +5256,10 @@ pub(crate) mod tests {
         let pad = "x".repeat(300 - 4 - "<Key>".len() - key.find("FAKE").unwrap());
         let quoted = quoted_reply(format!("{pad}<Key>{key}</Key>").as_bytes(), &[key]);
         assert!(quoted.len() <= 300 && quoted.ends_with("<Key>dem.tif?<redacted></Key>") && !quoted.contains("FAKE"), "{quoted}");
+        // When the `<redacted>` marker itself would cross the 300-byte limit, stop cleanly before it.
+        let near = "x".repeat(300 - "dem.tif?".len() - 5);
+        let quoted = quoted_reply(format!("{near}{key}</Key>").as_bytes(), &[key]);
+        assert_eq!(quoted, format!("{near}dem.tif?"));
         let long = format!("k.tif?sig=FAKE{}", "A".repeat(5000));
         let quoted = quoted_reply(format!("<Key>{long}</Key>").repeat(3).as_bytes(), &[&long]);
         assert_eq!(quoted, "<Key>k.tif?<redacted></Key>".repeat(3));

@@ -411,11 +411,24 @@ fn write_request(
     payload: Payload,
     accept: Accept,
 ) -> Result<Reply> {
+    write_request_named(method, remote, query, headers, payload, accept, &[])
+}
+
+/// [`write_request`] with extra request names (`named`) whose query may be echoed in a refusal.
+fn write_request_named(
+    method: &str,
+    remote: &Remote,
+    query: &str,
+    headers: &[(String, String)],
+    payload: Payload,
+    accept: Accept,
+    named: &[&str],
+) -> Result<Reply> {
     let auth = match remote {
         Remote::S3(_) => (Credentials::from_env(), s3::region_from_env()),
         Remote::Url(_) => (None, None),
     };
-    write_request_with(method, remote, query, headers, payload, accept, auth, &[])
+    write_request_with(method, remote, query, headers, payload, accept, auth, named)
 }
 
 /// Drops cached entries for the original remote and any followed write-redirect destinations when
@@ -656,7 +669,7 @@ fn write_request_with(
             }
             return Ok(Reply { status, body });
         }
-        let names = request_names(remote, &url, headers);
+        let names = request_names(remote, &url, &forget.destinations, headers);
         let text = quoted_reply(&body, &names.iter().map(String::as_str).chain(named.iter().copied()).collect::<Vec<_>>());
         let hint = if matches!(remote, Remote::S3(_)) && creds.is_none() && status == 403 {
             " (no AWS credentials found: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile)"
@@ -667,13 +680,15 @@ fn write_request_with(
     }
 }
 
-/// What a write request names, which its reply may repeat (see [`quoted_reply`]): its object's key
-/// or its URL, and the object it copies (`x-amz-copy-source`, percent-decoded).
-fn request_names(remote: &Remote, url: &str, headers: &[(String, String)]) -> Vec<String> {
+/// What a write request names, which its reply may repeat (see [`quoted_reply`]): its object's key,
+/// its URL (including followed redirect destinations), and the object it copies
+/// (`x-amz-copy-source`, percent-decoded).
+fn request_names(remote: &Remote, url: &str, destinations: &[String], headers: &[(String, String)]) -> Vec<String> {
     let mut names = match remote {
-        Remote::S3(object) => vec![object.key.clone()],
+        Remote::S3(object) => vec![object.key.clone(), url.to_string()],
         Remote::Url(u) => vec![u.clone(), url.to_string()],
     };
+    names.extend(destinations.iter().cloned());
     let source = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("x-amz-copy-source"));
     names.extend(source.map(|(_, value)| crate::vsi::listing::percent_decoded(value)));
     names
@@ -803,8 +818,7 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
     let bucket_url = Remote::S3(S3Object { bucket: bucket.to_string(), key: String::new() });
     // The keys are in the request's body: its reply may repeat them too.
     let names: Vec<&str> = keys.iter().map(|(key, _)| *key).collect();
-    let auth = (Credentials::from_env(), s3::region_from_env());
-    let reply = write_request_with("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented, auth, &names);
+    let reply = write_request_named("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented, &names);
     for (key, _) in keys {
         super::forget_object(&Remote::S3(S3Object { bucket: bucket.to_string(), key: key.to_string() }));
     }
