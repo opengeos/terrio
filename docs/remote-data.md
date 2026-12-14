@@ -175,10 +175,12 @@ found fit in it. A read given a spatial filter (`VectorOpenOptions::spatial_filt
 `terrio.open_stream` and `terrio.open_vector`) reads the index by range requests and fetches only
 the features found, unless the filter contains the extent in the file's header (every feature is
 inside it, and GDAL skips the index then too): the file is then read without its index, each
-feature checked against the filter (a stream as the features arrive, and so is `terrio.open_vector`). Without
-a filter, `terrio.open_vector` of a FlatGeobuf URL decodes the layer from the features as they
-arrive, as a stream does, in the same two requests and the bytes GDAL reads: the file is neither
-downloaded nor held in memory beside the layer.
+feature checked against the filter (a stream as the features arrive, and so is
+`terrio.open_vector`). Without a filter, `terrio.open_vector` of a FlatGeobuf URL decodes the layer
+from the features as they arrive, as a stream does, in the same two requests and the bytes GDAL
+reads: the file is neither downloaded nor held in memory beside the layer. A file without an index
+read with a filter is still downloaded to a temporary file, which `terrio.open_vector` reads into
+memory.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is
