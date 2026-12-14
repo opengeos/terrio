@@ -496,8 +496,8 @@ impl StripWriter {
     }
 }
 
-/// The failure of the rename that puts a finished output in the place of the file that was there
-/// (on Windows, one that is open or mapped), naming the user's file, not the temporary one.
+/// The failure to write a file beside the one that was there, or to put it in its place (on
+/// Windows, one that is open or mapped), naming the user's file, not the temporary one.
 fn replace_failed(path: &str, error: Error) -> Error {
     let kind = if let Error::Io(e) = &error { e.kind() } else { std::io::ErrorKind::Other };
     Error::Io(std::io::Error::new(kind, format!("cannot replace '{path}': {error}")))
@@ -538,37 +538,43 @@ fn remove_incomplete_output(path: &str) {
 /// keep (a new output, an empty file, a FIFO, a device, a remote or in-memory path) and where a
 /// rename would change what the file is, so that the failed write stays unprotected: a file with
 /// other hard links (they would keep the old content), a file whose owner or group the new file
-/// does not get, and a folder where no file can be created. An empty file is one a caller created
+/// does not get, a file mounted on its own (into a container, say), which cannot be renamed over,
+/// and a folder where no file can be created. Any other failure to create the temporary file is an
+/// error, before the old file is touched. An empty file is one a caller created
 /// to name the output (`tempfile`) and may hold open: after a rename its handle would still read
 /// the empty file. The new file has the old one's permissions, but not its extended attributes or
 /// ACLs. On Windows a hard link is not seen, and a file that is open or mapped cannot be replaced:
 /// the finished write is then refused.
-fn stage_existing(path: &str) -> Option<Staged> {
-    let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(path) else { return None };
-    let old = std::fs::metadata(&local).ok()?;
+fn stage_existing(path: &str) -> Result<Option<Staged>> {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(path) else { return Ok(None) };
+    let Ok(old) = std::fs::metadata(&local) else { return Ok(None) };
     if !old.is_file() || old.len() == 0 {
-        return None;
+        return Ok(None);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if old.nlink() > 1 {
-            return None;
+            return Ok(None);
         }
     }
-    // An empty file: the writer opens it, and `stage_replace` has given it the old file's permissions.
-    let (_, staged) = stage_replace(&local, |_| Ok(())).ok()?;
+    // The temporary file starts empty, with the old file's permissions; the writer opens it again.
+    let staged = match stage_replace(&local, |_| Ok(())) {
+        Ok((_, staged)) => staged,
+        Err(Error::Io(e)) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => return Ok(None),
+        Err(e) => return Err(replace_failed(path, e)),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let new = std::fs::metadata(staged.path()).ok()?;
-        if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
-            return None;
+        let new = std::fs::metadata(staged.path())?;
+        if (new.dev(), new.uid(), new.gid()) != (old.dev(), old.uid(), old.gid()) {
+            return Ok(None);
         }
     }
     // The writers take their path as text.
-    staged.path().to_str()?;
-    Some(staged)
+    Ok(staged.path().to_str().is_some().then_some(staged))
 }
 
 /// A GeoTIFF or COG written as its rows come, by terrio's own writer.
@@ -609,7 +615,7 @@ impl Tiff {
             return Ok(None);
         }
         crate::dataset::ensure_writable_location(path)?;
-        let staged = stage_existing(path);
+        let staged = stage_existing(path)?;
         let path = staged.as_ref().and_then(|s| s.path().to_str()).unwrap_or(path);
         if !cog {
             return Ok(Some((Self::GeoTiff(GeoTiffWriter::create_with_sidecar(path, header, options, sidecar)?), staged)));
@@ -1400,6 +1406,18 @@ mod tests {
             assert!(!held.is_empty(), "{driver:?}");
             assert_eq!(held, std::fs::read(&path).unwrap(), "{driver:?}");
         }
+    }
+
+    /// An output whose name is as long as a file name can be is protected too.
+    #[test]
+    fn a_failed_write_keeps_an_output_with_a_long_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.tif", "n".repeat(240)));
+        write_value(&path, RasterDriver::GTiff, 3.0, 6, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(write_value(&path, RasterDriver::GTiff, 7.0, 3, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(names(dir.path()).len(), 1);
     }
 
     /// In a folder where no temporary file can be created, the output is written in place.

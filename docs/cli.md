@@ -594,7 +594,7 @@ terrio convert INPUT OUTPUT [-f FORMAT] [options]
 COG conversion that streams strips uses [temporary tile spools](#mosaic) beside the output;
 `TERRIO_TMPDIR` or `CPL_TMPDIR` selects another directory.
 
-A GeoTIFF or COG written in strips (by `convert`, `warp`, `dem`, `mosaic`, `translate` and the other raster commands) over a file that is already there goes to a temporary file beside it, renamed over it once written, so that a command that fails leaves that file and its `.aux.xml` as they were (it needs room for both files). An empty file, a file with other hard links, one whose owner or group the new file cannot take, and one in a folder where no file can be created are written in place, and a failure removes them.
+A GeoTIFF or COG that `convert`, `warp`, `dem`, `mosaic` or `translate` writes in strips over a file that is already there goes to a temporary file beside it, which takes its place once written, so that a command that fails leaves that file and its `.aux.xml` as they were (it needs room for both files). An empty file, a file with other hard links, one whose owner or group the new file cannot take, one mounted on its own, and one in a folder where no file can be created are written in place, and a failure removes them. On Windows, a file with other hard links is replaced, and the other links keep the old content.
 
 A COG converted from a GeoTIFF or COG that has overviews copies them, as `gdal_translate -of COG`
 does (`OVERVIEWS=AUTO`, the default): the overviews keep the source's sizes and pixels, and the
