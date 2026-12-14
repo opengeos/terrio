@@ -1317,8 +1317,26 @@ pub fn to_bytes_with(layer: &Layer, options: &ParquetOptions) -> Result<Vec<u8>>
     let enc = ParquetEncoder::new(layer, &profile).with_options(options, layer, &profile)?;
     let mut buf = Vec::new();
     let mut writer = enc.writer(&mut buf)?;
-    for chunk in layer.features.chunks(enc.options.row_group_size) {
-        enc.write(&mut writer, chunk)?;
+    if options.sort_by_bbox {
+        // The order is a list of indices: only one row group of features is copied at a time.
+        let order = crate::ops::vector_geom::sort_order(&layer.features, crate::ops::vector_geom::SortMethod::Hilbert);
+        for ids in order.chunks(enc.options.row_group_size) {
+            let chunk: Vec<Feature> = ids.iter().map(|&i| layer.features[i].clone()).collect();
+            enc.write(&mut writer, &chunk)?;
+        }
+        // The `geo` metadata lists the types in the order they come: the input's, not the sorted one.
+        if enc.native.is_none() {
+            let mut names = Vec::new();
+            for g in layer.features.iter().filter_map(|f| f.geometry.as_ref()) {
+                let (z, m) = crate::vector::geometry_dims(g);
+                super::profile::add_type_name(&mut names, g.geom_type(), z, m);
+            }
+            writer.geo.type_names = names;
+        }
+    } else {
+        for chunk in layer.features.chunks(enc.options.row_group_size) {
+            enc.write(&mut writer, chunk)?;
+        }
     }
     writer.close()?;
     Ok(buf)
@@ -3451,6 +3469,107 @@ mod tests {
         assert_eq!(rows, [10, 10, 5]);
         assert!(meta.row_group(0).columns().iter().all(|c| matches!(c.compression(), Compression::GZIP(_))));
         assert_eq!(read_filtered(dst.to_str().unwrap(), None).unwrap().features.len(), 25);
+    }
+
+    /// 64 polygons of a square grid in a scrambled order, an integer field, and a feature with no
+    /// geometry, written to GeoParquet in row groups of 8.
+    fn scrambled_grid() -> Layer {
+        let mut l = Layer::new("t").with_epsg(32631);
+        l.add_field(FieldDef::new("n", FieldType::Integer));
+        for k in 0..64u64 {
+            let i = (k * 37) % 64;
+            let (x, y) = ((i % 8) as f64 * 10.0, (i / 8) as f64 * 10.0);
+            let ring = vec![Coord::xy(x, y), Coord::xy(x + 4.0, y), Coord::xy(x + 4.0, y + 4.0), Coord::xy(x, y)];
+            l.push(Feature { fid: i, geometry: Some(Geometry::polygon(ring, vec![])), attributes: vec![FieldValue::Integer(i as i64)] });
+        }
+        l.push(Feature { fid: 64, geometry: None, attributes: vec![FieldValue::Integer(64)] });
+        l
+    }
+
+    /// `SORT_BY_BBOX=YES` writes the same features, CRS and `geo` metadata in the Hilbert order of
+    /// their bounding boxes: a row group covers a compact area, a bounding-box read meets fewer of
+    /// them, and a feature with no geometry goes last.
+    #[test]
+    fn sort_by_bbox_orders_rows_along_the_hilbert_curve_and_changes_nothing_else() {
+        let l = scrambled_grid();
+        let write_to = |sorted: bool| {
+            let mut o = ParquetOptions::default();
+            o.set("ROW_GROUP_SIZE", "8").unwrap();
+            o.set("SORT_BY_BBOX", if sorted { "YES" } else { "NO" }).unwrap();
+            to_bytes_with(&l, &o).unwrap()
+        };
+        let (plain, sorted) = (write_to(false), write_to(true));
+        let (plain_back, sorted_back) = (parse(plain.clone(), "t").unwrap(), parse(sorted.clone(), "t").unwrap());
+        // The field `n` identifies a feature: GeoParquet stores no feature IDs.
+        let ids = |layer: &Layer| layer.features.iter().map(|f| f.attributes[0].clone()).collect::<Vec<_>>();
+        let n = |i: i64| FieldValue::Integer(i);
+        // Without the option the order is the input's.
+        assert_eq!(ids(&plain_back), ids(&l));
+        let by_id = |layer: &Layer| {
+            let mut v: Vec<_> = layer.features.iter().map(|f| (format!("{:?}", f.attributes), f.geometry.clone())).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        assert_eq!(by_id(&plain_back), by_id(&sorted_back));
+        assert_ne!(ids(&plain_back), ids(&sorted_back));
+        assert_eq!(sorted_back.features.last().unwrap().attributes[0], n(64), "no geometry goes last");
+        assert_eq!(format!("{:?}", sorted_back.crs), format!("{:?}", plain_back.crs));
+        let footer = |bytes: &[u8]| {
+            let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.to_vec())).unwrap().metadata().clone();
+            (file_geo(&meta), meta.file_metadata().schema_descr().root_schema().clone(), meta.num_row_groups())
+        };
+        assert_eq!(footer(&plain), footer(&sorted));
+        // The row groups cover a compact area: the boxes of the sorted groups are a fraction of
+        // the scrambled ones, and a read of one cell meets one of them.
+        let boxes = |bytes: Vec<u8>| -> Vec<[f64; 4]> {
+            row_groups(bytes::Bytes::from(bytes)).unwrap().into_iter().filter_map(|g| g.bbox).collect()
+        };
+        let area = |b: &[[f64; 4]]| b.iter().map(|b| (b[2] - b[0]) * (b[3] - b[1])).sum::<f64>();
+        let (plain_boxes, sorted_boxes) = (boxes(plain), boxes(sorted));
+        assert!(area(&sorted_boxes) * 3.0 < area(&plain_boxes), "{} vs {}", area(&sorted_boxes), area(&plain_boxes));
+        let meeting = |b: &[[f64; 4]]| b.iter().filter(|b| b[0] <= 31.0 && b[2] >= 30.0 && b[1] <= 31.0 && b[3] >= 30.0).count();
+        assert_eq!(meeting(&sorted_boxes), 1);
+        assert!(meeting(&plain_boxes) > 1);
+    }
+
+    /// The `geo` metadata lists the geometry types in the order of the input, sorted or not.
+    #[test]
+    fn sort_by_bbox_keeps_the_geometry_types_in_input_order() {
+        let square = |x: f64| vec![Coord::xy(x, 0.0), Coord::xy(x + 1.0, 0.0), Coord::xy(x + 1.0, 1.0), Coord::xy(x, 0.0)];
+        let mut l = Layer::new("t").with_epsg(32631);
+        // A multipolygon far from the origin comes first: sorted, it comes after the polygon.
+        l.push(Feature { fid: 0, geometry: Some(Geometry::MultiPolygon(vec![(Ring(square(900.0)), vec![])])), attributes: vec![] });
+        l.push(Feature { fid: 1, geometry: Some(Geometry::polygon(square(0.0), vec![])), attributes: vec![] });
+        let types = |sorted: bool| {
+            let o = ParquetOptions { sort_by_bbox: sorted, ..Default::default() };
+            let bytes = to_bytes_with(&l, &o).unwrap();
+            let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap().metadata().clone();
+            file_geo(&meta)["columns"]["geometry"]["geometry_types"].clone()
+        };
+        assert_eq!(types(false), json!(["MultiPolygon", "Polygon"]));
+        assert_eq!(types(true), types(false));
+    }
+
+    /// `terrio convert` and the Python and JavaScript writers take the option too: the features
+    /// are collected and written sorted, whichever way they are streamed in.
+    #[test]
+    fn streamed_conversion_sorts_by_bbox() {
+        let l = scrambled_grid();
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("in.parquet"), dir.path().join("out.parquet"));
+        write(&l, src.to_str().unwrap()).unwrap();
+        let mut options = crate::stream::ConvertOptions::default();
+        options.write.set_creation_options("out.parquet", [("SORT_BY_BBOX", "YES"), ("ROW_GROUP_SIZE", "8")]).unwrap();
+        crate::stream::convert(src.to_str().unwrap(), dst.to_str().unwrap(), &options).unwrap();
+        let direct = {
+            let mut o = ParquetOptions::default();
+            o.set("SORT_BY_BBOX", "YES").unwrap();
+            o.set("ROW_GROUP_SIZE", "8").unwrap();
+            parse(to_bytes_with(&l, &o).unwrap(), "t").unwrap()
+        };
+        let streamed = read_filtered(dst.to_str().unwrap(), None).unwrap();
+        let rows = |l: &Layer| l.features.iter().map(|f| (f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+        assert_eq!(rows(&streamed), rows(&direct));
     }
 
     /// Options set as fields, not through `set`, are checked too: an empty row group size is

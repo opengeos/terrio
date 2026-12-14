@@ -1174,8 +1174,15 @@ fn hilbert_code(extent: (f64, f64, f64, f64), x: f64, y: f64) -> u32 {
 /// does. Features with null, empty or non-finite bounding boxes go last. Ties keep the input order (GDAL's
 /// sort is not stable, so its order of ties may differ). Feature IDs are kept.
 pub fn sort(layer: &Layer, method: SortMethod) -> Layer {
-    let boxes: Vec<Option<(f64, f64, f64, f64)>> = layer
-        .features
+    let order = sort_order(&layer.features, method);
+    let mut out = super::geometry::header(layer, layer.geom_type);
+    out.features = order.into_iter().map(|i| layer.features[i].clone()).collect();
+    out
+}
+
+/// The indices of `features` in the order [`sort`] gives them.
+pub(crate) fn sort_order(features: &[Feature], method: SortMethod) -> Vec<usize> {
+    let boxes: Vec<Option<(f64, f64, f64, f64)>> = features
         .iter()
         .map(|f| {
             f.geometry
@@ -1185,7 +1192,7 @@ pub fn sort(layer: &Layer, method: SortMethod) -> Layer {
                 .filter(|b| [b.0, b.1, b.2, b.3].iter().all(|v| v.is_finite()))
         })
         .collect();
-    let order: Vec<usize> = match method {
+    match method {
         SortMethod::Hilbert => {
             let extent = boxes.iter().flatten().fold((f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |e, b| {
                 (e.0.min(b.0), e.1.min(b.1), e.2.max(b.2), e.3.max(b.3))
@@ -1203,10 +1210,7 @@ pub fn sort(layer: &Layer, method: SortMethod) -> Layer {
             items.extend(boxes.iter().enumerate().filter_map(|(i, b)| b.is_none().then_some(i)));
             items
         }
-    };
-    let mut out = super::geometry::header(layer, layer.geom_type);
-    out.features = order.into_iter().map(|i| layer.features[i].clone()).collect();
-    out
+    }
 }
 
 #[cfg(test)]

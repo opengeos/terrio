@@ -46,6 +46,13 @@ pub struct ParquetOptions {
     pub row_group_size: usize,
     /// The encoding of the geometry column (`GEOMETRY_ENCODING`): WKB by default, as GDAL.
     pub geometry_encoding: ParquetGeometryEncoding,
+    /// Whether the features are written in the order of the Hilbert code of the centres of their
+    /// bounding boxes (`SORT_BY_BBOX=YES`), so that a row group covers a compact area and a
+    /// bounding-box read skips the others. The whole layer is held in memory to be sorted (a
+    /// streamed conversion is refused with [`Error::ResourceLimit`] once the features would take
+    /// more than half the memory the process can use). Features with no bounding box go last. Off by
+    /// default, as GDAL.
+    pub sort_by_bbox: bool,
 }
 
 impl Default for ParquetOptions {
@@ -55,6 +62,7 @@ impl Default for ParquetOptions {
             compression_level: None,
             row_group_size: 65_536,
             geometry_encoding: ParquetGeometryEncoding::default(),
+            sort_by_bbox: false,
         }
     }
 }
@@ -114,6 +122,7 @@ impl ParquetOptions {
                     }
                 }
             }
+            "SORT_BY_BBOX" => self.sort_by_bbox = matches!(value.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"),
             _ => return Ok(false),
         }
         Ok(true)
@@ -176,6 +185,11 @@ mod tests {
         assert!(o.set("ROW_GROUP_SIZE", "10000").unwrap());
         assert_eq!((o.compression, o.row_group_size, o.level()), (ParquetCompression::Zstd, 10_000, 9));
         assert!(!o.set("NO_SUCH_OPTION", "WKB").unwrap());
+        assert!(!o.sort_by_bbox);
+        assert!(o.set("sort_by_bbox", "yes").unwrap());
+        assert!(o.sort_by_bbox);
+        assert!(o.set("SORT_BY_BBOX", "NO").unwrap());
+        assert!(!o.sort_by_bbox);
         assert!(o.set("geometry_encoding", "geoarrow_struct").unwrap());
         assert_eq!(o.geometry_encoding, ParquetGeometryEncoding::GeoArrow);
         assert!(o.set("GEOMETRY_ENCODING", "WKB").unwrap());
