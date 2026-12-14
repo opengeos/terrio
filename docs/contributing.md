@@ -259,8 +259,15 @@ to a Rust release less than six months old, and from 1.0 on only in a minor rele
   line of terrio's `LICENSE`, the `SPDX-License-Identifier` of the licenses that apply, and the
   source files it derives from, with the version. A file written to match another program's
   behavior without translating its code says so in a comment instead.
-  Add the project to `NOTICE` and [Acknowledgements](acknowledgements.md), and data files from
-  elsewhere to `REUSE.toml`.
+  Add the project to every applicable `NOTICE` file (the root `NOTICE` and any crate-local
+  `NOTICE`, such as `crates/terrio-crs/NOTICE`) and [Acknowledgements](acknowledgements.md), and
+  data files from elsewhere to `REUSE.toml`.
+  Use published algorithms, independently recorded executable behavior, or source whose license
+  permits the intended adaptation. Do not copy or translate GPL, LGPL or other incompatibly
+  licensed source into Terrio's MIT files. Separately licensed adaptations, such as the existing
+  MPL-2.0 Eigen file, retain their own license; adding one requires maintainer agreement on its
+  scope and distribution obligations. Check the actual source file and its antecedents, even
+  within a permissively licensed project.
 
 ## NetCDF and HDF5 dependency updates
 
