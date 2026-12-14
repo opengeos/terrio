@@ -80,9 +80,11 @@ dataset in a pan-and-zoom map in a new tab (or run [`terrio view`](cli.md#view) 
 
 ## How terrio relates to GDAL
 
-terrio is not a port of GDAL. It covers the formats and operations that most geospatial workflows
-need, with GDAL's behaviour as the reference: every driver and operation is compared with GDAL on
-real files, and differences are treated as bugs. See [Testing Against GDAL](testing.md) and
+terrio covers the formats and operations that most geospatial workflows need, with selected
+algorithms and data adapted from GDAL and other projects, as credited in
+[NOTICE](https://github.com/opengeos/terrio/blob/main/NOTICE). GDAL's behaviour is the reference:
+every driver and operation is compared with GDAL on real files, and differences are treated as
+bugs. See [Testing Against GDAL](testing.md) and
 [Coming from GDAL](gdal.md). For how terrio compares with the `gdal` crate, the GeoRust crates
 and other Rust options, see [Why terrio?](why-terrio.md).
 

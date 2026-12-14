@@ -263,10 +263,12 @@ directory to keep the downloads).
   them. An `RPC_DEM` is read whole into memory, with its horizontal CRS only: GDAL moves the
   heights of a DEM in a compound CRS (a geoid) to the ellipsoid (`RPC_DEM_APPLY_VDATUM_SHIFT`),
   terrio takes them as they are (and refuses a compound `RPC_DEM_SRS` unless
-  `RPC_DEM_APPLY_VDATUM_SHIFT=NO`). `CRS.to_dict(projjson=True)` needs pyproj; without it the
-  PROJ parameters are returned. rasterio's `GCPTransformer` with `tps=True` gives coordinates a
-  few centimetres from GDAL's own thin plate splines (which terrio's match, as `gdalwarp -tps`
-  does).
+  `RPC_DEM_APPLY_VDATUM_SHIFT=NO`). For valid CRSs, `CRS.to_dict(projjson=True)` uses pyproj
+  when installed (returning `{}` if pyproj cannot export the CRS); otherwise terrio writes
+  PROJJSON for CRSs supported by its native exporter, and raises `CRSError` for unsupported
+  cases rather than returning PROJ parameters.
+  rasterio's `GCPTransformer` with `tps=True` gives coordinates a few centimetres from GDAL's
+  own thin plate splines (which terrio's match, as `gdalwarp -tps` does).
 - Lossy GeoTIFF codecs: JPEG in YCbCr decodes as GDAL decodes it; LERC, LZMA and JPEG XL chunks
   are decoded, with parity against GDAL not measured.
 - `r+` rewrites the file (overviews are rebuilt from the updated pixels, where GDAL keeps the old
