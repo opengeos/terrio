@@ -87,9 +87,6 @@ pub(crate) struct EnviSpectralHeader {
     pub fwhm: Vec<f64>,
     /// Bad-band list (`1` = good, `0` = bad).
     pub bbl: Vec<u8>,
-    /// Band names, when present.
-    #[allow(dead_code)]
-    pub band_names: Vec<String>,
     /// Data ignore (nodata) value, when present.
     pub data_ignore_value: Option<f64>,
     /// Reflectance scale factor, when present.
@@ -113,9 +110,6 @@ pub(crate) fn read_spectral_header(path: &Path) -> Result<EnviSpectralHeader> {
         fwhm: get("fwhm").map(parse_f64_list).unwrap_or_default(),
         bbl: get("bbl")
             .map(|raw| raw.split(',').filter_map(|s| s.trim().parse::<f64>().ok().map(|v| u8::from(v != 0.0))).collect())
-            .unwrap_or_default(),
-        band_names: get("band names")
-            .map(|names| names.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
             .unwrap_or_default(),
         data_ignore_value: get("data ignore value").and_then(common::parse_f64),
         reflectance_scale_factor: get("reflectance scale factor").and_then(common::parse_f64),
