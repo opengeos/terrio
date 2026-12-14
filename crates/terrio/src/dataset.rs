@@ -2763,6 +2763,8 @@ pub struct VectorWriteOptions {
     pub tiles: crate::tiles::TileWriteOptions,
     /// How to write GeoParquet files: the compression, the row group size and the geometry encoding.
     pub parquet: crate::drivers::vector::parquet_options::ParquetOptions,
+    /// How to write FlatGeobuf files: the spatial index, and the header's title and description.
+    pub flatgeobuf: crate::drivers::vector::flatgeobuf_options::FlatGeobufOptions,
     /// How to write GML 3.2 files: `srsName` format and `CompoundCurve` encoding.
     pub gml: crate::GmlWriteOptions,
     /// How to write KMZ archives: the files, such as icon images, packed with the documents.
@@ -2789,7 +2791,9 @@ impl VectorWriteOptions {
     /// the type of the features) and `SORT_BY_BBOX` (`YES` writes the rows in the Hilbert order of
     /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`NO` leaves out
     /// the covering column) and `COVERING_BBOX_NAME` (`ParquetOptions`), and, like other formats, accepts and ignores
-    /// CSV's and GeoJSON's names. Returns `false` for other names.
+    /// CSV's and GeoJSON's names. FlatGeobuf takes `SPATIAL_INDEX` (`NO` leaves out the index and
+    /// keeps the input order), `TITLE` and `DESCRIPTION` (`FlatGeobufOptions`), and accepts and ignores CSV's and
+    /// GeoJSON's names. Returns `false` for other names.
     ///
     /// [`TileWriteOptions::set`]: crate::tiles::TileWriteOptions::set
     /// [`XlsxOptions::set_creation`]: crate::drivers::vector::xlsx_options::XlsxOptions::set_creation
@@ -2815,6 +2819,9 @@ impl VectorWriteOptions {
             }
             Some(VectorDriver::Parquet) => {
                 Ok(self.parquet.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
+            }
+            Some(VectorDriver::FlatGeobuf) => {
+                Ok(self.flatgeobuf.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
             }
             Some(VectorDriver::GML) => {
                 Ok(self.gml.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
@@ -2979,6 +2986,9 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     }
     if options.parquet != Default::default() && driver != Some(VectorDriver::Parquet) {
         return Err(Error::InvalidArgument("the Parquet write options apply to Parquet output".into()));
+    }
+    if options.flatgeobuf != Default::default() && driver != Some(VectorDriver::FlatGeobuf) {
+        return Err(Error::InvalidArgument("the FlatGeobuf write options apply to FlatGeobuf output".into()));
     }
     if options.gml != Default::default() && driver != Some(VectorDriver::GML) {
         return Err(Error::InvalidArgument("the GML write options apply to GML output".into()));

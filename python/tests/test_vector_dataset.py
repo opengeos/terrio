@@ -392,7 +392,11 @@ def test_geoparquet_names_the_geometry_and_covering_columns(tmp_path):
         {
             "type": "FeatureCollection",
             "features": [
-                {"type": "Feature", "properties": {"n": 1}, "geometry": {"type": "Point", "coordinates": [1.0, 2.0]}}
+                {
+                    "type": "Feature",
+                    "properties": {"n": 1},
+                    "geometry": {"type": "Point", "coordinates": [1.0, 2.0]},
+                }
             ],
         },
         name="pts",
@@ -413,3 +417,70 @@ def test_geoparquet_names_the_geometry_and_covering_columns(tmp_path):
     for bad in ({"GEOMETRY_NAME": "n"}, {"GEOMETRY_NAME": ""}, {"WRITE_COVERING_BBOX": "MAYBE"}):
         with pytest.raises(terrio.InvalidArgumentError):
             layer.write(str(tmp_path / "bad.parquet"), options=bad)
+
+
+def _fgb_header(path):
+    """index node size, title and description of a FlatGeobuf header (a flatbuffer table)."""
+    import struct
+
+    with open(path, "rb") as f:
+        data = f.read()
+    h = data[12 : 12 + struct.unpack_from("<I", data, 8)[0]]
+    table = struct.unpack_from("<I", h, 0)[0]
+    vtable = table - struct.unpack_from("<i", h, table)[0]
+
+    def slot(i):
+        offset = (
+            struct.unpack_from("<H", h, vtable + 4 + 2 * i)[0]
+            if 4 + 2 * i < struct.unpack_from("<H", h, vtable)[0]
+            else 0
+        )
+        return table + offset if offset else None
+
+    def text(i):
+        p = slot(i)
+        if p is None:
+            return None
+        p += struct.unpack_from("<I", h, p)[0]
+        return h[p + 4 : p + 4 + struct.unpack_from("<I", h, p)[0]].decode()
+
+    node = slot(9)
+    return (struct.unpack_from("<H", h, node)[0] if node else 16), text(11), text(12)
+
+
+def test_flatgeobuf_layer_creation_options_set_index_title_and_description(tmp_path):
+    order = [(k * 37) % 64 for k in range(64)]
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"n": i},
+                    "geometry": {"type": "Point", "coordinates": [(i % 8) * 10.0, (i // 8) * 10.0]},
+                }
+                for i in order
+            ],
+        },
+        name="grid",
+        crs="EPSG:4326",
+    )
+
+    def written(name, options):
+        path = str(tmp_path / name)
+        layer.write(path, options=options)
+        return path
+
+    default = written("default.fgb", {})
+    assert _fgb_header(default) == (16, None, None)
+    assert list(terrio.open_vector(default)[0].columns()["n"]) != order
+    flat = written(
+        "flat.fgb", {"SPATIAL_INDEX": "NO", "TITLE": "Grid", "DESCRIPTION": "A grid of points"}
+    )
+    assert _fgb_header(flat) == (0, "Grid", "A grid of points")
+    assert list(terrio.open_vector(flat)[0].columns()["n"]) == order
+    for bad in ({"SPATIAL_INDEX": "MAYBE"}, {"TEMPORARY_DIR": "/tmp"}):
+        with pytest.raises(terrio.InvalidArgumentError):
+            layer.write(str(tmp_path / "bad.fgb"), options=bad)
+    with pytest.raises(terrio.InvalidArgumentError):
+        layer.write(str(tmp_path / "bad.csv"), options={"SPATIAL_INDEX": "NO"})

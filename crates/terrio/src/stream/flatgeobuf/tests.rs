@@ -458,3 +458,109 @@ fn inferred_stream_writer_preserves_m_across_schema_upgrade_chunks() {
     }
     assert!(saw_upgraded_xy && saw_xyzm, "expected both streamed features in {:?}", parsed.features);
 }
+
+/// Points scattered so that their Hilbert order differs from the order they come in.
+fn scattered(n: i64) -> crate::Layer {
+    let mut layer = crate::Layer::new("pts").with_epsg(4326);
+    layer.add_field(crate::FieldDef::new("i", crate::FieldType::Integer));
+    for i in 0..n {
+        let (x, y) = ((i * 37) % 101, (i * 53) % 97);
+        layer.push(row(Some(Geometry::Point(Coord::xy(x as f64, y as f64))), vec![FieldValue::Integer(i)]));
+    }
+    layer
+}
+
+fn order(data: &[u8]) -> Vec<i64> {
+    let layer = fgb::parse(data).unwrap();
+    layer
+        .features
+        .iter()
+        .map(|f| match f.attributes[0] {
+            FieldValue::Integer(i) => i,
+            ref v => panic!("{v:?}"),
+        })
+        .collect()
+}
+
+/// GDAL 3.13.3's FlatGeobuf layer creation options: `SPATIAL_INDEX=NO` declares an index node size of 0 and
+/// keeps the input order, `TITLE` and `DESCRIPTION` fill the header, and a streamed write is the whole write.
+#[test]
+fn layer_creation_options_set_the_index_title_and_description_whole_and_streamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = scattered(200);
+    let input: Vec<i64> = (0..200).collect();
+    for (k, (lco, indexed, title, description)) in [
+        (vec![], true, None, None),
+        (vec![("SPATIAL_INDEX", "NO")], false, None, None),
+        (vec![("TITLE", "Rivers"), ("DESCRIPTION", "Main rivers")], true, Some("Rivers"), Some("Main rivers")),
+        (vec![("spatial_index", "no"), ("Title", "T"), ("DESCRIPTION", "")], false, Some("T"), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut options = crate::VectorWriteOptions::default();
+        options.set_creation_options("a.fgb", lco).unwrap();
+        let whole = dir.path().join(format!("whole{k}.fgb"));
+        crate::write_vector(std::slice::from_ref(&layer), whole.to_str().unwrap(), &options).unwrap();
+        let streamed = dir.path().join(format!("streamed{k}.fgb"));
+        let mut w = FeatureWriter::create(streamed.to_str().unwrap(), &layer, None, &options).unwrap();
+        for chunk in layer.features.chunks(64) {
+            let mut part = layer.clone();
+            part.features = chunk.to_vec();
+            w.write(&part).unwrap();
+        }
+        w.finish().unwrap();
+        let (whole, streamed) = (contents(&whole), contents(&streamed));
+        assert_eq!(whole, streamed, "case {k}");
+        let h = header(&whole);
+        assert_eq!(h.index_node_size(), if indexed { 16 } else { 0 }, "case {k}");
+        assert_eq!((h.title(), h.description()), (title, description), "case {k}");
+        assert_eq!(h.features_count(), 200);
+        let got = order(&whole);
+        assert_eq!(got == input, !indexed, "case {k}: {got:?}");
+        let mut sorted = got;
+        sorted.sort();
+        assert_eq!(sorted, input, "case {k}");
+    }
+}
+
+#[test]
+fn layer_creation_options_refuse_bad_values_and_other_outputs() {
+    let mut options = crate::VectorWriteOptions::default();
+    assert!(options.set_creation_options("a.fgb", [("SPATIAL_INDEX", "MAYBE")]).is_err());
+    assert!(options.set_creation_options("a.fgb", [("SPATIAL_INDEX", "NO"), ("spatial_index", "YES")]).is_err());
+    assert!(options.set_creation_options("a.fgb", [("TEMPORARY_DIR", "/tmp")]).is_err());
+    assert!(options.set_creation_options("a.csv", [("SPATIAL_INDEX", "NO")]).is_err());
+    assert!(options.flatgeobuf == Default::default(), "a refused set leaves the options as they were");
+    options.set_creation_options("a.fgb", [("TITLE", "t")]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("a.csv");
+    let err = crate::write_vector(&[scattered(3)], csv.to_str().unwrap(), &options).unwrap_err();
+    assert!(err.to_string().contains("FlatGeobuf write options"), "{err}");
+}
+
+/// A file written without an index reads from a URL, whole and with a bounding box, as it does
+/// from disk: the bounding box is applied to the features read in order.
+#[cfg(remote)]
+#[test]
+fn flatgeobuf_without_an_index_reads_remotely_with_and_without_a_bbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("flat.fgb");
+    let mut options = crate::VectorWriteOptions::default();
+    options.set_creation_options("a.fgb", [("SPATIAL_INDEX", "NO")]).unwrap();
+    crate::write_vector(&[scattered(3000)], local.to_str().unwrap(), &options).unwrap();
+    let bytes = contents(&local);
+    assert_eq!(header(&bytes).index_node_size(), 0);
+    let (base, _) = crate::http::test_server(bytes);
+    for (k, spatial_filter) in [None, Some((10.0, 10.0, 40.0, 30.0))].into_iter().enumerate() {
+        let open = crate::VectorOpenOptions { spatial_filter, ..Default::default() };
+        let want = crate::open_vector(local.to_str().unwrap(), &open).unwrap();
+        let got = crate::open_vector(&format!("{base}/{k}/flat.fgb"), &open).unwrap();
+        let (want, got) = (&want.layers[0], &got.layers[0]);
+        assert!(!want.features.is_empty() && (k == 0 || want.features.len() < 3000));
+        assert_eq!(want.features.len(), got.features.len(), "{k}");
+        for (a, b) in want.features.iter().zip(&got.features) {
+            assert_eq!((&a.attributes, &a.geometry), (&b.attributes, &b.geometry), "{k}");
+        }
+    }
+}

@@ -542,7 +542,7 @@ impl PyLayer {
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
     ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
-    ///         (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         (`ZSTD` needs a build with the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
     ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
@@ -593,7 +593,7 @@ impl PyLayer {
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
     ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
-    ///         (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         (`ZSTD` needs a build with the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
     ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
@@ -709,7 +709,7 @@ impl PyVectorDataset {
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
     ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
-    ///         (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         (`ZSTD` needs a build with the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
     ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).

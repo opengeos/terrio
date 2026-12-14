@@ -2158,7 +2158,7 @@ impl FeatureWriter {
             }
             (true, VectorDriver::Shapefile, Some(p)) => Box::new(ShpSink::create(path, &schema, p)?),
             #[cfg(feature = "flatgeobuf")]
-            (true, VectorDriver::FlatGeobuf, _) => Box::new(FgbSink::create(path, &schema)?),
+            (true, VectorDriver::FlatGeobuf, _) => Box::new(FgbSink::create(path, &schema, &options.flatgeobuf)?),
             #[cfg(feature = "sqlite")]
             (true, VectorDriver::GPKG, p) => {
                 match GpkgSink::create(path, &schema, p, options.preserve_declared_geometry_type, gpkg_fid(options))? {
