@@ -187,9 +187,14 @@ fn add_table(builder: &mut Builder, topic: &Topic, class: &Class) -> Result<()> 
         if taken || reserved || column.len() > MAX_COLUMN || !is_plain(&column) {
             return Err(unsupported(format_args!("the column name '{column}' ({of}), which would be changed")));
         }
+        let of = format!("{of}.{}", attribute.name);
         let length = match attribute.ty {
-            Type::String(length) if !attribute.extended && !attribute.only_mandatory => length.map(|n| format!("({n})")),
-            _ => return Err(unsupported(format_args!("an attribute that is not TEXT or MTEXT ({of}.{})", attribute.name))),
+            _ if attribute.extended || attribute.only_mandatory => {
+                return Err(unsupported(format_args!("an attribute that extends another ({of})")));
+            }
+            Type::String(length) => length.map(|n| format!("({n})")),
+            Type::Named(_) => return Err(unsupported(format_args!("an attribute typed by a domain or a structure ({of})"))),
+            _ => return Err(unsupported(format_args!("an attribute that is not TEXT or MTEXT ({of})"))),
         };
         let null = if attribute.mandatory { "NOT NULL" } else { "NULL" };
         declarations.push_str(&format!("\n  ,{column} TEXT{} {null}", length.unwrap_or_default()));
@@ -254,6 +259,16 @@ mod tests {
             let e = import(topic).err().unwrap().to_string();
             assert!(e.contains("not supported yet"), "{topic}: {e}");
         }
+        for (attribute, why) in [
+            ("x (EXTENDED) : TEXT", "extends another"),
+            ("x : INTERLIS.XMLDate", "domain or a structure"),
+            ("x : 0 .. 9", "not TEXT or MTEXT"),
+        ] {
+            let e = import(&format!("CLASS C = {attribute}; END C;")).err().unwrap().to_string();
+            assert!(e.contains(why), "{attribute}: {e}");
+        }
+        // `NO OID` is not a constraint.
+        assert_eq!(import("CLASS C = NO OID; x : TEXT; END C;").unwrap().1.tables, 1);
         // Reserved GeoPackage metadata table name.
         let reserved_gpkg =
             b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC Gpkg = CLASS Contents = END Contents; END Gpkg; END M.";

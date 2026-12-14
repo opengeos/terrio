@@ -749,6 +749,8 @@ impl Parser {
                         class.has_oid = true;
                         self.skip_statement()?;
                     }
+                    // `NO OID` declares objects without identifiers, not a constraint.
+                    "NO" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "OID") => self.skip_statement()?,
                     "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
                         class.has_constraints = true;
                         self.skip_statement()?;
