@@ -250,6 +250,11 @@ name = "merged"
 path = "tests/merged/main.rs"
 
 [[test]]
+name = "flatgeobuf_remote_open_vector"
+path = "tests/flatgeobuf_remote_open_vector.rs"
+required-features = ["flatgeobuf"]
+
+[[test]]
 name = "allowed_drivers_option"
 path = "tests/allowed_drivers_option.rs"
 

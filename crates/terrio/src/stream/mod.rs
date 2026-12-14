@@ -605,13 +605,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     // sequence or CSV file at a URL is read as a stream from a local copy.
     #[cfg(all(remote, feature = "flatgeobuf"))]
     if remote_flatgeobuf(path, options) {
-        let rect = options.spatial_filter.map(crate::drivers::vector::corners_extent);
-        let (layer, source) = FgbSource::open_remote(path, batch, rect).map_err(|e| crate::dataset::naming_remote_dataset(e, path))?;
-        let name = flatgeobuf_file_name(&crate::vfs::Location::parse(path));
-        let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
-        crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(shown), false)?;
-        let layer = crate::dataset::fix_layer(layer, &name, VectorDriver::FlatGeobuf);
-        return Ok(vec![FeatureReader::new(layer, Box::new(source)).with_range(options).naming(path)]);
+        return Ok(vec![open_remote_flatgeobuf(path, options, batch)?]);
     }
     let copy = remote_text_copy(path)?;
     if let Some(copy) = copy {
@@ -1709,6 +1703,20 @@ pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool 
         let _ = (src, options);
         false
     }
+}
+
+/// The stream of the features of the remote FlatGeobuf file at `path` (see [`remote_flatgeobuf`]),
+/// read in place as they arrive: [`FgbSource::open_remote`], with the layers, range and filter of
+/// `options`.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+pub(crate) fn open_remote_flatgeobuf(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<FeatureReader> {
+    let rect = options.spatial_filter.map(crate::drivers::vector::corners_extent);
+    let (layer, source) = FgbSource::open_remote(path, batch, rect).map_err(|e| crate::dataset::naming_remote_dataset(e, path))?;
+    let name = flatgeobuf_file_name(&crate::vfs::Location::parse(path));
+    let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+    crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(shown), false)?;
+    let layer = crate::dataset::fix_layer(layer, &name, VectorDriver::FlatGeobuf);
+    Ok(FeatureReader::new(layer, Box::new(source)).with_range(options).naming(path))
 }
 
 /// A local copy of a remote FlatGeobuf file for reading its features in order: downloaded as
