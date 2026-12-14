@@ -18,7 +18,7 @@
   `BLOCKSIZE` with one value, or with a count other than 2 (one band) or 3 (several bands), is
   refused, as GDAL 3.13.3 refuses it (#1769).
 - **Behavior:** a Zarr store without georeferencing now spans (0, 0) to (width, height), as an
-  ungeoreferenced GeoTIFF does (it spanned (0, height) to (width, 2 x height)), and `terrio.convert`
+  ungeoreferenced GeoTIFF does; before, it spanned (0, height) to (width, 2 x height). `terrio.convert`
   writes no geotransform for a source without one, as the CLI and `gdal_translate` do (#1738).
 - **Behavior:** `Raster.has_transform` returns `bool` (it was `bool | None`), and `terrio.rio.open`
   keeps a real `Affine(1, 0, 0, 0, -1, height)` geotransform instead of replacing it with
@@ -33,8 +33,9 @@
   releases' (files are slightly smaller) (#1657).
 - **Behavior:** COG and GeoTIFF writes, and the other native raster writers, warn on a creation
   option they do not recognise instead of ignoring it silently (#1713, #1751).
-- **Behavior:** INTERLIS 2.3 XTF elements may nest 128 levels deep (was 256); deeper files fail with
-  `elements nest deeper than 128 levels` (#1667).
+- **Behavior:** INTERLIS 2.3 XTF elements may nest 128 levels deep (was 256), so that deeply nested
+  structures stay within a 1 MiB thread stack in unoptimized Windows MSVC debug builds; deeper files
+  fail with `elements nest deeper than 128 levels` (#1667).
 
 ### Features
 
@@ -224,9 +225,6 @@
   its CRS (#1665).
 - Mark temporary writer spill files as NTFS sparse files on Windows before sizing them, preventing
   multi-gigabyte sparse GeoTIFF opens from zero-filling disk and timing out (#1668).
-- Lower the INTERLIS 2.3 XTF element nesting limit (`MAX_DEPTH`) from 256 to 128 so deeply nested
-  structures stay within a 1 MiB thread stack in unoptimized Windows MSVC debug builds; XTF files
-  nested between 129 and 256 levels now fail with `elements nest deeper than 128 levels` (#1667).
 - Building the WebAssembly memory64 (`wasm64-unknown-unknown`) target compiles again: the
   `/vsisubfile/` head-probing helpers in `crates/terrio/src/vfs.rs` are gated on `target_family =
   "wasm"` instead of `target_arch = "wasm32"` (#1652, #1666).
