@@ -12,9 +12,10 @@ of the COG and the `RESAMPLING` GDAL reports for its overview bands. The `.ovr` 
 external overview file beside the source. No data is downloaded.
 
 The resized cases translate a 4096x2048 GeoTIFF with overviews 2048x1024 and 1024x512 with
-`gdal_translate -of COG` and the `terrio translate` CLI (`-outsize`, `-srcwin`, `-r`, `-ot`): GDAL's COG
-driver copies the virtual overviews of the VRT `gdal_translate` builds, whose sizes and samples are
-compared exactly at every level. Not covered: a size within a pixel of a source overview's, whose
+`gdal_translate -of COG` and the `terrio translate` CLI (`-outsize`, `-srcwin`, `-r`, `-ot`): GDAL's
+COG driver copies the virtual overviews of the VRT `gdal_translate` builds. Compared exactly: the
+level sizes, every sample and type, nodata, georeferencing, metadata, `IMAGE_STRUCTURE` and the
+recorded overview resampling. Not covered: a size within a pixel of a source overview's, whose
 first copied level differs in its samples (GDAL stretches the VRT's window by half a pixel).
 
 The `INTERLEAVE` of a band-interleaved source is not compared: GDAL keeps it when the copy gives no
@@ -203,17 +204,20 @@ def compare_resized(name, case, directory, cli):
     if [g[0] for g in got] != [e[0] for e in expected]:
         raise ValueError(f"levels {[g[0] for g in got]}, GDAL {[e[0] for e in expected]}")
     for i, (g, e) in enumerate(zip(got, expected)):
+        if len(g[1]) != len(e[1]):
+            raise ValueError(f"level {i}: {len(g[1])} bands, GDAL {len(e[1])}")
         for b, (ga, ea) in enumerate(zip(g[1], e[1])):
             if ga.dtype != ea.dtype or not np.array_equal(ga, ea):
                 raise ValueError(f"level {i} band {b + 1}: {int(np.count_nonzero(ga != ea))} of {ea.size} samples differ")
-    for key in ("geotransform", "crs", "nodata"):
+    for key in ("geotransform", "crs", "nodata", "metadata", "structure", "resampling"):
         if info[key] != expected_info[key]:
             raise ValueError(f"{key} is {info[key]!r}, GDAL's {expected_info[key]!r}")
     sizes = ", ".join(f"{w}x{h}" for (w, h), *_ in expected)
     return dict(
         name=name,
         status="identical",
-        detail=f"levels {sizes} through terrio translate: samples, types, nodata and georeferencing exact; GDAL {gdal.VersionInfo('RELEASE_NAME')}",
+        detail=f"levels {sizes} through terrio translate: samples, types, nodata, georeferencing, metadata, IMAGE_STRUCTURE "
+        f"and overview resampling exact; GDAL {gdal.VersionInfo('RELEASE_NAME')}",
     )
 
 
