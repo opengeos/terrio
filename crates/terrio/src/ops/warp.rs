@@ -1278,8 +1278,8 @@ fn output_grid(sources: &[Source], dst_srs: &SpatialRef, o: &WarpOptions, te: Op
     let mut have_te = te.is_some();
     let (mut xres, mut yres) = o.resolution.unwrap_or((0.0, 0.0));
     let (force_w, force_h) = o.size.unwrap_or((0, 0));
-    // An infinite or NaN resolution clamps to a 1 x 1 grid below, with a pixel size that is not a number.
-    if !(xres.is_finite() && yres.is_finite()) {
+    // An infinite, NaN or negative resolution clamps to a side of one pixel below. Zero is an unset one.
+    if !(xres.is_finite() && yres.is_finite() && xres >= 0.0 && yres >= 0.0) {
         return Err(Error::InvalidArgument(format!("invalid output resolution: {xres} x {yres}")));
     }
 
@@ -10659,7 +10659,7 @@ mod tests {
         assert!(warp(&[&ds], &WarpOptions { extent: Some((0.0, 0.0, 1.0, 1.0)), ..o.clone() }).is_err());
     }
 
-    /// Sides below the limit whose product wraps `usize`: one band on a 32-bit target, five on 64.
+    /// Sides below the limit whose pixels fit `usize`, but not those of five bands together.
     #[test]
     fn an_output_that_overflows_usize_is_refused() {
         let side = usize::MAX.isqrt().min(i32::MAX as usize - 1);
@@ -10683,9 +10683,9 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_resolution_is_refused() {
+    fn a_resolution_that_is_not_a_positive_number_is_refused() {
         let ds = raster(8, 8, [0.0, 1.0, 0.0, 8.0, 0.0, -1.0], 32610, |c, r| (c + r) as f64);
-        for res in [(f64::NAN, 1.0), (1.0, f64::NAN), (f64::INFINITY, f64::INFINITY), (1.0, f64::NEG_INFINITY)] {
+        for res in [(f64::NAN, 1.0), (1.0, f64::NAN), (f64::INFINITY, f64::INFINITY), (1.0, f64::NEG_INFINITY), (-1.0, 1.0), (1.0, -1.0)] {
             for extent in [None, Some((0.0, 0.0, 8.0, 8.0))] {
                 let o = WarpOptions { resolution: Some(res), extent, ..Default::default() };
                 let e = warp(&[&ds], &o).unwrap_err().to_string();
