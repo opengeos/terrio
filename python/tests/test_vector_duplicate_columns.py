@@ -340,7 +340,10 @@ def test_flattened_struct_names_do_not_take_declared_names(tmp_path, parquet):
 
 
 def test_arrow_json_metadata_survives_duplicate_names():
-    """Keep a duplicate JSON field's logical type and the following integer value."""
+    """Keep a duplicate JSON field's logical type and the following integer value.
+
+    GeoJSON embeds a JSON field's value as a JSON value, as GDAL 3.13 writes an OFSTJSON field.
+    """
     pa = pytest.importorskip("pyarrow")
     schema = pa.schema(
         [
@@ -352,6 +355,6 @@ def test_arrow_json_metadata_survives_duplicate_names():
     layer = terrio.Layer.from_arrow(table)
     assert layer.fields == {"payload": "Json", "payload_2": "Integer"}
     assert layer.to_geojson()["features"][0]["properties"] == {
-        "payload": '{"ok":true}',
+        "payload": {"ok": True},
         "payload_2": 9,
     }
