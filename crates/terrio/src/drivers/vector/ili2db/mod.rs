@@ -125,6 +125,9 @@ fn schema(catalog: &Catalog, header: &[String], empty: bool) -> Result<(Vec<u8>,
     if !model.domains.is_empty() || !model.classes.is_empty() {
         return Err(unsupported("domains, classes and structures outside a topic"));
     }
+    if model.has_constraints {
+        return Err(unsupported("CONSTRAINTS OF"));
+    }
     let mut builder = Builder::new();
     let mut report = InterlisImport::default();
     for topic in &model.topics {
@@ -145,6 +148,8 @@ fn check_topic(topic: &Topic) -> Result<()> {
         "topic inheritance"
     } else if topic.has_oid {
         "OID AS"
+    } else if topic.has_constraints {
+        "CONSTRAINTS OF"
     } else if !topic.domains.is_empty() {
         "domains"
     } else if !topic.associations.is_empty() {
@@ -239,6 +244,8 @@ mod tests {
             "CLASS C (ABSTRACT) = x : TEXT; END C;",
             "CLASS C = x (TRANSIENT) : TEXT := \"x\"; END C;",
             "CLASS C = x : TEXT; UNIQUE x; END C;",
+            "CLASS K = x : TEXT; END K; CONSTRAINTS OF K = MANDATORY CONSTRAINT x == \"a\"; END;",
+            "BASKET OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
             "STRUCTURE S = x : TEXT; END S;",
             "DOMAIN D = TEXT*5;",
             "OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",

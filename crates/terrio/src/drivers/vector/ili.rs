@@ -45,6 +45,8 @@ pub(crate) struct Model {
     /// Classes and structures outside any topic.
     pub classes: Vec<Class>,
     pub topics: Vec<Topic>,
+    /// Whether the model declares external `CONSTRAINTS OF` blocks.
+    pub has_constraints: bool,
     /// A hash of what the model says, without comments or layout: two models with the same name are the
     /// same when this is (a collision, 2^-64, would keep the first). The tokens are not kept: they are
     /// several times the size of the file.
@@ -64,8 +66,10 @@ pub(crate) struct Topic {
     /// `VIEW TOPIC`: declares views rather than ordinary data classes.
     pub is_view_topic: bool,
     pub extends: Option<String>,
-    /// `OID AS`: the objects of the topic have identifiers of that type.
+    /// `OID AS` or `BASKET OID AS`: the objects or baskets of the topic have explicit identifiers.
     pub has_oid: bool,
+    /// Whether the topic declares external `CONSTRAINTS OF` blocks.
+    pub has_constraints: bool,
     pub domains: Vec<Domain>,
     /// Classes and structures.
     pub classes: Vec<Class>,
@@ -577,7 +581,7 @@ impl Parser {
                         model.topics.push(topic);
                     }
                     "STRUCTURE" | "CLASS" => model.classes.push(self.class()?),
-                    _ => self.definition(&mut model.domains)?,
+                    _ => self.definition(&mut model.domains, &mut model.has_constraints)?,
                 },
                 Some(_) => return self.fail("unexpected token in a model"),
             }
@@ -585,7 +589,7 @@ impl Parser {
     }
 
     /// A definition that a model and a topic share: domains, and what does not describe data.
-    fn definition(&mut self, domains: &mut Vec<Domain>) -> Res<()> {
+    fn definition(&mut self, domains: &mut Vec<Domain>, has_constraints: &mut bool) -> Res<()> {
         let Some(Tok::Id(k)) = self.peek() else { return self.fail("unexpected token") };
         match k.as_str() {
             "DOMAIN" => {
@@ -601,6 +605,7 @@ impl Parser {
                 self.skip_to_end(&name)
             }
             "CONSTRAINTS" => {
+                *has_constraints = true;
                 let start = self.line();
                 while !(self.is_kw("END") && matches!(self.peek_at(1), Some(Tok::Sym(";")))) {
                     if self.peek().is_none() {
@@ -699,14 +704,14 @@ impl Parser {
                         self.expect_sym(";")?;
                         return Ok(topic);
                     }
-                    "OID" => {
+                    "OID" | "BASKET" => {
                         topic.has_oid = true;
                         self.skip_statement()?;
                     }
-                    "BASKET" | "DEPENDS" => self.skip_statement()?,
+                    "DEPENDS" => self.skip_statement()?,
                     "STRUCTURE" | "CLASS" => topic.classes.push(self.class()?),
                     "ASSOCIATION" => topic.associations.push(self.association()?),
-                    _ => self.definition(&mut topic.domains)?,
+                    _ => self.definition(&mut topic.domains, &mut topic.has_constraints)?,
                 },
                 Some(_) => return self.fail("unexpected token in a topic"),
             }
