@@ -373,14 +373,125 @@ fn map_opt_many_preserves_terminal_errors_and_worker_warnings() {
     })
     .unwrap();
     assert_eq!(batch_ok.len(), 4);
-    assert!(!terrio::warnings::take().is_empty(), "expected GML warning from worker threads");
+    let ok_warns = terrio::warnings::take();
+    assert_eq!(ok_warns.len(), 3, "expected one indexed warning per non-None item: {ok_warns:?}");
+    assert!(ok_warns[0].starts_with("feature 0: "), "{ok_warns:?}");
+    assert!(ok_warns[1].starts_with("feature 1: "), "{ok_warns:?}");
+    assert!(ok_warns[2].starts_with("feature 3: "), "{ok_warns:?}");
 
     let _ = terrio::warnings::take();
     let batch_err = map_opt_many(&[Some(warn_gml), Some("<gml:NotAGeom/>")], |s| {
         Geometry::from_gml_with_options(s, &GmlGeometryReadOptions::default())
     });
     assert!(batch_err.is_err());
-    assert!(!terrio::warnings::take().is_empty(), "expected GML warning even when another item fails");
+    let err_warns = terrio::warnings::take();
+    assert_eq!(err_warns.len(), 1, "{err_warns:?}");
+    assert!(err_warns[0].starts_with("feature 0: "), "{err_warns:?}");
+}
+
+#[test]
+fn has_arcs_distinguishes_circular_arcs_from_linear_curve_containers() {
+    let cases: &[(&str, bool, bool)] = &[
+        ("POINT (0 0)", false, false),
+        ("LINESTRING (0 0, 1 1)", false, false),
+        ("POLYGON ((0 0, 1 0, 1 1, 0 0))", false, false),
+        ("CIRCULARSTRING EMPTY", true, true),
+        ("CIRCULARSTRING (0 0, 1 1, 2 0)", true, true),
+        ("COMPOUNDCURVE EMPTY", true, false),
+        ("COMPOUNDCURVE ((0 0, 1 0, 1 1))", true, false),
+        ("COMPOUNDCURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0))", true, true),
+        ("CURVEPOLYGON EMPTY", true, false),
+        ("CURVEPOLYGON ((0 0, 1 0, 1 1, 0 0))", true, false),
+        ("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 0)))", true, false),
+        ("CURVEPOLYGON (CIRCULARSTRING (0 0, 2 0, 0 0))", true, true),
+        ("CURVEPOLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), CIRCULARSTRING (2 2, 4 2, 2 2))", true, true),
+        ("MULTICURVE EMPTY", true, false),
+        ("MULTICURVE ((0 0, 1 1))", true, false),
+        ("MULTICURVE (COMPOUNDCURVE ((0 0, 1 1)))", true, false),
+        ("MULTICURVE (CIRCULARSTRING EMPTY)", true, true),
+        ("MULTICURVE (CIRCULARSTRING (0 0, 1 1, 2 0))", true, true),
+        ("MULTISURFACE EMPTY", true, false),
+        ("MULTISURFACE (((0 0, 1 0, 1 1, 0 0)))", true, false),
+        ("MULTISURFACE (CURVEPOLYGON ((0 0, 1 0, 1 1, 0 0)))", true, false),
+        ("MULTISURFACE (CURVEPOLYGON (CIRCULARSTRING (0 0, 2 0, 0 0)))", true, true),
+        ("GEOMETRYCOLLECTION (CURVEPOLYGON ((0 0, 1 0, 1 1, 0 0)))", true, false),
+        ("GEOMETRYCOLLECTION (CURVEPOLYGON (CIRCULARSTRING (0 0, 2 0, 0 0)))", true, true),
+    ];
+    for &(wkt, expected_curved, expected_arcs) in cases {
+        let g = Geometry::from_wkt(wkt).unwrap_or_else(|e| panic!("failed to parse {wkt}: {e}"));
+        assert_eq!(g.is_curved(), expected_curved, "is_curved mismatch for {wkt}");
+        assert_eq!(g.has_arcs(), expected_arcs, "has_arcs mismatch for {wkt}");
+    }
+}
+
+#[test]
+fn wkb_unclosed_rings_warn_and_force_to_refuses_unclosed_curve_polygon() {
+    use terrio::ops::geometry::map_opt_many;
+
+    // Craft little-endian ISO WKB for an unclosed Polygon: POLYGON ((0 0, 1 0, 1 1, 0 1)).
+    let mut unclosed_poly_wkb = Vec::new();
+    unclosed_poly_wkb.push(1);
+    unclosed_poly_wkb.extend_from_slice(&3u32.to_le_bytes()); // Polygon
+    unclosed_poly_wkb.extend_from_slice(&1u32.to_le_bytes()); // 1 ring
+    unclosed_poly_wkb.extend_from_slice(&4u32.to_le_bytes()); // 4 points (unclosed)
+    for (x, y) in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+        unclosed_poly_wkb.extend_from_slice(&x.to_le_bytes());
+        unclosed_poly_wkb.extend_from_slice(&y.to_le_bytes());
+    }
+
+    let _ = terrio::warnings::take();
+    assert!(Geometry::from_wkb(&unclosed_poly_wkb).is_ok());
+    let warns = terrio::warnings::take();
+    assert_eq!(warns, vec!["WKB: non-closed ring detected"]);
+
+    let _ = terrio::warnings::take();
+    assert!(Geometry::from_ewkb(&unclosed_poly_wkb).is_ok());
+    assert_eq!(terrio::warnings::take(), vec!["WKB: non-closed ring detected"]);
+
+    // Trailing bytes rejected by from_ewkb must not emit a spurious warning.
+    let mut bad_ewkb = unclosed_poly_wkb.clone();
+    bad_ewkb.push(0);
+    let _ = terrio::warnings::take();
+    assert!(Geometry::from_ewkb(&bad_ewkb).is_err());
+    assert!(terrio::warnings::take().is_empty());
+
+    // Closed Polygon WKB emits no warning.
+    let closed_poly = Geometry::from_wkt("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))").unwrap();
+    let closed_wkb = closed_poly.to_wkb();
+    let _ = terrio::warnings::take();
+    assert!(Geometry::from_wkb(&closed_wkb).is_ok());
+    assert!(terrio::warnings::take().is_empty());
+
+    // Unclosed CurvePolygon WKB warns on decode and force_to refuses conversion to Polygon / MultiPolygon.
+    let unclosed_cp = Geometry::from_wkt("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1)))").unwrap();
+    let unclosed_cp_wkb = unclosed_cp.to_wkb();
+    let _ = terrio::warnings::take();
+    let decoded_cp = Geometry::from_wkb(&unclosed_cp_wkb).unwrap();
+    assert_eq!(terrio::warnings::take(), vec!["WKB: non-closed ring detected"]);
+    assert_eq!(decoded_cp, unclosed_cp);
+    assert_eq!(decoded_cp.force_to(GeometryType::Polygon), unclosed_cp);
+    assert_eq!(decoded_cp.force_to(GeometryType::MultiPolygon), unclosed_cp);
+
+    let unclosed_ms = unclosed_cp.to_multi();
+    assert_eq!(unclosed_ms.force_to(GeometryType::Polygon), unclosed_ms);
+    assert_eq!(unclosed_ms.force_to(GeometryType::MultiPolygon), unclosed_ms);
+
+    // Closed CurvePolygon converts cleanly to Polygon.
+    let closed_cp = Geometry::from_wkt("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1, 0 0)))").unwrap();
+    let closed_cp_wkb = closed_cp.to_wkb();
+    let _ = terrio::warnings::take();
+    let decoded_closed_cp = Geometry::from_wkb(&closed_cp_wkb).unwrap();
+    assert!(terrio::warnings::take().is_empty());
+    assert_eq!(decoded_closed_cp.force_to(GeometryType::Polygon), closed_poly);
+
+    // Large batch retains all per-feature warnings in order without losing early items.
+    let batch: Vec<Option<Vec<u8>>> = (0..120).map(|_| Some(unclosed_poly_wkb.clone())).collect();
+    let _ = terrio::warnings::take();
+    map_opt_many(&batch, |b| Geometry::from_wkb(b).map_err(Error::from)).unwrap();
+    let batch_warns = terrio::warnings::take();
+    assert_eq!(batch_warns.len(), 120);
+    assert_eq!(batch_warns[0], "feature 0: WKB: non-closed ring detected");
+    assert_eq!(batch_warns[119], "feature 119: WKB: non-closed ring detected");
 }
 
 #[test]

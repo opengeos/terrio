@@ -183,6 +183,7 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     print(
         geom.geometry_type,
         geom.is_curved,
+        geom.has_arcs,
         geom.is_empty,
         geom.has_z,
         geom.has_m,
@@ -206,12 +207,24 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     wkb5: bytes = terrio.to_single_wkb(terrio.to_multi_wkb(wkb4))
     wkb6: bytes = terrio.wkb_to_ewkb(terrio.force_to_wkb(wkb5, "MultiPoint"), srid=4326)
     curved1: bool = terrio.is_curved_wkb(wkb6)
+    arcs1: bool = terrio.is_curved_wkb(wkb6, arcs_only=True)
     bounds1 = terrio.wkb_bounds(wkb6)
     wkb_batch: list[bytes | None] = terrio.geojson_to_wkb([gj1, None])
     gml_batch: list[str | None] = terrio.wkb_to_gml(wkb_batch)
     curved_batch: list[bool | None] = terrio.is_curved_wkb(wkb_batch)
+    arcs_batch: list[bool | None] = terrio.is_curved_wkb(wkb_batch, arcs_only=True)
     bounds_batch = terrio.wkb_bounds(wkb_batch)
-    print(ewkb_srid, len(gml1), curved1, bounds1, len(gml_batch), curved_batch, bounds_batch)
+    print(
+        ewkb_srid,
+        len(gml1),
+        curved1,
+        arcs1,
+        bounds1,
+        len(gml_batch),
+        curved_batch,
+        arcs_batch,
+        bounds_batch,
+    )
     columns: dict[str, list[Any]] = layer.columns()
     print(fields, collection["type"], geo["type"], len(wkb), sorted(columns))
     reprojected = layer.to_crs("EPSG:4326")
