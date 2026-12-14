@@ -296,7 +296,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # The tests run on optimized dependencies, with their debug assertions and overflow checks kept:
+      # terrio's own crates, compiled at each run, are not optimized, which would take longer than
+      # it saves.
+      - run: printf '\n[profile.dev.package."*"]\nopt-level = 3\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The cache's own key does not cover that file.
+          key: optimized-dependencies
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
