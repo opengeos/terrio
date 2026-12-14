@@ -2425,8 +2425,9 @@ impl LazyRaster {
             header.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
         }
         // A COG write holds a slab and overview copies besides: its strips stay as they were.
+        // Tiled sources also keep `strip_rows`, even when a single tile covers the full width.
         let block_width = match &self.inner {
-            Inner::Tiff(t) if driver != Some(RasterDriver::Cog) => Some(t.levels[0].block.0),
+            Inner::Tiff(t) if driver != Some(RasterDriver::Cog) && !t.levels[0].tiled => Some(t.levels[0].block.0),
             _ => None,
         };
         let rows = crate::ops::strips::strip_rows_of_blocks(width, bands, value_size, block, block_width);
@@ -4242,6 +4243,8 @@ struct Level {
     reduced: bool,
     /// The tile or strip size.
     block: (usize, usize),
+    /// Whether the image is stored in tiles (rather than strips).
+    tiled: bool,
     /// The level of the `.ovr` file (see [`TiffRaster::ovr`]) this one is, rather than an image
     /// of this file.
     external: Option<usize>,
@@ -4491,6 +4494,7 @@ impl TiffRaster {
         let bits = dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).map_err(tiff_err)?.and_then(|v| v.first().copied()).unwrap_or(1);
         let reduced = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).ok().flatten().unwrap_or(0) & 1 != 0;
         let (cw, ch) = dec.chunk_dimensions();
+        let tiled = dec.get_chunk_type() == tiff::decoder::ChunkType::Tile;
         let mut levels = vec![Level {
             bits,
             ifd: 0,
@@ -4498,6 +4502,7 @@ impl TiffRaster {
             width: w as usize,
             height: h as usize,
             block: (cw as usize, ch as usize),
+            tiled,
             external: None,
             tables: None,
             codec: None,
@@ -4518,6 +4523,7 @@ impl TiffRaster {
                     let (ow, oh) = dec.dimensions().map_err(tiff_err)?;
                     let (cw, ch) = dec.chunk_dimensions();
                     let block = (cw as usize, ch as usize);
+                    let tiled = dec.get_chunk_type() == tiff::decoder::ChunkType::Tile;
                     let bits = dec
                         .find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
                         .map_err(tiff_err)?
@@ -4530,6 +4536,7 @@ impl TiffRaster {
                         width: ow as usize,
                         height: oh as usize,
                         block,
+                        tiled,
                         external: None,
                         tables: None,
                         codec: None,
@@ -4612,6 +4619,7 @@ impl TiffRaster {
                 width: l.width,
                 height: l.height,
                 block: l.block,
+                tiled: l.tiled,
                 external: Some(i),
                 tables: None,
                 codec: None,
