@@ -14,9 +14,9 @@
 - **Behavior:** the `SHAPE_ENCODING` setting now overrides the encoding a shapefile's `.cpg` or
   `.dbf` language driver id declares, as GDAL 3.13.3 does, instead of applying only when neither
   declares one; the new `ENCODING` open option sets it per read (#1645).
-- **Behavior:** Zarr's `BLOCKSIZE` creation option was ignored and is now applied and checked as
-  GDAL 3.13.3 checks it: a single value (`BLOCKSIZE=256`), or any count other than 2 (one band) or 3
-  (several bands), is refused, as GDAL refuses it (#1769).
+- **Behavior:** Zarr's `BLOCKSIZE` creation option was ignored and is now applied and checked: a
+  `BLOCKSIZE` with one value, or with a count other than 2 (one band) or 3 (several bands), is
+  refused, as GDAL 3.13.3 refuses it (#1769).
 - **Behavior:** a Zarr store without georeferencing now spans (0, 0) to (width, height), as an
   ungeoreferenced GeoTIFF does (it spanned (0, height) to (width, 2 x height)), and `terrio.convert`
   writes no geotransform for a source without one, as the CLI and `gdal_translate` do (#1738).
@@ -158,12 +158,9 @@
   `STATISTICS_STDDEV`, and `STATISTICS_VALID_PERCENT` band items into `GDAL_METADATA`, and both COG
   and GeoTIFF writes now warn on unrecognized creation options (`driver COG/GTiff does not support
   creation option <KEY>`) (#1713).
-- Introduces a `RasterProfile` metadata carrier (`crates/terrio/src/dataset.rs`) wired into
-  `ops::translate`, adds consumed-key creation-option validation
-  (`crates/terrio/src/drivers/options.rs`) so native raster writers warn on unrecognized options
-  instead of silently ignoring them, and fixes the optional GDAL backend vector writer
-  (`crates/terrio/src/gdal_backend.rs`) to preserve M coordinates and declare M dimensions on OGR
-  layers (#1751).
+- Native raster writers warn on creation options they do not recognize instead of ignoring them
+  silently, and the optional GDAL backend's vector writer keeps M coordinates and declares M
+  dimensions on OGR layers (#1751).
 - `terrio::ops::warp` gains `NearestWarpPlan`, a reusable nearest-neighbour warp. It computes once,
   for a source grid and CRS and a destination grid and CRS, the source pixel that `warp` with
   `Resampling::Nearest` samples for each destination pixel. It then applies that mapping to any
@@ -178,7 +175,7 @@
   GDAL-backed reads, and JS `openVector`) and the `encoding=` parameter on
   `terrio.pyogrio.read_dataframe` and `terrio.pyogrio.read_info`, recognize `.cpg` files containing
   Windows UTF-8 code page `65001` or a leading UTF-8 BOM, and report `"ISO-8859-1"` in
-  `terrio.pyogrio.read_info()["encoding"]` for unrecoded Shapefiles (#1645).
+  `terrio.pyogrio.read_info()["encoding"]` for Shapefiles that terrio does not recode (#1645).
 - Support GDAL's `/vsisubfile/OFFSET_LENGTH,PATH` and `/vsisubfile/OFFSET,PATH` virtual paths across
   local files, HTTP(S) URLs, S3/GCS/Azure objects, nested `/vsizip/` archives, and nested
   `/vsisubfile/` slices, reading strictly within `[OFFSET, OFFSET + LENGTH)` without fetching
@@ -329,10 +326,7 @@
   is now kept in the process-wide cache even when another object is written, changes or is found
   unreadable while the read is in flight. Before, any of those events anywhere in the process kept
   every document read in flight out of the cache, so the next open requested the same documents
-  again. In the lib tests this made `parallel_root_probes_honor_stac_asset_read_policy` and
-  `writes_drop_what_the_cache_holds_of_the_object` fail at random (8 requests instead of 6) in the
-  GDAL backend (feature build) job, in merge-queue runs of unrelated PRs (#1727, #1743) and on
-  `main` (#1767).
+  again (#1767).
 - `vector-clip` (`terrio.clip_vector`, `ops::vector_clip::clip`) now cuts a line where it meets
   itself, as `gdal vector clip` (GDAL 3.13.3, GEOS 3.14.1) does: a line that crosses itself, touches
   itself at a vertex or turns back from a vertex on the region's edge comes out as one line per loop
@@ -912,7 +906,6 @@
   built wheels, with MSRV 1.90 and WebAssembly support unchanged (see Breaking changes) (#1644).
 - The playground loads terrio-js 0.13.1 from npm, now that it is published, instead of 0.12.0 (it
   skipped 0.13.0), so it runs the latest release (#1606).
-
 
 ## 0.13.1 (2026-12-09)
 
