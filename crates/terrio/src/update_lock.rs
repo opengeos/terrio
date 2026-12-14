@@ -2,7 +2,9 @@
 //! start from the same content, and the one that ends last would drop what the other added.
 
 use crate::{Error, Result};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(any(unix, windows))]
+use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 
