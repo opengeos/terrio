@@ -1085,18 +1085,18 @@ fn replace_file(path: &Path, table: &str, bytes: &[u8], store: impl FnOnce(&Path
 /// The most layers a replacement warning names.
 const LISTED_LAYERS: usize = 10;
 
-/// The tables in the contents of the GeoPackage at `path` that writing replaces (as GDAL does),
-/// other than a raster table named `table`, which is written again. Reads the list of contents of
-/// the mapped file only; none when it is not a regular file (a pipe or device would block the
-/// open), is missing or is not a GeoPackage, which is not an error.
+/// The contents of the GeoPackage at `path` that writing replaces (as GDAL does), other than a
+/// raster table named `table`, which is written again. Reads `gpkg_contents` itself, as the reader
+/// leaves out what it cannot open (views). None when the file is missing, is not a GeoPackage or is
+/// not a regular file (a pipe would block the open): the write goes on.
 fn layers_beside(path: &Path, table: &str) -> Vec<String> {
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return Vec::new();
     }
-    let Ok(db) = crate::drivers::sqlite::Db::open(path) else { return Vec::new() };
-    let Ok((layers, rasters)) = crate::drivers::vector::gpkg_read::contents(&db) else { return Vec::new() };
-    let rasters = rasters.into_iter().filter(|c| !c.name.eq_ignore_ascii_case(table));
-    layers.into_iter().chain(rasters).map(|c| c.name).collect()
+    let Ok(contents) = Db::open(path).and_then(|db| db.table("gpkg_contents")) else { return Vec::new() };
+    let text = |r, c| contents.get(r, c).and_then(Value::as_str).unwrap_or_default();
+    let again = |r| text(r, "table_name").eq_ignore_ascii_case(table) && matches!(text(r, "data_type"), "tiles" | "2d-gridded-coverage");
+    contents.rows.iter().filter(|r| !again(r)).map(|r| text(r, "table_name").to_string()).collect()
 }
 
 /// Encodes a raster as a GeoPackage holding it in the tile table `table`.
@@ -2066,6 +2066,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("zones.gpkg");
         write_layers(&path, &["zones"]);
+        let _ = crate::warnings::take();
+        write(&small_raster(), None, &path, None, None).unwrap();
+        let warnings = crate::warnings::take();
+        assert!(warnings.len() == 1 && warnings[0].contains("dropping zones"), "{warnings:?}");
+    }
+
+    /// The reader leaves out contents that are not tables, such as views; they are lost all the same.
+    #[test]
+    fn contents_the_reader_leaves_out_are_layers_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.gpkg");
+        write_layers(&path, &["zones"]);
+        // The schema's entry for "zones" (its type, name and table) stops being a table's.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(15).position(|w| w == b"tablezoneszones").unwrap();
+        bytes[at..at + 5].copy_from_slice(b"other");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(crate::drivers::vector::gpkg_read::contents(&Db::open(&path).unwrap()).unwrap().0.is_empty());
         let _ = crate::warnings::take();
         write(&small_raster(), None, &path, None, None).unwrap();
         let warnings = crate::warnings::take();
