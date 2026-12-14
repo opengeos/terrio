@@ -357,7 +357,7 @@ impl FeatureReader {
     /// The profile of all the features this reader gives, for a writer whose types depend on the
     /// values (see [`crate::arrow::ArrowEncoder::needs_profile`]), read before any feature is.
     /// A layer read whole is profiled where it is. Otherwise the layer is read again, from the
-    /// copy of a remote file the reader holds (downloaded once) when it can start over (see
+    /// copy of a remote file the reader reads too (downloaded once) when it can start over (see
     /// `FeatureSource::reopen`), else from the reader `open_again` opens, `batch` features at a time.
     /// A reader wrapped to select fields or to give a feature range holds its layer in its source,
     /// not as the reader itself: it is read again.
@@ -585,7 +585,7 @@ pub fn can_read_stream(driver: VectorDriver) -> bool {
 /// Opens the layers of a vector dataset (those `options.layers` names, or all) as streams of
 /// features, read in batches of about `batch` features. Formats terrio cannot read as streams
 /// are read whole. Remote files are downloaded first (except as their drivers read them in
-/// place).
+/// place, a FlatGeobuf file's features as they arrive).
 pub fn open_layers(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     let (readers, lists) = geojson::with_list_types(|| open_untyped_layers(path, options, batch));
     let mut readers = readers?;
@@ -603,12 +603,17 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     let batch = batch.max(1);
     // A GeoJSON, GeoJSON text sequence or CSV file at a URL is read as a stream from a local copy,
     // and so is a remote FlatGeobuf read without a spatial filter, copied without its index.
+    // A remote FlatGeobuf is read in place, its features as they arrive.
     #[cfg(all(remote, feature = "flatgeobuf"))]
-    let copy = match remote_flatgeobuf(path, options) {
-        true => Some(flatgeobuf_copy(path)?),
-        false => remote_text_copy(path)?,
-    };
-    #[cfg(not(all(remote, feature = "flatgeobuf")))]
+    if remote_flatgeobuf(path, options) {
+        let rect = options.spatial_filter.map(crate::drivers::vector::corners_extent);
+        let (layer, source) = FgbSource::open_remote(path, batch, rect).map_err(|e| crate::dataset::naming_remote_dataset(e, path))?;
+        let name = flatgeobuf_file_name(&crate::vfs::Location::parse(path));
+        let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+        crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(shown), false)?;
+        let layer = crate::dataset::fix_layer(layer, &name, VectorDriver::FlatGeobuf);
+        return Ok(vec![FeatureReader::new(layer, Box::new(source)).with_range(options).naming(path)]);
+    }
     let copy = remote_text_copy(path)?;
     if let Some(copy) = copy {
         let (copy, url) = (std::sync::Arc::new(copy), std::sync::Arc::<str>::from(path));
@@ -1490,12 +1495,32 @@ fn remote_shapefile(path: &str, options: &VectorOpenOptions, batch: usize) -> Re
 #[cfg(feature = "flatgeobuf")]
 struct FgbSource {
     path: String,
-    r: BufReader<File>,
+    r: BufReader<Box<dyn Read + Send>>,
     header: fgb::FgbHeader,
     fid: u64,
     batch: usize,
     batch_bytes: usize,
     bbox: Option<(f64, f64, f64, f64)>,
+    /// Set for a remote file read in place, from `data_start`: see [`FgbSource::open_remote`].
+    #[cfg(remote)]
+    remote: Option<FgbRemote>,
+    /// The local copy of a remote file this source reads, which lives as long as it does.
+    #[cfg(remote)]
+    _copy: Option<std::sync::Arc<crate::vfs::LocalPath>>,
+    /// Whether a batch was asked for.
+    #[cfg(remote)]
+    started: bool,
+}
+
+/// What a [`FgbSource`] reading a remote file in place knows of it.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+struct FgbRemote {
+    /// Where the features start in the file, past its header and spatial index.
+    data_start: u64,
+    /// The copy of the file made when the source was asked to start over (see
+    /// [`FeatureSource::reopen`]): a stream that has not read yet reads it, so that a layer read
+    /// twice downloads the file once, as it did before it was read in place.
+    copy: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::vfs::LocalPath>>>,
 }
 
 #[cfg(feature = "flatgeobuf")]
@@ -1505,10 +1530,39 @@ impl FeatureSource for FgbSource {
     }
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
-        Some(FgbSource::open(&self.path, self.batch, self.bbox).map(|(_, source)| Box::new(source) as Box<dyn FeatureSource>))
+        #[cfg(remote)]
+        if let Some(remote) = &self.remote {
+            // From one copy of the file, downloaded without its index and shared with this source.
+            let copy = match remote.copy.get() {
+                Some(copy) => copy.clone(),
+                None => match flatgeobuf_copy(&self.path) {
+                    Ok(copy) => remote.copy.get_or_init(|| std::sync::Arc::new(copy)).clone(),
+                    Err(e) => return Some(Err(e)),
+                },
+            };
+            return Some(FgbSource::open(copy.as_str(), self.batch, self.bbox).map(|(_, mut source)| {
+                source._copy = Some(copy);
+                Box::new(source) as Box<dyn FeatureSource>
+            }));
+        }
+        Some(FgbSource::open(&self.path, self.batch, self.bbox).map(|(_, source)| {
+            // Read from the copy of the remote file this source reads.
+            #[cfg(remote)]
+            let source = Self { _copy: self._copy.clone(), ..source };
+            Box::new(source) as Box<dyn FeatureSource>
+        }))
     }
 
     fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        #[cfg(remote)]
+        if !std::mem::replace(&mut self.started, true)
+            && let Some(remote) = &self.remote
+            && let Some(copy) = remote.copy.get()
+        {
+            let mut file = File::open(copy.as_str())?;
+            file.seek(SeekFrom::Start(remote.data_start))?;
+            (self.r, self._copy) = (BufReader::with_capacity(1 << 20, Box::new(file) as Box<dyn Read + Send>), Some(copy.clone()));
+        }
         let (mut raw, mut bytes) = (Vec::new(), 0);
         while raw.len() < self.batch && bytes < self.batch_bytes {
             let mut len = [0u8; 4];
@@ -1560,7 +1614,58 @@ impl FgbSource {
         let file_len = r.get_ref().metadata()?.len();
         let (_, layer, header) = read_fgb_header(&mut r, file_len)?;
         r.seek_relative(header.index_size as i64)?;
-        Ok((layer, Self { path: path.to_string(), r, header, fid: 0, batch, batch_bytes: source_bytes(CHUNK_BYTES), bbox }))
+        let r = BufReader::with_capacity(1 << 20, Box::new(r) as Box<dyn Read + Send>);
+        Ok((layer, Self::new(path, r, header, batch, bbox)))
+    }
+
+    fn new(
+        path: &str,
+        r: BufReader<Box<dyn Read + Send>>,
+        header: fgb::FgbHeader,
+        batch: usize,
+        bbox: Option<(f64, f64, f64, f64)>,
+    ) -> Self {
+        Self {
+            path: path.to_string(),
+            r,
+            header,
+            fid: 0,
+            batch,
+            batch_bytes: source_bytes(CHUNK_BYTES),
+            bbox,
+            #[cfg(remote)]
+            remote: None,
+            #[cfg(remote)]
+            _copy: None,
+            #[cfg(remote)]
+            started: false,
+        }
+    }
+
+    /// The features of the remote FlatGeobuf file at `url` (see [`remote_flatgeobuf`]), read in
+    /// place: its header from the first bytes, then its features, never its index, in one request
+    /// that starts with the first batch, as they arrive. A thread queues the response a piece at a
+    /// time, so the read stays ahead of the decoding by 2.5 MiB and no more (see
+    /// [`crate::drivers::vector::shapefile_remote::Streamed`]).
+    #[cfg(remote)]
+    fn open_remote(url: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Result<(Layer, Self)> {
+        use crate::drivers::vector::shapefile_remote::Streamed;
+        // As the download this replaces: refused by name, by driver and by policy before a request,
+        // then by the file's first bytes and size.
+        crate::formats::check_allowed(url, Some(crate::formats::Kind::Vector))?;
+        crate::formats::check_driver_allowed("FlatGeobuf", url, crate::formats::Kind::Vector)?;
+        let _scope = crate::stac::AssetReadPolicy::enter_nested(url)?;
+        let location = crate::vfs::Location::parse(url);
+        let remote = location.remote().ok_or_else(|| Error::InvalidArgument("not a remote location".into()))?;
+        let (head, len) = crate::http::head_and_len(&remote, crate::http::FIRST_READ)?;
+        crate::formats::check_remote_head(&flatgeobuf_file_name(&location), &location.shown(), &head, len)?;
+        let mut file = crate::http::RangeReader::open(&remote)?;
+        let (header_end, layer, header) = read_fgb_header(&mut file, len)?;
+        let data_start = header_end + header.index_size;
+        let r = BufReader::with_capacity(1 << 20, Box::new(Streamed::lazy(file, data_start)) as Box<dyn Read + Send>);
+        let mut source = Self::new(url, r, header, batch, bbox);
+        source.remote = Some(FgbRemote { data_start, copy: Default::default() });
+        Ok((layer, source))
     }
 }
 
@@ -1586,12 +1691,12 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
     Ok((len as u64, layer, header))
 }
 
-/// Whether [`convert`] and [`open_layers`] read `src` from a local copy of a remote FlatGeobuf file
-/// (named so by its URL's file name, a query string aside, or named for no driver and showing
+/// Whether [`convert`] and [`open_layers`] read `src` as a remote FlatGeobuf file, its features as
+/// they arrive after its header (named so by its URL's file name, a query string aside, or named for no driver and showing
 /// FlatGeobuf's magic number, and not a feature service's request):
 /// not with a spatial filter, which the whole read answers from the file's index, fetching only its
 /// nodes on the way and the features found, unless the filter contains the extent in the file's
-/// header: the index selects nothing then, and the copy is read with the filter applied to each
+/// header: the index selects nothing then, and the file is read with the filter applied to each
 /// feature.
 pub(crate) fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
@@ -1621,6 +1726,18 @@ pub(crate) fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
         let (len, _, header) = read_fgb_header(r, r.len())?;
         Ok(len..len + header.index_size)
     })
+}
+
+/// The name of the local copy [`flatgeobuf_copy`] makes of the remote file at `location`, and of the
+/// layer a read in place is named after: the URL's file name, as a download names it, ending in
+/// `.fgb`.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+fn flatgeobuf_file_name(location: &crate::vfs::Location) -> String {
+    let name = crate::vfs::download_file_name(&location.file_name());
+    match crate::formats::extension(&name).as_deref() {
+        Some("fgb") => name,
+        _ => std::path::Path::new(&name).with_extension("fgb").to_string_lossy().into_owned(),
+    }
 }
 
 /// The driver of a GeoJSON, GeoJSON text sequence or CSV file at a URL or in S3, named so by its
@@ -3000,8 +3117,9 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
             // without a profile: those that need one read the stream twice, the file twice over
             // the network, where the whole conversion downloads it once. GeoParquet needs one for
             // integer and date fields, which are not known before the file is opened, so every
-            // GeoParquet output is converted whole. A FlatGeobuf is copied once, without its
-            // index, and read from the copy (see `remote_flatgeobuf`). A GeoJSON, GeoJSON text
+            // GeoParquet output is converted whole. A FlatGeobuf is read in place, as it
+            // arrives, and from one copy, downloaded once without its index, when a profile needs
+            // a second pass (see `remote_flatgeobuf`). A GeoJSON, GeoJSON text
             // sequence or CSV file is read from a copy too (see `remote_text_copy`).
             #[cfg(remote)]
             {
@@ -3113,11 +3231,11 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if !can_convert_stream(src, dst, options) || VectorDriver::for_extension(src) == Some(VectorDriver::OSM) {
         return convert_whole(src, dst, options);
     }
-    // A remote FlatGeobuf is downloaded once without its index, then read from the copy (twice for
-    // outputs that need a profile), unless the conversion is filtered by a rectangle in the layer's
-    // CRS that selects a small part of a file with an index: then the features are those
-    // `open_vector` reads through it (the index nodes on the way and the features found), translated
-    // and written as it does.
+    // A remote FlatGeobuf is read in place, its features as they arrive (from one copy, downloaded
+    // once without its index, for outputs that need a profile), unless the conversion is filtered
+    // by a rectangle in the layer's CRS that selects a small part of a file with an index: then the
+    // features are those `open_vector` reads through it (the index nodes on the way and the
+    // features found), translated and written as it does.
     #[cfg(all(remote, feature = "flatgeobuf"))]
     if remote_flatgeobuf(src, &options.open) {
         let t = &options.translate;
@@ -3129,8 +3247,6 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
             let open = VectorOpenOptions { spatial_filter: Some(bbox), ..options.open.clone() };
             return convert_whole(src, dst, &ConvertOptions { open, ..options.clone() });
         }
-        let copy = flatgeobuf_copy(src)?;
-        return convert(copy.as_str(), dst, options).map_err(|e| crate::dataset::naming_resolved_dataset(e, src, &copy));
     }
     // A remote GeoJSON, GeoJSON text sequence or CSV file is downloaded once and read from the copy,
     // twice or thrice; one that may be STAC is converted whole.
