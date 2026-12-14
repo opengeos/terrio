@@ -340,8 +340,11 @@ unsafe impl GlobalAlloc for Counting {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
             LARGEST.fetch_max(new_size, Ordering::Relaxed);
-            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-            grow(new_size);
+            if new_size >= layout.size() {
+                grow(new_size - layout.size());
+            } else {
+                LIVE.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
         }
         new_ptr
     }
@@ -634,16 +637,18 @@ fn a_remote_file_is_downloaded_once_when_it_fails_to_open() {
         if let Ok(lazy) = &result {
             // The file as it was named, not the copy downloaded for it.
             assert_eq!(lazy.file_list().unwrap(), vec![format!("{url}/{file}")], "{name}");
+        } else {
+            let msg = result.as_ref().err().unwrap().to_string();
+            let target = variable.trim_start_matches('/');
+            assert!(msg.contains(target), "{name}: expected error mentioning '{target}', got: {msg}");
         }
         // With GDAL built in, a name the pure readers refuse is handed to GDAL by its URL (as
         // `open_raster` does, so that the names of a geolocated raster's arrays stay valid), which
         // reads the file again: the count holds for the refusals without it.
         if cfg!(not(feature = "gdal")) || ok {
-            assert!(
-                sent.load(Ordering::SeqCst) <= size + size / 2,
-                "{name}: {} bytes sent for a file of {size}",
-                sent.load(Ordering::SeqCst)
-            );
+            let transferred = sent.load(Ordering::SeqCst);
+            assert!(transferred >= size, "{name}: expected file to be fetched ({transferred} < {size} bytes)");
+            assert!(transferred <= size + size / 2, "{name}: {transferred} bytes sent for a file of {size}");
         }
     }
     terrio::block_cache::set_max_bytes(cache);
@@ -797,7 +802,7 @@ fn a_netcdf4_file_with_a_user_block_reads_by_window_as_it_reads_whole() {
         let subdataset = format!("NETCDF:\"{}\":{name}", copy.display());
         let eager = terrio::open_raster(&subdataset).unwrap();
         let mut lazy = LazyRaster::open(&subdataset).unwrap();
-        assert!(lazy.is_lazy(), "{subdataset}: read by window");
+        assert_eq!(lazy.is_lazy(), cfg!(any(unix, windows)), "{subdataset}: positional-storage targets read by window");
         assert!(same(&lazy.read().unwrap().raster.data.to_f64_vec(), &eager.raster.data.to_f64_vec()), "{subdataset}");
         for (w, bands) in
             [(Window { x: 0, y: 0, width: 8, height: 6 }, vec![1, 2]), (Window { x: 2, y: 1, width: 5, height: 3 }, vec![2, 1])]
@@ -926,6 +931,7 @@ fn shared_netcdf_or_hdf5_writes_geotiff_identically() {
 /// Truncating a classic netCDF file in place after opening it lazily returns an error on a
 /// subsequent window read rather than faulting on a retained memory map.
 #[test]
+#[cfg(any(unix, windows))]
 fn truncating_classic_netcdf_after_open_returns_error() {
     let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
@@ -945,10 +951,13 @@ fn truncating_classic_netcdf_after_open_returns_error() {
 /// stays bounded instead of allocating one span record per row all at once, while returning exact
 /// pixels (including repeated bands).
 #[test]
+#[cfg(any(unix, windows))]
 fn tall_narrow_classic_netcdf_window_batches_row_spans() {
     let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let rows = 20_000usize;
+    // 100,000 non-adjacent 1-byte rows: without batching, `netcdf-reader`'s span Vec alone
+    // allocates >= 2.4 MiB (100,000 x 24+ B), exceeding the 1 MiB peak assertion below.
+    let rows = 100_000usize;
     let cols = 2usize;
     let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
     let vals: Vec<u8> = (0..rows * cols).map(|i| ((i * 7 + 3) % 251) as u8).collect();
@@ -966,7 +975,5 @@ fn tall_narrow_classic_netcdf_window_batches_row_spans() {
     let mut expected = expected_band.clone();
     expected.extend_from_slice(&expected_band);
     assert!(same_data(&win.raster.data, &RasterData::U8(expected)));
-    // Batched span plans stay well under 2 MiB (without batching, 20,000 rows x 24+ B per span
-    // plus repeated decoding would grow linearly with row count).
-    assert!(peak < 2 << 20, "peak allocation {peak} bytes exceeded 2 MiB for 20,000-row narrow classic window");
+    assert!(peak < 1 << 20, "peak allocation {peak} bytes exceeded 1 MiB for 100,000-row narrow classic window");
 }

@@ -57,14 +57,24 @@ const MAX_SPARE_READERS: usize = 4;
 /// Resolves a local path (or the local file inside a `NETCDF:`/`HDF5:` subdataset selector) to an
 /// absolute path so spare readers opened after a working-directory change still target the same
 /// file; remote URLs, `/vsi` paths, archive members, and other selectors are kept as given.
+/// Returns `true` when `loc` (or the backing archive/source inside a `Zip` or `Subfile` wrapper)
+/// names a relative local path that would depend on the process's working directory on reopen.
+fn has_relative_local(loc: &terrio::vfs::Location) -> bool {
+    match loc {
+        terrio::vfs::Location::Local(p) => p.is_relative(),
+        terrio::vfs::Location::Zip { archive, .. } => has_relative_local(archive),
+        terrio::vfs::Location::Subfile { source, .. } => has_relative_local(source),
+        _ => false,
+    }
+}
+
 /// Recognized selectors are checked before an ordinary local file, matching `drivers::open_lazy`.
 /// Returns `(resolved_path, can_reopen_safely)`: the second element is `false` when a relative
-/// local path could not be pinned to an unambiguous absolute `Location::Local` path (for example
-/// when the working directory contains an archive delimiter such as `.zip!`), in which case
-/// path-based spare readers must not be enabled.
+/// local path (including a local archive or subfile backing path) could not be pinned to an
+/// unambiguous absolute `Location::Local` path (for example when the working directory contains an
+/// archive delimiter such as `.zip!`), in which case path-based spare readers must not be enabled.
 pub(crate) fn absolutize_reader_path(path: &str) -> (String, bool) {
-    let is_relative_local =
-        |p: &str| matches!(terrio::vfs::Location::parse(p), terrio::vfs::Location::Local(local) if local.is_relative() && local.exists());
+    let is_relative_local = |p: &str| has_relative_local(&terrio::vfs::Location::parse(p));
     let absolutize_local = |p: &str| -> Option<String> {
         match terrio::vfs::Location::parse(p) {
             terrio::vfs::Location::Local(local) if local.is_relative() && local.exists() => std::path::absolute(local)

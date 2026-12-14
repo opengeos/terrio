@@ -992,6 +992,36 @@ pub(crate) struct Hdf5Window {
     _keep: Box<dyn Send + Sync>,
 }
 
+/// Plans contiguous or same-chunk strided band runs over strictly ascending `src_bands`.
+fn plan_band_runs(src_bands: &[usize], has_band_dim: bool, band_chunk: usize) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < src_bands.len() {
+        let mut j = i + 1;
+        let mut step = 1usize;
+        if has_band_dim && j < src_bands.len() {
+            let next_step = src_bands[j] - src_bands[i];
+            if next_step == 1 {
+                while j < src_bands.len() && src_bands[j] == src_bands[j - 1] + 1 {
+                    j += 1;
+                }
+            } else if band_chunk > 1 && (src_bands[i] - 1) / band_chunk == (src_bands[j] - 1) / band_chunk {
+                // Coalesce uniformly strided bands within the same multi-band chunk so the
+                // chunk is decoded once rather than once per band.
+                step = next_step;
+                let chunk_idx = (src_bands[i] - 1) / band_chunk;
+                j += 1;
+                while j < src_bands.len() && src_bands[j] - src_bands[j - 1] == step && (src_bands[j] - 1) / band_chunk == chunk_idx {
+                    j += 1;
+                }
+            }
+        }
+        runs.push((i, j, step));
+        i = j;
+    }
+    runs
+}
+
 impl Hdf5Window {
     /// Adds an applied sidecar (such as a `.aux.xml` PAM file) to the window source's file list.
     pub(crate) fn add_input(&mut self, path: String) {
@@ -1004,50 +1034,24 @@ impl Hdf5Window {
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
         // When requested bands are strictly ascending, consecutive runs already match storage order
         // and the direct-buffer fast path applies; otherwise (reordered or repeated bands), sort
-        // and deduplicate so adjacent bands still coalesce into single slice reads and each
-        // distinct band is decoded once before scattering planes back to caller order.
+        // and deduplicate using O(unique bands) planning memory (storing only each distinct band's
+        // first output position) so repeated bands do not allocate a position list proportional to
+        // `bands.len()`.
         let in_slice_order = bands.windows(2).all(|w| w[0] < w[1]);
-        let mut positions: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+        let mut first_pos: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
         let unique: Vec<usize> = if in_slice_order {
             Vec::new()
         } else {
             for (pos, &b) in bands.iter().enumerate() {
-                positions.entry(b).or_default().push(pos);
+                first_pos.entry(b).or_insert(pos);
             }
-            positions.keys().copied().collect()
+            first_pos.keys().copied().collect()
         };
         let band_slice = |first: usize, last: usize, step: usize| Slice { start: (first - 1) as u64, end: last as u64, step: step as u64 };
         let band_chunk =
             if p.has_band_dimension() { self.dataset.chunks().and_then(|c| c.first().copied()).unwrap_or(1) as usize } else { 1 };
-        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
         let src_bands = if in_slice_order { bands } else { unique.as_slice() };
-        {
-            let mut i = 0;
-            while i < src_bands.len() {
-                let mut j = i + 1;
-                let mut step = 1usize;
-                if p.has_band_dimension() && j < src_bands.len() {
-                    let next_step = src_bands[j] - src_bands[i];
-                    if next_step == 1 {
-                        while j < src_bands.len() && src_bands[j] == src_bands[j - 1] + 1 {
-                            j += 1;
-                        }
-                    } else if band_chunk > 1 && (src_bands[i] - 1) / band_chunk == (src_bands[j] - 1) / band_chunk {
-                        // Coalesce uniformly strided bands within the same multi-band chunk so the
-                        // chunk is decoded once rather than once per band.
-                        step = next_step;
-                        let chunk_idx = (src_bands[i] - 1) / band_chunk;
-                        j += 1;
-                        while j < src_bands.len() && src_bands[j] - src_bands[j - 1] == step && (src_bands[j] - 1) / band_chunk == chunk_idx
-                        {
-                            j += 1;
-                        }
-                    }
-                }
-                runs.push((i, j, step));
-                i = j;
-            }
-        }
+        let runs = plan_band_runs(src_bands, p.has_band_dimension(), band_chunk);
         let plane_len = w.width * w.height;
         macro_rules! slices {
             ($t:ty) => {{
@@ -1082,7 +1086,7 @@ impl Hdf5Window {
                         } else {
                             a.iter().copied().collect()
                         };
-                        let mut target: Vec<usize> = unique.iter().map(|b| positions[b][0]).collect();
+                        let mut target: Vec<usize> = unique.iter().map(|b| first_pos[b]).collect();
                         for s in 0..target.len() {
                             while target[s] != s {
                                 let d = target[s];
@@ -1128,10 +1132,16 @@ impl Hdf5Window {
                                 a.iter().copied().collect()
                             };
                             for (k, &band) in unique[i..j].iter().enumerate() {
-                                let src = &vals[k * plane_len..(k + 1) * plane_len];
-                                for &pos in &positions[&band] {
-                                    out[pos * plane_len..(pos + 1) * plane_len].copy_from_slice(src);
-                                }
+                                let dst_pos = first_pos[&band];
+                                out[dst_pos * plane_len..(dst_pos + 1) * plane_len]
+                                    .copy_from_slice(&vals[k * plane_len..(k + 1) * plane_len]);
+                            }
+                        }
+                        for (pos, &band) in bands.iter().enumerate() {
+                            let src_pos = first_pos[&band];
+                            if pos != src_pos {
+                                let src_start = src_pos * plane_len;
+                                out.copy_within(src_start..src_start + plane_len, pos * plane_len);
                             }
                         }
                     }
@@ -1928,6 +1938,10 @@ mod tests {
         let Opened::Window(_, mut multi_src) = open_lazy(&path_multi, path_multi.to_str().unwrap(), None, Box::new(())).unwrap() else {
             panic!("expected multi-band chunked HDF5 file to open by window");
         };
+        // Assert the planner emits one strided run (step 2) within the 4-band chunk, and splits
+        // into two runs when bands sit in separate 1-band chunks.
+        assert_eq!(plan_band_runs(&[1, 3], true, 4), vec![(0, 2, 2)]);
+        assert_eq!(plan_band_runs(&[1, 3], true, 1), vec![(0, 1, 1), (1, 2, 1)]);
         // With single-slice coalescing, [1, 3] needs only 32 B raw + 32 B typed = 64 B (and
         // never triggers the multi-run grow peak).
         let got_odd =

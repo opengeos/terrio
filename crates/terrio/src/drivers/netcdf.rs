@@ -512,23 +512,111 @@ pub(crate) enum Opened {
 /// a contiguous variable) it covers alone. `name` is the file as it was named (a URL, for a copy
 /// downloaded to `path`), which the reader lists as its input; `keep` is held as long as the
 /// reader, for that copy.
+/// Positional file storage with a clearable 64 KiB read-ahead window for small sequential range
+/// reads (such as packed classic netCDF record variables, which `netcdf-reader` 0.13.0 reads one
+/// record per range request). Cleared after open and around each window read so idle readers hold
+/// no cache and in-place file truncation surfaces as an I/O error on the next read.
+struct ReadAheadStorage {
+    inner: hdf5_reader::storage::FileStorage,
+    enabled: std::sync::atomic::AtomicBool,
+    window: std::sync::Mutex<Option<(u64, std::sync::Arc<Vec<u8>>)>>,
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadAheadStorage {
+    const WINDOW_BYTES: usize = 64 * 1024;
+
+    fn new(inner: hdf5_reader::storage::FileStorage) -> Self {
+        Self {
+            inner,
+            enabled: std::sync::atomic::AtomicBool::new(false),
+            window: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn enable(&self) {
+        self.enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        *self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    #[cfg(test)]
+    fn read_count(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn reset_read_count(&self) {
+        self.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl hdf5_reader::storage::Storage for ReadAheadStorage {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<hdf5_reader::storage::StorageBuffer> {
+        use hdf5_reader::storage::StorageBuffer;
+        if !self.enabled.load(std::sync::atomic::Ordering::Relaxed) || len == 0 || len > Self::WINDOW_BYTES {
+            #[cfg(test)]
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return self.inner.read_range(offset, len);
+        }
+        {
+            let guard = self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((start, buf)) = guard.as_ref()
+                && offset >= *start
+                && let Some(rel) = (offset - *start).try_into().ok()
+                && let Some(end) = usize::checked_add(rel, len)
+                && end <= buf.len()
+            {
+                return StorageBuffer::from_shared_owner(buf.clone(), rel, len);
+            }
+        }
+        let avail = self.inner.len().saturating_sub(offset).min(Self::WINDOW_BYTES as u64) as usize;
+        let fetch = avail.max(len);
+        #[cfg(test)]
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let raw = match self.inner.read_range(offset, fetch) {
+            Ok(b) => b,
+            Err(_) if fetch > len => {
+                #[cfg(test)]
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return self.inner.read_range(offset, len);
+            }
+            Err(e) => return Err(e),
+        };
+        let buf = std::sync::Arc::new(raw.as_ref().to_vec());
+        *self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((offset, buf.clone()));
+        StorageBuffer::from_shared_owner(buf, 0, len)
+    }
+}
+
 pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
     enum Pending {
         Window(Box<RasterDataset>, Plan),
         Whole(Box<RasterDataset>),
         WholeFailed(Error),
     }
-    // Keep one positional `FileStorage` handle for both classic (CDF-1/2/5) and NetCDF-4 files:
-    // classic files stay range-backed instead of retaining a memory map across caller operations
-    // (avoiding SIGBUS if the file is truncated in place), and NetCDF-4 shares the handle across
-    // `NcFile`, auxiliary HDF5 metadata reads, and open-time layout classification so atomic path
+    // Keep one positional `FileStorage` handle (wrapped in clearable 64 KiB read-ahead for small
+    // sequential classic record reads) for both classic (CDF-1/2/5) and NetCDF-4 files: classic
+    // files stay range-backed instead of retaining a memory map across caller operations (avoiding
+    // SIGBUS if the file is truncated in place), and NetCDF-4 shares the handle across `NcFile`,
+    // auxiliary HDF5 metadata reads, and open-time layout classification so atomic path
     // replacements cannot cause a mismatched reopen.
-    let (storage, f) = {
+    let (read_ahead, storage, f) = {
         let raw = std::fs::File::open(path).map_err(|e| err(path, e))?;
-        let storage: hdf5_reader::storage::DynStorage =
-            std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?);
+        let read_ahead =
+            std::sync::Arc::new(ReadAheadStorage::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?));
+        let storage: hdf5_reader::storage::DynStorage = read_ahead.clone();
         let f = NcFile::from_storage(storage.clone()).map_err(|e| err(path, e))?;
-        (Some(storage), f)
+        (read_ahead, Some(storage), f)
     };
     let pending = with_parsed(
         &f,
@@ -593,9 +681,13 @@ pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: B
             Ok(Pending::Window(Box::new(ds), plan))
         },
     )?;
+    read_ahead.clear();
+    if matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5) {
+        read_ahead.enable();
+    }
     Ok(match pending {
         Pending::Window(ds, plan) => {
-            let window = NcWindow { file: f, path: path.to_path_buf(), plan, inputs: vec![name.to_string()], _keep: keep };
+            let window = NcWindow { file: f, read_ahead, path: path.to_path_buf(), plan, inputs: vec![name.to_string()], _keep: keep };
             Opened::Window(ds, Box::new(window))
         }
         Pending::Whole(ds) => Opened::Whole(ds),
@@ -1162,14 +1254,14 @@ impl Plan {
         }
         let in_slice_order = bands.windows(2).all(|w| w[0] < w[1]);
         if !in_slice_order {
-            // Sort and deduplicate reordered or repeated bands so consecutive bands still coalesce
-            // into single slice reads and each distinct band is decoded once before scattering
-            // planes back to caller order.
-            let mut positions: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+            // Sort and deduplicate reordered or repeated bands using O(unique bands) planning
+            // memory (storing only each distinct band's first output position) so repeated bands
+            // do not allocate a position list proportional to `bands.len()`.
+            let mut first_pos: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
             for (pos, &b) in bands.iter().enumerate() {
-                positions.entry(b).or_default().push(pos);
+                first_pos.entry(b).or_insert(pos);
             }
-            let unique: Vec<usize> = positions.keys().copied().collect();
+            let unique: Vec<usize> = first_pos.keys().copied().collect();
             let mut unique_runs: Vec<(usize, usize)> = Vec::new();
             let mut i = 0;
             while i < unique.len() {
@@ -1215,7 +1307,7 @@ impl Plan {
                 }
                 let (i, j) = unique_runs[0];
                 out = read_run(i, j)?;
-                let mut target: Vec<usize> = unique.iter().map(|b| positions[b][0]).collect();
+                let mut target: Vec<usize> = unique.iter().map(|b| first_pos[b]).collect();
                 for s in 0..target.len() {
                     while target[s] != s {
                         let d = target[s];
@@ -1243,10 +1335,15 @@ impl Plan {
                     }
                     let vals = read_run(i, j)?;
                     for (k, &band) in unique[i..j].iter().enumerate() {
-                        let src = &vals[k * plane_len..(k + 1) * plane_len];
-                        for &pos in &positions[&band] {
-                            out[pos * plane_len..(pos + 1) * plane_len].copy_from_slice(src);
-                        }
+                        let dst_pos = first_pos[&band];
+                        out[dst_pos * plane_len..(dst_pos + 1) * plane_len].copy_from_slice(&vals[k * plane_len..(k + 1) * plane_len]);
+                    }
+                }
+                for (pos, &band) in bands.iter().enumerate() {
+                    let src_pos = first_pos[&band];
+                    if pos != src_pos {
+                        let src_start = src_pos * plane_len;
+                        out.copy_within(src_start..src_start + plane_len, pos * plane_len);
                     }
                 }
             }
@@ -1331,6 +1428,7 @@ impl Plan {
 /// The reader of the windows of a variable of a local file.
 pub(crate) struct NcWindow {
     file: NcFile,
+    read_ahead: std::sync::Arc<ReadAheadStorage>,
     path: std::path::PathBuf,
     plan: Plan,
     inputs: Vec<String>,
@@ -1379,6 +1477,17 @@ impl crate::cog::WindowSource for NcWindow {
         if let Some(c) = cancel {
             c.check()?;
         }
+        // Invalidate any prior read-ahead buffer before reading so in-place truncation surfaces
+        // as an I/O error rather than returning cached bytes, and clear again when returning so
+        // idle windows retain no cache buffer.
+        self.read_ahead.clear();
+        struct ClearOnDrop<'a>(&'a ReadAheadStorage);
+        impl Drop for ClearOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+        let _clear = ClearOnDrop(&self.read_ahead);
         let p = &self.plan;
         window.check(p.cols, p.rows)?;
         let bands = crate::cog::read_bands(bands, p.bands)?;
@@ -1864,5 +1973,29 @@ mod tests {
         let scatter_err =
             crate::dataset::fallible::with_usable_memory(Some(23 << 20), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1]));
         assert!(matches!(scatter_err, Err(Error::ResourceLimit(_))), "{scatter_err:?}");
+    }
+
+    /// `ReadAheadStorage` coalesces sequential small range reads (such as packed classic netCDF
+    /// record variables, which `netcdf-reader` requests one record at a time) into bounded 64 KiB
+    /// positional reads rather than issuing one OS read per record.
+    #[test]
+    fn read_ahead_storage_coalesces_sequential_small_reads() {
+        use hdf5_reader::storage::Storage as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("packed.bin");
+        let n_records = 100_000usize;
+        let payload: Vec<u8> = (0..n_records * 4).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let storage = ReadAheadStorage::new(hdf5_reader::storage::FileStorage::from_file(file).unwrap());
+        storage.enable();
+        storage.reset_read_count();
+        for rec in 0..n_records {
+            let off = (rec * 4) as u64;
+            let got = storage.read_range(off, 4).unwrap();
+            assert_eq!(got.as_ref(), &payload[rec * 4..(rec + 1) * 4]);
+        }
+        // 400,000 bytes / 64 KiB = 7 positional reads instead of 100,000.
+        assert!(storage.read_count() <= 16, "expected <= 16 positional reads, got {}", storage.read_count());
     }
 }
