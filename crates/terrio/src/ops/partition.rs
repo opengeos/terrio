@@ -683,7 +683,9 @@ mod tests {
         let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GPKG), ..Default::default() };
         let written = partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Create).unwrap();
         // An append that was killed leaves its lock file.
-        std::fs::write(std::path::Path::new(&written[0]).with_file_name(".part.gpkg.terrio-lock"), "").unwrap();
+        let part = std::path::Path::new(&written[0]);
+        let lock = format!(".{}{}", part.file_name().unwrap().to_str().unwrap(), crate::update_lock::SUFFIX);
+        std::fs::write(part.with_file_name(lock), "").unwrap();
         partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Overwrite).unwrap();
     }
 

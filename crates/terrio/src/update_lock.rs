@@ -28,7 +28,8 @@ impl UpdateLock {
         for _ in 0..16 {
             let file = OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
             if let Err(e) = file.try_lock().map_err(io::Error::from) {
-                if e.kind() != io::ErrorKind::WouldBlock {
+                // After any other error, another update may hold the lock on this file.
+                if e.kind() == io::ErrorKind::Unsupported {
                     // No locks on this file system: no lock file left behind.
                     let _ = std::fs::remove_file(&path);
                 }
