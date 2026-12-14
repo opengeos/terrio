@@ -42,9 +42,10 @@ all geospatial algorithms to `crates/terrio` and targeting both native R and Web
 - [ ] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`
       (preserving in-memory CRS/name overrides), and `as_sf()`, with numerical conformance
       tests against `terra`/`sf`/GDAL.
-- [ ] Deferred follow-ups (separate PRs after shared core support in `crates/terrio`):
-      GeoArrow / Arrow C Stream and native-Rust GeoParquet I/O, multidimensional Zarr cubes,
-      remote byte-range streaming, and any downstream C-ABI (`LinkingTo: terrio`) surface.
+
+The R interface should reflect capabilities available in `terrio` core; additional core
+features (such as GeoArrow/GeoParquet, multidimensional Zarr cubes, and remote range reads)
+can be exposed in follow-up PRs rather than re-implemented on the R side.
 
 ## Hyperspectral data I/O (#1414)
 
