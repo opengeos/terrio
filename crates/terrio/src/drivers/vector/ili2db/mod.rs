@@ -139,7 +139,9 @@ fn schema(catalog: &Catalog, header: &[String], empty: bool) -> Result<(Vec<u8>,
 }
 
 fn check_topic(topic: &Topic) -> Result<()> {
-    let what = if topic.is_abstract || topic.extends.is_some() {
+    let what = if topic.is_view_topic {
+        "VIEW TOPIC"
+    } else if topic.is_abstract || topic.extends.is_some() {
         "topic inheritance"
     } else if topic.has_oid {
         "OID AS"
@@ -158,13 +160,22 @@ fn add_table(builder: &mut Builder, topic: &Topic, class: &Class) -> Result<()> 
     if class.is_structure || class.is_abstract || class.extended || class.extends.is_some() || class.has_oid {
         return Err(unsupported(format_args!("structures, inheritance and OID AS ({of})")));
     }
+    if class.has_constraints {
+        return Err(unsupported(format_args!("class constraints ({of})")));
+    }
     let table = format!("{}_{of}", topic.name).to_ascii_lowercase();
+    if ["gpkg_", "gpkgext_", "sqlite_", "rtree_"].iter().any(|p| table.starts_with(p)) {
+        return Err(unsupported(format_args!("the table name '{table}', which is reserved by GeoPackage or SQLite")));
+    }
     if topic.name.len() > MAX_TOPIC || table.len() > MAX_TABLE || !is_plain(&table) {
         return Err(unsupported(format_args!("the table name '{table}', which would be shortened or changed")));
     }
     let mut columns: Vec<String> = Vec::new();
     let mut declarations = String::new();
     for attribute in &class.attributes {
+        if attribute.transient {
+            return Err(unsupported(format_args!("TRANSIENT attributes ({of}.{})", attribute.name)));
+        }
         let column = attribute.name.to_ascii_lowercase();
         let taken = column == "t_id" || column == "t_basket" || columns.contains(&column);
         let reserved = RESERVED.split_ascii_whitespace().any(|w| w == column);
@@ -226,6 +237,8 @@ mod tests {
             "CLASS C = Name : TEXT; END C;",
             "CLASS C = C : TEXT; END C;",
             "CLASS C (ABSTRACT) = x : TEXT; END C;",
+            "CLASS C = x (TRANSIENT) : TEXT := \"x\"; END C;",
+            "CLASS C = x : TEXT; UNIQUE x; END C;",
             "STRUCTURE S = x : TEXT; END S;",
             "DOMAIN D = TEXT*5;",
             "OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
@@ -234,6 +247,18 @@ mod tests {
             let e = import(topic).err().unwrap().to_string();
             assert!(e.contains("not supported yet"), "{topic}: {e}");
         }
+        // Reserved GeoPackage metadata table name.
+        let reserved_gpkg =
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC Gpkg = CLASS Contents = END Contents; END Gpkg; END M.";
+        let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), reserved_gpkg.to_vec())]).err().unwrap();
+        assert!(e.to_string().contains("reserved"), "{e}");
+        // VIEW TOPIC is rejected rather than silently dropping views.
+        let view_topic = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = x : TEXT; END C; END T; VIEW TOPIC Vt = VIEW V PROJECTION OF T.C; = ALL OF C; END V; END Vt; END M.";
+        let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), view_topic.to_vec())]).err().unwrap();
+        assert!(e.to_string().contains("VIEW TOPIC"), "{e}");
+        // Index name colliding with another class's table name.
+        let index_collision = import("CLASS C = END C; CLASS C_t_basket_idx = END C_t_basket_idx;").err().unwrap();
+        assert!(index_collision.to_string().contains("collides"), "{index_collision}");
         let ili = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = END C; END T; END M.";
         let with_object = EMPTY.replace(r#"<M.T BID="b"/>"#, r#"<M.T BID="b"><M.T.C TID="1"/></M.T>"#);
         let e = import_interlis_ili2db_bytes(with_object.as_bytes(), None, &[("m.ili".into(), ili.to_vec())]).err().unwrap();

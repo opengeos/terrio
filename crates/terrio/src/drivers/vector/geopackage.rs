@@ -776,11 +776,21 @@ impl Builder {
         Ok(())
     }
 
-    /// Adds a vector layer, with its R-tree index.
     /// Adds an empty attribute table declared by its own statement, with one index.
     pub(super) fn add_declared_table(&mut self, sql: String, index: sqlite::Index) -> Result<()> {
         let name = index.table.clone();
-        self.claim(&name)?;
+        // SQLite places tables and indexes in the same schema namespace.
+        if self.names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            || self.names.iter().any(|n| n.eq_ignore_ascii_case(&index.name))
+            || name.eq_ignore_ascii_case(&index.name)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "table '{}' or index '{}' collides with an existing schema name",
+                name, index.name
+            )));
+        }
+        self.names.push(name.clone());
+        self.names.push(index.name.clone());
         self.contents.push(vec![
             Value::Text(name.clone()),
             Value::Text("attributes".into()),
@@ -798,6 +808,7 @@ impl Builder {
         Ok(())
     }
 
+    /// Adds a vector layer, with its R-tree index.
     pub(crate) fn add_layer(&mut self, layer: &Layer) -> Result<()> {
         self.add_layer_with_options(layer, &Default::default())
     }

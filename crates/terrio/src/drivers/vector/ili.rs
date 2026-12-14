@@ -61,6 +61,8 @@ pub(crate) struct Import {
 pub(crate) struct Topic {
     pub name: String,
     pub is_abstract: bool,
+    /// `VIEW TOPIC`: declares views rather than ordinary data classes.
+    pub is_view_topic: bool,
     pub extends: Option<String>,
     /// `OID AS`: the objects of the topic have identifiers of that type.
     pub has_oid: bool,
@@ -80,6 +82,9 @@ pub(crate) struct Class {
     pub extends: Option<String>,
     /// `OID AS`: the class gives its objects identifiers of a type.
     pub has_oid: bool,
+    /// Whether the class declares constraints (`UNIQUE`, `CONSTRAINT`, `EXISTENCE`, `SET`,
+    /// `MANDATORY`, or `NO`) skipped by the parser.
+    pub has_constraints: bool,
     pub attributes: Vec<Attribute>,
 }
 
@@ -102,6 +107,8 @@ pub(crate) struct Attribute {
     pub only_mandatory: bool,
     /// `(EXTENDED)`: the attribute extends the one of the same name of a base class (manual 2.6.1).
     pub extended: bool,
+    /// `(TRANSIENT)`: computed attribute not stored in transfer tables.
+    pub transient: bool,
     pub ty: Type,
 }
 
@@ -132,7 +139,7 @@ pub(crate) struct Role {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Type {
-    /// `TEXT`, `MTEXT`, `NAME`, `URI`, formatted values, object identifiers, black boxes, class
+    /// `NAME`, `URI`, formatted values, object identifiers, black boxes, class
     /// types and text alignments: values written as text.
     Text,
     /// `TEXT` and `MTEXT`, with the length of `*n`; values written as text.
@@ -565,7 +572,9 @@ impl Parser {
                     "TOPIC" => model.topics.push(self.topic()?),
                     "VIEW" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "TOPIC") => {
                         self.i += 1;
-                        model.topics.push(self.topic()?);
+                        let mut topic = self.topic()?;
+                        topic.is_view_topic = true;
+                        model.topics.push(topic);
                     }
                     "STRUCTURE" | "CLASS" => model.classes.push(self.class()?),
                     _ => self.definition(&mut model.domains)?,
@@ -735,7 +744,10 @@ impl Parser {
                         class.has_oid = true;
                         self.skip_statement()?;
                     }
-                    "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
+                    "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
+                        class.has_constraints = true;
+                        self.skip_statement()?;
+                    }
                     "ATTRIBUTE" => self.i += 1,
                     // Parameters have the form of attributes and are not part of the data.
                     "PARAMETER" => {
@@ -757,7 +769,9 @@ impl Parser {
 
     fn attribute(&mut self) -> Res<Attribute> {
         let name = self.ident()?;
-        let extended = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?.iter().any(|f| f == "EXTENDED");
+        let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
+        let extended = flags.iter().any(|f| f == "EXTENDED");
+        let transient = flags.iter().any(|f| f == "TRANSIENT");
         self.expect_sym(":")?;
         let mandatory = self.eat_kw("MANDATORY");
         let only_mandatory = mandatory && (self.is_sym(";") || self.is_sym(":="));
@@ -772,7 +786,7 @@ impl Parser {
             }
         }
         self.expect_sym(";")?;
-        Ok(Attribute { name, mandatory, only_mandatory, extended, ty })
+        Ok(Attribute { name, mandatory, only_mandatory, extended, transient, ty })
     }
 
     fn association(&mut self) -> Res<Association> {
