@@ -1715,7 +1715,15 @@ pub(crate) fn open_remote_flatgeobuf(path: &str, options: &VectorOpenOptions, ba
     let (layer, source) = FgbSource::open_remote(path, batch, rect).map_err(|e| crate::dataset::naming_remote_dataset(e, path))?;
     let name = flatgeobuf_file_name(&crate::vfs::Location::parse(path));
     let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
-    crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(shown), false)?;
+    let declared = layer.name.as_str();
+    let raw_stem = std::path::Path::new(shown).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty());
+    let normalized_stem = std::path::Path::new(&name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty());
+    let normalized_selected = normalized_stem.is_some_and(|stem| {
+        !options.layers.is_empty() && options.layers.iter().all(|req| req == declared || req == stem || raw_stem == Some(req.as_str()))
+    });
+    if !normalized_selected {
+        crate::dataset::layer_selection(&options.layers, &[declared], Some(shown), false)?;
+    }
     let layer = crate::dataset::fix_layer(layer, &name, VectorDriver::FlatGeobuf);
     Ok(FeatureReader::new(layer, Box::new(source)).with_range(options).naming(path))
 }

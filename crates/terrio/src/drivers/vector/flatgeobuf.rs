@@ -485,8 +485,8 @@ pub(crate) fn is_remote(path: &str) -> bool {
 /// features found, each step's ranges fetched together through the block cache. Its layer is named
 /// after the file. `None` for other paths, for a file without an index, and for a bbox that
 /// contains the header's extent (every feature is inside it: see [`covers_extent`]), which
-/// [`crate::stream::remote_flatgeobuf`] reads without its index, as the stream of the features that
-/// `open_vector` decodes too; a file without an index and a bbox take a download without it.
+/// [`crate::stream::remote_flatgeobuf`] reads without its index, as `open_vector` decodes it from
+/// the stream too. A file without an index and a bbox takes a download without it.
 #[cfg(remote)]
 pub(crate) fn read_remote(path: &str, bbox: (f64, f64, f64, f64)) -> Result<Option<Layer>> {
     use crate::formats::VectorDriver;

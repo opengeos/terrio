@@ -118,4 +118,52 @@ fn a_remote_flatgeobuf_opens_from_its_features_as_they_arrive() {
             assert!(err.contains("no layer named nope"), "{name}: {err}");
         }
     }
+
+    // An unindexed file (containing features without geometry so the writer omits the spatial
+    // index) also opens without a bbox from the stream in two requests and no temporary copy.
+    let mut unindexed = Layer::new("unindexed").with_epsg(4326);
+    unindexed.add_field(FieldDef::new("i", FieldType::Integer));
+    for k in 0..500usize {
+        unindexed.push(Feature {
+            fid: k as u64,
+            geometry: (k % 9 != 0).then(|| Geometry::point(-100.0 + k as f64 * 0.01, 40.0)),
+            attributes: vec![FieldValue::Integer(k as i64)],
+        });
+    }
+    let unindexed_local = dir.path().join("unindexed.fgb");
+    terrio::write_vector(&[unindexed], unindexed_local.to_str().unwrap(), &Default::default()).unwrap();
+    let unindexed_len = std::fs::metadata(&unindexed_local).unwrap().len();
+    let unindexed_url = format!("{base}/unindexed.fgb");
+    requests.store(0, Ordering::SeqCst);
+    sent.store(0, Ordering::SeqCst);
+    let got = terrio::open_vector(&unindexed_url, &Default::default()).unwrap();
+    let want = terrio::open_vector(unindexed_local.to_str().unwrap(), &Default::default()).unwrap();
+    same_layer(&got, &want, "unindexed");
+    assert_eq!(requests.load(Ordering::SeqCst), 2, "unindexed");
+    assert!(sent.load(Ordering::SeqCst) <= unindexed_len, "unindexed bytes");
+
+    // A URL whose file name is normalized on download (e.g., Windows-reserved `CON.fgb` ->
+    // `download-CON.fgb`) retains the normalized filename-stem alias alongside the declared
+    // header name and the raw URL stem.
+    #[cfg(not(windows))]
+    {
+        let mut reserved = Layer::new("layer").with_epsg(4326);
+        reserved.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: Vec::new() });
+        let reserved_local = dir.path().join("CON.fgb");
+        terrio::write_vector(&[reserved], reserved_local.to_str().unwrap(), &Default::default()).unwrap();
+        let reserved_url = format!("{base}/CON.fgb");
+        let default_got = terrio::open_vector(&reserved_url, &Default::default()).unwrap();
+        assert_eq!(default_got.layers[0].name, "download-CON");
+        for alias in ["download-CON", "CON", "layer"] {
+            let opts = VectorOpenOptions { layers: vec![alias.into()], ..Default::default() };
+            let got = terrio::open_vector(&reserved_url, &opts).unwrap();
+            assert_eq!(got.layers[0].name, "download-CON", "alias {alias}");
+            assert_eq!(got.layers[0].features.len(), 1, "alias {alias}");
+        }
+        let err = terrio::open_vector(&reserved_url, &VectorOpenOptions { layers: vec!["nope".into()], ..Default::default() })
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("no layer named nope"), "{err}");
+    }
 }
