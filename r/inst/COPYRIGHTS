@@ -1,0 +1,30 @@
+Copyright and license summary for R package 'terrio':
+
+- R bindings and upstream 'terrio' Rust library:
+  Copyright (c) 2026 Qiusheng Wu and Terrio contributors (MIT).
+  Upstream 'terrio' includes pure-Rust ports and adaptations from GDAL, PROJ,
+  exactextract (Apache-2.0), and c-blosc/FastLZ (BSD-3-Clause/MIT);
+  see upstream NOTICE files in the vendored 'terrio' and 'terrio-crs' crates.
+
+- License distribution across vendored Rust crates (full attribution in inst/AUTHORS):
+  * (Apache-2.0 OR MIT) AND BSD-3-Clause (1 crate(s))
+  * (MIT OR Apache-2.0) AND IJG (1 crate(s))
+  * (MIT OR Apache-2.0) AND Unicode-3.0 (1 crate(s))
+  * 0BSD OR MIT OR Apache-2.0 (1 crate(s))
+  * Apache-2.0 (2 crate(s))
+  * Apache-2.0 OR MIT (8 crate(s))
+  * Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (2 crate(s))
+  * BSD-2-Clause (1 crate(s))
+  * BSD-2-Clause OR Apache-2.0 OR MIT (2 crate(s))
+  * CC0-1.0 OR MIT-0 OR Apache-2.0 (1 crate(s))
+  * MIT (29 crate(s))
+  * MIT AND MPL-2.0 AND Apache-2.0 (1 crate(s))
+  * MIT OR Apache-2.0 (79 crate(s))
+  * MIT OR Apache-2.0 OR LGPL-2.1-or-later (1 crate(s))
+  * MIT OR Apache-2.0 OR Zlib (2 crate(s))
+  * MIT OR Zlib OR Apache-2.0 (2 crate(s))
+  * MIT/Apache-2.0 (5 crate(s))
+  * Unlicense OR MIT (4 crate(s))
+  * Unlicense/MIT (1 crate(s))
+  * Zlib (2 crate(s))
+  * Zlib OR Apache-2.0 OR MIT (2 crate(s))

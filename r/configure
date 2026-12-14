@@ -1,0 +1,100 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+if [ -d "${HOME}/.cargo/bin" ]; then
+  export PATH="${PATH}:${HOME}/.cargo/bin"
+fi
+
+CARGO_VERSION="$(cargo --version 2>/dev/null)"
+if [ $? -ne 0 ] || [ -z "${CARGO_VERSION}" ]; then
+  echo "-------------- ERROR: CONFIGURATION FAILED --------------------"
+  echo ""
+  echo "The cargo command is not available. To install Rust (>= 1.90.0),"
+  echo "please refer to the official instructions:"
+  echo ""
+  echo "  https://www.rust-lang.org/tools/install"
+  echo ""
+  echo "---------------------------------------------------------------"
+  exit 1
+fi
+
+RUSTC_VERSION="$(rustc --version 2>/dev/null || true)"
+
+# Report Rust versions to comply with CRAN policy
+echo "using Rust package manager: '${CARGO_VERSION}'"
+echo "using Rust compiler: '${RUSTC_VERSION}'"
+
+RUSTC_VER_NUM="$(echo "${RUSTC_VERSION}" | awk '{print $2}' | cut -d'-' -f1)"
+if [ -n "${RUSTC_VER_NUM}" ]; then
+  MAJOR="$(echo "${RUSTC_VER_NUM}" | cut -d'.' -f1)"
+  MINOR="$(echo "${RUSTC_VER_NUM}" | cut -d'.' -f2)"
+  if [ "${MAJOR}" -lt 1 ] 2>/dev/null || { [ "${MAJOR}" -eq 1 ] 2>/dev/null && [ "${MINOR}" -lt 90 ] 2>/dev/null; }; then
+    echo "ERROR: rustc >= 1.90.0 is required by terrio (found ${RUSTC_VER_NUM})."
+    exit 1
+  fi
+fi
+
+TARGET=""
+TARGET_SUBDIR=""
+if [ "$(uname)" = "Emscripten" ]; then
+  TARGET="wasm32-unknown-emscripten"
+  TARGET_SUBDIR="wasm32-unknown-emscripten/"
+fi
+
+if [ -n "${SAVVY_PROFILE}" ]; then
+  PROFILE="${SAVVY_PROFILE}"
+elif [ "${DEBUG}" = "true" ]; then
+  PROFILE="dev"
+else
+  PROFILE="release"
+fi
+
+if [ "${PROFILE}" = "dev" ]; then
+  LIBDIR_PROFILE="debug"
+else
+  LIBDIR_PROFILE="${PROFILE}"
+fi
+
+CARGO_JOBS_VAL="${CARGO_JOBS:-2}"
+
+FEATURE_FLAGS=""
+if [ -n "${SAVVY_FEATURES}" ]; then
+  FEATURE_FLAGS="--features ${SAVVY_FEATURES}"
+fi
+
+LOCAL_CRATES_DIR=""
+if [ -n "${TERRIO_LOCAL_CRATES_DIR}" ] && [ -f "${TERRIO_LOCAL_CRATES_DIR}/terrio/Cargo.toml" ]; then
+  LOCAL_CRATES_DIR="$(cd "${TERRIO_LOCAL_CRATES_DIR}" && pwd)"
+elif [ -f "../crates/terrio/Cargo.toml" ]; then
+  LOCAL_CRATES_DIR="$(cd "../crates" && pwd)"
+fi
+
+BEFORE_CARGO_BUILD=""
+if [ -f "src/rust/vendor.tar.xz" ]; then
+  VENDORING="yes"
+  OFFLINE_OPTION="--offline"
+  BEFORE_CARGO_BUILD="${BEFORE_CARGO_BUILD}"' export CARGO_HOME="$$(pwd)/.cargo" \&\&'
+else
+  VENDORING="no"
+  OFFLINE_OPTION=""
+fi
+
+if [ "$(uname)" = "Darwin" ]; then
+  MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+  echo "using macOS deployment target: ${MACOSX_DEPLOYMENT_TARGET}"
+  BEFORE_CARGO_BUILD="${BEFORE_CARGO_BUILD}"' export MACOSX_DEPLOYMENT_TARGET="'"${MACOSX_DEPLOYMENT_TARGET}"'" \&\&'
+fi
+
+sed \
+  -e "s|@TARGET@|${TARGET}|g" \
+  -e "s|@TARGET_SUBDIR@|${TARGET_SUBDIR}|g" \
+  -e "s|@PROFILE@|${PROFILE}|g" \
+  -e "s|@LIBDIR_PROFILE@|${LIBDIR_PROFILE}|g" \
+  -e "s|@CARGO_JOBS@|${CARGO_JOBS_VAL}|g" \
+  -e "s|@FEATURE_FLAGS@|${FEATURE_FLAGS}|g" \
+  -e "s|@VENDORING@|${VENDORING}|g" \
+  -e "s|@OFFLINE_OPTION@|${OFFLINE_OPTION}|g" \
+  -e "s|@LOCAL_CRATES_DIR@|${LOCAL_CRATES_DIR}|g" \
+  -e "s|@BEFORE_CARGO_BUILD@|${BEFORE_CARGO_BUILD}|g" \
+  src/Makevars.in > src/Makevars

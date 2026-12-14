@@ -1,0 +1,150 @@
+Authors of vendored Rust crates included in terrio:
+
+- adler2 2.0.1 (0BSD OR MIT OR Apache-2.0): Jonas Schievink, oyvindln
+- allocator-api2 0.2.22 (MIT OR Apache-2.0): Zakarum
+- approx 0.5.1 (Apache-2.0): Brendan Zabarauskas
+- autocfg 1.5.2 (Apache-2.0 OR MIT): Josh Stone
+- bin-rs 0.1.0 (MIT): mith-mmk
+- bitflags 2.13.2 (MIT OR Apache-2.0): The Rust Project Developers
+- bitflags 1.3.2 (MIT/Apache-2.0): The Rust Project Developers
+- bumpalo 3.20.4 (MIT OR Apache-2.0): Nick Fitzgerald
+- bytemuck 1.25.2 (Zlib OR Apache-2.0 OR MIT): Lokathor
+- byteorder 1.5.1 (Unlicense OR MIT): Andrew Gallant
+- byteorder-lite 0.1.0 (Unlicense OR MIT): image-rs (byteorder-lite contributors)
+- cc 1.14.0 (MIT OR Apache-2.0): rust-lang (cc contributors)
+- cfg_aliases 0.2.2 (MIT): Zicklag
+- cfg-if 1.0.5 (MIT OR Apache-2.0): Alex Crichton
+- constant_time_eq 0.6.2 (CC0-1.0 OR MIT-0 OR Apache-2.0): Cesar Eduardo Barros
+- core_detect 1.0.0 (MIT/Apache-2.0): Thom Chiovoloni
+- crc32fast 1.5.6 (MIT OR Apache-2.0): Sam Rijs, Alex Crichton
+- crossbeam-deque 0.8.8 (MIT OR Apache-2.0): crossbeam-rs (crossbeam-deque contributors)
+- crossbeam-epoch 0.9.21 (MIT OR Apache-2.0): crossbeam-rs (crossbeam-epoch contributors)
+- crossbeam-utils 0.8.23 (MIT OR Apache-2.0): crossbeam-rs (crossbeam-utils contributors)
+- crunchy 0.2.4 (MIT): Eira Fransham
+- either 1.19.0 (MIT OR Apache-2.0): rayon-rs (either contributors)
+- encoding_rs 0.8.44 ((Apache-2.0 OR MIT) AND BSD-3-Clause): Henri Sivonen
+- equivalent 1.0.3 (Apache-2.0 OR MIT): indexmap-rs (equivalent contributors)
+- errno 0.3.15 (MIT OR Apache-2.0): Chris Wong, Dan Gohman
+- fallible-streaming-iterator 0.1.9 (MIT/Apache-2.0): Steven Fackler
+- fastrand 2.5.0 (Apache-2.0 OR MIT): Stjepan Glavina
+- fax 0.2.7 (MIT): Sebastian K
+- fdeflate 0.3.7 (MIT OR Apache-2.0): The image-rs Developers
+- fearless_simd 1.3.0 (Apache-2.0 OR MIT): Raph Levien
+- filetime 0.2.30 (MIT/Apache-2.0): Alex Crichton
+- find-msvc-tools 0.1.18 (MIT OR Apache-2.0): rust-lang (find-msvc-tools contributors)
+- flatbuffers 24.12.23 (Apache-2.0): Robert Winslow, FlatBuffers Maintainers
+- flate2 1.1.11 (MIT OR Apache-2.0): Alex Crichton, Josh Triplett
+- flatgeobuf 6.0.0 (BSD-2-Clause): Pirmin Kalberer
+- float_next_after 2.0.0 (MIT): Bronson Brown-deVost
+- foldhash 0.2.0 (Zlib): Orson Peters
+- geo 0.34.0 (MIT OR Apache-2.0): georust (geo contributors)
+- geo-traits 0.3.0 (MIT OR Apache-2.0): georust (geo-traits contributors)
+- geo-types 0.7.21 (MIT OR Apache-2.0): georust (geo-types contributors)
+- geographiclib-rs 0.2.7 (MIT): georust (geographiclib-rs contributors)
+- geozero 0.15.1 (MIT OR Apache-2.0): Pirmin Kalberer, Yuri Astrakhan
+- getrandom 0.4.4 (MIT OR Apache-2.0): The Rand Project Developers
+- half 2.7.1 (MIT OR Apache-2.0): Kathryn Long
+- hash32 0.3.1 (MIT OR Apache-2.0): Jorge Aparicio
+- hashbrown 0.17.2 (MIT OR Apache-2.0): rust-lang (hashbrown contributors)
+- hashbrown 0.16.1 (MIT OR Apache-2.0): Amanieu dAntras
+- heapless 0.9.4 (MIT OR Apache-2.0): Jorge Aparicio, Per Lindgren, Emil Fresk
+- i_float 5.0.0 (MIT): Nail Sharipov
+- i_key_sort 0.12.0 (MIT): Nail Sharipov
+- i_overlay 9.3.0 (MIT OR Apache-2.0): Nail Sharipov
+- i_shape 5.0.0 (MIT): Nail Sharipov
+- i_tree 0.20.0 (MIT): Nail Sharipov
+- image-webp 0.2.5 (MIT OR Apache-2.0): image-rs (image-webp contributors)
+- indexmap 2.15.0 (Apache-2.0 OR MIT): indexmap-rs (indexmap contributors)
+- itoa 1.0.19 (MIT OR Apache-2.0): David Tolnay
+- jpeg-decoder 0.3.2 (MIT OR Apache-2.0): The image-rs Developers
+- jpeg-encoder 0.7.1 ((MIT OR Apache-2.0) AND IJG): Volker Ströbel
+- js-sys 0.3.107 (MIT OR Apache-2.0): The wasm-bindgen Developers
+- libc 0.2.191 (MIT OR Apache-2.0): rust-lang (libc contributors)
+- libm 0.2.16 (MIT): Alex Crichton, Amanieu dAntras, Jorge Aparicio, Trevor Gross
+- linux-raw-sys 0.12.1 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT): Dan Gohman
+- log 0.4.35 (MIT OR Apache-2.0): The Rust Project Developers
+- lz4_flex 0.14.2 (MIT): Pascal Seitz, Arthur Silva, ticki
+- memchr 2.8.4 (Unlicense OR MIT): Andrew Gallant, bluss
+- memmap2 0.9.12 (MIT OR Apache-2.0): Dan Burkert, Yevhenii Reizner, The Contributors
+- miniz_oxide 0.9.1 (MIT OR Zlib OR Apache-2.0): Frommi, oyvindln, Rich Geldreich richgel99@gmail.com
+- miniz_oxide 0.8.9 (MIT OR Zlib OR Apache-2.0): Frommi, oyvindln, Rich Geldreich richgel99@gmail.com
+- multiversion_no_op 1.0.0 (Apache-2.0 OR MIT): Henri Sivonen
+- nix 0.32.0 (MIT): nix-rust (nix contributors)
+- num-traits 0.2.19 (MIT OR Apache-2.0): The Rust Project Developers
+- once_cell 1.21.4 (MIT OR Apache-2.0): Aleksey Kladov
+- ordered-float 5.5.1 (MIT): Jonathan Reem, Matt Brubeck
+- png 0.18.1 (MIT OR Apache-2.0): The image-rs Developers
+- proc-macro2 1.0.107 (MIT OR Apache-2.0): David Tolnay, Alex Crichton
+- quick-error 2.0.1 (MIT/Apache-2.0): Paul Colomiets, Colin Kiegel
+- quick-xml 0.42.0 (MIT): tafia (quick-xml contributors)
+- quote 1.0.47 (MIT OR Apache-2.0): David Tolnay
+- r-efi 7.2.0 (MIT OR Apache-2.0 OR LGPL-2.1-or-later): r-efi (r-efi contributors)
+- rand 0.10.5 (MIT OR Apache-2.0): The Rand Project Developers, The Rust Project Developers
+- rand_core 0.10.1 (MIT OR Apache-2.0): The Rand Project Developers
+- rand_pcg 0.10.3 (MIT OR Apache-2.0): The Rand Project Developers
+- rayon 1.12.0 (MIT OR Apache-2.0): rayon-rs (rayon contributors)
+- rayon-core 1.13.0 (MIT OR Apache-2.0): rayon-rs (rayon-core contributors)
+- robust 1.2.0 (MIT OR Apache-2.0): The Spade Developers, The GeoRust Developers
+- rstar 0.14.0 (MIT OR Apache-2.0): Stefan Altmayer, The Georust Developers
+- rustc_version 0.4.1 (MIT OR Apache-2.0): djc (rustc_version contributors)
+- rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT): Dan Gohman, Jakub Konka
+- rustversion 1.0.23 (MIT OR Apache-2.0): David Tolnay
+- same-file 1.0.6 (Unlicense/MIT): Andrew Gallant
+- savvy 0.11.0 (MIT): Hiroaki Yutani
+- savvy-bindgen 0.11.0 (MIT): Hiroaki Yutani
+- savvy-ffi 0.11.0 (MIT): Hiroaki Yutani
+- savvy-macro 0.11.0 (MIT): Hiroaki Yutani
+- scopeguard 1.2.0 (MIT OR Apache-2.0): bluss
+- semver 1.0.28 (MIT OR Apache-2.0): David Tolnay
+- serde 1.0.230 (MIT OR Apache-2.0): Erick Tryzelaar, David Tolnay
+- serde_core 1.0.230 (MIT OR Apache-2.0): Erick Tryzelaar, David Tolnay
+- serde_derive 1.0.230 (MIT OR Apache-2.0): Erick Tryzelaar, David Tolnay
+- serde_json 1.0.157 (MIT OR Apache-2.0): serde-rs (serde_json contributors)
+- shlex 2.0.1 (MIT OR Apache-2.0): comex, Fenhl, Adrian Taylor, Alex Touchet, Daniel Parks, Garrett Berg
+- sif-itree 0.4.1 (MIT OR Apache-2.0): Adam Reichold
+- simd-adler32 0.3.10 (MIT): Marvin Countryman
+- simdutf8 0.1.5 (MIT OR Apache-2.0): Hans Kratz
+- smallvec 1.16.6 (MIT OR Apache-2.0): The Servo Project Developers
+- spade 2.15.1 (MIT OR Apache-2.0): Stefan Altmayer
+- stable_deref_trait 1.2.1 (MIT OR Apache-2.0): Robert Grosse
+- syn 3.0.10 (MIT OR Apache-2.0): David Tolnay
+- syn 2.0.119 (MIT OR Apache-2.0): David Tolnay
+- tar 0.4.46 (MIT OR Apache-2.0): Alex Crichton
+- tempfile 3.27.0 (MIT OR Apache-2.0): Steven Allen, The Rust Project Developers, Ashley Mannix, Jason White
+- terrio 0.13.1 (MIT AND MPL-2.0 AND Apache-2.0): Qiusheng Wu
+- terrio-crs 0.3.3 (MIT): Qiusheng Wu
+- thiserror 2.0.21 (MIT OR Apache-2.0): David Tolnay
+- thiserror 1.0.69 (MIT OR Apache-2.0): David Tolnay
+- thiserror-impl 2.0.21 (MIT OR Apache-2.0): David Tolnay
+- thiserror-impl 1.0.69 (MIT OR Apache-2.0): David Tolnay
+- tiff 0.11.3 (MIT): The image-rs Developers
+- typed-path 0.13.0 (MIT OR Apache-2.0): Chip Senkbeil
+- unicode-ident 1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0): David Tolnay
+- wasm-bindgen 0.2.130 (MIT OR Apache-2.0): The wasm-bindgen Developers
+- wasm-bindgen-macro 0.2.130 (MIT OR Apache-2.0): The wasm-bindgen Developers
+- wasm-bindgen-macro-support 0.2.130 (MIT OR Apache-2.0): The wasm-bindgen Developers
+- wasm-bindgen-shared 0.2.130 (MIT OR Apache-2.0): The wasm-bindgen Developers
+- wbprojection 0.3.3 (MIT OR Apache-2.0): John Lindsay, Whitebox Geospatial Inc.
+- wbvector 0.1.6 (MIT OR Apache-2.0): John Lindsay, Whitebox Geospatial Inc.
+- webp-rust 0.5.0 (MIT): mith-mmk (webp-rust contributors)
+- weezl 0.2.1 (MIT OR Apache-2.0): The image-rs Developers
+- weezl 0.1.12 (MIT OR Apache-2.0): The image-rs Developers
+- wide 1.8.0 (Zlib OR Apache-2.0 OR MIT): Lokathor
+- winapi-util 0.1.11 (Unlicense OR MIT): Andrew Gallant
+- windows-link 0.101.0 (MIT OR Apache-2.0): microsoft (windows-link contributors)
+- windows-link 0.2.1 (MIT OR Apache-2.0): microsoft (windows-link contributors)
+- windows-sys 0.101.0 (MIT OR Apache-2.0): microsoft (windows-sys contributors)
+- windows-sys 0.61.2 (MIT OR Apache-2.0): microsoft (windows-sys contributors)
+- zerocopy 0.8.66 (BSD-2-Clause OR Apache-2.0 OR MIT): google (zerocopy contributors)
+- zerocopy-derive 0.8.66 (BSD-2-Clause OR Apache-2.0 OR MIT): google (zerocopy-derive contributors)
+- zeroize 1.9.2 (Apache-2.0 OR MIT): The RustCrypto Project Developers
+- zeroize_derive 1.5.0 (Apache-2.0 OR MIT): The RustCrypto Project Developers
+- zip 9.9.0 (MIT): Mathijs van de Nes, Marli Frost, Ryan Levick, Chris Hennick
+- zlib-rs 0.6.9 (Zlib): trifectatechfoundation (zlib-rs contributors)
+- zmij 1.0.23 (MIT): David Tolnay
+- zrip 0.8.35 (MIT): paddor (zrip contributors)
+- zrip-core 0.14.7 (MIT): paddor (zrip-core contributors)
+- zrip-decode 0.8.25 (MIT): paddor (zrip-decode contributors)
+- zrip-encode 0.10.11 (MIT): paddor (zrip-encode contributors)
+- zune-core 0.5.4 (MIT OR Apache-2.0 OR Zlib): etemesi254 (zune-core contributors)
+- zune-jpeg 0.5.15 (MIT OR Apache-2.0 OR Zlib): caleb
