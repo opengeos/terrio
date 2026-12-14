@@ -1530,13 +1530,16 @@ _KERNEL_REASON = (
 )
 
 
-def _reproject(name: str, dst: str | None, resampling: str, **kw: Any) -> Callable[..., Any]:
+def _reproject(
+    name: str, dst: str | None, resampling: str, chunks: Any = None, **kw: Any
+) -> Callable[..., Any]:
     """A check of reproject.
 
     Args:
         name: The file.
         dst: The target CRS, or None for the estimated UTM zone.
         resampling: The resampling method.
+        chunks: Dask chunks of the array reprojected.
         **kw: Options of `reproject`.
 
     Returns:
@@ -1546,7 +1549,7 @@ def _reproject(name: str, dst: str | None, resampling: str, **kw: Any) -> Callab
     def f(fl: Flavor, ctx: Ctx) -> Any:
         import rasterio.enums
 
-        da = fl.open(ctx.path(name))
+        da = fl.open(ctx.path(name), chunks=chunks)
         a = fl.acc(da)
         sub = fl.acc(a.clip_box(*_box(a, (0.2, 0.2, 0.7, 0.7))))
         crs = dst or a.estimate_utm_crs()
@@ -1606,6 +1609,17 @@ for _n in ("synth_f64.tif", "synth_rgb.tif", "synth_f32.tif", "synth_u16.tif"):
         "reproject",
         f"{_n} EPSG:4326 bilinear",
         _reproject(_n, "EPSG:4326", "bilinear"),
+        expect="tolerance",
+        coord_rtol=1e-12,
+        rtol=1e-6,
+        atol=_katol,
+        max_frac=_frac,
+        reason=_why,
+    )
+    add(
+        "reproject",
+        f"{_n} EPSG:4326 bilinear chunks",
+        _reproject(_n, "EPSG:4326", "bilinear", chunks={"x": 70, "y": 50}),
         expect="tolerance",
         coord_rtol=1e-12,
         rtol=1e-6,

@@ -40,7 +40,7 @@ from terrio.rio.crs import CRS
 from terrio.rio.enums import Resampling
 from terrio.rio.errors import CRSError, WindowError
 from terrio.rio.io import MemoryFile, driver_from_extension
-from terrio.xarray import _ops, _zonal
+from terrio.xarray import _ops, _warp, _zonal
 from terrio.xarray._crs import crs_from_cf, crs_from_user_input, crs_to_cf
 from terrio.xarray._options import EXPORT_GRID_MAPPING, SKIP_MISSING_SPATIAL_DIMS, get_option
 from terrio.xarray._spatial import (
@@ -1276,9 +1276,16 @@ class TerrioArray(XRasterBase):
         transform: Affine | None = None,
         resampling: _Resampling = Resampling.nearest,
         nodata: float | None = None,
+        chunks: int | tuple[Any, Any] | Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> xarray.DataArray:
         """Reprojects the array with terrio's warper, as `rio.reproject` does with GDAL's.
+
+        A dask array stays lazy: each chunk of the result reads the source pixels it needs, and
+        the pixels are the same as for the array in memory. It is computed first when it is
+        georeferenced by GCPs or RPCs, or when an option needs the whole array
+        (`grid_invariant=False`, alpha bands). The bands of a 3-D array are warped together, in
+        one chunk, unless the array has no nodata value and the target's is NaN.
 
         Args:
             dst_crs: The target CRS.
@@ -1287,6 +1294,8 @@ class TerrioArray(XRasterBase):
             transform: The target transform.
             resampling: The resampling method (a `Resampling` or its name).
             nodata: The target nodata value (default: the array's, else the data type's).
+            chunks: For a dask array, the target's chunks along y and x, or a dict of them
+                (default: the size of the array's own).
             **kwargs: Options of `terrio.rio.warp.reproject` (`tolerance`...).
 
         Returns:
@@ -1333,7 +1342,6 @@ class TerrioArray(XRasterBase):
             dst_shape: tuple[int, ...] = (self._obj[extra_dim].size, dst_height, dst_width)
         else:
             dst_shape = (dst_height, dst_width)
-        dst_data = np.zeros(dst_shape, dtype=self._obj.dtype.type)
         default_nodata = (
             NODATA_DTYPE_MAP.get(self._obj.dtype.name) if self.nodata is None else self.nodata
         )
@@ -1343,18 +1351,36 @@ class TerrioArray(XRasterBase):
         # centre on a source pixel edge falls in the pixel that edge starts. Flipping either grid
         # first moves such a centre to the neighbouring source pixel, and a centre on the
         # source's far edge inside it.
-        warp.reproject(
-            source=np.ascontiguousarray(self._obj.values),
-            destination=dst_data,
-            src_transform=None if georef else src_affine,
-            src_crs=self.crs,
-            src_nodata=self.nodata,
-            dst_transform=dst_affine,
-            dst_crs=dst_crs,
-            dst_nodata=dst_nodata,
-            resampling=resampling,
-            **{k: v for k, v in kwargs.items() if k not in ("dst_width", "dst_height")},
-        )
+        options = {k: v for k, v in kwargs.items() if k not in ("dst_width", "dst_height")}
+        data = self._obj.variable._data
+        if _warp.can_stay_lazy(data, resampling, options):
+            dst_data = _warp.reproject_dask(
+                data,
+                src_transform=src_affine,
+                src_crs=self.crs,
+                src_nodata=self.nodata,
+                dst_transform=dst_affine,
+                dst_crs=dst_crs,
+                dst_nodata=dst_nodata,
+                dst_shape=(dst_height, dst_width),
+                resampling=resampling,
+                chunks=chunks,
+                **options,
+            )
+        else:
+            dst_data = np.zeros(dst_shape, dtype=self._obj.dtype.type)
+            warp.reproject(
+                source=np.ascontiguousarray(self._obj.values),
+                destination=dst_data,
+                src_transform=None if georef else src_affine,
+                src_crs=self.crs,
+                src_nodata=self.nodata,
+                dst_transform=dst_affine,
+                dst_crs=dst_crs,
+                dst_nodata=dst_nodata,
+                resampling=resampling,
+                **options,
+            )
         new_attrs = generate_attrs(src_data_array=self._obj, dst_nodata=dst_nodata)
         dst_dims: list[Hashable] = []
         for dim in self._obj.dims:
@@ -1365,7 +1391,6 @@ class TerrioArray(XRasterBase):
             else:
                 dst_dims.append(dim)
         xda = xarray.DataArray(
-            name=self._obj.name,
             data=dst_data,
             coords=make_coords(
                 src_data_array=self._obj,
@@ -1378,6 +1403,7 @@ class TerrioArray(XRasterBase):
             dims=tuple(dst_dims),
             attrs=new_attrs,
         )
+        xda.name = self._obj.name  # for None, the constructor takes the dask array's
         xda.encoding = self._obj.encoding
         acc = xda.terrio
         acc.write_transform(dst_affine, inplace=True)
@@ -2331,7 +2357,7 @@ class TerrioDataset(XRasterBase):
             transform: The target transform.
             resampling: The resampling method.
             nodata: The target nodata value.
-            **kwargs: Other options.
+            **kwargs: Other options of the DataArray method (`chunks`, `tolerance`...).
 
         Returns:
             xarray.Dataset: The reprojected Dataset.

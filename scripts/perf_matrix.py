@@ -5202,7 +5202,7 @@ class XarrayReproject(_Operation):
     warps it from UTM to WGS 84 with bilinear resampling onto the same grid: an array in memory
     (`numpy`), or a dask array whose result is averaged whole (`dask`) or over 512 x 512 pixels
     of its middle (`dask_window`), where a lazy tool warps those alone. The `gdal` tool is
-    rioxarray, which computes a dask array whole, as terrio does. odc-geo warps it chunk by chunk.
+    rioxarray, which computes a dask array whole. terrio and odc-geo warp it chunk by chunk.
 
     terrio runs GDAL 3.13's kernel with its default, grid-invariant sampling. GDAL's and terrio's
     coordinates are each within 0.125 pixel of the exact ones, which on this noisy DEM (a standard
@@ -5284,7 +5284,7 @@ class XarrayReproject(_Operation):
 
         Returns:
             `op(src)`, which returns the reprojected DataArray (`dask_window`: its middle), after
-            computing its mean for the dask cases. odc-geo's is still a dask array.
+            computing its mean for the dask cases. terrio's and odc-geo's are still dask arrays.
         """
         grid_of = importlib.import_module("terrio.rio.warp" if tool == "terrio" else "rasterio.warp").calculate_default_transform
         if tool == "terrio":

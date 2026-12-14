@@ -499,11 +499,11 @@ resampling (#1843): `.terrio.reproject`, rioxarray's `.rio.reproject` (the `gdal
 `xr_reproject` (the `odc_geo` tool), onto the same grid. The array is the operations' DEM mirrored
 to 8192 x 8192 pixels, built before the timing: in memory (`numpy`), or in dask chunks of 2048 x
 2048 whose result is averaged whole (`dask`) or over the 512 x 512 pixels of its middle
-(`dask_window`): rioxarray and terrio warp all of a dask array there too, odc-geo the chunks it
-needs. Each tool computes the grid in its timed call and has the same number of threads (dask's
-workers for odc-geo's chunks). The peak memory includes the source. terrio runs GDAL 3.13's kernel
-(`TERRIO_GDAL_COMPAT=3.13`) with its default, grid-invariant sampling. Each tool's output is
-compared with rioxarray's, pixel by pixel, to within 10: terrio and GDAL each place a sample within
+(`dask_window`): rioxarray warps all of a dask array there too, terrio and odc-geo the chunks they
+need. Each tool computes the grid in its timed call and has the same number of threads (dask's
+workers for the chunks of terrio and odc-geo). The peak memory includes the source. terrio runs
+GDAL 3.13's kernel (`TERRIO_GDAL_COMPAT=3.13`) with its default, grid-invariant sampling. Each
+tool's output is compared with rioxarray's, pixel by pixel, to within 10: terrio and GDAL each place a sample within
 0.125 pixel of its exact position, which moves values on this noisy DEM (up to 6.14 between
 them). Pixel centres must match to 1e-6 pixel, and pixels on the edge of the footprint that are
 NaN for one tool only are allowed up to 1 in 100,000. The report adds terrio's time and peak
