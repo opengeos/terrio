@@ -617,6 +617,8 @@ fn tile_format(o: &TileWriteOptions) -> Result<TileFormat> {
         None | Some("PNG") | Some("PNG8") => TileFormat::Png,
         Some("JPEG") | Some("JPG") => TileFormat::Jpeg,
         Some("WEBP") => TileFormat::Webp,
+        #[cfg(test)]
+        Some("RAW") => TileFormat::Unknown,
         Some(f) => return Err(Error::InvalidArgument(format!("unknown tile format '{f}' (PNG, JPEG, WEBP)"))),
     })
 }
@@ -1208,7 +1210,8 @@ pub(crate) fn update_tiles(archive: TileArchive, ds: &RasterDataset, o: &TileWri
 }
 
 /// Encodes a 256-pixel tile of `bands` data bands and an alpha band, pixel-interleaved (the alpha
-/// band is dropped from JPEG tiles).
+/// band is dropped from JPEG tiles). Tests take the pixels themselves as `Unknown` tiles: compressing
+/// them is most of the time of a pyramid in a build without optimizations.
 pub(crate) fn encode_tile(px: &[u8], bands: usize, format: TileFormat, quality: u8) -> Result<Vec<u8>> {
     let ch = bands + 1;
     let (channels, samples): (usize, std::borrow::Cow<[u8]>) = if format == TileFormat::Jpeg {
@@ -1218,6 +1221,8 @@ pub(crate) fn encode_tile(px: &[u8], bands: usize, format: TileFormat, quality: 
     };
     let t = 256;
     match format {
+        #[cfg(test)]
+        TileFormat::Unknown => Ok(samples.into_owned()),
         TileFormat::Jpeg => encode_jpeg(t, t, channels, &samples, quality),
         TileFormat::Webp => encode_webp(t, t, channels, &samples),
         _ => encode_png(t, t, channels, &samples),
@@ -1410,7 +1415,9 @@ mod tests {
     /// The pyramid built a tile row at a time is the one built from whole levels, tile for tile
     /// and byte for byte: every overview method, tile format, band count, level size and
     /// position on the tile grid (tiles straddling the level's edges, levels whose size is not a
-    /// power of two, so that overviews are not exact halves).
+    /// power of two, so that overviews are not exact halves). Every combination is compared as
+    /// pixels; the encoded tiles, on the smaller levels only, with a method that changes with the
+    /// level, the band count and the format, so that each format meets every method.
     #[test]
     fn streamed_pyramids_are_the_in_memory_ones() {
         let res0 = 2.0 * MAX_GM / 256.0;
@@ -1426,12 +1433,16 @@ mod tests {
             let r = res0 / (1u64 << zoom) as f64;
             let (minx, maxy) = (-MAX_GM + gx as f64 * r, MAX_GM - gy as f64 * r);
             for bands in [1, 3] {
-                for method in ["near", "average", "bilinear", "cubic"] {
-                    for (format, min_zoom) in
-                        [(TileFormat::Png, None), (TileFormat::Jpeg, None), (TileFormat::Webp, Some(zoom.saturating_sub(1)))]
-                    {
-                        // The slower encoders on the smaller levels only.
-                        if format != TileFormat::Png && w * h > 400_000 {
+                for (m, method) in ["near", "average", "bilinear", "cubic"].into_iter().enumerate() {
+                    let formats = [
+                        (TileFormat::Unknown, None),
+                        (TileFormat::Png, None),
+                        (TileFormat::Jpeg, None),
+                        (TileFormat::Webp, Some(zoom.saturating_sub(1))),
+                    ];
+                    for (f, (format, min_zoom)) in formats.into_iter().enumerate() {
+                        // Encoding is slow: the smaller levels only, with one method, in turn.
+                        if format != TileFormat::Unknown && (w * h > 400_000 || m != (k + bands + f) % 4) {
                             continue;
                         }
                         let o = TileWriteOptions { resampling: Some(method.into()), min_zoom, ..Default::default() };
@@ -1451,13 +1462,14 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 60);
+        // 5 levels, 2 band counts and 4 methods as pixels; 3 levels, 2 band counts and 3 formats encoded.
+        assert_eq!(checked, 5 * 2 * 4 + 3 * 2 * 3);
     }
 
-    /// A raster in EPSG:3857 on its zoom level's grid, written as a GeoTIFF.
-    fn aligned_raster(dir: &std::path::Path, name: &str, bands: usize, zoom: u8) -> (String, RasterDataset) {
+    /// A raster of `w` by 520 pixels in EPSG:3857 on its zoom level's grid, written as a GeoTIFF.
+    fn aligned_raster(dir: &std::path::Path, name: &str, w: usize, bands: usize, zoom: u8) -> (String, RasterDataset) {
         let res = resolution(zoom, 256);
-        let (w, h) = (900, 520);
+        let h = 520;
         let level = test_level(w, h, bands.clamp(1, 3), bands as u64);
         let data_bands = if matches!(bands, 2 | 4) { bands - 1 } else { bands };
         let n = w * h;
@@ -1480,23 +1492,33 @@ mod tests {
 
     /// A raster already on its zoom level's pixel grid is read a strip at a time, and gives the
     /// tiles (and the archive, byte for byte) the in-memory writer gives: gray, gray and alpha,
-    /// RGB and RGBA, every overview method, PMTiles and MBTiles.
+    /// RGB and RGBA, every overview method, PMTiles and MBTiles. Every band count and method is
+    /// compared as pixels; the archives of encoded tiles, with another method for each band count.
     #[test]
     fn aligned_rasters_stream_as_the_in_memory_writer_writes_them() {
         let dir = tempfile::tempdir().unwrap();
         for bands in 1..=4 {
-            let (path, ds) = aligned_raster(dir.path(), &format!("a{bands}.tif"), bands, 13);
-            for method in ["near", "average", "bilinear", "cubic"] {
-                let o = TileWriteOptions { resampling: Some(method.into()), max_zoom: Some(13), ..Default::default() };
+            // 500 pixels from column 210 of a tile: three columns of tiles, the middle one whole.
+            let (path, ds) = aligned_raster(dir.path(), &format!("a{bands}.tif"), 500, bands, 13);
+            for (m, method) in ["near", "average", "bilinear", "cubic"].into_iter().enumerate() {
                 // The previous writer: the level warped whole, the pyramid of whole levels.
-                let w = warp_level(&ds, &o, None).unwrap();
-                let reference = pyramid_reference(w.level, w.zoom, w.minx, w.maxy, &o, TileFormat::Png, None).unwrap();
+                let previous = |o: &TileWriteOptions| {
+                    let w = warp_level(&ds, o, None).unwrap();
+                    pyramid_reference(w.level, w.zoom, w.minx, w.maxy, o, tile_format(o).unwrap(), None).unwrap()
+                };
+                let o = TileWriteOptions { resampling: Some(method.into()), max_zoom: Some(13), ..Default::default() };
+                let raw = TileWriteOptions { tile_format: Some("RAW".into()), ..o.clone() };
+                let reference = previous(&raw);
                 let mut lazy = crate::open_raster_lazy(&path).unwrap();
                 assert!(aligned_level(&lazy.header(), &o).unwrap().is_some(), "{bands} band(s) aligned");
                 let mut tiles = Vec::new();
-                let s = make_tiles_streamed(&mut lazy, &o, &mut tiles).unwrap();
+                let s = make_tiles_streamed(&mut lazy, &raw, &mut tiles).unwrap();
                 assert_eq!((s.min_zoom, s.max_zoom, s.bounds), (reference.min_zoom, reference.max_zoom, reference.bounds));
-                assert!(sorted(tiles) == sorted(reference.tiles.clone()), "{bands} band(s) {method}");
+                assert!(sorted(tiles) == sorted(reference.tiles), "{bands} band(s) {method}");
+                if m + 1 != bands {
+                    continue;
+                }
+                let reference = previous(&o);
                 // Archives: written from the raster read by window, and from the raster in memory.
                 let options = crate::RasterWriteOptions {
                     creation_options: vec![("RESAMPLING".into(), method.into()), ("MAXZOOM".into(), "13".into())],
@@ -1528,7 +1550,7 @@ mod tests {
     fn aligned_rasters_at_high_zooms_stream_as_the_in_memory_writer_writes_them() {
         let dir = tempfile::tempdir().unwrap();
         for zoom in [19, 20] {
-            let (path, ds) = aligned_raster(dir.path(), &format!("z{zoom}.tif"), 3, zoom);
+            let (path, ds) = aligned_raster(dir.path(), &format!("z{zoom}.tif"), 900, 3, zoom);
             let o = TileWriteOptions { resampling: Some("near".into()), max_zoom: Some(zoom), ..Default::default() };
             let mut lazy = crate::open_raster_lazy(&path).unwrap();
             assert!(aligned_level(&lazy.header(), &o).unwrap().is_some(), "zoom {zoom} aligned");
@@ -1545,7 +1567,7 @@ mod tests {
     #[test]
     fn other_rasters_are_warped_then_streamed() {
         let dir = tempfile::tempdir().unwrap();
-        let (path, ds) = aligned_raster(dir.path(), "a.tif", 4, 13);
+        let (path, ds) = aligned_raster(dir.path(), "a.tif", 900, 4, 13);
         // Zoom 12 is not the raster's resolution: it is resampled.
         let o = TileWriteOptions { resampling: Some("bilinear".into()), max_zoom: Some(12), ..Default::default() };
         let mut lazy = crate::open_raster_lazy(&path).unwrap();
