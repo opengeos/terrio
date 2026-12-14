@@ -2382,11 +2382,19 @@ fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
             private.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
         let decoded = crate::vsi::listing::percent_decoded(private);
         let sent = crate::vsi::listing::uri_encode(private, false);
-        for (separator, form) in [(separator, private), (separator, &escaped), (separator, &decoded), (encoded, &sent)] {
+        let sent_slashes = crate::vsi::listing::uri_encode(private, true);
+        for (separator, form) in
+            [(separator, private), (separator, &escaped), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)]
+        {
             needles.push((separator.len(), format!("{separator}{form}").to_ascii_lowercase()));
         }
         for value in private.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)).filter(|v| v.len() >= 8) {
-            for form in [value.to_string(), crate::vsi::listing::percent_decoded(value), crate::vsi::listing::uri_encode(value, false)] {
+            for form in [
+                value.to_string(),
+                crate::vsi::listing::percent_decoded(value),
+                crate::vsi::listing::uri_encode(value, false),
+                crate::vsi::listing::uri_encode(value, true),
+            ] {
                 needles.push((0, form.to_ascii_lowercase()));
             }
         }
@@ -2404,11 +2412,7 @@ fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
     for (separator, needle) in needles {
         let mut from = 0;
         while let Some(at) = lower[from..].find(needle.as_str()).map(|i| from + i) {
-            let (start, end) = (at + separator, at + needle.len());
-            match spans.last_mut() {
-                Some(last) if last.0 <= start && start <= last.1 => last.1 = last.1.max(end),
-                _ => spans.push((start, end)),
-            }
+            spans.push((at + separator, at + needle.len()));
             from = at + lower[at..].chars().next().map_or(1, char::len_utf8);
         }
     }
@@ -5231,6 +5235,7 @@ pub(crate) mod tests {
             ("<Key>a.tif?v=1</Key><Code>1</Code>", "a.tif?v=1", "<Key>a.tif?<redacted></Key><Code>1</Code>"),
             ("<Code>AccessDenied</Code><Key>plain.tif</Key>", "plain.tif", "<Code>AccessDenied</Code><Key>plain.tif</Key>"),
             ("<Message>ABABABABAB</Message>", "x.tif?k=ABABABAB", "<Message><redacted></Message>"),
+            ("<Message>sig=AB%2FCD1234</Message>", "x.tif?sig=AB/CD1234", "<Message>sig=<redacted></Message>"),
         ] {
             assert_eq!(echoes_redacted(reply, &[name]), quoted, "{reply}");
         }
