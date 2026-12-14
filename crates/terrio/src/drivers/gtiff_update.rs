@@ -488,6 +488,8 @@ pub(crate) fn local_file(path: &str) -> Result<PathBuf> {
 struct Temporary {
     path: PathBuf,
     keep: bool,
+    /// Copied into a target that is mounted on its own, rather than an error.
+    copies: bool,
 }
 
 impl Temporary {
@@ -501,7 +503,7 @@ impl Temporary {
             let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = dir.join(format!(".{name}.terrio-{}-{n}.tmp", crate::process_id()));
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path, keep: false }),
+                Ok(_) => return Ok(Self { path, keep: false, copies: false }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -510,15 +512,15 @@ impl Temporary {
     }
 
     /// Puts the temporary file in the place of `target`, in one step. A file mounted on its own (into
-    /// a container, say) cannot be replaced: the temporary file is copied into it, and stays where
-    /// it is when the copy fails.
+    /// a container, say) cannot be replaced: an error, or with `copies`, the temporary file is copied
+    /// into it, and stays where it is when the copy fails.
     fn persist(mut self, target: &Path) -> Result<()> {
         if exchange(&self.path, target) {
             // The temporary name is now the old file's.
             let _ = std::fs::remove_file(&self.path);
         } else {
             match std::fs::rename(&self.path, target) {
-                Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
+                Err(e) if self.copies && e.kind() == std::io::ErrorKind::ResourceBusy => {
                     if let Err(e) = std::fs::copy(&self.path, target) {
                         self.keep = true;
                         let finished = self.path.display();
@@ -543,8 +545,7 @@ impl Temporary {
 
 /// Exchanges the names of two files, in one step; `false`, with nothing changed, where that is not
 /// possible (no file at `target`, another system than Linux, a file system without it). A rename
-/// over a file makes ext4 write the whole new file to the disk first, which an exchange does not:
-/// replacing a file of 950 MB took 2.9 s with the rename and 1.5 s with the exchange.
+/// over a file makes ext4 write the whole new file to the disk first, which an exchange does not.
 #[cfg(target_os = "linux")]
 fn exchange(path: &Path, target: &Path) -> bool {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -600,6 +601,14 @@ impl Staged {
         &self.tmp.path
     }
 
+    /// For an output, which was written in place before it was staged: [`Staged::persist`] copies it
+    /// into a target that is mounted on its own. An update in place keeps to an error there, as a
+    /// failed copy can cut the target short.
+    pub(crate) fn or_copied(mut self) -> Self {
+        self.tmp.copies = true;
+        self
+    }
+
     /// Renames the staged file over its target.
     pub(crate) fn persist(self) -> Result<()> {
         self.tmp.persist(&self.target)
@@ -644,7 +653,8 @@ pub(crate) fn stage_replace<T>(path: &Path, write: impl FnOnce(&mut std::fs::Fil
 pub(crate) fn persist_both(first: Staged, second: Staged) -> Result<()> {
     // A link to (else a copy of) the file `first` replaces, to put back.
     let backup = if first.target.is_file() {
-        let backup = Temporary::next_to(&first.target)?;
+        let mut backup = Temporary::next_to(&first.target)?;
+        backup.copies = first.tmp.copies;
         std::fs::remove_file(&backup.path)?;
         if std::fs::hard_link(&first.target, &backup.path).is_err() {
             std::fs::copy(&first.target, &backup.path)?;

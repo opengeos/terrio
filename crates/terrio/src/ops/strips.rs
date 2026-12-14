@@ -487,7 +487,7 @@ impl StripWriter {
             let aux = std::path::Path::new(&aux);
             let xml = crate::drivers::common::band_pam_xml(&crate::drivers::common::read_pam_bytes(aux)?, nodata, metadata, table)?;
             let (_, new_aux) = stage_replace(aux, |f| std::io::Write::write_all(f, &xml).map_err(Error::Io))?;
-            persist_both(staged, new_aux).map_err(|e| replace_failed(&self.path, e))
+            persist_both(staged, new_aux.or_copied()).map_err(|e| replace_failed(&self.path, e))
         });
         if result.is_err() && !staged {
             remove_incomplete_output(&self.path);
@@ -560,7 +560,7 @@ fn stage_existing(path: &str) -> Result<Option<Staged>> {
     }
     // The temporary file starts empty, with the old file's permissions; the writer opens it again.
     let staged = match stage_replace(&local, |_| Ok(())) {
-        Ok((_, staged)) => staged,
+        Ok((_, staged)) => staged.or_copied(),
         Err(Error::Io(e)) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => return Ok(None),
         Err(e) => return Err(replace_failed(path, e)),
     };
