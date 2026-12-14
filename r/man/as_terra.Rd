@@ -4,7 +4,6 @@
 \alias{as_terra}
 \alias{as_sf}
 \alias{as_terrio}
-\alias{as_rterrio}
 \title{Convert Between 'terrio' and 'terra' / 'sf' / 'wk' Objects}
 \usage{
 as_terra(x, ...)
@@ -12,8 +11,6 @@ as_terra(x, ...)
 as_sf(x, ...)
 
 as_terrio(x, ...)
-
-as_rterrio(x, ...)
 }
 \arguments{
 \item{x}{Object to convert.}
@@ -24,16 +21,17 @@ as_rterrio(x, ...)
 \itemize{
 \item \code{as_terra()}: A \code{terra::SpatRaster} or \code{terra::SpatVector}.
 \item \code{as_sf()}: An \code{sf::sf} object.
-\item \code{as_terrio()} / \code{as_rterrio()}: A \code{terrio_rast} or \code{terrio_vect}.
+\item \code{as_terrio()}: A \code{terrio_rast} or \code{terrio_vect}.
 }
 }
 \description{
-\code{as_terra()} converts a \code{terrio_rast} into a \code{terra::SpatRaster} (using
-zero-copy file handoff when disk-backed, or direct band matrix transfer when
-in-memory) and a \code{terrio_vect} into a \code{terra::SpatVector}. \code{as_sf()} converts
-a \code{terrio_vect} into an \code{sf::sf} data frame via WKB. \code{as_terrio()} (and its
-alias \code{as_rterrio()}) converts \code{SpatRaster}, \code{SpatVector}, \code{sf}, \code{sfc},
-\code{wk_wkb}, matrices, arrays, or file paths into \code{terrio_rast} / \code{terrio_vect}.
+\code{as_terra()} is an S3 generic converting a \code{terrio_rast} into a
+\code{terra::SpatRaster} (using zero-copy file handoff when disk-backed, while
+preserving in-session CRS and band-name overrides) and a \code{terrio_vect} into a
+\code{terra::SpatVector}. \code{as_sf()} is an S3 generic converting a \code{terrio_vect}
+into an \code{sf::sf} data frame via WKB. \code{as_terrio()} converts \code{SpatRaster},
+\code{SpatVector}, \code{sf}, \code{sfc}, \code{wk_wkb}, matrices, arrays, or file paths into
+\code{terrio_rast} / \code{terrio_vect}.
 }
 \examples{
 r <- tr_rast(matrix(1:12, 3, 4, byrow = TRUE),

@@ -24,8 +24,8 @@ use crate::adapter::{
 use crate::sparse::{TrSparse, TrSparseObjects};
 
 pub(crate) enum RastInner {
-    Lazy { path: Option<String>, lazy: Mutex<LazyRaster> },
-    Eager { path: Option<String>, ds: Box<RasterDataset> },
+    Lazy { lazy: Mutex<LazyRaster> },
+    Eager { ds: Box<RasterDataset> },
 }
 
 #[savvy]
@@ -36,12 +36,12 @@ pub struct TrRast {
 }
 
 impl TrRast {
-    pub(crate) fn from_dataset(ds: RasterDataset, path: Option<String>) -> Self {
-        Self { inner: RastInner::Eager { path, ds: Box::new(ds) }, crs_override: None, names_override: None }
+    pub(crate) fn from_dataset(ds: RasterDataset, _path: Option<String>) -> Self {
+        Self { inner: RastInner::Eager { ds: Box::new(ds) }, crs_override: None, names_override: None }
     }
 
-    pub(crate) fn from_lazy(lazy: LazyRaster, path: Option<String>) -> Self {
-        Self { inner: RastInner::Lazy { path, lazy: Mutex::new(lazy) }, crs_override: None, names_override: None }
+    pub(crate) fn from_lazy(lazy: LazyRaster, _path: Option<String>) -> Self {
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy) }, crs_override: None, names_override: None }
     }
 
     pub(crate) fn effective_srs(&self) -> savvy::Result<SpatialRef> {
@@ -156,11 +156,11 @@ impl TrRast {
 
     fn clone_inner_handle(&self) -> savvy::Result<RastInner> {
         match &self.inner {
-            RastInner::Lazy { path, lazy } => {
+            RastInner::Lazy { lazy } => {
                 let mut g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                Ok(RastInner::Lazy { path: path.clone(), lazy: Mutex::new(g.shared()) })
+                Ok(RastInner::Lazy { lazy: Mutex::new(g.shared()) })
             }
-            RastInner::Eager { path, ds } => Ok(RastInner::Eager { path: path.clone(), ds: Box::new((**ds).clone()) }),
+            RastInner::Eager { ds } => Ok(RastInner::Eager { ds: Box::new((**ds).clone()) }),
         }
     }
 }
@@ -320,13 +320,6 @@ impl TrRast {
         Ok(out.into())
     }
 
-    pub fn geo_transform(&self) -> savvy::Result<Sexp> {
-        let (gt, _, _, _) = self.grid_metadata()?;
-        let mut out = OwnedRealSexp::new(6)?;
-        out.as_mut_slice().copy_from_slice(&gt);
-        Ok(out.into())
-    }
-
     pub fn extent(&self) -> savvy::Result<Sexp> {
         let (gt, cols, rows, _) = self.grid_metadata()?;
         let ext = gt_to_extent(&gt, cols, rows);
@@ -405,22 +398,6 @@ impl TrRast {
         Ok(out.into())
     }
 
-    pub fn nodata(&self) -> savvy::Result<Sexp> {
-        let nd = match &self.inner {
-            RastInner::Eager { ds, .. } => ds.nodata(),
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                g.nodata()
-            }
-        };
-        let mut out = OwnedRealSexp::new(1)?;
-        match nd {
-            Some(v) if !v.is_nan() => out.set_elt(0, v)?,
-            _ => out.set_na(0)?,
-        }
-        Ok(out.into())
-    }
-
     pub fn is_lazy(&self) -> savvy::Result<Sexp> {
         let flag = match &self.inner {
             RastInner::Eager { .. } => false,
@@ -431,19 +408,6 @@ impl TrRast {
         };
         let mut out = OwnedLogicalSexp::new(1)?;
         out.set_elt(0, flag)?;
-        Ok(out.into())
-    }
-
-    pub fn source_path(&self) -> savvy::Result<Sexp> {
-        let mut out = OwnedStringSexp::new(1)?;
-        if self.crs_override.is_none()
-            && self.names_override.is_none()
-            && let Some(p) = self.path_opt()
-        {
-            out.set_elt(0, &p)?;
-        } else {
-            out.set_elt(0, "")?;
-        }
         Ok(out.into())
     }
 
@@ -659,14 +623,6 @@ impl TrRast {
         let mut out = OwnedRawSexp::new(bytes.len())?;
         out.as_mut_slice().copy_from_slice(&bytes);
         Ok(out.into())
-    }
-}
-
-impl TrRast {
-    fn path_opt(&self) -> Option<String> {
-        match &self.inner {
-            RastInner::Lazy { path, .. } | RastInner::Eager { path, .. } => path.clone(),
-        }
     }
 }
 

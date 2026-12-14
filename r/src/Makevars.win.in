@@ -6,7 +6,6 @@ PROFILE = @PROFILE@
 FEATURE_FLAGS = @FEATURE_FLAGS@
 VENDORING = @VENDORING@
 OFFLINE_OPTION = @OFFLINE_OPTION@
-LOCAL_CRATES_DIR = @LOCAL_CRATES_DIR@
 USE_LIBGCC_MOCK = @USE_LIBGCC_MOCK@
 CARGO_JOBS = @CARGO_JOBS@
 
@@ -29,10 +28,6 @@ $(STATLIB): force_cargo
 	  $(TAR) --extract --xz -f ./rust/vendor.tar.xz -C ./rust && \
 	  mkdir -p ./rust/.cargo && \
 	  cp ./cargo_vendor_config.toml ./rust/.cargo/config.toml; \
-	elif [ -n "$(LOCAL_CRATES_DIR)" ] && [ -f "$(LOCAL_CRATES_DIR)/terrio/Cargo.toml" ]; then \
-	  mkdir -p ./rust/.cargo && \
-	  if [ ! -f ./rust/.cargo/Cargo.lock.orig ]; then cp ./rust/Cargo.lock ./rust/.cargo/Cargo.lock.orig; fi && \
-	  printf '[patch.crates-io]\nterrio = { path = "%s/terrio" }\nterrio-crs = { path = "%s/terrio-crs" }\n' "$(LOCAL_CRATES_DIR)" "$(LOCAL_CRATES_DIR)" > ./rust/.cargo/config.toml; \
 	fi
 	if [ "$(USE_LIBGCC_MOCK)" = "yes" ]; then \
 	  mkdir -p $(LIBDIR)/libgcc_mock && touch $(LIBDIR)/libgcc_mock/libgcc_eh.a; \
@@ -50,14 +45,10 @@ $(STATLIB): force_cargo
 clean_intermediate: $(SHLIB)
 	rm -f $(STATLIB)
 	if [ "$(VENDORING)" = "yes" ]; then \
-	  rm -Rf ./rust/.cargo ./rust/vendor ./rust/target ./.cargo; \
-	elif [ -n "$(LOCAL_CRATES_DIR)" ]; then \
-	  if [ -f ./rust/.cargo/Cargo.lock.orig ]; then mv -f ./rust/.cargo/Cargo.lock.orig ./rust/Cargo.lock; fi && \
-	  rm -Rf ./rust/.cargo; \
+	  rm -Rf ./rust/.cargo ./rust/vendor ./rust/engine ./rust/target ./.cargo; \
 	fi
 
 clean:
-	if [ -f ./rust/.cargo/Cargo.lock.orig ]; then mv -f ./rust/.cargo/Cargo.lock.orig ./rust/Cargo.lock; fi
-	rm -Rf $(SHLIB) $(OBJECTS) $(STATLIB) ./rust/.cargo ./rust/target ./rust/vendor ./.cargo
+	rm -Rf $(SHLIB) $(OBJECTS) $(STATLIB) ./rust/.cargo ./rust/target ./rust/vendor ./rust/engine ./.cargo
 
 .PHONY: all clean_intermediate clean force_cargo

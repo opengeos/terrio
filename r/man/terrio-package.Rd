@@ -6,7 +6,7 @@
 \alias{terrio-package}
 \title{terrio: Geospatial Raster, Vector, and Cube I/O in Pure 'Rust'}
 \description{
-Zero-system-dependency geospatial raster, vector, tile archive, and multidimensional 'Zarr' data input/output and spatial operations powered by pure 'Rust' via 'savvy', requiring no external 'GDAL', 'PROJ', 'GEOS', 'HDF5', or 'SQLite' C/C++ system libraries. Supports Cloud Optimized 'GeoTIFF' ('COG') windowed streaming, overview pyramids, validation, and caller-driven 'HTTP' range requests, 'Zarr' v2/v3 and 'GeoZarr' cubes, 'FlatGeobuf', 'GeoPackage', 'GeoJSON', 'Shapefile', 'PMTiles', and 'MBTiles' archives, coordinate reference system transformations across 6,458 'EPSG' codes, raster warping, polygon masking and rasterization, point sampling, exact fractional-coverage zonal statistics, terrain derivatives, 'Arrow' C Data Interface vector streaming, and a cross-package C callable interface.
+Zero-system-dependency geospatial raster, vector, tile archive, and multidimensional 'Zarr' data input/output and spatial operations powered by pure 'Rust' via 'savvy', requiring no external 'GDAL', 'PROJ', 'GEOS', 'HDF5', or 'SQLite' C/C++ system libraries. Supports Cloud Optimized 'GeoTIFF' ('COG') windowed streaming, overview pyramids, validation, and caller-driven 'HTTP' range requests, 'Zarr' v2/v3 and 'GeoZarr' cubes, 'FlatGeobuf', 'GeoPackage', 'GeoJSON', 'Shapefile', 'PMTiles', and 'MBTiles' archives, coordinate reference system transformations, raster warping, polygon masking and rasterization, point sampling, exact fractional-coverage zonal statistics, contours, and terrain derivatives.
 }
 \seealso{
 Useful links:
@@ -23,13 +23,13 @@ Useful links:
 Authors:
 \itemize{
   \item Angel Luis Robles Fernandez \email{a.l.robles.fernandez@gmail.com} (\href{https://orcid.org/0000-0002-4674-4270}{ORCID})
-  \item Qiusheng Wu (Author of the upstream 'terrio' Rust library) [copyright holder]
 }
 
 Other contributors:
 \itemize{
-  \item Terrio contributors [contributor, copyright holder]
-  \item The authors of the dependency Rust crates (see inst/AUTHORS file for details) [contributor]
+  \item Qiusheng Wu (Author and copyright holder of upstream 'terrio') [copyright holder]
+  \item Terrio contributors [copyright holder]
+  \item The authors of the dependency Rust crates (see inst/COPYRIGHTS for details) [copyright holder]
 }
 
 }

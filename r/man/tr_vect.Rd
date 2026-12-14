@@ -7,7 +7,7 @@
 tr_vect(
   x,
   layer = "",
-  bbox = NULL,
+  ext = NULL,
   crs = "",
   skip = 0L,
   max_features = -1L,
@@ -16,10 +16,7 @@ tr_vect(
   name = "memory.geojson",
   fetch_fn = NULL,
   file_size = NULL,
-  headers = NULL,
-  col_select = NULL,
-  keep_bbox = FALSE,
-  unsupported = c("warn", "error")
+  headers = NULL
 )
 }
 \arguments{
@@ -30,8 +27,8 @@ vector, \code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf
 \item{layer}{Optional layer name for multi-layer containers (\code{GeoPackage},
 \code{KML}, \code{PMTiles}).}
 
-\item{bbox}{Optional spatial filter bounding box — either \code{c(xmin, ymin, xmax, ymax)}
-or a \code{terrio_ext} (\code{c(xmin, xmax, ymin, ymax)}).}
+\item{ext}{Optional spatial filter extent — numeric \code{c(xmin, xmax, ymin, ymax)},
+\code{terrio_ext}, \code{SpatExtent}, or an \code{sf} \code{bbox}.}
 
 \item{crs}{Coordinate reference system string when constructing from text,
 WKB, or coordinates.}
@@ -51,15 +48,6 @@ character vector of WKT geometries.}
 
 \item{fetch_fn, file_size, headers}{Optional custom HTTP Range callback, byte
 size, and headers for remote FlatGeobuf URLs.}
-
-\item{col_select}{Optional character vector of attribute column names to
-project when reading GeoParquet (\code{.parquet}) datasets via \code{arrow}.}
-
-\item{keep_bbox}{Logical; retain the GeoParquet v1.1 \code{covering.bbox} column
-when reading \code{.parquet} files (\code{FALSE} by default).}
-
-\item{unsupported}{Policy for nested/unsupported non-geometry columns when
-importing from Arrow or GeoParquet (\code{"warn"} default, or \code{"error"}).}
 }
 \value{
 An object of class \code{"terrio_vect"}.

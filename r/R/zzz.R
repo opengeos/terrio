@@ -5,11 +5,6 @@
 "_PACKAGE"
 
 .onLoad <- function(libname, pkgname) {
-  s3_register_optional("nanoarrow", "as_nanoarrow_array_stream", "terrio_vect")
-  s3_register_optional("nanoarrow", "infer_nanoarrow_schema", "terrio_vect")
-  s3_register_optional("arrow", "as_record_batch_reader", "terrio_vect")
-  s3_register_optional("arrow", "as_arrow_table", "terrio_vect")
-  s3_register_optional("arrow", "as_record_batch", "terrio_vect")
   s3_register_optional("wk", "as_wkb", "terrio_vect")
   s3_register_optional("wk", "wk_crs", "terrio_vect")
   invisible()
@@ -17,6 +12,7 @@
 
 s3_register_optional <- function(pkg, generic, class) {
   method_fn <- get(paste0(generic, ".", class), envir = parent.env(environment()))
+  hook_id <- paste("terrio", pkg, generic, class, sep = "::")
   register_it <- function(...) {
     if (isNamespaceLoaded(pkg)) {
       ns <- asNamespace(pkg)
@@ -25,8 +21,15 @@ s3_register_optional <- function(pkg, generic, class) {
       }
     }
   }
+  attr(register_it, "terrio_hook_id") <- hook_id
   register_it()
-  setHook(packageEvent(pkg, "onLoad"), register_it)
+  ev <- packageEvent(pkg, "onLoad")
+  existing <- getHook(ev)
+  if (!is.list(existing)) {
+    existing <- if (is.null(existing)) list() else list(existing)
+  }
+  keep <- Filter(function(fn) !identical(attr(fn, "terrio_hook_id"), hook_id), existing)
+  setHook(ev, c(keep, list(register_it)), action = "replace")
 }
 
 #' Upstream 'terrio' Rust Engine Version

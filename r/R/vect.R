@@ -8,7 +8,7 @@
     raw_name = "memory.fgb",
     open_layer = "",
     active_layer = "",
-    bbox = numeric(),
+    filter_bbox = numeric(),
     skip = 0L,
     max_features = -1L,
     crs_override = NULL) {
@@ -19,7 +19,7 @@
   env$raw_name <- raw_name
   env$open_layer <- open_layer
   env$active_layer <- active_layer
-  env$bbox <- bbox
+  env$filter_bbox <- filter_bbox
   env$skip <- as.integer(skip)[1L]
   env$max_features <- as.integer(max_features)[1L]
   env$crs_override <- crs_override
@@ -35,7 +35,7 @@
     raw_name = x$raw_name %||% "memory.fgb",
     open_layer = x$open_layer %||% "",
     active_layer = active_layer,
-    bbox = x$bbox %||% numeric(),
+    filter_bbox = x$filter_bbox %||% numeric(),
     skip = x$skip %||% 0L,
     max_features = x$max_features %||% -1L,
     crs_override = crs_override
@@ -49,7 +49,7 @@
   if (.tr_xptr_dead(x$handle)) {
     olyr <- as.character(x$open_layer %||% "")[1L]
     alyr <- as.character(x$active_layer %||% "")[1L]
-    bb <- as.double(x$bbox %||% numeric())
+    bb <- as.double(x$filter_bbox %||% numeric())
     sk <- as.integer(x$skip %||% 0L)[1L]
     mf <- as.integer(x$max_features %||% -1L)[1L]
     if (!is.null(x$raw) && is.raw(x$raw)) {
@@ -90,8 +90,8 @@
 #'   `SpatVector`, or `wk_wkb`.
 #' @param layer Optional layer name for multi-layer containers (`GeoPackage`,
 #'   `KML`, `PMTiles`).
-#' @param bbox Optional spatial filter bounding box — either `c(xmin, ymin, xmax, ymax)`
-#'   or a `terrio_ext` (`c(xmin, xmax, ymin, ymax)`).
+#' @param ext Optional spatial filter extent — numeric `c(xmin, xmax, ymin, ymax)`,
+#'   `terrio_ext`, `SpatExtent`, or an `sf` `bbox`.
 #' @param crs Coordinate reference system string when constructing from text,
 #'   WKB, or coordinates.
 #' @param skip Number of initial features to skip (`0L` default).
@@ -104,12 +104,6 @@
 #' @param name Virtual filename hint when `x` is a `raw` vector.
 #' @param fetch_fn,file_size,headers Optional custom HTTP Range callback, byte
 #'   size, and headers for remote FlatGeobuf URLs.
-#' @param col_select Optional character vector of attribute column names to
-#'   project when reading GeoParquet (`.parquet`) datasets via `arrow`.
-#' @param keep_bbox Logical; retain the GeoParquet v1.1 `covering.bbox` column
-#'   when reading `.parquet` files (`FALSE` by default).
-#' @param unsupported Policy for nested/unsupported non-geometry columns when
-#'   importing from Arrow or GeoParquet (`"warn"` default, or `"error"`).
 #' @return An object of class `"terrio_vect"`.
 #' @export
 #' @examples
@@ -119,7 +113,7 @@
 tr_vect <- function(
     x,
     layer = "",
-    bbox = NULL,
+    ext = NULL,
     crs = "",
     skip = 0L,
     max_features = -1L,
@@ -128,11 +122,7 @@ tr_vect <- function(
     name = "memory.geojson",
     fetch_fn = NULL,
     file_size = NULL,
-    headers = NULL,
-    col_select = NULL,
-    keep_bbox = FALSE,
-    unsupported = c("warn", "error")) {
-  unsupported <- match.arg(unsupported)
+    headers = NULL) {
   if (inherits(x, "terrio_vect")) {
     if (nzchar(layer)) {
       lyr_nm <- as.character(layer)[1L]
@@ -140,48 +130,10 @@ tr_vect <- function(
     }
     return(x)
   }
-  if (inherits(x, "terrio_arrow_source")) {
-    if (.is_parquet_path(x$path)) {
-      return(.read_geoparquet_arrow(
-        x$fs$path(x$path),
-        bbox = bbox,
-        col_select = col_select,
-        keep_bbox = keep_bbox,
-        crs = crs,
-        unsupported = unsupported,
-        source_name = x$path
-      ))
-    }
-    sp <- TrSparse$new(x$file_size, 65536.0)
-    bbox_vec0 <- .normalize_filter_bbox(bbox)
-    h <- .tr_sparse_drive(sp, x$fetch_fn, function() {
-      TrVect$from_flatgeobuf_sparse(sp, basename(x$path), bbox_vec0)
-    })
-    return(.new_terrio_vect(h, path = x$path))
-  }
-  if (inherits(x, c(
-    "terrio_arrow_stream",
-    "nanoarrow_array_stream",
-    "RecordBatchReader",
-    "ArrowTabular",
-    "Table",
-    "RecordBatch",
-    "Dataset",
-    "Scanner",
-    "arrow_dplyr_query"
-  ))) {
-    return(tr_from_arrow(
-      x,
-      crs = if (nzchar(crs)) crs else NULL,
-      bbox = bbox,
-      unsupported = unsupported,
-      layer = if (nzchar(layer)) layer else "arrow"
-    ))
-  }
   if (inherits(x, c("sf", "sfc", "SpatVector", "wk_wkb"))) {
-    return(as_rterrio(x, crs = crs))
+    return(as_terrio(x, crs = crs))
   }
-  bbox_vec <- .normalize_filter_bbox(bbox)
+  bbox_vec <- .normalize_filter_ext(ext)
 
   if (is.raw(x)) {
     nm_str <- as.character(name)[1L]
@@ -195,7 +147,7 @@ tr_vect <- function(
       raw_name = nm_str,
       open_layer = lyr_str,
       active_layer = h$active_layer_name(),
-      bbox = bbox_vec,
+      filter_bbox = bbox_vec,
       skip = sk_int,
       max_features = mf_int
     ))
@@ -250,23 +202,6 @@ tr_vect <- function(
       h <- TrVect$from_text(trimmed, lname, as.character(crs)[1L])
       return(.new_terrio_vect(h))
     }
-    if (.is_parquet_path(src) && is.null(fetch_fn) && !.tr_is_url(src)) {
-      if (!requireNamespace("arrow", quietly = TRUE)) {
-        stop(
-          "Reading GeoParquet (`.parquet`) requires package 'arrow' (`install.packages('arrow')`).",
-          call. = FALSE
-        )
-      }
-      norm_pq <- normalizePath(src, mustWork = TRUE)
-      return(.read_geoparquet_arrow(
-        norm_pq,
-        bbox = bbox,
-        col_select = col_select,
-        keep_bbox = keep_bbox,
-        crs = crs,
-        unsupported = unsupported
-      ))
-    }
     norm_path <- normalizePath(src, mustWork = TRUE)
     lyr_str <- as.character(layer)[1L]
     sk_int <- as.integer(skip)[1L]
@@ -283,7 +218,7 @@ tr_vect <- function(
       path = norm_path,
       open_layer = lyr_str,
       active_layer = h$active_layer_name(),
-      bbox = bbox_vec,
+      filter_bbox = bbox_vec,
       skip = sk_int,
       max_features = mf_int
     ))
@@ -291,24 +226,33 @@ tr_vect <- function(
   stop(sprintf("Cannot construct `terrio_vect` from object of class '%s'.", class(x)[1L]), call. = FALSE)
 }
 
-.normalize_filter_bbox <- function(bbox) {
-  if (is.null(bbox)) {
+# Normalize an extent (`c(xmin, xmax, ymin, ymax)`, `terrio_ext`, `SpatExtent`, or named `sf` `bbox`)
+# into Rust `VectorOpenOptions::spatial_filter` order `(min_x, min_y, max_x, max_y)`.
+.normalize_filter_ext <- function(ext) {
+  if (is.null(ext)) {
     return(numeric())
   }
-  if (inherits(bbox, "terrio_ext")) {
-    # Convert terrio_ext (xmin, xmax, ymin, ymax) -> (min_x, min_y, max_x, max_y)
-    b <- as.double(bbox)
+  if (inherits(ext, "SpatExtent")) {
+    v <- as.double(as.vector(ext))
+    return(c(v[1L], v[3L], v[2L], v[4L]))
+  }
+  if (inherits(ext, "terrio_ext")) {
+    b <- as.double(ext)
     return(c(b[1L], b[3L], b[2L], b[4L]))
   }
-  nms <- names(bbox)
-  b <- as.double(bbox)
+  nms <- names(ext)
+  if (inherits(ext, "bbox") || (!is.null(nms) && all(c("xmin", "xmax", "ymin", "ymax") %in% nms))) {
+    b <- as.double(c(ext[["xmin"]], ext[["ymin"]], ext[["xmax"]], ext[["ymax"]]))
+    if (length(b) != 4L || anyNA(b)) {
+      stop("`ext` must be length-4 numeric `c(xmin, xmax, ymin, ymax)` without `NA`.", call. = FALSE)
+    }
+    return(b)
+  }
+  b <- as.double(ext)
   if (length(b) != 4L || anyNA(b)) {
-    stop("`bbox` must be `c(xmin, ymin, xmax, ymax)` or a `terrio_ext` object.", call. = FALSE)
+    stop("`ext` must be length-4 numeric `c(xmin, xmax, ymin, ymax)` or a `terrio_ext` object.", call. = FALSE)
   }
-  if (!is.null(nms) && identical(nms, c("xmin", "xmax", "ymin", "ymax"))) {
-    return(c(b[1L], b[3L], b[2L], b[4L]))
-  }
-  b
+  c(b[1L], b[3L], b[2L], b[4L])
 }
 
 .vect_from_point_df <- function(df, geom_cols = NULL, crs = "") {

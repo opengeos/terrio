@@ -2,7 +2,7 @@
 % Please edit documentation in R/rast.R
 \name{tr_pack}
 \alias{tr_pack}
-\title{Pack an In-Memory 'terrio' Object for \code{saveRDS()} Persistence}
+\title{Pack a 'terrio' Object into Embedded Bytes for \code{saveRDS()} Persistence}
 \usage{
 tr_pack(x)
 }
@@ -10,18 +10,20 @@ tr_pack(x)
 \item{x}{A \code{terrio_rast} or \code{terrio_vect}.}
 }
 \value{
-\code{x} (invisibly updated in place with embedded rehydration bytes).
+A new byte-backed \code{terrio_rast} or \code{terrio_vect}.
 }
 \description{
-Snapshots an in-memory \code{terrio_rast} or \code{terrio_vect} into compressed
-embedded \code{raw} bytes so the external pointer is transparently rehydrated
-after \code{saveRDS()} and \code{readRDS()}.
+Returns a new byte-backed \code{terrio_rast} or \code{terrio_vect} containing
+compressed embedded \code{raw} bytes (\code{DEFLATE} GeoTIFF for rasters, \code{FlatGeobuf}
+for vectors) with an independent in-memory handle. The returned object works
+immediately in the active R session without mutating \code{x} and transparently
+rehydrates its external pointer after \code{saveRDS()} and \code{readRDS()}.
 }
 \examples{
 r <- tr_rast(matrix(1:9, 3, 3), crs = "EPSG:4326")
-tr_pack(r)
+rp <- tr_pack(r)
 tf <- tempfile(fileext = ".rds")
-saveRDS(r, tf)
+saveRDS(rp, tf)
 r2 <- readRDS(tf)
 dim(r2)
 unlink(tf)

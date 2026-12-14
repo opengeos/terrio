@@ -1,12 +1,42 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
-.new_terrio_cube <- function(handle, path = NULL) {
+.new_terrio_cube <- function(handle, path = NULL, array = "", ops = list()) {
   env <- new.env(parent = emptyenv())
   env$handle <- handle
   env$path <- path
+  env$array <- as.character(array)[1L]
+  env$ops <- ops
   class(env) <- "terrio_cube"
   env
+}
+
+.cube_handle <- function(x) {
+  if (!inherits(x, "terrio_cube")) {
+    stop("Expected a `terrio_cube` object.", call. = FALSE)
+  }
+  if (.tr_xptr_dead(x$handle)) {
+    if (is.null(x$path) || !nzchar(x$path) || !(dir.exists(x$path) || file.exists(x$path))) {
+      stop(
+        "External pointer in `terrio_cube` is expired (e.g. after `readRDS()`) and backing Zarr path is unavailable.",
+        call. = FALSE
+      )
+    }
+    h <- TrCube$open_path(x$path, as.character(x$array %||% "")[1L])
+    for (op in (x$ops %||% list())) {
+      h <- switch(op$kind,
+        select_array = h$select_array(op$array),
+        slice_axis_pos = h$slice_axis_pos(op$axis0, op$start0, op$count, op$step),
+        slice_dim = h$slice_dim(op$dname, op$start0, op$count, op$step),
+        isel_axis_pos = h$isel_axis_pos(op$axis0, op$index0),
+        isel_dim = h$isel_dim(op$dname, op$index0),
+        transpose = h$transpose(op$perm0),
+        h
+      )
+    }
+    x$handle <- h
+  }
+  x$handle
 }
 
 #' Open and Slice Multidimensional 'Zarr' v2/v3 and 'GeoZarr' Cubes (`terrio_cube`)
@@ -32,20 +62,23 @@
 tr_cube <- function(x, array = "") {
   if (inherits(x, "terrio_cube")) {
     if (nzchar(array)) {
-      return(.new_terrio_cube(x$handle$select_array(as.character(array)[1L]), path = x$path))
+      arr_nm <- as.character(array)[1L]
+      new_ops <- c(x$ops %||% list(), list(list(kind = "select_array", array = arr_nm)))
+      return(.new_terrio_cube(.cube_handle(x)$select_array(arr_nm), path = x$path, array = x$array %||% "", ops = new_ops))
     }
     return(x)
   }
   norm_path <- normalizePath(as.character(x)[1L], mustWork = TRUE)
-  h <- TrCube$open_path(norm_path, as.character(array)[1L])
-  .new_terrio_cube(h, path = norm_path)
+  arr_nm <- as.character(array)[1L]
+  h <- TrCube$open_path(norm_path, arr_nm)
+  .new_terrio_cube(h, path = norm_path, array = arr_nm)
 }
 
 #' @rdname tr_cube
 #' @param cube A `terrio_cube`.
 #' @export
 tr_arrays <- function(cube) {
-  cube$handle$array_paths()
+  .cube_handle(cube)$array_paths()
 }
 
 #' @rdname tr_cube
@@ -55,42 +88,42 @@ tr_arrays <- function(cube) {
 #' @param step Positive stride along `dim` (default `1L`).
 #' @export
 tr_slice <- function(cube, dim, start, count, step = 1L) {
+  ch <- .cube_handle(cube)
+  s0 <- as.integer(start)[1L] - 1L
+  cnt <- as.integer(count)[1L]
+  stp <- as.integer(step)[1L]
   if (is.numeric(dim)) {
     axis0 <- .resolve_cube_axis0(cube, dim)
-    h_new <- cube$handle$slice_axis_pos(
-      axis0,
-      as.integer(start)[1L] - 1L,
-      as.integer(count)[1L],
-      as.integer(step)[1L]
-    )
+    h_new <- ch$slice_axis_pos(axis0, s0, cnt, stp)
+    op <- list(kind = "slice_axis_pos", axis0 = axis0, start0 = s0, count = cnt, step = stp)
   } else {
     dname <- .resolve_cube_dim_name(cube, dim)
-    h_new <- cube$handle$slice_dim(
-      dname,
-      as.integer(start)[1L] - 1L,
-      as.integer(count)[1L],
-      as.integer(step)[1L]
-    )
+    h_new <- ch$slice_dim(dname, s0, cnt, stp)
+    op <- list(kind = "slice_dim", dname = dname, start0 = s0, count = cnt, step = stp)
   }
-  .new_terrio_cube(h_new, path = cube$path)
+  .new_terrio_cube(h_new, path = cube$path, array = cube$array %||% "", ops = c(cube$ops %||% list(), list(op)))
 }
 
 #' @rdname tr_cube
 #' @param index 1-based index along `dim` (drops the selected axis).
 #' @export
 tr_isel <- function(cube, dim, index) {
+  ch <- .cube_handle(cube)
+  idx0 <- as.integer(index)[1L] - 1L
   if (is.numeric(dim)) {
     axis0 <- .resolve_cube_axis0(cube, dim)
-    h_new <- cube$handle$isel_axis_pos(axis0, as.integer(index)[1L] - 1L)
+    h_new <- ch$isel_axis_pos(axis0, idx0)
+    op <- list(kind = "isel_axis_pos", axis0 = axis0, index0 = idx0)
   } else {
     dname <- .resolve_cube_dim_name(cube, dim)
-    h_new <- cube$handle$isel_dim(dname, as.integer(index)[1L] - 1L)
+    h_new <- ch$isel_dim(dname, idx0)
+    op <- list(kind = "isel_dim", dname = dname, index0 = idx0)
   }
-  .new_terrio_cube(h_new, path = cube$path)
+  .new_terrio_cube(h_new, path = cube$path, array = cube$array %||% "", ops = c(cube$ops %||% list(), list(op)))
 }
 
 .resolve_cube_axis0 <- function(cube, dim) {
-  nd <- length(cube$handle$dim_names())
+  nd <- length(.cube_handle(cube)$dim_names())
   idx <- as.integer(dim)[1L]
   if (is.na(idx) || idx < 1L || idx > nd) {
     stop(sprintf("Cube dimension axis %s out of range (1..%d).", as.character(dim)[1L], nd), call. = FALSE)
@@ -99,7 +132,7 @@ tr_isel <- function(cube, dim, index) {
 }
 
 .resolve_cube_dim_name <- function(cube, dim) {
-  dnames <- cube$handle$dim_names()
+  dnames <- .cube_handle(cube)$dim_names()
   d <- as.character(dim)[1L]
   if (!(d %in% dnames)) {
     stop(sprintf("Dimension '%s' not found in cube (%s).", d, paste(dnames, collapse = ", ")), call. = FALSE)
@@ -109,12 +142,12 @@ tr_isel <- function(cube, dim, index) {
 
 #' @export
 dim.terrio_cube <- function(x) {
-  x$handle$shape()
+  .cube_handle(x)$shape()
 }
 
 #' @export
 names.terrio_cube <- function(x) {
-  x$handle$dim_names()
+  .cube_handle(x)$dim_names()
 }
 
 #' @export
@@ -129,13 +162,14 @@ aperm.terrio_cube <- function(a, perm = NULL, ...) {
   } else {
     perm0 <- as.integer(perm) - 1L
   }
-  h_new <- a$handle$transpose(perm0)
-  .new_terrio_cube(h_new, path = a$path)
+  h_new <- .cube_handle(a)$transpose(perm0)
+  op <- list(kind = "transpose", perm0 = perm0)
+  .new_terrio_cube(h_new, path = a$path, array = a$array %||% "", ops = c(a$ops %||% list(), list(op)))
 }
 
 #' @export
 as.array.terrio_cube <- function(x, ...) {
-  buf <- x$handle$read_buffer()
+  buf <- .cube_handle(x)$read_buffer()
   shp <- buf$shape
   dnames <- buf$dims
   if (!length(shp)) {
@@ -155,12 +189,13 @@ as.array.terrio_cube <- function(x, ...) {
 
 #' @export
 print.terrio_cube <- function(x, ...) {
-  shp <- x$handle$shape()
-  dnames <- x$handle$dim_names()
-  dt <- x$handle$data_type()
-  drv <- x$handle$driver_name()
-  act <- x$handle$active_array()
-  all_arr <- x$handle$array_paths()
+  ch <- .cube_handle(x)
+  shp <- ch$shape()
+  dnames <- ch$dim_names()
+  dt <- ch$data_type()
+  drv <- ch$driver_name()
+  act <- ch$active_array()
+  all_arr <- ch$array_paths()
 
   cat(sprintf("<terrio_cube> [%s | array: %s | %s]\n", drv, act, dt))
   dim_desc <- paste(sprintf("%s=%d", dnames, shp), collapse = " x ")
@@ -206,14 +241,6 @@ print.terrio_cube <- function(x, ...) {
 #' dim(rz)
 #' unlink(zdir, recursive = TRUE)
 tr_rast_zarr_remote <- function(url, key = "", fetch_obj_fn = NULL, headers = NULL) {
-  if (inherits(url, "terrio_arrow_source")) {
-    src_obj <- url
-    objs <- TrSparseObjects$new()
-    h <- .tr_sparse_objects_drive(objs, src_obj$fetch_obj_fn, function() {
-      TrRast$from_zarr_objects(objs, basename(src_obj$path), as.character(key)[1L])
-    })
-    return(.new_terrio_rast(h, path = src_obj$path, sparse_objs = objs, fetch_obj_fn = src_obj$fetch_obj_fn))
-  }
   clean_u <- .tr_clean_url(as.character(url)[1L])
   cb <- if (!is.null(fetch_obj_fn)) {
     fetch_obj_fn
@@ -225,6 +252,26 @@ tr_rast_zarr_remote <- function(url, key = "", fetch_obj_fn = NULL, headers = NU
     TrRast$from_zarr_objects(objs, basename(clean_u), as.character(key)[1L])
   })
   .new_terrio_rast(h, path = clean_u, sparse_objs = objs, fetch_obj_fn = cb)
+}
+
+.tiles_handle <- function(x) {
+  if (!inherits(x, "terrio_tiles")) {
+    stop("Expected a `terrio_tiles` object.", call. = FALSE)
+  }
+  if (.tr_xptr_dead(x$handle)) {
+    if (!is.null(x$raw) && is.raw(x$raw)) {
+      x$handle <- TrTiles$from_bytes(x$raw)
+    } else if (!is.null(x$path) && nzchar(x$path) && file.exists(x$path)) {
+      x$handle <- TrTiles$open_path(x$path)
+    } else {
+      stop(
+        "External pointer in `terrio_tiles` is expired (e.g. after `readRDS()`). ",
+        "Reopen the remote archive with `tr_tiles()`.",
+        call. = FALSE
+      )
+    }
+  }
+  x$handle
 }
 
 #' Open and Query 'PMTiles' v3 and 'MBTiles' Tile Archives (`terrio_tiles`)
@@ -250,14 +297,8 @@ tr_rast_zarr_remote <- function(url, key = "", fetch_obj_fn = NULL, headers = NU
 tr_tiles <- function(x, fetch_fn = NULL, file_size = NULL, headers = NULL) {
   env <- new.env(parent = emptyenv())
   class(env) <- "terrio_tiles"
-  if (inherits(x, "terrio_arrow_source")) {
-    sp <- TrSparse$new(x$file_size, 65536.0)
-    env$sparse <- sp
-    env$fetch_fn <- x$fetch_fn
-    env$handle <- .tr_sparse_drive(sp, x$fetch_fn, function() TrTiles$from_sparse(sp))
-    return(env)
-  }
   if (is.raw(x)) {
+    env$raw <- x
     env$handle <- TrTiles$from_bytes(x)
     return(env)
   }
@@ -275,12 +316,15 @@ tr_tiles <- function(x, fetch_fn = NULL, file_size = NULL, headers = NULL) {
       function(offset, length) .tr_default_fetch_range(url, offset, length, headers = headers)
     }
     sp <- TrSparse$new(total_len, 65536.0)
+    env$url <- url
     env$sparse <- sp
     env$fetch_fn <- cb
     env$handle <- .tr_sparse_drive(sp, cb, function() TrTiles$from_sparse(sp))
     return(env)
   }
-  env$handle <- TrTiles$open_path(normalizePath(src, mustWork = TRUE))
+  norm_p <- normalizePath(src, mustWork = TRUE)
+  env$path <- norm_p
+  env$handle <- TrTiles$open_path(norm_p)
   env
 }
 
@@ -289,11 +333,9 @@ tr_tiles <- function(x, fetch_fn = NULL, file_size = NULL, headers = NULL) {
 #' @param z,x_tile,y_tile Integer XYZ tile coordinates.
 #' @export
 tr_tile <- function(tiles, z, x_tile, y_tile) {
-  if (!inherits(tiles, "terrio_tiles")) {
-    stop("Expected a `terrio_tiles` object.", call. = FALSE)
-  }
-  op <- function() tiles$handle$tile(as.integer(z)[1L], as.integer(x_tile)[1L], as.integer(y_tile)[1L])
-  if (!is.null(tiles$sparse) && !is.null(tiles$fetch_fn)) {
+  th <- .tiles_handle(tiles)
+  op <- function() th$tile(as.integer(z)[1L], as.integer(x_tile)[1L], as.integer(y_tile)[1L])
+  if (!is.null(tiles$sparse) && !is.null(tiles$fetch_fn) && !.tr_xptr_dead(tiles$sparse)) {
     .tr_sparse_drive(tiles$sparse, tiles$fetch_fn, op)
   } else {
     op()
@@ -302,7 +344,7 @@ tr_tile <- function(tiles, z, x_tile, y_tile) {
 
 #' @export
 print.terrio_tiles <- function(x, ...) {
-  inf <- x$handle$info()
+  inf <- .tiles_handle(x)$info()
   cat(sprintf(
     "<terrio_tiles> [%s | format: %s | %s]\n",
     inf$driver,
@@ -319,23 +361,24 @@ print.terrio_tiles <- function(x, ...) {
   invisible(x)
 }
 
-# ── Seamless `terra`, `sf`, `wk`, and `rterrio` Interoperability Bridges ─────
+# ── Seamless `terra`, `sf`, and `wk` Interoperability Bridges ────────────────
 
 #' Convert Between 'terrio' and 'terra' / 'sf' / 'wk' Objects
 #'
-#' `as_terra()` converts a `terrio_rast` into a `terra::SpatRaster` (using
-#' zero-copy file handoff when disk-backed, or direct band matrix transfer when
-#' in-memory) and a `terrio_vect` into a `terra::SpatVector`. `as_sf()` converts
-#' a `terrio_vect` into an `sf::sf` data frame via WKB. `as_terrio()` (and its
-#' alias `as_rterrio()`) converts `SpatRaster`, `SpatVector`, `sf`, `sfc`,
-#' `wk_wkb`, matrices, arrays, or file paths into `terrio_rast` / `terrio_vect`.
+#' `as_terra()` is an S3 generic converting a `terrio_rast` into a
+#' `terra::SpatRaster` (using zero-copy file handoff when disk-backed, while
+#' preserving in-session CRS and band-name overrides) and a `terrio_vect` into a
+#' `terra::SpatVector`. `as_sf()` is an S3 generic converting a `terrio_vect`
+#' into an `sf::sf` data frame via WKB. `as_terrio()` converts `SpatRaster`,
+#' `SpatVector`, `sf`, `sfc`, `wk_wkb`, matrices, arrays, or file paths into
+#' `terrio_rast` / `terrio_vect`.
 #'
 #' @param x Object to convert.
 #' @param ... Additional arguments passed to methods.
 #' @return
 #' - `as_terra()`: A `terra::SpatRaster` or `terra::SpatVector`.
 #' - `as_sf()`: An `sf::sf` object.
-#' - `as_terrio()` / `as_rterrio()`: A `terrio_rast` or `terrio_vect`.
+#' - `as_terrio()`: A `terrio_rast` or `terrio_vect`.
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(1:12, 3, 4, byrow = TRUE),
@@ -346,53 +389,75 @@ print.terrio_tiles <- function(x, ...) {
 #'   dim(r_back)
 #' }
 as_terra <- function(x, ...) {
+  UseMethod("as_terra")
+}
+
+#' @export
+as_terra.terrio_rast <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
     stop("Package 'terra' is required for `as_terra()`.", call. = FALSE)
   }
-  if (inherits(x, "terrio_rast")) {
-    # Fast zero-copy file handoff when backed by an existing local raster file
-    if (!is.null(x$path) && !(.tr_is_url(x$path)) && file.exists(x$path)) {
-      sr_try <- tryCatch(terra::rast(x$path), error = function(e) NULL)
-      if (!is.null(sr_try)) return(sr_try)
+  # Fast zero-copy file handoff when backed by an existing local raster file
+  if (!is.null(x$path) && !(.tr_is_url(x$path)) && is.null(x$raw) && file.exists(x$path)) {
+    sr_try <- tryCatch(terra::rast(x$path), error = function(e) NULL)
+    if (!is.null(sr_try)) {
+      if (!is.null(x$crs_override)) {
+        terra::crs(sr_try) <- tr_crs(x)$wkt
+      }
+      if (!is.null(x$names_override)) {
+        names(sr_try) <- names(x)
+      }
+      return(sr_try)
     }
-    d <- dim(x)
-    ext <- as.double(tr_ext(x))
-    crs_wkt <- tr_crs(x)$wkt
-    sr <- terra::rast(
-      nrows = d[1L],
-      ncols = d[2L],
-      nlyrs = d[3L],
-      xmin = ext[1L],
-      xmax = ext[2L],
-      ymin = ext[3L],
-      ymax = ext[4L],
-      crs = crs_wkt
-    )
-    terra::values(sr) <- tr_values(x, mat = TRUE)
-    names(sr) <- names(x)
-    return(sr)
   }
-  if (inherits(x, "terrio_vect")) {
-    wkt <- tr_wkt(x)
-    attrs <- as.data.frame(x, geom = "none")
-    crs_wkt <- tr_crs(x)$wkt
-    sv <- terra::vect(wkt, crs = crs_wkt)
-    if (ncol(attrs) > 0L) {
-      terra::values(sv) <- attrs
-    }
-    return(sv)
+  d <- dim(x)
+  ext <- as.double(tr_ext(x))
+  crs_wkt <- tr_crs(x)$wkt
+  sr <- terra::rast(
+    nrows = d[1L],
+    ncols = d[2L],
+    nlyrs = d[3L],
+    xmin = ext[1L],
+    xmax = ext[2L],
+    ymin = ext[3L],
+    ymax = ext[4L],
+    crs = crs_wkt
+  )
+  terra::values(sr) <- tr_values(x, mat = TRUE)
+  names(sr) <- names(x)
+  sr
+}
+
+#' @export
+as_terra.terrio_vect <- function(x, ...) {
+  if (!requireNamespace("terra", quietly = TRUE)) {
+    stop("Package 'terra' is required for `as_terra()`.", call. = FALSE)
   }
+  wkt <- tr_wkt(x)
+  attrs <- as.data.frame(x, geom = "none")
+  crs_wkt <- tr_crs(x)$wkt
+  sv <- terra::vect(wkt, crs = crs_wkt)
+  if (ncol(attrs) > 0L) {
+    terra::values(sv) <- attrs
+  }
+  sv
+}
+
+#' @export
+as_terra.default <- function(x, ...) {
   stop(sprintf("`as_terra()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
 }
 
 #' @rdname as_terra
 #' @export
 as_sf <- function(x, ...) {
+  UseMethod("as_sf")
+}
+
+#' @export
+as_sf.terrio_vect <- function(x, ...) {
   if (!requireNamespace("sf", quietly = TRUE)) {
     stop("Package 'sf' is required for `as_sf()`.", call. = FALSE)
-  }
-  if (!inherits(x, "terrio_vect")) {
-    stop("`as_sf()` expects a `terrio_vect` object.", call. = FALSE)
   }
   wkb <- structure(tr_wkb(x), class = "WKB")
   crs_info <- tr_crs(x)
@@ -406,16 +471,15 @@ as_sf <- function(x, ...) {
   sf::st_sf(attrs, geometry = sfc)
 }
 
-#' @rdname as_terra
 #' @export
-as_terrio <- function(x, ...) {
-  UseMethod("as_terrio")
+as_sf.default <- function(x, ...) {
+  stop(sprintf("`as_sf()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
 }
 
 #' @rdname as_terra
 #' @export
-as_rterrio <- function(x, ...) {
-  as_terrio(x, ...)
+as_terrio <- function(x, ...) {
+  UseMethod("as_terrio")
 }
 
 #' @export

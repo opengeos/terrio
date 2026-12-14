@@ -41,7 +41,6 @@ test_that("copy-on-modify semantics hold for names<-, tr_crs<-, and cube tr_slic
   expect_identical(tr_crs(r1)$epsg, 4326L)
   expect_identical(tr_crs(r2)$epsg, 3857L)
 
-  # Cube slicing does not mutate original cube
   arr <- array(as.double(1:60), dim = c(3, 4, 5))
   rc <- tr_rast(arr, ext = c(0, 4, 0, 3), crs = "EPSG:4326")
   zdir <- tempfile(fileext = ".zarr")
@@ -76,16 +75,11 @@ test_that("non-point tr_sample errors cleanly, NA points align, and 0-feature ve
   expect_true(is.na(smp$b1[2L]))
   expect_equal(smp$b1[3L], 16)
 
-  # Empty 0-feature vector layer
   v_empty <- pts_na[integer(0)]
   expect_identical(dim(v_empty), c(0L, 1L))
   expect_identical(nrow(as.data.frame(v_empty)), 0L)
   expect_identical(length(tr_wkb(v_empty)), 0L)
   expect_identical(length(tr_wkt(v_empty)), 0L)
-  if (requireNamespace("nanoarrow", quietly = TRUE)) {
-    df_arr <- as.data.frame(tr_arrow_stream(v_empty))
-    expect_identical(nrow(df_arr), 0L)
-  }
 })
 
 test_that("remote Zarr SparseObjects streaming and SpatRaster band-subset bridge work", {
@@ -110,75 +104,86 @@ test_that("remote Zarr SparseObjects streaming and SpatRaster band-subset bridge
   expect_identical(dim(rz), c(4L, 4L, 1L))
   expect_equal(as.matrix(rz, wide = TRUE), matrix(as.double(1:16), 4, 4, byrow = TRUE))
 
-  # SpatRaster band subset from disk file does not accidentally return all bands
-  if (requireNamespace("terra", quietly = TRUE)) {
-    tf <- tempfile(fileext = ".tif")
-    on.exit(unlink(tf), add = TRUE)
-    r2b <- tr_rast(array(as.double(1:32), dim = c(4, 4, 2)),
-                   ext = c(0, 4, 0, 4), crs = "EPSG:4326", names = c("a", "b"))
-    tr_write(r2b, tf)
-    sr_b2 <- terra::rast(tf)[[2L]]
-    back_b2 <- as_terrio(sr_b2)
-    expect_identical(dim(back_b2), c(4L, 4L, 1L))
-    expect_identical(names(back_b2), "b")
-  }
-
-  # tr_drivers(available = TRUE) excludes unavailable drivers
   drv <- tr_drivers()
   expect_true(all(drv$read | drv$write))
 })
 
-test_that("PR review regressions: zonal sd, cube slice/self-overwrite, rasterize update, masked crop, and lazy overrides", {
-  # 1. tr_zonal default `sd` (unweighted & area-weighted & raster-weighted)
+test_that("SpatRaster disk band-subset bridge preserves selected band only", {
+  skip_if_not_installed("terra")
+
+  tf <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf), add = TRUE)
+  r2b <- tr_rast(array(as.double(1:32), dim = c(4, 4, 2)),
+                 ext = c(0, 4, 0, 4), crs = "EPSG:4326", names = c("a", "b"))
+  tr_write(r2b, tf)
+  sr_b2 <- terra::rast(tf)[[2L]]
+  back_b2 <- as_terrio(sr_b2)
+  expect_identical(dim(back_b2), c(4L, 4L, 1L))
+  expect_identical(names(back_b2), "b")
+})
+
+test_that("zonal mean/sd, staged Zarr overwrite, sparse validation, and remote redirect guards hold", {
+  # 1. Exact tr_zonal mean & population standard deviation on bottom-left 2x2 cells:
+  # Grid rows (top-down): [1,2,3,4], [5,6,7,8], [9,10,11,12], [13,14,15,16]
+  # Polygon [0,2] x [0,2] covers bottom-left 2x2 cells c(9, 10, 13, 14):
+  # Exact mean = 11.5; exact population sd = sqrt(((9-11.5)^2 + (10-11.5)^2 + (13-11.5)^2 + (14-11.5)^2) / 4) = sqrt(4.25)
   r <- tr_rast(matrix(as.double(1:16), 4, 4, byrow = TRUE), ext = c(0, 4, 0, 4), crs = "EPSG:4326")
   poly <- tr_vect("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:4326")
-  z_unw <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "none")
-  expect_true(all(is.finite(c(z_unw[[1L]], z_unw[[2L]]))))
-  z_area <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "area")
-  expect_true(all(is.finite(c(z_area[[1L]], z_area[[2L]]))))
-  w_rast <- tr_rast(matrix(1.0, 4, 4), ext = c(0, 4, 0, 4), crs = "EPSG:4326")
-  z_wr <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "none", weight_rast = w_rast, touches = TRUE)
-  expect_true(all(is.finite(c(z_wr[[1L]], z_wr[[2L]]))))
+  expected_cells <- c(9.0, 10.0, 13.0, 14.0)
+  expected_mean <- mean(expected_cells)
+  expected_pop_sd <- sqrt(mean((expected_cells - expected_mean)^2))
 
-  # 2. Lazy Zarr self-overwrite & sliced TrCube export preserve data
+  z_unw <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "none")
+  expect_equal(z_unw[[1L]], expected_mean, tolerance = 1e-6)
+  expect_equal(z_unw[[2L]], expected_pop_sd, tolerance = 1e-6)
+
+  z_area <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "area")
+  expect_equal(z_area[[1L]], expected_mean, tolerance = 1e-6)
+  expect_equal(z_area[[2L]], expected_pop_sd, tolerance = 1e-6)
+
+  w_rast <- tr_rast(matrix(2.0, 4, 4), ext = c(0, 4, 0, 4), crs = "EPSG:4326")
+  z_wr <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "area", weight_rast = w_rast)
+  expect_equal(z_wr[[1L]], expected_mean, tolerance = 1e-6)
+  expect_equal(z_wr[[2L]], expected_pop_sd, tolerance = 1e-6)
+
+  # 2. Lazy Zarr self-overwrite captures expected values BEFORE writing and preserves all chunks
   z_self <- tempfile(fileext = ".zarr")
   z_sliced <- tempfile(fileext = ".zarr")
   on.exit(unlink(c(z_self, z_sliced), recursive = TRUE), add = TRUE)
   tr_write(r, z_self, driver = "Zarr")
 
   cb <- tr_cube(z_self)
+  expected_cube_vals <- as.numeric(as.array(cb))
+  expect_identical(length(expected_cube_vals), 16L)
   tr_write(cb, z_self, overwrite = TRUE)
-  expect_equal(as.numeric(as.array(tr_cube(z_self))), as.numeric(as.array(cb)))
+  expect_equal(as.numeric(as.array(tr_cube(z_self))), expected_cube_vals)
 
   cb_sub <- tr_slice(tr_cube(z_self), 1L, 2L, 2L)
+  expected_sub <- as.array(cb_sub)
   tr_write(cb_sub, z_sliced)
   expect_equal(dim(tr_cube(z_sliced)), c(2L, 4L))
-  expect_equal(as.array(tr_cube(z_sliced)), as.array(cb_sub))
+  expect_equal(as.array(tr_cube(z_sliced)), expected_sub)
 
   # 3. tr_rasterize(..., update = TRUE) burns onto existing template without error
   r_burned <- tr_rasterize(poly, r, burn = 99.0, update = TRUE)
   m_burned <- as.matrix(r_burned, wide = TRUE)
-  expect_true(any(m_burned == 99.0))
-  expect_true(any(m_burned != 99.0))
+  expect_equal(m_burned[3:4, 1:2], matrix(99.0, 2L, 2L))
+  expect_equal(m_burned[1:2, 1:2], matrix(c(1, 2, 5, 6), 2L, 2L, byrow = TRUE))
 
   # 4. tr_project_xy preserves leading non-coordinate columns in data.frame
   df_in <- data.frame(id = 7L, x = -99.1332, y = 19.4326, tag = "cdmx", stringsAsFactors = FALSE)
   df_prj <- tr_project_xy(df_in, "EPSG:4326", "EPSG:3857")
   expect_identical(df_prj$id, 7L)
   expect_identical(df_prj$tag, "cdmx")
-  expect_gt(abs(df_prj$x), 1e6)
+  expect_equal(df_prj$x, -11035458.5008, tolerance = 1e-2)
 
   # 5. Masked crop on uint8 raster without nodata preserves interior 255 while masking outside cells to NA
   m_u8 <- matrix(c(255, 255, 10, 10), nrow = 2, ncol = 2, byrow = TRUE)
   r_u8 <- tr_rast(m_u8, ext = c(0, 2, 0, 2), crs = "EPSG:4326", data_type = "uint8")
-  top_poly <- tr_vect("POLYGON ((0 1, 2 1, 2 2, 0 2, 0 1))", crs = "EPSG:4326")
-  # L-shaped polygon covering (row 1, col 1 == 255) and leaving (row 2, col 2 == 10) outside
   l_poly <- tr_vect("POLYGON ((0 0, 1 0, 1 1, 2 1, 2 2, 0 2, 0 0))", crs = "EPSG:4326")
-  r_masked <- tr_crop(r_u8, l_poly, mask = TRUE)
-  mat_masked <- as.matrix(r_masked, wide = TRUE)
+  mat_masked <- as.matrix(tr_crop(r_u8, l_poly, mask = TRUE), wide = TRUE)
   expect_equal(mat_masked[1, 1], 255)
   expect_true(is.na(mat_masked[2, 2]))
-  expect_false(is.na( top_poly |> (\(p) tr_crop(r_u8, p, mask = TRUE) |> as.matrix(wide = TRUE))() )[1, 1])
 
   # 6. Singleton 1-row as.matrix(..., wide = TRUE), empty band rejection, and lazy CRS override keeping overviews
   r_1row <- tr_rast(matrix(as.double(1:3), nrow = 1, ncol = 3), crs = "EPSG:4326")
@@ -199,16 +204,15 @@ test_that("PR review regressions: zonal sd, cube slice/self-overwrite, rasterize
   expect_identical(tr_crs(w_ov0)$epsg, 3857L)
   expect_identical(tr_info(r_lazy, stats = FALSE)$bands$description, "elev_renamed")
 
-  # 7. GeoJSON bbox + skip/max_features filtering and Arrow duplicate column / timestamp precision
+  # 7. GeoJSON `ext = c(xmin, xmax, ymin, ymax)` + skip/max_features filtering and RDS persistence
   gj <- '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[0,0]}},{"type":"Feature","properties":{"id":2},"geometry":{"type":"Point","coordinates":[0.5,0.5]}},{"type":"Feature","properties":{"id":3},"geometry":{"type":"Point","coordinates":[10,10]}}]}'
   tf_gj <- tempfile(fileext = ".geojson")
   on.exit(unlink(tf_gj), add = TRUE)
   writeLines(gj, tf_gj)
-  v_gj <- tr_vect(tf_gj, bbox = c(-1, -1, 1, 1), skip = 1L, max_features = 1L)
+  v_gj <- tr_vect(tf_gj, ext = c(-1, 1, -1, 1), skip = 1L, max_features = 1L)
   expect_identical(nrow(v_gj), 1L)
   expect_equal(as.data.frame(v_gj)$id, 2)
 
-  # Vector view state (skip / max_features / bbox) survives RDS serialization round-trip
   tf_rds <- tempfile(fileext = ".rds")
   on.exit(unlink(tf_rds), add = TRUE)
   saveRDS(v_gj, tf_rds)
@@ -222,7 +226,7 @@ test_that("PR review regressions: zonal sd, cube slice/self-overwrite, rasterize
   expect_identical(df_gattr$geometry, "attr_label")
   expect_match(df_gattr$wkt_geometry, "^POINT")
 
-  # Fractional integer nodata, out-of-range Float32 nodata, U64 2^64 boundary, and fractional SparseFile size rejected
+  # 8. Input validation: nodata bounds, TrSparse retried short insert, block_size, ObjectRange, and redirect helpers
   expect_error(tr_rast(matrix(c(NA_real_, 1), 1, 2), data_type = "uint8", nodata = 1e-10), "integral")
   expect_error(tr_rast(matrix(c(NA_real_, 1), 1, 2), data_type = "float32", nodata = 1e40), "Float32")
   expect_error(tr_rast(matrix(c(2^64, 1), 1, 2), data_type = "uint64"), "outside the representable range")
@@ -231,39 +235,46 @@ test_that("PR review regressions: zonal sd, cube slice/self-overwrite, rasterize
     "integral byte count"
   )
 
-  # GeoParquet 1.1: 6-element XYZ bbox and rejection of measured (M) geometries
-  v_xyz <- tr_vect(c("POINT Z (1 2 10)", "POINT Z (4 6 30)"), crs = "EPSG:4326")
-  gp_xyz <- jsonlite::fromJSON(terrio:::tr_geoparquet_meta_build_impl(terrio:::.vect_handle(v_xyz), "geometry", ""), simplifyVector = TRUE)
-  expect_equal(gp_xyz$columns$geometry$bbox, c(1, 2, 10, 4, 6, 30))
+  # TrSparse rejects invalid block_size (< 1024 when non-zero) and keeps pending_lengths across failed short inserts
+  expect_error(terrio:::TrSparse$new(4096, 512), ">= 1024")
+  sp_test <- terrio:::TrSparse$new(8192, 1024)
+  try(terrio:::TrRast$from_sparse(sp_test), silent = TRUE)
+  req <- sp_test$missing_ranges()
+  expect_gt(length(req$offset), 0L)
+  expect_error(sp_test$insert(req$offset[1L], raw(10L)), "Incomplete byte-range fetch")
+  # Retrying the same short buffer WITHOUT calling missing_ranges() must STILL fail
+  expect_error(sp_test$insert(req$offset[1L], raw(10L)), "Incomplete byte-range fetch")
 
-  v_m <- tr_vect("POINT M (1 2 7)", crs = "EPSG:4326")
-  expect_error(terrio:::tr_geoparquet_meta_build_impl(terrio:::.vect_handle(v_m), "geometry", ""), "measured")
+  # .tr_sparse_drive succeeds on exact `max_rounds == 1L` boundary via final post-fetch op_fn()
+  cog_bytes_local <- readBin(tf_cog, "raw", file.info(tf_cog)$size)
+  sp_1 <- terrio:::TrSparse$new(as.double(length(cog_bytes_local)), 65536.0)
+  h_1round <- terrio:::.tr_sparse_drive(
+    sp_1,
+    function(off, len) cog_bytes_local[(as.integer(off) + 1L):min(length(cog_bytes_local), as.integer(off + len))],
+    function() terrio:::TrRast$from_sparse(sp_1),
+    max_rounds = 1L
+  )
+  expect_identical(h_1round$dims(), c(128L, 128L, 1L))
 
-  # Arrow duplicate attribute column rejection & microsecond timestamp precision
-  if (requireNamespace("nanoarrow", quietly = TRUE)) {
-    dup_sc <- nanoarrow::na_struct(list(a = nanoarrow::na_int32(), a = nanoarrow::na_int32()))
-    dup_arr <- nanoarrow::nanoarrow_array_init(dup_sc)
-    dup_arr <- nanoarrow::nanoarrow_array_modify(
-      dup_arr,
-      list(
-        length = 1L,
-        null_count = 0L,
-        buffers = list(NULL),
-        children = list(nanoarrow::as_nanoarrow_array(1L), nanoarrow::as_nanoarrow_array(2L))
-      )
-    )
-    expect_error(tr_from_arrow(nanoarrow::basic_array_stream(list(dup_arr), validate = FALSE)), "Duplicate attribute column")
+  # TrSparseObjects rejects NaN / negative offset or length
+  objs_bad <- terrio:::TrSparseObjects$new()
+  expect_error(objs_bad$insert("zarr.json", "at", -1, 10, raw(10)), "non-negative integral")
+  expect_error(objs_bad$insert("zarr.json", "suffix", 0, NaN, raw(0)), "non-negative integral")
 
-    ts_sc <- nanoarrow::na_struct(list(t = nanoarrow::na_timestamp("us", timezone = "UTC")))
-    ts_child <- nanoarrow::as_nanoarrow_array(c(1, 2), schema = nanoarrow::na_int64())
-    nanoarrow::nanoarrow_array_set_schema(ts_child, nanoarrow::na_timestamp("us", timezone = "UTC"), validate = FALSE)
-    ts_batch <- nanoarrow::nanoarrow_array_init(ts_sc)
-    ts_batch <- nanoarrow::nanoarrow_array_modify(
-      ts_batch,
-      list(length = 2L, null_count = 0L, buffers = list(NULL), children = list(t = ts_child))
-    )
-    nanoarrow::nanoarrow_array_set_schema(ts_batch, ts_sc, validate = FALSE)
-    v_ts <- tr_from_arrow(nanoarrow::basic_array_stream(list(ts_batch), validate = FALSE))
-    expect_identical(as.data.frame(v_ts)$t, c("1970-01-01T00:00:00.000001Z", "1970-01-01T00:00:00.000002Z"))
-  }
+  # Cross-origin redirect credential stripping & zero-length range short-circuit & non-HTTP scheme block
+  stripped <- terrio:::.tr_strip_cross_origin_auth(c(
+    Authorization = "Bearer secret",
+    Cookie = "sid=123",
+    `X-Custom` = "keep"
+  ))
+  expect_identical(names(stripped), "X-Custom")
+  expect_identical(terrio:::.tr_default_fetch_range("https://example.invalid/x.tif", 0, 0), raw(0))
+  expect_error(terrio:::.tr_resolve_redirect_url("https://a.example/x", "file:///etc/passwd"), "non-HTTP")
+
+  # Idempotent package load hook registration does not accumulate duplicate hooks
+  ev_wk <- packageEvent("wk", "onLoad")
+  terrio:::s3_register_optional("wk", "as_wkb", "terrio_vect")
+  n_hooks_before <- length(getHook(ev_wk))
+  terrio:::s3_register_optional("wk", "as_wkb", "terrio_vect")
+  expect_identical(length(getHook(ev_wk)), n_hooks_before)
 })

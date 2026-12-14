@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: MIT
 
 [workspace]
+members = ["."]
+exclude = ["engine", "vendor"]
+resolver = "3"
 
 [package]
 name = "terrio-r"
@@ -9,7 +12,7 @@ description = "R bindings for terrio"
 version = "0.13.1"
 edition = "2024"
 rust-version = "1.90"
-license = "MIT"
+license = "MIT AND MPL-2.0 AND Apache-2.0"
 publish = false
 
 [lib]
@@ -30,7 +33,7 @@ tiles = ["terrio/tiles"]
 [dependencies]
 savvy = "0.11.0"
 serde_json = "1"
-terrio = { version = "=0.13.1", default-features = false }
+terrio = { path = "../../../crates/terrio", default-features = false }
 
 [profile.release]
 panic = "unwind"

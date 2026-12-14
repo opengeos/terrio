@@ -78,15 +78,39 @@ test_that("zero-TLS SparseFile range state machine streams remote COGs in minima
   expect_lt(bytes_served, as.double(length(cog_raw)))
 })
 
-test_that("tr_pack enables transparent saveRDS / readRDS pointer rehydration", {
+test_that("tr_pack preserves copy-on-modify on sparse COGs and rehydrates after readRDS", {
   m <- matrix(c(1, NA, 3, 4), nrow = 2, ncol = 2, byrow = TRUE)
   r <- tr_rast(m, ext = c(0, 2, 0, 2), crs = "EPSG:4326")
-  tr_pack(r)
+  rp <- tr_pack(r)
   tf <- tempfile(fileext = ".rds")
   on.exit(unlink(tf), add = TRUE)
-  saveRDS(r, tf)
+  saveRDS(rp, tf)
 
   r_reloaded <- readRDS(tf)
   expect_identical(dim(r_reloaded), c(2L, 2L, 1L))
   expect_equal(as.matrix(r_reloaded, wide = TRUE), m)
+
+  # Packing a live SparseFile remote COG returns an independent byte-backed handle
+  # that supports tr_preview / tr_window in the same session while keeping original usable
+  mat64 <- outer(seq_len(64L), seq_len(64L), function(i, j) as.double(i + j))
+  r64 <- tr_rast(mat64, ext = c(0, 64, 0, 64), crs = "EPSG:3857")
+  cog_raw <- tr_write_bytes(r64, "remote_pack.tif", cog = TRUE, compress = "NONE", tile_size = 32L, overviews = 2L)
+  r_sp <- tr_rast(
+    "https://example.invalid/remote_pack.tif",
+    fetch_fn = function(off, len) {
+      s1 <- as.integer(off) + 1L
+      s2 <- min(length(cog_raw), as.integer(off + len))
+      cog_raw[s1:s2]
+    },
+    file_size = length(cog_raw)
+  )
+  r_sp_packed <- tr_pack(r_sp)
+  expect_null(r_sp_packed$path)
+  expect_null(r_sp_packed$sparse)
+  expect_false(is.null(r_sp$sparse))
+
+  # Same-session preview and window work on both the packed copy and original sparse handle
+  expect_identical(dim(tr_preview(r_sp_packed, max_dim = 16L)), c(16L, 16L, 1L))
+  expect_equal(as.matrix(tr_window(r_sp_packed, 0L, 0L, 8L, 8L), wide = TRUE), mat64[1:8, 1:8])
+  expect_equal(as.matrix(tr_window(r_sp, 8L, 8L, 8L, 8L), wide = TRUE), mat64[9:16, 9:16])
 })
