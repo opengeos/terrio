@@ -173,7 +173,7 @@ fn a_masked_source_copies_the_masks_of_its_overviews() {
 }
 
 #[test]
-fn translate_copies_overviews_when_it_changes_nothing() {
+fn translate_copies_overviews_of_a_copy_and_of_a_window() {
     let dir = tempfile::tempdir().unwrap();
     let src = source(dir.path(), &sample(601, 431), &[2, 4, 8]);
     let (src_sizes, src_levels) = levels(&src);
