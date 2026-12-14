@@ -533,11 +533,12 @@ enum BoundedLine {
     Eof,
     Line(String),
     TooLarge,
+    NotUtf8,
 }
 
 /// Reads one newline-delimited frame up to `max_bytes` bytes. A line longer than `max_bytes` is
 /// drained to the next newline (or EOF) without buffering so the stream stays framed for later
-/// messages.
+/// messages. A line that is not valid UTF-8 is reported as `NotUtf8`, never decoded lossily.
 fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<BoundedLine> {
     let mut buf = Vec::new();
     let mut too_large = false;
@@ -579,7 +580,7 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Re
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    String::from_utf8(buf).map(BoundedLine::Line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    Ok(String::from_utf8(buf).map_or(BoundedLine::NotUtf8, BoundedLine::Line))
 }
 
 /// Serves newline-delimited JSON-RPC frames from `reader` up to `max_bytes` per message.
@@ -592,6 +593,9 @@ fn serve_reader(terrio: Vec<OsString>, mut reader: impl BufRead, send: Sender<St
                 BoundedLine::TooLarge => {
                     let msg = format!("JSON-RPC message exceeds {max_bytes} bytes");
                     let _ = send.send(error(&Value::Null, INVALID_REQUEST, &msg).to_string());
+                }
+                BoundedLine::NotUtf8 => {
+                    let _ = send.send(error(&Value::Null, PARSE_ERROR, "not JSON: the line is not valid UTF-8").to_string());
                 }
                 BoundedLine::Line(line) => {
                     if line.trim().is_empty() {
@@ -1081,6 +1085,27 @@ mod tests {
         let first: Value = serde_json::from_str(&replies.recv().unwrap()).unwrap();
         assert_eq!(first["error"]["code"], INVALID_REQUEST);
         assert!(first["error"]["message"].as_str().unwrap().contains("exceeds 128 bytes"), "{first}");
+        let second: Value = serde_json::from_str(&replies.recv().unwrap()).unwrap();
+        assert_eq!(second["id"], 2);
+        assert!(second["result"].is_object());
+    }
+
+    #[test]
+    fn line_that_is_not_utf8_gets_a_parse_error_and_the_server_goes_on() {
+        let (send, replies) = std::sync::mpsc::channel();
+        let mut input = b"\xff\xfe\n".to_vec();
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(crate::STACK_SIZE)
+                .spawn_scoped(scope, || serve_reader(vec!["terrio".into()], std::io::Cursor::new(input), send, 128).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+        let first: Value = serde_json::from_str(&replies.recv().unwrap()).unwrap();
+        assert_eq!(first["error"]["code"], PARSE_ERROR);
+        assert_eq!(first["id"], Value::Null);
         let second: Value = serde_json::from_str(&replies.recv().unwrap()).unwrap();
         assert_eq!(second["id"], 2);
         assert!(second["result"].is_object());
