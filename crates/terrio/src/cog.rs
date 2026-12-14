@@ -2424,7 +2424,12 @@ impl LazyRaster {
         {
             header.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
         }
-        let rows = crate::ops::strips::strip_rows(width, bands, value_size, block);
+        // A COG write holds a slab and overview copies besides: its strips stay as they were.
+        let block_width = match &self.inner {
+            Inner::Tiff(t) if driver != Some(RasterDriver::Cog) => Some(t.levels[0].block.0),
+            _ => None,
+        };
+        let rows = crate::ops::strips::strip_rows_of_blocks(width, bands, value_size, block, block_width);
         // Read on this thread, the next strip while the writer's thread compresses the last, and
         // handed to it once it is done (none queued): two strips at a time. Strips of whole rows of
         // a GeoTIFF's blocks read each block once, which the cache would keep for nothing (a VRT's

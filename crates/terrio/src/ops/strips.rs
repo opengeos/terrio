@@ -20,6 +20,40 @@ pub(crate) fn strip_rows(width: usize, bands: usize, value_size: usize, block: O
     rows_of(strip_bytes(crate::usable_memory()), width, bands, value_size, block)
 }
 
+/// [`strip_rows`] for a raster read from a GeoTIFF's blocks of `block_width` pixels: when a strip
+/// would hold a single block (a 32768-pixel-wide image in strips of 1024 rows), it is decoded on
+/// one thread while the others wait for it, so a strip is made of two blocks (up to twice the usual
+/// bytes) and a read decodes both at once. `block_width` is `None` for any other source, which keeps
+/// [`strip_rows`]. Not in turn under a memory limit, where strips are small and few are held
+/// ([`strips_in_turn`]).
+pub(crate) fn strip_rows_of_blocks(
+    width: usize,
+    bands: usize,
+    value_size: usize,
+    block: Option<usize>,
+    block_width: Option<usize>,
+) -> usize {
+    strip_rows_of_blocks_within(crate::usable_memory(), width, bands, value_size, block, block_width)
+}
+
+fn strip_rows_of_blocks_within(
+    usable: Option<u64>,
+    width: usize,
+    bands: usize,
+    value_size: usize,
+    block: Option<usize>,
+    block_width: Option<usize>,
+) -> usize {
+    let rows = rows_of(strip_bytes(usable), width, bands, value_size, block);
+    let row = width.saturating_mul(bands.max(1)).saturating_mul(value_size);
+    match block.zip(block_width) {
+        Some((h, bw)) if rows == h && width.div_ceil(bw.max(1)) < 2 && h.saturating_mul(row) <= STRIP_BYTES && !strips_in_turn(usable) => {
+            2 * h
+        }
+        _ => rows,
+    }
+}
+
 /// The bytes of values per strip when the process can use `usable` bytes: several strips are in
 /// flight at once, so a process under a memory limit (a cgroup's) takes smaller ones.
 fn strip_bytes(usable: Option<u64>) -> usize {
@@ -737,6 +771,24 @@ mod tests {
         assert_eq!(strip_bytes(Some(4 << 20)), 1 << 20);
         // Still a whole row of the input's blocks: 512 rows of 64 KiB, whatever the budget.
         assert_eq!(rows_of(strip_bytes(Some(256 << 20)), 32768, 1, 2, Some(512)), 512);
+    }
+
+    #[test]
+    fn a_strip_of_one_block_takes_two_unless_read_in_turn() {
+        let wide = |usable, bw| strip_rows_of_blocks_within(usable, 32768, 1, 2, Some(1024), Some(bw));
+        // One 64 MiB block per strip: two, decoded together.
+        assert_eq!(wide(None, 32768), 2048);
+        assert_eq!(wide(Some(64 << 30), 32768), 2048);
+        // Tiles across the image are decoded in parallel already; blocks of 512 rows fill a strip.
+        assert_eq!(wide(None, 1024), 1024);
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(512), Some(32768)), 1024);
+        // A block over 64 MiB stays alone, and strips read in turn keep their size.
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(2048), Some(32768)), 2048);
+        assert_eq!(wide(Some(512 << 20), 32768), 1024);
+        assert_eq!(strip_rows_of_blocks_within(Some(512 << 20), 32768, 1, 2, Some(256), Some(32768)), 512);
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, None, Some(32768)), 1024);
+        // A COG write, which holds more already, takes none.
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(1024), None), 1024);
     }
 
     /// Strips are read in turn, with none queued behind the one compressing, when they are smaller
