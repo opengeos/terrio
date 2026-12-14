@@ -2336,6 +2336,61 @@ fn redact(url: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A service's reply quoted in an error: its first 300 bytes, with the request's own `names` shown
+/// as [`echoes_redacted`] shows them. They are redacted before the excerpt is cut, in a wider
+/// window, so that an echo across the excerpt's end is not left in part.
+fn quoted_reply(body: &[u8], names: &[&str]) -> String {
+    let text = echoes_redacted(&String::from_utf8_lossy(&body[..body.len().min(4096)]), names);
+    let end = (0..=text.len().min(300)).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+    text[..end].trim().to_string()
+}
+
+/// `text`, a service's reply, without what follows the `?` or `#` of the request's own `names` (an
+/// object key, which may hold one, or a URL, whose query may hold a signature) wherever the reply
+/// repeats them: each echo, raw, XML-escaped, percent-decoded or percent-encoded, is shown up to
+/// its `?` or `#` (`<Key>dem.tif?<redacted></Key>`), as terrio names such an object. A parameter
+/// value long enough to be a credential (8 characters or more) is redacted wherever else the
+/// reply repeats it, however it escapes the parameters around it.
+fn echoes_redacted(text: &str, names: &[&str]) -> String {
+    let mut text = text.to_string();
+    for name in names {
+        let Some(at) = name.find(['?', '#']) else { continue };
+        let (separator, private) = (&name[at..=at], &name[at + 1..]);
+        if private.is_empty() {
+            continue;
+        }
+        let encoded = if separator == "?" { "%3F" } else { "%23" };
+        let escaped = private.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let decoded = crate::vsi::listing::percent_decoded(private);
+        let sent = crate::vsi::listing::uri_encode(private, false);
+        for (separator, form) in [(separator, private), (separator, &escaped), (separator, &decoded), (encoded, &sent)] {
+            text = redact_after(&text, separator, form);
+        }
+        for value in private.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)).filter(|v| v.len() >= 8) {
+            for form in [value.to_string(), crate::vsi::listing::percent_decoded(value), crate::vsi::listing::uri_encode(value, false)] {
+                text = redact_after(&text, "", &form);
+            }
+        }
+    }
+    text
+}
+
+/// `text` with each occurrence of `separator` followed by `private`, ASCII case aside, shown as the
+/// separator found and `<redacted>`.
+fn redact_after(text: &str, separator: &str, private: &str) -> String {
+    let needle = format!("{separator}{private}").to_ascii_lowercase();
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    while let Some(at) = lower[copied..].find(&needle).map(|i| copied + i) {
+        out.push_str(&text[copied..at + separator.len()]);
+        out.push_str("<redacted>");
+        copied = at + needle.len();
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// The first byte and the length of a `bytes=first-last` range.
 fn explicit_range(range: Option<&str>) -> Option<(u64, u64)> {
     let (a, b) = range?.strip_prefix("bytes=")?.split_once('-')?;
@@ -2785,8 +2840,8 @@ pub(crate) fn request_response(
             return Err(over_cap(&url, cap));
         }
         if !(200..300).contains(&status) {
-            let text = String::from_utf8_lossy(&data[..data.len().min(300)]).into_owned();
-            return Err(Error::Http(format!("{}: status {status}: {}", redact(&url), text.trim())));
+            let text = quoted_reply(&data, &[asked, &url]);
+            return Err(Error::Http(format!("{}: status {status}: {text}", redact(&url))));
         }
         return Ok(JsonResponse { body: data, url });
     }
@@ -5079,6 +5134,57 @@ pub(crate) mod tests {
         let error = crate::open_raster("s3://bucket/dem.tif?X-Amz-Signature=FAKE").unwrap_err().to_string();
         crate::config::pop_scope();
         assert!(error.contains("/bucket/dem.tif%3F<redacted>") && !error.contains("FAKE"), "{error}");
+    }
+
+    /// Catches a service's reply, quoted in an error, repeating what follows the `?` or `#` of the
+    /// request's own names (an object key, a URL): each echo, raw, XML-escaped, percent-decoded or
+    /// percent-encoded (in either case), is shown up to its `?` or `#`, and a credential-length
+    /// value escaped otherwise is redacted; the rest of the reply, a short value elsewhere, and a
+    /// name without a query stay as they are, and no part of a token is left at the excerpt's end.
+    #[test]
+    fn quoted_replies_show_the_requests_names_without_what_follows_their_query() {
+        let key = "dem.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN";
+        let sas = "http://127.0.0.1:9/c/b.tif?sv=2024&sig=AB%2BCD%3D1234";
+        for (reply, name, quoted) in [
+            (
+                "<Code>AccessDenied</Code><Key>dem.tif?X-Amz-Algorithm=AWS4&amp;X-Amz-Signature=FAKE-TOKEN</Key>",
+                key,
+                "<Code>AccessDenied</Code><Key>dem.tif?<redacted></Key>",
+            ),
+            (
+                "<Resource>/bucket/dem.tif%3fX-Amz-Algorithm%3dAWS4%26X-Amz-Signature%3dFAKE-TOKEN</Resource>",
+                key,
+                "<Resource>/bucket/dem.tif%3f<redacted></Resource>",
+            ),
+            (
+                "The requested URL /bucket/dem.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN was not found",
+                key,
+                "The requested URL /bucket/dem.tif?<redacted> was not found",
+            ),
+            (
+                r#"{"key":"dem.tif?X-Amz-Algorithm=AWS4\u0026X-Amz-Signature=FAKE-TOKEN"}"#,
+                key,
+                r#"{"key":"dem.tif?X-Amz-Algorithm=AWS4\u0026X-Amz-Signature=<redacted>"}"#,
+            ),
+            ("<Key>dem.tif#sig=FAKE-TOKEN</Key>", "dem.tif#sig=FAKE-TOKEN", "<Key>dem.tif#<redacted></Key>"),
+            ("denied: /c/b.tif?sv=2024&sig=AB+CD=1234", sas, "denied: /c/b.tif?<redacted>"),
+            ("<Key>a.tif?v=1</Key><Code>1</Code>", "a.tif?v=1", "<Key>a.tif?<redacted></Key><Code>1</Code>"),
+            ("<Code>AccessDenied</Code><Key>plain.tif</Key>", "plain.tif", "<Code>AccessDenied</Code><Key>plain.tif</Key>"),
+        ] {
+            assert_eq!(echoes_redacted(reply, &[name]), quoted, "{reply}");
+        }
+        let pad = "x".repeat(300 - 4 - "<Key>".len() - key.find("FAKE").unwrap());
+        let quoted = quoted_reply(format!("{pad}<Key>{key}</Key>").as_bytes(), &[key]);
+        assert!(quoted.len() <= 300 && quoted.ends_with("<Key>dem.tif?<redacted></Key>") && !quoted.contains("FAKE"), "{quoted}");
+        let (base, _) = test_routes(vec![(
+            "/api".into(),
+            401,
+            Vec::new(),
+            br#"{"code":"Unauthorized","description":"invalid key for /api?key=FAKE-TOKEN"}"#.to_vec(),
+        )]);
+        let url = format!("{base}/api?key=FAKE-TOKEN");
+        let error = request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
+        assert!(error.contains("invalid key for /api?<redacted>") && !error.contains("FAKE"), "{error}");
     }
 
     #[test]

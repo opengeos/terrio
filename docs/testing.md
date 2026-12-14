@@ -275,6 +275,10 @@ as such a key) is requested with them percent-encoded (`%3F`, `%23`).
 `cargo test -p terrio --lib without_what_follows` checks that the HTTP layer's messages name its
 request URL without what follows them, and that the errors of its copy and batched deletion, and a
 copy report's entries, name it as the rest of terrio does (`s3://bucket/dem.tif?<redacted>`).
+An error that quotes a service's reply (a refused write, copy, deletion or service request) shows
+the keys and URLs the request names up to their `?` or `#` wherever the reply repeats them, raw,
+XML-escaped, percent-decoded or percent-encoded; each test answers with a reply that does:
+`cargo test -p terrio --lib -- quoted_replies refusals_quote`.
 A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.open`,
 `terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
 errors name the file without its query; the whole exception chain is checked. The native
