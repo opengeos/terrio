@@ -48,13 +48,20 @@ impl UpdateLock {
     }
 
     /// As on Unix, with a file that no one else can open while it is open here, and that the
-    /// system removes when it is closed.
+    /// system removes when it is closed. A link there is opened, and removed, itself.
     #[cfg(windows)]
     pub(crate) fn take(path: PathBuf) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const ERROR_SHARING_VIOLATION: i32 = 32;
-        match OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&path)
+        match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
         {
             Ok(file) => Ok(Self { path, _file: file }),
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Err(io::ErrorKind::WouldBlock.into()),
@@ -71,8 +78,15 @@ impl UpdateLock {
     /// file beside it. `None` where that file cannot be created or locked (a folder that cannot be
     /// written to, a file system without locks): the update then runs unlocked.
     pub(crate) fn beside(path: &str) -> Result<Option<Self>> {
-        // Every symbolic link to a file shares its lock.
-        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        // Every symbolic link to a file shares its lock, also before that file is created.
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| {
+            let mut target = PathBuf::from(path);
+            for _ in 0..40 {
+                let Ok(next) = std::fs::read_link(&target) else { break };
+                target = target.with_file_name(next);
+            }
+            target
+        });
         // Not beside a device or a pipe.
         if std::fs::metadata(&target).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
             return Ok(None);
@@ -99,10 +113,33 @@ impl Drop for UpdateLock {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_not_created_yet_shares_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, file) = (dir.path().join("link.csv"), dir.path().join("a.csv"));
+        std::os::unix::fs::symlink("a.csv", &link).unwrap();
+        let held = UpdateLock::beside(link.to_str().unwrap()).unwrap();
+        assert!(held.is_some());
+        assert!(UpdateLock::beside(file.to_str().unwrap()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_at_the_lock_file_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lock, elsewhere) = (dir.path().join("lock"), dir.path().join("elsewhere"));
+        std::fs::write(&elsewhere, "keep me").unwrap();
+        std::os::windows::fs::symlink_file(&elsewhere, &lock).unwrap();
+        drop(UpdateLock::take(lock).unwrap());
+        assert_eq!(std::fs::read_to_string(elsewhere).unwrap(), "keep me");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_link_at_the_lock_file_is_not_followed() {
         let dir = tempfile::tempdir().unwrap();
