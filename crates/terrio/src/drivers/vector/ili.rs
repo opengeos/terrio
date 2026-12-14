@@ -62,6 +62,8 @@ pub(crate) struct Topic {
     pub name: String,
     pub is_abstract: bool,
     pub extends: Option<String>,
+    /// `OID AS`: the objects of the topic have identifiers of that type.
+    pub has_oid: bool,
     pub domains: Vec<Domain>,
     /// Classes and structures.
     pub classes: Vec<Class>,
@@ -76,6 +78,8 @@ pub(crate) struct Class {
     /// `(EXTENDED)`: the class of the same name in the base topic, extended.
     pub extended: bool,
     pub extends: Option<String>,
+    /// `OID AS`: the class gives its objects identifiers of a type.
+    pub has_oid: bool,
     pub attributes: Vec<Attribute>,
 }
 
@@ -131,6 +135,8 @@ pub(crate) enum Type {
     /// `TEXT`, `MTEXT`, `NAME`, `URI`, formatted values, object identifiers, black boxes, class
     /// types and text alignments: values written as text.
     Text,
+    /// `TEXT` and `MTEXT`, with the length of `*n`; values written as text.
+    String(Option<u32>),
     Boolean,
     /// `integer`: the bounds are whole numbers, written without scaling.
     Numeric {
@@ -684,7 +690,11 @@ impl Parser {
                         self.expect_sym(";")?;
                         return Ok(topic);
                     }
-                    "BASKET" | "OID" | "DEPENDS" => self.skip_statement()?,
+                    "OID" => {
+                        topic.has_oid = true;
+                        self.skip_statement()?;
+                    }
+                    "BASKET" | "DEPENDS" => self.skip_statement()?,
                     "STRUCTURE" | "CLASS" => topic.classes.push(self.class()?),
                     "ASSOCIATION" => topic.associations.push(self.association()?),
                     _ => self.definition(&mut topic.domains)?,
@@ -721,7 +731,11 @@ impl Parser {
                         self.expect_sym(";")?;
                         return Ok(class);
                     }
-                    "OID" | "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
+                    "OID" => {
+                        class.has_oid = true;
+                        self.skip_statement()?;
+                    }
+                    "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
                     "ATTRIBUTE" => self.i += 1,
                     // Parameters have the form of attributes and are not part of the data.
                     "PARAMETER" => {
@@ -903,10 +917,8 @@ impl Parser {
             Tok::Id(k) => match k.as_str() {
                 "TEXT" | "MTEXT" => {
                     self.i += 1;
-                    if self.eat_sym("*") {
-                        self.count()?;
-                    }
-                    Ok(Type::Text)
+                    let max = if self.eat_sym("*") { Some(self.count()?) } else { None };
+                    Ok(Type::String(max))
                 }
                 "NAME" | "URI" | "HALIGNMENT" | "VALIGNMENT" => {
                     self.i += 1;
@@ -1862,7 +1874,7 @@ impl Catalog {
             Type::Numeric { integer: false } => Kind::Float,
             Type::Geometry => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
-            Type::Text | Type::Enumeration => Kind::Text,
+            Type::Text | Type::String(_) | Type::Enumeration => Kind::Text,
             Type::Named(name) => match self.named(scope, name)? {
                 Named::Domain(scope, ty) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,
@@ -2335,7 +2347,7 @@ mod tests {
     #[test]
     fn ili_a_mandatory_text_domain_is_text() {
         let m = one("DOMAIN X = MANDATORY TEXT*10; DOMAIN Y EXTENDS X = MANDATORY;");
-        assert_eq!(m.domains[0].ty, Some(Type::Text));
+        assert_eq!(m.domains[0].ty, Some(Type::String(Some(10))));
         assert_eq!(m.domains[1].ty, None, "the type of its base");
         assert_eq!(domain_kind("DOMAIN D = MANDATORY TEXT*10;"), Kind::Text);
         assert_eq!(domain_kind("DOMAIN B = 1 .. 9; DOMAIN D EXTENDS B = MANDATORY;"), Kind::Integer);

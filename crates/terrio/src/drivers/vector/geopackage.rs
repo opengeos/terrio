@@ -590,6 +590,8 @@ pub(crate) struct Builder {
     /// Tables already written, each listed before the table of `tables` at its index.
     built: Vec<(usize, BuiltTable)>,
     objects: Vec<SchemaObject>,
+    /// Indexes of `CREATE INDEX` statements.
+    indexes: Vec<sqlite::Index>,
     /// `sqlite_sequence`: the largest id of each AUTOINCREMENT table.
     sequence: Vec<(String, i64)>,
     names: Vec<String>,
@@ -650,6 +652,7 @@ impl Builder {
             tables: Vec::new(),
             built: Vec::new(),
             objects: tile_matrix_triggers(),
+            indexes: Vec::new(),
             sequence: Vec::new(),
             names: Vec::new(),
             custom_srs: 100000,
@@ -774,6 +777,27 @@ impl Builder {
     }
 
     /// Adds a vector layer, with its R-tree index.
+    /// Adds an empty attribute table declared by its own statement, with one index.
+    pub(super) fn add_declared_table(&mut self, sql: String, index: sqlite::Index) -> Result<()> {
+        let name = index.table.clone();
+        self.claim(&name)?;
+        self.contents.push(vec![
+            Value::Text(name.clone()),
+            Value::Text("attributes".into()),
+            Value::Text(name.clone()),
+            Value::Null,
+            Value::Text(now()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]);
+        self.tables.push(Table { name, sql, rows: Vec::new(), autoindexes: vec![] });
+        self.indexes.push(index);
+        Ok(())
+    }
+
     pub(crate) fn add_layer(&mut self, layer: &Layer) -> Result<()> {
         self.add_layer_with_options(layer, &Default::default())
     }
@@ -1281,7 +1305,7 @@ impl Builder {
         let seq = numbered(sequence.into_iter().map(|(n, max)| vec![Value::Text(n), Value::Int(max)]).collect());
         tables.push(table("sqlite_sequence", "CREATE TABLE sqlite_sequence(name,seq)", seq, vec![]));
         // GeoPackage 1.4: application id "GPKG", user version 10400.
-        sqlite::write_database_parts(&tables, &built, &[], &self.objects, 10400, 0x4750_4B47, base)
+        sqlite::write_database_parts(&tables, &built, &self.indexes, &self.objects, 10400, 0x4750_4B47, base)
     }
 }
 

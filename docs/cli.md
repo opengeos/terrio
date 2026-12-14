@@ -4029,6 +4029,16 @@ GDAL names a relationship after its two tables, so of several relations between 
 tables it lists one; all of them are in `gpkgext_relations`. The input is a local file: `/vsizip/`
 and other virtual paths, which `convert` reads, are not.
 
+### The layout of ili2gpkg
+
+`--ili2db` (with `--models`) writes, instead of the above, the GeoPackage that `ili2gpkg
+--schemaimport --nameByTopic --createBasketCol --createFk --createFkIdx` declares for the model the
+file names. It is a first step: only the empty tables of classes with `TEXT` and `MTEXT` attributes,
+with `T_Id`, `T_basket` and its index, and no `T_ILI2DB_*` system tables, so ili2gpkg cannot read the
+file yet. Anything else is an error, among it objects in the file, `--epsg`, other types, inheritance,
+associations, structures, domains, `OID AS`, imports other than `INTERLIS`, and names that ili2gpkg
+would shorten or change.
+
 ### With the models
 
 `--models PATH` (repeatable; each a `.ili` file or a directory of them) types the tables with the

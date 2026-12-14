@@ -715,6 +715,9 @@ fn interlis_files_are_imported_only_with_interlis_allowed() {
     std::fs::write(&xtf, text).unwrap();
     let file = || outcome(crate::import_interlis_gpkg(&xtf, &gpkg, None, &[]));
     let bytes = || outcome(crate::import_interlis_gpkg_bytes(text.as_bytes(), None, &[]));
+    let models = vec![("m.ili".to_string(), Vec::new())];
+    let ili2db = || outcome(crate::import_interlis_ili2db_bytes(text.as_bytes(), None, &models));
+    assert!(under(Some("GeoJSON"), ili2db).unwrap_err().contains("not allowed"));
     for import in [&file as Opener, &bytes] {
         assert!(under(Some("GeoJSON"), import).unwrap_err().contains("not allowed"));
         assert_eq!(under(Some("INTERLIS,GPKG"), import), Ok(()));
