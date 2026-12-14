@@ -1580,6 +1580,7 @@ dependencies = [
  "rayon",
  "rstar",
  "rust-hdf5",
+ "rustix",
  "rustls",
  "rustls-graviola",
  "same-file",

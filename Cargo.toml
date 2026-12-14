@@ -109,6 +109,8 @@ same-file = "1.0.6"
 tar = { version = "0.4", default-features = false }
 # POSIX file locks for in-place SQLite updates (Unix).
 libc = "0.2"
+# Already in the tree, through `tempfile`.
+rustix = { version = "1", features = ["fs"] }
 # Deflate through flate2 and zlib-rs only: `deflate` adds zopfli, which zip uses only for
 # compression levels above 9, and terrio never sets a level.
 zip = { version = "9.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

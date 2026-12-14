@@ -2915,7 +2915,8 @@ calling thread. The packed conformance comparison requires synthetic COG overvie
 and verifies each overview's stored NBITS as well as its independently decoded values.
 GTiff/COG translation-output regressions check that clipping warnings reach Python.
 The native strip-writer test preserves parent diagnostics and relays worker warnings
-on successful finish, failed sends and drop, while incomplete files are removed.
+on successful finish, failed sends and drop, while an incomplete new file is removed and a file
+that was already there is kept with its `.aux.xml`.
 Selected external-overview tag reads also preserve a missing-file error rather
 than replacing it with a missing-image-directory diagnostic.
 The four-bit bright-edge CUBIC control matches an independent GDAL 3.13.3 pyramid
