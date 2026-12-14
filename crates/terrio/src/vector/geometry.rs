@@ -125,6 +125,11 @@ impl CurveSegment {
         self.coords().is_empty()
     }
 
+    /// Returns `true` if this segment is a circular arc string (`CircularString`).
+    pub fn has_arcs(&self) -> bool {
+        matches!(self, Self::CircularString(_))
+    }
+
     /// Computes the exact axis-aligned bounding box of this segment.
     pub fn bbox(&self) -> Option<BBox> {
         match self {
@@ -198,6 +203,16 @@ impl Curve {
         self.endpoints().is_none_or(|(start, end)| crate::vector::coord_spatial_eq(start, end))
     }
 
+    /// Returns `true` if this curve is or contains a `CircularString` arc segment
+    /// (matching GDAL 3.13.3's `OGRGeometry::hasCurveGeometry(TRUE)`).
+    pub fn has_arcs(&self) -> bool {
+        match self {
+            Self::LineString(_) => false,
+            Self::CircularString(_) => true,
+            Self::CompoundCurve(segs) => segs.iter().any(CurveSegment::has_arcs),
+        }
+    }
+
     /// Converts this curve into a standalone [`Geometry`].
     pub fn into_geometry(self) -> Geometry {
         match self {
@@ -241,6 +256,15 @@ impl Surface {
         match self {
             Self::Polygon { exterior, .. } => exterior.is_empty(),
             Self::CurvePolygon { exterior, .. } => exterior.is_empty(),
+        }
+    }
+
+    /// Returns `true` if this surface contains any `CircularString` arc segment
+    /// (matching GDAL 3.13.3's `OGRGeometry::hasCurveGeometry(TRUE)`).
+    pub fn has_arcs(&self) -> bool {
+        match self {
+            Self::Polygon { .. } => false,
+            Self::CurvePolygon { exterior, interiors } => exterior.has_arcs() || interiors.iter().any(Curve::has_arcs),
         }
     }
 
@@ -410,13 +434,32 @@ impl Geometry {
         }
     }
 
-    /// Returns `true` if this geometry is a curve type or contains a curve member.
+    /// Returns `true` if this geometry is a curve type or contains a curve member
+    /// (matching GDAL 3.13.3's `OGRGeometry::hasCurveGeometry(FALSE)`).
     pub fn is_curved(&self) -> bool {
         match self {
             Self::CircularString(_) | Self::CompoundCurve(_) | Self::CurvePolygon { .. } | Self::MultiCurve(_) | Self::MultiSurface(_) => {
                 true
             }
             Self::GeometryCollection(gs) => gs.iter().any(Self::is_curved),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this geometry is or contains a non-linear circular arc (`CircularString`),
+    /// matching GDAL 3.13.3's `OGRGeometry::hasCurveGeometry(TRUE)`.
+    ///
+    /// Unlike [`is_curved`](Self::is_curved), arc-free curve containers such as a `CompoundCurve`
+    /// of `LineString` segments, a `CurvePolygon` with linear rings, or an empty `MultiCurve` /
+    /// `MultiSurface` return `false`.
+    pub fn has_arcs(&self) -> bool {
+        match self {
+            Self::CircularString(_) => true,
+            Self::CompoundCurve(segs) => segs.iter().any(CurveSegment::has_arcs),
+            Self::CurvePolygon { exterior, interiors } => exterior.has_arcs() || interiors.iter().any(Curve::has_arcs),
+            Self::MultiCurve(cs) => cs.iter().any(Curve::has_arcs),
+            Self::MultiSurface(ss) => ss.iter().any(Surface::has_arcs),
+            Self::GeometryCollection(gs) => gs.iter().any(Self::has_arcs),
             _ => false,
         }
     }

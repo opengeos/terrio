@@ -542,9 +542,9 @@ impl PyLayer {
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
     ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
-    ///         (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         (`ZSTD` needs a build with the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
-    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
+    ///         `InvalidArgumentError` (outputs other than XLSX and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
     ///     style_table: KML and KMZ output: shared styles, by id, as OGR style strings, for the
     ///         features whose `OGR_STYLE` is `@id`. By default, the table of the dataset the layer
@@ -593,9 +593,9 @@ impl PyLayer {
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
     ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
-    ///         (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         (`ZSTD` needs a build with the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
-    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
+    ///         `InvalidArgumentError` (outputs other than XLSX and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
     ///
     /// Returns:
@@ -709,9 +709,9 @@ impl PyVectorDataset {
     ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
     ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
-    ///         (`ZSTD` needs a build with the `libzstd` feature), or vector
+    ///         (`ZSTD` needs a build with the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
-    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
+    ///         `InvalidArgumentError` (outputs other than XLSX and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (path, driver=None, *, kmz_resources=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]

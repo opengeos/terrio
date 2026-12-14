@@ -373,3 +373,160 @@ def test_gml_circle_and_bytearray_parity_with_gdal() -> None:
     gdal_ba = g_gdal.ExportToIsoWkb()
     assert isinstance(gdal_ba, bytearray)
     assert terrio.Geometry.from_wkb(gdal_ba) == circle
+
+
+def _unclosed_polygon_wkb() -> bytes:
+    """Little-endian ISO WKB for POLYGON ((0 0, 1 0, 1 1, 0 1)) (missing closing vertex)."""
+    pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    buf = bytearray(struct.pack("<BIII", 1, 3, 1, len(pts)))
+    for x, y in pts:
+        buf.extend(struct.pack("<2d", x, y))
+    return bytes(buf)
+
+
+def test_unclosed_wkb_rings_warn_and_list_warnings_include_feature_index() -> None:
+    import warnings
+
+    unclosed_poly = _unclosed_polygon_wkb()
+    closed_poly = terrio.Geometry.from_wkt("POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))").to_wkb()
+    unclosed_cp = terrio.Geometry.from_wkt(
+        "CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1)))"
+    ).to_wkb()
+    closed_cp = terrio.Geometry.from_wkt(
+        "CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1, 0 0)))"
+    ).to_wkb()
+
+    # Every WKB entry point warns on unclosed rings for single inputs.
+    single_calls = [
+        lambda b: terrio.Geometry.from_wkb(b),
+        lambda b: terrio.Geometry.from_ewkb(b),
+        lambda b: terrio.wkb_to_gml(b),
+        lambda b: terrio.wkb_to_geojson(b),
+        lambda b: terrio.wkb_to_geojson(b, allow_curve=True),
+        lambda b: terrio.to_multi_wkb(b),
+        lambda b: terrio.to_single_wkb(b),
+        lambda b: terrio.to_linear_wkb(b),
+        lambda b: terrio.to_curve_wkb(b),
+        lambda b: terrio.wkb_to_ewkb(b, 25832),
+        lambda b: terrio.wkb_bounds(b),
+        lambda b: terrio.is_curved_wkb(b),
+        lambda b: terrio.reproject_wkb(b, "EPSG:25832", "EPSG:25832"),
+        lambda b: terrio.force_to_wkb(b, "POLYGON"),
+    ]
+    for fn in single_calls:
+        for bad in (unclosed_poly, unclosed_cp):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                fn(bad)
+            msgs = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+            assert msgs == ["WKB: non-closed ring detected"], msgs
+        with warnings.catch_warnings(record=True) as clean:
+            warnings.simplefilter("always")
+            fn(closed_poly)
+            fn(closed_cp)
+        assert not [w for w in clean if issubclass(w.category, UserWarning)]
+
+    # force_to_wkb refuses closing an unclosed CurvePolygon when forced to POLYGON, matching GDAL.
+    with pytest.warns(UserWarning, match="non-closed ring"):
+        forced_unclosed = terrio.force_to_wkb(unclosed_cp, "POLYGON")
+    assert forced_unclosed == unclosed_cp
+    forced_closed = terrio.force_to_wkb(closed_cp, "POLYGON")
+    assert terrio.Geometry.from_wkb(forced_closed).geometry_type == "Polygon"
+
+    # List calls report one warning per offending item tagged with `feature {i}: `.
+    unclosed_gml = (
+        '<gml:Polygon xmlns:gml="http://www.opengis.net/gml/3.2">'
+        "<gml:exterior><gml:LinearRing>"
+        "<gml:posList>0 0 1 0 1 1 0 1</gml:posList>"
+        "</gml:LinearRing></gml:exterior></gml:Polygon>"
+    )
+    closed_gml = (
+        '<gml:Polygon xmlns:gml="http://www.opengis.net/gml/3.2">'
+        "<gml:exterior><gml:LinearRing>"
+        "<gml:posList>0 0 1 0 1 1 0 1 0 0</gml:posList>"
+        "</gml:LinearRing></gml:exterior></gml:Polygon>"
+    )
+    with warnings.catch_warnings(record=True) as gml_caught:
+        warnings.simplefilter("always")
+        terrio.gml_to_wkb([unclosed_gml, closed_gml, unclosed_gml, None])
+    gml_msgs = [str(w.message) for w in gml_caught if issubclass(w.category, UserWarning)]
+    assert gml_msgs == [
+        "feature 0: GML: non-closed ring detected",
+        "feature 2: GML: non-closed ring detected",
+    ]
+
+    for batch_fn in (
+        lambda items: terrio.wkb_to_gml(items),
+        lambda items: terrio.wkb_to_geojson(items),
+        lambda items: terrio.to_multi_wkb(items),
+        lambda items: terrio.to_linear_wkb(items),
+        lambda items: terrio.force_to_wkb(items, "POLYGON"),
+    ):
+        with warnings.catch_warnings(record=True) as wkb_caught:
+            warnings.simplefilter("always")
+            batch_fn([unclosed_poly, closed_poly, unclosed_cp, None])
+        wkb_msgs = [str(w.message) for w in wkb_caught if issubclass(w.category, UserWarning)]
+        assert wkb_msgs == [
+            "feature 0: WKB: non-closed ring detected",
+            "feature 2: WKB: non-closed ring detected",
+        ]
+
+
+def test_is_curved_arcs_only_and_has_arcs() -> None:
+    cases = [
+        ("POINT (0 0)", False, False),
+        ("LINESTRING (0 0, 1 1)", False, False),
+        ("POLYGON ((0 0, 1 0, 1 1, 0 0))", False, False),
+        ("CIRCULARSTRING EMPTY", True, True),
+        ("CIRCULARSTRING (0 0, 1 1, 2 0)", True, True),
+        ("COMPOUNDCURVE EMPTY", True, False),
+        ("COMPOUNDCURVE ((0 0, 1 0, 1 1))", True, False),
+        ("COMPOUNDCURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0))", True, True),
+        ("CURVEPOLYGON EMPTY", True, False),
+        ("CURVEPOLYGON ((0 0, 1 0, 1 1, 0 0))", True, False),
+        ("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 0)))", True, False),
+        ("CURVEPOLYGON (CIRCULARSTRING (0 0, 2 0, 0 0))", True, True),
+        (
+            "CURVEPOLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), CIRCULARSTRING (2 2, 4 2, 2 2))",
+            True,
+            True,
+        ),
+        ("MULTICURVE EMPTY", True, False),
+        ("MULTICURVE ((0 0, 1 1))", True, False),
+        ("MULTICURVE (CIRCULARSTRING (0 0, 1 1, 2 0))", True, True),
+        ("MULTISURFACE EMPTY", True, False),
+        ("MULTISURFACE (((0 0, 1 0, 1 1, 0 0)))", True, False),
+        ("MULTISURFACE (CURVEPOLYGON ((0 0, 1 0, 1 1, 0 0)))", True, False),
+        ("MULTISURFACE (CURVEPOLYGON (CIRCULARSTRING (0 0, 2 0, 0 0)))", True, True),
+        ("GEOMETRYCOLLECTION (CURVEPOLYGON ((0 0, 1 0, 1 1, 0 0)))", True, False),
+        ("GEOMETRYCOLLECTION (CURVEPOLYGON (CIRCULARSTRING (0 0, 2 0, 0 0)))", True, True),
+    ]
+    wkbs: list[bytes | None] = []
+    expected_curved: list[bool | None] = []
+    expected_arcs: list[bool | None] = []
+    for wkt, curved, arcs in cases:
+        geom = terrio.Geometry.from_wkt(wkt)
+        wkb = geom.to_wkb()
+        assert geom.is_curved is curved, wkt
+        assert geom.has_arcs is arcs, wkt
+        assert terrio.is_curved_wkb(wkb) is curved, wkt
+        assert terrio.is_curved_wkb(wkb, arcs_only=False) is curved, wkt
+        assert terrio.is_curved_wkb(wkb, arcs_only=True) is arcs, wkt
+        wkbs.append(wkb)
+        expected_curved.append(curved)
+        expected_arcs.append(arcs)
+
+    wkbs.append(None)
+    expected_curved.append(None)
+    expected_arcs.append(None)
+    assert terrio.is_curved_wkb(wkbs) == expected_curved
+    assert terrio.is_curved_wkb(wkbs, arcs_only=True) == expected_arcs
+
+    ogr = pytest.importorskip("osgeo.ogr")
+    for wkt, _, _ in cases:
+        g_gdal = ogr.CreateGeometryFromWkt(wkt)
+        wkb = bytes(g_gdal.ExportToIsoWkb())
+        assert terrio.is_curved_wkb(wkb, arcs_only=False) is bool(g_gdal.HasCurveGeometry(False)), (
+            wkt
+        )
+        assert terrio.is_curved_wkb(wkb, arcs_only=True) is bool(g_gdal.HasCurveGeometry(True)), wkt

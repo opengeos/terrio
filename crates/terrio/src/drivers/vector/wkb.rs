@@ -7,20 +7,25 @@ use crate::vector::{Coord, Curve, CurveSegment, Geometry, Ring, Surface};
 /// Decodes supported WKB and EWKB directly, allocating coordinate vectors at their final size.
 /// Unlike `Geometry::from_wkb`, this skips EWKB SRIDs and rejects reserved type bits explicitly.
 pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
-    Wkb {
+    let mut reader = Wkb {
         b,
         pos: 0,
         depth: 0,
         exact: false,
         strict_order: false,
+        unclosed_ring: false,
         dimensions: (false, false),
         srid: None,
         #[cfg(feature = "sqlite")]
         budget: None,
         #[cfg(feature = "sqlite")]
         budget_error: None,
+    };
+    let geom = reader.geometry()?;
+    if reader.unclosed_ring {
+        crate::warnings::warn("WKB: non-closed ring detected".into());
     }
-    .geometry()
+    Some(geom)
 }
 
 /// Decodes little-endian or big-endian ISO WKB or PostGIS EWKB, returning `(geometry, srid)`.
@@ -35,6 +40,7 @@ pub(crate) fn from_ewkb(b: &[u8]) -> Option<(Geometry, Option<i32>)> {
         depth: 0,
         exact: false,
         strict_order: true,
+        unclosed_ring: false,
         dimensions: (false, false),
         srid: None,
         #[cfg(feature = "sqlite")]
@@ -43,7 +49,13 @@ pub(crate) fn from_ewkb(b: &[u8]) -> Option<(Geometry, Option<i32>)> {
         budget_error: None,
     };
     let geom = reader.geometry()?;
-    (reader.pos == b.len()).then_some((geom, reader.srid))
+    if reader.pos != b.len() {
+        return None;
+    }
+    if reader.unclosed_ring {
+        crate::warnings::warn("WKB: non-closed ring detected".into());
+    }
+    Some((geom, reader.srid))
 }
 
 /// Appends a geometry as little-endian ISO WKB (OGC 06-103r4): type codes 1..=7 (and 8..=12 for
@@ -235,6 +247,7 @@ pub(super) fn from_wkb_exact(b: &[u8], budget: &mut DecodeBudget) -> crate::Resu
         depth: 0,
         exact: true,
         strict_order: false,
+        unclosed_ring: false,
         dimensions: (false, false),
         srid: None,
         budget: Some(budget),
@@ -259,6 +272,7 @@ struct Wkb<'a> {
     depth: u32,
     exact: bool,
     strict_order: bool,
+    unclosed_ring: bool,
     dimensions: (bool, bool),
     srid: Option<i32>,
     #[cfg(feature = "sqlite")]
@@ -321,6 +335,9 @@ impl Wkb<'_> {
 
     fn ring(&mut self, le: bool, z: bool, m: bool) -> Option<Ring> {
         let cs = self.coords(le, z, m)?;
+        if !self.exact && crate::vector::ring_needs_closing(&cs) {
+            self.unclosed_ring = true;
+        }
         // The closing point is dropped unless exact coordinates are requested.
         Some(if self.exact { Ring::new(cs) } else { crate::vector::open_ring(cs) })
     }
@@ -441,6 +458,9 @@ impl Wkb<'_> {
                     Geometry::CompoundCurve(segs) => Some(Curve::CompoundCurve(segs)),
                     _ => None,
                 })?;
+                if !self.exact && rings.iter().any(|r| !r.is_closed()) {
+                    self.unclosed_ring = true;
+                }
                 let mut iter = rings.into_iter();
                 match iter.next() {
                     None => Geometry::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() },
@@ -687,5 +707,36 @@ mod tests {
             four_pts.extend_from_slice(&v.to_le_bytes());
         }
         assert_eq!(from_wkb(&four_pts), None);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn exact_wkb_decode_does_not_warn_on_unclosed_rings() {
+        use crate::vector::cursor::CursorLimits;
+
+        // Unclosed Polygon WKB: POLYGON ((0 0, 1 0, 1 1, 0 1)).
+        let mut poly = vec![1u8];
+        poly.extend_from_slice(&3u32.to_le_bytes());
+        poly.extend_from_slice(&1u32.to_le_bytes());
+        poly.extend_from_slice(&4u32.to_le_bytes());
+        for (x, y) in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            poly.extend_from_slice(&x.to_le_bytes());
+            poly.extend_from_slice(&y.to_le_bytes());
+        }
+        let limits = CursorLimits::default();
+        let mut budget = limits.decode_budget(poly.len()).unwrap();
+        let _ = crate::warnings::take();
+        let (decoded, dims) = from_wkb_exact(&poly, &mut budget).unwrap().unwrap();
+        assert_eq!(dims, (false, false));
+        assert!(crate::warnings::take().is_empty());
+        assert!(matches!(decoded, Geometry::Polygon { ref exterior, .. } if exterior.0.len() == 4));
+
+        // Unclosed CurvePolygon WKB: CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1))).
+        let cp_wkb = Geometry::from_wkt("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1)))").unwrap().to_wkb();
+        let mut budget = limits.decode_budget(cp_wkb.len()).unwrap();
+        let _ = crate::warnings::take();
+        let (decoded_cp, _) = from_wkb_exact(&cp_wkb, &mut budget).unwrap().unwrap();
+        assert!(crate::warnings::take().is_empty());
+        assert!(matches!(decoded_cp, Geometry::CurvePolygon { .. }));
     }
 }
