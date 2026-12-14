@@ -3,7 +3,7 @@
 //! strips as they come (with [`GeoTiffWriter`], on another thread), compresses those of COGs as
 //! they come (with [`CogWriter`]), and gathers those of other formats to write them at the end.
 
-use crate::drivers::gtiff_update::{Staged, persist_both, stage_replace};
+use crate::drivers::gtiff_update::{Staged, persist_both, replace_failed, stage_existing, stage_replace};
 use crate::drivers::gtiff_write::{CogWriter, TiffOptions};
 use crate::formats::RasterDriver;
 use crate::raster::RasterData;
@@ -496,13 +496,6 @@ impl StripWriter {
     }
 }
 
-/// The failure to write a file beside the one that was there, or to put it in its place (on
-/// Windows, one that is open or mapped), naming the user's file, not the temporary one.
-fn replace_failed(path: &str, error: Error) -> Error {
-    let kind = if let Error::Io(e) = &error { e.kind() } else { std::io::ErrorKind::Other };
-    Error::Io(std::io::Error::new(kind, format!("cannot replace '{path}': {error}")))
-}
-
 impl Drop for StripWriter {
     fn drop(&mut self) {
         let Some(inner) = self.inner.take() else { return };
@@ -530,50 +523,6 @@ fn remove_incomplete_output(path: &str) {
     let mut aux = std::ffi::OsString::from(path);
     aux.push(".aux.xml");
     let _ = std::fs::remove_file(aux);
-}
-
-/// The temporary file beside the file at `path` that a write over it goes to, renamed over it once
-/// the write is finished, so that a write that fails leaves the file as it was. `None`, the write
-/// going to `path` in place (where a failure removes the output), when there is no such file to
-/// keep (a new output, an empty file, a FIFO, a device, a remote or in-memory path) and where a
-/// rename would change what the file is, so that the failed write stays unprotected: a file with
-/// other hard links (they would keep the old content), a file whose owner or group the new file
-/// does not get, and a folder where no file can be created. Any other failure to create the
-/// temporary file is an error, before the old file is touched. An empty file is one a caller
-/// created to name the output (`tempfile`) and may hold open: after a rename its handle would still
-/// read the empty file. The new file has the old one's permissions, but not its extended attributes or
-/// ACLs. On Windows a hard link is not seen, and a file that is open or mapped cannot be replaced:
-/// the finished write is then refused.
-fn stage_existing(path: &str) -> Result<Option<Staged>> {
-    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
-    let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(path) else { return Ok(None) };
-    let Ok(old) = std::fs::metadata(&local) else { return Ok(None) };
-    if !old.is_file() || old.len() == 0 {
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if old.nlink() > 1 {
-            return Ok(None);
-        }
-    }
-    // The temporary file starts empty, with the old file's permissions; the writer opens it again.
-    let staged = match stage_replace(&local, |_| Ok(())) {
-        Ok((_, staged)) => staged.or_copied(),
-        Err(Error::Io(e)) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => return Ok(None),
-        Err(e) => return Err(replace_failed(path, e)),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let new = std::fs::metadata(staged.path())?;
-        if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
-            return Ok(None);
-        }
-    }
-    // The writers take their path as text.
-    Ok(staged.path().to_str().is_some().then_some(staged))
 }
 
 /// A GeoTIFF or COG written as its rows come, by terrio's own writer.

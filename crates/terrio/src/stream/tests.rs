@@ -449,6 +449,127 @@ fn failed_conversions_leave_no_output() {
     }
 }
 
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// A FlatGeobuf whose last feature is cut short, so that reading fails after features were written.
+fn cut_flatgeobuf(dir: &std::path::Path, layer: &Layer) -> String {
+    let src = dir.join("cut.fgb").to_string_lossy().into_owned();
+    crate::write_vector(std::slice::from_ref(layer), &src, &Default::default()).unwrap();
+    let bytes = std::fs::read(&src).unwrap();
+    std::fs::write(&src, &bytes[..bytes.len() - 10]).unwrap();
+    src
+}
+
+/// A layer of text and float fields, which GeoParquet writes without profiling it first.
+fn plain(n: usize) -> Layer {
+    let mut l = Layer::new("plain").with_epsg(4326);
+    l.add_field(FieldDef::new("name", FieldType::Text));
+    l.add_field(FieldDef::new("x", FieldType::Float));
+    for k in 0..n {
+        l.push(Feature {
+            fid: k as u64,
+            geometry: Some(Geometry::point(k as f64, 1.0)),
+            attributes: vec![FieldValue::Text(format!("feature {k}")), FieldValue::Float(k as f64 / 3.0)],
+        });
+    }
+    l
+}
+
+/// A conversion that fails after it started writing leaves the output that was already there as it
+/// was, and no temporary file; without an output there before, it leaves nothing.
+#[test]
+fn a_failed_conversion_keeps_the_output_that_was_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = cut_flatgeobuf(dir.path(), &plain(400));
+    let good = dir.path().join("good.fgb").to_string_lossy().into_owned();
+    crate::write_vector(&[plain(3)], &good, &Default::default()).unwrap();
+    for ext in ["geojson", "geojsonl", "gpkg", "csv", "tsv", "parquet", "shp", "fgb"] {
+        let dst = dir.path().join(format!("out.{ext}"));
+        let dst = dst.to_string_lossy().into_owned();
+        let options = ConvertOptions { chunk_size: 8, ..Default::default() };
+        assert!(can_convert_stream(&src, &dst, &options), "{ext}");
+        convert(&good, &dst, &options).unwrap();
+        let (kept, before) = (std::fs::read(&dst).unwrap(), names(dir.path()));
+        assert!(convert(&src, &dst, &options).is_err(), "{ext}");
+        assert_eq!(std::fs::read(&dst).unwrap(), kept, "{ext}");
+        assert_eq!(names(dir.path()), before, "{ext}");
+        std::fs::remove_file(&dst).unwrap();
+        let before = names(dir.path());
+        assert!(convert(&src, &dst, &options).is_err(), "{ext}");
+        assert_eq!(names(dir.path()), before, "{ext}");
+    }
+}
+
+/// A conversion over an output that was there writes the file a new output gets (its layer or
+/// table name, the separator of a `.tsv`, the driver the extension names), keeps the permissions
+/// of the old file and leaves no temporary file.
+#[test]
+fn a_conversion_over_an_existing_output_writes_the_file_a_new_output_gets() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.fgb").to_string_lossy().into_owned();
+    crate::write_vector(&[sample(40)], &src, &Default::default()).unwrap();
+    let old = dir.path().join("old.fgb").to_string_lossy().into_owned();
+    crate::write_vector(&[plain(3)], &old, &Default::default()).unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let cases: [(&str, VectorWriteOptions); 8] = [
+        ("geojson", Default::default()),
+        ("geojsonl", Default::default()),
+        ("gpkg", Default::default()),
+        // A key column named as an integer field: the layer is collected, then written whole.
+        ("gpkg", VectorWriteOptions { fid_column: Some("i".into()), ..Default::default() }),
+        ("csv", Default::default()),
+        ("tsv", Default::default()),
+        ("parquet", Default::default()),
+        (
+            "parquet",
+            VectorWriteOptions {
+                parquet: crate::drivers::vector::parquet_options::ParquetOptions { sort_by_bbox: true, ..Default::default() },
+                ..Default::default()
+            },
+        ),
+    ];
+    for (k, (ext, write)) in cases.into_iter().enumerate() {
+        let options = ConvertOptions { chunk_size: 8, write, ..Default::default() };
+        // A long name, which the temporary name shortens.
+        let name = format!("out{k}_{}.{ext}", "n".repeat(200));
+        let expected = fresh.path().join(&name).to_string_lossy().into_owned();
+        convert(&src, &expected, &options).unwrap();
+        let dst = dir.path().join(&name);
+        let dst_text = dst.to_string_lossy().into_owned();
+        convert(&old, &dst_text, &ConvertOptions { write: options.write.clone(), ..Default::default() }).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let before = names(dir.path());
+        convert(&src, &dst_text, &options).unwrap();
+        let (written, expected_bytes) = (std::fs::read(&dst).unwrap(), std::fs::read(&expected).unwrap());
+        if ext == "gpkg" {
+            // The bytes of a GeoPackage hold the time it was written (second by second).
+            assert_eq!(written.len(), expected_bytes.len(), "{name}");
+            let layers = |p: &str| crate::open_vector(p, &Default::default()).unwrap().layers;
+            let (a, b) = (layers(&dst_text), layers(&expected));
+            assert_eq!(a.iter().map(|l| &l.name).collect::<Vec<_>>(), b.iter().map(|l| &l.name).collect::<Vec<_>>(), "{name}");
+            for (x, y) in a.iter().zip(&b) {
+                same_features(x, y);
+            }
+        } else {
+            assert_eq!(written, expected_bytes, "{name}");
+        }
+        assert_eq!(names(dir.path()), before, "{name}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640, "{name}");
+        }
+    }
+}
+
 #[test]
 fn corrupt_geopackages_are_errors_not_panics() {
     let dir = tempfile::tempdir().unwrap();

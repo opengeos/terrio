@@ -151,7 +151,9 @@ row IDs require eight bytes per matching row, in addition to the row selections.
 An unselective LIKE regression records this behavior with HTTP ranges and a
 one-row conversion limit. Remote conversion
 regressions also check credentialed STAC policy refusal before any request and
-removal of a partial output after a corrupt Parquet page fails decoding.
+removal of a partial output after a corrupt Parquet page fails decoding. A streamed conversion that
+fails after it started writing over an output that was already there leaves that file as it was, with
+no temporary file, and one that succeeds writes the file a new output gets.
 
 A bbox read of a GeoParquet file with a covering column through the Arrow stream
 (`open_geoparquet`, `terrio.pyogrio`, `open_stream(bbox=...)`) reads the covering
