@@ -544,7 +544,7 @@ pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, subdataset: Option<&str>) -
 }
 
 fn read_file(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>) -> Result<RasterDataset> {
-    match read_selected(f, path, name, subdataset, false)? {
+    match read_selected(f, path, name, subdataset, false, false)? {
         Read::Whole(ds) | Read::Window(ds, _) => Ok(ds),
         Read::WholeFailed(e) => Err(e),
     }
@@ -593,7 +593,7 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
     // being retained inside `Hdf5Window`.
     let lazy = cfg!(any(unix, windows)) || !signature_offset(path).is_some_and(|offset| offset > 0);
     let f = open_file(path)?;
-    match read_selected(&f, path, name, subdataset, lazy)? {
+    match read_selected(&f, path, name, subdataset, lazy, true)? {
         Read::Window(ds, plan) => {
             let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
             let inputs = vec![name.to_string()];
@@ -687,7 +687,14 @@ pub(crate) fn chunk_probe_in_storage(storage: hdf5_reader::storage::DynStorage, 
     Ok(classify_chunk_probe(&file.dataset(&format!("/{name}")).map_err(|e| err(path, e))?))
 }
 
-fn read_selected(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>, by_window: bool) -> Result<Read> {
+fn read_selected(
+    f: &Hdf5File,
+    path: &Path,
+    name: &str,
+    subdataset: Option<&str>,
+    by_window: bool,
+    report_whole_failure: bool,
+) -> Result<Read> {
     let w = walk(f)?;
     let eos = eos_structure(f, path)?;
     let subs = subdatasets(&w, name, eos.as_ref());
@@ -716,7 +723,7 @@ fn read_selected(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>
             }
         }
     };
-    read_dataset(f, path, name, &w, eos.as_ref(), entry, metadata, by_window)
+    read_dataset(f, path, name, &w, eos.as_ref(), entry, metadata, by_window, report_whole_failure)
 }
 
 /// Whether `x`, `y` and `other` name distinct dimensions of `shape` (columns, rows and bands).
@@ -797,6 +804,7 @@ fn read_dataset(
     e: &Entry,
     metadata: Option<Vec<(String, String)>>,
     by_window: bool,
+    report_whole_failure: bool,
 ) -> Result<Read> {
     let shown = crate::vfs::shown_path(path);
     let t = e.num_type.ok_or_else(|| Error::Unsupported(format!("{shown}: {}: unsupported HDF5 data type", e.path)))?;
@@ -915,7 +923,7 @@ fn read_dataset(
         };
         match decode_whole() {
             Ok((pixels, count)) => (Some(pixels), count),
-            Err(e) if by_window => return Ok(Read::WholeFailed(e)),
+            Err(e) if report_whole_failure => return Ok(Read::WholeFailed(e)),
             Err(e) => return Err(e),
         }
     };
@@ -1157,16 +1165,17 @@ impl Hdf5Window {
                     // Account for the live output buffer (including reallocation overlap when the
                     // first run's buffer grows to full output size) alongside the decoder's raw
                     // and typed buffers for each coalesced run before decoding.
+                    let usable = fallible::usable_memory();
                     let output_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
                     let mut cap_bytes = 0usize;
                     for (idx, (i, j, _)) in runs().enumerate() {
                         let r = j - i;
                         let raw_bytes = dataset_bytes(&[r, plane_len], Some(raw_elem), &self.plan.path)?;
                         let typed_bytes = dataset_bytes(&[r, plane_len], Some(typed_elem), &self.plan.path)?;
-                        checked_peak_bytes(&[cap_bytes, raw_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
+                        checked_peak_bytes(&[cap_bytes, raw_bytes, typed_bytes], usable, &self.plan.path)?;
                         if idx > 0 {
                             let old_out = if idx == 1 { cap_bytes } else { 0 };
-                            checked_peak_bytes(&[old_out, output_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
+                            checked_peak_bytes(&[old_out, output_bytes, typed_bytes], usable, &self.plan.path)?;
                         }
                         cap_bytes = if idx == 0 { typed_bytes } else { output_bytes };
                     }

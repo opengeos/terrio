@@ -511,6 +511,9 @@ pub(crate) enum Opened {
 struct ReadAheadState {
     window: Option<(u64, std::sync::Arc<Vec<u8>>)>,
     last_end: Option<u64>,
+    /// Remaining bytes the active window selection expects to read, capping read-ahead so short
+    /// packed windows do not fetch up to 64 KiB past the selected rows.
+    remaining_bytes: Option<usize>,
 }
 
 /// Positional file storage with a clearable 64 KiB read-ahead window for small sequential range
@@ -555,6 +558,12 @@ impl ReadAheadStorage {
         let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.window = None;
         guard.last_end = None;
+        guard.remaining_bytes = None;
+    }
+
+    fn set_max_bytes(&self, bytes: Option<usize>) {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remaining_bytes = bytes;
     }
 
     #[cfg(test)]
@@ -590,7 +599,7 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
             return Ok(raw);
         }
         let req_end = offset.saturating_add(len as u64);
-        let adjacent = {
+        let (adjacent, cap_bytes) = {
             let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((start, buf)) = guard.window.as_ref()
                 && offset >= *start
@@ -600,9 +609,14 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
             {
                 let buf = buf.clone();
                 guard.last_end = Some(req_end);
+                if let Some(rem) = guard.remaining_bytes.as_mut() {
+                    *rem = rem.saturating_sub(len);
+                }
                 return StorageBuffer::from_shared_owner(buf, rel, len);
             }
-            guard.last_end.is_some_and(|prev| offset >= prev && offset - prev <= Self::MAX_ADJACENT_GAP)
+            let adjacent = guard.last_end.is_some_and(|prev| offset >= prev && offset - prev <= Self::MAX_ADJACENT_GAP);
+            let cap = guard.remaining_bytes.map_or(Self::WINDOW_BYTES, |rem| rem.min(Self::WINDOW_BYTES));
+            (adjacent, cap)
         };
         if !adjacent {
             #[cfg(test)]
@@ -613,9 +627,12 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
             let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.window = None;
             guard.last_end = Some(req_end);
+            if let Some(rem) = guard.remaining_bytes.as_mut() {
+                *rem = rem.saturating_sub(len);
+            }
             return Ok(raw);
         }
-        let avail = self.inner.len().saturating_sub(offset).min(Self::WINDOW_BYTES as u64) as usize;
+        let avail = self.inner.len().saturating_sub(offset).min(cap_bytes as u64) as usize;
         let fetch = avail.max(len);
         #[cfg(test)]
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -630,6 +647,9 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
                 let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.window = None;
                 guard.last_end = Some(req_end);
+                if let Some(rem) = guard.remaining_bytes.as_mut() {
+                    *rem = rem.saturating_sub(len);
+                }
                 return Ok(exact);
             }
             Err(e) => return Err(e),
@@ -640,6 +660,9 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
         let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.window = Some((offset, buf.clone()));
         guard.last_end = Some(req_end);
+        if let Some(rem) = guard.remaining_bytes.as_mut() {
+            *rem = rem.saturating_sub(len);
+        }
         StorageBuffer::from_shared_owner(buf, 0, len)
     }
 }
@@ -1425,25 +1448,26 @@ impl Plan {
             })
         };
         // Account for the live output buffer alongside the decoder's raw and typed buffers for
-        // each coalesced run before decoding.
+        // each coalesced run before decoding, checking the maximum peak once against usable memory.
         let output_bytes = n.checked_mul(size_of::<T>());
         let mut cap_bytes: Option<usize> = Some(0);
+        let mut max_peak: Option<usize> = Some(0);
         for (idx, (i, j)) in runs().enumerate() {
             let typed_bytes = (j - i).checked_mul(plane_len).and_then(|v| v.checked_mul(size_of::<T>()));
             let decoder_bytes = typed_bytes.and_then(|b| b.checked_mul(2));
             let decode_peak = cap_bytes.and_then(|c| decoder_bytes.and_then(|d| c.checked_add(d)));
-            crate::dataset::fallible::check_usable(decode_peak, || format!("netCDF variable {}: window slice", self.name))
-                .map_err(Error::ResourceLimit)?;
+            max_peak = max_peak.zip(decode_peak).map(|(a, b)| a.max(b));
             if idx > 0 {
                 let old_out = if idx == 1 { cap_bytes } else { Some(0) };
                 let extend_peak = old_out
                     .and_then(|old| output_bytes.and_then(|o| old.checked_add(o)))
                     .and_then(|s| typed_bytes.and_then(|t| s.checked_add(t)));
-                crate::dataset::fallible::check_usable(extend_peak, || format!("netCDF variable {}: window slice", self.name))
-                    .map_err(Error::ResourceLimit)?;
+                max_peak = max_peak.zip(extend_peak).map(|(a, b)| a.max(b));
             }
             cap_bytes = if idx == 0 { typed_bytes } else { output_bytes };
         }
+        crate::dataset::fallible::check_usable(max_peak, || format!("netCDF variable {}: window slice", self.name))
+            .map_err(Error::ResourceLimit)?;
         for (i, j) in runs() {
             if let Some(c) = cancel {
                 c.check()?;
@@ -1550,6 +1574,16 @@ impl crate::cog::WindowSource for NcWindow {
         let p = &self.plan;
         window.check(p.cols, p.rows)?;
         let bands = crate::cog::read_bands(bands, p.bands)?;
+        let disk_elem = match &p.dtype {
+            NcType::Byte | NcType::UByte | NcType::Char => Some(1usize),
+            NcType::Short | NcType::UShort => Some(2),
+            NcType::Int | NcType::UInt | NcType::Float => Some(4),
+            NcType::Int64 | NcType::UInt64 | NcType::Double => Some(8),
+            _ => None,
+        };
+        let expected_bytes =
+            disk_elem.and_then(|elem| [window.width, window.height, bands.len(), elem].into_iter().try_fold(1usize, usize::checked_mul));
+        self.read_ahead.set_max_bytes(expected_bytes);
         if let Some(data_type) = pixel_type(&p.dtype, p.unsigned) {
             crate::dataset::fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), data_type)?;
         }
@@ -2050,6 +2084,7 @@ mod tests {
         let storage = ReadAheadStorage::new(hdf5_reader::storage::FileStorage::from_file(file).unwrap());
         storage.enable();
         storage.reset_read_count();
+        storage.set_max_bytes(Some(payload.len()));
         for rec in 0..n_records {
             let off = (rec * 4) as u64;
             let got = storage.read_range(off, 4).unwrap();
@@ -2058,6 +2093,19 @@ mod tests {
         // 400,000 bytes / 64 KiB (+ 1 initial exact probe) = 8 positional reads and exact bytes.
         assert!(storage.read_count() <= 16, "expected <= 16 positional reads, got {}", storage.read_count());
         assert_eq!(storage.bytes_read_count(), payload.len() as u64);
+
+        // A short 2-row packed window (8 bytes total inside a 400 KiB file) caps read-ahead at the
+        // end of the selected rows rather than fetching 64 KiB past the selection.
+        storage.clear();
+        storage.reset_read_count();
+        storage.set_max_bytes(Some(8));
+        for rec in 0..2 {
+            let off = (rec * 4) as u64;
+            let got = storage.read_range(off, 4).unwrap();
+            assert_eq!(got.as_ref(), &payload[rec * 4..(rec + 1) * 4]);
+        }
+        assert_eq!(storage.read_count(), 2);
+        assert_eq!(storage.bytes_read_count(), 8);
 
         // A sparse 1-column selection across wide rows (stride 65,536 bytes) must perform exact
         // 1-byte reads instead of expanding each row to a 64 KiB read-ahead window.
