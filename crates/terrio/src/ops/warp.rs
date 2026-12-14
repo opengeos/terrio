@@ -9230,8 +9230,8 @@ impl RegionWarp {
                             })
                         }))
             };
-            // `reproject` gives no mask for a window valid everywhere: nor one for the margin's pixels.
-            let mask = mask.filter(|m| !(sampled && self.resolve_working_type && m.contains(&false)) || reads_invalid(m));
+            // As `reproject`, which gives none: a mask valid everywhere in the exact window is no mask.
+            let mask = mask.filter(|m| !self.resolve_working_type || reads_invalid(m));
             let (valid, unified) = self.validity_for(data, sn, mask, src_nodata, reads_invalid);
             if bands != self.src_nodata.len() && self.dst_nodata.is_some() && (unified || self.resolve_working_type) {
                 return Err(Error::InvalidArgument(
@@ -13579,21 +13579,22 @@ mod tests {
             let full = rw.context().source_window(region.0, region.1, region.2, region.3).unwrap();
             let exact = (full.0, full.1, full.2, full.3);
             assert!(sampled.0 < exact.0, "{sampled:?} has a margin around {exact:?}");
-            let warped = |window: (usize, usize, usize, usize), invalid: (usize, usize)| {
+            let warped = |window: (usize, usize, usize, usize), invalid: (usize, usize), always_mask: bool| {
                 let (x, y, w, h) = window;
                 let value = |b: usize, c: usize, r: usize| {
                     if (c, r) == invalid && !masked { 0 } else { ((c * 7 + r * 3 + b) % 5 + 1) as u8 }
                 };
                 let data = (0..bands).flat_map(|b| (y..y + h).flat_map(move |r| (x..x + w).map(move |c| value(b, c, r)))).collect();
                 let mask: Vec<bool> = (y..y + h).flat_map(|r| (x..x + w).map(move |c| (c, r) != invalid)).collect();
-                let mask = (masked && mask.contains(&false)).then_some(mask.as_slice());
+                let mask = (masked && (always_mask || mask.contains(&false))).then_some(mask.as_slice());
                 rw.warp(region, window, &RasterData::U8(data), mask, 7.0, false).unwrap().0.to_f64_vec()
             };
             let (margin, inside) = ((exact.0 - 1, exact.1 + 70), (exact.0 + 60, exact.1 + 70));
-            let from_sampled = [margin, inside].map(|invalid| warped(sampled, invalid));
+            let from_sampled = [margin, inside].map(|invalid| warped(sampled, invalid, true));
             *rw.window_cache.lock().unwrap() = Some(WindowCache { region, dst_gt, full, sampled: false });
-            let from_exact = [margin, inside].map(|invalid| warped(exact, invalid));
+            let from_exact = [margin, inside].map(|invalid| warped(exact, invalid, true));
             assert_eq!(from_sampled, from_exact, "{at}");
+            assert_eq!(warped(exact, margin, false), from_exact[0], "{at}: a mask valid everywhere is no mask");
             assert_ne!(from_exact[0], from_exact[1], "{at}: an invalid pixel that the region reads counts");
         }
     }
