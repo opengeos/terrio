@@ -441,6 +441,9 @@
   received, and a cut-short response counts with the bytes it delivered. A request that could not
   resolve its host, connect (refused or unreachable) or set up TLS, or that was refused before
   sending, such as an invalid URL, is still not counted (#1719).
+- In Pyodide, `terrio.rio.shutil.copy` to a `.vrt` path raises an error saying that VRT files are
+  not supported in WebAssembly, since terrio reads no VRT files there. The Pyodide wheel and the
+  aarch64 Linux wheels build again (#1874).
 
 ### CRS engine (terrio-crs 0.4.0)
 
