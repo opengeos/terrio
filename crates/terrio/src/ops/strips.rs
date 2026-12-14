@@ -282,7 +282,11 @@ impl StripWriter {
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
         let band1_color_table_pam = crate::dataset::tiff_pam_band1_color_table(header, options).map(<[[u8; 4]]>::to_vec);
         let band_metadata_pam = (pam || has_categories || band1_color_table_pam.is_some()).then(|| options.band_metadata.clone());
-        let tiff = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)?;
+        let mut tiff = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)?;
+        // The caller reads the next strip while the writer's thread makes the call for this one.
+        if let Some(Tiff::Cog(w)) = &mut tiff {
+            w.reads_ahead();
+        }
         if tiff.is_none() && copy.is_some() {
             return Err(Error::Unsupported("copied overviews are written by the COG writer terrio streams".into()));
         }

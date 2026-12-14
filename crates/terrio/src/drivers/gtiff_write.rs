@@ -4681,6 +4681,9 @@ pub(crate) struct CogWriter {
     write_back: Option<u64>,
     /// The bytes added to the spools since their pages were last written to the device.
     unsynced: u64,
+    /// Whether the caller reads the rows of its next call while this one is made (a strip writer's
+    /// reader), which the process holds besides the writer's own bytes ([`Self::call_bytes_for`]).
+    reads_ahead: bool,
     /// Whether rows it took failed to be written: a row of tiles failed to be compressed or added
     /// to its level's spools, or rows failed to be resampled or added to a level. The file would
     /// miss them: every later call is refused ([`Self::refuse_failed`]).
@@ -4689,6 +4692,12 @@ pub(crate) struct CogWriter {
     #[cfg(all(test, not(target_family = "wasm")))]
     hold: std::sync::Arc<std::sync::RwLock<()>>,
 }
+
+/// A margin for what a process that writes a COG holds besides the writer's bytes and its reader's
+/// rows (its heap, and memory the allocator keeps after freeing it): the 32768 x 32768 raster's
+/// writes under a memory limit peaked at 264 to 283 MB of anonymous memory against a count (the
+/// writer's with the reader's rows) of 309 to 312 MB, before this margin.
+const CALLER_BASE_BYTES: usize = 8 << 20;
 
 /// The most rows of tiles a [`CogWriter`] compresses at once, so that the tiles of the next rows
 /// keep the threads busy while the last tiles of the first are compressed.
@@ -4861,10 +4870,16 @@ impl CogWriter {
             ),
             write_back: crate::dataset::fallible::resident_limit().map(|limit| limit / 8),
             unsynced: 0,
+            reads_ahead: false,
             failed: false,
             #[cfg(all(test, not(target_family = "wasm")))]
             hold: Default::default(),
         })
+    }
+
+    /// The caller reads the rows of its next call while this one is made: a strip writer's reader.
+    pub(crate) fn reads_ahead(&mut self) {
+        self.reads_ahead = true;
     }
 
     /// The number of full-resolution rows given so far.
@@ -5241,6 +5256,16 @@ impl CogWriter {
         }
     }
 
+    /// Whether the writer computes its block rows and compresses its rows of tiles on the calling
+    /// thread, one after the other: it is in a thread limit ([`Self::thread_limited`]), or on
+    /// WebAssembly, and no job is on the pool.
+    fn runs_in_turn(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        return Self::thread_limited() && self.in_flight.is_empty() && self.builds.iter().all(|b| b.in_flight.is_empty());
+        #[cfg(target_family = "wasm")]
+        true
+    }
+
     /// Whether the calling thread is inside a [`crate::with_thread_limit`] of 1, or of fewer threads
     /// than the pool, which jobs on the pool would not keep: the writer then starts none, and
     /// compresses rows of tiles and computes block rows before its calls return. Within a larger
@@ -5455,8 +5480,9 @@ impl CogWriter {
         }
         let largest_work = work.iter().copied().max().unwrap_or(0);
         // With a mask, a block row of each level being computed, and a second of the level waiting for
-        // one; without, the block row the calling thread computes, and the rows a build copies after it.
-        terms.extend(if masked { [sum(&work), largest_work] } else { [largest_work, appended] });
+        // one; without, the block row the calling thread computes, or the rows a build copies after it
+        // (the working buffers are gone by then): never both at once.
+        let block_work = if masked { sum(&[sum(&work), largest_work]) } else { largest_work.max(appended) };
         // The rows of tiles being compressed (`queued_most` + 1 at most at once, or in a thread limit,
         // which compresses the call's before it returns, those queued before it and one; on
         // WebAssembly, one), each with its rows and
@@ -5515,8 +5541,21 @@ impl CogWriter {
                 0
             },
         ];
-        terms.extend([most_at_once(|c| c.bytes), sum(&working)]);
-        Some(sum(&terms)).filter(|&bytes| bytes < usize::MAX)
+        let compression = sum(&[most_at_once(|c| c.bytes), sum(&working)]);
+        let held = sum(&terms);
+        let together = sum(&[held, block_work, compression]);
+        // The block rows are computed and the rows of tiles compressed on the calling thread, one
+        // after the other, when no job is on the pool: only the larger of the two is held. A strip
+        // writer's reader holds the next rows (as many as these) while the call is made, besides the
+        // process's own memory ([`CALLER_BASE_BYTES`]); then the writer's bytes, counted so, and
+        // those must fit the memory the process can use. Never more than the sum.
+        let bytes = if self.runs_in_turn() {
+            let in_turn = sum(&[held, block_work.max(compression)]);
+            if self.reads_ahead { together.min(sum(&[in_turn, new, CALLER_BASE_BYTES])) } else { in_turn }
+        } else {
+            together
+        };
+        Some(bytes).filter(|&bytes| bytes < usize::MAX)
     }
 
     /// Adds compressed rows of tiles of level `i` to its spools.
