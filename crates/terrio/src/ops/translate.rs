@@ -700,6 +700,11 @@ pub fn translate_lazy_to_file(
     if o.assign_ullr.is_none() {
         src.keep_unreferenced(&mut options, path);
     }
+    // Overviews are computed in the source's block geometry, as `LazyRaster::write` and GDAL do:
+    // Cubic and Lanczos read their neighbours along a chunk row, so the chunk width matters.
+    if options.source_block_size.is_none() {
+        options.source_block_size = src.block_size();
+    }
     // A COG's writer compresses with a thread's buffers each: under a memory limit, with as many
     // threads as the limit holds (the file is the same, written more slowly).
     if options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path)) == Some(crate::formats::RasterDriver::Cog) {
@@ -2538,5 +2543,60 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("does not preserve dataset masks"), "{err}");
         assert!(!png_out.exists());
+    }
+
+    /// A Float64 cubic COG overview across `+infinity` is computed in the source's 512-pixel
+    /// blocks, as `terrio convert` and `gdal_translate -of COG` of GDAL 3.13.3 compute it (the
+    /// NaN fallback reads neighbours along the block row): translate writes the file convert
+    /// writes (the source `inf_f64.tif`: 4096 x 2048, `+inf` before column 1034 and `-1` after).
+    #[test]
+    fn a_translated_cubic_cog_overview_is_computed_in_the_source_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (4096, 2048);
+        let values: Vec<f64> = (0..cols * rows).map(|i| if i % cols < 1034 { f64::INFINITY } else { -1.0 }).collect();
+        let raster = Raster::from_data_native(
+            RasterConfig { cols, rows, bands: 1, data_type: DataType::F64, ..Default::default() },
+            RasterData::F64(values),
+        )
+        .unwrap();
+        let mut ds = RasterDataset::new(raster, false);
+        ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
+        let src = dir.path().join("inf_f64.tif").to_string_lossy().into_owned();
+        let tiled = crate::RasterWriteOptions {
+            compression: Some("DEFLATE".into()),
+            tile_size: Some(512),
+            creation_options: vec![("TILED".into(), "YES".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, &src, &tiled).unwrap();
+        let cog = crate::RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::Cog),
+            compression: Some("DEFLATE".into()),
+            creation_options: vec![("BLOCKSIZE".into(), "256".into()), ("RESAMPLING".into(), "CUBIC".into())],
+            ..Default::default()
+        };
+        let converted = dir.path().join("convert.tif").to_string_lossy().into_owned();
+        crate::open_raster_lazy(&src).unwrap().write(&converted, &cog).unwrap();
+        let translated = dir.path().join("translate.tif").to_string_lossy().into_owned();
+        let mut lazy = crate::open_raster_lazy(&src).unwrap();
+        translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, &translated, &cog).unwrap();
+        let level = |path: &str| {
+            let mut r = crate::open_raster_lazy(path).unwrap();
+            let (w, h) = r.overviews()[0];
+            let window = crate::WindowOptions { bands: vec![], overview: Some(0) };
+            r.read_window(crate::Window::full(w, h), &window)
+                .unwrap()
+                .raster
+                .data
+                .to_f64_vec()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let overview = level(&translated);
+        assert!(overview == level(&converted), "the translated overview differs from the converted one");
+        // GDAL 3.13.3's overview has 6144 NaN pixels, where 128-pixel chunks give 10232.
+        assert_eq!(overview.iter().filter(|b| f64::from_bits(**b).is_nan()).count(), 6144);
+        assert!(std::fs::read(&translated).unwrap() == std::fs::read(&converted).unwrap(), "the files differ");
     }
 }
