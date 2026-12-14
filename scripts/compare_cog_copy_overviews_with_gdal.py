@@ -11,6 +11,13 @@ every level, nodata, the geotransform, the CRS, the dataset metadata items, the 
 of the COG and the `RESAMPLING` GDAL reports for its overview bands. The `.ovr` case writes an
 external overview file beside the source. No data is downloaded.
 
+The resized cases translate a 4096x2048 GeoTIFF with overviews 2048x1024 and 1024x512 with
+`gdal_translate -of COG` and the `terrio translate` CLI (`-outsize`, `-srcwin`, `-r`, `-ot`): GDAL's
+COG driver copies the virtual overviews of the VRT `gdal_translate` builds. Compared exactly: the
+level sizes, every sample and type, nodata, georeferencing, metadata, `IMAGE_STRUCTURE` and the
+recorded overview resampling. Not covered: a size within a pixel of a source overview's, whose
+first copied level differs in its samples (GDAL stretches the VRT's window by half a pixel).
+
 The `INTERLEAVE` of a band-interleaved source is not compared: GDAL keeps it when the copy gives no
 COMPRESS, terrio writes pixel-interleaved COGs (the same with `OVERVIEWS=IGNORE_EXISTING`).
 """
@@ -18,6 +25,7 @@ COMPRESS, terrio writes pixel-interleaved COGs (the same with `OVERVIEWS=IGNORE_
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 
 import numpy as np
@@ -48,6 +56,24 @@ CASES = {
     "no source overviews": (3001, 2999, 1, gdal.GDT_UInt16, None, False, [], "AVERAGE", True, {}),
     "external .ovr": (2500, 1900, 1, gdal.GDT_UInt16, None, False, "ovr", "AVERAGE", True, {}),
 }
+
+# Resized translations of one source: name: (gdal_translate arguments, COG options). `terrio translate`
+# takes the same arguments in its spelling (FLAGS).
+RESIZED_SOURCE = (4096, 2048, 1, gdal.GDT_UInt16, None, False, [2, 4], "AVERAGE", True, {})
+RESIZED = {
+    "resized 2048x1024: the first overview is not smaller": (["-outsize", "2048", "1024"], {}),
+    "resized 1516x758: rounded level sizes": (["-outsize", "1516", "758"], {}),
+    "resized 2001x999": (["-outsize", "2001", "999"], {}),
+    "resized 50%": (["-outsize", "50%", "50%"], {}),
+    "resized 1500x750 bilinear: levels read by nearest": (["-outsize", "1500", "750", "-r", "bilinear"], {}),
+    "resized 1500x750 average, OVERVIEW_RESAMPLING ignored": (["-outsize", "1500", "750", "-r", "average"], {"OVERVIEW_RESAMPLING": "BILINEAR"}),
+    "resized FORCE_USE_EXISTING": (["-outsize", "1516", "758"], {"OVERVIEWS": "FORCE_USE_EXISTING"}),
+    "resized OVERVIEW_COUNT=1": (["-outsize", "3001", "1501"], {"OVERVIEW_COUNT": "1"}),
+    "resized IGNORE_EXISTING computes levels": (["-outsize", "1516", "758"], {"OVERVIEWS": "IGNORE_EXISTING"}),
+    "window -srcwin": (["-srcwin", "100", "50", "3000", "1900"], {}),
+    "-ot Float32": (["-ot", "Float32"], {}),
+}
+FLAGS = {"-outsize": "--outsize", "-srcwin": "--srcwin", "-ot": "--ot", "-r": "-r"}
 
 
 def build(path, case):
@@ -162,17 +188,52 @@ def compare(name, case, directory):
     )
 
 
+def compare_resized(name, case, directory, cli):
+    gdal_args, co = case
+    src = directory / "src.tif"
+    build(src, RESIZED_SOURCE)
+    options = [f"{k}={v}" for k, v in co.items()]
+    reference = directory / "gdal.tif"
+    gdal.Translate(str(reference), str(src), options=["-of", "COG", *gdal_args, *[a for o in options for a in ("-co", o)]])
+    expected, expected_info = levels(reference)
+    out = directory / "terrio.tif"
+    args = [FLAGS.get(a, a) for a in gdal_args]
+    subprocess.run([cli, "translate", str(src), str(out), "-f", "COG", *args, *[a for o in options for a in ("--co", o)]],
+                   check=True, capture_output=True, text=True)
+    got, info = levels(out)
+    if [g[0] for g in got] != [e[0] for e in expected]:
+        raise ValueError(f"levels {[g[0] for g in got]}, GDAL {[e[0] for e in expected]}")
+    for i, (g, e) in enumerate(zip(got, expected)):
+        if len(g[1]) != len(e[1]):
+            raise ValueError(f"level {i}: {len(g[1])} bands, GDAL {len(e[1])}")
+        for b, (ga, ea) in enumerate(zip(g[1], e[1])):
+            if ga.dtype != ea.dtype or not np.array_equal(ga, ea):
+                raise ValueError(f"level {i} band {b + 1}: {int(np.count_nonzero(ga != ea))} of {ea.size} samples differ")
+    for key in ("geotransform", "crs", "nodata", "metadata", "structure", "resampling"):
+        if info[key] != expected_info[key]:
+            raise ValueError(f"{key} is {info[key]!r}, GDAL's {expected_info[key]!r}")
+    sizes = ", ".join(f"{w}x{h}" for (w, h), *_ in expected)
+    return dict(
+        name=name,
+        status="identical",
+        detail=f"levels {sizes} through terrio translate: samples, types, nodata, georeferencing, metadata, IMAGE_STRUCTURE "
+        f"and overview resampling exact; GDAL {gdal.VersionInfo('RELEASE_NAME')}",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", type=Path, nargs="?")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--terrio", default="target/debug/terrio", help="the terrio CLI, for the resized cases")
     args = parser.parse_args()
     gdal.UseExceptions()
     rows = []
-    for name, case in CASES.items():
+    resized = lambda name, case, directory: compare_resized(name, case, directory, args.terrio)  # noqa: E731
+    for name, case, check in [*((n, c, compare) for n, c in CASES.items()), *((n, c, resized) for n, c in RESIZED.items())]:
         with tempfile.TemporaryDirectory(prefix="terrio-cog-copy-") as directory:
             try:
-                rows.append(compare(name, case, Path(directory)))
+                rows.append(check(name, case, Path(directory)))
             except Exception as error:
                 rows.append(dict(name=name, status="differs", detail=str(error)))
     print(json.dumps(rows, indent=2) if args.json else "\n".join(f"{r['name']}: {r['status']}: {r['detail']}" for r in rows))
