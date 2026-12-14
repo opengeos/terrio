@@ -615,7 +615,13 @@ fn serve(file: PathBuf) -> (String, std::sync::Arc<AtomicUsize>, TestServer) {
 fn a_remote_file_is_downloaded_once_when_it_fails_to_open() {
     let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // Without the block cache, which would answer a second download of this small file.
-    let cache = terrio::block_cache::max_bytes();
+    struct RestoreCache(u64);
+    impl Drop for RestoreCache {
+        fn drop(&mut self) {
+            terrio::block_cache::set_max_bytes(self.0);
+        }
+    }
+    let _restore = RestoreCache(terrio::block_cache::max_bytes());
     terrio::block_cache::set_max_bytes(0);
     let dir = tempfile::tempdir().unwrap();
     let big = {
@@ -653,7 +659,6 @@ fn a_remote_file_is_downloaded_once_when_it_fails_to_open() {
             assert!(transferred <= size + size / 2, "{name}: {transferred} bytes sent for a file of {size}");
         }
     }
-    terrio::block_cache::set_max_bytes(cache);
 }
 
 /// A character variable of a netCDF-4 file (an HDF5 fixed-length string, written by h5py) is refused

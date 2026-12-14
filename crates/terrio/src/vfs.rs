@@ -2054,10 +2054,11 @@ fn split_stac_source(rest: &str, options_have_equals: bool) -> (&str, Option<&st
     (rest, None, false)
 }
 
-/// Resolves a local path for a reader that a language binding reopens later (or the local backing path inside a supported lazy raster selector such
-/// as `NETCDF:`, `HDF5:`, `ZARR:`, `GPKG:`, `GTI:`, `STACTA:`, `STACIT:`, `STAC:`, or
-/// `item.json!asset`) to an absolute path so spare readers opened after a working-directory change
-/// still target the same dataset; remote URLs, `/vsi` paths, and archive members are kept as given.
+/// Resolves a local path for a reader that a language binding reopens later (or the local backing
+/// path inside a supported lazy raster selector such as `NETCDF:`, `HDF5:`, `ZARR:`, `GPKG:`,
+/// `GTI:`, `STACTA:`, `STACIT:`, `STAC:`, or `item.json!asset`, or the archive of a member of a
+/// local zip file) to an absolute path so spare readers opened after a working-directory change
+/// still target the same dataset; remote URLs and other `/vsi` paths are kept as given.
 /// Recognized selectors are checked before an ordinary local file, matching `LazyRaster::open`.
 /// Returns `(resolved_path, can_reopen_safely)`: the second element is `false` when a relative
 /// local path (including a local archive or subfile backing path) could not be pinned to an
@@ -2226,6 +2227,36 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
     if let Some(abs) = absolutize_local(path) {
         return (abs, true);
     }
+    // A member of a relative local zip archive (`data.zip!x.tif`, `/vsizip/data.zip/x.tif`): the
+    // archive is pinned, the member kept, when the result still names the same member.
+    let pin_archive = |archive: &str, rebuild: &dyn Fn(&str) -> String| -> Option<String> {
+        let local = Path::new(archive);
+        if !local.is_relative() || !local.is_file() {
+            return None;
+        }
+        let abs = std::path::absolute(local).ok()?.to_str()?.to_owned();
+        let pinned = rebuild(&abs);
+        let same = match (Location::parse(&pinned), Location::parse(path)) {
+            (Location::Zip { archive: a, inner: ia }, Location::Zip { inner: ib, .. }) => {
+                matches!(*a, Location::Local(ref l) if l.to_str() == Some(abs.as_str())) && ia == ib
+            }
+            _ => false,
+        };
+        same.then_some(pinned)
+    };
+    if let Some(rest) = path.strip_prefix("/vsizip/")
+        && !rest.starts_with(['/', '{'])
+        && let Some(at) = rest.find(".zip/")
+        && let Some(pinned) = pin_archive(&rest[..at + 4], &|abs| format!("/vsizip/{abs}{}", &rest[at + 4..]))
+    {
+        return (pinned, true);
+    }
+    if !path.starts_with("/vsi")
+        && let Some((archive, member)) = path.split_once(".zip!")
+        && let Some(pinned) = pin_archive(&format!("{archive}.zip"), &|abs| format!("{abs}!{member}"))
+    {
+        return (pinned, true);
+    }
     (path.to_owned(), !is_relative_local(path))
 }
 
@@ -2241,6 +2272,43 @@ mod tests {
         {
             assert_eq!(absolutize_reader_path(name), (name.to_owned(), true), "{name}");
         }
+    }
+
+    /// A member of a relative zip archive is pinned to the archive's absolute path, in both the
+    /// `.zip!` and `/vsizip/` forms; a missing archive cannot be pinned.
+    #[test]
+    fn absolutize_reader_path_pins_the_archive_of_a_relative_zip_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("data.zip");
+        std::fs::write(&archive, b"PK").unwrap();
+        // A temporary directory on another drive than the working directory has no relative name.
+        let Some(rel) = pathdiff_relative(&archive) else { return };
+        // Made absolute as given: `..` components are kept, which name the same file.
+        let abs = std::path::absolute(&rel).unwrap().to_str().unwrap().to_owned();
+        let bang = format!("{}!x.tif", rel.to_str().unwrap());
+        assert_eq!(absolutize_reader_path(&bang), (format!("{abs}!x.tif"), true));
+        let vsi = format!("/vsizip/{}/sub/x.tif", rel.to_str().unwrap());
+        assert_eq!(absolutize_reader_path(&vsi), (format!("/vsizip/{abs}/sub/x.tif"), true));
+        assert_eq!(absolutize_reader_path("missing-terrio-archive.zip!x.tif"), ("missing-terrio-archive.zip!x.tif".to_owned(), false));
+    }
+
+    /// `path` relative to the working directory, through `..` components (the test cannot change
+    /// the working directory, which the other tests share).
+    fn pathdiff_relative(path: &Path) -> Option<PathBuf> {
+        let cwd = std::env::current_dir().unwrap();
+        let path = std::path::absolute(path).unwrap();
+        let common = cwd.components().zip(path.components()).take_while(|(a, b)| a == b).count();
+        if common == 0 || (cfg!(windows) && common == 1) {
+            return None;
+        }
+        let mut rel = PathBuf::new();
+        for _ in cwd.components().skip(common) {
+            rel.push("..");
+        }
+        for c in path.components().skip(common) {
+            rel.push(c);
+        }
+        Some(rel)
     }
     #[cfg(remote)]
     #[test]

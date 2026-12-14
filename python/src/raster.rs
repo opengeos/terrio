@@ -59,17 +59,21 @@ pub(crate) struct Readers {
 const MAX_SPARE_READERS: usize = 4;
 
 impl Readers {
-    /// Readers of `path`. A relative local path (including inside a `NETCDF:` or `HDF5:`
-    /// subdataset selector) is made absolute now, so that a reader opened after the working
-    /// directory changes opens the same file; URLs, `/vsi` paths, archive members and other
-    /// selectors are kept as given.
-    pub(crate) fn new(path: &str) -> Self {
-        let (path, _) = terrio::vfs::absolutize_reader_path(path);
+    /// Readers of `path`. A relative local path (including inside a selector, or the archive of a
+    /// zip member) is made absolute now, so that a reader opened after the working directory
+    /// changes opens the same file; URLs and other `/vsi` paths are kept as given. `None` when a
+    /// relative name cannot be pinned (see `terrio::vfs::absolutize_reader_path`): reopening it
+    /// by name later could open another file.
+    pub(crate) fn new(path: &str) -> Option<Self> {
+        let (path, can_reopen) = terrio::vfs::absolutize_reader_path(path);
+        if !can_reopen {
+            return None;
+        }
         let mut options = terrio::config::ThreadOptions::capture();
         // Freeze the resolved limit, including an unset value, for readers opened later.
         let limit = "TERRIO_TIFF_MAX_CHUNK_BYTES";
         options.insert(limit.to_owned(), terrio::config::get(limit));
-        Self { path, options, template: None, spare: Default::default() }
+        Some(Self { path, options, template: None, spare: Default::default() })
     }
 
     /// Readers backed by an already-open handle template (for example netCDF or HDF5 window

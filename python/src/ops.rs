@@ -195,16 +195,17 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
         // resolves to it after the open.
         let can_reopen = can_reopen && terrio::vfs::absolutize_reader_path(path) == (resolved.clone(), true);
         let shared_template = r.try_clone_pinned();
-        let reopens = r.is_lazy() && (shared_template.is_some() || can_reopen);
+        let lazy = r.is_lazy();
         let r = Bound::new(py, PyRaster { inner: r })?;
         // Reads that overlap clone the already-open handle when supported (keeping netCDF/HDF5
         // spare readers pinned to the same file revision) or open another reader of the pinned
         // path; a raster read whole into memory once is not opened again.
-        if reopens {
-            let readers = match shared_template {
-                Some(template) => crate::raster::Readers::from_template(template),
-                None => crate::raster::Readers::new(&resolved),
-            };
+        let readers = match shared_template {
+            Some(template) if lazy => Some(crate::raster::Readers::from_template(template)),
+            _ if lazy && can_reopen => crate::raster::Readers::new(&resolved),
+            _ => None,
+        };
+        if let Some(readers) = readers {
             r.setattr(pyo3::intern!(py, "_readers"), readers)?;
         }
         return Ok(r);

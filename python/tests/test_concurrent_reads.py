@@ -108,6 +108,26 @@ def test_overlapping_reads_raise_when_a_relative_path_cannot_be_pinned(tmp_path,
         raster.read()
 
 
+def test_overlapping_reads_of_a_relative_zip_member_take_spare_readers(tmp_path, monkeypatch):
+    """A member of a relative zip archive is reopened by spare readers from the archive pinned at
+    open, in both the `.zip!` and `/vsizip/` forms, even after the working directory changes."""
+    import zipfile
+
+    pixels = write_tiled(tmp_path / "tiled.tif", seed=4)
+    (tmp_path / "a").mkdir()
+    with zipfile.ZipFile(tmp_path / "a" / "data.zip", "w") as z:
+        z.write(tmp_path / "tiled.tif", "tiled.tif")
+    monkeypatch.chdir(tmp_path / "a")
+    for name in ("data.zip!tiled.tif", "/vsizip/data.zip/tiled.tif"):
+        raster = terrio.open_raster(name, lazy=True)
+        monkeypatch.chdir(tmp_path)
+        with own_reader_held(raster):
+            got = raster.read()  # by a spare reader, opened after the chdir
+        np.testing.assert_array_equal(got, pixels)
+        assert len(raster._readers) == 1
+        monkeypatch.chdir(tmp_path / "a")
+
+
 def test_a_burst_of_reads_keeps_at_most_four_spare_readers(tmp_path):
     path = tmp_path / "tiled.tif"
     pixels = write_tiled(path)
