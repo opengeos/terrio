@@ -11424,6 +11424,8 @@ mod tests {
     /// (`SAMPLINGS`): every pixel the source covers is written, by every method, and by nearest
     /// neighbour with its centre's row or the next. So is the same grid warped as four parts
     /// whose corners meet at the pole, and warped in chunks under memory limits that split it.
+    /// The eight area methods other than `sum` take most of the time: they write 50 km pixels, not
+    /// 25 km ones, over the same extent, with the pole at a corner of four pixels too.
     #[test]
     fn a_warp_into_a_polar_grid_holding_the_pole_writes_up_to_it() {
         let grids = [
@@ -11434,6 +11436,8 @@ mod tests {
         for (grid_invariant, sampling) in SAMPLINGS {
             for (label, epsg, origin, size, src) in grids {
                 let rows = centre_rows(epsg, origin, size, 25_000.0, src);
+                let half = (size.0 / 2, size.1 / 2);
+                let half_rows = centre_rows(epsg, origin, half, 50_000.0, src);
                 for m in [
                     Resampling::Nearest,
                     Resampling::Bilinear,
@@ -11450,8 +11454,10 @@ mod tests {
                     Resampling::Q3,
                     Resampling::Sum,
                 ] {
-                    let out = warp_rows_into(epsg, origin, size, 25_000.0, src, m, unlimited, grid_invariant);
-                    assert_written_up_to_the_pole(&format!("{sampling}, {label} {m:?}"), &rows, &out, m == Resampling::Nearest);
+                    let (size, px, rows) =
+                        if m.is_area_based() && m != Resampling::Sum { (half, 50_000.0, &half_rows) } else { (size, 25_000.0, &rows) };
+                    let out = warp_rows_into(epsg, origin, size, px, src, m, unlimited, grid_invariant);
+                    assert_written_up_to_the_pole(&format!("{sampling}, {label} {m:?}"), rows, &out, m == Resampling::Nearest);
                 }
                 for limit in [200_000.0, 60_000.0] {
                     let out = warp_rows_into(epsg, origin, size, 25_000.0, src, Resampling::Nearest, limit, grid_invariant);
