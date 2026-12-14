@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 1998, 2002, Frank Warmerdam
+// SPDX-FileCopyrightText: Copyright (c) 1998, 2001, 2002, Frank Warmerdam
 // SPDX-FileCopyrightText: Copyright (c) 2007-2015, Even Rouault <even dot rouault at spatialys.com>
 // SPDX-FileCopyrightText: Copyright (c) 2015, Faza Mahamood
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
@@ -8,6 +8,7 @@
 //   GDAL v3.13.3:
 //     apps/gdal_translate_lib.cpp
 //     frmts/vrt/vrtsources.cpp (VRTSimpleSource::GetSrcDstWindow)
+//     frmts/vrt/vrtdataset.cpp (VRTDataset::BuildVirtualOverviews)
 
 //! Subsetting, resizing, rescaling and type conversion: an equivalent of `gdal_translate`.
 //!
@@ -1061,9 +1062,10 @@ type VirtualLevel = ((usize, usize), (f64, f64));
 /// of the source: the virtual overviews of its VRT (`VRTDataset::BuildVirtualOverviews`, GDAL
 /// 3.13.3), one per overview of the source that is smaller than the output relative to the
 /// window it reads, at that overview's reduction of the output's size rounded to the nearest pixel
-/// (a size within a pixel of the source's own keeps it). The first level with a side
-/// under 128 pixels (either side) stops the list, unless it matches a source size. Each level is the same read as the
-/// output's, at its size ([`LazyRead::level`]); an output with none of them gets computed ones.
+/// (a size within a pixel of the source's own keeps it). The first level with a side under 128
+/// pixels (either side) stops the list, unless it matches a source size. Each level is the same
+/// read as the output's, at its size ([`LazyRead::level`]); an output with none of them gets
+/// computed ones.
 fn virtual_overview_sizes(src: &LazyRaster, read: &LazyRead) -> Vec<VirtualLevel> {
     let (fw, fh) = (src.header().raster.cols as f64, src.header().raster.rows as f64);
     let (ow, oh) = read.read.size;

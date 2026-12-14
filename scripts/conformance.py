@@ -787,7 +787,8 @@ def suite_cog_copy_overviews(ctx):
                   "computes, masks and an external .ovr), converted by GDAL and by terrio (convert and Raster.write): level "
                   "sizes, every sample, masks, nodata, georeferencing, metadata and the recorded overview resampling exact, with "
                   "OVERVIEW_COUNT and OVERVIEWS=FORCE_USE_EXISTING, IGNORE_EXISTING and NONE. Resized, windowed and retyped "
-                  "translations copy the virtual overviews of GDAL's VRT: level sizes and every sample exact.")
+                  "translations copy the virtual overviews of GDAL's VRT: level sizes and every sample exact, except a size within a pixel of a source overview's, whose first copied level differs in its samples "
+                  "(GDAL stretches the VRT's window by half a pixel).")
     missing = missing_modules("terrio", "numpy", "osgeo")
     if missing:
         suite.skipped = "needs " + ", ".join(missing)
