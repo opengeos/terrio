@@ -41,7 +41,7 @@ JS, use \code{tr_range_handler()}.
 \code{tr_range_handler()} wraps an \strong{in-memory} \code{raw} vector (or \code{terrio} object
 serialized to \code{raw}) in a zero-dependency HTTP \code{Range} request handler
 closure \verb{function(req)} returning an \code{httpuv}-compatible response list with
-HTTP \code{200}, \verb{206 Partial Content}, \verb{304 Not Modified}, \verb{416 Range Not Satisfiable}, \code{HEAD}, \code{OPTIONS}, weak \code{ETag}, \code{Vary: Range}, and CORS
+HTTP \code{200}, \verb{206 Partial Content}, \verb{304 Not Modified}, \verb{416 Range Not Satisfiable}, \code{HEAD}, \code{OPTIONS}, strong full-content \code{ETag}, \code{Vary: Range}, and CORS
 \code{Access-Control-Expose-Headers} required by MapLibre's \verb{pmtiles://} and
 \verb{cog://} protocols. File paths are intentionally rejected to eliminate any
 filesystem path-traversal surface.

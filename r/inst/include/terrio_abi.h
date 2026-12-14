@@ -42,8 +42,9 @@ typedef struct {
 
   /*
    * Read `nrows` starting at `row_off` into `out_band_row_major` of length
-   * `bands * nrows * cols` (band-major, row-major top-down; nodata mapped to NaN).
-   * Returns 0 on success, non-zero on error.
+   * `bands * nrows * cols` (band-major, row-major top-down). Masked-out pixels
+   * become NaN; band `nodata` comparison applies only when no dataset validity
+   * mask exists. Returns 0 on success, non-zero on error.
    */
   int (*stack_read_strip_f32)(
       void* handle,

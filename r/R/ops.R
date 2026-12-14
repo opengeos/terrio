@@ -129,19 +129,35 @@ tr_project_xy <- function(xy, from_crs, to_crs) {
     xy <- matrix(xy, nrow = 1L, ncol = 2L)
   }
   if (is_df) {
-    xs <- as.double(xy[[1L]])
-    ys <- as.double(xy[[2L]])
+    nms <- colnames(xy)
+    xy_cols <- if (!is.null(nms) && all(c("x", "y") %in% nms)) {
+      c(match("x", nms), match("y", nms))
+    } else {
+      num_idx <- which(vapply(xy, is.numeric, logical(1L)))
+      if (length(num_idx) < 2L) {
+        stop("`xy` data.frame must have `x` and `y` columns or at least two numeric columns.", call. = FALSE)
+      }
+      num_idx[1:2]
+    }
+    xs <- as.double(xy[[xy_cols[1L]]])
+    ys <- as.double(xy[[xy_cols[2L]]])
   } else if (is.matrix(xy) && ncol(xy) >= 2L) {
-    xs <- as.double(xy[, 1L])
-    ys <- as.double(xy[, 2L])
+    nms <- colnames(xy)
+    xy_cols <- if (!is.null(nms) && all(c("x", "y") %in% nms)) {
+      c(match("x", nms), match("y", nms))
+    } else {
+      c(1L, 2L)
+    }
+    xs <- as.double(xy[, xy_cols[1L]])
+    ys <- as.double(xy[, xy_cols[2L]])
   } else {
     stop("`xy` must be a 2-column matrix, data.frame, or length-2 numeric vector.", call. = FALSE)
   }
   out <- tr_project_xy_impl(xs, ys, as.character(from_crs)[1L], as.character(to_crs)[1L])
   if (is_df) {
     res_df <- xy
-    res_df[[1L]] <- out$x
-    res_df[[2L]] <- out$y
+    res_df[[xy_cols[1L]]] <- out$x
+    res_df[[xy_cols[2L]]] <- out$y
     return(res_df)
   }
   cbind(x = out$x, y = out$y)
@@ -364,7 +380,8 @@ tr_zonal <- function(
           .vect_handle(zones_vect),
           wh,
           as.character(stats),
-          fractional
+          fractional,
+          isTRUE(touches)
         )
       })
     })

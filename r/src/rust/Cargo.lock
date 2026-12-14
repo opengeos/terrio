@@ -480,6 +480,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -944,8 +950,9 @@ dependencies = [
 [[package]]
 name = "terrio"
 version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5897d2464fe2b74515a0b145828b15e872d3459d1cb1bfb9639ebcec0526d7ed"
 dependencies = [
- "bytemuck",
  "encoding_rs",
  "fdeflate",
  "flatbuffers",
@@ -955,6 +962,7 @@ dependencies = [
  "half",
  "image-webp",
  "jpeg-decoder",
+ "jpeg-encoder",
  "libc",
  "lz4_flex",
  "memchr",
@@ -974,6 +982,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiff",
  "wbprojection",
+ "wbvector",
  "webp-rust",
  "weezl 0.2.1",
  "windows-sys 0.101.0",
@@ -986,6 +995,8 @@ dependencies = [
 [[package]]
 name = "terrio-crs"
 version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d124e9e86edd71bee6c3fb601d90e689b583e35aa48b349a908559bfebbe4407"
 dependencies = [
  "geographiclib-rs",
  "libc",
@@ -1126,6 +1137,17 @@ dependencies = [
  "rayon",
  "thiserror 1.0.69",
  "wide",
+]
+
+[[package]]
+name = "wbvector"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622581e510df4500d3173fc3cb1323476f843d74ff4d52073f518b9e1c0188d5"
+dependencies = [
+ "flatbuffers",
+ "thiserror 1.0.69",
+ "wbprojection",
 ]
 
 [[package]]

@@ -91,17 +91,39 @@ pub fn gt_to_res(gt: &[f64; 6]) -> [f64; 2] {
 pub fn srs_to_sexp(srs: &SpatialRef) -> savvy::Result<Sexp> {
     let mut out = OwnedListSexp::new(7, true)?;
 
+    // Use `to_crs_info()` so WKT/names carrying embedded NULs are truncated cleanly at NUL
+    // while describing the exact same CRS (matching `crates/terrio/src/crs.rs`).
+    let clean_info = srs.to_crs_info();
+    let clean_srs = if srs.is_unknown() {
+        srs.clone()
+    } else if let Some(code) = clean_info.epsg
+        && let Ok(by_epsg) = SpatialRef::from_epsg(code)
+    {
+        by_epsg
+    } else if let Some(ref wkt) = clean_info.wkt
+        && let Ok(by_wkt) = SpatialRef::parse(wkt)
+    {
+        by_wkt
+    } else {
+        srs.clone()
+    };
+
     let mut label = OwnedStringSexp::new(1)?;
     if !srs.is_unknown() {
-        label.set_elt(0, &srs.label())?;
+        let lbl = clean_srs.label().replace('\0', "");
+        label.set_elt(0, &lbl)?;
     } else {
         label.set_elt(0, "")?;
     }
     out.set_name_and_value(0, "input", label)?;
 
     let mut wkt_sxp = OwnedStringSexp::new(1)?;
-    if let Some(wkt) = srs.to_wkt() {
-        wkt_sxp.set_elt(0, &wkt)?;
+    if let Some(wkt) = clean_info.wkt.as_deref().or(clean_srs.wkt.as_deref()) {
+        let clean_wkt = wkt.replace('\0', "");
+        wkt_sxp.set_elt(0, &clean_wkt)?;
+    } else if let Some(wkt) = srs.to_wkt() {
+        let clean_wkt = wkt.replace('\0', "");
+        wkt_sxp.set_elt(0, &clean_wkt)?;
     } else {
         wkt_sxp.set_elt(0, "")?;
     }
@@ -187,19 +209,33 @@ pub fn int_dtype_bounds(dt: DataType) -> Option<(f64, f64)> {
     }
 }
 
+pub fn int_value_in_range(dt: DataType, v: f64) -> bool {
+    if !v.is_finite() {
+        return false;
+    }
+    match dt {
+        // 2^64 and 2^63 round up in IEEE-754 binary64; upper bound MUST be exclusive.
+        DataType::U64 => (0.0..18_446_744_073_709_551_616.0).contains(&v),
+        DataType::I64 => ((i64::MIN as f64)..9_223_372_036_854_775_808.0).contains(&v),
+        _ => int_dtype_bounds(dt).is_some_and(|(lo, hi)| v >= lo && v <= hi),
+    }
+}
+
 pub fn validate_nodata_for(dt: DataType, nd: f64) -> savvy::Result<()> {
     if is_float_dtype(dt) {
+        if dt == DataType::F32 && nd.is_finite() && !(nd as f32).is_finite() {
+            return Err(savvy::Error::new(format!("`nodata` ({nd}) exceeds finite Float32 range")));
+        }
         return Ok(());
     }
-    if !nd.is_finite() || (nd - nd.round()).abs() > 1e-9 {
+    if !nd.is_finite() || nd.fract() != 0.0 {
         return Err(savvy::Error::new(format!(
             "Integer raster type '{}' requires a finite integral `nodata` sentinel (got {nd})",
             dt.as_str()
         )));
     }
-    if let Some((lo, hi)) = int_dtype_bounds(dt)
-        && (nd < lo || nd > hi)
-    {
+    if !int_value_in_range(dt, nd) {
+        let (lo, hi) = int_dtype_bounds(dt).unwrap_or((0.0, 0.0));
         return Err(savvy::Error::new(format!("`nodata` ({nd}) is outside the representable range [{lo}, {hi}] of '{}'", dt.as_str())));
     }
     Ok(())
@@ -249,7 +285,7 @@ pub fn dataset_from_values(
             clean_vals.push(nd_val);
         } else if let Some((lo, hi)) = int_bounds {
             let rv = v.round();
-            if !rv.is_finite() || rv < lo || rv > hi {
+            if !int_value_in_range(dt, rv) {
                 return Err(savvy::Error::new(format!(
                     "Pixel value {v} is outside the representable range [{lo}, {hi}] of '{}'",
                     dt.as_str()

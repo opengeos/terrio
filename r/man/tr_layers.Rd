@@ -24,8 +24,9 @@ tr_wkt(x)
 \item{value}{Name of the layer to activate (returns a new \code{terrio_vect}).}
 }
 \value{
-Character vector (\code{tr_layers()}, \code{tr_wkt()}) or list of \code{raw} vectors
-(\code{tr_wkb()}, with class \code{"wk_wkb"} if \code{wk} principles apply).
+Character vector (\code{tr_layers()}, \code{tr_wkt()}) or a plain \code{list} of
+\code{raw} ISO WKB vectors (\code{tr_wkb()}, regardless of whether \code{wk} is installed;
+use \code{wk::as_wkb(x)} for a \code{"wk_wkb"} vector).
 }
 \description{
 \code{tr_layers()} lists layer names inside a vector file or \code{terrio_vect}.

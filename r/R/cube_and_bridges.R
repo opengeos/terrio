@@ -55,13 +55,23 @@ tr_arrays <- function(cube) {
 #' @param step Positive stride along `dim` (default `1L`).
 #' @export
 tr_slice <- function(cube, dim, start, count, step = 1L) {
-  dname <- .resolve_cube_dim_name(cube, dim)
-  h_new <- cube$handle$slice_dim(
-    dname,
-    as.integer(start)[1L] - 1L,
-    as.integer(count)[1L],
-    as.integer(step)[1L]
-  )
+  if (is.numeric(dim)) {
+    axis0 <- .resolve_cube_axis0(cube, dim)
+    h_new <- cube$handle$slice_axis_pos(
+      axis0,
+      as.integer(start)[1L] - 1L,
+      as.integer(count)[1L],
+      as.integer(step)[1L]
+    )
+  } else {
+    dname <- .resolve_cube_dim_name(cube, dim)
+    h_new <- cube$handle$slice_dim(
+      dname,
+      as.integer(start)[1L] - 1L,
+      as.integer(count)[1L],
+      as.integer(step)[1L]
+    )
+  }
   .new_terrio_cube(h_new, path = cube$path)
 }
 
@@ -69,20 +79,27 @@ tr_slice <- function(cube, dim, start, count, step = 1L) {
 #' @param index 1-based index along `dim` (drops the selected axis).
 #' @export
 tr_isel <- function(cube, dim, index) {
-  dname <- .resolve_cube_dim_name(cube, dim)
-  h_new <- cube$handle$isel_dim(dname, as.integer(index)[1L] - 1L)
+  if (is.numeric(dim)) {
+    axis0 <- .resolve_cube_axis0(cube, dim)
+    h_new <- cube$handle$isel_axis_pos(axis0, as.integer(index)[1L] - 1L)
+  } else {
+    dname <- .resolve_cube_dim_name(cube, dim)
+    h_new <- cube$handle$isel_dim(dname, as.integer(index)[1L] - 1L)
+  }
   .new_terrio_cube(h_new, path = cube$path)
+}
+
+.resolve_cube_axis0 <- function(cube, dim) {
+  nd <- length(cube$handle$dim_names())
+  idx <- as.integer(dim)[1L]
+  if (is.na(idx) || idx < 1L || idx > nd) {
+    stop(sprintf("Cube dimension axis %s out of range (1..%d).", as.character(dim)[1L], nd), call. = FALSE)
+  }
+  idx - 1L
 }
 
 .resolve_cube_dim_name <- function(cube, dim) {
   dnames <- cube$handle$dim_names()
-  if (is.numeric(dim)) {
-    idx <- as.integer(dim)[1L]
-    if (idx < 1L || idx > length(dnames)) {
-      stop(sprintf("Cube dimension axis %d out of range (1..%d).", idx, length(dnames)), call. = FALSE)
-    }
-    return(dnames[idx])
-  }
   d <- as.character(dim)[1L]
   if (!(d %in% dnames)) {
     stop(sprintf("Dimension '%s' not found in cube (%s).", d, paste(dnames, collapse = ", ")), call. = FALSE)
@@ -419,6 +436,25 @@ as_terrio.SpatRaster <- function(x, ...) {
       r_full <- tr_rast(unique_files[1L], ...)
       if (identical(as.integer(src_df$bands), seq_len(dim(r_full)[3L])) &&
           isTRUE(all.equal(as.double(tr_ext(r_full)), as.double(as.vector(terra::ext(x))), tolerance = 1e-9))) {
+        in_crs <- terra::crs(x)
+        if (is.na(in_crs)) in_crs <- ""
+        file_crs <- tr_crs(r_full)
+        same_crs <- if (!nzchar(trimws(in_crs))) {
+          isTRUE(file_crs$is_empty)
+        } else {
+          in_parsed <- tryCatch(tr_parse_crs_impl(in_crs), error = function(e) NULL)
+          !is.null(in_parsed) && (
+            (!is.na(in_parsed$epsg) && !is.na(file_crs$epsg) && identical(in_parsed$epsg, file_crs$epsg)) ||
+              (nzchar(in_parsed$proj4) && identical(in_parsed$proj4, file_crs$proj4)) ||
+              identical(in_parsed$wkt, file_crs$wkt)
+          )
+        }
+        if (!same_crs) {
+          tr_crs(r_full) <- in_crs
+        }
+        if (!identical(as.character(names(x)), names(r_full))) {
+          names(r_full) <- as.character(names(x))
+        }
         return(r_full)
       }
     }

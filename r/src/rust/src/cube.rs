@@ -25,6 +25,7 @@ struct CubeState {
     view: terrio::multidim::View,
     attrs_json: String,
     fill_value: Option<f64>,
+    is_view_modified: bool,
 }
 
 #[savvy]
@@ -75,6 +76,11 @@ fn pick_default_array(
     Ok((path, chosen.view(), attrs, fill))
 }
 
+#[cfg(feature = "zarr")]
+fn checked_dim_i32(len: usize) -> savvy::Result<i32> {
+    i32::try_from(len).map_err(|_| savvy::Error::new(format!("Cube dimension length {len} exceeds R 32-bit integer limit (2^31 - 1)")))
+}
+
 #[savvy]
 impl TrCube {
     #[allow(unused_variables)]
@@ -82,8 +88,9 @@ impl TrCube {
         #[cfg(feature = "zarr")]
         {
             let ds = Arc::new(terrio::multidim::open(path).map_err(to_err)?);
+            let is_view_modified = !array.trim().is_empty();
             let (array_path, view, attrs_json, fill_value) = pick_default_array(&ds, array)?;
-            Ok(Self { state: CubeState { ds, array_path, view, attrs_json, fill_value } })
+            Ok(Self { state: CubeState { ds, array_path, view, attrs_json, fill_value, is_view_modified } })
         }
         #[cfg(not(feature = "zarr"))]
         {
@@ -112,7 +119,9 @@ impl TrCube {
         #[cfg(feature = "zarr")]
         {
             let (array_path, view, attrs_json, fill_value) = pick_default_array(&self.state.ds, array)?;
-            Ok(Self { state: CubeState { ds: Arc::clone(&self.state.ds), array_path, view, attrs_json, fill_value } })
+            Ok(Self {
+                state: CubeState { ds: Arc::clone(&self.state.ds), array_path, view, attrs_json, fill_value, is_view_modified: true },
+            })
         }
         #[cfg(not(feature = "zarr"))]
         {
@@ -165,7 +174,7 @@ impl TrCube {
             let shp = self.state.view.shape();
             let mut out = OwnedIntegerSexp::new(shp.len())?;
             for (i, &s) in shp.iter().enumerate() {
-                out.set_elt(i, s as i32)?;
+                out.set_elt(i, checked_dim_i32(s)?)?;
             }
             Ok(out.into())
         }
@@ -204,7 +213,7 @@ impl TrCube {
         }
     }
 
-    // Non-mutating hyperslab slice returning a new `TrCube` view.
+    // Non-mutating hyperslab slice by name returning a new `TrCube` view.
     #[allow(unused_variables)]
     pub fn slice_dim(&self, dimension: &str, start_0based: i32, count: i32, step: i32) -> savvy::Result<Self> {
         #[cfg(feature = "zarr")]
@@ -220,6 +229,7 @@ impl TrCube {
                     view: new_view,
                     attrs_json: self.state.attrs_json.clone(),
                     fill_value: self.state.fill_value,
+                    is_view_modified: true,
                 },
             })
         }
@@ -229,7 +239,34 @@ impl TrCube {
         }
     }
 
-    // Non-mutating index selection returning a new `TrCube` view with `dimension` dropped.
+    // Non-mutating hyperslab slice by 0-based positional axis (supports repeated dimension names).
+    #[allow(unused_variables)]
+    pub fn slice_axis_pos(&self, axis_0based: i32, start_0based: i32, count: i32, step: i32) -> savvy::Result<Self> {
+        #[cfg(feature = "zarr")]
+        {
+            if axis_0based < 0 || start_0based < 0 || count <= 0 || step <= 0 {
+                return Err(savvy::Error::new("slice requires axis >= 0, start >= 0, count >= 1, and step >= 1"));
+            }
+            let new_view =
+                self.state.view.slice_axis(axis_0based as usize, start_0based as usize, count as usize, step as usize).map_err(to_err)?;
+            Ok(Self {
+                state: CubeState {
+                    ds: Arc::clone(&self.state.ds),
+                    array_path: self.state.array_path.clone(),
+                    view: new_view,
+                    attrs_json: self.state.attrs_json.clone(),
+                    fill_value: self.state.fill_value,
+                    is_view_modified: true,
+                },
+            })
+        }
+        #[cfg(not(feature = "zarr"))]
+        {
+            Err(savvy::Error::new("zarr feature disabled"))
+        }
+    }
+
+    // Non-mutating index selection by name returning a new `TrCube` view with `dimension` dropped.
     #[allow(unused_variables)]
     pub fn isel_dim(&self, dimension: &str, index_0based: i32) -> savvy::Result<Self> {
         #[cfg(feature = "zarr")]
@@ -245,6 +282,33 @@ impl TrCube {
                     view: new_view,
                     attrs_json: self.state.attrs_json.clone(),
                     fill_value: self.state.fill_value,
+                    is_view_modified: true,
+                },
+            })
+        }
+        #[cfg(not(feature = "zarr"))]
+        {
+            Err(savvy::Error::new("zarr feature disabled"))
+        }
+    }
+
+    // Non-mutating index selection by 0-based positional axis (supports repeated dimension names).
+    #[allow(unused_variables)]
+    pub fn isel_axis_pos(&self, axis_0based: i32, index_0based: i32) -> savvy::Result<Self> {
+        #[cfg(feature = "zarr")]
+        {
+            if axis_0based < 0 || index_0based < 0 {
+                return Err(savvy::Error::new("isel axis and index must be >= 0"));
+            }
+            let new_view = self.state.view.isel_axis(axis_0based as usize, index_0based as usize).map_err(to_err)?;
+            Ok(Self {
+                state: CubeState {
+                    ds: Arc::clone(&self.state.ds),
+                    array_path: self.state.array_path.clone(),
+                    view: new_view,
+                    attrs_json: self.state.attrs_json.clone(),
+                    fill_value: self.state.fill_value,
+                    is_view_modified: true,
                 },
             })
         }
@@ -274,6 +338,7 @@ impl TrCube {
                     view: new_view,
                     attrs_json: self.state.attrs_json.clone(),
                     fill_value: self.state.fill_value,
+                    is_view_modified: true,
                 },
             })
         }
@@ -303,7 +368,7 @@ impl TrCube {
             }
             let mut shp = OwnedIntegerSexp::new(buf.shape.len())?;
             for (i, &s) in buf.shape.iter().enumerate() {
-                shp.set_elt(i, s as i32)?;
+                shp.set_elt(i, checked_dim_i32(s)?)?;
             }
             let dims = self.state.view.dimensions();
             let mut dnames = OwnedStringSexp::new(dims.len())?;
@@ -327,7 +392,64 @@ impl TrCube {
     pub fn write_zarr(&self, path: &str) -> savvy::Result<()> {
         #[cfg(feature = "zarr")]
         {
-            self.state.ds.write(path).map_err(to_err)
+            if !self.state.is_view_modified {
+                return self.state.ds.write(path).map_err(to_err);
+            }
+            let orig_arr = self.state.ds.array(&self.state.array_path).map_err(to_err)?;
+            let buf = self.state.view.read().map_err(to_err)?;
+            let mut view_dims = self.state.view.dimensions();
+
+            // Ensure root dimension declarations are self-consistent even if repeated dim names were sliced unequally
+            let mut seen_sizes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut root_dims = Vec::new();
+            for (ax, d) in view_dims.iter_mut().enumerate() {
+                d.indexing_variable = None;
+                let mut cand = d.name.clone();
+                if let Some(&prev_sz) = seen_sizes.get(&cand)
+                    && prev_sz != d.size
+                {
+                    cand = format!("{}_axis{}", d.name, ax);
+                }
+                d.name.clone_from(&cand);
+                d.path = format!("/{cand}");
+                if let std::collections::hash_map::Entry::Vacant(e) = seen_sizes.entry(cand) {
+                    e.insert(d.size);
+                    root_dims.push(d.clone());
+                }
+            }
+
+            let arr_name = orig_arr.info.name.clone();
+            let arr_path = format!("/{arr_name}");
+            let mut attrs = orig_arr.info.attributes.clone();
+            if let Some(obj) = attrs.as_object_mut() {
+                obj.remove("coordinates");
+            }
+            let info = terrio::multidim::ArrayInfo {
+                name: arr_name,
+                path: arr_path,
+                data_type: self.state.view.data_type(),
+                dimensions: view_dims,
+                chunks: None,
+                attributes: attrs,
+                coordinates: Vec::new(),
+            };
+            let mut out_arr = terrio::multidim::Array::from_bytes(info, buf.bytes).map_err(to_err)?;
+            if let Some(obj) = orig_arr.info.attributes.as_object() {
+                for key in obj.keys() {
+                    if key != "coordinates"
+                        && let Some(dt) = orig_arr.attribute_type(key)
+                    {
+                        let _ = out_arr.set_attribute_type(key, dt);
+                    }
+                }
+            }
+
+            let mut root = terrio::multidim::Group::new("/");
+            root.attributes = self.state.ds.root.attributes.clone();
+            root.dimensions = root_dims;
+            root.arrays.push(out_arr);
+            let snapshot = terrio::multidim::Dataset { driver: "Memory".to_string(), root };
+            snapshot.write(path).map_err(to_err)
         }
         #[cfg(not(feature = "zarr"))]
         {
@@ -432,6 +554,10 @@ impl TrTiles {
         {
             if !(0..=32).contains(&z) || x < 0 || y < 0 {
                 return Err(savvy::Error::new("Invalid XYZ tile coordinates"));
+            }
+            let max_coord = 1u64 << (z as u32);
+            if (x as u64) >= max_coord || (y as u64) >= max_coord {
+                return Err(savvy::Error::new(format!("Tile coordinates (x={x}, y={y}) exceed zoom {z} grid (0..{})", max_coord - 1)));
             }
             let mut g = self.archive.lock().map_err(|_| savvy::Error::new("Poisoned TileArchive lock"))?;
             match g.tile(z as u8, x as u32, y as u32).map_err(to_err)? {

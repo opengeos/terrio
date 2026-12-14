@@ -47,16 +47,22 @@ test_that("COG write, validation, raw byte I/O, windowing, and overview preview 
 })
 
 test_that("zero-TLS SparseFile range state machine streams remote COGs in minimal requests", {
-  mat <- outer(seq_len(128), seq_len(128), function(i, j) as.double(i + j))
-  r <- tr_rast(mat, ext = c(0, 128, 0, 128), crs = "EPSG:3857")
-  cog_raw <- tr_write_bytes(r, "remote_cog.tif", cog = TRUE, tile_size = 64L, overviews = 2L)
+  # Use an incompressible multi-block (256x256 float64 = 512 KiB > multiple 64 KiB cache blocks) COG
+  set.seed(42L)
+  mat <- matrix(rnorm(256L * 256L), nrow = 256L, ncol = 256L)
+  r <- tr_rast(mat, ext = c(0, 256, 0, 256), crs = "EPSG:3857")
+  cog_raw <- tr_write_bytes(r, "remote_cog.tif", cog = TRUE, compress = "NONE", tile_size = 64L, overviews = 2L)
+  expect_gt(length(cog_raw), 4L * 65536L)
 
   n_calls <- 0L
+  bytes_served <- 0.0
   spy_fetch <- function(offset, length) {
     n_calls <<- n_calls + 1L
     s1 <- as.integer(offset) + 1L
     s2 <- min(length(cog_raw), as.integer(offset + length))
-    cog_raw[s1:s2]
+    chunk <- cog_raw[s1:s2]
+    bytes_served <<- bytes_served + length(chunk)
+    chunk
   }
 
   r_remote <- tr_rast(
@@ -64,11 +70,12 @@ test_that("zero-TLS SparseFile range state machine streams remote COGs in minima
     fetch_fn = spy_fetch,
     file_size = length(cog_raw)
   )
-  expect_identical(dim(r_remote), c(128L, 128L, 1L))
+  expect_identical(dim(r_remote), c(256L, 256L, 1L))
 
   w <- tr_window(r_remote, col_off = 0L, row_off = 0L, width = 16L, height = 16L)
   expect_equal(as.matrix(w, wide = TRUE), mat[1:16, 1:16])
   expect_lte(n_calls, 4L)
+  expect_lt(bytes_served, as.double(length(cog_raw)))
 })
 
 test_that("tr_pack enables transparent saveRDS / readRDS pointer rehydration", {

@@ -42,6 +42,42 @@ fn select_layer_index(ds: &VectorDataset, layer_name: &str) -> savvy::Result<usi
     ds.layers.iter().position(|l| l.name == layer_name).ok_or_else(|| savvy::Error::new(format!("Layer '{layer_name}' not found")))
 }
 
+fn select_opened_layer_index(ds: &VectorDataset, requested_layer: &str) -> savvy::Result<usize> {
+    if ds.layers.is_empty() {
+        return Err(savvy::Error::new("Vector dataset contains zero layers"));
+    }
+    let trimmed = requested_layer.trim();
+    if trimmed.is_empty() || ds.layers.len() == 1 {
+        return Ok(0);
+    }
+    if let Some(pos) = ds.layers.iter().position(|l| l.name == trimmed) {
+        return Ok(pos);
+    }
+    if let Some(pos) = ds.layers.iter().position(|l| l.name.eq_ignore_ascii_case(trimmed)) {
+        return Ok(pos);
+    }
+    Err(savvy::Error::new(format!("Layer '{requested_layer}' not found")))
+}
+
+fn post_filter_and_slice_dataset(ds: &mut VectorDataset, filter: Option<(f64, f64, f64, f64)>, skip: usize, max_features: Option<usize>) {
+    for lyr in &mut ds.layers {
+        if let Some(flt) = filter {
+            lyr.features.retain(|f| f.geometry.as_ref().is_some_and(|g| crate::arrow_ffi::bbox_intersects_geom(g, flt)));
+        }
+        if skip > 0 {
+            if skip >= lyr.features.len() {
+                lyr.features.clear();
+            } else {
+                lyr.features.drain(0..skip);
+            }
+        }
+        if let Some(max_n) = max_features
+            && lyr.features.len() > max_n
+        {
+            lyr.features.truncate(max_n);
+        }
+    }
+}
 fn parse_bbox_opt(bbox: RealSexp) -> savvy::Result<Option<(f64, f64, f64, f64)>> {
     if bbox.is_empty() {
         return Ok(None);
@@ -66,27 +102,46 @@ pub(crate) fn field_value_to_text(fv: Option<&FieldValue>) -> Option<String> {
 #[savvy]
 impl TrVect {
     pub fn open_path(path: &str, layer: &str, bbox: RealSexp, skip: i32, max_features: i32) -> savvy::Result<Self> {
+        let filter = parse_bbox_opt(bbox)?;
+        let skip_n = skip.max(0) as usize;
+        let max_opt = if max_features >= 0 { Some(max_features as usize) } else { None };
+        // When `bbox` is requested, defer `skip`/`max_features` until after exact bbox filtering
+        // so non-filtering readers (such as GeoJSON) filter before slicing.
         let mut opts = VectorOpenOptions {
-            spatial_filter: parse_bbox_opt(bbox)?,
-            skip_features: skip.max(0) as usize,
-            max_features: if max_features >= 0 { Some(max_features as usize) } else { None },
+            spatial_filter: filter,
+            skip_features: if filter.is_some() { 0 } else { skip_n },
+            max_features: if filter.is_some() { None } else { max_opt },
             ..Default::default()
         };
         if !layer.trim().is_empty() {
             opts.layers.push(layer.to_string());
         }
-        let ds = terrio::open_vector(path, &opts).map_err(to_err)?;
-        let idx = select_layer_index(&ds, layer)?;
+        let mut ds = terrio::open_vector(path, &opts).map_err(to_err)?;
+        if filter.is_some() {
+            post_filter_and_slice_dataset(&mut ds, filter, skip_n, max_opt);
+        }
+        let idx = select_opened_layer_index(&ds, layer)?;
         Ok(Self { ds, layer_idx: idx, path: Some(path.to_string()) })
     }
 
-    pub fn open_bytes(raw: RawSexp, name: &str, layer: &str, bbox: RealSexp) -> savvy::Result<Self> {
-        let mut opts = VectorOpenOptions { spatial_filter: parse_bbox_opt(bbox)?, ..Default::default() };
+    pub fn open_bytes(raw: RawSexp, name: &str, layer: &str, bbox: RealSexp, skip: i32, max_features: i32) -> savvy::Result<Self> {
+        let filter = parse_bbox_opt(bbox)?;
+        let skip_n = skip.max(0) as usize;
+        let max_opt = if max_features >= 0 { Some(max_features as usize) } else { None };
+        let mut opts = VectorOpenOptions {
+            spatial_filter: filter,
+            skip_features: if filter.is_some() { 0 } else { skip_n },
+            max_features: if filter.is_some() { None } else { max_opt },
+            ..Default::default()
+        };
         if !layer.trim().is_empty() {
             opts.layers.push(layer.to_string());
         }
-        let ds = terrio::memory::open_vector_bytes(raw.as_slice().to_vec(), name, &opts).map_err(to_err)?;
-        let idx = select_layer_index(&ds, layer)?;
+        let mut ds = terrio::memory::open_vector_bytes(raw.as_slice().to_vec(), name, &opts).map_err(to_err)?;
+        if filter.is_some() {
+            post_filter_and_slice_dataset(&mut ds, filter, skip_n, max_opt);
+        }
+        let idx = select_opened_layer_index(&ds, layer)?;
         Ok(Self { ds, layer_idx: idx, path: None })
     }
 
@@ -143,8 +198,31 @@ impl TrVect {
             layer.add_field(FieldDef::new(nm, ftype));
         }
 
+        enum DecodedCol {
+            Int(IntegerSexp),
+            Real(RealSexp),
+            Logical(LogicalSexp),
+            Text(Vec<Option<String>>),
+        }
+
         let wkb_vec: Vec<Sexp> = wkb_list.values_iter().collect();
         let cols_vec: Vec<Sexp> = cols_list.values_iter().collect();
+        let mut decoded_cols = Vec::with_capacity(n_cols);
+        for (col_idx, ty) in col_types.iter().enumerate() {
+            let col_sexp_ref = cols_vec.get(col_idx).ok_or_else(|| savvy::Error::new("Missing attribute column"))?;
+            let col_sexp = Sexp(col_sexp_ref.0);
+            let dc = match ty {
+                "integer" => DecodedCol::Int(IntegerSexp::try_from(col_sexp)?),
+                "double" => DecodedCol::Real(RealSexp::try_from(col_sexp)?),
+                "logical" => DecodedCol::Logical(LogicalSexp::try_from(col_sexp)?),
+                _ => {
+                    let v = StringSexp::try_from(col_sexp)?;
+                    let vals = v.iter().map(|s| if s.is_na() { None } else { Some(s.to_string()) }).collect();
+                    DecodedCol::Text(vals)
+                }
+            };
+            decoded_cols.push(dc);
+        }
 
         for row_idx in 0..n_feat {
             let geom_opt = match wkb_vec.get(row_idx) {
@@ -156,30 +234,24 @@ impl TrVect {
             };
 
             let mut attrs = Vec::with_capacity(n_cols);
-            for (col_idx, ty) in col_types.iter().enumerate() {
-                let col_sexp_ref = cols_vec.get(col_idx).ok_or_else(|| savvy::Error::new("Missing attribute column"))?;
-                let col_sexp = Sexp(col_sexp_ref.0);
-                let val = match ty {
-                    "integer" => {
-                        let v = IntegerSexp::try_from(col_sexp)?;
-                        let elt = v.as_slice()[row_idx];
+            for dc in &decoded_cols {
+                let val = match dc {
+                    DecodedCol::Int(sxp) => {
+                        let elt = sxp.as_slice()[row_idx];
                         if elt.is_na() { FieldValue::Null } else { FieldValue::Integer(i64::from(elt)) }
                     }
-                    "double" => {
-                        let v = RealSexp::try_from(col_sexp)?;
-                        let elt = v.as_slice()[row_idx];
+                    DecodedCol::Real(sxp) => {
+                        let elt = sxp.as_slice()[row_idx];
                         if elt.is_na() || elt.is_nan() { FieldValue::Null } else { FieldValue::Float(elt) }
                     }
-                    "logical" => {
-                        let v = LogicalSexp::try_from(col_sexp)?;
-                        let raw_i = v.as_slice_raw()[row_idx];
+                    DecodedCol::Logical(sxp) => {
+                        let raw_i = sxp.as_slice_raw()[row_idx];
                         if raw_i.is_na() { FieldValue::Null } else { FieldValue::Boolean(raw_i != 0) }
                     }
-                    _ => {
-                        let v = StringSexp::try_from(col_sexp)?;
-                        let s = v.iter().nth(row_idx).unwrap_or("");
-                        if s.is_na() { FieldValue::Null } else { FieldValue::Text(s.to_string()) }
-                    }
+                    DecodedCol::Text(vals) => match vals.get(row_idx).and_then(Option::as_ref) {
+                        Some(s) => FieldValue::Text(s.clone()),
+                        None => FieldValue::Null,
+                    },
                 };
                 attrs.push(val);
             }

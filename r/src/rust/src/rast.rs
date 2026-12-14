@@ -117,7 +117,7 @@ impl TrRast {
 
     pub(crate) fn materialize_dataset(&self) -> savvy::Result<RasterDataset> {
         let mut ds = match &self.inner {
-            RastInner::Eager { ds, .. } => clone_raster_dataset(ds),
+            RastInner::Eager { ds, .. } => (**ds).clone(),
             RastInner::Lazy { lazy, .. } => {
                 let mut guard = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
                 guard.read().map_err(to_err)?
@@ -127,22 +127,18 @@ impl TrRast {
         Ok(ds)
     }
 
+    // Obtain a window-capable `LazyRaster` WITHOUT materializing full-resolution pixels on lazy sources,
+    // even when `crs_override` or `names_override` is active (callers overlay effective metadata).
     pub(crate) fn to_lazy_handle(&self) -> savvy::Result<LazyRaster> {
-        if self.crs_override.is_none() && self.names_override.is_none() {
-            match &self.inner {
-                RastInner::Lazy { lazy, .. } => {
-                    let mut guard = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                    Ok(guard.shared())
-                }
-                RastInner::Eager { ds, .. } => Ok(LazyRaster::from(clone_raster_dataset(ds))),
+        match &self.inner {
+            RastInner::Lazy { lazy, .. } => {
+                let mut guard = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
+                Ok(guard.shared())
             }
-        } else {
-            match &self.inner {
-                RastInner::Lazy { lazy, .. } if self.crs_override.is_none() => {
-                    let mut guard = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                    Ok(guard.shared())
-                }
-                _ => Ok(LazyRaster::from(self.materialize_dataset()?)),
+            RastInner::Eager { ds, .. } => {
+                let mut cloned = (**ds).clone();
+                self.apply_overrides_to_ds(&mut cloned);
+                Ok(LazyRaster::from(cloned))
             }
         }
     }
@@ -164,49 +160,30 @@ impl TrRast {
                 let mut g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
                 Ok(RastInner::Lazy { path: path.clone(), lazy: Mutex::new(g.shared()) })
             }
-            RastInner::Eager { path, ds } => Ok(RastInner::Eager { path: path.clone(), ds: Box::new(clone_raster_dataset(ds)) }),
+            RastInner::Eager { path, ds } => Ok(RastInner::Eager { path: path.clone(), ds: Box::new((**ds).clone()) }),
         }
     }
 }
 
-pub(crate) fn clone_raster_dataset(ds: &RasterDataset) -> RasterDataset {
-    let r = &ds.raster;
-    let r_clone = terrio::Raster {
-        cols: r.cols,
-        rows: r.rows,
-        bands: r.bands,
-        x_min: r.x_min,
-        y_min: r.y_min,
-        cell_size_x: r.cell_size_x,
-        cell_size_y: r.cell_size_y,
-        nodata: r.nodata,
-        data_type: r.data_type,
-        crs: terrio::raster::CrsInfo { epsg: r.crs.epsg, wkt: r.crs.wkt.clone(), proj4: r.crs.proj4.clone() },
-        metadata: r.metadata.clone(),
-        data: clone_raster_data(&r.data),
-    };
-    let mut out = RasterDataset::with_driver(r_clone, ds.driver, ds.has_nodata);
-    out.set_geo_transform(ds.geo_transform());
-    out.band_nodata.clone_from(&ds.band_nodata);
-    out.band_metadata.clone_from(&ds.band_metadata);
-    out.metadata_domains.clone_from(&ds.metadata_domains);
-    out.color_table.clone_from(&ds.color_table);
-    out
-}
-
-fn clone_raster_data(d: &terrio::raster::RasterData) -> terrio::raster::RasterData {
-    use terrio::raster::RasterData;
-    match d {
-        RasterData::U8(v) => RasterData::U8(v.clone()),
-        RasterData::I8(v) => RasterData::I8(v.clone()),
-        RasterData::U16(v) => RasterData::U16(v.clone()),
-        RasterData::I16(v) => RasterData::I16(v.clone()),
-        RasterData::U32(v) => RasterData::U32(v.clone()),
-        RasterData::I32(v) => RasterData::I32(v.clone()),
-        RasterData::U64(v) => RasterData::U64(v.clone()),
-        RasterData::I64(v) => RasterData::I64(v.clone()),
-        RasterData::F32(v) => RasterData::F32(v.clone()),
-        RasterData::F64(v) => RasterData::F64(v.clone()),
+pub(crate) fn set_band_descriptions(ds: &mut RasterDataset, names: &[String]) {
+    let nb = ds.band_count();
+    let target = nb.min(names.len());
+    if ds.band_metadata.len() < target {
+        ds.band_metadata.resize_with(nb, || terrio::BandMetadata {
+            description: None,
+            scale: None,
+            offset: None,
+            unit: None,
+            color_interp: None,
+            color_association: None,
+            items: Vec::new(),
+            color_table: Vec::new(),
+            categories: Vec::new(),
+            rat: None,
+        });
+    }
+    for (i, nm) in names.iter().take(target).enumerate() {
+        ds.band_metadata[i].description = Some(nm.clone());
     }
 }
 
@@ -492,20 +469,37 @@ impl TrRast {
 
     pub fn info_json(&self, stats: bool) -> savvy::Result<Sexp> {
         let opts = InfoOptions { statistics: stats, histogram: false };
-        let rinfo = if self.crs_override.is_some() || self.names_override.is_some() {
-            let ds = self.materialize_dataset()?;
-            raster_info(&ds, &opts)
-        } else {
-            match &self.inner {
-                RastInner::Eager { ds, .. } => raster_info(ds, &opts),
-                RastInner::Lazy { lazy, .. } => {
-                    let mut g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                    if stats {
-                        let ds = g.read().map_err(to_err)?;
-                        raster_info(&ds, &opts)
-                    } else {
-                        lazy_raster_info(&mut g, &opts).map_err(to_err)?
+        let rinfo = match &self.inner {
+            RastInner::Eager { ds, .. } => {
+                if self.crs_override.is_some() || self.names_override.is_some() {
+                    let mut cloned = (**ds).clone();
+                    self.apply_overrides_to_ds(&mut cloned);
+                    raster_info(&cloned, &opts)
+                } else {
+                    raster_info(ds, &opts)
+                }
+            }
+            RastInner::Lazy { lazy, .. } => {
+                let mut g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
+                if stats {
+                    let mut ds = g.read().map_err(to_err)?;
+                    self.apply_overrides_to_ds(&mut ds);
+                    raster_info(&ds, &opts)
+                } else {
+                    let mut info = lazy_raster_info(&mut g, &opts).map_err(to_err)?;
+                    if self.crs_override.is_some() {
+                        let mut hdr = g.header();
+                        self.apply_overrides_to_ds(&mut hdr);
+                        let hdr_info = raster_info(&hdr, &InfoOptions { statistics: false, histogram: false });
+                        info.crs = hdr_info.crs;
+                        info.wgs84_extent = hdr_info.wgs84_extent;
                     }
+                    if let Some(nms) = &self.names_override {
+                        for (b_info, nm) in info.bands.iter_mut().zip(nms.iter()) {
+                            b_info.description = Some(nm.clone());
+                        }
+                    }
+                    info
                 }
             }
         };
@@ -572,11 +566,7 @@ impl TrRast {
             if self.crs_override.is_some() {
                 ds.raster.crs = eff_srs.to_crs_info();
             }
-            if ds.band_metadata.len() >= chosen_names.len() {
-                for (i, nm) in chosen_names.iter().enumerate() {
-                    ds.band_metadata[i].description = Some(nm.clone());
-                }
-            }
+            set_band_descriptions(&mut ds, &chosen_names);
             return Ok(Self::from_dataset(ds, None));
         }
 
@@ -604,6 +594,12 @@ impl TrRast {
             }
             band_vec.push(b as usize);
         }
+        let all_names = self.effective_names()?;
+        let mut lazy = self.to_lazy_handle()?;
+        let total_bands = lazy.band_count();
+        let chosen_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec.clone() };
+        let chosen_names: Vec<String> =
+            chosen_bands.iter().map(|&b1| all_names.get(b1 - 1).cloned().unwrap_or_else(|| format!("lyr.{b1}"))).collect();
         let opts = ResampledReadOptions {
             bands: band_vec,
             window: None,
@@ -611,11 +607,11 @@ impl TrRast {
             resampling,
             overview: OverviewSelection::Auto,
         };
-        let mut lazy = self.to_lazy_handle()?;
         let mut ds = lazy.read_resampled(&opts).map_err(to_err)?;
         if self.crs_override.is_some() {
             ds.raster.crs = self.effective_srs()?.to_crs_info();
         }
+        set_band_descriptions(&mut ds, &chosen_names);
         Ok(Self::from_dataset(ds, None))
     }
 
@@ -719,13 +715,20 @@ fn cog_validation_to_sexp(res: terrio::CogValidation) -> savvy::Result<Sexp> {
     Ok(out.into())
 }
 
-// Auto-detect raster or vector from an in-memory raw byte buffer and return `"raster"` or `"vector"`.
+// Auto-detect raster or vector from an in-memory raw byte buffer without full-raster pixel decoding.
 #[savvy]
 pub fn tr_detect_bytes_kind_impl(raw: RawSexp, name: &str) -> savvy::Result<Sexp> {
-    let ds = terrio::memory::open_bytes(raw.as_slice().to_vec(), name).map_err(to_err)?;
-    let kind = match ds {
-        Dataset::Raster(_) => "raster",
-        Dataset::Vector(_) => "vector",
+    let bytes = raw.as_slice();
+    let kind = if terrio::memory::open_raster_lazy_bytes(bytes.to_vec(), name).is_ok() {
+        "raster"
+    } else if terrio::memory::open_vector_bytes(bytes.to_vec(), name, &terrio::VectorOpenOptions::default()).is_ok() {
+        "vector"
+    } else {
+        let ds = terrio::memory::open_bytes(bytes.to_vec(), name).map_err(to_err)?;
+        match ds {
+            Dataset::Raster(_) => "raster",
+            Dataset::Vector(_) => "vector",
+        }
     };
     let mut out = OwnedStringSexp::new(1)?;
     out.set_elt(0, kind)?;

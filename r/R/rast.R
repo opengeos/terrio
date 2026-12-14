@@ -5,18 +5,24 @@
     handle,
     path = NULL,
     raw = NULL,
+    raw_name = "packed.tif",
     sparse = NULL,
     fetch_fn = NULL,
     sparse_objs = NULL,
-    fetch_obj_fn = NULL) {
+    fetch_obj_fn = NULL,
+    names_override = NULL,
+    crs_override = NULL) {
   env <- new.env(parent = emptyenv())
   env$handle <- handle
   env$path <- path
   env$raw <- raw
+  env$raw_name <- raw_name
   env$sparse <- sparse
   env$fetch_fn <- fetch_fn
   env$sparse_objs <- sparse_objs
   env$fetch_obj_fn <- fetch_obj_fn
+  env$names_override <- names_override
+  env$crs_override <- crs_override
   class(env) <- "terrio_rast"
   env
 }
@@ -27,9 +33,10 @@
   }
   if (.tr_xptr_dead(x$handle)) {
     if (!is.null(x$raw) && is.raw(x$raw)) {
-      x$handle <- TrRast$open_bytes(x$raw, "rehydrated.tif", TRUE)
-    } else if (!is.null(x$path) && nzchar(x$path) && file.exists(x$path)) {
-      x$handle <- TrRast$open_path(x$path, TRUE)
+      rnm <- if (!is.null(x$raw_name) && nzchar(x$raw_name)) x$raw_name else "packed.tif"
+      h <- TrRast$open_bytes(x$raw, rnm, TRUE)
+    } else if (!is.null(x$path) && nzchar(x$path) && (file.exists(x$path) || dir.exists(x$path))) {
+      h <- TrRast$open_path(x$path, TRUE)
     } else {
       stop(
         "External pointer in `terrio_rast` is expired (e.g. after `readRDS()`). ",
@@ -37,6 +44,13 @@
         call. = FALSE
       )
     }
+    if (!is.null(x$crs_override)) {
+      h <- h$with_crs(as.character(x$crs_override)[1L])
+    }
+    if (!is.null(x$names_override)) {
+      h <- h$with_band_names(as.character(x$names_override))
+    }
+    x$handle <- h
   }
   x$handle
 }
@@ -119,8 +133,9 @@ tr_rast <- function(
     return(as_rterrio(x))
   }
   if (is.raw(x)) {
-    h <- TrRast$open_bytes(x, as.character(name)[1L], isTRUE(lazy))
-    return(.new_terrio_rast(h, raw = x))
+    nm <- as.character(name)[1L]
+    h <- TrRast$open_bytes(x, nm, isTRUE(lazy))
+    return(.new_terrio_rast(h, raw = x, raw_name = nm))
   }
   if (is.matrix(x) || is.array(x)) {
     dims <- dim(x)
@@ -222,6 +237,9 @@ tr_rast <- function(
 tr_pack <- function(x) {
   if (inherits(x, "terrio_rast")) {
     x$raw <- tr_write_bytes(x, name = "packed.tif", compress = "DEFLATE")
+    x$raw_name <- "packed.tif"
+    x$names_override <- NULL
+    x$crs_override <- NULL
     x$fetch_fn <- NULL
     x$sparse <- NULL
     x$fetch_obj_fn <- NULL
@@ -231,6 +249,12 @@ tr_pack <- function(x) {
   if (inherits(x, "terrio_vect")) {
     x$raw <- tr_write_bytes(x, name = "packed.fgb", driver = "FlatGeobuf")
     x$raw_name <- "packed.fgb"
+    x$open_layer <- ""
+    x$active_layer <- ""
+    x$bbox <- numeric()
+    x$skip <- 0L
+    x$max_features <- -1L
+    x$crs_override <- NULL
     return(invisible(x))
   }
   stop("`tr_pack()` supports `terrio_rast` and `terrio_vect`.", call. = FALSE)
@@ -248,13 +272,19 @@ names.terrio_rast <- function(x) {
 
 #' @export
 `names<-.terrio_rast` <- function(x, value) {
-  h_new <- .rast_handle(x)$with_band_names(as.character(value))
+  nms <- as.character(value)
+  h_new <- .rast_handle(x)$with_band_names(nms)
   .new_terrio_rast(
     h_new,
+    path = x$path,
+    raw = x$raw,
+    raw_name = x$raw_name %||% "packed.tif",
     sparse = x$sparse,
     fetch_fn = x$fetch_fn,
     sparse_objs = x$sparse_objs,
-    fetch_obj_fn = x$fetch_obj_fn
+    fetch_obj_fn = x$fetch_obj_fn,
+    names_override = nms,
+    crs_override = x$crs_override
   )
 }
 
@@ -342,8 +372,10 @@ as.array.terrio_rast <- function(x, ...) {
 
 #' @export
 as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
-  if (isTRUE(wide) && dim(x)[3L] == 1L) {
-    return(tr_values(x, array = TRUE)[, , 1L])
+  d <- dim(x)
+  if (isTRUE(wide) && d[3L] == 1L) {
+    arr <- tr_values(x, array = TRUE)
+    return(matrix(arr, nrow = d[1L], ncol = d[2L]))
   }
   tr_values(x, mat = TRUE)
 }
@@ -359,7 +391,7 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
   }
   rows <- if (missing(i)) seq_len(d[1L]) else .validate_pos_indices(i, d[1L], "row")
   cols <- if (missing(j)) seq_len(d[2L]) else .validate_pos_indices(j, d[2L], "column")
-  bands <- if (missing(k)) integer() else .resolve_band_indices(x, k)
+  bands <- if (missing(k)) NULL else .resolve_band_indices(x, k)
   if (!length(rows) || !length(cols)) {
     stop("Row and column selections must be non-empty.", call. = FALSE)
   }
@@ -372,7 +404,7 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
     row_off = min(rows) - 1L,
     width = length(cols),
     height = length(rows),
-    bands = if (length(bands)) bands else NULL,
+    bands = bands,
     unscale = FALSE
   )
 }
@@ -386,14 +418,19 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 
 .resolve_band_indices <- function(x, idx) {
   bnames <- names(x)
-  if (is.character(idx)) {
+  out <- if (is.character(idx)) {
     m <- match(idx, bnames)
     if (anyNA(m)) {
       stop(sprintf("Unknown band name(s): %s", paste(idx[is.na(m)], collapse = ", ")), call. = FALSE)
     }
-    return(as.integer(m))
+    as.integer(m)
+  } else {
+    .validate_pos_indices(idx, length(bnames), "band")
   }
-  .validate_pos_indices(idx, length(bnames), "band")
+  if (!length(out)) {
+    stop("Band selection must be non-empty.", call. = FALSE)
+  }
+  out
 }
 
 .validate_pos_indices <- function(idx, max_n, label) {
@@ -503,15 +540,20 @@ print.terrio_crs <- function(x, ...) {
     h_new <- .rast_handle(x)$with_crs(crs_str)
     return(.new_terrio_rast(
       h_new,
+      path = x$path,
+      raw = x$raw,
+      raw_name = x$raw_name %||% "packed.tif",
       sparse = x$sparse,
       fetch_fn = x$fetch_fn,
       sparse_objs = x$sparse_objs,
-      fetch_obj_fn = x$fetch_obj_fn
+      fetch_obj_fn = x$fetch_obj_fn,
+      names_override = x$names_override,
+      crs_override = crs_str
     ))
   }
   if (inherits(x, "terrio_vect")) {
     h_new <- .vect_handle(x)$with_crs(crs_str)
-    return(.new_terrio_vect(h_new))
+    return(.clone_terrio_vect_meta(x, h_new, crs_override = crs_str))
   }
   stop("`tr_crs<-` supports `terrio_rast` and `terrio_vect`.", call. = FALSE)
 }
@@ -709,13 +751,22 @@ tr_open_bytes <- function(raw_vec, name = "memory.tif", lazy = TRUE) {
     stop("`raw_vec` must be a `raw` vector.", call. = FALSE)
   }
   nm <- as.character(name)[1L]
+  h_rast <- tryCatch(TrRast$open_bytes(raw_vec, nm, isTRUE(lazy)), error = function(e) NULL)
+  if (!is.null(h_rast)) {
+    return(.new_terrio_rast(h_rast, raw = raw_vec, raw_name = nm))
+  }
+  h_vect <- tryCatch(TrVect$open_bytes(raw_vec, nm, "", numeric(), 0L, -1L), error = function(e) NULL)
+  if (!is.null(h_vect)) {
+    return(.new_terrio_vect(h_vect, raw = raw_vec, raw_name = nm))
+  }
+  # Surface the primary diagnostic when neither opener recognizes the payload
   kind <- tr_detect_bytes_kind_impl(raw_vec, nm)
   if (identical(kind, "vector")) {
-    h <- TrVect$open_bytes(raw_vec, nm, "", numeric())
+    h <- TrVect$open_bytes(raw_vec, nm, "", numeric(), 0L, -1L)
     return(.new_terrio_vect(h, raw = raw_vec, raw_name = nm))
   }
   h <- TrRast$open_bytes(raw_vec, nm, isTRUE(lazy))
-  .new_terrio_rast(h, raw = raw_vec)
+  .new_terrio_rast(h, raw = raw_vec, raw_name = nm)
 }
 
 #' @rdname tr_open_bytes
@@ -753,7 +804,11 @@ tr_write <- function(
     overwrite = TRUE,
     all_layers = FALSE) {
   path <- path.expand(as.character(path)[1L])
-  if (dir.exists(path)) {
+  target_is_dir <- dir.exists(path)
+  target_is_file <- !target_is_dir && file.exists(path)
+  use_staging <- FALSE
+
+  if (target_is_dir) {
     if (!isTRUE(overwrite)) {
       stop(sprintf("Output directory '%s' already exists and `overwrite = FALSE`.", path), call. = FALSE)
     }
@@ -764,13 +819,47 @@ tr_write <- function(
         call. = FALSE
       )
     }
-    unlink(path, recursive = TRUE)
-  } else if (file.exists(path)) {
+    # Stage directory overwrites to a sibling temp path so lazy Zarr rasters/cubes read all source chunks intact
+    use_staging <- TRUE
+  } else if (target_is_file) {
     if (!isTRUE(overwrite)) {
       stop(sprintf("Output file '%s' already exists and `overwrite = FALSE`.", path), call. = FALSE)
     }
-    unlink(path)
+    src_path <- x$path
+    if (is.character(src_path) && length(src_path) == 1L && nzchar(src_path) && file.exists(src_path) &&
+        identical(normalizePath(src_path, mustWork = FALSE), normalizePath(path, mustWork = FALSE))) {
+      use_staging <- TRUE
+    } else {
+      unlink(path)
+    }
   }
+
+  write_target <- if (use_staging) {
+    parent_dir <- dirname(normalizePath(path, mustWork = FALSE))
+    ext_sfx <- tools::file_ext(path)
+    sfx <- if (nzchar(ext_sfx)) paste0(".", ext_sfx) else ""
+    tempfile(pattern = paste0(".terrio_stage_", basename(path), "_"), tmpdir = parent_dir, fileext = sfx)
+  } else {
+    path
+  }
+  if (use_staging) {
+    on.exit(
+      if (file.exists(write_target) || dir.exists(write_target)) unlink(write_target, recursive = TRUE),
+      add = TRUE
+    )
+  }
+
+  commit_staged <- function() {
+    if (!use_staging) return(invisible(path))
+    if (dir.exists(path) || file.exists(path)) {
+      unlink(path, recursive = TRUE)
+    }
+    if (!file.rename(write_target, path)) {
+      stop(sprintf("Failed to replace '%s' from staged output '%s'.", path, write_target), call. = FALSE)
+    }
+    invisible(path)
+  }
+
   drv <- if (is.null(driver)) "" else as.character(driver)[1L]
   co <- .split_creation_options(options)
 
@@ -779,7 +868,7 @@ tr_write <- function(
     ts <- if (is.null(tile_size)) 0L else as.integer(tile_size)[1L]
     .with_rast_io(x, function(h) {
       h$write_path(
-        path,
+        write_target,
         drv,
         comp,
         isTRUE(cog),
@@ -789,18 +878,19 @@ tr_write <- function(
         co$vals
       )
     })
-    return(invisible(path))
+    return(commit_staged())
   }
   if (inherits(x, "terrio_vect")) {
     if (.is_parquet_path(path)) {
-      return(.write_geoparquet_arrow(x, path))
+      .write_geoparquet_arrow(x, write_target)
+      return(commit_staged())
     }
-    .vect_handle(x)$write_path(path, drv, co$keys, co$vals, isTRUE(all_layers))
-    return(invisible(path))
+    .vect_handle(x)$write_path(write_target, drv, co$keys, co$vals, isTRUE(all_layers))
+    return(commit_staged())
   }
   if (inherits(x, "terrio_cube")) {
-    x$handle$write_zarr(path)
-    return(invisible(path))
+    x$handle$write_zarr(write_target)
+    return(commit_staged())
   }
   stop(sprintf("`tr_write()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
 }

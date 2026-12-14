@@ -89,6 +89,11 @@ SEXP savvy_tr_drivers_impl__impl(SEXP c_arg__available_only) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_etag_validator_impl__impl(SEXP c_arg__raw) {
+    SEXP res = savvy_tr_etag_validator_impl__ffi(c_arg__raw);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_geoparquet_meta_build_impl__impl(SEXP c_arg__v, SEXP c_arg__geom_col, SEXP c_arg__bbox_col) {
     SEXP res = savvy_tr_geoparquet_meta_build_impl__ffi(c_arg__v, c_arg__geom_col, c_arg__bbox_col);
     return handle_result(res);
@@ -184,8 +189,8 @@ SEXP savvy_tr_zonal_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__sta
     return handle_result(res);
 }
 
-SEXP savvy_tr_zonal_weighted_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weight_rast, SEXP c_arg__stats, SEXP c_arg__fractional) {
-    SEXP res = savvy_tr_zonal_weighted_impl__ffi(c_arg__r, c_arg__zones, c_arg__weight_rast, c_arg__stats, c_arg__fractional);
+SEXP savvy_tr_zonal_weighted_impl__impl(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weight_rast, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__touches) {
+    SEXP res = savvy_tr_zonal_weighted_impl__ffi(c_arg__r, c_arg__zones, c_arg__weight_rast, c_arg__stats, c_arg__fractional, c_arg__touches);
     return handle_result(res);
 }
 
@@ -219,6 +224,11 @@ SEXP savvy_TrCube_driver_name__impl(SEXP self__) {
     return handle_result(res);
 }
 
+SEXP savvy_TrCube_isel_axis_pos__impl(SEXP self__, SEXP c_arg__axis_0based, SEXP c_arg__index_0based) {
+    SEXP res = savvy_TrCube_isel_axis_pos__ffi(self__, c_arg__axis_0based, c_arg__index_0based);
+    return handle_result(res);
+}
+
 SEXP savvy_TrCube_isel_dim__impl(SEXP self__, SEXP c_arg__dimension, SEXP c_arg__index_0based) {
     SEXP res = savvy_TrCube_isel_dim__ffi(self__, c_arg__dimension, c_arg__index_0based);
     return handle_result(res);
@@ -241,6 +251,11 @@ SEXP savvy_TrCube_select_array__impl(SEXP self__, SEXP c_arg__array) {
 
 SEXP savvy_TrCube_shape__impl(SEXP self__) {
     SEXP res = savvy_TrCube_shape__ffi(self__);
+    return handle_result(res);
+}
+
+SEXP savvy_TrCube_slice_axis_pos__impl(SEXP self__, SEXP c_arg__axis_0based, SEXP c_arg__start_0based, SEXP c_arg__count, SEXP c_arg__step) {
+    SEXP res = savvy_TrCube_slice_axis_pos__ffi(self__, c_arg__axis_0based, c_arg__start_0based, c_arg__count, c_arg__step);
     return handle_result(res);
 }
 
@@ -534,8 +549,8 @@ SEXP savvy_TrVect_layer_names__impl(SEXP self__) {
     return handle_result(res);
 }
 
-SEXP savvy_TrVect_open_bytes__impl(SEXP c_arg__raw, SEXP c_arg__name, SEXP c_arg__layer, SEXP c_arg__bbox) {
-    SEXP res = savvy_TrVect_open_bytes__ffi(c_arg__raw, c_arg__name, c_arg__layer, c_arg__bbox);
+SEXP savvy_TrVect_open_bytes__impl(SEXP c_arg__raw, SEXP c_arg__name, SEXP c_arg__layer, SEXP c_arg__bbox, SEXP c_arg__skip, SEXP c_arg__max_features) {
+    SEXP res = savvy_TrVect_open_bytes__ffi(c_arg__raw, c_arg__name, c_arg__layer, c_arg__bbox, c_arg__skip, c_arg__max_features);
     return handle_result(res);
 }
 
@@ -605,6 +620,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 11},
     {"savvy_tr_detect_bytes_kind_impl__impl", (DL_FUNC) &savvy_tr_detect_bytes_kind_impl__impl, 2},
     {"savvy_tr_drivers_impl__impl", (DL_FUNC) &savvy_tr_drivers_impl__impl, 1},
+    {"savvy_tr_etag_validator_impl__impl", (DL_FUNC) &savvy_tr_etag_validator_impl__impl, 1},
     {"savvy_tr_geoparquet_meta_build_impl__impl", (DL_FUNC) &savvy_tr_geoparquet_meta_build_impl__impl, 3},
     {"savvy_tr_geoparquet_meta_parse_impl__impl", (DL_FUNC) &savvy_tr_geoparquet_meta_parse_impl__impl, 1},
     {"savvy_tr_info_path_impl__impl", (DL_FUNC) &savvy_tr_info_path_impl__impl, 2},
@@ -624,18 +640,20 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_version_impl__impl", (DL_FUNC) &savvy_tr_version_impl__impl, 0},
     {"savvy_tr_warp_impl__impl", (DL_FUNC) &savvy_tr_warp_impl__impl, 8},
     {"savvy_tr_zonal_impl__impl", (DL_FUNC) &savvy_tr_zonal_impl__impl, 5},
-    {"savvy_tr_zonal_weighted_impl__impl", (DL_FUNC) &savvy_tr_zonal_weighted_impl__impl, 5},
+    {"savvy_tr_zonal_weighted_impl__impl", (DL_FUNC) &savvy_tr_zonal_weighted_impl__impl, 6},
     {"savvy_TrCube_active_array__impl", (DL_FUNC) &savvy_TrCube_active_array__impl, 1},
     {"savvy_TrCube_array_paths__impl", (DL_FUNC) &savvy_TrCube_array_paths__impl, 1},
     {"savvy_TrCube_attributes_json__impl", (DL_FUNC) &savvy_TrCube_attributes_json__impl, 1},
     {"savvy_TrCube_data_type__impl", (DL_FUNC) &savvy_TrCube_data_type__impl, 1},
     {"savvy_TrCube_dim_names__impl", (DL_FUNC) &savvy_TrCube_dim_names__impl, 1},
     {"savvy_TrCube_driver_name__impl", (DL_FUNC) &savvy_TrCube_driver_name__impl, 1},
+    {"savvy_TrCube_isel_axis_pos__impl", (DL_FUNC) &savvy_TrCube_isel_axis_pos__impl, 3},
     {"savvy_TrCube_isel_dim__impl", (DL_FUNC) &savvy_TrCube_isel_dim__impl, 3},
     {"savvy_TrCube_open_path__impl", (DL_FUNC) &savvy_TrCube_open_path__impl, 2},
     {"savvy_TrCube_read_buffer__impl", (DL_FUNC) &savvy_TrCube_read_buffer__impl, 1},
     {"savvy_TrCube_select_array__impl", (DL_FUNC) &savvy_TrCube_select_array__impl, 2},
     {"savvy_TrCube_shape__impl", (DL_FUNC) &savvy_TrCube_shape__impl, 1},
+    {"savvy_TrCube_slice_axis_pos__impl", (DL_FUNC) &savvy_TrCube_slice_axis_pos__impl, 5},
     {"savvy_TrCube_slice_dim__impl", (DL_FUNC) &savvy_TrCube_slice_dim__impl, 5},
     {"savvy_TrCube_transpose__impl", (DL_FUNC) &savvy_TrCube_transpose__impl, 2},
     {"savvy_TrCube_write_zarr__impl", (DL_FUNC) &savvy_TrCube_write_zarr__impl, 2},
@@ -694,7 +712,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrVect_geom_type__impl", (DL_FUNC) &savvy_TrVect_geom_type__impl, 1},
     {"savvy_TrVect_info_json__impl", (DL_FUNC) &savvy_TrVect_info_json__impl, 1},
     {"savvy_TrVect_layer_names__impl", (DL_FUNC) &savvy_TrVect_layer_names__impl, 1},
-    {"savvy_TrVect_open_bytes__impl", (DL_FUNC) &savvy_TrVect_open_bytes__impl, 4},
+    {"savvy_TrVect_open_bytes__impl", (DL_FUNC) &savvy_TrVect_open_bytes__impl, 6},
     {"savvy_TrVect_open_path__impl", (DL_FUNC) &savvy_TrVect_open_path__impl, 5},
     {"savvy_TrVect_point_xy__impl", (DL_FUNC) &savvy_TrVect_point_xy__impl, 1},
     {"savvy_TrVect_reproject__impl", (DL_FUNC) &savvy_TrVect_reproject__impl, 2},
