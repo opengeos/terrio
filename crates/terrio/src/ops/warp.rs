@@ -3509,6 +3509,10 @@ fn square_scales_above_half(p: [(f64, f64); 4]) -> bool {
 /// `WarpContext::guessed`): enough for the estimate's approximation to hold every tap mostly.
 const GUESS_PAD: usize = 2;
 
+/// Output rows between the rows of corners that bound a region's window (see
+/// `WarpContext::sampled_source_window`).
+const SAMPLED_ROWS: usize = 32;
+
 /// The least and greatest columns of the shortest arc that holds every column of `columns` on a
 /// circle of `turn` columns, when it is shorter than half a turn: each column is moved by whole
 /// turns to the place nearest the first, which lays columns that fit in less than half a turn out
@@ -3567,6 +3571,7 @@ struct WarpContext<'a> {
     /// Stable sampling of a read source (`resident` false, a point kernel): chunks read a window
     /// estimated from their edges, padded, and [`Self::warp_row_with`] checks that it holds every
     /// tap, setting `missed` otherwise; the chunk is then warped again from its exact window.
+    /// [`RegionWarp`], whose caller read the window, refuses the warp instead.
     guessed: bool,
     missed: std::sync::atomic::AtomicBool,
     bands: usize,
@@ -4605,6 +4610,99 @@ impl WarpContext<'_> {
         let sy = (y0 - extra).clamp(0.0, self.src_h as f64) as usize;
         let ex = x1.clamp(0.0, self.src_w as f64) as usize;
         let ey = (y1 + extra).clamp(0.0, self.src_h as f64) as usize;
+        Some((sx, sy, ex.saturating_sub(sx), ey.saturating_sub(sy), 1.0, raw.0, raw.1))
+    }
+
+    /// A window holding every source pixel that a region's point kernels read, from the corners of
+    /// every [`SAMPLED_ROWS`]th output row: [`Self::source_window`], which transforms every pixel,
+    /// with a margin. `None`, for the caller to take that one, for a small region, for
+    /// the other kernels and georeferencings, and where the corners do not follow a smooth
+    /// transformation (around a pole, across a longitude cut, where points fail).
+    fn sampled_source_window(&self, dx: usize, dy: usize, dw: usize, dh: usize) -> Option<SourceWindow> {
+        if !self.grid_invariant
+            || self.resampling.is_area_based()
+            || self.t.ct.is_none()
+            || self.t.src_gcp.is_some()
+            || dw == 0
+            || dh < 4 * SAMPLED_ROWS
+        {
+            return None;
+        }
+        // How far a sampled corner may lie from the line between its neighbours. Smooth rows stay
+        // about a quarter of it from the lines between the sampled ones: twice it is ample room.
+        let tolerance = 0.5 + 2.0 * self.approx.max_error;
+        let pad = 2.0 * tolerance;
+        let straight = |a: f64, b: f64, c: f64, at: f64| (a + (c - a) * at - b).abs() <= tolerance;
+        let (w, h) = (self.src_w as f64, self.src_h as f64);
+        let wrap = self.source_wrap();
+        let turn = if wrap.global { Some(w) } else { wrap.regional_turn };
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        // The largest steps `(x, y, length)` from a corner to the next along a row and down a column.
+        let (mut along, mut down) = ((0.0f64, 0.0f64, 0.0f64), (0.0f64, 0.0f64, 0.0f64));
+        let grow = |m: &mut (f64, f64, f64), x: f64, y: f64| *m = (m.0.max(x.abs()), m.1.max(y.abs()), m.2.max(x.hypot(y)));
+        let n = dh.div_ceil(SAMPLED_ROWS);
+        let mut above: [Option<(usize, CornerRow)>; 2] = [None, None];
+        for k in 0..=n {
+            let y = dy + k * dh / n;
+            let row = self.corner_row(dx, y, dw);
+            if !row.ok.iter().all(|ok| *ok)
+                || !(1..dw)
+                    .all(|i| straight(row.x[i - 1], row.x[i], row.x[i + 1], 0.5) && straight(row.y[i - 1], row.y[i], row.y[i + 1], 0.5))
+            {
+                return None;
+            }
+            if let [Some((ya, a)), Some((yb, b))] = &above {
+                let at = (yb - ya) as f64 / (y - ya) as f64;
+                if !(0..=dw).all(|i| straight(a.x[i], b.x[i], row.x[i], at) && straight(a.y[i], b.y[i], row.y[i], at)) {
+                    return None;
+                }
+            }
+            for i in 0..dw {
+                grow(&mut along, row.x[i + 1] - row.x[i], row.y[i + 1] - row.y[i]);
+            }
+            if let Some((yb, b)) = &above[1] {
+                let rows = (y - yb) as f64;
+                for i in 0..=dw {
+                    grow(&mut down, (row.x[i] - b.x[i]) / rows, (row.y[i] - b.y[i]) / rows);
+                }
+                // The part inside the source of the pixels of each column between the two rows: a
+                // pixel whose centre is outside reads nothing.
+                for i in 0..dw {
+                    let bounds = |v: &[f64], u: &[f64]| {
+                        (v[i].min(v[i + 1]).min(u[i]).min(u[i + 1]) - pad, v[i].max(v[i + 1]).max(u[i]).max(u[i + 1]) + pad)
+                    };
+                    let ((left, right), (top, bottom)) = (bounds(&row.x, &b.x), bounds(&row.y, &b.y));
+                    let (top, bottom) = (top.max(0.0), bottom.min(h));
+                    if top > bottom {
+                        continue;
+                    }
+                    // Its images, whole turns of longitude apart, that reach the source.
+                    let (mut image, last) = turn.map_or((0.0, 0.0), |t| ((-right / t).ceil(), ((w - left) / t).floor()));
+                    while image <= last {
+                        let shift = image * turn.unwrap_or(0.0);
+                        let (left, right) = ((left + shift).max(0.0), (right + shift).min(w));
+                        if left <= right {
+                            (x0, y0, x1, y1) = (x0.min(left), y0.min(top), x1.max(right), y1.max(bottom));
+                        }
+                        image += 1.0;
+                    }
+                }
+            }
+            above = [above[1].take(), Some((y, row))];
+        }
+        if x0 > x1 {
+            return Some((0, 0, 0, 0, 0.0, 0.0, 0.0));
+        }
+        // No pixel's footprint is wider, in the measure of either kernel version
+        // ([`Self::footprint_scales`]): 0.2 covers its rounding and the steps between the rows.
+        let side = (along.0 + down.0).max(along.1 + down.1).max(along.2).max(down.2) + 0.2;
+        let reach = (self.resampling.radius() as f64 * side.max(1.0)).ceil() + 2.0 + self.source_extra.unwrap_or(0) as f64;
+        let raw = (x1 - x0, y1 - y0);
+        (x0, x1) = self.wrap_source_bounds(x0 - reach, x1 + reach);
+        let sx = x0.floor().clamp(0.0, w) as usize;
+        let sy = (y0 - reach).floor().clamp(0.0, h) as usize;
+        let ex = x1.ceil().clamp(0.0, w) as usize;
+        let ey = (y1 + reach).ceil().clamp(0.0, h) as usize;
         Some((sx, sy, ex.saturating_sub(sx), ey.saturating_sub(sy), 1.0, raw.0, raw.1))
     }
 
@@ -8654,11 +8752,13 @@ pub struct RegionWarp {
 type SourceWindow = (usize, usize, usize, usize, f64, f64, f64);
 
 /// A cached [`RegionWarp::source_window`] result: the region, the destination geotransform, and
-/// the full window `(x, y, width, height, _, raw_w, raw_h)` the context computes.
+/// the full window `(x, y, width, height, _, raw_w, raw_h)` the context computes, and whether it
+/// is a `WarpContext::sampled_source_window`.
 struct WindowCache {
     region: (usize, usize, usize, usize),
     dst_gt: [f64; 6],
     full: SourceWindow,
+    sampled: bool,
 }
 
 impl RegionWarp {
@@ -8922,24 +9022,27 @@ impl RegionWarp {
     /// The source window `(x, y, width, height)` that a region `(x, y, width, height)` of the
     /// grid reads (GDAL's `ComputeSourceWindow()`, with room for the kernel). `None` when the
     /// region cannot be transformed (GDAL then leaves it at its initial value); an empty window
-    /// when it falls outside the source or either region dimension is zero.
+    /// when it falls outside the source or either region dimension is zero. A large region's
+    /// window may hold a margin around what its kernels read, of a few pixels where the two grids'
+    /// pixels are of similar sizes.
     pub fn source_window(&self, region: (usize, usize, usize, usize)) -> Option<(usize, usize, usize, usize)> {
         // An unusable source scale (see [`Self::with_src_scale`]) transforms nothing.
         if !self.t.src_scale_valid() {
             return None;
         }
         let full = self.source_window_full(&self.context(), region);
-        full.map(|(sx, sy, sw, sh, ..)| (sx, sy, sw, sh))
+        full.map(|((sx, sy, sw, sh, ..), _)| (sx, sy, sw, sh))
     }
 
     /// The full source window `(x, y, width, height, _, raw_w, raw_h)` of `region`, from the
     /// cache of the last [`RegionWarp::source_window`] call when it was for this region under the
-    /// current destination grid, else computed now (and cached).
-    fn source_window_full(&self, ctx: &WarpContext<'_>, region: (usize, usize, usize, usize)) -> Option<SourceWindow> {
+    /// current destination grid, else computed now (and cached). The flag tells whether it is a
+    /// [`WarpContext::sampled_source_window`].
+    fn source_window_full(&self, ctx: &WarpContext<'_>, region: (usize, usize, usize, usize)) -> Option<(SourceWindow, bool)> {
         let (dx, dy, dw, dh) = region;
         if dw == 0 || dh == 0 {
             // Public source_window accepts empty regions; warp returns before using their raw sizes.
-            return Some((0, 0, 0, 0, 0.0, 0.0, 0.0));
+            return Some(((0, 0, 0, 0, 0.0, 0.0, 0.0), false));
         }
         {
             let cache = self.window_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -8947,14 +9050,13 @@ impl RegionWarp {
                 && c.region == region
                 && c.dst_gt == self.t.dst_gt
             {
-                return Some(c.full);
+                return Some((c.full, c.sampled));
             }
         }
-        let full = ctx.source_window(dx, dy, dw, dh);
-        if let Some(full) = &full {
-            *self.window_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowCache { region, dst_gt: self.t.dst_gt, full: *full });
-        }
-        full
+        let sampled = ctx.sampled_source_window(dx, dy, dw, dh);
+        let (full, sampled) = (sampled.or_else(|| ctx.source_window(dx, dy, dw, dh))?, sampled.is_some());
+        *self.window_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowCache { region, dst_gt: self.t.dst_gt, full, sampled });
+        Some((full, sampled))
     }
 
     /// Warps a region of the grid. `data` holds the bands of the source window
@@ -8976,6 +9078,11 @@ impl RegionWarp {
     ///
     /// Returns the region's bands in the output type, and which of its pixels were warped.
     /// An empty region returns typed empty data and validity without inspecting source pixels.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when `window` is not the region's, or `data` or `mask` not of its
+    /// size. [`Error::Unsupported`] when the window [`RegionWarp::source_window`] estimated for a
+    /// large region misses a pixel the warp reads, which no smooth transformation should cause.
     pub fn warp<'a>(
         &self,
         region: (usize, usize, usize, usize),
@@ -9080,7 +9187,7 @@ impl RegionWarp {
         let mut ctx = self.context_for(src_nodata);
         let prog = progress.map(|cb| Progress::new(cb.clone()));
         let chunk_progress = prog.as_ref().map(|p| ChunkProgress { progress: p, base: 0.0, span: 1.0 });
-        if let Some((sx, sy, sw, sh, _, raw_w, raw_h)) = self.source_window_full(&ctx, region)
+        if let Some(((sx, sy, sw, sh, _, raw_w, raw_h), sampled)) = self.source_window_full(&ctx, region)
             && sw > 0
             && sh > 0
         {
@@ -9091,13 +9198,35 @@ impl RegionWarp {
             if data.len() != sn * bands || mask.is_some_and(|m| m.len() != sn) {
                 return Err(Error::InvalidArgument("the source window's pixels do not match its size".into()));
             }
-            let (valid, unified) = self.validity_for(data, sn, mask, src_nodata);
+            // Whether a band has nodata pixels decides how the whole region's values are moved off
+            // the output nodata: those that only the margin of a sampled window holds do not count.
+            // The windows of the region's first and last rows are inside its exact window, and are
+            // looked at first: they mostly hold such a pixel when it does.
+            let parts = [(dx, dy, dw, 1), (dx, dy + dh - 1, dw, 1), region];
+            let exact: [std::cell::OnceCell<Option<SourceWindow>>; 3] = Default::default();
+            let reads_invalid = |m: &[bool]| {
+                m.contains(&false)
+                    && (!sampled
+                        || parts.iter().zip(&exact).any(|(&(x, y, w, h), exact)| {
+                            exact.get_or_init(|| ctx.source_window(x, y, w, h)).is_some_and(|(x, y, w, h, ..)| {
+                                let (left, right) = (x.max(sx), (x + w).min(sx + sw));
+                                left < right
+                                    && (y.max(sy)..(y + h).min(sy + sh))
+                                        .any(|r| m[(r - sy) * sw + left - sx..(r - sy) * sw + right - sx].contains(&false))
+                            })
+                        }))
+            };
+            // `reproject` gives no mask for a window valid everywhere: nor one for the margin's pixels.
+            let mask = mask.filter(|m| !(sampled && self.resolve_working_type && m.contains(&false)) || reads_invalid(m));
+            let (valid, unified) = self.validity_for(data, sn, mask, src_nodata, reads_invalid);
             if bands != self.src_nodata.len() && self.dst_nodata.is_some() && (unified || self.resolve_working_type) {
                 return Err(Error::InvalidArgument(
                     "subset band warps cannot combine coupled multi-band nodata avoidance with destination nodata".into(),
                 ));
             }
             ctx.unified_center = unified;
+            // The warp checks that a sampled window holds every source pixel it reads.
+            ctx.guessed = sampled;
             let (raw_w, raw_h) = if padded_scale { (sw as f64, sh as f64) } else { (raw_w, raw_h) };
             let chunk = Chunk { dx, dy, dw, dh, sx, sy, sw, sh, raw_w, raw_h };
             let (work_type, src_masked, holds_nodata, avoid_nodata, avoid_all_nodata) = if self.resolve_working_type {
@@ -9201,6 +9330,11 @@ impl RegionWarp {
                     }
                 });
             }
+            if ctx.missed.load(Ordering::Relaxed) {
+                return Err(Error::Unsupported(format!(
+                    "the source window {window:?} of the region {region:?} misses source pixels it reads: warp smaller regions"
+                )));
+            }
             sink.finish();
         }
         Ok((out, written))
@@ -9213,12 +9347,14 @@ impl RegionWarp {
     /// with several bands, as rasterio sets `UNIFIED_SRC_NODATA=YES`, only the unified mask,
     /// valid where any band is (so a band valid everywhere makes every pixel valid, and a band's
     /// own nodata values are warped where another band is valid). Without nodata values, `mask`.
+    /// `reads_invalid` tells whether the region reads a pixel that a band's mask leaves out.
     fn validity_for(
         &self,
         data: RasterDataRef<'_>,
         sn: usize,
         mask: Option<&[bool]>,
         src_nodata: &[Option<f64>],
+        reads_invalid: impl Fn(&[bool]) -> bool,
     ) -> (Vec<Option<Vec<bool>>>, bool) {
         let bands = src_nodata.len();
         if src_nodata.iter().all(Option::is_none) {
@@ -9230,7 +9366,7 @@ impl RegionWarp {
                     let nd = src_nodata[b]?;
                     let m: Vec<bool> = v[b * sn..(b + 1) * sn].iter().map(|x| !is_nodata(crate::pixel::Pixel::to_f64(*x), nd)).collect();
                     // GDALWarpNoDataMasker(): a band without nodata pixels needs no mask.
-                    if m.iter().all(|x| *x) { None } else { Some(m) }
+                    reads_invalid(&m).then_some(m)
                 })
                 .collect()
         });
@@ -13199,6 +13335,243 @@ mod tests {
             let rw = b(rw);
             let _ = rw.source_window(r1).unwrap();
             assert_eq!(WINDOW_COMPUTATIONS.with(std::cell::Cell::get), before + 1, "the builder must drop the cached window");
+        }
+    }
+
+    /// Large regions read the windows that every [`SAMPLED_ROWS`]th row of corners bounds: they hold
+    /// the windows bounded pixel by pixel, and the regions warp as the whole grid does, bit for bit.
+    #[test]
+    fn sampled_source_windows_hold_every_pixel_read() {
+        let value = |c: usize, r: usize| ((c * 7 + r * 13) % 251) as f64 + 0.25;
+        let th = 20f64.to_radians();
+        let rotated = [968_000.0, 60.0 * th.cos(), 60.0 * th.sin(), 5_008_000.0, 60.0 * th.sin(), -60.0 * th.cos()];
+        // (name, source size, geotransform, CRS, destination geotransform, CRS, how many pixels a
+        // window inside the source may exceed the exact one by on each side, None for a warp whose
+        // regions do not all have a sampled window)
+        #[allow(clippy::type_complexity)]
+        let cases: [(&str, (usize, usize), [f64; 6], u32, [f64; 6], u32, Option<usize>); 10] = [
+            (
+                "utm zones",
+                (500, 450),
+                [500_000.0, 60.0, 0.0, 5_000_000.0, 0.0, -60.0],
+                32631,
+                [28_000.0, 60.0, 0.0, 5_012_000.0, 0.0, -60.0],
+                32632,
+                Some(12),
+            ),
+            (
+                "coarser",
+                (2400, 2400),
+                [499_000.0, 10.0, 0.0, 5_000_000.0, 0.0, -10.0],
+                32631,
+                [28_000.0, 52.0, 0.0, 5_002_000.0, 0.0, -52.0],
+                32632,
+                Some(40),
+            ),
+            (
+                "half",
+                (1000, 1000),
+                [500_000.0, 30.0, 0.0, 5_000_000.0, 0.0, -30.0],
+                32631,
+                [28_000.0, 59.9, 0.0, 5_002_000.0, 0.0, -59.9],
+                32632,
+                Some(16),
+            ),
+            (
+                "finer",
+                (90, 90),
+                [500_000.0, 300.0, 0.0, 5_000_000.0, 0.0, -300.0],
+                32631,
+                [28_000.0, 60.0, 0.0, 5_002_000.0, 0.0, -60.0],
+                32632,
+                Some(12),
+            ),
+            ("rotated", (500, 450), [500_000.0, 60.0, 0.0, 5_000_000.0, 0.0, -60.0], 32632, rotated, 32631, Some(40)),
+            (
+                "regional degrees",
+                (400, 400),
+                [2.0, 0.001, 0.0, 45.4, 0.0, -0.001],
+                4326,
+                [420_000.0, 100.0, 0.0, 5_030_000.0, 0.0, -100.0],
+                32631,
+                Some(12),
+            ),
+            (
+                "regional degrees from 0 to 360",
+                (400, 400),
+                [357.8, 0.001, 0.0, 45.4, 0.0, -0.001],
+                4326,
+                [-246_000.0, 120.0, 0.0, 5_690_000.0, 0.0, -120.0],
+                3857,
+                Some(12),
+            ),
+            (
+                "world",
+                (720, 360),
+                [-180.0, 0.5, 0.0, 90.0, 0.0, -0.5],
+                4326,
+                [-20_000_000.0, 60_000.0, 0.0, 20_000_000.0, 0.0, -60_000.0],
+                3857,
+                None,
+            ),
+            (
+                "across the edge of a world from 0 to 360",
+                (720, 360),
+                [0.0, 0.5, 0.0, 90.0, 0.0, -0.5],
+                4326,
+                [-2_000_000.0, 10_000.0, 0.0, 5_000_000.0, 0.0, -10_000.0],
+                3857,
+                Some(12),
+            ),
+            (
+                "pole",
+                (360, 60),
+                [-180.0, 1.0, 0.0, 90.0, 0.0, -1.0],
+                4326,
+                [-3_850_000.0, 25_000.0, 0.0, 5_850_000.0, 0.0, -25_000.0],
+                3413,
+                None,
+            ),
+        ];
+        for (name, (sw, sh), src_gt, src, dst_gt, dst, excess) in cases {
+            let (width, height) = (260, 280);
+            let mut ds = typed_raster(DataType::F64, sw, sh, src_gt, src, value);
+            ds.has_nodata = true;
+            ds.raster.set(0, sh as isize / 2, sw as isize / 2, -9999.0).unwrap();
+            let (src_srs, dst_srs) = (SpatialRef::from_epsg(src).unwrap(), SpatialRef::from_epsg(dst).unwrap());
+            for (resampling, kernel_version) in [
+                (Resampling::Nearest, KernelVersion::Gdal313),
+                (Resampling::Bilinear, KernelVersion::Gdal312),
+                (Resampling::Cubic, KernelVersion::Gdal313),
+                (Resampling::Lanczos, KernelVersion::Gdal312),
+            ] {
+                let at = format!("{name} {resampling:?} {kernel_version:?}");
+                let o = WarpOptions {
+                    dst_srs: Some(dst_srs.clone()),
+                    dst_transform: Some(dst_gt),
+                    size: Some((width, height)),
+                    resampling,
+                    kernel_version,
+                    grid_invariant: true,
+                    ..Default::default()
+                };
+                let whole = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec();
+                let rw = RegionWarp::new(
+                    (sw, sh),
+                    src_gt,
+                    &src_srs,
+                    &dst_srs,
+                    dst_gt,
+                    resampling,
+                    0.125,
+                    DataType::F64,
+                    vec![Some(-9999.0)],
+                    Some(-9999.0),
+                )
+                .unwrap()
+                .with_kernel_version(kernel_version)
+                .with_grid_invariance(true);
+                let (mut sampled, mut warped) = (0, 0);
+                for region in [(0, 0, 260, 280), (0, 0, 80, 280), (80, 0, 180, 129), (80, 129, 180, 151), (7, 150, 1, 130)] {
+                    let (dx, dy, dw, dh) = region;
+                    let ctx = rw.context();
+                    let exact = ctx.source_window(dx, dy, dw, dh);
+                    if let Some(window) = ctx.sampled_source_window(dx, dy, dw, dh) {
+                        sampled += 1;
+                        let (x, y, w, h, ..) = exact.unwrap();
+                        let (wx, wy, ww, wh, ..) = window;
+                        if w > 0 && h > 0 {
+                            assert!(
+                                wx <= x && wy <= y && wx + ww >= x + w && wy + wh >= y + h,
+                                "{at} {region:?}: {window:?} does not hold {exact:?}"
+                            );
+                            // Regions that leave the source also read along its edge.
+                            let most = excess.unwrap_or(0) + 2 * SAMPLED_ROWS;
+                            assert!(ww <= w + 2 * most && wh <= h + 2 * most, "{at} {region:?}: {window:?} for {exact:?}");
+                        }
+                    }
+                    let Some(window) = rw.source_window(region).filter(|w| w.2 > 0 && w.3 > 0) else { continue };
+                    let (wx, wy, ww, wh) = window;
+                    let data = ds.raster.data.to_f64_vec();
+                    let data = (wy..wy + wh).flat_map(|r| data[r * sw + wx..r * sw + wx + ww].iter().copied()).collect();
+                    let (out, _) = rw.warp(region, window, &RasterData::F64(data), None, -9999.0, false).unwrap();
+                    for (i, v) in out.to_f64_vec().into_iter().enumerate() {
+                        let full = whole[(dy + i / dw) * width + dx + i % dw];
+                        assert_eq!(v.to_bits(), full.to_bits(), "{at} {region:?}: pixel {i}, {v} for {full}");
+                        warped += usize::from(v != -9999.0);
+                    }
+                }
+                assert!(warped > 10_000, "{at}: {warped} pixels warped");
+                assert!(if excess.is_some() { sampled >= 4 } else { sampled < 5 }, "{at}: {sampled} sampled windows");
+            }
+        }
+    }
+
+    /// A nodata or masked pixel that only the margin of a sampled window holds changes no value: the region
+    /// warps as from its window bounded pixel by pixel.
+    #[test]
+    fn invalid_pixels_in_the_margin_of_a_sampled_source_window_changes_nothing() {
+        let (src, dst) = (SpatialRef::from_epsg(32631).unwrap(), SpatialRef::from_epsg(32632).unwrap());
+        let src_gt = [500_000.0, 60.0, 0.0, 5_000_000.0, 0.0, -60.0];
+        let dst_gt = [28_000.0, 60.0, 0.0, 5_002_000.0, 0.0, -60.0];
+        let region = (100, 100, 150, 150);
+        for (resampling, bands, masked) in [
+            (Resampling::Bilinear, 1, false),
+            (Resampling::Cubic, 1, false),
+            (Resampling::Bilinear, 3, false),
+            (Resampling::Cubic, 3, false),
+            (Resampling::Bilinear, 1, true),
+            (Resampling::Cubic, 1, true),
+        ] {
+            let at = format!("{resampling:?}, {bands} bands, masked {masked}");
+            let nodata = vec![(!masked).then_some(0.0); bands];
+            // `reproject` warps masked bands with the resolved working type.
+            let rw = RegionWarp::new((500, 450), src_gt, &src, &dst, dst_gt, resampling, 0.125, DataType::U8, nodata, Some(2.0))
+                .unwrap()
+                .with_grid_invariance(true)
+                .with_resolved_working_type(masked);
+            let sampled = rw.source_window(region).unwrap();
+            let full = rw.context().source_window(region.0, region.1, region.2, region.3).unwrap();
+            let exact = (full.0, full.1, full.2, full.3);
+            assert!(sampled.0 < exact.0, "{sampled:?} has a margin around {exact:?}");
+            let warped = |window: (usize, usize, usize, usize), invalid: (usize, usize)| {
+                let (x, y, w, h) = window;
+                let value = |b: usize, c: usize, r: usize| {
+                    if (c, r) == invalid && !masked { 0 } else { ((c * 7 + r * 3 + b) % 5 + 1) as u8 }
+                };
+                let data = (0..bands).flat_map(|b| (y..y + h).flat_map(move |r| (x..x + w).map(move |c| value(b, c, r)))).collect();
+                let mask: Vec<bool> = (y..y + h).flat_map(|r| (x..x + w).map(move |c| (c, r) != invalid)).collect();
+                let mask = (masked && mask.contains(&false)).then_some(mask.as_slice());
+                rw.warp(region, window, &RasterData::U8(data), mask, 7.0, false).unwrap().0.to_f64_vec()
+            };
+            let (margin, inside) = ((exact.0 - 1, exact.1 + 70), (exact.0 + 60, exact.1 + 70));
+            let from_sampled = [margin, inside].map(|invalid| warped(sampled, invalid));
+            *rw.window_cache.lock().unwrap() = Some(WindowCache { region, dst_gt, full, sampled: false });
+            let from_exact = [margin, inside].map(|invalid| warped(exact, invalid));
+            assert_eq!(from_sampled, from_exact, "{at}");
+            assert_ne!(from_exact[0], from_exact[1], "{at}: an invalid pixel that the region reads counts");
+        }
+    }
+
+    /// A sampled window that missed a source pixel would give wrong values: the warp refuses it.
+    #[test]
+    fn a_sampled_source_window_that_misses_a_pixel_is_refused() {
+        let (src, dst) = (SpatialRef::from_epsg(32631).unwrap(), SpatialRef::from_epsg(32632).unwrap());
+        let src_gt = [500_000.0, 60.0, 0.0, 5_000_000.0, 0.0, -60.0];
+        let dst_gt = [28_000.0, 60.0, 0.0, 5_002_000.0, 0.0, -60.0];
+        let region = (100, 100, 150, 150);
+        for resampling in [Resampling::Nearest, Resampling::Bilinear] {
+            let rw = RegionWarp::new((500, 450), src_gt, &src, &dst, dst_gt, resampling, 0.125, DataType::F64, vec![None], None)
+                .unwrap()
+                .with_grid_invariance(true);
+            let data = |w: (usize, usize, usize, usize)| RasterData::F64(vec![1.0; w.2 * w.3]);
+            let window = rw.source_window(region).unwrap();
+            assert!(rw.warp(region, window, &data(window), None, 0.0, false).is_ok());
+            let short = (window.0, window.1, window.2 - 20, window.3);
+            let cached = |w: &mut Option<WindowCache>| w.as_mut().map(|c| (c.full.2 -= 20, c.sampled)).unwrap().1;
+            assert!(cached(&mut rw.window_cache.lock().unwrap()), "the region's window is a sampled one");
+            let refused = rw.warp(region, short, &data(short), None, 0.0, false);
+            assert!(matches!(refused, Err(Error::Unsupported(_))), "{resampling:?}: {refused:?}");
         }
     }
 
