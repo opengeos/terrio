@@ -53,6 +53,7 @@ pub mod esripbf;
 pub(crate) mod featureservice;
 #[cfg(feature = "flatgeobuf")]
 pub mod flatgeobuf;
+pub mod flatgeobuf_options;
 pub mod geojson;
 pub(crate) mod geojson_lists;
 #[cfg(feature = "sqlite")]
@@ -238,7 +239,7 @@ pub(crate) fn write(layer: &Layer, path: &str, driver: VectorDriver, options: &V
     driver.ensure_built()?;
     match driver {
         #[cfg(feature = "flatgeobuf")]
-        VectorDriver::FlatGeobuf => flatgeobuf::write(layer, path)?,
+        VectorDriver::FlatGeobuf => flatgeobuf::write(layer, path, &options.flatgeobuf)?,
         #[cfg(feature = "cad")]
         VectorDriver::DXF | VectorDriver::DWG => std::fs::write(path, cad::to_bytes(std::slice::from_ref(layer), driver)?)?,
         VectorDriver::GeoJSON => geojson::write(layer, path, &options.geojson)?,
@@ -386,7 +387,7 @@ pub(crate) fn write_bytes(layers: &[Layer], driver: VectorDriver, options: &Vect
             citygml_write::to_bytes(layers, options.citygml_version.unwrap_or_default(), options.citygml_lod0_surface)?
         }
         #[cfg(feature = "flatgeobuf")]
-        VectorDriver::FlatGeobuf => flatgeobuf::to_bytes(first)?,
+        VectorDriver::FlatGeobuf => flatgeobuf::to_bytes(first, &options.flatgeobuf)?,
         VectorDriver::GeoJSON => geojson::to_string(first, &options.geojson)?.into_bytes(),
         VectorDriver::GeoJSONSeq => geojson::to_seq_string(first, &options.geojson)?.into_bytes(),
         VectorDriver::CSV => csv::to_string(first, &options.csv)?.into_bytes(),

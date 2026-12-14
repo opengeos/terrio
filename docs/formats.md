@@ -1713,6 +1713,19 @@ geometry-column options to distinguish it from coordinate-like attributes.
   `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with `GeometryRead::Omit`
   still read each record but do not decode its geometry, so a geometry that a decoding read
   refuses is reported only when that feature's geometry is decoded.
+- **FlatGeobuf layer creation options** (`--lco`, Python and JavaScript `options`,
+  `VectorWriteOptions::set_creation_options`) are GDAL 3.13.3's: `SPATIAL_INDEX=NO` writes no packed
+  R-tree (the header declares an index node size of 0) and keeps the features in input order,
+  where the default (`YES`) orders them along the Hilbert curve (unless any feature lacks a bounding
+  box, in which case the writer omits the index and preserves input order even with
+  `SPATIAL_INDEX=YES`, where GDAL refuses to write a feature without a geometry); `TITLE` and `DESCRIPTION` fill the
+  header's `title` and `description` (empty leaves them out). The features and index bytes equal
+  GDAL's for each option; the header differs as it does without options (the CRS is written as WKT1
+  where GDAL writes WKT2, and the magic's patch byte is 0 where GDAL's is 1). `SPATIAL_INDEX` takes
+  `YES`/`NO`, `TRUE`/`FALSE`, `ON`/`OFF` and `1`/`0` as GDAL's boolean options do; any other value
+  GDAL warns about and indexes, and terrio refuses it. A file without an index reads locally and remotely like any
+  other; a remote bounding-box read of it fetches the features in order and filters them.
+  `TEMPORARY_DIR` is not taken: terrio spools beside the output.
 - **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq, CSV, INTERLIS and GML
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
   through the R-tree with `--spat`; GeoParquet a record batch at a time; GML a feature at a time,

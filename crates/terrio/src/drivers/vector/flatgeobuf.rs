@@ -6,7 +6,8 @@
 //! FlatGeobuf, read and written with the flatbuffers schema of the `flatgeobuf` crate.
 //!
 //! The whole file is held in memory. Writing sorts the features along a Hilbert curve and writes
-//! the packed R-tree spatial index, as GDAL does.
+//! the packed R-tree spatial index, as GDAL does; [`FlatGeobufOptions`] turn the index off and set
+//! the header's title and description.
 
 pub(crate) mod cursor;
 
@@ -23,6 +24,7 @@ use flatgeobuf::{
 };
 
 mod output;
+pub use super::flatgeobuf_options::FlatGeobufOptions;
 pub(crate) use output::DeclaredEncoder;
 
 const MAGIC: [u8; 8] = [b'f', b'g', b'b', 3, b'f', b'g', b'b', 0];
@@ -1141,27 +1143,32 @@ fn collect_parts<T>(len: usize, parts: impl Iterator<Item = T>, strict: bool) ->
     }
 }
 
-/// Writes a layer as FlatGeobuf, with a spatial index when every feature has a geometry.
-pub fn write(layer: &Layer, path: &str) -> Result<()> {
-    std::fs::write(path, to_bytes(layer)?)?;
+/// Writes a layer as FlatGeobuf, with a spatial index when every feature has a geometry, unless
+/// `options` leave it out.
+pub fn write(layer: &Layer, path: &str, options: &FlatGeobufOptions) -> Result<()> {
+    std::fs::write(path, to_bytes(layer, options)?)?;
     Ok(())
 }
 
-/// Encodes a layer as a FlatGeobuf file.
-pub fn to_bytes(layer: &Layer) -> Result<Vec<u8>> {
-    to_bytes_with_metadata(layer, None)
+/// Encodes a layer as a FlatGeobuf file, with the layer creation options of `options`.
+pub fn to_bytes(layer: &Layer, options: &FlatGeobufOptions) -> Result<Vec<u8>> {
+    encode_layer(layer, None, options)
 }
 
 /// Encodes layer metadata in the FlatGeobuf header (GTI indexes).
 pub(crate) fn to_bytes_with_metadata(layer: &Layer, metadata: Option<&str>) -> Result<Vec<u8>> {
+    encode_layer(layer, metadata, &FlatGeobufOptions::default())
+}
+
+fn encode_layer(layer: &Layer, metadata: Option<&str>, options: &FlatGeobufOptions) -> Result<Vec<u8>> {
     let profile = LayerProfile::of(layer);
     let enc = FgbEncoder::new(layer, &profile);
     let encoded = enc.encode(&layer.features, 0);
     let (features, mut nodes): (Vec<Vec<u8>>, Vec<NodeItem>) = encoded.into_iter().unzip();
-    let index = !profile.geometry.missing_bbox && !features.is_empty();
+    let index = options.spatial_index && !profile.geometry.missing_bbox && !features.is_empty();
     let extent = calc_extent(&nodes);
     let mut out = Vec::with_capacity(features.iter().map(Vec::len).sum::<usize>() + 4096);
-    out.extend_from_slice(&enc.header_with_metadata(layer, features.len() as u64, &extent, index, metadata));
+    out.extend_from_slice(&enc.header_with_metadata(layer, features.len() as u64, &extent, index, metadata, options));
     if index {
         let (tree, order) = sorted_index(&mut nodes, &extent, |i| features[i].len() as u64)?;
         tree.stream_write(&mut out)?;
@@ -1285,12 +1292,21 @@ impl FgbEncoder {
         })
     }
 
-    /// The magic bytes and header of a file of `count` features within `extent`.
-    pub(crate) fn header(&self, layer: &Layer, count: u64, extent: &NodeItem, index: bool) -> Vec<u8> {
-        self.header_with_metadata(layer, count, extent, index, None)
+    /// The magic bytes and header of a file of `count` features within `extent`, with the title
+    /// and description of `options`.
+    pub(crate) fn header(&self, layer: &Layer, count: u64, extent: &NodeItem, index: bool, options: &FlatGeobufOptions) -> Vec<u8> {
+        self.header_with_metadata(layer, count, extent, index, None, options)
     }
 
-    fn header_with_metadata(&self, layer: &Layer, count: u64, extent: &NodeItem, index: bool, metadata: Option<&str>) -> Vec<u8> {
+    fn header_with_metadata(
+        &self,
+        layer: &Layer,
+        count: u64,
+        extent: &NodeItem,
+        index: bool,
+        metadata: Option<&str>,
+        options: &FlatGeobufOptions,
+    ) -> Vec<u8> {
         let fields = layer.schema.fields();
         let mut fbb = FlatBufferBuilder::new();
         let name = fbb.create_string(&layer.name);
@@ -1313,10 +1329,14 @@ impl FgbEncoder {
         });
         let envelope = extent.min_x.is_finite().then(|| fbb.create_vector(&[extent.min_x, extent.min_y, extent.max_x, extent.max_y]));
         let metadata = metadata.map(|text| fbb.create_string(text));
+        let title = options.title.as_deref().map(|text| fbb.create_string(text));
+        let description = options.description.as_deref().map(|text| fbb.create_string(text));
         let header = Header::create(
             &mut fbb,
             &HeaderArgs {
                 name: Some(name),
+                title,
+                description,
                 envelope,
                 geometry_type: self.geom_type,
                 has_z: self.has_z,
@@ -1756,7 +1776,7 @@ mod tests {
             layer.push(Feature { fid: i, geometry: Some(Geometry::point(0.0, 0.0)), attributes: vec![] });
         }
         layer.push(Feature { fid: 10_000, geometry: Some(Geometry::point(1_000_000.0, 1_000_000.0)), attributes: vec![] });
-        let bytes = to_bytes(&layer).unwrap();
+        let bytes = to_bytes(&layer, &Default::default()).unwrap();
         let file_len = bytes.len() as u64;
         let mut cursor = Cursor::new(bytes.clone());
         let prepared = PreparedIndex::open(&mut cursor, file_len).unwrap();
@@ -2103,7 +2123,7 @@ mod tests {
             let geometry = (index || i != 9_999).then(|| Geometry::point((i % 100) as f64, (i / 100) as f64));
             l.push(Feature { fid: i, geometry, attributes: vec![FieldValue::Text(format!("{i:0>300}"))] });
         }
-        to_bytes(&l).unwrap()
+        to_bytes(&l, &Default::default()).unwrap()
     }
 
     #[test]
@@ -2283,7 +2303,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let l = sample();
-        let back = parse(&to_bytes(&l).unwrap()).unwrap();
+        let back = parse(&to_bytes(&l, &Default::default()).unwrap()).unwrap();
         assert_eq!(back.name, "sample");
         assert_eq!(back.crs_epsg(), Some(4326));
         // A polygon and a multipolygon: declared Unknown, each keeping its type, as GDAL writes them.
@@ -2308,7 +2328,7 @@ mod tests {
         for i in 0..40 {
             l.push(Feature { fid: i, geometry: Some(Geometry::point_z(i as f64, -(i as f64), 100.0 + i as f64)), attributes: vec![] });
         }
-        let back = parse(&to_bytes(&l).unwrap()).unwrap();
+        let back = parse(&to_bytes(&l, &Default::default()).unwrap()).unwrap();
         assert_eq!(back.len(), 40);
         let z: f64 = back.features.iter().map(|f| f.geometry.as_ref().unwrap().all_coords()[0].z.unwrap()).sum();
         assert_eq!(z, (0..40).map(|i| 100.0 + i as f64).sum::<f64>());
@@ -2362,7 +2382,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let bytes = to_bytes(&layer).unwrap();
+        let bytes = to_bytes(&layer, &Default::default()).unwrap();
         let (header, _) = read_header(&mut std::io::Cursor::new(&bytes), bytes.len() as u64).unwrap();
         assert_eq!((header.has_z, header.has_m), (true, true));
         let roundtrip = parse(&bytes).unwrap();
