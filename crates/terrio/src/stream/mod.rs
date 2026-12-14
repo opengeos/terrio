@@ -1718,11 +1718,12 @@ pub(crate) fn open_remote_flatgeobuf(path: &str, options: &VectorOpenOptions, ba
     let declared = layer.name.as_str();
     let raw_stem = std::path::Path::new(shown).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty());
     let normalized_stem = std::path::Path::new(&name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty());
-    let normalized_selected = normalized_stem.is_some_and(|stem| {
-        !options.layers.is_empty() && options.layers.iter().all(|req| req == declared || req == stem || raw_stem == Some(req.as_str()))
-    });
-    if !normalized_selected {
-        crate::dataset::layer_selection(&options.layers, &[declared], Some(shown), false)?;
+    if let Some(missing) = options
+        .layers
+        .iter()
+        .find(|req| req.as_str() != declared && raw_stem != Some(req.as_str()) && normalized_stem != Some(req.as_str()))
+    {
+        return Err(Error::InvalidArgument(format!("no layer named {missing} (layers: {declared})")));
     }
     let layer = crate::dataset::fix_layer(layer, &name, VectorDriver::FlatGeobuf);
     Ok(FeatureReader::new(layer, Box::new(source)).with_range(options).naming(path))

@@ -160,10 +160,12 @@ fn a_remote_flatgeobuf_opens_from_its_features_as_they_arrive() {
             assert_eq!(got.layers[0].name, "download-CON", "alias {alias}");
             assert_eq!(got.layers[0].features.len(), 1, "alias {alias}");
         }
-        let err = terrio::open_vector(&reserved_url, &VectorOpenOptions { layers: vec!["nope".into()], ..Default::default() })
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("no layer named nope"), "{err}");
+        for bad_layers in [vec!["nope".into()], vec!["download-CON".into(), "nope".into()]] {
+            let err = terrio::open_vector(&reserved_url, &VectorOpenOptions { layers: bad_layers, ..Default::default() })
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("no layer named nope"), "{err}");
+        }
     }
 }
