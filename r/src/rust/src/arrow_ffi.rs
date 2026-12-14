@@ -392,8 +392,22 @@ fn compute_col_fits_i32(layer: &Layer) -> Vec<bool> {
         .collect()
 }
 
-pub(crate) fn choose_geom_col_name(layer: &Layer) -> &'static str {
-    if layer.schema.fields().iter().any(|f| f.name == "geometry") { "wkb_geometry" } else { "geometry" }
+pub(crate) fn choose_geom_col_name(layer: &Layer) -> String {
+    let used: BTreeSet<&str> = layer.schema.fields().iter().map(|f| f.name.as_str()).collect();
+    if !used.contains("geometry") {
+        return "geometry".to_string();
+    }
+    if !used.contains("wkb_geometry") {
+        return "wkb_geometry".to_string();
+    }
+    let mut k = 1usize;
+    loop {
+        let cand = format!("wkb_geometry_{k}");
+        if !used.contains(cand.as_str()) {
+            return cand;
+        }
+        k += 1;
+    }
 }
 
 fn build_producer_schema(st: &ProducerState) -> ArrowSchema {
@@ -430,13 +444,8 @@ fn build_producer_schema(st: &ProducerState) -> ArrowSchema {
         "{}".to_string()
     };
     let geo_meta = encode_arrow_metadata(&[("ARROW:extension:name", "geoarrow.wkb"), ("ARROW:extension:metadata", &ext_meta_json)]);
-    children.push(Box::into_raw(Box::new(make_schema_node(
-        "z",
-        choose_geom_col_name(layer),
-        ARROW_FLAG_NULLABLE,
-        Some(geo_meta),
-        Vec::new(),
-    ))));
+    let geom_col_nm = choose_geom_col_name(layer);
+    children.push(Box::into_raw(Box::new(make_schema_node("z", &geom_col_nm, ARROW_FLAG_NULLABLE, Some(geo_meta), Vec::new()))));
 
     if st.include_bbox {
         let bbox_children = ["xmin", "ymin", "xmax", "ymax"]
@@ -1000,8 +1009,8 @@ pub fn tr_vect_export_arrow_stream_impl(
 enum GeomDecoder {
     Wkb,
     Wkt,
-    PointStruct { x_idx: usize, y_idx: usize, z_idx: Option<usize> },
-    PointFixedList { dim: usize },
+    PointStruct { x_idx: usize, y_idx: usize, z_idx: Option<usize>, m_idx: Option<usize> },
+    PointFixedList { dim: usize, has_z: bool, has_m: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -1061,11 +1070,22 @@ fn format_timestamp(val: i64, unit: char, tz: &str) -> String {
     let mm = (sod % 3600) / 60;
     let ss = sod % 60;
     let suffix = if tz.is_empty() { "" } else { "Z" };
-    if nanos == 0 {
+    if nanos == 0 || unit == 's' {
         format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}{suffix}")
     } else {
-        let millis = nanos / 1_000_000;
-        format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}{suffix}")
+        match unit {
+            'm' => {
+                let millis = nanos / 1_000_000;
+                format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}{suffix}")
+            }
+            'u' => {
+                let micros = nanos / 1_000;
+                format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{micros:06}{suffix}")
+            }
+            _ => {
+                format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{nanos:09}{suffix}")
+            }
+        }
     }
 }
 
@@ -1397,7 +1417,7 @@ unsafe fn decode_geom_cell(
                 _ => Ok(None),
             }
         }
-        GeomDecoder::PointStruct { x_idx, y_idx, z_idx } => {
+        GeomDecoder::PointStruct { x_idx, y_idx, z_idx, m_idx } => {
             let parent_row = (arr.offset as usize) + logical_idx;
             let ch_x = unsafe { &**arr.children.add(*x_idx) };
             let ch_y = unsafe { &**arr.children.add(*y_idx) };
@@ -1411,12 +1431,18 @@ unsafe fn decode_geom_cell(
                     } else {
                         None
                     };
-                    Ok(Some(Geometry::Point(Coord { x, y, z, m: None })))
+                    let m = if let Some(mi) = m_idx {
+                        let ch_m = unsafe { &**arr.children.add(*mi) };
+                        unsafe { read_num_as_f64(ch_m, &child_fmts[*mi], parent_row) }?.filter(|v| !v.is_nan())
+                    } else {
+                        None
+                    };
+                    Ok(Some(Geometry::Point(Coord { x, y, z, m })))
                 }
                 _ => Ok(None),
             }
         }
-        GeomDecoder::PointFixedList { dim } => {
+        GeomDecoder::PointFixedList { dim, has_z, has_m } => {
             let ch = unsafe { &**arr.children };
             let base = ((arr.offset as usize) + logical_idx) * (*dim);
             let cfmt = child_fmts.first().map_or("g", String::as_str);
@@ -1424,8 +1450,15 @@ unsafe fn decode_geom_cell(
             let y_opt = unsafe { read_num_as_f64(ch, cfmt, base + 1) }?;
             match (x_opt, y_opt) {
                 (Some(x), Some(y)) if !x.is_nan() && !y.is_nan() => {
-                    let z = if *dim >= 3 { unsafe { read_num_as_f64(ch, cfmt, base + 2) }?.filter(|v| !v.is_nan()) } else { None };
-                    Ok(Some(Geometry::Point(Coord { x, y, z, m: None })))
+                    let z =
+                        if *has_z && *dim >= 3 { unsafe { read_num_as_f64(ch, cfmt, base + 2) }?.filter(|v| !v.is_nan()) } else { None };
+                    let m = if *has_m {
+                        let m_off = if *has_z { 3 } else { 2 };
+                        if *dim > m_off { unsafe { read_num_as_f64(ch, cfmt, base + m_off) }?.filter(|v| !v.is_nan()) } else { None }
+                    } else {
+                        None
+                    };
+                    Ok(Some(Geometry::Point(Coord { x, y, z, m })))
                 }
                 _ => Ok(None),
             }
@@ -1443,6 +1476,10 @@ fn extract_crs_from_geoarrow_meta(ext_meta: &str) -> Option<SpatialRef> {
         return None;
     }
     if let Some(s) = crs_val.as_str() { SpatialRef::parse_literal(s).ok() } else { SpatialRef::from_projjson(&crs_val.to_string()).ok() }
+}
+
+pub(crate) fn bbox_intersects_geom(geom: &Geometry, filter: (f64, f64, f64, f64)) -> bool {
+    bbox_intersects(geom, filter)
 }
 
 fn bbox_intersects(geom: &Geometry, filter: (f64, f64, f64, f64)) -> bool {
@@ -1579,17 +1616,19 @@ pub fn tr_vect_import_arrow_stream_impl(
                 let mut x_i = None;
                 let mut y_i = None;
                 let mut z_i = None;
+                let mut m_i = None;
                 for k in 0..g_nch {
                     let nm = unsafe { cstr_opt((**gs.children.add(k)).name) };
                     match nm.as_str() {
                         "x" => x_i = Some(k),
                         "y" => y_i = Some(k),
                         "z" => z_i = Some(k),
+                        "m" => m_i = Some(k),
                         _ => {}
                     }
                 }
                 match (x_i, y_i) {
-                    (Some(xi), Some(yi)) => GeomDecoder::PointStruct { x_idx: xi, y_idx: yi, z_idx: z_i },
+                    (Some(xi), Some(yi)) => GeomDecoder::PointStruct { x_idx: xi, y_idx: yi, z_idx: z_i, m_idx: m_i },
                     _ => {
                         return Err(savvy::Error::new("geoarrow.point struct schema lacks 'x' and 'y' child fields"));
                     }
@@ -1600,7 +1639,15 @@ pub fn tr_vect_import_arrow_stream_impl(
                 if !(2..=4).contains(&dim) || g_nch != 1 {
                     return Err(savvy::Error::new(format!("Unsupported geoarrow.point fixed-size list format '{fmt_w}'")));
                 }
-                GeomDecoder::PointFixedList { dim }
+                let child_nm = unsafe { cstr_opt((**gs.children).name) }.to_ascii_lowercase();
+                let (has_z, has_m) = match (dim, child_nm.as_str()) {
+                    (2, _) => (false, false),
+                    (3, "xym") => (false, true),
+                    (3, _) => (true, false),
+                    (4, _) => (true, true),
+                    _ => (false, false),
+                };
+                GeomDecoder::PointFixedList { dim, has_z, has_m }
             }
             (ext, _) if ext.starts_with("geoarrow.") => {
                 return Err(savvy::Error::new(format!(
@@ -1631,6 +1678,7 @@ pub fn tr_vect_import_arrow_stream_impl(
 
     let mut attr_plans = Vec::new();
     let mut dropped_cols = Vec::new();
+    let mut seen_attr_names = BTreeSet::new();
 
     for (i, cs) in child_schemas.iter().enumerate() {
         if geom_idx == Some(i) {
@@ -1650,11 +1698,17 @@ pub fn tr_vect_import_arrow_stream_impl(
             let val_md = decode_arrow_metadata(dict_s.metadata);
             let val_ext = val_md.get("ARROW:extension:name").map_or(ext, String::as_str);
             if let Some((dec, ftype)) = parse_attr_format(&val_fmt, val_ext) {
+                if !seen_attr_names.insert(col_name.clone()) {
+                    return Err(savvy::Error::new(format!("Duplicate attribute column name '{col_name}' in Arrow stream")));
+                }
                 layer.add_field(FieldDef::new(&col_name, ftype));
                 attr_plans.push(PlannedAttrCol { child_idx: i, is_dict: true, idx_fmt: fmt, decoder: dec });
                 continue;
             }
         } else if let Some((dec, ftype)) = parse_attr_format(&fmt, ext) {
+            if !seen_attr_names.insert(col_name.clone()) {
+                return Err(savvy::Error::new(format!("Duplicate attribute column name '{col_name}' in Arrow stream")));
+            }
             layer.add_field(FieldDef::new(&col_name, ftype));
             attr_plans.push(PlannedAttrCol { child_idx: i, is_dict: false, idx_fmt: String::new(), decoder: dec });
             continue;
@@ -1742,27 +1796,89 @@ pub fn tr_vect_import_arrow_stream_impl(
         }
     }
 
+    // Allocate and root the result list BEFORE converting `tv` or allocating `dropped_sxp`
+    // so R GC cannot reclaim the external pointer mid-allocation.
+    let mut out = OwnedListSexp::new(2, true)?;
     let tv = TrVect::from_layer(layer, VectorDriver::GeoJSON);
     let vect_sexp: Sexp = tv.try_into()?;
+    out.set_name_and_value(0, "vect", vect_sexp)?;
 
     let mut dropped_sxp = OwnedStringSexp::new(dropped_cols.len())?;
     for (i, d) in dropped_cols.iter().enumerate() {
         dropped_sxp.set_elt(i, d)?;
     }
-
-    let mut out = OwnedListSexp::new(2, true)?;
-    out.set_name_and_value(0, "vect", vect_sexp)?;
     out.set_name_and_value(1, "dropped_columns", dropped_sxp)?;
     Ok(out.into())
 }
 
 // ── GeoParquet v1.1.0 JSON Metadata Builder & Parser ─────────────────────────
 
+#[allow(unreachable_patterns)]
+fn visit_geometry_coords(g: &Geometry, has_m_out: &mut bool, f: &mut impl FnMut(&Coord)) {
+    match g {
+        Geometry::Point(c) => f(c),
+        Geometry::LineString(cs) | Geometry::MultiPoint(cs) => {
+            for c in cs {
+                f(c);
+            }
+        }
+        Geometry::Polygon { exterior, interiors } => {
+            for c in exterior.coords() {
+                f(c);
+            }
+            for ring in interiors {
+                for c in ring.coords() {
+                    f(c);
+                }
+            }
+        }
+        Geometry::MultiLineString(lines) => {
+            for line in lines {
+                for c in line {
+                    f(c);
+                }
+            }
+        }
+        Geometry::MultiPolygon(polys) => {
+            for (ext, ints) in polys {
+                for c in ext.coords() {
+                    f(c);
+                }
+                for ring in ints {
+                    for c in ring.coords() {
+                        f(c);
+                    }
+                }
+            }
+        }
+        Geometry::GeometryCollection(items) => {
+            for item in items {
+                visit_geometry_coords(item, has_m_out, f);
+            }
+        }
+        // Fallback for OGC SQL/MM curved variants added after terrio 0.13.1: inspect ISO WKB type header
+        _ => {
+            let wkb = g.to_wkb();
+            if wkb.len() >= 5 {
+                let code = if wkb[0] == 1 {
+                    u32::from_le_bytes([wkb[1], wkb[2], wkb[3], wkb[4]])
+                } else {
+                    u32::from_be_bytes([wkb[1], wkb[2], wkb[3], wkb[4]])
+                };
+                if (2000..4000).contains(&code) || (code & 0x4000_0000) != 0 {
+                    *has_m_out = true;
+                }
+            }
+        }
+    }
+}
+
 #[savvy]
 pub fn tr_vect_choose_geom_col_impl(v: &TrVect) -> savvy::Result<Sexp> {
     let l = v.active_layer()?;
+    let chosen = choose_geom_col_name(l);
     let mut out = OwnedStringSexp::new(1)?;
-    out.set_elt(0, choose_geom_col_name(l))?;
+    out.set_elt(0, &chosen)?;
     Ok(out.into())
 }
 
@@ -1771,11 +1887,35 @@ pub fn tr_vect_choose_geom_col_impl(v: &TrVect) -> savvy::Result<Sexp> {
 pub fn tr_geoparquet_meta_build_impl(v: &TrVect, geom_col: &str, bbox_col: &str) -> savvy::Result<Sexp> {
     let layer = v.active_layer()?;
     let mut gtypes = BTreeSet::new();
+    let mut any_z = false;
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+
     for feat in &layer.features {
         if let Some(g) = &feat.geometry {
+            let mut feat_has_m = false;
+            let mut curved_has_m = false;
+            visit_geometry_coords(g, &mut curved_has_m, &mut |c| {
+                if c.m.is_some() {
+                    feat_has_m = true;
+                }
+                if let Some(zv) = c.z
+                    && zv.is_finite()
+                {
+                    min_z = min_z.min(zv);
+                    max_z = max_z.max(zv);
+                }
+            });
+            feat_has_m |= curved_has_m;
+            if feat_has_m {
+                return Err(savvy::Error::new(
+                    "GeoParquet 1.1 does not support measured (M/ZM) WKB geometries; drop M ordinates or export via `tr_arrow_stream()`",
+                ));
+            }
             let base = g.geom_type().as_str();
             let has_z = terrio::vector::geometry_has_z(g);
             if has_z {
+                any_z = true;
                 gtypes.insert(format!("{base} Z"));
             } else {
                 gtypes.insert(base.to_string());
@@ -1799,7 +1939,13 @@ pub fn tr_geoparquet_meta_build_impl(v: &TrVect, geom_col: &str, bbox_col: &str)
     col_obj.insert("crs".to_string(), crs_val);
 
     if let Some((min_x, min_y, max_x, max_y)) = terrio::vector::layer_extent(layer) {
-        col_obj.insert("bbox".to_string(), json!([min_x, min_y, max_x, max_y]));
+        if any_z {
+            if min_z <= max_z && min_z.is_finite() && max_z.is_finite() {
+                col_obj.insert("bbox".to_string(), json!([min_x, min_y, min_z, max_x, max_y, max_z]));
+            }
+        } else {
+            col_obj.insert("bbox".to_string(), json!([min_x, min_y, max_x, max_y]));
+        }
     }
     if !bbox_col.trim().is_empty() {
         let bc = bbox_col.trim();
@@ -1924,5 +2070,23 @@ pub fn tr_base64_encode_impl(raw: RawSexp) -> savvy::Result<Sexp> {
     let encoded = unsafe { String::from_utf8_unchecked(buf) };
     let mut out = OwnedStringSexp::new(1)?;
     out.set_elt(0, &encoded)?;
+    Ok(out.into())
+}
+
+// Compute a strong full-payload 128-bit dual FNV-1a HTTP ETag validator (`"<len_hex>-<h1>-<h2>"`).
+#[savvy]
+pub fn tr_etag_validator_impl(raw: RawSexp) -> savvy::Result<Sexp> {
+    let bytes = raw.as_slice();
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (idx, &b) in bytes.iter().enumerate() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(b).wrapping_add((idx as u64) & 0xFF);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let tag = format!("\"{:x}-{h1:016x}-{h2:016x}\"", bytes.len());
+    let mut out = OwnedStringSexp::new(1)?;
+    out.set_elt(0, &tag)?;
     Ok(out.into())
 }

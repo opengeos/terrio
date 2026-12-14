@@ -19,8 +19,8 @@ tr_from_arrow(
 )
 }
 \arguments{
-\item{x}{A \code{terrio_vect} (for \code{tr_arrow_stream()}) or an Arrow stream/tabular
-object (for \code{tr_from_arrow()}).}
+\item{x}{A \code{terrio_vect} (for \code{tr_arrow_stream()}) or a supported Arrow
+stream/tabular wrapper object (for \code{tr_from_arrow()}; see Description).}
 
 \item{...}{Additional arguments passed to methods.}
 
@@ -61,12 +61,16 @@ returns a self-managed \code{"terrio_arrow_stream"} external pointer compatible
 with \code{arrow::RecordBatchReader$import_from_c()}.
 }
 \details{
-\code{tr_from_arrow()} imports any \code{ArrowArrayStream}, \code{nanoarrow_array_stream},
-\code{arrow::Table}, \code{arrow::RecordBatch}, \code{arrow::RecordBatchReader},
-\code{arrow::Dataset}, \code{arrow::Scanner}, or \code{arrow_dplyr_query} into a
-\code{terrio_vect}, supporting \code{geoarrow.wkb}, \code{ogc.wkb}, \code{geoarrow.wkt}, and
-\code{geoarrow.point} (\code{struct} and \code{fixed_size_list}) geometries, dictionary
-columns, sliced array offsets, and exact bounding-box filtering.
+\code{tr_from_arrow()} imports supported R Arrow stream and tabular wrapper
+classes — \code{"terrio_arrow_stream"}, \code{"nanoarrow_array_stream"}, \code{arrow}
+\code{RecordBatchReader}, \code{Table}, \code{RecordBatch}, \code{Dataset}, \code{Scanner}, and
+\code{arrow_dplyr_query} (plus any object convertible via
+\code{nanoarrow::as_nanoarrow_array_stream()} when optional \code{nanoarrow} is
+installed; arbitrary unclassed external pointers are not accepted without
+\code{nanoarrow}) — into a \code{terrio_vect}, supporting \code{geoarrow.wkb}, \code{ogc.wkb},
+\code{geoarrow.wkt}, and \code{geoarrow.point} (\code{struct} and \code{fixed_size_list})
+geometries, dictionary columns, sliced array offsets, and exact bounding-box
+filtering.
 }
 \examples{
 v <- tr_vect(data.frame(x = c(-99, -98), y = c(19, 20), id = 1:2), crs = "EPSG:4326")

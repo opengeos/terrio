@@ -86,15 +86,22 @@ if [ "$(uname)" = "Darwin" ]; then
   BEFORE_CARGO_BUILD="${BEFORE_CARGO_BUILD}"' export MACOSX_DEPLOYMENT_TARGET="'"${MACOSX_DEPLOYMENT_TARGET}"'" \&\&'
 fi
 
+escape_sed_repl() {
+  printf '%s\n' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
+LOCAL_CRATES_DIR_ESC="$(escape_sed_repl "${LOCAL_CRATES_DIR}")"
+FEATURE_FLAGS_ESC="$(escape_sed_repl "${FEATURE_FLAGS}")"
+
 sed \
   -e "s|@TARGET@|${TARGET}|g" \
   -e "s|@TARGET_SUBDIR@|${TARGET_SUBDIR}|g" \
   -e "s|@PROFILE@|${PROFILE}|g" \
   -e "s|@LIBDIR_PROFILE@|${LIBDIR_PROFILE}|g" \
   -e "s|@CARGO_JOBS@|${CARGO_JOBS_VAL}|g" \
-  -e "s|@FEATURE_FLAGS@|${FEATURE_FLAGS}|g" \
+  -e "s|@FEATURE_FLAGS@|${FEATURE_FLAGS_ESC}|g" \
   -e "s|@VENDORING@|${VENDORING}|g" \
   -e "s|@OFFLINE_OPTION@|${OFFLINE_OPTION}|g" \
-  -e "s|@LOCAL_CRATES_DIR@|${LOCAL_CRATES_DIR}|g" \
+  -e "s|@LOCAL_CRATES_DIR@|${LOCAL_CRATES_DIR_ESC}|g" \
   -e "s|@BEFORE_CARGO_BUILD@|${BEFORE_CARGO_BUILD}|g" \
   src/Makevars.in > src/Makevars

@@ -8,6 +8,7 @@ SEXP savvy_tr_crop_vect_impl__ffi(SEXP c_arg__r, SEXP c_arg__v, SEXP c_arg__mask
 SEXP savvy_tr_dem_impl__ffi(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, SEXP c_arg__z_factor, SEXP c_arg__scale, SEXP c_arg__has_scale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__alg, SEXP c_arg__slope_percent, SEXP c_arg__compute_edges);
 SEXP savvy_tr_detect_bytes_kind_impl__ffi(SEXP c_arg__raw, SEXP c_arg__name);
 SEXP savvy_tr_drivers_impl__ffi(SEXP c_arg__available_only);
+SEXP savvy_tr_etag_validator_impl__ffi(SEXP c_arg__raw);
 SEXP savvy_tr_geoparquet_meta_build_impl__ffi(SEXP c_arg__v, SEXP c_arg__geom_col, SEXP c_arg__bbox_col);
 SEXP savvy_tr_geoparquet_meta_parse_impl__ffi(SEXP c_arg__geo_json);
 SEXP savvy_tr_info_path_impl__ffi(SEXP c_arg__path, SEXP c_arg__stats);
@@ -27,7 +28,7 @@ SEXP savvy_tr_vect_import_arrow_stream_impl__ffi(SEXP c_arg__stream_xptr, SEXP c
 SEXP savvy_tr_version_impl__ffi(void);
 SEXP savvy_tr_warp_impl__ffi(SEXP c_arg__r, SEXP c_arg__dst_crs, SEXP c_arg__src_crs, SEXP c_arg__res, SEXP c_arg__extent, SEXP c_arg__size, SEXP c_arg__method, SEXP c_arg__tap);
 SEXP savvy_tr_zonal_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__touches);
-SEXP savvy_tr_zonal_weighted_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weight_rast, SEXP c_arg__stats, SEXP c_arg__fractional);
+SEXP savvy_tr_zonal_weighted_impl__ffi(SEXP c_arg__r, SEXP c_arg__zones, SEXP c_arg__weight_rast, SEXP c_arg__stats, SEXP c_arg__fractional, SEXP c_arg__touches);
 
 // methods and associated functions for TrCube
 SEXP savvy_TrCube_active_array__ffi(SEXP self__);
@@ -36,11 +37,13 @@ SEXP savvy_TrCube_attributes_json__ffi(SEXP self__);
 SEXP savvy_TrCube_data_type__ffi(SEXP self__);
 SEXP savvy_TrCube_dim_names__ffi(SEXP self__);
 SEXP savvy_TrCube_driver_name__ffi(SEXP self__);
+SEXP savvy_TrCube_isel_axis_pos__ffi(SEXP self__, SEXP c_arg__axis_0based, SEXP c_arg__index_0based);
 SEXP savvy_TrCube_isel_dim__ffi(SEXP self__, SEXP c_arg__dimension, SEXP c_arg__index_0based);
 SEXP savvy_TrCube_open_path__ffi(SEXP c_arg__path, SEXP c_arg__array);
 SEXP savvy_TrCube_read_buffer__ffi(SEXP self__);
 SEXP savvy_TrCube_select_array__ffi(SEXP self__, SEXP c_arg__array);
 SEXP savvy_TrCube_shape__ffi(SEXP self__);
+SEXP savvy_TrCube_slice_axis_pos__ffi(SEXP self__, SEXP c_arg__axis_0based, SEXP c_arg__start_0based, SEXP c_arg__count, SEXP c_arg__step);
 SEXP savvy_TrCube_slice_dim__ffi(SEXP self__, SEXP c_arg__dimension, SEXP c_arg__start_0based, SEXP c_arg__count, SEXP c_arg__step);
 SEXP savvy_TrCube_transpose__ffi(SEXP self__, SEXP c_arg__perm_0based);
 SEXP savvy_TrCube_write_zarr__ffi(SEXP self__, SEXP c_arg__path);
@@ -109,7 +112,7 @@ SEXP savvy_TrVect_from_wkb__ffi(SEXP c_arg__wkb_list, SEXP c_arg__col_names, SEX
 SEXP savvy_TrVect_geom_type__ffi(SEXP self__);
 SEXP savvy_TrVect_info_json__ffi(SEXP self__);
 SEXP savvy_TrVect_layer_names__ffi(SEXP self__);
-SEXP savvy_TrVect_open_bytes__ffi(SEXP c_arg__raw, SEXP c_arg__name, SEXP c_arg__layer, SEXP c_arg__bbox);
+SEXP savvy_TrVect_open_bytes__ffi(SEXP c_arg__raw, SEXP c_arg__name, SEXP c_arg__layer, SEXP c_arg__bbox, SEXP c_arg__skip, SEXP c_arg__max_features);
 SEXP savvy_TrVect_open_path__ffi(SEXP c_arg__path, SEXP c_arg__layer, SEXP c_arg__bbox, SEXP c_arg__skip, SEXP c_arg__max_features);
 SEXP savvy_TrVect_point_xy__ffi(SEXP self__);
 SEXP savvy_TrVect_reproject__ffi(SEXP self__, SEXP c_arg__target_crs);

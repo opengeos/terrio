@@ -18,7 +18,7 @@ Zero-system-dependency geospatial raster, vector, tile archive, and multidimensi
 
 ## Installation
 
-Requires Rust (`rustc >= 1.90.0` and `cargo`) and R (`>= 4.1.0`):
+Requires Rust (`rustc >= 1.90.0` and `cargo`) and R (`>= 4.2.0`):
 
 ```sh
 R CMD INSTALL r

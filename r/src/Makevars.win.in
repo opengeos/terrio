@@ -22,13 +22,16 @@ all: $(SHLIB) clean_intermediate
 
 $(SHLIB): $(STATLIB)
 
-$(STATLIB):
+force_cargo:
+
+$(STATLIB): force_cargo
 	if [ "$(VENDORING)" = "yes" ]; then \
 	  $(TAR) --extract --xz -f ./rust/vendor.tar.xz -C ./rust && \
 	  mkdir -p ./rust/.cargo && \
 	  cp ./cargo_vendor_config.toml ./rust/.cargo/config.toml; \
 	elif [ -n "$(LOCAL_CRATES_DIR)" ] && [ -f "$(LOCAL_CRATES_DIR)/terrio/Cargo.toml" ]; then \
 	  mkdir -p ./rust/.cargo && \
+	  if [ ! -f ./rust/.cargo/Cargo.lock.orig ]; then cp ./rust/Cargo.lock ./rust/.cargo/Cargo.lock.orig; fi && \
 	  printf '[patch.crates-io]\nterrio = { path = "%s/terrio" }\nterrio-crs = { path = "%s/terrio-crs" }\n' "$(LOCAL_CRATES_DIR)" "$(LOCAL_CRATES_DIR)" > ./rust/.cargo/config.toml; \
 	fi
 	if [ "$(USE_LIBGCC_MOCK)" = "yes" ]; then \
@@ -49,10 +52,12 @@ clean_intermediate: $(SHLIB)
 	if [ "$(VENDORING)" = "yes" ]; then \
 	  rm -Rf ./rust/.cargo ./rust/vendor ./rust/target ./.cargo; \
 	elif [ -n "$(LOCAL_CRATES_DIR)" ]; then \
+	  if [ -f ./rust/.cargo/Cargo.lock.orig ]; then mv -f ./rust/.cargo/Cargo.lock.orig ./rust/Cargo.lock; fi && \
 	  rm -Rf ./rust/.cargo; \
 	fi
 
 clean:
+	if [ -f ./rust/.cargo/Cargo.lock.orig ]; then mv -f ./rust/.cargo/Cargo.lock.orig ./rust/Cargo.lock; fi
 	rm -Rf $(SHLIB) $(OBJECTS) $(STATLIB) ./rust/.cargo ./rust/target ./rust/vendor ./.cargo
 
-.PHONY: all clean_intermediate clean
+.PHONY: all clean_intermediate clean force_cargo

@@ -1,14 +1,45 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
-.new_terrio_vect <- function(handle, path = NULL, raw = NULL, raw_name = "memory.fgb") {
+.new_terrio_vect <- function(
+    handle,
+    path = NULL,
+    raw = NULL,
+    raw_name = "memory.fgb",
+    open_layer = "",
+    active_layer = "",
+    bbox = numeric(),
+    skip = 0L,
+    max_features = -1L,
+    crs_override = NULL) {
   env <- new.env(parent = emptyenv())
   env$handle <- handle
   env$path <- path
   env$raw <- raw
   env$raw_name <- raw_name
+  env$open_layer <- open_layer
+  env$active_layer <- active_layer
+  env$bbox <- bbox
+  env$skip <- as.integer(skip)[1L]
+  env$max_features <- as.integer(max_features)[1L]
+  env$crs_override <- crs_override
   class(env) <- "terrio_vect"
   env
+}
+
+.clone_terrio_vect_meta <- function(x, handle, active_layer = x$active_layer %||% "", crs_override = x$crs_override) {
+  .new_terrio_vect(
+    handle,
+    path = x$path,
+    raw = x$raw,
+    raw_name = x$raw_name %||% "memory.fgb",
+    open_layer = x$open_layer %||% "",
+    active_layer = active_layer,
+    bbox = x$bbox %||% numeric(),
+    skip = x$skip %||% 0L,
+    max_features = x$max_features %||% -1L,
+    crs_override = crs_override
+  )
 }
 
 .vect_handle <- function(x) {
@@ -16,10 +47,15 @@
     stop("Expected a `terrio_vect` object.", call. = FALSE)
   }
   if (.tr_xptr_dead(x$handle)) {
+    olyr <- as.character(x$open_layer %||% "")[1L]
+    alyr <- as.character(x$active_layer %||% "")[1L]
+    bb <- as.double(x$bbox %||% numeric())
+    sk <- as.integer(x$skip %||% 0L)[1L]
+    mf <- as.integer(x$max_features %||% -1L)[1L]
     if (!is.null(x$raw) && is.raw(x$raw)) {
-      x$handle <- TrVect$open_bytes(x$raw, x$raw_name %||% "rehydrated.fgb", "", numeric())
+      h <- TrVect$open_bytes(x$raw, x$raw_name %||% "rehydrated.fgb", olyr, bb, sk, mf)
     } else if (!is.null(x$path) && nzchar(x$path) && file.exists(x$path)) {
-      x$handle <- TrVect$open_path(x$path, "", numeric(), 0L, -1L)
+      h <- TrVect$open_path(x$path, olyr, bb, sk, mf)
     } else {
       stop(
         "External pointer in `terrio_vect` is expired (e.g. after `readRDS()`). ",
@@ -27,6 +63,13 @@
         call. = FALSE
       )
     }
+    if (nzchar(alyr) && !identical(alyr, h$active_layer_name())) {
+      h <- h$with_active_layer(alyr)
+    }
+    if (!is.null(x$crs_override)) {
+      h <- h$with_crs(as.character(x$crs_override)[1L])
+    }
+    x$handle <- h
   }
   x$handle
 }
@@ -92,7 +135,8 @@ tr_vect <- function(
   unsupported <- match.arg(unsupported)
   if (inherits(x, "terrio_vect")) {
     if (nzchar(layer)) {
-      return(.new_terrio_vect(.vect_handle(x)$with_active_layer(as.character(layer)[1L])))
+      lyr_nm <- as.character(layer)[1L]
+      return(.clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm))
     }
     return(x)
   }
@@ -104,7 +148,8 @@ tr_vect <- function(
         col_select = col_select,
         keep_bbox = keep_bbox,
         crs = crs,
-        unsupported = unsupported
+        unsupported = unsupported,
+        source_name = x$path
       ))
     }
     sp <- TrSparse$new(x$file_size, 65536.0)
@@ -139,8 +184,21 @@ tr_vect <- function(
   bbox_vec <- .normalize_filter_bbox(bbox)
 
   if (is.raw(x)) {
-    h <- TrVect$open_bytes(x, as.character(name)[1L], as.character(layer)[1L], bbox_vec)
-    return(.new_terrio_vect(h, raw = x, raw_name = as.character(name)[1L]))
+    nm_str <- as.character(name)[1L]
+    lyr_str <- as.character(layer)[1L]
+    sk_int <- as.integer(skip)[1L]
+    mf_int <- as.integer(max_features)[1L]
+    h <- TrVect$open_bytes(x, nm_str, lyr_str, bbox_vec, sk_int, mf_int)
+    return(.new_terrio_vect(
+      h,
+      raw = x,
+      raw_name = nm_str,
+      open_layer = lyr_str,
+      active_layer = h$active_layer_name(),
+      bbox = bbox_vec,
+      skip = sk_int,
+      max_features = mf_int
+    ))
   }
   if (is.matrix(x) && is.numeric(x) && ncol(x) >= 2L) {
     df <- as.data.frame(x)
@@ -210,14 +268,25 @@ tr_vect <- function(
       ))
     }
     norm_path <- normalizePath(src, mustWork = TRUE)
+    lyr_str <- as.character(layer)[1L]
+    sk_int <- as.integer(skip)[1L]
+    mf_int <- as.integer(max_features)[1L]
     h <- TrVect$open_path(
       norm_path,
-      as.character(layer)[1L],
+      lyr_str,
       bbox_vec,
-      as.integer(skip)[1L],
-      as.integer(max_features)[1L]
+      sk_int,
+      mf_int
     )
-    return(.new_terrio_vect(h, path = norm_path))
+    return(.new_terrio_vect(
+      h,
+      path = norm_path,
+      open_layer = lyr_str,
+      active_layer = h$active_layer_name(),
+      bbox = bbox_vec,
+      skip = sk_int,
+      max_features = mf_int
+    ))
   }
   stop(sprintf("Cannot construct `terrio_vect` from object of class '%s'.", class(x)[1L]), call. = FALSE)
 }
@@ -317,8 +386,9 @@ tr_vect <- function(
 #' `tr_wkt()` returns a `character` vector of WKT strings.
 #'
 #' @param x A `terrio_vect` (or file path for `tr_layers()`).
-#' @return Character vector (`tr_layers()`, `tr_wkt()`) or list of `raw` vectors
-#'   (`tr_wkb()`, with class `"wk_wkb"` if `wk` principles apply).
+#' @return Character vector (`tr_layers()`, `tr_wkt()`) or a plain `list` of
+#'   `raw` ISO WKB vectors (`tr_wkb()`, regardless of whether `wk` is installed;
+#'   use `wk::as_wkb(x)` for a `"wk_wkb"` vector).
 #' @export
 #' @examples
 #' v <- tr_vect("POINT (-99.13 19.43)", crs = "EPSG:4326")
@@ -344,7 +414,8 @@ tr_active_layer <- function(x) {
 #' @param value Name of the layer to activate (returns a new `terrio_vect`).
 #' @export
 `tr_active_layer<-` <- function(x, value) {
-  .new_terrio_vect(.vect_handle(x)$with_active_layer(as.character(value)[1L]))
+  lyr_nm <- as.character(value)[1L]
+  .clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm)
 }
 
 #' @rdname tr_layers
@@ -411,10 +482,21 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   if (!is.null(row.names)) {
     rownames(df) <- row.names
   }
-  if (geom == "wkt") {
-    df$geometry <- h$wkt_vec()
-  } else if (geom == "wkb") {
-    df$geometry <- I(h$wkb_list())
+  if (geom != "none") {
+    gcol <- "geometry"
+    if (gcol %in% colnames(df)) {
+      gcol <- paste0(geom, "_geometry")
+      k <- 1L
+      while (gcol %in% colnames(df)) {
+        gcol <- sprintf("%s_geometry_%d", geom, k)
+        k <- k + 1L
+      }
+    }
+    if (geom == "wkt") {
+      df[[gcol]] <- h$wkt_vec()
+    } else {
+      df[[gcol]] <- I(h$wkb_list())
+    }
   }
   df
 }

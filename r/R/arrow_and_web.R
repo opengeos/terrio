@@ -10,15 +10,19 @@
 #' returns a self-managed `"terrio_arrow_stream"` external pointer compatible
 #' with `arrow::RecordBatchReader$import_from_c()`.
 #'
-#' `tr_from_arrow()` imports any `ArrowArrayStream`, `nanoarrow_array_stream`,
-#' `arrow::Table`, `arrow::RecordBatch`, `arrow::RecordBatchReader`,
-#' `arrow::Dataset`, `arrow::Scanner`, or `arrow_dplyr_query` into a
-#' `terrio_vect`, supporting `geoarrow.wkb`, `ogc.wkb`, `geoarrow.wkt`, and
-#' `geoarrow.point` (`struct` and `fixed_size_list`) geometries, dictionary
-#' columns, sliced array offsets, and exact bounding-box filtering.
+#' `tr_from_arrow()` imports supported R Arrow stream and tabular wrapper
+#' classes — `"terrio_arrow_stream"`, `"nanoarrow_array_stream"`, `arrow`
+#' `RecordBatchReader`, `Table`, `RecordBatch`, `Dataset`, `Scanner`, and
+#' `arrow_dplyr_query` (plus any object convertible via
+#' `nanoarrow::as_nanoarrow_array_stream()` when optional `nanoarrow` is
+#' installed; arbitrary unclassed external pointers are not accepted without
+#' `nanoarrow`) — into a `terrio_vect`, supporting `geoarrow.wkb`, `ogc.wkb`,
+#' `geoarrow.wkt`, and `geoarrow.point` (`struct` and `fixed_size_list`)
+#' geometries, dictionary columns, sliced array offsets, and exact bounding-box
+#' filtering.
 #'
-#' @param x A `terrio_vect` (for `tr_arrow_stream()`) or an Arrow stream/tabular
-#'   object (for `tr_from_arrow()`).
+#' @param x A `terrio_vect` (for `tr_arrow_stream()`) or a supported Arrow
+#'   stream/tabular wrapper object (for `tr_from_arrow()`; see Description).
 #' @param ... Additional arguments passed to methods.
 #' @param batch_size Maximum features per emitted record batch (default
 #'   `65536L`; batches also split automatically at 256 MiB per variable-width
@@ -278,7 +282,8 @@ as_terrio.arrow_dplyr_query <- function(x, ...) {
     col_select = NULL,
     keep_bbox = FALSE,
     crs = "",
-    unsupported = c("warn", "error")) {
+    unsupported = c("warn", "error"),
+    source_name = NULL) {
   unsupported <- match.arg(unsupported)
   if (!requireNamespace("arrow", quietly = TRUE)) {
     stop(
@@ -296,11 +301,13 @@ as_terrio.arrow_dplyr_query <- function(x, ...) {
 
   if (has_ds) {
     ds <- arrow::open_dataset(path, format = "parquet")
-    raw_geo <- ds$schema$metadata$geo
+    schema_obj <- ds$schema
   } else {
     pfr <- arrow::ParquetFileReader$create(path)
-    raw_geo <- pfr$GetSchema()$metadata$geo
+    schema_obj <- pfr$GetSchema()
   }
+  raw_geo <- schema_obj$metadata$geo
+  all_fields <- names(schema_obj)
 
   primary_col <- ""
   crs_override <- if (nzchar(crs)) as.character(crs)[1L] else ""
@@ -320,15 +327,15 @@ as_terrio.arrow_dplyr_query <- function(x, ...) {
     drop_cols <- c(drop_cols, cov_bbox_col)
   }
 
-  reader <- if (has_ds) {
-    all_fields <- names(ds$schema)
-    proj_cols <- if (!is.null(col_select)) {
-      req <- unique(c(as.character(col_select), if (nzchar(primary_col)) primary_col else intersect(c("geometry", "geom", "wkb_geometry"), all_fields)))
-      intersect(req, all_fields)
-    } else {
-      NULL
-    }
+  proj_cols <- if (!is.null(col_select)) {
+    geom_req <- if (nzchar(primary_col)) primary_col else intersect(c("geometry", "geom", "wkb_geometry", "wkt_geometry", "Shape"), all_fields)
+    bbox_req <- if (isTRUE(keep_bbox) && nzchar(cov_bbox_col)) cov_bbox_col else character()
+    intersect(unique(c(as.character(col_select), geom_req, bbox_req)), all_fields)
+  } else {
+    NULL
+  }
 
+  reader <- if (has_ds) {
     # Conservative antimeridian-safe covering.bbox row-group pushdown (exact Rust WKB refilter always runs after)
     filter_expr <- NULL
     if (length(bbox_vec) == 4L && nzchar(cov_bbox_col) && (cov_bbox_col %in% all_fields) && bbox_vec[1L] <= bbox_vec[3L]) {
@@ -342,29 +349,46 @@ as_terrio.arrow_dplyr_query <- function(x, ...) {
       )
     }
 
+    build_scanner_reader <- function(flt) {
+      scan_args <- list(dataset = ds)
+      if (!is.null(proj_cols)) scan_args$columns <- proj_cols
+      if (!is.null(flt)) scan_args$filter <- flt
+      do.call(arrow::Scanner$create, scan_args)$ToRecordBatchReader()
+    }
+
     tryCatch(
-      {
-        scan_args <- list(dataset = ds)
-        if (!is.null(proj_cols)) scan_args$columns <- proj_cols
-        if (!is.null(filter_expr)) scan_args$filter <- filter_expr
-        scanner <- do.call(arrow::Scanner$create, scan_args)
-        scanner$ToRecordBatchReader()
-      },
-      error = function(e) arrow::as_record_batch_reader(ds)
+      build_scanner_reader(filter_expr),
+      error = function(e) {
+        tryCatch(
+          build_scanner_reader(NULL),
+          error = function(e2) {
+            tab <- arrow::read_parquet(path, col_select = proj_cols, as_data_frame = FALSE)
+            arrow::as_record_batch_reader(tab)
+          }
+        )
+      }
     )
   } else {
-    tab <- arrow::read_parquet(path, col_select = if (!is.null(col_select)) col_select else NULL, as_data_frame = FALSE)
+    tab <- arrow::read_parquet(path, col_select = proj_cols, as_data_frame = FALSE)
     arrow::as_record_batch_reader(tab)
+  }
+
+  name_key <- if (!is.null(source_name) && is.character(source_name) && nzchar(source_name[1L])) {
+    source_name[1L]
+  } else if (is.character(path) && length(path) == 1L) {
+    path
+  } else {
+    "geoparquet"
   }
 
   tr_from_arrow(
     reader,
     geom_col = if (nzchar(primary_col)) primary_col else NULL,
     crs = if (nzchar(crs_override)) crs_override else NULL,
-    bbox = bbox_vec,
+    bbox = if (length(bbox_vec) == 4L) bbox_vec else NULL,
     drop_cols = drop_cols,
     unsupported = unsupported,
-    layer = tools::file_path_sans_ext(basename(path))
+    layer = tools::file_path_sans_ext(basename(name_key))
   )
 }
 
@@ -374,8 +398,10 @@ as_terrio.arrow_dplyr_query <- function(x, ...) {
 #'
 #' Wraps an `arrow::FileSystem` (`arrow::s3_bucket()`, `arrow::gs_bucket()`,
 #' `arrow::SubTreeFileSystem`, or `arrow::LocalFileSystem`) into a zero-TLS
-#' random-access source accepted directly by [tr_rast()], [tr_vect()],
-#' [tr_tiles()], and [tr_rast_zarr_remote()].
+#' random-access source accepted directly by [tr_rast()], [tr_tiles()],
+#' [tr_rast_zarr_remote()], and [tr_vect()] (for random-access `FlatGeobuf`
+#' `.fgb` and `GeoParquet` `.parquet` objects; for other vector formats, read
+#' bytes or open local files via the standard [tr_vect()] workflow).
 #'
 #' @param fs An `arrow::FileSystem` object.
 #' @param path Object key or path inside `fs`.
@@ -437,7 +463,23 @@ tr_arrow_fetcher <- function(fs, path) {
     key_clean <- sub("^/+", "", as.character(key)[1L])
     obj_path <- if (nzchar(key_clean)) paste0(base_clean, "/", key_clean) else base_clean
 
-    f <- tryCatch(fs$OpenInputFile(obj_path), error = function(e) NULL)
+    f <- tryCatch(
+      fs$OpenInputFile(obj_path),
+      error = function(e) {
+        is_not_found <- tryCatch(
+          {
+            fi <- fs$GetFileInfo(obj_path)
+            length(fi) >= 1L && identical(as.integer(fi[[1L]]$type), 0L)
+          },
+          error = function(e_info) FALSE
+        )
+        msg <- conditionMessage(e)
+        if (isTRUE(is_not_found) || grepl("ENOENT|NotFound|No such file|does not exist|404|cannot open", msg, ignore.case = TRUE)) {
+          return(NULL)
+        }
+        stop(e)
+      }
+    )
     if (is.null(f)) return(NULL)
     on.exit(try(f$close(), silent = TRUE), add = TRUE)
     fsize <- as.double(f$GetSize())
@@ -480,7 +522,7 @@ tr_arrow_fetcher <- function(fs, path) {
 #' serialized to `raw`) in a zero-dependency HTTP `Range` request handler
 #' closure `function(req)` returning an `httpuv`-compatible response list with
 #' HTTP `200`, `206 Partial Content`, `304 Not Modified`, `416 Range Not
-#' Satisfiable`, `HEAD`, `OPTIONS`, weak `ETag`, `Vary: Range`, and CORS
+#' Satisfiable`, `HEAD`, `OPTIONS`, strong full-content `ETag`, `Vary: Range`, and CORS
 #' `Access-Control-Expose-Headers` required by MapLibre's `pmtiles://` and
 #' `cog://` protocols. File paths are intentionally rejected to eliminate any
 #' filesystem path-traversal surface.
@@ -559,9 +601,7 @@ tr_range_handler <- function(x, content_type = NULL) {
   }
 
   total <- length(payload)
-  sample_idx <- if (total > 0L) unique(c(1L, min(total, 64L), max(1L, total %/% 2L), total)) else integer()
-  sample_sum <- if (length(sample_idx)) sum(as.integer(payload[sample_idx])) else 0L
-  etag <- sprintf("W/\"%x-%x\"", total, sample_sum)
+  etag <- tr_etag_validator_impl(payload)
 
   cors_headers <- list(
     "Access-Control-Allow-Origin" = "*",
@@ -573,6 +613,9 @@ tr_range_handler <- function(x, content_type = NULL) {
     "ETag" = etag
   )
 
+  is_weak_tag <- function(tag) grepl("^W/", trimws(tag))
+  strip_weak <- function(tag) sub("^W/", "", trimws(tag))
+
   function(req) {
     method <- toupper(as.character(req$REQUEST_METHOD %||% "GET")[1L])
     if (identical(method, "OPTIONS")) {
@@ -583,35 +626,48 @@ tr_range_handler <- function(x, content_type = NULL) {
     }
 
     inm <- req$HTTP_IF_NONE_MATCH
-    if (is.character(inm) && length(inm) == 1L && trimws(inm) == etag) {
-      return(list(status = 304L, headers = cors_headers, body = raw(0)))
+    if (is.character(inm) && length(inm) == 1L && nzchar(trimws(inm))) {
+      inm_trim <- trimws(inm)
+      if (identical(inm_trim, "*") || identical(strip_weak(inm_trim), strip_weak(etag))) {
+        return(list(status = 304L, headers = cors_headers, body = raw(0)))
+      }
+    }
+
+    base_hdrs <- c(cors_headers, list("Content-Type" = ctype))
+    full_resp <- function() {
+      hdrs <- c(base_hdrs, list("Content-Length" = as.character(total)))
+      body <- if (identical(method, "HEAD")) raw(0) else payload
+      list(status = 200L, headers = hdrs, body = body)
+    }
+
+    # RFC 9110 §14.2: Range header applies only to GET requests
+    if (identical(method, "HEAD")) {
+      return(full_resp())
     }
 
     range_hdr <- req$HTTP_RANGE
     if_range <- req$HTTP_IF_RANGE
-    if (is.character(if_range) && length(if_range) == 1L && nzchar(trimws(if_range)) && trimws(if_range) != etag) {
-      range_hdr <- NULL
+    if (is.character(if_range) && length(if_range) == 1L && nzchar(trimws(if_range))) {
+      ifr <- trimws(if_range)
+      # RFC 9110 §13.1.5: If-Range requires a strong validator match (weak validators never match)
+      if (is_weak_tag(etag) || is_weak_tag(ifr) || !identical(ifr, etag)) {
+        range_hdr <- NULL
+      }
     }
 
-    base_hdrs <- c(cors_headers, list("Content-Type" = ctype))
-
     if (is.null(range_hdr) || !is.character(range_hdr) || !nzchar(trimws(range_hdr))) {
-      hdrs <- c(base_hdrs, list("Content-Length" = as.character(total)))
-      body <- if (identical(method, "HEAD")) raw(0) else payload
-      return(list(status = 200L, headers = hdrs, body = body))
+      return(full_resp())
     }
 
     rh <- trimws(range_hdr[1L])
+    # RFC 9110 §14.2: Ignore unrecognized range units and return full 200 representation
     if (!grepl("^bytes=", rh, ignore.case = TRUE)) {
-      hdrs <- c(base_hdrs, list("Content-Range" = sprintf("bytes */%d", total)))
-      return(list(status = 416L, headers = hdrs, body = raw(0)))
+      return(full_resp())
     }
     spec <- trimws(sub("^bytes=", "", rh, ignore.case = TRUE))
     # Multi-range fallback to 200 OK full payload (never multipart/byteranges)
     if (grepl(",", spec, fixed = TRUE)) {
-      hdrs <- c(base_hdrs, list("Content-Length" = as.character(total)))
-      body <- if (identical(method, "HEAD")) raw(0) else payload
-      return(list(status = 200L, headers = hdrs, body = body))
+      return(full_resp())
     }
 
     if (total == 0L) {

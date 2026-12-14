@@ -19,8 +19,8 @@ use terrio::{
     },
 };
 
-use crate::adapter::{default_nodata_for, gt_to_extent, parse_srs_opt, to_err};
-use crate::rast::TrRast;
+use crate::adapter::{default_nodata_for, gt_to_extent, int_dtype_bounds, is_float_dtype, parse_srs_opt, to_err};
+use crate::rast::{TrRast, set_band_descriptions};
 use crate::vect::{TrVect, layer_attributes_to_sexp};
 
 // Reproject, resample, clip, or align a raster (`terrio::ops::warp::warp_lazy`).
@@ -37,8 +37,17 @@ pub fn tr_warp_impl(
     tap: bool,
 ) -> savvy::Result<TrRast> {
     let resampling = Resampling::parse(method).map_err(to_err)?;
+    let explicit_src = parse_srs_opt(src_crs)?;
+    let effective_src = if explicit_src.is_some() {
+        explicit_src
+    } else if r.crs_override.is_some() {
+        let s = r.effective_srs()?;
+        if s.is_unknown() { None } else { Some(s) }
+    } else {
+        None
+    };
     let mut opts = WarpOptions {
-        src_srs: parse_srs_opt(src_crs)?,
+        src_srs: effective_src,
         dst_srs: parse_srs_opt(dst_crs)?,
         resampling,
         target_aligned_pixels: tap,
@@ -77,7 +86,10 @@ pub fn tr_warp_impl(
     }
 
     let mut lazy = r.to_lazy_handle()?;
-    let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
+    let mut ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
+    if r.names_override.is_some() {
+        set_band_descriptions(&mut ds, &r.effective_names()?);
+    }
     Ok(TrRast::from_dataset(ds, None))
 }
 
@@ -137,11 +149,105 @@ pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp, snap: &str) -> savvy::Result
         );
     }
 
-    // General rotated/skewed fallback via `warp_lazy`
+    // Rotated / non-north-up affine geotransform: snap in continuous source pixel coordinates `(col_f, row_f)`
+    let det = gt[1] * gt[5] - gt[2] * gt[4];
+    if det.abs() > 1e-18 {
+        let corners = [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)];
+        let mut min_c = f64::INFINITY;
+        let mut max_c = f64::NEG_INFINITY;
+        let mut min_r = f64::INFINITY;
+        let mut max_r = f64::NEG_INFINITY;
+        for (wx, wy) in corners {
+            let dx = wx - gt[0];
+            let dy = wy - gt[3];
+            let cf = (gt[5] * dx - gt[2] * dy) / det;
+            let rf = (-gt[4] * dx + gt[1] * dy) / det;
+            min_c = min_c.min(cf);
+            max_c = max_c.max(cf);
+            min_r = min_r.min(rf);
+            max_r = max_r.max(rf);
+        }
+
+        if snap == "out" || snap == "in" || snap == "near" {
+            if snap == "in" && (gt[2].abs() > 1e-15 || gt[4].abs() > 1e-15) {
+                return Err(savvy::Error::new(
+                    "`snap = \"in\"` is ambiguous on rotated rasters; use `snap = \"out\"` or warp to a north-up grid first",
+                ));
+            }
+            let (c0, c1, r0, r1) = match snap {
+                "out" => (min_c.floor(), max_c.ceil(), min_r.floor(), max_r.ceil()),
+                "in" => (min_c.ceil(), max_c.floor(), min_r.ceil(), max_r.floor()),
+                _ => (min_c.round(), max_c.round(), min_r.round(), max_r.round()),
+            };
+            let col_start = (c0.max(0.0) as usize).min(cols);
+            let col_end = (c1.max(0.0) as usize).min(cols);
+            let row_start = (r0.max(0.0) as usize).min(rows);
+            let row_end = (r1.max(0.0) as usize).min(rows);
+            if col_end <= col_start || row_end <= row_start {
+                return Err(savvy::Error::new("Crop extent does not intersect raster bounds"));
+            }
+            let empty_bands = savvy::OwnedIntegerSexp::new(0)?;
+            return r.read_window(
+                col_start as i32,
+                row_start as i32,
+                (col_end - col_start) as i32,
+                (row_end - row_start) as i32,
+                IntegerSexp::try_from(Sexp::from(empty_bands))?,
+                -1,
+                false,
+            );
+        }
+    } else if snap == "in" || snap == "out" {
+        return Err(savvy::Error::new("Cannot apply pixel `snap` on a raster without an invertible affine geotransform"));
+    }
+
+    // Degenerate geotransform fallback via `warp_lazy`
     let mut lazy_mut = lazy;
-    let opts = WarpOptions { extent: Some((xmin, ymin, xmax, ymax)), ..Default::default() };
-    let ds = warp_lazy(&mut lazy_mut, &opts).map_err(to_err)?;
+    let src_srs_opt = if r.crs_override.is_some() {
+        let s = r.effective_srs()?;
+        if s.is_unknown() { None } else { Some(s) }
+    } else {
+        None
+    };
+    let opts = WarpOptions { src_srs: src_srs_opt, extent: Some((xmin, ymin, xmax, ymax)), ..Default::default() };
+    let mut ds = warp_lazy(&mut lazy_mut, &opts).map_err(to_err)?;
+    if r.names_override.is_some() {
+        set_band_descriptions(&mut ds, &r.effective_names()?);
+    }
     Ok(TrRast::from_dataset(ds, None))
+}
+
+fn pick_unused_int_sentinel(dt: terrio::DataType, retained_vals: &[f64]) -> Option<f64> {
+    let (lo_f, hi_f) = int_dtype_bounds(dt)?;
+    let default_cand = default_nodata_for(dt);
+    if !retained_vals.contains(&default_cand) {
+        return Some(default_cand);
+    }
+    if lo_f <= 0.0 && hi_f >= 0.0 && !retained_vals.contains(&0.0) {
+        return Some(0.0);
+    }
+    // Search downward from `hi` (bounded to 65,536 probes so 32/64-bit searches finish in microseconds)
+    let hi_i = hi_f.min(f64::from(i32::MAX)) as i64;
+    let lo_i = lo_f.max(f64::from(i32::MIN)) as i64;
+    let max_probes = 65_536i64;
+    for step in 0..=max_probes.min(hi_i.saturating_sub(lo_i)) {
+        let cand = (hi_i - step) as f64;
+        if cand >= lo_f && cand <= hi_f && !retained_vals.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn promote_dtype_for_mask(dt: terrio::DataType) -> (terrio::DataType, f64) {
+    use terrio::DataType;
+    match dt {
+        DataType::U8 => (DataType::U16, f64::from(u16::MAX)),
+        DataType::I8 => (DataType::I16, f64::from(i16::MIN)),
+        DataType::U16 => (DataType::U32, f64::from(u32::MAX)),
+        DataType::I16 => (DataType::I32, f64::from(i32::MIN)),
+        _ => (DataType::F64, f64::NAN),
+    }
 }
 
 // Crop and/or mask a raster against a polygon `TrVect` cutline.
@@ -149,8 +255,7 @@ pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp, snap: &str) -> savvy::Result
 pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, touches: bool) -> savvy::Result<TrRast> {
     let layer = v.active_layer()?;
     let mut work_layer = layer.clone();
-    let r_lazy = r.to_lazy_handle()?;
-    let r_srs = r_lazy.crs();
+    let r_srs = r.effective_srs()?;
     let v_srs = SpatialRef::from_layer(layer);
     if !r_srs.is_unknown() && !v_srs.is_unknown() && !r_srs.same_as(&v_srs) {
         work_layer = terrio::vector::reproject_layer(layer, &r_srs).map_err(to_err)?;
@@ -180,28 +285,60 @@ pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, touches: bool) -> s
 
     let npix = ds.raster.rows * ds.raster.cols;
     let nbands = ds.band_count();
-    let dt = ds.raster.data_type;
-    let nd = ds.nodata().unwrap_or_else(|| default_nodata_for(dt));
-    if !ds.has_nodata {
-        ds.has_nodata = true;
-        ds.raster.nodata = nd;
-        ds.band_nodata = vec![Some(nd); nbands];
+    let mut out_dt = ds.raster.data_type;
+
+    let band_pixels: Vec<Vec<f64>> = (0..nbands).map(|b| ds.raster.band_to_vec_f64(b)).collect();
+    let mut per_band_nd: Vec<f64> = Vec::with_capacity(nbands);
+    let mut needs_promotion = false;
+
+    for (b, bvals) in band_pixels.iter().enumerate() {
+        let declared = ds.band_nodata.get(b).copied().flatten().or(ds.has_nodata.then_some(ds.raster.nodata));
+        if let Some(bnd) = declared {
+            per_band_nd.push(bnd);
+        } else if is_float_dtype(out_dt) {
+            per_band_nd.push(f64::NAN);
+        } else {
+            let retained: Vec<f64> = bvals.iter().enumerate().filter(|(i, _)| mask_vals[*i] != 0.0).map(|(_, &v)| v).collect();
+            if let Some(unused) = pick_unused_int_sentinel(out_dt, &retained) {
+                per_band_nd.push(unused);
+            } else {
+                needs_promotion = true;
+                break;
+            }
+        }
     }
 
-    // Apply polygon mask across all bands
+    let orig_has_nd = ds.has_nodata;
+    let orig_rast_nd = ds.raster.nodata;
+    let orig_band_nd = ds.band_nodata.clone();
+
+    if needs_promotion {
+        let (prom_dt, prom_nd) = promote_dtype_for_mask(out_dt);
+        out_dt = prom_dt;
+        ds.raster.data_type = out_dt;
+        per_band_nd = vec![prom_nd; nbands];
+    }
+
+    ds.has_nodata = true;
+    ds.raster.nodata = per_band_nd.first().copied().unwrap_or(f64::NAN);
+    ds.band_nodata = per_band_nd.iter().map(|&nd| Some(nd)).collect();
+
+    // Apply polygon mask across all bands using each band's own nodata sentinel
     let mut all_vals = Vec::with_capacity(nbands * npix);
-    for b in 0..nbands {
-        let bvals = ds.raster.band_to_vec_f64(b);
+    for (b, bvals) in band_pixels.into_iter().enumerate() {
+        let band_nd = per_band_nd[b];
+        let old_nd = orig_band_nd.get(b).copied().flatten().or(orig_has_nd.then_some(orig_rast_nd));
         for (idx, val) in bvals.into_iter().enumerate() {
-            if mask_vals[idx] == 0.0 {
-                all_vals.push(nd);
+            let was_existing_nd = old_nd.is_some_and(|nd| (nd.is_nan() && val.is_nan()) || (!nd.is_nan() && val == nd));
+            if mask_vals[idx] == 0.0 || was_existing_nd {
+                all_vals.push(band_nd);
             } else {
                 all_vals.push(val);
             }
         }
     }
-    ds.raster.data = terrio::raster::RasterData::from_f64_vec(ds.raster.data_type, all_vals);
-    let _ = Cutline::from_vector; // keep Cutline available if needed
+    ds.raster.data = terrio::raster::RasterData::from_f64_vec(out_dt, all_vals);
+    let _ = Cutline::from_vector;
     Ok(TrRast::from_dataset(ds, None))
 }
 
@@ -275,21 +412,30 @@ pub fn tr_rasterize_impl(
         vec![0.0]
     };
 
-    let opts = RasterizeOptions {
-        burn_values: burn_vals,
-        attribute: attr_opt,
-        grid: Some(grid),
-        init: init_vals,
-        nodata: nd_val,
-        all_touched: touches,
-        merge: if add { MergeAlg::Add } else { MergeAlg::Replace },
-        ..Default::default()
-    };
-
     let out_ds = if update {
+        let opts = RasterizeOptions {
+            burn_values: burn_vals,
+            attribute: attr_opt,
+            grid: None,
+            init: Vec::new(),
+            nodata: None,
+            all_touched: touches,
+            merge: if add { MergeAlg::Add } else { MergeAlg::Replace },
+            ..Default::default()
+        };
         let tmpl_ds = template.materialize_dataset()?;
         rasterize_on(&tmpl_ds, &[work_layer], &opts).map_err(to_err)?
     } else {
+        let opts = RasterizeOptions {
+            burn_values: burn_vals,
+            attribute: attr_opt,
+            grid: Some(grid),
+            init: init_vals,
+            nodata: nd_val,
+            all_touched: touches,
+            merge: if add { MergeAlg::Add } else { MergeAlg::Replace },
+            ..Default::default()
+        };
         rasterize(&[work_layer], &opts).map_err(to_err)?
     };
     Ok(TrRast::from_dataset(out_ds, None))
@@ -312,7 +458,6 @@ pub fn tr_sample_impl(
         return Err(savvy::Error::new("`x` and `y` must have equal length"));
     }
     let resampling = Resampling::parse(method).map_err(to_err)?;
-    let pos_crs = if crs.trim().is_empty() { PositionCrs::Dataset } else { PositionCrs::parse(crs).map_err(to_err)? };
     let mut band_vec = Vec::new();
     for &b in bands.iter() {
         if b <= 0 {
@@ -321,17 +466,41 @@ pub fn tr_sample_impl(
         band_vec.push(b as usize);
     }
     let ov = if overview >= 0 { Some(overview as usize) } else { None };
-
+    let eff_names = r.effective_names()?;
+    let eff_srs = r.effective_srs()?;
     let mut lazy = r.to_lazy_handle()?;
     let total_bands = lazy.band_count();
     let queried_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec.clone() };
-    let meta = lazy.band_metadata().to_vec();
 
-    let positions: Vec<Position> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(&xi, &yi)| if xi.is_na() || yi.is_na() { Position::new(f64::NAN, f64::NAN) } else { Position::new(xi, yi) })
-        .collect();
+    let (pos_crs, positions): (PositionCrs, Vec<Position>) = if r.crs_override.is_some() && !crs.trim().is_empty() {
+        let req_srs = match crs.trim().to_ascii_lowercase().as_str() {
+            "wgs84" => SpatialRef::from_epsg(4326).map_err(to_err)?,
+            _ => SpatialRef::parse(crs.trim()).map_err(to_err)?,
+        };
+        if !eff_srs.is_unknown() && !req_srs.same_as(&eff_srs) {
+            let tx = Transformer::new(&req_srs, &eff_srs).map_err(to_err)?;
+            let mut pairs: Vec<(f64, f64)> =
+                x.iter().zip(y.iter()).map(|(&xi, &yi)| if xi.is_na() || yi.is_na() { (f64::NAN, f64::NAN) } else { (xi, yi) }).collect();
+            tx.transform_slice_or_nan(&mut pairs).map_err(to_err)?;
+            (PositionCrs::Dataset, pairs.into_iter().map(|(px, py)| Position::new(px, py)).collect())
+        } else {
+            (
+                PositionCrs::Dataset,
+                x.iter()
+                    .zip(y.iter())
+                    .map(|(&xi, &yi)| if xi.is_na() || yi.is_na() { Position::new(f64::NAN, f64::NAN) } else { Position::new(xi, yi) })
+                    .collect(),
+            )
+        }
+    } else {
+        let pc = if crs.trim().is_empty() { PositionCrs::Dataset } else { PositionCrs::parse(crs).map_err(to_err)? };
+        let pts = x
+            .iter()
+            .zip(y.iter())
+            .map(|(&xi, &yi)| if xi.is_na() || yi.is_na() { Position::new(f64::NAN, f64::NAN) } else { Position::new(xi, yi) })
+            .collect();
+        (pc, pts)
+    };
 
     let opts = PixelInfoOptions {
         bands: band_vec,
@@ -348,8 +517,7 @@ pub fn tr_sample_impl(
     let mut out = OwnedListSexp::new(n_b, true)?;
 
     for (j, &b1) in queried_bands.iter().enumerate() {
-        let col_name =
-            meta.get(b1 - 1).and_then(|m| m.description.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("lyr.{b1}"));
+        let col_name = eff_names.get(b1 - 1).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("lyr.{b1}"));
         let mut col = OwnedRealSexp::new(n_pts)?;
         for (i, loc) in info.locations.iter().enumerate() {
             let val_opt = loc.bands.get(j).and_then(|bv| if unscale { bv.unscaled.or(bv.value) } else { bv.value });
@@ -370,7 +538,7 @@ pub fn tr_zonal_impl(r: &TrRast, zones: &TrVect, stats: StringSexp, fractional: 
     let mut parsed_stats = Vec::with_capacity(stats.len());
     for s in stats.iter() {
         let normalized = match s.trim().to_ascii_lowercase().as_str() {
-            "sd" | "stdev" | "std" => "std_dev".to_string(),
+            "sd" | "stdev" | "std" | "std_dev" => "stddev".to_string(),
             other => other.to_string(),
         };
         let st = Statistic::parse(&normalized).map_err(to_err)?;
@@ -380,20 +548,30 @@ pub fn tr_zonal_impl(r: &TrRast, zones: &TrVect, stats: StringSexp, fractional: 
         parsed_stats.push(Statistic::Mean);
     }
 
+    let eff_names = r.effective_names()?;
+    let eff_srs = r.effective_srs()?;
     let lazy = r.to_lazy_handle()?;
     let nbands = lazy.band_count();
-    let meta = lazy.band_metadata().to_vec();
     let zbands: Vec<ZonalBand> = (1..=nbands)
         .map(|b1| {
             let prefix = if nbands == 1 {
                 "__z_".to_string()
             } else {
-                let nm = meta.get(b1 - 1).and_then(|m| m.description.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("b{b1}"));
+                let nm = eff_names.get(b1 - 1).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("b{b1}"));
                 format!("{nm}_")
             };
             ZonalBand::new(b1, prefix)
         })
         .collect();
+
+    let mut zone_work = zones.active_layer()?.clone();
+    if r.crs_override.is_some() {
+        let z_srs = SpatialRef::from_layer(&zone_work);
+        if !z_srs.is_unknown() && !eff_srs.is_unknown() && !z_srs.same_as(&eff_srs) {
+            zone_work = terrio::vector::reproject_layer(&zone_work, &eff_srs).map_err(to_err)?;
+        }
+        lazy.crs().apply_to_layer(&mut zone_work);
+    }
 
     let mut sources = vec![ZonalSource { raster: ZonalRaster::Open(lazy), bands: zbands }];
 
@@ -406,8 +584,7 @@ pub fn tr_zonal_impl(r: &TrRast, zones: &TrVect, stats: StringSexp, fractional: 
         decimal_places: None,
     };
 
-    let zone_layer = zones.active_layer()?;
-    let res_layer = zonal_stats(zone_layer, &mut sources, &opts).map_err(to_err)?;
+    let res_layer = zonal_stats(&zone_work, &mut sources, &opts).map_err(to_err)?;
     layer_attributes_to_sexp(&res_layer)
 }
 
@@ -419,27 +596,44 @@ pub fn tr_zonal_weighted_impl(
     weight_rast: &TrRast,
     stats: StringSexp,
     fractional: bool,
+    touches: bool,
 ) -> savvy::Result<Sexp> {
     let mut parsed_stats = Vec::with_capacity(stats.len());
     for s in stats.iter() {
         let normalized = match s.trim().to_ascii_lowercase().as_str() {
             "mean" | "weighted_mean" => "weighted_mean".to_string(),
             "sum" | "weighted_sum" => "weighted_sum".to_string(),
-            "sd" | "std_dev" | "weighted_std_dev" | "weighted_sd" => "weighted_std_dev".to_string(),
+            "sd" | "stdev" | "std" | "std_dev" | "weighted_std_dev" | "weighted_sd" | "weighted_stddev" => "weighted_stddev".to_string(),
             other => other.to_string(),
         };
         parsed_stats.push(Statistic::parse(&normalized).map_err(to_err)?);
     }
 
+    let eff_names = r.effective_names()?;
+    let eff_srs = r.effective_srs()?;
     let lazy = r.to_lazy_handle()?;
     let w_lazy = weight_rast.to_lazy_handle()?;
     let nbands = lazy.band_count();
     let zbands: Vec<ZonalBand> = (1..=nbands)
         .map(|b1| {
-            let prefix = if nbands == 1 { "__z_".to_string() } else { format!("b{b1}_") };
+            let prefix = if nbands == 1 {
+                "__z_".to_string()
+            } else {
+                let nm = eff_names.get(b1 - 1).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("b{b1}"));
+                format!("{nm}_")
+            };
             ZonalBand::new(b1, prefix)
         })
         .collect();
+
+    let mut zone_work = zones.active_layer()?.clone();
+    if r.crs_override.is_some() {
+        let z_srs = SpatialRef::from_layer(&zone_work);
+        if !z_srs.is_unknown() && !eff_srs.is_unknown() && !z_srs.same_as(&eff_srs) {
+            zone_work = terrio::vector::reproject_layer(&zone_work, &eff_srs).map_err(to_err)?;
+        }
+        lazy.crs().apply_to_layer(&mut zone_work);
+    }
 
     let mut sources = vec![ZonalSource { raster: ZonalRaster::Open(lazy), bands: zbands }];
 
@@ -447,13 +641,12 @@ pub fn tr_zonal_weighted_impl(
         fractional,
         weights: Some(ZonalWeight::new(w_lazy, 1)),
         stats: parsed_stats,
-        all_touched: false,
+        all_touched: if fractional { false } else { touches },
         dst_srs: None,
         decimal_places: None,
     };
 
-    let zone_layer = zones.active_layer()?;
-    let res_layer = zonal_stats(zone_layer, &mut sources, &opts).map_err(to_err)?;
+    let res_layer = zonal_stats(&zone_work, &mut sources, &opts).map_err(to_err)?;
     layer_attributes_to_sexp(&res_layer)
 }
 
@@ -485,7 +678,15 @@ pub fn tr_contour_impl(
         opts.field_name = field_name.to_string();
     }
     let mut lazy = r.to_lazy_handle()?;
-    let layer = contour_lazy(&mut lazy, &opts).map_err(to_err)?;
+    let mut layer = contour_lazy(&mut lazy, &opts).map_err(to_err)?;
+    if r.crs_override.is_some() {
+        let eff_srs = r.effective_srs()?;
+        if eff_srs.is_unknown() {
+            layer.crs = None;
+        } else {
+            eff_srs.apply_to_layer(&mut layer);
+        }
+    }
     Ok(TrVect::from_layer(layer, VectorDriver::GeoJSON))
 }
 

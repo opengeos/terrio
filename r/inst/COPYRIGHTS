@@ -1,10 +1,14 @@
 Copyright and license summary for R package 'terrio':
 
-- R bindings and upstream 'terrio' Rust library:
+- R package bindings ('terrio'):
   Copyright (c) 2026 Qiusheng Wu and Terrio contributors (MIT).
+
+- Upstream 'terrio' Rust geospatial engine (MIT AND MPL-2.0 AND Apache-2.0):
+  Copyright (c) 2026 Qiusheng Wu and Terrio contributors.
   Upstream 'terrio' includes pure-Rust ports and adaptations from GDAL, PROJ,
   exactextract (Apache-2.0), and c-blosc/FastLZ (BSD-3-Clause/MIT);
-  see upstream NOTICE files in the vendored 'terrio' and 'terrio-crs' crates.
+  see installed NOTICE.terrio and NOTICE.terrio-crs files (inst/NOTICE.terrio,
+  inst/NOTICE.terrio-crs).
 
 - License distribution across vendored Rust crates (full attribution in inst/AUTHORS):
   * (Apache-2.0 OR MIT) AND BSD-3-Clause (1 crate(s))

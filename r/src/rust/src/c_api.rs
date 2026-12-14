@@ -570,12 +570,12 @@ pub fn self_test_c_abi(tmp_tif: &str) -> Result<(), String> {
         return Err(format!("Unexpected dims ({rows}, {cols}, {bands})"));
     }
     for k in 0..6 {
-        if (gt_read[k] - gt[k]).abs() > 1e-12 {
+        if !gt_read[k].is_finite() || (gt_read[k] - gt[k]).abs() > 1e-12 {
             unsafe { (abi.stack_free)(handle) };
             return Err(format!("Unexpected geotransform: {gt_read:?} vs {gt:?}"));
         }
     }
-    if (nd_read - (-9999.0)).abs() > 1e-6 {
+    if !nd_read.is_finite() || (nd_read - (-9999.0)).abs() > 1e-6 {
         unsafe { (abi.stack_free)(handle) };
         return Err(format!("Unexpected nodata: {nd_read}"));
     }

@@ -214,14 +214,24 @@ test_that("GeoParquet v1.1 metadata builder, covering bbox, and CRS null/omitted
   expect_true(is.list(geo_obj$columns$geometry$crs))
   expect_equal(geo_obj$columns$geometry$covering$bbox$xmin, list("geometry_bbox", "xmin"))
 
-  # Verify null-geometry covering bbox row has struct null validity and finite 0.0 (non-NaN) child floats
+  # Verify null-geometry covering bbox row has parent struct null validity AND finite 0.0 (non-NaN) child floats
   if (requireNamespace("nanoarrow", quietly = TRUE)) {
     old_opt <- options(nanoarrow.warn_unregistered_extension = FALSE)
     on.exit(options(old_opt), add = TRUE)
     st <- nanoarrow::nanoarrow_allocate_array_stream()
     terrio:::tr_vect_export_arrow_stream_impl(vh, st, 10L, TRUE, bbox_col)
-    df_raw <- nanoarrow::convert_array_stream(st)
-    expect_true(all(!is.nan(df_raw$geometry_bbox$xmin)))
+    batch <- st$get_next()
+    st$release()
+
+    bbox_arr <- batch$children[[bbox_col]]
+    expect_equal(bbox_arr$null_count, 1L)
+    # Validity bitmap bit 0 == 1 (valid), bit 1 == 0 (null) -> first byte & 0x03 == 0x01
+    val_bytes <- as.raw(bbox_arr$buffers[[1L]])
+    expect_equal(as.integer(val_bytes[1L]) %% 4L, 1L)
+
+    xmin_child <- nanoarrow::convert_array(bbox_arr$children$xmin, double())
+    expect_true(all(!is.nan(xmin_child)))
+    expect_equal(xmin_child[2L], 0.0)
   }
 
   # Parser: omitted `crs` -> OGC:CRS84; explicit `"crs": null` -> `__TERRIO_NULL_CRS__` -> empty CRS
@@ -366,14 +376,31 @@ test_that("tr_data_uri and tr_range_handler implement RFC 4648, RFC 9110 Range, 
   expect_equal(r_multi$status, 200L)
   expect_equal(r_multi$body, payload)
 
-  # HEAD range -> 206 with empty body and exact Content-Length
+  # Unsupported range unit (RFC 9110 §14.2) -> ignored, returns 200 full representation
+  r_unit <- h(list(REQUEST_METHOD = "GET", HTTP_RANGE = "items=0-1"))
+  expect_equal(r_unit$status, 200L)
+  expect_equal(r_unit$body, payload)
+
+  # Full-content strong ETag: mutating a single interior byte changes the validator
+  p_a <- as.raw(c(1, 2, 3, 4, 5))
+  p_b <- as.raw(c(1, 2, 9, 4, 5))
+  etag_a <- tr_range_handler(p_a)(list(REQUEST_METHOD = "HEAD"))$headers[["ETag"]]
+  etag_b <- tr_range_handler(p_b)(list(REQUEST_METHOD = "HEAD"))$headers[["ETag"]]
+  expect_false(identical(etag_a, etag_b))
+  expect_false(startsWith(etag, "W/"))
+
+  # HEAD ignores Range (RFC 9110 §14.2) -> 200 with empty body and full Content-Length
   r_head <- h(list(REQUEST_METHOD = "HEAD", HTTP_RANGE = "bytes=0-9"))
-  expect_equal(r_head$status, 206L)
-  expect_equal(r_head$headers[["Content-Length"]], "10")
+  expect_equal(r_head$status, 200L)
+  expect_equal(r_head$headers[["Content-Length"]], "100")
   expect_length(r_head$body, 0L)
 
-  # If-Range mismatch -> 200 full payload; If-Range match -> 206 partial
-  r_ifr_miss <- h(list(REQUEST_METHOD = "GET", HTTP_RANGE = "bytes=0-9", HTTP_IF_RANGE = "W/\"stale\""))
+  # If-Range requires strong validator match (RFC 9110 §13.1.5): weak tag -> 200 full; strong match -> 206
+  r_ifr_weak <- h(list(REQUEST_METHOD = "GET", HTTP_RANGE = "bytes=0-9", HTTP_IF_RANGE = paste0("W/", etag)))
+  expect_equal(r_ifr_weak$status, 200L)
+  expect_length(r_ifr_weak$body, 100L)
+
+  r_ifr_miss <- h(list(REQUEST_METHOD = "GET", HTTP_RANGE = "bytes=0-9", HTTP_IF_RANGE = "\"stale\""))
   expect_equal(r_ifr_miss$status, 200L)
   expect_length(r_ifr_miss$body, 100L)
 

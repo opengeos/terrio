@@ -18,8 +18,10 @@ An object of class \code{"terrio_arrow_source"} carrying \code{path},
 \description{
 Wraps an \code{arrow::FileSystem} (\code{arrow::s3_bucket()}, \code{arrow::gs_bucket()},
 \code{arrow::SubTreeFileSystem}, or \code{arrow::LocalFileSystem}) into a zero-TLS
-random-access source accepted directly by \code{\link[=tr_rast]{tr_rast()}}, \code{\link[=tr_vect]{tr_vect()}},
-\code{\link[=tr_tiles]{tr_tiles()}}, and \code{\link[=tr_rast_zarr_remote]{tr_rast_zarr_remote()}}.
+random-access source accepted directly by \code{\link[=tr_rast]{tr_rast()}}, \code{\link[=tr_tiles]{tr_tiles()}},
+\code{\link[=tr_rast_zarr_remote]{tr_rast_zarr_remote()}}, and \code{\link[=tr_vect]{tr_vect()}} (for random-access \code{FlatGeobuf}
+\code{.fgb} and \code{GeoParquet} \code{.parquet} objects; for other vector formats, read
+bytes or open local files via the standard \code{\link[=tr_vect]{tr_vect()}} workflow).
 }
 \examples{
 if (requireNamespace("arrow", quietly = TRUE)) {

@@ -18,8 +18,9 @@ use savvy::{OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedStringSexp, 
 use terrio::formats::{RasterDriver, VectorDriver};
 
 pub use arrow_ffi::{
-    tr_alloc_arrow_stream_impl, tr_base64_encode_impl, tr_geoparquet_meta_build_impl, tr_geoparquet_meta_parse_impl,
-    tr_move_arrow_stream_impl, tr_vect_choose_geom_col_impl, tr_vect_export_arrow_stream_impl, tr_vect_import_arrow_stream_impl,
+    tr_alloc_arrow_stream_impl, tr_base64_encode_impl, tr_etag_validator_impl, tr_geoparquet_meta_build_impl,
+    tr_geoparquet_meta_parse_impl, tr_move_arrow_stream_impl, tr_vect_choose_geom_col_impl, tr_vect_export_arrow_stream_impl,
+    tr_vect_import_arrow_stream_impl,
 };
 pub use cube::{TrCube, TrTiles};
 pub use ops::{

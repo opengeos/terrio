@@ -206,12 +206,19 @@
     return(NULL)
   }
   if (res$status_code %in% c(200L, 206L)) {
-    if (identical(kind, "at") && res$status_code == 200L) {
+    if (res$status_code == 200L) {
       total <- as.double(length(res$content))
-      s1 <- floor(offset) + 1.0
-      if (s1 > total) return(raw(0))
-      s2 <- min(total, floor(offset + length))
-      return(res$content[seq.int(s1, s2)])
+      if (identical(kind, "at")) {
+        s1 <- floor(offset) + 1.0
+        if (s1 > total || floor(length) <= 0.0) return(raw(0))
+        s2 <- min(total, floor(offset + length))
+        return(res$content[seq.int(s1, s2)])
+      }
+      if (identical(kind, "suffix")) {
+        n_take <- min(total, floor(length))
+        if (n_take <= 0.0 || total == 0.0) return(raw(0))
+        return(res$content[seq.int(total - n_take + 1.0, total)])
+      }
     }
     return(res$content)
   }

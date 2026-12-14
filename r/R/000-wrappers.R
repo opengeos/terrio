@@ -88,6 +88,11 @@ NULL
 }
 
 
+`tr_etag_validator_impl` <- function(`raw`) {
+  .Call(savvy_tr_etag_validator_impl__impl, `raw`)
+}
+
+
 `tr_geoparquet_meta_build_impl` <- function(`v`, `geom_col`, `bbox_col`) {
   `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
   .Call(savvy_tr_geoparquet_meta_build_impl__impl, `v`, `geom_col`, `bbox_col`)
@@ -192,11 +197,11 @@ NULL
 }
 
 
-`tr_zonal_weighted_impl` <- function(`r`, `zones`, `weight_rast`, `stats`, `fractional`) {
+`tr_zonal_weighted_impl` <- function(`r`, `zones`, `weight_rast`, `stats`, `fractional`, `touches`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   `zones` <- .savvy_extract_ptr(`zones`, "terrio::TrVect")
   `weight_rast` <- .savvy_extract_ptr(`weight_rast`, "terrio::TrRast")
-  .Call(savvy_tr_zonal_weighted_impl__impl, `r`, `zones`, `weight_rast`, `stats`, `fractional`)
+  .Call(savvy_tr_zonal_weighted_impl__impl, `r`, `zones`, `weight_rast`, `stats`, `fractional`, `touches`)
 }
 
 ### wrapper functions for TrCube
@@ -237,6 +242,12 @@ NULL
   }
 }
 
+`TrCube_isel_axis_pos` <- function(self) {
+  function(`axis_0based`, `index_0based`) {
+    .savvy_wrap_TrCube(.Call(savvy_TrCube_isel_axis_pos__impl, `self`, `axis_0based`, `index_0based`))
+  }
+}
+
 `TrCube_isel_dim` <- function(self) {
   function(`dimension`, `index_0based`) {
     .savvy_wrap_TrCube(.Call(savvy_TrCube_isel_dim__impl, `self`, `dimension`, `index_0based`))
@@ -258,6 +269,12 @@ NULL
 `TrCube_shape` <- function(self) {
   function() {
     .Call(savvy_TrCube_shape__impl, `self`)
+  }
+}
+
+`TrCube_slice_axis_pos` <- function(self) {
+  function(`axis_0based`, `start_0based`, `count`, `step`) {
+    .savvy_wrap_TrCube(.Call(savvy_TrCube_slice_axis_pos__impl, `self`, `axis_0based`, `start_0based`, `count`, `step`))
   }
 }
 
@@ -288,10 +305,12 @@ NULL
   e$`data_type` <- `TrCube_data_type`(ptr)
   e$`dim_names` <- `TrCube_dim_names`(ptr)
   e$`driver_name` <- `TrCube_driver_name`(ptr)
+  e$`isel_axis_pos` <- `TrCube_isel_axis_pos`(ptr)
   e$`isel_dim` <- `TrCube_isel_dim`(ptr)
   e$`read_buffer` <- `TrCube_read_buffer`(ptr)
   e$`select_array` <- `TrCube_select_array`(ptr)
   e$`shape` <- `TrCube_shape`(ptr)
+  e$`slice_axis_pos` <- `TrCube_slice_axis_pos`(ptr)
   e$`slice_dim` <- `TrCube_slice_dim`(ptr)
   e$`transpose` <- `TrCube_transpose`(ptr)
   e$`write_zarr` <- `TrCube_write_zarr`(ptr)
@@ -850,8 +869,8 @@ class(`TrTiles`) <- c("terrio::TrTiles__bundle", "savvy_terrio__sealed")
   .savvy_wrap_TrVect(.Call(savvy_TrVect_from_wkb__impl, `wkb_list`, `col_names`, `col_types`, `cols_list`, `crs`, `layer_name`))
 }
 
-`TrVect`$`open_bytes` <- function(`raw`, `name`, `layer`, `bbox`) {
-  .savvy_wrap_TrVect(.Call(savvy_TrVect_open_bytes__impl, `raw`, `name`, `layer`, `bbox`))
+`TrVect`$`open_bytes` <- function(`raw`, `name`, `layer`, `bbox`, `skip`, `max_features`) {
+  .savvy_wrap_TrVect(.Call(savvy_TrVect_open_bytes__impl, `raw`, `name`, `layer`, `bbox`, `skip`, `max_features`))
 }
 
 `TrVect`$`open_path` <- function(`path`, `layer`, `bbox`, `skip`, `max_features`) {
