@@ -700,10 +700,8 @@ pub fn translate_lazy_to_file(
     if o.assign_ullr.is_none() {
         src.keep_unreferenced(&mut options, path);
     }
-    // Overviews are computed in the source's block geometry, as `LazyRaster::write` and GDAL do:
-    // Cubic and Lanczos read their neighbours along a chunk row, so the chunk width matters.
     if options.source_block_size.is_none() {
-        options.source_block_size = src.block_size();
+        options.source_block_size = vrt_source_block(src, o, overview);
     }
     // A COG's writer compresses with a thread's buffers each: under a memory limit, with as many
     // threads as the limit holds (the file is the same, written more slowly).
@@ -711,6 +709,31 @@ pub fn translate_lazy_to_file(
         return super::strips::with_memory_threads(|| write_lazy(src, o, overview, path, &options, None));
     }
     write_lazy(src, o, overview, path, &options, None)
+}
+
+/// The block size `gdal_translate`'s virtual dataset takes from the source, which GDAL's COG driver
+/// computes overviews in (Cubic and Lanczos read neighbours along a chunk row, so the chunk width
+/// matters): the block of the level read, when the output has the source's size (no `-outsize` or
+/// `-tr`) and its window starts on a block. Otherwise the dataset has 128-pixel blocks (`None`).
+/// An explicit level number (`-ovr 1`) reads that level's blocks and window; `AUTO-n` and `NONE`
+/// keep the full resolution's.
+fn vrt_source_block(src: &LazyRaster, o: &TranslateOptions, overview: OverviewSelection) -> Option<(usize, usize)> {
+    if o.out_size.is_some() || o.resolution.is_some() {
+        return None;
+    }
+    let header = src.header();
+    let (x, y, _, _) = geometry(&header, o).ok()?.win;
+    let overviews = src.overviews();
+    let level = match (overview, crate::resampled_read::fixed_level(overview, &overviews, header.raster.cols)) {
+        (OverviewSelection::Level(_), Some(Some(i))) => Some(i),
+        _ => None,
+    };
+    let (x, y) = level.map_or((x, y), |i| {
+        let (lw, lh) = overviews[i];
+        (x * lw as f64 / header.raster.cols as f64, y * lh as f64 / header.raster.rows as f64)
+    });
+    let (bw, bh) = src.level_block_size(level)?;
+    (x % bw as f64 == 0.0 && y % bh as f64 == 0.0).then_some((bw, bh))
 }
 
 /// [`translate_lazy_to_file`], in strips of `rows_per_strip` rows (by default, about 64 MB).
@@ -2545,15 +2568,11 @@ mod tests {
         assert!(!png_out.exists());
     }
 
-    /// A Float64 cubic COG overview across `+infinity` is computed in the source's 512-pixel
-    /// blocks, as `terrio convert` and `gdal_translate -of COG` of GDAL 3.13.3 compute it (the
-    /// NaN fallback reads neighbours along the block row): translate writes the file convert
-    /// writes (the source `inf_f64.tif`: 4096 x 2048, `+inf` before column 1034 and `-1` after).
-    #[test]
-    fn a_translated_cubic_cog_overview_is_computed_in_the_source_blocks() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A 4096 x 2048 Float64 GeoTIFF of `tile`-pixel tiles, `+infinity` before column `boundary`
+    /// and `-1` after, and the options of a Cubic COG of 256-pixel tiles.
+    fn infinity_source(dir: &std::path::Path, name: &str, boundary: usize, tile: u32) -> (String, crate::RasterWriteOptions) {
         let (cols, rows) = (4096, 2048);
-        let values: Vec<f64> = (0..cols * rows).map(|i| if i % cols < 1034 { f64::INFINITY } else { -1.0 }).collect();
+        let values: Vec<f64> = (0..cols * rows).map(|i| if i % cols < boundary { f64::INFINITY } else { -1.0 }).collect();
         let raster = Raster::from_data_native(
             RasterConfig { cols, rows, bands: 1, data_type: DataType::F64, ..Default::default() },
             RasterData::F64(values),
@@ -2561,10 +2580,10 @@ mod tests {
         .unwrap();
         let mut ds = RasterDataset::new(raster, false);
         ds.set_geo_transform([0.0, 1.0, 0.0, rows as f64, 0.0, -1.0]);
-        let src = dir.path().join("inf_f64.tif").to_string_lossy().into_owned();
+        let src = dir.join(name).to_string_lossy().into_owned();
         let tiled = crate::RasterWriteOptions {
             compression: Some("DEFLATE".into()),
-            tile_size: Some(512),
+            tile_size: Some(tile),
             creation_options: vec![("TILED".into(), "YES".into())],
             ..Default::default()
         };
@@ -2575,11 +2594,28 @@ mod tests {
             creation_options: vec![("BLOCKSIZE".into(), "256".into()), ("RESAMPLING".into(), "CUBIC".into())],
             ..Default::default()
         };
+        (src, cog)
+    }
+
+    /// The bytes of `src` translated to a COG with `options`.
+    fn translated_cog(src: &str, options: &TranslateOptions, cog: &crate::RasterWriteOptions, out: &std::path::Path) -> Vec<u8> {
+        let mut lazy = crate::open_raster_lazy(src).unwrap();
+        let path = out.to_string_lossy().into_owned();
+        translate_lazy_to_file(&mut lazy, options, OverviewSelection::Auto, &path, cog).unwrap();
+        std::fs::read(path).unwrap()
+    }
+
+    /// A Float64 cubic COG overview across `+infinity` is computed in the source's 512-pixel
+    /// blocks, as `terrio convert` and `gdal_translate -of COG` of GDAL 3.13.3 compute it (the
+    /// NaN fallback reads neighbours along the block row): translate writes the file convert
+    /// writes (the source `inf_f64.tif`: 4096 x 2048, `+inf` before column 1034 and `-1` after).
+    #[test]
+    fn a_translated_cubic_cog_overview_is_computed_in_the_source_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, cog) = infinity_source(dir.path(), "inf_f64.tif", 1034, 512);
         let converted = dir.path().join("convert.tif").to_string_lossy().into_owned();
         crate::open_raster_lazy(&src).unwrap().write(&converted, &cog).unwrap();
-        let translated = dir.path().join("translate.tif").to_string_lossy().into_owned();
-        let mut lazy = crate::open_raster_lazy(&src).unwrap();
-        translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, &translated, &cog).unwrap();
+        let translated = translated_cog(&src, &TranslateOptions::default(), &cog, &dir.path().join("translate.tif"));
         let level = |path: &str| {
             let mut r = crate::open_raster_lazy(path).unwrap();
             let (w, h) = r.overviews()[0];
@@ -2593,10 +2629,51 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>()
         };
-        let overview = level(&translated);
+        std::fs::write(dir.path().join("translate.tif"), &translated).unwrap();
+        let overview = level(dir.path().join("translate.tif").to_str().unwrap());
         assert!(overview == level(&converted), "the translated overview differs from the converted one");
         // GDAL 3.13.3's overview has 6144 NaN pixels, where 128-pixel chunks give 10232.
         assert_eq!(overview.iter().filter(|b| f64::from_bits(**b).is_nan()).count(), 6144);
-        assert!(std::fs::read(&translated).unwrap() == std::fs::read(&converted).unwrap(), "the files differ");
+        assert!(translated == std::fs::read(&converted).unwrap(), "the files differ");
+    }
+
+    /// `gdal_translate`'s virtual dataset has 128-pixel blocks, and GDAL's COG driver computes the
+    /// overviews in them, when the output is resized or its window does not start on a block of the
+    /// source (GDAL 3.13.3, `gdalinfo` of `-of VRT`): translate computes them in 128-pixel chunks
+    /// too, as of a source of 128-pixel tiles. The boundaries are where 512-pixel chunks differ
+    /// from GDAL's overviews (750 and 512 pixels of the first overview).
+    #[test]
+    fn a_translated_cog_with_a_resized_or_unaligned_output_keeps_128_pixel_overview_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (2140, TranslateOptions { src_win: Some((100.0, 100.0, 3000.0, 1500.0)), ..Default::default() }),
+            (2043, TranslateOptions { out_size: Some((Size::Pixels(2048), Size::Pixels(1024))), ..Default::default() }),
+        ];
+        for (i, (boundary, options)) in cases.iter().enumerate() {
+            let (big, cog) = infinity_source(dir.path(), "tiles512.tif", *boundary, 512);
+            let (small, _) = infinity_source(dir.path(), "tiles128.tif", *boundary, 128);
+            let out = dir.path().join(format!("out{i}.tif"));
+            assert!(
+                translated_cog(&big, options, &cog, &out) == translated_cog(&small, options, &cog, &out),
+                "case {i}: overviews of a source of 512-pixel tiles are not computed in 128-pixel chunks"
+            );
+        }
+    }
+
+    /// The source block a translation keeps: the source's, for a window starting on a block and an
+    /// output of the source's size.
+    #[test]
+    fn a_translation_keeps_the_source_block_for_aligned_windows_without_resizing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, _) = infinity_source(dir.path(), "tiles512.tif", 1034, 512);
+        let lazy = crate::open_raster_lazy(&src).unwrap();
+        let block = |o: &TranslateOptions| vrt_source_block(&lazy, o, OverviewSelection::Auto);
+        assert_eq!(block(&TranslateOptions::default()), Some((512, 512)));
+        assert_eq!(block(&TranslateOptions { src_win: Some((512.0, 1024.0, 3000.0, 1000.0)), ..Default::default() }), Some((512, 512)));
+        assert_eq!(block(&TranslateOptions { src_win: Some((100.0, 0.0, 3000.0, 2048.0)), ..Default::default() }), None);
+        assert_eq!(block(&TranslateOptions { src_win: Some((0.0, 256.0, 4096.0, 1792.0)), ..Default::default() }), None);
+        assert_eq!(block(&TranslateOptions { resolution: Some((20.0, 20.0)), ..Default::default() }), None);
+        let same_size = TranslateOptions { out_size: Some((Size::Pixels(4096), Size::Pixels(2048))), ..Default::default() };
+        assert_eq!(block(&same_size), None);
     }
 }

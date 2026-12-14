@@ -2277,7 +2277,10 @@ pub struct RasterWriteOptions {
     /// The block size `(width, height)` of the raster written, when it is read by blocks: GDAL's
     /// COG driver computes overviews in blocks of that size when it is square (a power of two
     /// from 64 to 4096), of 128 otherwise, and the blocks set how its kernels round. Set by
-    /// [`crate::LazyRaster::write`].
+    /// [`crate::LazyRaster::write`] (the source's block), by the Python `convert`, and by
+    /// `translate_lazy_to_file`, which leaves it unset where `gdal_translate`'s virtual dataset
+    /// does not keep the source's blocks (a resized output, or a window that does not start on a
+    /// block) and takes an overview level's blocks when `-ovr` reads that level alone.
     pub source_block_size: Option<(usize, usize)>,
 }
 
