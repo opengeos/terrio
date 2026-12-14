@@ -1045,8 +1045,8 @@ type VirtualLevel = ((usize, usize), (f64, f64));
 /// of the source: the virtual overviews of its VRT (`VRTDataset::BuildVirtualOverviews`, GDAL
 /// 3.13.3), one per overview of the source that is smaller than the output relative to the
 /// window it reads, at that overview's reduction of the output's size rounded to the nearest pixel
-/// (a size within a pixel of the source's own keeps it). Levels from the first one under 128
-/// pixels stop the list, unless they match a source size. Each level is the same read as the
+/// (a size within a pixel of the source's own keeps it). The first level with a side
+/// under 128 pixels (either side) stops the list, unless it matches a source size. Each level is the same read as the
 /// output's, at its size ([`LazyRead::level`]); an output with none of them gets computed ones.
 fn virtual_overview_sizes(src: &LazyRaster, read: &LazyRead) -> Vec<VirtualLevel> {
     let (fw, fh) = (src.header().raster.cols as f64, src.header().raster.rows as f64);
@@ -1895,6 +1895,16 @@ mod tests {
         // A size within a pixel of a source overview's snaps to it (GDAL: 1024x512, 512x256, 256x128), and
         // its window then ends at the source's edge.
         assert_eq!(write("snap.tif", (2045, 1021), "AUTO").overviews(), [(1024, 512), (512, 256), (256, 128)]);
+        // The list ends at the first level with a side under 128 pixels, whichever side (GDAL 3.13.3: a
+        // 4096x300 source with levels 2048x150 and 1024x75, resized to 4000x280, copies 2000x140 only).
+        let wide = at("wide.tif");
+        crate::write_raster_dataset(&ds(4096, 300), &wide, &Default::default()).unwrap();
+        add_overviews(&wide, &OverviewOptions { levels: vec![2, 4], ..Default::default() }).unwrap();
+        let out = at("wide_out.tif");
+        let options = TranslateOptions { out_size: Some((Size::Pixels(4000), Size::Pixels(280))), ..Default::default() };
+        let cog = crate::RasterWriteOptions { driver: Some(RasterDriver::Cog), ..Default::default() };
+        translate_path_to_file(&wide, &options, OverviewSelection::Auto, &out, &cog).unwrap();
+        assert_eq!(crate::open_raster_lazy(&out).unwrap().overviews(), [(2000, 140)]);
         // `OVERVIEW_COUNT` caps virtual levels (GDAL 3.13.3: none for 0, one for 1); `OVERVIEW_RESAMPLING`
         // is ignored for them, `AREA_MATCHED` included, in the whole and the streamed write.
         let write_co =
