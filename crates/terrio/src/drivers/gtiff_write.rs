@@ -5539,8 +5539,18 @@ impl CogWriter {
         // the pool has threads. Each thread that deflates (the mask's tiles, or the chunks of a
         // DEFLATE or LERC_DEFLATE COG) keeps Deflate's scratch for the next.
         let (threads, (image, mask)) = (crate::par::threads(), self.chunk_work());
+        // Deflate scratch is thread-local on pool workers and persists after each task, so any of
+        // `pool_threads()` workers (and the calling thread when `threads <= 1` runs sequentially)
+        // may retain a copy from earlier calls even under a smaller scoped thread limit. Unmasked
+        // non-Deflate COGs (such as the default LZW 304 MiB path) charge zero scratch.
+        let deflate_workers = if threads <= 1 {
+            let pool = crate::par::pool_threads();
+            if pool > 1 { pool.saturating_add(1) } else { 1 }
+        } else {
+            crate::par::pool_threads().max(1)
+        };
         let deflate_scratch = if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
-            threads.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
+            deflate_workers.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
         } else {
             0
         };
@@ -8198,13 +8208,14 @@ mod tests {
         let mut deflate = CogWriter::create(dir.path().join("deflate.tif").to_str().unwrap(), &header, &deflate_opts).unwrap();
         let strip_rows = 512;
         let strip_bytes = 4096 * strip_rows * std::mem::size_of::<u16>();
+        let pool = crate::par::pool_threads();
+        let expected_single = if pool > 1 { pool.saturating_add(1) } else { 1 } * crate::deflate_compress::SCRATCH_BYTES;
         crate::with_thread_limit(1, || {
             let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
             let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
             assert!(
-                deflate_bytes >= plain_bytes + crate::deflate_compress::SCRATCH_BYTES,
-                "DEFLATE in-turn admission ({deflate_bytes}) must include retained scratch ({}) over uncompressed ({plain_bytes})",
-                crate::deflate_compress::SCRATCH_BYTES
+                deflate_bytes >= plain_bytes + expected_single,
+                "DEFLATE in-turn admission ({deflate_bytes}) must include retained pool+caller scratch ({expected_single}) over uncompressed ({plain_bytes})"
             );
 
             deflate.reads_ahead(0);
@@ -8216,6 +8227,15 @@ mod tests {
                 wider_src - same_type,
                 expected_extra,
                 "wider Float64 source strip ({expected_extra} B) must be added to admission without clamping"
+            );
+        });
+        let expected_pool = pool.max(1) * crate::deflate_compress::SCRATCH_BYTES;
+        crate::with_thread_limit(2, || {
+            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            assert!(
+                deflate_bytes >= plain_bytes + expected_pool,
+                "DEFLATE under thread limit 2 ({deflate_bytes}) must reserve retained pool scratch ({expected_pool}) over uncompressed ({plain_bytes})"
             );
         });
     }
