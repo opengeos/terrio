@@ -1061,8 +1061,42 @@ pub(crate) fn write(
     table: Option<&str>,
 ) -> Result<()> {
     let table = table.or_else(|| path.file_stem().and_then(|s| s.to_str())).filter(|s| !s.is_empty()).unwrap_or("raster");
-    common::write_replacing(path, to_bytes(r, nodata, table, compression)?)?;
+    let bytes = to_bytes(r, nodata, table, compression)?;
+    replace_file(path, table, &bytes, |p, b| common::write_replacing(p, b))
+}
+
+/// Replaces the file at `path` with `bytes` by `store`, and warns of the layers it held beside
+/// `table` once that has succeeded.
+fn replace_file(path: &Path, table: &str, bytes: &[u8], store: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>) -> Result<()> {
+    let lost = layers_beside(path, table);
+    store(path, bytes)?;
+    if !lost.is_empty() {
+        let more = lost.len().saturating_sub(LISTED_LAYERS);
+        let listed = lost[..lost.len() - more].join(", ");
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        crate::warnings::warn(format!(
+            "{} is a GeoPackage that holds other layers: writing a raster replaces the whole file, dropping {listed}{more}",
+            path.display()
+        ));
+    }
     Ok(())
+}
+
+/// The most layers a replacement warning names.
+const LISTED_LAYERS: usize = 10;
+
+/// The contents of the GeoPackage at `path` that writing replaces (as GDAL does), other than a
+/// raster table named `table`, which is written again. Reads `gpkg_contents` itself, as the reader
+/// leaves out what it cannot open (views). None when the file is missing, is not a GeoPackage or is
+/// not a regular file (a pipe would block the open): the write goes on.
+fn layers_beside(path: &Path, table: &str) -> Vec<String> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    let Ok(contents) = Db::open(path).and_then(|db| db.table("gpkg_contents")) else { return Vec::new() };
+    let text = |r, c| contents.get(r, c).and_then(Value::as_str).unwrap_or_default();
+    let again = |r| text(r, "table_name").eq_ignore_ascii_case(table) && matches!(text(r, "data_type"), "tiles" | "2d-gridded-coverage");
+    contents.rows.iter().filter(|r| !again(r)).map(|r| text(r, "table_name").to_string()).collect()
 }
 
 /// Encodes a raster as a GeoPackage holding it in the tile table `table`.
@@ -1993,6 +2027,112 @@ mod tests {
         assert_eq!((r.raster.cols, r.raster.rows, r.raster.data_type), (300, 2, DataType::U16));
         assert_eq!(r.raster.data.to_f64_vec(), raster.data.to_f64_vec());
         assert_eq!(parse_subdataset("GPKG:C:\\x.gpkg:grid"), Some(("C:\\x.gpkg".into(), "grid".into())));
+    }
+
+    /// A 2 x 2 Byte raster to write.
+    fn small_raster() -> crate::raster::Raster {
+        let cfg = crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, cell_size: 1.0, ..Default::default() };
+        crate::raster::Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::U8, vec![1.0, 2.0, 3.0, 4.0])).unwrap()
+    }
+
+    /// A GeoPackage on disk holding one point layer for each of `names`.
+    fn write_layers(path: &Path, names: &[&str]) {
+        let mut b = crate::drivers::vector::geopackage::Builder::new();
+        for name in names {
+            let mut layer = crate::vector::Layer::new(*name).with_epsg(4326);
+            layer.add_feature(Some(crate::vector::Geometry::point(1.0, 2.0)), &[]).unwrap();
+            b.add_layer(&layer).unwrap();
+        }
+        std::fs::write(path, b.finish().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn writing_a_raster_over_a_geopackage_of_layers_warns_with_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.gpkg");
+        write_layers(&path, &["zones", "roads"]);
+        let _ = crate::warnings::take();
+        write(&small_raster(), None, &path, None, None).unwrap();
+        let warnings = crate::warnings::take();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("data.gpkg") && warnings[0].contains("zones") && warnings[0].contains("roads"), "{warnings:?}");
+        // The file is replaced all the same.
+        let (layers, rasters) = crate::drivers::vector::gpkg_read::contents(&Db::open(&path).unwrap()).unwrap();
+        assert_eq!((layers.len(), rasters.len()), (0, 1));
+    }
+
+    #[test]
+    fn a_vector_layer_named_like_the_raster_table_is_a_layer_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zones.gpkg");
+        write_layers(&path, &["zones"]);
+        let _ = crate::warnings::take();
+        write(&small_raster(), None, &path, None, None).unwrap();
+        let warnings = crate::warnings::take();
+        assert!(warnings.len() == 1 && warnings[0].contains("dropping zones"), "{warnings:?}");
+    }
+
+    /// The reader leaves out contents that are not tables, such as views; they are lost all the same.
+    #[test]
+    fn contents_the_reader_leaves_out_are_layers_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.gpkg");
+        write_layers(&path, &["zones"]);
+        // The schema's entry for "zones" (its type, name and table) stops being a table's.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(15).position(|w| w == b"tablezoneszones").unwrap();
+        bytes[at..at + 5].copy_from_slice(b"other");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(crate::drivers::vector::gpkg_read::contents(&Db::open(&path).unwrap()).unwrap().0.is_empty());
+        let _ = crate::warnings::take();
+        write(&small_raster(), None, &path, None, None).unwrap();
+        let warnings = crate::warnings::take();
+        assert!(warnings.len() == 1 && warnings[0].contains("dropping zones"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_the_file_and_warns_of_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.gpkg");
+        write_layers(&path, &["zones"]);
+        let before = std::fs::read(&path).unwrap();
+        let _ = crate::warnings::take();
+        fn refused(_: &Path, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other("refused"))
+        }
+        assert!(replace_file(&path, "data", b"new", refused).is_err());
+        assert_eq!(crate::warnings::take(), Vec::<String>::new());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn the_warning_for_replaced_layers_lists_a_few_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.gpkg");
+        let names: Vec<String> = (0..15).map(|i| format!("layer{i:02}")).collect();
+        write_layers(&path, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let _ = crate::warnings::take();
+        write(&small_raster(), None, &path, None, None).unwrap();
+        let warnings = crate::warnings::take();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("layer00") && warnings[0].contains("layer09") && !warnings[0].contains("layer10"), "{warnings:?}");
+        assert!(warnings[0].contains("5 more"), "{warnings:?}");
+    }
+
+    #[test]
+    fn writing_a_raster_over_nothing_to_lose_does_not_warn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.gpkg");
+        let _ = crate::warnings::take();
+        // A new file, then the same raster table again, then an empty file and one that is no
+        // GeoPackage.
+        write(&small_raster(), None, &path, None, None).unwrap();
+        write(&small_raster(), None, &path, None, None).unwrap();
+        for content in [&b""[..], b"not a database"] {
+            std::fs::write(&path, content).unwrap();
+            write(&small_raster(), None, &path, None, None).unwrap();
+        }
+        assert_eq!(crate::warnings::take(), Vec::<String>::new());
     }
 
     /// `skip_features` and `max_features` keep that range of each layer's features, or of the

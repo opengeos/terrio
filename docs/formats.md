@@ -747,6 +747,8 @@ JPEG with `--compress JPEG`; one-band Int16, UInt16 and Float32 rasters as gridd
 (16-bit PNG or float TIFF tiles), with every zoom level of the pyramid. A GeoPackage holding
 vector layers and rasters opens as its layers, and `terrio info` lists its rasters as
 subdatasets, opened as `GPKG:file.gpkg:table`. Written layers get an R-tree spatial index.
+Writing a raster to an existing GeoPackage replaces the whole file, as GDAL does, with a warning
+that names the other layers it drops.
 
 GeoPackage raster declaration limits count the logical raster rather than padded tile storage.
 A gridded coverage obtains its returned band count from its first tile's header, before decoding
