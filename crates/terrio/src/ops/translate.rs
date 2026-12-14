@@ -812,6 +812,7 @@ fn write_lazy(
         }
         let ds = read.rows(src, 0, oh)?;
         if !levels.is_empty() {
+            let ds = src.copy_header(ds);
             return crate::write_raster_dataset(&ds, path, &options_with_virtual_levels(src, &read, &levels, options)?);
         }
         if source_mask {
@@ -853,7 +854,8 @@ fn write_lazy(
     let first_mask = source_mask.then(|| read.mask_rows(src, 0, rows)).transpose()?;
     let data = std::mem::replace(&mut first.raster.data, RasterData::new_filled(first.raster.data_type, 0, 0.0));
     let mut header = read.header(src, first, oh);
-    if as_is && copy.is_some() {
+    // As the copy of the source's overviews, with a sample width that keeps the values of the widest level.
+    if (as_is && copy.is_some()) || !levels.is_empty() {
         header = src.copy_header(header);
     }
     // Under a memory limit the strips are read in turn on this thread and none waits behind the one
@@ -1087,7 +1089,17 @@ impl LazyRead {
         let (ow, oh) = self.read.size;
         let (x, y, w, h) = self.read.window.unwrap_or((0.0, 0.0, header.raster.cols as f64, header.raster.rows as f64));
         let (fx, fy) = (size.0 as f64 / (ow as f64 * reduction.0), size.1 as f64 / (oh as f64 * reduction.1));
-        let window = if self.read.window.is_none() && fx == 1.0 && fy == 1.0 { None } else { Some((x, y, w * fx, h * fy)) };
+        let (mut lw, mut lh) = (w * fx, h * fy);
+        // A size snapped to a source overview's can ask for more than a pixel of the level past the
+        // source's edge, which a read does not give: the window then ends at the edge.
+        let (width, height) = (header.raster.cols as f64, header.raster.rows as f64);
+        if x + lw - width >= lw / size.0 as f64 {
+            lw = width - x;
+        }
+        if y + lh - height >= lh / size.1 as f64 {
+            lh = height - y;
+        }
+        let window = if self.read.window.is_none() && lw == w && lh == h { None } else { Some((x, y, lw, lh)) };
         LazyRead { read: ResampledReadOptions { window, size, resampling: Resampling::Nearest, ..self.read.clone() }, ..self.clone() }
     }
 
@@ -1880,6 +1892,9 @@ mod tests {
         assert_eq!(write("b.tif", (1024, 512), "AUTO").overviews(), [(256, 128)]);
         assert_eq!(write("c.tif", (1024, 512), "FORCE_USE_EXISTING").overviews(), [(256, 128)]);
         assert_eq!(write("d.tif", (1500, 750), "IGNORE_EXISTING").overviews(), [(750, 375), (375, 187)]);
+        // A size within a pixel of a source overview's snaps to it (GDAL: 1024x512, 512x256, 256x128), and
+        // its window then ends at the source's edge.
+        assert_eq!(write("snap.tif", (2045, 1021), "AUTO").overviews(), [(1024, 512), (512, 256), (256, 128)]);
         // `OVERVIEW_COUNT` caps virtual levels (GDAL 3.13.3: none for 0, one for 1); `OVERVIEW_RESAMPLING`
         // is ignored for them, `AREA_MATCHED` included, in the whole and the streamed write.
         let write_co =

@@ -8,7 +8,7 @@
 use terrio::formats::RasterDriver;
 use terrio::ops::Resampling;
 use terrio::ops::overview::{OverviewOptions, OverviewSelection, add_overviews};
-use terrio::ops::translate::{TranslateOptions, translate_lazy_to_file};
+use terrio::ops::translate::{Size, TranslateOptions, translate_lazy_to_file};
 use terrio::{DataType, RasterDataset, RasterWriteOptions, Window, WindowOptions};
 
 /// A UInt16 raster of `cols` x `rows`, georeferenced, whose values vary on every scale.
@@ -424,6 +424,25 @@ fn a_cog_written_in_place_keeps_overviews_wider_than_its_image() {
     assert_eq!(sizes, vec![(64, 48)]);
     terrio::open_raster_lazy(&path).unwrap().write(&path, &cog(&[])).unwrap();
     assert_eq!(levels(&path), (sizes, source_levels));
+}
+
+/// A resized translate copies the source's overviews as GDAL's VRT gives them, with a sample width
+/// that keeps the values of the widest level, written in strips or whole (average resampling).
+#[test]
+fn a_resized_translate_keeps_virtual_overviews_wider_than_its_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = nine_bit_source_with_a_wider_overview(dir.path());
+    let expected = levels(&path);
+    for (name, resampling) in [("strips.tif", Resampling::Nearest), ("whole.tif", Resampling::Average)] {
+        let out = dir.path().join(name).to_string_lossy().into_owned();
+        let options =
+            TranslateOptions { out_size: Some((Size::Pixels(128), Size::Pixels(96))), resampling: Some(resampling), ..Default::default() };
+        let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+        translate_lazy_to_file(&mut lazy, &options, OverviewSelection::Auto, &out, &cog(&[])).unwrap();
+        let got = levels(&out);
+        assert_eq!(got.0, expected.0, "{name}");
+        assert_eq!(got.1[1], expected.1[1], "{name}: the overview keeps its 12-bit values");
+    }
 }
 
 #[test]
