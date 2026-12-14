@@ -1716,7 +1716,9 @@ geometry-column options to distinguish it from coordinate-like attributes.
 - **FlatGeobuf layer creation options** (`--lco`, Python and JavaScript `options`,
   `VectorWriteOptions::set_creation_options`) are GDAL 3.13.3's: `SPATIAL_INDEX=NO` writes no packed
   R-tree (the header declares an index node size of 0) and keeps the features in input order,
-  where the default (`YES`) orders them along the Hilbert curve; `TITLE` and `DESCRIPTION` fill the
+  where the default (`YES`) orders them along the Hilbert curve (unless any feature lacks a bounding
+  box, in which case the writer omits the index and preserves input order even with
+  `SPATIAL_INDEX=YES`); `TITLE` and `DESCRIPTION` fill the
   header's `title` and `description` (empty leaves them out). The features and index bytes equal
   GDAL's for each option; the header differs as it does without options (the CRS is written as WKT1
   where GDAL writes WKT2, and the magic's patch byte is 0 where GDAL's is 1). `SPATIAL_INDEX` takes
