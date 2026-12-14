@@ -993,9 +993,7 @@ impl FolderSink for DirectorySink<'_> {
 }
 impl<'a> DirectorySink<'a> {
     pub(crate) fn new(root: &'a std::path::Path, resume: bool) -> Result<Self> {
-        if let Some(name) = root.to_str() {
-            crate::dataset::ensure_local_output(name)?;
-        }
+        crate::dataset::ensure_local_output_path(root)?;
         if root.exists() {
             if !resume {
                 return Err(invalid("root directory exists; use resume to fill missing tiles"));

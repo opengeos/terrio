@@ -90,9 +90,7 @@ impl NetcdfWriter {
     /// ```
     pub fn create_with_options(destination: impl AsRef<Path>, schema: &Dataset, options: NetcdfOptions) -> Result<Self> {
         let destination = destination.as_ref();
-        if let Some(name) = destination.to_str() {
-            crate::dataset::ensure_local_output(name)?;
-        }
+        crate::dataset::ensure_local_output_path(destination)?;
         write::validate(schema)?;
         if !can_stream(schema) {
             return Err(Error::Unsupported("incremental netCDF writes do not support compound attributes".into()));

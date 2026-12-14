@@ -2592,6 +2592,12 @@ pub(crate) fn ensure_local_output(path: &str) -> Result<()> {
     if local_archive { Ok(()) } else { ensure_writable_location(path) }
 }
 
+/// [`ensure_local_output`] for a [`std::path::Path`], checked as text: a name that is not UTF-8
+/// keeps its prefix (`s3://`, `/vsis3/`), so it is refused like any other location.
+pub(crate) fn ensure_local_output_path(path: &std::path::Path) -> Result<()> {
+    ensure_local_output(&path.to_string_lossy())
+}
+
 /// Writes `raster`, declaring `nodata`. `sidecar`: the band nodata the caller then writes to a
 /// GeoTIFF's `.aux.xml`; `None` when the sidecar already there is kept (see
 /// `TiffOptions::sparse_unless_sidecar_differs`).
