@@ -634,7 +634,7 @@ pub fn read_gpkg_metadata(path: &str) -> Result<GpkgMetadata> {
         crate::formats::check_driver_allowed("GPKG", path, crate::formats::Kind::Vector)?;
         use crate::drivers::vector::gpkg_edit as ge;
         let default = |md: ge::Metadata| md.into_iter().find(|(dom, _)| dom.is_empty()).map(|(_, i)| i).unwrap_or_default();
-        return ge::modify_bytes(std::fs::read(path)?, |d| {
+        return ge::modify_bytes(crate::drivers::sqlite_edit::read_consistent(std::path::Path::new(path))?, |d| {
             let names = ge::layer_names(d);
             Ok((default(ge::metadata(d, None)), names.iter().map(|n| (n.clone(), default(ge::metadata(d, Some(n))))).collect()))
         })

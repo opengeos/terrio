@@ -1716,9 +1716,12 @@ geometry-column options to distinguish it from coordinate-like attributes.
   R*-tree splits them), dropped layers' pages put on the freelist and reused, and only the pages
   that change are written, in a transaction protected by a rollback journal (`<file>-journal`,
   played back by SQLite, GDAL and terrio after a crash) and under SQLite's file locks. Appending
-  1,000 points to a 2-million-point file takes about as long as `ogr2ogr -append`. Files in
-  write-ahead-log mode with a pending log, with auto-vacuum, or with triggers on the layer other
-  than GDAL's are rewritten whole instead.
+  1,000 points to a 2-million-point file takes about as long as `ogr2ogr -append`. Files with
+  auto-vacuum, or with triggers on the layer other than GDAL's, are rewritten whole instead. A
+  file with a write-ahead log (a `-wal` file that is not empty) is refused, on reading too, as its
+  latest changes may be only in that log: run `PRAGMA wal_checkpoint(TRUNCATE)` on it in SQLite
+  first (other checkpoints leave the log in place). Builds with the optional GDAL backend can
+  read such a file through GDAL, which applies the log.
 - **Native FlatGeobuf validation** rejects incomplete record framing, truncated indexes and
   payloads, mismatches with nonzero declared feature counts, and invalid declared coordinate
   dimensions or out-of-bounds/decreasing part ends. In builds with the optional GDAL backend,

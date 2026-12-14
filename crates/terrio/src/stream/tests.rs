@@ -2436,7 +2436,7 @@ fn remote_geojson_streams_what_the_whole_read_reads() {
 
 /// A query on a GeoPackage on disk filters the rows of the streamed table, reading no other
 /// table, and gives what the same query gives on the layer read whole, also when the reader
-/// cannot evaluate the clause, at a URL (read whole) and with a write-ahead log (read whole).
+/// cannot evaluate the clause and at a URL (read whole). With a write-ahead log, it is refused.
 #[cfg(feature = "sqlite")]
 #[test]
 fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
@@ -2541,8 +2541,8 @@ fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
     let statement = "SELECT * FROM t WHERE id < 7";
     let got = crate::ops::sql::query_path(&broken_path, statement, &Default::default()).unwrap();
     assert_eq!(rows(&got), rows(&crate::ops::sql::query(&whole, statement).unwrap()));
-    // With a write-ahead log or a hot journal beside it, the file is read whole, as before: the
-    // query fails as the whole read does (or succeeds as it does, with GDAL to fall back on).
+    // With a write-ahead log or a hot journal beside it, the query fails as the whole read does
+    // (or succeeds as it does, with GDAL to fall back on).
     let journal = {
         let mut j = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7, 0, 0, 0, 0, 0, 0, 0, 0];
         j.extend([(bytes.len() / page) as u32, 512, page as u32].iter().flat_map(|v| v.to_be_bytes()));
@@ -2560,9 +2560,13 @@ fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
         // GDAL's SQLite, opening the file, may have recovered and removed it.
         let _ = std::fs::remove_file(&path);
     }
-    // With a write-ahead log beside it, the file is read whole, as before (the stream refuses it).
-    std::fs::write(format!("{local}-wal"), b"frames").unwrap();
-    check(&local);
+    // The rows a write-ahead log holds are not in the file: refused, without GDAL to read them.
+    #[cfg(not(feature = "gdal"))]
+    {
+        std::fs::write(format!("{local}-wal"), b"frames").unwrap();
+        let error = crate::ops::sql::query_path(&local, statement, &Default::default()).unwrap_err().to_string();
+        assert!(error.contains("write-ahead log"), "{error}");
+    }
 }
 
 /// A GML layer streams as the whole document reads it: its OGR types (a wide integer included),

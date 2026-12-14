@@ -437,3 +437,77 @@ fn renamed_fields_are_reported() {
     let back = terrio::memory::open_vector_bytes(bytes, "names.gpkg", &Default::default()).unwrap();
     assert_eq!(field_names(&back.layers[0]), ["Name", "name_1"]);
 }
+
+/// Changes SQLite has committed only to the write-ahead log are not in the database file: every
+/// reader refuses it rather than returning the old rows, through a symbolic link too. (Builds with
+/// GDAL fall back on it, and it reads the log.)
+#[cfg(not(feature = "gdal"))]
+#[test]
+fn readers_refuse_a_pending_write_ahead_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut layer = Layer::new("a").with_epsg(4326);
+    layer.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: Vec::new() });
+    for name in [
+        "a.gpkg",
+        #[cfg(feature = "tiles")]
+        "a.mbtiles",
+    ] {
+        let path = dir.path().join(name);
+        terrio::write_vector(std::slice::from_ref(&layer), path.to_str().unwrap(), &Default::default()).unwrap();
+        #[cfg(unix)]
+        let paths = {
+            let link = dir.path().join(format!("link-{name}"));
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            [path.clone(), link]
+        };
+        #[cfg(not(unix))]
+        let paths = [path.clone()];
+        let wal = dir.path().join(format!("{name}-wal"));
+        for path in paths.iter().map(|p| p.to_str().unwrap()) {
+            let out = dir.path().join("out.geojson");
+            let read = || {
+                [
+                    ("open", terrio::open(path).map(drop)),
+                    ("open_vector", terrio::open_vector(path, &Default::default()).map(drop)),
+                    ("list_layers", terrio::list_layers(path).map(drop)),
+                    ("convert", terrio::stream::convert(path, out.to_str().unwrap(), &Default::default()).map(drop)),
+                ]
+            };
+            std::fs::write(&wal, b"pending frames").unwrap();
+            for (reader, result) in read() {
+                let error = result.expect_err(reader).to_string();
+                assert!(error.contains("write-ahead log"), "{reader} {path}: {error}");
+            }
+            if name == "a.gpkg" {
+                let error = terrio::ops::vector_edit::read_gpkg_metadata(path).unwrap_err().to_string();
+                assert!(error.contains("write-ahead log"), "metadata {path}: {error}");
+                let error = terrio::open_raster(&format!("GPKG:{path}:a")).map(drop).unwrap_err().to_string();
+                assert!(error.contains("write-ahead log"), "named table {path}: {error}");
+            }
+            // Nor is a layer added to it.
+            let before = std::fs::read(path).unwrap();
+            let error = write_vector_with_mode(std::slice::from_ref(&layer), path, &Default::default(), WriteMode::Append).unwrap_err();
+            assert!(error.to_string().contains("write-ahead log"), "append {path}: {error}");
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            // SQLite leaves an empty log behind a checkpoint.
+            std::fs::write(&wal, b"").unwrap();
+            for (reader, result) in read() {
+                result.unwrap_or_else(|e| panic!("{reader} {path}: {e}"));
+            }
+        }
+    }
+}
+
+/// Only SQLite keeps a write-ahead log: a file so named beside a PMTiles archive is not one.
+#[cfg(feature = "tiles")]
+#[test]
+fn a_pmtiles_archive_is_updated_beside_a_file_named_like_a_write_ahead_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.pmtiles");
+    let path = path.to_str().unwrap();
+    let mut layer = Layer::new("a").with_epsg(4326);
+    layer.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: Vec::new() });
+    terrio::write_vector(std::slice::from_ref(&layer), path, &Default::default()).unwrap();
+    std::fs::write(format!("{path}-wal"), b"unrelated").unwrap();
+    write_vector_with_mode(&[layer], path, &Default::default(), WriteMode::Append).unwrap();
+}
