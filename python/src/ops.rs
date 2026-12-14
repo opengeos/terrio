@@ -187,13 +187,26 @@ fn open_vrt(py: Python<'_>, xml: &str, sources: &Bound<'_, PyDict>) -> PyResult<
 #[pyo3(signature = (path, lazy=false))]
 fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'py, PyRaster>> {
     if lazy {
-        let r = crate::with_warnings(py, || terrio::open_raster_lazy(path))?;
-        let reopens = r.is_lazy();
+        let (resolved, can_reopen) = terrio::vfs::absolutize_reader_path(path);
+        // The primary opens the name as given, so its file list reports the file as it was named.
+        let mut r = crate::with_warnings(py, || terrio::open_raster_lazy(path))?;
+        // Another thread may `chdir` while the open is detached, binding the primary to another
+        // directory than `resolved`: spare readers reopen the pinned path only when the name still
+        // resolves to it after the open.
+        let can_reopen = can_reopen && terrio::vfs::absolutize_reader_path(path) == (resolved.clone(), true);
+        let shared_template = r.try_clone_pinned();
+        let lazy = r.is_lazy();
         let r = Bound::new(py, PyRaster { inner: r })?;
-        // Reads that overlap open more readers of the path (a raster read whole into memory once
-        // is not opened again).
-        if reopens {
-            r.setattr(pyo3::intern!(py, "_readers"), crate::raster::Readers::new(path))?;
+        // Reads that overlap clone the already-open handle when supported (keeping netCDF/HDF5
+        // spare readers pinned to the same file revision) or open another reader of the pinned
+        // path; a raster read whole into memory once is not opened again.
+        let readers = match shared_template {
+            Some(template) if lazy => Some(crate::raster::Readers::from_template(template)),
+            _ if lazy && can_reopen => crate::raster::Readers::new(&resolved),
+            _ => None,
+        };
+        if let Some(readers) = readers {
+            r.setattr(pyo3::intern!(py, "_readers"), readers)?;
         }
         return Ok(r);
     }

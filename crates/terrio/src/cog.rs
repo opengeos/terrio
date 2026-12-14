@@ -545,6 +545,19 @@ pub(crate) trait WindowSource: Send + Sync {
     fn reads_by_window(&self) -> bool {
         false
     }
+    /// Whether [`LazyRaster::write`] and [`LazyRaster::can_stream_tile_archive`] should keep
+    /// whole-read routing instead of taking strip-read or streamed tile-archive branches (for lazy
+    /// readers such as netCDF and HDF5 that intentionally opt out of strip writes).
+    fn keeps_whole_write(&self) -> bool {
+        false
+    }
+    /// Whether a [`WindowSource::shared_clone`] reads the file this source opened, safely in
+    /// parallel with the source (netCDF and HDF5 readers), so that language bindings give
+    /// overlapping reads clones of it rather than readers reopened by name, which could open a
+    /// file replaced since.
+    fn clones_pin_open_file(&self) -> bool {
+        false
+    }
     /// Reads a window of some bands (numbered from 1) of a level (0 for full resolution, `i + 1`
     /// for overview `i`), band after band.
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData>;
@@ -758,6 +771,12 @@ impl WindowSource for SharedRaster {
     fn reads_by_window(&self) -> bool {
         self.lock().is_ok_and(|reader| reader.reads_by_window())
     }
+    fn keeps_whole_write(&self) -> bool {
+        self.lock().is_ok_and(|reader| match &reader.inner {
+            Inner::Source(_, s) => s.keeps_whole_write(),
+            _ => false,
+        })
+    }
     fn row_alignment(&mut self) -> Option<usize> {
         self.lock().ok().and_then(|mut reader| reader.row_alignment())
     }
@@ -891,6 +910,27 @@ impl LazyRaster {
         self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()
     }
 
+    /// A clone of an open window source that reads the file it opened (see
+    /// `WindowSource::clones_pin_open_file`), for reads that overlap this raster's own; `None`
+    /// for other rasters, which are reopened by name.
+    pub fn try_clone_pinned(&mut self) -> Option<Self> {
+        let Inner::Source(_, source) = &self.inner else { return None };
+        if !source.clones_pin_open_file() {
+            return None;
+        }
+        self.try_clone_open()
+    }
+
+    /// Clones an open window source directly when its backing reader can share the already-open
+    /// file handle without reopening by path (for example netCDF and HDF5 window sources).
+    pub fn try_clone_open(&mut self) -> Option<Self> {
+        let Inner::Source(header, source) = &self.inner else { return None };
+        let cloned = source.shared_clone()?;
+        let inner = Inner::Source(header.clone(), cloned);
+        let sidecar_mask = self.sidecar_mask.as_mut().map(|m| Box::new(m.shared()));
+        Some(Self { inner, sidecar_mask, sidecar_ovr: self.sidecar_ovr.clone(), asset_policy: self.asset_policy.clone() })
+    }
+
     /// Shares this raster without decoding pixels or copying loaded pixel buffers.
     /// Lazy handles serialize access to their existing reader and retain window/overview reads.
     /// Handles are read-only aliases: replacing one handle does not replace the others. Loaded
@@ -901,12 +941,8 @@ impl LazyRaster {
             let sidecar_mask = self.sidecar_mask.as_mut().map(|m| Box::new(m.shared()));
             return Self { inner, sidecar_mask, sidecar_ovr: self.sidecar_ovr.clone(), asset_policy: self.asset_policy.clone() };
         }
-        if let Inner::Source(header, source) = &self.inner
-            && let Some(source) = source.shared_clone()
-        {
-            let inner = Inner::Source(header.clone(), source);
-            let sidecar_mask = self.sidecar_mask.as_mut().map(|m| Box::new(m.shared()));
-            return Self { inner, sidecar_mask, sidecar_ovr: self.sidecar_ovr.clone(), asset_policy: self.asset_policy.clone() };
+        if let Some(cloned) = self.try_clone_open() {
+            return cloned;
         }
         let mut header = self.header();
         if let Inner::Tiff(t) = &self.inner {
@@ -1228,6 +1264,14 @@ impl LazyRaster {
             return crate::ops::vrt::open_virtual_raster_with_eager_budget(path, eager_budget).map(Some);
         }
         if let Some(result) = crate::drivers::open_lazy(path) {
+            return result.map(Some);
+        }
+        // netCDF variables and HDF5 datasets open here too, which `info` reads whole. Not under an
+        // eager budget: the whole read, which it bounds, is how they are opened then.
+        #[cfg(feature = "netcdf-hdf5")]
+        if eager_budget.is_none()
+            && let Some(result) = crate::drivers::open_lazy_netcdf_hdf5(path)
+        {
             return result.map(Some);
         }
         // GeoPackage rasters open here rather than in `drivers::open_lazy`, which `info` uses for a
@@ -2280,11 +2324,16 @@ impl LazyRaster {
         Ok(ds)
     }
 
+    fn keeps_whole_write(&self) -> bool {
+        matches!(&self.inner, Inner::Source(_, s) if s.keeps_whole_write())
+    }
+
     /// Whether [`LazyRaster::write`] can stream `self` to a tile archive (`PMTiles` or `MBTiles`)
     /// at `path` without reading the whole raster into memory first.
     pub fn can_stream_tile_archive(&self, path: &str, options: &crate::RasterWriteOptions) -> bool {
         let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
         self.dataset().is_none()
+            && !self.keeps_whole_write()
             && matches!(driver, Some(RasterDriver::PMTiles | RasterDriver::MBTiles))
             && self.input_paths().is_ok_and(|inputs| !crate::ops::strips::overwrites(path, &inputs))
     }
@@ -2327,6 +2376,13 @@ impl LazyRaster {
         if let Some(driver @ (RasterDriver::PMTiles | RasterDriver::MBTiles)) = options.driver.or_else(|| RasterDriver::for_extension(path))
             && self.input_paths().is_ok_and(|inputs| !crate::ops::strips::overwrites(path, &inputs))
         {
+            if self.keeps_whole_write() {
+                // Materialize opted-out sources (netCDF/HDF5) once so the decoder is never read by
+                // strip, then feed the in-memory raster into the archive writer so aligned Web
+                // Mercator grids still copy tile rows instead of allocating a whole-image f64 warp.
+                let mut materialized = Self::from(self.read()?);
+                return crate::tiles::write_raster_lazy(&mut materialized, path, driver, options);
+            }
             return crate::tiles::write_raster_lazy(self, path, driver, options);
         }
         let mut with_block;
@@ -2366,6 +2422,7 @@ impl LazyRaster {
         let value_size = self.data_type().size_bytes();
         let block = crate::ops::strips::bounded_alignment(width, bands, value_size, self.row_alignment());
         if let Inner::Source(ds, s) = &self.inner
+            && !s.keeps_whole_write()
             && let Some(s) = s.streamed()
             && !source_mask
             && !crate::ops::strips::overwrites(path, &s.checked_inputs()?)
@@ -2388,8 +2445,8 @@ impl LazyRaster {
             return out.finish();
         }
         // An output that replaces the input is written from the input read whole.
-        let requires_inventory =
-            matches!(&self.inner, Inner::Tiff(_)) || matches!(&self.inner, Inner::Source(_, source) if source.streamed().is_some());
+        let requires_inventory = matches!(&self.inner, Inner::Tiff(_))
+            || matches!(&self.inner, Inner::Source(_, source) if !source.keeps_whole_write() && source.streamed().is_some());
         let can_stream = if requires_inventory {
             !crate::ops::strips::overwrites(path, &self.input_paths()?)
         } else {
@@ -2398,7 +2455,7 @@ impl LazyRaster {
         let can_stream = can_stream
             && match &self.inner {
                 Inner::Tiff(t) => t.file.is_some() || t.backing_file.is_some() || t.zip.is_some(),
-                Inner::Source(_, s) => source_mask || s.reads_by_window(),
+                Inner::Source(_, s) => (source_mask && !s.keeps_whole_write()) || s.reads_by_window(),
                 _ => false,
             };
         if !can_stream {
@@ -8841,5 +8898,96 @@ mod tests {
         assert_eq!(nodata_for_data_type(f64::NAN, DataType::I32), None);
         assert_eq!(nodata_for_data_type(18_446_744_073_709_551_616.0, DataType::U64), None);
         assert_eq!(nodata_for_data_type(-9_223_372_036_854_775_808.0, DataType::I64), Some(-9_223_372_036_854_775_808.0));
+    }
+
+    #[test]
+    fn shared_keeps_whole_write_reads_whole_once_not_strips() {
+        struct RecordingWholeSource {
+            windows: Arc<Mutex<Vec<Window>>>,
+            keeps_whole: bool,
+        }
+        impl WindowSource for RecordingWholeSource {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn input_paths(&self) -> Result<Vec<String>> {
+                Ok(vec!["/virtual/source.nc".into()])
+            }
+            fn keeps_whole_write(&self) -> bool {
+                self.keeps_whole
+            }
+            fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+                assert_eq!(level, 0);
+                self.windows.lock().unwrap().push(window);
+                let n = window.width * window.height * bands.len();
+                Ok(RasterData::U8(vec![7u8; n]))
+            }
+        }
+        // Zoom-1 Web Mercator grid (512 x 512 = 2x2 tiles = two 256-row tile strips).
+        let cols = 512;
+        let rows = 512;
+        let half = 20_037_508.342_789_244_f64;
+        let res = (2.0 * half) / (cols as f64);
+        let make_header = || {
+            let cfg = crate::RasterConfig {
+                cols,
+                rows,
+                bands: 1,
+                data_type: DataType::U8,
+                x_min: -half,
+                y_min: -half,
+                cell_size: res,
+                crs: crate::raster::CrsInfo::from_epsg(3857),
+                ..Default::default()
+            };
+            RasterDataset::new(crate::Raster::from_data_native(cfg, RasterData::U8(vec![0u8; cols * rows])).unwrap(), false)
+        };
+        let windows = Arc::new(Mutex::new(Vec::new()));
+        let mut lazy =
+            LazyRaster::from_source(make_header(), Box::new(RecordingWholeSource { windows: windows.clone(), keeps_whole: true }));
+        let mut alias = lazy.shared();
+        let dir = tempfile::tempdir().unwrap();
+        let out_tif = dir.path().join("shared_whole.tif");
+        let out_pmtiles = dir.path().join("shared_whole.pmtiles");
+        assert!(!alias.can_stream_tile_archive(out_pmtiles.to_str().unwrap(), &crate::RasterWriteOptions::default()));
+        alias.write(out_tif.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+        assert_eq!(
+            windows.lock().unwrap().clone(),
+            vec![Window::full(cols, rows)],
+            "shared keeps_whole_write source must read whole once, not strips"
+        );
+
+        #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
+        {
+            let tile_opts = crate::RasterWriteOptions {
+                driver: Some(RasterDriver::PMTiles),
+                creation_options: vec![("MINZOOM".into(), "1".into()), ("MAXZOOM".into(), "1".into())],
+                ..Default::default()
+            };
+            // Control: an aligned streamable source (keeps_whole_write = false) reads multiple
+            // tile rows from the source decoder.
+            let streamed_windows = Arc::new(Mutex::new(Vec::new()));
+            let mut streamed = LazyRaster::from_source(
+                make_header(),
+                Box::new(RecordingWholeSource { windows: streamed_windows.clone(), keeps_whole: false }),
+            );
+            let control_pmtiles = dir.path().join("control_streamed.pmtiles");
+            assert!(streamed.can_stream_tile_archive(control_pmtiles.to_str().unwrap(), &tile_opts));
+            streamed.write(control_pmtiles.to_str().unwrap(), &tile_opts).unwrap();
+            assert!(
+                streamed_windows.lock().unwrap().len() > 1,
+                "aligned zoom-1 grid should stream multiple tile rows when keeps_whole_write is false"
+            );
+
+            // Opted-out source (keeps_whole_write = true) materializes once with a single full
+            // read instead of issuing per-tile-row reads to the original decoder.
+            windows.lock().unwrap().clear();
+            alias.write(out_pmtiles.to_str().unwrap(), &tile_opts).unwrap();
+            assert_eq!(
+                windows.lock().unwrap().clone(),
+                vec![Window::full(cols, rows)],
+                "aligned tile-archive export of an opted-out source must perform exactly one full read"
+            );
+        }
     }
 }

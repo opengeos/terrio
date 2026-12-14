@@ -44,6 +44,10 @@ pub(crate) struct Readers {
     /// that a reader opened on another thread sees the dataset as the raster does: its sidecars,
     /// such as a `.msk` mask, ignored under `EMPTY_DIR` as they were at the open.
     options: terrio::config::ThreadOptions,
+    /// Optional open-handle template for window sources (such as netCDF and HDF5) that clone an
+    /// already-open backing file descriptor rather than reopening `path` by name, so overlapping
+    /// reads stay pinned to the original file revision even across atomic replacements.
+    template: Option<std::sync::Mutex<LazyRaster>>,
     spare: std::sync::Mutex<Vec<LazyRaster>>,
 }
 
@@ -55,24 +59,43 @@ pub(crate) struct Readers {
 const MAX_SPARE_READERS: usize = 4;
 
 impl Readers {
-    /// Readers of `path`. A relative local path is made absolute now, so that a reader opened
-    /// after the working directory changes opens the same file; URLs, `/vsi` paths, archive
-    /// members and other selectors are kept as given.
-    pub(crate) fn new(path: &str) -> Self {
-        let absolute = match terrio::vfs::Location::parse(path) {
-            terrio::vfs::Location::Local(p) if p.is_relative() && p.exists() => std::path::absolute(p).ok(),
-            _ => None,
-        };
-        let path = absolute.as_deref().and_then(std::path::Path::to_str).unwrap_or(path);
+    /// Readers of `path`. A relative local path (including inside a selector, or the archive of a
+    /// zip member) is made absolute now, so that a reader opened after the working directory
+    /// changes opens the same file; URLs and other `/vsi` paths are kept as given. `None` when a
+    /// relative name cannot be pinned (see `terrio::vfs::absolutize_reader_path`): reopening it
+    /// by name later could open another file.
+    pub(crate) fn new(path: &str) -> Option<Self> {
+        let (path, can_reopen) = terrio::vfs::absolutize_reader_path(path);
+        if !can_reopen {
+            return None;
+        }
         let mut options = terrio::config::ThreadOptions::capture();
         // Freeze the resolved limit, including an unset value, for readers opened later.
         let limit = "TERRIO_TIFF_MAX_CHUNK_BYTES";
         options.insert(limit.to_owned(), terrio::config::get(limit));
-        Self { path: path.to_owned(), options, spare: Default::default() }
+        Some(Self { path, options, template: None, spare: Default::default() })
+    }
+
+    /// Readers backed by an already-open handle template (for example netCDF or HDF5 window
+    /// sources), so spare readers stay on the original file revision instead of reopening by name.
+    /// `path` and `options` are unused here: [`Readers::open`] clones the template's open handle,
+    /// which opens no file and reads no configuration, so it needs neither a name nor the open's
+    /// options.
+    pub(crate) fn from_template(template: LazyRaster) -> Self {
+        Self {
+            path: String::new(),
+            options: terrio::config::ThreadOptions::capture(),
+            template: Some(std::sync::Mutex::new(template)),
+            spare: Default::default(),
+        }
     }
 
     /// Opens another reader with the options the raster was opened with, on whatever thread.
     fn open(&self) -> terrio::Result<LazyRaster> {
+        if let Some(template) = &self.template {
+            let mut guard = template.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            return Ok(guard.try_clone_open().unwrap_or_else(|| guard.shared()));
+        }
         let _scope = self.options.enter();
         terrio::open_raster_lazy(&self.path)
     }

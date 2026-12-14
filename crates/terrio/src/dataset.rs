@@ -3240,6 +3240,10 @@ pub(crate) mod fallible {
     /// pages are written; where it does not (Windows), it succeeds while the page file holds it and
     /// the machine pages: a buffer sized from a file is checked against this first.
     pub fn usable_memory() -> Option<u64> {
+        #[cfg(test)]
+        if let Some(override_val) = USABLE_OVERRIDE.with(std::cell::Cell::get) {
+            return override_val;
+        }
         #[cfg(windows)]
         return windows_memory();
         #[cfg(target_os = "macos")]
@@ -3250,6 +3254,26 @@ pub(crate) mod fallible {
             let physical = *PHYSICAL.get_or_init(|| physical_memory(&|path| std::fs::read_to_string(path).ok()));
             usable_within(physical, &std::fs::read_to_string("/proc/self/limits").unwrap_or_default())
         }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static USABLE_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` with [`usable_memory`] returning `limit` on the calling thread, restoring the
+    /// previous state on exit.
+    #[cfg(test)]
+    pub(crate) fn with_usable_memory<R>(limit: Option<u64>, f: impl FnOnce() -> R) -> R {
+        struct Guard(Option<Option<u64>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                USABLE_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+        let prev = USABLE_OVERRIDE.with(|c| c.replace(Some(limit)));
+        let _guard = Guard(prev);
+        f()
     }
 
     /// [`usable_memory`] on Windows: the least of the physical memory, the process's virtual

@@ -87,17 +87,25 @@ fn signature_offset(path: &Path) -> Option<u64> {
     None
 }
 
-/// Opens an HDF5 file. Addresses in a file with a user block (JPSS products have one) are relative
-/// to the superblock, which `hdf5-reader` does not account for: such files are read from there.
+/// Opens an HDF5 file. `hdf5-reader` (0.13.0, `Hdf5File::from_storage_impl`) locates the
+/// superblock after any user block (as JPSS products have) and wraps the file handle in an
+/// offset-aware storage (`OffsetStorage`) without copying the file.
+/// On targets without positional file storage (such as WASI), user-block files fall back to
+/// transferring the read file bytes into an owned buffer.
 pub(crate) fn open_file(path: &Path) -> Result<Hdf5File> {
-    match signature_offset(path) {
-        Some(offset) if offset > 0 => {
-            let mut bytes = std::fs::read(path)?;
-            bytes.drain(..offset as usize);
-            Hdf5File::from_vec(bytes).map_err(|e| err(path, e))
-        }
-        _ => Hdf5File::open(path).map_err(|e| err(path, e)),
+    #[cfg(not(any(unix, windows)))]
+    if let Some(offset) = signature_offset(path)
+        && offset > 0
+    {
+        let bytes = std::fs::read(path).map_err(|e| err(path, e))?;
+        return Hdf5File::from_vec(bytes).map_err(|e| err(path, e));
     }
+    Hdf5File::open(path).map_err(|e| err(path, e))
+}
+
+/// Opens an HDF5 file from an already-open storage handle without reopening `path`.
+pub(crate) fn open_storage(storage: hdf5_reader::storage::DynStorage, path: &Path) -> Result<Hdf5File> {
+    Hdf5File::from_storage(storage).map_err(|e| err(path, e))
 }
 
 /// A numeric HDF5 type, as GDAL maps the native type of a dataset.
@@ -537,6 +545,161 @@ pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, subdataset: Option<&str>) -
 }
 
 fn read_file(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>) -> Result<RasterDataset> {
+    match read_selected(f, path, name, subdataset, false, false)? {
+        Read::Whole(ds) | Read::Window(ds, _) => Ok(ds),
+        Read::WholeFailed(e) => Err(e),
+    }
+}
+
+/// What reading a dataset gives: the dataset whole, or without pixels and how to read them, or
+/// the error of a native whole decode that already ran and failed during a lazy open.
+enum Read {
+    Whole(RasterDataset),
+    Window(RasterDataset, Plan),
+    WholeFailed(Error),
+}
+
+/// Where the pixels of a dataset are: the standard layout (columns last, rows before them, at
+/// most one dimension of bands first) of a numeric type.
+struct Plan {
+    path: String,
+    t: NumType,
+    dimensions: usize,
+    cols: usize,
+    rows: usize,
+    bands: usize,
+    /// The bytes of the raw dataset and of its decoded pixels.
+    whole_len: usize,
+    output_len: usize,
+}
+
+/// A dataset of a local file opened to be read by window: see [`open_lazy`].
+pub(crate) enum Opened {
+    /// The dataset without pixels, and the reader of its windows.
+    Window(Box<RasterDataset>, Box<Hdf5Window>),
+    /// The dataset read whole: a layout the windows are not read from (complex or half-float
+    /// values, geolocation arrays, an HDF-EOS field's own dimension order, more than three
+    /// dimensions).
+    Whole(Box<RasterDataset>),
+    /// A dataset that could not be read by window already ran and failed its native whole decode.
+    WholeFailed(Error),
+}
+
+/// Opens a dataset of a local file (by default the first) to be read by window: the pixels of a
+/// window are read from the chunks (or the rows of a contiguous dataset) it covers alone. `keep`
+/// is held as long as the reader, for the file a remote one was downloaded to.
+pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
+    // Read by window on Unix and Windows always; on targets without positional file storage (such
+    // as WASI) only a file without a user block, since `open_file` copies a user-block file into
+    // memory there: it is read whole so the copy is released after decoding instead of being
+    // retained inside `Hdf5Window`.
+    let by_window = cfg!(any(unix, windows)) || !signature_offset(path).is_some_and(|offset| offset > 0);
+    let f = open_file(path)?;
+    match read_selected(&f, path, name, subdataset, by_window, true)? {
+        Read::Window(ds, plan) => {
+            let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
+            let inputs = vec![name.to_string()];
+            let mut window = Hdf5Window {
+                inner: std::sync::Arc::new(Hdf5WindowInner { dataset, _file: f, path: path.to_path_buf(), plan, _keep: keep }),
+                inputs,
+            };
+            // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
+            // written chunk in chunk-index order, are decoded at open so unsupported filters fail
+            // here where whole-read fallbacks apply, without decoding a large uncached first chunk
+            // twice or walking the chunk index when the pixel read already decoded a written chunk.
+            let before = window.inner.dataset.chunk_cache_stats();
+            crate::cog::WindowSource::read(&mut window, 0, crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1])?;
+            let after = window.inner.dataset.chunk_cache_stats();
+            let decoded_written_chunk = after.misses > before.misses || after.hits > before.hits;
+            match classify_chunk_probe(&window.inner.dataset) {
+                ChunkProbe::NotChunked => {
+                    // Probe the final stored sample of a non-chunked (contiguous) dataset so a
+                    // truncated contiguous span fails at open, as the whole read fails, without
+                    // reading the whole dataset or refusing an unallocated fill-only one.
+                    let last_x = window.inner.plan.cols - 1;
+                    let last_y = window.inner.plan.rows - 1;
+                    let last_band = window.inner.plan.bands;
+                    if (last_x, last_y, last_band) != (0, 0, 1) {
+                        crate::cog::WindowSource::read(
+                            &mut window,
+                            0,
+                            crate::Window { x: last_x, y: last_y, width: 1, height: 1 },
+                            &[last_band],
+                        )?;
+                    }
+                }
+                ChunkProbe::FirstChunk if !decoded_written_chunk => {
+                    probe_first_chunk(&window.inner.dataset, path)?;
+                }
+                ChunkProbe::FirstChunk | ChunkProbe::Skip => {}
+            }
+            Ok(Opened::Window(Box::new(ds), Box::new(window)))
+        }
+        Read::Whole(ds) => Ok(Opened::Whole(Box::new(ds))),
+        Read::WholeFailed(e) => Ok(Opened::WholeFailed(e)),
+    }
+}
+
+/// The most chunks of a dataset whose first written chunk in chunk-index order is decoded at open:
+/// finding it walks the dataset's chunk index (about 4 ms for this many, 21 ms for 100,000 in a
+/// many-chunk fixture), which a window read does not. A dataset with more chunks is checked by its
+/// first pixel alone.
+const MAX_PROBED_CHUNKS: u64 = 16_384;
+
+/// How an HDF5 or netCDF-4 dataset should be probed at open after the first-pixel read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkProbe {
+    /// Non-chunked (contiguous or compact) layout: check the final stored sample instead of chunks.
+    NotChunked,
+    /// Chunked dataset within [`MAX_PROBED_CHUNKS`]: probe the first written chunk if needed.
+    FirstChunk,
+    /// Chunked dataset above [`MAX_PROBED_CHUNKS`]: skip walking the chunk index at open.
+    Skip,
+}
+
+/// Classifies `dataset` for open-time probing without decoding any chunk bytes.
+fn classify_chunk_probe(dataset: &hdf5_reader::dataset::Dataset) -> ChunkProbe {
+    let Some(chunk) = dataset.chunks() else {
+        return ChunkProbe::NotChunked;
+    };
+    let count = dataset
+        .shape()
+        .iter()
+        .zip(&chunk)
+        .try_fold(1u64, |n, (&size, &chunk)| n.checked_mul(size.div_ceil(u64::from(chunk).max(1))))
+        .unwrap_or(u64::MAX);
+    if count <= MAX_PROBED_CHUNKS { ChunkProbe::FirstChunk } else { ChunkProbe::Skip }
+}
+
+/// Decodes the first written chunk in chunk-index order of a chunked dataset, so that a filter the
+/// reader lacks is refused at open (a dataset whose first chunk holds its fill value passes a
+/// first-pixel read). Contiguous datasets, and datasets of more than [`MAX_PROBED_CHUNKS`] chunks,
+/// are not probed; any other failure, an unreadable chunk index included, is the open's.
+fn probe_first_chunk(dataset: &hdf5_reader::dataset::Dataset, path: &Path) -> Result<()> {
+    if classify_chunk_probe(dataset) != ChunkProbe::FirstChunk {
+        return Ok(());
+    }
+    if let Some(first) = dataset.iter_chunks().map_err(|e| err(path, e))?.next() {
+        first.map_err(|e| err(path, e))?;
+    }
+    Ok(())
+}
+
+/// Classifies dataset `/name` in an already-open HDF5/netCDF-4 storage handle for open-time
+/// probing without decoding any chunk bytes or reopening `path`.
+pub(crate) fn chunk_probe_in_storage(storage: hdf5_reader::storage::DynStorage, path: &Path, name: &str) -> Result<ChunkProbe> {
+    let file = open_storage(storage, path)?;
+    Ok(classify_chunk_probe(&file.dataset(&format!("/{name}")).map_err(|e| err(path, e))?))
+}
+
+fn read_selected(
+    f: &Hdf5File,
+    path: &Path,
+    name: &str,
+    subdataset: Option<&str>,
+    by_window: bool,
+    report_whole_failure: bool,
+) -> Result<Read> {
     let w = walk(f)?;
     let eos = eos_structure(f, path)?;
     let subs = subdatasets(&w, name, eos.as_ref());
@@ -565,7 +728,7 @@ fn read_file(f: &Hdf5File, path: &Path, name: &str, subdataset: Option<&str>) ->
             }
         }
     };
-    read_dataset(f, path, name, &w, eos.as_ref(), entry, metadata)
+    read_dataset(f, path, name, &w, eos.as_ref(), entry, metadata, by_window, report_whole_failure)
 }
 
 /// Whether `x`, `y` and `other` name distinct dimensions of `shape` (columns, rows and bands).
@@ -636,6 +799,7 @@ fn decode_parts(raw: &[u8], t: NumType, cols: usize, rows: usize, bands: usize) 
     common::decode(raw, &layout)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_dataset(
     f: &Hdf5File,
     path: &Path,
@@ -644,7 +808,9 @@ fn read_dataset(
     eos: Option<&Eos>,
     e: &Entry,
     metadata: Option<Vec<(String, String)>>,
-) -> Result<RasterDataset> {
+    by_window: bool,
+    report_whole_failure: bool,
+) -> Result<Read> {
     let shown = crate::vfs::shown_path(path);
     let t = e.num_type.ok_or_else(|| Error::Unsupported(format!("{shown}: {}: unsupported HDF5 data type", e.path)))?;
     let ds = f.dataset(&e.path).map_err(|e| err(path, e))?;
@@ -659,8 +825,10 @@ fn read_dataset(
         .map(|d| usize::try_from(*d))
         .collect::<std::result::Result<_, _>>()
         .map_err(|_| Error::ResourceLimit(format!("{dataset_name}: dimensions exceed the address space")))?;
-    let whole_len = checked_dataset_bytes(&shape, Some(element), &dataset_name)?;
-    let output_len = checked_dataset_bytes(&shape, output_element, &dataset_name)?;
+    // The sizes of the whole dataset, which only a whole read must hold: a window of a dataset larger
+    // than the memory is read, and a whole read is refused (below, and in `Hdf5Window::read`).
+    let whole_len = dataset_bytes(&shape, Some(element), &dataset_name)?;
+    let output_len = dataset_bytes(&shape, output_element, &dataset_name)?;
     let nd = shape.len();
     if nd == 0 {
         return Err(err(path, format!("{} is a scalar", e.path)));
@@ -709,43 +877,60 @@ fn read_dataset(
     let raster_bands = crate::declared::component_band_count(bands, t.complex.is_some())?;
     crate::declared::check(cols, rows, raster_bands, t.data_type, t.complex.is_some())?;
     let standard = x == nd - 1 && y == nd.checked_sub(2) && (other.is_none() || other == Some(0));
-    // Bound every simultaneously live pixel buffer before the first whole read. Using the
-    // whole shape for the selected output conservatively covers omitted dimensions too.
-    let reordered = if standard { 0 } else { whole_len };
-    let parts = if t.complex.is_some() { checked_dataset_bytes(&shape, t.part_size().checked_mul(2), &dataset_name)? } else { 0 };
-    checked_peak_bytes(&[whole_len, reordered, parts, output_len], fallible::usable_memory(), &dataset_name)?;
-    let raw = ds.read_raw_bytes().map_err(|e| err(path, e))?;
-    // The whole dataset: a layout other than GDAL's is gathered with the strides of its shape.
-    let whole = raw.get(..whole_len).ok_or_else(|| err(path, "dataset shorter than its shape"))?;
-    let n = fallible::len(&[cols, rows, bands], "an HDF5 raster")?;
-    let ordered = if standard {
-        // Columns, rows and bands are distinct dimensions: they hold at most the whole dataset.
-        std::borrow::Cow::Borrowed(whole.get(..n * element).ok_or_else(|| err(path, "dataset shorter than its shape"))?)
+    // A dataset in the standard layout of a plain numeric type opened to be read by window is
+    // read from the chunks (or rows) a window covers: nothing is read whole here.
+    let window_plan = (by_window && standard && t.complex.is_none() && !t.half && swath_geolocation.is_none() && matches!(nd, 2 | 3))
+        .then(|| Plan { path: e.path.clone(), t, dimensions: nd, cols, rows, bands, whole_len, output_len });
+    let (data, raster_bands) = if window_plan.is_some() {
+        (None, raster_bands)
     } else {
-        // Refusals of the data name the file; allocation and resource refusals stay as they are.
-        let ordered = to_bsq(whole, &shape, element, x, y, other).map_err(|failure| match failure {
-            Error::InvalidData(m) => err(path, format!("{}: {m}", e.path)),
-            failure => failure,
-        })?;
-        std::borrow::Cow::Owned(ordered)
-    };
-    let (data, raster_bands) = match t.complex {
-        // Complex elements: each band becomes its real parts then its imaginary parts.
-        Some((im, size)) => {
-            let part = t.part_size();
-            let plane = cols * rows;
-            let mut parts = Vec::with_capacity(n * 2 * part);
-            for b in 0..bands {
-                for offset in [0, im] {
-                    for i in 0..plane {
-                        let at = (b * plane + i) * size + offset;
-                        parts.extend_from_slice(&ordered[at..at + part]);
+        let decode_whole = || -> Result<(RasterData, usize)> {
+            // Bound every simultaneously live pixel buffer before the first whole read. Using the
+            // whole shape for the selected output conservatively covers omitted dimensions too.
+            checked_dataset_bytes(&shape, Some(element), &dataset_name)?;
+            checked_dataset_bytes(&shape, output_element, &dataset_name)?;
+            let reordered = if standard { 0 } else { whole_len };
+            let parts = if t.complex.is_some() { checked_dataset_bytes(&shape, t.part_size().checked_mul(2), &dataset_name)? } else { 0 };
+            checked_peak_bytes(&[whole_len, reordered, parts, output_len], fallible::usable_memory(), &dataset_name)?;
+            let raw = ds.read_raw_bytes().map_err(|e| err(path, e))?;
+            // The whole dataset: a layout other than GDAL's is gathered with the strides of its shape.
+            let whole = raw.get(..whole_len).ok_or_else(|| err(path, "dataset shorter than its shape"))?;
+            let n = fallible::len(&[cols, rows, bands], "an HDF5 raster")?;
+            let ordered = if standard {
+                // Columns, rows and bands are distinct dimensions: they hold at most the whole dataset.
+                std::borrow::Cow::Borrowed(whole.get(..n * element).ok_or_else(|| err(path, "dataset shorter than its shape"))?)
+            } else {
+                // Refusals of the data name the file; allocation and resource refusals stay as they are.
+                let ordered = to_bsq(whole, &shape, element, x, y, other).map_err(|failure| match failure {
+                    Error::InvalidData(m) => err(path, format!("{}: {m}", e.path)),
+                    failure => failure,
+                })?;
+                std::borrow::Cow::Owned(ordered)
+            };
+            match t.complex {
+                // Complex elements: each band becomes its real parts then its imaginary parts.
+                Some((im, size)) => {
+                    let part = t.part_size();
+                    let plane = cols * rows;
+                    let mut parts = Vec::with_capacity(n * 2 * part);
+                    for b in 0..bands {
+                        for offset in [0, im] {
+                            for i in 0..plane {
+                                let at = (b * plane + i) * size + offset;
+                                parts.extend_from_slice(&ordered[at..at + part]);
+                            }
+                        }
                     }
+                    Ok((decode_parts(&parts, t, cols, rows, raster_bands)?, raster_bands))
                 }
+                None => Ok((decode_parts(&ordered, t, cols, rows, bands)?, bands)),
             }
-            (decode_parts(&parts, t, cols, rows, raster_bands)?, raster_bands)
+        };
+        match decode_whole() {
+            Ok((pixels, count)) => (Some(pixels), count),
+            Err(e) if report_whole_failure => return Ok(Read::WholeFailed(e)),
+            Err(e) => return Err(e),
         }
-        None => (decode_parts(&ordered, t, cols, rows, bands)?, bands),
     };
     let attrs = ds.attributes();
     let nodata = if t.complex.is_some() { None } else { attr_f64(&attrs, "_FillValue") };
@@ -770,8 +955,11 @@ fn read_dataset(
         }
     }
     let has_gt = gt.is_some();
-    let mut raster =
-        common::make_raster(cols, rows, raster_bands, data, gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default(), nodata)?;
+    let (gt, crs) = (gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default());
+    let mut raster = match data {
+        Some(data) => common::make_raster(cols, rows, raster_bands, data, gt, crs, nodata)?,
+        None => common::raster_header(cols, rows, raster_bands, t.data_type, gt, crs, nodata)?,
+    };
     raster.metadata = match metadata {
         Some(md) => md,
         None => {
@@ -796,7 +984,346 @@ fn read_dataset(
         line_step: g.line_step as f64,
         pixel_center: true,
     });
-    Ok(out)
+    Ok(match window_plan {
+        Some(plan) => Read::Window(out, plan),
+        None => Read::Whole(out),
+    })
+}
+
+struct Hdf5WindowInner {
+    dataset: hdf5_reader::dataset::Dataset,
+    /// Keeps the file's metadata and chunk cache beside the dataset.
+    _file: Hdf5File,
+    path: std::path::PathBuf,
+    plan: Plan,
+    /// What the file is read from, for a copy of a remote one.
+    _keep: Box<dyn Send + Sync>,
+}
+
+/// The reader of the windows of a dataset of a local file.
+pub(crate) struct Hdf5Window {
+    inner: std::sync::Arc<Hdf5WindowInner>,
+    inputs: Vec<String>,
+}
+
+/// Yields contiguous or same-chunk strided band runs `(start_idx, end_idx, step)` on demand over
+/// strictly ascending `src_bands` using O(1) planning memory.
+fn plan_band_runs(src_bands: &[usize], has_band_dim: bool, band_chunk: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        if i >= src_bands.len() {
+            return None;
+        }
+        let start = i;
+        let mut j = i + 1;
+        let mut step = 1usize;
+        if has_band_dim && j < src_bands.len() {
+            let next_step = src_bands[j] - src_bands[i];
+            if next_step == 1 {
+                while j < src_bands.len() && src_bands[j] == src_bands[j - 1] + 1 {
+                    j += 1;
+                }
+            } else if band_chunk > 1 && (src_bands[i] - 1) / band_chunk == (src_bands[j] - 1) / band_chunk {
+                // Coalesce uniformly strided bands within the same multi-band chunk so the
+                // chunk is decoded once rather than once per band.
+                step = next_step;
+                let chunk_idx = (src_bands[i] - 1) / band_chunk;
+                j += 1;
+                while j < src_bands.len() && src_bands[j] - src_bands[j - 1] == step && (src_bands[j] - 1) / band_chunk == chunk_idx {
+                    j += 1;
+                }
+            }
+        }
+        i = j;
+        Some((start, j, step))
+    })
+}
+
+impl Hdf5Window {
+    /// Adds an applied sidecar (such as a `.aux.xml` PAM file) to the window source's file list.
+    pub(crate) fn add_input(&mut self, path: String) {
+        self.inputs.push(path);
+    }
+    /// The samples of a window of some bands (numbered from 1), band after band.
+    fn read_window(&self, w: crate::Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
+        use hdf5_reader::dataset::{SliceInfo, SliceInfoElem::Slice};
+        let p = &self.inner.plan;
+        let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
+        // When requested bands are strictly ascending, consecutive runs already match storage order
+        // and the direct-buffer fast path applies; otherwise (reordered or repeated bands), sort
+        // and deduplicate using O(unique bands) planning memory (storing only each distinct band's
+        // first output position) so repeated bands do not allocate a position list proportional to
+        // `bands.len()`.
+        let in_slice_order = bands.windows(2).all(|w| w[0] < w[1]);
+        let mut first_pos: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        let unique: Vec<usize> = if in_slice_order {
+            Vec::new()
+        } else {
+            for (pos, &b) in bands.iter().enumerate() {
+                first_pos.entry(b).or_insert(pos);
+            }
+            first_pos.keys().copied().collect()
+        };
+        let band_slice = |first: usize, last: usize, step: usize| Slice { start: (first - 1) as u64, end: last as u64, step: step as u64 };
+        let band_chunk =
+            if p.has_band_dimension() { self.inner.dataset.chunks().and_then(|c| c.first().copied()).unwrap_or(1) as usize } else { 1 };
+        let src_bands = if in_slice_order { bands } else { unique.as_slice() };
+        let runs = || plan_band_runs(src_bands, p.has_band_dimension(), band_chunk);
+        let single_run = {
+            let mut it = runs();
+            match (it.next(), it.next()) {
+                (Some(run), None) => Some(run),
+                _ => None,
+            }
+        };
+        let plane_len = w.width * w.height;
+        macro_rules! slices {
+            ($t:ty) => {{
+                let mut out: Vec<$t> = Vec::new();
+                let n = fallible::len(&[w.width, w.height, bands.len()], "an HDF5 window")?;
+                let raw_elem = p.t.element_size();
+                let typed_elem = size_of::<$t>();
+                if !in_slice_order {
+                    if let Some((i, j, step)) = single_run
+                        && unique.len() == bands.len()
+                    {
+                        // A permutation of a single contiguous/strided run: decode the run once
+                        // into the output buffer (raw + typed buffers coexist inside `read_slice`)
+                        // and permute its planes in place with no second output buffer.
+                        let raw_bytes = dataset_bytes(&[n], Some(raw_elem), &p.path)?;
+                        let typed_bytes = dataset_bytes(&[n], Some(typed_elem), &p.path)?;
+                        checked_peak_bytes(&[raw_bytes, typed_bytes], fallible::usable_memory(), &p.path)?;
+                        if let Some(c) = cancel {
+                            c.check()?;
+                        }
+                        let mut selections = Vec::with_capacity(3);
+                        if p.has_band_dimension() {
+                            selections.push(band_slice(unique[i], unique[j - 1], step));
+                        }
+                        selections.push(range(w.y, w.height));
+                        selections.push(range(w.x, w.width));
+                        let a = self.inner.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.inner.path, e))?;
+                        let (first, len) = (a.as_ptr(), a.len());
+                        out = if a.is_standard_layout() {
+                            let (values, _) = a.into_raw_vec_and_offset();
+                            let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
+                            if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() }
+                        } else {
+                            a.iter().copied().collect()
+                        };
+                        let mut target: Vec<usize> = unique.iter().map(|b| first_pos[b]).collect();
+                        for s in 0..target.len() {
+                            while target[s] != s {
+                                let d = target[s];
+                                let (lo, hi) = if s < d { (s, d) } else { (d, s) };
+                                let (left, right) = out.split_at_mut(hi * plane_len);
+                                left[lo * plane_len..(lo + 1) * plane_len].swap_with_slice(&mut right[..plane_len]);
+                                target.swap(s, d);
+                            }
+                        }
+                    } else {
+                        // Decode each distinct band once (coalescing consecutive or same-chunk
+                        // strided bands into one slice) and copy its decoded plane into every
+                        // requested position. The result buffer coexists with the decoder's raw
+                        // and typed slice buffers.
+                        let max_run = runs().map(|(i, j, _)| j - i).max().unwrap_or(0);
+                        let output_bytes = dataset_bytes(&[n], Some(typed_elem), &p.path)?;
+                        let slice_raw_bytes = dataset_bytes(&[max_run, plane_len], Some(raw_elem), &p.path)?;
+                        let slice_typed_bytes = dataset_bytes(&[max_run, plane_len], Some(typed_elem), &p.path)?;
+                        checked_peak_bytes(&[output_bytes, slice_raw_bytes, slice_typed_bytes], fallible::usable_memory(), &p.path)?;
+                        fallible::reserve(&mut out, n, "an HDF5 window")?;
+                        out.resize(n, 0 as $t);
+                        for (i, j, step) in runs() {
+                            if let Some(c) = cancel {
+                                c.check()?;
+                            }
+                            let mut selections = Vec::with_capacity(3);
+                            if p.has_band_dimension() {
+                                selections.push(band_slice(unique[i], unique[j - 1], step));
+                            }
+                            selections.push(range(w.y, w.height));
+                            selections.push(range(w.x, w.width));
+                            let a = self.inner.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.inner.path, e))?;
+                            let (first, len) = (a.as_ptr(), a.len());
+                            let vals: Vec<$t> = if a.is_standard_layout() {
+                                let (values, _) = a.into_raw_vec_and_offset();
+                                let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
+                                if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() }
+                            } else {
+                                a.iter().copied().collect()
+                            };
+                            for (k, &band) in unique[i..j].iter().enumerate() {
+                                let dst_pos = first_pos[&band];
+                                out[dst_pos * plane_len..(dst_pos + 1) * plane_len]
+                                    .copy_from_slice(&vals[k * plane_len..(k + 1) * plane_len]);
+                            }
+                        }
+                        for (pos, &band) in bands.iter().enumerate() {
+                            let src_pos = first_pos[&band];
+                            if pos != src_pos {
+                                let src_start = src_pos * plane_len;
+                                out.copy_within(src_start..src_start + plane_len, pos * plane_len);
+                            }
+                        }
+                    }
+                } else {
+                    // Account for the live output buffer (including reallocation overlap when the
+                    // first run's buffer grows to full output size) alongside the decoder's raw
+                    // and typed buffers for each coalesced run before decoding.
+                    let usable = fallible::usable_memory();
+                    let output_bytes = dataset_bytes(&[n], Some(typed_elem), &p.path)?;
+                    let mut cap_bytes = 0usize;
+                    for (idx, (i, j, _)) in runs().enumerate() {
+                        let r = j - i;
+                        let raw_bytes = dataset_bytes(&[r, plane_len], Some(raw_elem), &p.path)?;
+                        let typed_bytes = dataset_bytes(&[r, plane_len], Some(typed_elem), &p.path)?;
+                        checked_peak_bytes(&[cap_bytes, raw_bytes, typed_bytes], usable, &p.path)?;
+                        if idx > 0 {
+                            let old_out = if idx == 1 { cap_bytes } else { 0 };
+                            checked_peak_bytes(&[old_out, output_bytes, typed_bytes], usable, &p.path)?;
+                        }
+                        cap_bytes = if idx == 0 { typed_bytes } else { output_bytes };
+                    }
+                    for (i, j, step) in runs() {
+                        if let Some(c) = cancel {
+                            c.check()?;
+                        }
+                        let mut selections = Vec::with_capacity(3);
+                        if p.has_band_dimension() {
+                            selections.push(band_slice(bands[i], bands[j - 1], step));
+                        }
+                        selections.push(range(w.y, w.height));
+                        selections.push(range(w.x, w.width));
+                        let a = self.inner.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.inner.path, e))?;
+                        // The first slice's values are taken as they are, not copied, when they are all of the
+                        // array's buffer (as `ndarray_ext`'s `into_buffer` checks, which needs the `ndarray` feature).
+                        let (first, len) = (a.as_ptr(), a.len());
+                        if out.is_empty() && a.is_standard_layout() {
+                            let (values, _) = a.into_raw_vec_and_offset();
+                            let at = (first as usize - values.as_ptr() as usize) / size_of::<$t>();
+                            out = if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() };
+                        } else {
+                            // Room for the other slices, reserved once the first slice's buffer is
+                            // held (or here, for a first slice that is copied): a window of one slice
+                            // holds its values once besides what the reader decodes them from.
+                            if out.capacity() < n {
+                                let extra = n - out.len();
+                                fallible::reserve(&mut out, extra, "an HDF5 window")?;
+                            }
+                            out.extend(a.iter().copied());
+                        }
+                    }
+                }
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                out
+            }};
+        }
+        use crate::raster::DataType as D;
+        Ok(match p.t.data_type {
+            D::U8 => RasterData::U8(slices!(u8)),
+            D::I8 => RasterData::I8(slices!(i8)),
+            D::U16 => RasterData::U16(slices!(u16)),
+            D::I16 => RasterData::I16(slices!(i16)),
+            D::U32 => RasterData::U32(slices!(u32)),
+            D::I32 => RasterData::I32(slices!(i32)),
+            D::U64 => RasterData::U64(slices!(u64)),
+            D::I64 => RasterData::I64(slices!(i64)),
+            D::F32 => RasterData::F32(slices!(f32)),
+            D::F64 => RasterData::F64(slices!(f64)),
+        })
+    }
+}
+
+impl Plan {
+    /// Whether the dataset has a dimension of bands (before the rows).
+    fn has_band_dimension(&self) -> bool {
+        self.dimensions == 3
+    }
+}
+
+impl crate::cog::WindowSource for Hdf5Window {
+    fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
+        Some(Box::new(Self { inner: std::sync::Arc::clone(&self.inner), inputs: self.inputs.clone() }))
+    }
+
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
+    }
+
+    fn overviews(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(self.inputs.clone())
+    }
+
+    fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_with_cancel(level, window, bands, None)
+    }
+
+    fn keeps_whole_write(&self) -> bool {
+        true
+    }
+
+    fn clones_pin_open_file(&self) -> bool {
+        true
+    }
+
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if level != 0 {
+            return Err(Error::InvalidArgument("HDF5 datasets have no overviews".into()));
+        }
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        let p = &self.inner.plan;
+        window.check(p.cols, p.rows)?;
+        let bands_of_dataset = p.bands;
+        let bands = crate::cog::read_bands(bands, bands_of_dataset)?;
+        fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), p.t.data_type)?;
+        if window == crate::Window::full(p.cols, p.rows) && bands.iter().copied().eq(1..=bands_of_dataset) {
+            // The whole dataset, as the whole read reads it: its raw bytes, decoded; the raw and
+            // decoded buffers coexist, as in the whole read.
+            checked_peak_bytes(&[p.whole_len, p.output_len], fallible::usable_memory(), &p.path)?;
+            let raw = self.inner.dataset.read_raw_bytes().map_err(|e| err(&self.inner.path, e))?;
+            let n = fallible::len(&[p.cols, p.rows, bands_of_dataset], "an HDF5 raster")?;
+            let used = raw.get(..n * p.t.element_size()).ok_or_else(|| err(&self.inner.path, "dataset shorter than its shape"))?;
+            let data = decode_parts(used, p.t, p.cols, p.rows, bands_of_dataset)?;
+            if let Some(c) = cancel {
+                c.check()?;
+            }
+            return Ok(data);
+        }
+        self.read_window(window, &bands, cancel)
+    }
+
+    /// The same read, whose own checks and kernel-independent pixels serve resampling too.
+    fn read_for_resampling_with_cancel(
+        &mut self,
+        level: usize,
+        window: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        self.read_with_cancel(level, window, bands, cancel)
+    }
+}
+
+/// The bytes of a whole raw or decoded pixel buffer, refused when they exceed the address space.
+fn dataset_bytes(shape: &[usize], element: Option<usize>, name: &str) -> Result<usize> {
+    let bytes = element.and_then(|element| shape.iter().try_fold(element, |n, d| n.checked_mul(*d)));
+    bytes.ok_or_else(|| {
+        Error::ResourceLimit(format!("HDF5 dataset {name}: pixel buffer is too large: more bytes than the address space holds"))
+    })
 }
 
 /// Checks a whole raw or decoded pixel buffer before asking the HDF5 reader to allocate it.
@@ -978,6 +1505,50 @@ fn georeferencing(f: &Hdf5File, w: &Walk, e: &Entry, attrs: &[Attribute], nd: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window source refuses bands the variable does not have, and a window of more samples
+    /// than the process can hold, before it allocates or indexes anything.
+    #[test]
+    fn a_window_refuses_bands_that_do_not_exist_and_buffers_that_cannot_be_held() {
+        use crate::cog::WindowSource;
+        use crate::raster::{CrsInfo, DataType, RasterData};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nc");
+        let (cols, rows, bands) = (40, 30, 3);
+        let data = RasterData::from_f64_vec(DataType::F32, (0..cols * rows * bands).map(|i| (i % 100) as f64).collect());
+        let r =
+            common::make_raster(cols, rows, bands, data, [10.0, 0.5, 0.0, 50.0, 0.0, -0.25], CrsInfo::from_epsg(4326), Some(-1.0)).unwrap();
+        super::super::netcdf_write::write(
+            &r,
+            None,
+            &path,
+            &super::super::netcdf_write::Options { format: Some("NC4"), ..Default::default() },
+        )
+        .unwrap();
+        let Opened::Window(_, mut source) = open_lazy(&path, "a.nc", None, Box::new(())).unwrap() else { panic!("not read by window") };
+        let window = crate::Window { x: 0, y: 0, width: 4, height: 4 };
+        for bad in [vec![0], vec![4], vec![1, 0]] {
+            assert!(matches!(source.read(0, window, &bad), Err(Error::InvalidArgument(_))), "bands {bad:?}");
+        }
+        assert_eq!(source.read(0, window, &[3, 1]).unwrap().len(), 32);
+        // A cancelled read stops, and an uncancelled one reads.
+        let cancelled = crate::cancel::Cancellation::cancelled();
+        assert!(source.read_with_cancel(0, window, &[1], Some(&cancelled)).is_err());
+        assert!(source.read_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
+        assert!(source.read_for_resampling_with_cancel(0, window, &[1], Some(&cancelled)).is_err());
+        assert!(source.read_for_resampling_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
+        // An already-cancelled token stops a whole-dataset read at entry with `Error::Cancelled`.
+        let whole = crate::Window::full(cols, rows);
+        let cancelled_whole = crate::cancel::Cancellation::cancelled();
+        assert!(matches!(source.read_with_cancel(0, whole, &[1, 2, 3], Some(&cancelled_whole)), Err(Error::Cancelled)));
+        let ceiling = 24 * 1024 * 1024;
+        let repeats = ceiling / (cols * rows * 4) + 2;
+        let many = vec![1; repeats];
+        let full = crate::Window::full(cols, rows);
+        crate::dataset::fallible::with_usable_memory(Some(ceiling as u64), || {
+            assert!(matches!(source.read(0, full, &many), Err(Error::ResourceLimit(_))));
+        });
+    }
 
     #[test]
     fn refuses_fill_only_datasets_before_decoding() {
@@ -1220,5 +1791,193 @@ mod tests {
         // The only two-dimensional dataset opens directly: no subdatasets listed.
         assert!(!r.raster.metadata.iter().any(|(k, _)| k.starts_with("SUBDATASET_")));
         assert!(r.raster.metadata.contains(&("mission_name".into(), "NISAR".into())));
+    }
+
+    #[test]
+    fn window_open_includes_applied_pam_sidecar_in_file_list() {
+        use super::super::hdf5_write::{Dataset, File, H5Type, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pam_window.h5");
+        let f = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "grid".into(),
+                fill: vec![0; 4],
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![4, 4]),
+                max_shape: None,
+                data: (0..16u32).flat_map(|v| (v as f32).to_le_bytes()).collect(),
+                storage: Storage::default(),
+                attrs: Vec::new(),
+            }],
+        };
+        std::fs::write(&path, super::super::hdf5_write::encode(&f)).unwrap();
+        let path_str = path.to_str().unwrap();
+        let plain = crate::LazyRaster::open(path_str).unwrap();
+        assert_eq!(plain.file_list().unwrap(), vec![path_str.to_string()]);
+        let aux = dir.path().join("pam_window.h5.aux.xml");
+        std::fs::write(&aux, "<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>-999</NoDataValue></PAMRasterBand></PAMDataset>").unwrap();
+        let with_pam = crate::LazyRaster::open(path_str).unwrap();
+        assert_eq!(with_pam.nodata(), Some(-999.0));
+        assert_eq!(with_pam.file_list().unwrap(), vec![path_str.to_string(), aux.to_str().unwrap().to_string()]);
+    }
+
+    #[test]
+    fn user_block_hdf5_opens_by_window_and_probes_first_chunk() {
+        use super::super::hdf5_write::{Dataset, File, H5Type, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_block.h5");
+        let f = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "grid".into(),
+                fill: vec![0; 4],
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![4, 4]),
+                max_shape: None,
+                data: (0..16u32).flat_map(|v| (v as f32).to_le_bytes()).collect(),
+                storage: Storage::default(),
+                attrs: Vec::new(),
+            }],
+        };
+        let mut bytes = vec![0u8; 512];
+        bytes.extend_from_slice(&super::super::hdf5_write::encode(&f));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(signature_offset(&path), Some(512));
+        match open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).unwrap() {
+            Opened::Window(_, mut source) if cfg!(any(unix, windows)) => {
+                let data =
+                    crate::cog::WindowSource::read(&mut *source, 0, crate::Window { x: 1, y: 2, width: 2, height: 1 }, &[1]).unwrap();
+                assert_eq!(data.to_f64_vec(), vec![9.0, 10.0]);
+                let storage: hdf5_reader::storage::DynStorage =
+                    std::sync::Arc::new(hdf5_reader::storage::FileStorage::open(&path).unwrap());
+                assert_eq!(chunk_probe_in_storage(storage, &path, "grid").unwrap(), ChunkProbe::NotChunked);
+            }
+            Opened::Whole(ds) if !cfg!(any(unix, windows)) => {
+                let vals = ds.raster.data.to_f64_vec();
+                assert_eq!(&vals[2 * 4 + 1..2 * 4 + 3], &[9.0, 10.0]);
+            }
+            Opened::Window(..) => panic!("only positional-storage targets open user-block HDF5 lazily"),
+            Opened::Whole(..) => panic!("Unix/Windows must open user-block HDF5 by window"),
+            Opened::WholeFailed(e) => panic!("unexpected whole-read failure: {e}"),
+        }
+    }
+
+    #[test]
+    fn truncated_contiguous_hdf5_is_refused_at_open() {
+        use super::super::hdf5_write::{Dataset, File, H5Type, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trunc.h5");
+        let f = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "grid".into(),
+                fill: vec![0; 2],
+                dtype: H5Type::Int { size: 2, signed: false },
+                shape: Some(vec![2, 2]),
+                max_shape: None,
+                data: [10u16, 20, 30, 40].into_iter().flat_map(u16::to_le_bytes).collect(),
+                storage: Storage::default(),
+                attrs: Vec::new(),
+            }],
+        };
+        let full = super::super::hdf5_write::encode(&f);
+        // Drop the last row (4 bytes) so headers and the first row remain intact.
+        std::fs::write(&path, &full[..full.len() - 4]).unwrap();
+        assert!(open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).is_err());
+    }
+
+    #[test]
+    fn repeated_bands_preserve_order_and_reuse_decoded_samples() {
+        use super::super::hdf5_write::{Dataset, File, H5Type, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bands.h5");
+        let values: Vec<f32> = (0..3 * 4 * 4).map(|v| v as f32).collect();
+        let f = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "cube".into(),
+                fill: vec![0; 4],
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![3, 4, 4]),
+                max_shape: None,
+                data: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                storage: Storage { chunks: Some(vec![1, 4, 4]), deflate: Some(1) },
+                attrs: Vec::new(),
+            }],
+        };
+        std::fs::write(&path, super::super::hdf5_write::encode(&f)).unwrap();
+        let Opened::Window(_, mut source) = open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).unwrap() else {
+            panic!("expected chunked HDF5 file to open by window");
+        };
+        let w = crate::Window { x: 1, y: 1, width: 2, height: 2 };
+        let req = [3, 1, 2, 3, 1, 1];
+        let got = crate::cog::WindowSource::read(&mut *source, 0, w, &req).unwrap().to_f64_vec();
+        let expected: Vec<f64> =
+            req.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
+        assert_eq!(got, expected);
+        // Descending order without duplicates reuses the single coalesced buffer in place:
+        // raw (48 B) + typed (48 B) = 96 B.
+        let rev = [3, 2, 1];
+        let got_rev =
+            fallible::with_usable_memory(Some(96), || crate::cog::WindowSource::read(&mut *source, 0, w, &rev)).unwrap().to_f64_vec();
+        let expected_rev: Vec<f64> =
+            rev.iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
+        assert_eq!(got_rev, expected_rev);
+        // Ascending multi-run [1, 3] (32 B output, 16 B per plane) can hold 16 B old output +
+        // 32 B grown output + 16 B second slice = 64 B when the output buffer reallocates.
+        assert!(matches!(
+            fallible::with_usable_memory(Some(63), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3])),
+            Err(Error::ResourceLimit(_))
+        ));
+        assert!(fallible::with_usable_memory(Some(64), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3])).is_ok());
+        // Scattering [3, 1] preallocates 32 B output + 16 B raw + 16 B typed = 64 B.
+        assert!(matches!(
+            fallible::with_usable_memory(Some(63), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1])),
+            Err(Error::ResourceLimit(_))
+        ));
+        assert!(fallible::with_usable_memory(Some(64), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1])).is_ok());
+
+        // Non-consecutive strided bands inside a single multi-band chunk coalesce into one slice.
+        let path_multi = dir.path().join("multi_band_chunk.h5");
+        let vals4: Vec<f32> = (0..(4 * 4 * 4)).map(|i| i as f32).collect();
+        let f_multi = File {
+            attrs: Vec::new(),
+            group_attrs: Vec::new(),
+            datatypes: Vec::new(),
+            datasets: vec![Dataset {
+                name: "cube".into(),
+                fill: vec![0; 4],
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![4, 4, 4]),
+                max_shape: None,
+                data: vals4.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                storage: Storage { chunks: Some(vec![4, 4, 4]), deflate: Some(1) },
+                attrs: Vec::new(),
+            }],
+        };
+        std::fs::write(&path_multi, super::super::hdf5_write::encode(&f_multi)).unwrap();
+        let Opened::Window(_, mut multi_src) = open_lazy(&path_multi, path_multi.to_str().unwrap(), None, Box::new(())).unwrap() else {
+            panic!("expected multi-band chunked HDF5 file to open by window");
+        };
+        // Assert the planner emits one strided run (step 2) within the 4-band chunk, and splits
+        // into two runs when bands sit in separate 1-band chunks.
+        assert_eq!(plan_band_runs(&[1, 3], true, 4).collect::<Vec<_>>(), vec![(0, 2, 2)]);
+        assert_eq!(plan_band_runs(&[1, 3], true, 1).collect::<Vec<_>>(), vec![(0, 1, 1), (1, 2, 1)]);
+        // With single-slice coalescing, [1, 3] needs only 32 B raw + 32 B typed = 64 B (and
+        // never triggers the multi-run grow peak).
+        let got_odd =
+            fallible::with_usable_memory(Some(64), || crate::cog::WindowSource::read(&mut *multi_src, 0, w, &[1, 3])).unwrap().to_f64_vec();
+        let expected_odd: Vec<f64> =
+            [1usize, 3].iter().flat_map(|&b| (1..3).flat_map(move |y| (1..3).map(move |x| ((b - 1) * 16 + y * 4 + x) as f64))).collect();
+        assert_eq!(got_odd, expected_odd);
     }
 }

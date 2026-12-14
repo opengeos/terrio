@@ -3448,7 +3448,7 @@ fn read_node(node: &Node) -> Result<RasterDataset> {
 /// `None` when the name is none of these.
 pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     let t = name.trim();
-    if t.len() > 5 && t[..5].eq_ignore_ascii_case("ZARR:") {
+    if t.len() > 5 && t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ZARR:")) {
         let rest = &t[5..];
         if let Some(q) = rest.strip_prefix('"') {
             let (store, after) = q.split_once('"')?;

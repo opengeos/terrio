@@ -1,10 +1,12 @@
 """One lazy Raster read from several threads at once."""
 
 import contextlib
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import pytest
 
 import terrio
 
@@ -91,6 +93,41 @@ def test_overlapping_reads_after_chdir_read_the_file_opened(tmp_path, monkeypatc
     assert len(raster._readers) == 1
 
 
+def test_overlapping_reads_raise_when_a_relative_path_cannot_be_pinned(tmp_path, monkeypatch):
+    """A working directory whose absolute path reads as an archive member (`.zip!`) cannot pin a
+    relative name, so no spare reader is opened: an overlapping read raises rather than risk
+    reopening another file."""
+    cwd = tmp_path / "data.zip!x"
+    cwd.mkdir()
+    write_tiled(tmp_path / "tiled.tif", seed=3)
+    (tmp_path / "tiled.tif").rename(cwd / "tiled.tif")
+    monkeypatch.chdir(cwd)
+    raster = terrio.open_raster("tiled.tif", lazy=True)
+    assert not hasattr(raster, "_readers")
+    with own_reader_held(raster), pytest.raises(RuntimeError):
+        raster.read()
+
+
+def test_overlapping_reads_of_a_relative_zip_member_take_spare_readers(tmp_path, monkeypatch):
+    """A member of a relative zip archive is reopened by spare readers from the archive pinned at
+    open, in both the `.zip!` and `/vsizip/` forms, even after the working directory changes."""
+    import zipfile
+
+    pixels = write_tiled(tmp_path / "tiled.tif", seed=4)
+    (tmp_path / "a").mkdir()
+    with zipfile.ZipFile(tmp_path / "a" / "data.zip", "w") as z:
+        z.write(tmp_path / "tiled.tif", "tiled.tif")
+    monkeypatch.chdir(tmp_path / "a")
+    for name in ("data.zip!tiled.tif", "/vsizip/data.zip/tiled.tif"):
+        raster = terrio.open_raster(name, lazy=True)
+        monkeypatch.chdir(tmp_path)
+        with own_reader_held(raster):
+            got = raster.read()  # by a spare reader, opened after the chdir
+        np.testing.assert_array_equal(got, pixels)
+        assert len(raster._readers) == 1
+        monkeypatch.chdir(tmp_path / "a")
+
+
 def test_a_burst_of_reads_keeps_at_most_four_spare_readers(tmp_path):
     path = tmp_path / "tiled.tif"
     pixels = write_tiled(path)
@@ -137,4 +174,122 @@ def test_spare_readers_keep_the_environment_chunk_limit(tmp_path, monkeypatch):
         with own_reader_held(raster):
             got = raster.read()
         np.testing.assert_array_equal(got, pixels)
+        assert len(raster._readers) == 1
+
+
+def test_spare_readers_keep_relative_subdataset_selector_after_chdir(tmp_path, monkeypatch):
+    """A relative NETCDF:/HDF5: subdataset selector stays pinned to the directory it was opened
+    in."""
+    import shutil
+
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    pixels_a = np.full((1, 16, 16), 7, dtype="float32")
+    pixels_b = np.full((1, 16, 16), 99, dtype="float32")
+    terrio.Raster.from_array(pixels_a, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_a / "cube.nc"), options={"FORMAT": "NC4"}
+    )
+    terrio.Raster.from_array(pixels_b, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_b / "cube.nc"), options={"FORMAT": "NC4"}
+    )
+    shutil.copyfile(dir_a / "cube.nc", dir_a / "cube.h5")
+    shutil.copyfile(dir_b / "cube.nc", dir_b / "cube.h5")
+
+    for selector in ('NETCDF:"cube.nc":Band1', 'HDF5:"cube.h5"://Band1'):
+        monkeypatch.chdir(dir_a)
+        raster = terrio.open_raster(selector, lazy=True)
+        monkeypatch.chdir(dir_b)
+        with own_reader_held(raster):
+            got = raster.read(window=(0, 0, 8, 8))
+        np.testing.assert_array_equal(got, np.full((1, 8, 8), 7, dtype="float32"))
+        assert len(raster._readers) == 1
+
+
+def test_spare_readers_support_zarr_selectors(tmp_path, monkeypatch):
+    """Both absolute and relative ZARR: selectors enable spare readers and stay pinned across
+    chdir."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    pixels_a = np.full((1, 16, 16), 7, dtype="float32")
+    pixels_b = np.full((1, 16, 16), 99, dtype="float32")
+    terrio.Raster.from_array(pixels_a, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_a / "store.zarr")
+    )
+    terrio.Raster.from_array(pixels_b, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_b / "store.zarr")
+    )
+
+    for selector in (f'ZARR:"{dir_a / "store.zarr"}"', 'ZARR:"store.zarr"'):
+        monkeypatch.chdir(dir_a)
+        raster = terrio.open_raster(selector, lazy=True)
+        monkeypatch.chdir(dir_b)
+        with own_reader_held(raster):
+            got = raster.read(window=(0, 0, 8, 8))
+        np.testing.assert_array_equal(got, np.full((1, 8, 8), 7, dtype="float32"))
+        assert len(raster._readers) == 1
+
+
+def test_spare_readers_support_non_ascii_relative_path(tmp_path, monkeypatch):
+    """Non-ASCII filenames whose UTF-8 bytes span prefix boundaries do not panic on lazy open."""
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    pixels_a = np.full((1, 16, 16), 7, dtype="float32")
+    pixels_b = np.full((1, 16, 16), 99, dtype="float32")
+    name = "abcd\u00e9.tif"  # byte 5 falls inside the 2-byte UTF-8 sequence for 'é'
+    terrio.Raster.from_array(pixels_a, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_a / name)
+    )
+    terrio.Raster.from_array(pixels_b, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+        str(dir_b / name)
+    )
+
+    monkeypatch.chdir(dir_a)
+    raster = terrio.open_raster(name, lazy=True)
+    monkeypatch.chdir(dir_b)
+    with own_reader_held(raster):
+        got = raster.read(window=(0, 0, 8, 8))
+    np.testing.assert_array_equal(got, np.full((1, 8, 8), 7, dtype="float32"))
+    assert len(raster._readers) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not allow replacing an open file")
+def test_spare_readers_keep_same_netcdf_hdf5_revision_after_atomic_replace(tmp_path):
+    """Overlapping reads on netCDF/HDF5 stay on the originally opened file after atomic replace."""
+    import os
+    import shutil
+
+    pixels_v1 = np.full((1, 16, 16), 7, dtype="float32")
+    pixels_v2 = np.full((1, 16, 16), 99, dtype="float32")
+
+    cases = [
+        ("classic.nc", "NC", lambda p: f'NETCDF:"{p}":Band1'),
+        ("nc4.nc", "NC4", lambda p: f'NETCDF:"{p}":Band1'),
+        ("cube.h5", "NC4", lambda p: f'HDF5:"{p}"://Band1'),
+    ]
+    for name, fmt, make_selector in cases:
+        target = tmp_path / name
+        v1 = tmp_path / f"v1_{name}.nc"
+        v2 = tmp_path / f"v2_{name}.nc"
+        terrio.Raster.from_array(pixels_v1, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+            str(v1), options={"FORMAT": fmt}
+        )
+        terrio.Raster.from_array(pixels_v2, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+            str(v2), options={"FORMAT": fmt}
+        )
+        shutil.copyfile(v1, target)
+
+        raster = terrio.open_raster(make_selector(target), lazy=True)
+        os.replace(v2, target)
+        with own_reader_held(raster):
+            spare_got = raster.read(window=(0, 0, 8, 8))
+        primary_got = raster.read(window=(0, 0, 8, 8))
+        expected = np.full((1, 8, 8), 7, dtype="float32")
+        np.testing.assert_array_equal(spare_got, expected)
+        np.testing.assert_array_equal(primary_got, expected)
         assert len(raster._readers) == 1

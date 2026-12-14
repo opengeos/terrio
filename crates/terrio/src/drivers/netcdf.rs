@@ -470,6 +470,369 @@ pub(crate) fn read_bytes(bytes: &[u8], name: &str, variable: Option<&str>) -> Re
 }
 
 fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>, variable: Option<&str>) -> Result<RasterDataset> {
+    with_parsed(f, path, hdf5, variable, |mut ds, plan, add_metadata| {
+        set_pixels(&mut ds, plan.read(f, path, None, None)?)?;
+        add_metadata(&mut ds.raster.metadata);
+        Ok(ds)
+    })
+}
+
+/// Gives a header its pixels, as [`common::make_raster`] checks them: `cols x rows x bands`
+/// samples of the header's type.
+fn set_pixels(ds: &mut RasterDataset, data: RasterData) -> Result<()> {
+    let r = &ds.raster;
+    if r.cols.checked_mul(r.rows).and_then(|n| n.checked_mul(r.bands)) != Some(data.len()) || data.data_type() != r.data_type {
+        return Err(Error::InvalidData(format!(
+            "{} samples of {:?} for {} x {} pixels in {} band(s) of {:?}",
+            data.len(),
+            data.data_type(),
+            r.cols,
+            r.rows,
+            r.bands,
+            r.data_type
+        )));
+    }
+    ds.raster.data = data;
+    Ok(())
+}
+
+/// A variable of a local file opened to be read by window: see [`open_lazy`].
+pub(crate) enum Opened {
+    /// The dataset without pixels, and the reader of the windows of its variable.
+    Window(Box<RasterDataset>, Box<NcWindow>),
+    /// The dataset read whole: a variable that cannot be read by window (complex values, pixel-
+    /// interleaved bands, fewer than two dimensions, geolocation arrays).
+    Whole(Box<RasterDataset>),
+    /// A variable that could not be read by window already ran and failed its native whole decode.
+    WholeFailed(Error),
+}
+
+#[derive(Default)]
+struct ReadAheadState {
+    window: Option<(u64, std::sync::Arc<Vec<u8>>)>,
+    last_end: Option<u64>,
+    /// Remaining bytes the active window selection expects to read, capping read-ahead so short
+    /// packed windows do not fetch up to 64 KiB past the selected rows.
+    remaining_bytes: Option<usize>,
+    /// Maximum forward gap (in bytes) between consecutive range requests treated as adjacent.
+    /// Zero except when the read plan establishes that consecutive full records of the sole
+    /// classic record variable may be separated by 4-byte record padding (`1..=3` bytes).
+    max_gap: u64,
+}
+
+/// Positional file storage with a clearable 64 KiB read-ahead window for small sequential range
+/// reads (such as packed classic netCDF record variables, which `netcdf-reader` 0.13.0 reads one
+/// record per range request). Non-adjacent sparse reads (such as a single column across many rows
+/// of a wide classic variable) issue exact range reads so read-ahead does not amplify bytes read.
+/// Cleared after open and around each window read so idle readers hold no cache and in-place file
+/// truncation surfaces as an I/O error on the next read.
+struct ReadAheadStorage {
+    inner: std::sync::Arc<hdf5_reader::storage::FileStorage>,
+    enabled: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<ReadAheadState>,
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    bytes_read: std::sync::atomic::AtomicU64,
+}
+
+impl ReadAheadStorage {
+    const WINDOW_BYTES: usize = 64 * 1024;
+
+    fn new(inner: std::sync::Arc<hdf5_reader::storage::FileStorage>) -> Self {
+        Self {
+            inner,
+            enabled: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::Mutex::new(ReadAheadState::default()),
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            bytes_read: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn enable(&self) {
+        self.enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.window = None;
+        guard.last_end = None;
+        guard.remaining_bytes = None;
+        guard.max_gap = 0;
+    }
+
+    fn set_window_policy(&self, bytes: Option<usize>, max_gap: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remaining_bytes = bytes;
+        guard.max_gap = max_gap;
+    }
+
+    #[cfg(test)]
+    fn read_count(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn bytes_read_count(&self) -> u64 {
+        self.bytes_read.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn reset_read_count(&self) {
+        self.reads.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.bytes_read.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl hdf5_reader::storage::Storage for ReadAheadStorage {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<hdf5_reader::storage::StorageBuffer> {
+        use hdf5_reader::storage::StorageBuffer;
+        if !self.enabled.load(std::sync::atomic::Ordering::Relaxed) || len == 0 || len > Self::WINDOW_BYTES {
+            #[cfg(test)]
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let raw = self.inner.read_range(offset, len)?;
+            #[cfg(test)]
+            self.bytes_read.fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            return Ok(raw);
+        }
+        let req_end = offset.saturating_add(len as u64);
+        let (adjacent, cap_bytes) = {
+            let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((start, buf)) = guard.window.as_ref()
+                && offset >= *start
+                && let Some(rel) = (offset - *start).try_into().ok()
+                && let Some(end) = usize::checked_add(rel, len)
+                && end <= buf.len()
+            {
+                let buf = buf.clone();
+                let advance = guard
+                    .last_end
+                    .filter(|&prev| offset >= prev)
+                    .map_or(len, |prev| usize::try_from(req_end.saturating_sub(prev)).unwrap_or(usize::MAX));
+                guard.last_end = Some(req_end);
+                if let Some(rem) = guard.remaining_bytes.as_mut() {
+                    *rem = rem.saturating_sub(advance);
+                }
+                return StorageBuffer::from_shared_owner(buf, rel, len);
+            }
+            let gap = guard.last_end.and_then(|prev| offset.checked_sub(prev));
+            let adjacent = gap.is_some_and(|g| g <= guard.max_gap);
+            let cap = guard.remaining_bytes.map_or(Self::WINDOW_BYTES, |rem| {
+                let adj = gap.and_then(|g| usize::try_from(g).ok()).unwrap_or(0);
+                rem.saturating_sub(adj).min(Self::WINDOW_BYTES)
+            });
+            (adjacent, cap)
+        };
+        if !adjacent {
+            #[cfg(test)]
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let raw = self.inner.read_range(offset, len)?;
+            #[cfg(test)]
+            self.bytes_read.fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.window = None;
+            guard.last_end = Some(req_end);
+            if let Some(rem) = guard.remaining_bytes.as_mut() {
+                *rem = rem.saturating_sub(len);
+            }
+            return Ok(raw);
+        }
+        let avail = self.inner.len().saturating_sub(offset).min(cap_bytes as u64) as usize;
+        let fetch = avail.max(len);
+        #[cfg(test)]
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let raw = match self.inner.read_range(offset, fetch) {
+            Ok(b) => b,
+            Err(_) if fetch > len => {
+                #[cfg(test)]
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let exact = self.inner.read_range(offset, len)?;
+                #[cfg(test)]
+                self.bytes_read.fetch_add(exact.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.window = None;
+                guard.last_end = Some(req_end);
+                if let Some(rem) = guard.remaining_bytes.as_mut() {
+                    *rem = rem.saturating_sub(len);
+                }
+                return Ok(exact);
+            }
+            Err(e) => return Err(e),
+        };
+        #[cfg(test)]
+        self.bytes_read.fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let buf = std::sync::Arc::new(raw.as_ref().to_vec());
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let advance = guard
+            .last_end
+            .filter(|&prev| offset >= prev)
+            .map_or(len, |prev| usize::try_from(req_end.saturating_sub(prev)).unwrap_or(usize::MAX));
+        guard.window = Some((offset, buf.clone()));
+        guard.last_end = Some(req_end);
+        if let Some(rem) = guard.remaining_bytes.as_mut() {
+            *rem = rem.saturating_sub(advance);
+        }
+        StorageBuffer::from_shared_owner(buf, 0, len)
+    }
+}
+
+/// Opens a variable of a local file (by default the first data variable) to be read by window: the
+/// dataset's header is read, and the pixels of a window are read from the chunks (or the rows of
+/// a contiguous variable) it covers alone. `name` is the file as it was named (a URL, for a copy
+/// downloaded to `path`), which the reader lists as its input; `keep` is held as long as the
+/// reader, for that copy.
+pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: Box<dyn Send + Sync>) -> Result<Opened> {
+    enum Pending {
+        Window(Box<RasterDataset>, Plan),
+        Whole(Box<RasterDataset>),
+        WholeFailed(Error),
+    }
+    // Keep one positional `FileStorage` handle (wrapped in clearable 64 KiB read-ahead for small
+    // sequential classic record reads) for both classic (CDF-1/2/5) and NetCDF-4 files: classic
+    // files stay range-backed instead of retaining a memory map across caller operations (avoiding
+    // SIGBUS if the file is truncated in place), and NetCDF-4 shares the handle across `NcFile`,
+    // auxiliary HDF5 metadata reads, and open-time layout classification so atomic path
+    // replacements cannot cause a mismatched reopen.
+    let (raw_storage, read_ahead, storage, f) = {
+        let raw = std::fs::File::open(path).map_err(|e| err(path, e))?;
+        let raw_storage = std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?);
+        let read_ahead = std::sync::Arc::new(ReadAheadStorage::new(std::sync::Arc::clone(&raw_storage)));
+        let storage: hdf5_reader::storage::DynStorage = read_ahead.clone();
+        let f = NcFile::from_storage(storage.clone()).map_err(|e| err(path, e))?;
+        (raw_storage, read_ahead, Some(storage), f)
+    };
+    let pending = with_parsed(
+        &f,
+        path,
+        &|| storage.as_ref().and_then(|s| super::hdf5::open_storage(s.clone(), path).ok()),
+        variable,
+        |mut ds, plan, add_metadata| {
+            // Geolocation arrays are kept by a raster read whole, which the windows of a source do not
+            // carry.
+            if !plan.by_window() || ds.geolocation.is_some() {
+                return Ok(
+                    match plan.read(&f, path, None, None).and_then(|data| {
+                        set_pixels(&mut ds, data)?;
+                        add_metadata(&mut ds.raster.metadata);
+                        Ok(ds)
+                    }) {
+                        Ok(ds) => Pending::Whole(Box::new(ds)),
+                        Err(e) => Pending::WholeFailed(e),
+                    },
+                );
+            }
+            // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
+            // written chunk in chunk-index order, are decoded through `f` before building per-band
+            // metadata so unsupported filters fail fast where whole-read fallbacks apply, without
+            // decoding a written first chunk twice or allocating metadata for failed opens.
+            let before = f.chunk_cache_stats();
+            let selection = if plan.cols == 1 && plan.rows == 1 && plan.bands == 1 {
+                None
+            } else {
+                Some((crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1][..]))
+            };
+            plan.read(&f, path, selection, None)?;
+            let after = f.chunk_cache_stats();
+            let decoded_written_chunk = before.zip(after).is_some_and(|(b, a)| a.misses > b.misses || a.hits > b.hits);
+            let probe_last_contiguous = |plan: &Plan| -> Result<()> {
+                // In C-order `[leading..., rows, cols]`, the final stored sample sits at the last
+                // leading index, last file row (raster row 0 when south-up, `rows - 1` otherwise) and
+                // last column. Probing that sample refuses truncated contiguous spans at open without
+                // reading the whole variable or refusing an unallocated fill-only one.
+                let last_x = plan.cols - 1;
+                let last_y = if plan.south_up { 0 } else { plan.rows - 1 };
+                let last_band = plan.bands;
+                if (last_x, last_y, last_band) != (0, 0, 1) {
+                    plan.read(&f, path, Some((crate::Window { x: last_x, y: last_y, width: 1, height: 1 }, &[last_band][..])), None)?;
+                }
+                Ok(())
+            };
+            if matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5) {
+                probe_last_contiguous(&plan)?;
+            } else if !decoded_written_chunk && let Some(storage) = &storage {
+                match super::hdf5::chunk_probe_in_storage(storage.clone(), path, &plan.name)? {
+                    super::hdf5::ChunkProbe::NotChunked => probe_last_contiguous(&plan)?,
+                    super::hdf5::ChunkProbe::FirstChunk => {
+                        if let Some(first) = f.iter_variable_chunks(&plan.name).map_err(|e| err(path, e))?.next() {
+                            first.map_err(|e| err(path, e))?;
+                        }
+                    }
+                    super::hdf5::ChunkProbe::Skip => {}
+                }
+            }
+            add_metadata(&mut ds.raster.metadata);
+            Ok(Pending::Window(Box::new(ds), plan))
+        },
+    )?;
+    read_ahead.clear();
+    let classic_read_ahead = matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5);
+    if classic_read_ahead {
+        read_ahead.enable();
+    }
+    Ok(match pending {
+        Pending::Window(ds, plan) => {
+            let window = NcWindow {
+                file: std::sync::Arc::new(f),
+                raw_storage,
+                read_ahead,
+                classic_read_ahead,
+                path: path.to_path_buf(),
+                plan: std::sync::Arc::new(plan),
+                inputs: vec![name.to_string()],
+                keep: std::sync::Arc::from(keep),
+            };
+            Opened::Window(ds, Box::new(window))
+        }
+        Pending::Whole(ds) => Opened::Whole(ds),
+        Pending::WholeFailed(e) => Opened::WholeFailed(e),
+    })
+}
+
+/// How the pixels of a variable are read and what is done to them: the dataset's header says the
+/// rest.
+struct Plan {
+    /// The path `netcdf-reader` reads the variable by.
+    name: String,
+    dtype: NcType,
+    /// A signed type flagged `_Unsigned`, which keeps its bits.
+    unsigned: bool,
+    /// Pixel-interleaved bands (a trailing `bands` dimension).
+    interleaved: bool,
+    /// The type of the parts of a complex variable.
+    complex: Option<crate::raster::DataType>,
+    dimensions: usize,
+    cols: usize,
+    rows: usize,
+    /// The bands of the variable (a complex band is two bands of the raster).
+    bands: usize,
+    /// The sizes of the dimensions before the rows and columns (of a variable that has no
+    /// trailing `bands`): their product is the number of bands.
+    leading: Vec<usize>,
+    /// A character variable of a netCDF-4 file (an HDF5 string), which the HDF5 reader refuses as
+    /// bytes: it is left to the whole read, which refuses it at open.
+    hdf5_char: bool,
+    /// Whether the file's rows are south-up, read bottom row first.
+    south_up: bool,
+    /// The values outside `[lo, hi]` become the third value.
+    valid: Option<(f64, f64, f64)>,
+    /// Maximum classic 4-byte record-alignment padding (`0..=3` bytes) between consecutive full
+    /// records when this variable is the sole classic record variable; zero otherwise.
+    record_pad: u64,
+}
+
+fn with_parsed<T>(
+    f: &NcFile,
+    path: &Path,
+    hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf5File>,
+    variable: Option<&str>,
+    finish: impl FnOnce(RasterDataset, Plan, &mut dyn FnMut(&mut Vec<(String, String)>)) -> Result<T>,
+) -> Result<T> {
     let h5 = LazyHdf5::new(hdf5);
     let vars = all_variables(f, path, &h5, variable.is_none())?;
     let candidates = data_variables(&vars);
@@ -527,24 +890,6 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
     let unsigned = matches!(var.dtype(), NcType::Byte | NcType::Short | NcType::Int)
         && attr_str(var, "_Unsigned").is_some_and(|s| s.eq_ignore_ascii_case("true"));
     let name = read_path;
-    // The values band by band: pixel-interleaved ones are read through their bands axis first.
-    macro_rules! values {
-        ($t:ty) => {{
-            let a = f.read_variable::<$t>(&name).map_err(|e| err(path, e))?;
-            if interleaved { a.permuted_axes(vec![2, 0, 1]) } else { a }
-        }};
-    }
-    macro_rules! typed {
-        ($t:ty, $variant:ident) => {
-            RasterData::$variant(values!($t).iter().copied().collect())
-        };
-    }
-    // Signed types flagged `_Unsigned` keep their bits.
-    macro_rules! reinterpret {
-        ($t:ty, $u:ty, $variant:ident) => {
-            RasterData::$variant(values!($t).iter().map(|v| *v as $u).collect())
-        };
-    }
     // A compound of two members of the same numeric type: GDAL's complex bands (`CInt16`,
     // `CInt32`, `CFloat32`, `CFloat64`), read as pairs of real and imaginary bands.
     let complex = complex_part(var.dtype());
@@ -577,26 +922,11 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
     };
     let default_fill = fill_attribute.is_none() && !unsigned && complex.is_none() && !no_fill();
     drop(h5);
-    let data = match (var.dtype(), unsigned) {
-        _ if complex.is_some() => {
-            let part = complex.unwrap_or(crate::raster::DataType::F32);
-            let raw = f.read_variable_native_bytes(&name).map_err(|e| err(path, e))?;
-            complex_bands(&raw, part, cols * rows, bands, interleaved)?
-        }
-        (NcType::Byte, false) => typed!(i8, I8),
-        (NcType::Byte, true) => reinterpret!(i8, u8, U8),
-        (NcType::UByte, _) | (NcType::Char, _) => typed!(u8, U8),
-        (NcType::Short, false) => typed!(i16, I16),
-        (NcType::Short, true) => reinterpret!(i16, u16, U16),
-        (NcType::UShort, _) => typed!(u16, U16),
-        (NcType::Int, false) => typed!(i32, I32),
-        (NcType::Int, true) => reinterpret!(i32, u32, U32),
-        (NcType::UInt, _) => typed!(u32, U32),
-        (NcType::Int64, _) => typed!(i64, I64),
-        (NcType::UInt64, _) => typed!(u64, U64),
-        (NcType::Float, _) => typed!(f32, F32),
-        (NcType::Double, _) => typed!(f64, F64),
-        (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", crate::vfs::shown_path(path)))),
+    let data_type = match complex {
+        Some(part) => part,
+        None => pixel_type(var.dtype(), unsigned).ok_or_else(|| {
+            Error::Unsupported(format!("{}: NetCDF type {:?} is not supported", crate::vfs::shown_path(path), var.dtype()))
+        })?,
     };
 
     // Coordinates: the variables named after the dimensions of the rows and columns.
@@ -745,7 +1075,7 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
         nodata = None;
     }
     // Values outside the variable's valid range are nodata, as GDAL reads them.
-    let mut data = data;
+    let mut valid = None;
     if let (Some(nd), None) = (nodata, complex) {
         let range = match attr(var, "valid_range").and_then(|v| v.as_f64_vec()) {
             Some(r) if r.len() == 2 => Some((r[0], r[1])),
@@ -759,25 +1089,20 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
             let (lo, hi) = if unsigned { (as_unsigned(lo, var.dtype()), as_unsigned(hi, var.dtype())) } else { (lo, hi) };
             // GDAL ignores an inverted range.
             if lo <= hi {
-                mask_outside(&mut data, lo, hi, nd);
+                valid = Some((lo, hi, nd));
             }
         }
     }
     let has_gt = gt.is_some();
     let mut raster =
-        common::make_raster(cols, rows, raster_bands, data, gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default(), nodata)?;
-    if south_up {
-        flip(&mut raster);
-    }
+        common::raster_header(cols, rows, raster_bands, data_type, gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default(), nodata)?;
     for a in f.global_attributes().map_err(|e| err(path, e))? {
         raster.metadata.push((format!("NC_GLOBAL#{}", a.name), attr_text(a)));
     }
     // A file of several variables opened without naming one is GDAL's container: its own
     // metadata only (the global attributes and the subdatasets), not the variable's.
     let container = variable.is_none() && candidates.len() > 1;
-    if !container {
-        gdal_variable_metadata(f, var_ref, (y_dim, x_dim), interleaved || complex.is_some(), &mut raster.metadata);
-    } else {
+    if container {
         for (i, (n, d)) in subdatasets(&vars, &file).into_iter().enumerate() {
             raster.metadata.push((format!("SUBDATASET_{}_NAME", i + 1), n));
             raster.metadata.push((format!("SUBDATASET_{}_DESC", i + 1), d));
@@ -800,7 +1125,588 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
         line_step: 1.0,
         pixel_center: true,
     });
-    Ok(out)
+    let leading = if interleaved || nd < 2 { Vec::new() } else { dims[..nd - 2].iter().map(|d| d.size as usize).collect() };
+    let is_classic = matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5);
+    let record_pad = if is_classic && dims.first().is_some_and(|d| d.is_unlimited) {
+        let sole_record_var = vars.iter().filter(|r| r.v.dimensions().first().is_some_and(|d| d.is_unlimited)).count() == 1;
+        if sole_record_var {
+            nc_disk_elem(var.dtype())
+                .and_then(|elem| dims[1..].iter().try_fold(elem as u64, |acc, d| acc.checked_mul(d.size)))
+                .map_or(0, |rec_bytes| (4 - (rec_bytes % 4)) % 4)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let plan = Plan {
+        name,
+        dtype: var.dtype().clone(),
+        unsigned,
+        interleaved,
+        complex,
+        dimensions: nd,
+        cols,
+        rows,
+        bands,
+        leading,
+        hdf5_char: matches!(var.dtype(), NcType::Char) && !is_classic,
+        south_up,
+        valid,
+        record_pad,
+    };
+    let plain = interleaved || complex.is_some();
+    let mut add_metadata = |metadata: &mut Vec<(String, String)>| {
+        if !container {
+            gdal_variable_metadata(f, var_ref, (y_dim, x_dim), plain, metadata);
+        }
+    };
+    finish(out, plan, &mut add_metadata)
+}
+
+/// The type of the pixels of a numeric variable.
+fn pixel_type(t: &NcType, unsigned: bool) -> Option<crate::raster::DataType> {
+    use crate::raster::DataType as D;
+    Some(match (t, unsigned) {
+        (NcType::Byte, false) => D::I8,
+        (NcType::Byte, true) | (NcType::UByte, _) | (NcType::Char, _) => D::U8,
+        (NcType::Short, false) => D::I16,
+        (NcType::Short, true) | (NcType::UShort, _) => D::U16,
+        (NcType::Int, false) => D::I32,
+        (NcType::Int, true) | (NcType::UInt, _) => D::U32,
+        (NcType::Int64, _) => D::I64,
+        (NcType::UInt64, _) => D::U64,
+        (NcType::Float, _) => D::F32,
+        (NcType::Double, _) => D::F64,
+        _ => return None,
+    })
+}
+
+impl Plan {
+    /// Whether windows are read from the variable's chunks or rows: not pixel-interleaved or
+    /// complex variables, nor those of fewer than two dimensions.
+    fn by_window(&self) -> bool {
+        !self.interleaved && self.complex.is_none() && self.dimensions >= 2 && !self.hdf5_char
+    }
+
+    /// The samples of the variable (`None`) or of a window of some bands (numbered from 1), band
+    /// after band, row 0 at the top.
+    fn read(
+        &self,
+        f: &NcFile,
+        path: &Path,
+        window: Option<(crate::Window, &[usize])>,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        let (mut data, width, height) = match window {
+            None => (self.read_whole(f, path)?, self.cols, self.rows),
+            Some((w, bands)) => (self.read_window(f, path, w, bands, cancel)?, w.width, w.height),
+        };
+        if let Some((lo, hi, nodata)) = self.valid {
+            mask_outside(&mut data, lo, hi, nodata);
+        }
+        if self.south_up {
+            flip_rows(&mut data, width, height);
+        }
+        Ok(data)
+    }
+
+    fn read_whole(&self, f: &NcFile, path: &Path) -> Result<RasterData> {
+        let name = &self.name;
+        // The values band by band: pixel-interleaved ones are read through their bands axis first.
+        macro_rules! values {
+            ($t:ty) => {{
+                let a = f.read_variable::<$t>(name).map_err(|e| err(path, e))?;
+                if self.interleaved { a.permuted_axes(vec![2, 0, 1]) } else { a }
+            }};
+        }
+        macro_rules! typed {
+            ($t:ty, $variant:ident) => {
+                RasterData::$variant(values!($t).iter().copied().collect())
+            };
+        }
+        // Signed types flagged `_Unsigned` keep their bits.
+        macro_rules! reinterpret {
+            ($t:ty, $u:ty, $variant:ident) => {
+                RasterData::$variant(values!($t).iter().map(|v| *v as $u).collect())
+            };
+        }
+        Ok(match (&self.dtype, self.unsigned) {
+            _ if self.complex.is_some() => {
+                let part = self.complex.unwrap_or(crate::raster::DataType::F32);
+                let raw = f.read_variable_native_bytes(name).map_err(|e| err(path, e))?;
+                complex_bands(&raw, part, self.cols * self.rows, self.bands, self.interleaved)?
+            }
+            (NcType::Byte, false) => typed!(i8, I8),
+            (NcType::Byte, true) => reinterpret!(i8, u8, U8),
+            (NcType::UByte, _) | (NcType::Char, _) => typed!(u8, U8),
+            (NcType::Short, false) => typed!(i16, I16),
+            (NcType::Short, true) => reinterpret!(i16, u16, U16),
+            (NcType::UShort, _) => typed!(u16, U16),
+            (NcType::Int, false) => typed!(i32, I32),
+            (NcType::Int, true) => reinterpret!(i32, u32, U32),
+            (NcType::UInt, _) => typed!(u32, U32),
+            (NcType::Int64, _) => typed!(i64, I64),
+            (NcType::UInt64, _) => typed!(u64, U64),
+            (NcType::Float, _) => typed!(f32, F32),
+            (NcType::Double, _) => typed!(f64, F64),
+            (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", crate::vfs::shown_path(path)))),
+        })
+    }
+}
+
+impl Plan {
+    /// A window of some bands (numbered from 1), band after band, in the file's row order
+    /// within the window: each run of bands that follow one another in a variable of one leading
+    /// dimension is one slice, so that a chunk holding several of them is decoded once.
+    fn read_window(
+        &self,
+        f: &NcFile,
+        path: &Path,
+        w: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        macro_rules! slices {
+            ($t:ty) => {
+                self.slices::<$t>(f, path, w, bands, cancel)?
+            };
+        }
+        // Signed types flagged `_Unsigned` keep their bits.
+        macro_rules! reinterpret {
+            ($t:ty, $u:ty, $variant:ident) => {
+                RasterData::$variant(slices!($t).into_iter().map(|v| v as $u).collect())
+            };
+        }
+        Ok(match (&self.dtype, self.unsigned) {
+            (NcType::Byte, false) => RasterData::I8(slices!(i8)),
+            (NcType::Byte, true) => reinterpret!(i8, u8, U8),
+            (NcType::UByte, _) | (NcType::Char, _) => RasterData::U8(slices!(u8)),
+            (NcType::Short, false) => RasterData::I16(slices!(i16)),
+            (NcType::Short, true) => reinterpret!(i16, u16, U16),
+            (NcType::UShort, _) => RasterData::U16(slices!(u16)),
+            (NcType::Int, false) => RasterData::I32(slices!(i32)),
+            (NcType::Int, true) => reinterpret!(i32, u32, U32),
+            (NcType::UInt, _) => RasterData::U32(slices!(u32)),
+            (NcType::Int64, _) => RasterData::I64(slices!(i64)),
+            (NcType::UInt64, _) => RasterData::U64(slices!(u64)),
+            (NcType::Float, _) => RasterData::F32(slices!(f32)),
+            (NcType::Double, _) => RasterData::F64(slices!(f64)),
+            (t, _) => return Err(Error::Unsupported(format!("{}: NetCDF type {t:?} is not supported", crate::vfs::shown_path(path)))),
+        })
+    }
+
+    fn slices<T: netcdf_reader::NcReadable + Copy + Default>(
+        &self,
+        f: &NcFile,
+        path: &Path,
+        w: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<Vec<T>> {
+        use netcdf_reader::{NcSliceInfo, NcSliceInfoElem::Slice};
+        let first_row = if self.south_up { self.rows - w.y - w.height } else { w.y };
+        let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
+        let mut out = Vec::new();
+        let n = crate::dataset::fallible::len(&[w.width, w.height, bands.len()], "a netCDF window")?;
+        // For classic netCDF, `netcdf-reader` builds one span record per non-adjacent row; batch
+        // large non-contiguous selections so the span plan stays bounded alongside the pixel buffers.
+        const CLASSIC_ROW_BATCH: usize = 8192;
+        let is_classic = !matches!(f.format(), netcdf_reader::NcFormat::Nc4 | netcdf_reader::NcFormat::Nc4Classic);
+        let classic_spans = if is_classic {
+            if w.width < self.cols {
+                bands.len().saturating_mul(w.height)
+            } else if w.height < self.rows {
+                bands.len()
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        if classic_spans > CLASSIC_ROW_BATCH {
+            let batch_rows = CLASSIC_ROW_BATCH.min(w.height);
+            let output_bytes = n.checked_mul(size_of::<T>());
+            let batch_decoder_bytes =
+                batch_rows.checked_mul(w.width).and_then(|v| v.checked_mul(size_of::<T>())).and_then(|b| b.checked_mul(2));
+            let span_bytes = batch_rows.checked_mul(32);
+            let peak = output_bytes
+                .and_then(|o| batch_decoder_bytes.and_then(|d| o.checked_add(d)))
+                .and_then(|s| span_bytes.and_then(|sp| s.checked_add(sp)));
+            crate::dataset::fallible::check_usable(peak, || format!("netCDF variable {}: window slice", self.name))
+                .map_err(Error::ResourceLimit)?;
+            crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;
+            let plane_len = w.width * w.height;
+            let mut seen: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+            for (pos, &band) in bands.iter().enumerate() {
+                if let Some(&prev_pos) = seen.get(&band) {
+                    let start = prev_pos * plane_len;
+                    out.extend_from_within(start..start + plane_len);
+                    continue;
+                }
+                seen.insert(band, pos);
+                let mut rest = band - 1;
+                let mut at = vec![0; self.leading.len()];
+                for (k, size) in self.leading.iter().enumerate().rev() {
+                    at[k] = rest % size;
+                    rest /= size;
+                }
+                for row_off in (0..w.height).step_by(batch_rows) {
+                    if let Some(c) = cancel {
+                        c.check()?;
+                    }
+                    let bh = (w.height - row_off).min(batch_rows);
+                    let mut selections: Vec<_> = at.iter().map(|&a| range(a, 1)).collect();
+                    selections.push(range(first_row + row_off, bh));
+                    selections.push(range(w.x, w.width));
+                    let a = f.read_variable_slice::<T>(&self.name, &NcSliceInfo { selections }).map_err(|e| err(path, e))?;
+                    out.extend(a.iter().copied());
+                }
+            }
+            if let Some(c) = cancel {
+                c.check()?;
+            }
+            return Ok(out);
+        }
+        let in_slice_order = bands.windows(2).all(|w| w[0] < w[1]);
+        if !in_slice_order {
+            // Sort and deduplicate reordered or repeated bands using O(unique bands) planning
+            // memory (storing only each distinct band's first output position) so repeated bands
+            // do not allocate a position list proportional to `bands.len()`.
+            let mut first_pos: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+            for (pos, &b) in bands.iter().enumerate() {
+                first_pos.entry(b).or_insert(pos);
+            }
+            let unique: Vec<usize> = first_pos.keys().copied().collect();
+            let mut unique_runs: Vec<(usize, usize)> = Vec::new();
+            let mut i = 0;
+            while i < unique.len() {
+                let mut j = i + 1;
+                if self.leading.len() == 1 {
+                    while j < unique.len() && unique[j] == unique[j - 1] + 1 {
+                        j += 1;
+                    }
+                }
+                unique_runs.push((i, j));
+                i = j;
+            }
+            let plane_len = w.width * w.height;
+            let read_run = |i: usize, j: usize| -> Result<Vec<T>> {
+                let mut rest = unique[i] - 1;
+                let mut at = vec![0; self.leading.len()];
+                for (k, size) in self.leading.iter().enumerate().rev() {
+                    at[k] = rest % size;
+                    rest /= size;
+                }
+                let mut selections: Vec<_> = at.iter().enumerate().map(|(k, &a)| range(a, if k == 0 { j - i } else { 1 })).collect();
+                selections.push(range(first_row, w.height));
+                selections.push(range(w.x, w.width));
+                let a = f.read_variable_slice::<T>(&self.name, &NcSliceInfo { selections }).map_err(|e| err(path, e))?;
+                let (first, len) = (a.as_ptr(), a.len());
+                Ok(if a.is_standard_layout() {
+                    let (values, _) = a.into_raw_vec_and_offset();
+                    let at = (first as usize - values.as_ptr() as usize) / size_of::<T>();
+                    if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() }
+                } else {
+                    a.iter().copied().collect()
+                })
+            };
+            if unique_runs.len() == 1 && unique.len() == bands.len() {
+                // A permutation of a single contiguous run: decode the run once (raw + typed
+                // buffers coexist inside `read_variable_slice`) and permute its planes in place
+                // with no second output buffer.
+                let peak = n.checked_mul(size_of::<T>()).and_then(|b| b.checked_mul(2));
+                crate::dataset::fallible::check_usable(peak, || format!("netCDF variable {}: window slice", self.name))
+                    .map_err(Error::ResourceLimit)?;
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let (i, j) = unique_runs[0];
+                out = read_run(i, j)?;
+                let mut target: Vec<usize> = unique.iter().map(|b| first_pos[b]).collect();
+                for s in 0..target.len() {
+                    while target[s] != s {
+                        let d = target[s];
+                        let (lo, hi) = if s < d { (s, d) } else { (d, s) };
+                        let (left, right) = out.split_at_mut(hi * plane_len);
+                        left[lo * plane_len..(lo + 1) * plane_len].swap_with_slice(&mut right[..plane_len]);
+                        target.swap(s, d);
+                    }
+                }
+            } else {
+                // The preallocated result buffer coexists with the decoder's raw and typed slice
+                // buffers (`2 * max_run` planes) while scattering.
+                let max_run = unique_runs.iter().map(|&(i, j)| j - i).max().unwrap_or(0);
+                let output_bytes = n.checked_mul(size_of::<T>());
+                let decoder_bytes =
+                    max_run.checked_mul(plane_len).and_then(|v| v.checked_mul(size_of::<T>())).and_then(|b| b.checked_mul(2));
+                let peak = output_bytes.and_then(|o| decoder_bytes.and_then(|d| o.checked_add(d)));
+                crate::dataset::fallible::check_usable(peak, || format!("netCDF variable {}: window band scatter", self.name))
+                    .map_err(Error::ResourceLimit)?;
+                crate::dataset::fallible::reserve(&mut out, n, "a netCDF window")?;
+                out.resize(n, T::default());
+                for &(i, j) in &unique_runs {
+                    if let Some(c) = cancel {
+                        c.check()?;
+                    }
+                    let vals = read_run(i, j)?;
+                    for (k, &band) in unique[i..j].iter().enumerate() {
+                        let dst_pos = first_pos[&band];
+                        out[dst_pos * plane_len..(dst_pos + 1) * plane_len].copy_from_slice(&vals[k * plane_len..(k + 1) * plane_len]);
+                    }
+                }
+                for (pos, &band) in bands.iter().enumerate() {
+                    let src_pos = first_pos[&band];
+                    if pos != src_pos {
+                        let src_start = src_pos * plane_len;
+                        out.copy_within(src_start..src_start + plane_len, pos * plane_len);
+                    }
+                }
+            }
+            if let Some(c) = cancel {
+                c.check()?;
+            }
+            return Ok(out);
+        }
+        let plane_len = w.width * w.height;
+        let single_leading = self.leading.len() == 1;
+        // Generate coalesced adjacent runs on demand (O(1) planner memory) so sparse ascending
+        // band lists cannot allocate an unbudgeted run vector before the peak checks.
+        let runs = || {
+            let mut i = 0;
+            std::iter::from_fn(move || {
+                if i >= bands.len() {
+                    return None;
+                }
+                let start = i;
+                let mut j = i + 1;
+                if single_leading {
+                    while j < bands.len() && bands[j] == bands[j - 1] + 1 {
+                        j += 1;
+                    }
+                }
+                i = j;
+                Some((start, j))
+            })
+        };
+        // Account for the live output buffer alongside the decoder's raw and typed buffers for
+        // each coalesced run before decoding, checking the maximum peak once against usable memory.
+        let output_bytes = n.checked_mul(size_of::<T>());
+        let mut cap_bytes: Option<usize> = Some(0);
+        let mut max_peak: Option<usize> = Some(0);
+        for (idx, (i, j)) in runs().enumerate() {
+            let typed_bytes = (j - i).checked_mul(plane_len).and_then(|v| v.checked_mul(size_of::<T>()));
+            let decoder_bytes = typed_bytes.and_then(|b| b.checked_mul(2));
+            let decode_peak = cap_bytes.and_then(|c| decoder_bytes.and_then(|d| c.checked_add(d)));
+            max_peak = max_peak.zip(decode_peak).map(|(a, b)| a.max(b));
+            if idx > 0 {
+                let old_out = if idx == 1 { cap_bytes } else { Some(0) };
+                let extend_peak = old_out
+                    .and_then(|old| output_bytes.and_then(|o| old.checked_add(o)))
+                    .and_then(|s| typed_bytes.and_then(|t| s.checked_add(t)));
+                max_peak = max_peak.zip(extend_peak).map(|(a, b)| a.max(b));
+            }
+            cap_bytes = if idx == 0 { typed_bytes } else { output_bytes };
+        }
+        crate::dataset::fallible::check_usable(max_peak, || format!("netCDF variable {}: window slice", self.name))
+            .map_err(Error::ResourceLimit)?;
+        for (i, j) in runs() {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
+            // The indices of band `bands[i]` along the leading dimensions.
+            let mut rest = bands[i] - 1;
+            let mut at = vec![0; self.leading.len()];
+            for (k, size) in self.leading.iter().enumerate().rev() {
+                at[k] = rest % size;
+                rest /= size;
+            }
+            let mut selections: Vec<_> = at.iter().enumerate().map(|(k, &a)| range(a, if k == 0 { j - i } else { 1 })).collect();
+            selections.push(range(first_row, w.height));
+            selections.push(range(w.x, w.width));
+            let a = f.read_variable_slice::<T>(&self.name, &NcSliceInfo { selections }).map_err(|e| err(path, e))?;
+            // The first slice's values are taken as they are, not copied, when they are all of the
+            // array's buffer (as `ndarray_ext`'s `into_buffer` checks, which needs the `ndarray` feature).
+            let (first, len) = (a.as_ptr(), a.len());
+            if out.is_empty() && a.is_standard_layout() {
+                let (values, _) = a.into_raw_vec_and_offset();
+                let at = (first as usize - values.as_ptr() as usize) / size_of::<T>();
+                out = if at == 0 && values.len() == len { values } else { values[at..at + len].to_vec() };
+            } else {
+                // Room for the other slices, reserved once the first slice's buffer is held (or
+                // here, for a first slice that is copied): a window of one slice holds its values
+                // once besides what the reader decodes them from.
+                if out.capacity() < n {
+                    let extra = n - out.len();
+                    crate::dataset::fallible::reserve(&mut out, extra, "a netCDF window")?;
+                }
+                out.extend(a.iter().copied());
+            }
+        }
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        Ok(out)
+    }
+}
+
+/// On-disk byte width of a scalar netCDF type, for read-ahead window byte bounds.
+fn nc_disk_elem(dtype: &NcType) -> Option<usize> {
+    match dtype {
+        NcType::Byte | NcType::UByte | NcType::Char => Some(1),
+        NcType::Short | NcType::UShort => Some(2),
+        NcType::Int | NcType::UInt | NcType::Float => Some(4),
+        NcType::Int64 | NcType::UInt64 | NcType::Double => Some(8),
+        _ => None,
+    }
+}
+
+/// The reader of the windows of a variable of a local file.
+pub(crate) struct NcWindow {
+    file: std::sync::Arc<NcFile>,
+    raw_storage: std::sync::Arc<hdf5_reader::storage::FileStorage>,
+    read_ahead: std::sync::Arc<ReadAheadStorage>,
+    classic_read_ahead: bool,
+    path: std::path::PathBuf,
+    plan: std::sync::Arc<Plan>,
+    inputs: Vec<String>,
+    /// What the file is read from, for a copy of a remote one.
+    keep: std::sync::Arc<dyn Send + Sync>,
+}
+
+impl NcWindow {
+    /// Adds an applied sidecar (such as a `.aux.xml` PAM file) to the window source's file list.
+    pub(crate) fn add_input(&mut self, path: String) {
+        self.inputs.push(path);
+    }
+}
+
+impl crate::cog::WindowSource for NcWindow {
+    fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
+        if !self.classic_read_ahead {
+            // NetCDF-4 leaves read-ahead disabled (pass-through on the open `FileStorage`), so
+            // clones share `NcFile` and its chunk cache directly without reopening the path.
+            return Some(Box::new(Self {
+                file: std::sync::Arc::clone(&self.file),
+                raw_storage: std::sync::Arc::clone(&self.raw_storage),
+                read_ahead: std::sync::Arc::clone(&self.read_ahead),
+                classic_read_ahead: false,
+                path: self.path.clone(),
+                plan: std::sync::Arc::clone(&self.plan),
+                inputs: self.inputs.clone(),
+                keep: std::sync::Arc::clone(&self.keep),
+            }));
+        }
+        // Classic formats use a per-reader read-ahead buffer over the same open `FileStorage`
+        // file descriptor so concurrent threads do not contend on or clear each other's buffer
+        // and never reopen the filesystem path by name.
+        let read_ahead = std::sync::Arc::new(ReadAheadStorage::new(std::sync::Arc::clone(&self.raw_storage)));
+        let storage: hdf5_reader::storage::DynStorage = read_ahead.clone();
+        let file = NcFile::from_storage(storage).ok()?;
+        read_ahead.clear();
+        read_ahead.enable();
+        Some(Box::new(Self {
+            file: std::sync::Arc::new(file),
+            raw_storage: std::sync::Arc::clone(&self.raw_storage),
+            read_ahead,
+            classic_read_ahead: true,
+            path: self.path.clone(),
+            plan: std::sync::Arc::clone(&self.plan),
+            inputs: self.inputs.clone(),
+            keep: std::sync::Arc::clone(&self.keep),
+        }))
+    }
+
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
+    }
+
+    fn overviews(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(self.inputs.clone())
+    }
+
+    fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        self.read_with_cancel(level, window, bands, None)
+    }
+
+    fn keeps_whole_write(&self) -> bool {
+        true
+    }
+
+    fn clones_pin_open_file(&self) -> bool {
+        true
+    }
+
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if level != 0 {
+            return Err(Error::InvalidArgument("netCDF variables have no overviews".into()));
+        }
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        // Invalidate any prior read-ahead buffer before reading so in-place truncation surfaces
+        // as an I/O error rather than returning cached bytes, and clear again when returning so
+        // idle windows retain no cache buffer.
+        self.read_ahead.clear();
+        struct ClearOnDrop<'a>(&'a ReadAheadStorage);
+        impl Drop for ClearOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+        let _clear = ClearOnDrop(&self.read_ahead);
+        let p = &self.plan;
+        window.check(p.cols, p.rows)?;
+        let bands = crate::cog::read_bands(bands, p.bands)?;
+        let disk_elem = nc_disk_elem(&p.dtype);
+        let full_records = window.width == p.cols
+            && (p.leading.is_empty() || (window.height == p.rows && p.leading.len() == 1 && bands.windows(2).all(|b| b[1] == b[0] + 1)));
+        let max_gap = if full_records { p.record_pad } else { 0 };
+        let selected_records = if p.leading.is_empty() { window.height } else { bands.len() };
+        let padding_bytes = selected_records.saturating_sub(1).checked_mul(usize::try_from(max_gap).unwrap_or(usize::MAX));
+        let expected_bytes = disk_elem
+            .and_then(|elem| [window.width, window.height, bands.len(), elem].into_iter().try_fold(1usize, usize::checked_mul))
+            .and_then(|bytes| padding_bytes.and_then(|pad| bytes.checked_add(pad)));
+        self.read_ahead.set_window_policy(expected_bytes, max_gap);
+        if let Some(data_type) = pixel_type(&p.dtype, p.unsigned) {
+            crate::dataset::fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), data_type)?;
+        }
+        let whole = window == crate::Window::full(p.cols, p.rows) && bands.iter().copied().eq(1..=p.bands);
+        if whole && let Some(data_type) = pixel_type(&p.dtype, p.unsigned) {
+            // The variable is read into an array, then copied into the raster's samples: both are
+            // held at once.
+            let bytes = [p.cols, p.rows, p.bands, data_type.size_bytes(), 2].iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+            crate::dataset::fallible::check_usable(bytes, || format!("netCDF variable {} read whole", p.name))
+                .map_err(Error::ResourceLimit)?;
+        }
+        let selection = if whole { None } else { Some((window, bands.as_slice())) };
+        let data = p.read(&self.file, &self.path, selection, cancel)?;
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        Ok(data)
+    }
+
+    /// The same read, whose own checks and kernel-independent pixels serve resampling too.
+    fn read_for_resampling_with_cancel(
+        &mut self,
+        level: usize,
+        window: crate::Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        self.read_with_cancel(level, window, bands, cancel)
+    }
 }
 
 /// Whether a variable is laid out as EMIT's radiance and reflectance, `(downtrack, crosstrack,
@@ -1002,9 +1908,8 @@ fn unwrap_longitudes(x: &mut [f64]) {
     }
 }
 
-/// Reverses the row order of every band.
-fn flip(r: &mut crate::raster::Raster) {
-    let (cols, rows) = (r.cols, r.rows);
+/// Reverses the row order of every band of band-major samples `cols` wide and `rows` high.
+fn flip_rows(data: &mut RasterData, cols: usize, rows: usize) {
     macro_rules! go {
         ($v:expr) => {
             if cols > 0 && rows > 0 {
@@ -1017,7 +1922,7 @@ fn flip(r: &mut crate::raster::Raster) {
             }
         };
     }
-    match &mut r.data {
+    match data {
         RasterData::U8(v) => go!(v),
         RasterData::I8(v) => go!(v),
         RasterData::U16(v) => go!(v),
@@ -1039,6 +1944,87 @@ fn grid_mapping_crs(g: &NcVariable) -> Option<CrsInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_takes_only_the_pixels_it_declares() {
+        use crate::raster::{CrsInfo, DataType};
+        let header = common::raster_header(4, 3, 2, DataType::F32, [0.0, 1.0, 0.0, 3.0, 0.0, -1.0], CrsInfo::default(), None).unwrap();
+        let mut ds = RasterDataset::with_driver(header, RasterDriver::NetCDF, false);
+        for wrong in [RasterData::F32(vec![0.0; 23]), RasterData::F64(vec![0.0; 24])] {
+            assert!(matches!(set_pixels(&mut ds, wrong), Err(Error::InvalidData(_))));
+        }
+        set_pixels(&mut ds, RasterData::F32(vec![0.0; 24])).unwrap();
+        assert_eq!(ds.raster.data.len(), 24);
+    }
+
+    /// Under an eager budget a variable is opened by the whole read, which the budget bounds, as
+    /// before; without one it is read by window.
+    #[test]
+    fn an_eager_budget_leaves_the_variable_to_the_whole_read() {
+        use crate::raster::{CrsInfo, DataType, RasterData};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nc");
+        let data = RasterData::from_f64_vec(DataType::F32, (0..40 * 30).map(|i| (i % 100) as f64).collect());
+        let r = common::make_raster(40, 30, 1, data, [10.0, 0.5, 0.0, 50.0, 0.0, -0.25], CrsInfo::from_epsg(4326), Some(-1.0)).unwrap();
+        super::super::netcdf_write::write(
+            &r,
+            None,
+            &path,
+            &super::super::netcdf_write::Options { format: Some("NC4"), ..Default::default() },
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        assert!(crate::LazyRaster::open(path).unwrap().is_lazy());
+        let budget = crate::declared::EagerBudget::new(1 << 30, "TERRIO_MAX_DECLARED_BYTES");
+        assert!(!crate::LazyRaster::open_with_eager_budget(path, &budget).unwrap().is_lazy());
+        // A budget the variable exceeds refuses it, as the whole read does.
+        let small = crate::declared::EagerBudget::new(100, "TERRIO_MAX_DECLARED_BYTES");
+        assert!(matches!(crate::LazyRaster::open_with_eager_budget(path, &small), Err(Error::ResourceLimit(_))));
+    }
+
+    /// A window source refuses bands the variable does not have, and a window of more samples
+    /// than the process can hold, before it allocates or indexes anything.
+    #[test]
+    fn a_window_refuses_bands_that_do_not_exist_and_buffers_that_cannot_be_held() {
+        use crate::cog::WindowSource;
+        use crate::raster::{CrsInfo, DataType, RasterData};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.nc");
+        let (cols, rows, bands) = (40, 30, 3);
+        let data = RasterData::from_f64_vec(DataType::F32, (0..cols * rows * bands).map(|i| (i % 100) as f64).collect());
+        let r =
+            common::make_raster(cols, rows, bands, data, [10.0, 0.5, 0.0, 50.0, 0.0, -0.25], CrsInfo::from_epsg(4326), Some(-1.0)).unwrap();
+        super::super::netcdf_write::write(
+            &r,
+            None,
+            &path,
+            &super::super::netcdf_write::Options { format: Some("NC4"), ..Default::default() },
+        )
+        .unwrap();
+        let Opened::Window(_, mut source) = open_lazy(&path, "a.nc", None, Box::new(())).unwrap() else { panic!("not read by window") };
+        let window = crate::Window { x: 0, y: 0, width: 4, height: 4 };
+        for bad in [vec![0], vec![4], vec![1, 0]] {
+            assert!(matches!(source.read(0, window, &bad), Err(Error::InvalidArgument(_))), "bands {bad:?}");
+        }
+        assert_eq!(source.read(0, window, &[3, 1]).unwrap().len(), 32);
+        // A cancelled read stops, and an uncancelled one reads.
+        let cancelled = crate::cancel::Cancellation::cancelled();
+        assert!(source.read_with_cancel(0, window, &[1], Some(&cancelled)).is_err());
+        assert!(source.read_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
+        assert!(source.read_for_resampling_with_cancel(0, window, &[1], Some(&cancelled)).is_err());
+        assert!(source.read_for_resampling_with_cancel(0, window, &[1], Some(&crate::cancel::Cancellation::new())).is_ok());
+        // An already-cancelled token stops a whole-variable read at entry with `Error::Cancelled`.
+        let whole = crate::Window::full(cols, rows);
+        let cancelled_whole = crate::cancel::Cancellation::cancelled();
+        assert!(matches!(source.read_with_cancel(0, whole, &[1, 2, 3], Some(&cancelled_whole)), Err(Error::Cancelled)));
+        let ceiling = 24 * 1024 * 1024;
+        let repeats = ceiling / (cols * rows * 4) + 2;
+        let many = vec![1; repeats];
+        let full = crate::Window::full(cols, rows);
+        crate::dataset::fallible::with_usable_memory(Some(ceiling as u64), || {
+            assert!(matches!(source.read(0, full, &many), Err(Error::ResourceLimit(_))));
+        });
+    }
 
     /// Explicit selection does not reopen HDF5 (or clone a byte-backed file); an unavailable
     /// auxiliary header on a listing retains the netCDF reader's order rather than guessing.
@@ -1134,5 +2120,147 @@ mod tests {
         ] {
             assert_eq!(gdal_attribute_marks_cf_netcdf(version), cf, "{version}");
         }
+    }
+
+    #[test]
+    fn reordered_netcdf_bands_reuse_buffer_and_bound_scatter_peak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cube.nc");
+        // 3 x 1536 x 1024 Float32 = 18 MiB (above `fallible::check_usable`'s 16 MiB floor).
+        let (cols, rows, bands) = (1024, 1536, 3);
+        let plane = cols * rows;
+        let mut data = vec![0.0f32; bands * plane];
+        for b in 0..bands {
+            data[b * plane] = (b + 1) as f32;
+        }
+        let cfg = crate::RasterConfig { cols, rows, bands, data_type: crate::DataType::F32, ..Default::default() };
+        let raster = crate::Raster::from_data_native(cfg, RasterData::F32(data)).unwrap();
+        let opts = crate::RasterWriteOptions {
+            driver: Some(RasterDriver::NetCDF),
+            creation_options: vec![("FORMAT".into(), "NC".into())],
+            ..Default::default()
+        };
+        crate::write_raster(&raster, path.to_str().unwrap(), &opts).unwrap();
+        let Opened::Window(_, mut source) = open_lazy(&path, path.to_str().unwrap(), None, Box::new(())).unwrap() else {
+            panic!("expected netCDF file to open by window");
+        };
+        let w = crate::Window { x: 0, y: 0, width: cols, height: rows };
+        // Single-run permutation [3, 2, 1] (18 MiB raw + 18 MiB typed = 36 MiB) fits under 36 MiB.
+        let got_rev =
+            crate::dataset::fallible::with_usable_memory(Some(36 << 20), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 2, 1]))
+                .unwrap();
+        let RasterData::F32(vals) = got_rev else { panic!("expected F32") };
+        assert_eq!((vals[0], vals[plane], vals[2 * plane]), (3.0, 2.0, 1.0));
+        // Ascending multi-run [1, 3] (12 MiB output; 6 MiB live + 6 MiB raw + 6 MiB typed = 18 MiB)
+        // is refused under 17 MiB.
+        let asc_err =
+            crate::dataset::fallible::with_usable_memory(Some(17 << 20), || crate::cog::WindowSource::read(&mut *source, 0, w, &[1, 3]));
+        assert!(matches!(asc_err, Err(Error::ResourceLimit(_))), "{asc_err:?}");
+        // Scatter [3, 1] (12 MiB output + 6 MiB raw + 6 MiB typed = 24 MiB) is refused under 23 MiB.
+        let scatter_err =
+            crate::dataset::fallible::with_usable_memory(Some(23 << 20), || crate::cog::WindowSource::read(&mut *source, 0, w, &[3, 1]));
+        assert!(matches!(scatter_err, Err(Error::ResourceLimit(_))), "{scatter_err:?}");
+    }
+
+    /// `ReadAheadStorage` coalesces sequential small range reads (such as packed classic netCDF
+    /// record variables, which `netcdf-reader` requests one record at a time) into bounded 64 KiB
+    /// positional reads without amplifying sparse non-adjacent selections (such as a single column
+    /// across wide rows).
+    #[test]
+    fn read_ahead_storage_coalesces_sequential_and_keeps_sparse_exact() {
+        use hdf5_reader::storage::Storage as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("packed.bin");
+        let n_records = 100_000usize;
+        let payload: Vec<u8> = (0..n_records * 4).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let storage = ReadAheadStorage::new(std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(file).unwrap()));
+        storage.enable();
+        storage.reset_read_count();
+        storage.set_window_policy(Some(payload.len()), 0);
+        for rec in 0..n_records {
+            let off = (rec * 4) as u64;
+            let got = storage.read_range(off, 4).unwrap();
+            assert_eq!(got.as_ref(), &payload[rec * 4..(rec + 1) * 4]);
+        }
+        // 400,000 bytes / 64 KiB (+ 1 initial exact probe) = 8 positional reads and exact bytes.
+        assert!(storage.read_count() <= 16, "expected <= 16 positional reads, got {}", storage.read_count());
+        assert_eq!(storage.bytes_read_count(), payload.len() as u64);
+
+        // A short 2-row packed window (8 bytes total inside a 400 KiB file) caps read-ahead at the
+        // end of the selected rows rather than fetching 64 KiB past the selection.
+        storage.clear();
+        storage.reset_read_count();
+        storage.set_window_policy(Some(8), 0);
+        for rec in 0..2 {
+            let off = (rec * 4) as u64;
+            let got = storage.read_range(off, 4).unwrap();
+            assert_eq!(got.as_ref(), &payload[rec * 4..(rec + 1) * 4]);
+        }
+        assert_eq!(storage.read_count(), 2);
+        assert_eq!(storage.bytes_read_count(), 8);
+
+        // A 2-column byte raster reading column 1 of 3 rows requests 1 byte at offsets 1, 3, and 5
+        // (1-byte column gaps, not record padding): with max_gap = 0 it must never read the
+        // unselected bytes at offsets 2 or 4.
+        let narrow_path = dir.path().join("narrow.bin");
+        let narrow = [10u8, 11, 20, 21, 30, 31];
+        std::fs::write(&narrow_path, narrow).unwrap();
+        let narrow_storage = ReadAheadStorage::new(std::sync::Arc::new(
+            hdf5_reader::storage::FileStorage::from_file(std::fs::File::open(&narrow_path).unwrap()).unwrap(),
+        ));
+        narrow_storage.enable();
+        narrow_storage.reset_read_count();
+        narrow_storage.set_window_policy(Some(3), 0);
+        for (row, &expected) in [11u8, 21, 31].iter().enumerate() {
+            let got = narrow_storage.read_range((row * 2 + 1) as u64, 1).unwrap();
+            assert_eq!(got.as_ref(), &[expected]);
+        }
+        assert_eq!(narrow_storage.read_count(), 3);
+        assert_eq!(narrow_storage.bytes_read_count(), 3);
+
+        // When the read plan establishes classic 4-byte record padding (e.g. 3-byte records with
+        // 1-byte padding, stride 4), full-record reads coalesce across the 1-byte padding gap.
+        let padded_path = dir.path().join("padded.bin");
+        let padded_records = 256usize;
+        let padded: Vec<u8> = (0..padded_records * 4).map(|i| (i % 239) as u8).collect();
+        std::fs::write(&padded_path, &padded).unwrap();
+        let padded_storage = ReadAheadStorage::new(std::sync::Arc::new(
+            hdf5_reader::storage::FileStorage::from_file(std::fs::File::open(&padded_path).unwrap()).unwrap(),
+        ));
+        padded_storage.enable();
+        padded_storage.reset_read_count();
+        padded_storage.set_window_policy(Some(padded_records * 3 + (padded_records - 1)), 1);
+        for rec in 0..padded_records {
+            let got = padded_storage.read_range((rec * 4) as u64, 3).unwrap();
+            assert_eq!(got.as_ref(), &padded[rec * 4..rec * 4 + 3]);
+        }
+        assert_eq!(padded_storage.read_count(), 2);
+        // First record reads 3 exact bytes, skipping the first 1-byte padding gap, then one
+        // coalesced read covers records 1..256 (3 + (256 * 4 - 5) = 1022 bytes).
+        assert_eq!(padded_storage.bytes_read_count(), (padded_records * 4 - 2) as u64);
+
+        // A sparse 1-column selection across wide rows (stride 65,536 bytes) must perform exact
+        // 1-byte reads instead of expanding each row to a 64 KiB read-ahead window.
+        let sparse_path = dir.path().join("wide.bin");
+        let (wide_cols, wide_rows) = (65_536usize, 32usize);
+        let mut wide = vec![0u8; wide_cols * wide_rows];
+        for r in 0..wide_rows {
+            wide[r * wide_cols + 17] = (r as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        std::fs::write(&sparse_path, &wide).unwrap();
+        let sparse_storage = ReadAheadStorage::new(std::sync::Arc::new(
+            hdf5_reader::storage::FileStorage::from_file(std::fs::File::open(&sparse_path).unwrap()).unwrap(),
+        ));
+        sparse_storage.enable();
+        sparse_storage.reset_read_count();
+        for r in 0..wide_rows {
+            let off = (r * wide_cols + 17) as u64;
+            let got = sparse_storage.read_range(off, 1).unwrap();
+            assert_eq!(got.as_ref(), &[wide[r * wide_cols + 17]]);
+        }
+        assert_eq!(sparse_storage.read_count(), wide_rows);
+        assert_eq!(sparse_storage.bytes_read_count(), wide_rows as u64);
     }
 }

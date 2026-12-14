@@ -37,8 +37,29 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   selected level's colors and return the closest palette index on the core read path.
   Reads using PAM nodata overrides, explicitly opened overview levels, subclass hooks or
   other fallback conditions still resample palette indices numerically. Out-of-range integer
-  conversions of palette nodata are unsupported for Average/RMS. Other formats
-  terrio reads (ASCII grids, ERDAS Imagine, ENVI, netCDF, Zarr...) are read whole when opened.
+  conversions of palette nodata are unsupported for Average/RMS. Other windowed formats terrio
+  supports (such as Zarr, GeoPackage tile pyramids named by `.gpkg` paths or `GPKG:` selectors
+  (remote ones of at most 256 KiB, and larger remote ones whose tile table lacks an exact tile-key
+  index, are read whole),
+  GRIB, local ENVI, local ERDAS Imagine, local non-interlaced PNG and local 8-bit baseline and
+  progressive JPEGs with one or three components and integer sampling ratios)
+  also open as window sources, while formats
+  without a lazy window reader (such as ASCII grids, GeoPackage gridded coverages, remote PNG/JPEG,
+  interlaced PNG and CMYK/YCCK JPEG) are read whole when opened. A numeric netCDF variable or HDF5
+  dataset named by a local file with a recognized netCDF or HDF5 extension (extensionless files
+  open by content and decode whole) or by an explicit `NETCDF:`/`HDF5:` subdataset name (a remote
+  file is downloaded once per open; with GDAL built, eligible failures fall back to GDAL, which
+  downloads it again, while resource refusals are terminal) is read by window, from the chunks or
+  rows a window covers, except that VRT and STAC sources opened under an eager budget skip the
+  window opener and decode eligible variables whole, a full-extent all-bands natural-order window
+  uses the whole decoder, user-block files opened through the HDF5 driver on targets other than
+  Unix and Windows (such as WASI) are read whole at open so the byte-backed copy is not retained,
+  the netCDF window opener delegates to the ordinary open path on targets without Unix or Windows
+  positional file storage (such as WASI, without guaranteeing that netCDF-4 files open natively
+  there), and complex,
+  pixel-interleaved, geolocated, half-float, and other layouts
+  `docs/formats.md` lists are read whole (while unsupported inputs it lists, such as numeric scalar
+  datasets, are refused by the native reader at open, with an eligible GDAL fallback when built).
 - **Georeferencing.** Rotated and south-up transforms are read and written (a GeoTIFF
   `ModelTransformationTag`, as GDAL writes them) and warped as GDAL warps them; GCPs (GeoTIFF tie
   points) are read and written, and warped with GDAL's GCP transformers: a homography from 4 or 5
