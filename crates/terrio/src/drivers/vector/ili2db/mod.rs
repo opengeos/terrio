@@ -169,8 +169,9 @@ fn add_table(builder: &mut Builder, topic: &Topic, class: &Class) -> Result<()> 
         return Err(unsupported(format_args!("class constraints ({of})")));
     }
     let table = format!("{}_{of}", topic.name).to_ascii_lowercase();
-    if ["gpkg_", "gpkgext_", "sqlite_", "rtree_"].iter().any(|p| table.starts_with(p)) {
-        return Err(unsupported(format_args!("the table name '{table}', which is reserved by GeoPackage or SQLite")));
+    // `t_ili2db_` names the system tables of ili2gpkg.
+    if ["gpkg_", "gpkgext_", "sqlite_", "rtree_", "t_ili2db_"].iter().any(|p| table.starts_with(p)) {
+        return Err(unsupported(format_args!("the table name '{table}', which is reserved by GeoPackage, SQLite or ili2gpkg")));
     }
     if topic.name.len() > MAX_TOPIC || table.len() > MAX_TABLE || !is_plain(&table) {
         return Err(unsupported(format_args!("the table name '{table}', which would be shortened or changed")));
@@ -274,6 +275,8 @@ mod tests {
             b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC Gpkg = CLASS Contents = END Contents; END Gpkg; END M.";
         let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), reserved_gpkg.to_vec())]).err().unwrap();
         assert!(e.to_string().contains("reserved"), "{e}");
+        let system = import("CLASS ILI2DB_BASKET = END ILI2DB_BASKET;").err().unwrap().to_string();
+        assert!(system.contains("reserved"), "{system}");
         // VIEW TOPIC is rejected rather than silently dropping views.
         let view_topic = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = x : TEXT; END C; END T; VIEW TOPIC Vt = VIEW V PROJECTION OF T.C; = ALL OF C; END V; END Vt; END M.";
         let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), view_topic.to_vec())]).err().unwrap();

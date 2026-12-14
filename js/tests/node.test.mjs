@@ -6670,6 +6670,21 @@ test("importInterlisGpkg types the columns with models", { skip: needs("sqlite")
   assert.equal(report.text_columns[0].example, "x");
 });
 
+test("importInterlisGpkg writes the layout of ili2gpkg", { skip: needs("sqlite") }, () => {
+  const enc = (t) => new TextEncoder().encode(t);
+  const xtf = enc(
+    '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s">' +
+      '<MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>' +
+      '<DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>',
+  );
+  const model = enc(
+    'INTERLIS 2.3;\nMODEL M (en) AT "u" VERSION "1" =\n TOPIC T = CLASS C = Nota : TEXT*20; END C; END T;\nEND M.\n',
+  );
+  const { data, report } = terrio.importInterlisGpkg(xtf, undefined, { "m.ili": model }, true);
+  assert.equal(report.tables, 1);
+  assert.ok(terrio.validateGpkg(data).valid);
+});
+
 test("Geometry parses, formats, converts, and reprojects GML, JSON-FG, and EWKB", () => {
   const handles = [];
   const track = (g) => {
