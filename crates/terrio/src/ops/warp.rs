@@ -4628,15 +4628,17 @@ impl WarpContext<'_> {
 
     /// A window holding every source pixel that a region's point kernels read, from the corners of
     /// every [`SAMPLED_ROWS`]th output row: [`Self::source_window`], which transforms every pixel,
-    /// with a margin. `None`, for the caller to take that one, for a small region, for
-    /// the other kernels and georeferencings, and where the corners do not follow a smooth
-    /// transformation (around a pole, across a longitude cut, where points fail).
+    /// with a margin. `None`, for the caller to take that one, for a small or narrow region (a few
+    /// corners in a row do not show where the pixels' centres lie), for the other kernels and
+    /// georeferencings, where the corners do not follow a smooth transformation (around a pole,
+    /// across a longitude cut, where points fail), and where no pixel seems to reach the source:
+    /// callers skip such a region, so no warp would check it.
     fn sampled_source_window(&self, dx: usize, dy: usize, dw: usize, dh: usize) -> Option<SourceWindow> {
         if !self.grid_invariant
             || self.resampling.is_area_based()
             || self.t.ct.is_none()
             || self.t.src_gcp.is_some()
-            || dw == 0
+            || dw < SAMPLED_ROWS
             || dh < 4 * SAMPLED_ROWS
         {
             return None;
@@ -4656,7 +4658,7 @@ impl WarpContext<'_> {
         let n = dh.div_ceil(SAMPLED_ROWS);
         let mut above: [Option<(usize, CornerRow)>; 2] = [None, None];
         for k in 0..=n {
-            let y = dy + k * dh / n;
+            let y = dy + (k as u64 * dh as u64 / n as u64) as usize;
             let row = self.corner_row(dx, y, dw);
             if !row.ok.iter().all(|ok| *ok)
                 || !(1..dw)
@@ -4704,7 +4706,7 @@ impl WarpContext<'_> {
             above = [above[1].take(), Some((y, row))];
         }
         if x0 > x1 {
-            return Some((0, 0, 0, 0, 0.0, 0.0, 0.0));
+            return None;
         }
         // No pixel's footprint is wider, in the measure of either kernel version
         // ([`Self::footprint_scales`]): 0.2 covers its rounding and the steps between the rows.
@@ -13515,6 +13517,36 @@ mod tests {
                 assert!(warped > 10_000, "{at}: {warped} pixels warped");
                 assert!(if excess.is_some() { sampled >= 4 } else { sampled < 5 }, "{at}: {sampled} sampled windows");
             }
+        }
+    }
+
+    /// A pixel's centre can lie inside the source, or far from the line between its corners, when
+    /// the corners do not show it: columns of 180° pixels over a polar source read what the
+    /// window bounded pixel by pixel holds.
+    #[test]
+    fn source_windows_of_narrow_regions_hold_every_pixel_read() {
+        let (src, dst) = (SpatialRef::from_epsg(3413).unwrap(), SpatialRef::from_epsg(4326).unwrap());
+        for west in [-135.0, -100.0] {
+            let rw = RegionWarp::new(
+                (2000, 2000),
+                [-1e6, 1000.0, 0.0, -9e5, 0.0, -1000.0],
+                &src,
+                &dst,
+                [west, 180.0, 0.0, 85.0, 0.0, -15.0 / 400.0],
+                Resampling::Nearest,
+                0.125,
+                DataType::F32,
+                vec![None],
+                None,
+            )
+            .unwrap()
+            .with_grid_invariance(true);
+            let region = (0, 0, 1, 400);
+            let window = rw.source_window(region).unwrap();
+            assert!(window.2 > 0 && window.3 > 0, "{west}: {window:?}");
+            let data = RasterData::F32(vec![1.0; window.2 * window.3]);
+            let (out, _) = rw.warp(region, window, &data, None, 0.0, false).unwrap();
+            assert!(out.to_f64_vec().iter().sum::<f64>() > 100.0, "{west}: the column crosses the source");
         }
     }
 
