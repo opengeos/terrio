@@ -28,7 +28,8 @@ geoparquet and warped-vrt; PROGRAM: `cargo build --release -p terrio --example p
 Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv,
 geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), grib, netcdf, hdf5 (a variable
 of a netCDF-4 file read as HDF5), jpeg2000, warped-vrt (a warped VRT of a mosaic VRT of a GeoTIFF,
-read as rows of small tiles by 1 to 8 threads, a handle each); geotiff-write, zarr-write,
+read as rows of small tiles by 1 to 8 threads, a handle each); xarray-reproject (a NumPy or dask
+DataArray reprojected by terrio, rioxarray and odc-geo); geotiff-write, zarr-write,
 geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
 fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
@@ -60,6 +61,7 @@ import bisect
 import contextlib
 import errno
 import functools
+import importlib.metadata
 import itertools
 import json
 import math
@@ -5154,6 +5156,201 @@ PATHS["warped-vrt"] = [
 ]
 
 
+# =============================================================================================
+# Reprojection of xarray arrays, against rioxarray and odc-geo
+
+
+def compare_arrays(out, ref, tol: float) -> dict:
+    """A DataArray reprojected by terrio or odc-geo against rioxarray's, pixel by pixel.
+
+    The shape, type and pixel centres (to 1e-6 pixel) must match. NaN agrees with NaN. Each tool rounds the edge of the source's footprint its own way: pixels
+    that are NaN in one array only count as differing, and as beyond the tolerance when they are
+    more than 1 in 100,000.
+
+    Args:
+        out: The tool's output, a DataArray.
+        ref: rioxarray's.
+        tol: The largest difference a pixel may have.
+
+    Returns:
+        As `compare_raster`.
+    """
+    import numpy as np
+
+    res = {"n": int(ref.size), "tol": tol, "mismatch": ""}
+    if (out.shape, out.dtype) != (ref.shape, ref.dtype):
+        res["mismatch"] = f"{out.dtype} {out.shape} vs {ref.dtype} {ref.shape}"
+    elif any(np.abs(a - b).max() > 1e-6 * abs(b[1] - b[0]) for a, b in ((out[o].values, ref[r].values) for o, r in zip(out.dims, ref.dims, strict=True))):
+        res["mismatch"] = "pixel centres"
+    if res["mismatch"]:
+        return {**res, "differing": res["n"], "beyond_tol": res["n"], "max_diff": math.inf}
+    out, ref = out.values, ref.values
+    edge = int(np.count_nonzero(np.isnan(out) != np.isnan(ref)))
+    diff = np.nan_to_num(np.abs(out - ref), copy=False)
+    return {**res, "differing": int(np.count_nonzero(diff)) + edge, "max_diff": float(diff.max()),
+            "beyond_tol": int((diff > tol).sum()) + (edge if edge > res["n"] / 100_000 else 0)}
+
+
+class XarrayReproject(_Operation):
+    """Reprojection of a DataArray (#1843): `.terrio.reproject`, rioxarray's `.rio.reproject` and odc-geo's `xr_reproject`.
+
+    The array is the operations' DEM mirrored to 8192 x 8192 pixels (float32, 268 MB), built
+    before the timing, in memory or as dask chunks of 2048 x 2048 computed when read. Each tool
+    warps it from UTM to WGS 84 with bilinear resampling onto the same grid: an array in memory
+    (`numpy`), or a dask array whose result is averaged whole (`dask`) or over 512 x 512 pixels
+    of its middle (`dask_window`), where a lazy tool warps those alone. The `gdal` tool is
+    rioxarray, which computes a dask array whole, as terrio does. odc-geo warps it chunk by chunk.
+
+    terrio runs GDAL 3.13's kernel with its default, grid-invariant sampling. GDAL's and terrio's
+    coordinates are each within 0.125 pixel of the exact ones, which on this noisy DEM (a standard
+    deviation of 20 from pixel to pixel) moves values by several units, hence the tolerance.
+
+    Reference: rasterio with GDAL 3.13.3.
+    """
+
+    PEERS = ("odc_geo",)
+    CASES = {"numpy": (10.0,), "dask": (10.0,), "dask_window": (10.0,)}  # access: (tolerance,)
+    ACCESS = list(CASES)
+    CHUNK = 2048
+    compare = staticmethod(compare_arrays)
+
+    @staticmethod
+    def threads() -> int:
+        """The threads a tool may use.
+
+        Returns:
+            `GDAL_NUM_THREADS`, or the CPUs of this process for `ALL_CPUS` (`--gdal-allcpus`).
+        """
+        n = os.environ.get("GDAL_NUM_THREADS", "1")
+        return len(os.sched_getaffinity(0)) if n == "ALL_CPUS" else int(n)
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """What a reprojection reads: nothing from a file once the array is built.
+
+        Args:
+            path: The fixture.
+            access: The case.
+
+        Returns:
+            `need_bytes` and the fixture's `path`.
+        """
+        return {"need_bytes": 0, "path": str(path)}
+
+    @classmethod
+    def source(cls, tool: str, access: str, path: str, size: int | None = None):
+        """The array a tool reprojects, georeferenced through the tool's own accessor.
+
+        Args:
+            tool: `terrio`, `gdal` (rioxarray) or `odc_geo`, which reads rioxarray's CRS.
+            access: The case: an array in memory, or a dask array.
+            path: The DEM.
+            size: The side of the corner of the DEM to mirror, for the warm-up (default: all of it).
+
+        Returns:
+            A DataArray in the DEM's CRS, its nodata NaN.
+        """
+        import numpy as np
+        import xarray as xr
+
+        ours = tool == "terrio"
+        importlib.import_module("terrio.xarray" if ours else "rioxarray")
+        with importlib.import_module("terrio.rio" if ours else "rasterio").open(path) as ds:
+            tile, t, crs = ds.read(1)[:size, :size], ds.transform, ds.crs.to_wkt()
+        xp = np
+        if access != "numpy":
+            import dask
+            import dask.array as xp
+
+            dask.config.set(scheduler="threads", num_workers=cls.threads())
+            tile = xp.from_array(tile, chunks=cls.CHUNK)
+        data = xp.block([[tile, tile[:, ::-1]], [tile[::-1], tile[::-1, ::-1]]])  # mirrored: no seams
+        pixels = np.arange(data.shape[0]) + 0.5
+        src = xr.DataArray(data, dims=("y", "x"), coords={"y": t.f + t.e * pixels, "x": t.c + t.a * pixels})
+        for step, value in (("write_crs", crs), ("write_nodata", math.nan)):
+            getattr(getattr(src, "terrio" if ours else "rio"), step)(value, inplace=True)
+        return src
+
+    @staticmethod
+    def op(tool: str, access: str):
+        """A tool's reprojection.
+
+        Args:
+            tool: `terrio`, `gdal` (rioxarray) or `odc_geo`.
+            access: The case.
+
+        Returns:
+            `op(src)`, which returns the reprojected DataArray (`dask_window`: its middle), after
+            computing its mean for the dask cases. odc-geo's is still a dask array.
+        """
+        grid_of = importlib.import_module("terrio.rio.warp" if tool == "terrio" else "rasterio.warp").calculate_default_transform
+        if tool == "terrio":
+
+            def warp(src, transform, shape):
+                return src.terrio.reproject("EPSG:4326", transform=transform, shape=shape, resampling="bilinear")
+        elif tool == "gdal":
+            from rasterio.enums import Resampling
+
+            def warp(src, transform, shape):
+                return src.rio.reproject("EPSG:4326", transform=transform, shape=shape, resampling=Resampling.bilinear, num_threads=XarrayReproject.threads())
+        else:
+            from odc.geo.geobox import GeoBox
+            from odc.geo.xr import xr_reproject
+
+            def warp(src, transform, shape):
+                # One GDAL thread unless told otherwise; dask's workers are the threads of its chunks
+                kw = {"num_threads": XarrayReproject.threads()} if access == "numpy" else {"chunks": (XarrayReproject.CHUNK,) * 2}
+                return xr_reproject(src, GeoBox(shape, transform, "EPSG:4326"), resampling="bilinear", **kw)
+
+        def op(src):
+            acc = src.terrio if tool == "terrio" else src.rio
+            transform, width, height = grid_of(acc.crs, "EPSG:4326", src.shape[1], src.shape[0], *acc.bounds())
+            out = warp(src, transform, (height, width))
+            if access == "dask_window":
+                y, x = max(0, (height - WIN) // 2), max(0, (width - WIN) // 2)
+                out = out[y : y + WIN, x : x + WIN]
+            if access != "numpy":
+                out.mean().compute()
+            return out
+
+        return op
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reprojects the array, which is built here, before the timing.
+
+        Args:
+            tool: `terrio`, `gdal` (rioxarray) or `odc_geo`.
+            access: The case.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            As `_Operation.reader`.
+        """
+        os.environ["TERRIO_GDAL_COMPAT"] = "3.13"
+        src, small, run = cls.source(tool, access, meta["path"]), cls.source(tool, access, meta["path"], 256), cls.op(tool, access)
+
+        def check(out):
+            if tool == "gdal":
+                return 0.0, out.size
+            ref = cls.op("gdal", access)(cls.source("gdal", access, meta["path"]))
+            c = cls.compare(out, ref, cls.CASES[access][-1])
+            return float(c["beyond_tol"]), c["n"], c
+
+        return (lambda p: src), [run], check, ((lambda p: small), run)
+
+
+FORMATS["xarray-reproject"] = XarrayReproject
+PATHS["xarray-reproject"] = [
+    "crates/terrio/src/ops/warp*",
+    "crates/terrio/src/crs.rs",
+    "crates/terrio-crs/src/*",
+    "python/python/terrio/rio/warp.py",
+    "python/python/terrio/xarray/*",
+    "python/src/ops.rs",
+]
+
+
 class GeoTiffLarge(GeoTiff):
     """A GeoTIFF larger than a capped worker's memory (`run --memory-max`): reads of bounded
     outputs (windows, threads, decimated) and a whole-file copy that must stream to fit.
@@ -6592,6 +6789,7 @@ JS_TOOLS = {"geotiff": ("terrio_js", "terrio_js_full", "geotiff_js"), "zarr": ("
 # The full module's other builds, from the package `node js/build.mjs` builds (`--js-web`).
 JS_WEB_TOOLS = ("terrio_js_threads", "terrio_js_memory64")
 JS_NAMES = ("terrio_js", "terrio_js_full", *JS_WEB_TOOLS, "geotiff_js", "zarrita", "hyparquet")
+OTHER_TOOLS = (*JS_NAMES, "odc_geo")  # the tools beside terrio and GDAL: each has its own ratio to GDAL's time
 JS_SOURCES = ("local", "cold", "http", "s3")  # what the Node.js readers read (not `s3-public`)
 
 
@@ -7124,6 +7322,9 @@ def machine() -> dict:
             versions[mod] = getattr(m, "__version__", None) or m.VersionInfo("RELEASE_NAME")
         except Exception:  # noqa: BLE001 - absent for this format
             pass
+    for dist in ("rasterio", "rioxarray", "odc-geo", "dask", "xarray"):  # not imported: rasterio loads a GDAL of its own
+        with contextlib.suppress(importlib.metadata.PackageNotFoundError):
+            versions[dist] = importlib.metadata.version(dist)
     return {
         "machine": {
             "cpu": cpu,
@@ -7248,6 +7449,9 @@ def run(args: argparse.Namespace) -> None:
         head = machine()
         tools = list(getattr(args, "tools", None) or ("terrio", "gdal"))  # `counts` runs terrio alone
         envs = {"terrio": env, "gdal": env}
+        if "gdal" in tools:
+            tools += getattr(fmt, "PEERS", ())  # other Python tools the format compares with
+            envs |= dict.fromkeys(getattr(fmt, "PEERS", ()), env)
         if args.base:
             base_dir = args.base.expanduser().resolve()
             envs["base"] = {**env, "PYTHONPATH": os.pathsep.join(filter(None, [str(base_dir), env.get("PYTHONPATH")]))}
@@ -7546,7 +7750,7 @@ def summarize(row: dict) -> dict:
             for tool in ("base", "gdal") for r in row[tool]
         )
     # The base and GDAL's second configuration are optional: their failure drops only their ratio.
-    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus ", "rust ", "native ", *(f"{t} " for t in JS_NAMES)))]:
+    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus ", "rust ", "native ", *(f"{t} " for t in OTHER_TOOLS)))]:
         out["time_ratio"] = out["terrio"]["total_s"] / out["gdal"]["total_s"]
         ref = row["gdal"][0]
         if base_ok:
@@ -7591,11 +7795,11 @@ def summarize(row: dict) -> dict:
             out.pop("base_ratio", None)
         if any(r["compare"]["mismatch"] or r["compare"]["beyond_tol"] for r in row.get("native", []) if "compare" in r):
             out.pop("native_ratio", None)
-    # The Node.js readers (`--js`): each its medians, and its own ratio and values check against
-    # GDAL's when every sample of both succeeded
-    for t in (t for t in JS_NAMES if row.get(t)):
+    # The Node.js readers (`--js`) and a format's `PEERS`: each its medians, and its own ratio and
+    # values check against GDAL's when every sample of both succeeded
+    for t in (t for t in OTHER_TOOLS if row.get(t)):
         rs = row[t]
-        out[t] = {k: statistics.median(r[k] for r in rs) for k in rs[0] if k not in ("sum", "n", "digest")}
+        out[t] = {k: statistics.median(r[k] for r in rs) for k in rs[0] if k not in ("sum", "n", "digest", "compare")}
         out[t]["total_s"] = statistics.median(r["open_s"] + r["read_s"] for r in rs)
         if f"{t}_error" in row or "gdal_error" in row or not row.get("gdal"):
             continue
@@ -7605,6 +7809,8 @@ def summarize(row: dict) -> dict:
         out[f"{t}_values"] = ("exact" if ref.get("digest") is not None and all(r.get("digest") == ref["digest"] for r in rs)
                               else "checksum_match" if differ is None
                               else f"DIFFER: n {differ['n']} sum {differ['sum']:.6g} vs gdal n {ref['n']} sum {ref['sum']:.6g}")
+        if "compare" in rs[0]:  # an output compared with GDAL's: the worst sample labels it
+            out[f"{t}_values"] = _compare_values(max((r["compare"] for r in rs), key=_badness))
     return out
 
 
@@ -7745,7 +7951,7 @@ def fmt_row(r: dict) -> str:
         s += f" | gdal ALL_CPUS {r['gdal_allcpus']['total_s'] * 1000:8.1f} ms x{r['gdal_allcpus_ratio']:5.2f}"
     elif "gdal_allcpus_error" in r or r.get("gdal_allcpus_values_match") is False:
         s += f" | gdal ALL_CPUS {r.get('gdal_allcpus_error') or 'values differ from the first configuration'}"
-    for x in (x for x in JS_NAMES if f"{x}_ratio" in r):
+    for x in (x for x in OTHER_TOOLS if f"{x}_ratio" in r):
         s += (f" | {x} {r[x]['total_s'] * 1000:8.1f} ms x{r[f'{x}_ratio']:5.2f} KiB {_bytes(r[x]) >> 10:7}"
               + (f" req {r[x]['requests']:4.0f} rounds {r[x]['rounds']:3.0f}" if "requests" in r[x] else "")
               + f" rss {r[x]['rss_mb']:4.0f} MB {r[f'{x}_values'].split(':')[0]}")
@@ -7876,6 +8082,32 @@ def _rust_section(ok: list[dict], rows: list[dict]) -> list[str]:
     return lines
 
 
+def _peer_section(rows: list[dict]) -> list[str]:
+    """The report's section on the formats with `PEERS`: terrio against the best tool of each case.
+
+    Args:
+        rows: Summarized rows.
+
+    Returns:
+        The section's lines: per case, terrio's time and peak memory against the lowest of the
+        other tools' (`gdal` included), leaving out a tool that failed or whose values differ.
+    """
+    lines = []
+    for r in rows:
+        peers = getattr(FORMATS.get(r.get("format")), "PEERS", ())
+        others = {"gdal": r["gdal"]} if peers and r.get("gdal") and "gdal_error" not in r else {}
+        others |= {t: r[t] for t in peers if r.get(f"{t}_values") in MATCH}
+        lines += [f"  {r['fixture']}/{r['access']}: {t} {r.get(f'{t}_error') or r.get(f'{t}_values') or 'not run'}" for t in peers if others and t not in others]
+        if not others or not _python_valid(r):  # terrio failed, or its values differ: listed with the failures
+            continue
+        cells = []
+        for key, unit, scale in (("total_s", "ms", 1000), ("rss_mb", "MB", 1)):
+            best = min(others, key=lambda t: others[t][key])
+            cells.append(f"{r['terrio'][key] * scale:.0f} {unit} vs {best} {others[best][key] * scale:.0f} x{r['terrio'][key] / others[best][key]:.2f}")
+        lines.append(f"{r['fixture']}/{r['access']}: " + ", ".join(cells))
+    return ["\n## terrio against the best other tool of each case (time, peak memory; >1: terrio is behind)\n", *lines] if lines else []
+
+
 def report(rows: list[dict]) -> str:
     """The report of a run: rankings, geometric means by axis, I/O and failures.
 
@@ -7942,6 +8174,7 @@ def report(rows: list[dict]) -> str:
     if any(h.get("gdal_allcpus") for h in heads) or any("gdal_allcpus_error" in r for r in rows):
         lines += _gdal_allcpus_section(ok, computed)
     lines += _js_section(rows)
+    lines += _peer_section(rows)
     if any("rust" in r or "rust_error" in r for r in rows):
         lines += _rust_section(ok, rows)
     lines.append("\n## Worst cases (terrio time / GDAL time)\n")
