@@ -478,6 +478,12 @@ fn readers_refuse_a_pending_write_ahead_log() {
                 let error = result.expect_err(reader).to_string();
                 assert!(error.contains("write-ahead log"), "{reader} {path}: {error}");
             }
+            if name == "a.gpkg" {
+                let error = terrio::ops::vector_edit::read_gpkg_metadata(path).unwrap_err().to_string();
+                assert!(error.contains("write-ahead log"), "metadata {path}: {error}");
+                let error = terrio::open_raster(&format!("GPKG:{path}:a")).map(drop).unwrap_err().to_string();
+                assert!(error.contains("write-ahead log"), "named table {path}: {error}");
+            }
             // Nor is a layer added to it.
             let before = std::fs::read(path).unwrap();
             let error = write_vector_with_mode(std::slice::from_ref(&layer), path, &Default::default(), WriteMode::Append).unwrap_err();

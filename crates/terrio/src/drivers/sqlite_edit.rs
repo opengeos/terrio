@@ -1261,7 +1261,8 @@ fn max_journal_replay_bytes(db_len: u64) -> u64 {
 }
 
 /// A database file's bytes as they were before a transaction a hot journal says was
-/// interrupted (or is under way), without changing the file: what SQLite readers see.
+/// interrupted (or is under way), without changing the file: what SQLite readers see. A file with
+/// a pending write-ahead log is refused.
 pub(crate) fn read_consistent(path: &Path) -> Result<Vec<u8>> {
     ensure_no_wal(path)?;
     let mut data = crate::par::read_file(path)?;
