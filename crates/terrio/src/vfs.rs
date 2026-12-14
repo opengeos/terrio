@@ -124,7 +124,7 @@ fn has_url_scheme(path: &str) -> bool {
     i > 1 && bytes.get(i..i + 3) == Some(b"://")
 }
 
-fn has_vsi_prefix(path: &str) -> bool {
+pub(crate) fn has_vsi_prefix(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/vsi") else {
         return false;
     };
@@ -182,7 +182,7 @@ pub(crate) fn shown_path(path: &Path) -> std::borrow::Cow<'_, str> {
 /// letters, digits and `_` (the first of two characters or more, unlike a drive letter), then,
 /// after an optional `"`, a non-local name (`NETCDF:"gcs://...":var`, `HDF5:"ftp://...":/path`,
 /// `ZARR:"/vsis3_streaming/..."`, `GTIFF_DIR:1:ftp://...`).
-fn wraps_location(name: &str) -> bool {
+pub(crate) fn wraps_location(name: &str) -> bool {
     let mut rest = name;
     let mut shortest = 2;
     while let Some((prefix, after)) = rest.split_once(':') {

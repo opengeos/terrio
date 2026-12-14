@@ -3035,14 +3035,17 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     Err(Error::InvalidArgument("kmz_resources applies to KMZ output".into()))
 }
 
-/// Whether `path` starts with a prefix of the locations terrio reads (URLs, objects, archive
-/// members, byte ranges). [`vfs::Location::parse`] reads such a name as a local path when its
-/// bucket, account or byte range is not valid (`s3://user:password@bucket/...`), but it names no
-/// local output. Other schemes (`ftp://`) name local paths.
+/// Whether `path` starts with a prefix of the locations terrio reads (URLs, objects, or any GDAL
+/// `/vsi<name>/` virtual file system other than `/vsimem/`), or wraps one inside a subdataset name
+/// (`NETCDF:"https://...":var`). [`vfs::Location::parse`] reads such a name as a local path when
+/// its bucket, account or byte range is not valid (`s3://user:password@bucket/...`), or when its
+/// `/vsi*` prefix or subdataset wrapper is not one it strips, but it names no local output. Other
+/// schemes (`ftp://`) name local paths.
 fn names_location(path: &str) -> bool {
-    const PREFIXES: [&str; 11] =
-        ["http://", "https://", "s3://", "gs://", "az://", "/vsicurl/", "/vsis3/", "/vsigs/", "/vsiaz/", "/vsizip/", "/vsisubfile/"];
+    const PREFIXES: [&str; 5] = ["http://", "https://", "s3://", "gs://", "az://"];
     PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+        || (vfs::has_vsi_prefix(path) && !path.starts_with("/vsimem/"))
+        || vfs::wraps_location(path)
 }
 
 /// Refuses an output that is not a local file, named as [`vfs::shown_local_path`] shows a name: a

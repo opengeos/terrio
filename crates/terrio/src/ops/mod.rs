@@ -1016,10 +1016,13 @@ mod tests {
         let parts_member = format!("{}/parts.zip!parts", dir.path().display());
         let (vsizip_nc, vsisubfile_xyz) = ("/vsizip/out.zip/new.nc", "/vsisubfile/0_100,in.xyz");
         // Locations whose bucket or account is not valid, which `Location::parse` reads as local
-        // paths (`s3:/user:FAKE-TOKEN@bucket/...` under the working directory).
+        // paths (`s3:/user:FAKE-TOKEN@bucket/...` under the working directory), and GDAL `/vsi*`
+        // network prefixes or subdataset wrappers outside `Location::parse`.
         let s3_userinfo_tif = "s3://user:FAKE-TOKEN@bucket/dir/out.tif";
         let az_userinfo_zarr = "az://user:FAKE-TOKEN@account/container/out.zarr";
         let s3_userinfo_zip = "s3://user:FAKE-TOKEN@bucket/dir/parts.zip";
+        let vsis3_streaming_tif = "/vsis3_streaming/bucket/dir/out.tif?X-Amz-Signature=FAKE-TOKEN";
+        let subdataset_https_nc = "NETCDF:\"https://user:FAKE-TOKEN@example.com/x.nc\":var";
         // A remote destination with options a plan refuses: the destination is refused first.
         let no_tiles = raster_tile::TileOptions { max_tiles: 0, ..Default::default() };
         let https_retiled = "https://user:FAKE-TOKEN@example.com/dir/retiled";
@@ -1085,6 +1088,12 @@ mod tests {
                 "s3://bucket/dir/parts.zip",
                 partition::partition_to_dir(&[], s3_userinfo_zip, &parts, &geojson, Default::default()).err(),
             ),
+            (
+                "write_raster(/vsis3_streaming/)",
+                "/vsis3_streaming/bucket/dir/out.tif?<redacted>",
+                crate::write_raster(&raster, vsis3_streaming_tif, &Default::default()).err(),
+            ),
+            ("Dataset::write(subdataset https)", "NETCDF:\"https://example.com/x.nc\":var", cube.write(subdataset_https_nc).err()),
         ];
         for (writer, shown, error) in errors {
             let error = error.unwrap_or_else(|| panic!("{writer} wrote an output that is not local"));
@@ -1101,8 +1110,9 @@ mod tests {
             let name = Path::new(std::ffi::OsStr::from_bytes(b"s3://bucket/dir/\xffout.zarr"));
             assert!(matches!(crate::dataset::ensure_local_output_path(name), Err(crate::Error::Unsupported(_))));
         }
-        // A scheme terrio does not read names a local path, as before.
+        // A scheme terrio does not read names a local path, as before; `/vsimem/` stays writable.
         assert!(crate::dataset::ensure_writable_location("ftp://user:FAKE-TOKEN@example.com/out.tif").is_ok());
+        assert!(crate::dataset::ensure_local_output("/vsimem/out.zarr").is_ok());
         // A local output named as an archive is written.
         let mut layer = crate::Layer::new("points");
         layer.push(crate::Feature { fid: 0, geometry: Some(crate::Geometry::point(0.0, 0.0)), attributes: vec![] });
