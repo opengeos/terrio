@@ -192,13 +192,19 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
         // concurrent `chdir` during the detached native open cannot split primary and spare
         // readers across different directories.
         let open_path = if can_reopen { resolved.as_str() } else { path };
-        let r = crate::with_warnings(py, || terrio::open_raster_lazy(open_path))?;
-        let reopens = r.is_lazy() && can_reopen;
+        let mut r = crate::with_warnings(py, || terrio::open_raster_lazy(open_path))?;
+        let shared_template = r.try_clone_open();
+        let reopens = r.is_lazy() && (shared_template.is_some() || can_reopen);
         let r = Bound::new(py, PyRaster { inner: r })?;
-        // Reads that overlap open more readers of the path (a raster read whole into memory once
-        // is not opened again, nor when a relative path could not be pinned unambiguously).
+        // Reads that overlap clone the already-open handle when supported (keeping netCDF/HDF5
+        // spare readers pinned to the same file revision) or open another reader of the pinned
+        // path; a raster read whole into memory once is not opened again.
         if reopens {
-            r.setattr(pyo3::intern!(py, "_readers"), crate::raster::Readers::new(&resolved))?;
+            let readers = match shared_template {
+                Some(template) => crate::raster::Readers::from_template(template),
+                None => crate::raster::Readers::new(&resolved),
+            };
+            r.setattr(pyo3::intern!(py, "_readers"), readers)?;
         }
         return Ok(r);
     }

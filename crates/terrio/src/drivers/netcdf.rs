@@ -514,6 +514,10 @@ struct ReadAheadState {
     /// Remaining bytes the active window selection expects to read, capping read-ahead so short
     /// packed windows do not fetch up to 64 KiB past the selected rows.
     remaining_bytes: Option<usize>,
+    /// Maximum forward gap (in bytes) between consecutive range requests treated as adjacent.
+    /// Zero except when the read plan establishes that consecutive full records of the sole
+    /// classic record variable may be separated by 4-byte record padding (`1..=3` bytes).
+    max_gap: u64,
 }
 
 /// Positional file storage with a clearable 64 KiB read-ahead window for small sequential range
@@ -523,7 +527,7 @@ struct ReadAheadState {
 /// Cleared after open and around each window read so idle readers hold no cache and in-place file
 /// truncation surfaces as an I/O error on the next read.
 struct ReadAheadStorage {
-    inner: hdf5_reader::storage::FileStorage,
+    inner: std::sync::Arc<hdf5_reader::storage::FileStorage>,
     enabled: std::sync::atomic::AtomicBool,
     state: std::sync::Mutex<ReadAheadState>,
     #[cfg(test)]
@@ -534,11 +538,8 @@ struct ReadAheadStorage {
 
 impl ReadAheadStorage {
     const WINDOW_BYTES: usize = 64 * 1024;
-    /// Maximum forward gap (in bytes) between consecutive range requests still treated as an
-    /// adjacent sequential run (covers 0-byte packed records and classic 4-byte record padding).
-    const MAX_ADJACENT_GAP: u64 = 4;
 
-    fn new(inner: hdf5_reader::storage::FileStorage) -> Self {
+    fn new(inner: std::sync::Arc<hdf5_reader::storage::FileStorage>) -> Self {
         Self {
             inner,
             enabled: std::sync::atomic::AtomicBool::new(false),
@@ -559,11 +560,13 @@ impl ReadAheadStorage {
         guard.window = None;
         guard.last_end = None;
         guard.remaining_bytes = None;
+        guard.max_gap = 0;
     }
 
-    fn set_max_bytes(&self, bytes: Option<usize>) {
+    fn set_window_policy(&self, bytes: Option<usize>, max_gap: u64) {
         let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remaining_bytes = bytes;
+        guard.max_gap = max_gap;
     }
 
     #[cfg(test)]
@@ -608,14 +611,22 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
                 && end <= buf.len()
             {
                 let buf = buf.clone();
+                let advance = guard
+                    .last_end
+                    .filter(|&prev| offset >= prev)
+                    .map_or(len, |prev| usize::try_from(req_end.saturating_sub(prev)).unwrap_or(usize::MAX));
                 guard.last_end = Some(req_end);
                 if let Some(rem) = guard.remaining_bytes.as_mut() {
-                    *rem = rem.saturating_sub(len);
+                    *rem = rem.saturating_sub(advance);
                 }
                 return StorageBuffer::from_shared_owner(buf, rel, len);
             }
-            let adjacent = guard.last_end.is_some_and(|prev| offset >= prev && offset - prev <= Self::MAX_ADJACENT_GAP);
-            let cap = guard.remaining_bytes.map_or(Self::WINDOW_BYTES, |rem| rem.min(Self::WINDOW_BYTES));
+            let gap = guard.last_end.and_then(|prev| offset.checked_sub(prev));
+            let adjacent = gap.is_some_and(|g| g <= guard.max_gap);
+            let cap = guard.remaining_bytes.map_or(Self::WINDOW_BYTES, |rem| {
+                let adj = gap.and_then(|g| usize::try_from(g).ok()).unwrap_or(0);
+                rem.saturating_sub(adj).min(Self::WINDOW_BYTES)
+            });
             (adjacent, cap)
         };
         if !adjacent {
@@ -658,10 +669,14 @@ impl hdf5_reader::storage::Storage for ReadAheadStorage {
         self.bytes_read.fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let buf = std::sync::Arc::new(raw.as_ref().to_vec());
         let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let advance = guard
+            .last_end
+            .filter(|&prev| offset >= prev)
+            .map_or(len, |prev| usize::try_from(req_end.saturating_sub(prev)).unwrap_or(usize::MAX));
         guard.window = Some((offset, buf.clone()));
         guard.last_end = Some(req_end);
         if let Some(rem) = guard.remaining_bytes.as_mut() {
-            *rem = rem.saturating_sub(len);
+            *rem = rem.saturating_sub(advance);
         }
         StorageBuffer::from_shared_owner(buf, 0, len)
     }
@@ -684,13 +699,13 @@ pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: B
     // SIGBUS if the file is truncated in place), and NetCDF-4 shares the handle across `NcFile`,
     // auxiliary HDF5 metadata reads, and open-time layout classification so atomic path
     // replacements cannot cause a mismatched reopen.
-    let (read_ahead, storage, f) = {
+    let (raw_storage, read_ahead, storage, f) = {
         let raw = std::fs::File::open(path).map_err(|e| err(path, e))?;
-        let read_ahead =
-            std::sync::Arc::new(ReadAheadStorage::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?));
+        let raw_storage = std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(raw).map_err(|e| err(path, e))?);
+        let read_ahead = std::sync::Arc::new(ReadAheadStorage::new(std::sync::Arc::clone(&raw_storage)));
         let storage: hdf5_reader::storage::DynStorage = read_ahead.clone();
         let f = NcFile::from_storage(storage.clone()).map_err(|e| err(path, e))?;
-        (read_ahead, Some(storage), f)
+        (raw_storage, read_ahead, Some(storage), f)
     };
     let pending = with_parsed(
         &f,
@@ -756,12 +771,22 @@ pub(crate) fn open_lazy(path: &Path, name: &str, variable: Option<&str>, keep: B
         },
     )?;
     read_ahead.clear();
-    if matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5) {
+    let classic_read_ahead = matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5);
+    if classic_read_ahead {
         read_ahead.enable();
     }
     Ok(match pending {
         Pending::Window(ds, plan) => {
-            let window = NcWindow { file: f, read_ahead, path: path.to_path_buf(), plan, inputs: vec![name.to_string()], _keep: keep };
+            let window = NcWindow {
+                file: std::sync::Arc::new(f),
+                raw_storage,
+                read_ahead,
+                classic_read_ahead,
+                path: path.to_path_buf(),
+                plan: std::sync::Arc::new(plan),
+                inputs: vec![name.to_string()],
+                keep: std::sync::Arc::from(keep),
+            };
             Opened::Window(ds, Box::new(window))
         }
         Pending::Whole(ds) => Opened::Whole(ds),
@@ -796,6 +821,9 @@ struct Plan {
     south_up: bool,
     /// The values outside `[lo, hi]` become the third value.
     valid: Option<(f64, f64, f64)>,
+    /// Maximum classic 4-byte record-alignment padding (`0..=3` bytes) between consecutive full
+    /// records when this variable is the sole classic record variable; zero otherwise.
+    record_pad: u64,
 }
 
 fn with_parsed<T>(
@@ -1098,6 +1126,19 @@ fn with_parsed<T>(
         pixel_center: true,
     });
     let leading = if interleaved || nd < 2 { Vec::new() } else { dims[..nd - 2].iter().map(|d| d.size as usize).collect() };
+    let is_classic = matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5);
+    let record_pad = if is_classic && dims.first().is_some_and(|d| d.is_unlimited) {
+        let sole_record_var = vars.iter().filter(|r| r.v.dimensions().first().is_some_and(|d| d.is_unlimited)).count() == 1;
+        if sole_record_var {
+            nc_disk_elem(var.dtype())
+                .and_then(|elem| dims[1..].iter().try_fold(elem as u64, |acc, d| acc.checked_mul(d.size)))
+                .map_or(0, |rec_bytes| (4 - (rec_bytes % 4)) % 4)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let plan = Plan {
         name,
         dtype: var.dtype().clone(),
@@ -1109,9 +1150,10 @@ fn with_parsed<T>(
         rows,
         bands,
         leading,
-        hdf5_char: matches!(var.dtype(), NcType::Char) && !matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5),
+        hdf5_char: matches!(var.dtype(), NcType::Char) && !is_classic,
         south_up,
         valid,
+        record_pad,
     };
     let plain = interleaved || complex.is_some();
     let mut add_metadata = |metadata: &mut Vec<(String, String)>| {
@@ -1508,15 +1550,28 @@ impl Plan {
     }
 }
 
+/// On-disk byte width of a scalar netCDF type, for read-ahead window byte bounds.
+fn nc_disk_elem(dtype: &NcType) -> Option<usize> {
+    match dtype {
+        NcType::Byte | NcType::UByte | NcType::Char => Some(1),
+        NcType::Short | NcType::UShort => Some(2),
+        NcType::Int | NcType::UInt | NcType::Float => Some(4),
+        NcType::Int64 | NcType::UInt64 | NcType::Double => Some(8),
+        _ => None,
+    }
+}
+
 /// The reader of the windows of a variable of a local file.
 pub(crate) struct NcWindow {
-    file: NcFile,
+    file: std::sync::Arc<NcFile>,
+    raw_storage: std::sync::Arc<hdf5_reader::storage::FileStorage>,
     read_ahead: std::sync::Arc<ReadAheadStorage>,
+    classic_read_ahead: bool,
     path: std::path::PathBuf,
-    plan: Plan,
+    plan: std::sync::Arc<Plan>,
     inputs: Vec<String>,
     /// What the file is read from, for a copy of a remote one.
-    _keep: Box<dyn Send + Sync>,
+    keep: std::sync::Arc<dyn Send + Sync>,
 }
 
 impl NcWindow {
@@ -1527,6 +1582,41 @@ impl NcWindow {
 }
 
 impl crate::cog::WindowSource for NcWindow {
+    fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
+        if !self.classic_read_ahead {
+            // NetCDF-4 leaves read-ahead disabled (pass-through on the open `FileStorage`), so
+            // clones share `NcFile` and its chunk cache directly without reopening the path.
+            return Some(Box::new(Self {
+                file: std::sync::Arc::clone(&self.file),
+                raw_storage: std::sync::Arc::clone(&self.raw_storage),
+                read_ahead: std::sync::Arc::clone(&self.read_ahead),
+                classic_read_ahead: false,
+                path: self.path.clone(),
+                plan: std::sync::Arc::clone(&self.plan),
+                inputs: self.inputs.clone(),
+                keep: std::sync::Arc::clone(&self.keep),
+            }));
+        }
+        // Classic formats use a per-reader read-ahead buffer over the same open `FileStorage`
+        // file descriptor so concurrent threads do not contend on or clear each other's buffer
+        // and never reopen the filesystem path by name.
+        let read_ahead = std::sync::Arc::new(ReadAheadStorage::new(std::sync::Arc::clone(&self.raw_storage)));
+        let storage: hdf5_reader::storage::DynStorage = read_ahead.clone();
+        let file = NcFile::from_storage(storage).ok()?;
+        read_ahead.clear();
+        read_ahead.enable();
+        Some(Box::new(Self {
+            file: std::sync::Arc::new(file),
+            raw_storage: std::sync::Arc::clone(&self.raw_storage),
+            read_ahead,
+            classic_read_ahead: true,
+            path: self.path.clone(),
+            plan: std::sync::Arc::clone(&self.plan),
+            inputs: self.inputs.clone(),
+            keep: std::sync::Arc::clone(&self.keep),
+        }))
+    }
+
     fn whole_read_keeps_metadata(&self) -> bool {
         true
     }
@@ -1574,16 +1664,16 @@ impl crate::cog::WindowSource for NcWindow {
         let p = &self.plan;
         window.check(p.cols, p.rows)?;
         let bands = crate::cog::read_bands(bands, p.bands)?;
-        let disk_elem = match &p.dtype {
-            NcType::Byte | NcType::UByte | NcType::Char => Some(1usize),
-            NcType::Short | NcType::UShort => Some(2),
-            NcType::Int | NcType::UInt | NcType::Float => Some(4),
-            NcType::Int64 | NcType::UInt64 | NcType::Double => Some(8),
-            _ => None,
-        };
-        let expected_bytes =
-            disk_elem.and_then(|elem| [window.width, window.height, bands.len(), elem].into_iter().try_fold(1usize, usize::checked_mul));
-        self.read_ahead.set_max_bytes(expected_bytes);
+        let disk_elem = nc_disk_elem(&p.dtype);
+        let full_records = window.width == p.cols
+            && (p.leading.is_empty() || (window.height == p.rows && p.leading.len() == 1 && bands.windows(2).all(|b| b[1] == b[0] + 1)));
+        let max_gap = if full_records { p.record_pad } else { 0 };
+        let selected_records = if p.leading.is_empty() { window.height } else { bands.len() };
+        let padding_bytes = selected_records.saturating_sub(1).checked_mul(usize::try_from(max_gap).unwrap_or(usize::MAX));
+        let expected_bytes = disk_elem
+            .and_then(|elem| [window.width, window.height, bands.len(), elem].into_iter().try_fold(1usize, usize::checked_mul))
+            .and_then(|bytes| padding_bytes.and_then(|pad| bytes.checked_add(pad)));
+        self.read_ahead.set_window_policy(expected_bytes, max_gap);
         if let Some(data_type) = pixel_type(&p.dtype, p.unsigned) {
             crate::dataset::fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), data_type)?;
         }
@@ -2081,10 +2171,10 @@ mod tests {
         let payload: Vec<u8> = (0..n_records * 4).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &payload).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let storage = ReadAheadStorage::new(hdf5_reader::storage::FileStorage::from_file(file).unwrap());
+        let storage = ReadAheadStorage::new(std::sync::Arc::new(hdf5_reader::storage::FileStorage::from_file(file).unwrap()));
         storage.enable();
         storage.reset_read_count();
-        storage.set_max_bytes(Some(payload.len()));
+        storage.set_window_policy(Some(payload.len()), 0);
         for rec in 0..n_records {
             let off = (rec * 4) as u64;
             let got = storage.read_range(off, 4).unwrap();
@@ -2098,7 +2188,7 @@ mod tests {
         // end of the selected rows rather than fetching 64 KiB past the selection.
         storage.clear();
         storage.reset_read_count();
-        storage.set_max_bytes(Some(8));
+        storage.set_window_policy(Some(8), 0);
         for rec in 0..2 {
             let off = (rec * 4) as u64;
             let got = storage.read_range(off, 4).unwrap();
@@ -2106,6 +2196,46 @@ mod tests {
         }
         assert_eq!(storage.read_count(), 2);
         assert_eq!(storage.bytes_read_count(), 8);
+
+        // A 2-column byte raster reading column 1 of 3 rows requests 1 byte at offsets 1, 3, and 5
+        // (1-byte column gaps, not record padding): with max_gap = 0 it must never read the
+        // unselected bytes at offsets 2 or 4.
+        let narrow_path = dir.path().join("narrow.bin");
+        let narrow = [10u8, 11, 20, 21, 30, 31];
+        std::fs::write(&narrow_path, narrow).unwrap();
+        let narrow_storage = ReadAheadStorage::new(std::sync::Arc::new(
+            hdf5_reader::storage::FileStorage::from_file(std::fs::File::open(&narrow_path).unwrap()).unwrap(),
+        ));
+        narrow_storage.enable();
+        narrow_storage.reset_read_count();
+        narrow_storage.set_window_policy(Some(3), 0);
+        for (row, &expected) in [11u8, 21, 31].iter().enumerate() {
+            let got = narrow_storage.read_range((row * 2 + 1) as u64, 1).unwrap();
+            assert_eq!(got.as_ref(), &[expected]);
+        }
+        assert_eq!(narrow_storage.read_count(), 3);
+        assert_eq!(narrow_storage.bytes_read_count(), 3);
+
+        // When the read plan establishes classic 4-byte record padding (e.g. 3-byte records with
+        // 1-byte padding, stride 4), full-record reads coalesce across the 1-byte padding gap.
+        let padded_path = dir.path().join("padded.bin");
+        let padded_records = 256usize;
+        let padded: Vec<u8> = (0..padded_records * 4).map(|i| (i % 239) as u8).collect();
+        std::fs::write(&padded_path, &padded).unwrap();
+        let padded_storage = ReadAheadStorage::new(std::sync::Arc::new(
+            hdf5_reader::storage::FileStorage::from_file(std::fs::File::open(&padded_path).unwrap()).unwrap(),
+        ));
+        padded_storage.enable();
+        padded_storage.reset_read_count();
+        padded_storage.set_window_policy(Some(padded_records * 3 + (padded_records - 1)), 1);
+        for rec in 0..padded_records {
+            let got = padded_storage.read_range((rec * 4) as u64, 3).unwrap();
+            assert_eq!(got.as_ref(), &padded[rec * 4..rec * 4 + 3]);
+        }
+        assert_eq!(padded_storage.read_count(), 2);
+        // First record reads 3 exact bytes, skipping the first 1-byte padding gap, then one
+        // coalesced read covers records 1..256 (3 + (256 * 4 - 5) = 1022 bytes).
+        assert_eq!(padded_storage.bytes_read_count(), (padded_records * 4 - 2) as u64);
 
         // A sparse 1-column selection across wide rows (stride 65,536 bytes) must perform exact
         // 1-byte reads instead of expanding each row to a 64 KiB read-ahead window.
@@ -2116,8 +2246,9 @@ mod tests {
             wide[r * wide_cols + 17] = (r as u8).wrapping_mul(7).wrapping_add(3);
         }
         std::fs::write(&sparse_path, &wide).unwrap();
-        let sparse_storage =
-            ReadAheadStorage::new(hdf5_reader::storage::FileStorage::from_file(std::fs::File::open(&sparse_path).unwrap()).unwrap());
+        let sparse_storage = ReadAheadStorage::new(std::sync::Arc::new(
+            hdf5_reader::storage::FileStorage::from_file(std::fs::File::open(&sparse_path).unwrap()).unwrap(),
+        ));
         sparse_storage.enable();
         sparse_storage.reset_read_count();
         for r in 0..wide_rows {

@@ -597,23 +597,26 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
         Read::Window(ds, plan) => {
             let dataset = f.dataset(&plan.path).map_err(|e| err(path, e))?;
             let inputs = vec![name.to_string()];
-            let mut window = Hdf5Window { dataset, _file: f, path: path.to_path_buf(), plan, inputs, _keep: keep };
+            let mut window = Hdf5Window {
+                inner: std::sync::Arc::new(Hdf5WindowInner { dataset, _file: f, path: path.to_path_buf(), plan, _keep: keep }),
+                inputs,
+            };
             // The first pixel, and (when that pixel fell in an unwritten fill-value chunk) the first
             // written chunk in chunk-index order, are decoded at open so unsupported filters fail
             // here where whole-read fallbacks apply, without decoding a large uncached first chunk
             // twice or walking the chunk index when the pixel read already decoded a written chunk.
-            let before = window.dataset.chunk_cache_stats();
+            let before = window.inner.dataset.chunk_cache_stats();
             crate::cog::WindowSource::read(&mut window, 0, crate::Window { x: 0, y: 0, width: 1, height: 1 }, &[1])?;
-            let after = window.dataset.chunk_cache_stats();
+            let after = window.inner.dataset.chunk_cache_stats();
             let decoded_written_chunk = after.misses > before.misses || after.hits > before.hits;
-            match classify_chunk_probe(&window.dataset) {
+            match classify_chunk_probe(&window.inner.dataset) {
                 ChunkProbe::NotChunked => {
                     // Probe the final stored sample of a non-chunked (contiguous) dataset so a
                     // truncated contiguous span fails at open, as the whole read fails, without
                     // reading the whole dataset or refusing an unallocated fill-only one.
-                    let last_x = window.plan.cols - 1;
-                    let last_y = window.plan.rows - 1;
-                    let last_band = window.plan.bands;
+                    let last_x = window.inner.plan.cols - 1;
+                    let last_y = window.inner.plan.rows - 1;
+                    let last_band = window.inner.plan.bands;
                     if (last_x, last_y, last_band) != (0, 0, 1) {
                         crate::cog::WindowSource::read(
                             &mut window,
@@ -624,7 +627,7 @@ pub(crate) fn open_lazy(path: &Path, name: &str, subdataset: Option<&str>, keep:
                     }
                 }
                 ChunkProbe::FirstChunk if !decoded_written_chunk => {
-                    probe_first_chunk(&window.dataset, path)?;
+                    probe_first_chunk(&window.inner.dataset, path)?;
                 }
                 ChunkProbe::FirstChunk | ChunkProbe::Skip => {}
             }
@@ -985,16 +988,20 @@ fn read_dataset(
     })
 }
 
-/// The reader of the windows of a dataset of a local file.
-pub(crate) struct Hdf5Window {
+struct Hdf5WindowInner {
     dataset: hdf5_reader::dataset::Dataset,
     /// Keeps the file's metadata and chunk cache beside the dataset.
     _file: Hdf5File,
     path: std::path::PathBuf,
     plan: Plan,
-    inputs: Vec<String>,
     /// What the file is read from, for a copy of a remote one.
     _keep: Box<dyn Send + Sync>,
+}
+
+/// The reader of the windows of a dataset of a local file.
+pub(crate) struct Hdf5Window {
+    inner: std::sync::Arc<Hdf5WindowInner>,
+    inputs: Vec<String>,
 }
 
 /// Yields contiguous or same-chunk strided band runs `(start_idx, end_idx, step)` on demand over
@@ -1038,7 +1045,7 @@ impl Hdf5Window {
     /// The samples of a window of some bands (numbered from 1), band after band.
     fn read_window(&self, w: crate::Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
         use hdf5_reader::dataset::{SliceInfo, SliceInfoElem::Slice};
-        let p = &self.plan;
+        let p = &self.inner.plan;
         let range = |start: usize, count: usize| Slice { start: start as u64, end: (start + count) as u64, step: 1 };
         // When requested bands are strictly ascending, consecutive runs already match storage order
         // and the direct-buffer fast path applies; otherwise (reordered or repeated bands), sort
@@ -1057,7 +1064,7 @@ impl Hdf5Window {
         };
         let band_slice = |first: usize, last: usize, step: usize| Slice { start: (first - 1) as u64, end: last as u64, step: step as u64 };
         let band_chunk =
-            if p.has_band_dimension() { self.dataset.chunks().and_then(|c| c.first().copied()).unwrap_or(1) as usize } else { 1 };
+            if p.has_band_dimension() { self.inner.dataset.chunks().and_then(|c| c.first().copied()).unwrap_or(1) as usize } else { 1 };
         let src_bands = if in_slice_order { bands } else { unique.as_slice() };
         let runs = || plan_band_runs(src_bands, p.has_band_dimension(), band_chunk);
         let single_run = {
@@ -1081,9 +1088,9 @@ impl Hdf5Window {
                         // A permutation of a single contiguous/strided run: decode the run once
                         // into the output buffer (raw + typed buffers coexist inside `read_slice`)
                         // and permute its planes in place with no second output buffer.
-                        let raw_bytes = dataset_bytes(&[n], Some(raw_elem), &self.plan.path)?;
-                        let typed_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
-                        checked_peak_bytes(&[raw_bytes, typed_bytes], fallible::usable_memory(), &self.plan.path)?;
+                        let raw_bytes = dataset_bytes(&[n], Some(raw_elem), &p.path)?;
+                        let typed_bytes = dataset_bytes(&[n], Some(typed_elem), &p.path)?;
+                        checked_peak_bytes(&[raw_bytes, typed_bytes], fallible::usable_memory(), &p.path)?;
                         if let Some(c) = cancel {
                             c.check()?;
                         }
@@ -1093,7 +1100,7 @@ impl Hdf5Window {
                         }
                         selections.push(range(w.y, w.height));
                         selections.push(range(w.x, w.width));
-                        let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
+                        let a = self.inner.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.inner.path, e))?;
                         let (first, len) = (a.as_ptr(), a.len());
                         out = if a.is_standard_layout() {
                             let (values, _) = a.into_raw_vec_and_offset();
@@ -1118,14 +1125,10 @@ impl Hdf5Window {
                         // requested position. The result buffer coexists with the decoder's raw
                         // and typed slice buffers.
                         let max_run = runs().map(|(i, j, _)| j - i).max().unwrap_or(0);
-                        let output_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
-                        let slice_raw_bytes = dataset_bytes(&[max_run, plane_len], Some(raw_elem), &self.plan.path)?;
-                        let slice_typed_bytes = dataset_bytes(&[max_run, plane_len], Some(typed_elem), &self.plan.path)?;
-                        checked_peak_bytes(
-                            &[output_bytes, slice_raw_bytes, slice_typed_bytes],
-                            fallible::usable_memory(),
-                            &self.plan.path,
-                        )?;
+                        let output_bytes = dataset_bytes(&[n], Some(typed_elem), &p.path)?;
+                        let slice_raw_bytes = dataset_bytes(&[max_run, plane_len], Some(raw_elem), &p.path)?;
+                        let slice_typed_bytes = dataset_bytes(&[max_run, plane_len], Some(typed_elem), &p.path)?;
+                        checked_peak_bytes(&[output_bytes, slice_raw_bytes, slice_typed_bytes], fallible::usable_memory(), &p.path)?;
                         fallible::reserve(&mut out, n, "an HDF5 window")?;
                         out.resize(n, 0 as $t);
                         for (i, j, step) in runs() {
@@ -1138,7 +1141,7 @@ impl Hdf5Window {
                             }
                             selections.push(range(w.y, w.height));
                             selections.push(range(w.x, w.width));
-                            let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
+                            let a = self.inner.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.inner.path, e))?;
                             let (first, len) = (a.as_ptr(), a.len());
                             let vals: Vec<$t> = if a.is_standard_layout() {
                                 let (values, _) = a.into_raw_vec_and_offset();
@@ -1166,16 +1169,16 @@ impl Hdf5Window {
                     // first run's buffer grows to full output size) alongside the decoder's raw
                     // and typed buffers for each coalesced run before decoding.
                     let usable = fallible::usable_memory();
-                    let output_bytes = dataset_bytes(&[n], Some(typed_elem), &self.plan.path)?;
+                    let output_bytes = dataset_bytes(&[n], Some(typed_elem), &p.path)?;
                     let mut cap_bytes = 0usize;
                     for (idx, (i, j, _)) in runs().enumerate() {
                         let r = j - i;
-                        let raw_bytes = dataset_bytes(&[r, plane_len], Some(raw_elem), &self.plan.path)?;
-                        let typed_bytes = dataset_bytes(&[r, plane_len], Some(typed_elem), &self.plan.path)?;
-                        checked_peak_bytes(&[cap_bytes, raw_bytes, typed_bytes], usable, &self.plan.path)?;
+                        let raw_bytes = dataset_bytes(&[r, plane_len], Some(raw_elem), &p.path)?;
+                        let typed_bytes = dataset_bytes(&[r, plane_len], Some(typed_elem), &p.path)?;
+                        checked_peak_bytes(&[cap_bytes, raw_bytes, typed_bytes], usable, &p.path)?;
                         if idx > 0 {
                             let old_out = if idx == 1 { cap_bytes } else { 0 };
-                            checked_peak_bytes(&[old_out, output_bytes, typed_bytes], usable, &self.plan.path)?;
+                            checked_peak_bytes(&[old_out, output_bytes, typed_bytes], usable, &p.path)?;
                         }
                         cap_bytes = if idx == 0 { typed_bytes } else { output_bytes };
                     }
@@ -1189,7 +1192,7 @@ impl Hdf5Window {
                         }
                         selections.push(range(w.y, w.height));
                         selections.push(range(w.x, w.width));
-                        let a = self.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.path, e))?;
+                        let a = self.inner.dataset.read_slice::<$t>(&SliceInfo { selections }).map_err(|e| err(&self.inner.path, e))?;
                         // The first slice's values are taken as they are, not copied, when they are all of the
                         // array's buffer (as `ndarray_ext`'s `into_buffer` checks, which needs the `ndarray` feature).
                         let (first, len) = (a.as_ptr(), a.len());
@@ -1239,6 +1242,10 @@ impl Plan {
 }
 
 impl crate::cog::WindowSource for Hdf5Window {
+    fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
+        Some(Box::new(Self { inner: std::sync::Arc::clone(&self.inner), inputs: self.inputs.clone() }))
+    }
+
     fn whole_read_keeps_metadata(&self) -> bool {
         true
     }
@@ -1272,7 +1279,7 @@ impl crate::cog::WindowSource for Hdf5Window {
         if let Some(c) = cancel {
             c.check()?;
         }
-        let p = &self.plan;
+        let p = &self.inner.plan;
         window.check(p.cols, p.rows)?;
         let bands_of_dataset = p.bands;
         let bands = crate::cog::read_bands(bands, bands_of_dataset)?;
@@ -1281,9 +1288,9 @@ impl crate::cog::WindowSource for Hdf5Window {
             // The whole dataset, as the whole read reads it: its raw bytes, decoded; the raw and
             // decoded buffers coexist, as in the whole read.
             checked_peak_bytes(&[p.whole_len, p.output_len], fallible::usable_memory(), &p.path)?;
-            let raw = self.dataset.read_raw_bytes().map_err(|e| err(&self.path, e))?;
+            let raw = self.inner.dataset.read_raw_bytes().map_err(|e| err(&self.inner.path, e))?;
             let n = fallible::len(&[p.cols, p.rows, bands_of_dataset], "an HDF5 raster")?;
-            let used = raw.get(..n * p.t.element_size()).ok_or_else(|| err(&self.path, "dataset shorter than its shape"))?;
+            let used = raw.get(..n * p.t.element_size()).ok_or_else(|| err(&self.inner.path, "dataset shorter than its shape"))?;
             let data = decode_parts(used, p.t, p.cols, p.rows, bands_of_dataset)?;
             if let Some(c) = cancel {
                 c.check()?;

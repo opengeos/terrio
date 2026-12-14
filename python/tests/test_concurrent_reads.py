@@ -1,10 +1,12 @@
 """One lazy Raster read from several threads at once."""
 
 import contextlib
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import pytest
 
 import terrio
 
@@ -209,3 +211,40 @@ def test_spare_readers_support_non_ascii_relative_path(tmp_path, monkeypatch):
         got = raster.read(window=(0, 0, 8, 8))
     np.testing.assert_array_equal(got, np.full((1, 8, 8), 7, dtype="float32"))
     assert len(raster._readers) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not allow replacing an open file")
+def test_spare_readers_keep_same_netcdf_hdf5_revision_after_atomic_replace(tmp_path):
+    """Overlapping reads on netCDF/HDF5 stay on the originally opened file after atomic replace."""
+    import os
+    import shutil
+
+    pixels_v1 = np.full((1, 16, 16), 7, dtype="float32")
+    pixels_v2 = np.full((1, 16, 16), 99, dtype="float32")
+
+    cases = [
+        ("classic.nc", "NC", lambda p: f'NETCDF:"{p}":Band1'),
+        ("nc4.nc", "NC4", lambda p: f'NETCDF:"{p}":Band1'),
+        ("cube.h5", "NC4", lambda p: f'HDF5:"{p}"://Band1'),
+    ]
+    for name, fmt, make_selector in cases:
+        target = tmp_path / name
+        v1 = tmp_path / f"v1_{name}.nc"
+        v2 = tmp_path / f"v2_{name}.nc"
+        terrio.Raster.from_array(pixels_v1, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+            str(v1), options={"FORMAT": fmt}
+        )
+        terrio.Raster.from_array(pixels_v2, (0, 1, 0, 16, 0, -1), crs="EPSG:4326").write(
+            str(v2), options={"FORMAT": fmt}
+        )
+        shutil.copyfile(v1, target)
+
+        raster = terrio.open_raster(make_selector(target), lazy=True)
+        os.replace(v2, target)
+        with own_reader_held(raster):
+            spare_got = raster.read(window=(0, 0, 8, 8))
+        primary_got = raster.read(window=(0, 0, 8, 8))
+        expected = np.full((1, 8, 8), 7, dtype="float32")
+        np.testing.assert_array_equal(spare_got, expected)
+        np.testing.assert_array_equal(primary_got, expected)
+        assert len(raster._readers) == 1

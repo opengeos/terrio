@@ -903,6 +903,16 @@ impl LazyRaster {
         self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()
     }
 
+    /// Clones an open window source directly when its backing reader can share the already-open
+    /// file handle without reopening by path (for example netCDF and HDF5 window sources).
+    pub fn try_clone_open(&mut self) -> Option<Self> {
+        let Inner::Source(header, source) = &self.inner else { return None };
+        let cloned = source.shared_clone()?;
+        let inner = Inner::Source(header.clone(), cloned);
+        let sidecar_mask = self.sidecar_mask.as_mut().map(|m| Box::new(m.shared()));
+        Some(Self { inner, sidecar_mask, sidecar_ovr: self.sidecar_ovr.clone(), asset_policy: self.asset_policy.clone() })
+    }
+
     /// Shares this raster without decoding pixels or copying loaded pixel buffers.
     /// Lazy handles serialize access to their existing reader and retain window/overview reads.
     /// Handles are read-only aliases: replacing one handle does not replace the others. Loaded
@@ -8823,13 +8833,17 @@ mod tests {
     fn shared_keeps_whole_write_reads_whole_once_not_strips() {
         struct RecordingWholeSource {
             windows: Arc<Mutex<Vec<Window>>>,
+            keeps_whole: bool,
         }
         impl WindowSource for RecordingWholeSource {
             fn overviews(&self) -> Vec<(usize, usize)> {
                 Vec::new()
             }
+            fn input_paths(&self) -> Result<Vec<String>> {
+                Ok(vec!["/virtual/source.nc".into()])
+            }
             fn keeps_whole_write(&self) -> bool {
-                true
+                self.keeps_whole
             }
             fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
                 assert_eq!(level, 0);
@@ -8838,19 +8852,71 @@ mod tests {
                 Ok(RasterData::U8(vec![7u8; n]))
             }
         }
-        let cols = 1024;
+        // Zoom-1 Web Mercator grid (512 x 512 = 2x2 tiles = two 256-row tile strips).
+        let cols = 512;
         let rows = 512;
+        let half = 20_037_508.342_789_244_f64;
+        let res = (2.0 * half) / (cols as f64);
+        let make_header = || {
+            let cfg = crate::RasterConfig {
+                cols,
+                rows,
+                bands: 1,
+                data_type: DataType::U8,
+                x_min: -half,
+                y_min: -half,
+                cell_size: res,
+                crs: crate::raster::CrsInfo::from_epsg(3857),
+                ..Default::default()
+            };
+            RasterDataset::new(crate::Raster::from_data_native(cfg, RasterData::U8(vec![0u8; cols * rows])).unwrap(), false)
+        };
         let windows = Arc::new(Mutex::new(Vec::new()));
-        let cfg = crate::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let header = RasterDataset::new(crate::Raster::from_data_native(cfg, RasterData::U8(vec![0u8; cols * rows])).unwrap(), false);
-        let mut lazy = LazyRaster::from_source(header, Box::new(RecordingWholeSource { windows: windows.clone() }));
+        let mut lazy =
+            LazyRaster::from_source(make_header(), Box::new(RecordingWholeSource { windows: windows.clone(), keeps_whole: true }));
         let mut alias = lazy.shared();
         let dir = tempfile::tempdir().unwrap();
         let out_tif = dir.path().join("shared_whole.tif");
         let out_pmtiles = dir.path().join("shared_whole.pmtiles");
         assert!(!alias.can_stream_tile_archive(out_pmtiles.to_str().unwrap(), &crate::RasterWriteOptions::default()));
         alias.write(out_tif.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
-        let recorded = windows.lock().unwrap().clone();
-        assert_eq!(recorded, vec![Window::full(cols, rows)], "shared keeps_whole_write source must read whole once, not strips");
+        assert_eq!(
+            windows.lock().unwrap().clone(),
+            vec![Window::full(cols, rows)],
+            "shared keeps_whole_write source must read whole once, not strips"
+        );
+
+        #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
+        {
+            let tile_opts = crate::RasterWriteOptions {
+                driver: Some(RasterDriver::PMTiles),
+                creation_options: vec![("MINZOOM".into(), "1".into()), ("MAXZOOM".into(), "1".into())],
+                ..Default::default()
+            };
+            // Control: an aligned streamable source (keeps_whole_write = false) reads multiple
+            // tile rows from the source decoder.
+            let streamed_windows = Arc::new(Mutex::new(Vec::new()));
+            let mut streamed = LazyRaster::from_source(
+                make_header(),
+                Box::new(RecordingWholeSource { windows: streamed_windows.clone(), keeps_whole: false }),
+            );
+            let control_pmtiles = dir.path().join("control_streamed.pmtiles");
+            assert!(streamed.can_stream_tile_archive(control_pmtiles.to_str().unwrap(), &tile_opts));
+            streamed.write(control_pmtiles.to_str().unwrap(), &tile_opts).unwrap();
+            assert!(
+                streamed_windows.lock().unwrap().len() > 1,
+                "aligned zoom-1 grid should stream multiple tile rows when keeps_whole_write is false"
+            );
+
+            // Opted-out source (keeps_whole_write = true) materializes once with a single full
+            // read instead of issuing per-tile-row reads to the original decoder.
+            windows.lock().unwrap().clear();
+            alias.write(out_pmtiles.to_str().unwrap(), &tile_opts).unwrap();
+            assert_eq!(
+                windows.lock().unwrap().clone(),
+                vec![Window::full(cols, rows)],
+                "aligned tile-archive export of an opted-out source must perform exactly one full read"
+            );
+        }
     }
 }

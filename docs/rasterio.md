@@ -39,7 +39,8 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   other fallback conditions still resample palette indices numerically. Out-of-range integer
   conversions of palette nodata are unsupported for Average/RMS. Other windowed formats terrio
   supports (such as Zarr, GeoPackage tile pyramids named by `.gpkg` paths or `GPKG:` selectors
-  (remote ones of at most 256 KiB are read whole),
+  (remote ones of at most 256 KiB, and larger remote ones whose tile table lacks an exact tile-key
+  index, are read whole),
   GRIB, local ENVI, local ERDAS Imagine, local non-interlaced PNG and local 8-bit baseline and
   progressive JPEGs with one or three components and integer sampling ratios)
   also open as window sources, while formats
@@ -53,8 +54,9 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   window opener and decode eligible variables whole, a full-extent all-bands natural-order window
   uses the whole decoder, user-block files opened through the HDF5 driver on targets other than
   Unix and Windows (such as WASI) are read whole at open so the byte-backed copy is not retained,
-  netCDF files on targets without Unix or Windows positional file storage (such as WASI) fall back
-  to eager whole reading (so bounded window allocations are not guaranteed there), and complex,
+  the netCDF window opener delegates to the ordinary open path on targets without Unix or Windows
+  positional file storage (such as WASI, without guaranteeing that netCDF-4 files open natively
+  there), and complex,
   pixel-interleaved, geolocated, half-float, and other layouts
   `docs/formats.md` lists are read whole (while unsupported inputs it lists, such as numeric scalar
   datasets, are refused by the native reader at open, with an eligible GDAL fallback when built).

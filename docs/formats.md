@@ -685,10 +685,11 @@ the whole-dataset decoder and its whole-read memory check. Complex, pixel-interl
 and geolocated variables, HDF-EOS fields with their own dimension order, HDF5 datasets that are
 one-dimensional or have more than three dimensions, one-dimensional netCDF variables,
 user-block files opened through the HDF5 driver on targets without Unix or Windows positional
-file storage (such as WASI, where the byte-backed copy is released after whole decoding), and
-netCDF files on targets without Unix or Windows positional file storage (such as WASI, where the
-window opener falls back to eager reading and bounded window allocations are not guaranteed) are
-decoded whole, as `terrio::open_raster` decodes every variable. Explicitly named scalar
+file storage (such as WASI, where the byte-backed copy is released after whole decoding) are
+decoded whole, as `terrio::open_raster` decodes every variable. On targets without Unix or Windows
+positional file storage (such as WASI), the netCDF window opener delegates to the ordinary open
+path instead of reading bounded windows (without guaranteeing that netCDF-4 files open natively
+there, since netCDF-4 also relies on positional file storage). Explicitly named scalar
 (zero-dimensional) HDF5 datasets, scalar (zero-dimensional) netCDF variables, and character
 variables of netCDF-4 files are refused natively at open rather than decoded whole (an eligible
 GDAL fallback is separate). Under an eager budget (VRT and STAC sources) all eligible variables

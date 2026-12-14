@@ -44,6 +44,10 @@ pub(crate) struct Readers {
     /// that a reader opened on another thread sees the dataset as the raster does: its sidecars,
     /// such as a `.msk` mask, ignored under `EMPTY_DIR` as they were at the open.
     options: terrio::config::ThreadOptions,
+    /// Optional open-handle template for window sources (such as netCDF and HDF5) that clone an
+    /// already-open backing file descriptor rather than reopening `path` by name, so overlapping
+    /// reads stay pinned to the original file revision even across atomic replacements.
+    template: Option<std::sync::Mutex<LazyRaster>>,
     spare: std::sync::Mutex<Vec<LazyRaster>>,
 }
 
@@ -270,11 +274,26 @@ impl Readers {
         // Freeze the resolved limit, including an unset value, for readers opened later.
         let limit = "TERRIO_TIFF_MAX_CHUNK_BYTES";
         options.insert(limit.to_owned(), terrio::config::get(limit));
-        Self { path, options, spare: Default::default() }
+        Self { path, options, template: None, spare: Default::default() }
+    }
+
+    /// Readers backed by an already-open handle template (for example netCDF or HDF5 window
+    /// sources), so spare readers stay on the original file revision instead of reopening by name.
+    pub(crate) fn from_template(template: LazyRaster) -> Self {
+        Self {
+            path: String::new(),
+            options: terrio::config::ThreadOptions::capture(),
+            template: Some(std::sync::Mutex::new(template)),
+            spare: Default::default(),
+        }
     }
 
     /// Opens another reader with the options the raster was opened with, on whatever thread.
     fn open(&self) -> terrio::Result<LazyRaster> {
+        if let Some(template) = &self.template {
+            let mut guard = template.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            return Ok(guard.try_clone_open().unwrap_or_else(|| guard.shared()));
+        }
         let _scope = self.options.enter();
         terrio::open_raster_lazy(&self.path)
     }
