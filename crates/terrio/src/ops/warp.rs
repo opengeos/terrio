@@ -12166,8 +12166,9 @@ mod tests {
         }
     }
 
-    /// With stable sampling, each method gives the same pixels in one chunk, in about 15 and in more
-    /// than 100, in both kernel versions, with the coordinates transformed exactly and interpolated.
+    /// With stable sampling (`grid_invariant: true`), each method's pixels in about 15 chunks and in
+    /// more than 100 are within 1e-7 of those in one chunk, in both kernel versions, with the
+    /// coordinates transformed exactly and interpolated.
     #[test]
     fn reprojected_samples_are_invariant_to_memory_chunks() {
         let ds = raster(120, 80, [-120.0, 0.5, 0.0, 70.0, 0.0, -0.5], 4326, |c, r| ((c * 7 + r * 13) % 50) as f64 + 0.25);
