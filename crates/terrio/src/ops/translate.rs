@@ -846,7 +846,15 @@ fn write_lazy(
     // too: measured on the 2 GiB 32768-wide UInt16 file, main was killed at 256 MiB and at 512 MiB
     // took 355 MiB in 4-9 s, against 242-260 MiB in 3.5-6 s in turn.
     let in_turn = super::strips::strips_in_turn(crate::usable_memory());
-    let mut out = super::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref(), usize::from(!in_turn))?;
+    let mut out = super::strips::StripWriter::create_copying_with_reader_extra(
+        &header,
+        path,
+        options,
+        source_mask,
+        copy.as_ref(),
+        usize::from(!in_turn),
+        read.reader_extra_elem(src),
+    )?;
     out.write_masked(data, rows, first_mask)?;
     let rest = (oh - rows).div_ceil(rows);
     let mut strip = |i: usize| {
@@ -931,6 +939,18 @@ impl LazyRead {
                 (wx, wy + y as f64 * ry, wxs, h as f64 * ry)
             })
         }
+    }
+
+    /// Extra bytes per output sample held by [`Self::rows`] while converting a strip (a source
+    /// strip kept live beside the allocated output strip during type conversion, scaling, or band
+    /// remapping).
+    fn reader_extra_elem(&self, src: &LazyRaster) -> usize {
+        let o = &self.values;
+        let converts = o.scale.is_some()
+            || o.exponent.is_some()
+            || o.output_type.is_some_and(|t| t != src.data_type())
+            || (!o.bands.is_empty() && !o.bands.iter().copied().eq(1..=self.read.bands.len()));
+        if converts { src.data_type().size_bytes() } else { 0 }
     }
 
     /// Rows `y..y + h` of the output, as the whole output holds them: the window of the source

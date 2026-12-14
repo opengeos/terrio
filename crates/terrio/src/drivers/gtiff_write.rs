@@ -4681,6 +4681,12 @@ pub(crate) struct CogWriter {
     write_back: Option<u64>,
     /// The bytes added to the spools since their pages were last written to the device.
     unsynced: u64,
+    /// Whether the caller reads the rows of its next call while this one is made (a strip writer's
+    /// reader), which the process holds besides the writer's own bytes ([`Self::call_bytes_for`]).
+    reads_ahead: bool,
+    /// Extra bytes per output sample the caller's reader holds while producing the next strip (for
+    /// example a wider source-typed strip live during type conversion or scaling).
+    reader_extra_elem: usize,
     /// Whether rows it took failed to be written: a row of tiles failed to be compressed or added
     /// to its level's spools, or rows failed to be resampled or added to a level. The file would
     /// miss them: every later call is refused ([`Self::refuse_failed`]).
@@ -4689,6 +4695,12 @@ pub(crate) struct CogWriter {
     #[cfg(all(test, not(target_family = "wasm")))]
     hold: std::sync::Arc<std::sync::RwLock<()>>,
 }
+
+/// A margin for what a process that writes a COG holds besides the writer's bytes and its reader's
+/// rows (its heap, and memory the allocator keeps after freeing it): the 32768 x 32768 raster's
+/// writes under a memory limit peaked at 264 to 283 MB of anonymous memory against a count (the
+/// writer's with the reader's rows) of 309 to 312 MB, before this margin.
+const CALLER_BASE_BYTES: usize = 8 << 20;
 
 /// The most rows of tiles a [`CogWriter`] compresses at once, so that the tiles of the next rows
 /// keep the threads busy while the last tiles of the first are compressed.
@@ -4861,10 +4873,20 @@ impl CogWriter {
             ),
             write_back: crate::dataset::fallible::resident_limit().map(|limit| limit / 8),
             unsynced: 0,
+            reads_ahead: false,
+            reader_extra_elem: 0,
             failed: false,
             #[cfg(all(test, not(target_family = "wasm")))]
             hold: Default::default(),
         })
+    }
+
+    /// The caller reads the rows of its next call while this one is made: a strip writer's reader,
+    /// optionally holding `extra_elem` extra bytes per sample (e.g., a source strip during
+    /// conversion).
+    pub(crate) fn reads_ahead(&mut self, extra_elem: usize) {
+        self.reads_ahead = true;
+        self.reader_extra_elem = extra_elem;
     }
 
     /// The number of full-resolution rows given so far.
@@ -5241,6 +5263,16 @@ impl CogWriter {
         }
     }
 
+    /// Whether the writer computes its block rows and compresses its rows of tiles on the calling
+    /// thread, one after the other: it is in a thread limit ([`Self::thread_limited`]), or on
+    /// WebAssembly, and no job is on the pool.
+    fn runs_in_turn(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        return Self::thread_limited() && self.in_flight.is_empty() && self.builds.iter().all(|b| b.in_flight.is_empty());
+        #[cfg(target_family = "wasm")]
+        true
+    }
+
     /// Whether the calling thread is inside a [`crate::with_thread_limit`] of 1, or of fewer threads
     /// than the pool, which jobs on the pool would not keep: the writer then starts none, and
     /// compresses rows of tiles and computes block rows before its calls return. Within a larger
@@ -5455,8 +5487,9 @@ impl CogWriter {
         }
         let largest_work = work.iter().copied().max().unwrap_or(0);
         // With a mask, a block row of each level being computed, and a second of the level waiting for
-        // one; without, the block row the calling thread computes, and the rows a build copies after it.
-        terms.extend(if masked { [sum(&work), largest_work] } else { [largest_work, appended] });
+        // one; without, the block row the calling thread computes, or the rows a build copies after it
+        // (the working buffers are gone by then): never both at once.
+        let block_work = if masked { sum(&[sum(&work), largest_work]) } else { largest_work.max(appended) };
         // The rows of tiles being compressed (`queued_most` + 1 at most at once, or in a thread limit,
         // which compresses the call's before it returns, those queued before it and one; on
         // WebAssembly, one), each with its rows and
@@ -5506,17 +5539,53 @@ impl CogWriter {
         // the pool has threads. Each thread that deflates (the mask's tiles, or the chunks of a
         // DEFLATE or LERC_DEFLATE COG) keeps Deflate's scratch for the next.
         let (threads, (image, mask)) = (crate::par::threads(), self.chunk_work());
+        // Deflate scratch is thread-local on pool workers and persists after each task, so any of
+        // `pool_threads()` workers (and the calling thread when `threads <= 1` runs sequentially)
+        // may retain a copy from earlier calls even under a smaller scoped thread limit. Unmasked
+        // non-Deflate COGs (such as the default LZW 304 MiB path) charge zero scratch.
+        let deflate_workers = if threads <= 1 {
+            let pool = crate::par::pool_threads();
+            if pool > 1 { pool.saturating_add(1) } else { 1 }
+        } else {
+            crate::par::pool_threads().max(1)
+        };
+        let deflate_scratch = if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
+            deflate_workers.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
+        } else {
+            0
+        };
         let working = [
             image.saturating_mul(threads.min(most_at_once(|c| c.image_chunks))),
             mask.saturating_mul(threads.min(most_at_once(|c| c.mask_tiles))),
-            if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
-                threads.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
-            } else {
-                0
-            },
         ];
-        terms.extend([most_at_once(|c| c.bytes), sum(&working)]);
-        Some(sum(&terms)).filter(|&bytes| bytes < usize::MAX)
+        let compression = sum(&[most_at_once(|c| c.bytes), sum(&working)]);
+        // Per-thread Deflate scratch persists across calls, so it stays live during both block
+        // work and compression without being double-counted.
+        let held = sum(&terms).saturating_add(deflate_scratch);
+        let together = sum(&[held, block_work, compression]);
+        let reader_extra = if self.reads_ahead && level == 0 {
+            rows.saturating_mul(l.cols).saturating_mul(self.bands).saturating_mul(self.reader_extra_elem)
+        } else {
+            0
+        };
+        // The block rows are computed and the rows of tiles compressed on the calling thread, one
+        // after the other, when no job is on the pool: only the larger of the two is held. A strip
+        // writer's reader holds the next rows (as many as these, plus any source strip held during
+        // conversion) while the call is made, besides the process's own memory
+        // ([`CALLER_BASE_BYTES`]); then the writer's bytes, counted so, and those must fit the
+        // memory the process can use. Never more than the sum for the base output-strip reader.
+        let bytes = if self.runs_in_turn() {
+            let in_turn = sum(&[held, block_work.max(compression)]);
+            if self.reads_ahead {
+                let with_reader = together.min(sum(&[in_turn, new, CALLER_BASE_BYTES]));
+                sum(&[with_reader, reader_extra])
+            } else {
+                in_turn
+            }
+        } else {
+            sum(&[together, reader_extra])
+        };
+        Some(bytes).filter(|&bytes| bytes < usize::MAX)
     }
 
     /// Adds compressed rows of tiles of level `i` to its spools.
@@ -8114,6 +8183,61 @@ mod tests {
         assert!(after_partial > 0);
         w.write_level_rows(1, RasterData::F32(vec![0.0; 64 * 8]), 8, None).unwrap();
         w.finish().unwrap();
+    }
+
+    /// In sequential (`runs_in_turn`) mode, retained Deflate scratch stays counted even when
+    /// overview block work dominates compression, and a caller reading ahead a wider source strip
+    /// (e.g. Float64 -> UInt16) adds the source strip bytes without being clamped away.
+    #[test]
+    fn in_turn_call_bytes_keeps_deflate_scratch_and_wider_source_strip() {
+        let cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let mut header = Raster::from_data_native(cfg, RasterData::U16(vec![0])).unwrap();
+        header.cols = 4096;
+        header.rows = 4096;
+        header.data = RasterData::U16(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let plain_opts = TiffOptions {
+            cog: true,
+            tile_size: Some(512),
+            source_block: Some((512, 512)),
+            compression: Compression::None,
+            ..Default::default()
+        };
+        let deflate_opts = TiffOptions { compression: Compression::Deflate, ..plain_opts.clone() };
+        let plain = CogWriter::create(dir.path().join("plain.tif").to_str().unwrap(), &header, &plain_opts).unwrap();
+        let mut deflate = CogWriter::create(dir.path().join("deflate.tif").to_str().unwrap(), &header, &deflate_opts).unwrap();
+        let strip_rows = 512;
+        let strip_bytes = 4096 * strip_rows * std::mem::size_of::<u16>();
+        let pool = crate::par::pool_threads();
+        let expected_single = if pool > 1 { pool.saturating_add(1) } else { 1 } * crate::deflate_compress::SCRATCH_BYTES;
+        crate::with_thread_limit(1, || {
+            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            assert!(
+                deflate_bytes >= plain_bytes + expected_single,
+                "DEFLATE in-turn admission ({deflate_bytes}) must include retained pool+caller scratch ({expected_single}) over uncompressed ({plain_bytes})"
+            );
+
+            deflate.reads_ahead(0);
+            let same_type = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            deflate.reads_ahead(std::mem::size_of::<f64>());
+            let wider_src = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let expected_extra = 4096 * strip_rows * std::mem::size_of::<f64>();
+            assert_eq!(
+                wider_src - same_type,
+                expected_extra,
+                "wider Float64 source strip ({expected_extra} B) must be added to admission without clamping"
+            );
+        });
+        let expected_pool = pool.max(1) * crate::deflate_compress::SCRATCH_BYTES;
+        crate::with_thread_limit(2, || {
+            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            assert!(
+                deflate_bytes >= plain_bytes + expected_pool,
+                "DEFLATE under thread limit 2 ({deflate_bytes}) must reserve retained pool scratch ({expected_pool}) over uncompressed ({plain_bytes})"
+            );
+        });
     }
 
     /// Supplied overviews are refused where they cannot be written as given: another band count,
