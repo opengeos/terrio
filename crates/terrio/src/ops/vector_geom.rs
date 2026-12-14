@@ -661,11 +661,28 @@ pub fn force_to(g: Geometry, target: GeometryTypeSpec) -> Geometry {
     with_dims(converted, target)
 }
 
+/// Returns `true` if `g` is or contains a `CurvePolygon` with a non-closed boundary curve.
+fn has_unclosed_curve_ring(g: &Geometry) -> bool {
+    match g {
+        Geometry::CurvePolygon { exterior, interiors } => !exterior.is_closed() || interiors.iter().any(|r| !r.is_closed()),
+        Geometry::MultiSurface(surfaces) => surfaces.iter().any(|s| match s {
+            Surface::CurvePolygon { exterior, interiors } => !exterior.is_closed() || interiors.iter().any(|r| !r.is_closed()),
+            Surface::Polygon { .. } => false,
+        }),
+        Geometry::GeometryCollection(gs) => gs.iter().any(has_unclosed_curve_ring),
+        _ => false,
+    }
+}
+
 /// Converts `g` with `convert`, linearizing curves first; keeps `g` unchanged when the result is
-/// not a subclass of `tt`.
+/// not a subclass of `tt` or when converting a `CurvePolygon` with an unclosed ring to a linear
+/// polygon type (matching GDAL 3.13.3's `OGRGeometryFactory::forceTo` refusal).
 fn force_keeping_curves(g: Geometry, tt: GeometryType, convert: fn(Geometry) -> Geometry) -> Geometry {
     if !g.is_curved() {
         return convert(g);
+    }
+    if matches!(tt, GeometryType::Polygon | GeometryType::MultiPolygon) && has_unclosed_curve_ring(&g) {
+        return g;
     }
     let candidate = convert(g.to_linear());
     if is_subclass(candidate.geom_type(), tt) { candidate } else { g }

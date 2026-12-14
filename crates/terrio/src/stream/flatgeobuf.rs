@@ -80,6 +80,7 @@ pub(super) use sink::FgbSink;
 #[cfg(feature = "flatgeobuf")]
 mod sink {
     use super::{FlatGeobufIndex, FlatGeobufWriteLimits, FlatGeobufWriteOptions};
+    use crate::drivers::vector::flatgeobuf_options::FlatGeobufOptions;
     use crate::stream::{FeatureSink, LayerProfile, fgb};
     use crate::vector::schema::DeclaredSchema;
     use crate::{Error, Feature, Layer, Result};
@@ -113,6 +114,7 @@ mod sink {
         /// Runs encoded with earlier profiles, and the first feature using the current profile.
         stale: Vec<(usize, fgb::FgbHeader)>,
         fresh: usize,
+        options: FlatGeobufOptions,
     }
 
     #[derive(Default)]
@@ -158,10 +160,10 @@ mod sink {
     }
 
     impl FgbSink {
-        pub(in crate::stream) fn create(path: &str, layer: &Layer) -> Result<Self> {
+        pub(in crate::stream) fn create(path: &str, layer: &Layer, options: &FlatGeobufOptions) -> Result<Self> {
             let profile = LayerProfile::new(layer);
             let encoder = fgb::FgbEncoder::new(layer, &profile);
-            let inferred = Inferred { layer: layer.clone(), profile, encoder, stale: Vec::new(), fresh: 0 };
+            let inferred = Inferred { layer: layer.clone(), profile, encoder, stale: Vec::new(), fresh: 0, options: options.clone() };
             Self::new(path, Encoding::Inferred(Box::new(inferred)), true)
         }
 
@@ -284,8 +286,8 @@ mod sink {
                         (self.spool, self.spool_bytes) =
                             state.reencode_stale(&self.path, self.spool.get_mut(), &mut rows.offsets, self.spool_bytes)?;
                     }
-                    let index = !state.profile.geometry.missing_bbox && self.count > 0;
-                    (state.encoder.header(&state.layer, self.count, &self.extent, index), index)
+                    let index = state.options.spatial_index && !state.profile.geometry.missing_bbox && self.count > 0;
+                    (state.encoder.header(&state.layer, self.count, &self.extent, index, &state.options), index)
                 }
                 Encoding::Declared { encoder, options } => {
                     let index = self.rows.is_some() && self.count > 0;

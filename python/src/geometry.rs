@@ -254,7 +254,7 @@ impl PyGeometry {
     #[staticmethod]
     fn from_wkb(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Self> {
         let bytes = extract_bytes_like(py, data)?;
-        let inner = Geometry::from_wkb(&bytes).map_err(terrio::Error::from).py()?;
+        let inner = with_warnings(py, move || Geometry::from_wkb(&bytes).map_err(terrio::Error::from))?;
         Ok(Self { inner })
     }
 
@@ -268,7 +268,7 @@ impl PyGeometry {
     #[staticmethod]
     fn from_ewkb(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<(Self, Option<i32>)> {
         let bytes = extract_bytes_like(py, data)?;
-        let (inner, srid) = Geometry::from_ewkb(&bytes).map_err(terrio::Error::from).py()?;
+        let (inner, srid) = with_warnings(py, move || Geometry::from_ewkb(&bytes).map_err(terrio::Error::from))?;
         Ok((Self { inner }, srid))
     }
 
@@ -484,10 +484,18 @@ impl PyGeometry {
         self.inner.geom_type().as_str()
     }
 
-    /// Whether this geometry is a curve type or contains a curve member.
+    /// Whether this geometry is a curve type or contains a curve member
+    /// (matching GDAL 3.13.3's `HasCurveGeometry(False)`).
     #[getter]
     fn is_curved(&self) -> bool {
         self.inner.is_curved()
+    }
+
+    /// Whether this geometry is or contains a circular arc (`CircularString`),
+    /// matching GDAL 3.13.3's `HasCurveGeometry(True)`.
+    #[getter]
+    fn has_arcs(&self) -> bool {
+        self.inner.has_arcs()
     }
 
     /// Whether this geometry has no coordinates or components.
@@ -732,16 +740,33 @@ fn to_curve_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>
 
 /// Returns whether one WKB/EWKB geometry (`bytes`) is curved, or a `list[bool | None]` for a
 /// sequence or Arrow binary array.
+///
+/// Args:
+///     wkb: WKB/EWKB bytes-like payload, sequence of `bytes | None`, or Arrow binary array.
+///     arcs_only: When `False` (default, matching GDAL 3.13.3's `HasCurveGeometry(False)`), returns
+///         `True` for any curve geometry type (`CircularString`, `CompoundCurve`, `CurvePolygon`,
+///         `MultiCurve`, `MultiSurface`). When `True` (matching GDAL 3.13.3's
+///         `HasCurveGeometry(True)`), returns `True` only when the geometry is or contains a
+///         `CircularString` arc.
 #[pyfunction]
-fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+#[pyo3(signature = (wkb, *, arcs_only=false))]
+fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, arcs_only: bool) -> PyResult<Bound<'py, PyAny>> {
+    let check = move |g: &Geometry| if arcs_only { g.has_arcs() } else { g.is_curved() };
     match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
-            let curved = Geometry::from_wkb(&bytes).map_err(terrio::Error::from).py()?.is_curved();
+            let curved = with_warnings(py, move || {
+                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                Ok(check(&geom))
+            })?;
             Ok(curved.into_pyobject(py)?.to_owned().into_any())
         }
         WkbInput::Arrow(_, items) | WkbInput::Seq(items) => {
-            let out =
-                with_warnings(py, move || map_opt_many(&items, |b| Ok(Geometry::from_wkb(b).map_err(terrio::Error::from)?.is_curved())))?;
+            let out = with_warnings(py, move || {
+                map_opt_many(&items, |b| {
+                    let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+                    Ok(check(&geom))
+                })
+            })?;
             let list = PyList::empty(py);
             for item in out {
                 match item {
@@ -761,9 +786,12 @@ fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Boun
 fn wkb_bounds<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
-            let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from).py()?;
-            match geom.bbox() {
-                Some(b) => Ok(PyTuple::new(py, [b.min_x, b.min_y, b.max_x, b.max_y])?.into_any()),
+            let bounds = with_warnings(py, move || {
+                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                Ok(geom.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y)))
+            })?;
+            match bounds {
+                Some((x0, y0, x1, y1)) => Ok(PyTuple::new(py, [x0, y0, x1, y1])?.into_any()),
                 None => Ok(py.None().into_bound(py)),
             }
         }

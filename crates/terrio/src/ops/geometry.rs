@@ -274,7 +274,8 @@ fn tag_feature_error(index: usize, err: Error) -> Error {
 }
 
 /// Applies `f` in parallel over optional items, preserving `None` entries, forwarding any warnings
-/// recorded on worker threads back to the caller thread (even when an item fails), and reporting
+/// recorded on worker threads back to the caller thread tagged with their item index
+/// (`feature {i}: ...`, matching error messages), even when another item fails, and reporting
 /// the lowest failing index on error (matching [`crate::ops::simplify_dp::simplify_wkb_many`]).
 pub fn map_opt_many<I, T, F>(items: &[Option<I>], f: F) -> Result<Vec<Option<T>>>
 where
@@ -291,9 +292,9 @@ where
     });
     let mut out = Vec::with_capacity(results.len());
     let mut first_err: Option<Error> = None;
-    for (res, warns) in results {
+    for (i, (res, warns)) in results.into_iter().enumerate() {
         for warning in warns {
-            crate::warnings::warn(warning);
+            crate::warnings::warn(format!("feature {i}: {warning}"));
         }
         match res {
             Ok(v) if first_err.is_none() => out.push(v),

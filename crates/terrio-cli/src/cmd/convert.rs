@@ -75,7 +75,8 @@ pub struct Args {
     /// in builds with the libzstd feature), COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536),
     /// GEOMETRY_ENCODING=WKB|GEOARROW|GEOARROW_INTERLEAVED (a native GeoArrow column of the features' one geometry type, with the coordinates in a struct or in fixed-size lists),
     /// SORT_BY_BBOX=YES (rows in Hilbert order of their bounding boxes; the layer is held in memory, and refused beyond what the process can use when a memory limit is known),
-    /// GEOMETRY_NAME (default geometry), WRITE_COVERING_BBOX=NO, COVERING_BBOX_NAME (default <geometry>_bbox); vector tiles:
+    /// GEOMETRY_NAME (default geometry), WRITE_COVERING_BBOX=NO, COVERING_BBOX_NAME (default <geometry>_bbox);
+    /// FlatGeobuf: SPATIAL_INDEX=NO (no index, features in input order), TITLE, DESCRIPTION; vector tiles:
     /// MINZOOM, MAXZOOM, EXTENT, BUFFER, SIMPLIFICATION,
     /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE).
     #[arg(long = "lco", value_name = "KEY=VALUE")]

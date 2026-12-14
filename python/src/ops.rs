@@ -443,7 +443,7 @@ fn write_netcdf_groups(
 ///
 /// Raises:
 ///     InvalidArgumentError: If several layers go to a single-layer format, or no writer of
-///         the output takes an option (outputs other than XLSX, GeoParquet and vector tiles take the CSV
+///         the output takes an option (outputs other than XLSX and vector tiles take the CSV
 ///         and GeoJSON names, each for its own format).
 #[pyfunction]
 #[pyo3(signature = (data, path, driver=None, layer_name=None, crs=None, append=false, overwrite=false, *, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]

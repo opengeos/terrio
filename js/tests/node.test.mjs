@@ -6680,6 +6680,7 @@ test("Geometry parses, formats, converts, and reprojects GML, JSON-FG, and EWKB"
     const circle = track(terrio.Geometry.fromWkt("CIRCULARSTRING (0 0, 2 0, 0 0)"));
     assert.equal(circle.geometryType, "CircularString");
     assert.equal(circle.isCurved, true);
+    assert.equal(circle.hasArcs, true);
     assert.equal(circle.isEmpty, false);
     assert.equal(circle.hasZ, false);
     assert.equal(circle.hasM, false);
@@ -6716,8 +6717,19 @@ test("Geometry parses, formats, converts, and reprojects GML, JSON-FG, and EWKB"
     const linear = track(circle.toLinear(15));
     assert.equal(linear.geometryType, "LineString");
     assert.equal(linear.isCurved, false);
+    assert.equal(linear.hasArcs, false);
     const recurved = track(linear.toCurve());
     assert.equal(recurved.geometryType, "CompoundCurve");
+    assert.equal(recurved.isCurved, true);
+    assert.equal(recurved.hasArcs, false);
+
+    const unclosedCp = track(
+      terrio.Geometry.fromWkt("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1)))"),
+    );
+    assert.equal(unclosedCp.isCurved, true);
+    assert.equal(unclosedCp.hasArcs, false);
+    const forcedUnclosed = track(unclosedCp.forceTo("Polygon"));
+    assert.equal(forcedUnclosed.geometryType, "CurvePolygon");
 
     const pt = track(terrio.Geometry.fromWkt("POINT M (1 2 9)"));
     assert.equal(pt.hasM, true);
