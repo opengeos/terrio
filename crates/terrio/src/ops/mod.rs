@@ -1076,6 +1076,11 @@ mod tests {
             ),
             ("Dataset::write(az userinfo)", "az://account/container/out.zarr", cube.write(az_userinfo_zarr).err()),
             (
+                "partition_to_dir(/vsizip/ archive)",
+                "/vsizip/parts.zip",
+                partition::partition_to_dir(&[], "/vsizip/parts.zip", &parts, &geojson, Default::default()).err(),
+            ),
+            (
                 "partition_to_dir(s3 userinfo .zip)",
                 "s3://bucket/dir/parts.zip",
                 partition::partition_to_dir(&[], s3_userinfo_zip, &parts, &geojson, Default::default()).err(),
@@ -1088,6 +1093,13 @@ mod tests {
         }
         for root in ROOTS {
             assert!(!Path::new(root).exists(), "a writer created '{root}' in the working directory");
+        }
+        // A name that is not UTF-8 keeps its prefix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = Path::new(std::ffi::OsStr::from_bytes(b"s3://bucket/dir/\xffout.zarr"));
+            assert!(matches!(crate::dataset::ensure_local_output_path(name), Err(crate::Error::Unsupported(_))));
         }
         // A scheme terrio does not read names a local path, as before.
         assert!(crate::dataset::ensure_writable_location("ftp://user:FAKE-TOKEN@example.com/out.tif").is_ok());
