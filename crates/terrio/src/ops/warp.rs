@@ -1278,6 +1278,10 @@ fn output_grid(sources: &[Source], dst_srs: &SpatialRef, o: &WarpOptions, te: Op
     let mut have_te = te.is_some();
     let (mut xres, mut yres) = o.resolution.unwrap_or((0.0, 0.0));
     let (force_w, force_h) = o.size.unwrap_or((0, 0));
+    // An infinite or NaN resolution clamps to a 1 x 1 grid below, with a pixel size that is not a number.
+    if !(xres.is_finite() && yres.is_finite()) {
+        return Err(Error::InvalidArgument(format!("invalid output resolution: {xres} x {yres}")));
+    }
 
     // Geographic to Mercator: clamp the latitudes to ±85.0511°.
     if sources.len() == 1 && !have_te && is_mercator(dst_srs) && sources[0].srs.is_geographic() && sources[0].gcp.is_none() {
@@ -1383,26 +1387,31 @@ fn output_grid(sources: &[Source], dst_srs: &SpatialRef, o: &WarpOptions, te: Op
             min_y = (min_y / yres + EPS).floor() * yres;
             max_y = (max_y / yres - EPS).ceil() * yres;
         }
-        let update = |min_x: f64, min_y: f64, max_x: f64, max_y: f64| -> ([f64; 6], usize, usize) {
+        let update = |min_x: f64, min_y: f64, max_x: f64, max_y: f64| -> Result<([f64; 6], usize, usize)> {
+            // Before the blank-edge search below, which walks whole edges, and as `rasterize` does.
+            let (fx, fy) = (((max_x - min_x) / xres).round(), ((max_y - min_y).abs() / yres).round());
+            if !(fx < i32::MAX as f64 && fy < i32::MAX as f64) {
+                return Err(Error::InvalidArgument(format!("invalid computed output raster size: {fx} x {fy}")));
+            }
             let p = px_from(min_x, max_x, xres) as usize;
             let l = ((max_y - min_y).abs() / yres).round().max(1.0) as usize;
-            ([min_x, xres, 0.0, max_y, 0.0, if max_y > min_y { -yres } else { yres }], p, l)
+            Ok(([min_x, xres, 0.0, max_y, 0.0, if max_y > min_y { -yres } else { yres }], p, l))
         };
         if detect_blank && let Some(t) = unique.as_mut() {
             let (sw, sh) = (sources[0].grid.width as f64, sources[0].grid.height as f64);
             loop {
-                let (g, p, l) = update(min_x, min_y, max_x, max_y);
+                let (g, p, l) = update(min_x, min_y, max_x, max_y)?;
                 if p <= 1 && l <= 1 {
                     break;
                 }
                 t.set_dst_gt(g);
-                let blank = |pts: Vec<(f64, f64)>, is_ok: &dyn Fn(f64, f64) -> bool| {
-                    !pts.into_iter().any(|(x, y)| t.point(true, x, y).is_some_and(|(a, b)| is_ok(a, b)))
+                let blank = |mut pts: &mut dyn Iterator<Item = (f64, f64)>, is_ok: &dyn Fn(f64, f64) -> bool| {
+                    !Iterator::any(&mut pts, |(x, y)| t.point(true, x, y).is_some_and(|(a, b)| is_ok(a, b)))
                 };
-                let top = blank((0..p).map(|i| (i as f64 + 0.5, 0.5)).collect(), &|_, y| y >= 0.0);
-                let bottom = blank((0..p).map(|i| (i as f64 + 0.5, l as f64 - 0.5)).collect(), &|_, y| y <= sh);
-                let left = blank((0..l).map(|i| (0.5, i as f64 + 0.5)).collect(), &|x, _| x >= 0.0);
-                let right = blank((0..l).map(|i| (p as f64 - 0.5, i as f64 + 0.5)).collect(), &|x, _| x <= sw);
+                let top = blank(&mut (0..p).map(|i| (i as f64 + 0.5, 0.5)), &|_, y| y >= 0.0);
+                let bottom = blank(&mut (0..p).map(|i| (i as f64 + 0.5, l as f64 - 0.5)), &|_, y| y <= sh);
+                let left = blank(&mut (0..l).map(|i| (0.5, i as f64 + 0.5)), &|x, _| x >= 0.0);
+                let right = blank(&mut (0..l).map(|i| (p as f64 - 0.5, i as f64 + 0.5)), &|x, _| x <= sw);
                 if !(top || bottom || left || right) {
                     break;
                 }
@@ -1432,7 +1441,7 @@ fn output_grid(sources: &[Source], dst_srs: &SpatialRef, o: &WarpOptions, te: Op
                 }
             }
         }
-        (gt, pixels, lines) = update(min_x, min_y, max_x, max_y);
+        (gt, pixels, lines) = update(min_x, min_y, max_x, max_y)?;
     } else if force_w != 0 && force_h != 0 {
         if !have_te {
             (min_x, max_x, max_y, min_y) = (wmin_x, wmax_x, wmax_y, wmin_y);
@@ -1846,6 +1855,10 @@ impl<'a> Plan<'a> {
             Some(gt) => given_grid(gt, o)?,
             None => output_grid(&srcs, &dst_srs, o, te)?,
         };
+        // The same limit as `rasterize`; the grids computed above and the sizes given with `size` both end here.
+        if grid.width >= i32::MAX as usize || grid.height >= i32::MAX as usize {
+            return Err(Error::InvalidArgument(format!("invalid computed output raster size: {} x {}", grid.width, grid.height)));
+        }
         let out_type = o.output_type.unwrap_or(first.raster.data_type);
         // The output's nodata defaults to the source's, unless a destination alpha band is
         // present: GDAL 3.13.3 (`gdalwarp_lib.cpp`) does not inherit source nodata onto the
@@ -10635,6 +10648,33 @@ mod tests {
         // A geotransform needs a size, and excludes an extent.
         assert!(warp(&[&ds], &WarpOptions { dst_transform: o.dst_transform, ..Default::default() }).is_err());
         assert!(warp(&[&ds], &WarpOptions { extent: Some((0.0, 0.0, 1.0, 1.0)), ..o.clone() }).is_err());
+    }
+
+    #[test]
+    fn an_output_size_past_the_limit_is_refused() {
+        // 1e-9 over 8 x 8 asks for 8e9 pixels per side: an error, not an allocation of the blank-edge search.
+        let ds = raster(8, 8, [0.0, 1.0, 0.0, 8.0, 0.0, -1.0], 32610, |c, r| (c + r) as f64);
+        for (extent, tap) in [(None, false), (None, true), (Some((0.0, 0.0, 8.0, 8.0)), false)] {
+            let o = WarpOptions { resolution: Some((1e-9, 1e-9)), extent, target_aligned_pixels: tap, ..Default::default() };
+            let e = warp(&[&ds], &o).unwrap_err().to_string();
+            assert!(e.contains("invalid computed output raster size"), "{e}");
+        }
+        // So is a size given as such.
+        let o = WarpOptions { size: Some((i32::MAX as usize, 1)), ..Default::default() };
+        let e = warp(&[&ds], &o).unwrap_err().to_string();
+        assert!(e.contains("invalid computed output raster size"), "{e}");
+    }
+
+    #[test]
+    fn non_finite_resolution_is_refused() {
+        let ds = raster(8, 8, [0.0, 1.0, 0.0, 8.0, 0.0, -1.0], 32610, |c, r| (c + r) as f64);
+        for res in [(f64::NAN, 1.0), (1.0, f64::NAN), (f64::INFINITY, f64::INFINITY), (1.0, f64::NEG_INFINITY)] {
+            for extent in [None, Some((0.0, 0.0, 8.0, 8.0))] {
+                let o = WarpOptions { resolution: Some(res), extent, ..Default::default() };
+                let e = warp(&[&ds], &o).unwrap_err().to_string();
+                assert!(e.contains("invalid output resolution"), "{res:?} {extent:?}: {e}");
+            }
+        }
     }
 
     #[test]
