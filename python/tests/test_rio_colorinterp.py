@@ -176,7 +176,9 @@ def test_other_cogs_keep_their_default_and_their_color_interpretation(
     bands) are written gray, then undefined, by default, and keep the interpretation set."""
     path = tmp_path / "a.tif"
     before = _write(path, "COG", colorinterp, count=count, dtype=dtype)
-    assert before == (expected if colorinterp is None else colorinterp)  # the dataset says what was set
+    assert before == (
+        expected if colorinterp is None else colorinterp
+    )  # the dataset says what was set
     assert _read_back(path) == expected
 
 
