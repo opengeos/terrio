@@ -2731,23 +2731,35 @@ impl WholeSink {
     /// would hold more than the memory the process can use: it has no way to spill (the other
     /// outputs written whole are as large as their input, as before).
     fn hold(&mut self, features: &[Feature], usable: Option<u64>) -> Result<()> {
-        if self.options.driver != Some(VectorDriver::Parquet) || !self.options.parquet.sort_by_bbox {
+        if !self.tracks_held() {
             return Ok(());
         }
         self.held = features.iter().map(held_bytes).fold(self.held, usize::saturating_add);
         check_held(self.held, self.layer.features.len() + features.len(), usable)
     }
+
+    fn tracks_held(&self) -> bool {
+        self.options.driver == Some(VectorDriver::Parquet) && self.options.parquet.sort_by_bbox
+    }
+
+    fn hold_current(&mut self, features: &[Feature]) -> Result<()> {
+        if !self.tracks_held() {
+            return Ok(());
+        }
+        self.hold(features, crate::usable_memory())
+    }
 }
 
 /// The bytes a feature held for sorting is estimated to take, with its copies in the row group and
-/// the file: 256 bytes, 40 for each field and the length of its text, 96 for each coordinate. As
-/// measured with GDAL's 2 million points with four fields (about 330 bytes each, estimated 520) and
-/// 400,000 polygons of 12 vertices (about 1,600, estimated 1,580).
+/// the file: 256 bytes, 40 for each field plus twice the length of its text or blob (for the held
+/// layer and the cloned row group), and 96 for each coordinate. As measured with GDAL's 2 million
+/// points with four fields (about 330 bytes each, estimated ~530) and 400,000 polygons of 12
+/// vertices (about 1,600, estimated ~1,590).
 fn held_bytes(f: &Feature) -> usize {
     let coords = f.geometry.as_ref().map_or(0, crate::vector::coord_count);
     let fields = f.attributes.iter().map(|v| match v {
-        FieldValue::Text(s) | FieldValue::Date(s) | FieldValue::DateTime(s) => 40 + s.len(),
-        FieldValue::Blob(b) => 40 + b.len(),
+        FieldValue::Text(s) | FieldValue::Date(s) | FieldValue::DateTime(s) => 40usize.saturating_add(s.len().saturating_mul(2)),
+        FieldValue::Blob(b) => 40usize.saturating_add(b.len().saturating_mul(2)),
         _ => 40,
     });
     fields.fold(256usize.saturating_add(coords.saturating_mul(96)), usize::saturating_add)
@@ -2768,13 +2780,13 @@ impl FeatureSink for WholeSink {
         false
     }
     fn write(&mut self, chunk: &Layer) -> Result<()> {
-        self.hold(&chunk.features, crate::usable_memory())?;
+        self.hold_current(&chunk.features)?;
         self.layer.features.extend(chunk.features.iter().cloned());
         Ok(())
     }
 
     fn write_owned(&mut self, chunk: Layer) -> Result<()> {
-        self.hold(&chunk.features, crate::usable_memory())?;
+        self.hold_current(&chunk.features)?;
         self.layer.features.extend(chunk.features);
         Ok(())
     }

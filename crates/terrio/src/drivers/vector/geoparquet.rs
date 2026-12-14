@@ -2828,7 +2828,7 @@ mod tests {
         let back = parse_source(open, "t", None, Some((10.0, -20.0, 20.0, -10.0)), None).unwrap();
         let expected = read_filtered(path, Some((10.0, -20.0, 20.0, -10.0))).unwrap();
         assert_eq!(back.len(), 11);
-        let rows = |l: &Layer| l.features.iter().map(|f| (f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+        let rows = |l: &Layer| l.features.iter().map(|f| (f.fid, f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
         assert_eq!(rows(&back), rows(&expected));
         assert_eq!(back.crs_epsg(), Some(4326));
 

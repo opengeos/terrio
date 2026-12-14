@@ -1213,7 +1213,8 @@ to the schema's whitespace facet, as before; GDAL removes leading whitespace.
 
 The `INTERLIS` reader takes INTERLIS 2.3 transfer files (XTF) in UTF-8, by
 `.xtf` or by a `TRANSFER` root in the 2.3 namespace, without their `.ili` model.
-Each class or association is a layer named `Topic.Class`, with `TID` first.
+Each class or association is a layer named `Topic.Class`, with `TID` first (an attribute named
+`TID` is the column `TID_1`, and two attributes that both end up in `TID_1` are an error).
 Simple values are text; a reference is the identifier, or an object when it has a
 `BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
 are always a JSON array of `{"Model.Struct": {...}}`. The first geometry
@@ -1224,7 +1225,8 @@ optional `C3`) are preserved as circular-arc curve geometries. Without the
 model, layers have no declared geometry type (features in one layer may mix
 types) and no CRS. Unknown line forms, `XMLBLBOX`, one-dimensional coordinates
 and incremental transfers are errors. Model validation is not done. To keep the
-references as GeoPackage relations, use [`terrio interlis-import`](cli.md#interlis-import).
+references as GeoPackage relations, or to type the columns with the `.ili` models,
+use [`terrio interlis-import`](cli.md#interlis-import).
 
 `terrio convert` and `open_layers` read a local file as a stream: one pass spools
 the objects of each class to a temporary file, from which each layer is read in
@@ -1778,11 +1780,14 @@ geometry-column options to distinguish it from coordinate-like attributes.
   boxes (the code of `terrio vector sort`, on the layer's extent), so that each row group covers a
   compact area and a bounding-box read skips the others; features with no bounding box go last.
   Values, CRS, `geo` metadata and covering column are those of an unsorted write; only the order
-  of the rows changes. The whole layer is held in memory to be sorted, about 330 bytes for a
-  point with a few fields and 1.6 KB for a 12-vertex polygon, and a conversion is refused with a
-  resource-limit error once the features read would take more than the memory the process can
-  use (GDAL 3.13.3 spills to a temporary GeoPackage and orders by the leaves of its R-tree: its
-  order differs, and its row groups are not cut at its leaves).
+  of the rows changes (because GeoParquet does not store feature IDs and readers assign them from
+  row positions, read-back feature IDs change when sorting moves a feature). The whole layer is
+  held in memory to be sorted, about 330 bytes for a point with a few fields and 1.6 KB for a
+  12-vertex polygon, and sorted GeoParquet conversion is refused with a resource-limit error once
+  the features read would take more than the memory the process can use when a memory limit is
+  known; without a known limit (such as on WebAssembly), the whole layer is held and sorted with
+  no limit (GDAL 3.13.3 spills to a temporary GeoPackage and orders by the leaves of its R-tree:
+  its order differs, and its row groups are not cut at its leaves).
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every
   object type and field type, in their charset, and seamless tables; they are written with their
   spatial index, which GDAL uses for spatial filters. Views and DBF-backed tables are not read.
