@@ -442,12 +442,26 @@ fn sibling_stage_path(dst: &str, options: &crate::RasterWriteOptions) -> Option<
     None
 }
 
-/// Replaces `dst` (and its `.aux.xml` sidecar if present) with the finished staged file.
+/// Copies `dst`'s permissions onto `staged`, removing `staged` and its `.aux.xml` sidecar on error.
+fn copy_stage_permissions(staged: &str, dst: &str) -> Result<()> {
+    let mut staged_aux = std::ffi::OsString::from(staged);
+    staged_aux.push(".aux.xml");
+    if let Err(e) = std::fs::metadata(dst).and_then(|m| std::fs::set_permissions(staged, m.permissions())) {
+        let _ = std::fs::remove_file(staged);
+        let _ = std::fs::remove_file(&staged_aux);
+        return Err(Error::Io(e));
+    }
+    Ok(())
+}
+
+/// Replaces `dst` (and its `.aux.xml` sidecar if present) with the finished staged file,
+/// preserving `dst`'s file permissions.
 fn publish_staged(staged: &str, dst: &str) -> Result<()> {
     let mut staged_aux = std::ffi::OsString::from(staged);
     staged_aux.push(".aux.xml");
     let mut dst_aux = std::ffi::OsString::from(dst);
     dst_aux.push(".aux.xml");
+    copy_stage_permissions(staged, dst)?;
     if let Err(e) = std::fs::rename(staged, dst) {
         let _ = std::fs::remove_file(staged);
         let _ = std::fs::remove_file(&staged_aux);
@@ -456,6 +470,9 @@ fn publish_staged(staged: &str, dst: &str) -> Result<()> {
     let staged_aux_path = std::path::Path::new(&staged_aux);
     let dst_aux_path = std::path::Path::new(&dst_aux);
     if staged_aux_path.exists() {
+        if let Ok(meta) = std::fs::metadata(dst_aux_path) {
+            let _ = std::fs::set_permissions(staged_aux_path, meta.permissions());
+        }
         if let Err(e) = std::fs::rename(staged_aux_path, dst_aux_path) {
             let _ = std::fs::remove_file(staged_aux_path);
             return Err(Error::Io(e));
@@ -501,8 +518,16 @@ fn resampled_in_strips(
     let staged = sibling_stage_path(path, options);
     let write_path = staged.as_deref().unwrap_or(path);
     let mut out = super::strips::StripWriter::create(&header, write_path, options)?;
+    if let Some(ref staged_path) = staged
+        && std::path::Path::new(staged_path).exists()
+        && let Err(e) = copy_stage_permissions(staged_path, path)
+    {
+        drop(out);
+        let _ = std::fs::remove_file(staged_path);
+        return Err(e);
+    }
     let span = |i: usize| (i * rows, ((i + 1) * rows).min(h));
-    super::strips::pipelined(
+    let write_res = super::strips::pipelined(
         h.div_ceil(rows),
         // The source rows each draw uses for the strip, sharing identical source/band/row-range
         // reads across repeated draws within the strip.
@@ -554,8 +579,23 @@ fn resampled_in_strips(
             }
             out.write(data, y1 - y0)
         },
-    )?;
-    out.finish()?;
+    );
+    let write_res = match write_res {
+        Ok(()) => out.finish(),
+        Err(e) => {
+            drop(out);
+            Err(e)
+        }
+    };
+    if let Err(e) = write_res {
+        if let Some(ref staged_path) = staged {
+            let mut staged_aux = std::ffi::OsString::from(staged_path);
+            staged_aux.push(".aux.xml");
+            let _ = std::fs::remove_file(staged_path);
+            let _ = std::fs::remove_file(&staged_aux);
+        }
+        return Err(e);
+    }
     if let Some(staged) = staged {
         publish_staged(&staged, path)?;
     }
@@ -1173,6 +1213,16 @@ mod tests {
         resampled_in_strips(&vrt, &sources, &mut lazy, &out_path, &Default::default(), 2).unwrap();
         let written = crate::open_raster(&out_path).unwrap().raster.data.to_f64_vec();
         assert_eq!(written, expected);
+
+        // Replacing an existing output preserves its restrictive permissions on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            resampled_in_strips(&vrt, &sources, &mut lazy, &out_path, &Default::default(), 2).unwrap();
+            let mode = std::fs::metadata(&out_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "staged replacement must preserve destination permissions");
+        }
 
         // Trigger a deterministic source read failure after StripWriter::create and verify the
         // existing output GeoTIFF on disk is preserved unchanged with no leftover staged files.
