@@ -493,14 +493,38 @@ def run_suite(terrio_bin: str, work: Path) -> list[dict]:
             else {"name": "gpkg-validate", "status": DIFFERS, "reason": err_v.strip() or out_v.strip()}
         )
 
-    # 3. GML write round-trip (terrio writes curved GML -> GDAL reads it back)
+    # 3. GML write round-trip (terrio writes curved GML -> GDAL reads it back). The reference is
+    # GDAL's own GML export of the layer, read back by GDAL, not the GeoPackage source: GDAL reads
+    # a 3-point full-circle <gml:Circle> back as a closed 5-point CIRCULARSTRING whichever writer
+    # produced it. GDAL writes no .xsd for the reference: its schema declares a curve layer as
+    # gml:CurvePropertyType, which GDAL reads back as CompoundCurve, so the case would compare the
+    # schemas rather than the geometry encoding.
+    gdal_gml_refs: dict[str, Path] = {}
+
+    def gdal_gml_reference(layer_name: str) -> Path | str:
+        """Write GDAL's GML 3.2 export of a curve layer once; return its path or ogr2ogr's error."""
+        if layer_name not in gdal_gml_refs:
+            ref = work / f"gdal_{layer_name}.gml"
+            rc, out, err = run_cmd(["ogr2ogr", "-f", "GML", "-dsco", "FORMAT=GML3.2", "-dsco", "XSISCHEMA=OFF", str(ref), str(gdal_curves), layer_name])
+            if rc != 0:
+                return f"ogr2ogr: {err.strip() or out.strip()}"
+            gdal_gml_refs[layer_name] = ref
+        return gdal_gml_refs[layer_name]
+
+    def compare_gml_write(name: str, gml_out: Path, layer_name: str) -> dict:
+        """Compare terrio's GML with GDAL's GML of the same layer, both read back by GDAL."""
+        ref = gdal_gml_reference(layer_name)
+        if isinstance(ref, str):
+            return {"name": name, "status": DIFFERS, "reason": ref}
+        return compare_layers(name, gml_out, ref, layer=None, gdal_layer=None, coord_tol=1e-7)
+
     for layer_name in ("circular_strings", "compound_curves", "curve_polygons", "multi_curves", "multi_surfaces"):
         gml_out = work / f"written_{layer_name}.gml"
         rc, out, err = run_cmd([terrio_bin, "convert", str(gdal_curves), str(gml_out), "--layer", layer_name])
         if rc != 0:
             cases.append({"name": f"gml-write-{layer_name}", "status": DIFFERS, "reason": err.strip() or out.strip()})
         else:
-            cases.append(compare_layers(f"gml-write-{layer_name}", gml_out, gdal_curves, layer=None, gdal_layer=layer_name, coord_tol=1e-7))
+            cases.append(compare_gml_write(f"gml-write-{layer_name}", gml_out, layer_name))
 
     # 3b. GML write with --lco COMPOUND_CURVE=CURVE (single gml:Curve with gml:segments, no CompositeCurve)
     gml_ns = "{http://www.opengis.net/gml/3.2}"
@@ -530,7 +554,7 @@ def run_suite(terrio_bin: str, work: Path) -> list[dict]:
             if not rings or bad_ring is not None:
                 cases.append({"name": f"gml-write-curve-{layer_name}", "status": DIFFERS, "reason": bad_ring or "no exterior gml:Ring found"})
                 continue
-        cases.append(compare_layers(f"gml-write-curve-{layer_name}", gml_out, gdal_curves, layer=None, gdal_layer=layer_name, coord_tol=1e-7))
+        cases.append(compare_gml_write(f"gml-write-curve-{layer_name}", gml_out, layer_name))
 
     # 4. set-geom-type --linear, --curve, --multi, --single, --geometry-type vs gdal vector set-geom-type
     for layer_name in ("circular_strings", "compound_curves", "curve_polygons", "multi_curves", "multi_surfaces"):

@@ -3949,7 +3949,7 @@ class VectorOps(_Operation):
 
 FORMATS["vector-ops"] = VectorOps
 PATHS["vector-ops"] = [
-    "crates/terrio/src/vector.rs",  # `reproject_layer`
+    "crates/terrio/src/vector/mod.rs",  # `reproject_layer`
     "crates/terrio/src/crs.rs",
     "crates/terrio-crs/src/*",  # the transformations `reproject_layer` runs
     "crates/terrio/src/ops/vector_filter.rs",  # clip's layer reads
