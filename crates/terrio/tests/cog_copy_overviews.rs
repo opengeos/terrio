@@ -445,6 +445,29 @@ fn a_resized_translate_keeps_virtual_overviews_wider_than_its_image() {
     }
 }
 
+/// A retyped output does not take the width of the source's wider overview: 8-bit samples are not
+/// stored on 12 bits.
+#[test]
+fn a_retyped_translate_does_not_inherit_a_wider_overview_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = nine_bit_source_with_a_wider_overview(dir.path());
+    for (name, resampling) in [("strips.tif", Resampling::Nearest), ("whole.tif", Resampling::Average)] {
+        let out = dir.path().join(name).to_string_lossy().into_owned();
+        let options = TranslateOptions {
+            out_size: Some((Size::Pixels(128), Size::Pixels(96))),
+            output_type: Some(DataType::U8),
+            resampling: Some(resampling),
+            ..Default::default()
+        };
+        let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+        translate_lazy_to_file(&mut lazy, &options, OverviewSelection::Auto, &out, &cog(&[])).unwrap();
+        let written = terrio::open_raster_lazy(&out).unwrap();
+        assert_eq!(written.data_type(), DataType::U8, "{name}");
+        assert!(written.level_sample_bits(None).is_none_or(|bits| bits <= 8), "{name}: {:?}", written.level_sample_bits(None));
+        assert!(written.level_sample_bits(Some(0)).is_none_or(|bits| bits <= 8), "{name}: {:?}", written.level_sample_bits(Some(0)));
+    }
+}
+
 #[test]
 fn a_raster_written_whole_keeps_overviews_wider_than_its_image() {
     let dir = tempfile::tempdir().unwrap();
