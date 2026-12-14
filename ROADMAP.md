@@ -23,6 +23,29 @@ of GDAL: the long tail of formats stays reachable through an optional GDAL backe
 - Proprietary formats that need vendor SDKs (MrSID, ECW, FileGDB raster).
 - Database drivers (PostGIS, Oracle, SQL Server) in the core crate.
 
+## R bindings
+
+Thin, pure-Rust R bindings under `r/` built with `savvy` (zero mandatory R `Imports:` and
+no external `libgdal`/`libproj`/`libgeos`/`libhdf5`/`libsqlite3` dependencies), delegating
+all geospatial algorithms to `crates/terrio` and targeting both native R and WebR/WASM.
+
+- [ ] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
+      `Cargo.lock` files during `R CMD INSTALL`, support `R CMD check`, and accurately
+      document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
+- [ ] Minimal v1 R API (`tr_*` S3 classes with copy-on-modify semantics and consistent
+      extent/bbox coordinate ordering): raster/vector I/O (`tr_rast`, `tr_vect`, `tr_write`,
+      `tr_info`, `tr_drivers`, `tr_version`), metadata & lazy window/overview reads (`tr_ext`,
+      `tr_res`, `tr_crs`, `tr_window`, `tr_values`, `dim`, `names`, `as.array`, `as.matrix`,
+      `as.data.frame`), and safe dead-pointer handling across `readRDS()`.
+- [ ] Core spatial operations as thin wrappers over `crates/terrio`: `tr_project_xy`,
+      `tr_warp`, `tr_crop`, `tr_dem`, and `tr_zonal`.
+- [ ] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`
+      (preserving in-memory CRS/name overrides), and `as_sf()`, with numerical conformance
+      tests against `terra`/`sf`/GDAL.
+- [ ] Deferred follow-ups (separate PRs after shared core support in `crates/terrio`):
+      GeoArrow / Arrow C Stream and native-Rust GeoParquet I/O, multidimensional Zarr cubes,
+      remote byte-range streaming, and any downstream C-ABI (`LinkingTo: terrio`) surface.
+
 ## Hyperspectral data I/O (#1414)
 
 Pure-Rust hyperspectral data I/O behind the `hyperspectral` feature (enabled in default
