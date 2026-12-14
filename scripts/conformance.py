@@ -800,7 +800,7 @@ def suite_cog_copy_overviews(ctx):
         return suite
     for row in rows:
         suite.cases.append(Case("COG copy", row["name"], IDENTICAL if row["status"] == "identical" else DIFFERS, row["detail"]))
-    if len(rows) < 25 or code and not any(case.status == DIFFERS for case in suite.cases):
+    if len(rows) < 26 or code and not any(case.status == DIFFERS for case in suite.cases):
         suite.error = tail(err or out) or "incomplete COG overview-copy comparisons"
     return suite
 

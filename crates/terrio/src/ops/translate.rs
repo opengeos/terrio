@@ -1109,10 +1109,12 @@ impl LazyRead {
         // A size snapped to a source overview's can ask for more than a pixel of the level past the
         // source's edge, which a read does not give: the window then ends at the edge.
         let (width, height) = (header.raster.cols as f64, header.raster.rows as f64);
-        if x + lw - width >= lw / size.0 as f64 {
+        // The comparison leaves a part in a billion, as a strip's own window rounds its overrun.
+        let near = 1.0 - 1e-9;
+        if x + lw - width >= lw / size.0 as f64 * near {
             lw = width - x;
         }
-        if y + lh - height >= lh / size.1 as f64 {
+        if y + lh - height >= lh / size.1 as f64 * near {
             lh = height - y;
         }
         let window = if self.read.window.is_none() && lw == w && lh == h { None } else { Some((x, y, lw, lh)) };
@@ -1958,6 +1960,33 @@ mod tests {
         let streamed_avg = write_co("avg_streamed.tif", (1500, 750), None, &[("OVERVIEW_RESAMPLING", "AVERAGE")], Some(256));
         assert_eq!(streamed_avg.overviews(), [(750, 375), (375, 188)]);
         assert_eq!(std::fs::read(at("a.tif")).unwrap(), std::fs::read(at("avg_streamed.tif")).unwrap());
+    }
+
+    /// The virtual overview of a fractional window that ends a fraction of a level pixel past the
+    /// source's edge reads whole and in strips of any height (the overrun of a strip is rounded).
+    #[test]
+    fn a_virtual_overview_window_past_the_edge_reads_in_strips_of_any_height() {
+        use crate::formats::RasterDriver;
+        use crate::ops::overview::{OverviewOptions, add_overviews};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let source = at("source.tif");
+        crate::write_raster_dataset(&ds(768, 4872), &source, &Default::default()).unwrap();
+        add_overviews(&source, &OverviewOptions { levels: vec![2, 3, 4, 8], ..Default::default() }).unwrap();
+        let options = TranslateOptions {
+            src_win: Some((0.0, 2.5, 768.0, 4869.5)),
+            out_size: Some((Size::Pixels(768), Size::Pixels(4869))),
+            ..Default::default()
+        };
+        let write = crate::RasterWriteOptions { driver: Some(RasterDriver::Cog), ..Default::default() };
+        let mut failures = Vec::new();
+        for rows in [43, 78, 85, 99, 120, 383, 500, 1000, 1700] {
+            let mut src = crate::open_raster_lazy(&source).unwrap();
+            if let Err(error) = write_lazy(&mut src, &options, OverviewSelection::Auto, &at("o.tif"), &write, Some(rows)) {
+                failures.push((rows, error.to_string()));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     /// A translate written a few rows at a time writes the file the whole translate writes:
