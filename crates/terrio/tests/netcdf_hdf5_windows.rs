@@ -979,3 +979,24 @@ fn tall_narrow_classic_netcdf_window_batches_row_spans() {
     assert!(same_data(&win.raster.data, &RasterData::U8(expected)));
     assert!(peak < 1 << 20, "peak allocation {peak} bytes exceeded 1 MiB for 100,000-row narrow classic window");
 }
+
+/// Overlapping reads of a netCDF variable or HDF5 dataset are given clones that read the file the
+/// raster opened; other window sources that can be cloned (an ERDAS Imagine file here) are left to
+/// readers reopened by name, which read in parallel.
+#[test]
+fn only_netcdf_and_hdf5_sources_give_pinned_clones() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    for path in files(dir.path(), DataType::F32, 1) {
+        let mut lazy = LazyRaster::open(&path).unwrap();
+        let mut clone = lazy.try_clone_pinned().unwrap_or_else(|| panic!("{path}: no pinned clone"));
+        let full = Window::new(0, 0, COLS, ROWS);
+        let a = lazy.read_window(full, &WindowOptions::default()).unwrap();
+        let b = clone.read_window(full, &WindowOptions::default()).unwrap();
+        assert!(same_data(&a.raster.data, &b.raster.data), "{path}");
+    }
+    let img = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hfa_gdal_metadata.img");
+    let mut lazy = LazyRaster::open(img.to_str().unwrap()).unwrap();
+    assert!(lazy.try_clone_open().is_some(), "the ERDAS Imagine source can be cloned");
+    assert!(lazy.try_clone_pinned().is_none(), "but its overlapping reads reopen it by name");
+}

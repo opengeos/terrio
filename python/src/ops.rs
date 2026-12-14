@@ -194,7 +194,7 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
         // directory than `resolved`: spare readers reopen the pinned path only when the name still
         // resolves to it after the open.
         let can_reopen = can_reopen && terrio::vfs::absolutize_reader_path(path) == (resolved.clone(), true);
-        let shared_template = r.try_clone_open();
+        let shared_template = r.try_clone_pinned();
         let reopens = r.is_lazy() && (shared_template.is_some() || can_reopen);
         let r = Bound::new(py, PyRaster { inner: r })?;
         // Reads that overlap clone the already-open handle when supported (keeping netCDF/HDF5

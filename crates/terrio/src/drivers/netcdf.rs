@@ -1637,6 +1637,10 @@ impl crate::cog::WindowSource for NcWindow {
         true
     }
 
+    fn clones_pin_open_file(&self) -> bool {
+        true
+    }
+
     fn read_with_cancel(
         &mut self,
         level: usize,

@@ -551,6 +551,13 @@ pub(crate) trait WindowSource: Send + Sync {
     fn keeps_whole_write(&self) -> bool {
         false
     }
+    /// Whether a [`WindowSource::shared_clone`] reads the file this source opened, safely in
+    /// parallel with the source (netCDF and HDF5 readers), so that language bindings give
+    /// overlapping reads clones of it rather than readers reopened by name, which could open a
+    /// file replaced since.
+    fn clones_pin_open_file(&self) -> bool {
+        false
+    }
     /// Reads a window of some bands (numbered from 1) of a level (0 for full resolution, `i + 1`
     /// for overview `i`), band after band.
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData>;
@@ -901,6 +908,17 @@ fn naming_eager_file(err: Error, path: &str) -> Error {
 impl LazyRaster {
     pub(crate) fn enter_asset_read(&self) -> Result<Option<crate::stac::AssetReadScope>> {
         self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()
+    }
+
+    /// A clone of an open window source that reads the file it opened (see
+    /// [`WindowSource::clones_pin_open_file`]), for reads that overlap this raster's own; `None`
+    /// for other rasters, which are reopened by name.
+    pub fn try_clone_pinned(&mut self) -> Option<Self> {
+        let Inner::Source(_, source) = &self.inner else { return None };
+        if !source.clones_pin_open_file() {
+            return None;
+        }
+        self.try_clone_open()
     }
 
     /// Clones an open window source directly when its backing reader can share the already-open
