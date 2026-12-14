@@ -544,7 +544,7 @@ impl PyLayer {
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
     ///         (`ZSTD` needs a build with the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
-    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
+    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet, GML, FlatGeobuf and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
     ///     style_table: KML and KMZ output: shared styles, by id, as OGR style strings, for the
     ///         features whose `OGR_STYLE` is `@id`. By default, the table of the dataset the layer
@@ -595,7 +595,7 @@ impl PyLayer {
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
     ///         (`ZSTD` needs a build with the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
-    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
+    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet, GML, FlatGeobuf and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
     ///
     /// Returns:
@@ -711,7 +711,7 @@ impl PyVectorDataset {
     ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` or `COVERING_BBOX_NAME`
     ///         (`ZSTD` needs a build with the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
     ///         tile `MAXZOOM`. A name no writer of the output takes raises
-    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet and vector tiles take
+    ///         `InvalidArgumentError` (outputs other than XLSX, GeoParquet, GML, FlatGeobuf and vector tiles take
     ///         the CSV and GeoJSON names, each for its own format).
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (path, driver=None, *, kmz_resources=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]

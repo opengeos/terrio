@@ -603,7 +603,7 @@ names, as `terrio convert --lco` takes them (CSV `GEOMETRY` and `SEPARATOR`, Geo
 XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME`, FlatGeobuf `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` (`ZSTD`
 needs a build with the `libzstd` feature, which the WebAssembly package does not have), vector
 tile `MAXZOOM`...). A name no writer of the output takes, or a name given twice (names are
-case-insensitive), is an error; as with `--lco`, outputs other than XLSX, GeoParquet and vector
+case-insensitive), is an error; as with `--lco`, outputs other than XLSX, GeoParquet, GML, FlatGeobuf and vector
 tiles accept both the CSV and the GeoJSON names, and each applies to its own format
 only:
 
