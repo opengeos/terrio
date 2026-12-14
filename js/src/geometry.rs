@@ -224,14 +224,14 @@ impl JsGeometry {
     }
 
     /// Whether this geometry is a curve type or contains a curve member
-    /// (matching GDAL's `HasCurveGeometry(false)`).
+    /// (matching GDAL 3.13.3's `HasCurveGeometry(false)`).
     #[wasm_bindgen(getter, js_name = isCurved)]
     pub fn is_curved(&self) -> bool {
         self.inner.is_curved()
     }
 
     /// Whether this geometry is or contains a circular arc (`CircularString`),
-    /// matching GDAL's `HasCurveGeometry(true)`.
+    /// matching GDAL 3.13.3's `HasCurveGeometry(true)`.
     #[wasm_bindgen(getter, js_name = hasArcs)]
     pub fn has_arcs(&self) -> bool {
         self.inner.has_arcs()

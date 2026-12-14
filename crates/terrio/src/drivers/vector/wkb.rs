@@ -708,4 +708,35 @@ mod tests {
         }
         assert_eq!(from_wkb(&four_pts), None);
     }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn exact_wkb_decode_does_not_warn_on_unclosed_rings() {
+        use crate::vector::cursor::CursorLimits;
+
+        // Unclosed Polygon WKB: POLYGON ((0 0, 1 0, 1 1, 0 1)).
+        let mut poly = vec![1u8];
+        poly.extend_from_slice(&3u32.to_le_bytes());
+        poly.extend_from_slice(&1u32.to_le_bytes());
+        poly.extend_from_slice(&4u32.to_le_bytes());
+        for (x, y) in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            poly.extend_from_slice(&x.to_le_bytes());
+            poly.extend_from_slice(&y.to_le_bytes());
+        }
+        let limits = CursorLimits::default();
+        let mut budget = limits.decode_budget(poly.len()).unwrap();
+        let _ = crate::warnings::take();
+        let (decoded, dims) = from_wkb_exact(&poly, &mut budget).unwrap().unwrap();
+        assert_eq!(dims, (false, false));
+        assert!(crate::warnings::take().is_empty());
+        assert!(matches!(decoded, Geometry::Polygon { ref exterior, .. } if exterior.0.len() == 4));
+
+        // Unclosed CurvePolygon WKB: CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1))).
+        let cp_wkb = Geometry::from_wkt("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1)))").unwrap().to_wkb();
+        let mut budget = limits.decode_budget(cp_wkb.len()).unwrap();
+        let _ = crate::warnings::take();
+        let (decoded_cp, _) = from_wkb_exact(&cp_wkb, &mut budget).unwrap().unwrap();
+        assert!(crate::warnings::take().is_empty());
+        assert!(matches!(decoded_cp, Geometry::CurvePolygon { .. }));
+    }
 }

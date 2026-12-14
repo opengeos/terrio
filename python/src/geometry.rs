@@ -485,14 +485,14 @@ impl PyGeometry {
     }
 
     /// Whether this geometry is a curve type or contains a curve member
-    /// (matching GDAL's `HasCurveGeometry(False)`).
+    /// (matching GDAL 3.13.3's `HasCurveGeometry(False)`).
     #[getter]
     fn is_curved(&self) -> bool {
         self.inner.is_curved()
     }
 
     /// Whether this geometry is or contains a circular arc (`CircularString`),
-    /// matching GDAL's `HasCurveGeometry(True)`.
+    /// matching GDAL 3.13.3's `HasCurveGeometry(True)`.
     #[getter]
     fn has_arcs(&self) -> bool {
         self.inner.has_arcs()
@@ -743,10 +743,11 @@ fn to_curve_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>
 ///
 /// Args:
 ///     wkb: WKB/EWKB bytes-like payload, sequence of `bytes | None`, or Arrow binary array.
-///     arcs_only: When `False` (default, matching GDAL's `HasCurveGeometry(False)`), returns
+///     arcs_only: When `False` (default, matching GDAL 3.13.3's `HasCurveGeometry(False)`), returns
 ///         `True` for any curve geometry type (`CircularString`, `CompoundCurve`, `CurvePolygon`,
-///         `MultiCurve`, `MultiSurface`). When `True` (matching GDAL's `HasCurveGeometry(True)`),
-///         returns `True` only when the geometry is or contains a `CircularString` arc.
+///         `MultiCurve`, `MultiSurface`). When `True` (matching GDAL 3.13.3's
+///         `HasCurveGeometry(True)`), returns `True` only when the geometry is or contains a
+///         `CircularString` arc.
 #[pyfunction]
 #[pyo3(signature = (wkb, *, arcs_only=false))]
 fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, arcs_only: bool) -> PyResult<Bound<'py, PyAny>> {
