@@ -7,7 +7,9 @@
 //! anonymously for public containers). Plain HTTP servers are listed from their HTML directory
 //! index, as GDAL's `/vsicurl/` lists them.
 
-use super::{Client, Directory, HttpOptions, MAX_REDIRECTS, Remote, agent, redact, resolve_redirect, transient};
+use super::{
+    Client, Directory, HttpOptions, MAX_REDIRECTS, Remote, agent, echoes_redacted, quoted_reply, redact, resolve_redirect, transient,
+};
 use crate::s3::{self, Credentials, S3Object};
 pub(crate) use crate::vsi::listing::ObjectEntry;
 use crate::vsi::listing::{Api, MAX_PAGES, add_implied_directories, html_directory_url, parse_http_date};
@@ -409,11 +411,24 @@ fn write_request(
     payload: Payload,
     accept: Accept,
 ) -> Result<Reply> {
+    write_request_named(method, remote, query, headers, payload, accept, &[])
+}
+
+/// [`write_request`] with extra request names (`named`) whose query may be echoed in a refusal.
+fn write_request_named(
+    method: &str,
+    remote: &Remote,
+    query: &str,
+    headers: &[(String, String)],
+    payload: Payload,
+    accept: Accept,
+    named: &[&str],
+) -> Result<Reply> {
     let auth = match remote {
         Remote::S3(_) => (Credentials::from_env(), s3::region_from_env()),
         Remote::Url(_) => (None, None),
     };
-    write_request_with(method, remote, query, headers, payload, accept, auth)
+    write_request_with(method, remote, query, headers, payload, accept, auth, named)
 }
 
 /// Drops cached entries for the original remote and any followed write-redirect destinations when
@@ -432,9 +447,11 @@ impl Drop for ForgetOnDrop<'_> {
     }
 }
 
-/// [`write_request`] with the S3 credentials and region given. Whatever its outcome, what the
-/// process-wide cache held of the object and any followed redirect destinations is dropped
-/// ([`super::forget_object`]).
+/// [`write_request`] with the S3 credentials and region given, and what else the request names
+/// (`named`: a batched deletion's keys), which a refusal's reply may repeat too. Whatever its
+/// outcome, what the process-wide cache held of the object and any followed redirect destinations
+/// is dropped ([`super::forget_object`]).
+#[allow(clippy::too_many_arguments)]
 fn write_request_with(
     method: &str,
     remote: &Remote,
@@ -443,6 +460,7 @@ fn write_request_with(
     payload: Payload,
     accept: Accept,
     (creds, mut region): (Option<Credentials>, Option<String>),
+    named: &[&str],
 ) -> Result<Reply> {
     let mut forget = ForgetOnDrop { remote, destinations: Vec::new() };
     let options = HttpOptions::from_env();
@@ -651,14 +669,29 @@ fn write_request_with(
             }
             return Ok(Reply { status, body });
         }
-        let text = String::from_utf8_lossy(&body[..body.len().min(300)]).into_owned();
+        let names = request_names(remote, &url, &forget.destinations, headers);
+        let text = quoted_reply(&body, &names.iter().map(String::as_str).chain(named.iter().copied()).collect::<Vec<_>>());
         let hint = if matches!(remote, Remote::S3(_)) && creds.is_none() && status == 403 {
             " (no AWS credentials found: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile)"
         } else {
             ""
         };
-        return Err(Error::Http(format!("{method} {}: status {status}{hint}: {}", redact(&url), text.trim())));
+        return Err(Error::Http(format!("{method} {}: status {status}{hint}: {text}", redact(&url))));
     }
+}
+
+/// What a write request names, which its reply may repeat (see [`quoted_reply`]): its object's key,
+/// its URL (including followed redirect destinations), and the object it copies
+/// (`x-amz-copy-source`, percent-decoded).
+fn request_names(remote: &Remote, url: &str, destinations: &[String], headers: &[(String, String)]) -> Vec<String> {
+    let mut names = match remote {
+        Remote::S3(object) => vec![object.key.clone(), url.to_string()],
+        Remote::Url(u) => vec![u.clone(), url.to_string()],
+    };
+    names.extend(destinations.iter().cloned());
+    let source = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("x-amz-copy-source"));
+    names.extend(source.map(|(_, value)| crate::vsi::listing::percent_decoded(value)));
+    names
 }
 
 /// A URL with query parameters added (before any SAS token's own).
@@ -783,7 +816,9 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
     md5.update(&body);
     let headers = [("content-md5".to_string(), base64(&md5.finish())), ("content-type".to_string(), "application/xml".to_string())];
     let bucket_url = Remote::S3(S3Object { bucket: bucket.to_string(), key: String::new() });
-    let reply = write_request("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented);
+    // The keys are in the request's body: its reply may repeat them too.
+    let names: Vec<&str> = keys.iter().map(|(key, _)| *key).collect();
+    let reply = write_request_named("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented, &names);
     for (key, _) in keys {
         super::forget_object(&Remote::S3(S3Object { bucket: bucket.to_string(), key: key.to_string() }));
     }
@@ -804,8 +839,8 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
         return Ok(false);
     }
     if !(200..300).contains(&reply.status) {
-        let text: String = text.chars().take(300).collect();
-        return Err(Error::Http(format!("POST s3://{bucket}/?delete: status {}: {}", reply.status, text.trim())));
+        let text = quoted_reply(&reply.body, &names);
+        return Err(Error::Http(format!("POST s3://{bucket}/?delete: status {}: {text}", reply.status)));
     }
     // Missing keys are deleted already (some services report them). The reply is read up to a
     // size limit, so the count is a lower bound; the first key is always reported.
@@ -823,7 +858,7 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
             "DeleteObjects: at least {} key(s) not deleted, the first {}: {}",
             failed.len(),
             crate::vsi::redact_diagnostic_location(&format!("s3://{bucket}/{key}")),
-            error.trim_end_matches(": ")
+            echoes_redacted(error.trim_end_matches(": "), &names)
         ))),
     }
 }
@@ -870,8 +905,9 @@ pub(crate) fn s3_copy(from: &S3Object, to: &S3Object, size: u64) -> Result<()> {
     // S3 may answer 200 with an error in the body.
     let text = String::from_utf8_lossy(&reply.body);
     if reply.status == 200 && text.contains("<Error>") {
+        let text = quoted_reply(&reply.body, &[&to.key, &from.key]);
         let to = crate::vsi::redact_diagnostic_location(&format!("s3://{}/{}", to.bucket, to.key)).into_owned();
-        return Err(Error::Http(format!("copy to {to}: {}", text.trim())));
+        return Err(Error::Http(format!("copy to {to}: {text}")));
     }
     Ok(())
 }
@@ -977,7 +1013,7 @@ mod tests {
             let server = std::thread::spawn(move || signed_reply(listener.accept().unwrap().0));
             FILE_READS.with(|c| c.set(0));
             ASSUME_HTTPS.with(|c| c.set(https));
-            let sent = write_request_with("PUT", &remote, "", &[], payload, Accept::Success, (Some(creds.clone()), None));
+            let sent = write_request_with("PUT", &remote, "", &[], payload, Accept::Success, (Some(creds.clone()), None), &[]);
             ASSUME_HTTPS.with(|c| c.set(false));
             sent.unwrap();
             let (target, headers, body) = server.join().unwrap();
@@ -1031,7 +1067,7 @@ mod tests {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
         ASSUME_HTTPS.with(|c| c.set(true));
-        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None));
+        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None), &[]);
         ASSUME_HTTPS.with(|c| c.set(false));
         server.join().unwrap();
         let Err(err) = sent else { panic!("an upload of a file that changed succeeded") };
@@ -1070,7 +1106,7 @@ mod tests {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
         ASSUME_HTTPS.with(|c| c.set(true));
-        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None));
+        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None), &[]);
         ASSUME_HTTPS.with(|c| c.set(false));
         server.join().unwrap();
         let Err(err) = sent else { panic!("an upload of a file that was removed succeeded") };
@@ -1094,7 +1130,7 @@ mod tests {
             [(503, ""), (307, "/other"), (200, "")].map(|(status, location)| reply(listener.accept().unwrap().0, status, location))
         });
         ASSUME_HTTPS.with(|c| c.set(true));
-        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None));
+        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None), &[]);
         ASSUME_HTTPS.with(|c| c.set(false));
         let bodies = server.join().unwrap();
         sent.unwrap();
@@ -1138,7 +1174,7 @@ mod tests {
             (first, reply(listener.accept().unwrap().0, 200, ""))
         });
         ASSUME_HTTPS.with(|c| c.set(true));
-        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None));
+        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None), &[]);
         ASSUME_HTTPS.with(|c| c.set(false));
         let (first, second) = server.join().unwrap();
         assert!(first == original, "the first attempt sends the file as it was");
@@ -1220,6 +1256,93 @@ mod tests {
         crate::config::pop_scope();
         assert!(copied.contains("copy to s3://bucket/dem.tif?<redacted>: ") && !copied.contains("FAKE"), "{copied}");
         assert!(deleted.contains("the first s3://bucket/dem.tif?<redacted>: ") && !deleted.contains("FAKE"), "{deleted}");
+    }
+
+    /// Catches a refused write, copy or batched deletion quoting a reply that repeats what follows
+    /// the `?` of the keys or the URL the request names (the target, the copy's source, the
+    /// deletion's keys): the quote shows each up to its `?`, and the service's code and message.
+    /// A batched deletion's refusal (400, 403, and 503 after a retry) repeats its key across the
+    /// excerpt's 300th byte: no part of what follows the `?` is left at the excerpt's end.
+    #[test]
+    fn refusals_quote_a_reply_without_what_follows_the_query_of_the_names_it_repeats() {
+        let route = |path: &str, status: u16, body: &str| (path.to_string(), status, Vec::new(), body.as_bytes().to_vec());
+        let deleted = "del.tif?X-Amz-Signature=FAKE-TOKEN";
+        // The reply, whose 300th byte ends the key's `FAKE`, and what the error quotes of it.
+        let refusal = |code: &str| {
+            let head = format!("<Error><Code>{code}</Code><Message>");
+            let pad = ".".repeat(300 - head.len() - deleted.find("FAKE").unwrap() - 4);
+            (format!("{head}{pad}{deleted}</Message></Error>"), format!("<Code>{code}</Code><Message>{pad}del.tif?<redacted></Message>"))
+        };
+        let (base, requests) = crate::http::test_routes(vec![
+            route(
+                "/bucket/put.tif%3FX-Amz-Algorithm%3DAWS4%26X-Amz-Signature%3DFAKE-TOKEN",
+                403,
+                "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message>\
+                 <Key>put.tif?X-Amz-Algorithm=AWS4&amp;X-Amz-Signature=FAKE-TOKEN</Key>\
+                 <Resource>/bucket/put.tif%3FX-Amz-Algorithm%3DAWS4%26X-Amz-Signature%3DFAKE-TOKEN</Resource></Error>",
+            ),
+            route(
+                "/c/b.tif",
+                403,
+                "<Error><Code>AuthenticationFailed</Code><Message>/c/b.tif?sv=2024&amp;sig=FAKE-TOKEN</Message></Error>",
+            ),
+            route(
+                "/bucket/copy.tif%3FX-Amz-Signature%3DFAKE-TOKEN",
+                200,
+                "<Error><Code>InternalError</Code><Key>copy.tif?X-Amz-Signature=FAKE-TOKEN</Key>\
+                 <CopySource>/bucket/src.tif?X-Amz-Signature=FAKE-TOKEN</CopySource></Error>",
+            ),
+            route("/bucket/plain.tif", 404, "<Error><Code>NoSuchKey</Code><Key>src.tif?X-Amz-Signature=FAKE-TOKEN</Key></Error>"),
+            route(
+                "/bucket/",
+                200,
+                &format!(
+                    "<DeleteResult><Error><Key>{deleted}</Key><Code>AccessDenied</Code><Message>Denied {deleted}</Message></Error></DeleteResult>"
+                ),
+            ),
+            route("/b400/", 400, &refusal("InvalidRequest").0),
+            route("/b403/", 403, &refusal("AccessDenied").0),
+            route("/b503/", 503, &refusal("SlowDown").0),
+        ]);
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", base.trim_start_matches("http://")),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_NO_SIGN_REQUEST", "YES"),
+            scope("TERRIO_HTTP_MAX_RETRY", "1"),
+            scope("TERRIO_HTTP_RETRY_DELAY", "0"),
+        ]));
+        let object = |key: &str| S3Object { bucket: "bucket".into(), key: key.into() };
+        let source = object("src.tif?X-Amz-Signature=FAKE-TOKEN");
+        let errors = [
+            put(&Remote::S3(object("put.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN")), Payload::Bytes(vec![1])).unwrap_err(),
+            write_request("PUT", &Remote::Url(format!("{base}/c/b.tif?sv=2024&sig=FAKE-TOKEN")), "", &[], Payload::Empty, Accept::Success)
+                .err()
+                .unwrap(),
+            s3_copy(&source, &object("copy.tif?X-Amz-Signature=FAKE-TOKEN"), 4).unwrap_err(),
+            s3_copy(&source, &object("plain.tif"), 4).unwrap_err(),
+            delete_objects("bucket", &[&[deleted.to_string()]]).unwrap_err(),
+            delete_objects("b400", &[&[deleted.to_string()]]).unwrap_err(),
+            delete_objects("b403", &[&[deleted.to_string()]]).unwrap_err(),
+            delete_objects("b503", &[&[deleted.to_string()]]).unwrap_err(),
+        ]
+        .map(|e| e.to_string());
+        crate::config::pop_scope();
+        for (error, quoted) in errors.iter().zip([
+            "<Code>AccessDenied</Code><Message>Access Denied.</Message><Key>put.tif?<redacted></Key><Resource>/bucket/put.tif%3F<redacted></Resource>".into(),
+            "<Code>AuthenticationFailed</Code><Message>/c/b.tif?<redacted></Message>".into(),
+            "<Code>InternalError</Code><Key>copy.tif?<redacted></Key><CopySource>/bucket/src.tif?<redacted></CopySource>".into(),
+            "<Code>NoSuchKey</Code><Key>src.tif?<redacted></Key>".into(),
+            "AccessDenied: Denied del.tif?<redacted>".into(),
+            refusal("InvalidRequest").1,
+            refusal("AccessDenied").1,
+            refusal("SlowDown").1,
+        ]) {
+            assert!(error.contains(&quoted) && !error.contains("FAKE"), "{error}");
+        }
+        let sent = requests.lock().unwrap().iter().filter(|(line, _)| line.starts_with("POST /b503/?delete ")).count();
+        assert_eq!(sent, 2, "the refused deletion is retried once");
     }
 
     #[test]
@@ -1443,7 +1566,7 @@ mod tests {
             ("AWS_S3_ENDPOINT".to_string(), None),
             ("AWS_VIRTUAL_HOSTING".to_string(), None),
         ]));
-        let written = write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7u8; 1000]), Accept::Success, (None, None));
+        let written = write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7u8; 1000]), Accept::Success, (None, None), &[]);
         crate::config::pop_scope();
         written.unwrap();
         let expected = Some(crate::http::FetchStats { requests: 1, bytes: 0, sent_bytes: 1000 });
