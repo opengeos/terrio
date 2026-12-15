@@ -91,7 +91,16 @@ impl PyZarrWriter {
         let _ = terrio::warnings::take();
         let created = py.detach_result(|| terrio::ZarrWriter::create(path, &header, &o)).py();
         let warned = issue_warnings(py, terrio::warnings::take());
-        let inner = created?;
+        let inner = match created {
+            Ok(inner) => inner,
+            Err(e) => {
+                // A warning raised as an error (the store left behind) stays visible as the cause.
+                if let Err(w) = warned {
+                    e.set_cause(py, Some(w));
+                }
+                return Err(e);
+            }
+        };
         if let Err(e) = warned {
             // Warnings as errors: the store this call created is not left behind, or the error says why.
             if let Err(cleanup) = py.detach_result(|| inner.remove()).py() {

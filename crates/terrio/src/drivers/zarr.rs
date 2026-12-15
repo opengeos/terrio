@@ -4549,7 +4549,11 @@ impl ZarrWriter {
         drop(guard);
         if let Err(e) = written {
             // The write's error is the one returned; a store left in place is reported as a warning.
-            if !existed && let Err(cleanup) = memfs::remove_dir_all(dir) {
+            // A store the write never made (its parent is not a directory, say) is no warning.
+            if !existed
+                && let Err(cleanup) = memfs::remove_dir_all(dir)
+                && dir.exists()
+            {
                 crate::warnings::warn(format!("the incomplete Zarr store {path} was not removed: {cleanup}"));
             }
             return Err(e);
@@ -5595,6 +5599,20 @@ mod tests {
             assert!(writer.write_block([0, 0, 0], [1, 16, 32], &one(16 * 32)).is_err());
             assert!(!blocks.exists());
         }
+    }
+
+    /// A failed creation that made no store warns of none left behind.
+    #[test]
+    fn a_store_never_created_is_not_reported_as_left_behind() {
+        let r = common::make_raster(40, 30, 1, RasterData::U16(vec![0; 1200]), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let header = RasterDataset::with_driver(r, RasterDriver::Zarr, false);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let path = file.join("a.zarr");
+        let _ = crate::warnings::take();
+        assert!(ZarrWriter::create(path.to_str().unwrap(), &header, &crate::RasterWriteOptions::default()).is_err());
+        assert_eq!(crate::warnings::take(), Vec::<String>::new());
     }
 
     /// A store that cannot be removed (a directory of it is read-only) is an error, not a silent success.
