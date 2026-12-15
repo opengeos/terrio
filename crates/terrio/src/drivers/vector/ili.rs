@@ -188,8 +188,8 @@ struct Lexed {
     end: u32,
     /// The comments that reach the database, with the index of the token that follows each.
     notes: Vec<(usize, Note)>,
-    /// The first `!!@` annotation that `ili2gpkg` refuses, as its error says.
-    malformed: Option<String>,
+    /// The index of the token after each `!!@` annotation that is not `key=value` pairs.
+    malformed: Vec<usize>,
 }
 
 fn is_blank(c: char) -> bool {
@@ -210,42 +210,6 @@ const RESERVED: &str = "\
     STRUCTURE SUBDIVISION SURFACE SYMBOLOGY TABLE TEXT THATAREA THIS THISAREA TID TIDSIZE TO TOPIC \
     TRANSFER TRANSIENT TRANSLATION TYPE UNDEFINED UNION UNIQUE UNIT UNQUALIFIED URI VALIGNMENT VERSION \
     VERTEX VERTEXINFO VIEW WHEN WHERE WITH WITHOUT";
-
-/// Whether `ili2c` reads the annotation before this token: it starts a model, topic, class,
-/// structure, association, view, function, graphic, basket, constraint, attribute or role. Before
-/// the other keywords, such as `DOMAIN`, `UNIT`, `OID`, `BASKET` and `END`, and before a symbol, it
-/// is not read.
-fn reads_annotation(tok: &Tok) -> bool {
-    match tok {
-        Tok::Id(k) => {
-            !reserved(k)
-                || matches!(
-                    k.as_str(),
-                    "CONTRACTED"
-                        | "REFSYSTEM"
-                        | "SYMBOLOGY"
-                        | "TYPE"
-                        | "MODEL"
-                        | "TOPIC"
-                        | "VIEW"
-                        | "CLASS"
-                        | "STRUCTURE"
-                        | "ASSOCIATION"
-                        | "FUNCTION"
-                        | "GRAPHIC"
-                        | "SIGN"
-                        | "MANDATORY"
-                        | "CONSTRAINT"
-                        | "EXISTENCE"
-                        | "UNIQUE"
-                        | "SET"
-                        | "CONTINUOUS"
-                        | "SUBDIVISION"
-                )
-        }
-        _ => false,
-    }
-}
 
 fn reserved(word: &str) -> bool {
     RESERVED.split_whitespace().any(|w| w == word)
@@ -406,25 +370,18 @@ fn lex(text: &str) -> Res<Lexed> {
         }
     }
     // The `!!@` lines before one token are one annotation, joined with `;` (`getMetaValues` of ili2c).
-    // `ili2gpkg` refuses it when it is not `key=value` pairs and a token that reads it follows; the
-    // lexer only records that: the other imports ignore annotations, and `ili2db` refuses it.
-    let mut refused = None;
+    let mut malformed = Vec::new();
     for group in annotations.chunk_by(|x, y| x.0 == y.0) {
         let at = group[0].0;
         let joined: Vec<char> = group.iter().map(|g| g.1.as_str()).collect::<Vec<_>>().join(";").chars().collect();
         match metavalue(&joined) {
             Ok(Some(name)) => notes.push((at, Note::DisplayName(name))),
             Ok(None) => {}
-            Err(()) => {
-                if let Some(&(_, at_line)) = tokens.get(at).filter(|t| reads_annotation(&t.0)) {
-                    // Without the text: a file that is not a model must not give its content back.
-                    refused.get_or_insert_with(|| format!("line {at_line}: failed to parse Metavalue"));
-                }
-            }
+            Err(()) => malformed.push(at),
         }
     }
     notes.sort_by_key(|n| n.0);
-    Ok(Lexed { tokens, end: line, notes, malformed: refused })
+    Ok(Lexed { tokens, end: line, notes, malformed })
 }
 
 /// The white space of the annotations' grammar (`metavalue.g` of ili2c).
@@ -531,9 +488,23 @@ struct Parser {
     notes: Vec<(usize, Note)>,
     /// The first definition of the model being read that may reach a database and is not kept.
     unmapped: Option<&'static str>,
+    /// The tokens that follow a `!!@` annotation that is not `key=value` pairs, in order.
+    malformed: Vec<usize>,
+    /// The first of them that `ili2c` reads, in the model being read, as its error says.
+    refused: Option<String>,
 }
 
 impl Parser {
+    /// Records that `ili2c` reads the annotation before the current token, which it refuses when it is
+    /// not `key=value` pairs. It reads them where a model, topic, class, structure, association, view,
+    /// function, constraint, attribute, role, domain or enumeration element begins, and nowhere else.
+    fn reads(&mut self) {
+        if self.refused.is_none() && self.malformed.binary_search(&self.i).is_ok() {
+            // Without the text: a file that is not a model must not give its content back.
+            self.refused = Some(format!("line {}: failed to parse Metavalue", self.line()));
+        }
+    }
+
     fn line(&self) -> u32 {
         self.t.get(self.i).map_or(self.end, |t| t.1)
     }
@@ -688,8 +659,11 @@ impl Parser {
     fn model(&mut self) -> Res<Model> {
         let first = self.i;
         self.unmapped = None;
+        self.refused = None;
+        self.reads();
         let mut model = self.model_body()?;
         model.unmapped = self.unmapped;
+        model.malformed = self.refused.take();
         let mut hasher = std::hash::DefaultHasher::new();
         self.t[first..self.i].iter().for_each(|t| t.0.hash(&mut hasher));
         model.digest = hasher.finish();
@@ -742,8 +716,12 @@ impl Parser {
                         }
                         self.expect_sym(";")?;
                     }
-                    "TOPIC" => model.topics.push(self.topic()?),
+                    "TOPIC" => {
+                        self.reads();
+                        model.topics.push(self.topic()?);
+                    }
                     "VIEW" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "TOPIC") => {
+                        self.reads();
                         self.i += 1;
                         let mut topic = self.topic()?;
                         topic.is_view_topic = true;
@@ -767,12 +745,17 @@ impl Parser {
             }
             "UNIT" | "PARAMETER" => self.section(),
             "LINE" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "FORM") => self.section(),
-            "FUNCTION" => self.skip_statement(),
+            "FUNCTION" => {
+                self.reads();
+                self.skip_statement()
+            }
             "SIGN" | "REFSYSTEM" => {
+                self.reads();
                 self.unmapped = self.unmapped.or(Some("SIGN and REFSYSTEM baskets"));
                 self.skip_statement()
             }
             "VIEW" | "GRAPHIC" => {
+                self.reads();
                 self.unmapped = self.unmapped.or(Some("VIEW and GRAPHIC definitions"));
                 self.i += 1;
                 let name = self.ident()?;
@@ -834,6 +817,7 @@ impl Parser {
             if reserved(k) {
                 break;
             }
+            self.reads();
             let mut domain = Domain { name: self.ident()?, extends: None, ty: None, mandatory: false };
             self.properties(&["ABSTRACT", "FINAL"])?;
             if self.eat_kw("EXTENDS") {
@@ -892,6 +876,7 @@ impl Parser {
     }
 
     fn class(&mut self) -> Res<Class> {
+        self.reads();
         let is_structure = self.is_kw("STRUCTURE");
         let docs: Vec<&str> = self
             .notes_here()
@@ -931,7 +916,11 @@ impl Parser {
                         class.has_oid = true;
                         self.skip_statement()?;
                     }
-                    "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
+                    "NO" => self.skip_statement()?,
+                    "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
+                        self.reads();
+                        self.skip_statement()?;
+                    }
                     // A `!!@` before the keyword is not the attribute's: `ili2gpkg` drops it too.
                     "ATTRIBUTE" => self.i += 1,
                     // Parameters have the form of attributes and are not part of the data.
@@ -944,7 +933,10 @@ impl Parser {
                             self.skip_statement()?;
                         }
                     }
-                    "CONTINUOUS" | "SUBDIVISION" => self.i += 1,
+                    "CONTINUOUS" | "SUBDIVISION" => {
+                        self.reads();
+                        self.i += 1;
+                    }
                     _ => class.attributes.push(self.attribute()?),
                 },
                 Some(_) => return self.fail("unexpected token in a class"),
@@ -969,6 +961,10 @@ impl Parser {
     }
 
     fn attribute(&mut self) -> Res<Attribute> {
+        // The annotation before `CONTINUOUS` or `SUBDIVISION` is read, not the one before the name.
+        if !matches!(self.t.get(self.i.wrapping_sub(1)), Some((Tok::Id(k), _)) if matches!(k.as_str(), "CONTINUOUS" | "SUBDIVISION")) {
+            self.reads();
+        }
         let display_name = self.display_name_here();
         let name = self.ident()?;
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
@@ -992,6 +988,7 @@ impl Parser {
     }
 
     fn association(&mut self) -> Res<Association> {
+        self.reads();
         self.expect_kw("ASSOCIATION")?;
         let mut association = Association::default();
         let mut named = None;
@@ -1035,8 +1032,16 @@ impl Parser {
                         association.has_oid |= matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "AS");
                         self.skip_statement()?;
                     }
-                    "NO" | "CARDINALITY" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
-                    "ATTRIBUTE" | "CONTINUOUS" | "SUBDIVISION" => self.i += 1,
+                    "NO" | "CARDINALITY" => self.skip_statement()?,
+                    "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
+                        self.reads();
+                        self.skip_statement()?;
+                    }
+                    "CONTINUOUS" | "SUBDIVISION" => {
+                        self.reads();
+                        self.i += 1;
+                    }
+                    "ATTRIBUTE" => self.i += 1,
                     _ => {
                         let role = matches!(self.peek_at(1), Some(Tok::Sym("--" | "-<>" | "-<#>")))
                             || (matches!(self.peek_at(1), Some(Tok::Sym("("))) && self.role_ahead());
@@ -1062,6 +1067,7 @@ impl Parser {
     }
 
     fn role(&mut self) -> Res<Role> {
+        self.reads();
         let name = self.ident()?;
         self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL"])?;
         let composition = self.is_sym("-<#>");
@@ -1441,6 +1447,7 @@ impl Parser {
                     return self.fail("an enumeration element is a name");
                 }
                 // `a.b` names an element of the base enumeration (manual 2.8.2).
+                self.reads();
                 self.ident()?;
                 while self.eat_sym(".") {
                     self.ident()?;
@@ -1495,10 +1502,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Model>> {
     let text = xml::decode(bytes);
     let fail = |e: String| Error::InvalidData(format!("INTERLIS model: {e}"));
     let lexed = lex(&text).map_err(fail)?;
-    let mut parser = Parser { t: lexed.tokens, end: lexed.end, i: 0, notes: lexed.notes, unmapped: None };
-    let mut models = parser.models().map_err(fail)?;
-    models.iter_mut().for_each(|m| m.malformed.clone_from(&lexed.malformed));
-    Ok(models)
+    let mut parser =
+        Parser { t: lexed.tokens, end: lexed.end, i: 0, notes: lexed.notes, unmapped: None, malformed: lexed.malformed, refused: None };
+    parser.models().map_err(fail)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2604,7 +2610,7 @@ mod tests {
             let ili = format!(
                 "INTERLIS 2.3;\nMODEL M (en) AT \"http://u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n!!@ {bad}\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n"
             );
-            let err = lex(&ili).unwrap().malformed.unwrap_or_default();
+            let err = parse(ili.as_bytes()).unwrap()[0].malformed.clone().unwrap_or_default();
             assert!(err.contains("failed to parse Metavalue"), "{bad}: {err}");
         }
         for fine in [
@@ -2622,7 +2628,12 @@ mod tests {
         }
         // Before `END`, `DOMAIN`, `UNIT`, `OID`, `BASKET`, a symbol and at the end it is not read.
         let loose = "INTERLIS 2.3;\nMODEL M (en) AT \"http://u\" VERSION \"1\" =\n!!@ flag\n DOMAIN D = TEXT*3;\n!!@ flag\n UNIT Cm [cm] = 0.01 [INTERLIS.m];\n TOPIC T =\n!!@ flag\n  OID AS INTERLIS.UUIDOID;\n  CLASS C =\n   x : TEXT*5;\n!!@ flag\n  END C;\n END T;\nEND M.\n!!@ flag\n";
-        assert!(lex(loose).unwrap().malformed.is_none());
+        assert_eq!(parse(loose.as_bytes()).unwrap()[0].malformed, None);
+        // Not before a name after `CLASS`, which `ili2c` does not read.
+        let after_keyword = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS\n!!@ flag\n  C = x : TEXT*5; END C;\n END T;\nEND M.\n";
+        assert_eq!(parse(after_keyword.as_bytes()).unwrap()[0].malformed, None);
+        let after_continuous = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n   CONTINUOUS\n!!@ flag\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
+        assert_eq!(parse(after_continuous.as_bytes()).unwrap()[0].malformed, None);
     }
 
     #[test]
@@ -2634,7 +2645,7 @@ mod tests {
         };
         let name = |lines: &str| {
             let lexed = lex(&model(lines)).unwrap();
-            assert!(lexed.malformed.is_none(), "{lines}");
+            assert!(lexed.malformed.is_empty(), "{lines}");
             lexed.notes.iter().find_map(|n| if let Note::DisplayName(d) = &n.1 { Some(d.clone()) } else { None })
         };
         // Joined: `a=1;ili2db.dispName=A`, which is fine, and `"A;B"`, a quote that closes on the next line.
@@ -2644,7 +2655,7 @@ mod tests {
         assert_eq!(name("!!@ ili2db.dispName=A\n/** d */\n\n!!@ ili2db.dispName=\"\"\n"), Some(String::new()));
         // Joined they are not pairs: `a=;1`, `;ili2db.dispName=A` and `ili2db.dispName=A;flag`.
         for lines in ["!!@ a=\n!!@ 1\n", "!!@\n!!@ ili2db.dispName=A\n", "!!@ ili2db.dispName=A\n!!@ flag\n"] {
-            assert!(lex(&model(lines)).unwrap().malformed.is_some(), "{lines}");
+            assert!(parse(model(lines).as_bytes()).unwrap()[0].malformed.is_some(), "{lines}");
         }
     }
 

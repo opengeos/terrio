@@ -119,8 +119,9 @@ fn unsupported(what: impl std::fmt::Display) -> Error {
 fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result<(Vec<u8>, InterlisImport)> {
     let catalog = Catalog::from_files(files)?;
     // ili2gpkg refuses to compile an annotation it cannot parse; the other imports ignore it.
-    if let Some(m) = catalog.models.iter().find_map(|m| m.malformed.as_deref()) {
-        return Err(Error::InvalidData(format!("INTERLIS model: {m}")));
+    let refused = catalog.models.iter().zip(&catalog.origins).find_map(|(m, o)| m.malformed.as_deref().map(|e| (o.0, e)));
+    if let Some((file, m)) = refused {
+        return Err(Error::InvalidData(format!("{}: INTERLIS model: {m}", files[file].0)));
     }
     if !empty {
         return Err(unsupported("the objects of a file"));
@@ -284,7 +285,7 @@ mod tests {
         let files = [("m.ili".to_string(), ili.as_bytes().to_vec())];
         assert!(Catalog::from_files(&files).is_ok());
         let err = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &files).unwrap_err().to_string();
-        assert!(err.contains("line 5: failed to parse Metavalue") && !err.contains("flag"), "{err}");
+        assert!(err.contains("m.ili: INTERLIS model: line 5: failed to parse Metavalue") && !err.contains("flag"), "{err}");
     }
 
     #[test]

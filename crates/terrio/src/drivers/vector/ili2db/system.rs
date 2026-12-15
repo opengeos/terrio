@@ -124,6 +124,8 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
             vec![text(tag), text(value)]
         })
         .collect();
+    // `importDate` is an integer (epoch milliseconds), as ili2gpkg 5.3.1 stores it, unlike the ISO
+    // text of `gpkg_contents.last_change`.
     let model = vec![text(source.file_name), text("2.3"), text(source.name), text(source.content), Value::Int(now_ms())];
 
     // One entry per table: a different count does not compile.
