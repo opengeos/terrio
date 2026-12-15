@@ -2801,7 +2801,10 @@ fn warp_reader_selected(
         inherit_color_metadata(&mut ds, p.srcs[0].ds, &p.alpha, o);
     }
     // Unlike the whole-source warps, a subset of bands copies no descriptions or units: GDAL copies
-    // them by index only when the source and output band counts are equal.
+    // them by index only when the source and output band counts are equal. That index is the
+    // output band's, not the selected source band's: like `gdalwarp -srcband 2 -srcband 1`
+    // (GDAL 3.13.3 `apps/gdalwarp_lib.cpp`, "copy band-level metadata and other info"), a
+    // reordered or repeated selection labels output band i with source band i's description.
     if selection.is_none_or(|bands| bands.len() == src_bands) {
         inherit_band_descriptions_and_units(&mut ds, &p.datasets());
     }

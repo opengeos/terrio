@@ -80,3 +80,16 @@ fn every_driver_filters_then_skips_then_limits() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// GDAL refuses a spatial filter on a layer without a geometry field ("Cannot set spatial filter:
+/// no geometry field present in layer"), so its rows are all read: a CSV without coordinates keeps
+/// every row.
+#[test]
+fn layer_without_geometry_ignores_the_spatial_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv");
+    std::fs::write(&path, "id,name\n1,a\n2,b\n3,c\n").unwrap();
+    let options = VectorOpenOptions { spatial_filter: Some((0.0, 0.0, 1.0, 1.0)), max_features: Some(2), ..Default::default() };
+    let ds = terrio::open_vector(path.to_str().unwrap(), &options).unwrap();
+    assert_eq!(ds.layers[0].features.len(), 2);
+}
