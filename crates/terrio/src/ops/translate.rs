@@ -1300,7 +1300,8 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             let (bgt, lgt) = (header.geo_transform(), lh_ds.geo_transform());
             let scaled = [bgt[0], bgt[1] * rx, bgt[2] * ry, bgt[3], bgt[4] * rx, bgt[5] * ry];
             let windowed = o.src_win.is_some() || o.proj_win.is_some();
-            // A rotated grid is scaled: the conversion below takes each axis on its own.
+            // A rotated grid's window is scaled: the conversion to the level's grid below maps each
+            // axis on its own, ignoring the off-diagonal terms.
             let rotated = [bgt[2], bgt[4], lgt[2], lgt[4]] != [0.0; 4];
             // Placed as scaled to within rounding (a transform from a `spatial:bbox`, or decimals
             // that round otherwise than the scaled product): within a billionth of a level pixel,
