@@ -30,10 +30,11 @@
   builds without the `libzstd` feature compress ZSTD pages in pure Rust. They were refused before.
   Without `libzstd`, a `COMPRESSION_LEVEL` outside -7 to 4 is written at the nearest of them
   (#1913).
-- `SpatialRef::vertical_axis()` gives the unit, direction (`down` for depths) and EPSG code of a
-  CRS's vertical CRS, as PROJ 9.9.0 reads it, from EPSG codes, `A+B` codes, WKT 1 and 2, ESRI
-  `VERTCS`, PROJJSON and PROJ strings; `None` for a CRS without one. This is new terrio-crs API,
-  which ships on crates.io in the next terrio-crs release (#1910).
+- `SpatialRef::vertical_axis()` gives the metres per unit of heights, the direction (`down` for
+  depths) and the EPSG code (when known) of a CRS's vertical CRS, as PROJ 9.9.0 reads it, from EPSG
+  codes, `A+B` codes, WKT 1 and 2, ESRI `VERTCS`, PROJJSON and PROJ strings; `None` for a CRS
+  without one. This is new terrio-crs API, which ships on crates.io in the next terrio-crs release
+  (#1910).
 
 ### Fixes
 
