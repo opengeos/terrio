@@ -1975,7 +1975,8 @@ impl LazyRaster {
             Inner::Tiff(t) => &mut Arc::make_mut(&mut t.tags).band_properties,
             Inner::Memory(ds) | Inner::Source(ds, _) => &mut Arc::make_mut(ds).band_metadata,
         };
-        if metadata.len() < n {
+        // Clearing names on a raster without band metadata leaves it without any.
+        if metadata.len() < n && descriptions.iter().any(|name| !name.is_empty()) {
             metadata.resize_with(n, Default::default);
         }
         for (band, name) in metadata.iter_mut().zip(descriptions) {
