@@ -431,6 +431,7 @@ pub fn partition_to_dir(
     mode: PartitionWriteMode,
 ) -> Result<Vec<String>> {
     use std::path::Path;
+    crate::dataset::ensure_local_output(dir)?;
     let driver = options.driver.ok_or_else(|| Error::InvalidArgument("partitioning needs an output format".into()))?;
     driver.ensure_built()?;
     if !driver.info().write {
@@ -543,8 +544,11 @@ fn looks_partitioned(root: &std::path::Path, scheme: PartitionScheme, driver: Ve
                     return Ok(false);
                 }
             } else if kind.is_file() && (scheme == PartitionScheme::Flat || depth >= 1) {
-                let path = entry.path();
-                let accepted = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                // An append that was killed leaves the lock file of a part: accepted as that part is.
+                let part = name.strip_suffix(crate::update_lock::SUFFIX).and_then(|n| n.strip_prefix('.')).unwrap_or(&name);
+                let accepted = std::path::Path::new(part).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
                     ext.eq_ignore_ascii_case(driver_extension(driver))
                         || (driver == VectorDriver::Shapefile
                             && ["shp", "shx", "dbf", "prj", "cpg"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
@@ -677,8 +681,20 @@ mod tests {
         let root = tmp.path().join("parts");
         let options = PartitionOptions { feature_limit: Some(1), ..Default::default() };
         let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GPKG), ..Default::default() };
-        partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Create).unwrap();
+        let written = partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Create).unwrap();
+        // An append that was killed leaves its lock file.
+        let part = std::path::Path::new(&written[0]);
+        let lock = format!(".{}{}", part.file_name().unwrap().to_str().unwrap(), crate::update_lock::SUFFIX);
+        std::fs::write(part.with_file_name(lock), "").unwrap();
         partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Overwrite).unwrap();
+        // Another file with that ending is not one.
+        for name in ["notes.terrio-lock", ".notes.txt.terrio-lock"] {
+            let notes = part.with_file_name(name);
+            std::fs::write(&notes, "keep me").unwrap();
+            assert!(partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Overwrite).is_err());
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep me");
+            std::fs::remove_file(notes).unwrap();
+        }
     }
 
     #[test]

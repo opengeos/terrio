@@ -1,10 +1,12 @@
 // Tests of the npm package as `node js/build.mjs` builds it (js/pkg, the `web` target): both
-// modules, `terrio-js` and `terrio-js/core`, load and work, and the package names them. Run with
+// modules, `terrio-js` and `terrio-js/core`, load and work, and the package names them, and the
+// threaded and memory64 modules, packages of their own (js/pkg-threads, js/pkg-memory64), load
+// through `terrio-js/load`. Run with
 // `node --test js/tests/package.test.mjs` (TERRIO_JS_PKG_DIR: another package directory).
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -26,10 +28,33 @@ test("the package names both modules and ships their files", () => {
   for (const f of ["terrio_bg.wasm", "terrio.js", "terrio.d.ts", "core/terrio_bg.wasm", "core/terrio.js", "core/terrio.d.ts", "load.js", "load.d.ts"]) {
     assert.ok(pkg.files.includes(f), f);
   }
-  if (existsSync(join(dir, "threads"))) {
-    assert.deepEqual(pkg.exports["./threads"], { types: "./threads/terrio.d.ts", default: "./threads/terrio.js" });
-    assert.ok(pkg.files.includes("threads/"));
-    assert.ok(pkg.sideEffects.includes("./threads/snippets/*"));
+  // The threaded and memory64 modules: packages of their own, next to this one, that terrio-js
+  // depends on (optionally, at its version) and re-exports.
+  assert.ok(!existsSync(join(dir, "threads")) && !existsSync(join(dir, "memory64")));
+  for (const sub of ["threads", "memory64"]) {
+    const other = join(dir, "..", `${basename(dir)}-${sub}`);
+    const name = `terrio-js-${sub}`;
+    // A build that leaves the module out (`--no-threads`, ...) neither names nor writes it.
+    if (!pkg.optionalDependencies?.[name]) {
+      assert.ok(!existsSync(other) && pkg.exports[`./${sub}`] === undefined, `${name}: not named, yet built`);
+      continue;
+    }
+    assert.ok(existsSync(other), `${name}: named, but ${other} is missing`);
+    assert.deepEqual(pkg.exports[`./${sub}`], { types: `./${sub}.d.ts`, default: `./${sub}.js` });
+    assert.equal(pkg.optionalDependencies[name], pkg.version);
+    const own = JSON.parse(readFileSync(join(other, "package.json"), "utf8"));
+    assert.equal(own.name, name);
+    assert.equal(own.version, pkg.version);
+    for (const f of ["terrio_bg.wasm", "terrio.js", "terrio.d.ts", "README.md", "LICENSE", "NOTICE", "LICENSE-THIRD-PARTY.md"]) assert.ok(own.files.includes(f), `${name}: ${f}`);
+    if (sub === "threads") assert.deepEqual(own.sideEffects, ["./snippets/*"]);
+  }
+});
+
+test("each package is small enough for CDNs to serve (jsDelivr: 150 MB unpacked)", () => {
+  const size = (d) => readdirSync(d, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && !join(e.parentPath, e.name).includes(`${sep}node_modules${sep}`)).reduce((n, e) => n + statSync(join(e.parentPath, e.name)).size, 0);
+  const named = ["threads", "memory64"].filter((sub) => pkg.optionalDependencies?.[`terrio-js-${sub}`]);
+  for (const d of [dir, ...named.map((sub) => join(dir, "..", `${basename(dir)}-${sub}`))]) {
+    assert.ok(size(d) < 140e6, `${d}: ${(size(d) / 1e6).toFixed(1)} MB`);
   }
 });
 
@@ -53,9 +78,9 @@ test("terrio-js/core is the smaller download", () => {
 
 // The threaded module, as `terrio-js/load` starts it in Node.js: the same results as the
 // single-threaded module, from work split over its threads.
-const threaded = existsSync(join(dir, "threads", "terrio_bg.wasm"));
+const threaded = existsSync(join(dir, "..", `${basename(dir)}-threads`, "terrio_bg.wasm"));
 
-test("terrio-js/load starts the threaded module, which matches the single-threaded one", { skip: !threaded && "no threads/ module" }, async () => {
+test("terrio-js/load starts the threaded module, which matches the single-threaded one", { skip: !threaded && "no terrio-js-threads package" }, async () => {
   const { load, threadsSupported } = await import(pathToFileURL(join(dir, "load.js")).href);
   assert.ok(threadsSupported());
   const mt = await load({ threads: 4 });
@@ -89,10 +114,10 @@ test("terrio-js/load falls back to the single-threaded module", async () => {
 });
 
 // The memory64 module, as `terrio-js/load` loads it on request: every format, single-threaded.
-const wide = existsSync(join(dir, "memory64", "terrio_bg.wasm"));
+const wide = existsSync(join(dir, "..", `${basename(dir)}-memory64`, "terrio_bg.wasm"));
 const supported = (await import(pathToFileURL(join(dir, "load.js")).href)).memory64Supported();
 
-test("terrio-js/load loads the memory64 module on request", { skip: (!wide && "no memory64/ module") || (!supported && "no memory64 here") }, async () => {
+test("terrio-js/load loads the memory64 module on request", { skip: (!wide && "no terrio-js-memory64 package") || (!supported && "no memory64 here") }, async () => {
   const { load, memory64Supported } = await import(pathToFileURL(join(dir, "load.js")).href);
   assert.ok(memory64Supported());
   const m = await load({ memory64: true });

@@ -3,6 +3,7 @@
 //! strips as they come (with [`GeoTiffWriter`], on another thread), compresses those of COGs as
 //! they come (with [`CogWriter`]), and gathers those of other formats to write them at the end.
 
+use crate::drivers::gtiff_update::{Staged, persist_both, replace_failed, stage_existing, stage_replace};
 use crate::drivers::gtiff_write::{CogWriter, TiffOptions};
 use crate::formats::RasterDriver;
 use crate::raster::RasterData;
@@ -188,11 +189,15 @@ impl OverviewCopy {
 }
 
 /// An output raster written a strip of rows at a time, from the top. A GeoTIFF dropped before
-/// [`StripWriter::finish`] (an operation failing midway) is removed.
+/// [`StripWriter::finish`] (an operation failing midway) is removed, unless a file was already
+/// there: the strips then go to a temporary file beside it, renamed over it by `finish`, so that a
+/// failure leaves the old file and its `.aux.xml` as they were (see [`stage_existing`]).
 pub(crate) struct StripWriter {
     /// `None` once finished.
     inner: Option<Inner>,
     path: String,
+    /// The file the strips are written to in place of `path`, when a file is there.
+    staged: Option<Staged>,
     rows: usize,
     bands: usize,
     width: usize,
@@ -296,7 +301,10 @@ impl StripWriter {
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
         let band1_color_table_pam = crate::dataset::tiff_pam_band1_color_table(header, options).map(<[[u8; 4]]>::to_vec);
         let band_metadata_pam = (pam || has_categories || band1_color_table_pam.is_some()).then(|| options.band_metadata.clone());
-        let mut tiff = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)?;
+        let (mut tiff, staged) = match Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)? {
+            Some((tiff, staged)) => (Some(tiff), staged),
+            None => (None, None),
+        };
         // The caller reads the next strip while the writer's thread makes the call for this one.
         if let Some(Tiff::Cog(w)) = &mut tiff {
             w.reads_ahead(reader_extra_elem);
@@ -344,6 +352,7 @@ impl StripWriter {
             return Ok(Self {
                 inner: Some(inner),
                 path: path.to_string(),
+                staged,
                 rows,
                 bands,
                 width,
@@ -361,6 +370,7 @@ impl StripWriter {
         Ok(Self {
             inner: Some(Inner::Whole { ds: Box::new(ds), options: Box::new(options.clone()), done: 0 }),
             path: path.to_string(),
+            staged: None,
             rows,
             bands,
             width,
@@ -441,6 +451,7 @@ impl StripWriter {
     /// Finishes the file.
     pub fn finish(mut self) -> Result<()> {
         let Some(inner) = self.inner.take() else { return Ok(()) };
+        let staged = self.staged.is_some();
         let result = match inner {
             #[cfg(not(target_family = "wasm"))]
             Inner::Thread { tx, handle } => {
@@ -457,17 +468,28 @@ impl StripWriter {
             }
         }
         .and_then(|()| {
-            if self.nodata_pam.is_some() || self.band_metadata_pam.is_some() {
-                crate::drivers::common::write_band_pam(
-                    std::path::Path::new(&self.path),
-                    self.nodata_pam.as_deref(),
-                    self.band_metadata_pam.as_deref(),
-                    self.band1_color_table_pam.as_deref(),
-                )?;
+            let (nodata, metadata, table) =
+                (self.nodata_pam.as_deref(), self.band_metadata_pam.as_deref(), self.band1_color_table_pam.as_deref());
+            let pam = nodata.is_some() || metadata.is_some();
+            let Some(staged) = self.staged.take() else {
+                if pam {
+                    crate::drivers::common::write_band_pam(std::path::Path::new(&self.path), nodata, metadata, table)?;
+                }
+                return Ok(());
+            };
+            // The sidecar is merged and staged too, so that one that cannot be merged fails the
+            // write with the old file and sidecar both kept.
+            if !pam {
+                return staged.persist().map_err(|e| replace_failed(&self.path, e));
             }
-            Ok(())
+            let mut aux = std::ffi::OsString::from(&self.path);
+            aux.push(".aux.xml");
+            let aux = std::path::Path::new(&aux);
+            let xml = crate::drivers::common::band_pam_xml(&crate::drivers::common::read_pam_bytes(aux)?, nodata, metadata, table)?;
+            let (_, new_aux) = stage_replace(aux, |f| std::io::Write::write_all(f, &xml).map_err(Error::Io))?;
+            persist_both(staged, new_aux.or_copied()).map_err(|e| replace_failed(&self.path, e))
         });
-        if result.is_err() {
+        if result.is_err() && !staged {
             remove_incomplete_output(&self.path);
         }
         result
@@ -489,7 +511,10 @@ impl Drop for StripWriter {
             #[cfg(target_family = "wasm")]
             Inner::Tiff(w) => drop(w),
         }
-        remove_incomplete_output(&self.path);
+        // A staged file is removed with `self.staged`; the file that was there stays.
+        if self.staged.is_none() {
+            remove_incomplete_output(&self.path);
+        }
     }
 }
 
@@ -520,7 +545,7 @@ impl Tiff {
         source_mask: bool,
         sidecar: Option<&[Option<f64>]>,
         copy: Option<&OverviewCopy>,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<(Self, Option<Staged>)>> {
         let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
         let cog = driver == Some(RasterDriver::Cog);
         if !(cog || driver == Some(RasterDriver::GTiff))
@@ -538,8 +563,10 @@ impl Tiff {
             return Ok(None);
         }
         crate::dataset::ensure_writable_location(path)?;
+        let staged = stage_existing(path)?;
+        let path = staged.as_ref().and_then(|s| s.path().to_str()).unwrap_or(path);
         if !cog {
-            return Ok(Some(Self::GeoTiff(GeoTiffWriter::create_with_sidecar(path, header, options, sidecar)?)));
+            return Ok(Some((Self::GeoTiff(GeoTiffWriter::create_with_sidecar(path, header, options, sidecar)?), staged)));
         }
         // As `crate::write_raster_dataset` writes it.
         if opts.geo_transform.is_none() {
@@ -551,7 +578,7 @@ impl Tiff {
             opts.copied_levels = copy.sizes.clone();
             opts.copied_resampling = copy.resampling.clone();
         }
-        Ok(Some(Self::Cog(Box::new(CogWriter::create(path, &header.raster, &opts)?))))
+        Ok(Some((Self::Cog(Box::new(CogWriter::create(path, &header.raster, &opts)?)), staged)))
     }
 
     /// Rows of the full resolution (`level` 0) or of a copied overview.
@@ -1198,10 +1225,173 @@ mod tests {
         writer.write(RasterData::new_filled(DataType::U8, 4 * 6, 7.), 6).unwrap();
         writer.finish().unwrap();
         assert_eq!(crate::open_raster_lazy(path.to_str().unwrap()).unwrap().read().unwrap().raster.data.to_f64_vec(), vec![7.; 24]);
-        std::fs::write(&aux, "<PAMDataset/>").unwrap();
-        drop(StripWriter::create(&source, path.to_str().unwrap(), &Default::default()).unwrap());
-        assert!(!path.exists());
-        assert!(!aux.exists());
+    }
+
+    /// A GeoTIFF or COG of 4 x 6 pixels of `value` written to `path` with `rows` of its 6 rows
+    /// given (fewer: `finish` fails), then finished or, when `drop_it`, dropped.
+    fn write_value(path: &std::path::Path, driver: RasterDriver, value: f64, rows: usize, drop_it: bool) -> Result<()> {
+        let options = RasterWriteOptions { driver: Some(driver), ..Default::default() };
+        let mut w = StripWriter::create(&header(DataType::U8), path.to_str().unwrap(), &options)?;
+        w.write(RasterData::new_filled(DataType::U8, 4 * rows, value), rows)?;
+        if drop_it {
+            drop(w);
+            return Ok(());
+        }
+        w.finish()
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// An output that was already there, with its `.aux.xml`, as the folder `dir` holds it.
+    fn existing_output(dir: &std::path::Path, driver: RasterDriver) -> (std::path::PathBuf, Vec<u8>, Vec<u8>) {
+        let path = dir.join("out.tif");
+        std::fs::write(dir.join("out.tif.aux.xml"), "<PAMDataset><Metadata><MDI key=\"k\">v</MDI></Metadata></PAMDataset>").unwrap();
+        write_value(&path, driver, 3.0, 6, false).unwrap();
+        (path.clone(), std::fs::read(&path).unwrap(), std::fs::read(dir.join("out.tif.aux.xml")).unwrap())
+    }
+
+    /// A write that fails, or is dropped, over an output that was already there keeps the file and
+    /// its `.aux.xml` as they were, and leaves no temporary file.
+    #[test]
+    fn a_failed_write_keeps_the_output_that_was_there() {
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, tiff, aux) = existing_output(dir.path(), driver);
+            let before = names(dir.path());
+            for (rows, drop_it) in [(3, false), (3, true), (6, true)] {
+                let result = write_value(&path, driver, 7.0, rows, drop_it);
+                assert_eq!(result.is_err(), !drop_it, "{driver:?} rows {rows} drop {drop_it}");
+                assert_eq!(std::fs::read(&path).unwrap(), tiff, "{driver:?} rows {rows} drop {drop_it}");
+                assert_eq!(std::fs::read(dir.path().join("out.tif.aux.xml")).unwrap(), aux);
+                assert_eq!(names(dir.path()), before);
+            }
+        }
+    }
+
+    /// A `.aux.xml` that cannot be merged fails the write after the GeoTIFF is written: the old
+    /// pair stays, as it was.
+    #[test]
+    fn a_failed_sidecar_keeps_the_output_and_its_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, tiff, _) = existing_output(dir.path(), RasterDriver::GTiff);
+        let aux = dir.path().join("out.tif.aux.xml");
+        std::fs::write(&aux, "<PAMDataset><Metadata>").unwrap();
+        let before = names(dir.path());
+        assert!(write_value(&path, RasterDriver::GTiff, 7.0, 6, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), tiff);
+        assert_eq!(std::fs::read(&aux).unwrap(), b"<PAMDataset><Metadata>");
+        assert_eq!(names(dir.path()), before);
+    }
+
+    /// A write that succeeds over an output that was there gives the file and the sidecar a new
+    /// output of the same name would get, and keeps the permissions and a symbolic link.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_over_an_output_that_was_there_gives_the_new_file() {
+        use std::os::unix::fs::PermissionsExt;
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, _, old_aux) = existing_output(dir.path(), driver);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            std::fs::rename(&path, dir.path().join("real.tif")).unwrap();
+            std::os::unix::fs::symlink("real.tif", &path).unwrap();
+            // The same write to a new output, beside the sidecar the old one had.
+            let fresh = tempfile::tempdir().unwrap();
+            let expected = fresh.path().join("out.tif");
+            std::fs::write(fresh.path().join("out.tif.aux.xml"), old_aux).unwrap();
+            write_value(&expected, driver, 7.0, 6, false).unwrap();
+            let before = names(dir.path());
+            write_value(&path, driver, 7.0, 6, false).unwrap();
+            assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(dir.path().join("real.tif")).unwrap(), std::fs::read(&expected).unwrap());
+            assert_eq!(
+                std::fs::read(dir.path().join("out.tif.aux.xml")).unwrap(),
+                std::fs::read(fresh.path().join("out.tif.aux.xml")).unwrap()
+            );
+            assert_eq!(std::fs::metadata(dir.path().join("real.tif")).unwrap().permissions().mode() & 0o777, 0o640);
+            assert_eq!(names(dir.path()), before);
+        }
+    }
+
+    /// A file with other names stays the same file, as a rewrite in place leaves it: a failed
+    /// write is not kept for it, and a hard link sees the new content.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_over_a_hard_linked_output_is_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _) = existing_output(dir.path(), RasterDriver::GTiff);
+        let link = dir.path().join("link.tif");
+        std::fs::hard_link(&path, &link).unwrap();
+        write_value(&path, RasterDriver::GTiff, 7.0, 6, false).unwrap();
+        let data = |p: &std::path::Path| crate::open_raster_lazy(p.to_str().unwrap()).unwrap().read().unwrap().raster.data.to_f64_vec();
+        assert_eq!(data(&link), vec![7.0; 24]);
+        assert_eq!(std::fs::read(&link).unwrap(), std::fs::read(&path).unwrap());
+    }
+
+    /// An empty output, such as the one `tempfile` creates, is written in place: a handle opened on
+    /// it before the write reads the new raster after it.
+    #[test]
+    fn a_handle_on_an_empty_output_reads_the_new_file() {
+        use std::io::Read;
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("out.tif");
+            std::fs::write(&path, []).unwrap();
+            let mut handle = std::fs::File::open(&path).unwrap();
+            write_value(&path, driver, 7.0, 6, false).unwrap();
+            let mut held = Vec::new();
+            handle.read_to_end(&mut held).unwrap();
+            assert!(!held.is_empty(), "{driver:?}");
+            assert_eq!(held, std::fs::read(&path).unwrap(), "{driver:?}");
+        }
+    }
+
+    /// An output whose name is as long as a file name can be is protected too.
+    #[test]
+    fn a_failed_write_keeps_an_output_with_a_long_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.tif", "n".repeat(240)));
+        write_value(&path, RasterDriver::GTiff, 3.0, 6, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(write_value(&path, RasterDriver::GTiff, 7.0, 3, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(names(dir.path()).len(), 1);
+    }
+
+    /// A read-only output is refused, though its folder would let a new file take its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_output_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.tif");
+        write_value(&path, RasterDriver::GTiff, 3.0, 6, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return; // root writes any file
+        }
+        assert!(write_value(&path, RasterDriver::GTiff, 7.0, 6, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(names(dir.path()).len(), 1);
+    }
+
+    /// In a folder where no temporary file can be created, the output is written in place.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_in_a_folder_that_takes_no_new_file_is_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _) = existing_output(dir.path(), RasterDriver::GTiff);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let written = write_value(&path, RasterDriver::GTiff, 7.0, 6, false);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        written.unwrap();
+        assert_eq!(crate::open_raster_lazy(path.to_str().unwrap()).unwrap().read().unwrap().raster.data.to_f64_vec(), vec![7.0; 24]);
     }
 
     /// A COG copying a source's overviews needs the whole raster, which copies them; the row

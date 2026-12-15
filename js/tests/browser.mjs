@@ -15,6 +15,8 @@ import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const pkg = fileURLToPath(new URL("../pkg", import.meta.url));
+// The threaded and memory64 modules' packages, which the page's import map names.
+const split = { "pkg-threads": fileURLToPath(new URL("../pkg-threads", import.meta.url)), "pkg-memory64": fileURLToPath(new URL("../pkg-memory64", import.meta.url)) };
 const data = process.argv[2];
 const require = createRequire(join(process.cwd(), "/"));
 const playwright = require(process.env.PLAYWRIGHT_MODULE ?? "playwright");
@@ -22,7 +24,10 @@ const playwright = require(process.env.PLAYWRIGHT_MODULE ?? "playwright");
 const TYPES = { ".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html", ".json": "application/json" };
 
 // The page: loads a module with `load`, then times a few reads and writes.
-const PAGE = `<!doctype html><meta charset="utf-8"><script type="module">
+// The import map resolves the packages' names, as a bundler would.
+const PAGE = `<!doctype html><meta charset="utf-8">
+<script type="importmap">{"imports": {"terrio-js-threads": "/pkg-threads/terrio.js", "terrio-js-memory64": "/pkg-memory64/terrio.js"}}</script>
+<script type="module">
 const params = new URLSearchParams(location.search);
 const { load } = await import("/pkg/load.js");
 const threads = params.get("threads") === "0" ? false : true;
@@ -50,7 +55,10 @@ if (params.get("data")) {
 window.__result = result;
 </script>`;
 
-/** Serves the package at /pkg/ and the data at /data/, with or without cross-origin isolation. */
+/**
+ * Serves the package at /pkg/, the threaded and memory64 packages at /pkg-threads/ and
+ * /pkg-memory64/, and the data at /data/, with or without cross-origin isolation.
+ */
 function serve(isolated) {
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
@@ -59,7 +67,9 @@ function serve(isolated) {
       res.writeHead(200, { "Content-Type": "text/html", ...headers });
       return res.end(PAGE);
     }
-    const [root, rest] = url.pathname.startsWith("/pkg/") ? [pkg, url.pathname.slice(5)] : data && url.pathname.startsWith("/data/") ? [data, url.pathname.slice(6)] : [null, null];
+    const top = url.pathname.split("/")[1];
+    const splitRoot = Object.hasOwn(split, top) ? split[top] : null;
+    const [root, rest] = top === "pkg" ? [pkg, url.pathname.slice(5)] : splitRoot ? [splitRoot, url.pathname.slice(top.length + 2)] : data && top === "data" ? [data, url.pathname.slice(6)] : [null, null];
     const path = root && join(root, normalize(decodeURIComponent(rest)).replace(/^(\.\.[/\\])+/, ""));
     if (!path || !existsSync(path)) {
       res.writeHead(404);

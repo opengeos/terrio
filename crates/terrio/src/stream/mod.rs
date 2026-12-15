@@ -45,6 +45,7 @@ pub(crate) mod sqlite;
 pub use crate::drivers::vector::profile::{FieldProfile, GeometryProfile, LayerProfile};
 
 use crate::dataset::{VectorOpenOptions, VectorWriteOptions};
+use crate::drivers::gtiff_update::{Staged, replace_failed, stage_existing};
 #[cfg(feature = "flatgeobuf")]
 use crate::drivers::vector::flatgeobuf as fgb;
 #[cfg(feature = "parquet")]
@@ -3352,10 +3353,15 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
             }
             let mut translators = readers.iter().map(|r| Translator::new(r.layer(), &options.translate)).collect::<Result<Vec<_>>>()?;
             let schemas: Vec<Layer> = translators.iter().map(|t| t.schema().clone()).collect();
-            let Some(mut sink) =
-                GpkgLayersSink::create(dst, &schemas, options.write.preserve_declared_geometry_type, gpkg_fid(&options.write))?
+            let staged = stage_output(dst, driver)?;
+            let Some(mut sink) = GpkgLayersSink::create(
+                written_path(&staged, dst),
+                &schemas,
+                options.write.preserve_declared_geometry_type,
+                gpkg_fid(&options.write),
+            )?
             else {
-                drop(readers);
+                drop((readers, staged));
                 return convert_whole(src, dst, options);
             };
             let written = (|| {
@@ -3366,7 +3372,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
                 }
                 sink.finish()
             })();
-            return remove_on_error(dst, driver, written);
+            return finish_output(dst, driver, staged, written);
         }
         #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
         _ if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) => {
@@ -3420,7 +3426,9 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     } else {
         None
     };
-    let mut writer = FeatureWriter::create(dst, translator.schema(), profile.as_ref(), &options.write)?;
+    let staged = stage_output(dst, driver)?;
+    let write = staged_options(&staged, dst, driver, &options.write);
+    let mut writer = FeatureWriter::create(written_path(&staged, dst), translator.schema(), profile.as_ref(), &write)?;
     let has_output = writer.sink.has_output();
     let written = (|| {
         let mut next = || if translator.is_done() { Ok(None) } else { reader.read_chunk(chunk)?.map(|c| translator.apply(c)).transpose() };
@@ -3437,11 +3445,11 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) {
         return written;
     }
-    if !has_output || driver == VectorDriver::FlatGeobuf {
+    if staged.is_none() && (!has_output || driver == VectorDriver::FlatGeobuf) {
         // Buffered writers own their whole-write errors; FlatGeobuf publishes a staged file.
         return written;
     }
-    remove_on_error(dst, driver, written)
+    finish_output(dst, driver, staged, written)
 }
 
 /// Writes the chunks `next` gives with `write` until `next` gives `None`: the next chunk is read
@@ -3496,6 +3504,42 @@ fn output_driver(dst: &str, options: &ConvertOptions) -> VectorDriver {
 
 fn one_layer_only(driver: VectorDriver) -> Error {
     Error::InvalidArgument(format!("the {} format holds one layer: choose a layer, or write a GeoPackage", driver.name()))
+}
+
+/// The temporary file beside an output that is already there, where a streamed conversion to a
+/// driver that writes one file goes, renamed over it by [`finish_output`] once written: a conversion
+/// that fails then leaves that file as it was. The drivers left out do not need it: a FlatGeobuf is
+/// staged by its own writer, tiles are written when the features are all read, and a Shapefile is
+/// several files (its profile pass reads the source before they are created).
+fn stage_output(dst: &str, driver: VectorDriver) -> Result<Option<Staged>> {
+    let one_file =
+        matches!(driver, VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::GPKG | VectorDriver::Parquet);
+    if one_file { stage_existing(dst) } else { Ok(None) }
+}
+
+/// Where a conversion to `dst` writes: the staged file, when there is one.
+fn written_path<'a>(staged: &'a Option<Staged>, dst: &'a str) -> &'a str {
+    staged.as_ref().and_then(|s| s.path().to_str()).unwrap_or(dst)
+}
+
+/// The write options of a conversion whose output is at the staged file, which names neither the
+/// driver nor a `.tsv`'s separator.
+fn staged_options(staged: &Option<Staged>, dst: &str, driver: VectorDriver, options: &VectorWriteOptions) -> VectorWriteOptions {
+    if staged.is_none() {
+        return options.clone();
+    }
+    VectorWriteOptions { driver: Some(driver), csv: csv::file_options(dst, &options.csv), ..options.clone() }
+}
+
+/// Ends a streamed write to `dst`: a staged file is renamed over it when the write succeeded and
+/// removed when it failed, leaving what was there; otherwise a conversion that fails partway
+/// leaves no truncated output behind (one that fails before the output is created leaves what
+/// was there).
+fn finish_output(dst: &str, driver: VectorDriver, staged: Option<Staged>, written: Result<()>) -> Result<()> {
+    match staged {
+        Some(staged) => written.and_then(|()| staged.persist().map_err(|e| replace_failed(dst, e))),
+        None => remove_on_error(dst, driver, written),
+    }
 }
 
 /// A conversion that fails partway leaves no truncated output behind (one that fails before the
@@ -3577,8 +3621,15 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
     #[cfg(feature = "sqlite")]
     if driver == VectorDriver::GPKG {
         let out: Vec<Layer> = translators.iter().map(|t| t.schema().clone()).collect();
-        let Some(mut sink) = GpkgLayersSink::create(dst, &out, options.write.preserve_declared_geometry_type, gpkg_fid(&options.write))?
+        let staged = stage_output(dst, driver)?;
+        let Some(mut sink) = GpkgLayersSink::create(
+            written_path(&staged, dst),
+            &out,
+            options.write.preserve_declared_geometry_type,
+            gpkg_fid(&options.write),
+        )?
         else {
+            drop(staged);
             return convert_whole(src, dst, options);
         };
         let written = (|| {
@@ -3592,7 +3643,7 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
             })?;
             sink.finish()
         })();
-        return remove_on_error(dst, driver, written);
+        return finish_output(dst, driver, staged, written);
     }
     #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
     if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) {
@@ -3626,7 +3677,9 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         None
     };
     let translator = &mut translators[0];
-    let mut writer = FeatureWriter::create(dst, translator.schema(), profile.as_ref(), &options.write)?;
+    let staged = stage_output(dst, driver)?;
+    let write = staged_options(&staged, dst, driver, &options.write);
+    let mut writer = FeatureWriter::create(written_path(&staged, dst), translator.schema(), profile.as_ref(), &write)?;
     let has_output = writer.sink.has_output();
     let written = (|| {
         osm::read_sorted_pbf(data, wanted, &mut |_, features| {
@@ -3637,11 +3690,11 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         })?;
         writer.finish()
     })();
-    if !has_output || driver == VectorDriver::FlatGeobuf {
+    if staged.is_none() && (!has_output || driver == VectorDriver::FlatGeobuf) {
         // Buffered writers own their whole-write errors; FlatGeobuf publishes a staged file.
         return written;
     }
-    remove_on_error(dst, driver, written)
+    finish_output(dst, driver, staged, written)
 }
 
 #[cfg(test)]

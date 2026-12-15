@@ -880,7 +880,7 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
     if href.contains("://") || href.starts_with("/vsi") {
         return href.to_string();
     }
-    if base.contains("://") {
+    if base.contains("://") && !is_windows_drive_path(base) {
         let base_no_q = base.split(['?', '#']).next().unwrap_or(base);
         let (scheme, rest) = base_no_q.split_once("://").unwrap_or(("https", base_no_q));
         let (authority, base_path) = match rest.find('/') {
@@ -4773,6 +4773,9 @@ mod tests {
         assert_eq!(resolve_href(r"C:/runs/c.vrt", r"\..\..\x.tif"), "C:/x.tif");
         // `..` inside the base collapses before the href is applied.
         assert_eq!(resolve_href(r"C:\runs\a\..\b\c.vrt", "../../x.tif"), "C:/x.tif");
+        // A drive followed by two slashes is a path, not a URL.
+        assert_eq!(resolve_href(r"C://runs//unit\out\c.vrt", "a.tif"), "C:/runs/unit/out/a.tif");
+        assert_eq!(resolve_href("C://runs//out//c.vrt", "../../../a.tif"), "C:/a.tif");
     }
 
     #[test]

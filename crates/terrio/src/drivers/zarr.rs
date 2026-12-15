@@ -41,6 +41,7 @@ use super::zarr_store::{Node, Range};
 mod cube;
 mod encode;
 mod multidim;
+use crate::drivers::vector::stored_crs::{is_crs_definition, quote_text};
 use crate::formats::RasterDriver;
 use crate::memfs;
 use crate::ops::window::avx2_rows;
@@ -50,7 +51,7 @@ use crate::{Error, RasterDataset, Result};
 pub(crate) use cube::write as write_cube;
 pub(crate) use multidim::{MdSource, md_open, md_write};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("Zarr: {msg}"))
@@ -2554,40 +2555,129 @@ fn geozarr<const ENGINE: bool>(attrs: &[&Value], shape: impl Fn(&str, &str) -> O
         let (x0, y0) = if node { (b[0] - rx / 2.0, b[3] + ry / 2.0) } else { (b[0], b[3]) };
         g.gt = Some([x0, rx, 0.0, y0, 0.0, -ry]);
     }
-    g.crs = attrs.iter().find_map(|a| proj_crs::<ENGINE>(a));
+    g.crs = proj_crs_of::<ENGINE>(attrs);
     g
 }
 
-/// The CRS of `proj:` attributes (`proj:code`, `proj:wkt2`, `proj:projjson`, or the EOPF
-/// samples' `proj:epsg`). Without the CRS engine (`ENGINE` false), only the EPSG code they name.
+/// The CRS of `proj:` attribute sets (an array's, then its group's...): the first CRS a set gives
+/// ([`proj_crs_read`]), or else an unreadable `proj:wkt2` with the form of a CRS definition, kept
+/// as an unknown CRS. That form is a CRS keyword opening a root whose brackets and quotes balance
+/// (`stored_crs::is_crs_definition`, the vector drivers' policy for a `.prj`): GDAL may read what
+/// terrio cannot, such as a root the CRS engine does not list (`TIMECRS`, `PARAMETRICCRS`,
+/// `DERIVEDPROJCRS`, `IMAGECRS`, `FITTED_CS`; #1292), and the definition is kept for it. Each
+/// unreadable `proj:wkt2` read on the way is reported: kept, or not used, also when a later key
+/// or set gives the CRS (the store's keys disagree). Without the CRS engine (`ENGINE` false),
+/// only the EPSG code they name.
+fn proj_crs_of<const ENGINE: bool>(sets: &[&Value]) -> Option<CrsInfo> {
+    let mut unread = Vec::new();
+    let mut crs = None;
+    for a in sets {
+        let (c, u) = proj_crs_read::<ENGINE>(a);
+        unread.extend(u);
+        if c.is_some() {
+            crs = c;
+            break;
+        }
+    }
+    let kept = if crs.is_none() { unread.iter().position(|(w, _)| wkt_shaped(w) && is_crs_definition(w)) } else { None };
+    for (i, (_, e)) in unread.iter().enumerate() {
+        let what = if Some(i) == kept { "kept as an unknown CRS" } else { "not used" };
+        // The error may quote the attribute, which is not bounded: its first characters, with its
+        // line breaks, control codes and format controls (terminal escapes, bidi overrides) shown
+        // as spaces, as the vector drivers quote a stored definition.
+        let quoted = quote_text(&e.to_string());
+        crate::warnings::warn(format!("Zarr: proj:wkt2 {what} ({})", truncated(&quoted, 200)));
+    }
+    crs.or_else(|| kept.map(|i| crate::crs::SpatialRef::from_wkt(unread[i].0.trim()).to_crs_info()))
+}
+
+/// [`proj_crs_of`] of one attribute set.
+#[cfg(test)]
 fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
+    proj_crs_of::<ENGINE>(&[a])
+}
+
+/// The CRS of one set of `proj:` attributes, and an unreadable `proj:wkt2` passed over (its text
+/// and why). Terrio tries `proj:code`, the EOPF samples' `proj:epsg`, `proj:wkt2` and
+/// `proj:projjson` in that order, and takes the first that gives a CRS. The keys encode the same
+/// CRS (the STAC projection extension's keys), so a key that does not resolve falls through to the
+/// next, and a key that does is not checked against the later ones: a readable `proj:wkt2` gives
+/// its CRS, identified or not, and a `proj:projjson` beside it is not read. A `proj:wkt2` is read
+/// only when it is WKT that the CRS engine reads ([`SpatialRef::parse_literal`], whose WKT reader
+/// is meant to refuse what GDAL 3.13.3's `importFromWkt` refuses; unverified against GDAL itself):
+/// an empty one is skipped, and any other is passed over. Its leading byte-order marks are skipped
+/// with its leading whitespace, as in the stored definition of a vector driver
+/// (`stored_crs::definition`). Without the CRS engine (`ENGINE` false), only the EPSG code they
+/// name.
+///
+/// [`SpatialRef::parse_literal`]: crate::crs::SpatialRef::parse_literal
+fn proj_crs_read<const ENGINE: bool>(a: &Value) -> (Option<CrsInfo>, Option<(&str, crate::Error)>) {
     use crate::crs::SpatialRef;
     if !ENGINE {
         let code = a["proj:code"]
             .as_str()
             .and_then(epsg_code)
             .or_else(|| a["proj:epsg"].as_u64().and_then(|c| u32::try_from(c).ok()))
-            .or_else(|| crate::drivers::vector::projjson::epsg(&a["proj:projjson"]))?;
-        return Some(epsg_only(code));
+            .or_else(|| crate::drivers::vector::projjson::epsg(&a["proj:projjson"]));
+        return (code.map(epsg_only), None);
     }
-    let s = if let Some(code) = a["proj:code"].as_str() {
-        SpatialRef::parse_literal(code).ok()?
-    } else if let Some(code) = a["proj:epsg"].as_u64() {
-        SpatialRef::from_epsg(u32::try_from(code).ok()?).ok()?
-    } else if let Some(w) = a["proj:wkt2"].as_str() {
-        SpatialRef::from_wkt(w)
-    } else if a["proj:projjson"].is_object() {
+    let projjson_crs = || {
         let v = &a["proj:projjson"];
+        if !v.is_object() {
+            return None;
+        }
         match crate::drivers::vector::projjson::epsg(v) {
-            Some(code) => SpatialRef::from_epsg(code).ok()?,
+            Some(code) => SpatialRef::from_epsg(code).ok(),
             // WKT built from PROJJSON, whose names keep a NUL JSON gives (`\u0000`): its names
             // cut there (`wkt_for_files`), so the WKT reads whole.
-            None => SpatialRef::from_wkt(&terrio_crs::wkt_for_files(&crate::drivers::vector::projjson::to_wkt1(v)?)),
+            None => Some(SpatialRef::from_wkt(&terrio_crs::wkt_for_files(&crate::drivers::vector::projjson::to_wkt1(v)?))),
         }
-    } else {
-        return None;
     };
-    Some(s.to_crs_info())
+    let coded = a["proj:code"]
+        .as_str()
+        .and_then(|code| SpatialRef::parse_literal(code).ok())
+        .or_else(|| a["proj:epsg"].as_u64().and_then(|c| u32::try_from(c).ok()).and_then(|c| SpatialRef::from_epsg(c).ok()));
+    if let Some(s) = coded {
+        return (Some(s.to_crs_info()), None);
+    }
+    let wkt = a["proj:wkt2"]
+        .as_str()
+        .map(|wkt| wkt.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
+        .filter(|wkt| !wkt.trim().is_empty());
+    let mut unread = None;
+    if let Some(wkt) = wkt {
+        let read =
+            if wkt_shaped(wkt) { SpatialRef::parse_literal(wkt) } else { Err(crate::Error::InvalidData("not a WKT definition".into())) };
+        match read {
+            Ok(s) => return (Some(s.to_crs_info()), None),
+            Err(e) => unread = Some((wkt, e)),
+        }
+    }
+    (projjson_crs().map(|s| s.to_crs_info()), unread)
+}
+
+/// Text shaped as a WKT definition, a keyword and then its bracket (`PROJCRS[`): not an authority
+/// code, a PROJ string or PROJJSON, which [`SpatialRef::parse_literal`] reads too but GDAL's
+/// `importFromWkt` refuses. The shape only: which keywords name a CRS, and whether the definition
+/// reads, the CRS engine decides. A `proj:wkt2` the engine cannot read must also pass
+/// [`is_crs_definition`] to be kept. That check is stricter about the definition (its root must
+/// be a CRS keyword, and its brackets and quotes must balance), but also accepts a CRS reference
+/// (`is_crs_reference`), which this shape check refuses.
+///
+/// [`SpatialRef::parse_literal`]: crate::crs::SpatialRef::parse_literal
+/// [`is_crs_definition`]: crate::drivers::vector::stored_crs::is_crs_definition
+fn wkt_shaped(s: &str) -> bool {
+    let s = s.trim_start();
+    let key = s.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    key > 0 && s[key..].trim_start().starts_with(['[', '('])
+}
+
+/// `s` cut to its first `max` characters, marked with an ellipsis when cut.
+fn truncated(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &s[..end]).into(),
+        None => s.into(),
+    }
 }
 
 /// An array read as a raster: its spatial and band dimensions.
@@ -2601,6 +2691,10 @@ struct Level {
     bds: Vec<usize>,
     /// Rows stored south first (latitudes increasing), read north-up.
     south_up: bool,
+    /// An overview level's own north-up geotransform, from its array, its layout entry or the
+    /// group holding it (`multiscales_level_geo_transform`), when one places it; `None`
+    /// otherwise, and the full resolution's transform scaled to its size is used.
+    gt: Option<[f64; 6]>,
 }
 
 impl Level {
@@ -2970,6 +3064,12 @@ impl crate::cog::WindowSource for ZarrSource {
         self.levels[1..].iter().map(Level::size).collect()
     }
 
+    /// The level's own transform, if it has one: `levels[0]` is the full resolution, so overview
+    /// `i` is `levels[i + 1]`.
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        self.levels.get(overview.checked_add(1)?)?.gt
+    }
+
     /// A window reads the chunks it covers alone. A group that lists arrays (it holds more than
     /// one), opened by its name, is left to the whole read (as it was), which lists none of them.
     fn reads_by_window(&self) -> bool {
@@ -3214,13 +3314,121 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
             }
             let (w, h) = (a.shape[xd], a.shape[yd]);
             if w <= cols && h <= rows && (w, h) != (cols, rows) && w > 0 && h > 0 && bds.iter().all(|&d| a.shape[d] == array.shape[d]) {
-                levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up });
+                let own = if has_gt {
+                    multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, (xd, yd), (gt, cols, rows))
+                } else {
+                    Ok(None)
+                };
+                // A level whose position cannot be read is not an overview, as one whose array
+                // cannot be read is not: read at a guessed position, it would be misplaced. On a
+                // store whose objects the caller fetches, a read waiting for them is no failure:
+                // the open runs again once they are fetched, so no warning is left from it. The
+                // warning names the store as the caller did, less the credentials of its URL.
+                let own = match own {
+                    Ok(own) => own,
+                    Err(e) => {
+                        if !n.awaits_objects() {
+                            let message = format!("Zarr: overview level {} not used: {e}", n.display());
+                            crate::warnings::warn(crate::vsi::redact_diagnostic_location(&message).into_owned());
+                        }
+                        continue;
+                    }
+                };
+                levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up, gt: own });
             }
         }
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
-    levels.insert(0, Level { array, xd, yd, bds, south_up });
+    levels.insert(0, Level { array, xd, yd, bds, south_up, gt: None });
     Ok((header, ZarrSource { levels, lists_subdatasets, redaction: None }))
+}
+
+/// The north-up geotransform a multiscales level gives itself: the `spatial:transform` (or
+/// `spatial:bbox`) of its array, of its layout entry or else of a group holding it (read only
+/// then), which the multiscales convention (v0.1, "Absolute Positioning") makes the level's own.
+/// Each is tried in turn (its transform, then its bbox, whose rows are taken in the full
+/// resolution's order) and the first that fits the level is taken: one with a pixel size that is
+/// not positive, whose rows run the other way from the full resolution's, or that does not cover
+/// the size of the full resolution's extent (`base_gt` over `cols` x `rows`; its position is not
+/// compared) does not, such as the full resolution's transform kept on a level's array. The
+/// registration and spatial dimensions may come from any of them, then from the full resolution's
+/// attributes (`base`); its transform may not. None when none fits; an error when the group's
+/// metadata cannot be read (not when it is missing, nor when a served store answers with a body
+/// that is not JSON), since the level's position is then unknown.
+fn multiscales_level_geo_transform(
+    a: &Array,
+    node: &Node,
+    item: &Value,
+    ms: &Multiscales,
+    base: &[&Value],
+    (xd, yd): (usize, usize),
+    (base_gt, cols, rows): ([f64; 6], usize, usize),
+) -> Result<Option<[f64; 6]>> {
+    let south_up = base_gt[5] > 0.0;
+    // The registration and spatial dimensions, from the first of `sets`, then of `base`, that has
+    // them: a position is taken from its own set alone.
+    let context = |sets: &[&Value]| {
+        let first = |key: &str| sets.iter().chain(base).map(|v| &v[key]).find(|v| !v.is_null()).cloned().unwrap_or(Value::Null);
+        json!({"spatial:registration": first("spatial:registration"), "spatial:dimensions": first("spatial:dimensions")})
+    };
+    let dim_size = |name: &str| a.dims.iter().position(|d| d == name).map(|i| a.shape[i]);
+    let shape = |y: &str, x: &str| Some((dim_size(y)?, dim_size(x)?));
+    // A level covers the full resolution's extent, to within one of its pixels (its size rounded):
+    // a transform that does not (the full resolution's, a group's of another resolution) is not
+    // the level's. Only the extent's size is compared, not its position: a level may be placed
+    // apart from the full resolution.
+    let covers = |res: f64, n: usize, base_res: f64, base_n: usize| (res * n as f64 - base_res * base_n as f64).abs() <= res * (1.0 + 1e-9);
+    let fits = |gt: &[f64; 6]| {
+        (gt[5] > 0.0) == south_up
+            && gt[1] > 0.0
+            && gt[5] != 0.0
+            && covers(gt[1], a.shape[xd], base_gt[1], cols)
+            && covers(gt[5].abs(), a.shape[yd], base_gt[5].abs(), rows)
+    };
+    // Only the geotransform is taken, so the CRS engine is not used (`geozarr::<false>`): the CRS
+    // stays the full resolution's.
+    // A set's `spatial:transform` is tried first, then, when it does not fit (the full
+    // resolution's kept on a level's array), the set's own `spatial:bbox`. A bbox has no row
+    // order (`geozarr` places it north-up): in a south-up store its rows are stored south first,
+    // as the full resolution's, so its origin is at its bottom (turned north-up again below).
+    let without = |set: &Value, key: &str| {
+        let mut v = set.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove(key);
+        }
+        v
+    };
+    // In a south-up store, a north-up transform as the rows are stored, and back again.
+    let flip_rows = |gt: [f64; 6]| if south_up { [gt[0], gt[1], 0.0, gt[3] + gt[5] * a.shape[yd] as f64, 0.0, -gt[5]] } else { gt };
+    let placed = |set: &Value, ctx: &Value| {
+        geozarr::<false>(&[ctx, &without(set, "spatial:bbox")], shape)
+            .gt
+            .filter(fits)
+            .or_else(|| geozarr::<false>(&[ctx, &without(set, "spatial:transform")], shape).gt.map(flip_rows).filter(fits))
+    };
+    // The level's own attributes, then its layout entry, then a group holding it (which may hold
+    // other levels' arrays too), whose metadata is read only when neither places the level.
+    let ctx = context(&[&a.attrs, item]);
+    let mut gt = placed(&a.attrs, &ctx).or_else(|| placed(item, &ctx));
+    if gt.is_none()
+        && let Some(g) = node.parent().filter(|g| *g != ms.group)
+    {
+        // Read strictly: a group whose metadata cannot be read may place the level. On a served
+        // store, a document that is not JSON counts as missing, as some servers answer unknown
+        // paths with a page (as `zarr_store::Store::probe` does).
+        let served = g.is_served();
+        let doc = |f: &str| match g.json(f) {
+            Err(crate::Error::InvalidData(_)) if served => Ok(None),
+            r => r,
+        };
+        let group = match doc(".zattrs")? {
+            Some(v) => v,
+            None => doc("zarr.json")?.map(|m| m["attributes"].clone()).filter(Value::is_object).unwrap_or(json!({})),
+        };
+        gt = placed(&group, &context(&[&a.attrs, item, &group]));
+    }
+    // Stored south first, read north-up: the origin at the level's top.
+    Ok(gt.map(flip_rows))
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
@@ -3397,22 +3605,25 @@ impl LocalRedaction {
 
     /// Replaces any matched pattern in a single left-to-right pass (longest match first) so text
     /// inserted by an earlier replacement is never re-matched.
+    fn text(&self, m: &str) -> String {
+        let mut out = String::with_capacity(m.len());
+        let mut rest = m;
+        while !rest.is_empty() {
+            if let Some((pat, repl)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
+                out.push_str(repl);
+                rest = &rest[pat.len()..];
+            } else if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
+    }
+
+    /// [`LocalRedaction::text`] of an error's message.
     fn apply(&self, err: Error) -> Error {
         match err {
-            Error::InvalidData(m) => {
-                let mut out = String::with_capacity(m.len());
-                let mut rest = m.as_str();
-                while !rest.is_empty() {
-                    if let Some((pat, repl)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
-                        out.push_str(repl);
-                        rest = &rest[pat.len()..];
-                    } else if let Some(ch) = rest.chars().next() {
-                        out.push(ch);
-                        rest = &rest[ch.len_utf8()..];
-                    }
-                }
-                Error::InvalidData(out)
-            }
+            Error::InvalidData(m) => Error::InvalidData(self.text(&m)),
             e => e,
         }
     }
@@ -3425,11 +3636,22 @@ fn redact_local_error(redaction: &Option<std::sync::Arc<LocalRedaction>>, err: E
     }
 }
 
+/// Runs `f` (an open of a node of a local store), redacting the warnings it raises as its errors
+/// are (see [`LocalRedaction`]), such as an overview level not used.
+fn redacting_warnings<T>(redaction: &Option<std::sync::Arc<LocalRedaction>>, f: impl FnOnce() -> T) -> T {
+    let Some(r) = redaction else { return f() };
+    let (out, raised) = crate::warnings::capture(f);
+    for w in raised {
+        crate::warnings::warn(r.text(&w));
+    }
+    out
+}
+
 /// Reads a local Zarr store or array as a raster.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let node = Node::local(path);
     let redaction = LocalRedaction::new(&node, None, path).map(std::sync::Arc::new);
-    read_node(&node).map_err(|e| redact_local_error(&redaction, e))
+    redacting_warnings(&redaction, || read_node(&node)).map_err(|e| redact_local_error(&redaction, e))
 }
 
 fn read_node(node: &Node) -> Result<RasterDataset> {
@@ -3509,7 +3731,8 @@ pub(crate) fn open_lazy(name: &str) -> Option<Result<crate::LazyRaster>> {
     // A local store is found by its layout whatever its name: read only if Zarr is allowed.
     Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(
         |(node, redaction)| {
-            let (header, mut source) = open_node(&node, true).map_err(|e| redact_local_error(&redaction, e))?;
+            let (header, mut source) =
+                redacting_warnings(&redaction, || open_node(&node, true)).map_err(|e| redact_local_error(&redaction, e))?;
             source.redaction = redaction;
             Ok(crate::LazyRaster::from_source(header, Box::new(source)))
         },
@@ -3532,9 +3755,9 @@ pub(crate) fn open_objects(objects: std::sync::Arc<crate::sparse::SparseObjects>
 pub(crate) fn open_named(name: &str) -> Option<Result<RasterDataset>> {
     let (store, array) = parse_name(name)?;
     Some(
-        super::check_recognised(RasterDriver::Zarr, name)
-            .and_then(|()| open_name(&store, array.as_deref()))
-            .and_then(|(node, redaction)| read_node(&node).map_err(|e| redact_local_error(&redaction, e))),
+        super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(
+            |(node, redaction)| redacting_warnings(&redaction, || read_node(&node)).map_err(|e| redact_local_error(&redaction, e)),
+        ),
     )
 }
 
@@ -3881,6 +4104,8 @@ enum Samples<'a> {
     Le(&'a [u8]),
     /// A raster's samples, written without an encoded copy of the whole raster.
     Typed(&'a RasterData),
+    /// No samples: the array's chunks are written later, by a [`ZarrWriter`].
+    Absent,
 }
 
 /// Writes the samples of `data` from sample `start` into `dst`, little-endian, `size` bytes each:
@@ -3889,6 +4114,7 @@ fn put_le(data: Samples, size: usize, start: usize, dst: &mut [u8]) {
     let data = match data {
         Samples::Le(b) => return dst.copy_from_slice(&b[start * size..][..dst.len()]),
         Samples::Typed(t) => t,
+        Samples::Absent => unreachable!("an array without samples has no chunk to fill"),
     };
     macro_rules! put {
         ($($v:ident),*) => {
@@ -3912,10 +4138,10 @@ fn chunks_in_flight(peak_bytes: usize) -> usize {
     (CHUNK_BATCH_BYTES / peak_bytes.max(1)).max(1)
 }
 
-/// Writes one array (metadata and chunks), returning its metadata documents by file name.
-fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
-    memfs::create_dir_all(dir)?;
-    let (codec, compressor_meta, blosc) = compressor;
+/// Writes the chunks of `a` (the whole array, or a block of it that starts at the chunk `origin` of
+/// the grid of the array it belongs to, and ends on a chunk boundary or at the array's edge).
+fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version, origin: &[usize]) -> Result<()> {
+    let (codec, _, blosc) = compressor;
     let (size, nd) = (a.data_type.size_bytes(), a.shape.len());
     let grid: Vec<usize> = a.shape.iter().zip(a.chunks).map(|(s, c)| s.div_ceil(*c)).collect();
     let chunk_len: usize = a.chunks.iter().product();
@@ -3955,7 +4181,7 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
         } else {
             copy_rows(a, &idx, &mut chunk);
         }
-        let names: Vec<String> = idx.iter().map(|i| i.to_string()).collect();
+        let names: Vec<String> = idx.iter().zip(origin).map(|(i, o)| (i + o).to_string()).collect();
         let file = match version {
             // A scalar's one chunk is `0` (v2) or `c` (v3).
             Version::V2 if nd == 0 => dir.join("0"),
@@ -3977,6 +4203,17 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
     for start in (0..total).step_by(batch) {
         let results = crate::par::map_range_coarse(batch.min(total - start), |i| write_chunk(start + i));
         results.into_iter().collect::<Result<Vec<()>>>()?;
+    }
+    Ok(())
+}
+
+/// Writes one array (metadata and chunks), returning its metadata documents by file name.
+fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
+    memfs::create_dir_all(dir)?;
+    let (_, compressor_meta, blosc) = compressor;
+    let size = a.data_type.size_bytes();
+    if !matches!(a.data, Samples::Absent) {
+        write_chunks(dir, a, compressor, version, &vec![0; a.shape.len()])?;
     }
     let docs = match version {
         Version::V2 => {
@@ -4096,8 +4333,24 @@ fn write_group(dir: &Path, attrs: &Value, version: Version, meta: &mut serde_jso
     Ok(())
 }
 
+/// The shape and chunk shape of a raster's array: `[Y, X]`, or `[Band, Y, X]` with several bands, in
+/// chunks of up to 256 rows and columns (one band), or GDAL's `BLOCKSIZE`, a 0 keeping the default of
+/// its dimension.
+fn array_extent(r: &Raster, block: Option<&[usize]>) -> (Vec<usize>, Vec<usize>) {
+    let (shape, chunks) = if r.bands == 1 {
+        (vec![r.rows, r.cols], vec![r.rows.min(256), r.cols.min(256)])
+    } else {
+        (vec![r.bands, r.rows, r.cols], vec![1, r.rows.min(256), r.cols.min(256)])
+    };
+    let chunks = match block {
+        Some(b) => b.iter().zip(&chunks).map(|(&n, &d)| if n == 0 { d } else { n }).collect(),
+        None => chunks,
+    };
+    (shape, chunks)
+}
+
 /// Writes a raster as the array `name` of the group `dir`, with its coordinate arrays (and grid
-/// mapping variable), adding their metadata to `meta` under `prefix`.
+/// mapping variable), adding their metadata to `meta` under `prefix`; its chunks too, unless `stream`.
 #[allow(clippy::too_many_arguments)]
 fn write_level(
     dir: &Path,
@@ -4109,20 +4362,13 @@ fn write_level(
     band_metadata: &[crate::BandMetadata],
     version: Version,
     conv: Convention,
+    stream: bool,
     meta: &mut serde_json::Map<String, Value>,
     prefix: &str,
 ) -> Result<()> {
     let (xname, yname) = if conv == Convention::Cf { ("x", "y") } else { ("X", "Y") };
-    let (shape, chunks, dims) = if r.bands == 1 {
-        (vec![r.rows, r.cols], vec![r.rows.min(256), r.cols.min(256)], json!([yname, xname]))
-    } else {
-        (vec![r.bands, r.rows, r.cols], vec![1, r.rows.min(256), r.cols.min(256)], json!(["Band", yname, xname]))
-    };
-    // GDAL's `BLOCKSIZE`, a 0 keeping the default of its dimension.
-    let chunks = match block {
-        Some(b) => b.iter().zip(&chunks).map(|(&n, &d)| if n == 0 { d } else { n }).collect(),
-        None => chunks,
-    };
+    let (shape, chunks) = array_extent(r, block);
+    let dims = if r.bands == 1 { json!([yname, xname]) } else { json!(["Band", yname, xname]) };
     let colors: Vec<_> = (0..r.bands)
         .map(|i| band_metadata.get(i).and_then(|b| b.color_interp.as_deref()).unwrap_or(if r.bands == 1 { "Gray" } else { "Undefined" }))
         .collect();
@@ -4158,8 +4404,9 @@ fn write_level(
         attrs["zarr_conventions"] = json!(conventions);
     }
     // Band-major, each band row-major: the array's C order.
-    let array =
-        NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, data: Samples::Typed(&r.data), fill: nodata, dims, attrs };
+    // With `stream`, the raster has no samples: a [`ZarrWriter`] writes the chunks.
+    let data = if stream { Samples::Absent } else { Samples::Typed(&r.data) };
+    let array = NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, data, fill: nodata, dims, attrs };
     for (file, doc) in write_array(&dir.join(name), &array, compressor, version)? {
         meta.insert(format!("{prefix}{name}/{file}"), doc);
     }
@@ -4298,6 +4545,34 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
     write_with(r, nodata, path, compression, &co, &[])
 }
 
+/// The Zarr version of the `FORMAT` creation option: `ZARR_V2` (the default) or `ZARR_V3`.
+fn format_version(co: &[(String, String)]) -> Result<Version> {
+    match co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("FORMAT")).map(|(_, v)| v.to_ascii_uppercase()).as_deref() {
+        None | Some("ZARR_V2") | Some("V2") | Some("2") => Ok(Version::V2),
+        Some("ZARR_V3") | Some("V3") | Some("3") => Ok(Version::V3),
+        Some(other) => Err(Error::InvalidArgument(format!("Zarr format '{other}' is not supported (ZARR_V2, ZARR_V3)"))),
+    }
+}
+
+/// The compressor of `compression` or the `COMPRESS` creation option, and the `BLOCKSIZE` of a raster `r`'s
+/// chunks (`None` when not given). Fails on an unknown compression or level before anything is created.
+fn compressor_and_block(
+    r: &Raster,
+    compression: Option<&str>,
+    co: &[(String, String)],
+    version: Version,
+) -> Result<(Compressor, Option<Vec<usize>>)> {
+    let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    // GDAL's `COMPRESS` creation option, unless the compression is given apart (as for GeoTIFF).
+    let compressor = compressor(compression.or(opt("COMPRESS")), co, version)?;
+    let mut defaults = vec![r.rows.min(256), r.cols.min(256)];
+    if r.bands > 1 {
+        defaults.insert(0, 1);
+    }
+    let block = encode::block_shape(opt("BLOCKSIZE"), &defaults, r.data_type.size_bytes())?;
+    Ok((compressor, block))
+}
+
 /// Writes a raster as a Zarr group (see the module's documentation), with GDAL's creation options
 /// `FORMAT` (`ZARR_V2`, the default, or `ZARR_V3`), `COMPRESS` (`NONE`, `GZIP`, `ZSTD`, and `ZLIB`
 /// in v2; the `compression` argument takes precedence over it) at `ZLIB_LEVEL`, `GZIP_LEVEL` or
@@ -4314,11 +4589,7 @@ pub(crate) fn write_with(
 ) -> Result<()> {
     // The last of a repeated option wins, as in the GeoTIFF writer.
     let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
-    let version = match opt("FORMAT").map(str::to_ascii_uppercase).as_deref() {
-        None | Some("ZARR_V2") | Some("V2") | Some("2") => Version::V2,
-        Some("ZARR_V3") | Some("V3") | Some("3") => Version::V3,
-        Some(other) => return Err(Error::InvalidArgument(format!("Zarr format '{other}' is not supported (ZARR_V2, ZARR_V3)"))),
-    };
+    let version = format_version(co)?;
     let conv = match opt("GEOREFERENCING_CONVENTION").map(str::to_ascii_uppercase).as_deref() {
         None | Some("GDAL") => Convention::Gdal,
         Some("SPATIAL_PROJ") | Some("GEOZARR") => Convention::SpatialProj,
@@ -4334,20 +4605,17 @@ pub(crate) fn write_with(
         Some(m) => crate::ops::Resampling::parse(m)?,
         None => crate::ops::Resampling::Nearest,
     };
-    // GDAL's `COMPRESS` creation option, unless the compression is given apart (as for GeoTIFF).
-    let compression = compression.or(opt("COMPRESS"));
-    // Fail on an unknown compression or level before creating anything.
-    let compressor = compressor(compression, co, version)?;
-    let mut defaults = vec![r.rows.min(256), r.cols.min(256)];
-    if r.bands > 1 {
-        defaults.insert(0, 1);
+    // The pixels are written later, chunk by chunk (see [`ZarrWriter`]): not with overviews, which resample them.
+    let stream = HEADER_ONLY.with(std::cell::Cell::get);
+    if stream && !factors.is_empty() {
+        return Err(Error::Unsupported("Zarr overviews are resampled from the whole raster, which is not written chunk by chunk".into()));
     }
-    let block = encode::block_shape(opt("BLOCKSIZE"), &defaults, r.data_type.size_bytes())?;
+    let (compressor, block) = compressor_and_block(r, compression, co, version)?;
     let block = block.as_deref();
     if memfs::exists(path) {
         return Err(Error::InvalidArgument(format!("{} already exists", path.display())));
     }
-    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("data").to_string();
+    let name = array_name(path).to_string();
     let mut meta = serde_json::Map::new();
 
     // The overviews, resampled from the full resolution.
@@ -4412,18 +4680,198 @@ pub(crate) fn write_with(
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
     }
     write_group(path, &root, version, &mut meta, "")?;
-    write_level(path, &name, r, nodata, &compressor, block, band_metadata, version, conv, &mut meta, "")?;
+    write_level(path, &name, r, nodata, &compressor, block, band_metadata, version, conv, stream, &mut meta, "")?;
     for (f, l) in &levels {
         let group = format!("ovr_{f}x");
         let dir = path.join(&group);
         write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
-        write_level(&dir, &name, &l.raster, nodata, &compressor, block, band_metadata, version, conv, &mut meta, &format!("{group}/"))?;
+        write_level(
+            &dir,
+            &name,
+            &l.raster,
+            nodata,
+            &compressor,
+            block,
+            band_metadata,
+            version,
+            conv,
+            false,
+            &mut meta,
+            &format!("{group}/"),
+        )?;
     }
     if version == Version::V2 {
         let consolidated = json!({"metadata": meta, "zarr_consolidated_format": 1});
         memfs::write(&path.join(".zmetadata"), serde_json::to_string_pretty(&consolidated).unwrap_or_default())?;
     }
     Ok(())
+}
+
+/// The name of the array of a raster written to the store `path`: the store's stem, or `data`.
+fn array_name(path: &Path) -> &str {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("data")
+}
+
+thread_local! {
+    /// Set by [`ZarrWriter::create`] while it writes the store: [`write_with`] then leaves the array's chunks to
+    /// [`ZarrWriter::write_block`]. A flag of the thread rather than a creation option, so that no caller's options
+    /// can give a store without its pixels.
+    static HEADER_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A new Zarr store whose array is written one block at a time, in any order, from several threads,
+/// so that a raster larger than memory (computed block by block) is never held whole.
+///
+/// [`ZarrWriter::create`] writes everything but the array's chunks, as [`write_raster_dataset`](crate::write_raster_dataset)
+/// does for a raster of the same size and options (the group, the array's metadata, the coordinate arrays, the
+/// georeferencing and the consolidated metadata): the store is then complete, its missing chunks reading as the fill
+/// value. [`write_block`](ZarrWriter::write_block) then writes the chunks of a block, the same bytes that the whole
+/// raster's write gives them. Overviews, which resample the whole raster, are not written this way.
+#[derive(Debug)]
+pub struct ZarrWriter {
+    /// The store.
+    dir: PathBuf,
+    /// The array, in the store.
+    array_dir: PathBuf,
+    version: Version,
+    compressor: Compressor,
+    /// The array's shape and chunk shape: `[Y, X]`, or `[Band, Y, X]` with several bands.
+    shape: Vec<usize>,
+    chunks: Vec<usize>,
+    data_type: DataType,
+    fill: Option<f64>,
+    /// Whether the store was removed: blocks being written (which hold a shared guard) end before it is, and
+    /// none is written after, which would bring part of it back.
+    removed: std::sync::RwLock<bool>,
+}
+
+impl ZarrWriter {
+    /// Creates the store at `path` for the raster described by `header` (its size, bands, data type, nodata, CRS and
+    /// geotransform; it holds no pixels) with the creation options and compression of `options`.
+    ///
+    /// # Errors
+    /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster,
+    /// and overviews), or the store cannot be written (what was created is removed).
+    pub fn create(path: &str, header: &RasterDataset, options: &crate::RasterWriteOptions) -> Result<Self> {
+        let dir = Path::new(path);
+        let existed = memfs::exists(dir);
+        let mut o = options.clone();
+        o.driver = Some(RasterDriver::Zarr);
+        // Refused before anything is created.
+        let r = &header.raster;
+        if r.cols == 0 || r.rows == 0 || r.bands == 0 {
+            return Err(Error::InvalidArgument(format!("a raster of {} by {} with {} bands is empty", r.cols, r.rows, r.bands)));
+        }
+        let version = format_version(&o.creation_options)?;
+        let (compressor, block) = compressor_and_block(&header.raster, o.compression.as_deref(), &o.creation_options, version)?;
+        // Cleared on the way out, a panic included, so that the thread's later writes have their chunks.
+        struct HeaderOnly;
+        impl Drop for HeaderOnly {
+            fn drop(&mut self) {
+                HEADER_ONLY.with(|h| h.set(false));
+            }
+        }
+        HEADER_ONLY.with(|h| h.set(true));
+        let guard = HeaderOnly;
+        let written = crate::write_raster_dataset(header, path, &o);
+        drop(guard);
+        if let Err(e) = written {
+            // The write's error is the one returned; a store left in place is reported as a warning.
+            // A store the write never made (its parent is not a directory, say) is no warning.
+            if !existed
+                && let Err(cleanup) = memfs::remove_dir_all(dir)
+                && dir.exists()
+            {
+                crate::warnings::warn(format!("the incomplete Zarr store {path} was not removed: {cleanup}"));
+            }
+            return Err(e);
+        }
+        let (shape, chunks) = array_extent(&header.raster, block.as_deref());
+        let name = array_name(dir);
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            array_dir: dir.join(name),
+            version,
+            compressor,
+            shape,
+            chunks,
+            data_type: header.raster.data_type,
+            fill: header.nodata(),
+            removed: std::sync::RwLock::new(false),
+        })
+    }
+
+    /// The chunk shape of the array, as `(bands, rows, columns)`: a block written whole chunks at a time is a
+    /// multiple of it along each dimension (but at the array's edge).
+    pub fn chunk_shape(&self) -> [usize; 3] {
+        match self.chunks[..] {
+            [y, x] => [1, y, x],
+            [b, y, x] => [b, y, x],
+            _ => unreachable!("a raster's array has two or three dimensions"),
+        }
+    }
+
+    /// Writes the chunks of a block of `shape` `(bands, rows, columns)` at `offset`, its samples band-major, each band
+    /// row-major, in the writer's data type. Blocks are independent: they may be written in any order and at the same time.
+    ///
+    /// # Errors
+    /// When the block is not made of whole chunks (it starts on a chunk boundary, and ends on one or at the array's
+    /// edge), lies beyond the array, or does not match the data type or the number of samples. A failed write may leave
+    /// some of the block's chunks written.
+    pub fn write_block(&self, offset: [usize; 3], shape: [usize; 3], data: &RasterData) -> Result<()> {
+        let skip = 3 - self.shape.len();
+        if offset[..skip].iter().any(|o| *o != 0) || shape[..skip].iter().any(|n| *n != 1) {
+            return Err(Error::InvalidArgument("the array has one band".into()));
+        }
+        let (offset, shape) = (&offset[skip..], &shape[skip..]);
+        if data.data_type() != self.data_type || data.len() != shape.iter().product::<usize>() {
+            return Err(Error::InvalidArgument(format!(
+                "a block of {shape:?} {:?} samples is not {} samples of {:?}",
+                data.data_type(),
+                shape.iter().product::<usize>(),
+                self.data_type
+            )));
+        }
+        for d in 0..shape.len() {
+            let (start, n, chunk, size) = (offset[d], shape[d], self.chunks[d], self.shape[d]);
+            let end = start.saturating_add(n);
+            if n == 0 || start % chunk != 0 || end > size || (end % chunk != 0 && end != size) {
+                return Err(Error::InvalidArgument(format!(
+                    "a block of {n} at {start} along dimension {d} is not made of whole chunks of {chunk} in {size}"
+                )));
+            }
+        }
+        let removed = self.removed.read().unwrap_or_else(|e| e.into_inner());
+        if *removed {
+            return Err(Error::InvalidArgument("the store was removed".into()));
+        }
+        let origin: Vec<usize> = offset.iter().zip(&self.chunks).map(|(o, c)| o / c).collect();
+        let block = NewArray {
+            shape,
+            chunks: &self.chunks,
+            data_type: self.data_type,
+            data: Samples::Typed(data),
+            fill: self.fill,
+            dims: Value::Null,
+            attrs: Value::Null,
+        };
+        write_chunks(&self.array_dir, &block, &self.compressor, self.version, &origin)
+    }
+
+    /// Removes the store, after a failure that leaves it incomplete (the writer is then of no use): once the
+    /// blocks being written have ended, and no other is written.
+    ///
+    /// # Errors
+    /// When part of the store could not be removed (it is left; no block is written to it after this call), or
+    /// it was removed before: a second call removes nothing, not even a store made at the path since.
+    pub fn remove(&self) -> Result<()> {
+        let mut removed = self.removed.write().unwrap_or_else(|e| e.into_inner());
+        if *removed {
+            return Err(Error::InvalidArgument("the store was already removed".into()));
+        }
+        *removed = true;
+        Ok(memfs::remove_dir_all(&self.dir)?)
+    }
 }
 
 #[cfg(test)]
@@ -4493,6 +4941,157 @@ mod tests {
         };
         assert!(crs(&plain).flatten().is_some());
         assert_eq!(crs(&text), crs(&plain));
+    }
+
+    /// The EPSG:32631 PROJJSON of the CRS test data, without its code, so that it is read
+    /// through WKT.
+    fn utm31_projjson_without_code() -> serde_json::Value {
+        let data: serde_json::Value = serde_json::from_str(include_str!("../../../terrio-crs/tests/data/wkt1_proj_reads.json")).unwrap();
+        let mut pj: serde_json::Value = serde_json::from_str(data["projjson"]["projjson"].as_str().unwrap()).unwrap();
+        pj.as_object_mut().unwrap().remove("id");
+        pj
+    }
+
+    /// The PROJ string of a CRS found.
+    fn proj4_of(c: Option<CrsInfo>) -> Option<String> {
+        crate::crs::SpatialRef::from_raster_crs(&c.expect("a CRS")).to_proj4()
+    }
+
+    /// A `proj:code` terrio cannot resolve leaves the `proj:epsg`, `proj:wkt2` or
+    /// `proj:projjson` beside it to be read, as each reads alone.
+    #[test]
+    fn an_unresolved_proj_code_falls_back_to_the_other_proj_keys() {
+        let unresolved = "NOPE:1";
+        assert!(crate::crs::SpatialRef::parse_literal(unresolved).is_err());
+        assert_eq!(proj_crs::<true>(&serde_json::json!({ "proj:code": unresolved })), None);
+        let pj = utm31_projjson_without_code();
+        let wkt = crate::crs::SpatialRef::from_epsg(32631).unwrap().to_wkt().unwrap();
+        for (key, value) in [("proj:epsg", serde_json::json!(32631)), ("proj:wkt2", serde_json::json!(wkt)), ("proj:projjson", pj)] {
+            let alone = proj_crs::<true>(&serde_json::json!({ key: value.clone() }));
+            assert!(alone.is_some(), "{key}");
+            let beside = proj_crs::<true>(&serde_json::json!({ "proj:code": unresolved, key: value }));
+            assert_eq!(beside, alone, "{key}");
+            assert!(proj4_of(beside).is_some_and(|p| p.contains("+zone=31")), "{key}");
+        }
+        // A `proj:epsg` terrio does not know falls through as well.
+        assert!(crate::crs::SpatialRef::from_epsg(1).is_err());
+        let after_epsg = proj_crs::<true>(&serde_json::json!({ "proj:epsg": 1, "proj:wkt2": wkt }));
+        assert_eq!(after_epsg, proj_crs::<true>(&serde_json::json!({ "proj:wkt2": wkt })));
+        assert!(proj4_of(after_epsg).is_some_and(|p| p.contains("+zone=31")));
+    }
+
+    /// An empty `proj:wkt2` beside an unresolved `proj:code` names no CRS, so that the group's is
+    /// read, and is skipped without a warning.
+    #[test]
+    fn an_empty_proj_wkt2_gives_way_to_the_group_crs_without_a_warning() {
+        let array = serde_json::json!({ "proj:code": "NOPE:1", "proj:wkt2": " " });
+        let (crs, warnings) = crate::warnings::capture(|| proj_crs::<true>(&array));
+        assert_eq!(crs, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let group = serde_json::json!({ "proj:code": "EPSG:32631" });
+        let g = geozarr::<true>(&[&array, &group], |_, _| None);
+        assert_eq!(g.crs, proj_crs::<true>(&group));
+        assert!(proj4_of(g.crs).is_some_and(|p| p.contains("+zone=31")));
+    }
+
+    /// An unreadable `proj:wkt2` gives way to the `proj:projjson` beside it, or, with none, to the
+    /// group's CRS, with a warning. Alone, it is not used when it has no CRS definition's form:
+    /// WKT whose root is not a CRS keyword or whose brackets do not close, or an authority code, a
+    /// PROJ string or PROJJSON, which terrio reads elsewhere but are not WKT. With that form (a
+    /// root the CRS engine does not list, #1292, or a definition it refuses), it is kept as an
+    /// unknown CRS, as GDAL may read it: without a code, also when it declares one (an `ID` or
+    /// `AUTHORITY` node), which is not identified from a definition the engine refuses.
+    #[test]
+    fn an_unreadable_proj_wkt2_is_kept_only_in_a_crs_definition_form() {
+        let pj = utm31_projjson_without_code();
+        let group = serde_json::json!({ "proj:code": "EPSG:32631" });
+        let projjson_text = pj.to_string();
+        let not_wkt = ["not wkt", "EPSG:32631", "+proj=utm +zone=31 +datum=WGS84 +units=m +no_defs", projjson_text.as_str()];
+        // A root the CRS engine does not list yet (#1292): once it does, it reads this one, which
+        // then leaves this list.
+        let time_crs = "TIMECRS[\"GPS time\",TDATUM[\"Time origin\",TIMEORIGIN[1980-01-01]],CS[temporal,1],AXIS[\"time (T)\",future],TIMEUNIT[\"day\",86400.0]]";
+        // Definitions declaring EPSG:32631 that the CRS engine refuses: roots it does not list, and
+        // one nested deeper than its WKT reader allows.
+        let time_crs_with_id = "TIMECRS[\"t\",ID[\"EPSG\",32631]]";
+        let fitted_cs = "FITTED_CS[\"x\",PARAM_MT[\"Affine\"],PROJCS[\"y\",AUTHORITY[\"EPSG\",\"32631\"]],AUTHORITY[\"EPSG\",\"32631\"]]";
+        let deep = format!("PROJCS[\"x\",{}AUTHORITY[\"EPSG\",\"32631\"]{}]", "FOO[".repeat(200), "]".repeat(200));
+        let kept_inputs = [time_crs, " PROJCRS[\"x\"] ", time_crs_with_id, fitted_cs, deep.as_str()];
+        let refused_inputs = ["PROJCRS[\"x\",BASEGEOGCRS[", "FOO[\"x\"]", "PROJCRS[\"x\"] trailing"].into_iter().chain(not_wkt);
+        for unreadable in kept_inputs.into_iter().chain(refused_inputs) {
+            let kept = kept_inputs.contains(&unreadable);
+            // Each input given to the CRS engine (shaped as WKT) is one it refuses. The others
+            // never reach it: it reads some of them (`EPSG:32631`) elsewhere.
+            assert!(!kept || wkt_shaped(unreadable), "{unreadable}");
+            if wkt_shaped(unreadable) {
+                assert!(crate::crs::SpatialRef::parse_literal(unreadable).is_err(), "{unreadable}");
+            }
+            let alone = serde_json::json!({ "proj:wkt2": unreadable });
+            let (crs, warnings) = crate::warnings::capture(|| proj_crs::<true>(&alone));
+            let expected = if kept { "Zarr: proj:wkt2 kept as an unknown CRS (" } else { "Zarr: proj:wkt2 not used (" };
+            assert!(warnings.len() == 1 && warnings[0].starts_with(expected), "{unreadable}: {warnings:?}");
+            if kept {
+                let crs = crs.expect(unreadable);
+                assert_eq!((crs.epsg, crs.wkt.as_deref()), (None, Some(unreadable.trim())), "{unreadable}");
+            } else {
+                assert_eq!(crs, None, "{unreadable}");
+            }
+            let beside = serde_json::json!({ "proj:wkt2": unreadable, "proj:projjson": pj.clone() });
+            let (crs, warnings) = crate::warnings::capture(|| proj_crs::<true>(&beside));
+            assert_eq!(crs, proj_crs::<true>(&serde_json::json!({ "proj:projjson": pj.clone() })), "{unreadable}");
+            assert!(warnings.len() == 1 && warnings[0].starts_with("Zarr: proj:wkt2 not used ("), "{unreadable}: {warnings:?}");
+            let (g, warnings) = crate::warnings::capture(|| geozarr::<true>(&[&alone, &group], |_, _| None));
+            assert_eq!(g.crs, proj_crs::<true>(&group), "{unreadable}");
+            assert!(warnings.len() == 1 && warnings[0].starts_with("Zarr: proj:wkt2 not used ("), "{unreadable}: {warnings:?}");
+        }
+    }
+
+    /// A `proj:wkt2` that opens with a byte-order mark reads as it does without one, as a vector
+    /// driver's stored definition does: readable, kept as an unknown CRS, or, a mark alone, empty.
+    #[test]
+    fn a_proj_wkt2_opening_with_a_byte_order_mark_reads_as_without_it() {
+        let wkt = crate::crs::SpatialRef::from_epsg(32631).unwrap().to_wkt().unwrap();
+        let time_crs = "TIMECRS[\"GPS time\",TDATUM[\"Time origin\",TIMEORIGIN[1980-01-01]],CS[temporal,1],AXIS[\"time (T)\",future],TIMEUNIT[\"day\",86400.0]]";
+        for text in [wkt.as_str(), time_crs] {
+            let plain = crate::warnings::capture(|| proj_crs::<true>(&serde_json::json!({ "proj:wkt2": text })));
+            for marked in [format!("\u{feff}{text}"), format!(" \u{feff} {text}")] {
+                let read = crate::warnings::capture(|| proj_crs::<true>(&serde_json::json!({ "proj:wkt2": marked })));
+                assert_eq!(read, plain, "{marked:?}");
+            }
+            assert!(plain.0.is_some(), "{text}");
+        }
+        assert!(
+            proj4_of(proj_crs::<true>(&serde_json::json!({ "proj:wkt2": format!("\u{feff}{wkt}") })))
+                .is_some_and(|p| p.contains("+zone=31"))
+        );
+        let (crs, warnings) = crate::warnings::capture(|| proj_crs::<true>(&serde_json::json!({ "proj:wkt2": "\u{feff}" })));
+        assert_eq!(crs, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// The warning for an unreadable `proj:wkt2` shows the line breaks, control codes and format
+    /// controls of the attribute it quotes as spaces: a terminal escape or a bidi override in the
+    /// store's metadata does not reach the output.
+    #[test]
+    fn the_proj_wkt2_warning_quotes_control_characters_as_spaces() {
+        let hostile = "PROJCRS[\"a\u{1b}[31mb\nc\u{202e}d\u{7}\"";
+        for text in [hostile.to_string(), format!("FOO[{hostile}]")] {
+            let (_, warnings) = crate::warnings::capture(|| proj_crs::<true>(&serde_json::json!({ "proj:wkt2": text })));
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(!warnings[0].chars().any(|c| c.is_control() || c == '\u{202e}'), "{:?}", warnings[0]);
+        }
+    }
+
+    /// The warning for an unreadable `proj:wkt2` quotes at most the start of a long attribute.
+    #[test]
+    fn the_proj_wkt2_warning_quotes_the_start_of_a_long_attribute() {
+        let long = format!("FOO[\"{}\"]", "x".repeat(50_000));
+        let (crs, warnings) = crate::warnings::capture(|| proj_crs::<true>(&serde_json::json!({ "proj:wkt2": long })));
+        assert_eq!(crs, None);
+        assert!(
+            !warnings.is_empty() && warnings.iter().all(|w| w.chars().count() < 300),
+            "{:?}",
+            warnings.iter().map(|w| w.len()).collect::<Vec<_>>()
+        );
     }
 
     /// Authority codes name their EPSG code in either form; other authorities name none.
@@ -5248,6 +5847,184 @@ mod tests {
         assert_eq!(chunks_in_flight(2 * 128 * 1024), 4096);
         assert_eq!(chunks_in_flight(0), 1 << 30);
         assert_eq!(chunks_in_flight(usize::MAX), 1);
+    }
+
+    /// The files of a store, by path relative to it, with their bytes.
+    fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, prefix: &str, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let name = format!("{prefix}{}", e.file_name().to_string_lossy());
+                if e.path().is_dir() {
+                    walk(&e.path(), &format!("{name}/"), out);
+                } else {
+                    out.insert(name, std::fs::read(e.path()).unwrap());
+                }
+            }
+        }
+        let mut out = Default::default();
+        walk(dir, "", &mut out);
+        out
+    }
+
+    /// A store written block by block, in any order, holds the same files, byte for byte, as the whole
+    /// raster written at once, for both Zarr versions, a compression, several bands, a nodata value and
+    /// edges that are not a whole chunk; a block that is not made of whole chunks is refused.
+    #[test]
+    fn a_store_written_block_by_block_is_the_store_written_whole() {
+        let (cols, rows) = (70, 50);
+        let crs = CrsInfo { epsg: Some(32631), ..Default::default() };
+        for (bands, version, compress, nodata) in
+            [(1, "ZARR_V2", "ZSTD", Some(-1.0)), (3, "ZARR_V3", "GZIP", None), (3, "ZARR_V2", "NONE", Some(0.0))]
+        {
+            let values: Vec<u16> = (0..bands * rows * cols).map(|i| (i % 1013) as u16).collect();
+            let r = common::make_raster(
+                cols,
+                rows,
+                bands,
+                RasterData::U16(values.clone()),
+                [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+                crs.clone(),
+                nodata,
+            )
+            .unwrap();
+            let ds = RasterDataset::with_driver(r.clone(), RasterDriver::Zarr, nodata.is_some());
+            let options = crate::RasterWriteOptions {
+                compression: Some(compress.into()),
+                creation_options: vec![
+                    ("FORMAT".into(), version.into()),
+                    ("BLOCKSIZE".into(), if bands == 1 { "16,32" } else { "1,16,32" }.into()),
+                ],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let whole = dir.path().join("whole").join("a.zarr");
+            std::fs::create_dir(whole.parent().unwrap()).unwrap();
+            crate::write_raster_dataset(&ds, whole.to_str().unwrap(), &options).unwrap();
+
+            let blocks = dir.path().join("blocks").join("a.zarr");
+            std::fs::create_dir(blocks.parent().unwrap()).unwrap();
+            let header = RasterDataset::with_driver(
+                Raster { data: RasterData::new_filled(DataType::U16, 0, 0.0), ..r.clone() },
+                RasterDriver::Zarr,
+                nodata.is_some(),
+            );
+            let writer = ZarrWriter::create(blocks.to_str().unwrap(), &header, &options).unwrap();
+            let [cb, cy, cx] = writer.chunk_shape();
+            assert_eq!([cy, cx], [16, 32]);
+            // Blocks of 2 by 1 chunks, the last ones ragged, written last first, as threads would.
+            let mut jobs = Vec::new();
+            for b in (0..bands).step_by(cb) {
+                for y in (0..rows).step_by(2 * cy) {
+                    for x in (0..cols).step_by(cx) {
+                        jobs.push((b, y, x));
+                    }
+                }
+            }
+            for (b, y, x) in jobs.into_iter().rev() {
+                let (nb, ny, nx) = (cb.min(bands - b), (2 * cy).min(rows - y), cx.min(cols - x));
+                let mut part = Vec::new();
+                for band in b..b + nb {
+                    for row in y..y + ny {
+                        part.extend_from_slice(&values[(band * rows + row) * cols + x..][..nx]);
+                    }
+                }
+                writer.write_block([b, y, x], [nb, ny, nx], &RasterData::U16(part)).unwrap();
+            }
+            assert_eq!(tree(&blocks), tree(&whole), "{version} {compress} {bands} bands");
+
+            // After a writer's store on this thread, a whole write has its chunks, whatever its options say.
+            let again = dir.path().join("again").join("a.zarr");
+            std::fs::create_dir(again.parent().unwrap()).unwrap();
+            let mut forged = options.clone();
+            forged.creation_options.push(("@ZARR_STREAM".into(), "YES".into()));
+            crate::write_raster_dataset(&ds, again.to_str().unwrap(), &forged).unwrap();
+            assert_eq!(tree(&again), tree(&whole), "a whole write after a writer's store, with an internal-looking option");
+
+            // Only whole chunks: a start inside a chunk, an end inside one that is not the array's last, a block past the edge.
+            let one = |n: usize| RasterData::U16(vec![1; n]);
+            assert!(writer.write_block([0, 1, 0], [1, 16, 32], &one(16 * 32)).is_err());
+            assert!(
+                writer.write_block([0, 8, 0], [1, 8, 32], &one(8 * 32)).is_err(),
+                "ends on a chunk boundary, but starts inside a chunk"
+            );
+            assert!(writer.write_block([0, 0, 0], [1, 15, 32], &one(15 * 32)).is_err());
+            assert!(writer.write_block([0, 32, 32], [1, 32, 64], &one(32 * 64)).is_err());
+            assert!(writer.write_block([0, 0, 0], [1, 16, 32], &RasterData::F32(vec![1.0; 16 * 32])).is_err());
+            assert_eq!(tree(&blocks), tree(&whole), "refused blocks write nothing");
+
+            // A path that exists is refused and left as it is; a store that fails is removed.
+            assert!(ZarrWriter::create(blocks.to_str().unwrap(), &header, &options).is_err());
+            assert_eq!(tree(&blocks), tree(&whole));
+            let gone = dir.path().join("gone.zarr");
+            let bad = crate::RasterWriteOptions { compression: Some("NOPE".into()), ..options.clone() };
+            assert!(ZarrWriter::create(gone.to_str().unwrap(), &header, &bad).is_err());
+            assert!(!gone.exists());
+            // A raster without a column, a row or a band is refused before anything is written.
+            for (c, r, b) in [(0, rows, bands), (cols, 0, bands), (cols, rows, 0)] {
+                let empty = RasterDataset::with_driver(
+                    Raster { cols: c, rows: r, bands: b, ..header.raster.clone() },
+                    RasterDriver::Zarr,
+                    nodata.is_some(),
+                );
+                assert!(ZarrWriter::create(gone.to_str().unwrap(), &empty, &options).is_err());
+                assert!(!gone.exists());
+            }
+            writer.remove().unwrap();
+            assert!(!blocks.exists());
+            // A second removal is refused, and leaves a store made at the path since.
+            std::fs::create_dir(&blocks).unwrap();
+            assert!(writer.remove().is_err());
+            assert!(blocks.exists());
+            std::fs::remove_dir(&blocks).unwrap();
+            // In memory (`/vsimem/`) too.
+            let name = format!("/vsimem/zarr-writer-test-{}/a.zarr", crate::process_id());
+            let memory = ZarrWriter::create(&name, &header, &options).unwrap();
+            assert!(memfs::exists(Path::new(&name)));
+            memory.remove().unwrap();
+            assert!(!memfs::exists(Path::new(&name)));
+            // A block still being computed when the store is removed does not bring part of it back.
+            assert!(writer.write_block([0, 0, 0], [1, 16, 32], &one(16 * 32)).is_err());
+            assert!(!blocks.exists());
+        }
+    }
+
+    /// A failed creation that made no store warns of none left behind.
+    #[test]
+    fn a_store_never_created_is_not_reported_as_left_behind() {
+        let r = common::make_raster(40, 30, 1, RasterData::U16(vec![0; 1200]), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let header = RasterDataset::with_driver(r, RasterDriver::Zarr, false);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let path = file.join("a.zarr");
+        let _ = crate::warnings::take();
+        assert!(ZarrWriter::create(path.to_str().unwrap(), &header, &crate::RasterWriteOptions::default()).is_err());
+        assert_eq!(crate::warnings::take(), Vec::<String>::new());
+    }
+
+    /// A store that cannot be removed (a directory of it is read-only) is an error, not a silent success.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_that_cannot_be_removed_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = common::make_raster(40, 30, 1, RasterData::U16(vec![0; 1200]), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let header = RasterDataset::with_driver(r, RasterDriver::Zarr, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zarr");
+        let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &crate::RasterWriteOptions::default()).unwrap();
+        let array = path.join("a");
+        assert!(array.is_dir());
+        std::fs::set_permissions(&array, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::File::create(array.join("probe")).is_ok() {
+            // Permissions do not bind this process (root): nothing to check.
+            std::fs::set_permissions(&array, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let removed = writer.remove();
+        std::fs::set_permissions(&array, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(removed.is_err(), "a store left in place is reported");
+        assert!(writer.write_block([0, 0, 0], [1, 30, 40], &RasterData::U16(vec![1; 1200])).is_err(), "and no block is written");
     }
 
     /// ZLIB and GZIP chunks are standard zlib streams and gzip members (read here by flate2, not
@@ -6578,6 +7355,58 @@ mod tests {
         // Uncancelled sampled read still succeeds and preserves sparse chunk selection.
         let ok = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), None).unwrap();
         assert!(ok.is_some());
+    }
+
+    /// The warning that an overview level is not used, raised while a local store named as a
+    /// location is opened, is redacted as the open's errors are.
+    #[cfg(unix)]
+    #[test]
+    fn local_open_warnings_redact_the_store_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("ftp:/user:FAKE-TOKEN@h/ms.zarr");
+        let write = |p: std::path::PathBuf, v: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, v).unwrap();
+        };
+        let array = |p: &str, w: usize, h: usize| {
+            write(
+                store.join(p).join(".zarray"),
+                &json!({"zarr_format": 2, "shape": [h, w], "chunks": [h, w], "dtype": "<f4", "compressor": null,
+                        "fill_value": "NaN", "order": "C", "filters": null})
+                .to_string(),
+            );
+            write(store.join(p).join(".zattrs"), r#"{"_ARRAY_DIMENSIONS": ["y", "x"]}"#);
+        };
+        write(store.join(".zgroup"), r#"{"zarr_format": 2}"#);
+        write(
+            store.join(".zattrs"),
+            &json!({
+                "multiscales": {"layout": [
+                    {"asset": "r10m/b04", "spatial:shape": [4, 6], "spatial:transform": [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]},
+                    {"asset": "r20m/b04", "derived_from": "r10m/b04", "spatial:shape": [2, 3]}
+                ]},
+                "proj:code": "EPSG:32633",
+                "spatial:dimensions": ["y", "x"]
+            })
+            .to_string(),
+        );
+        for g in ["r10m", "r20m"] {
+            write(store.join(g).join(".zgroup"), r#"{"zarr_format": 2}"#);
+        }
+        array("r10m/b04", 6, 4);
+        array("r20m/b04", 3, 2);
+        // The group that alone could place the level is not JSON.
+        write(store.join("r20m/.zattrs"), "{");
+        let node = Node::local(&store).join("r10m/b04");
+        let base = Node::local(&store);
+        let redaction =
+            LocalRedaction::new(&base, Some((&node, "/r10m/b04")), Path::new("ftp://user:FAKE-TOKEN@h/ms.zarr")).map(std::sync::Arc::new);
+        let ((header, source), warnings) = crate::warnings::capture(|| redacting_warnings(&redaction, || open_node(&node, true).unwrap()));
+        assert_eq!(source.levels.len(), 1, "the level is not used");
+        assert_eq!((header.raster.cols, header.raster.rows), (6, 4));
+        let w = warnings.iter().find(|w| w.contains("overview level")).unwrap_or_else(|| panic!("{warnings:?}"));
+        assert!(w.contains("ftp://h/ms.zarr"), "expected the redacted location: {w}");
+        assert!(!w.contains("FAKE-TOKEN") && !w.contains("user:"), "leaked credentials: {w}");
     }
 
     #[cfg(unix)]

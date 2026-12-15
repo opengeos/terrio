@@ -113,7 +113,7 @@ fn names_credential(query: &str) -> bool {
 }
 
 /// `text` with its `%XX` escapes decoded. Invalid escapes are kept; decoded bytes that are not UTF-8 become U+FFFD.
-fn percent_decoded(text: &str) -> String {
+pub(crate) fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

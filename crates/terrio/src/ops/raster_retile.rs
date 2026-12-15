@@ -602,6 +602,7 @@ fn manifests(
 
 /// Write a confined local directory, preserving existing files with resume.
 pub fn to_directory(sources: &mut [RetileSource<'_>], o: &RetileOptions, output: &std::path::Path, resume: bool) -> Result<TileReport> {
+    crate::dataset::ensure_local_output_path(output)?;
     plan(sources, o)?;
     let mut sink = super::raster_tile::folder::DirectorySink::new(output, resume)?;
     generate(sources, o, &mut sink)

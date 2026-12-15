@@ -2469,12 +2469,12 @@ mod tests {
     fn block_rows_in_fewer_rows_are_the_same_overviews() {
         use Method::*;
         // A ratio of 2, and one of about 3 that no power of two gives.
-        for (src, dst) in [((4096usize, 200usize), (2048usize, 100usize)), ((4001, 203), (1333, 67))] {
+        for (src, dst) in [((2400usize, 200usize), (1200usize, 100usize)), ((2401, 203), (800, 67))] {
             let values: Vec<f64> = (0..src.0 * src.1)
                 .map(|i| match (i % src.0, i / src.0) {
                     (c, _) if c < 1034 => f64::INFINITY,
-                    (c, r) if c > 2600 && (c + r) % 53 == 0 => f64::NAN,
-                    (c, r) if c > 3000 && (c + r) % 41 == 0 => 7.0,
+                    (c, r) if c > 1500 && (c + r) % 53 == 0 => f64::NAN,
+                    (c, r) if c > 1800 && (c + r) % 41 == 0 => 7.0,
                     (c, r) => c as f64 * 0.37 + r as f64 * 1.3 - 1500.0,
                 })
                 .collect();
@@ -2506,10 +2506,14 @@ mod tests {
                                 let label = format!("{dt:?} {method:?} nodata {nodata:?} nan_aware {nan_aware}, {rows} rows");
                                 assert!(same(&reference, &run(&plan(64, Some(rows)))), "{label}: fewer rows");
                             }
-                            // Chunks of another width (a plan of one band: 2048 columns) do change them.
-                            let wider = !same(&reference, &run(&plan(1, None)));
-                            let fallback = src.0 == 4096 && dt == DataType::F64 && matches!(method, Cubic | Lanczos) && nodata.is_none();
-                            assert!(!fallback || wider, "{dt:?} {method:?}: a wider chunk should change the pixels near the infinities");
+                            // Chunks of another width (a plan of one band: all 1200 columns) do change them.
+                            if src.0 == 2400 && dt == DataType::F64 && matches!(method, Cubic | Lanczos) && nodata.is_none() {
+                                let wider = run(&plan(1, None));
+                                assert!(
+                                    !same(&reference, &wider),
+                                    "{dt:?} {method:?}: a wider chunk should change the pixels near the infinities"
+                                );
+                            }
                         }
                     }
                 }

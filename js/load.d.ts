@@ -10,12 +10,16 @@ export interface LoadOptions {
   /** The lighter module, `terrio-js/core` (single-threaded). */
   core?: boolean;
   /**
-   * The module with 64-bit memory, `terrio-js/memory64`, for datasets larger than 4 GB, where the
-   * runtime supports it; elsewhere a 32-bit module loads, as without it (see `onFallback`). It is
-   * single-threaded (`threads` is not used), and cannot be combined with `core`.
+   * The module with 64-bit memory, the package `terrio-js-memory64`, for datasets larger than
+   * 4 GB, where the runtime supports it; elsewhere a 32-bit module loads, as without it (see
+   * `onFallback`). It is single-threaded (`threads` is not used), and cannot be combined with
+   * `core`.
    */
   memory64?: boolean;
-  /** Called with the error when the threaded or memory64 module could not be used. */
+  /**
+   * Called with the error when the threaded or memory64 module could not be used, including when
+   * its package (`terrio-js-threads`, `terrio-js-memory64`) cannot be imported.
+   */
   onFallback?: (error: unknown) => void;
 }
 

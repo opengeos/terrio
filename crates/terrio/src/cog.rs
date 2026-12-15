@@ -452,6 +452,12 @@ pub(crate) trait WindowSource: Send + Sync {
     }
     /// The sizes `(width, height)` of the overviews, largest first.
     fn overviews(&self) -> Vec<(usize, usize)>;
+    /// The north-up geotransform of an overview (numbered from 0) that the format places itself,
+    /// apart from the full resolution's scaled to the overview's size (a GeoZarr multiscales
+    /// level's `spatial:transform`): by default, none, and the scaled one is used.
+    fn overview_geo_transform(&self, _overview: usize) -> Option<[f64; 6]> {
+        None
+    }
     /// Whether this source carries an external `.ovr` sidecar (through a shared wrapper).
     fn has_sidecar_ovr(&self) -> bool {
         false
@@ -719,6 +725,11 @@ impl WindowSource for SharedRaster {
     }
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.lock().map(|reader| reader.overviews()).unwrap_or_default()
+    }
+    // A poisoned lock gives `None` here (the scaled transform); the level's read itself then
+    // fails on the same lock (`SharedRaster::lock`).
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        self.lock().ok()?.source_overview_geo_transform(overview)
     }
     fn has_sidecar_ovr(&self) -> bool {
         self.lock().is_ok_and(|reader| reader.has_sidecar_ovr())
@@ -2207,9 +2218,22 @@ impl LazyRaster {
     /// The geotransform of an overview (or of the full-resolution image for `None`).
     pub fn level_geo_transform(&self, overview: Option<usize>) -> Result<[f64; 6]> {
         let (w, h) = self.level_size(overview)?;
+        if let Some(gt) = overview.and_then(|i| self.source_overview_geo_transform(i)) {
+            return Ok(gt);
+        }
         let gt = self.geo_transform();
         let (sx, sy) = (self.width() as f64 / w as f64, self.height() as f64 / h as f64);
         Ok([gt[0], gt[1] * sx, gt[2] * sy, gt[3], gt[4] * sx, gt[5] * sy])
+    }
+
+    /// The geotransform the source places an overview at itself
+    /// ([`WindowSource::overview_geo_transform`]): none for GeoTIFFs, rasters in memory and
+    /// overviews of an external `.ovr`.
+    pub(crate) fn source_overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        match (&self.inner, &self.sidecar_ovr) {
+            (Inner::Source(_, s), None) => s.overview_geo_transform(overview),
+            _ => None,
+        }
     }
 
     pub(crate) fn level_size(&self, overview: Option<usize>) -> Result<(usize, usize)> {

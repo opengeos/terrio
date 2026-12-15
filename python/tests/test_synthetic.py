@@ -183,7 +183,10 @@ def test_write_vector_formats(tmp_path, ext):
 
 @pytest.mark.parametrize("ext", ["gpkg", "fgb"])
 def test_write_vector_of_a_dataset_or_layer_reads_back_the_same(tmp_path, ext):
-    """A layer, a dataset of one layer and a list of one layer write the same, and leave the source as it was."""
+    """A layer, a dataset of one layer and a list of one layer write the same.
+
+    Writing leaves the source as it was.
+    """
     src = tmp_path / f"squares.{ext}"
     terrio.write_vector(POLYGONS, str(src))
     ds = terrio.open_vector(str(src))
@@ -204,7 +207,11 @@ def test_write_vector_warnings_are_issued_after_the_layer_is_released(tmp_path):
         {
             "type": "FeatureCollection",
             "features": [
-                {"type": "Feature", "properties": {"geom": "a"}, "geometry": {"type": "Point", "coordinates": [1, 2]}}
+                {
+                    "type": "Feature",
+                    "properties": {"geom": "a"},
+                    "geometry": {"type": "Point", "coordinates": [1, 2]},
+                }
             ],
         },
         name="points",

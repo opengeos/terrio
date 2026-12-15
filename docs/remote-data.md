@@ -425,6 +425,7 @@ The GDAL variable is read when the terrio one is not set.
 | `TERRIO_JSON_MAX_SIZE` (bytes; `K`, `M`, `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 
 Transient errors (connection failures, HTTP 429, 500, 502, 503, 504) are retried with backoff.
+For reads, a response's `Retry-After` (seconds or a date, at most 60 s) is the shortest wait before that retry.
 Signatures and SAS tokens are hidden in logs and error messages.
 
 Native HTTPS reads trust the compiled Mozilla roots by default. To add a private

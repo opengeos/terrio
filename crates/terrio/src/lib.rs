@@ -330,6 +330,8 @@ pub mod stac;
 mod stacta;
 pub mod stream;
 mod tiff_mask;
+#[cfg(fs)]
+mod update_lock;
 pub mod vfs;
 pub mod vsi;
 pub mod warnings;
@@ -369,7 +371,7 @@ pub use drivers::vector::shapefile::{OrganizePolygons, ShapefileOptions};
 pub use drivers::vector::wfs::{WfsOpenOptions, is_service as is_wfs_service};
 pub use drivers::vector::xlsx_options::{XlsxColumnWidth, XlsxFieldTypes, XlsxHeaders, XlsxOptions};
 #[cfg(feature = "zarr")]
-pub use drivers::zarr::ZarrArray;
+pub use drivers::zarr::{ZarrArray, ZarrWriter};
 pub use error::{Error, Result};
 pub use float_read::FloatReadOptions;
 /// The `ndarray` crate, of the version terrio's array views of raster pixels use.

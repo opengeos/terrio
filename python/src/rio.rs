@@ -786,7 +786,16 @@ fn write_copy_vrt(py: Python<'_>, dst_path: String, spec: &Bound<'_, PyDict>) ->
         has_mask,
         mask_block_size,
     };
-    py.detach_result(move || vrt_spec.write(&dst_path)).py()
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        py.detach_result(move || vrt_spec.write(&dst_path)).py()
+    }
+    // Pyodide: terrio reads no VRT files in WebAssembly, so it writes none either.
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (py, vrt_spec, dst_path);
+        Err::<(), _>(terrio::Error::Unsupported("VRT files are not supported in WebAssembly".into())).py()
+    }
 }
 
 /// GDAL's RPC transformer (`GDALCreateRPCTransformerV2`): pixel/line to WGS 84 longitude and
