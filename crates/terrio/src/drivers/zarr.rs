@@ -2585,8 +2585,11 @@ fn proj_crs_of<const ENGINE: bool>(sets: &[&Value]) -> Option<CrsInfo> {
     };
     for (i, (_, e)) in unread.iter().enumerate() {
         let what = if Some(i) == kept { "kept as an unknown CRS" } else { "not used" };
-        // The error may quote the attribute, which is not bounded: its first characters.
-        crate::warnings::warn(format!("Zarr: proj:wkt2 {what} ({})", truncated(&e.to_string(), 200)));
+        // The error may quote the attribute, which is not bounded: its first characters, with its
+        // line breaks, control codes and format controls (terminal escapes, bidi overrides) shown
+        // as spaces, as the vector drivers quote a stored definition.
+        let quoted = crate::drivers::vector::stored_crs::quote_text(&e.to_string());
+        crate::warnings::warn(format!("Zarr: proj:wkt2 {what} ({})", truncated(&quoted, 200)));
     }
     crs.or_else(|| kept.map(|i| crate::crs::SpatialRef::from_wkt(unread[i].0.trim()).to_crs_info()))
 }
@@ -2604,7 +2607,8 @@ fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
 /// the next. A `proj:wkt2` is read only when it is WKT that the CRS engine reads
 /// ([`SpatialRef::parse_literal`], whose WKT reader is meant to refuse what GDAL 3.13.3's
 /// `importFromWkt` refuses; unverified against GDAL itself): an empty one is skipped, and any
-/// other is passed over. Without the CRS engine (`ENGINE` false), only the EPSG code they name.
+/// other is passed over. Its leading byte-order marks are skipped with its leading whitespace, as
+/// in the stored definition of a vector driver (`stored_crs::definition`). Without the CRS engine (`ENGINE` false), only the EPSG code they name.
 ///
 /// [`SpatialRef::parse_literal`]: crate::crs::SpatialRef::parse_literal
 fn proj_crs_read<const ENGINE: bool>(a: &Value) -> (Option<CrsInfo>, Option<(&str, crate::Error)>) {
@@ -2635,7 +2639,10 @@ fn proj_crs_read<const ENGINE: bool>(a: &Value) -> (Option<CrsInfo>, Option<(&st
         .and_then(|code| SpatialRef::parse_literal(code).ok())
         .or_else(|| a["proj:epsg"].as_u64().and_then(|c| u32::try_from(c).ok()).and_then(|c| SpatialRef::from_epsg(c).ok()))
         .or_else(|| {
-            let wkt = a["proj:wkt2"].as_str().filter(|wkt| !wkt.trim().is_empty())?;
+            let wkt = a["proj:wkt2"]
+                .as_str()
+                .map(|wkt| wkt.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
+                .filter(|wkt| !wkt.trim().is_empty())?;
             let read = if wkt_shaped(wkt) {
                 SpatialRef::parse_literal(wkt)
             } else {
@@ -4675,6 +4682,42 @@ mod tests {
             let (g, warnings) = crate::warnings::capture(|| geozarr::<true>(&[&alone, &group], |_, _| None));
             assert_eq!(g.crs, proj_crs::<true>(&group), "{unreadable}");
             assert!(warnings.len() == 1 && warnings[0].starts_with("Zarr: proj:wkt2 not used ("), "{unreadable}: {warnings:?}");
+        }
+    }
+
+    /// A `proj:wkt2` that opens with a byte-order mark reads as it does without one, as a vector
+    /// driver's stored definition does: readable, kept as an unknown CRS, or, a mark alone, empty.
+    #[test]
+    fn a_proj_wkt2_opening_with_a_byte_order_mark_reads_as_without_it() {
+        let wkt = crate::crs::SpatialRef::from_epsg(32631).unwrap().to_wkt().unwrap();
+        let time_crs = "TIMECRS[\"GPS time\",TDATUM[\"Time origin\",TIMEORIGIN[1980-01-01]],CS[temporal,1],AXIS[\"time (T)\",future],TIMEUNIT[\"day\",86400.0]]";
+        for text in [wkt.as_str(), time_crs] {
+            let plain = crate::warnings::capture(|| proj_crs::<true>(&serde_json::json!({ "proj:wkt2": text })));
+            for marked in [format!("\u{feff}{text}"), format!(" \u{feff} {text}")] {
+                let read = crate::warnings::capture(|| proj_crs::<true>(&serde_json::json!({ "proj:wkt2": marked })));
+                assert_eq!(read, plain, "{marked:?}");
+            }
+            assert!(plain.0.is_some(), "{text}");
+        }
+        assert!(
+            proj4_of(proj_crs::<true>(&serde_json::json!({ "proj:wkt2": format!("\u{feff}{wkt}") })))
+                .is_some_and(|p| p.contains("+zone=31"))
+        );
+        let (crs, warnings) = crate::warnings::capture(|| proj_crs::<true>(&serde_json::json!({ "proj:wkt2": "\u{feff}" })));
+        assert_eq!(crs, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// The warning for an unreadable `proj:wkt2` shows the line breaks, control codes and format
+    /// controls of the attribute it quotes as spaces: a terminal escape or a bidi override in the
+    /// store's metadata does not reach the output.
+    #[test]
+    fn the_proj_wkt2_warning_quotes_control_characters_as_spaces() {
+        let hostile = "PROJCRS[\"a\u{1b}[31mb\nc\u{202e}d\u{7}\"";
+        for text in [hostile.to_string(), format!("FOO[{hostile}]")] {
+            let (_, warnings) = crate::warnings::capture(|| proj_crs::<true>(&serde_json::json!({ "proj:wkt2": text })));
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(!warnings[0].chars().any(|c| c.is_control() || c == '\u{202e}'), "{:?}", warnings[0]);
         }
     }
 

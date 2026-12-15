@@ -33,8 +33,9 @@ pub(super) fn definition<'a>(text: &'a str, source: Option<&str>) -> Option<&'a 
     None
 }
 
-/// Quotes diagnostic text using the whitespace/control policy of [`quoted_as_space`].
-pub(super) fn quote_text(text: &str) -> String {
+/// Quotes diagnostic text using the whitespace/control policy of [`quoted_as_space`]. The Zarr
+/// driver quotes an unreadable `proj:wkt2` with it too.
+pub(crate) fn quote_text(text: &str) -> String {
     text.chars().map(|c| if quoted_as_space(c) { ' ' } else { c }).collect()
 }
 
