@@ -272,6 +272,38 @@ fn geozarr_conventions_are_read() {
     }
 }
 
+/// A multiscales level placed apart from the full resolution keeps its own position: the
+/// `spatial:transform` of its layout entry, which the multiscales convention (v0.1, "Absolute
+/// Positioning") makes the level's absolute georeferencing, not the full resolution's transform
+/// scaled to the level's size.
+#[test]
+fn multiscales_levels_keep_their_own_spatial_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("s2_offset.zarr");
+    write_spec_store(&store, false);
+    // The 20 m level offset by half a 10 m pixel (5 m east and south), as a pyramid of pixel
+    // centres places it: `translation` in the 10 m level's pixels, `spatial:transform` absolute.
+    let root = store.join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    let level = &mut meta["attributes"]["multiscales"]["layout"][1];
+    level["transform"]["translation"] = json!([0.5, 0.5]);
+    level["spatial:transform"] = json!([20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    std::fs::write(&root, meta.to_string()).unwrap();
+
+    let p = store.to_str().unwrap();
+    let mut r = terrio::open_raster_lazy(p).unwrap();
+    assert_eq!(r.geo_transform(), [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
+    assert_eq!(r.overviews(), [(3, 2)]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let whole = r.read_window(Window::new(0, 0, 3, 2), &WindowOptions { bands: vec![], overview: Some(0) }).unwrap();
+    assert_eq!(whole.geo_transform(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    assert_eq!(whole.raster.data.to_f64_vec(), [0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
+    // A window of the level: offset from the level's origin, not the full resolution's.
+    let part = r.read_window(Window::new(1, 1, 2, 1), &WindowOptions { bands: vec![], overview: Some(0) }).unwrap();
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
 fn sample_raster() -> RasterDataset {
     let cfg = RasterConfig {
         cols: 600,

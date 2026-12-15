@@ -2601,6 +2601,9 @@ struct Level {
     bds: Vec<usize>,
     /// Rows stored south first (latitudes increasing), read north-up.
     south_up: bool,
+    /// An overview level's own north-up geotransform (its `spatial:` attributes), when it has
+    /// one; else the full resolution's, scaled to its size.
+    gt: Option<[f64; 6]>,
 }
 
 impl Level {
@@ -2970,6 +2973,10 @@ impl crate::cog::WindowSource for ZarrSource {
         self.levels[1..].iter().map(Level::size).collect()
     }
 
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        self.levels.get(overview + 1)?.gt
+    }
+
     /// A window reads the chunks it covers alone. A group that lists arrays (it holds more than
     /// one), opened by its name, is left to the whole read (as it was), which lists none of them.
     fn reads_by_window(&self) -> bool {
@@ -3214,13 +3221,43 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
             }
             let (w, h) = (a.shape[xd], a.shape[yd]);
             if w <= cols && h <= rows && (w, h) != (cols, rows) && w > 0 && h > 0 && bds.iter().all(|&d| a.shape[d] == array.shape[d]) {
-                levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up });
+                let gt = if has_gt { level_geo_transform(&a, &n, item, ms, &attr_sets, yd, south_up) } else { None };
+                levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up, gt });
             }
         }
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
-    levels.insert(0, Level { array, xd, yd, bds, south_up });
+    levels.insert(0, Level { array, xd, yd, bds, south_up, gt: None });
     Ok((header, ZarrSource { levels, lists_subdatasets, redaction: None }))
+}
+
+/// The north-up geotransform a multiscales level gives itself: the `spatial:transform` (or
+/// `spatial:bbox`) of its array, of its group or of its layout entry, which the multiscales
+/// convention (v0.1, "Absolute Positioning") makes the level's own. The registration and spatial
+/// dimensions may come from the full resolution's attributes (`base`), its transform may not.
+/// None when the level has none, or one whose rows run the other way from the full resolution's.
+fn level_geo_transform(
+    a: &Array,
+    node: &Node,
+    item: &Value,
+    ms: &Multiscales,
+    base: &[&Value],
+    yd: usize,
+    south_up: bool,
+) -> Option<[f64; 6]> {
+    let group = node.parent().filter(|g| *g != ms.group).map(|g| group_attrs(&g)).unwrap_or(json!({}));
+    let inherited = |key: &str| base.iter().map(|v| &v[key]).find(|v| !v.is_null()).cloned().unwrap_or(Value::Null);
+    let context = json!({"spatial:registration": inherited("spatial:registration"), "spatial:dimensions": inherited("spatial:dimensions")});
+    let dim_size = |name: &str| a.dims.iter().position(|d| d == name).map(|i| a.shape[i]);
+    let gt = geozarr::<false>(&[&a.attrs, &group, item, &context], |y, x| Some((dim_size(y)?, dim_size(x)?))).gt?;
+    if (gt[5] > 0.0) != south_up || gt[1] <= 0.0 || gt[5] == 0.0 {
+        return None;
+    }
+    if !south_up {
+        return Some(gt);
+    }
+    // Stored south first, read north-up: the origin at the level's top.
+    Some([gt[0], gt[1], 0.0, gt[3] + gt[5] * a.shape[yd] as f64, 0.0, -gt[5]])
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
