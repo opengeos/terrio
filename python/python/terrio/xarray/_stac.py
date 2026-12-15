@@ -22,6 +22,7 @@ import xarray
 from affine import Affine
 
 from terrio import _terrio
+from terrio._terrio import _redact_diagnostic_location as _redact
 from terrio.rio import warp
 from terrio.rio.crs import CRS
 from terrio.rio.env import Env
@@ -172,7 +173,8 @@ class _AssetReader:
             with _read_options(), pool.acquire() as raster:
                 if raster.count != 1:
                     raise ValueError(
-                        f"{pool.path} has {raster.count} bands: open_stac reads single-band assets"
+                        f"{_redact(pool.path)} has {raster.count} bands: open_stac reads "
+                        "single-band assets"
                     )
                 data = raster.read(
                     [1], window=(left - col, top - row, right - left, bottom - top), overview=None
@@ -181,7 +183,7 @@ class _AssetReader:
             data = np.asarray(data)
             if data.dtype != self.native:
                 raise ValueError(
-                    f"{pool.path} has data type {data.dtype}, but the cube's variable is "
+                    f"{_redact(pool.path)} has data type {data.dtype}, but the cube's variable is "
                     f"{self.native} (that of the first item's file)"
                 )
             data = self._decoded(data, step)
@@ -401,7 +403,14 @@ def _region(geometry: Any, crs: Any) -> Any:
         layer = _terrio.Layer.from_geojson(
             {
                 "type": "FeatureCollection",
-                "features": [{"type": "Feature", "properties": {}, "geometry": g} for g in layer],
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {},
+                        "geometry": getattr(g, "__geo_interface__", g),
+                    }
+                    for g in layer
+                ],
             },
             crs=wkt,
         )
@@ -669,7 +678,7 @@ def open_stac(
         NoDataInBounds: If no item touches `geometry`.
         TypeError: If `items` is not STAC items.
     """
-    if chunks is None:
+    if chunks in (None, 0):  # False too
         raise ValueError("open_stac is lazy and needs chunks (dask)")
     import dask.array  # before any file is opened
     from dask.base import tokenize

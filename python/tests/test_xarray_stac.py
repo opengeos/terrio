@@ -300,8 +300,9 @@ def test_chunks_are_whole_multiples_of_the_source_tiles(items):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         txr.open_stac(items, ["red"], chunks=TILE)
-    with pytest.raises(ValueError, match="chunks"):
-        txr.open_stac(items, ["red"], chunks=None)
+    for missing in (None, False, 0):
+        with pytest.raises(ValueError, match="chunks"):
+            txr.open_stac(items, ["red"], chunks=missing)
 
 
 def test_a_chunk_reads_only_the_items_covering_it(items, monkeypatch):
@@ -707,3 +708,59 @@ def test_an_asset_with_its_own_crs_takes_none_of_its_items_grid(items):
     assert own.crs is not None and own.transform is None and own.shape is None
     inherited = _stac._entry(item, "red", bare)
     assert inherited.transform is not None and inherited.shape == (5, 5)
+
+
+def test_every_form_of_an_area_gives_the_same_cube(items):
+    from terrio.rio import warp
+
+    shapely = pytest.importorskip("shapely")
+    west, south, east, north = bounds = warp.transform_bounds(
+        "EPSG:32631", "EPSG:4326", X0 + 500, Y0 - 1500, X0 + 1500, Y0 - 500
+    )
+    middle = (west + east) / 2
+    box = shapely.box(*bounds)
+    halves = [shapely.box(west, south, middle, north), shapely.box(middle, south, east, north)]
+    feature = {"type": "Feature", "properties": {}, "geometry": box.__geo_interface__}
+    expected = txr.open_stac(items, ["red"], geometry=bounds)
+    assert 0 < expected.sizes["x"] and 0 < expected.sizes["y"]
+    for geometry in (
+        box,
+        [box],
+        halves,
+        tuple(halves),
+        [halves[0], halves[1].__geo_interface__],
+        box.__geo_interface__,
+        [box.__geo_interface__],
+        feature,
+        {"type": "FeatureCollection", "features": [feature]},
+        box.wkt,
+    ):
+        xr.testing.assert_identical(txr.open_stac(items, ["red"], geometry=geometry), expected)
+
+
+def test_errors_of_reads_do_not_show_the_signature_of_an_url(tmp_path):
+    _write(tmp_path / "a.tif", 1, _transform(0, 0))
+    _write(tmp_path / "type.tif", 1, _transform(0, 0), dtype="int16")
+    with rio.open(tmp_path / "a.tif") as src:
+        profile, pixels = dict(src.profile, count=2), src.read()
+    with rio.open(tmp_path / "bands.tif", "w", **profile) as dst:
+        dst.write(np.concatenate([pixels, pixels]))
+    server = Server(tmp_path)
+
+    def item(name, day):
+        return _item(name, f"2023-07-0{day}T00:00:00Z",
+                     lambda n, b: f"{server.url}/{n}.tif?X-Amz-Signature=SECRET&sig=SECRET",
+                     _transform(0, 0))  # fmt: skip
+
+    try:
+        for name, message in (
+            ("type", "data type int16"),
+            ("bands", "2 bands"),
+            ("gone", "gone.tif"),
+        ):
+            cube = txr.open_stac([item("a", 1), item(name, 2)], ["red"])
+            with pytest.raises(Exception, match=message) as caught:
+                cube.red.values  # noqa: B018
+            assert f"{name}.tif" in str(caught.value) and "SECRET" not in str(caught.value)
+    finally:
+        server.close()
