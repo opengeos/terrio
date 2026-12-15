@@ -175,20 +175,21 @@ pub fn corpus(parts: &[&[u8]]) -> Vec<(String, String, String, Value)> {
 /// differing paths and form, with the CRSs that have it.
 pub fn grouped(corpus: &[(String, String, String, Value)], differences: fn(&str, &Value) -> String) -> String {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    let chunk = corpus.len().div_ceil(threads);
-    let found: Vec<(String, String, String)> = std::thread::scope(|s| {
-        let handles: Vec<_> = corpus
-            .chunks(chunk)
-            .map(|part| {
+    let mut found: Vec<(usize, String, String, String)> = std::thread::scope(|s| {
+        // Each thread takes one text in `threads`, as some kinds of CRS take longer than others.
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
                 s.spawn(move || {
-                    part.iter().map(|(code, form, text, proj)| (differences(text, proj), form.clone(), code.clone())).collect::<Vec<_>>()
+                    let part = corpus.iter().enumerate().skip(t).step_by(threads);
+                    part.map(|(i, (code, form, text, proj))| (i, differences(text, proj), form.clone(), code.clone())).collect::<Vec<_>>()
                 })
             })
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
+    found.sort_unstable_by_key(|f| f.0);
     let mut groups: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for (d, form, code) in found {
+    for (_, d, form, code) in found {
         if !d.is_empty() {
             groups.entry((d, form)).or_default().push(code);
         }
