@@ -122,3 +122,15 @@ fn warps_read_the_assigned_crs() {
     assert!((west - 4.491576420597607).abs() < 1e-9, "{west}");
     assert_eq!((out.raster.cols, out.raster.rows), (69, 41));
 }
+
+#[test]
+fn clearing_names_on_a_raster_without_band_metadata_adds_none() {
+    let mut ds = RasterDataset::new(
+        terrio::Raster::from_data(terrio::RasterConfig { cols: 2, rows: 2, bands: 2, ..Default::default() }, vec![0.0; 8]).unwrap(),
+        true,
+    );
+    ds.band_metadata.clear();
+    let mut r = LazyRaster::from(ds);
+    r.assign_band_descriptions(&[String::new(), String::new()]).unwrap();
+    assert!(r.header().band_metadata.is_empty());
+}
