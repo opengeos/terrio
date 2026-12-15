@@ -124,16 +124,16 @@ impl WindowSource for View {
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.overviews.clone()
     }
-    /// A view of the whole source reads its levels whole (`read_data`), so they keep the
-    /// source's own geotransform. A crop's levels sample the source's (`overview_coordinates`):
-    /// of a level the source places itself, the crop's is that placement mapped through the
-    /// crop's affine map onto the level; otherwise `None`, the scaled crop's. As for any crop of
-    /// a level, each pixel is read from the level pixel holding its centre (nearest sampling),
-    /// whose centre is within half a level pixel of it. The crop's level is the crop's window
-    /// scaled onto the level, by index: of a placed level, it covers that window shifted by the
-    /// level's offset from the scaled transform, at the position this transform gives. Only
-    /// `translate`'s explicit windows are mapped onto a placed level through ground coordinates. A poisoned lock or a level the source or
-    /// view does not have gives `None` here, and fails the level's read itself.
+    /// A view of the whole source reads its levels whole (`read_data`), so they keep the source's
+    /// own geotransform. A crop's levels sample the source's (`overview_coordinates`): of a level
+    /// the source places itself, the crop's is that placement mapped through the crop's affine map
+    /// onto the level; otherwise `None`, the scaled crop's. As for any crop of a level, each pixel
+    /// is read from the level pixel holding its centre (nearest sampling), whose centre is within
+    /// half a level pixel of it. The crop's level is the crop's window scaled onto the level, by
+    /// index: of a placed level, it covers that window shifted by the level's offset from the
+    /// scaled transform, at the position this transform gives. Only `translate`'s explicit windows
+    /// are mapped onto a placed level through ground coordinates. A poisoned lock or a level the
+    /// source or view does not have gives `None` here, and fails the level's read itself.
     fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
         let source = self.lock().ok()?;
         if self.crop == Window::full(self.full_size.0, self.full_size.1) {
