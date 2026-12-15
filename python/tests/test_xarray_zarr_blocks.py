@@ -50,7 +50,8 @@ def _tree(path):
         for name in names:
             full = os.path.join(root, name)
             with open(full, "rb") as f:
-                out[os.path.relpath(full, path)] = f.read()
+                # Keys use "/" on every platform, like the store's own chunk keys.
+                out[os.path.relpath(full, path).replace(os.sep, "/")] = f.read()
     return out
 
 
