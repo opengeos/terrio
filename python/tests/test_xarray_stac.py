@@ -6,6 +6,7 @@ the cube's grid.
 """
 
 import copy
+import re
 import warnings
 
 import numpy as np
@@ -317,7 +318,8 @@ def test_a_chunk_reads_only_the_items_covering_it(items, monkeypatch):
     monkeypatch.setattr(_io._RasterPool, "acquire", counting)
     # The top-left tile of the cube is covered by item a only.
     ds.red.isel(y=slice(0, TILE), x=slice(0, TILE)).compute()
-    assert [p.rsplit("/", 1)[-1] for p in opened] == ["a_red.tif"]
+    # The file name after either separator: Windows paths use backslashes.
+    assert [re.split(r"[\\/]", p)[-1] for p in opened] == ["a_red.tif"]
 
 
 def test_dataset_round_trips_through_pickle_and_computes(items):
