@@ -1939,6 +1939,49 @@ impl LazyRaster {
         crate::drivers::common::keep_unreferenced(options, path, self.geotransform_present());
     }
 
+    /// Assigns `srs` as the raster's CRS without reprojecting, as `gdal_translate -of VRT -a_srs`
+    /// does (reference: GDAL 3.13.3). An unknown CRS removes it. Pixels are not read. Windows,
+    /// overviews, [`LazyRaster::header`], [`LazyRaster::shared`] handles and writes report the
+    /// assigned CRS; the source file is unchanged.
+    pub fn assign_crs(&mut self, srs: &SpatialRef) {
+        let known = !srs.is_unknown();
+        let info = if known { srs.to_crs_info() } else { crate::raster::CrsInfo::default() };
+        match &mut self.inner {
+            Inner::Tiff(t) => {
+                let tags = Arc::make_mut(&mut t.tags);
+                tags.epsg = info.epsg;
+                tags.crs = known.then_some(info);
+            }
+            Inner::Memory(ds) | Inner::Source(ds, _) => Arc::make_mut(ds).raster.crs = info,
+        }
+    }
+
+    /// Assigns band descriptions without reading pixels, as a VRT's `<Description>` does
+    /// (`gdal raster edit --band-description` applied to a virtual copy; reference: GDAL 3.13.3).
+    /// An empty name removes the band's description. Reads and writes report them; the source
+    /// file is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `descriptions` does not have one entry per band.
+    pub fn assign_band_descriptions(&mut self, descriptions: &[String]) -> Result<()> {
+        let n = self.band_count();
+        if descriptions.len() != n {
+            return Err(Error::InvalidArgument(format!("{} band descriptions for {n} bands", descriptions.len())));
+        }
+        let metadata = match &mut self.inner {
+            Inner::Tiff(t) => &mut Arc::make_mut(&mut t.tags).band_properties,
+            Inner::Memory(ds) | Inner::Source(ds, _) => &mut Arc::make_mut(ds).band_metadata,
+        };
+        if metadata.len() < n {
+            metadata.resize_with(n, Default::default);
+        }
+        for (band, name) in metadata.iter_mut().zip(descriptions) {
+            band.description = (!name.is_empty()).then(|| name.clone());
+        }
+        Ok(())
+    }
+
     /// The CRS.
     pub fn crs(&self) -> SpatialRef {
         match &self.inner {
