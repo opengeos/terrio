@@ -407,9 +407,17 @@ mod tests {
     /// nulls, a plain one, a nested list and several pages per chunk read back as written, through
     /// this module's reader; every chunk is ZSTD, its offset index names its new pages end to end
     /// from its first data page, the page indexes and bloom filters follow the chunks and read back,
-    /// and the file is smaller than the uncompressed one.
+    /// and the file is smaller than the uncompressed one. Both data page versions are written: a v2
+    /// page keeps its levels uncompressed ahead of its compressed values.
     #[test]
     fn zstd_chunks_read_back_as_written() {
+        use parquet::file::properties::WriterVersion;
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            zstd_chunks_read_back_as_written_with(version);
+        }
+    }
+
+    fn zstd_chunks_read_back_as_written_with(version: parquet::file::properties::WriterVersion) {
         use arrow_array::types::Int32Type;
         use arrow_array::{Array, ArrayRef, Int64Array, ListArray, RecordBatch, StringArray};
         use parquet::arrow::ArrowWriter;
@@ -425,6 +433,7 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("i", ints), ("s", text), ("l", lists)]).unwrap();
         let props = WriterProperties::builder()
             .set_compression(Compression::UNCOMPRESSED)
+            .set_writer_version(version)
             .set_data_page_row_count_limit(700)
             .set_write_batch_size(700)
             .set_statistics_enabled(EnabledStatistics::Page)
@@ -489,6 +498,21 @@ mod tests {
             assert!(ints.check(&3i64) && !ints.check(&1i64));
             let text = group.get_column_bloom_filter(1).unwrap();
             assert!(text.check("class 1") && !text.check("class 9"));
+            // The nested list column, with definition and repetition levels, is given to `zrip` in
+            // pages of the version written (read from the uncompressed file: parquet reads ZSTD
+            // pages only with `libzstd`).
+            let plain = SerializedFileReader::new(plain.clone()).unwrap();
+            let mut pages = plain.get_row_group(0).unwrap().get_column_page_reader(2).unwrap();
+            let (mut v1, mut v2) = (0, 0);
+            while let Some(page) = pages.get_next_page().unwrap() {
+                match page {
+                    Page::DataPage { .. } => v1 += 1,
+                    Page::DataPageV2 { .. } => v2 += 1,
+                    Page::DictionaryPage { .. } => {}
+                }
+            }
+            let expected = if version == parquet::file::properties::WriterVersion::PARQUET_2_0 { (0, v2) } else { (v1, 0) };
+            assert!(v1 + v2 > 1 && (v1, v2) == expected, "{version:?}: {v1} v1 pages, {v2} v2");
         }
         let mask = ProjectionMask::all();
         let back: Vec<RecordBatch> =
