@@ -479,10 +479,11 @@ fn a_multiscales_level_whose_group_cannot_be_read_is_not_an_overview() {
     assert!(warnings.iter().any(|w| w.contains("overview level") && w.contains("not used")), "{warnings:?}");
 }
 
-/// A Zarr v2 level (attributes in `.zattrs`) that neither its array nor its layout entry places
-/// keeps the `spatial:transform` of the group holding it.
+/// A level of a store keeping its attributes in `.zattrs` (Zarr v2) that neither its array nor
+/// its layout entry places keeps the `spatial:transform` of the group holding it, and is not an
+/// overview when that `.zattrs` is not JSON.
 #[test]
-fn a_zarr_v2_multiscales_level_placed_by_its_group_keeps_the_group_transform() {
+fn a_multiscales_level_placed_by_its_group_zattrs_keeps_the_group_transform() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("v2.zarr");
     let write = |p: std::path::PathBuf, v: serde_json::Value| {
@@ -525,6 +526,13 @@ fn a_zarr_v2_multiscales_level_placed_by_its_group_keeps_the_group_transform() {
     let part = overview(&mut r, Window::new(1, 1, 2, 1));
     assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
     assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+    // The group's `.zattrs` not JSON: the level is dropped, with a warning.
+    std::fs::write(store.join("r20m/.zattrs"), "{").unwrap();
+    let _ = terrio::warnings::take();
+    let r = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+    assert!(r.overviews().is_empty());
+    let warnings = terrio::warnings::take();
+    assert!(warnings.iter().any(|w| w.contains("overview level") && w.contains("not used")), "{warnings:?}");
 }
 
 /// A level whose layout entry gives its extent as a `spatial:bbox` (no `spatial:transform`) is
