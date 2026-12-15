@@ -415,3 +415,15 @@ fn height_only_average_levels_follow_their_gdal_computation_path() {
         }
     }
 }
+
+#[test]
+fn complex_rasters_take_one_assigned_description_per_complex_band() {
+    let (format, bits, parts, _) = TYPES[2];
+    let bytes = complex_tiff(false, (4, 3, 2, false), (format, bits, parts), false, None);
+    let mut r = LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap();
+    let four: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+    assert!(r.assign_band_descriptions(&four).is_err(), "one name per real or imaginary part");
+    r.assign_band_descriptions(&["a".to_string(), "b".to_string()]).unwrap();
+    let names: Vec<_> = r.header().band_metadata.iter().map(|b| b.description.clone()).collect();
+    assert_eq!(names, [Some("a".to_string()), Some("b".to_string())]);
+}
