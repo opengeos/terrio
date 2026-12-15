@@ -5610,6 +5610,11 @@ mod tests {
         let array = path.join("a");
         assert!(array.is_dir());
         std::fs::set_permissions(&array, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::File::create(array.join("probe")).is_ok() {
+            // Permissions do not bind this process (root): nothing to check.
+            std::fs::set_permissions(&array, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
         let removed = writer.remove();
         std::fs::set_permissions(&array, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(removed.is_err(), "a store left in place is reported");
