@@ -2559,11 +2559,11 @@ fn geozarr<const ENGINE: bool>(attrs: &[&Value], shape: impl Fn(&str, &str) -> O
 }
 
 /// The CRS of `proj:` attributes, tried in this order: `proj:code`, the EOPF samples'
-/// `proj:epsg`, `proj:wkt2` and `proj:projjson`, the first that gives a CRS. A code or a
-/// PROJJSON terrio cannot resolve, or an empty `proj:wkt2`, leaves the keys after it to be read;
-/// any other `proj:wkt2` is taken as given, as terrio keeps any WKT (one it cannot parse included,
-/// so that its use reports the error). Without the CRS engine (`ENGINE` false), only the EPSG code
-/// they name.
+/// `proj:epsg`, `proj:wkt2` and `proj:projjson`, the first that gives a CRS: they encode the same
+/// CRS (the STAC projection extension's keys), so a key terrio cannot read leaves the keys after
+/// it to be read. A `proj:wkt2` is read when GDAL's `importFromWkt` would read it
+/// ([`SpatialRef::parse_literal`]); an empty one is skipped, and another it cannot read is skipped
+/// with a warning. Without the CRS engine (`ENGINE` false), only the EPSG code they name.
 fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
     use crate::crs::SpatialRef;
     if !ENGINE {
@@ -2587,7 +2587,12 @@ fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
         .as_str()
         .and_then(|code| SpatialRef::parse_literal(code).ok())
         .or_else(|| a["proj:epsg"].as_u64().and_then(|c| u32::try_from(c).ok()).and_then(|c| SpatialRef::from_epsg(c).ok()))
-        .or_else(|| a["proj:wkt2"].as_str().filter(|wkt| !wkt.trim().is_empty()).map(SpatialRef::from_wkt))
+        .or_else(|| {
+            let wkt = a["proj:wkt2"].as_str().filter(|wkt| !wkt.trim().is_empty())?;
+            SpatialRef::parse_literal(wkt)
+                .map_err(|e| crate::warnings::warn(format!("Zarr: proj:wkt2 not read ({e}); trying the other proj: keys")))
+                .ok()
+        })
         .or_else(projjson)?;
     Some(s.to_crs_info())
 }
@@ -4510,7 +4515,7 @@ mod tests {
         pj.as_object_mut().unwrap().remove("id");
         let wkt = crate::crs::SpatialRef::from_epsg(32631).unwrap().to_wkt().unwrap();
         let proj4 = |c: Option<CrsInfo>| crate::crs::SpatialRef::from_raster_crs(&c.unwrap()).to_proj4();
-        for (key, value) in [("proj:epsg", serde_json::json!(32631)), ("proj:wkt2", serde_json::json!(wkt)), ("proj:projjson", pj)] {
+        for (key, value) in [("proj:epsg", serde_json::json!(32631)), ("proj:wkt2", serde_json::json!(wkt)), ("proj:projjson", pj.clone())] {
             let alone = proj_crs::<true>(&serde_json::json!({ key: value.clone() }));
             assert!(alone.is_some(), "{key}");
             let beside = proj_crs::<true>(&serde_json::json!({ "proj:code": unresolved, key: value }));
@@ -4524,6 +4529,16 @@ mod tests {
         let g = geozarr::<true>(&[&array, &group], |_, _| None);
         assert_eq!(g.crs, proj_crs::<true>(&group));
         assert!(proj4(g.crs).is_some_and(|p| p.contains("+zone=31")));
+        // A `proj:wkt2` GDAL would not read gives way to the `proj:projjson` beside it, or, with
+        // none, to the group's CRS.
+        for unreadable in ["PROJCRS[\"x\"]", "PROJCRS[\"x\",BASEGEOGCRS[", "not wkt"] {
+            let alone = serde_json::json!({ "proj:wkt2": unreadable });
+            assert_eq!(proj_crs::<true>(&alone), None, "{unreadable}");
+            let beside = serde_json::json!({ "proj:wkt2": unreadable, "proj:projjson": pj.clone() });
+            assert_eq!(proj_crs::<true>(&beside), proj_crs::<true>(&serde_json::json!({ "proj:projjson": pj.clone() })), "{unreadable}");
+            let g = geozarr::<true>(&[&alone, &group], |_, _| None);
+            assert_eq!(g.crs, proj_crs::<true>(&group), "{unreadable}");
+        }
     }
 
     /// Authority codes name their EPSG code in either form; other authorities name none.
