@@ -842,9 +842,8 @@ def test_items_in_another_crs_are_reprojected_onto_the_cubes_grid(
     masked = txr.open_stac(cube, ["red"], masked=True, **kw).red
     scaled = txr.open_stac(cube, ["red"], mask_and_scale=True, **kw).red
     floats = np.where(red == 0, np.nan, red.values.astype("float32"))
-    # A valid 0 (cubic makes some) stays 0 when masked; unmasked, it moves to 1, off the nodata.
-    np.testing.assert_array_equal(np.where(masked == 0, 1, masked), floats)
-    np.testing.assert_allclose(scaled, masked * 0.5 - 3)
+    np.testing.assert_array_equal(masked, floats)
+    np.testing.assert_allclose(scaled, floats * 0.5 - 3)
 
 
 def test_items_on_both_sides_of_the_date_line(tmp_path):
@@ -996,3 +995,83 @@ def _block(b):
         slice(round((Y0 - b[3]) / 10), round((Y0 - b[1]) / 10)),
         slice(round((b[0] - X0) / 10), round((b[2] - X0) / 10)),
     )
+
+
+@pytest.mark.parametrize("nodata", [None, 65535])  # of the reprojected item, if not the others'
+def test_a_masked_cube_with_reprojected_items_is_written_and_read_back(
+    items, next_zone, tmp_path, nodata
+):
+    other = next_zone("2023-07-09T00:00:00Z")
+    if nodata is not None:
+        other["assets"]["red"]["raster:bands"] = [{"nodata": nodata}]
+    # Cubic gives valid pixels the nodata value, 0.
+    kw = dict(dst_crs="EPSG:32631", resampling="cubic", masked=True)
+    ds = txr.open_stac([*items, other], ["red"], **kw)
+    ds.to_netcdf(tmp_path / "cube.nc")
+    with xr.open_dataset(tmp_path / "cube.nc") as back:
+        np.testing.assert_array_equal(back.red, ds.red)
+
+
+WORLD = ("EPSG:4326", Affine(1.8, 0.0, -180.0, 0.0, -0.9, 90.0))
+POLE = ("EPSG:3031", Affine(40000.0, 0.0, -4e6, 0.0, -40000.0, 4e6))
+UTM31 = ("EPSG:32631", Affine(1000.0, 0.0, 1.2e6, 0.0, -1000.0, 4.6e6))
+
+
+@pytest.mark.parametrize(
+    "big, crs, grid",
+    [
+        (WORLD, *UTM31),
+        (WORLD, "EPSG:32631", Affine(1000.0, 0.0, -2e5, 0.0, -1000.0, 1e5)),
+        (WORLD, "EPSG:3031", Affine(1000.0, 0.0, 0.0, 0.0, -1000.0, 1e6)),
+        (POLE, "EPSG:3857", Affine(1000.0, 0.0, -1.9e7, 0.0, -1000.0, -9e6)),
+    ],
+)
+def test_an_item_its_edges_do_not_bound_in_the_cubes_crs_is_read(tmp_path, big, crs, grid):
+    cube = []
+    for name, (c, g) in (("big", big), ("home", (crs, grid))):
+        _write(tmp_path / f"{name}.tif", 1, g, crs=c)
+        href = str(tmp_path / f"{name}.tif")
+        kw = dict(crs=c, bbox=[-180, -90, 180, 90])
+        cube.append(_item(name, "2023-07-05T00:00:00Z", lambda n, b, h=href: h, g, **kw))
+    area = (grid.c, grid.f - 200_000, grid.c + 200_000, grid.f)
+    kw = dict(geometry=area, crs=crs, dst_crs=crs, chunks=(1, 100, 100))
+    ds = txr.open_stac(cube, ["red"], **kw)
+    assert list(ds.id.values) == ["big", "home"]
+    expected = _reprojected(ds, tmp_path / "big.tif")
+    assert (expected != 0).mean() > 0.9
+    np.testing.assert_array_equal(ds.red[0], expected)
+
+
+def test_an_item_too_large_for_the_cubes_crs_needs_an_area(items):
+    world = _item("w", "2023-07-05T00:00:00Z", lambda n, b: "w.tif", WORLD[1], crs=WORLD[0])
+    with pytest.raises(ValueError, match="item 'w' has no bounds in EPSG:32631.*pass geometry"):
+        txr.open_stac([*items, world], ["red"], dst_crs="EPSG:32631")
+
+
+def test_an_area_whose_edges_do_not_bound_it_in_an_items_crs_keeps_the_item(items, tmp_path):
+    world = _item("w", "2023-07-01T00:00:00Z", lambda n, b: str(tmp_path / "w.tif"), WORLD[1])
+    world["properties"]["proj:code"] = WORLD[0]
+    _write(tmp_path / "w.tif", 1, WORLD[1], crs=WORLD[0])
+    ds = txr.open_stac([world, *items], ["red"], geometry=(-180, -90, 180, 90), dst_crs=WORLD[0])
+    assert set(ds.id.values) == {"w", "a", "b", "c"}
+
+
+@pytest.mark.parametrize("proj", [True, False])
+def test_an_item_in_dst_crs_the_area_misses_sets_the_grid(items, next_zone, cog_dir, proj):
+    name, when, col, row = ITEMS[0]
+    home = _item(
+        name, when, lambda n, b: str(cog_dir / f"{n}_{b}.tif"), _transform(col, row), proj=proj
+    )
+    other = next_zone("2023-07-09T00:00:00Z")
+    area = (X0 + 800, Y0 - 1500, X0 + 1500, Y0 - 800)
+    kw = dict(geometry=area, crs="EPSG:32631", dst_crs="EPSG:32631")
+    both = txr.open_stac([home, other], ["red"], **kw)
+    home["bbox"] = [10.0, 10.0, 11.0, 11.0]  # now its footprint misses the area
+    ds = txr.open_stac([home, other], ["red"], **kw)
+    assert list(ds.id.values) == ["z"]
+    xr.testing.assert_equal(
+        ds.red[0].compute(), both.red[list(both.id.values).index("z")].compute()
+    )
+    assert ds.red.values.any()
+    with pytest.raises(ValueError, match=r"no item is in dst_crs.*EPSG:32631, EPSG:32632"):
+        txr.open_stac([home, other], ["red"], **{**kw, "dst_crs": "EPSG:3857"})

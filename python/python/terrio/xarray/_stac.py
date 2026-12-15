@@ -29,6 +29,7 @@ from terrio.rio.dtypes import _gdal_typename
 from terrio.rio.enums import Resampling
 from terrio.rio.env import Env
 from terrio.rio.env import _stack as _env_stack
+from terrio.rio.errors import TransformError
 from terrio.rio.io import _terrio_path
 from terrio.rio.warp import _WARP_NAMES, _WINDOW_TYPES, _crs_text
 from terrio.xarray._crs import crs_from_user_input
@@ -202,7 +203,7 @@ class _AssetReader:
                     if grid is None:
                         data = raster.read([1], window=window, overview=None)
                     else:
-                        init = 0.0 if self.decode is not None else float(self.fill)
+                        init = grid["dst_nodata"] or 0.0
                         data, valid = warper._warp_from(raster, None, region, window, [1], init)
                         invalid = ~valid[None]
                 del raster  # its cached bytes go now, not after the next item's read
@@ -561,14 +562,41 @@ def _extent(entry: _Entry) -> tuple[float, float, float, float]:
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def _warped_box(ref: _Entry, entry: _Entry) -> tuple[int, int, int, int]:
+def _bounds_in(
+    src_crs: Any, dst_crs: Any, bounds: tuple[float, float, float, float]
+) -> tuple[float, float, float, float] | None:
+    """Bounds in another CRS, or None when their edges do not bound them there.
+
+    The edges of a world image, or of one around a pole, can be inside it in another CRS, or
+    partly outside of the CRS's domain. Its inner points tell.
+    """
+    xs, ys = np.meshgrid(np.linspace(*bounds[::2], 21), np.linspace(*bounds[1::2], 21))
+    try:
+        px, py = warp.transform(src_crs, dst_crs, xs.ravel(), ys.ravel())
+        box = warp.transform_bounds(src_crs, dst_crs, *bounds, densify_pts=101)
+    except TransformError:  # a point outside of the domain
+        return None
+    slack = 1e-6 * max(box[2] - box[0], box[3] - box[1])
+    inside = (
+        box[0] - slack <= min(px)
+        and max(px) <= box[2] + slack
+        and box[1] - slack <= min(py)
+        and max(py) <= box[3] + slack
+    )
+    return box if inside else None
+
+
+def _warped_box(ref: _Entry, entry: _Entry) -> tuple[int, int, int, int] | None:
     """The (row0, row1, col0, col1) an entry in another CRS covers on the reference's lattice.
 
-    A pixel larger on each side: its edges curve in the reference's CRS.
+    A pixel larger on each side: its edges curve in the reference's CRS. None when it has no
+    such box (`_bounds_in`).
     """
     assert ref.transform is not None
     r = ref.transform
-    box = warp.transform_bounds(entry.crs, ref.crs, *_extent(entry), densify_pts=101)
+    box = _bounds_in(entry.crs, ref.crs, _extent(entry))
+    if box is None:
+        return None
     cols = sorted((x - r.c) / r.a for x in (box[0], box[2]))
     rows = sorted((y - r.f) / r.e for y in (box[1], box[3]))
     return (
@@ -580,14 +608,14 @@ def _warped_box(ref: _Entry, entry: _Entry) -> tuple[int, int, int, int]:
 
 
 def _meets(entry: _Entry, crs: CRS, bounds: tuple[float, float, float, float]) -> bool:
-    """Whether an entry's extent meets bounds in another CRS, seen from the entry's CRS.
+    """Whether an entry's extent can meet bounds in another CRS, seen from the entry's CRS.
 
     With the same test in the other CRS, it leaves out the bounds in an empty corner of the box
     of an entry whose grid is turned there.
     """
     left, bottom, right, top = _extent(entry)
-    b = warp.transform_bounds(crs, entry.crs, *bounds, densify_pts=101)
-    return b[0] < right and b[2] > left and b[1] < top and b[3] > bottom
+    b = _bounds_in(crs, entry.crs, bounds)
+    return b is None or (b[0] < right and b[2] > left and b[1] < top and b[3] > bottom)
 
 
 def _shifted(sizes: tuple[int, ...], origin: int, tile: int) -> tuple[int, ...]:
@@ -652,8 +680,8 @@ def _normalized_chunks(
     if count > _MANY_CHUNKS:
         warnings.warn(
             f"the cube is {shape[1]} x {shape[2]} pixels and {shape[0]} items, {count} chunks per "
-            "asset, which dask holds in memory: pass geometry to cover an area only, or larger "
-            "chunks",
+            "asset, and dask's list of them takes over 1 kB each: pass geometry to cover an area "
+            "only, or larger chunks",
             stacklevel=3,
         )
     return tuple(norm)
@@ -776,10 +804,13 @@ def open_stac(
     if not dicts:
         raise ValueError("no items")
     area = None
+    missed: list[Mapping[str, Any]] = []
     if geometry is not None:
         area = _region(geometry, crs)
         lonlat = warp.transform_bounds(area.crs_wkt, "EPSG:4326", *area.bounds)
-        dicts = [d for d in dicts if _footprint_hits(d.get("bbox"), lonlat)]
+        hits = [_footprint_hits(d.get("bbox"), lonlat) for d in dicts]
+        missed = [d for d, hit in zip(dicts, hits, strict=True) if not hit]
+        dicts = [d for d, hit in zip(dicts, hits, strict=True) if hit]
         if not dicts:
             raise NoDataInBounds("no item's footprint touches the geometry")
     # Of the items kept: a dropped item needs no asset.
@@ -797,6 +828,15 @@ def open_stac(
     if dst_crs is not None:
         entries = [e for r in records for e in r.entries.values()]
         same = next((e for e in entries if e.crs == dst_crs), None)
+        if same is None:  # an item the area misses sets the grid too, opened only if it must be
+            others = [
+                _entry(d, n, d["assets"][n]) for d in missed for n in names if n in d["assets"]
+            ]
+            same = next((e for e in others if e.crs == dst_crs), None)
+            if same is None:
+                _open_all([e for e in others if not e.known])
+                same = next((e for e in others if e.crs == dst_crs), None)
+            entries += others
         if same is None:
             found = sorted({e.crs.to_string() for e in entries if e.crs is not None})
             raise ValueError(
@@ -819,8 +859,8 @@ def open_stac(
     grid_crs, ref_wkt = ref.crs, ref.crs.to_wkt()
     t0 = ref.transform
 
-    def pixel_box(i: int, name: str) -> tuple[int, int, int, int]:
-        """(row0, row1, col0, col1) of an item's asset on the lattice."""
+    def pixel_box(i: int, name: str) -> tuple[int, int, int, int] | None:
+        """(row0, row1, col0, col1) of an item's asset on the lattice, None when unknown."""
         if (i, name) not in lattice:
             return _warped_box(ref, records[i].entries[name])
         row, col = lattice[i, name]
@@ -842,20 +882,24 @@ def open_stac(
 
         def in_area(i: int, name: str) -> bool:
             b = pixel_box(i, name)
-            return (
-                b[0] < row1
-                and b[1] > row0
-                and b[2] < col1
-                and b[3] > col0
-                and ((i, name) in lattice or _meets(records[i].entries[name], grid_crs, bounds))
-            )
+            if b is not None and not (b[0] < row1 and b[1] > row0 and b[2] < col1 and b[3] > col0):
+                return False
+            return (i, name) in lattice or _meets(records[i].entries[name], grid_crs, bounds)
 
         keep = [i for i in range(len(records)) if any(in_area(i, n) for n in names)]
         if not keep:
             raise NoDataInBounds("no item's pixels are in the geometry's bounds")
     else:
         keep = list(range(len(records)))
-        boxes = [pixel_box(i, n) for i in keep for n in names]
+        boxes = []
+        for i, name in ((i, n) for i in keep for n in names):
+            box = pixel_box(i, name)
+            if box is None:
+                raise ValueError(
+                    f"item {records[i].id!r} has no bounds in {grid_crs.to_string()} (it is too "
+                    "large for it): pass geometry, the area the cube covers"
+                )
+            boxes.append(box)
         row0, row1 = min(b[0] for b in boxes), max(b[1] for b in boxes)
         col0, col1 = min(b[2] for b in boxes), max(b[3] for b in boxes)
     keep.sort(key=lambda i: (records[i].time, records[i].id))
@@ -881,6 +925,18 @@ def open_stac(
         dtype = np.dtype(src.dtypes[0])
         nodata0 = _nodata(first[name], dtype, src.nodata)
         fill = nodata0 if nodata0 is not None else 0
+        decode: list[tuple[Any, float, float]] | None = None
+        if masked:
+            decode = []
+            for i in keep:
+                e = records[i].entries[name]
+                nodata = _nodata(e, dtype, src.nodata)
+                scale = e.scale if e.scale is not None else float(src.scales[0])
+                offset = e.offset if e.offset is not None else float(src.offsets[0])
+                decode.append((nodata, scale, offset) if mask_and_scale else (nodata, 1.0, 0.0))
+        # Packed back into the native type only when one nodata, scale and offset fit every item;
+        # otherwise (or without nodata for the NaNs) the floats are written.
+        packed = decode is not None and nodata0 is not None and len(set(decode)) == 1
         parts = []
         warps: list[dict[str, Any] | None] = []
         for i in keep:
@@ -891,7 +947,8 @@ def open_stac(
                 else _RasterPool(_terrio_path(entry.href), retain=False)
             )
             pools.append(pool)
-            top, bottom, left, right = pixel_box(i, name)
+            # An item without a known box may be anywhere: each chunk's source window tells.
+            top, bottom, left, right = pixel_box(i, name) or (row0, row1, col0, col1)
             parts.append((pool, top - row0, left - col0, bottom - top, right - left))
             if (i, name) in lattice:
                 warps.append(None)
@@ -911,8 +968,8 @@ def open_stac(
                 error_threshold=0.125,
                 dtype=_gdal_typename(dtype.name),
                 src_nodata=(_nodata(entry, dtype, src.nodata),),
-                # Masked pixels are known from the warp: no valid pixel moves off a nodata value.
-                dst_nodata=None if masked or nodata0 is None else float(nodata0),
+                # No valid pixel takes the nodata value the cube has, or is written with.
+                dst_nodata=None if nodata0 is None or (masked and not packed) else float(nodata0),
                 # Set here, not where the chunks are computed, as `.terrio.reproject` does.
                 kernel_version=_terrio.gdal_compat(),
                 grid_invariant=True,
@@ -922,7 +979,7 @@ def open_stac(
 
         # On the tiles of that first item, whose block size this is.
         first_row, first_col = lattice.get((lead[name], name), (row0, col0))
-        native, decode, out_dtype = dtype, None, dtype
+        native, out_dtype = dtype, dtype
         if masked:
             out_dtype, fill = maybe_promote(dtype)
         # Sized for the blocks computed: a masked uint8 asset's are float32, 4 times larger.
@@ -930,24 +987,15 @@ def open_stac(
             chunks, shape, out_dtype, src.block_shapes[0], (row0 - first_row, col0 - first_col)
         )
         encoding: dict[str, Any] = {}
-        if masked:
-            decode = []
-            for i in keep:
-                e = records[i].entries[name]
-                nodata = _nodata(e, dtype, src.nodata)
-                scale = e.scale if e.scale is not None else float(src.scales[0])
-                offset = e.offset if e.offset is not None else float(src.offsets[0])
-                decode.append((nodata, scale, offset) if mask_and_scale else (nodata, 1.0, 0.0))
-            # Packed back into the native type only when one nodata, scale and offset fit every
-            # item; otherwise (or without nodata for the NaNs) the floats are written.
-            if nodata0 is not None and len(set(decode)) == 1:
-                encoding["dtype"] = dtype
-                encoding["_FillValue"] = dtype.type(nodata0)
-                scale, offset = decode[0][1:]
-                if scale != 1:
-                    encoding["scale_factor"] = scale
-                if offset != 0:
-                    encoding["add_offset"] = offset
+        if packed:
+            assert decode is not None and nodata0 is not None
+            encoding["dtype"] = dtype
+            encoding["_FillValue"] = dtype.type(nodata0)
+            scale, offset = decode[0][1:]
+            if scale != 1:
+                encoding["scale_factor"] = scale
+            if offset != 0:
+                encoding["add_offset"] = offset
         token = tokenize(
             [p[0].path for p in parts],
             [p[1:] for p in parts],
