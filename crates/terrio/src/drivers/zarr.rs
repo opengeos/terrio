@@ -4934,6 +4934,8 @@ thread_local! {
 /// value. [`write_block`](ZarrWriter::write_block) then writes the chunks of a block, the same bytes that the whole
 /// raster's write gives them. With `OVERVIEW_LEVELS`, [`finish`](ZarrWriter::finish) then writes the overviews, each
 /// from the level above it as written, a strip of rows at a time: the chunks the whole raster's write gives them.
+/// The overviews' metadata is written by `create`, so a store whose writer is dropped before `finish` (or
+/// [`remove`](ZarrWriter::remove)) reads its overviews as the fill value: the drop warns of it.
 #[derive(Debug)]
 pub struct ZarrWriter {
     /// The store.
@@ -4952,6 +4954,20 @@ pub struct ZarrWriter {
     /// Whether the store was removed: blocks being written (which hold a shared guard) end before it is, and
     /// none is written after, which would bring part of it back.
     removed: std::sync::RwLock<bool>,
+    /// Whether [`ZarrWriter::finish`] wrote the overviews.
+    finished: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for ZarrWriter {
+    fn drop(&mut self) {
+        let removed = *self.removed.read().unwrap_or_else(|e| e.into_inner());
+        if !self.levels.is_empty() && !removed && !self.finished.load(std::sync::atomic::Ordering::Acquire) {
+            crate::warnings::warn(format!(
+                "the Zarr store {} was left without its overviews (ZarrWriter::finish was not called): they read as the fill value",
+                self.dir.display()
+            ));
+        }
+    }
 }
 
 /// An overview level of a [`ZarrWriter`]'s store.
@@ -4980,7 +4996,9 @@ fn le_samples(data_type: DataType, bytes: &[u8]) -> RasterData {
 
 impl ZarrWriter {
     /// Creates the store at `path` for the raster described by `header` (its size, bands, data type, nodata, CRS and
-    /// geotransform; it holds no pixels) with the creation options and compression of `options`.
+    /// geotransform; it holds no pixels) with the creation options and compression of `options`. With
+    /// `OVERVIEW_LEVELS`, call [`ZarrWriter::finish`] once every block is written: until then the overviews read as
+    /// the fill value.
     ///
     /// # Errors
     /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster),
@@ -5042,6 +5060,7 @@ impl ZarrWriter {
             fill: header.nodata(),
             levels,
             removed: std::sync::RwLock::new(false),
+            finished: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -5169,6 +5188,7 @@ impl ZarrWriter {
                 write_chunks(&level.array_dir, &array, &self.compressor, self.version, &origin)?;
             }
         }
+        self.finished.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -6483,6 +6503,22 @@ mod tests {
             }
             assert_eq!(trees[1], trees[0], "{resampling}: a row a read");
             assert_eq!(trees[2], trees[0], "{resampling}: three rows a read");
+            // A writer dropped before `finish` warns that its overviews read as the fill value; one finished
+            // or removed does not.
+            for (name, end) in [("dropped", 0), ("finished", 1), ("removed", 2)] {
+                let path = dir.path().join(name).join("a.zarr");
+                std::fs::create_dir(path.parent().unwrap()).unwrap();
+                let (_, warned) = crate::warnings::capture(|| {
+                    let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+                    writer.write_block([0, 0, 0], [bands, rows, cols], &RasterData::F32(values.clone())).unwrap();
+                    match end {
+                        1 => writer.finish().unwrap(),
+                        2 => writer.remove().unwrap(),
+                        _ => {}
+                    }
+                });
+                assert_eq!(warned.iter().any(|w| w.contains("ZarrWriter::finish was not called")), end == 0, "{name}: {warned:?}");
+            }
         }
 
         let r =
