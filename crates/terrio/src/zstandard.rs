@@ -119,7 +119,7 @@ mod tests {
     /// Levels outside `zrip`'s -7 to 4 are written at the nearest of them, and 0 at zstd's
     /// default, 3; the bounds themselves write different streams, so the comparison means something.
     #[test]
-    fn zrip_levels_outside_its_range_are_written_at_the_nearest() {
+    fn zrip_writes_level_0_at_3_and_levels_outside_its_range_at_the_nearest() {
         let a = [data(1 << 16, 2_654_435_761), data(1 << 16, 40_503)].concat();
         let at = |level| pure::compress(&a, level).unwrap();
         assert_ne!(at(zrip::MAX_LEVEL), at(zrip::MIN_LEVEL));
