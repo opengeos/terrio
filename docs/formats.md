@@ -1806,8 +1806,11 @@ geometry-column options to distinguish it from coordinate-like attributes.
   tests the geometry, so its rows are exact), and row groups of 65536 rows with statistics,
   Snappy-compressed; the `COMPRESSION` (`ZSTD` with the zstd C library in builds with the
   `libzstd` feature, else with `zrip`, whose levels outside -7 to 4 are written at the
-  nearest, so ZSTD's default level, 9, is written at 4), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
-  GDAL's do. Reading with a bounding box (`terrio convert --spat` on a Parquet
+  nearest, so ZSTD's default level, 9, is written at 4), `COMPRESSION_LEVEL` and
+  `ROW_GROUP_SIZE` layer creation options change them, as GDAL's do. `zrip` compresses a row
+  group's encoded pages after encoding them, so it holds the row group in memory both
+  uncompressed and compressed meanwhile (the WebAssembly package included); a smaller
+  `ROW_GROUP_SIZE` bounds that. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
   `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's

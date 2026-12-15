@@ -307,6 +307,8 @@ fn compress_chunk(
     close.metadata = meta
         .clone()
         .into_builder()
+        // The footer stores the codec, not its level: parquet's default level stands in for the
+        // one `zrip` wrote.
         .set_compression(Compression::ZSTD(parquet::basic::ZstdLevel::default()))
         .set_total_compressed_size(size(|s| s.compressed_size))
         .set_total_uncompressed_size(size(|s| s.uncompressed_size))
