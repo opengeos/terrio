@@ -3221,7 +3221,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
             }
             let (w, h) = (a.shape[xd], a.shape[yd]);
             if w <= cols && h <= rows && (w, h) != (cols, rows) && w > 0 && h > 0 && bds.iter().all(|&d| a.shape[d] == array.shape[d]) {
-                let gt = if has_gt { level_geo_transform(&a, &n, item, ms, &attr_sets, yd, south_up) } else { None };
+                let gt = if has_gt { multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, yd, south_up) } else { None };
                 levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up, gt });
             }
         }
@@ -3236,7 +3236,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
 /// convention (v0.1, "Absolute Positioning") makes the level's own. The registration and spatial
 /// dimensions may come from the full resolution's attributes (`base`), its transform may not.
 /// None when the level has none, or one whose rows run the other way from the full resolution's.
-fn level_geo_transform(
+fn multiscales_level_geo_transform(
     a: &Array,
     node: &Node,
     item: &Value,
@@ -3249,6 +3249,7 @@ fn level_geo_transform(
     let inherited = |key: &str| base.iter().map(|v| &v[key]).find(|v| !v.is_null()).cloned().unwrap_or(Value::Null);
     let context = json!({"spatial:registration": inherited("spatial:registration"), "spatial:dimensions": inherited("spatial:dimensions")});
     let dim_size = |name: &str| a.dims.iter().position(|d| d == name).map(|i| a.shape[i]);
+    // Without the CRS engine: only the geotransform is taken (the CRS is the full resolution's).
     let gt = geozarr::<false>(&[&a.attrs, &group, item, &context], |y, x| Some((dim_size(y)?, dim_size(x)?))).gt?;
     if (gt[5] > 0.0) != south_up || gt[1] <= 0.0 || gt[5] == 0.0 {
         return None;

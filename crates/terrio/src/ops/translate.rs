@@ -1298,8 +1298,22 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 (at(full.size.0, rx), at(full.size.1, ry))
             };
             let (x, y, xs, ys) = full.win;
+            // The window on the level's own grid: scaled, or, for an explicit window of a level
+            // placed apart from the scaled full resolution (a GeoZarr multiscales level's own
+            // `spatial:transform`), the same ground window on its grid. The whole level is copied
+            // on its own grid.
+            let (bgt, lgt) = (header.geo_transform(), lh_ds.geo_transform());
+            let scaled = [bgt[0], bgt[1] * rx, bgt[2] * ry, bgt[3], bgt[4] * rx, bgt[5] * ry];
+            let explicit = o.src_win.is_some() || o.proj_win.is_some();
+            let src_win = if !explicit || lgt == scaled || [bgt[2], bgt[4], lgt[2], lgt[4]] != [0.0; 4] {
+                (x / rx, y / ry, xs / rx, ys / ry)
+            } else {
+                let (px, py) = (|g: f64| (g - lgt[0]) / lgt[1], |g: f64| (g - lgt[3]) / lgt[5]);
+                let (x0, y0) = (px(bgt[0] + x * bgt[1]), py(bgt[3] + y * bgt[5]));
+                (x0, y0, px(bgt[0] + (x + xs) * bgt[1]) - x0, py(bgt[3] + (y + ys) * bgt[5]) - y0)
+            };
             let lo = TranslateOptions {
-                src_win: Some((x / rx, y / ry, xs / rx, ys / ry)),
+                src_win: Some(src_win),
                 proj_win: None,
                 proj_win_srs: None,
                 out_size: Some((Size::Pixels(ow), Size::Pixels(oh))),

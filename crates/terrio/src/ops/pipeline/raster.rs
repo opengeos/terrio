@@ -124,6 +124,14 @@ impl WindowSource for View {
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.overviews.clone()
     }
+    /// A view of the whole source reads its levels whole (`read_data`), so they keep the
+    /// source's own geotransform; a crop's are the scaled crop's.
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        if self.crop != Window::full(self.full_size.0, self.full_size.1) {
+            return None;
+        }
+        self.lock().ok()?.level_geo_transform(Some(overview)).ok()
+    }
     fn level_band_overviews(&self, level: usize) -> Vec<usize> {
         level.checked_sub(1).and_then(|i| self.level_overviews.get(i).cloned()).unwrap_or_default()
     }

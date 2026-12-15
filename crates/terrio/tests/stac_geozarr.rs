@@ -272,6 +272,27 @@ fn geozarr_conventions_are_read() {
     }
 }
 
+/// The spec store of [`write_spec_store`] with the `spatial:transform` of each layout entry
+/// replaced: the full resolution's (`base`) and the 20 m level's (`level`). The 20 m level's
+/// `transform.translation` is set as a pyramid of pixel centres would set it; terrio does not
+/// read it (the absolute `spatial:transform` places the level).
+fn offset_store(dir: &Path, base: [f64; 6], level: [f64; 6]) -> String {
+    let store = dir.join("s2_offset.zarr");
+    write_spec_store(&store, false);
+    let root = store.join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    let layout = &mut meta["attributes"]["multiscales"]["layout"];
+    layout[0]["spatial:transform"] = json!(base);
+    layout[1]["transform"]["translation"] = json!([0.5, 0.5]);
+    layout[1]["spatial:transform"] = json!(level);
+    std::fs::write(&root, meta.to_string()).unwrap();
+    store.to_str().unwrap().to_string()
+}
+
+fn overview(r: &mut terrio::LazyRaster, w: Window) -> RasterDataset {
+    r.read_window(w, &WindowOptions { bands: vec![], overview: Some(0) }).unwrap()
+}
+
 /// A multiscales level placed apart from the full resolution keeps its own position: the
 /// `spatial:transform` of its layout entry, which the multiscales convention (v0.1, "Absolute
 /// Positioning") makes the level's absolute georeferencing, not the full resolution's transform
@@ -279,29 +300,77 @@ fn geozarr_conventions_are_read() {
 #[test]
 fn multiscales_levels_keep_their_own_spatial_transform() {
     let dir = tempfile::tempdir().unwrap();
-    let store = dir.path().join("s2_offset.zarr");
-    write_spec_store(&store, false);
-    // The 20 m level offset by half a 10 m pixel (5 m east and south), as a pyramid of pixel
-    // centres places it: `translation` in the 10 m level's pixels, `spatial:transform` absolute.
-    let root = store.join("zarr.json");
-    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
-    let level = &mut meta["attributes"]["multiscales"]["layout"][1];
-    level["transform"]["translation"] = json!([0.5, 0.5]);
-    level["spatial:transform"] = json!([20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
-    std::fs::write(&root, meta.to_string()).unwrap();
-
-    let p = store.to_str().unwrap();
-    let mut r = terrio::open_raster_lazy(p).unwrap();
+    // The 20 m level offset by half a 10 m pixel (5 m east and south).
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
     assert_eq!(r.geo_transform(), [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
     assert_eq!(r.overviews(), [(3, 2)]);
     assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
-    let whole = r.read_window(Window::new(0, 0, 3, 2), &WindowOptions { bands: vec![], overview: Some(0) }).unwrap();
+    let whole = overview(&mut r, Window::new(0, 0, 3, 2));
     assert_eq!(whole.geo_transform(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
     assert_eq!(whole.raster.data.to_f64_vec(), [0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
     // A window of the level: offset from the level's origin, not the full resolution's.
-    let part = r.read_window(Window::new(1, 1, 2, 1), &WindowOptions { bands: vec![], overview: Some(0) }).unwrap();
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
     assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
     assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
+/// A ground window read from an offset multiscales level (`-ovr 0 -projwin`) is the window
+/// asked for, on the level's own grid; a pipeline's band selection keeps the level's position.
+#[test]
+fn ground_windows_and_band_views_of_offset_multiscales_levels() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::pipeline::{Pipeline, PipelineData};
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    // Full-resolution columns 2..6 and rows 0..4: the output starts where they do, its pixels'
+    // centres in the level's columns 1 and 2 and rows 0 and 1.
+    let options = TranslateOptions { proj_win: Some((500020.0, 5000000.0, 500060.0, 4999960.0)), ..Default::default() };
+    let out = translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap();
+    assert_eq!((out.raster.cols, out.raster.rows), (2, 2));
+    assert_eq!(out.geo_transform(), [500020.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), [2.0, 4.0, 14.0, 16.0]);
+    let whole = translate_lazy(&mut r, &TranslateOptions::default(), OverviewSelection::Level(0)).unwrap();
+    assert_eq!(whole.geo_transform(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    assert_eq!(whole.raster.data.to_f64_vec(), [0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
+    let tokens: Vec<String> = ["read", &p, "!", "select", "1"].iter().map(|s| s.to_string()).collect();
+    let Some(PipelineData::Raster(mut view)) = Pipeline::from_tokens(&tokens).unwrap().run().unwrap().data else { panic!("raster") };
+    assert_eq!(view.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let level = overview(&mut view, Window::new(1, 1, 2, 1));
+    assert_eq!(level.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(level.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
+/// A south-up store (rows stored south first, a positive row step): its levels are read north-up,
+/// each at its own `spatial:transform` turned north-up (origin at the level's top).
+#[test]
+fn south_up_multiscales_levels_keep_their_own_spatial_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    // Origins at the bottom: the 10 m level spans 4999960 to 5000000, the 20 m level 4999965 to
+    // 5000005, offset 5 m east and north.
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, 10.0, 4999960.0], [20.0, 0.0, 500005.0, 0.0, 20.0, 4999965.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.geo_transform(), [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 5000005.0, 0.0, -20.0]);
+    let whole = overview(&mut r, Window::new(0, 0, 3, 2));
+    assert_eq!(whole.geo_transform(), [500005.0, 20.0, 0.0, 5000005.0, 0.0, -20.0]);
+    // The stored rows reversed: the northern row first.
+    assert_eq!(whole.raster.data.to_f64_vec(), [12.0, 14.0, 16.0, 0.0, 2.0, 4.0]);
+}
+
+/// A level whose rows run the other way from the full resolution's keeps the full resolution's
+/// transform scaled to its size, as a level without a `spatial:transform` of its own.
+#[test]
+fn a_multiscales_level_flipped_from_the_full_resolution_keeps_the_scaled_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500005.0, 0.0, 20.0, 4999965.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let whole = overview(&mut r, Window::new(0, 0, 3, 2));
+    assert_eq!(whole.geo_transform(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(whole.raster.data.to_f64_vec(), [0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
 }
 
 fn sample_raster() -> RasterDataset {
