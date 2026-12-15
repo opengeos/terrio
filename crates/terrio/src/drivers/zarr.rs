@@ -4547,16 +4547,18 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
     write_with(r, nodata, path, compression, &co, &[])
 }
 
-/// The groups of the `count` levels, full resolution first, of `MULTISCALES_LAYOUT=LEVEL_GROUPS`
-/// (`None` with GDAL's layout): `MULTISCALES_LEVEL_NAMES`, one for each level, or
-/// by default `0`, `1`, `2`..., each without the spaces around it. Refused: names given with GDAL's layout, a count other than the
-/// levels', and a name that is not a child group's (empty, `zarr.json`, starting with `.`, or with
-/// `/` or `\` in it), that one of Windows' file systems refuses (with `<>:"|?*` or a control
-/// character in it, ending in a `.`, or a device name such as `CON` or `COM1`), or that
-/// repeats another, its case aside, as the case-insensitive file systems of macOS and Windows would
-/// hold both in one directory.
-fn level_groups(co: &[(String, String)], count: usize) -> Result<Option<Vec<String>>> {
+/// The groups of the levels of a raster of `cols` by `rows`, full resolution first, then each of
+/// `OVERVIEW_LEVELS`, with `MULTISCALES_LAYOUT=LEVEL_GROUPS` (`None` with GDAL's layout):
+/// `MULTISCALES_LEVEL_NAMES`, one for each level, or by default `0`, `1`, `2`..., each without the
+/// spaces around it. Refused: names given with GDAL's layout, a count other than the levels', and
+/// a name that is not a child group's (empty, `zarr.json`, starting with `.`, or with `/` or `\`
+/// in it), that one of Windows' file systems refuses (with `<>:"|?*` or a control character in it,
+/// ending in a `.`, or a device name such as `CON`, `COM1` or `CONIN$`), or that repeats another,
+/// its case aside, as the case-insensitive file systems of macOS and Windows would hold both in
+/// one directory. [`write_with`] and [`ZarrWriter::create`] both take the names from here.
+fn level_groups(co: &[(String, String)], cols: usize, rows: usize) -> Result<Option<Vec<String>>> {
     let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    let count = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), cols, rows)?.len() + 1;
     // terrio's `MULTISCALES_LAYOUT`: GDAL's (the full resolution in the root group, overviews in
     // `ovr_<N>x` groups) or every level in a group of its own, named by `MULTISCALES_LEVEL_NAMES`.
     let per_level = match opt("MULTISCALES_LAYOUT").map(str::to_ascii_uppercase).as_deref() {
@@ -4582,11 +4584,14 @@ fn level_groups(co: &[(String, String)], count: usize) -> Result<Option<Vec<Stri
             if names.len() == 1 { "" } else { "s" }
         )));
     }
-    // Windows' device names, which no file or directory can take, an extension or not.
+    // Windows' device names, which no file or directory can take, an extension or not: `COM` and
+    // `LPT` take a digit from 1 to 9 or a superscript 1, 2 or 3.
     let device = |n: &str| {
-        let stem = n.split('.').next().unwrap_or(n).to_ascii_uppercase();
-        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ((stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes().get(3..), Some([b'1'..=b'9'])))
+        let stem = n.split('.').next().unwrap_or(n).trim_end().to_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
+            || ["COM", "LPT"].iter().any(|p| {
+                stem.strip_prefix(p).is_some_and(|d| matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+            })
     };
     for (i, n) in names.iter().enumerate() {
         if n.is_empty()
@@ -4661,7 +4666,7 @@ pub(crate) fn write_with(
         }
     };
     let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
-    let level_names = level_groups(co, factors.len() + 1)?;
+    let level_names = level_groups(co, r.cols, r.rows)?;
     let per_level = level_names.is_some();
     let resampling = match opt("OVERVIEW_RESAMPLING") {
         Some(m) => crate::ops::Resampling::parse(m)?,
@@ -4853,11 +4858,9 @@ impl ZarrWriter {
         let version = format_version(&o.creation_options)?;
         let (compressor, block) = compressor_and_block(&header.raster, o.compression.as_deref(), &o.creation_options, version)?;
         // The array is in the root group, or with `MULTISCALES_LAYOUT=LEVEL_GROUPS` in the group of
-        // the full resolution. Names are counted against every level asked for, so that overviews
-        // asked for are refused as such (by `write_with`) rather than as a count of names.
-        let opt = |key: &str| o.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
-        let levels = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?.len() + 1;
-        let group = level_groups(&o.creation_options, levels)?.map(|mut names| names.swap_remove(0));
+        // the full resolution. Names are counted against every level asked for, as `write_with`
+        // counts them, so that overviews asked for are refused as such rather than as a count of names.
+        let group = level_groups(&o.creation_options, r.cols, r.rows)?.map(|mut names| names.swap_remove(0));
         // Cleared on the way out, a panic included, so that the thread's later writes have their chunks.
         struct HeaderOnly;
         impl Drop for HeaderOnly {
@@ -7773,6 +7776,16 @@ mod tests {
                 "device",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,com1.x")],
                 "MULTISCALES_LEVEL_NAMES 'a,com1.x': 'com1.x' is not a name for a level's group",
+            ),
+            (
+                "superscript",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,LPT²")],
+                "MULTISCALES_LEVEL_NAMES 'a,LPT²': 'LPT²' is not a name for a level's group",
+            ),
+            (
+                "console",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,conin$")],
+                "MULTISCALES_LEVEL_NAMES 'a,conin$': 'conin$' is not a name for a level's group",
             ),
             (
                 "trailing",
