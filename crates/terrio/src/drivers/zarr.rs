@@ -4594,17 +4594,28 @@ fn level_groups(co: &[(String, String)], cols: usize, rows: usize) -> Result<Opt
             })
     };
     for (i, n) in names.iter().enumerate() {
-        if n.is_empty()
-            || n.contains(['/', '\\', '<', '>', ':', '"', '|', '?', '*'])
-            || n.chars().any(char::is_control)
-            || n.starts_with('.')
-            || n.ends_with('.')
-            || n.eq_ignore_ascii_case("zarr.json")
-            || device(n)
-            || names[..i].iter().any(|m| m.eq_ignore_ascii_case(n))
-        {
-            return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{n}' is not a name for a level's group")));
-        }
+        let lower = n.to_lowercase();
+        let why = if n.is_empty() {
+            "is empty"
+        } else if n.contains(['/', '\\']) {
+            "has a path separator in it"
+        } else if n.contains(['<', '>', ':', '"', '|', '?', '*']) || n.chars().any(char::is_control) {
+            "has a character Windows refuses in it"
+        } else if n.starts_with('.') {
+            "starts with '.'"
+        } else if n.ends_with('.') {
+            "ends with '.', which Windows leaves out"
+        } else if lower == "zarr.json" {
+            "is the group's metadata file"
+        } else if device(n) {
+            "is a Windows device name"
+        } else if names[..i].iter().any(|m| m.to_lowercase() == lower) {
+            // Unicode case aside, as APFS and NTFS fold it (their normalization is not checked).
+            "repeats another level's name, its case aside"
+        } else {
+            continue;
+        };
+        return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{n}' {why}")));
     }
     Ok(Some(names))
 }
@@ -7755,42 +7766,47 @@ mod tests {
             (
                 "repeated",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,a")],
-                "MULTISCALES_LEVEL_NAMES 'a,a': 'a' is not a name for a level's group",
+                "MULTISCALES_LEVEL_NAMES 'a,a': 'a' repeats another level's name, its case aside",
             ),
             (
                 "parent",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,../b")],
-                "MULTISCALES_LEVEL_NAMES 'a,../b': '../b' is not a name for a level's group",
+                "MULTISCALES_LEVEL_NAMES 'a,../b': '../b' has a path separator in it",
             ),
             (
                 "case",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "R10m,r10m")],
-                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' is not a name for a level's group",
+                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' repeats another level's name, its case aside",
+            ),
+            (
+                "unicode",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Ré,ré")],
+                "MULTISCALES_LEVEL_NAMES 'Ré,ré': 'ré' repeats another level's name, its case aside",
             ),
             (
                 "windows",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,b:c")],
-                "MULTISCALES_LEVEL_NAMES 'a,b:c': 'b:c' is not a name for a level's group",
+                "MULTISCALES_LEVEL_NAMES 'a,b:c': 'b:c' has a character Windows refuses in it",
             ),
             (
                 "device",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,com1.x")],
-                "MULTISCALES_LEVEL_NAMES 'a,com1.x': 'com1.x' is not a name for a level's group",
+                "MULTISCALES_LEVEL_NAMES 'a,com1.x': 'com1.x' is a Windows device name",
             ),
             (
                 "superscript",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,LPT²")],
-                "MULTISCALES_LEVEL_NAMES 'a,LPT²': 'LPT²' is not a name for a level's group",
+                "MULTISCALES_LEVEL_NAMES 'a,LPT²': 'LPT²' is a Windows device name",
             ),
             (
                 "console",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,conin$")],
-                "MULTISCALES_LEVEL_NAMES 'a,conin$': 'conin$' is not a name for a level's group",
+                "MULTISCALES_LEVEL_NAMES 'a,conin$': 'conin$' is a Windows device name",
             ),
             (
                 "trailing",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,b.")],
-                "MULTISCALES_LEVEL_NAMES 'a,b.': 'b.' is not a name for a level's group",
+                "MULTISCALES_LEVEL_NAMES 'a,b.': 'b.' ends with '.', which Windows leaves out",
             ),
         ] {
             assert_eq!(write(name, &co).unwrap_err().to_string(), message);
