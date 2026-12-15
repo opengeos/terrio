@@ -1281,9 +1281,9 @@ class TerrioArray(XRasterBase):
     ) -> xarray.DataArray:
         """Reprojects the array with terrio's warper, as `rio.reproject` does with GDAL's.
 
-        A dask array stays lazy: each chunk of the result reads the source pixels it needs, and
-        the pixels are the same as for the array in memory, which is warped from the source pixels
-        the result needs, copied once. The bands of a 3-D dask array are warped together,
+        A NumPy array is warped from the source pixels the result needs, copied once. A dask array
+        stays lazy: each chunk of the result reads the source pixels it needs, with the same pixels
+        as the array in memory. The bands of a 3-D dask array are warped together,
         in one chunk, unless the array has no nodata value and the target's is NaN. An array
         georeferenced by GCPs or RPCs, or with an option that needs the whole array
         (`grid_invariant=False`, alpha bands), is computed first and warped by

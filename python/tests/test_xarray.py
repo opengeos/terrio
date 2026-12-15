@@ -892,7 +892,7 @@ def test_reproject_chunks_by_dimension():
         da.terrio.reproject("EPSG:4326", chunks={"lat": 50})
 
 
-def test_reproject_of_a_dask_array_fills_the_chunks_outside_the_source(monkeypatch):
+def test_reproject_fills_what_is_outside_the_source(monkeypatch):
     computed = []
     data = np.ones((50, 50), "uint8")
     da = _utm(_counted(data, 50, computed))

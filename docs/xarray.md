@@ -91,7 +91,7 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   The bands of a 3-D array are then warped together, in one chunk, unless the array has no nodata
   value and the target's is NaN (the default for floating-point values). A NumPy array is warped
   from the source pixels the result needs, copied once. An array georeferenced by GCPs or RPCs is
-  computed first, and warped as `terrio.rio.warp.reproject` warps it.
+  warped as `terrio.rio.warp.reproject` warps it (a dask array is computed first).
   South-up arrays are flipped for the warper and the writers, and back.
 - **Writing.** `to_raster` writes with terrio's writers: GeoTIFF (`driver="COG"` for Cloud
   Optimized GeoTIFFs, GDAL creation options such as `compress`, `tiled`, `blockxsize`,
