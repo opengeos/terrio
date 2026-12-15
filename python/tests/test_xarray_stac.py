@@ -387,6 +387,8 @@ def test_a_window_is_requested_in_one_request_per_run_of_tiles(tmp_path, monkeyp
         np.testing.assert_array_equal(ds.red.values[0], pixels[0])
         return [row for row in server.log if row[3] > 100_000]
 
+    monkeypatch.delenv("TERRIO_HTTP_MULTIRANGE", raising=False)
+    monkeypatch.delenv("GDAL_HTTP_MULTIRANGE", raising=False)
     try:
         assert len(pixel_requests("one")) == 1
         monkeypatch.setenv("TERRIO_HTTP_MULTIRANGE", "PARALLEL")  # the choice of the environment
@@ -647,15 +649,37 @@ def test_a_masked_cube_without_nodata_keeps_its_nans_when_written(items, tmp_pat
         np.testing.assert_array_equal(back.red.values, ds.red.values)
 
 
-def test_datetimes_with_any_number_of_fraction_digits_and_an_offset_are_read():
+def test_datetimes_keep_nine_fraction_digits_with_any_offset():
     from terrio.xarray import _stac
 
     def at(text):
         return _stac._datetime({"id": "a", "properties": {"datetime": text}})
 
     assert at("2023-07-03T12:30:00.5+02:00") == np.datetime64("2023-07-03T10:30:00.5", "ns")
-    assert at("2023-07-03T12:30:00.123456789+02:00") == np.datetime64(
-        "2023-07-03T10:30:00.123456", "ns"
-    )
+    nine = np.datetime64("2023-07-03T10:30:00.123456789", "ns")
+    assert at("2023-07-03T12:30:00.123456789+02:00") == nine == at("2023-07-03T10:30:00.123456789Z")
     with pytest.raises(ValueError, match="item 'a' has an invalid datetime"):
         at("July 3rd")
+    with pytest.raises(ValueError, match="out of range"):
+        at("1600-01-01T00:00:00Z")
+
+
+def test_an_asset_with_a_null_crs_does_not_inherit_its_items(items):
+    from terrio.xarray import _stac
+
+    item = dict(items[0], properties=dict(items[0]["properties"], **{"proj:code": "EPSG:32631"}))
+    asset = {k: v for k, v in item["assets"]["red"].items() if not k.startswith("proj:")}
+    asset["proj:code"] = None
+    assert _stac._entry(item, "red", asset).crs is None
+
+
+def test_items_with_different_nodata_or_scales_are_written_as_floats(items, tmp_path):
+    _bands(items, "red", nodata=0, scale=0.25)
+    items[1]["assets"]["red"]["raster:bands"] = [{"nodata": 7, "scale": 0.25}]
+    for kwargs in ({"masked": True}, {"mask_and_scale": True}):
+        ds = txr.open_stac(items, ["red"], **kwargs)
+        assert not {"dtype", "_FillValue", "scale_factor"} & set(ds.red.encoding)
+        out = tmp_path / f"{len(kwargs)}{sorted(kwargs)[0]}.nc"
+        ds.drop_vars("spatial_ref").to_netcdf(out)
+        with xr.open_dataset(out) as back:
+            np.testing.assert_array_equal(back.red.values, ds.red.values)

@@ -280,17 +280,20 @@ def _datetime(item: Mapping[str, Any]) -> np.datetime64:
     if not text:
         raise ValueError(f"item {item.get('id')!r} has no datetime")
     text = str(text)
-    if text.endswith("Z"):  # numpy takes any number of fraction digits, fromisoformat on 3.10 not
-        return np.datetime64(text[:-1], "ns")
-    # Python 3.10's fromisoformat takes 3 or 6 fraction digits only: use 6.
-    text = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), text, count=1)
+    # The fraction is added in nanoseconds: Python 3.10's fromisoformat takes 3 or 6 digits only.
+    fraction = re.search(r"\.(\d+)", text)
+    nanoseconds = int(fraction.group(1)[:9].ljust(9, "0")) if fraction else 0
+    whole = re.sub(r"\.\d+", "", text, count=1)
+    whole = whole[:-1] + "+00:00" if whole[-1:] in "Zz" else whole
     try:
-        parsed = datetime.fromisoformat(text)
+        parsed = datetime.fromisoformat(whole)
     except ValueError:
         raise ValueError(f"item {item.get('id')!r} has an invalid datetime {text!r}") from None
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
-    return np.datetime64(parsed, "ns")
+    if not 1678 <= parsed.year <= 2261:  # datetime64[ns] would wrap
+        raise ValueError(f"item {item.get('id')!r}: datetime {text!r} is out of range")
+    return np.datetime64(parsed, "ns") + np.timedelta64(nanoseconds, "ns")
 
 
 def _href(item: Mapping[str, Any], name: str, asset: Mapping[str, Any]) -> str:
@@ -326,9 +329,9 @@ def _entry(item: Mapping[str, Any], name: str, asset: Mapping[str, Any]) -> _Ent
 
     # The asset's CRS keys first, then the item's: an asset's own CRS overrides the item's.
     keys = ("proj:code", "proj:epsg", "proj:wkt2")
-    code = next((asset[k] for k in keys if asset.get(k)), None) or next(
-        (props[k] for k in keys if props.get(k)), None
-    )
+    # An asset with any CRS key (even null: no CRS) does not inherit its item's.
+    owner = asset if any(k in asset for k in keys) else props
+    code = next((owner[k] for k in keys if owner.get(k)), None)
     transform = get("proj:transform")
     shape = get("proj:shape")
     return _Entry(
@@ -435,17 +438,18 @@ def _open_all(entries: list[_Entry]) -> None:
                 for options in callers:  # the caller's Envs, in this pool thread too
                     scope.enter_context(Env(**options))
                 scope.enter_context(_read_options())
-                return _open_source(entry.href, None)
+                src = _open_source(entry.href, None)
+            # Lazily read files keep no raster (nor its cached bytes, nor a file handle while the
+            # others open) between chunks, nor until the first: the file is opened again when read.
+            src.pool.retain = False
+            if src.pool._shared is None:
+                src.pool.close()
+            return src
 
         sources = list(pool.map(open_one, entries))
     for entry, src in zip(entries, sources, strict=True):
         if src.crs is None:
             raise ValueError(f"item {entry.item!r}, asset {entry.asset!r} has no CRS")
-        # Lazily read files keep no raster (nor its cached bytes) between chunks, nor until the
-        # first: the file is opened again when read.
-        src.pool.retain = False
-        if src.pool._shared is None:
-            src.pool.close()
         entry.source = src
         entry.crs, entry.transform, entry.shape = src.crs, src.transform, (src.height, src.width)
 
@@ -787,11 +791,11 @@ def open_stac(
                 scale = e.scale if e.scale is not None else float(src.scales[0])
                 offset = e.offset if e.offset is not None else float(src.offsets[0])
                 decode.append((nodata, scale, offset) if mask_and_scale else (nodata, 1.0, 0.0))
-            # Without a nodata value the NaNs have nothing to be written as in the native type.
-            if nodata0 is not None:
+            # Packed back into the native type only when one nodata, scale and offset fit every
+            # item; otherwise (or without nodata for the NaNs) the floats are written.
+            if nodata0 is not None and len(set(decode)) == 1:
                 encoding["dtype"] = dtype
                 encoding["_FillValue"] = dtype.type(nodata0)
-            if mask_and_scale and len({d[1:] for d in decode}) == 1:
                 scale, offset = decode[0][1:]
                 if scale != 1:
                     encoding["scale_factor"] = scale
