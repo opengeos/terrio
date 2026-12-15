@@ -149,7 +149,12 @@ tr_vect <- function(
   if (is.matrix(x) && is.numeric(x) && ncol(x) >= 2L) {
     df <- as.data.frame(x)
     if (is.null(colnames(x))) colnames(df)[1:2] <- c("x", "y")
-    return(.vect_from_point_df(df, geom_cols = colnames(df)[1:2], crs = crs))
+    if (is.null(geom_cols)) {
+      named <- tryCatch(.vect_from_point_df(df, crs = crs), error = function(e) NULL)
+      if (!is.null(named)) return(named)
+      geom_cols <- colnames(df)[1:2]
+    }
+    return(.vect_from_point_df(df, geom_cols = geom_cols, crs = crs))
   }
   if (is.data.frame(x)) {
     return(.vect_from_point_df(x, geom_cols = geom_cols, crs = crs))
@@ -386,7 +391,9 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
     x
   } else {
     idx <- seq_len(n)[i]
-    idx <- idx[!is.na(idx)]
+    if (anyNA(idx)) {
+      stop(sprintf("Feature index out of range: the layer has %d features.", n), call. = FALSE)
+    }
     .new_terrio_vect(h$subset_rows(as.integer(idx)))
   }
   if (!missing(j)) {

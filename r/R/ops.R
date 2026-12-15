@@ -30,6 +30,9 @@
 tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
   ext <- if (inherits(y, "terrio_rast")) .ext_internal(y) else .ext_terra_order(y)
   if (!is.null(ext)) {
+    if (isTRUE(mask)) {
+      stop("`mask = TRUE` needs polygons for `y`; an extent or a raster only crops.", call. = FALSE)
+    }
     h <- .with_rast_io(x, function(rh) tr_crop_bbox_impl(rh, ext))
     return(.new_terrio_rast(h))
   }
@@ -63,7 +66,8 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #'   `"min"`, `"max"`, `"med"`, `"q1"`, `"q3"`, or `"sum"`.
 #' @param target_aligned_pixels Logical; round the output extent to multiples of
 #'   `res`.
-#' @param src_crs Optional override for source CRS when missing on `x`.
+#' @param src_crs Optional source CRS. It replaces the CRS `x` declares, as
+#'   `gdalwarp -s_srs` does.
 #' @return A warped `terrio_rast`.
 #' @export
 #' @examples
@@ -129,7 +133,8 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
   xy <- x
   is_df <- is.data.frame(xy)
   if (is.numeric(xy) && is.null(dim(xy)) && length(xy) == 2L) {
-    xy <- matrix(xy, nrow = 1L, ncol = 2L)
+    nv <- names(xy)
+    xy <- matrix(xy, nrow = 1L, ncol = 2L, dimnames = if (!is.null(nv)) list(NULL, nv) else NULL)
   }
   if (!is_df && !(is.matrix(xy) && is.numeric(xy) && ncol(xy) >= 2L)) {
     stop("`x` must be a matrix, data.frame, or length-2 numeric vector `c(x, y)`.", call. = FALSE)

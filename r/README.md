@@ -55,4 +55,4 @@ tr_zonal_stats(zone, r_cog, stats = c("mean", "stddev", "min", "max", "quantile_
 
 ## License
 
-The R binding source files in `r/` are licensed under `MIT`. The bundled `terrio` engine combines `MIT`, `MPL-2.0`, and `Apache-2.0` components (`MIT AND MPL-2.0 AND Apache-2.0`), so the combined R package declares `License: MPL-2.0` in `DESCRIPTION`. See `inst/COPYRIGHTS` for full component details.
+The R binding source files in `r/` are licensed under `MIT`. The bundled `terrio` engine combines `MIT`, `MPL-2.0`, and `Apache-2.0` components (`MIT AND MPL-2.0 AND Apache-2.0`), and `DESCRIPTION` declares `License: MIT + file LICENSE`, with the bundled `MPL-2.0` and `Apache-2.0` components listed in `inst/COPYRIGHTS`.

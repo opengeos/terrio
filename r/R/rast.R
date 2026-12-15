@@ -626,13 +626,9 @@ tr_write <- function(
     if (!isTRUE(overwrite)) {
       stop(sprintf("Output file '%s' already exists and `overwrite = FALSE`.", path), call. = FALSE)
     }
-    src_path <- x$path
-    if (is.character(src_path) && length(src_path) == 1L && nzchar(src_path) && file.exists(src_path) &&
-        identical(normalizePath(src_path, mustWork = FALSE), normalizePath(path, mustWork = FALSE))) {
-      use_staging <- TRUE
-    } else {
-      unlink(path)
-    }
+    # Stage every existing file, the source itself included, so a failed write leaves the
+    # original in place.
+    use_staging <- TRUE
   }
 
   write_target <- if (use_staging) {

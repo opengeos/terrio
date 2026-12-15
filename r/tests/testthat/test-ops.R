@@ -158,3 +158,24 @@ test_that("coordinates and grid sizes are read by name, never by guessed positio
   expect_identical(dim(tr_warp(r, size = c(height = 3L, width = 2L))), c(3L, 2L, 1L))
   expect_identical(dim(tr_warp(r, res = c(y = 2, x = 1))), c(2L, 4L, 1L))
 })
+
+test_that("review fixes: named points, mask needs polygons, bad indices, lat/lon matrices, safe overwrite", {
+  p <- tr_transform_points(c(y = 0, x = 10), src_crs = "EPSG:4326", dst_crs = "EPSG:4326")
+  expect_equal(unname(p[1, ]), c(10, 0))
+
+  r <- tr_rast(matrix(seq_len(100), 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
+  expect_error(tr_crop(r, c(xmin = 2, ymin = 2, xmax = 8, ymax = 8), mask = TRUE), "needs polygons")
+
+  pts <- tr_vect(cbind(x = 1:3, y = 1:3), crs = "EPSG:4326")
+  expect_error(pts[c(1, 10)], "out of range")
+
+  ll <- tr_vect(cbind(lat = 10, lon = 20), crs = "EPSG:4326")
+  expect_equal(unname(tr_ext(ll)[c("xmin", "ymin")]), c(20, 10))
+
+  tf <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf), add = TRUE)
+  tr_write(r, tf)
+  before <- readBin(tf, "raw", file.size(tf))
+  expect_error(tr_write(r, tf, overwrite = TRUE, driver = "NoSuchDriver"))
+  expect_identical(readBin(tf, "raw", file.size(tf)), before)
+})

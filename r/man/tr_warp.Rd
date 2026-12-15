@@ -39,7 +39,8 @@ template \code{terrio_rast} from which the CRS, \code{ext} and \code{size} are t
 \item{target_aligned_pixels}{Logical; round the output extent to multiples of
 \code{res}.}
 
-\item{src_crs}{Optional override for source CRS when missing on \code{x}.}
+\item{src_crs}{Optional source CRS. It replaces the CRS \code{x} declares, as
+\code{gdalwarp -s_srs} does.}
 }
 \value{
 A warped \code{terrio_rast}.
