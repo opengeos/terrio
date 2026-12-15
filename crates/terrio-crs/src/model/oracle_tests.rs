@@ -407,12 +407,8 @@ fn naming(path: &str) -> bool {
     path.split('.').any(|s| s == "name" || s.starts_with("name[") || s == "id" || s.starts_with("ids") || s == "authority" || s == "code")
 }
 
-fn the_corpus() -> Vec<(String, String, String, Value)> {
-    corpus(&[
-        &include_bytes!("../../tests/data/projjson_corpus_epsg.jsonl.zst")[..],
-        &include_bytes!("../../tests/data/projjson_corpus_esri.jsonl.zst")[..],
-    ])
-}
+const EPSG: &[u8] = include_bytes!("../../tests/data/projjson_corpus_epsg.jsonl.zst");
+const ESRI: &[u8] = include_bytes!("../../tests/data/projjson_corpus_esri.jsonl.zst");
 
 /// What the corpus does not have, rendered as PROJ 9.9.0 renders it: a bound CRS's scale
 /// difference as a multiplier (7 ppm) and its `PARAMETERFILE`, and a GDAL polar stereographic with
@@ -444,7 +440,7 @@ fn scale_differences_files_and_grads_render_as_proj_reads_them() {
 
 #[test]
 fn every_crs_reads_into_the_model_as_recorded_against_proj() {
-    let found = grouped(&the_corpus(), differences);
+    let found = grouped(&corpus(&[EPSG, ESRI]), differences);
     // An unread text is a model bug, never a recorded difference.
     let unread: Vec<&str> = found.lines().filter(|l| l.split('\t').nth(1) == Some("!unread")).collect();
     assert!(unread.is_empty(), "texts the model does not read:\n{}", unread.join("\n"));
@@ -460,9 +456,8 @@ fn every_crs_reads_into_the_model_as_recorded_against_proj() {
 /// name, PROJ's by code, so no value compares), of a WKT 1 with a PROJ4 extension (PROJ computes
 /// from the extension), and of a Mercator PROJ reads as Pseudo Mercator. A text the writer writes
 /// no PROJJSON for has nothing to compare.
-#[test]
-fn the_model_reads_no_value_worse_than_the_writer() {
-    let corpus = the_corpus();
+fn the_model_reads_no_value_worse_than_the_writer(texts: &[u8]) {
+    let corpus = corpus(&[texts]);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
     let chunk = corpus.len().div_ceil(threads);
     let worse: Vec<String> = std::thread::scope(|s| {
@@ -516,4 +511,15 @@ fn the_model_reads_no_value_worse_than_the_writer() {
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     assert!(worse.is_empty(), "{} cases read worse than the writer:\n{}", worse.len(), worse.join("\n"));
+}
+
+// One test for each corpus, so that each stays under the 30 s of `.config/nextest.toml`.
+#[test]
+fn the_model_reads_no_epsg_value_worse_than_the_writer() {
+    the_model_reads_no_value_worse_than_the_writer(EPSG);
+}
+
+#[test]
+fn the_model_reads_no_esri_value_worse_than_the_writer() {
+    the_model_reads_no_value_worse_than_the_writer(ESRI);
 }

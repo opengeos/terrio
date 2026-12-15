@@ -2465,8 +2465,9 @@ mod tests {
     /// kernels, which reads along a row of the chunk: infinities that a chunk edge splits from the
     /// finite values after them. A chunk of another width does not, so only the rows shrink. The plan's
     /// 64 bands keep the chunks 512 wide, narrower than the overview.
-    #[test]
-    fn block_rows_in_fewer_rows_are_the_same_overviews() {
+    ///
+    /// One test for integers and one for floats: together they take more than 30 s on a slow CI runner.
+    fn block_rows_in_fewer_rows_are_the_same_overviews(data_types: &[DataType]) {
         use Method::*;
         // A ratio of 2, and one of about 3 that no power of two gives.
         for (src, dst) in [((2400usize, 200usize), (1200usize, 100usize)), ((2401, 203), (800, 67))] {
@@ -2484,7 +2485,7 @@ mod tests {
                 (RasterData::F64(a), RasterData::F64(b)) => a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
                 _ => unreachable!("one data type"),
             };
-            for dt in [DataType::U16, DataType::F32, DataType::F64] {
+            for &dt in data_types {
                 let data = match dt {
                     DataType::U16 => {
                         RasterData::U16(values.iter().map(|v| if v.is_finite() { v.rem_euclid(60000.0) as u16 } else { 7 }).collect())
@@ -2519,6 +2520,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn block_rows_in_fewer_rows_are_the_same_integer_overviews() {
+        block_rows_in_fewer_rows_are_the_same_overviews(&[DataType::U16]);
+    }
+
+    #[test]
+    fn block_rows_in_fewer_rows_are_the_same_float_overviews() {
+        block_rows_in_fewer_rows_are_the_same_overviews(&[DataType::F32, DataType::F64]);
     }
 
     /// `GDALNoDataMaskBand` compares Float32 and Float64 values with the nodata value as GDAL

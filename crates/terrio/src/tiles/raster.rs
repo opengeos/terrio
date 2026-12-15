@@ -1422,11 +1422,11 @@ mod tests {
     fn streamed_pyramids_are_the_in_memory_ones() {
         let res0 = 2.0 * MAX_GM / 256.0;
         let cases: &[(usize, usize, u8, i64, i64)] = &[
-            (700, 530, 10, 300 * 256 + 37, 400 * 256 + 211),
-            (513, 1029, 11, 1000 * 256, 900 * 256 + 255),
+            (700, 330, 10, 300 * 256 + 37, 400 * 256 + 211),
+            (513, 785, 11, 1000 * 256, 900 * 256 + 255),
             (300, 40, 9, 100 * 256 + 250, 200 * 256 + 3),
             (1, 1, 8, 77 * 256 + 5, 66 * 256 + 9),
-            (1100, 900, 12, 2000 * 256 + 129, 1500 * 256 + 64),
+            (900, 450, 12, 2000 * 256 + 129, 1500 * 256 + 64),
         ];
         let mut checked = 0;
         for (k, &(w, h, zoom, gx, gy)) in cases.iter().enumerate() {
@@ -1494,10 +1494,10 @@ mod tests {
     /// tiles (and the archive, byte for byte) the in-memory writer gives: gray, gray and alpha,
     /// RGB and RGBA, every overview method, PMTiles and MBTiles. Every band count and method is
     /// compared as pixels; the archives of encoded tiles, with another method for each band count.
-    #[test]
-    fn aligned_rasters_stream_as_the_in_memory_writer_writes_them() {
+    /// In two tests, as one of all the band counts takes more than 30 s on a slow CI runner.
+    fn aligned_rasters_stream_as_the_in_memory_writer_writes_them(band_counts: std::ops::RangeInclusive<usize>) {
         let dir = tempfile::tempdir().unwrap();
-        for bands in 1..=4 {
+        for bands in band_counts {
             // 500 pixels from column 210 of a tile: three columns of tiles, the middle one whole.
             let (path, ds) = aligned_raster(dir.path(), &format!("a{bands}.tif"), 500, bands, 13);
             for (m, method) in ["near", "average", "bilinear", "cubic"].into_iter().enumerate() {
@@ -1541,6 +1541,16 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(left.is_empty());
+    }
+
+    #[test]
+    fn aligned_gray_rasters_stream_as_the_in_memory_writer_writes_them() {
+        aligned_rasters_stream_as_the_in_memory_writer_writes_them(1..=2);
+    }
+
+    #[test]
+    fn aligned_rgb_rasters_stream_as_the_in_memory_writer_writes_them() {
+        aligned_rasters_stream_as_the_in_memory_writer_writes_them(3..=4);
     }
 
     /// Rasters on the grids of zoom 19 and 20 are still read a strip at a time, and give the

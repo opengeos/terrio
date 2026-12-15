@@ -780,6 +780,7 @@ fn write_lazy(
     #[cfg(feature = "zarr")]
     if driver == Some(crate::formats::RasterDriver::Zarr)
         && options.mask.is_none()
+        && !crate::drivers::zarr::asks_for_shards(&options.creation_options)
         && read.by_strips
         && !read.has_mask
         && !src.is_complex()
@@ -2234,6 +2235,58 @@ mod tests {
         let copy = TranslateOptions::default();
         assert!(translate_lazy_to_file(&mut src, &copy, OverviewSelection::None, &out, &options).is_err());
         assert!(!std::path::Path::new(&out).exists());
+    }
+
+    /// A sharded Zarr store (with overviews) of a raster read by window, by `translate` or by
+    /// [`LazyRaster::write`], is the store written from the whole raster: shards are not written a
+    /// few rows at a time.
+    #[test]
+    #[cfg(feature = "zarr")]
+    fn sharded_zarr_stores_of_rasters_read_by_window_are_written_whole() {
+        fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+            fn walk(dir: &std::path::Path, prefix: &str, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+                for e in std::fs::read_dir(dir).unwrap() {
+                    let e = e.unwrap();
+                    let name = format!("{prefix}{}", e.file_name().to_string_lossy());
+                    if e.path().is_dir() {
+                        walk(&e.path(), &format!("{name}/"), out);
+                    } else {
+                        out.insert(name, std::fs::read(e.path()).unwrap());
+                    }
+                }
+            }
+            let mut out = Default::default();
+            walk(dir, "", &mut out);
+            out
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let tif = at("one.tif");
+        crate::write_raster_dataset(&ds(300, 200), &tif, &crate::RasterWriteOptions::default()).unwrap();
+        let mut options = crate::RasterWriteOptions::default();
+        for (k, v) in [("FORMAT", "ZARR_V3"), ("BLOCKSIZE", "1,64,64"), ("SHARD_SIZE", "128"), ("OVERVIEW_LEVELS", "2,4")] {
+            options.creation_options.push((k.into(), v.into()));
+        }
+        std::fs::create_dir(at("whole")).unwrap();
+        let whole = at("whole/s.zarr");
+        crate::write_raster_dataset(&crate::open_raster(&tif).unwrap(), &whole, &options).unwrap();
+        let expected = tree(std::path::Path::new(&whole));
+        assert!(expected.keys().any(|k| k.ends_with("c/0/0/0")), "{:?}", expected.keys());
+        let differ = |a: &std::collections::BTreeMap<String, Vec<u8>>| {
+            let mut names: Vec<String> = a.keys().chain(expected.keys()).filter(|k| a.get(*k) != expected.get(*k)).cloned().collect();
+            names.dedup();
+            names
+        };
+        std::fs::create_dir(at("translated")).unwrap();
+        let translated = at("translated/s.zarr");
+        let mut src = crate::open_raster_by_window(&tif).unwrap();
+        translate_lazy_to_file(&mut src, &TranslateOptions::default(), OverviewSelection::None, &translated, &options).unwrap();
+        assert_eq!(differ(&tree(std::path::Path::new(&translated))), Vec::<String>::new());
+        std::fs::create_dir(at("written")).unwrap();
+        let written = at("written/s.zarr");
+        let mut src = crate::open_raster_by_window(&tif).unwrap();
+        src.write(&written, &options).unwrap();
+        assert_eq!(differ(&tree(std::path::Path::new(&written))), Vec::<String>::new());
     }
 
     /// A 64-bit integer raster read by window and written as a Zarr store keeps samples above 2^53
