@@ -910,6 +910,22 @@ def test_reproject_of_a_dask_array_drops_the_windows_left_after_an_error(monkeyp
     assert len(calls) < 4000  # of about 5,600 chunks, which take 3 s or more on 32 threads
 
 
+@pytest.mark.parametrize("case", ["thread_limit", "emscripten"])
+def test_reproject_of_a_dask_array_finds_its_windows_without_threads(case, monkeypatch):
+    """`terrio.thread_limit(1)` holds while the graph is built; Pyodide cannot start a thread."""
+    da = _utm(dask.array.ones((300, 300), chunks=(100, 90)))
+    expected = da.terrio.reproject("EPSG:4326", chunks=50)
+    monkeypatch.setattr("terrio.xarray._warp.ThreadPoolExecutor", None)
+    if case == "emscripten":
+        monkeypatch.setattr(sys, "platform", "emscripten")
+        out = da.terrio.reproject("EPSG:4326", chunks=50)
+    else:
+        with terrio.thread_limit(1):
+            out = da.terrio.reproject("EPSG:4326", chunks=50)
+    monkeypatch.undo()
+    np.testing.assert_array_equal(out.values, expected.values)
+
+
 def test_reproject_chunks_by_dimension():
     da = _utm(dask.array.zeros((300, 300), chunks=(100, 90)))
     assert da.terrio.reproject("EPSG:4326", chunks={"x": 50}).data.chunksize == (100, 50)
