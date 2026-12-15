@@ -479,6 +479,75 @@ fn a_multiscales_level_whose_group_cannot_be_read_is_not_an_overview() {
     assert!(warnings.iter().any(|w| w.contains("overview level") && w.contains("not used")), "{warnings:?}");
 }
 
+/// A Zarr v2 level (attributes in `.zattrs`) that neither its array nor its layout entry places
+/// keeps the `spatial:transform` of the group holding it.
+#[test]
+fn a_zarr_v2_multiscales_level_placed_by_its_group_keeps_the_group_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("v2.zarr");
+    let write = |p: std::path::PathBuf, v: serde_json::Value| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, v.to_string()).unwrap();
+    };
+    let group = |p: &Path, attrs: serde_json::Value| {
+        write(p.join(".zgroup"), json!({"zarr_format": 2}));
+        write(p.join(".zattrs"), attrs);
+    };
+    let arr = |p: &Path, w: usize, h: usize, values: &[f32]| {
+        write(
+            p.join(".zarray"),
+            json!({"zarr_format": 2, "shape": [h, w], "chunks": [h, w], "dtype": "<f4", "compressor": null,
+                   "fill_value": "NaN", "order": "C", "filters": null}),
+        );
+        write(p.join(".zattrs"), json!({"_ARRAY_DIMENSIONS": ["y", "x"]}));
+        std::fs::write(p.join("0.0"), values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    };
+    group(
+        &store,
+        json!({
+            "multiscales": {"layout": [
+                {"asset": "r10m", "spatial:shape": [4, 6], "spatial:transform": [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]},
+                {"asset": "r20m", "derived_from": "r10m", "spatial:shape": [2, 3]}
+            ]},
+            "proj:code": "EPSG:32633",
+            "spatial:dimensions": ["y", "x"]
+        }),
+    );
+    let full: Vec<f32> = (0..6 * 4).map(|i| i as f32).collect();
+    group(&store.join("r10m"), json!({}));
+    arr(&store.join("r10m/b04"), 6, 4, &full);
+    group(&store.join("r20m"), json!({"spatial:transform": [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]}));
+    arr(&store.join("r20m/b04"), 3, 2, &[0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
+    let mut r = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+    assert_eq!(r.geo_transform(), [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
+    assert_eq!(r.overviews(), [(3, 2)]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
+/// A level whose layout entry gives its extent as a `spatial:bbox` (no `spatial:transform`) is
+/// placed by it: the bbox spread over the level's shape.
+#[test]
+fn a_multiscales_level_placed_by_a_layout_bbox_keeps_its_extent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("bbox.zarr");
+    write_spec_store(&store, false);
+    let root = store.join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    let level = meta["attributes"]["multiscales"]["layout"][1].as_object_mut().unwrap();
+    level.remove("spatial:transform");
+    // 3x2 pixels of 20 m from (500005, 4999995), offset 5 m east and south.
+    level.insert("spatial:bbox".into(), json!([500005.0, 4999955.0, 500065.0, 4999995.0]));
+    std::fs::write(&root, meta.to_string()).unwrap();
+    let mut r = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
 /// A multiscales store of one row-major float32 array (`b04`, values numbering its pixels) at 10 m
 /// in `r10m`, `cols` x `rows` from (500000, 5000000), and in `r20m` its `level` x 1 level placed
 /// by `level_gt`.
