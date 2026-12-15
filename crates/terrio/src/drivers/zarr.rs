@@ -4507,8 +4507,8 @@ fn write_level(
         spatial_attrs(r, [yname, xname], &mut attrs);
         attrs["zarr_conventions"] = json!(conventions);
     }
-    // Band-major, each band row-major: the array's C order.
     let shard = shard.map(|s| encode::level_shard(s, &shape, &chunks)).transpose()?;
+    // Band-major, each band row-major: the array's C order.
     // With `stream`, the raster has no samples: a [`ZarrWriter`] writes the chunks.
     let data = if stream { Samples::Absent } else { Samples::Typed(&r.data) };
     let array =
@@ -5985,6 +5985,13 @@ mod tests {
             assert_eq!(write_with(&r, None, &p, None, &co, &[]).unwrap_err().to_string(), message);
             assert!(!p.exists());
         }
+        // An empty `SHARD_SIZE` or `NONE` writes no shards, in v2 as in v3.
+        for (name, co) in [("none_v3", vec![v3[0], v3[2], ("SHARD_SIZE", "none")]), ("empty_v2", vec![("SHARD_SIZE", "")])] {
+            let p = write(name, &co).unwrap();
+            let meta = std::fs::read_to_string(p.join(name).join(if name.ends_with("v3") { "zarr.json" } else { ".zarray" })).unwrap();
+            assert!(!meta.contains("sharding_indexed"), "{name}");
+            assert_eq!(read(&p).unwrap().raster.data_u16().unwrap(), &values[..]);
+        }
     }
 
     /// `COMPRESS=BLOSC` (with `BLOSC_CNAME`, `BLOSC_CLEVEL`, `BLOSC_SHUFFLE`, `BLOSC_BLOCKSIZE`), `COMPRESS=LZ4`
@@ -6226,6 +6233,11 @@ mod tests {
             let e = ZarrWriter::create(gone.to_str().unwrap(), &header, &sharded).unwrap_err();
             assert_eq!(e.to_string(), "Zarr shards are written from the whole raster, not chunk by chunk");
             assert!(!gone.exists());
+            // `SHARD_SIZE=NONE` is no shards, so a writer of chunks takes it.
+            let mut unsharded = options.clone();
+            unsharded.creation_options.push(("SHARD_SIZE".into(), "NONE".into()));
+            let none = dir.path().join("none.zarr");
+            drop(ZarrWriter::create(none.to_str().unwrap(), &header, &unsharded).unwrap());
             // A raster without a column, a row or a band is refused before anything is written.
             for (c, r, b) in [(0, rows, bands), (cols, 0, bands), (cols, rows, 0)] {
                 let empty = RasterDataset::with_driver(

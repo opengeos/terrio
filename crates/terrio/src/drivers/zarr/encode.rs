@@ -438,10 +438,11 @@ pub(super) fn block_shape(value: Option<&str>, defaults: &[usize], bytes: usize)
 /// terrio's `SHARD_SIZE` (Zarr v3): the shard shape, `[Y, X]` or, with several bands, `[Band, Y,
 /// X]`, as one value for each dimension (as `BLOCKSIZE`), named ones (`y=4096,x=4096,band=4`, as
 /// terrazarr's `--shard-size`), or one size for Y and X. A 0, or a dimension not named or not given
-/// by one size, is the chunk of that dimension. `None` when not given. Refused: a count of values
-/// other than the array's, an unknown name, and a value that is not a number.
+/// by one size, is the chunk of that dimension. `None` when not given, empty or `NONE` (as
+/// `OVERVIEW_LEVELS`). Refused: a count of values other than the array's, an unknown name, and a
+/// value that is not a number, a band's on a 2-D array included.
 pub(super) fn shard_shape(value: Option<&str>, nd: usize) -> Result<Option<Vec<usize>>> {
-    let Some(v) = value else { return Ok(None) };
+    let Some(v) = value.filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("NONE")) else { return Ok(None) };
     let invalid = || Error::InvalidArgument(format!("invalid SHARD_SIZE '{v}' (a size, or one for each dimension, as BLOCKSIZE)"));
     let number = |s: &str| s.trim().parse::<u32>().map(|n| n as usize).map_err(|_| invalid());
     let parts: Vec<&str> = v.split(',').collect();
@@ -455,7 +456,10 @@ pub(super) fn shard_shape(value: Option<&str>, nd: usize) -> Result<Option<Vec<u
                 "band" | "bands" if nd == 3 => 0,
                 // A 2-D array has no band dimension: the size of its one band is that of every
                 // band, as with several, rather than a refusal the band count would decide.
-                "band" | "bands" => continue,
+                "band" | "bands" => {
+                    number(n)?;
+                    continue;
+                }
                 _ => return Err(invalid()),
             };
             shape[d] = number(n)?;
@@ -549,14 +553,16 @@ mod tests {
     /// `SHARD_SIZE`: one size for Y and X, one for each dimension, or named ones; a 0 the chunk.
     #[test]
     fn shard_size_accepts_one_size_per_dimension_or_named_sizes() {
-        assert_eq!(shard_shape(None, 2).unwrap(), None);
+        for absent in [None, Some(""), Some(" "), Some("NONE"), Some("none")] {
+            assert_eq!(shard_shape(absent, 2).unwrap(), None, "{absent:?}");
+        }
         assert_eq!(shard_shape(Some("4096"), 2).unwrap(), Some(vec![4096, 4096]));
         assert_eq!(shard_shape(Some("4096"), 3).unwrap(), Some(vec![0, 4096, 4096]));
         assert_eq!(shard_shape(Some("4, 512,0"), 3).unwrap(), Some(vec![4, 512, 0]));
         assert_eq!(shard_shape(Some("y=8192,x=4096,band=4"), 3).unwrap(), Some(vec![4, 8192, 4096]));
         assert_eq!(shard_shape(Some("X=512"), 2).unwrap(), Some(vec![0, 512]));
         assert_eq!(shard_shape(Some("y=512,band=4"), 2).unwrap(), Some(vec![512, 0]));
-        for bad in ["", "x", "1,2,3", "z=4", "y=a", "-1", "y"] {
+        for bad in ["x", "1,2,3", "z=4", "y=a", "-1", "y", "y=512,band=abc", "band=-1"] {
             assert!(shard_shape(Some(bad), 2).is_err(), "{bad}");
         }
         assert_eq!(level_shard(&[0, 512, 512], &[3, 1000, 300], &[1, 256, 256]).unwrap(), vec![1, 512, 512]);

@@ -437,8 +437,9 @@ Command-group progress:
       stores (HTTP(S), S3, Google Cloud Storage, Azure, and GDAL's `/vsicurl/`-style names) read in
       place, Zarr 2 and 3 with consolidated metadata, the v3 sharding codec (shard indexes, then
       only the inner chunks needed), float16 and the `scale_offset`/`cast_value` codecs, windows
-      fetching only the chunks they touch in parallel, GeoZarr multiscales as overviews; identical to GDAL's Zarr driver and xarray on EOPF Sentinel-2
-      (v2 and sharded GeoZarr v3), NOAA HRRR on S3, CMIP6 on GCS and Daymet on Azure
+      fetching only the chunks they touch in parallel, GeoZarr multiscales as overviews;
+      identical to GDAL's Zarr driver and xarray on EOPF Sentinel-2 (v2 and sharded GeoZarr v3),
+      NOAA HRRR on S3, CMIP6 on GCS and Daymet on Azure
       (`scripts/compare_remote_zarr.py`); remote groups without consolidated metadata listed
       through the object store's listing (S3 and S3-compatible, Google Cloud Storage, Azure), and
       a group's arrays listed as GDAL's subdatasets, identical to `gdalinfo` on an OME-Zarr image
