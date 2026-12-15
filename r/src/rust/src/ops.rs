@@ -76,7 +76,7 @@ pub fn tr_warp_impl(
 
     let mut lazy = r.to_lazy_handle()?;
     let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
-    Ok(TrRast::from_dataset(ds, None))
+    Ok(TrRast::from_dataset(ds))
 }
 
 // Crop a raster to `[xmin, xmax, ymin, ymax]` using lazy window reads, with optional polygon masking.
@@ -119,7 +119,7 @@ pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, all_touched: bool) 
     let opts = WarpOptions { cutline: Some(cutline), crop_to_cutline: true, ..Default::default() };
     let mut lazy = r.to_lazy_handle()?;
     let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
-    Ok(TrRast::from_dataset(ds, None))
+    Ok(TrRast::from_dataset(ds))
 }
 
 // Project 2D coordinates `(x, y)` from `from_crs` to `to_crs` using pure-Rust `terrio-crs`.
@@ -250,5 +250,5 @@ pub fn tr_dem_impl(
 
     let ds = r.materialize_dataset()?;
     let out_ds = dem(&ds, product, &opts).map_err(to_err)?;
-    Ok(TrRast::from_dataset(out_ds, None))
+    Ok(TrRast::from_dataset(out_ds))
 }

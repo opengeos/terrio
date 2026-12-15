@@ -29,22 +29,34 @@ pub struct TrRast {
 }
 
 impl TrRast {
-    pub(crate) fn from_dataset(ds: RasterDataset, _path: Option<String>) -> Self {
+    pub(crate) fn from_dataset(ds: RasterDataset) -> Self {
         Self { inner: RastInner::Eager { ds: Box::new(ds) } }
     }
 
-    pub(crate) fn from_lazy(lazy: LazyRaster, _path: Option<String>) -> Self {
+    pub(crate) fn from_lazy(lazy: LazyRaster) -> Self {
         Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy) } }
     }
 
-    pub(crate) fn srs(&self) -> savvy::Result<SpatialRef> {
+    fn dispatch<T>(
+        &self,
+        eager: impl FnOnce(&RasterDataset) -> savvy::Result<T>,
+        lazy: impl FnOnce(&mut LazyRaster) -> savvy::Result<T>,
+    ) -> savvy::Result<T> {
         match &self.inner {
-            RastInner::Eager { ds, .. } => Ok(ds.crs()),
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                Ok(g.crs())
+            RastInner::Eager { ds } => eager(ds),
+            RastInner::Lazy { lazy: m } => {
+                let mut guard = m.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
+                lazy(&mut guard)
             }
         }
+    }
+
+    fn dispatch_ok<T>(&self, eager: impl FnOnce(&RasterDataset) -> T, lazy: impl FnOnce(&mut LazyRaster) -> T) -> savvy::Result<T> {
+        self.dispatch(|ds| Ok(eager(ds)), |g| Ok(lazy(g)))
+    }
+
+    pub(crate) fn srs(&self) -> savvy::Result<SpatialRef> {
+        self.dispatch_ok(|ds| ds.crs(), |g| g.crs())
     }
 
     // Band descriptions as core reports them; empty when a band has none.
@@ -52,13 +64,7 @@ impl TrRast {
         let from = |meta: &[terrio::BandMetadata], n: usize| -> Vec<String> {
             (0..n).map(|i| meta.get(i).and_then(|m| m.description.clone()).unwrap_or_default()).collect()
         };
-        match &self.inner {
-            RastInner::Eager { ds, .. } => Ok(from(&ds.band_metadata, ds.band_count())),
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                Ok(from(g.band_metadata(), g.band_count()))
-            }
-        }
+        self.dispatch_ok(|ds| from(&ds.band_metadata, ds.band_count()), |g| from(g.band_metadata(), g.band_count()))
     }
 
     // Names for R's `names()`: the band descriptions, or `lyr.N` where a band has none.
@@ -67,36 +73,19 @@ impl TrRast {
     }
 
     pub(crate) fn materialize_dataset(&self) -> savvy::Result<RasterDataset> {
-        let ds = match &self.inner {
-            RastInner::Eager { ds, .. } => (**ds).clone(),
-            RastInner::Lazy { lazy, .. } => {
-                let mut guard = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                guard.read().map_err(to_err)?
-            }
-        };
-        Ok(ds)
+        self.dispatch(|ds| Ok(ds.clone()), |g| g.read().map_err(to_err))
     }
 
     // A window-capable `LazyRaster` sharing this one's reader, without reading pixels.
     pub(crate) fn to_lazy_handle(&self) -> savvy::Result<LazyRaster> {
-        match &self.inner {
-            RastInner::Lazy { lazy, .. } => {
-                let mut guard = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                Ok(guard.shared())
-            }
-            RastInner::Eager { ds, .. } => Ok(LazyRaster::from((**ds).clone())),
-        }
+        self.dispatch_ok(|ds| LazyRaster::from(ds.clone()), |g| g.shared())
     }
 
     pub(crate) fn grid_metadata(&self) -> savvy::Result<([f64; 6], usize, usize, SpatialRef)> {
-        let srs = self.srs()?;
-        match &self.inner {
-            RastInner::Eager { ds, .. } => Ok((ds.geo_transform(), ds.raster.cols, ds.raster.rows, srs)),
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                Ok((g.geo_transform(), g.width(), g.height(), srs))
-            }
-        }
+        self.dispatch_ok(
+            |ds| (ds.geo_transform(), ds.raster.cols, ds.raster.rows, ds.crs()),
+            |g| (g.geo_transform(), g.width(), g.height(), g.crs()),
+        )
     }
 }
 
@@ -134,15 +123,15 @@ impl TrRast {
     pub fn open_path(path: &str, lazy: bool) -> savvy::Result<Self> {
         if lazy {
             match LazyRaster::open(path) {
-                Ok(l) => Ok(Self::from_lazy(l, Some(path.to_string()))),
+                Ok(l) => Ok(Self::from_lazy(l)),
                 Err(_) => {
                     let ds = terrio::open_raster(path).map_err(to_err)?;
-                    Ok(Self::from_dataset(ds, Some(path.to_string())))
+                    Ok(Self::from_dataset(ds))
                 }
             }
         } else {
             let ds = terrio::open_raster(path).map_err(to_err)?;
-            Ok(Self::from_dataset(ds, Some(path.to_string())))
+            Ok(Self::from_dataset(ds))
         }
     }
 
@@ -150,15 +139,15 @@ impl TrRast {
         let bytes = raw.as_slice().to_vec();
         if lazy {
             match terrio::memory::open_raster_lazy_bytes(bytes.clone(), name) {
-                Ok(l) => Ok(Self::from_lazy(l, None)),
+                Ok(l) => Ok(Self::from_lazy(l)),
                 Err(_) => {
                     let ds = terrio::memory::open_raster_bytes(bytes, name).map_err(to_err)?;
-                    Ok(Self::from_dataset(ds, None))
+                    Ok(Self::from_dataset(ds))
                 }
             }
         } else {
             let ds = terrio::memory::open_raster_bytes(bytes, name).map_err(to_err)?;
-            Ok(Self::from_dataset(ds, None))
+            Ok(Self::from_dataset(ds))
         }
     }
 
@@ -195,17 +184,12 @@ impl TrRast {
         let name_vec: Vec<String> = names.iter().map(std::string::ToString::to_string).collect();
         let nd_opt = if has_nodata { Some(nodata) } else { None };
         let ds = dataset_from_values(&vec_vals, rows as usize, cols as usize, bands as usize, gt_arr, crs, nd_opt, &name_vec, data_type)?;
-        Ok(Self::from_dataset(ds, None))
+        Ok(Self::from_dataset(ds))
     }
 
     pub fn dims(&self) -> savvy::Result<Sexp> {
-        let (rows, cols, bands) = match &self.inner {
-            RastInner::Eager { ds, .. } => (ds.raster.rows, ds.raster.cols, ds.band_count()),
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                (g.height(), g.width(), g.band_count())
-            }
-        };
+        let (rows, cols, bands) =
+            self.dispatch_ok(|ds| (ds.raster.rows, ds.raster.cols, ds.band_count()), |g| (g.height(), g.width(), g.band_count()))?;
         let mut out = OwnedIntegerSexp::new(3)?;
         out.set_elt(0, rows as i32)?;
         out.set_elt(1, cols as i32)?;
@@ -214,19 +198,18 @@ impl TrRast {
     }
 
     pub fn extent(&self) -> savvy::Result<Sexp> {
-        let ext = match &self.inner {
-            RastInner::Eager { ds, .. } => {
+        let ext = self.dispatch_ok(
+            |ds| {
                 let e = ds.raster.extent();
                 extent_to_r(e.x_min, e.y_min, e.x_max, e.y_max)
-            }
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
+            },
+            |g| {
                 let (gt, w, h) = (g.geo_transform(), g.width() as f64, g.height() as f64);
                 let (x0, x1) = (gt[0], gt[0] + w * gt[1] + h * gt[2]);
                 let (y0, y1) = (gt[3], gt[3] + w * gt[4] + h * gt[5]);
                 extent_to_r(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
-            }
-        };
+            },
+        )?;
         let mut out = OwnedRealSexp::new(4)?;
         out.as_mut_slice().copy_from_slice(&ext);
         Ok(out.into())
@@ -250,7 +233,7 @@ impl TrRast {
     pub fn with_crs(&self, crs: &str) -> savvy::Result<Self> {
         let mut lazy = self.to_lazy_handle()?;
         lazy.assign_crs(&parse_srs_opt(crs)?.unwrap_or_default());
-        Ok(Self::from_lazy(lazy, None))
+        Ok(Self::from_lazy(lazy))
     }
 
     pub fn band_names(&self) -> savvy::Result<Sexp> {
@@ -267,56 +250,32 @@ impl TrRast {
         let names: Vec<String> = names.iter().map(std::string::ToString::to_string).collect();
         let mut lazy = self.to_lazy_handle()?;
         lazy.assign_band_descriptions(&names).map_err(to_err)?;
-        Ok(Self::from_lazy(lazy, None))
+        Ok(Self::from_lazy(lazy))
     }
 
     pub fn driver_name(&self) -> savvy::Result<Sexp> {
-        let drv = match &self.inner {
-            RastInner::Eager { ds, .. } => ds.driver,
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                g.driver()
-            }
-        };
+        let drv = self.dispatch_ok(|ds| ds.driver, |g| g.driver())?;
         let mut out = OwnedStringSexp::new(1)?;
         out.set_elt(0, drv.info().name)?;
         Ok(out.into())
     }
 
     pub fn data_type(&self) -> savvy::Result<Sexp> {
-        let dt = match &self.inner {
-            RastInner::Eager { ds, .. } => ds.raster.data_type.as_str(),
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                g.data_type().as_str()
-            }
-        };
+        let dt = self.dispatch_ok(|ds| ds.raster.data_type.as_str(), |g| g.data_type().as_str())?;
         let mut out = OwnedStringSexp::new(1)?;
         out.set_elt(0, dt)?;
         Ok(out.into())
     }
 
     pub fn is_lazy(&self) -> savvy::Result<Sexp> {
-        let flag = match &self.inner {
-            RastInner::Eager { .. } => false,
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                g.is_lazy()
-            }
-        };
+        let flag = self.dispatch_ok(|_| false, |g| g.is_lazy())?;
         let mut out = OwnedLogicalSexp::new(1)?;
         out.set_elt(0, flag)?;
         Ok(out.into())
     }
 
     pub fn overviews(&self) -> savvy::Result<Sexp> {
-        let ovs = match &self.inner {
-            RastInner::Eager { .. } => Vec::new(),
-            RastInner::Lazy { lazy, .. } => {
-                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                g.overviews()
-            }
-        };
+        let ovs = self.dispatch_ok(|_| Vec::new(), |g| g.overviews())?;
         let mut widths = OwnedIntegerSexp::new(ovs.len())?;
         let mut heights = OwnedIntegerSexp::new(ovs.len())?;
         for (i, (w, h)) in ovs.into_iter().enumerate() {
@@ -331,13 +290,10 @@ impl TrRast {
 
     pub fn info_json(&self, stats: bool) -> savvy::Result<Sexp> {
         let opts = InfoOptions { statistics: stats, histogram: false };
-        let rinfo = match &self.inner {
-            RastInner::Eager { ds, .. } => raster_info(ds, &opts),
-            RastInner::Lazy { lazy, .. } => {
-                let mut g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                if stats { raster_info(&g.read().map_err(to_err)?, &opts) } else { lazy_raster_info(&mut g, &opts).map_err(to_err)? }
-            }
-        };
+        let rinfo = self.dispatch(
+            |ds| Ok(raster_info(ds, &opts)),
+            |g| if stats { Ok(raster_info(&g.read().map_err(to_err)?, &opts)) } else { lazy_raster_info(g, &opts).map_err(to_err) },
+        )?;
         let json = serde_json::to_string(&terrio::info::Info::Raster(Box::new(rinfo))).map_err(to_err)?;
         let mut out = OwnedStringSexp::new(1)?;
         out.set_elt(0, &json)?;
@@ -346,21 +302,12 @@ impl TrRast {
 
     // Read all pixel values as `f64` (band-major, row-major top-down; nodata & masks mapped to `NA_real_`).
     pub fn values(&self, unscale: bool) -> savvy::Result<Sexp> {
-        match &self.inner {
-            RastInner::Eager { ds, .. } => {
-                let win = Window::full(ds.raster.cols, ds.raster.rows);
-                let opts = FloatReadOptions { bands: Vec::new(), overview: None, unscale };
-                let vals = ds.read_window_f64(win, &opts).map_err(to_err)?;
-                nan_vec_to_real_sxp(&vals)
-            }
-            RastInner::Lazy { lazy, .. } => {
-                let mut g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                let win = Window::full(g.width(), g.height());
-                let opts = FloatReadOptions { bands: Vec::new(), overview: None, unscale };
-                let vals = g.read_window_f64(win, &opts).map_err(to_err)?;
-                nan_vec_to_real_sxp(&vals)
-            }
-        }
+        let opts = FloatReadOptions { bands: Vec::new(), overview: None, unscale };
+        let vals = self.dispatch(
+            |ds| ds.read_window_f64(Window::full(ds.raster.cols, ds.raster.rows), &opts).map_err(to_err),
+            |g| g.read_window_f64(Window::full(g.width(), g.height()), &opts).map_err(to_err),
+        )?;
+        nan_vec_to_real_sxp(&vals)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -397,7 +344,7 @@ impl TrRast {
         if !unscale {
             let wopts = WindowOptions { bands: band_vec, overview: ov };
             let ds = lazy.read_window(win, &wopts).map_err(to_err)?;
-            return Ok(Self::from_dataset(ds, None));
+            return Ok(Self::from_dataset(ds));
         }
 
         let fopts = FloatReadOptions { bands: chosen_bands.clone(), overview: ov, unscale: true };
@@ -406,7 +353,7 @@ impl TrRast {
         let crs_wkt = srs.to_wkt().unwrap_or_default();
         // Unscaled physical values already encode invalid pixels as `NaN` (do not reapply raw stored sentinel).
         let ds = dataset_from_values(&vals, win.height, win.width, chosen_bands.len(), new_gt, &crs_wkt, None, &chosen_names, "float64")?;
-        Ok(Self::from_dataset(ds, None))
+        Ok(Self::from_dataset(ds))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -422,13 +369,7 @@ impl TrRast {
         co_vals: StringSexp,
     ) -> savvy::Result<()> {
         let opts = build_write_options(driver, compress, cog, tile_size, overviews, co_keys, co_vals)?;
-        match &self.inner {
-            RastInner::Eager { ds, .. } => terrio::write_raster_dataset(ds, path, &opts).map_err(to_err),
-            RastInner::Lazy { lazy, .. } => {
-                let mut g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
-                g.write(path, &opts).map_err(to_err)
-            }
-        }
+        self.dispatch(|ds| terrio::write_raster_dataset(ds, path, &opts).map_err(to_err), |g| g.write(path, &opts).map_err(to_err))
     }
 }
 
