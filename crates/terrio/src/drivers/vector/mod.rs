@@ -191,7 +191,9 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
 /// every feature: GDAL 3.13.3 refuses a spatial filter on a layer with no geometry field, so it
 /// reads all of them. Elsewhere a feature without a geometry is dropped, even when no feature in the
 /// layer has one: layers do not yet record whether they have a geometry field, so an attribute-only
-/// GeoParquet, FlatGeobuf, Shapefile or GeoPackage layer comes back empty where GDAL keeps its rows.
+/// GeoParquet, FlatGeobuf or Shapefile layer comes back empty where GDAL keeps its rows. (The
+/// GeoPackage reader filters itself and keeps a table without a geometry column whole, as GDAL
+/// does.)
 pub(crate) fn keep_in_filter(mut layers: Vec<Layer>, driver: VectorDriver, options: &VectorOpenOptions) -> Vec<Layer> {
     let may_lack_geometry_field = matches!(driver, VectorDriver::CSV | VectorDriver::XLSX);
     if let Some(rect) = options.spatial_filter {
