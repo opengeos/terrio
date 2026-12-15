@@ -1140,3 +1140,44 @@ def test_items_and_areas_past_the_antimeridian(tmp_path, cube_crs):
         expected = _reprojected(ds, tmp_path / f"{other}.tif", "nearest")
         assert (expected != 0).sum() > 1000
         np.testing.assert_array_equal(ds.red[list(ds.id.values).index(other)], expected)
+
+
+@pytest.mark.parametrize("resampling", ["nearest", "average"])
+@pytest.mark.parametrize(
+    "crs, grid",
+    [
+        # Near the antimeridian, where a step of one pixel comes back from the other side.
+        ("EPSG:4326", (1e-4, 179.9975, -17.0)),
+        ("EPSG:4326", (1e-4, 179.994, -17.0)),
+        ("EPSG:3857", (10.0, 20_036_908.0, -1_920_830.0)),
+    ],
+)
+def test_an_item_at_the_antimeridian_needs_no_area(tmp_path, crs, grid, resampling):
+    from terrio.rio.warp import transform
+
+    (x,), (y,) = transform("EPSG:4326", "EPSG:32760", [179.99], [-17.0])
+    home = Affine(20.0, 0.0, round(x, -1), 0.0, -20.0, round(y, -1))
+    step, left, top = grid
+    cube = []
+    for name, code, t in (
+        ("home", "EPSG:32760", home),
+        ("edge", crs, Affine(step, 0.0, left, 0.0, -step, top)),
+    ):
+        href = str(tmp_path / f"{name}.tif")
+        _write(tmp_path / f"{name}.tif", 1, t, crs=code, size=60)
+        kw = dict(crs=code, size=60, bbox=[-180, -18, 180, -16])
+        cube.append(_item(name, "2023-07-05T00:00:00Z", lambda n, b, h=href: h, t, **kw))
+    ds = txr.open_stac(cube, ["red"], dst_crs="EPSG:32760", resampling=resampling)
+    assert ds.sizes["x"] < 200 and ds.sizes["y"] < 200
+    expected = _reprojected(ds, tmp_path / "edge.tif", resampling)
+    assert (expected != 0).sum() > 500
+    np.testing.assert_array_equal(ds.red[list(ds.id.values).index("edge")], expected)
+
+
+def test_bounds_stretched_by_a_projection_are_bounds():
+    from terrio.xarray import _stac
+
+    # The last of the 20 steps up to the pole makes most of the height, without a jump.
+    box = _stac._bounds_in("EPSG:4326", "EPSG:3857", (0.0, 0.0, 1.0, 89.999999))
+    assert box is not None and box[0] < 1 and box[1] < 1 and box[3] > 1e8
+    assert _stac._bounds_in("EPSG:4326", "EPSG:3857", (179.0, 0.0, 181.0, 1.0)) is None

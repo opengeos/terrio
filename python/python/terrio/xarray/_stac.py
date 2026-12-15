@@ -584,16 +584,18 @@ def _reach(ref: _Entry, entry: _Entry) -> float:
     xs, ys = (
         a.ravel() for a in np.meshgrid(np.linspace(left, right, 5), np.linspace(bottom, top, 5))
     )
+    dx, dy = ref.transform.a, ref.transform.e
     try:
         px, py = (np.asarray(v) for v in warp.transform(entry.crs, ref.crs, xs, ys))
-        steps = [
-            warp.transform(ref.crs, entry.crs, px + dx, py + dy)
-            for dx, dy in ((0.0, 0.0), (ref.transform.a, 0.0), (0.0, ref.transform.e))
+        (x0, y0), *moved = [
+            tuple(np.asarray(v) for v in warp.transform(ref.crs, entry.crs, px + sx, py + sy))
+            for sx, sy in ((0.0, 0.0), (dx, 0.0), (-dx, 0.0), (0.0, dy), (0.0, -dy))
         ]
     except (TransformError, CRSError):
         return 0.0  # it has no box in the other CRS either
-    (x0, y0), *moved = [(np.asarray(x), np.asarray(y)) for x, y in steps]
-    return 2 * float(sum(np.max(np.hypot(x - x0, y - y0)) for x, y in moved))
+    east, west, down, up = (np.hypot(x - x0, y - y0) for x, y in moved)
+    # The shorter of two opposite steps: at the antimeridian one comes back a world away.
+    return 2 * float(np.minimum(east, west).max() + np.minimum(down, up).max())
 
 
 def _bounds_in(
@@ -619,10 +621,13 @@ def _bounds_in(
         and box[1] - slack <= min(py)
         and max(py) <= box[3] + slack
     )
-    # One of the 20 steps across makes over half of the way: a jump to the other side.
+    # A step of the 20 across over half of the box, and back from the others, is a jump to the
+    # other side (one that goes on the same way is stretched, as near the poles in Mercator).
     for points, size in ((px, width), (py, height)):
-        grid = np.asarray(points).reshape(21, 21)
-        inside = inside and all(np.abs(np.diff(grid, axis=k)).max() <= size / 2 for k in (0, 1))
+        for axis in (0, 1):
+            steps = np.diff(np.asarray(points).reshape(21, 21), axis=axis)
+            turns = (steps.min(axis=axis) < 0) & (steps.max(axis=axis) > 0)
+            inside = inside and not np.any(turns & (np.abs(steps).max(axis=axis) > size / 2))
     return box if inside else None
 
 
