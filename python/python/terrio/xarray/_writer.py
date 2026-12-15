@@ -19,6 +19,7 @@ exception: each dask block is written to its chunks as it is computed.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import warnings
 from collections.abc import Hashable
@@ -314,8 +315,10 @@ def _store_zarr_blocks(rds: Any, data: Any) -> None:
     except BaseException:
         try:
             writer.remove()
-        except OSError as err:  # the computation's error is the one raised
-            warnings.warn(f"the incomplete Zarr store was not removed: {err}", stacklevel=2)
+        except OSError as err:
+            # The computation's error is the one raised, warnings as errors included.
+            with contextlib.suppress(Warning):
+                warnings.warn(f"the incomplete Zarr store was not removed: {err}", stacklevel=2)
         raise
 
 

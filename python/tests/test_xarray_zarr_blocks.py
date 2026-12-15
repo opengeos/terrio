@@ -327,6 +327,11 @@ def test_a_store_that_cannot_be_removed_after_a_failure_warns_and_keeps_the_erro
     with pytest.warns(UserWarning, match="not removed: permission denied"):
         with pytest.raises(RuntimeError, match="block failed"):
             lazy.terrio.to_raster(str(tmp_path / "kept.zarr"), format="ZARR_V3")
+    # With warnings as errors, the computation's error is still the one raised.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(RuntimeError, match="block failed"):
+            lazy.terrio.to_raster(str(tmp_path / "kept2.zarr"), format="ZARR_V3")
 
 
 def test_no_pixels_are_held_by_the_dataset(tmp_path, monkeypatch):
