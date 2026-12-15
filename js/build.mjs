@@ -168,7 +168,7 @@ function writeSplitPackage({ name, sub, dir, what }, main) {
   const pkgJson = {
     name,
     type: "module",
-    description: `terrio-js's ${sub} module: ${what}. Install terrio-js, which brings it, and load it with terrio-js/load.`,
+    description: `terrio-js's ${what.replace(/^the /, "")}. Install terrio-js, which brings it, and load it with terrio-js/load.`,
     version: main.version,
     ...(main.license && { license: main.license }),
     ...(main.repository && { repository: main.repository }),
