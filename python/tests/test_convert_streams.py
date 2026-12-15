@@ -1,4 +1,4 @@
-"""`terrio.convert` of a GeoTIFF to a GeoTIFF streams it, as the CLI's convert does.
+"""`terrio.convert` of a GeoTIFF to a GeoTIFF or a Zarr store streams it, as the CLI's convert does.
 
 It read the whole raster, then wrote it: a 2 GiB COG peaked at 3.8 GB, and under a smaller memory
 limit the convert was refused (`ResourceLimitError`) where GDAL's translate copies in ~130 MB. The
@@ -129,3 +129,43 @@ def test_a_converted_geotiff_keeps_its_mask_and_its_lack_of_georeferencing(tmp_p
         assert np.array_equal(d.read(), s.read())
         assert np.array_equal(d.read_masks(), s.read_masks())
         assert d.transform == s.transform and d.crs == s.crs
+
+
+ZARR_CHILD = """
+import resource
+import sys
+import terrio
+_, hard = resource.getrlimit(resource.RLIMIT_RSS)
+resource.setrlimit(resource.RLIMIT_RSS, (min(hard, 128 << 20) if hard >= 0 else 128 << 20, hard))
+options = {"FORMAT": "ZARR_V3", "BLOCKSIZE": "512,512", "OVERVIEW_LEVELS": "2,4"}
+terrio.convert(sys.argv[1], sys.argv[2], format="Zarr", compress="ZSTD", options=options)
+print(next(l for l in open("/proc/self/status") if l.startswith("VmHWM:")).split()[1])
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses the Linux usable-memory policy")
+def test_a_geotiff_converts_to_a_zarr_pyramid_in_bounded_memory(large, tmp_path):
+    dst = tmp_path / "copy.zarr"
+    unset = ("TERRIO_MAX_DECLARED_BYTES", "TERRIO_MAX_BANDS")
+    result = subprocess.run(
+        [sys.executable, "-c", ZARR_CHILD, str(large), str(dst)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env={**{k: v for k, v in os.environ.items() if k not in unset}, "RAYON_NUM_THREADS": "4"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    peak_kib = int(result.stdout.split()[-1])
+    # Measured 200 MiB: the full resolution's 288 MiB of pixels, and its overviews', are never
+    # held whole.
+    assert peak_kib < 250 << 10, f"peak {peak_kib} KiB for 288 MiB of pixels"
+    assert sorted(p.name for p in dst.iterdir() if p.name.startswith("ovr_")) == [
+        "ovr_2x",
+        "ovr_4x",
+    ]
+    with rio.open(dst) as src:
+        assert (
+            src.read(1, window=Window(SIZE - 512, SIZE - 512, 512, 512)).tolist()
+            == [[9] * 512] * 512
+        )
+        assert src.read(1, window=Window(0, 0, 512, 512)).max() == 0
