@@ -232,25 +232,9 @@ tr_vect <- function(
   if (is.null(ext)) {
     return(numeric())
   }
-  if (inherits(ext, "SpatExtent")) {
-    v <- as.double(as.vector(ext))
-    return(c(v[1L], v[3L], v[2L], v[4L]))
-  }
-  if (inherits(ext, "terrio_ext")) {
-    b <- as.double(ext)
-    return(c(b[1L], b[3L], b[2L], b[4L]))
-  }
-  nms <- names(ext)
-  if (inherits(ext, "bbox") || (!is.null(nms) && all(c("xmin", "xmax", "ymin", "ymax") %in% nms))) {
-    b <- as.double(c(ext[["xmin"]], ext[["ymin"]], ext[["xmax"]], ext[["ymax"]]))
-    if (length(b) != 4L || anyNA(b)) {
-      stop("`ext` must be length-4 numeric `c(xmin, xmax, ymin, ymax)` without `NA`.", call. = FALSE)
-    }
-    return(b)
-  }
-  b <- as.double(ext)
-  if (length(b) != 4L || anyNA(b)) {
-    stop("`ext` must be length-4 numeric `c(xmin, xmax, ymin, ymax)` or a `terrio_ext` object.", call. = FALSE)
+  b <- .ext_terra_order(ext)
+  if (is.null(b)) {
+    stop("`ext` must be length-4 numeric `c(xmin, xmax, ymin, ymax)`, a named vector, `sf::st_bbox()`, `terra::ext()`, or a `terrio_ext` object.", call. = FALSE)
   }
   c(b[1L], b[3L], b[2L], b[4L])
 }
@@ -296,8 +280,11 @@ tr_vect <- function(
   for (j in seq_len(n_cols)) {
     col <- attr_df[[j]]
     if (is.factor(col)) col <- as.character(col)
-    if (inherits(col, c("Date", "POSIXt"))) col <- format(col)
-    if (is.integer(col)) {
+    if (inherits(col, "POSIXt")) col <- format(col)
+    if (inherits(col, "Date")) {
+      col_types[j] <- "date"
+      cols_list[[j]] <- format(col, "%Y-%m-%d")
+    } else if (is.integer(col)) {
       col_types[j] <- "integer"
       cols_list[[j]] <- col
     } else if (is.numeric(col)) {

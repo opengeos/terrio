@@ -458,14 +458,41 @@ tr_ext <- function(x) {
     .vect_handle(x)$extent()
   } else if (inherits(x, "terrio_tiles")) {
     .tiles_handle(x)$info()$extent
-  } else if (is.numeric(x) && length(x) == 4L) {
-    as.double(x)
   } else {
-    stop(sprintf("`tr_ext()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
+    .ext_terra_order(x) %||%
+      stop(sprintf("`tr_ext()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
   }
   names(vals) <- c("xmin", "xmax", "ymin", "ymax")
   class(vals) <- c("terrio_ext", "numeric")
   vals
+}
+
+# Normalize an extent-like object to `c(xmin, xmax, ymin, ymax)`, or `NULL` if `x` is
+# not extent-like. Named vectors (including `sf::st_bbox()`) are read by name; unnamed
+# numerics are taken in terra order.
+.ext_terra_order <- function(x) {
+  nms <- names(x)
+  v <- if (inherits(x, "terrio_ext")) {
+    as.double(x)
+  } else if (inherits(x, "SpatExtent")) {
+    as.double(as.vector(x))
+  } else if (is.numeric(x) && length(x) == 4L && all(c("xmin", "xmax", "ymin", "ymax") %in% nms)) {
+    as.double(c(x[["xmin"]], x[["xmax"]], x[["ymin"]], x[["ymax"]]))
+  } else if (is.numeric(x) && length(x) == 4L && is.null(nms)) {
+    as.double(x)
+  } else {
+    return(NULL)
+  }
+  if (anyNA(v) || any(!is.finite(v))) {
+    stop("Extent values must be finite numbers.", call. = FALSE)
+  }
+  if (v[2L] < v[1L] || v[4L] < v[3L]) {
+    stop(sprintf(
+      "Invalid extent: xmax < xmin or ymax < ymin (got %s). Numeric extents are `c(xmin, xmax, ymin, ymax)`; use a named vector or `sf::st_bbox()` for other orders.",
+      paste(format(v, digits = 8), collapse = ", ")
+    ), call. = FALSE)
+  }
+  v
 }
 
 #' @export

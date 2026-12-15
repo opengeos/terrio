@@ -209,6 +209,7 @@ impl TrVect {
                 "integer" => FieldType::Integer,
                 "double" => FieldType::Float,
                 "logical" => FieldType::Boolean,
+                "date" => FieldType::Date,
                 _ => FieldType::Text,
             };
             layer.add_field(FieldDef::new(nm, ftype));
@@ -219,6 +220,7 @@ impl TrVect {
             Real(RealSexp),
             Logical(LogicalSexp),
             Text(Vec<Option<String>>),
+            Date(Vec<Option<String>>),
         }
 
         let wkb_vec: Vec<Sexp> = wkb_list.values_iter().collect();
@@ -234,7 +236,7 @@ impl TrVect {
                 _ => {
                     let v = StringSexp::try_from(col_sexp)?;
                     let vals = v.iter().map(|s| if s.is_na() { None } else { Some(s.to_string()) }).collect();
-                    DecodedCol::Text(vals)
+                    if ty == "date" { DecodedCol::Date(vals) } else { DecodedCol::Text(vals) }
                 }
             };
             decoded_cols.push(dc);
@@ -266,6 +268,10 @@ impl TrVect {
                     }
                     DecodedCol::Text(vals) => match vals.get(row_idx).and_then(Option::as_ref) {
                         Some(s) => FieldValue::Text(s.clone()),
+                        None => FieldValue::Null,
+                    },
+                    DecodedCol::Date(vals) => match vals.get(row_idx).and_then(Option::as_ref) {
+                        Some(s) => FieldValue::Date(s.clone()),
                         None => FieldValue::Null,
                     },
                 };
@@ -559,6 +565,18 @@ pub(crate) fn layer_attributes_to_sexp(l: &Layer) -> savvy::Result<Sexp> {
                 }
                 out.set_name_and_value(col_idx, &fdef.name, col)?;
             }
+            FieldType::Date if date_column_days(l, col_idx).is_some() => {
+                let days = date_column_days(l, col_idx).unwrap_or_default();
+                let mut col = OwnedRealSexp::new(n_rows)?;
+                for (r, d) in days.iter().enumerate() {
+                    match d {
+                        Some(v) => col.set_elt(r, *v as f64)?,
+                        None => col.set_na(r)?,
+                    }
+                }
+                col.set_class(["Date"])?;
+                out.set_name_and_value(col_idx, &fdef.name, col)?;
+            }
             FieldType::Text | FieldType::Date | FieldType::DateTime | FieldType::Json => {
                 let mut col = OwnedStringSexp::new(n_rows)?;
                 for (r, feat) in l.features.iter().enumerate() {
@@ -600,4 +618,52 @@ pub fn tr_info_path_impl(path: &str, stats: bool) -> savvy::Result<Sexp> {
     let mut out = OwnedStringSexp::new(1)?;
     out.set_elt(0, &json)?;
     Ok(out.into())
+}
+
+// Days since 1970-01-01 for every row of a `Date` field, or `None` if any non-null value
+// is not an ISO `YYYY-MM-DD` date (the column is then returned as text).
+fn date_column_days(l: &Layer, col_idx: usize) -> Option<Vec<Option<i64>>> {
+    l.features
+        .iter()
+        .map(|feat| match feat.get_by_index(col_idx) {
+            None | Some(FieldValue::Null) => Some(None),
+            Some(FieldValue::Date(s) | FieldValue::Text(s)) => iso_date_to_days(s).map(Some),
+            Some(_) => None,
+        })
+        .collect()
+}
+
+// Howard Hinnant's days_from_civil for the proleptic Gregorian calendar.
+fn iso_date_to_days(s: &str) -> Option<i64> {
+    let s = s.get(..10)?;
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s[..4].parse().ok()?;
+    let m: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::iso_date_to_days;
+
+    #[test]
+    fn iso_dates_convert_to_unix_days() {
+        assert_eq!(iso_date_to_days("1970-01-01"), Some(0));
+        assert_eq!(iso_date_to_days("2020-01-02"), Some(18263));
+        assert_eq!(iso_date_to_days("1969-12-31"), Some(-1));
+        assert_eq!(iso_date_to_days("2020/01/02"), None);
+        assert_eq!(iso_date_to_days("2020-13-01"), None);
+    }
 }

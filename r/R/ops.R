@@ -27,18 +27,9 @@
 #' dim(rc)
 tr_crop <- function(r, y, mask = FALSE, snap = c("near", "in", "out"), touches = FALSE) {
   snap <- match.arg(snap)
-  if (inherits(y, "terrio_rast")) {
-    ext <- as.double(tr_ext(y))
+  ext <- if (inherits(y, "terrio_rast")) as.double(tr_ext(y)) else .ext_terra_order(y)
+  if (!is.null(ext)) {
     h <- .with_rast_io(r, function(rh) tr_crop_bbox_impl(rh, ext, snap))
-    return(.new_terrio_rast(h))
-  }
-  if (inherits(y, "bbox")) {
-    ext <- as.double(c(y[["xmin"]], y[["xmax"]], y[["ymin"]], y[["ymax"]]))
-    h <- .with_rast_io(r, function(rh) tr_crop_bbox_impl(rh, ext, snap))
-    return(.new_terrio_rast(h))
-  }
-  if (is.numeric(y) && length(y) == 4L) {
-    h <- .with_rast_io(r, function(rh) tr_crop_bbox_impl(rh, as.double(y), snap))
     return(.new_terrio_rast(h))
   }
   v <- if (inherits(y, "terrio_vect")) y else tr_vect(y)
