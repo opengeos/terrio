@@ -3222,7 +3222,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
             let (w, h) = (a.shape[xd], a.shape[yd]);
             if w <= cols && h <= rows && (w, h) != (cols, rows) && w > 0 && h > 0 && bds.iter().all(|&d| a.shape[d] == array.shape[d]) {
                 let gt =
-                    if has_gt { multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, (xd, yd), gt, (cols, rows)) } else { None };
+                    if has_gt { multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, (xd, yd), (gt, cols, rows)) } else { None };
                 levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up, gt });
             }
         }
@@ -3246,8 +3246,7 @@ fn multiscales_level_geo_transform(
     ms: &Multiscales,
     base: &[&Value],
     (xd, yd): (usize, usize),
-    base_gt: [f64; 6],
-    (cols, rows): (usize, usize),
+    (base_gt, cols, rows): ([f64; 6], usize, usize),
 ) -> Option<[f64; 6]> {
     let south_up = base_gt[5] > 0.0;
     let inherited = |key: &str| base.iter().map(|v| &v[key]).find(|v| !v.is_null()).cloned().unwrap_or(Value::Null);
