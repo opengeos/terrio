@@ -6101,6 +6101,8 @@ mod tests {
                 // and renamed over it, and the link keeps the old file (see `stage_existing`).
                 if cfg!(unix) || !streamed {
                     assert_eq!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}, link");
+                } else {
+                    assert_ne!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}, link");
                 }
             }
         }
