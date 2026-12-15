@@ -5166,6 +5166,31 @@ impl ZarrWriter {
         // asked for, as `write_with` counts them.
         let names = level_groups(&o.creation_options, r.cols, r.rows)?;
         let group = names.as_ref().map(|names| names[0].clone());
+        // Everything the writer needs is worked out before the store is written, so that an error after
+        // the write cannot leave it behind.
+        let (shape, chunks) = array_extent(&header.raster, block.as_deref());
+        // The shards of each level, as [`write_level`] gives them.
+        let requested = shard_option(r, &o.creation_options, version, block.as_deref())?;
+        let shards = |shape: &[usize], chunks: &[usize]| requested.as_ref().map(|s| encode::level_shard(s, shape, chunks)).transpose();
+        let shard = shards(&shape, &chunks)?;
+        let name = array_name(dir);
+        let array_dir = match &group {
+            Some(group) => dir.join(group).join(name),
+            None => dir.join(name),
+        };
+        // The overviews, as the write gives them (it refused their options otherwise), in their groups.
+        let opt = |key: &str| o.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+        let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
+        let levels: Vec<WriterLevel> = overview_levels(r, header.nodata(), &factors, overview_resampling(&o.creation_options)?)
+            .into_iter()
+            .enumerate()
+            .map(|(k, (f, level, step))| {
+                let (shape, chunks) = array_extent(&level, block.as_deref());
+                let shard = shards(&shape, &chunks)?;
+                let group = names.as_ref().map_or_else(|| format!("ovr_{f}x"), |names| names[k + 1].clone());
+                Ok(WriterLevel { array_dir: dir.join(group).join(name), shape, chunks, shard, step })
+            })
+            .collect::<Result<_>>()?;
         // Cleared on the way out, a panic included, so that the thread's later writes have their chunks.
         struct HeaderOnly;
         impl Drop for HeaderOnly {
@@ -5188,29 +5213,6 @@ impl ZarrWriter {
             }
             return Err(e);
         }
-        let (shape, chunks) = array_extent(&header.raster, block.as_deref());
-        // The shards of each level, as [`write_level`] gives them.
-        let requested = shard_option(r, &o.creation_options, version, block.as_deref())?;
-        let shards = |shape: &[usize], chunks: &[usize]| requested.as_ref().map(|s| encode::level_shard(s, shape, chunks)).transpose();
-        let shard = shards(&shape, &chunks)?;
-        let name = array_name(dir);
-        let array_dir = match &group {
-            Some(group) => dir.join(group).join(name),
-            None => dir.join(name),
-        };
-        // The overviews, as the write gives them (it refused their options otherwise), in their groups.
-        let opt = |key: &str| o.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
-        let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
-        let levels = overview_levels(r, header.nodata(), &factors, overview_resampling(&o.creation_options)?)
-            .into_iter()
-            .enumerate()
-            .map(|(k, (f, level, step))| {
-                let (shape, chunks) = array_extent(&level, block.as_deref());
-                let shard = shards(&shape, &chunks)?;
-                let group = names.as_ref().map_or_else(|| format!("ovr_{f}x"), |names| names[k + 1].clone());
-                Ok(WriterLevel { array_dir: dir.join(group).join(name), shape, chunks, shard, step })
-            })
-            .collect::<Result<_>>()?;
         Ok(Self {
             dir: dir.to_path_buf(),
             array_dir,
