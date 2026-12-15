@@ -2559,7 +2559,9 @@ fn geozarr<const ENGINE: bool>(attrs: &[&Value], shape: impl Fn(&str, &str) -> O
 }
 
 /// The CRS of `proj:` attributes (`proj:code`, `proj:wkt2`, `proj:projjson`, or the EOPF
-/// samples' `proj:epsg`). Without the CRS engine (`ENGINE` false), only the EPSG code they name.
+/// samples' `proj:epsg`): the first of them, in that order, that terrio reads, so that a code it
+/// cannot resolve leaves the WKT or PROJJSON beside it to be read. Without the CRS engine
+/// (`ENGINE` false), only the EPSG code they name.
 fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
     use crate::crs::SpatialRef;
     if !ENGINE {
@@ -2570,23 +2572,21 @@ fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
             .or_else(|| crate::drivers::vector::projjson::epsg(&a["proj:projjson"]))?;
         return Some(epsg_only(code));
     }
-    let s = if let Some(code) = a["proj:code"].as_str() {
-        SpatialRef::parse_literal(code).ok()?
-    } else if let Some(code) = a["proj:epsg"].as_u64() {
-        SpatialRef::from_epsg(u32::try_from(code).ok()?).ok()?
-    } else if let Some(w) = a["proj:wkt2"].as_str() {
-        SpatialRef::from_wkt(w)
-    } else if a["proj:projjson"].is_object() {
-        let v = &a["proj:projjson"];
+    let projjson = || {
+        let v = a["proj:projjson"].as_object().map(|_| &a["proj:projjson"])?;
         match crate::drivers::vector::projjson::epsg(v) {
-            Some(code) => SpatialRef::from_epsg(code).ok()?,
+            Some(code) => SpatialRef::from_epsg(code).ok(),
             // WKT built from PROJJSON, whose names keep a NUL JSON gives (`\u0000`): its names
             // cut there (`wkt_for_files`), so the WKT reads whole.
-            None => SpatialRef::from_wkt(&terrio_crs::wkt_for_files(&crate::drivers::vector::projjson::to_wkt1(v)?)),
+            None => Some(SpatialRef::from_wkt(&terrio_crs::wkt_for_files(&crate::drivers::vector::projjson::to_wkt1(v)?))),
         }
-    } else {
-        return None;
     };
+    let s = a["proj:code"]
+        .as_str()
+        .and_then(|code| SpatialRef::parse_literal(code).ok())
+        .or_else(|| a["proj:epsg"].as_u64().and_then(|c| u32::try_from(c).ok()).and_then(|c| SpatialRef::from_epsg(c).ok()))
+        .or_else(|| a["proj:wkt2"].as_str().map(SpatialRef::from_wkt))
+        .or_else(projjson)?;
     Some(s.to_crs_info())
 }
 
@@ -4493,6 +4493,28 @@ mod tests {
         };
         assert!(crs(&plain).flatten().is_some());
         assert_eq!(crs(&text), crs(&plain));
+    }
+
+    /// A `proj:code` terrio cannot resolve leaves the `proj:epsg`, `proj:wkt2` or
+    /// `proj:projjson` beside it to be read, as each reads alone.
+    #[test]
+    fn an_unresolved_proj_code_falls_back_to_the_other_proj_keys() {
+        let unresolved = "NOPE:1";
+        assert!(crate::crs::SpatialRef::parse_literal(unresolved).is_err());
+        assert_eq!(proj_crs::<true>(&serde_json::json!({ "proj:code": unresolved })), None);
+        let data: serde_json::Value = serde_json::from_str(include_str!("../../../terrio-crs/tests/data/wkt1_proj_reads.json")).unwrap();
+        let mut pj: serde_json::Value = serde_json::from_str(data["projjson"]["projjson"].as_str().unwrap()).unwrap();
+        // Without its code, so that it is read through WKT.
+        pj.as_object_mut().unwrap().remove("id");
+        let wkt = crate::crs::SpatialRef::from_epsg(32631).unwrap().to_wkt().unwrap();
+        let proj4 = |c: Option<CrsInfo>| crate::crs::SpatialRef::from_raster_crs(&c.unwrap()).to_proj4();
+        for (key, value) in [("proj:epsg", serde_json::json!(32631)), ("proj:wkt2", serde_json::json!(wkt)), ("proj:projjson", pj)] {
+            let alone = proj_crs::<true>(&serde_json::json!({ key: value.clone() }));
+            assert!(alone.is_some(), "{key}");
+            let beside = proj_crs::<true>(&serde_json::json!({ "proj:code": unresolved, key: value }));
+            assert_eq!(beside, alone, "{key}");
+            assert!(proj4(beside).is_some_and(|p| p.contains("+zone=31")), "{key}");
+        }
     }
 
     /// Authority codes name their EPSG code in either form; other authorities name none.
