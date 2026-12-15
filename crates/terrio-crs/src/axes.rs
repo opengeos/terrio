@@ -1,0 +1,658 @@
+//! Coordinate system axis metadata (`name`, `abbrev`, `direction`, `unit_name`,
+//! `unit_conversion_factor`) for every CRS `terrio-crs` understands, matching PROJ 9.9.0 /
+//! pyproj `CRS.axis_info` and OSR axis order and axis count.
+
+use crate::params::Params;
+use crate::wkt1::{self, Arg, Node};
+use crate::{Def, SpatialRef, epsg, keywords};
+
+const DEGREE: f64 = std::f64::consts::PI / 180.0;
+
+/// One axis of a CRS's coordinate system, in authority or definition order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AxisInfo {
+    /// Human-readable axis name (for example `"Geodetic latitude"`, `"Easting"`, `"Northing"`,
+    /// `"Ellipsoidal height"`, `"Gravity-related height"`).
+    pub name: String,
+    /// Axis abbreviation (for example `"Lat"`, `"Lon"`, `"E"`, `"N"`, `"X"`, `"Y"`, `"h"`, `"H"`).
+    pub abbrev: String,
+    /// Axis direction as PROJ spells it (for example `"north"`, `"east"`, `"south"`, `"west"`,
+    /// `"up"`, `"down"`, `"geocentricX"`, `"geocentricY"`, `"geocentricZ"`).
+    pub direction: String,
+    /// Unit name (for example `"degree"`, `"metre"`, `"US survey foot"`).
+    pub unit_name: String,
+    /// Conversion factor from the axis unit to the SI base unit (radians for angular units,
+    /// metres for linear units).
+    pub unit_conversion_factor: f64,
+}
+
+impl AxisInfo {
+    fn new(name: impl Into<String>, abbrev: impl Into<String>, direction: impl Into<String>, unit: (String, f64)) -> Self {
+        Self { name: name.into(), abbrev: abbrev.into(), direction: direction.into(), unit_name: unit.0, unit_conversion_factor: unit.1 }
+    }
+}
+
+/// Returns the coordinate-system axes for `definition`, preserving `OGC:CRS84`'s longitude-first
+/// axis order before `SpatialRef::parse` normalizes it to EPSG:4326.
+pub(crate) fn axes_for_definition(definition: &str, s: &SpatialRef) -> Vec<AxisInfo> {
+    if crate::equality::is_crs84_reference(Some(definition)) {
+        let deg = ("degree".to_string(), DEGREE);
+        return vec![
+            AxisInfo::new("Geodetic longitude", "Lon", "east", deg.clone()),
+            AxisInfo::new("Geodetic latitude", "Lat", "north", deg),
+        ];
+    }
+    axes(s)
+}
+
+/// Returns the coordinate-system axes of `s` in authority/definition order.
+pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
+    if s.is_unknown() {
+        return Vec::new();
+    }
+    // 1. Compound EPSG code (when not overridden by a different stored WKT).
+    if let Some(code) = s.epsg {
+        let declared = s.wkt.as_deref().is_none_or(|w| crate::declared_epsg(w) == Some(code));
+        if let Some(c) = epsg::compound(code).filter(|_| declared) {
+            let mut out = SpatialRef::from_epsg(c.horizontal).map(|h| axes(&h)).unwrap_or_default();
+            out.extend(vertical_code_axes(c.vertical));
+            return out;
+        }
+        if epsg::vertical(code).is_some() && declared {
+            return vertical_code_axes(code);
+        }
+    }
+
+    let wkt = s.to_wkt();
+
+    // 2. Compound WKT (WKT1 COMPD_CS, WKT2 COMPOUNDCRS, or ESRI horizontal+VERTCS).
+    if let Some(w) = wkt.as_deref() {
+        if let Some((h, v)) = crate::def::split_compound(w) {
+            let mut out = axes(&SpatialRef::from_wkt_text(&h));
+            out.extend(vertical_wkt_axes(&v));
+            return out;
+        }
+        if w.as_bytes().windows(6).any(|win| win.eq_ignore_ascii_case(b"VERTCS"))
+            && let Some((h_node, v_node)) = wkt1::esri_compound(w)
+        {
+            let h_text = w.split_once(",VERTCS[").or_else(|| w.split_once(",vertcs[")).map(|(h, _)| h);
+            let mut out = h_text.map(|h| axes(&SpatialRef::from_wkt_text(h))).unwrap_or_else(|| axes_from_node(&h_node, None));
+            let unit = length_unit_from_node(&v_node, 1.0);
+            let down = esri_down(&v_node);
+            if v_node.child("DATUM").is_some() {
+                if out.len() == 2 {
+                    out.push(AxisInfo::new("Ellipsoidal height", "h", if down { "down" } else { "up" }, unit));
+                }
+            } else {
+                out.extend(vertical_node_axes(&v_node));
+            }
+            return out;
+        }
+    }
+
+    // 3. Vertical WKT without an EPSG vertical code.
+    if let Some(w) = wkt.as_deref()
+        && keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS)
+    {
+        return vertical_wkt_axes(w);
+    }
+
+    let def = Def::shared(s).ok();
+
+    // 4. Geocentric CRS.
+    if def.as_ref().is_some_and(|d| d.is_geocentric())
+        || wkt.as_deref().is_some_and(|w| keywords::is(keywords::root_key(w), keywords::WKT1_GEOCENTRIC))
+    {
+        let unit = wkt
+            .as_deref()
+            .and_then(wkt1::parse)
+            .map(|root| length_unit_from_node(&root, def.as_ref().map_or(1.0, |d| d.to_meter())))
+            .unwrap_or_else(|| length_unit_from_factor(def.as_ref().map_or(1.0, |d| d.to_meter())));
+        return vec![
+            AxisInfo::new("Geocentric X", "X", "geocentricX", unit.clone()),
+            AxisInfo::new("Geocentric Y", "Y", "geocentricY", unit.clone()),
+            AxisInfo::new("Geocentric Z", "Z", "geocentricZ", unit),
+        ];
+    }
+
+    // 5. Explicit non-registry PROJ string (or WKT carrying a PROJ4 extension), where PROJ
+    // defaults to east/north (lon/lat) unless `+axis=` overrides it.
+    let iau = wkt.as_deref().and_then(crate::iau::declared).is_some();
+    let extension = wkt.as_deref().and_then(crate::proj4_extension);
+    if !s.registry_entry()
+        && !iau
+        && let Some(proj_str) = s.proj4.as_deref().or(extension.as_deref())
+    {
+        let p = Params::parse(proj_str);
+        let is_geog = def.as_ref().is_some_and(|d| d.is_geographic()) || p.str("proj") == Some("longlat");
+        let planetocentric = p.has("geoc");
+        let dirs = proj_axis_directions(p.str("axis"));
+        if is_geog {
+            let unit = ("degree".to_string(), DEGREE);
+            let mut out: Vec<AxisInfo> = dirs.iter().map(|d| geographic_axis_from_dir(d, planetocentric, unit.clone())).collect();
+            if def.as_ref().is_some_and(|d| d.has_height()) {
+                out.push(AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0)));
+            }
+            return out;
+        }
+        let unit = length_unit_from_factor(def.as_ref().map_or(1.0, |d| d.to_meter()));
+        let mut out: Vec<AxisInfo> = dirs.iter().map(|d| projected_axis_from_dir(d, unit.clone())).collect();
+        if def.as_ref().is_some_and(|d| d.has_height()) {
+            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0)));
+        }
+        return out;
+    }
+
+    // 6. WKT-based CRS (registry EPSG/ESRI/IAU_2015 or user-supplied WKT1/WKT2).
+    if let Some(w) = wkt.as_deref()
+        && let Some(parsed) = wkt1::parse(w)
+    {
+        let root = unwrap_bound(&parsed);
+        return axes_from_node(root, def.as_deref());
+    }
+
+    Vec::new()
+}
+
+fn unwrap_bound(node: &Node) -> &Node {
+    if node.key.eq_ignore_ascii_case("BOUNDCRS")
+        && let Some(src) = node.child("SOURCECRS")
+        && let Some(Arg::Node(inner)) = src.args.first()
+    {
+        return inner;
+    }
+    node
+}
+
+fn axes_from_node(root: &Node, def: Option<&Def>) -> Vec<AxisInfo> {
+    // WKT2 GeodeticCRS with Cartesian CS is geocentric (X, Y, Z).
+    if root.is(keywords::GEOGRAPHIC_OR_GEODETIC_CRS)
+        && root.child("CS").is_some_and(|cs| {
+            cs.args.first().is_some_and(|a| matches!(a, Arg::Ident(s) | Arg::Str(s) if s.eq_ignore_ascii_case("cartesian")))
+        })
+    {
+        let unit = length_unit_from_node(root, def.map_or(1.0, Def::to_meter));
+        return vec![
+            AxisInfo::new("Geocentric X", "X", "geocentricX", unit.clone()),
+            AxisInfo::new("Geocentric Y", "Y", "geocentricY", unit.clone()),
+            AxisInfo::new("Geocentric Z", "Z", "geocentricZ", unit),
+        ];
+    }
+
+    let is_geog =
+        root.is(keywords::WKT1_GEOGRAPHIC) || root.is(keywords::GEOGRAPHIC_OR_GEODETIC_CRS) || def.is_some_and(Def::is_geographic);
+    let planetocentric = spherical_cs(root);
+
+    let default_unit = if is_geog { angular_unit_from_node(root) } else { length_unit_from_node(root, def.map_or(1.0, Def::to_meter)) };
+
+    let mut raw_axes: Vec<(usize, &Node)> = root.children("AXIS").enumerate().collect();
+    // Respect WKT2 ORDER[n] when present on every axis.
+    if raw_axes.iter().all(|(_, a)| a.child("ORDER").and_then(|o| o.num(0)).is_some()) {
+        raw_axes.sort_by_key(|(idx, a)| (a.child("ORDER").and_then(|o| o.num(0)).map_or(*idx, |n| n as usize), *idx));
+    }
+
+    if !raw_axes.is_empty() {
+        let mut out = Vec::with_capacity(raw_axes.len());
+        for (_, axis_node) in raw_axes {
+            let raw_name = axis_node.name().unwrap_or("");
+            let direction = axis_direction_str(axis_node);
+            let is_vertical = matches!(direction.as_str(), "up" | "down");
+            let unit = axis_unit_from_node(axis_node)
+                .unwrap_or_else(|| if is_vertical { ("metre".to_string(), 1.0) } else { default_unit.clone() });
+            let (name, abbrev) = parse_axis_name_and_abbrev(raw_name, &direction, is_geog, planetocentric);
+            out.push(AxisInfo::new(name, abbrev, direction, unit));
+        }
+        return out;
+    }
+
+    // No explicit AXIS nodes in WKT.
+    if is_geog {
+        // WKT1 GEOGCS without AXIS inherits its declared EPSG code's axis order (Lat, Lon),
+        // matching GDAL/PROJ; an untagged GEOGCS defaults to Lon, Lat.
+        let north_first = root.epsg().and_then(epsg::get).is_some_and(|e| {
+            wkt1::parse(&e.wkt).is_some_and(|n| {
+                n.children("AXIS")
+                    .next()
+                    .and_then(|a| a.args.get(1))
+                    .is_some_and(|d| matches!(d, Arg::Ident(s) | Arg::Str(s) if s.eq_ignore_ascii_case("north")))
+            })
+        });
+        let mut out = if north_first {
+            vec![
+                geographic_axis_from_dir("north", planetocentric, default_unit.clone()),
+                geographic_axis_from_dir("east", planetocentric, default_unit),
+            ]
+        } else {
+            vec![
+                geographic_axis_from_dir("east", planetocentric, default_unit.clone()),
+                geographic_axis_from_dir("north", planetocentric, default_unit),
+            ]
+        };
+        if def.is_some_and(Def::has_height) {
+            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0)));
+        }
+        out
+    } else {
+        let mut out =
+            vec![AxisInfo::new("Easting", "E", "east", default_unit.clone()), AxisInfo::new("Northing", "N", "north", default_unit)];
+        if def.is_some_and(Def::has_height) {
+            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0)));
+        }
+        out
+    }
+}
+
+fn vertical_code_axes(code: u32) -> Vec<AxisInfo> {
+    let Some(v) = epsg::vertical(code) else {
+        return Vec::new();
+    };
+    if let Some(root) = wkt1::parse(&v.wkt) {
+        let out = vertical_node_axes(&root);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let unit = length_unit_from_factor(v.to_meter);
+    if v.down {
+        vec![AxisInfo::new("Gravity-related depth", "D", "down", unit)]
+    } else {
+        vec![AxisInfo::new("Gravity-related height", "H", "up", unit)]
+    }
+}
+
+fn vertical_wkt_axes(wkt: &str) -> Vec<AxisInfo> {
+    match wkt1::parse(wkt) {
+        Some(root) => vertical_node_axes(&root),
+        None => Vec::new(),
+    }
+}
+
+fn vertical_node_axes(root: &Node) -> Vec<AxisInfo> {
+    let default_unit = length_unit_from_node(root, 1.0);
+    if let Some(axis_node) = root.children("AXIS").next() {
+        let raw_name = axis_node.name().unwrap_or("");
+        let direction = axis_direction_str(axis_node);
+        let dir = if direction.is_empty() { if esri_down(root) { "down".to_string() } else { "up".to_string() } } else { direction };
+        let unit = axis_unit_from_node(axis_node).unwrap_or(default_unit);
+        let (name, abbrev) = parse_axis_name_and_abbrev(raw_name, &dir, false, false);
+        return vec![AxisInfo::new(name, abbrev, dir, unit)];
+    }
+    if esri_down(root) {
+        vec![AxisInfo::new("Gravity-related depth", "D", "down", default_unit)]
+    } else {
+        vec![AxisInfo::new("Gravity-related height", "H", "up", default_unit)]
+    }
+}
+
+fn esri_down(v: &Node) -> bool {
+    v.children("PARAMETER")
+        .find(|p| p.name().is_some_and(|n| n.eq_ignore_ascii_case("Direction")))
+        .and_then(|p| p.num(1))
+        .is_some_and(|d| d < 0.0)
+}
+
+fn spherical_cs(root: &Node) -> bool {
+    root.child("CS")
+        .and_then(|cs| cs.args.first())
+        .is_some_and(|a| matches!(a, Arg::Ident(s) | Arg::Str(s) if s.eq_ignore_ascii_case("spherical")))
+}
+
+fn proj_axis_directions(axis: Option<&str>) -> [&'static str; 2] {
+    let Some(a) = axis.filter(|a| a.len() >= 2) else {
+        return ["east", "north"];
+    };
+    let map = |b: u8| match b.to_ascii_lowercase() {
+        b'w' => "west",
+        b'n' => "north",
+        b's' => "south",
+        _ => "east",
+    };
+    [map(a.as_bytes()[0]), map(a.as_bytes()[1])]
+}
+
+fn geographic_axis_from_dir(direction: &str, planetocentric: bool, unit: (String, f64)) -> AxisInfo {
+    let (lat_name, lat_abbr, lon_name, lon_abbr) = if planetocentric {
+        ("Planetocentric latitude", "U", "Planetocentric longitude", "V")
+    } else {
+        ("Geodetic latitude", "Lat", "Geodetic longitude", "Lon")
+    };
+    match direction {
+        "north" | "south" => AxisInfo::new(lat_name, lat_abbr, direction, unit),
+        _ => AxisInfo::new(lon_name, lon_abbr, direction, unit),
+    }
+}
+
+fn projected_axis_from_dir(direction: &str, unit: (String, f64)) -> AxisInfo {
+    let (name, abbr) = match direction {
+        "north" => ("Northing", "N"),
+        "south" => ("Southing", "S"),
+        "west" => ("Westing", "W"),
+        _ => ("Easting", "E"),
+    };
+    AxisInfo::new(name, abbr, direction, unit)
+}
+
+/// Normalizes an AXIS direction token to PROJ's spelling (`north`, `east`, `south`, `west`,
+/// `up`, `down`, `northEast`, `southWest`, `geocentricX`, ...).
+fn axis_direction_str(axis: &Node) -> String {
+    let Some(raw) = axis.args.get(1).and_then(|a| match a {
+        Arg::Ident(s) | Arg::Str(s) => Some(s.as_str()),
+        _ => None,
+    }) else {
+        return String::new();
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "north" => "north".into(),
+        "south" => "south".into(),
+        "east" => "east".into(),
+        "west" => "west".into(),
+        "up" => "up".into(),
+        "down" => "down".into(),
+        "northeast" => "northEast".into(),
+        "northwest" => "northWest".into(),
+        "southeast" => "southEast".into(),
+        "southwest" => "southWest".into(),
+        "northnortheast" => "northNorthEast".into(),
+        "northnorthwest" => "northNorthWest".into(),
+        "southsoutheast" => "southSouthEast".into(),
+        "southsouthwest" => "southSouthWest".into(),
+        "eastnortheast" => "eastNorthEast".into(),
+        "eastsoutheast" => "eastSouthEast".into(),
+        "westnorthwest" => "westNorthWest".into(),
+        "westsouthwest" => "westSouthWest".into(),
+        "geocentricx" => "geocentricX".into(),
+        "geocentricy" => "geocentricY".into(),
+        "geocentricz" => "geocentricZ".into(),
+        other => other.into(),
+    }
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Parses an axis's `(name, abbrev)` from a WKT1 or WKT2 `AXIS["...", dir]` label.
+fn parse_axis_name_and_abbrev(raw_name: &str, direction: &str, is_geog: bool, planetocentric: bool) -> (String, String) {
+    let trimmed = raw_name.trim();
+    // WKT2 embeds the abbreviation in trailing parentheses, e.g. `"northing (X)"`,
+    // `"geodetic latitude (Lat)"`, `"(E)"`, `"ellipsoidal height (h)"`.
+    if let Some(open) = trimmed.rfind('(')
+        && trimmed.ends_with(')')
+        && open + 1 < trimmed.len() - 1
+    {
+        let abbr = trimmed[open + 1..trimmed.len() - 1].trim();
+        let prefix = trimmed[..open].trim();
+        let name =
+            if !prefix.is_empty() { capitalize_first(prefix) } else { name_from_abbrev_or_dir(abbr, direction, is_geog, planetocentric) };
+        return (name, abbr.to_string());
+    }
+
+    match trimmed.to_ascii_lowercase().as_str() {
+        "latitude" | "geodetic latitude" => {
+            if planetocentric {
+                ("Planetocentric latitude".into(), "U".into())
+            } else {
+                ("Geodetic latitude".into(), "Lat".into())
+            }
+        }
+        "longitude" | "geodetic longitude" => {
+            if planetocentric {
+                ("Planetocentric longitude".into(), "V".into())
+            } else {
+                ("Geodetic longitude".into(), "Lon".into())
+            }
+        }
+        "planetocentric latitude" => ("Planetocentric latitude".into(), "U".into()),
+        "planetocentric longitude" => ("Planetocentric longitude".into(), "V".into()),
+        "easting" => ("Easting".into(), "E".into()),
+        "northing" => ("Northing".into(), "N".into()),
+        "southing" => ("Southing".into(), "S".into()),
+        "westing" => ("Westing".into(), "W".into()),
+        "ellipsoidal height" => ("Ellipsoidal height".into(), "h".into()),
+        "gravity-related height" => ("Gravity-related height".into(), "H".into()),
+        "gravity-related depth" => ("Gravity-related depth".into(), "D".into()),
+        "depth" => ("Depth".into(), "D".into()),
+        "local depth" => ("Local depth".into(), "D".into()),
+        "" => {
+            let fallback = name_from_abbrev_or_dir("", direction, is_geog, planetocentric);
+            let abbr = abbrev_from_dir(direction, is_geog, planetocentric);
+            (fallback, abbr)
+        }
+        _ => {
+            let abbr = if trimmed.len() <= 3 && trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+                trimmed.to_string()
+            } else {
+                abbrev_from_dir(direction, is_geog, planetocentric)
+            };
+            (trimmed.to_string(), abbr)
+        }
+    }
+}
+
+fn name_from_abbrev_or_dir(abbr: &str, direction: &str, is_geog: bool, planetocentric: bool) -> String {
+    match abbr {
+        "E" => "Easting".into(),
+        "N" => "Northing".into(),
+        "S" => "Southing".into(),
+        "W" => "Westing".into(),
+        "Lat" => "Geodetic latitude".into(),
+        "Lon" => "Geodetic longitude".into(),
+        "U" => "Planetocentric latitude".into(),
+        "V" => "Planetocentric longitude".into(),
+        "h" => "Ellipsoidal height".into(),
+        "H" => "Gravity-related height".into(),
+        "D" => "Depth".into(),
+        _ => match direction {
+            "north" if is_geog => {
+                if planetocentric {
+                    "Planetocentric latitude".into()
+                } else {
+                    "Geodetic latitude".into()
+                }
+            }
+            "south" if is_geog => {
+                if planetocentric {
+                    "Planetocentric latitude".into()
+                } else {
+                    "Geodetic latitude".into()
+                }
+            }
+            "east" | "west" if is_geog => {
+                if planetocentric {
+                    "Planetocentric longitude".into()
+                } else {
+                    "Geodetic longitude".into()
+                }
+            }
+            "north" => "Northing".into(),
+            "south" => "Southing".into(),
+            "west" => "Westing".into(),
+            "east" => "Easting".into(),
+            "up" => "Height".into(),
+            "down" => "Depth".into(),
+            _ => abbr.to_string(),
+        },
+    }
+}
+
+fn abbrev_from_dir(direction: &str, is_geog: bool, planetocentric: bool) -> String {
+    match direction {
+        "north" | "south" if is_geog => if planetocentric { "U" } else { "Lat" }.into(),
+        "east" | "west" if is_geog => if planetocentric { "V" } else { "Lon" }.into(),
+        "north" => "N".into(),
+        "south" => "S".into(),
+        "west" => "W".into(),
+        "east" => "E".into(),
+        "up" => "H".into(),
+        "down" => "D".into(),
+        _ => String::new(),
+    }
+}
+
+fn axis_unit_from_node(axis: &Node) -> Option<(String, f64)> {
+    let u = axis.child("ANGLEUNIT").or_else(|| axis.child("LENGTHUNIT")).or_else(|| axis.child("UNIT"))?;
+    let name = u.name()?.to_string();
+    let factor = u.num(1).filter(|f| f.is_finite() && *f > 0.0)?;
+    Some((normalize_unit_name(&name, factor), exact_unit_factor(&name, factor)))
+}
+
+fn angular_unit_from_node(root: &Node) -> (String, f64) {
+    let unit = root
+        .child("UNIT")
+        .or_else(|| root.child("ANGLEUNIT"))
+        .or_else(|| root.children("AXIS").find_map(|a| a.child("ANGLEUNIT").or_else(|| a.child("UNIT"))));
+    match unit.and_then(|u| Some((u.name()?, u.num(1)?))) {
+        Some((name, f)) if f.is_finite() && f > 0.0 => (normalize_unit_name(name, f), exact_unit_factor(name, f)),
+        _ => ("degree".into(), DEGREE),
+    }
+}
+
+fn length_unit_from_node(root: &Node, fallback_to_meter: f64) -> (String, f64) {
+    let unit = root
+        .child("UNIT")
+        .or_else(|| root.child("LENGTHUNIT"))
+        .or_else(|| root.children("AXIS").find_map(|a| a.child("LENGTHUNIT").or_else(|| a.child("UNIT"))));
+    match unit.and_then(|u| Some((u.name()?, u.num(1)?))) {
+        Some((name, f)) if f.is_finite() && f > 0.0 => (normalize_unit_name(name, f), exact_unit_factor(name, f)),
+        _ => length_unit_from_factor(fallback_to_meter),
+    }
+}
+
+fn length_unit_from_factor(to_meter: f64) -> (String, f64) {
+    if (to_meter - 1.0).abs() < 1e-15 {
+        ("metre".into(), 1.0)
+    } else if (to_meter - 0.3048).abs() < 1e-15 {
+        ("foot".into(), 0.3048)
+    } else if (to_meter - 1200.0 / 3937.0).abs() < 1e-15 {
+        ("US survey foot".into(), 1200.0 / 3937.0)
+    } else {
+        (format!("{to_meter} metre"), to_meter)
+    }
+}
+
+fn normalize_unit_name(name: &str, factor: f64) -> String {
+    if name.eq_ignore_ascii_case("meter") && (factor - 1.0).abs() < 1e-15 { "metre".into() } else { name.to_string() }
+}
+
+fn exact_unit_factor(name: &str, factor: f64) -> f64 {
+    if name.eq_ignore_ascii_case("degree") && (factor - DEGREE).abs() < 1e-12 {
+        return DEGREE;
+    }
+    if (factor - 1200.0 / 3937.0).abs() < 1e-12 {
+        return 1200.0 / 3937.0;
+    }
+    if (factor - 0.3048).abs() < 1e-12 {
+        return 0.3048;
+    }
+    factor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axes_cover_all_crs_kinds_and_kraftto_epsg_codes() {
+        let abbrevs = |def: &str| {
+            let s = SpatialRef::parse(def).unwrap();
+            s.axes_for_definition(def).into_iter().map(|a| (a.name, a.abbrev, a.direction)).collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            abbrevs("EPSG:25832"),
+            vec![("Easting".into(), "E".into(), "east".into()), ("Northing".into(), "N".into(), "north".into())]
+        );
+        assert_eq!(
+            abbrevs("EPSG:4326"),
+            vec![("Geodetic latitude".into(), "Lat".into(), "north".into()), ("Geodetic longitude".into(), "Lon".into(), "east".into())]
+        );
+        assert_eq!(
+            abbrevs("OGC:CRS84"),
+            vec![("Geodetic longitude".into(), "Lon".into(), "east".into()), ("Geodetic latitude".into(), "Lat".into(), "north".into())]
+        );
+        assert_eq!(
+            abbrevs("EPSG:31467"),
+            vec![("Northing".into(), "N".into(), "north".into()), ("Easting".into(), "E".into(), "east".into())]
+        );
+        assert_eq!(
+            abbrevs("EPSG:5482"),
+            vec![("Northing".into(), "N".into(), "north".into()), ("Easting".into(), "E".into(), "north".into())]
+        );
+        assert_eq!(
+            abbrevs("EPSG:32661"),
+            vec![("Northing".into(), "N".into(), "south".into()), ("Easting".into(), "E".into(), "south".into())]
+        );
+        assert_eq!(
+            abbrevs("EPSG:32761"),
+            vec![("Northing".into(), "N".into(), "north".into()), ("Easting".into(), "E".into(), "north".into())]
+        );
+        assert_eq!(
+            abbrevs("EPSG:9895"),
+            vec![
+                ("Northing".into(), "X".into(), "north".into()),
+                ("Easting".into(), "Y".into(), "east".into()),
+                ("Ellipsoidal height".into(), "h".into(), "up".into()),
+            ]
+        );
+        // Dynamic CRS without PROJJSON still exposes its axes.
+        assert_eq!(
+            abbrevs("EPSG:4322"),
+            vec![("Geodetic latitude".into(), "Lat".into(), "north".into()), ("Geodetic longitude".into(), "Lon".into(), "east".into())]
+        );
+        // Geocentric, 3D geographic, vertical, compound, and PROJ string CRSs.
+        assert_eq!(
+            abbrevs("EPSG:4978"),
+            vec![
+                ("Geocentric X".into(), "X".into(), "geocentricX".into()),
+                ("Geocentric Y".into(), "Y".into(), "geocentricY".into()),
+                ("Geocentric Z".into(), "Z".into(), "geocentricZ".into()),
+            ]
+        );
+        assert_eq!(
+            abbrevs("EPSG:4979"),
+            vec![
+                ("Geodetic latitude".into(), "Lat".into(), "north".into()),
+                ("Geodetic longitude".into(), "Lon".into(), "east".into()),
+                ("Ellipsoidal height".into(), "h".into(), "up".into()),
+            ]
+        );
+        assert_eq!(abbrevs("EPSG:5703"), vec![("Gravity-related height".into(), "H".into(), "up".into())]);
+        assert_eq!(
+            abbrevs("EPSG:7405"),
+            vec![
+                ("Easting".into(), "E".into(), "east".into()),
+                ("Northing".into(), "N".into(), "north".into()),
+                ("Gravity-related height".into(), "H".into(), "up".into()),
+            ]
+        );
+        assert_eq!(
+            abbrevs("+proj=longlat +datum=WGS84"),
+            vec![("Geodetic longitude".into(), "Lon".into(), "east".into()), ("Geodetic latitude".into(), "Lat".into(), "north".into())]
+        );
+        assert_eq!(
+            abbrevs("+proj=longlat +datum=WGS84 +axis=neu"),
+            vec![("Geodetic latitude".into(), "Lat".into(), "north".into()), ("Geodetic longitude".into(), "Lon".into(), "east".into())]
+        );
+        assert!(SpatialRef::default().axes().is_empty());
+    }
+
+    #[test]
+    fn projjson_axes_match_epsg_for_polar_northing_first_and_3d_projected() {
+        for (code, expected) in [
+            (5482u32, vec!["N", "E"]),
+            (32661, vec!["N", "E"]),
+            (32761, vec!["N", "E"]),
+            (9895, vec!["N", "E", "h"]),
+            (3031, vec!["E", "N"]),
+        ] {
+            let pj: serde_json::Value = serde_json::from_str(&SpatialRef::from_epsg(code).unwrap().to_projjson().unwrap()).unwrap();
+            let abbrs: Vec<&str> =
+                pj["coordinate_system"]["axis"].as_array().unwrap().iter().map(|a| a["abbreviation"].as_str().unwrap()).collect();
+            assert_eq!(abbrs, expected, "EPSG:{code}");
+        }
+    }
+}

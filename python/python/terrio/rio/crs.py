@@ -21,6 +21,7 @@ import numbers
 import re
 import warnings
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from terrio import _terrio
@@ -129,6 +130,17 @@ def _child(node: list[Any], *names: str) -> list[Any] | None:
         if isinstance(c, list) and c and str(c[0]).upper() in names:
             return c
     return None
+
+
+@dataclass(frozen=True)
+class Axis:
+    """One axis of a CRS's coordinate system, matching pyproj's ``Axis`` attributes."""
+
+    name: str
+    abbrev: str
+    direction: str
+    unit_name: str
+    unit_conversion_factor: float
 
 
 class CRS(Mapping[str, Any]):
@@ -445,6 +457,19 @@ class CRS(Mapping[str, Any]):
             bool: True when it has one (not for an ESRI code such as `ESRI:54009`).
         """
         return self.to_epsg() is not None
+
+    @property
+    def axis_info(self) -> list[Axis]:
+        """The axes of the CRS's coordinate system in authority or definition order.
+
+        Covers every CRS terrio knows (including dynamic CRSs, compound CRSs, 3D CRSs,
+        vertical CRSs, geocentric CRSs, polar projections, WKT, and PROJ definitions).
+
+        Returns:
+            list[Axis]: Each axis with ``name``, ``abbrev``, ``direction``, ``unit_name``, and
+            ``unit_conversion_factor``. Empty for an empty CRS.
+        """
+        return [Axis(*a) for a in self._info.get("axes", ())]
 
     def _unit(self) -> tuple[str, float] | None:
         """The unit node directly under the root.
@@ -1263,4 +1288,4 @@ def _wkt_to_proj(root: list[Any], *, warn: bool = True) -> dict[str, Any]:
     return out
 
 
-__all__ = ["CRS"]
+__all__ = ["Axis", "CRS"]

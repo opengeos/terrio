@@ -71,6 +71,8 @@ use serde::Serialize;
 #[cfg(feature = "wbprojection-fallback")]
 use wbprojection as wbp;
 
+mod axes;
+pub use axes::AxisInfo;
 mod bodies;
 mod catalog;
 mod datum;
@@ -1290,6 +1292,30 @@ impl SpatialRef {
                 None => AxisOrder::EastNorth,
             },
         }
+    }
+
+    /// The axes of this CRS's coordinate system, in authority or definition order (matching
+    /// PROJ 9.9.0 / pyproj `CRS.axis_info` and OSR axis order and axis count).
+    ///
+    /// For compound CRSs, returns the horizontal axes followed by the vertical axis. Returns an
+    /// empty vector only for an unknown CRS.
+    ///
+    /// ```
+    /// use terrio_crs::SpatialRef;
+    /// let axes = SpatialRef::from_epsg(4326)?.axes();
+    /// assert_eq!(axes.len(), 2);
+    /// assert_eq!((axes[0].abbrev.as_str(), axes[0].direction.as_str()), ("Lat", "north"));
+    /// assert_eq!((axes[1].abbrev.as_str(), axes[1].direction.as_str()), ("Lon", "east"));
+    /// # Ok::<(), terrio_crs::Error>(())
+    /// ```
+    pub fn axes(&self) -> Vec<AxisInfo> {
+        axes::axes(self)
+    }
+
+    /// The coordinate-system axes for a parsed CRS together with its original `definition` string,
+    /// preserving longitude-first axis order for `OGC:CRS84` aliases.
+    pub fn axes_for_definition(&self, definition: &str) -> Vec<AxisInfo> {
+        axes::axes_for_definition(definition, self)
     }
 
     /// The parameters of the CRS's conversion, as its PROJ string (from the registry, as given,
