@@ -141,8 +141,11 @@ cube.red.mean("time").compute()
   file), item by item: Sentinel-2's offset changed in 2022.
 - An item in another CRS or off the lattice raises an error naming it: reprojection is not
   supported, nor a `resolution` other than the pixel size, nor search URLs. Each item is one time
-  step (tiles of one acquisition are not merged). Remote files are read in dask's threads, so
-  their credentials come from the environment variables of the process.
+  step (tiles of one acquisition are not merged). An item whose footprint touches the geometry
+  is checked against the grid even when none of its pixels is in the cube. Remote files are read
+  in dask's threads, so their credentials come from the environment variables of the process.
+- Hrefs are opened as given, with the process's credentials: any local path, URL or bucket those
+  credentials reach. Open items from catalogs you trust.
 
 ## API
 
