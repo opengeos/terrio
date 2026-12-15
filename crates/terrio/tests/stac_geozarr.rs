@@ -455,6 +455,30 @@ fn a_multiscales_level_placed_by_its_group_keeps_the_group_transform() {
     assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
 }
 
+/// A level whose layout entry names its array (`r20m/b04`) and that only the group holding it
+/// places is not an overview when that group's metadata cannot be read: its position is unknown,
+/// and a scaled transform could misplace it.
+#[test]
+fn a_multiscales_level_whose_group_cannot_be_read_is_not_an_overview() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("unreadable.zarr");
+    let p = group_transform_store(&store, [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let root = store.join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    meta["attributes"]["multiscales"]["layout"][1]["asset"] = json!("r20m/b04");
+    std::fs::write(&root, meta.to_string()).unwrap();
+    // Its group read: the level is placed by it.
+    let r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    // Its group's metadata not JSON: the level is dropped, with a warning.
+    std::fs::write(store.join("r20m/zarr.json"), "{").unwrap();
+    let _ = terrio::warnings::take();
+    let r = terrio::open_raster_lazy(&p).unwrap();
+    assert!(r.overviews().is_empty());
+    let warnings = terrio::warnings::take();
+    assert!(warnings.iter().any(|w| w.contains("overview level") && w.contains("not used")), "{warnings:?}");
+}
+
 /// A multiscales store of one row-major float32 array (`b04`, values numbering its pixels) at 10 m
 /// in `r10m`, `cols` x `rows` from (500000, 5000000), and in `r20m` its `level` x 1 level placed
 /// by `level_gt`.

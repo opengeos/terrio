@@ -3223,8 +3223,20 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
             }
             let (w, h) = (a.shape[xd], a.shape[yd]);
             if w <= cols && h <= rows && (w, h) != (cols, rows) && w > 0 && h > 0 && bds.iter().all(|&d| a.shape[d] == array.shape[d]) {
-                let own =
-                    if has_gt { multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, (xd, yd), (gt, cols, rows)) } else { None };
+                let own = if has_gt {
+                    multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, (xd, yd), (gt, cols, rows))
+                } else {
+                    Ok(None)
+                };
+                // A level whose position cannot be read is not an overview, as one whose array
+                // cannot be read is not: read at a guessed position, it would be misplaced.
+                let own = match own {
+                    Ok(own) => own,
+                    Err(e) => {
+                        crate::warnings::warn(format!("Zarr: overview level {} not used: {e}", n.display()));
+                        continue;
+                    }
+                };
                 levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up, gt: own });
             }
         }
@@ -3242,7 +3254,9 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
 /// cover the size of the full resolution's extent (`base_gt` over `cols` x `rows`; its position
 /// is not compared) does not, such as the full resolution's transform kept on a level's array.
 /// The registration and spatial dimensions may come from any of them, then from the full
-/// resolution's attributes (`base`); its transform may not. None when none fits.
+/// resolution's attributes (`base`); its transform may not. None when none fits; an error when
+/// the group's metadata cannot be read (not when it is missing), since the level's position is
+/// then unknown.
 fn multiscales_level_geo_transform(
     a: &Array,
     node: &Node,
@@ -3251,7 +3265,7 @@ fn multiscales_level_geo_transform(
     base: &[&Value],
     (xd, yd): (usize, usize),
     (base_gt, cols, rows): ([f64; 6], usize, usize),
-) -> Option<[f64; 6]> {
+) -> Result<Option<[f64; 6]>> {
     let south_up = base_gt[5] > 0.0;
     // The registration and spatial dimensions, from the first of `sets`, then of `base`, that has
     // them: a position is taken from its own set alone.
@@ -3274,19 +3288,27 @@ fn multiscales_level_geo_transform(
             && covers(gt[5].abs(), a.shape[yd], base_gt[5].abs(), rows)
     };
     // Without the CRS engine: only the geotransform is taken (the CRS is the full resolution's).
-    let placed = |set: &Value, context: &Value| geozarr::<false>(&[context, set], shape).gt.filter(fits);
+    let placed = |set: &Value, ctx: &Value| geozarr::<false>(&[ctx, set], shape).gt.filter(fits);
     // The level's own attributes, then its layout entry, then a group holding it (which may hold
     // other levels' arrays too), whose metadata is read only when neither places the level.
     let own = context(&[&a.attrs, item]);
-    let gt = placed(&a.attrs, &own).or_else(|| placed(item, &own)).or_else(|| {
-        let group = node.parent().filter(|g| *g != ms.group).map(|g| group_attrs(&g))?;
-        placed(&group, &context(&[&a.attrs, item, &group]))
-    })?;
+    let mut gt = placed(&a.attrs, &own).or_else(|| placed(item, &own));
+    if gt.is_none()
+        && let Some(g) = node.parent().filter(|g| *g != ms.group)
+    {
+        // Read strictly: a group whose metadata cannot be read may place the level.
+        let group = match g.json(".zattrs")? {
+            Some(v) => v,
+            None => g.json("zarr.json")?.map(|m| m["attributes"].clone()).filter(Value::is_object).unwrap_or(json!({})),
+        };
+        gt = placed(&group, &context(&[&a.attrs, item, &group]));
+    }
+    let Some(gt) = gt else { return Ok(None) };
     if !south_up {
-        return Some(gt);
+        return Ok(Some(gt));
     }
     // Stored south first, read north-up: the origin at the level's top.
-    Some([gt[0], gt[1], 0.0, gt[3] + gt[5] * a.shape[yd] as f64, 0.0, -gt[5]])
+    Ok(Some([gt[0], gt[1], 0.0, gt[3] + gt[5] * a.shape[yd] as f64, 0.0, -gt[5]]))
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
