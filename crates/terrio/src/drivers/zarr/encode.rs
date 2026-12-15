@@ -435,9 +435,145 @@ pub(super) fn block_shape(value: Option<&str>, defaults: &[usize], bytes: usize)
     Ok(Some(sizes))
 }
 
+/// terrio's `SHARD_SIZE` (Zarr v3): the shard shape, `[Y, X]` or, with several bands, `[Band, Y,
+/// X]`, as one value for each dimension (as `BLOCKSIZE`), named ones (`y=4096,x=4096,band=4`, as
+/// terrazarr's `--shard-size`), or one size for Y and X. A 0, or a dimension not named or not given
+/// by one size, is the chunk of that dimension. `None` when not given. Refused: a count of values
+/// other than the array's, an unknown name, and a value that is not a number.
+pub(super) fn shard_shape(value: Option<&str>, nd: usize) -> Result<Option<Vec<usize>>> {
+    let Some(v) = value else { return Ok(None) };
+    let invalid = || Error::InvalidArgument(format!("invalid SHARD_SIZE '{v}' (a size, or one for each dimension, as BLOCKSIZE)"));
+    let number = |s: &str| s.trim().parse::<u32>().map(|n| n as usize).map_err(|_| invalid());
+    let parts: Vec<&str> = v.split(',').collect();
+    if parts.iter().any(|p| p.contains('=')) {
+        let mut shape = vec![0; nd];
+        for p in parts {
+            let (name, n) = p.split_once('=').ok_or_else(invalid)?;
+            let d = match name.trim().to_ascii_lowercase().as_str() {
+                "y" => nd - 2,
+                "x" => nd - 1,
+                "band" | "bands" if nd == 3 => 0,
+                "band" | "bands" => continue,
+                _ => return Err(invalid()),
+            };
+            shape[d] = number(n)?;
+        }
+        return Ok(Some(shape));
+    }
+    let sizes = parts.into_iter().map(number).collect::<Result<Vec<_>>>()?;
+    match sizes.len() {
+        1 => Ok(Some((0..nd).map(|d| if d + 2 >= nd { sizes[0] } else { 0 }).collect())),
+        n if n == nd => Ok(Some(sizes)),
+        n => Err(Error::InvalidArgument(format!("SHARD_SIZE '{v}' has {n} values, 1 or {nd} expected"))),
+    }
+}
+
+/// The shard of an array of `shape` and `chunks` for a `SHARD_SIZE` of `requested` (see
+/// [`shard_shape`]): a 0 is the chunk; a size past the array's, the array's rounded up to chunks.
+/// Refused: a size that is not a multiple of its dimension's chunk.
+pub(super) fn level_shard(requested: &[usize], shape: &[usize], chunks: &[usize]) -> Result<Vec<usize>> {
+    (0..shape.len())
+        .map(|d| {
+            let c = chunks[d];
+            let n = if requested[d] == 0 { c } else { requested[d] };
+            let n = n.min(shape[d].div_ceil(c).max(1) * c);
+            if n % c != 0 {
+                return Err(Error::InvalidArgument(format!(
+                    "SHARD_SIZE: {} is not a multiple of the chunk size {c} of its dimension (BLOCKSIZE)",
+                    requested[d]
+                )));
+            }
+            Ok(n)
+        })
+        .collect()
+}
+
+/// A Zarr v3 shard of its inner chunks (`None`: absent), in C order, with the index at the end:
+/// the `(offset, length)` of each chunk as `u64` little-endian (an absent one: both `u64::MAX`),
+/// then the index's CRC32C (little-endian), as zarr-python's `sharding_indexed` codec writes it.
+pub(super) fn shard(chunks: &[Option<Vec<u8>>]) -> Vec<u8> {
+    let data: usize = chunks.iter().flatten().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(data + chunks.len() * 16 + 4);
+    let mut index = Vec::with_capacity(chunks.len() * 16);
+    for c in chunks {
+        let (offset, length) = match c {
+            Some(c) => {
+                let at = out.len() as u64;
+                out.extend_from_slice(c);
+                (at, c.len() as u64)
+            }
+            None => (u64::MAX, u64::MAX),
+        };
+        index.extend_from_slice(&offset.to_le_bytes());
+        index.extend_from_slice(&length.to_le_bytes());
+    }
+    let checksum = crc32c(&index);
+    out.extend_from_slice(&index);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+/// CRC-32C (Castagnoli, the reflected polynomial 0x82F63B78), as Zarr v3's `crc32c` codec computes it.
+pub(super) fn crc32c(bytes: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, e) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
+            }
+            *e = c;
+        }
+        t
+    });
+    !bytes.iter().fold(!0u32, |c, &b| table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CRC-32C of the standard check input, and of nothing.
+    #[test]
+    fn crc32c_gives_the_castagnoli_checksum() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c(b""), 0);
+    }
+
+    /// `SHARD_SIZE`: one size for Y and X, one for each dimension, or named ones; a 0 the chunk.
+    #[test]
+    fn shard_size_is_one_size_each_dimensions_or_named_ones() {
+        assert_eq!(shard_shape(None, 2).unwrap(), None);
+        assert_eq!(shard_shape(Some("4096"), 2).unwrap(), Some(vec![4096, 4096]));
+        assert_eq!(shard_shape(Some("4096"), 3).unwrap(), Some(vec![0, 4096, 4096]));
+        assert_eq!(shard_shape(Some("4, 512,0"), 3).unwrap(), Some(vec![4, 512, 0]));
+        assert_eq!(shard_shape(Some("y=8192,x=4096,band=4"), 3).unwrap(), Some(vec![4, 8192, 4096]));
+        assert_eq!(shard_shape(Some("X=512"), 2).unwrap(), Some(vec![0, 512]));
+        assert_eq!(shard_shape(Some("y=512,band=4"), 2).unwrap(), Some(vec![512, 0]));
+        for bad in ["", "x", "1,2,3", "z=4", "y=a", "-1", "y"] {
+            assert!(shard_shape(Some(bad), 2).is_err(), "{bad}");
+        }
+        assert_eq!(level_shard(&[0, 512, 512], &[3, 1000, 300], &[1, 256, 256]).unwrap(), vec![1, 512, 512]);
+        assert_eq!(level_shard(&[4, 4096, 4096], &[3, 100, 300], &[1, 100, 256]).unwrap(), vec![3, 100, 512]);
+        assert!(level_shard(&[0, 300], &[1000, 1000], &[256, 256]).is_err());
+    }
+
+    /// A shard holds its chunks in order, then their offsets and lengths (absent: `u64::MAX`), then
+    /// the index's CRC32C.
+    #[test]
+    fn shards_index_their_chunks_and_checksum_the_index() {
+        let s = shard(&[Some(vec![1, 2, 3]), None, Some(vec![9])]);
+        assert_eq!(&s[..4], &[1, 2, 3, 9]);
+        let index = &s[4..4 + 48];
+        let pair = |i: usize| {
+            let at = |o: usize| u64::from_le_bytes(index[i * 16 + o..i * 16 + o + 8].try_into().unwrap());
+            (at(0), at(8))
+        };
+        assert_eq!([pair(0), pair(1), pair(2)], [(0, 3), (u64::MAX, u64::MAX), (3, 1)]);
+        assert_eq!(&s[52..], &crc32c(index).to_le_bytes());
+        assert_eq!(s.len(), 56);
+    }
 
     fn blosc(cname: Cname, clevel: u32, shuffle: Shuffle, blocksize: u32) -> Blosc {
         Blosc { cname, clevel, shuffle, blocksize }
