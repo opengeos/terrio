@@ -4522,14 +4522,18 @@ impl ZarrWriter {
     /// geotransform; it holds no pixels) with the creation options and compression of `options`.
     ///
     /// # Errors
-    /// When `path` exists (it is left as it is), the options are refused (as for a whole raster, and overviews), or the
-    /// store cannot be written (what was created is removed).
+    /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster,
+    /// and overviews), or the store cannot be written (what was created is removed).
     pub fn create(path: &str, header: &RasterDataset, options: &crate::RasterWriteOptions) -> Result<Self> {
         let dir = Path::new(path);
         let existed = memfs::exists(dir);
         let mut o = options.clone();
         o.driver = Some(RasterDriver::Zarr);
         // Refused before anything is created.
+        let r = &header.raster;
+        if r.cols == 0 || r.rows == 0 || r.bands == 0 {
+            return Err(Error::InvalidArgument(format!("a raster of {} by {} with {} bands is empty", r.cols, r.rows, r.bands)));
+        }
         let version = format_version(&o.creation_options)?;
         let (compressor, block) = compressor_and_block(&header.raster, o.compression.as_deref(), &o.creation_options, version)?;
         // Cleared on the way out, a panic included, so that the thread's later writes have their chunks.
@@ -4545,7 +4549,8 @@ impl ZarrWriter {
         drop(guard);
         if let Err(e) = written {
             if !existed {
-                memfs::remove_dir_all(dir);
+                // The write's error is the one returned.
+                let _ = memfs::remove_dir_all(dir);
             }
             return Err(e);
         }
@@ -4623,10 +4628,13 @@ impl ZarrWriter {
 
     /// Removes the store, after a failure that leaves it incomplete (the writer is then of no use): once the
     /// blocks being written have ended, and no other is written.
-    pub fn remove(&self) {
+    ///
+    /// # Errors
+    /// When part of the store could not be removed (it is left; no block is written to it after this call).
+    pub fn remove(&self) -> Result<()> {
         let mut removed = self.removed.write().unwrap_or_else(|e| e.into_inner());
         *removed = true;
-        memfs::remove_dir_all(&self.dir);
+        Ok(memfs::remove_dir_all(&self.dir)?)
     }
 }
 
@@ -5565,18 +5573,47 @@ mod tests {
             let bad = crate::RasterWriteOptions { compression: Some("NOPE".into()), ..options.clone() };
             assert!(ZarrWriter::create(gone.to_str().unwrap(), &header, &bad).is_err());
             assert!(!gone.exists());
-            writer.remove();
+            // A raster without a column, a row or a band is refused before anything is written.
+            for (c, r, b) in [(0, rows, bands), (cols, 0, bands), (cols, rows, 0)] {
+                let empty = RasterDataset::with_driver(
+                    Raster { cols: c, rows: r, bands: b, ..header.raster.clone() },
+                    RasterDriver::Zarr,
+                    nodata.is_some(),
+                );
+                assert!(ZarrWriter::create(gone.to_str().unwrap(), &empty, &options).is_err());
+                assert!(!gone.exists());
+            }
+            writer.remove().unwrap();
             assert!(!blocks.exists());
             // In memory (`/vsimem/`) too.
             let name = format!("/vsimem/zarr-writer-test-{}/a.zarr", crate::process_id());
             let memory = ZarrWriter::create(&name, &header, &options).unwrap();
             assert!(memfs::exists(Path::new(&name)));
-            memory.remove();
+            memory.remove().unwrap();
             assert!(!memfs::exists(Path::new(&name)));
             // A block still being computed when the store is removed does not bring part of it back.
             assert!(writer.write_block([0, 0, 0], [1, 16, 32], &one(16 * 32)).is_err());
             assert!(!blocks.exists());
         }
+    }
+
+    /// A store that cannot be removed (a directory of it is read-only) is an error, not a silent success.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_that_cannot_be_removed_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = common::make_raster(40, 30, 1, RasterData::U16(vec![0; 1200]), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let header = RasterDataset::with_driver(r, RasterDriver::Zarr, false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zarr");
+        let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &crate::RasterWriteOptions::default()).unwrap();
+        let array = path.join("a");
+        assert!(array.is_dir());
+        std::fs::set_permissions(&array, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let removed = writer.remove();
+        std::fs::set_permissions(&array, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(removed.is_err(), "a store left in place is reported");
+        assert!(writer.write_block([0, 0, 0], [1, 30, 40], &RasterData::U16(vec![1; 1200])).is_err(), "and no block is written");
     }
 
     /// ZLIB and GZIP chunks are standard zlib streams and gzip members (read here by flate2, not

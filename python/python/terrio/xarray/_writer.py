@@ -312,7 +312,10 @@ def _store_zarr_blocks(rds: Any, data: Any) -> None:
         target: Any = _ZarrBlocksTarget(writer, data.ndim)
         dask.array.store(data, target, lock=False)
     except BaseException:
-        writer.remove()
+        try:
+            writer.remove()
+        except OSError as err:  # the computation's error is the one raised
+            warnings.warn(f"the incomplete Zarr store was not removed: {err}", stacklevel=2)
         raise
 
 

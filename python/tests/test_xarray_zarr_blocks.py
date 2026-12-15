@@ -5,6 +5,7 @@ The store must be the one the array written whole gives, byte for byte.
 
 import os
 import threading
+import warnings
 
 import numpy as np
 import pytest
@@ -209,8 +210,10 @@ def test_blocks_still_being_written_when_a_computation_fails_do_not_bring_the_st
     monkeypatch.setattr(_writer._ZarrBlocksTarget, "__setitem__", held)
     lazy = da.copy(data=da.data.map_blocks(work, dtype="float32", meta=np.empty((0, 0), "float32")))
     path = str(tmp_path / "late.zarr")
-    with pytest.raises(RuntimeError, match="block failed"):
-        lazy.terrio.to_raster(path, format="ZARR_V3", blocksize="64,64")
+    # One worker per block, whatever the runner's CPU count: the failure and the writes overlap.
+    with dask.config.set(scheduler="threads", num_workers=4):
+        with pytest.raises(RuntimeError, match="block failed"):
+            lazy.terrio.to_raster(path, format="ZARR_V3", blocksize="64,64")
     # The failure removed the store while at least one block was still in the writer.
     assert entered.is_set()
     release.set()
@@ -279,6 +282,51 @@ def test_the_writer_refuses_blocks_that_are_not_whole_chunks(tmp_path):
     w.write_block(block(64, 300), 0, 0, 0)
     w.remove()
     assert not os.path.exists(tmp_path / "w.zarr")
+
+
+def test_a_writer_whose_warning_is_an_error_leaves_no_store(tmp_path):
+    path = tmp_path / "w.zarr"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="UNKNOWN_OPTION"):
+            _terrio.ZarrWriter(
+                str(path),
+                64,
+                64,
+                1,
+                "uint8",
+                (0.0, 1.0, 0.0, 64.0, 0.0, -1.0),
+                options={"UNKNOWN_OPTION": "x"},
+            )
+    assert not path.exists()
+
+
+def test_a_store_that_cannot_be_removed_after_a_failure_warns_and_keeps_the_error(
+    tmp_path, monkeypatch
+):
+    class Unremovable:
+        def __init__(self, writer):
+            self.writer = writer
+
+        def __getattr__(self, name):
+            return getattr(self.writer, name)
+
+        def remove(self):
+            raise terrio.TerrioIOError("permission denied")
+
+    original = DatasetWriter._start_zarr_blocks
+    monkeypatch.setattr(
+        DatasetWriter, "_start_zarr_blocks", lambda self: Unremovable(original(self))
+    )
+
+    def work(block):
+        raise RuntimeError("block failed")
+
+    da = _array(None, 64, 64).chunk({"y": 32, "x": 32})
+    lazy = da.copy(data=da.data.map_blocks(work, dtype="float32", meta=np.empty((0, 0), "float32")))
+    with pytest.warns(UserWarning, match="not removed: permission denied"):
+        with pytest.raises(RuntimeError, match="block failed"):
+            lazy.terrio.to_raster(str(tmp_path / "kept.zarr"), format="ZARR_V3")
 
 
 def test_no_pixels_are_held_by_the_dataset(tmp_path, monkeypatch):

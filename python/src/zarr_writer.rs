@@ -3,7 +3,7 @@
 use crate::raster::{
     parse_band_metadata, promote_band1_color_table, raster_array_data, storage_type, validated_creation_options, write_options,
 };
-use crate::{PyResultExt, invalid, with_warnings};
+use crate::{Detach, PyResultExt, invalid, issue_warnings, with_warnings};
 use numpy::{PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -88,7 +88,15 @@ impl PyZarrWriter {
         o.creation_options = validated_creation_options(options)?;
         o.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
         o.color_table = promote_band1_color_table(&mut o.band_metadata, Vec::new())?;
-        let inner = with_warnings(py, || terrio::ZarrWriter::create(path, &header, &o))?;
+        let _ = terrio::warnings::take();
+        let created = py.detach_result(|| terrio::ZarrWriter::create(path, &header, &o)).py();
+        let warned = issue_warnings(py, terrio::warnings::take());
+        let inner = created?;
+        if let Err(e) = warned {
+            // Warnings as errors: the store this call created is not left behind.
+            let _ = py.detach_result(|| inner.remove());
+            return Err(e);
+        }
         Ok(Self { inner, data_type })
     }
 
@@ -121,8 +129,11 @@ impl PyZarrWriter {
     }
 
     /// Removes the store, after a failure that leaves it incomplete.
-    fn remove(&self, py: Python<'_>) {
+    ///
+    /// Raises:
+    ///     OSError: If part of the store could not be removed (it is left).
+    fn remove(&self, py: Python<'_>) -> PyResult<()> {
         // Without the GIL: it waits for the blocks being written, which may need it to end.
-        py.detach(|| self.inner.remove());
+        py.detach_result(|| self.inner.remove()).py()
     }
 }
