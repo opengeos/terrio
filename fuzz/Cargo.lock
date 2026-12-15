@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "terrio"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "encoding_rs",
  "fdeflate",

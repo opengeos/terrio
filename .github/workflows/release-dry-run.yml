@@ -103,7 +103,7 @@ jobs:
             echo "$name $version (terrio $expected)"
             test "$name" = "${pair#*:}"
             test "$version" = "$expected"
-            size=$(cd "$dir" && npm pack --dry-run --json | jq '.[0].unpackedSize')
+            size=$(cd "$dir" && npm pack --dry-run --json | jq '[.[]][0].unpackedSize')
             echo "$name: $size bytes unpacked"
             test "$size" -lt 150000000 || { echo "::error::$name is $size bytes unpacked, over jsDelivr's 150 MB"; exit 1; }
           done

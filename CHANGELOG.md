@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.14.1 (2026-12-15)
+
+### Breaking changes
+
+- **Breaking (JavaScript):** the threaded and memory64 modules are now npm packages of their own,
+  `terrio-js-threads` and `terrio-js-memory64`, at terrio-js's version, so that terrio-js is again
+  under the 150 MB per package that jsDelivr serves (0.14.0 was 168 MB unpacked). terrio-js names
+  both as optional dependencies, so `npm install terrio-js` installs them, and `terrio-js/threads`
+  and `terrio-js/memory64` re-export them. Their `.wasm` files moved:
+  `terrio-js/threads/terrio_bg.wasm` is now `terrio-js-threads/terrio_bg.wasm`, and
+  `terrio-js/memory64/terrio_bg.wasm` is `terrio-js-memory64/terrio_bg.wasm`. A page that loads
+  terrio-js from a CDN without a bundler must map both names in an import map (see the JavaScript
+  guide); without it, `terrio-js/load` falls back to the single-threaded module and `onFallback`
+  reports why. Installed with `--omit=optional`, `load` falls back the same way, a direct import of
+  `terrio-js/threads` or `terrio-js/memory64` fails, and a bundled app that uses `terrio-js/load`
+  fails to build (#1894, #1898).
+
+### Features
+
+- `.terrio.reproject` and `.terrio.reproject_match` of a dask array return a dask array: each chunk
+  of the result reads the source pixels it needs and is warped when computed, instead of the whole
+  array being loaded first. The pixels are those of the same array in memory. `chunks=` sets the
+  result's chunks (by default, the size of the source's) (#1887).
+
+### Fixes
+
+- Writing a raster to an existing GeoPackage that holds other layers now warns, naming the layers
+  lost. The whole file is still replaced, as GDAL does (#1855).
+- Remote range reads now wait as long as the server asks: the `Retry-After` header of a 429, 500,
+  502, 503 or 504 response, up to 60 seconds, is the shortest wait before a retry. They ignored it
+  and gave up after 3.5 seconds by default (#1879).
+- A VRT opened through a Windows path with a doubled slash after the drive, such as
+  `C://data//out//warped.vrt`, now finds its relative sources next to it. The path was taken for a
+  URL because it contains `://`, so the sources were looked for in a parent directory (#1880).
+- A raster command that fails while writing a GeoTIFF or COG over an existing file now leaves that
+  file and its `.aux.xml` as they were, instead of deleting them: the new file is written beside the
+  old one and replaces it in one step once complete (#1863). A vector conversion that fails while
+  streaming GeoJSON, GeoJSON text sequences, CSV, GeoPackage or GeoParquet over an existing file
+  does the same (#1888).
+- Reading a GeoPackage or MBTiles file with a pending write-ahead log (a non-empty `-wal` file) now
+  fails in every command and reader. `info`, `sql`, `buffer` and others returned the rows without
+  the latest changes, with exit code 0, while `convert` and `check` refused the file (#1877).
+- `warp` now refuses a resolution that is NaN, infinite or negative, and an output of 2,147,483,647
+  pixels or more on a side. A tiny resolution aborted the process, Python included; a NaN or
+  infinite one wrote a 1 x 1 raster; a negative one never returned from Python (#1878).
+- The multidimensional writers (`MultidimDataset.write`, `mdconvert`, `mdmosaic`,
+  `NetcdfWriter.create`, `mdcreate`) and the writers that stage output in, or create, the
+  destination's directory (`raster_index`, `vector_index`, `xyz`, `raster_tiles`, `retile`,
+  `partition`) refuse a destination that is not local before they validate, stage or create
+  anything, as the raster and vector writers do. An `s3://`, `gs://`, `az://`, `http(s)://`,
+  `/vsis3/`, `/vsicurl/`, archive member or `/vsisubfile/` destination was written as a local path
+  under the working directory. Every writer also refuses an `s3://` or `az://` destination with
+  userinfo, which it wrote as a local path, and errors name the destination without its userinfo,
+  query and fragment (#1859).
+- Errors that quote a service's reply (from a refused `vsi_write`, `vsi_copy`, `vsi_move`,
+  `vsi_sync` or `vsi_delete` on a remote object, or a refused OGC API Features or STAC request) now
+  show the object keys and URLs only up to their `?` or `#`. A reply that repeated a presigned key
+  such as `s3://bucket/dem.tif?X-Amz-Signature=...` had its query shown in the error (#1861).
+- Several `--append` or `--overwrite` runs on the same vector file or tile archive at the same time
+  no longer lose features: one runs at a time, and another started meanwhile fails without changing
+  the file. Each used to report success while the last to finish dropped what the others added
+  (#1876).
+
+### Performance
+
+- `WarpedVRT` reads, and `terrio.rio.warp.reproject` of a dataset band, are faster for regions of at
+  least 128 output rows and 32 columns with nearest, bilinear, cubic, cubic spline or Lanczos
+  resampling: a bilinear read of a whole 8,000 x 8,000 source takes 4.1 s instead of 33 s on 4
+  cores. The pixels are unchanged (#1864).
+
+### Other changes
+
+- The playground loads terrio-js 0.14.0 (was 0.13.1) from unpkg instead of jsDelivr, which refused
+  the 168 MB package, and a failed load no longer stays cached, so the next operation retries it
+  (#1890).
+
 ## 0.14.0 (2026-12-14)
 
 ### Breaking changes
