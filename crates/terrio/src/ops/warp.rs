@@ -12463,8 +12463,9 @@ mod tests {
     /// With stable sampling (`grid_invariant: true`), each method's pixels in about 15 chunks and in
     /// more than 100 are within 1e-7 of those in one chunk, in both kernel versions, with the
     /// coordinates transformed exactly and interpolated.
-    #[test]
-    fn reprojected_samples_are_invariant_to_memory_chunks() {
+    ///
+    /// One test for each version: together they take more than 30 s on a slow CI runner.
+    fn reprojected_samples_are_invariant_to_memory_chunks(version: KernelVersion) {
         let ds = raster(120, 80, [-120.0, 0.5, 0.0, 70.0, 0.0, -0.5], 4326, |c, r| ((c * 7 + r * 13) % 50) as f64 + 0.25);
         let polar = SpatialRef::from_epsg(3413).unwrap();
         let methods = [
@@ -12483,38 +12484,46 @@ mod tests {
             Resampling::Q3,
             Resampling::Sum,
         ];
-        for version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
-            for error_threshold in [0.0, 0.125] {
-                for resampling in methods {
-                    let warped = |memory_limit: f64| {
-                        let options = WarpOptions {
-                            dst_srs: Some(polar.clone()),
-                            resolution: Some((80000.0, 80000.0)),
-                            resampling,
-                            output_type: Some(DataType::F64),
-                            dst_nodata: Nodata::Values(vec![f64::NAN]),
-                            memory_limit,
-                            error_threshold,
-                            kernel_version: version,
-                            grid_invariant: true,
-                            ..Default::default()
-                        };
-                        warp(&[&ds], &options).unwrap().raster.data.to_f64_vec()
+        for error_threshold in [0.0, 0.125] {
+            for resampling in methods {
+                let warped = |memory_limit: f64| {
+                    let options = WarpOptions {
+                        dst_srs: Some(polar.clone()),
+                        resolution: Some((80000.0, 80000.0)),
+                        resampling,
+                        output_type: Some(DataType::F64),
+                        dst_nodata: Nodata::Values(vec![f64::NAN]),
+                        memory_limit,
+                        error_threshold,
+                        kernel_version: version,
+                        grid_invariant: true,
+                        ..Default::default()
                     };
-                    let whole = warped(64.0 * 1024.0 * 1024.0);
-                    for memory_limit in [20000.0, 3000.0] {
-                        let chunked = warped(memory_limit);
-                        assert_eq!(whole.len(), chunked.len());
-                        for (i, (&a, &b)) in whole.iter().zip(&chunked).enumerate() {
-                            assert!(
-                                (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-7,
-                                "{version:?} {resampling:?}, et={error_threshold}, memory={memory_limit}, pixel {i}: {a} != {b}"
-                            );
-                        }
+                    warp(&[&ds], &options).unwrap().raster.data.to_f64_vec()
+                };
+                let whole = warped(64.0 * 1024.0 * 1024.0);
+                for memory_limit in [20000.0, 3000.0] {
+                    let chunked = warped(memory_limit);
+                    assert_eq!(whole.len(), chunked.len());
+                    for (i, (&a, &b)) in whole.iter().zip(&chunked).enumerate() {
+                        assert!(
+                            (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-7,
+                            "{version:?} {resampling:?}, et={error_threshold}, memory={memory_limit}, pixel {i}: {a} != {b}"
+                        );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn reprojected_samples_are_invariant_to_memory_chunks_gdal312() {
+        reprojected_samples_are_invariant_to_memory_chunks(KernelVersion::Gdal312);
+    }
+
+    #[test]
+    fn reprojected_samples_are_invariant_to_memory_chunks_gdal313() {
+        reprojected_samples_are_invariant_to_memory_chunks(KernelVersion::Gdal313);
     }
 
     /// Through the RPCs of a source and a DEM, whose long rows of points sample the DEM together,
@@ -13511,8 +13520,9 @@ mod tests {
 
     /// Large regions read the windows that every [`SAMPLED_ROWS`]th row of corners bounds: they hold
     /// the windows bounded pixel by pixel, and the regions warp as the whole grid does, bit for bit.
-    #[test]
-    fn sampled_source_windows_hold_every_pixel_read() {
+    ///
+    /// One test for each kernel version: together they take more than 30 s on a slow CI runner.
+    fn sampled_source_windows_hold_every_pixel_read(kernel_version: KernelVersion, methods: [Resampling; 2]) {
         let value = |c: usize, r: usize| ((c * 7 + r * 13) % 251) as f64 + 0.25;
         let th = 20f64.to_radians();
         let rotated = [968_000.0, 60.0 * th.cos(), 60.0 * th.sin(), 5_008_000.0, 60.0 * th.sin(), -60.0 * th.cos()];
@@ -13610,12 +13620,7 @@ mod tests {
             ds.has_nodata = true;
             ds.raster.set(0, sh as isize / 2, sw as isize / 2, -9999.0).unwrap();
             let (src_srs, dst_srs) = (SpatialRef::from_epsg(src).unwrap(), SpatialRef::from_epsg(dst).unwrap());
-            for (resampling, kernel_version) in [
-                (Resampling::Nearest, KernelVersion::Gdal313),
-                (Resampling::Bilinear, KernelVersion::Gdal312),
-                (Resampling::Cubic, KernelVersion::Gdal313),
-                (Resampling::Lanczos, KernelVersion::Gdal312),
-            ] {
+            for resampling in methods {
                 let at = format!("{name} {resampling:?} {kernel_version:?}");
                 let o = WarpOptions {
                     dst_srs: Some(dst_srs.clone()),
@@ -13676,6 +13681,16 @@ mod tests {
                 assert!(if excess.is_some() { sampled >= 4 } else { sampled < 5 }, "{at}: {sampled} sampled windows");
             }
         }
+    }
+
+    #[test]
+    fn sampled_source_windows_hold_every_pixel_read_gdal312() {
+        sampled_source_windows_hold_every_pixel_read(KernelVersion::Gdal312, [Resampling::Bilinear, Resampling::Lanczos]);
+    }
+
+    #[test]
+    fn sampled_source_windows_hold_every_pixel_read_gdal313() {
+        sampled_source_windows_hold_every_pixel_read(KernelVersion::Gdal313, [Resampling::Nearest, Resampling::Cubic]);
     }
 
     /// A pixel's centre can lie inside the source, or far from the line between its corners, when
