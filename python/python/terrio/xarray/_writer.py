@@ -359,6 +359,9 @@ def _write(
         windowed: Write block by block.
         kwargs: Options of `terrio.rio.open` in `w` mode.
     """
+    # A copy: a delayed write run again (after a failure) starts from the caller's options,
+    # not from a transform already made north-up.
+    kwargs = dict(kwargs)
     transform = kwargs["transform"]
     # Rows and columns of an image georeferenced by GCPs or RPCs (its transform the identity)
     # are written as they are; a south-up or east-left grid is written north-up.

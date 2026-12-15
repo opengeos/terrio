@@ -378,3 +378,17 @@ def test_overviews_asked_of_a_block_written_store_are_refused(tmp_path):
     rds.build_overviews([2])
     with pytest.raises(RasterioIOError, match="overviews are not written block by block"):
         rds.close()
+
+
+def test_a_delayed_write_of_a_flipped_array_run_again_gives_the_same_store(tmp_path):
+    import shutil
+
+    da = _array(None, 100, 100, flip_y=True, flip_x=True)
+    os.mkdir(tmp_path / "later")
+    path = str(tmp_path / "later" / "out.zarr")
+    delayed = da.chunk({"y": 50, "x": 50}).terrio.to_raster(path, compute=False)
+    delayed.compute()
+    shutil.rmtree(path)
+    # As after a failed computation, which removes the store: the retry flips the grid again.
+    delayed.compute()
+    assert _tree(path) == _tree(_written(tmp_path, "whole", da))
