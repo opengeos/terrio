@@ -44,7 +44,7 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #'
 #' Reprojects, resamples, and aligns a `terrio_rast` to a target coordinate
 #' reference system, pixel resolution, bounding extent, or output grid dimension
-#' using pure-Rust `terrio-crs` (matching GDAL 3.13 transformations without
+#' using pure-Rust `terrio-crs` (matching GDAL 3.13.3 transformations without
 #' `libproj` or `libgdal`).
 #'
 #' @param x A `terrio_rast`.

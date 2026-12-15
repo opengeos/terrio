@@ -29,7 +29,7 @@ Other contributors:
 \itemize{
   \item Qiusheng Wu (Author and copyright holder of upstream 'terrio') [copyright holder]
   \item Terrio contributors [copyright holder]
-  \item The authors of the dependency Rust crates (see inst/COPYRIGHTS for details) [copyright holder]
+  \item The authors of the dependency Rust crates (see inst/AUTHORS for details) [copyright holder]
 }
 
 }

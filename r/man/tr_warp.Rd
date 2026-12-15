@@ -47,7 +47,7 @@ A warped \code{terrio_rast}.
 \description{
 Reprojects, resamples, and aligns a \code{terrio_rast} to a target coordinate
 reference system, pixel resolution, bounding extent, or output grid dimension
-using pure-Rust \code{terrio-crs} (matching GDAL 3.13 transformations without
+using pure-Rust \code{terrio-crs} (matching GDAL 3.13.3 transformations without
 \code{libproj} or \code{libgdal}).
 }
 \examples{
