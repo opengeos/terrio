@@ -986,7 +986,9 @@ impl LazyRaster {
 
     /// The request of the overview among `levels` that GDAL 3.13.3's `GDALBandGetBestOverviewLevel2` chooses
     /// for a request `base` of a band when the buffer is smaller than the window on either axis;
-    /// `None` when it reads `base`.
+    /// `None` when it reads `base`. The level is chosen as GDAL chooses it; a level placed apart from the
+    /// scaled full resolution is then read at the ground window mapped through its own transform
+    /// ([`placed_overview_request`]), where GDAL 3.13.3's `RasterIO` maps the window by the ratio of sizes.
     fn overview_of(&mut self, read: &Read, base: Request, levels: &[usize]) -> Option<Request> {
         if levels.is_empty() || !base.reduces(read.buf) {
             return None;
@@ -1287,7 +1289,10 @@ impl LazyRaster {
                 // The data level of a mask level's size, whose placement the mask shares, unless it
                 // is a `.msk` sidecar's, a TIFF on a grid of its own, mapped by the ratio of sizes.
                 let shares = self.mask_band_shares_placement();
-                let data_level = |r: &Self, j: usize| r.overviews().iter().position(|s| *s == mask_overviews[j]);
+                // `mask` is an index of `mask_overviews`. A mask that shares the data's placement has a
+                // level of each data level's size, so it finds one; a `.msk` sidecar's need not, and is
+                // mapped by the ratio of sizes, as `shares` says.
+                let data_level = |r: &Self, mask: usize| r.overviews().iter().position(|s| *s == mask_overviews[mask]);
                 while let Some(j) = next {
                     let level = data_level(self, j).filter(|_| shares);
                     // The level read so far as a data level: its mask index `j` names another list.
@@ -1561,7 +1566,8 @@ fn overview_request(base: Request, level: usize, (ow, oh): (usize, usize), windo
 
 /// [`overview_request`], or, of a level placed apart from the scaled full resolution
 /// (`placed`, from [`LazyRaster::placed_level_pixel_map`]), the request of the same ground
-/// window on the level's own grid: the floating-point window mapped through it (it may start
+/// window on the level's own grid (unlike GDAL 3.13.3's `RasterIO`, which maps the window to any
+/// level by the ratio of sizes, and so reads a placed level off by its offset): the floating-point window mapped through it (it may start
 /// before the level's first pixel or end past its last by up to a level pixel, the level's
 /// offset, where the samples are taken from the level's edge pixels), and the integer window
 /// rounded from it, as `overview_request` rounds it, clamped to the level. `None`, the level
