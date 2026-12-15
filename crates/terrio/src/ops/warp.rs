@@ -2805,6 +2805,8 @@ fn warp_reader_selected(
     // output band's, not the selected source band's: like `gdalwarp -srcband 2 -srcband 1`
     // (GDAL 3.13.3 `apps/gdalwarp_lib.cpp`, "copy band-level metadata and other info"), a
     // reordered or repeated selection labels output band i with source band i's description.
+    // The sources here hold only the selected bands, so the count check inside the copy cannot
+    // tell a subset from the whole: compare with the source's own band count.
     if selection.is_none_or(|bands| bands.len() == src_bands) {
         inherit_band_descriptions_and_units(&mut ds, &p.datasets());
     }
@@ -9740,8 +9742,10 @@ mod tests {
         // Fewer output bands than source bands: nothing is copied, whichever band is selected.
         assert_eq!(info(&[1]), vec![(None, None)]);
         assert_eq!(info(&[2]), vec![(None, None)]);
-        // Equal counts copy by index, not by the selected band.
+        // Equal counts copy by index, not by the selected band, as GDAL 3.11.4's
+        // `gdalwarp -srcband 2 -srcband 1` and `-srcband 1 -srcband 1` label their outputs.
         assert_eq!(info(&[2, 1]), vec![named("red"), named("nir")]);
+        assert_eq!(info(&[1, 1]), vec![named("red"), named("nir")]);
     }
 
     #[test]

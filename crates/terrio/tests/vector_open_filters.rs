@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! `open_vector` applies the spatial filter, then `skip_features`, then `max_features`, whatever
-//! the driver: GeoJSON, FlatGeobuf, Shapefile and GeoPackage give the same features. Written to
+//! the driver: GeoJSON, FlatGeobuf, Shapefile, GeoPackage and GML (read whole) give the same features. Written to
 //! match `OGRLayer::SetSpatialFilterRect` of GDAL 3.13.3: a feature is kept when its geometry's
 //! envelope intersects the rectangle, boundary included, and one without a geometry is dropped.
 
@@ -37,10 +37,13 @@ fn fixture() -> Layer {
 
 fn ids(path: &str, options: &VectorOpenOptions) -> Vec<i64> {
     let ds = terrio::open_vector(path, options).unwrap();
-    ds.layers[0]
+    // GML adds a `gml_id` field before the fixture's `id`.
+    let layer = &ds.layers[0];
+    let column = layer.schema.field_index("id").expect("an id field");
+    layer
         .features
         .iter()
-        .map(|f| match f.attributes[0] {
+        .map(|f| match f.attributes[column] {
             FieldValue::Integer(i) => i,
             ref other => panic!("id is {other:?}"),
         })
@@ -67,7 +70,7 @@ fn every_driver_filters_then_skips_then_limits() {
         ("skip 2, max 3", with(None, 2, Some(3)), vec![2, 9, 3]),
     ];
     let mut wrong = Vec::new();
-    for name in ["lines.geojson", "lines.fgb", "lines.shp", "lines.gpkg"] {
+    for name in ["lines.geojson", "lines.fgb", "lines.shp", "lines.gpkg", "lines.gml"] {
         let path = dir.path().join(name);
         let path = path.to_str().unwrap();
         terrio::write_vector(&[fixture()], path, &VectorWriteOptions::default()).unwrap();
@@ -92,4 +95,17 @@ fn layer_without_geometry_ignores_the_spatial_filter() {
     let options = VectorOpenOptions { spatial_filter: Some((0.0, 0.0, 1.0, 1.0)), max_features: Some(2), ..Default::default() };
     let ds = terrio::open_vector(path.to_str().unwrap(), &options).unwrap();
     assert_eq!(ds.layers[0].features.len(), 2);
+}
+
+/// A GeoJSON layer whose features all have a null geometry still has a geometry field, so a spatial
+/// filter drops every feature, as `ogrinfo -spat` does with GDAL 3.11.4.
+#[test]
+fn layer_of_null_geometries_is_emptied_by_the_spatial_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nulls.geojson");
+    let features = r#"[{"type":"Feature","properties":{"id":1},"geometry":null},{"type":"Feature","properties":{"id":2},"geometry":null}]"#;
+    std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":{features}}}"#)).unwrap();
+    let options = VectorOpenOptions { spatial_filter: Some((0.0, 0.0, 1.0, 1.0)), ..Default::default() };
+    let ds = terrio::open_vector(path.to_str().unwrap(), &options).unwrap();
+    assert_eq!(ds.layers[0].features.len(), 0);
 }

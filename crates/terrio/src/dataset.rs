@@ -613,10 +613,10 @@ pub struct VectorOpenOptions {
     /// (`OGRLayer::SetSpatialFilterRect` of GDAL 3.13.3). Drivers with spatial indexes
     /// (GeoParquet's bounding-box covering column and row group statistics, GeoPackage's R-tree,
     /// FlatGeobuf's R-tree, Shapefile's `.qix` quadtree and record bounding boxes) also skip
-    /// non-matching records before reading. A layer without geometries, such as a CSV without
-    /// coordinates, keeps every feature, as GDAL refuses the filter there. The remote GeoParquet,
-    /// FlatGeobuf and Shapefile reads, KML/KMZ, streamed GML, MVT and tile archives rely on their
-    /// own filtering, if any. Callers that need exact geometry intersection rather than envelope
+    /// non-matching records before reading. A CSV or XLSX layer without coordinates has no
+    /// geometry field and keeps every feature, as GDAL refuses the filter there. The remote
+    /// GeoParquet, FlatGeobuf and Shapefile reads, KML/KMZ, remote GML, MVT and tile archives rely
+    /// on their own filtering, if any. Callers that need exact geometry intersection rather than envelope
     /// intersection still filter the returned features.
     pub spatial_filter: Option<(f64, f64, f64, f64)>,
     /// How to read tile archives (PMTiles, MBTiles, MVT): the zoom level, clipping.
@@ -2112,10 +2112,11 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
         return Ok(VectorDataset { style_table, ..finish_vector(layers, path, driver) });
     }
     let native = match preloaded {
-        Some(bytes) if driver == VectorDriver::GML => Some(
-            crate::drivers::vector::gml::parse_path_bytes(&bytes, path, &options.gml)
-                .map_err(|e| crate::drivers::vector::gml::keep_native(e, &options.gml))?,
-        ),
+        Some(bytes) if driver == VectorDriver::GML => {
+            let layers = crate::drivers::vector::gml::parse_path_bytes(&bytes, path, &options.gml)
+                .map_err(|e| crate::drivers::vector::gml::keep_native(e, &options.gml))?;
+            Some(crate::drivers::vector::keep_in_filter(layers, driver, options))
+        }
         Some(bytes) => crate::drivers::vector::read_bytes(bytes, path, driver, options)?,
         None => crate::drivers::vector::read(path, driver, options)?,
     };
@@ -2145,8 +2146,11 @@ fn read_gml_stream(path: &str, options: &VectorOpenOptions) -> Result<Option<Vec
             }
             layer.features.extend(features);
         }
-        options.keep_range(&mut layer);
         layers.push(layer);
+    }
+    let mut layers = crate::drivers::vector::keep_in_filter(layers, VectorDriver::GML, options);
+    for layer in &mut layers {
+        options.keep_range(layer);
     }
     Ok(Some(layers))
 }

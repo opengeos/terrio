@@ -182,18 +182,20 @@ pub(crate) fn spill() -> Result<Box<dyn Spill>> {
 /// (`OGRLayer::SetSpatialFilterRect`), whether or not the driver filtered: the caller's skip and
 /// max then count the features kept.
 pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
-    Ok(read_unfiltered(path, driver, options)?.map(|layers| keep_in_filter(layers, options)))
+    Ok(read_unfiltered(path, driver, options)?.map(|layers| keep_in_filter(layers, driver, options)))
 }
 
 /// The layers with only the features whose geometry envelope intersects `options`' spatial filter
 /// (all of them without one). Filtering twice changes nothing, so a driver's own filter is no
-/// reason to skip it. A layer without geometries (no declared type and none on any feature, such
-/// as a CSV without coordinates) keeps every feature: GDAL 3.13.3 refuses a spatial filter on a
-/// layer with no geometry field, so it reads all of them.
-fn keep_in_filter(mut layers: Vec<Layer>, options: &VectorOpenOptions) -> Vec<Layer> {
+/// reason to skip it. A CSV or XLSX layer read without coordinates has no geometry field and keeps
+/// every feature: GDAL 3.13.3 refuses a spatial filter on a layer with no geometry field, so it
+/// reads all of them. Other formats always have a geometry field, so a feature without a geometry
+/// is dropped there, even when no feature in the layer has one.
+pub(crate) fn keep_in_filter(mut layers: Vec<Layer>, driver: VectorDriver, options: &VectorOpenOptions) -> Vec<Layer> {
+    let may_lack_geometry_field = matches!(driver, VectorDriver::CSV | VectorDriver::XLSX);
     if let Some(rect) = options.spatial_filter {
         for layer in &mut layers {
-            if layer.geom_type.is_none() && layer.features.iter().all(|f| f.geometry.is_none()) {
+            if may_lack_geometry_field && layer.geom_type.is_none() && layer.features.iter().all(|f| f.geometry.is_none()) {
                 continue;
             }
             layer.features.retain(|f| f.geometry.as_ref().is_some_and(|g| crate::ops::vector_filter::bbox_intersects(g, rect)));
@@ -301,7 +303,7 @@ pub(crate) fn read_kml_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver) -
 /// from memory itself. Formats made of several files are read from their main file alone (a
 /// shapefile without attributes or CRS): see [`read_parts`].
 pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
-    Ok(read_bytes_unfiltered(bytes, name, driver, options)?.map(|layers| keep_in_filter(layers, options)))
+    Ok(read_bytes_unfiltered(bytes, name, driver, options)?.map(|layers| keep_in_filter(layers, driver, options)))
 }
 
 fn read_bytes_unfiltered(bytes: Vec<u8>, name: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
