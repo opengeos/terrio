@@ -126,7 +126,8 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     };
     let found = catalog.models.iter().position(|m| &m.name == name);
     let at = found.ok_or_else(|| Error::InvalidArgument(format!("the model '{name}' was not given")))?;
-    let (model, Origin { file, models_in_file }) = (&catalog.models[at], catalog.origins[at]);
+    let model = &catalog.models[at];
+    let Origin { file, models_in_file } = model.origin;
     // ili2gpkg refuses to compile an annotation it cannot parse, in the model it imports and not in
     // the other files it is given; the other imports ignore it.
     if let Some(m) = &model.malformed {

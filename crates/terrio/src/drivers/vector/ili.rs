@@ -40,6 +40,8 @@ enum Tok {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Model {
     pub name: String,
+    /// Where a [`Catalog`] read it from; unset for a model that [`parse`] returns.
+    pub origin: Origin,
     pub imports: Vec<Import>,
     pub domains: Vec<Domain>,
     /// Classes and structures outside any topic.
@@ -960,7 +962,12 @@ impl Parser {
         // `ili2c` reads the annotation once, before `CONTINUOUS SUBDIVISION` and not before the name.
         self.reads();
         let display_name = self.display_name_here();
-        while self.eat_kw("CONTINUOUS") || self.eat_kw("SUBDIVISION") {}
+        // The grammar is `[CONTINUOUS] SUBDIVISION`: `CONTINUOUS` alone, or twice, is an error.
+        if self.eat_kw("CONTINUOUS") {
+            self.expect_kw("SUBDIVISION")?;
+        } else {
+            self.eat_kw("SUBDIVISION");
+        }
         let name = self.ident()?;
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
         let extended = flags.iter().any(|f| f == "EXTENDED");
@@ -1607,12 +1614,10 @@ enum Defined<'a> {
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub models: Vec<Model>,
-    /// For each model, where it was read from.
-    pub origins: Vec<Origin>,
 }
 
 /// The file a model was read from, and how many models that file holds.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Origin {
     pub file: usize,
     pub models_in_file: usize,
@@ -1689,7 +1694,7 @@ impl Catalog {
         for (file, (name, bytes)) in files.iter().enumerate() {
             let parsed = parse(bytes).map_err(|e| Error::InvalidData(format!("{name}: {e}")))?;
             let count = parsed.len();
-            for model in parsed {
+            for mut model in parsed {
                 match catalog.models.iter().position(|m| m.name == model.name) {
                     // The same model twice (copies of one file) is kept once.
                     Some(at) if catalog.models[at].digest == model.digest => {}
@@ -1704,8 +1709,8 @@ impl Catalog {
                     }
                     None => {
                         sources.push(name);
+                        model.origin = Origin { file, models_in_file: count };
                         catalog.models.push(model);
-                        catalog.origins.push(Origin { file, models_in_file: count });
                     }
                 }
             }
@@ -2312,7 +2317,7 @@ mod tests {
     }
 
     fn catalog(body: &str) -> Catalog {
-        Catalog { models: vec![one(body)], ..Default::default() }
+        Catalog { models: vec![one(body)] }
     }
 
     fn error(text: &str) -> String {
@@ -2475,7 +2480,7 @@ mod tests {
         assert_eq!(m.imports.iter().map(|i| (i.model.as_str(), i.unqualified)).collect::<Vec<_>>(), [("A", false), ("B", true)]);
         assert_eq!((m.domains.len(), m.classes.len(), m.topics.len()), (1, 1, 1));
         assert!(m.topics[0].is_abstract && m.topics[0].classes[0].is_abstract);
-        let c = Catalog { models: vec![m], ..Default::default() };
+        let c = Catalog { models: vec![m] };
         let class = c.class("M.T.Predio").unwrap();
         let attributes: Vec<_> = c.attributes(class).unwrap().iter().map(|r| (r.attribute.name.clone(), r.attribute.mandatory)).collect();
         assert_eq!(attributes, [("Id".to_string(), true), ("Numero".to_string(), false)], "the base first, a redefinition in place");
@@ -2586,6 +2591,29 @@ mod tests {
     }
 
     #[test]
+    fn ili_the_prefix_of_an_attribute_is_continuous_subdivision_as_in_ili2c() {
+        let parses = |body: &str| {
+            let text = format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\nTOPIC T = CLASS A = END A; CLASS B = END B; {body} END T;\nEND M.\n"
+            );
+            parse(text.as_bytes()).is_ok()
+        };
+        let assoc = |first: &str, last: &str| format!("ASSOCIATION X = {first}a -- {{0..*}} A; b -- {{0..1}} B; {last} END X;");
+        // Each case was checked against ili2gpkg 5.3.1 (ili2c 5.6.3).
+        assert!(parses("CLASS C = CONTINUOUS SUBDIVISION x : TEXT*5; END C;"));
+        assert!(parses("CLASS C = SUBDIVISION x : TEXT*5; END C;"));
+        assert!(parses("STRUCTURE E = CONTINUOUS SUBDIVISION x : TEXT*5; END E;"));
+        assert!(!parses("CLASS C = CONTINUOUS x : TEXT*5; END C;"), "CONTINUOUS alone");
+        assert!(!parses("CLASS C = SUBDIVISION SUBDIVISION x : TEXT*5; END C;"), "twice");
+        assert!(!parses("CLASS C = CONTINUOUS CONTINUOUS SUBDIVISION x : TEXT*5; END C;"), "CONTINUOUS twice");
+        // In an association the attributes follow the roles, and a role takes no prefix.
+        assert!(parses(&assoc("", "CONTINUOUS SUBDIVISION n : TEXT*5;")));
+        assert!(parses(&assoc("", "SUBDIVISION n : TEXT*5;")));
+        assert!(!parses(&assoc("CONTINUOUS ", "")), "CONTINUOUS before a role");
+        assert!(!parses(&assoc("SUBDIVISION ", "")), "SUBDIVISION before a role");
+    }
+
+    #[test]
     fn ili_an_annotation_that_ili2gpkg_cannot_parse_is_recorded_where_it_reads_it() {
         for bad in [
             "ili2db.dispName=\"Caja",
@@ -2638,7 +2666,7 @@ mod tests {
         };
         assert_eq!(named("!!@ ili2db.dispName=Caja\n   CONTINUOUS SUBDIVISION\n").as_deref(), Some("Caja"));
         assert_eq!(named("   CONTINUOUS\n!!@ ili2db.dispName=Caja\n   SUBDIVISION\n"), None, "ili2c does not read it there");
-        let after_continuous = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n   CONTINUOUS\n!!@ flag\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
+        let after_continuous = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n   CONTINUOUS\n!!@ flag\n   SUBDIVISION x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
         assert_eq!(parse(after_continuous.as_bytes()).unwrap()[0].malformed, None);
     }
 
