@@ -2509,7 +2509,7 @@ fn a_masked_cog_call_is_checked_for_the_most_it_allocates() {
     // masked block rows of one of 4096 are too small to show when they are not counted.
     let blocks = RasterWriteOptions { source_block_size: Some((512, 512)), ..cog(None, None, true) };
     terrio::with_thread_limit(1, || {
-        checked_for_their_peaks(&path, &header(1024, 1024, 1), &blocks, 512, &corner(1024));
+        checked_for_their_peaks(&path, &header(2048, 1024, 1), &blocks, 512, &corner(2048));
         checked_for_their_peaks(&path, &header(8192, 1024, 1), &blocks, 1024, &corner(8192));
     });
     // Varied values in each band, invalid in the left third and at every third pixel of 600 rows.
