@@ -654,6 +654,11 @@ IDs must be unique. A conflicting `fid` attribute or an ID already
 present during `--append` causes an error. See the [GeoPackage write options](rust.md#writing)
 for the key rules and how readers handle absent source IDs.
 
+One `--append` or `--overwrite` of a file runs at a time: another started meanwhile fails without
+changing the file, and can be run again. A lock on a hidden file beside the output
+(`.NAME.terrio-lock`, removed at the end) tells them apart; in a folder where it cannot be created,
+runs are not kept apart, and changes made at the same time can be lost.
+
 CityJSON output defaults to 2.0. Select 1.1 with `--cityjson-version 1.1`; use
 `.city.json`/`.cityjson` or `--format CityJSON`. See [CityJSON](formats.md#cityjson)
 for the flat model and coordinate quantization limits.

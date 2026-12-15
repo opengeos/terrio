@@ -82,11 +82,6 @@ count = 8
 origin = "added"
 reason = "native module: pthread_atfork registration (1), pool publication (5, one reading the started pool without starting it, for #1302), held-back jobs (2); lines 225; 147, 154, 202, 204, 208; 265, 285"
 
-[files."crates/terrio/src/pointcloud/ept_append.rs"]
-count = 1
-origin = "existing"
-reason = "libc::flock on a file descriptor owned for as long as the lock: the lock of an EPT dataset appended to"
-
 [files."crates/terrio/src/vsi/sozip.rs"]
 count = 1
 origin = "existing"
