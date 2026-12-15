@@ -1319,13 +1319,13 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             // Without an output size, the level's resolution: the full resolution's size over the
             // size ratio, or, on the level's own grid, the window's size in its pixels (whose size
             // need not be the full resolution's times the ratio).
-            let at = |n: f64| ((n - 0.001).ceil() as usize).max(1);
+            let level_pixels = |n: f64| ((n - 0.001).ceil() as usize).max(1);
             let (ow, oh) = if o.out_size.is_some() || o.resolution.is_some() || matches!(overview, OverviewSelection::AutoOffset(_)) {
                 full.size
             } else if own_grid {
-                (at(src_win.2), at(src_win.3))
+                (level_pixels(src_win.2), level_pixels(src_win.3))
             } else {
-                (at(full.size.0 as f64 / rx), at(full.size.1 as f64 / ry))
+                (level_pixels(full.size.0 as f64 / rx), level_pixels(full.size.1 as f64 / ry))
             };
             let lo = TranslateOptions {
                 src_win: Some(src_win),
