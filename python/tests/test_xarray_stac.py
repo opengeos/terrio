@@ -645,3 +645,17 @@ def test_a_masked_cube_without_nodata_keeps_its_nans_when_written(items, tmp_pat
     ds.drop_vars("spatial_ref").to_netcdf(out)
     with xr.open_dataset(out) as back:
         np.testing.assert_array_equal(back.red.values, ds.red.values)
+
+
+def test_datetimes_with_any_number_of_fraction_digits_and_an_offset_are_read():
+    from terrio.xarray import _stac
+
+    def at(text):
+        return _stac._datetime({"id": "a", "properties": {"datetime": text}})
+
+    assert at("2023-07-03T12:30:00.5+02:00") == np.datetime64("2023-07-03T10:30:00.5", "ns")
+    assert at("2023-07-03T12:30:00.123456789+02:00") == np.datetime64(
+        "2023-07-03T10:30:00.123456", "ns"
+    )
+    with pytest.raises(ValueError, match="item 'a' has an invalid datetime"):
+        at("July 3rd")

@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import re
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -281,7 +282,12 @@ def _datetime(item: Mapping[str, Any]) -> np.datetime64:
     text = str(text)
     if text.endswith("Z"):  # numpy takes any number of fraction digits, fromisoformat on 3.10 not
         return np.datetime64(text[:-1], "ns")
-    parsed = datetime.fromisoformat(text)
+    # Python 3.10's fromisoformat takes 3 or 6 fraction digits only: use 6.
+    text = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), text, count=1)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"item {item.get('id')!r} has an invalid datetime {text!r}") from None
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
     return np.datetime64(parsed, "ns")

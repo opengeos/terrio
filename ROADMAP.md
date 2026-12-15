@@ -642,6 +642,8 @@ Python:
       items on one grid (one CRS and pixel lattice) as a `(time, y, x)` Dataset, one variable per
       asset, footprints filtered by `geometry` before any file is opened, chunks aligned with the
       COG tiles, `masked` and `mask_and_scale` from each item's `raster:bands`.
+    - [ ] STAC items on several grids or resolutions: reprojection onto one grid, overviews for a
+      coarser `resolution`, search URLs and signing, merging the items of one acquisition (#1844).
 - [x] terrio's raster operations on the `.terrio` accessor: `dem`, `sieve`, `proximity`,
       `fill_nodata`, `reclassify`, `viewshed` (DataArrays and Datasets, band by band),
       `polygonize`, `contour`, `footprint` and `zonal_stats` (a `terrio.Layer`), and
