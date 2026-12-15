@@ -548,7 +548,7 @@ mod tests {
 
     /// `SHARD_SIZE`: one size for Y and X, one for each dimension, or named ones; a 0 the chunk.
     #[test]
-    fn shard_size_is_one_size_each_dimensions_or_named_ones() {
+    fn shard_size_accepts_one_size_per_dimension_or_named_sizes() {
         assert_eq!(shard_shape(None, 2).unwrap(), None);
         assert_eq!(shard_shape(Some("4096"), 2).unwrap(), Some(vec![4096, 4096]));
         assert_eq!(shard_shape(Some("4096"), 3).unwrap(), Some(vec![0, 4096, 4096]));

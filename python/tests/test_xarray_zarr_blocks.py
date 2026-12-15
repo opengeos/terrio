@@ -264,7 +264,7 @@ def test_shards_of_a_dask_array_are_written_from_the_whole_array(tmp_path):
     blocks = _written(tmp_path, "blocks", lazy, **options)
     assert _tree(blocks) == _tree(_written(tmp_path, "whole", da, **options))
     assert "out/c/0/0" in _tree(blocks)
-    assert "out/c/0/3" not in _tree(blocks), "a file a shard, not a chunk"
+    assert "out/c/0/3" not in _tree(blocks), "a shard file, not a chunk file"
     np.testing.assert_array_equal(txr.open_rasterio(blocks).values[0], da.values)
 
 

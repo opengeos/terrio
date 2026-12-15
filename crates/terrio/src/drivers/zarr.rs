@@ -4206,13 +4206,14 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
     match a.shard {
         Some(shard) => {
             // An inner chunk all of the fill value of the array's metadata is left out, as zarr-python
-            // leaves out empty chunks: with no fill value, NaN for floats and 0 for integers.
+            // leaves out empty chunks: with no fill value, each type's default fill, NaN for floats
+            // and 0 for integers.
             let empty = match a.fill {
                 Some(_) => fill.clone(),
                 None => {
                     let mut one = Vec::new();
-                    let nan = if matches!(a.data_type, DataType::F32 | DataType::F64) { f64::NAN } else { 0.0 };
-                    super::gtiff_write::encode_sample_le(a.data_type, nan, &mut one);
+                    let empty_value = if matches!(a.data_type, DataType::F32 | DataType::F64) { f64::NAN } else { 0.0 };
+                    super::gtiff_write::encode_sample_le(a.data_type, empty_value, &mut one);
                     one
                 }
             };
@@ -4330,7 +4331,9 @@ fn grid_index(k: usize, grid: &[usize]) -> Vec<usize> {
 /// edge), one after another in C order, then the index of their `(offset, length)` (`u64`,
 /// little-endian; absent: both `u64::MAX`) and its CRC32C. A shard with none of its chunks is not
 /// written. Chunks are encoded in parallel, `batch` at once, in the order of the shards, and a
-/// shard is written as soon as its chunks are: a batch and a shard are held at once.
+/// shard is written as soon as its chunks are: a batch and a shard are held at once, the shard as
+/// an entry for each of its chunks, so that many small chunks in a large shard (1-pixel chunks in a
+/// 4096 x 4096 shard: 16.7 million) cost their entries as well as their bytes.
 fn write_shards<E, F>(chunks: &[usize], shard: &[usize], grid: &[usize], batch: usize, encode_chunk: E, file: F) -> Result<()>
 where
     E: Fn(&[usize]) -> Result<Option<Vec<u8>>> + Sync,
@@ -4700,7 +4703,6 @@ fn shard_option(r: &Raster, co: &[(String, String)], version: Version, block: Op
             s[d], chunks[d]
         )));
     }
-    encode::level_shard(&s, &shape, &chunks)?;
     Ok(Some(s))
 }
 

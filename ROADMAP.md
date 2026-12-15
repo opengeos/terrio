@@ -435,10 +435,9 @@ Command-group progress:
       (`GEOREFERENCING_CONVENTION=SPATIAL_PROJ`, overviews laid out as GDAL lays them out, and v3
       shards with `SHARD_SIZE`), and CF grid mappings written as rioxarray writes them; remote
       stores (HTTP(S), S3, Google Cloud Storage, Azure, and GDAL's `/vsicurl/`-style names) read in
-      place, Zarr 2 and 3 with consolidated
-      metadata, the v3 sharding codec (shard indexes, then only the inner chunks needed), float16 and
-      the `scale_offset`/`cast_value` codecs, windows fetching only the chunks they touch in parallel,
-      GeoZarr multiscales as overviews; identical to GDAL's Zarr driver and xarray on EOPF Sentinel-2
+      place, Zarr 2 and 3 with consolidated metadata, the v3 sharding codec (shard indexes, then
+      only the inner chunks needed), float16 and the `scale_offset`/`cast_value` codecs, windows
+      fetching only the chunks they touch in parallel, GeoZarr multiscales as overviews; identical to GDAL's Zarr driver and xarray on EOPF Sentinel-2
       (v2 and sharded GeoZarr v3), NOAA HRRR on S3, CMIP6 on GCS and Daymet on Azure
       (`scripts/compare_remote_zarr.py`); remote groups without consolidated metadata listed
       through the object store's listing (S3 and S3-compatible, Google Cloud Storage, Azure), and
