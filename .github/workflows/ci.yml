@@ -581,6 +581,8 @@ jobs:
         run: |
           cargo test -p terrio --no-default-features --features netcdf-hdf5 --test hdf_readers --locked
           cargo test -p terrio --no-default-features --features hecras --test hdf_readers --locked
+      - name: GeoTIFF Deflate chunks with libdeflate decode as without it
+        run: cargo test -p terrio --lib --features libdeflate --locked tiff_codecs::tests::
       # Separate invocations avoid feature unification with Terrio, which enables
       # the projection fallback for backward compatibility.
       - name: Standalone CRS configurations
@@ -637,7 +639,7 @@ jobs:
       - name: A GeoTIFF build pulls none of the optional codecs
         run: |
           crates=$(cargo tree -p terrio -e normal --no-default-features --features geotiff --prefix none | cut -d' ' -f1 | sort -u)
-          found=$(echo "$crates" | grep -E '^(arrow(-[a-z]+)?|parquet|hdf5(-[a-z]+)?|netcdf(-[a-z]+)?|openjp2|rusty_av1d|lzma-rust2|lerc(-[a-z]+)?|laz|e57|flatgeobuf|osmpbfreader|ureq|hmac|sha2|delaunator|rust-aec|zstd|zstd-safe|zstd-sys)$' || true)
+          found=$(echo "$crates" | grep -E '^(arrow(-[a-z]+)?|parquet|hdf5(-[a-z]+)?|netcdf(-[a-z]+)?|openjp2|rusty_av1d|lzma-rust2|lerc(-[a-z]+)?|laz|e57|flatgeobuf|osmpbfreader|ureq|hmac|sha2|delaunator|rust-aec|zstd|zstd-safe|zstd-sys|libdeflater|libdeflate-sys)$' || true)
           if [ -n "$found" ]; then echo "unexpected dependencies: $found"; exit 1; fi
           echo "$(echo "$crates" | wc -l) crates"
 

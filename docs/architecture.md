@@ -113,12 +113,15 @@ backends have separate thread policies.
 
 ## Pure Rust
 
-The default builds have no C dependencies, and CI builds them without a C compiler. Three choices
+The default builds have no C dependencies, and CI builds them without a C compiler. Four choices
 keep it so:
 
 - Zstandard is decoded and written with `zrip`, GeoParquet's pages included. The optional
   `libzstd` feature uses the zstd C library natively instead, which writes levels above 4: `zrip`
   writes levels up to 4, and level 4 for higher ones.
+- DEFLATE is decoded with `fdeflate`. The optional `libdeflate` feature decodes whole GeoTIFF
+  and COG chunks with the libdeflate C library natively instead, as GDAL's libtiff does, falling
+  back to `fdeflate` for the streams libdeflate refuses, so the pixels are the same.
 - HTTPS uses `rustls` with `rustls-graviola`, whose cryptography is Rust and assembly and needs no
   C compiler. It requires `aes`, `pclmulqdq`, `ssse3`, `avx`, `avx2`, `adx`, `bmi1` and `bmi2` on
   x86-64 (most CPUs since about 2014), and `aes`, `sha2`, `pmull` and `neon` on AArch64. terrio

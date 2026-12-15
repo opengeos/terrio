@@ -756,20 +756,24 @@ impl ChunkCodec {
         // Read on after the output is full, so an Adler-32 right after the samples is checked; a
         // stream cut in its trailer then reads no more and is accepted, as libtiff's zlib decoder
         // accepts it.
+        // With the `libdeflate` feature, natively, libdeflate first: a stream it refuses is read
+        // again with fdeflate, which keeps the outcome above, errors included.
         {
-            let mut z = fdeflate::Decompressor::new();
             let mut buf = res.as_buffer(0);
             let out = buf.as_bytes_mut();
-            let (mut used, mut written) = (0, 0);
-            while !z.is_done() {
-                let (i, o) = z.read(&raw[used..], out, written, true).map_err(|e| invalid(format!("Deflate: {e:?}")))?;
-                (used, written) = (used + i, written + o);
-                if i == 0 && o == 0 {
-                    break; // the output is full and the stream goes on: the extra data is left
+            if !inflate_libdeflate(raw, out) {
+                let mut z = fdeflate::Decompressor::new();
+                let (mut used, mut written) = (0, 0);
+                while !z.is_done() {
+                    let (i, o) = z.read(&raw[used..], out, written, true).map_err(|e| invalid(format!("Deflate: {e:?}")))?;
+                    (used, written) = (used + i, written + o);
+                    if i == 0 && o == 0 {
+                        break; // the output is full and the stream goes on: the extra data is left
+                    }
                 }
-            }
-            if written < out.len() {
-                return Err(invalid(format!("Deflate: chunk of {written} bytes, {} expected", out.len())));
+                if written < out.len() {
+                    return Err(invalid(format!("Deflate: chunk of {written} bytes, {} expected", out.len())));
+                }
             }
         }
         if self.predictor == 2 && w > 0 {
@@ -1464,6 +1468,25 @@ fn pixels_f64(p: &lerc_core::PixelData) -> Vec<f64> {
     }
 }
 
+/// Inflates the whole zlib stream `raw` into `out` with libdeflate, the C library GDAL's libtiff
+/// uses (`libdeflate` feature, natively): true if it filled `out` exactly and its Adler-32
+/// matched. A stream decoding to fewer or more bytes, cut short or invalid is left to fdeflate,
+/// which accepts some of them as libtiff's zlib decoder does (`ChunkCodec::deflate`), so pixels never
+/// differ from a build without the feature. The decompressor is kept per thread.
+#[cfg(all(feature = "libdeflate", not(target_family = "wasm")))]
+fn inflate_libdeflate(raw: &[u8], out: &mut [u8]) -> bool {
+    thread_local! {
+        static Z: std::cell::RefCell<libdeflater::Decompressor> = std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    Z.with(|z| matches!(z.borrow_mut().zlib_decompress(raw, out), Ok(n) if n == out.len()))
+}
+
+/// Without the `libdeflate` feature (or in WebAssembly), every stream is fdeflate's.
+#[cfg(not(all(feature = "libdeflate", not(target_family = "wasm"))))]
+fn inflate_libdeflate(_raw: &[u8], _out: &mut [u8]) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1892,6 +1915,21 @@ mod tests {
         // Predictor 2 on a chunk of no width: nothing to undo, no panic.
         let p = ChunkCodec { predictor: 2, ..c };
         assert!(p.deflate(&zlib(&[]), 0, 4, 0, 4).is_ok());
+    }
+
+    /// With `libdeflate`, a whole stream is inflated by libdeflate; one cut in its trailer, going
+    /// on past the samples or decoding short is refused there and left to fdeflate.
+    #[cfg(all(feature = "libdeflate", not(target_family = "wasm")))]
+    #[test]
+    fn libdeflate_inflates_whole_streams_and_leaves_the_rest_to_fdeflate() {
+        let pixels: Vec<u8> = (0..=255).cycle().take(4096).collect();
+        let good = zlib(&pixels);
+        let mut out = vec![0; pixels.len()];
+        assert!(inflate_libdeflate(&good, &mut out));
+        assert_eq!(out, pixels);
+        assert!(!inflate_libdeflate(&good[..good.len() - 2], &mut out));
+        assert!(!inflate_libdeflate(&zlib(&[pixels.as_slice(), &[9; 8]].concat()), &mut out));
+        assert!(!inflate_libdeflate(&zlib(&pixels[..4000]), &mut out));
     }
 
     /// A little-endian BigTIFF of one 4 x 4 byte strip of `data`, LZW-coded, whose
