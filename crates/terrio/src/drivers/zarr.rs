@@ -4550,12 +4550,16 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
 /// The groups of the `count` levels, full resolution first, of `MULTISCALES_LAYOUT=LEVEL_GROUPS`
 /// (`None` with GDAL's layout): `MULTISCALES_LEVEL_NAMES`, one for each level, or
 /// by default `0`, `1`, `2`... Refused: names given with GDAL's layout, a count other than the
-/// levels', and a name that is empty, repeated, or not a child of the root (`/`, `.` or `..`).
+/// levels', and a name that is not a child group's (empty, `zarr.json`, starting with `.`, or with
+/// `/` or `\` in it), that one of Windows' file systems refuses (with `<>:"|?*` or a control
+/// character in it, ending in a space or a `.`, or a device name such as `CON` or `COM1`), or that
+/// repeats another, its case aside, as the case-insensitive file systems of macOS and Windows would
+/// hold both in one directory.
 fn level_groups(co: &[(String, String)], count: usize) -> Result<Option<Vec<String>>> {
     let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
     // terrio's `MULTISCALES_LAYOUT`: GDAL's (the full resolution in the root group, overviews in
     // `ovr_<N>x` groups) or every level in a group of its own, named by `MULTISCALES_LEVEL_NAMES`.
-    let level_groups = match opt("MULTISCALES_LAYOUT").map(str::to_ascii_uppercase).as_deref() {
+    let per_level = match opt("MULTISCALES_LAYOUT").map(str::to_ascii_uppercase).as_deref() {
         None | Some("GDAL") => false,
         Some("LEVEL_GROUPS") => true,
         Some(other) => {
@@ -4563,7 +4567,7 @@ fn level_groups(co: &[(String, String)], count: usize) -> Result<Option<Vec<Stri
         }
     };
     let value = opt("MULTISCALES_LEVEL_NAMES");
-    if !level_groups {
+    if !per_level {
         return match value {
             Some(_) => Err(Error::InvalidArgument("MULTISCALES_LEVEL_NAMES needs MULTISCALES_LAYOUT=LEVEL_GROUPS".into())),
             None => Ok(None),
@@ -4573,18 +4577,26 @@ fn level_groups(co: &[(String, String)], count: usize) -> Result<Option<Vec<Stri
     let names: Vec<String> = v.split(',').map(|n| n.trim().to_string()).collect();
     if names.len() != count {
         return Err(Error::InvalidArgument(format!(
-            "MULTISCALES_LEVEL_NAMES '{v}' has {} names, {count} expected (the full resolution and each of OVERVIEW_LEVELS)",
-            names.len()
+            "MULTISCALES_LEVEL_NAMES '{v}' has {} name{}, {count} expected (the full resolution and each of OVERVIEW_LEVELS)",
+            names.len(),
+            if names.len() == 1 { "" } else { "s" }
         )));
     }
+    // Windows' device names, which no file or directory can take, an extension or not.
+    let device = |n: &str| {
+        let stem = n.split('.').next().unwrap_or(n).to_ascii_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes().get(3..), Some([b'1'..=b'9'])))
+    };
     for (i, n) in names.iter().enumerate() {
         if n.is_empty()
-            || n == "."
-            || n == ".."
-            || n.contains(['/', '\\'])
+            || n.contains(['/', '\\', '<', '>', ':', '"', '|', '?', '*'])
+            || n.chars().any(char::is_control)
             || n.starts_with('.')
-            || n == "zarr.json"
-            || names[..i].contains(n)
+            || n.ends_with(['.', ' '])
+            || n.eq_ignore_ascii_case("zarr.json")
+            || device(n)
+            || names[..i].iter().any(|m| m.eq_ignore_ascii_case(n))
         {
             return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{n}' is not a name for a level's group")));
         }
@@ -4650,7 +4662,7 @@ pub(crate) fn write_with(
     };
     let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
     let level_names = level_groups(co, factors.len() + 1)?;
-    let level_groups = level_names.is_some();
+    let per_level = level_names.is_some();
     let resampling = match opt("OVERVIEW_RESAMPLING") {
         Some(m) => crate::ops::Resampling::parse(m)?,
         None => crate::ops::Resampling::Nearest,
@@ -4692,11 +4704,11 @@ pub(crate) fn write_with(
         Some(names) => names.clone(),
         None => levels.iter().map(|(f, _)| format!("ovr_{f}x")).collect(),
     };
-    let (base, overviews) = if level_groups { (Some(groups[0].clone()), &groups[1..]) } else { (None, &groups[..]) };
+    let (base, overviews) = if per_level { (Some(groups[0].clone()), &groups[1..]) } else { (None, &groups[..]) };
 
     // The root group: a multiscales layout when there are overviews (or levels in groups).
     let mut root = json!({});
-    if !levels.is_empty() || level_groups {
+    if !levels.is_empty() || per_level {
         let nd = if r.bands == 1 { 2 } else { 3 };
         let ones: Vec<f64> = vec![1.0; nd];
         let mut layout = vec![match &base {
@@ -4840,6 +4852,9 @@ impl ZarrWriter {
         }
         let version = format_version(&o.creation_options)?;
         let (compressor, block) = compressor_and_block(&header.raster, o.compression.as_deref(), &o.creation_options, version)?;
+        // The array is in the root group, or with `MULTISCALES_LAYOUT=LEVEL_GROUPS` in the group of
+        // the full resolution (the only level: overviews are refused).
+        let group = level_groups(&o.creation_options, 1)?.map(|mut names| names.swap_remove(0));
         // Cleared on the way out, a panic included, so that the thread's later writes have their chunks.
         struct HeaderOnly;
         impl Drop for HeaderOnly {
@@ -4864,10 +4879,8 @@ impl ZarrWriter {
         }
         let (shape, chunks) = array_extent(&header.raster, block.as_deref());
         let name = array_name(dir);
-        // The array is in the root group, or with `MULTISCALES_LAYOUT=LEVEL_GROUPS` in the group of
-        // the full resolution (the only level: overviews are refused).
-        let array_dir = match level_groups(&o.creation_options, 1)? {
-            Some(names) => dir.join(&names[0]).join(name),
+        let array_dir = match group {
+            Some(group) => dir.join(group).join(name),
             None => dir.join(name),
         };
         Ok(Self {
@@ -7722,7 +7735,7 @@ mod tests {
             (
                 "count",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a")],
-                "MULTISCALES_LEVEL_NAMES 'a' has 1 names, 2 expected (the full resolution and each of OVERVIEW_LEVELS)",
+                "MULTISCALES_LEVEL_NAMES 'a' has 1 name, 2 expected (the full resolution and each of OVERVIEW_LEVELS)",
             ),
             (
                 "repeated",
@@ -7733,6 +7746,26 @@ mod tests {
                 "parent",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,../b")],
                 "MULTISCALES_LEVEL_NAMES 'a,../b': '../b' is not a name for a level's group",
+            ),
+            (
+                "case",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "R10m,r10m")],
+                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' is not a name for a level's group",
+            ),
+            (
+                "windows",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,b:c")],
+                "MULTISCALES_LEVEL_NAMES 'a,b:c': 'b:c' is not a name for a level's group",
+            ),
+            (
+                "device",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,com1.x")],
+                "MULTISCALES_LEVEL_NAMES 'a,com1.x': 'com1.x' is not a name for a level's group",
+            ),
+            (
+                "trailing",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,b.")],
+                "MULTISCALES_LEVEL_NAMES 'a,b.': 'b.' is not a name for a level's group",
             ),
         ] {
             assert_eq!(write(name, &co).unwrap_err().to_string(), message);
