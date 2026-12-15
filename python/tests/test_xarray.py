@@ -26,7 +26,7 @@ import terrio  # noqa: E402
 import terrio.rio as rio  # noqa: E402
 import terrio.xarray as txr  # noqa: E402
 from terrio.rio import _tiff  # noqa: E402
-from terrio.xarray import _io  # noqa: E402
+from terrio.xarray import _io, _warp  # noqa: E402
 from terrio.xarray.exceptions import MissingCRS  # noqa: E402
 
 TRANSFORM = Affine(30.0, 0.0, 500000.0, 0.0, -30.0, 4100000.0)
@@ -826,7 +826,7 @@ def _utm(data):
     [("uint8", 0, 0), ("uint8", None, 3), ("int16", 7, 3), ("float32", np.nan, 3)],
 )
 def test_reproject_of_a_dask_array_gives_the_pixels_of_the_array_in_memory(
-    dtype, nodata, bands, resampling, chunks
+    dtype, nodata, bands, resampling, chunks, monkeypatch
 ):
     """Few distinct values, many of them the nodata value, which interpolated values avoid."""
     rng = np.random.default_rng(3)
@@ -840,7 +840,11 @@ def test_reproject_of_a_dask_array_gives_the_pixels_of_the_array_in_memory(
     if nodata is not None:
         da = da.terrio.write_nodata(nodata)
     da.name = None
-    expected = da.terrio.reproject("EPSG:4326", resampling=resampling)
+    in_memory = da.terrio.reproject("EPSG:4326", resampling=resampling)
+    with monkeypatch.context() as m:  # through `terrio.rio.warp.reproject`
+        m.setattr(_warp, "can_warp_by_region", lambda *_: False)
+        expected = da.terrio.reproject("EPSG:4326", resampling=resampling)
+    xr.testing.assert_identical(in_memory, expected)
     lazy = da.chunk({"y": 100, "x": 90, **({"band": 1} if bands else {})}).terrio.reproject(
         "EPSG:4326", resampling=resampling, chunks=chunks
     )
@@ -850,12 +854,14 @@ def test_reproject_of_a_dask_array_gives_the_pixels_of_the_array_in_memory(
     xr.testing.assert_identical(lazy.compute(), expected)
 
 
-def test_reproject_of_a_south_up_east_to_west_dask_array():
+def test_reproject_of_a_south_up_east_to_west_dask_array(monkeypatch):
     da = _utm(np.random.default_rng(1).random((220, 260)))[::-1, ::-1]
     assert da.terrio.transform().e > 0 and da.terrio.transform().a < 0
     kw = dict(resampling="bilinear", tolerance=0.01)
     lazy = da.chunk(70).terrio.reproject("EPSG:4326", **kw)
     assert dask.is_dask_collection(lazy.data)
+    xr.testing.assert_identical(lazy.compute(), da.terrio.reproject("EPSG:4326", **kw))
+    monkeypatch.setattr(_warp, "can_warp_by_region", lambda *_: False)
     xr.testing.assert_identical(lazy.compute(), da.terrio.reproject("EPSG:4326", **kw))
 
 
@@ -886,7 +892,7 @@ def test_reproject_chunks_by_dimension():
         da.terrio.reproject("EPSG:4326", chunks={"lat": 50})
 
 
-def test_reproject_of_a_dask_array_fills_the_chunks_outside_the_source():
+def test_reproject_fills_what_is_outside_the_source(monkeypatch):
     computed = []
     data = np.ones((50, 50), "uint8")
     da = _utm(_counted(data, 50, computed))
@@ -895,6 +901,17 @@ def test_reproject_of_a_dask_array_fills_the_chunks_outside_the_source():
     assert (out[:, :1000].values == 9).all() and computed == []
     expected = _utm(data).terrio.reproject("EPSG:32611", nodata=9, **grid)
     xr.testing.assert_identical(out.compute(), expected)
+    # A NumPy array, warped from the part of it the result needs, and from none of it.
+    data = np.random.default_rng(0).integers(0, 9, (50, 50)).astype("uint8")
+    t = Affine(30.0, 0.0, 500600.0, 0.0, -30.0, 4099400.0)
+    outside = dict(transform=Affine(30.0, 0.0, 440000.0, 0.0, -30.0, 4100000.0), shape=(9, 9))
+    for kw in (dict(transform=t, shape=(30, 70)), outside):
+        out = _utm(data).terrio.reproject("EPSG:32611", nodata=9, resampling="cubic", **kw)
+        monkeypatch.setattr(_warp, "can_warp_by_region", lambda *_: False)
+        expected = _utm(data).terrio.reproject("EPSG:32611", nodata=9, resampling="cubic", **kw)
+        monkeypatch.undo()
+        xr.testing.assert_identical(out, expected)
+    assert (out.values == 9).all()
 
 
 def test_reproject_of_a_dask_array_is_eager_when_an_option_needs_it_whole():
