@@ -4549,10 +4549,10 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
 
 /// The groups of the `count` levels, full resolution first, of `MULTISCALES_LAYOUT=LEVEL_GROUPS`
 /// (`None` with GDAL's layout): `MULTISCALES_LEVEL_NAMES`, one for each level, or
-/// by default `0`, `1`, `2`... Refused: names given with GDAL's layout, a count other than the
+/// by default `0`, `1`, `2`..., each without the spaces around it. Refused: names given with GDAL's layout, a count other than the
 /// levels', and a name that is not a child group's (empty, `zarr.json`, starting with `.`, or with
 /// `/` or `\` in it), that one of Windows' file systems refuses (with `<>:"|?*` or a control
-/// character in it, ending in a space or a `.`, or a device name such as `CON` or `COM1`), or that
+/// character in it, ending in a `.`, or a device name such as `CON` or `COM1`), or that
 /// repeats another, its case aside, as the case-insensitive file systems of macOS and Windows would
 /// hold both in one directory.
 fn level_groups(co: &[(String, String)], count: usize) -> Result<Option<Vec<String>>> {
@@ -4593,7 +4593,7 @@ fn level_groups(co: &[(String, String)], count: usize) -> Result<Option<Vec<Stri
             || n.contains(['/', '\\', '<', '>', ':', '"', '|', '?', '*'])
             || n.chars().any(char::is_control)
             || n.starts_with('.')
-            || n.ends_with(['.', ' '])
+            || n.ends_with('.')
             || n.eq_ignore_ascii_case("zarr.json")
             || device(n)
             || names[..i].iter().any(|m| m.eq_ignore_ascii_case(n))
@@ -4853,8 +4853,11 @@ impl ZarrWriter {
         let version = format_version(&o.creation_options)?;
         let (compressor, block) = compressor_and_block(&header.raster, o.compression.as_deref(), &o.creation_options, version)?;
         // The array is in the root group, or with `MULTISCALES_LAYOUT=LEVEL_GROUPS` in the group of
-        // the full resolution (the only level: overviews are refused).
-        let group = level_groups(&o.creation_options, 1)?.map(|mut names| names.swap_remove(0));
+        // the full resolution. Names are counted against every level asked for, so that overviews
+        // asked for are refused as such (by `write_with`) rather than as a count of names.
+        let opt = |key: &str| o.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+        let levels = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?.len() + 1;
+        let group = level_groups(&o.creation_options, levels)?.map(|mut names| names.swap_remove(0));
         // Cleared on the way out, a panic included, so that the thread's later writes have their chunks.
         struct HeaderOnly;
         impl Drop for HeaderOnly {
@@ -6065,6 +6068,15 @@ mod tests {
             let gone = dir.path().join("gone.zarr");
             let bad = crate::RasterWriteOptions { compression: Some("NOPE".into()), ..options.clone() };
             assert!(ZarrWriter::create(gone.to_str().unwrap(), &header, &bad).is_err());
+            assert!(!gone.exists());
+            // Overviews with a group for each level are refused as overviews, not as a count of names.
+            let mut grouped = options.clone();
+            grouped.creation_options.extend(
+                [("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,b")]
+                    .map(|(k, v)| (k.to_string(), v.to_string())),
+            );
+            let e = ZarrWriter::create(gone.to_str().unwrap(), &header, &grouped).unwrap_err().to_string();
+            assert!(e.contains("overviews"), "{e}");
             assert!(!gone.exists());
             // A raster without a column, a row or a band is refused before anything is written.
             for (c, r, b) in [(0, rows, bands), (cols, 0, bands), (cols, rows, 0)] {
