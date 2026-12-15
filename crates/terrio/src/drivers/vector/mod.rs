@@ -187,10 +187,15 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
 
 /// The layers with only the features whose geometry envelope intersects `options`' spatial filter
 /// (all of them without one). Filtering twice changes nothing, so a driver's own filter is no
-/// reason to skip it.
+/// reason to skip it. A layer without geometries (no declared type and none on any feature, such
+/// as a CSV without coordinates) keeps every feature: GDAL 3.13.3 refuses a spatial filter on a
+/// layer with no geometry field, so it reads all of them.
 fn keep_in_filter(mut layers: Vec<Layer>, options: &VectorOpenOptions) -> Vec<Layer> {
     if let Some(rect) = options.spatial_filter {
         for layer in &mut layers {
+            if layer.geom_type.is_none() && layer.features.iter().all(|f| f.geometry.is_none()) {
+                continue;
+            }
             layer.features.retain(|f| f.geometry.as_ref().is_some_and(|g| crate::ops::vector_filter::bbox_intersects(g, rect)));
             layer.extent = None;
         }
