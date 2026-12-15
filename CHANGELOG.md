@@ -11,7 +11,8 @@ changes on those channels, and fixes the tests that failed (#1929, #1944).
 - `DataArray.terrio.to_raster("out.zarr")` and `Dataset.terrio.to_raster` of a dask array write a
   new Zarr store one block at a time as dask computes it, instead of holding the whole array in
   memory: a 16000 x 16000 float32 array in 2048-pixel chunks takes 1.5 s and 0.5 GB peak, instead
-  of 4.3 s and 2.3 GB (#1897).
+  of 4.3 s and 2.3 GB (#1897). With `SHARD_SIZE`, GCPs, RPCs, complex samples or a rotated
+  transform, the whole array is still assembled before it is written.
 - Zarr stores can be written with Zarr v3 sharding. The new `SHARD_SIZE` creation option (`--co`
   on `terrio convert`/`translate` and MCP, `creation_options` in Rust, Python and JavaScript) puts
   each level's `BLOCKSIZE` chunks into `sharding_indexed` shards, the `OVERVIEW_LEVELS` levels
@@ -35,7 +36,8 @@ changes on those channels, and fixes the tests that failed (#1929, #1944).
   resolution, so overviews other than `nearest` ones can differ from those written before. The part
   of an edge chunk past the array now holds the fill value (NaN for a v3 float raster without
   nodata, where it held 0), and chunks holding only the fill value are no longer written. UInt64
-  and Int64 sources are still written whole, so their samples are stored exactly (#1940).
+  and Int64 sources or outputs are still written whole, so their samples are stored exactly, as are
+  sharded (`SHARD_SIZE`), masked and complex sources (#1940).
 
 ### Fixes
 
