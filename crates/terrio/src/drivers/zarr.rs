@@ -3307,12 +3307,13 @@ fn multiscales_level_geo_transform(
         }
         v
     };
-    let rows_stored = |gt: [f64; 6]| if south_up { [gt[0], gt[1], 0.0, gt[3] + gt[5] * a.shape[yd] as f64, 0.0, -gt[5]] } else { gt };
+    // In a south-up store, a north-up transform as the rows are stored, and back again.
+    let flip_rows = |gt: [f64; 6]| if south_up { [gt[0], gt[1], 0.0, gt[3] + gt[5] * a.shape[yd] as f64, 0.0, -gt[5]] } else { gt };
     let placed = |set: &Value, ctx: &Value| {
         geozarr::<false>(&[ctx, &without(set, "spatial:bbox")], shape)
             .gt
             .filter(fits)
-            .or_else(|| geozarr::<false>(&[ctx, &without(set, "spatial:transform")], shape).gt.map(rows_stored).filter(fits))
+            .or_else(|| geozarr::<false>(&[ctx, &without(set, "spatial:transform")], shape).gt.map(flip_rows).filter(fits))
     };
     // The level's own attributes, then its layout entry, then a group holding it (which may hold
     // other levels' arrays too), whose metadata is read only when neither places the level.
@@ -3335,12 +3336,8 @@ fn multiscales_level_geo_transform(
         };
         gt = placed(&group, &context(&[&a.attrs, item, &group]));
     }
-    let Some(gt) = gt else { return Ok(None) };
-    if !south_up {
-        return Ok(Some(gt));
-    }
     // Stored south first, read north-up: the origin at the level's top.
-    Ok(Some([gt[0], gt[1], 0.0, gt[3] + gt[5] * a.shape[yd] as f64, 0.0, -gt[5]]))
+    Ok(gt.map(flip_rows))
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
