@@ -68,7 +68,8 @@ function serve(isolated) {
       return res.end(PAGE);
     }
     const top = url.pathname.split("/")[1];
-    const [root, rest] = top === "pkg" ? [pkg, url.pathname.slice(5)] : split[top] ? [split[top], url.pathname.slice(top.length + 2)] : data && top === "data" ? [data, url.pathname.slice(6)] : [null, null];
+    const splitRoot = Object.hasOwn(split, top) ? split[top] : null;
+    const [root, rest] = top === "pkg" ? [pkg, url.pathname.slice(5)] : splitRoot ? [splitRoot, url.pathname.slice(top.length + 2)] : data && top === "data" ? [data, url.pathname.slice(6)] : [null, null];
     const path = root && join(root, normalize(decodeURIComponent(rest)).replace(/^(\.\.[/\\])+/, ""));
     if (!path || !existsSync(path)) {
       res.writeHead(404);

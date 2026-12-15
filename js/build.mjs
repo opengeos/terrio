@@ -105,8 +105,15 @@ if (memory64) {
 }
 // wasm-pack ignores everything in its output directories; npm must still pack them.
 for (const sub of (selective ? [] : ["core", "zarr", "cog", "geoparquet"])) rmSync(join(out, sub, ".gitignore"), { force: true });
-// No module of the package is left from an earlier build that put them in it.
-for (const sub of (selective ? [] : ["threads", "memory64"])) rmSync(join(out, sub), { recursive: true, force: true });
+// No module of the package is left from an earlier build that put them in it, and no package,
+// link or re-export from an earlier build that made one this build leaves out.
+for (const sub of (selective ? [] : ["threads", "memory64"])) {
+  rmSync(join(out, sub), { recursive: true, force: true });
+  if (SPLIT.some((p) => p.sub === sub)) continue;
+  rmSync(`${out.replace(/[\\/]+$/, "")}-${sub}`, { recursive: true, force: true });
+  rmSync(join(out, "node_modules", `terrio-js-${sub}`), { recursive: true, force: true });
+  for (const f of [`${sub}.js`, `${sub}.d.ts`]) rmSync(join(out, f), { force: true });
+}
 // The loader, which picks a module.
 for (const f of (selective ? [] : ["load.js", "load.d.ts"])) copyFileSync(join(crate, f), join(out, f));
 

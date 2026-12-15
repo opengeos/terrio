@@ -179,7 +179,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
           npm init -y > /dev/null
-          # As from the registry: the packed packages, terrio-js with its optional dependencies.
+          # The packed packages, installed together: their versions are not on npm before the
+          # release, so npm resolving terrio-js's optional dependencies by itself is not tested
+          # here (the release dry run checks that terrio-js names them at its version).
           for d in pkg-threads pkg-memory64 pkg; do (cd "$GITHUB_WORKSPACE/js/$d" && npm pack --pack-destination "$RUNNER_TEMP" > /dev/null); done
           npm install "$RUNNER_TEMP"/terrio-js-threads-*.tgz "$RUNNER_TEMP"/terrio-js-memory64-*.tgz "$RUNNER_TEMP"/terrio-js-[0-9]*.tgz
           node --input-type=module -e '

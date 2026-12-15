@@ -129,6 +129,18 @@ test("a build after one that put the modules in the package leaves none of them 
   assert.ok(!files.includes("threads"));
   assert.ok(!pkg.files.some((f) => f.startsWith("threads/")));
 });
+test("a build that leaves a module out removes its package from an earlier build", () => {
+  const { pkg, files, split } = build(["--no-threads", "--no-memory64"], (crate) => {
+    fs.mkdirSync(join(crate, "pkg-memory64"));
+    fs.writeFileSync(join(crate, "pkg-memory64", "terrio_bg.wasm"), "old");
+    fs.mkdirSync(join(crate, "pkg", "node_modules"), { recursive: true });
+    fs.symlinkSync(join("..", "..", "pkg-memory64"), join(crate, "pkg", "node_modules", "terrio-js-memory64"), "junction");
+    fs.writeFileSync(join(crate, "pkg", "memory64.js"), "old");
+  });
+  assert.deepEqual(Object.keys(split), []);
+  assert.ok(!files.includes("memory64.js"));
+  assert.ok(!pkg.exports["./memory64"] && !pkg.optionalDependencies);
+});
 test("selective output refuses stale assets", () => {
   assert.throws(() => build(["--no-default-features"], (crate) => fs.mkdirSync(join(crate, "pkg"))), /must not exist/);
 });
