@@ -27,43 +27,17 @@ test_that("vector formats (FlatGeobuf, GeoPackage, GeoJSON, Shapefile) round-tri
     unlink(Sys.glob(paste0(tools::file_path_sans_ext(tf), ".*")))
   }
 
-  # Remote SparseFile FlatGeobuf streaming with standardized `ext = c(xmin, xmax, ymin, ymax)`
-  fgb_raw <- tr_write_bytes(v, "cities.fgb", driver = "FlatGeobuf")
-  fetch_cb <- function(off, len) {
-    s1 <- as.integer(off) + 1L
-    s2 <- min(length(fgb_raw), as.integer(off + len))
-    fgb_raw[s1:s2]
-  }
-  v_sub <- tr_vect(
-    "https://example.invalid/cities.fgb",
-    ext = c(xmin = -100, ymin = 19, xmax = -98, ymax = 20),
-    fetch_fn = fetch_cb,
-    file_size = length(fgb_raw)
-  )
+  # Extent filters on a FlatGeobuf file, from a named extent or a `terrio_ext`
+  tf_fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(tf_fgb), add = TRUE)
+  tr_write(v, tf_fgb, driver = "FlatGeobuf")
+  v_sub <- tr_vect(tf_fgb, ext = c(xmin = -100, ymin = 19, xmax = -98, ymax = 20))
   expect_identical(dim(v_sub)[1L], 1L)
   expect_identical(as.data.frame(v_sub)$city, "CDMX")
 
-  # Also accepts a `terrio_ext` object directly
   poly_ext <- tr_ext(tr_vect("POLYGON ((-100 19, -98 19, -98 20, -100 20, -100 19))", crs = "EPSG:4326"))
-  v_sub2 <- tr_vect(
-    "https://example.invalid/cities.fgb",
-    ext = poly_ext,
-    fetch_fn = fetch_cb,
-    file_size = length(fgb_raw)
-  )
+  v_sub2 <- tr_vect(tf_fgb, ext = poly_ext)
   expect_identical(as.data.frame(v_sub2)$city, "CDMX")
-})
-
-test_that("wk S3 bridge round-trips WKB geometries and CRS", {
-  skip_if_not_installed("wk")
-
-  v <- tr_vect("LINESTRING (-100 19, -99 20)", crs = "EPSG:4326")
-  w <- wk::as_wkb(v)
-  expect_s3_class(w, "wk_wkb")
-  expect_false(is.null(wk::wk_crs(v)))
-  v_back <- as_terrio(w)
-  expect_identical(dim(v_back)[1L], 1L)
-  expect_identical(tr_crs(v_back)$epsg, 4326L)
 })
 
 test_that("as_terra S3 generic round-trips rasters/vectors and preserves disk CRS and name overrides", {

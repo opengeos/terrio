@@ -4,10 +4,8 @@
 //! R bindings for pure-Rust `terrio` via `savvy`.
 
 mod adapter;
-mod cube;
 mod ops;
 mod rast;
-mod sparse;
 mod vect;
 
 use std::ffi::{c_int, c_void};
@@ -15,13 +13,8 @@ use std::ffi::{c_int, c_void};
 use savvy::{OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedStringSexp, Sexp, ffi::DllInfo, savvy, savvy_init};
 use terrio::formats::{RasterDriver, VectorDriver};
 
-pub use cube::{TrCube, TrTiles};
-pub use ops::{
-    tr_contour_impl, tr_crop_bbox_impl, tr_crop_vect_impl, tr_dem_impl, tr_project_xy_impl, tr_rasterize_impl, tr_sample_impl,
-    tr_warp_impl, tr_zonal_impl, tr_zonal_weighted_impl,
-};
-pub use rast::{TrRast, tr_detect_bytes_kind_impl, tr_parse_crs_impl, tr_validate_cog_bytes_impl, tr_validate_cog_path_impl};
-pub use sparse::{TrSparse, TrSparseObjects};
+pub use ops::{tr_crop_bbox_impl, tr_crop_vect_impl, tr_dem_impl, tr_project_xy_impl, tr_warp_impl, tr_zonal_impl, tr_zonal_weighted_impl};
+pub use rast::{TrRast, tr_parse_crs_impl};
 pub use vect::{TrVect, tr_info_path_impl, tr_list_layers_impl};
 
 #[savvy_init]

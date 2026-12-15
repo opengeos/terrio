@@ -38,12 +38,6 @@ NULL
 }
 
 
-`tr_contour_impl` <- function(`r`, `interval`, `has_interval`, `levels`, `offset`, `band`, `polygons`, `field_name`) {
-  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
-  .savvy_wrap_TrVect(.Call(savvy_tr_contour_impl__impl, `r`, `interval`, `has_interval`, `levels`, `offset`, `band`, `polygons`, `field_name`))
-}
-
-
 `tr_crop_bbox_impl` <- function(`r`, `ext`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   .savvy_wrap_TrRast(.Call(savvy_tr_crop_bbox_impl__impl, `r`, `ext`))
@@ -60,11 +54,6 @@ NULL
 `tr_dem_impl` <- function(`r`, `mode`, `band`, `z_factor`, `scale`, `has_scale`, `azimuth`, `altitude`, `alg`, `slope_percent`, `compute_edges`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   .savvy_wrap_TrRast(.Call(savvy_tr_dem_impl__impl, `r`, `mode`, `band`, `z_factor`, `scale`, `has_scale`, `azimuth`, `altitude`, `alg`, `slope_percent`, `compute_edges`))
-}
-
-
-`tr_detect_bytes_kind_impl` <- function(`raw`, `name`) {
-  .Call(savvy_tr_detect_bytes_kind_impl__impl, `raw`, `name`)
 }
 
 
@@ -98,31 +87,8 @@ NULL
 }
 
 
-`tr_rasterize_impl` <- function(`v`, `template`, `field`, `burn`, `init`, `has_init`, `nodata`, `has_nodata`, `touches`, `add`, `update`) {
-  `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
-  `template` <- .savvy_extract_ptr(`template`, "terrio::TrRast")
-  .savvy_wrap_TrRast(.Call(savvy_tr_rasterize_impl__impl, `v`, `template`, `field`, `burn`, `init`, `has_init`, `nodata`, `has_nodata`, `touches`, `add`, `update`))
-}
-
-
-`tr_sample_impl` <- function(`r`, `x`, `y`, `crs`, `method`, `bands`, `overview`, `unscale`) {
-  `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
-  .Call(savvy_tr_sample_impl__impl, `r`, `x`, `y`, `crs`, `method`, `bands`, `overview`, `unscale`)
-}
-
-
 `tr_threads_impl` <- function(`n`) {
   .Call(savvy_tr_threads_impl__impl, `n`)
-}
-
-
-`tr_validate_cog_bytes_impl` <- function(`raw`, `strict`, `profile`) {
-  .Call(savvy_tr_validate_cog_bytes_impl__impl, `raw`, `strict`, `profile`)
-}
-
-
-`tr_validate_cog_path_impl` <- function(`path`, `strict`, `profile`) {
-  .Call(savvy_tr_validate_cog_path_impl__impl, `path`, `strict`, `profile`)
 }
 
 
@@ -149,132 +115,6 @@ NULL
   `zones` <- .savvy_extract_ptr(`zones`, "terrio::TrVect")
   `weight_rast` <- .savvy_extract_ptr(`weight_rast`, "terrio::TrRast")
   .Call(savvy_tr_zonal_weighted_impl__impl, `r`, `zones`, `weight_rast`, `stats`, `fractional`, `touches`)
-}
-
-### wrapper functions for TrCube
-
-`TrCube_active_array` <- function(self) {
-  function() {
-    .Call(savvy_TrCube_active_array__impl, `self`)
-  }
-}
-
-`TrCube_array_paths` <- function(self) {
-  function() {
-    .Call(savvy_TrCube_array_paths__impl, `self`)
-  }
-}
-
-`TrCube_data_type` <- function(self) {
-  function() {
-    .Call(savvy_TrCube_data_type__impl, `self`)
-  }
-}
-
-`TrCube_dim_names` <- function(self) {
-  function() {
-    .Call(savvy_TrCube_dim_names__impl, `self`)
-  }
-}
-
-`TrCube_driver_name` <- function(self) {
-  function() {
-    .Call(savvy_TrCube_driver_name__impl, `self`)
-  }
-}
-
-`TrCube_isel_axis_pos` <- function(self) {
-  function(`axis_0based`, `index_0based`) {
-    .savvy_wrap_TrCube(.Call(savvy_TrCube_isel_axis_pos__impl, `self`, `axis_0based`, `index_0based`))
-  }
-}
-
-`TrCube_isel_dim` <- function(self) {
-  function(`dimension`, `index_0based`) {
-    .savvy_wrap_TrCube(.Call(savvy_TrCube_isel_dim__impl, `self`, `dimension`, `index_0based`))
-  }
-}
-
-`TrCube_read_buffer` <- function(self) {
-  function() {
-    .Call(savvy_TrCube_read_buffer__impl, `self`)
-  }
-}
-
-`TrCube_select_array` <- function(self) {
-  function(`array`) {
-    .savvy_wrap_TrCube(.Call(savvy_TrCube_select_array__impl, `self`, `array`))
-  }
-}
-
-`TrCube_shape` <- function(self) {
-  function() {
-    .Call(savvy_TrCube_shape__impl, `self`)
-  }
-}
-
-`TrCube_slice_axis_pos` <- function(self) {
-  function(`axis_0based`, `start_0based`, `count`, `step`) {
-    .savvy_wrap_TrCube(.Call(savvy_TrCube_slice_axis_pos__impl, `self`, `axis_0based`, `start_0based`, `count`, `step`))
-  }
-}
-
-`TrCube_slice_dim` <- function(self) {
-  function(`dimension`, `start_0based`, `count`, `step`) {
-    .savvy_wrap_TrCube(.Call(savvy_TrCube_slice_dim__impl, `self`, `dimension`, `start_0based`, `count`, `step`))
-  }
-}
-
-`TrCube_transpose` <- function(self) {
-  function(`perm_0based`) {
-    .savvy_wrap_TrCube(.Call(savvy_TrCube_transpose__impl, `self`, `perm_0based`))
-  }
-}
-
-`TrCube_write_zarr` <- function(self) {
-  function(`path`) {
-    invisible(.Call(savvy_TrCube_write_zarr__impl, `self`, `path`))
-  }
-}
-
-`.savvy_wrap_TrCube` <- function(ptr) {
-  e <- new.env(parent = emptyenv())
-  e$.ptr <- ptr
-  e$`active_array` <- `TrCube_active_array`(ptr)
-  e$`array_paths` <- `TrCube_array_paths`(ptr)
-  e$`data_type` <- `TrCube_data_type`(ptr)
-  e$`dim_names` <- `TrCube_dim_names`(ptr)
-  e$`driver_name` <- `TrCube_driver_name`(ptr)
-  e$`isel_axis_pos` <- `TrCube_isel_axis_pos`(ptr)
-  e$`isel_dim` <- `TrCube_isel_dim`(ptr)
-  e$`read_buffer` <- `TrCube_read_buffer`(ptr)
-  e$`select_array` <- `TrCube_select_array`(ptr)
-  e$`shape` <- `TrCube_shape`(ptr)
-  e$`slice_axis_pos` <- `TrCube_slice_axis_pos`(ptr)
-  e$`slice_dim` <- `TrCube_slice_dim`(ptr)
-  e$`transpose` <- `TrCube_transpose`(ptr)
-  e$`write_zarr` <- `TrCube_write_zarr`(ptr)
-
-  class(e) <- c("terrio::TrCube", "TrCube", "savvy_terrio__sealed")
-  e
-}
-
-
-
-`TrCube` <- new.env(parent = emptyenv())
-
-### associated functions for TrCube
-
-`TrCube`$`open_path` <- function(`path`, `array`) {
-  .savvy_wrap_TrCube(.Call(savvy_TrCube_open_path__impl, `path`, `array`))
-}
-
-
-class(`TrCube`) <- c("terrio::TrCube__bundle", "savvy_terrio__sealed")
-
-#' @export
-`print.terrio::TrCube__bundle` <- function(x, ...) {
-  cat('terrio::TrCube\n')
 }
 
 ### wrapper functions for TrRast
@@ -333,12 +173,6 @@ class(`TrCube`) <- c("terrio::TrCube__bundle", "savvy_terrio__sealed")
   }
 }
 
-`TrRast_read_resampled` <- function(self) {
-  function(`out_width`, `out_height`, `method`, `bands`) {
-    .savvy_wrap_TrRast(.Call(savvy_TrRast_read_resampled__impl, `self`, `out_width`, `out_height`, `method`, `bands`))
-  }
-}
-
 `TrRast_read_window` <- function(self) {
   function(`col_off`, `row_off`, `width`, `height`, `bands`, `overview`, `unscale`) {
     .savvy_wrap_TrRast(.Call(savvy_TrRast_read_window__impl, `self`, `col_off`, `row_off`, `width`, `height`, `bands`, `overview`, `unscale`))
@@ -393,7 +227,6 @@ class(`TrCube`) <- c("terrio::TrCube__bundle", "savvy_terrio__sealed")
   e$`info_json` <- `TrRast_info_json`(ptr)
   e$`is_lazy` <- `TrRast_is_lazy`(ptr)
   e$`overviews` <- `TrRast_overviews`(ptr)
-  e$`read_resampled` <- `TrRast_read_resampled`(ptr)
   e$`read_window` <- `TrRast_read_window`(ptr)
   e$`res` <- `TrRast_res`(ptr)
   e$`values` <- `TrRast_values`(ptr)
@@ -412,18 +245,8 @@ class(`TrCube`) <- c("terrio::TrCube__bundle", "savvy_terrio__sealed")
 
 ### associated functions for TrRast
 
-`TrRast`$`from_sparse` <- function(`sparse`) {
-  `sparse` <- .savvy_extract_ptr(`sparse`, "terrio::TrSparse")
-  .savvy_wrap_TrRast(.Call(savvy_TrRast_from_sparse__impl, `sparse`))
-}
-
 `TrRast`$`from_values` <- function(`values`, `rows`, `cols`, `bands`, `gt`, `crs`, `has_nodata`, `nodata`, `names`, `data_type`) {
   .savvy_wrap_TrRast(.Call(savvy_TrRast_from_values__impl, `values`, `rows`, `cols`, `bands`, `gt`, `crs`, `has_nodata`, `nodata`, `names`, `data_type`))
-}
-
-`TrRast`$`from_zarr_objects` <- function(`objs`, `name`, `key`) {
-  `objs` <- .savvy_extract_ptr(`objs`, "terrio::TrSparseObjects")
-  .savvy_wrap_TrRast(.Call(savvy_TrRast_from_zarr_objects__impl, `objs`, `name`, `key`))
 }
 
 `TrRast`$`open_bytes` <- function(`raw`, `name`, `lazy`) {
@@ -440,155 +263,6 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
 #' @export
 `print.terrio::TrRast__bundle` <- function(x, ...) {
   cat('terrio::TrRast\n')
-}
-
-### wrapper functions for TrSparse
-
-`TrSparse_insert` <- function(self) {
-  function(`offset`, `data`) {
-    invisible(.Call(savvy_TrSparse_insert__impl, `self`, `offset`, `data`))
-  }
-}
-
-`TrSparse_missing_ranges` <- function(self) {
-  function() {
-    .Call(savvy_TrSparse_missing_ranges__impl, `self`)
-  }
-}
-
-`TrSparse_stats` <- function(self) {
-  function() {
-    .Call(savvy_TrSparse_stats__impl, `self`)
-  }
-}
-
-`.savvy_wrap_TrSparse` <- function(ptr) {
-  e <- new.env(parent = emptyenv())
-  e$.ptr <- ptr
-  e$`insert` <- `TrSparse_insert`(ptr)
-  e$`missing_ranges` <- `TrSparse_missing_ranges`(ptr)
-  e$`stats` <- `TrSparse_stats`(ptr)
-
-  class(e) <- c("terrio::TrSparse", "TrSparse", "savvy_terrio__sealed")
-  e
-}
-
-
-
-`TrSparse` <- new.env(parent = emptyenv())
-
-### associated functions for TrSparse
-
-`TrSparse`$`new` <- function(`len_bytes`, `block_size`) {
-  .savvy_wrap_TrSparse(.Call(savvy_TrSparse_new__impl, `len_bytes`, `block_size`))
-}
-
-
-class(`TrSparse`) <- c("terrio::TrSparse__bundle", "savvy_terrio__sealed")
-
-#' @export
-`print.terrio::TrSparse__bundle` <- function(x, ...) {
-  cat('terrio::TrSparse\n')
-}
-
-### wrapper functions for TrSparseObjects
-
-`TrSparseObjects_insert` <- function(self) {
-  function(`key`, `kind`, `offset`, `length`, `data`) {
-    invisible(.Call(savvy_TrSparseObjects_insert__impl, `self`, `key`, `kind`, `offset`, `length`, `data`))
-  }
-}
-
-`TrSparseObjects_insert_missing` <- function(self) {
-  function(`key`, `kind`, `offset`, `length`) {
-    invisible(.Call(savvy_TrSparseObjects_insert_missing__impl, `self`, `key`, `kind`, `offset`, `length`))
-  }
-}
-
-`TrSparseObjects_missing_requests` <- function(self) {
-  function() {
-    .Call(savvy_TrSparseObjects_missing_requests__impl, `self`)
-  }
-}
-
-`.savvy_wrap_TrSparseObjects` <- function(ptr) {
-  e <- new.env(parent = emptyenv())
-  e$.ptr <- ptr
-  e$`insert` <- `TrSparseObjects_insert`(ptr)
-  e$`insert_missing` <- `TrSparseObjects_insert_missing`(ptr)
-  e$`missing_requests` <- `TrSparseObjects_missing_requests`(ptr)
-
-  class(e) <- c("terrio::TrSparseObjects", "TrSparseObjects", "savvy_terrio__sealed")
-  e
-}
-
-
-
-`TrSparseObjects` <- new.env(parent = emptyenv())
-
-### associated functions for TrSparseObjects
-
-`TrSparseObjects`$`new` <- function() {
-  .savvy_wrap_TrSparseObjects(.Call(savvy_TrSparseObjects_new__impl))
-}
-
-
-class(`TrSparseObjects`) <- c("terrio::TrSparseObjects__bundle", "savvy_terrio__sealed")
-
-#' @export
-`print.terrio::TrSparseObjects__bundle` <- function(x, ...) {
-  cat('terrio::TrSparseObjects\n')
-}
-
-### wrapper functions for TrTiles
-
-`TrTiles_info` <- function(self) {
-  function() {
-    .Call(savvy_TrTiles_info__impl, `self`)
-  }
-}
-
-`TrTiles_tile` <- function(self) {
-  function(`z`, `x`, `y`) {
-    .Call(savvy_TrTiles_tile__impl, `self`, `z`, `x`, `y`)
-  }
-}
-
-`.savvy_wrap_TrTiles` <- function(ptr) {
-  e <- new.env(parent = emptyenv())
-  e$.ptr <- ptr
-  e$`info` <- `TrTiles_info`(ptr)
-  e$`tile` <- `TrTiles_tile`(ptr)
-
-  class(e) <- c("terrio::TrTiles", "TrTiles", "savvy_terrio__sealed")
-  e
-}
-
-
-
-`TrTiles` <- new.env(parent = emptyenv())
-
-### associated functions for TrTiles
-
-`TrTiles`$`from_bytes` <- function(`raw`) {
-  .savvy_wrap_TrTiles(.Call(savvy_TrTiles_from_bytes__impl, `raw`))
-}
-
-`TrTiles`$`from_sparse` <- function(`sparse`) {
-  `sparse` <- .savvy_extract_ptr(`sparse`, "terrio::TrSparse")
-  .savvy_wrap_TrTiles(.Call(savvy_TrTiles_from_sparse__impl, `sparse`))
-}
-
-`TrTiles`$`open_path` <- function(`path`) {
-  .savvy_wrap_TrTiles(.Call(savvy_TrTiles_open_path__impl, `path`))
-}
-
-
-class(`TrTiles`) <- c("terrio::TrTiles__bundle", "savvy_terrio__sealed")
-
-#' @export
-`print.terrio::TrTiles__bundle` <- function(x, ...) {
-  cat('terrio::TrTiles\n')
 }
 
 ### wrapper functions for TrVect
@@ -653,12 +327,6 @@ class(`TrTiles`) <- c("terrio::TrTiles__bundle", "savvy_terrio__sealed")
   }
 }
 
-`TrVect_point_xy` <- function(self) {
-  function() {
-    .Call(savvy_TrVect_point_xy__impl, `self`)
-  }
-}
-
 `TrVect_reproject` <- function(self) {
   function(`target_crs`) {
     .savvy_wrap_TrVect(.Call(savvy_TrVect_reproject__impl, `self`, `target_crs`))
@@ -720,7 +388,6 @@ class(`TrTiles`) <- c("terrio::TrTiles__bundle", "savvy_terrio__sealed")
   e$`geom_type` <- `TrVect_geom_type`(ptr)
   e$`info_json` <- `TrVect_info_json`(ptr)
   e$`layer_names` <- `TrVect_layer_names`(ptr)
-  e$`point_xy` <- `TrVect_point_xy`(ptr)
   e$`reproject` <- `TrVect_reproject`(ptr)
   e$`subset_rows` <- `TrVect_subset_rows`(ptr)
   e$`with_active_layer` <- `TrVect_with_active_layer`(ptr)
@@ -739,11 +406,6 @@ class(`TrTiles`) <- c("terrio::TrTiles__bundle", "savvy_terrio__sealed")
 `TrVect` <- new.env(parent = emptyenv())
 
 ### associated functions for TrVect
-
-`TrVect`$`from_flatgeobuf_sparse` <- function(`sparse`, `name`, `bbox`) {
-  `sparse` <- .savvy_extract_ptr(`sparse`, "terrio::TrSparse")
-  .savvy_wrap_TrVect(.Call(savvy_TrVect_from_flatgeobuf_sparse__impl, `sparse`, `name`, `bbox`))
-}
 
 `TrVect`$`from_text` <- function(`text`, `name`, `crs`) {
   .savvy_wrap_TrVect(.Call(savvy_TrVect_from_text__impl, `text`, `name`, `crs`))

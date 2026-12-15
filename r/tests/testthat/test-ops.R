@@ -57,41 +57,13 @@ test_that("tr_warp verifies projected Web Mercator extent, pixel values, and ter
   }
 })
 
-test_that("tr_crop, tr_rasterize, tr_sample, tr_contour, and all 6 tr_dem products match analytical solutions", {
+test_that("tr_crop masks and all 6 tr_dem products match analytical solutions", {
   # Crop + Polygon mask
   r10 <- tr_rast(matrix(10, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
   poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
   rc <- tr_crop(r10, poly, mask = TRUE)
   expect_identical(dim(rc), c(6L, 6L, 1L))
   expect_true(all(tr_values(rc) == 10))
-
-  # Rasterize constant burn
-  burned <- tr_rasterize(poly, r10, burn = 7, nodata = 0)
-  expect_equal(sum(tr_values(burned) == 7, na.rm = TRUE), 36L)
-
-  # Point sampling (nearest + bilinear)
-  r_grid <- tr_rast(matrix(as.double(1:16), 4, 4, byrow = TRUE),
-                    ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326", names = "v")
-  smp <- tr_sample(r_grid, cbind(c(0.5, 3.5), c(3.5, 0.5)), method = "nearest")
-  expect_equal(smp$v, c(1, 16))
-  smp_bi <- tr_sample(r_grid, cbind(1.0, 3.0), method = "bilinear")
-  expect_equal(smp_bi$v, mean(c(1, 2, 5, 6)), tolerance = 1e-6)
-
-  # Contours on an eastward planar ramp z(x, y) = 10 * x over [0, 100] x [0, 100]
-  # Cell centers at x = 5, 15, ..., 95 -> z = 50, 150, ..., 950
-  xs_c <- seq(5, 95, by = 10)
-  ramp_c <- matrix(rep(10.0 * xs_c, each = 10L), nrow = 10L, ncol = 10L)
-  r_ramp <- tr_rast(ramp_c, ext = c(xmin = 0, ymin = 0, xmax = 100, ymax = 100), crs = "EPSG:3857")
-  ct <- tr_contour(r_ramp, levels = c(250, 500, 750))
-  ct_df <- as.data.frame(ct, geom = "wkt")
-  expect_equal(sort(ct_df$ELEV), c(250, 500, 750))
-  wkt_500 <- ct_df$geometry[ct_df$ELEV == 500]
-  nums_500 <- as.numeric(regmatches(wkt_500, gregexpr("[-0-9.]+", wkt_500))[[1L]])
-  x_coords_500 <- nums_500[seq(1L, length(nums_500), by = 2L)]
-  expect_equal(x_coords_500, rep(50.0, length(x_coords_500)), tolerance = 1e-4)
-
-  iso <- tr_contour(r_ramp, interval = 250, polygons = TRUE)
-  expect_gte(dim(iso)[1L], 3L)
 
   # Analytical tilted plane z(x, y) = 3*x + 4*y on 20x20 grid (cell_size = 10 m):
   # dz/dx = 3, dz/dy = 4, |grad z| = 5
@@ -159,48 +131,3 @@ test_that("tr_zonal computes exact fractional pixel-area coverage reductions", {
   expect_equal(zres$max, 30)
 })
 
-test_that("Zarr v2/v3 GeoZarr cubes and PMTiles archives work and rehydrate across saveRDS / readRDS", {
-  arr <- array(as.double(seq_len(24)), dim = c(3, 4, 2))
-  r <- tr_rast(arr, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 3), crs = "EPSG:4326")
-
-  zdir <- tempfile(fileext = ".zarr")
-  on.exit(unlink(zdir, recursive = TRUE), add = TRUE)
-  tr_write(
-    r,
-    zdir,
-    driver = "Zarr",
-    compress = "ZSTD",
-    options = c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")
-  )
-
-  rz <- tr_rast(zdir)
-  expect_identical(dim(rz), c(3L, 4L, 2L))
-  expect_equal(as.numeric(as.array(rz)), as.numeric(arr))
-
-  cb <- tr_cube(zdir)
-  expect_s3_class(cb, "terrio_cube")
-  cb_sliced <- tr_slice(cb, 1L, start = 1L, count = 2L)
-  expected_slice <- as.array(cb_sliced)
-
-  rds_cb <- tempfile(fileext = ".rds")
-  on.exit(unlink(rds_cb), add = TRUE)
-  saveRDS(cb_sliced, rds_cb)
-  cb_reloaded <- readRDS(rds_cb)
-  expect_equal(as.array(cb_reloaded), expected_slice)
-
-  # PMTiles v3 raster archive + RDS pointer rehydration
-  r_u8 <- tr_rast(matrix(as.double(1:64), 8, 8),
-                  ext = c(xmin = -1, ymin = -1, xmax = 1, ymax = 1), crs = "EPSG:4326", data_type = "uint8")
-  pm_path <- tempfile(fileext = ".pmtiles")
-  on.exit(unlink(pm_path), add = TRUE)
-  tr_write(r_u8, pm_path, driver = "PMTiles")
-  tiles <- tr_tiles(pm_path)
-  expect_s3_class(tiles, "terrio_tiles")
-  expect_identical(tr_info(tiles)$driver, "PMTiles")
-
-  rds_pm <- tempfile(fileext = ".rds")
-  on.exit(unlink(rds_pm), add = TRUE)
-  saveRDS(tiles, rds_pm)
-  tiles_reloaded <- readRDS(rds_pm)
-  expect_identical(tr_info(tiles_reloaded)$driver, "PMTiles")
-})

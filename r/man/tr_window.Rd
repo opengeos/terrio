@@ -2,7 +2,6 @@
 % Please edit documentation in R/rast.R
 \name{tr_window}
 \alias{tr_window}
-\alias{tr_preview}
 \title{Lazy Window and Overview Pyramid Streaming}
 \usage{
 tr_window(
@@ -15,8 +14,6 @@ tr_window(
   overview = NULL,
   unscale = TRUE
 )
-
-tr_preview(r, max_dim = 512L, method = "bilinear", bands = NULL)
 }
 \arguments{
 \item{r}{A \code{terrio_rast}.}
@@ -31,11 +28,6 @@ tr_preview(r, max_dim = 512L, method = "bilinear", bands = NULL)
 resolution).}
 
 \item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE}.}
-
-\item{max_dim}{Maximum output width or height in pixels (default \code{512L}).}
-
-\item{method}{Resampling kernel (\code{"bilinear"}, \code{"nearest"}, \code{"cubic"},
-\code{"cubicspline"}, \code{"lanczos"}, \code{"average"}, \code{"mode"}, \code{"min"}, \code{"max"}).}
 }
 \value{
 A \code{terrio_rast} covering the requested window or overview preview.

@@ -31,16 +31,15 @@ License: MPL-2.0
 Copyright: file inst/COPYRIGHTS
 Depends: R (>= 4.2.0)
 Suggests:
-    curl,
     jsonlite,
     sf,
     spelling,
     terra (>= 1.7-46),
-    testthat (>= 3.0.0),
-    wk
+    testthat (>= 3.0.0)
 SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.90.0)
 Encoding: UTF-8
 Language: en-US
 Roxygen: list(markdown = TRUE)
 Config/testthat/edition: 3
 Config/roxygen2/version: 8.0.0
+RoxygenNote: 7.3.3

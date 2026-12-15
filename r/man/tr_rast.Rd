@@ -13,14 +13,11 @@ tr_rast(
   nodata = NA_real_,
   names = NULL,
   data_type = "float64",
-  name = "memory.tif",
-  fetch_fn = NULL,
-  file_size = NULL,
-  headers = NULL
+  name = "memory.tif"
 )
 }
 \arguments{
-\item{x}{A file path, \verb{http(s)://} URL, \code{raw} byte vector, numeric \code{matrix},
+\item{x}{A file path, \code{raw} byte vector, numeric \code{matrix},
 3D numeric \code{array} (\code{c(nrow, ncol, nlyr)}), or \code{SpatRaster}.}
 
 \item{...}{Additional arguments passed to methods.}
@@ -43,16 +40,6 @@ PROJJSON) when constructing from a \code{matrix} or \code{array}.}
 
 \item{name}{Virtual filename hint (e.g. \code{"memory.tif"}) when \code{x} is a \code{raw}
 vector.}
-
-\item{fetch_fn}{Optional custom range fetcher \verb{function(offset, length)}
-returning \code{raw} bytes (used with \code{file_size} for custom cloud transports or
-offline testing).}
-
-\item{file_size}{Total byte size of the remote resource when supplying a
-custom \code{fetch_fn} without HTTP probing.}
-
-\item{headers}{Optional named character vector of HTTP headers (e.g. bearer
-tokens) for remote URLs.}
 }
 \value{
 An object of class \code{"terrio_rast"}.
@@ -60,9 +47,8 @@ An object of class \code{"terrio_rast"}.
 \description{
 Opens a local raster file (\code{GeoTIFF}, \code{COG}, \code{Zarr} v2/v3, \code{GeoZarr},
 \code{AAIGrid} \code{.asc}, \code{ENVI}, \code{EHdr} \code{.bil}/\code{.flt}, \code{PNG}, \code{JPEG}, \code{WebP},
-\code{VRT}, \code{SRTMHGT}, \code{PMTiles}, \code{MBTiles}), streams a remote \verb{http(s)://} Cloud
-Optimized GeoTIFF via zero-TLS \code{SparseFile} byte-range requests, decodes an
-in-memory \code{raw} byte vector, or constructs an in-memory raster from a
+\code{VRT}, \code{SRTMHGT}, \code{PMTiles}, \code{MBTiles}), decodes an in-memory \code{raw} byte
+vector, or constructs an in-memory raster from a
 \code{matrix}, 3D \code{array}, or \code{terra::SpatRaster}.
 }
 \examples{

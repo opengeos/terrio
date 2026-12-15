@@ -13,16 +13,13 @@ tr_vect(
   max_features = -1L,
   geom_cols = NULL,
   attrs = NULL,
-  name = "memory.geojson",
-  fetch_fn = NULL,
-  file_size = NULL,
-  headers = NULL
+  name = "memory.geojson"
 )
 }
 \arguments{
-\item{x}{A file path, remote \code{.fgb} URL, WKT/GeoJSON text string, \code{raw} byte
+\item{x}{A file path, WKT/GeoJSON text string, \code{raw} byte
 vector, \code{data.frame} / \code{matrix} of \verb{(x, y)} coordinates, \code{sf}/\code{sfc},
-\code{SpatVector}, or \code{wk_wkb}.}
+or \code{SpatVector}.}
 
 \item{layer}{Optional layer name for multi-layer containers (\code{GeoPackage},
 \code{KML}, \code{PMTiles}).}
@@ -45,9 +42,6 @@ WKB, or coordinates.}
 character vector of WKT geometries.}
 
 \item{name}{Virtual filename hint when \code{x} is a \code{raw} vector.}
-
-\item{fetch_fn, file_size, headers}{Optional custom HTTP Range callback, byte
-size, and headers for remote FlatGeobuf URLs.}
 }
 \value{
 An object of class \code{"terrio_vect"}.
@@ -55,9 +49,7 @@ An object of class \code{"terrio_vect"}.
 \description{
 Opens vector datasets (\code{FlatGeobuf}, \code{GeoPackage}, \code{GeoJSON}, \code{GeoJSONSeq},
 \code{TopoJSON}, \code{Shapefile}, \code{KML}/\code{KMZ}, \code{GML}, \code{GPX}, \code{CSV}, \code{MapInfo},
-\code{CityJSON}, \code{PMTiles}, \code{MBTiles}), streams Hilbert-indexed remote
-\verb{http(s)://*.fgb} files via zero-TLS \code{SparseFile} byte-range requests, parses
-WKT/GeoJSON strings, or converts \code{sf}, \code{SpatVector}, \code{wk_wkb}, and
+\code{CityJSON}, \code{PMTiles}, \code{MBTiles}), parses WKT/GeoJSON strings, or converts \code{sf} and
 coordinate \code{data.frame} objects.
 }
 \examples{

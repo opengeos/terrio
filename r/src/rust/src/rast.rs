@@ -10,18 +10,15 @@ use savvy::{
     RawSexp, RealSexp, Sexp, StringSexp, savvy,
 };
 use terrio::{
-    CogValidationOptions, CogValidationProfile, Dataset, FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions,
-    ResampledReadOptions, Window, WindowOptions,
+    FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions, Window, WindowOptions,
     crs::SpatialRef,
     formats::RasterDriver,
     info::{InfoOptions, lazy_raster_info, raster_info},
-    ops::{Resampling, overview::OverviewSelection},
 };
 
 use crate::adapter::{
     dataset_from_values, gt_to_extent, gt_to_res, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err,
 };
-use crate::sparse::{TrSparse, TrSparseObjects};
 
 pub(crate) enum RastInner {
     Lazy { lazy: Mutex<LazyRaster> },
@@ -246,26 +243,6 @@ impl TrRast {
         } else {
             let ds = terrio::memory::open_raster_bytes(bytes, name).map_err(to_err)?;
             Ok(Self::from_dataset(ds, None))
-        }
-    }
-
-    pub fn from_sparse(sparse: &TrSparse) -> savvy::Result<Self> {
-        match LazyRaster::from_sparse(sparse.inner.clone()).map_err(to_err)? {
-            Some(l) => Ok(Self::from_lazy(l, None)),
-            None => Err(savvy::Error::new("Sparse source is not recognized as a Cloud Optimized GeoTIFF / TIFF")),
-        }
-    }
-
-    #[allow(unused_variables)]
-    pub fn from_zarr_objects(objs: &TrSparseObjects, name: &str, key: &str) -> savvy::Result<Self> {
-        #[cfg(feature = "zarr")]
-        {
-            let l = LazyRaster::from_zarr_objects(objs.inner.clone(), name, key).map_err(to_err)?;
-            Ok(Self::from_lazy(l, None))
-        }
-        #[cfg(not(feature = "zarr"))]
-        {
-            Err(savvy::Error::new("terrio was compiled without the 'zarr' feature"))
         }
     }
 
@@ -546,39 +523,6 @@ impl TrRast {
         Ok(Self::from_dataset(ds, None))
     }
 
-    pub fn read_resampled(&self, out_width: i32, out_height: i32, method: &str, bands: IntegerSexp) -> savvy::Result<Self> {
-        if out_width <= 0 || out_height <= 0 {
-            return Err(savvy::Error::new("Output width and height must be >= 1"));
-        }
-        let resampling = Resampling::parse(method).map_err(to_err)?;
-        let mut band_vec = Vec::new();
-        for &b in bands.iter() {
-            if b <= 0 {
-                return Err(savvy::Error::new("Band indices must be >= 1"));
-            }
-            band_vec.push(b as usize);
-        }
-        let all_names = self.effective_names()?;
-        let mut lazy = self.to_lazy_handle()?;
-        let total_bands = lazy.band_count();
-        let chosen_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec.clone() };
-        let chosen_names: Vec<String> =
-            chosen_bands.iter().map(|&b1| all_names.get(b1 - 1).cloned().unwrap_or_else(|| format!("lyr.{b1}"))).collect();
-        let opts = ResampledReadOptions {
-            bands: band_vec,
-            window: None,
-            size: (out_width as usize, out_height as usize),
-            resampling,
-            overview: OverviewSelection::Auto,
-        };
-        let mut ds = lazy.read_resampled(&opts).map_err(to_err)?;
-        if self.crs_override.is_some() {
-            ds.raster.crs = self.effective_srs()?.to_crs_info();
-        }
-        set_band_descriptions(&mut ds, &chosen_names);
-        Ok(Self::from_dataset(ds, None))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn write_path(
         &self,
@@ -624,71 +568,6 @@ impl TrRast {
         out.as_mut_slice().copy_from_slice(&bytes);
         Ok(out.into())
     }
-}
-
-// Validate a Cloud Optimized GeoTIFF file or raw byte buffer.
-#[savvy]
-pub fn tr_validate_cog_path_impl(path: &str, strict: bool, profile: &str) -> savvy::Result<Sexp> {
-    let prof = if profile.eq_ignore_ascii_case("gdal") { CogValidationProfile::Gdal } else { CogValidationProfile::RioCogeo };
-    let opts = CogValidationOptions { strict, profile: prof, full_check: None };
-    let res = terrio::validate_cog_with_options(path, &opts).map_err(to_err)?;
-    cog_validation_to_sexp(res)
-}
-
-#[savvy]
-pub fn tr_validate_cog_bytes_impl(raw: RawSexp, strict: bool, profile: &str) -> savvy::Result<Sexp> {
-    let prof = if profile.eq_ignore_ascii_case("gdal") { CogValidationProfile::Gdal } else { CogValidationProfile::RioCogeo };
-    let opts = CogValidationOptions { strict, profile: prof, full_check: None };
-    let res = terrio::validate_cog_bytes(raw.as_slice(), &opts).map_err(to_err)?;
-    cog_validation_to_sexp(res)
-}
-
-fn cog_validation_to_sexp(res: terrio::CogValidation) -> savvy::Result<Sexp> {
-    let mut out = OwnedListSexp::new(4, true)?;
-
-    let mut valid = OwnedLogicalSexp::new(1)?;
-    valid.set_elt(0, res.is_valid)?;
-    out.set_name_and_value(0, "is_valid", valid)?;
-
-    let mut errs = OwnedStringSexp::new(res.errors.len())?;
-    for (i, e) in res.errors.iter().enumerate() {
-        errs.set_elt(i, e)?;
-    }
-    out.set_name_and_value(1, "errors", errs)?;
-
-    let mut warns = OwnedStringSexp::new(res.warnings.len())?;
-    for (i, w) in res.warnings.iter().enumerate() {
-        warns.set_elt(i, w)?;
-    }
-    out.set_name_and_value(2, "warnings", warns)?;
-
-    let mut ovs = OwnedIntegerSexp::new(res.overview_factors.len())?;
-    for (i, f) in res.overview_factors.iter().enumerate() {
-        ovs.set_elt(i, *f as i32)?;
-    }
-    out.set_name_and_value(3, "overview_factors", ovs)?;
-
-    Ok(out.into())
-}
-
-// Auto-detect raster or vector from an in-memory raw byte buffer without full-raster pixel decoding.
-#[savvy]
-pub fn tr_detect_bytes_kind_impl(raw: RawSexp, name: &str) -> savvy::Result<Sexp> {
-    let bytes = raw.as_slice();
-    let kind = if terrio::memory::open_raster_lazy_bytes(bytes.to_vec(), name).is_ok() {
-        "raster"
-    } else if terrio::memory::open_vector_bytes(bytes.to_vec(), name, &terrio::VectorOpenOptions::default()).is_ok() {
-        "vector"
-    } else {
-        let ds = terrio::memory::open_bytes(bytes.to_vec(), name).map_err(to_err)?;
-        match ds {
-            Dataset::Raster(_) => "raster",
-            Dataset::Vector(_) => "vector",
-        }
-    };
-    let mut out = OwnedStringSexp::new(1)?;
-    out.set_elt(0, kind)?;
-    Ok(out.into())
 }
 
 // Parse and format any CRS input (`EPSG:XXXX`, WKT, PROJ, PROJJSON).

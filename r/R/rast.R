@@ -6,10 +6,6 @@
     path = NULL,
     raw = NULL,
     raw_name = "packed.tif",
-    sparse = NULL,
-    fetch_fn = NULL,
-    sparse_objs = NULL,
-    fetch_obj_fn = NULL,
     names_override = NULL,
     crs_override = NULL) {
   env <- new.env(parent = emptyenv())
@@ -17,10 +13,6 @@
   env$path <- path
   env$raw <- raw
   env$raw_name <- raw_name
-  env$sparse <- sparse
-  env$fetch_fn <- fetch_fn
-  env$sparse_objs <- sparse_objs
-  env$fetch_obj_fn <- fetch_obj_fn
   env$names_override <- names_override
   env$crs_override <- crs_override
   class(env) <- "terrio_rast"
@@ -56,26 +48,18 @@
 }
 
 .with_rast_io <- function(x, op_fn) {
-  h <- .rast_handle(x)
-  if (!is.null(x$sparse) && !is.null(x$fetch_fn)) {
-    .tr_sparse_drive(x$sparse, x$fetch_fn, function() op_fn(h))
-  } else if (!is.null(x$sparse_objs) && !is.null(x$fetch_obj_fn)) {
-    .tr_sparse_objects_drive(x$sparse_objs, x$fetch_obj_fn, function() op_fn(h))
-  } else {
-    op_fn(h)
-  }
+  op_fn(.rast_handle(x))
 }
 
 #' Open or Construct a 'terrio' Raster (`terrio_rast`)
 #'
 #' Opens a local raster file (`GeoTIFF`, `COG`, `Zarr` v2/v3, `GeoZarr`,
 #' `AAIGrid` `.asc`, `ENVI`, `EHdr` `.bil`/`.flt`, `PNG`, `JPEG`, `WebP`,
-#' `VRT`, `SRTMHGT`, `PMTiles`, `MBTiles`), streams a remote `http(s)://` Cloud
-#' Optimized GeoTIFF via zero-TLS `SparseFile` byte-range requests, decodes an
-#' in-memory `raw` byte vector, or constructs an in-memory raster from a
+#' `VRT`, `SRTMHGT`, `PMTiles`, `MBTiles`), decodes an in-memory `raw` byte
+#' vector, or constructs an in-memory raster from a
 #' `matrix`, 3D `array`, or `terra::SpatRaster`.
 #'
-#' @param x A file path, `http(s)://` URL, `raw` byte vector, numeric `matrix`,
+#' @param x A file path, `raw` byte vector, numeric `matrix`,
 #'   3D numeric `array` (`c(nrow, ncol, nlyr)`), or `SpatRaster`.
 #' @param ... Additional arguments passed to methods.
 #' @param lazy Logical; when `TRUE` (default), opens window-capable formats
@@ -90,13 +74,6 @@
 #'   `"float64"`, or `"float32"`, `"int16"`, `"uint8"`, etc.).
 #' @param name Virtual filename hint (e.g. `"memory.tif"`) when `x` is a `raw`
 #'   vector.
-#' @param fetch_fn Optional custom range fetcher `function(offset, length)`
-#'   returning `raw` bytes (used with `file_size` for custom cloud transports or
-#'   offline testing).
-#' @param file_size Total byte size of the remote resource when supplying a
-#'   custom `fetch_fn` without HTTP probing.
-#' @param headers Optional named character vector of HTTP headers (e.g. bearer
-#'   tokens) for remote URLs.
 #' @return An object of class `"terrio_rast"`.
 #' @export
 #' @examples
@@ -114,10 +91,7 @@ tr_rast <- function(
     nodata = NA_real_,
     names = NULL,
     data_type = "float64",
-    name = "memory.tif",
-    fetch_fn = NULL,
-    file_size = NULL,
-    headers = NULL) {
+    name = "memory.tif") {
   if (inherits(x, "terrio_rast")) {
     return(x)
   }
@@ -183,22 +157,6 @@ tr_rast <- function(
       stop("Pass a single file path or URL to `tr_rast()`.", call. = FALSE)
     }
     src <- x[1L]
-    if (!is.null(fetch_fn) || .tr_is_url(src)) {
-      url <- .tr_clean_url(src)
-      total_len <- if (!is.null(file_size)) {
-        as.double(file_size)[1L]
-      } else {
-        .tr_default_head_length(url, headers = headers)
-      }
-      cb <- if (!is.null(fetch_fn)) {
-        fetch_fn
-      } else {
-        function(offset, length) .tr_default_fetch_range(url, offset, length, headers = headers)
-      }
-      sp <- TrSparse$new(total_len, 65536.0)
-      h <- .tr_sparse_drive(sp, cb, function() TrRast$from_sparse(sp))
-      return(.new_terrio_rast(h, path = url, sparse = sp, fetch_fn = cb))
-    }
     # Preserve GDAL-style subdataset syntax such as ZARR:"store.zarr":/arr
     norm_path <- if (file.exists(src)) normalizePath(src, mustWork = TRUE) else src
     h <- TrRast$open_path(norm_path, isTRUE(lazy))
@@ -228,12 +186,12 @@ tr_rast <- function(
 #' unlink(tf)
 tr_pack <- function(x) {
   if (inherits(x, "terrio_rast")) {
-    raw_bytes <- tr_write_bytes(x, name = "packed.tif", compress = "DEFLATE")
+    raw_bytes <- .tr_write_bytes(x, name = "packed.tif", compress = "DEFLATE")
     h_new <- TrRast$open_bytes(raw_bytes, "packed.tif", TRUE)
     return(.new_terrio_rast(h_new, raw = raw_bytes, raw_name = "packed.tif"))
   }
   if (inherits(x, "terrio_vect")) {
-    raw_bytes <- tr_write_bytes(x, name = "packed.fgb", driver = "FlatGeobuf")
+    raw_bytes <- .tr_write_bytes(x, name = "packed.fgb", driver = "FlatGeobuf")
     h_new <- TrVect$open_bytes(raw_bytes, "packed.fgb", "", numeric(), 0L, -1L)
     return(.new_terrio_vect(h_new, raw = raw_bytes, raw_name = "packed.fgb"))
   }
@@ -259,10 +217,6 @@ names.terrio_rast <- function(x) {
     path = x$path,
     raw = x$raw,
     raw_name = x$raw_name %||% "packed.tif",
-    sparse = x$sparse,
-    fetch_fn = x$fetch_fn,
-    sparse_objs = x$sparse_objs,
-    fetch_obj_fn = x$fetch_obj_fn,
     names_override = nms,
     crs_override = x$crs_override
   )
@@ -296,14 +250,6 @@ print.terrio_rast <- function(x, ...) {
   cat(sprintf("  coord. ref.: %s\n", crs_lbl))
   shown_names <- if (length(bnames) > 6L) c(bnames[1:6], "...") else bnames
   cat(sprintf("  names      : %s\n", paste(shown_names, collapse = ", ")))
-  if (!is.null(x$sparse)) {
-    st <- x$sparse$stats()
-    cat(sprintf(
-      "  sparse HTTP: %.1f KiB fetched across %d range request(s)\n",
-      st$bytes_fetched / 1024,
-      as.integer(st$num_requests)
-    ))
-  }
   invisible(x)
 }
 
@@ -557,10 +503,6 @@ print.terrio_crs <- function(x, ...) {
       path = x$path,
       raw = x$raw,
       raw_name = x$raw_name %||% "packed.tif",
-      sparse = x$sparse,
-      fetch_fn = x$fetch_fn,
-      sparse_objs = x$sparse_objs,
-      fetch_obj_fn = x$fetch_obj_fn,
       names_override = x$names_override,
       crs_override = crs_str
     ))
@@ -614,60 +556,7 @@ tr_info <- function(x, stats = FALSE) {
   }
 }
 
-#' Validate Cloud Optimized GeoTIFF Structure
-#'
-#' Checks IFD ordering, tile block structure, and overview layout against the
-#' `rio-cogeo` or `GDAL` Cloud Optimized GeoTIFF specification.
-#'
-#' @param x File path to a `.tif` file, `raw` GeoTIFF bytes, or a disk/raw-backed
-#'   `terrio_rast`.
-#' @param strict Logical; treat warnings as validation failures when `TRUE`.
-#' @param profile Validation ruleset: `"rio-cogeo"` (default) or `"gdal"`.
-#' @return A list of class `"terrio_cog_validation"` with elements `is_valid`,
-#'   `errors`, `warnings`, and `overview_factors`.
-#' @export
-#' @examples
-#' r <- tr_rast(matrix(runif(64), 8, 8), crs = "EPSG:4326")
-#' raw_cog <- tr_write_bytes(r, "demo.tif", cog = TRUE)
-#' tr_validate_cog(raw_cog)$is_valid
-tr_validate_cog <- function(x, strict = FALSE, profile = c("rio-cogeo", "gdal")) {
-  profile <- match.arg(profile)
-  res <- if (is.raw(x)) {
-    tr_validate_cog_bytes_impl(x, isTRUE(strict), profile)
-  } else if (inherits(x, "terrio_rast")) {
-    if (!is.null(x$raw)) {
-      tr_validate_cog_bytes_impl(x$raw, isTRUE(strict), profile)
-    } else if (!is.null(x$path) && file.exists(x$path)) {
-      tr_validate_cog_path_impl(x$path, isTRUE(strict), profile)
-    } else {
-      stop("`tr_validate_cog()` requires a file path, raw bytes, or disk-backed `terrio_rast`.", call. = FALSE)
-    }
-  } else if (is.character(x) && length(x) == 1L) {
-    tr_validate_cog_path_impl(normalizePath(x, mustWork = TRUE), isTRUE(strict), profile)
-  } else {
-    stop("`x` must be a file path, `raw` vector, or `terrio_rast`.", call. = FALSE)
-  }
-  class(res) <- "terrio_cog_validation"
-  res
-}
 
-#' @export
-print.terrio_cog_validation <- function(x, ...) {
-  cat(sprintf(
-    "<terrio_cog_validation: %s>\n",
-    if (isTRUE(x$is_valid)) "VALID COG" else "INVALID COG"
-  ))
-  if (length(x$overview_factors)) {
-    cat(sprintf("  overviews: %s\n", paste(x$overview_factors, collapse = ", ")))
-  }
-  if (length(x$errors)) {
-    cat(sprintf("  errors   : %s\n", paste(x$errors, collapse = "; ")))
-  }
-  if (length(x$warnings)) {
-    cat(sprintf("  warnings : %s\n", paste(x$warnings, collapse = "; ")))
-  }
-  invisible(x)
-}
 
 #' Lazy Window and Overview Pyramid Streaming
 #'
@@ -715,74 +604,7 @@ tr_window <- function(
   .new_terrio_rast(h_sub)
 }
 
-#' @rdname tr_window
-#' @param max_dim Maximum output width or height in pixels (default `512L`).
-#' @param method Resampling kernel (`"bilinear"`, `"nearest"`, `"cubic"`,
-#'   `"cubicspline"`, `"lanczos"`, `"average"`, `"mode"`, `"min"`, `"max"`).
-#' @export
-tr_preview <- function(r, max_dim = 512L, method = "bilinear", bands = NULL) {
-  d <- dim(r)
-  nr <- d[1L]
-  nc <- d[2L]
-  max_dim <- as.integer(max_dim)[1L]
-  if (max_dim <= 0L) {
-    stop("`max_dim` must be a positive integer.", call. = FALSE)
-  }
-  scale <- min(1.0, max_dim / max(nr, nc))
-  out_w <- max(1L, as.integer(round(nc * scale)))
-  out_h <- max(1L, as.integer(round(nr * scale)))
-  band_idx <- if (is.null(bands)) integer() else .resolve_band_indices(r, bands)
-  h_prev <- .with_rast_io(r, function(h) {
-    h$read_resampled(out_w, out_h, as.character(method)[1L], band_idx)
-  })
-  .new_terrio_rast(h_prev)
-}
 
-#' Read and Write Geospatial Datasets on Disk or In-Memory Raw Buffers
-#'
-#' `tr_open_bytes()` auto-detects and decodes an in-memory `raw` byte vector into
-#' a `terrio_rast` or `terrio_vect`. `tr_write()` writes a `terrio_rast`,
-#' `terrio_vect`, or `terrio_cube` to disk (including Cloud Optimized GeoTIFFs
-#' via `cog = TRUE`, Zarr v2/v3, GeoZarr, FlatGeobuf, GeoPackage, Shapefile,
-#' GeoJSON, PMTiles, and MBTiles). `tr_write_bytes()` encodes a dataset directly
-#' into an R `raw` byte vector without touching the filesystem.
-#'
-#' @param raw_vec A `raw` byte vector containing an encoded raster or vector.
-#' @param name Virtual filename with extension hint (e.g. `"tile.tif"`,
-#'   `"features.fgb"`, `"poly.geojson"`).
-#' @param lazy Logical; prefer lazy windowed reader for raster buffers.
-#' @return
-#' - `tr_open_bytes()`: A `terrio_rast` or `terrio_vect`.
-#' - `tr_write()`: Invisibly returns the normalized output `path`.
-#' - `tr_write_bytes()`: A `raw` vector.
-#' @export
-#' @examples
-#' r <- tr_rast(matrix(1:16, 4, 4), crs = "EPSG:4326")
-#' buf <- tr_write_bytes(r, "mem.tif", cog = TRUE)
-#' r2 <- tr_open_bytes(buf, "mem.tif")
-#' dim(r2)
-tr_open_bytes <- function(raw_vec, name = "memory.tif", lazy = TRUE) {
-  if (!is.raw(raw_vec)) {
-    stop("`raw_vec` must be a `raw` vector.", call. = FALSE)
-  }
-  nm <- as.character(name)[1L]
-  h_rast <- tryCatch(TrRast$open_bytes(raw_vec, nm, isTRUE(lazy)), error = function(e) NULL)
-  if (!is.null(h_rast)) {
-    return(.new_terrio_rast(h_rast, raw = raw_vec, raw_name = nm))
-  }
-  h_vect <- tryCatch(TrVect$open_bytes(raw_vec, nm, "", numeric(), 0L, -1L), error = function(e) NULL)
-  if (!is.null(h_vect)) {
-    return(.new_terrio_vect(h_vect, raw = raw_vec, raw_name = nm))
-  }
-  # Surface the primary diagnostic when neither opener recognizes the payload
-  kind <- tr_detect_bytes_kind_impl(raw_vec, nm)
-  if (identical(kind, "vector")) {
-    h <- TrVect$open_bytes(raw_vec, nm, "", numeric(), 0L, -1L)
-    return(.new_terrio_vect(h, raw = raw_vec, raw_name = nm))
-  }
-  h <- TrRast$open_bytes(raw_vec, nm, isTRUE(lazy))
-  .new_terrio_rast(h, raw = raw_vec, raw_name = nm)
-}
 
 #' @rdname tr_open_bytes
 #' @param x A `terrio_rast`, `terrio_vect`, or `terrio_cube`.
@@ -929,9 +751,8 @@ tr_write <- function(
   stop(sprintf("`tr_write()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
 }
 
-#' @rdname tr_open_bytes
-#' @export
-tr_write_bytes <- function(
+# Write a raster or vector to an in-memory file (`raw`); used by `tr_pack()`.
+.tr_write_bytes <- function(
     x,
     name = NULL,
     driver = NULL,

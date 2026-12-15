@@ -13,7 +13,6 @@ use terrio::{
 };
 
 use crate::adapter::{parse_srs_opt, parse_vector_driver, srs_to_sexp, to_err};
-use crate::sparse::TrSparse;
 
 #[savvy]
 pub struct TrVect {
@@ -167,20 +166,6 @@ impl TrVect {
             srs.apply_to_layer(&mut layer);
         }
         Ok(Self::from_layer(layer, VectorDriver::GeoJSON))
-    }
-
-    #[allow(unused_variables)]
-    pub fn from_flatgeobuf_sparse(sparse: &TrSparse, name: &str, bbox: RealSexp) -> savvy::Result<Self> {
-        #[cfg(feature = "flatgeobuf")]
-        {
-            let filter = parse_bbox_opt(bbox)?;
-            let (_info, layer) = terrio::vector::read_flatgeobuf_sparse(&sparse.inner, name, filter).map_err(to_err)?;
-            Ok(Self::from_layer(layer, VectorDriver::FlatGeobuf))
-        }
-        #[cfg(not(feature = "flatgeobuf"))]
-        {
-            Err(savvy::Error::new("terrio was compiled without the 'flatgeobuf' feature"))
-        }
     }
 
     // Construct a `TrVect` from a list of raw WKB geometries and typed R attribute vectors.
@@ -375,43 +360,6 @@ impl TrVect {
         for (i, f) in fields.iter().enumerate() {
             out.set_elt(i, &f.name)?;
         }
-        Ok(out.into())
-    }
-
-    // Extract exact `(x, y)` coordinates from a `Point` vector layer (`None` -> `NA_real_`).
-    pub fn point_xy(&self) -> savvy::Result<Sexp> {
-        let l = self.active_layer()?;
-        let n = l.features.len();
-        let mut xs = OwnedRealSexp::new(n)?;
-        let mut ys = OwnedRealSexp::new(n)?;
-
-        for (i, feat) in l.features.iter().enumerate() {
-            match &feat.geometry {
-                None => {
-                    xs.set_na(i)?;
-                    ys.set_na(i)?;
-                }
-                Some(Geometry::Point(c)) if !c.x.is_nan() && !c.y.is_nan() => {
-                    xs.set_elt(i, c.x)?;
-                    ys.set_elt(i, c.y)?;
-                }
-                Some(Geometry::Point(_)) => {
-                    xs.set_na(i)?;
-                    ys.set_na(i)?;
-                }
-                Some(other) => {
-                    return Err(savvy::Error::new(format!(
-                        "`tr_sample()` expects Point geometries, got {:?} at feature {}",
-                        other.geom_type(),
-                        i + 1
-                    )));
-                }
-            }
-        }
-
-        let mut out = OwnedListSexp::new(2, true)?;
-        out.set_name_and_value(0, "x", xs)?;
-        out.set_name_and_value(1, "y", ys)?;
         Ok(out.into())
     }
 

@@ -80,14 +80,12 @@
 #'
 #' Opens vector datasets (`FlatGeobuf`, `GeoPackage`, `GeoJSON`, `GeoJSONSeq`,
 #' `TopoJSON`, `Shapefile`, `KML`/`KMZ`, `GML`, `GPX`, `CSV`, `MapInfo`,
-#' `CityJSON`, `PMTiles`, `MBTiles`), streams Hilbert-indexed remote
-#' `http(s)://*.fgb` files via zero-TLS `SparseFile` byte-range requests, parses
-#' WKT/GeoJSON strings, or converts `sf`, `SpatVector`, `wk_wkb`, and
+#' `CityJSON`, `PMTiles`, `MBTiles`), parses WKT/GeoJSON strings, or converts `sf` and
 #' coordinate `data.frame` objects.
 #'
-#' @param x A file path, remote `.fgb` URL, WKT/GeoJSON text string, `raw` byte
+#' @param x A file path, WKT/GeoJSON text string, `raw` byte
 #'   vector, `data.frame` / `matrix` of `(x, y)` coordinates, `sf`/`sfc`,
-#'   `SpatVector`, or `wk_wkb`.
+#'   or `SpatVector`.
 #' @param layer Optional layer name for multi-layer containers (`GeoPackage`,
 #'   `KML`, `PMTiles`).
 #' @param ext Optional spatial filter extent — numeric `c(xmin, xmax, ymin, ymax)`,
@@ -102,8 +100,6 @@
 #' @param attrs Optional `data.frame` of feature attributes when `x` is a
 #'   character vector of WKT geometries.
 #' @param name Virtual filename hint when `x` is a `raw` vector.
-#' @param fetch_fn,file_size,headers Optional custom HTTP Range callback, byte
-#'   size, and headers for remote FlatGeobuf URLs.
 #' @return An object of class `"terrio_vect"`.
 #' @export
 #' @examples
@@ -119,10 +115,7 @@ tr_vect <- function(
     max_features = -1L,
     geom_cols = NULL,
     attrs = NULL,
-    name = "memory.geojson",
-    fetch_fn = NULL,
-    file_size = NULL,
-    headers = NULL) {
+    name = "memory.geojson") {
   if (inherits(x, "terrio_vect")) {
     if (nzchar(layer)) {
       lyr_nm <- as.character(layer)[1L]
@@ -130,7 +123,7 @@ tr_vect <- function(
     }
     return(x)
   }
-  if (inherits(x, c("sf", "sfc", "SpatVector", "wk_wkb"))) {
+  if (inherits(x, c("sf", "sfc", "SpatVector"))) {
     return(as_terrio(x, crs = crs))
   }
   bbox_vec <- .normalize_filter_ext(ext)
@@ -174,24 +167,6 @@ tr_vect <- function(
       return(.vect_from_wkb_and_df(wkb_list, attr_df, crs = crs, layer_name = if (nzchar(layer)) layer else "layer"))
     }
     src <- x[1L]
-    if (!is.null(fetch_fn) || .tr_is_url(src)) {
-      url <- .tr_clean_url(src)
-      total_len <- if (!is.null(file_size)) {
-        as.double(file_size)[1L]
-      } else {
-        .tr_default_head_length(url, headers = headers)
-      }
-      cb <- if (!is.null(fetch_fn)) {
-        fetch_fn
-      } else {
-        function(offset, length) .tr_default_fetch_range(url, offset, length, headers = headers)
-      }
-      sp <- TrSparse$new(total_len, 65536.0)
-      h <- .tr_sparse_drive(sp, cb, function() {
-        TrVect$from_flatgeobuf_sparse(sp, basename(url), bbox_vec)
-      })
-      return(.new_terrio_vect(h, path = url))
-    }
     trimmed <- trimws(src)
     is_inline_geom <- !file.exists(src) && (
       grepl("^\\{", trimmed) ||
@@ -451,16 +426,4 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   sub_v
 }
 
-as_wkb.terrio_vect <- function(x, ...) {
-  if (!requireNamespace("wk", quietly = TRUE)) {
-    stop("Package 'wk' is required for `as_wkb()`.", call. = FALSE)
-  }
-  crs_info <- tr_crs(x)
-  crs_val <- if (!isTRUE(crs_info$is_empty) && nzchar(crs_info$wkt)) crs_info$wkt else NULL
-  wk::new_wk_wkb(tr_wkb(x), crs = crs_val)
-}
 
-wk_crs.terrio_vect <- function(x) {
-  crs_info <- tr_crs(x)
-  if (isTRUE(crs_info$is_empty)) NULL else crs_info$wkt
-}
