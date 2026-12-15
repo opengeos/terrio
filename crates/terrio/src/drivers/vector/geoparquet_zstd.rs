@@ -300,6 +300,10 @@ fn compress_chunk(
         return Err(ParquetError::General("Parquet ZSTD: column chunk without data pages".into()));
     };
     let size = |f: fn(&parquet::column::page::PageWriteSpec) -> usize| specs.iter().map(f).sum::<usize>() as i64;
+    // The scratch file's column index, offset index and bloom filter offsets stay in this
+    // metadata, but don't reach the output: `append_column` rebuilds the chunk's metadata without
+    // them, and the file writer writes the indexes and bloom filter carried in `close` at the end
+    // and sets their offsets (parquet 60.2.0, `finish_appended_column`).
     close.metadata = meta
         .clone()
         .into_builder()
@@ -400,7 +404,8 @@ mod tests {
     /// Chunks compressed with `zrip` (`compress_chunks`), in every build: a dictionary column with
     /// nulls, a plain one, a nested list and several pages per chunk read back as written, through
     /// this module's reader; every chunk is ZSTD, its offset index names its new pages end to end
-    /// from its first data page, and the file is smaller than the uncompressed one.
+    /// from its first data page, the page indexes and bloom filters follow the chunks and read back,
+    /// and the file is smaller than the uncompressed one.
     #[test]
     fn zstd_chunks_read_back_as_written() {
         use arrow_array::types::Int32Type;
@@ -421,6 +426,7 @@ mod tests {
             .set_data_page_row_count_limit(700)
             .set_write_batch_size(700)
             .set_statistics_enabled(EnabledStatistics::Page)
+            .set_bloom_filter_enabled(true)
             .build();
         let write = |zstd: bool| {
             let arrow = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props.clone())).unwrap();
@@ -449,7 +455,14 @@ mod tests {
         let meta = ArrowReaderMetadata::load(&zstd, ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required)).unwrap();
         let file = meta.metadata().clone();
         let index = file.page_index_for_row_group(0);
+        let chunks_end = file.row_group(0).columns().iter().map(|c| c.byte_range()).map(|(s, l)| s + l).max().unwrap();
         for (c, chunk) in file.row_group(0).columns().iter().enumerate() {
+            // The page indexes follow the column chunks, as the writer puts them, not the scratch
+            // file's positions.
+            assert!(index.column_index(c).is_some(), "column {c}");
+            assert!(chunk.column_index_offset().unwrap() as u64 >= chunks_end, "column {c}");
+            assert!(chunk.offset_index_offset().unwrap() as u64 >= chunks_end, "column {c}");
+            assert!(chunk.bloom_filter_offset().unwrap() as u64 >= chunks_end, "column {c}");
             assert!(matches!(chunk.compression(), Compression::ZSTD(_)), "column {c}");
             let pages = &index.offset_index(c).unwrap().page_locations;
             assert!(pages.len() > 1, "column {c}: {} pages", pages.len());
@@ -460,6 +473,20 @@ mod tests {
             let (start, len) = chunk.byte_range();
             let last = pages.last().unwrap();
             assert_eq!(last.offset + i64::from(last.compressed_page_size), (start + len) as i64, "column {c}");
+        }
+        // The bloom filters, written after the chunks, are the crate's and read back.
+        {
+            use parquet::file::properties::ReaderProperties;
+            use parquet::file::reader::{FileReader, RowGroupReader};
+            use parquet::file::serialized_reader::{ReadOptionsBuilder, SerializedFileReader};
+            let options =
+                ReadOptionsBuilder::new().with_reader_properties(ReaderProperties::builder().set_read_bloom_filter(true).build()).build();
+            let reader = SerializedFileReader::new_with_options(zstd.clone(), options).unwrap();
+            let group = reader.get_row_group(0).unwrap();
+            let ints = group.get_column_bloom_filter(0).unwrap();
+            assert!(ints.check(&3i64) && !ints.check(&1i64));
+            let text = group.get_column_bloom_filter(1).unwrap();
+            assert!(text.check("class 1") && !text.check("class 9"));
         }
         let mask = ProjectionMask::all();
         let back: Vec<RecordBatch> =
