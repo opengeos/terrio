@@ -1,11 +1,16 @@
 // terrio-js/load: loads and initializes the module a page or process can run. The threaded
-// module (`terrio-js/threads`), with its thread pool started, where WebAssembly threads work:
-// Node.js, and cross-origin isolated pages (`crossOriginIsolated`, served with the
+// module (the package `terrio-js-threads`), with its thread pool started, where WebAssembly
+// threads work: Node.js, and cross-origin isolated pages (`crossOriginIsolated`, served with the
 // `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`
 // headers), where `SharedArrayBuffer` exists. The single-threaded module (`terrio-js`)
 // otherwise, or the lighter one (`terrio-js/core`) when asked for. For datasets larger than
-// 4 GB, `{ memory64: true }` loads the module with 64-bit memory (`terrio-js/memory64`, up to
-// 16 GB, single-threaded) where the runtime supports memory64.
+// 4 GB, `{ memory64: true }` loads the module with 64-bit memory (the package `terrio-js-memory64`,
+// up to 16 GB, single-threaded) where the runtime supports memory64.
+//
+// The threaded and memory64 modules are packages of their own, which npm installs with terrio-js
+// (its optional dependencies), so that terrio-js stays under the size CDNs serve. Where one cannot
+// be imported (installed without optional dependencies, or a page without an import map that maps
+// its name), `load` falls back as it does where the module cannot run.
 //
 //   import { load } from "terrio-js/load";
 //   const terrio = await load();            // { threads: true } by default
@@ -20,9 +25,24 @@ const MAX_DEFAULT_THREADS = 16;
 /** What `init` takes for a module's `.wasm`: its bytes in Node.js (no `fetch` of files), its URL elsewhere. */
 function source(url) {
   if (!isNode) return url;
-  const { readFileSync } = process.getBuiltinModule("node:fs");
-  const { fileURLToPath } = process.getBuiltinModule("node:url");
-  return readFileSync(fileURLToPath(url));
+  return readFile(process.getBuiltinModule("node:url").fileURLToPath(url));
+}
+
+/** A file's bytes, in Node.js. */
+function readFile(path) {
+  return process.getBuiltinModule("node:fs").readFileSync(path);
+}
+
+/**
+ * Initializes a module from a package of its own: in Node.js from its `.wasm`'s bytes, which
+ * `require.resolve` finds (through `node:module`, which bundlers do not follow, since only Node.js
+ * runs it); elsewhere from the URL next to its JavaScript, its default.
+ */
+async function initPackage(mod, name) {
+  if (!isNode) return mod.default();
+  if (name !== "terrio-js-threads" && name !== "terrio-js-memory64") throw new Error(`not a terrio-js package: ${name}`);
+  const require = process.getBuiltinModule("node:module").createRequire(import.meta.url);
+  return mod.default({ module_or_path: readFile(require.resolve(`${name}/terrio_bg.wasm`)) });
 }
 
 /** The number of threads to start when not given: the processors, up to 16. */
@@ -68,8 +88,8 @@ export async function load(options = {}) {
   if (memory64) {
     if (memory64Supported()) {
       try {
-        const mod = await import("./memory64/terrio.js");
-        await mod.default({ module_or_path: source(new URL("./memory64/terrio_bg.wasm", import.meta.url)) });
+        const mod = await import("terrio-js-memory64");
+        await initPackage(mod, "terrio-js-memory64");
         return mod;
       } catch (e) {
         onFallback?.(e);
@@ -81,8 +101,8 @@ export async function load(options = {}) {
   if (!core && threads !== false && threadsSupported()) {
     let mod;
     try {
-      mod = await import("./threads/terrio.js");
-      await mod.default({ module_or_path: source(new URL("./threads/terrio_bg.wasm", import.meta.url)) });
+      mod = await import("terrio-js-threads");
+      await initPackage(mod, "terrio-js-threads");
     } catch (e) {
       mod = undefined;
       onFallback?.(e);
