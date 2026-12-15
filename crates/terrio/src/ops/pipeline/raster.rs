@@ -336,6 +336,11 @@ impl WindowSource for MaskSource {
     fn whole_read_keeps_metadata(&self) -> bool {
         true
     }
+    /// The mask of a level is placed where the level is (a GeoZarr multiscales level's own
+    /// `spatial:transform`). A poisoned lock gives `None` here, and fails the level's read itself.
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        self.source.lock().ok()?.level_geo_transform(Some(overview)).ok()
+    }
     fn read(&mut self, level: usize, window: Window, _bands: &[usize]) -> Result<RasterData> {
         let source = self.source.get_mut().map_err(|_| Error::InvalidData("pipeline mask lock poisoned".into()))?;
         Ok(RasterData::U8(source.read_mask(window, level.checked_sub(1))?.unwrap_or_else(|| vec![255; window.width * window.height])))
@@ -453,6 +458,46 @@ mod tests {
         header.geotransform_present = Some(false);
         let unsaid = LazyRaster::from_source(header, Box::new(NestedSource));
         assert!(!unsaid.geotransform_present() && !unsaid.has_geo_transform(), "a source without its own flag");
+    }
+
+    /// A source whose one overview is placed apart from its scaled full resolution.
+    struct PlacedSource;
+    impl WindowSource for PlacedSource {
+        fn overviews(&self) -> Vec<(usize, usize)> {
+            vec![(4, 3)]
+        }
+        fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+            (overview == 0).then_some([105.0, 20.0, 0.0, 195.0, 0.0, -20.0])
+        }
+        fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+            Ok(RasterData::U8(vec![0; window.width * window.height * bands.len()]))
+        }
+    }
+
+    /// The mask of a level placed apart from its scaled full resolution is placed where the level
+    /// is, and so is the level of a whole view; a crop's level keeps the scaled crop's.
+    #[test]
+    fn masks_and_views_of_a_placed_level_keep_its_transform() {
+        let cfg = crate::RasterConfig {
+            cols: 8,
+            rows: 6,
+            bands: 1,
+            data_type: DataType::U8,
+            x_min: 100.0,
+            y_min: 140.0,
+            cell_size: 10.0,
+            ..Default::default()
+        };
+        let memory = LazyRaster::from(RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0; 48]).unwrap(), false));
+        let mut source = LazyRaster::from_source(memory.header(), Box::new(PlacedSource));
+        assert_eq!(source.geo_transform(), [100.0, 10.0, 0.0, 200.0, 0.0, -10.0]);
+        let placed = [105.0, 20.0, 0.0, 195.0, 0.0, -20.0];
+        assert_eq!(source.level_geo_transform(Some(0)).unwrap(), placed);
+        assert_eq!(mask_source(&mut source).unwrap().level_geo_transform(Some(0)).unwrap(), placed);
+        let whole = view(source.shared(), vec![], None).unwrap();
+        assert_eq!(whole.level_geo_transform(Some(0)).unwrap(), placed);
+        let crop = view(source.shared(), vec![], Some(Window { x: 2, y: 2, width: 4, height: 4 })).unwrap();
+        assert_eq!(crop.level_geo_transform(Some(0)).unwrap(), [120.0, 20.0, 0.0, 180.0, 0.0, -20.0]);
     }
 
     #[test]

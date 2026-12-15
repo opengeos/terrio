@@ -2973,8 +2973,10 @@ impl crate::cog::WindowSource for ZarrSource {
         self.levels[1..].iter().map(Level::size).collect()
     }
 
+    /// The level's own transform, if it has one: `levels[0]` is the full resolution, so overview
+    /// `i` is `levels[i + 1]`.
     fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
-        self.levels.get(overview + 1)?.gt
+        self.levels.get(overview.checked_add(1)?)?.gt
     }
 
     /// A window reads the chunks it covers alone. A group that lists arrays (it holds more than
@@ -3221,9 +3223,9 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
             }
             let (w, h) = (a.shape[xd], a.shape[yd]);
             if w <= cols && h <= rows && (w, h) != (cols, rows) && w > 0 && h > 0 && bds.iter().all(|&d| a.shape[d] == array.shape[d]) {
-                let gt =
+                let own =
                     if has_gt { multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, (xd, yd), (gt, cols, rows)) } else { None };
-                levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up, gt });
+                levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up, gt: own });
             }
         }
     }
