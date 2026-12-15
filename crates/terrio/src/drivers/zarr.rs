@@ -2562,8 +2562,8 @@ fn geozarr<const ENGINE: bool>(attrs: &[&Value], shape: impl Fn(&str, &str) -> O
 /// `proj:wkt2` and `proj:projjson` in that order, and takes the first that gives a CRS. The keys
 /// encode the same CRS (the STAC projection extension's keys), so a key that does not resolve
 /// falls through to the next. A `proj:wkt2` is read only when it is WKT that the CRS engine reads
-/// ([`SpatialRef::parse_literal`], whose WKT reader refuses what it takes GDAL 3.13.3's
-/// `importFromWkt` to refuse; not compared with GDAL here): an empty one is skipped, and an
+/// ([`SpatialRef::parse_literal`], whose WKT reader is meant to refuse what GDAL 3.13.3's
+/// `importFromWkt` refuses; unverified against GDAL itself): an empty one is skipped, and an
 /// unreadable one is skipped with a warning. Without the CRS engine (`ENGINE` false), only the EPSG
 /// code they name.
 fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
@@ -2577,7 +2577,10 @@ fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
         return Some(epsg_only(code));
     }
     let projjson_crs = || {
-        let v = Some(&a["proj:projjson"]).filter(|v| v.is_object())?;
+        let v = &a["proj:projjson"];
+        if !v.is_object() {
+            return None;
+        }
         match crate::drivers::vector::projjson::epsg(v) {
             Some(code) => SpatialRef::from_epsg(code).ok(),
             // WKT built from PROJJSON, whose names keep a NUL JSON gives (`\u0000`): its names
