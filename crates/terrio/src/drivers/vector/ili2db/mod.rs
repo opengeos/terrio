@@ -118,6 +118,10 @@ fn unsupported(what: impl std::fmt::Display) -> Error {
 /// The GeoPackage of the tables of the model the file names, and what was written.
 fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result<(Vec<u8>, InterlisImport)> {
     let catalog = Catalog::from_files(files)?;
+    // ili2gpkg refuses to compile an annotation it cannot parse; the other imports ignore it.
+    if let Some(m) = catalog.models.iter().find_map(|m| m.malformed.as_deref()) {
+        return Err(Error::InvalidData(format!("INTERLIS model: {m}")));
+    }
     if !empty {
         return Err(unsupported("the objects of a file"));
     }
@@ -272,6 +276,23 @@ mod tests {
 
     fn texts(row: &[&str]) -> Vec<Value> {
         row.iter().map(|&v| if v.is_empty() { Value::Null } else { Value::Text(v.into()) }).collect()
+    }
+
+    #[test]
+    fn ili2db_refuses_an_annotation_that_ili2gpkg_cannot_parse_and_the_plain_import_does_not() {
+        let ili = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  !!@ flag\n  CLASS C =\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
+        let files = [("m.ili".to_string(), ili.as_bytes().to_vec())];
+        assert!(Catalog::from_files(&files).is_ok());
+        let err = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &files).unwrap_err().to_string();
+        assert!(err.contains("line 5: failed to parse Metavalue") && !err.contains("flag"), "{err}");
+    }
+
+    #[test]
+    fn ili2db_an_empty_display_name_after_a_name_clears_it() {
+        let ili = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  !!@ ili2db.dispName=Caja\n  !!@ ili2db.dispName=\"\"\n  CLASS C =\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
+        let (bytes, _) = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into())]).unwrap();
+        let tags: Vec<_> = rows(&bytes, "T_ILI2DB_TABLE_PROP");
+        assert_eq!(tags, [texts(&["t_c", "ch.ehi.ili2db.tableKind", "CLASS"])]);
     }
 
     #[test]

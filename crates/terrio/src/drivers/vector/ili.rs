@@ -47,6 +47,8 @@ pub(crate) struct Model {
     pub topics: Vec<Topic>,
     /// A `VIEW`, `GRAPHIC`, `SIGN` or `REFSYSTEM` definition of the model, which is skipped.
     pub unmapped: Option<&'static str>,
+    /// The first `!!@` annotation of its file that `ili2gpkg` refuses to read, as its error says.
+    pub malformed: Option<String>,
     /// A hash of what the model says, without comments or layout: two models with the same name are the
     /// same when this is (a collision, 2^-64, would keep the first). The tokens are not kept: they are
     /// several times the size of the file.
@@ -186,6 +188,8 @@ struct Lexed {
     end: u32,
     /// The comments that reach the database, with the index of the token that follows each.
     notes: Vec<(usize, Note)>,
+    /// The first `!!@` annotation that `ili2gpkg` refuses, as its error says.
+    malformed: Option<String>,
 }
 
 fn is_blank(c: char) -> bool {
@@ -207,6 +211,42 @@ const RESERVED: &str = "\
     TRANSFER TRANSIENT TRANSLATION TYPE UNDEFINED UNION UNIQUE UNIT UNQUALIFIED URI VALIGNMENT VERSION \
     VERTEX VERTEXINFO VIEW WHEN WHERE WITH WITHOUT";
 
+/// Whether `ili2c` reads the annotation before this token: it starts a model, topic, class,
+/// structure, association, view, function, graphic, basket, constraint, attribute or role. Before
+/// the other keywords, such as `DOMAIN`, `UNIT`, `OID`, `BASKET` and `END`, and before a symbol, it
+/// is not read.
+fn reads_annotation(tok: &Tok) -> bool {
+    match tok {
+        Tok::Id(k) => {
+            !reserved(k)
+                || matches!(
+                    k.as_str(),
+                    "CONTRACTED"
+                        | "REFSYSTEM"
+                        | "SYMBOLOGY"
+                        | "TYPE"
+                        | "MODEL"
+                        | "TOPIC"
+                        | "VIEW"
+                        | "CLASS"
+                        | "STRUCTURE"
+                        | "ASSOCIATION"
+                        | "FUNCTION"
+                        | "GRAPHIC"
+                        | "SIGN"
+                        | "MANDATORY"
+                        | "CONSTRAINT"
+                        | "EXISTENCE"
+                        | "UNIQUE"
+                        | "SET"
+                        | "CONTINUOUS"
+                        | "SUBDIVISION"
+                )
+        }
+        _ => false,
+    }
+}
+
 fn reserved(word: &str) -> bool {
     RESERVED.split_whitespace().any(|w| w == word)
 }
@@ -216,8 +256,8 @@ fn lex(text: &str) -> Res<Lexed> {
     let (mut i, mut line) = (0usize, 1u32);
     let mut tokens: Vec<(Tok, u32)> = Vec::new();
     let mut notes: Vec<(usize, Note)> = Vec::new();
-    // The `!!@` annotations that are not `key=value` pairs: the token after each, the line and the text.
-    let mut malformed: Vec<(usize, u32, String)> = Vec::new();
+    // The text of each `!!@` line, trimmed, with the index of the token that follows it.
+    let mut annotations: Vec<(usize, String)> = Vec::new();
     while i < c.len() {
         let ch = c[i];
         let next = c.get(i + 1).copied();
@@ -255,11 +295,8 @@ fn lex(text: &str) -> Res<Lexed> {
                     i += 1;
                 }
                 if c.get(start + 2) == Some(&'@') {
-                    match metavalue(&c[start + 3..i]) {
-                        Ok(Some(name)) => notes.push((tokens.len(), Note::DisplayName(name))),
-                        Ok(None) => {}
-                        Err(()) => malformed.push((tokens.len(), line, c[start + 3..i].iter().collect())),
-                    }
+                    let text: String = c[start + 3..i].iter().collect();
+                    annotations.push((tokens.len(), text.trim_matches(|x| x <= ' ').to_string()));
                 }
             }
             // An explanation, `// ... //` (manual 2.2.6), is a comment too.
@@ -368,66 +405,99 @@ fn lex(text: &str) -> Res<Lexed> {
             }
         }
     }
-    // `ili2gpkg` refuses a malformed annotation before anything it describes, and ignores it before
-    // `DOMAIN`, `OID`, `BASKET`, `END` and at the end of the text.
-    for (at, line, text) in malformed {
-        let ignored = match tokens.get(at) {
-            None => true,
-            Some((Tok::Id(k), _)) => matches!(k.as_str(), "DOMAIN" | "OID" | "BASKET" | "END"),
-            Some(_) => false,
-        };
-        if !ignored {
-            return Err(format!("line {line}: failed to parse Metavalue <{}>", text.trim()));
+    // The `!!@` lines before one token are one annotation, joined with `;` (`getMetaValues` of ili2c).
+    // `ili2gpkg` refuses it when it is not `key=value` pairs and a token that reads it follows; the
+    // lexer only records that: the other imports ignore annotations, and `ili2db` refuses it.
+    let mut refused = None;
+    for group in annotations.chunk_by(|x, y| x.0 == y.0) {
+        let at = group[0].0;
+        let joined: Vec<char> = group.iter().map(|g| g.1.as_str()).collect::<Vec<_>>().join(";").chars().collect();
+        match metavalue(&joined) {
+            Ok(Some(name)) => notes.push((at, Note::DisplayName(name))),
+            Ok(None) => {}
+            Err(()) => {
+                if let Some(&(_, at_line)) = tokens.get(at).filter(|t| reads_annotation(&t.0)) {
+                    // Without the text: a file that is not a model must not give its content back.
+                    refused.get_or_insert_with(|| format!("line {at_line}: failed to parse Metavalue"));
+                }
+            }
         }
     }
-    Ok(Lexed { tokens, end: line, notes })
+    notes.sort_by_key(|n| n.0);
+    Ok(Lexed { tokens, end: line, notes, malformed: refused })
+}
+
+/// The white space of the annotations' grammar (`metavalue.g` of ili2c).
+fn blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\x0c' | '\r' | '\n')
 }
 
 /// The `ili2db.dispName` of the `key=value; ...` pairs of a `!!@` annotation, as `ili2gpkg` reads
-/// it: a quoted value keeps its backslashes, the last of two wins, and an empty one is no name.
-/// `Err` when the text is not such pairs: a key with no `=`, an empty or an unquoted value with a
-/// space or a quote, or a quote that does not close.
-fn metavalue(body: &[char]) -> std::result::Result<Option<String>, ()> {
-    let text: String = body.iter().collect();
-    let mut rest = text.trim();
-    let mut name = None;
-    while !rest.is_empty() {
-        if let Some(r) = rest.strip_prefix(';') {
-            rest = r.trim_start();
-            continue;
+/// it (the grammar `metavalue.g` of ili2c 5.6.3): the last of two wins, a quoted value keeps its
+/// backslashes and loses the white space at its ends, and an empty one clears the name. `Err` when
+/// the text is not such pairs: a key that is not made of plain characters, an empty or a plain value
+/// with `=`, `,`, `"` or white space, a quote that does not close, or a `\` that is not `\"`, `\\` or
+/// `\uXXXX`.
+fn metavalue(c: &[char]) -> std::result::Result<Option<String>, ()> {
+    let skip = |mut i: usize| {
+        while c.get(i).copied().is_some_and(blank) {
+            i += 1;
         }
-        let (key, after) = rest.split_once('=').ok_or(())?;
-        let key = key.trim();
-        if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c == ';' || c == '"') {
+        i
+    };
+    let plain = |i: usize| c[i..].iter().take_while(|&&x| !blank(x) && !"=;,\"".contains(x)).count();
+    let mut name = None;
+    let mut i = skip(0);
+    while i < c.len() {
+        let n = plain(i);
+        let key: String = c[i..i + n].iter().collect();
+        i = skip(i + n);
+        if n == 0 || c.get(i) != Some(&'=') {
             return Err(());
         }
-        let after = after.trim_start();
-        let (value, next) = match after.strip_prefix('"') {
-            Some(quoted) => {
-                let mut escaped = false;
-                let end = quoted.find(|c| {
-                    let close = c == '"' && !escaped;
-                    escaped = c == '\\' && !escaped;
-                    close
-                });
-                let end = end.ok_or(())?;
-                (&quoted[..end], &quoted[end + 1..])
-            }
-            None => {
-                let end = after.find(|c: char| c == ';' || c.is_whitespace()).unwrap_or(after.len());
-                if end == 0 || after[..end].contains('"') {
-                    return Err(());
+        i = skip(i + 1);
+        let value: String = if c.get(i) == Some(&'"') {
+            let start = i + 1;
+            i = start;
+            loop {
+                match c.get(i) {
+                    None => return Err(()),
+                    Some('"') => break,
+                    Some('\\') => match c.get(i + 1) {
+                        Some('"' | '\\') => i += 2,
+                        Some('u') => {
+                            hex4(c, i + 2).ok_or(())?;
+                            i += 6;
+                        }
+                        _ => return Err(()),
+                    },
+                    Some(_) => i += 1,
                 }
-                (&after[..end], &after[end..])
             }
+            i += 1;
+            c[start..i - 1].iter().collect()
+        } else {
+            let n = plain(i);
+            if n == 0 {
+                return Err(());
+            }
+            i += n;
+            c[i - n..i].iter().collect()
         };
         if key == "ili2db.dispName" {
-            name = Some(value.to_string());
+            name = Some(value.trim_matches(|x| x <= ' ').to_string());
         }
-        let next = next.trim_start();
-        rest = if next.is_empty() { next } else { next.strip_prefix(';').ok_or(())?.trim_start() };
+        i = skip(i);
+        match c.get(i) {
+            None => break,
+            Some(';') => {}
+            Some(_) => return Err(()),
+        }
+        while c.get(i) == Some(&';') {
+            i = skip(i + 1);
+        }
     }
-    Ok(name.filter(|n| !n.is_empty()))
+    Ok(name)
 }
 
 /// The text of a `/** */` comment as `ili2gpkg` keeps it: each line without its indentation and its
@@ -895,7 +965,7 @@ impl Parser {
             Note::DisplayName(name) => Some(name.clone()),
             Note::Documentation(_) => None,
         });
-        names.last()
+        names.last().filter(|n| !n.is_empty())
     }
 
     fn attribute(&mut self) -> Res<Attribute> {
@@ -1426,7 +1496,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Model>> {
     let fail = |e: String| Error::InvalidData(format!("INTERLIS model: {e}"));
     let lexed = lex(&text).map_err(fail)?;
     let mut parser = Parser { t: lexed.tokens, end: lexed.end, i: 0, notes: lexed.notes, unmapped: None };
-    parser.models().map_err(fail)
+    let mut models = parser.models().map_err(fail)?;
+    models.iter_mut().for_each(|m| m.malformed.clone_from(&lexed.malformed));
+    Ok(models)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2505,10 +2577,12 @@ mod tests {
     fn ili_the_last_display_name_of_an_annotation_wins() {
         let body: Vec<char> = " ili2db.dispName=Uno; a=1; ili2db.dispName=Dos".chars().collect();
         assert_eq!(metavalue(&body), Ok(Some("Dos".to_string())));
+        let body: Vec<char> = "ili2db.dispName=\"\tBox \"".chars().collect();
+        assert_eq!(metavalue(&body), Ok(Some("Box".to_string())), "the white space at its ends goes");
     }
 
     #[test]
-    fn ili_an_annotation_that_ili2gpkg_cannot_parse_is_refused_where_it_reads_it() {
+    fn ili_an_annotation_that_ili2gpkg_cannot_parse_is_recorded_where_it_reads_it() {
         for bad in [
             "ili2db.dispName=\"Caja",
             "ili2db.dispName=\"Uno\"; ili2db.dispName=\"Dos",
@@ -2519,20 +2593,59 @@ mod tests {
             "ili2db.dispName=ab\"c",
             "a b=1",
             "hola mundo",
+            "ili2db.dispName=A=B",
+            "ili2db.dispName=A,B",
+            "a,b=1",
+            "; ili2db.dispName=Caja",
+            "ili2db.dispName=\"a\\qb\"",
+            "ili2db.dispName=\"a\\u41b\"",
+            "ili2db.dispName=\"A\"x=1",
         ] {
             let ili = format!(
                 "INTERLIS 2.3;\nMODEL M (en) AT \"http://u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n!!@ {bad}\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n"
             );
-            let err = lex(&ili).map(|_| ()).unwrap_err();
+            let err = lex(&ili).unwrap().malformed.unwrap_or_default();
             assert!(err.contains("failed to parse Metavalue"), "{bad}: {err}");
         }
-        for fine in ["ili2db.dispName=\"\"; otro=1", "ili2db.dispName=\"A\";", "a=1;; b=2", "ili2db.dispName = \"con espacios\" ", ""] {
+        for fine in [
+            "ili2db.dispName=A\u{a0}B",
+            "ili2db.dispName=\"A=B,C\"",
+            "ili2db.dispName=\"a\\u0041b\"",
+            "ili2db.dispName=\"\"; otro=1",
+            "ili2db.dispName=\"A\";",
+            "a=1;; b=2",
+            "ili2db.dispName = \"con espacios\" ",
+            "",
+        ] {
             let body: Vec<char> = fine.chars().collect();
             assert!(metavalue(&body).is_ok(), "{fine}");
         }
-        // Before `END`, `DOMAIN`, `OID`, `BASKET` and at the end it is not read.
-        let loose = "INTERLIS 2.3;\nMODEL M (en) AT \"http://u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n   x : TEXT*5;\n!!@ flag\n  END C;\n END T;\nEND M.\n!!@ flag\n";
-        assert!(lex(loose).is_ok());
+        // Before `END`, `DOMAIN`, `UNIT`, `OID`, `BASKET`, a symbol and at the end it is not read.
+        let loose = "INTERLIS 2.3;\nMODEL M (en) AT \"http://u\" VERSION \"1\" =\n!!@ flag\n DOMAIN D = TEXT*3;\n!!@ flag\n UNIT Cm [cm] = 0.01 [INTERLIS.m];\n TOPIC T =\n!!@ flag\n  OID AS INTERLIS.UUIDOID;\n  CLASS C =\n   x : TEXT*5;\n!!@ flag\n  END C;\n END T;\nEND M.\n!!@ flag\n";
+        assert!(lex(loose).unwrap().malformed.is_none());
+    }
+
+    #[test]
+    fn ili_the_annotations_before_a_token_are_one_joined_with_a_semicolon() {
+        let model = |lines: &str| {
+            format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n{lines}  CLASS C =\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n"
+            )
+        };
+        let name = |lines: &str| {
+            let lexed = lex(&model(lines)).unwrap();
+            assert!(lexed.malformed.is_none(), "{lines}");
+            lexed.notes.iter().find_map(|n| if let Note::DisplayName(d) = &n.1 { Some(d.clone()) } else { None })
+        };
+        // Joined: `a=1;ili2db.dispName=A`, which is fine, and `"A;B"`, a quote that closes on the next line.
+        assert_eq!(name("!!@ a=1\n!!@ ili2db.dispName=A\n").as_deref(), Some("A"));
+        assert_eq!(name("!!@ ili2db.dispName=\"A \n!!@  B\"\n").as_deref(), Some("A;B"));
+        assert_eq!(name("!!@ a=1;\n!!@ ;ili2db.dispName=A\n").as_deref(), Some("A"));
+        assert_eq!(name("!!@ ili2db.dispName=A\n/** d */\n\n!!@ ili2db.dispName=\"\"\n"), Some(String::new()));
+        // Joined they are not pairs: `a=;1`, `;ili2db.dispName=A` and `ili2db.dispName=A;flag`.
+        for lines in ["!!@ a=\n!!@ 1\n", "!!@\n!!@ ili2db.dispName=A\n", "!!@ ili2db.dispName=A\n!!@ flag\n"] {
+            assert!(lex(&model(lines)).unwrap().malformed.is_some(), "{lines}");
+        }
     }
 
     #[test]
