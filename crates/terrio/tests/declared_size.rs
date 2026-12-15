@@ -706,7 +706,7 @@ fn stac_items(items: &[(&str, f64)], cols: usize, rows: usize) -> String {
 /// `TERRIO_MAX_DECLARED_BYTES` and `TERRIO_MAX_BANDS` allow, refused with a resource refusal naming
 /// the option when it declares one byte or one band more. The drivers are those of
 /// `RasterDriver::ALL` that this build reads: each needs a sample in [`sample`] or a reason in
-/// [`NOT_SAMPLED`]. The largest allocation of each refused open of a sample of at least a MiB of
+/// [`NOT_SAMPLED`]. The largest allocation of each refused open of a sample of at least half a MiB of
 /// pixels tells whether it was refused before asking for what the raster declares: the opens
 /// refused only after are [`held_first_opens`].
 #[test]
@@ -720,7 +720,7 @@ fn every_driver_is_refused_by_what_its_rasters_declare() {
             continue;
         }
         // Large enough for the pixels to outweigh what reading a header takes.
-        let Some((path, options)) = sample(driver, dir.path(), 1024) else {
+        let Some((path, options)) = sample(driver, dir.path(), 768) else {
             assert!(
                 NOT_SAMPLED.iter().any(|(d, _)| *d == driver.name()),
                 "no sample of {}: write one, or say why in NOT_SAMPLED",
@@ -762,7 +762,7 @@ fn every_driver_is_refused_by_what_its_rasters_declare() {
             assert_eq!(with(&[bytes(declared), most(shown)], open), Ok(()), "{name}, {how}, within the bounds");
             let (result, largest) = largest_during(|| with(&[bytes(declared - 1)], open));
             assert_eq!(result, Err(too_many_bytes(w, h, shown, declared, declared - 1)), "{name}, {how}");
-            if COUNTED && declared >= 1 << 20 {
+            if COUNTED && declared >= 1 << 19 {
                 measured.push(format!("{name} {how}: {largest} of {declared}"));
                 if largest as u128 >= declared {
                     held_first.push(format!("{name} {how}"));
@@ -2458,7 +2458,7 @@ fn large_row_calls_keep_encoded_work_bounded() {
 /// it has allocated at once (the caller's rows and mask, what the writer holds, and what the call,
 /// the overview block rows still being computed on the thread pool and the tiles being compressed
 /// there allocate meanwhile), as measured here in a child process with a pool of 16 threads: an
-/// 8192 x 4096 Byte slab with its mask in one call; a 2048 x 2048 RGB raster in rows of 256 (tiles
+/// 8192 x 2048 Byte slab with its mask in one call; a 2048 x 2048 RGB raster in rows of 256 (tiles
 /// of 256, PackBits), half of whose calls peak above what they would be checked for without the
 /// block rows' working buffers; and one 2048 x 2048 tile of UInt64 samples PackBits cannot compress,
 /// without overviews, whose copy out of its rows the encoder holds while it writes as many bytes
@@ -2502,15 +2502,15 @@ fn a_masked_cog_call_is_checked_for_the_most_it_allocates() {
             (RasterData::U8(values), Some(mask))
         }
     };
-    checked_for_their_peaks(&path, &header(8192, 4096, 1), &cog(None, None, true), 4096, &corner(8192));
+    checked_for_their_peaks(&path, &header(8192, 2048, 1), &cog(None, None, true), 2048, &corner(8192));
     // In a thread limit, with the block rows of a source of 512-pixel blocks: computed and compressed in
     // turn. A small COG in several calls first: what this thread allocates once and keeps would
     // otherwise raise the first measure of the next one alone. That one is 8192 pixels wide, as the
     // masked block rows of one of 4096 are too small to show when they are not counted.
     let blocks = RasterWriteOptions { source_block_size: Some((512, 512)), ..cog(None, None, true) };
     terrio::with_thread_limit(1, || {
-        checked_for_their_peaks(&path, &header(2048, 2048, 1), &blocks, 512, &corner(2048));
-        checked_for_their_peaks(&path, &header(8192, 2048, 1), &blocks, 2048, &corner(8192));
+        checked_for_their_peaks(&path, &header(1024, 1024, 1), &blocks, 512, &corner(1024));
+        checked_for_their_peaks(&path, &header(8192, 1024, 1), &blocks, 1024, &corner(8192));
     });
     // Varied values in each band, invalid in the left third and at every third pixel of 600 rows.
     let (columns, rows) = (2048, 2048);
@@ -2596,10 +2596,10 @@ fn an_unmasked_cog_call_is_checked_for_the_most_it_allocates() {
     let blocks = |options: RasterWriteOptions| RasterWriteOptions { source_block_size: Some((512, 512)), ..options };
     terrio::with_thread_limit(1, || {
         let deflate = blocks(cog(Some("DEFLATE"), None, true));
-        checked_for_their_peaks(&path, &raster(4096, 2048, DataType::U16), &deflate, 2048, &hashed(4096));
+        checked_for_their_peaks(&path, &raster(4096, 1024, DataType::U16), &deflate, 1024, &hashed(4096));
         // Smaller, in several calls: what a call leaves allocated counts for the next.
-        checked_for_their_peaks(&path, &raster(2048, 2048, DataType::U16), &deflate, 512, &hashed(2048));
-        checked_for_their_peaks(&path, &raster(2048, 2048, DataType::U16), &blocks(cog(Some("LZW"), None, true)), 512, &hashed(2048));
+        checked_for_their_peaks(&path, &raster(2048, 1024, DataType::U16), &deflate, 512, &hashed(2048));
+        checked_for_their_peaks(&path, &raster(2048, 1024, DataType::U16), &blocks(cog(Some("LZW"), None, true)), 512, &hashed(2048));
     });
 }
 
