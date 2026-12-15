@@ -3,7 +3,8 @@
 // GeoPackage and FlatGeobuf reuse this validation policy; it is not a claim of
 // matching those GDAL drivers' handling of malformed CRS definitions.
 
-//! Shared validation of stored vector CRS definitions, without requiring parser support.
+//! Shared validation of stored vector CRS definitions, without requiring parser support. The
+//! Zarr driver applies the same form check to a `proj:wkt2` terrio cannot read.
 
 use crate::crs::SpatialRef;
 
@@ -32,8 +33,9 @@ pub(super) fn definition<'a>(text: &'a str, source: Option<&str>) -> Option<&'a 
     None
 }
 
-/// Quotes diagnostic text using the whitespace/control policy of [`quoted_as_space`].
-pub(super) fn quote_text(text: &str) -> String {
+/// Quotes diagnostic text using the whitespace/control policy of [`quoted_as_space`]. The Zarr
+/// driver quotes an unreadable `proj:wkt2` with it too.
+pub(crate) fn quote_text(text: &str) -> String {
     text.chars().map(|c| if quoted_as_space(c) { ' ' } else { c }).collect()
 }
 
@@ -93,7 +95,7 @@ fn crs_wkt_opener(text: &str) -> Option<usize> {
 /// nothing after it but another definition, on the next line or after a comma (`,VERTCS[...]`); or
 /// a reference (`is_crs_reference`). The roots are taken one after the other, and their brackets
 /// counted, not parsed: WKT may nest deeper than a parser recurses.
-fn is_crs_definition(text: &str) -> bool {
+pub(crate) fn is_crs_definition(text: &str) -> bool {
     let mut text = text.trim();
     loop {
         if !text.contains(['[', '(']) {

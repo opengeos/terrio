@@ -350,6 +350,36 @@ test("vector layers as Arrow IPC streams, and back", { skip: needs("parquet") },
   assert.throws(() => ds.toArrowIPC(0, { geometryEncoding: "nope" }), /unknown geometry encoding/);
 });
 
+test("GeoParquet ZSTD is written with zrip and read back", { skip: needs("parquet") }, () => {
+  const fc = { type: "FeatureCollection", features: [] };
+  for (let i = 0; i < 50; i++) {
+    fc.features.push({ type: "Feature", properties: { n: i, name: `p${i % 5}` }, geometry: { type: "Point", coordinates: [i * 0.5, -i * 0.25] } });
+  }
+  const ds = terrio.fromGeoJSON(fc, "pts");
+  const frames = (bytes) => {
+    let n = 0;
+    for (let i = 0; i + 3 < bytes.length; i++) n += bytes[i] === 0x28 && bytes[i + 1] === 0xb5 && bytes[i + 2] === 0x2f && bytes[i + 3] === 0xfd;
+    return n;
+  };
+  const plain = ds.toBytes("pts.parquet", { creationOptions: { COMPRESSION: "NONE", ROW_GROUP_SIZE: "16" } });
+  assert.equal(frames(plain), 0);
+  const opened = terrio.open(plain, "pts.parquet");
+  const expected = opened.toGeoJSON();
+  opened.free();
+  // Levels inside and outside zrip's -7 to 4, the default (9) included.
+  for (const level of [undefined, "1", "-10"]) {
+    const creationOptions = { COMPRESSION: "ZSTD", ROW_GROUP_SIZE: "16", ...(level && { COMPRESSION_LEVEL: level }) };
+    const bytes = ds.toBytes("pts.parquet", { creationOptions });
+    // Every chunk of the 4 row groups' 3 columns (n, name, geometry) holds a compressed
+    // page; the plain file, with no frame, shows the data itself holds no stray magic.
+    assert.ok(frames(bytes) >= 12, `level ${level}: ${frames(bytes)} frames`);
+    const back = terrio.open(bytes, "pts.parquet");
+    assert.deepEqual(back.toGeoJSON(), expected);
+    back.free();
+  }
+  ds.free();
+});
+
 test("CityJSON late root type retains vertical XYZ and unknown CRS", () => {
   const doc = {
     vertices: [[10, 20, 30], [10, 21, 30], [10, 21, 31]],

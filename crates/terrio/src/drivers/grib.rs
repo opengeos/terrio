@@ -3137,7 +3137,7 @@ mod tests {
     #[test]
     fn damaged_files_do_not_panic() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/grib");
-        let mut reads = 0;
+        let mut files = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|e| e != "grib2") {
@@ -3147,16 +3147,29 @@ mod tests {
             if bytes.len() > 8 << 10 {
                 continue;
             }
-            for i in 0..bytes.len() {
-                for v in [0x00, 0xff, bytes[i].wrapping_add(1), bytes[i] ^ 0x80] {
-                    let mut b = bytes.clone();
-                    b[i] = v;
-                    let _ = super::read_bytes(&b);
-                    reads += 1;
-                }
-                let _ = super::read_bytes(&bytes[..i]);
-            }
+            files.push(bytes);
         }
+        // Each thread damages every `THREADS`th byte of each file: they share the work evenly.
+        const THREADS: usize = 4;
+        let damage = |first: usize| {
+            let mut reads = 0;
+            for bytes in &files {
+                for i in (first..bytes.len()).step_by(THREADS) {
+                    for v in [0x00, 0xff, bytes[i].wrapping_add(1), bytes[i] ^ 0x80] {
+                        let mut b = bytes.clone();
+                        b[i] = v;
+                        let _ = super::read_bytes(&b);
+                        reads += 1;
+                    }
+                    let _ = super::read_bytes(&bytes[..i]);
+                }
+            }
+            reads
+        };
+        let reads: usize = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..THREADS).map(|first| s.spawn(move || damage(first))).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
         assert!(reads > 10_000, "{reads}");
     }
 
