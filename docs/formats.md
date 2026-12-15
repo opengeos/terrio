@@ -1804,8 +1804,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   the specification makes the default), a `geometry_bbox` covering column (Float32 as GDAL
   writes it, rounded outward so each box contains its geometry; a bounding-box read still
   tests the geometry, so its rows are exact), and row groups of
-  65536 rows with statistics, Snappy-compressed; the `COMPRESSION` (`ZSTD` needs the `libzstd`
-  feature), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
+  65536 rows with statistics, Snappy-compressed; the `COMPRESSION` (`ZSTD` with the zstd C library in builds with
+  the `libzstd` feature, else with `zrip`, which writes levels above 4 at 4), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
   GDAL's do. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
