@@ -385,6 +385,10 @@ name = "hgt_allow_list"
 path = "tests/hgt_allow_list.rs"
 
 [[test]]
+name = "warp_band_info"
+path = "tests/warp_band_info.rs"
+
+[[test]]
 name = "lazy_assign"
 path = "tests/lazy_assign.rs"
 
