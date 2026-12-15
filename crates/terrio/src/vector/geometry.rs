@@ -774,8 +774,7 @@ impl Geometry {
 
     /// Decode from ISO WKB or EWKB.
     pub fn from_wkb(data: &[u8]) -> Result<Self> {
-        crate::drivers::vector::wkb::from_wkb(data)
-            .ok_or_else(|| GeoError::InvalidWkb { offset: 0, msg: "invalid or unsupported WKB geometry".into() })
+        crate::drivers::vector::wkb::from_wkb_result(data)
     }
 
     /// Encode to little-endian PostGIS EWKB, preserving circular-arc curves, Z/M dimensions, and
@@ -791,8 +790,7 @@ impl Geometry {
     /// `srid` is `Some(srid)` when the outermost EWKB header carries the SRID flag
     /// (`0x2000_0000`), and `None` otherwise. Rejects invalid byte orders and trailing bytes.
     pub fn from_ewkb(data: &[u8]) -> Result<(Self, Option<i32>)> {
-        crate::drivers::vector::wkb::from_ewkb(data)
-            .ok_or_else(|| GeoError::InvalidWkb { offset: 0, msg: "invalid or unsupported EWKB geometry".into() })
+        crate::drivers::vector::wkb::from_ewkb_result(data)
     }
 
     // ── GeoPackage WKB (GP header + ISO WKB) ─────────────────────────────────
