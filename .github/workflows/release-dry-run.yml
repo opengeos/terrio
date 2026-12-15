@@ -90,16 +90,25 @@ jobs:
         run: |
           node js/build.mjs
           node .github/scripts/npm-notices.mjs js/pkg
-      - name: Check its name and version, and pack it
-        working-directory: js/pkg
+      # terrio-js, and the threaded and memory64 modules' packages built next to it, which it names
+      # as optional dependencies at its version. Each must stay under the 150 MB a package jsDelivr
+      # serves (unpacked); terrio-js 0.14.0 was over it with both modules inside.
+      - name: Check their names, versions and sizes, and pack them
         run: |
-          name=$(node -p "require('./package.json').name")
-          version=$(node -p "require('./package.json').version")
-          expected=$(cargo metadata --no-deps --format-version 1 --manifest-path ../../Cargo.toml | jq -r '.packages[] | select(.name == "terrio") | .version')
-          echo "$name $version (terrio $expected)"
-          test "$name" = terrio-js
-          test "$version" = "$expected"
-          npm pack --dry-run
+          expected=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "terrio") | .version')
+          for pair in pkg:terrio-js pkg-threads:terrio-js-threads pkg-memory64:terrio-js-memory64; do
+            dir=js/${pair%%:*}
+            name=$(node -p "require('./$dir/package.json').name")
+            version=$(node -p "require('./$dir/package.json').version")
+            echo "$name $version (terrio $expected)"
+            test "$name" = "${pair#*:}"
+            test "$version" = "$expected"
+            size=$(cd "$dir" && npm pack --dry-run --json | jq '[.[]][0].unpackedSize')
+            echo "$name: $size bytes unpacked"
+            test "$size" -lt 150000000 || { echo "::error::$name is $size bytes unpacked, over jsDelivr's 150 MB"; exit 1; }
+          done
+          test "$(node -p "require('./js/pkg/package.json').optionalDependencies['terrio-js-threads']")" = "$expected"
+          test "$(node -p "require('./js/pkg/package.json').optionalDependencies['terrio-js-memory64']")" = "$expected"
       # The npm package `terrio-crs` (js/crs): the CRS engine alone, at the terrio-crs crate's
       # version.
       - name: Build terrio-crs as the release does, and test it

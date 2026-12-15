@@ -2224,6 +2224,40 @@ mod tests {
         assert!(target.exists());
     }
 
+    /// A file not sorted as its header says is converted whole once the stream gives up: the output
+    /// that was there stays until the whole conversion writes, and a whole conversion that fails
+    /// before writing keeps it.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn an_unsorted_file_converted_over_an_existing_output_keeps_it_until_the_whole_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("map.osm.pbf");
+        let target = dir.path().join("points.geojson");
+        let mut options = crate::stream::ConvertOptions::default();
+        options.open.layers = vec!["points".into()];
+        let convert = || crate::stream::convert(source.to_str().unwrap(), target.to_str().unwrap(), &options);
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        // The objects are not in the order the header says, and a block after them is damaged.
+        let (n, w, r) = objects();
+        let mut damaged = pbf(&[vec![w], vec![n], vec![r]]);
+        damaged.extend_from_slice(&[0, 0, 0, 5, 1, 2, 3, 4, 5]);
+        std::fs::write(&source, &damaged).unwrap();
+        std::fs::write(&target, "old").unwrap();
+        let before = names();
+        assert!(convert().is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(names(), before);
+        let (n, w, r) = objects();
+        std::fs::write(&source, pbf(&[vec![w], vec![n], vec![r]])).unwrap();
+        convert().unwrap();
+        assert!(std::fs::read_to_string(&target).unwrap().contains("FeatureCollection"));
+        assert_eq!(names(), before);
+    }
+
     /// [`objects`] with a feature in every layer: node 6, tagged with a name (a point), a route
     /// using the street (a multilinestring) and a restriction using node 5 and the street (an
     /// other relation).

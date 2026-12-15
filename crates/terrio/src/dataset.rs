@@ -2579,6 +2579,25 @@ pub(crate) fn color_options(ds: &RasterDataset, path: &str, options: &RasterWrit
     })
 }
 
+/// Refuses an output that is not a local file or directory, as [`ensure_writable_location`]
+/// refuses it, for the writers that create their output's directory or stage the output beside
+/// it. They also take a local name that reads as an archive (`index.shp.zip`, `parts.zip`), which
+/// they write as a file or directory of that name; a member of an archive (`out.zip!store.zarr`,
+/// `/vsizip/...`) or a byte range (`/vsisubfile/...`) is refused.
+pub(crate) fn ensure_local_output(path: &str) -> Result<()> {
+    let local_archive = match vfs::Location::parse(path) {
+        vfs::Location::Zip { archive, inner: None } => *archive == vfs::Location::Local(path.into()),
+        _ => false,
+    };
+    if local_archive && !names_location(path) { Ok(()) } else { ensure_writable_location(path) }
+}
+
+/// [`ensure_local_output`] for a [`std::path::Path`], checked as text: a name that is not UTF-8
+/// keeps its prefix (`s3://`, `/vsis3/`), so it is refused like any other location.
+pub(crate) fn ensure_local_output_path(path: &std::path::Path) -> Result<()> {
+    ensure_local_output(&path.to_string_lossy())
+}
+
 /// Writes `raster`, declaring `nodata`. `sidecar`: the band nodata the caller then writes to a
 /// GeoTIFF's `.aux.xml`; `None` when the sidecar already there is kept (see
 /// `TiffOptions::sparse_unless_sidecar_differs`).
@@ -2796,7 +2815,8 @@ impl VectorWriteOptions {
     /// [`fid_column`](Self::fid_column)), and other formats CSV's
     /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
     /// ([`GeoJsonOptions::set`]). GeoParquet takes `COMPRESSION` (`NONE`, `SNAPPY`, `GZIP`,
-    /// `BROTLI`, `ZSTD` with the `libzstd` feature, `LZ4_RAW`, `LZ4_HADOOP`), `COMPRESSION_LEVEL`,
+    /// `BROTLI`, `ZSTD`, `LZ4_RAW`, `LZ4_HADOOP`; without the `libzstd` feature, `ZSTD` levels outside
+    /// -7 to 4 are written at the nearest), `COMPRESSION_LEVEL`,
     /// `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` or `GEOARROW_INTERLEAVED` for a native GeoArrow column of
     /// the type of the features) and `SORT_BY_BBOX` (`YES` writes the rows in the Hilbert order of
     /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`NO` leaves out
@@ -3016,10 +3036,23 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     Err(Error::InvalidArgument("kmz_resources applies to KMZ output".into()))
 }
 
+/// Whether `path` starts with a prefix of the locations terrio reads (URLs, objects, or any GDAL
+/// `/vsi<name>/` virtual file system other than `/vsimem/`), or wraps one inside a subdataset name
+/// (`NETCDF:"https://...":var`). [`vfs::Location::parse`] reads such a name as a local path when
+/// its bucket, account or byte range is not valid (`s3://user:password@bucket/...`), or when its
+/// `/vsi*` prefix or subdataset wrapper is not one it strips, but it names no local output. Other
+/// schemes (`ftp://`) name local paths.
+fn names_location(path: &str) -> bool {
+    const PREFIXES: [&str; 5] = ["http://", "https://", "s3://", "gs://", "az://"];
+    PREFIXES.iter().any(|prefix| path.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)))
+        || (vfs::has_vsi_prefix(path) && !path.starts_with("/vsimem/"))
+        || vfs::wraps_location(path)
+}
+
 /// Refuses an output that is not a local file, named as [`vfs::shown_local_path`] shows a name: a
 /// location without its userinfo, query and fragment.
 pub(crate) fn ensure_writable_location(path: &str) -> Result<()> {
-    if !vfs::Location::parse(path).is_local() {
+    if !vfs::Location::parse(path).is_local() || names_location(path) {
         let shown = vfs::shown_local_path(path);
         return Err(Error::Unsupported(format!("cannot write to '{shown}': only local outputs are supported")));
     }

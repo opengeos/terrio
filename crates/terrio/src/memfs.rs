@@ -297,6 +297,19 @@ pub(crate) fn remove_file(p: &Path) -> bool {
     key(p).is_some_and(|k| files().remove(&k).is_some())
 }
 
+/// Removes a directory and everything under it, in memory or on disk (what could not be removed is left, and is
+/// the error).
+pub(crate) fn remove_dir_all(p: &Path) -> std::io::Result<()> {
+    match key(p) {
+        Some(k) => {
+            let prefix = format!("{k}/");
+            files().retain(|f, _| *f != k && !f.starts_with(&prefix));
+            Ok(())
+        }
+        None => std::fs::remove_dir_all(p),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

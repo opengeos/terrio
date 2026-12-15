@@ -14,7 +14,9 @@ pub enum ParquetCompression {
     Gzip,
     /// `BROTLI`.
     Brotli,
-    /// `ZSTD`. Written only by builds with the `libzstd` feature.
+    /// `ZSTD`: with the zstd C library in builds with the `libzstd` feature, else with `zrip`
+    /// (pure Rust), which writes levels -7 to 4 (0 at zstd's default, 3): a level outside them is
+    /// written at the nearest.
     Zstd,
     /// `LZ4_RAW`.
     Lz4Raw,
@@ -180,19 +182,14 @@ impl ParquetOptions {
     }
 
     /// Checks the options together, before a file is created: a row group of at least one row, a
-    /// codec this build writes (`ZSTD` needs the `libzstd` feature), and a level only for a codec
-    /// that has levels, within its range.
+    /// level only for a codec that has levels, within its range.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a row group of no rows or a level the codec does not take,
-    /// [`Error::Unsupported`] for `ZSTD` in a build without `libzstd`.
+    /// [`Error::InvalidArgument`] for a row group of no rows or a level the codec does not take.
     pub fn check(&self) -> Result<()> {
         if self.row_group_size == 0 {
             return Err(Error::InvalidArgument("Parquet ROW_GROUP_SIZE must be a positive integer".into()));
-        }
-        if cfg!(not(feature = "libzstd")) && self.compression == ParquetCompression::Zstd {
-            return Err(Error::Unsupported("Parquet ZSTD compression needs a build with the libzstd feature".into()));
         }
         let Some(level) = self.compression_level else { return Ok(()) };
         match self.levels() {

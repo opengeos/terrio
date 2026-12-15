@@ -1590,7 +1590,7 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "warped-vrt", "grib",
+                                                   "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "warped-vrt", "xarray-reproject", "grib",
                                                    "netcdf", "hdf5", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "cli-vector", "geoparquet-real"]
@@ -1625,9 +1625,10 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/shapefile_codepages.rs"]) == ["shapefile"]
     assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geojson", "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                        "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "warp", "vectorize",
-                                                       "vector-ops", "osm"]
-    assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops", "warped-vrt"]
-    assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp", "warped-vrt"]
+                                                       "vector-ops", "osm", "xarray-reproject"]
+    assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops", "warped-vrt", "xarray-reproject"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp", "warped-vrt", "xarray-reproject"]
+    assert perf_matrix.touched(["python/python/terrio/xarray/_accessor.py"]) == ["xarray-reproject"]
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
     assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/ops/vector_clip.rs"]) == ["vector-ops"]
@@ -4368,6 +4369,72 @@ def test_warped_vrt_reads_rows_of_tiles_with_a_handle_per_thread(tmp_path, monke
     assert many["digest"] == one["digest"]
     # terrio's grid-invariant sampling puts some values a few levels off GDAL's.
     assert one["n"] == gdal["n"] == 4 * 5 * 3 * 40 * 40 and math.isclose(one["sum"], gdal["sum"], rel_tol=1e-4)
+
+
+@pytest.mark.parametrize("tool", ["terrio", "gdal", "odc_geo"])
+@pytest.mark.parametrize("access", ["numpy", "dask", "dask_window"])
+def test_xarray_reprojections_agree_with_rioxarray(tmp_path, monkeypatch, tool, access):
+    """Each tool warps the mirrored DEM onto the same grid, within the tolerance of rioxarray's values.
+
+    Args:
+        tmp_path: The DEM's directory.
+        monkeypatch: A scoped size and environment.
+        tool: The tool.
+        access: The case.
+    """
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    for module in ("terrio.xarray", "rioxarray", "dask.array", *(["odc.geo.xr"] if tool == "odc_geo" else [])):
+        pytest.importorskip(module)
+    if not pytest.importorskip("rasterio").__gdal_version__.startswith("3.13."):
+        pytest.skip("rasterio's GDAL has another kernel than the one terrio runs")
+    monkeypatch.setattr(perf_matrix.XarrayReproject, "CHUNK", 200)
+    monkeypatch.setenv("TERRIO_GDAL_COMPAT", "3.13")  # restored after the test: the reader sets it
+    with gdal.GetDriverByName("GTiff").Create(str(tmp_path / "dem.tif"), 400, 400, 1, gdal.GDT_Float32) as ds:
+        ds.SetGeoTransform((500000, 10, 0, 5000000, 0, -10))
+        ds.SetProjection("EPSG:32631")
+        ds.GetRasterBand(1).WriteArray(perf_matrix.terrain(np, 400, 1, "float32")[0])
+    meta = perf_matrix.XarrayReproject.meta(tmp_path / "dem.tif", access)
+    r = perf_matrix.worker({"format": "xarray-reproject", "tool": tool, "src": meta["path"], "access": access, "meta": meta})
+    assert r["sum"] == 0 and (r["n"] == WIN * WIN if access == "dask_window" else r["n"] > 0.9 * 800 * 800)
+    assert tool == "gdal" or (r["compare"]["mismatch"], r["compare"]["beyond_tol"]) == ("", 0)
+
+
+def test_arrays_compare_by_pixel_and_allow_a_rounded_footprint_edge():
+    """A value beyond the tolerance counts; NaN in one array only does past 1 pixel in 100,000."""
+    np = pytest.importorskip("numpy")
+    xr = pytest.importorskip("xarray")
+    ref = xr.DataArray(np.ones((500, 500), "float32"), dims=("y", "x"), coords={"y": np.arange(500.0), "x": np.arange(500.0)})
+    out = ref.copy(deep=True)
+    out[0, 0], out[0, 1], out[1, 0] = np.nan, 1.5, 9
+    c = perf_matrix.compare_arrays(out, ref, 1.0)
+    assert (c["differing"], c["beyond_tol"], c["max_diff"], c["mismatch"]) == (3, 1, 8.0, "")
+    out[2, :3] = np.nan
+    assert perf_matrix.compare_arrays(out, ref, 1.0)["beyond_tol"] == 1 + 4
+    assert perf_matrix.compare_arrays(out[:5], ref, 1.0)["beyond_tol"] == ref.size
+    assert perf_matrix.compare_arrays(ref.assign_coords(x=ref.x + 0.5), ref, 1.0)["mismatch"] == "pixel centres"
+
+
+def test_terrio_is_set_against_the_best_tool_of_the_run():
+    """The report sets terrio against the lowest time and memory of the other tools with matching values."""
+    same = {"n": 4, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "tol": 1.0, "mismatch": ""}
+
+    def sample(seconds, mb, **kw):
+        return {"init_s": 0, "open_s": 0, "read_s": seconds, "open_bytes": 0, "read_bytes": 0, "rss_mb": mb, "sum": 0.0, "n": 4, "digest": None, **kw}
+
+    row = {"format": "xarray-reproject", "fixture": "f32_none", "access": "dask", "source": "local", "need_bytes": 0, "codec": "NONE",
+           "dtype": "float32", "layout": "", "terrio": [sample(4, 900, compare=same)], "gdal": [sample(2, 300)]}
+    fast = summarize({**row, "odc_geo": [sample(1, 600, compare=same)]})
+    assert fast["odc_geo_ratio"] == 0.5 and fast["odc_geo_values"] == "exact"
+    assert "f32_none/dask: 4000 ms vs odc_geo 1000 x4.00, 900 MB vs gdal 300 x3.00" in report([fast])
+    wrong = summarize({**row, "odc_geo": [sample(1, 600, compare={**same, "differing": 2, "beyond_tol": 2, "max_diff": 5.0})]})
+    text = report([wrong])
+    assert wrong["values"] == "exact" and "f32_none/dask: odc_geo DIFFER: 2 of 4 values beyond 1 (max 5)" in text
+    assert "4000 ms vs gdal 2000 x2.00" in text
+    wrong = summarize({**row, "terrio": [sample(4, 900, compare={**same, "differing": 2, "beyond_tol": 2})], "odc_geo": [sample(1, 600, compare=same)]})
+    assert "against the best other tool" not in report([wrong])  # terrio's own values differ
+    failed = summarize({**row, "odc_geo_error": "ModuleNotFoundError: No module named 'odc'"})
+    assert failed["time_ratio"] == 2 and "odc_geo ModuleNotFoundError" in report([failed])
 
 
 _FAKE_READER = """

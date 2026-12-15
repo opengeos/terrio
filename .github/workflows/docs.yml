@@ -13,8 +13,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   # PR checks must not replace a queued main deployment. Only a newer check on
@@ -26,8 +24,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           enable-cache: false
       - name: Build docs with Zensical
@@ -37,10 +35,11 @@ jobs:
           .venv/bin/zensical build
       # terrio.dev/web, also built on pull requests that change the docs or the page, so a broken
       # release build is caught before it is deployed.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
         with:
+          toolchain: stable
           targets: wasm32-wasip1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the command line in the browser (terrio.dev/web)
         run: web/build.sh site/web
       - name: Download the latest Pyodide wheel
@@ -57,7 +56,7 @@ jobs:
         run: |
           lite/.venv/bin/playwright install --with-deps chromium
           lite/.venv/bin/python scripts/test_jupyterlite.py site/lite
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         if: github.event_name != 'pull_request'
         with:
           path: ./site
@@ -66,6 +65,10 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    # The only job that publishes: it has no checkout, so it needs no contents access.
+    permissions:
+      pages: write
+      id-token: write
     concurrency:
       # Manual runs from other refs publish to the same Pages site too.
       group: docs-pages-deploy
@@ -75,4 +78,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

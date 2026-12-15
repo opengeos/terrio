@@ -269,6 +269,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoJSON, GeoJSONSeq, CSV | geometry type (100,000 polygons or lines, 500,000 points; CSV geometry as WKT) | all columns streamed (`open_stream`), two columns, all columns read eagerly (`open_vector`) |
 | GeoPackage tiles, PNG, WebP (`geopackage-tiles`) | one 4096 x 4096 RGB image: GeoPackage tiles (PNG, JPEG or WebP, 256 x 256, five zoom levels), a PNG file, a lossless or lossy WebP file | as GeoTIFF's; 8x decimated for the GeoPackages only |
 | Warped VRT (`warped-vrt`) | one 14400 x 7200 RGB uint8 LZW GeoTIFF, each band in its own plane, in one-row strips, 128-row strips or 256 x 256 tiles; a bilinear mosaic VRT of it, warped to EPSG:3857 in a VRT | 8 rows of 12 tiles of 235 x 235 pixels, through one handle or by 1, 2, 4 and 8 threads each with its own handle |
+| xarray reprojection (`xarray-reproject`) | one float32 DEM of 4096 x 4096 pixels, mirrored to 8192 x 8192, as a NumPy or a dask array | the whole array (NumPy); the whole dask array, or 512 x 512 pixels of the result |
 | GRIB | GRIB2 data representation (simple, complex, complex with second-order spatial differencing, IEEE, PNG, JPEG 2000), 3 or 12 messages of 2048 x 2048 float32 values packed at GDAL's bit width (11 to 16 bits; IEEE float32), read as float64 | as GeoTIFF's, with one message (`band`) in place of an overview |
 | netCDF, HDF5 (`netcdf`, `hdf5`) | classic or netCDF-4 file; contiguous, or chunks of 512 or 256 pixels, of one row, or of 512 pixels spanning the three time steps; DEFLATE with shuffle or none; float32 or int16. `hdf5`: three of the netCDF-4 files named `.h5` | of variable `b` (three 2048 x 2048 time steps as bands): as GeoTIFF's, with one time step (`band`) in place of an overview |
 | JPEG 2000 | reversible 5/3 (lossless) or irreversible 9/7 (`QUALITY=25`), tiles of 512 or 1024 pixels or one tile, 6, 3 or 1 resolution levels, 1 or 3 bands, uint16 or uint8 | as GeoTIFF's; the 8x decimated read decodes a resolution level |
@@ -492,6 +493,22 @@ with its default, grid-invariant sampling, not GDAL's chunk-dependent sampling: 
 the values differ from GDAL's by a few levels (11 at most), so these cases are reported as
 differing, with their times, and left out of the rankings, the thread-scaling summary and the
 `--base` summary, which compare matching cases only.
+
+The `xarray-reproject` format reprojects an xarray `DataArray` from UTM to WGS 84 with bilinear
+resampling (#1843): `.terrio.reproject`, rioxarray's `.rio.reproject` (the `gdal` tool) and odc-geo's
+`xr_reproject` (the `odc_geo` tool), onto the same grid. The array is the operations' DEM mirrored
+to 8192 x 8192 pixels, built before the timing: in memory (`numpy`), or in dask chunks of 2048 x
+2048 whose result is averaged whole (`dask`) or over the 512 x 512 pixels of its middle
+(`dask_window`): rioxarray warps all of a dask array there too, terrio and odc-geo the chunks they
+need. Each tool computes the grid in its timed call and has the same number of threads (dask's
+workers for the chunks of terrio and odc-geo). The peak memory includes the source. terrio runs
+GDAL 3.13's kernel (`TERRIO_GDAL_COMPAT=3.13`) with its default, grid-invariant sampling. Each
+tool's output is compared with rioxarray's, pixel by pixel, to within 10: terrio and GDAL each
+place a sample within 0.125 pixel of its exact position, which moves values on this noisy DEM (up
+to 6.14 between them). Pixel centres must match to 1e-6 pixel, and pixels on the edge of the footprint that are
+NaN for one tool only are allowed up to 1 in 100,000. The report adds terrio's time and peak
+memory against the lowest of the other tools'. It needs rioxarray, odc-geo and dask, with a rasterio that uses the environment's GDAL
+(conda-forge's, not PyPI's wheel), and runs locally: `/perf-matrix` does not offer it.
 
 GRIB fixtures are GRIB2 files that GDAL's GRIB driver writes from `terrain` data (float32,
 2048 x 2048) on a regular latitude/longitude grid in EPSG:4326, one message per band, in
@@ -1436,7 +1453,7 @@ On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a Gi
 format but the vector writes, `vector-ops`, `mcp`, `mcp-vector`, `warped-vrt` and the real-data formats (`geotiff-real`, `geoparquet-real`,
 `osm`) with one sample per tool
 (`geotiff-large`, `zarr-large` and `geoparquet-large` are meant to run locally, with
-`--memory-max`: the workflow does not offer them);
+`--memory-max`, and `xarray-reproject` needs more packages: the workflow does not offer them);
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones and `warped-vrt`;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,

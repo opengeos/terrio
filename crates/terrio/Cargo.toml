@@ -155,7 +155,8 @@ sqlite = ["dep:memmap2"]
 ## every ZSTD GeoTIFF chunk itself, Float16, complex and WhiteIsZero samples included: the `tiff`
 ## crate is built without its Zstandard (zstd 0.13, whose streaming decoder has known advisories),
 ## so ZSTD datum grids, which terrio-crs reads with the crate, are not read (PROJ's are
-## DEFLATE-compressed). Also the `ZSTD` compression of GeoParquet written with `COMPRESSION=ZSTD`.
+## DEFLATE-compressed). Also GeoParquet's `COMPRESSION=ZSTD`, through parquet's codec; builds
+## without this feature encode the chunks uncompressed and compress their pages with `zrip`.
 libzstd = ["dep:zstd", "parquet?/zstd"]
 ## Open any format GDAL reads, through the same data model, when terrio has no driver for it.
 gdal = ["dep:gdal", "dep:gdal-sys", "dep:chrono"]
@@ -198,6 +199,10 @@ rustls = { workspace = true, optional = true, features = ["ring"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# The exchange of two file names, without `unsafe`.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

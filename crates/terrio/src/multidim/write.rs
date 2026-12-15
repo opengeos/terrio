@@ -239,6 +239,7 @@ pub(crate) fn default_chunks(shape: &[usize], dtype: DataType) -> Vec<usize> {
     chunks
 }
 pub(super) fn write(dataset: &Dataset, destination: &str) -> Result<()> {
+    crate::dataset::ensure_local_output(destination)?;
     validate(dataset)?;
     if destination.to_ascii_lowercase().ends_with(".zarr") {
         #[cfg(feature = "zarr")]

@@ -552,6 +552,71 @@ fn metadata_read_failures_are_errors() {
     assert_eq!(terrio::open_raster_lazy(&broken).unwrap().width(), 30);
 }
 
+/// A served multiscales store (Zarr v2, without consolidated metadata) whose overview level only
+/// its group could place: a group `.zattrs` answered with a page (200, not JSON), as some servers
+/// answer unknown paths, counts as missing, and the level keeps the scaled transform. A group
+/// `.zattrs` whose read fails drops the level, with a warning: its position is unknown.
+#[test]
+fn a_served_multiscales_group_answered_with_a_page_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("ms.zarr");
+    let write = |p: PathBuf, v: serde_json::Value| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, v.to_string()).unwrap();
+    };
+    let group = |p: &Path, attrs: serde_json::Value| {
+        write(p.join(".zgroup"), serde_json::json!({"zarr_format": 2}));
+        write(p.join(".zattrs"), attrs);
+    };
+    let arr = |p: &Path, w: usize, h: usize| {
+        write(
+            p.join(".zarray"),
+            serde_json::json!({"zarr_format": 2, "shape": [h, w], "chunks": [h, w], "dtype": "<f4", "compressor": null,
+                               "fill_value": "NaN", "order": "C", "filters": null}),
+        );
+        write(p.join(".zattrs"), serde_json::json!({"_ARRAY_DIMENSIONS": ["y", "x"]}));
+        std::fs::write(p.join("0.0"), (0..w * h).flat_map(|i| (i as f32).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    };
+    group(
+        &store,
+        serde_json::json!({
+            "multiscales": {"layout": [
+                {"asset": "r10m/b04", "spatial:shape": [4, 6], "spatial:transform": [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]},
+                {"asset": "r20m/b04", "derived_from": "r10m/b04", "spatial:shape": [2, 3]}
+            ]},
+            "proj:code": "EPSG:32633",
+            "spatial:dimensions": ["y", "x"]
+        }),
+    );
+    group(&store.join("r10m"), serde_json::json!({}));
+    arr(&store.join("r10m/b04"), 6, 4);
+    group(&store.join("r20m"), serde_json::json!({}));
+    arr(&store.join("r20m/b04"), 3, 2);
+    std::fs::write(store.join("r20m/.zattrs"), b"<html>not found</html>").unwrap();
+    let (url, counter) = serve(dir.path().to_path_buf());
+    // Without consolidated metadata, a served store's arrays are named: the layout names them.
+    let remote = format!("{url}/ms.zarr/r10m/b04");
+    let _ = terrio::warnings::take();
+    let r = terrio::open_raster_lazy(&remote).unwrap();
+    assert_eq!(r.overviews(), [(3, 2)]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let warnings = terrio::warnings::take();
+    assert!(!warnings.iter().any(|w| w.contains("overview level")), "{warnings:?}");
+    counter.fail_paths.lock().unwrap().push("ms.zarr/r20m/.zattrs".into());
+    let r = terrio::open_raster_lazy(&remote).unwrap();
+    assert!(r.overviews().is_empty());
+    let warnings = terrio::warnings::take();
+    assert!(warnings.iter().any(|w| w.contains("overview level") && w.contains("not used")), "{warnings:?}");
+    // The warning names the store without the credentials of its URL.
+    let with_userinfo = remote.replacen("://", "://user:FAKE-TOKEN@", 1);
+    let r = terrio::open_raster_lazy(&with_userinfo).unwrap();
+    assert!(r.overviews().is_empty());
+    let warnings = terrio::warnings::take();
+    let w = warnings.iter().find(|w| w.contains("overview level")).unwrap_or_else(|| panic!("{warnings:?}"));
+    assert!(!w.contains("FAKE-TOKEN") && !w.contains("user:"), "{w}");
+    assert!(w.contains(&remote.replace("/r10m/b04", "/r20m/b04")), "{w}");
+}
+
 /// Little-endian bytes of the CRC32C checksum (Castagnoli) of `data`.
 fn crc32c(data: &[u8]) -> [u8; 4] {
     let mut crc = !0u32;

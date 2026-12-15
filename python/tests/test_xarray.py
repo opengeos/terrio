@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import weakref
 
 import numpy as np
@@ -19,13 +20,15 @@ xr = pytest.importorskip("xarray")
 pytest.importorskip("dask")
 
 import dask  # noqa: E402
+import dask.array  # noqa: E402
 from affine import Affine  # noqa: E402
 
 import terrio  # noqa: E402
 import terrio.rio as rio  # noqa: E402
 import terrio.xarray as txr  # noqa: E402
+from terrio.errors import CancelledError  # noqa: E402
 from terrio.rio import _tiff  # noqa: E402
-from terrio.xarray import _io  # noqa: E402
+from terrio.xarray import _io, _warp  # noqa: E402
 from terrio.xarray.exceptions import MissingCRS  # noqa: E402
 
 TRANSFORM = Affine(30.0, 0.0, 500000.0, 0.0, -30.0, 4100000.0)
@@ -792,6 +795,193 @@ def test_south_up_reproject_keeps_the_source_s_pixel_edges():
     assert m.shape == (401, 33)
     np.testing.assert_array_equal(np.isnan(m).all(axis=1), np.arange(401) < 54)
     assert int(np.isnan(m).sum()) == 54 * 33 and (m[54:] == 1.0).all()
+
+
+def _counted(array, chunks, computed):
+    """A dask array of `array` that appends the shape of each chunk computed to `computed`."""
+
+    def count(block):
+        computed.append(block.shape)
+        return block
+
+    lazy = dask.array.from_array(array, chunks=chunks)
+    return lazy.map_blocks(count, dtype=array.dtype, meta=np.empty((0,) * array.ndim, array.dtype))
+
+
+def _utm(data):
+    h, w = data.shape[-2:]
+    return xr.DataArray(
+        data,
+        dims=("band", "y", "x")[-data.ndim :],
+        coords={
+            "y": TRANSFORM.f - 30 * (np.arange(h) + 0.5),
+            "x": TRANSFORM.c + 30 * (np.arange(w) + 0.5),
+        },
+        name="v",
+    ).terrio.write_crs("EPSG:32611")
+
+
+@pytest.mark.parametrize("chunks", [None, 64, (300, 41)])
+@pytest.mark.parametrize("resampling", ["nearest", "bilinear", "cubic", "average", "mode"])
+@pytest.mark.parametrize(
+    ("dtype", "nodata", "bands"),
+    [("uint8", 0, 0), ("uint8", None, 3), ("int16", 7, 3), ("float32", np.nan, 3)],
+)
+def test_reproject_of_a_dask_array_gives_the_pixels_of_the_array_in_memory(
+    dtype, nodata, bands, resampling, chunks, monkeypatch
+):
+    """Few distinct values, many of them the nodata value, which interpolated values avoid."""
+    rng = np.random.default_rng(3)
+    data = rng.integers(0, 9, (bands or 1, 220, 260)).astype(dtype)
+    if dtype == "uint8":
+        data[rng.random(data.shape) > 0.5] = 255  # the target's nodata without a source one
+    if nodata is not None:
+        data[0, 40:90, 100:180] = nodata  # in the first band only
+        data[:, 150:170, 20:60] = nodata
+    da = _utm(data if bands else data[0])
+    if nodata is not None:
+        da = da.terrio.write_nodata(nodata)
+    da.name = None
+    in_memory = da.terrio.reproject("EPSG:4326", resampling=resampling)
+    with monkeypatch.context() as m:  # through `terrio.rio.warp.reproject`
+        m.setattr(_warp, "can_warp_by_region", lambda *_: False)
+        expected = da.terrio.reproject("EPSG:4326", resampling=resampling)
+    xr.testing.assert_identical(in_memory, expected)
+    lazy = da.chunk({"y": 100, "x": 90, **({"band": 1} if bands else {})}).terrio.reproject(
+        "EPSG:4326", resampling=resampling, chunks=chunks
+    )
+    assert dask.is_dask_collection(lazy.data)
+    size = {None: (100, 90), 64: (64, 64)}.get(chunks, chunks)
+    assert lazy.data.chunksize[-2:] == tuple(np.minimum(size, lazy.shape[-2:]))
+    xr.testing.assert_identical(lazy.compute(), expected)
+
+
+def test_reproject_of_a_south_up_east_to_west_dask_array(monkeypatch):
+    da = _utm(np.random.default_rng(1).random((220, 260)))[::-1, ::-1]
+    assert da.terrio.transform().e > 0 and da.terrio.transform().a < 0
+    kw = dict(resampling="bilinear", tolerance=0.01)
+    lazy = da.chunk(70).terrio.reproject("EPSG:4326", **kw)
+    assert dask.is_dask_collection(lazy.data)
+    xr.testing.assert_identical(lazy.compute(), da.terrio.reproject("EPSG:4326", **kw))
+    monkeypatch.setattr(_warp, "can_warp_by_region", lambda *_: False)
+    xr.testing.assert_identical(lazy.compute(), da.terrio.reproject("EPSG:4326", **kw))
+
+
+def test_reproject_of_a_dask_array_computes_the_chunks_it_needs():
+    computed = []
+    data = np.random.default_rng(0).random((2, 400, 400), "float32")
+    da = _utm(_counted(data, (1, 100, 100), computed))
+    out = da.terrio.reproject("EPSG:4326", resampling="bilinear")
+    ds = xr.Dataset({"a": da}).terrio.reproject("EPSG:4326", resampling="bilinear")
+    match = da.terrio.reproject_match(out, resampling="bilinear")
+    assert computed == []
+    # A band without nodata values is warped alone, from the chunks under the pixels asked for.
+    middle = out[1, 120:130, 120:130].compute()
+    assert 0 < len(computed) <= 4
+    expected = _utm(data).terrio.reproject("EPSG:4326", resampling="bilinear")
+    xr.testing.assert_identical(middle, expected[1, 120:130, 120:130])
+    xr.testing.assert_equal(ds["a"].compute(), expected)
+    xr.testing.assert_identical(
+        match.compute(), _utm(data).terrio.reproject_match(expected, resampling="bilinear")
+    )
+
+
+def test_reproject_of_a_dask_array_stops_in_a_cancelled_scope():
+    """The chunks' source windows, found in parallel, check the caller's cancellation scope."""
+    da = _utm(dask.array.zeros((300, 300), chunks=(100, 90)))
+    token = terrio.CancelToken()
+    token.cancel()
+    with terrio.cancel_scope(token), pytest.raises(CancelledError):
+        da.terrio.reproject("EPSG:4326", chunks=50)
+    assert dask.is_dask_collection(da.terrio.reproject("EPSG:4326", chunks=50).data)
+
+
+def test_reproject_of_a_dask_array_drops_the_windows_left_after_an_error(monkeypatch):
+    """An error or an interrupt while the graph is built does not wait for every chunk's window."""
+    calls = []
+
+    class Warper:
+        def __init__(self, **options):
+            pass
+
+        def source_window(self, region):
+            calls.append(region)
+            time.sleep(0.02)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("terrio.xarray._warp._terrio.RegionWarp", Warper)
+    da = _utm(dask.array.zeros((300, 300), chunks=(100, 90)))
+    with pytest.raises(KeyboardInterrupt):
+        da.terrio.reproject("EPSG:4326", chunks=4)
+    assert len(calls) < 4000  # of about 5,600 chunks, which take 3 s or more on 32 threads
+
+
+@pytest.mark.parametrize("case", ["thread_limit", "emscripten"])
+def test_reproject_of_a_dask_array_finds_its_windows_without_threads(case, monkeypatch):
+    """`terrio.thread_limit(1)` holds while the graph is built; Pyodide cannot start a thread."""
+    da = _utm(dask.array.ones((300, 300), chunks=(100, 90)))
+    expected = da.terrio.reproject("EPSG:4326", chunks=50)
+    monkeypatch.setattr("terrio.xarray._warp.ThreadPoolExecutor", None)
+    if case == "emscripten":
+        monkeypatch.setattr(sys, "platform", "emscripten")
+        out = da.terrio.reproject("EPSG:4326", chunks=50)
+    else:
+        with terrio.thread_limit(1):
+            out = da.terrio.reproject("EPSG:4326", chunks=50)
+    monkeypatch.undo()
+    np.testing.assert_array_equal(out.values, expected.values)
+
+
+def test_reproject_chunks_by_dimension():
+    da = _utm(dask.array.zeros((300, 300), chunks=(100, 90)))
+    assert da.terrio.reproject("EPSG:4326", chunks={"x": 50}).data.chunksize == (100, 50)
+    assert da.terrio.reproject("EPSG:4326", chunks={"x": 50, "y": 60}).data.chunksize == (60, 50)
+    with pytest.raises(ValueError, match="along the target's y and x"):
+        da.terrio.reproject("EPSG:4326", chunks={"lat": 50})
+
+
+def test_reproject_fills_what_is_outside_the_source(monkeypatch):
+    computed = []
+    data = np.ones((50, 50), "uint8")
+    da = _utm(_counted(data, 50, computed))
+    grid = dict(transform=Affine(30.0, 0.0, 440000.0, 0.0, -30.0, 4100000.0), shape=(60, 4000))
+    out = da.terrio.reproject("EPSG:32611", nodata=9, chunks=(60, 1000), **grid)
+    assert (out[:, :1000].values == 9).all() and computed == []
+    expected = _utm(data).terrio.reproject("EPSG:32611", nodata=9, **grid)
+    xr.testing.assert_identical(out.compute(), expected)
+    # A NumPy array, warped from the part of it the result needs, and from none of it.
+    data = np.random.default_rng(0).integers(0, 9, (50, 50)).astype("uint8")
+    t = Affine(30.0, 0.0, 500600.0, 0.0, -30.0, 4099400.0)
+    outside = dict(transform=Affine(30.0, 0.0, 440000.0, 0.0, -30.0, 4100000.0), shape=(9, 9))
+    for kw in (dict(transform=t, shape=(30, 70)), outside):
+        out = _utm(data).terrio.reproject("EPSG:32611", nodata=9, resampling="cubic", **kw)
+        monkeypatch.setattr(_warp, "can_warp_by_region", lambda *_: False)
+        expected = _utm(data).terrio.reproject("EPSG:32611", nodata=9, resampling="cubic", **kw)
+        monkeypatch.undo()
+        xr.testing.assert_identical(out, expected)
+    assert (out.values == 9).all()
+
+
+def test_reproject_of_a_dask_array_is_eager_when_an_option_needs_it_whole():
+    data = np.random.default_rng(0).random((300, 300), "float32")
+    da, lazy = _utm(data), _utm(dask.array.from_array(data, chunks=100))
+    kw = dict(resampling="cubic")
+    expected = da.terrio.reproject("EPSG:4326", grid_invariant=False, **kw)
+    out = lazy.terrio.reproject("EPSG:4326", grid_invariant=False, **kw)
+    assert isinstance(out.data, np.ndarray)
+    xr.testing.assert_identical(out, expected)
+    with rio.Env(TERRIO_WARP_GRID="GDAL"):
+        out = lazy.terrio.reproject("EPSG:4326", **kw)
+    xr.testing.assert_identical(out, expected)
+
+
+def test_reproject_of_a_dask_array_keeps_the_options_it_was_built_with():
+    data = np.random.default_rng(0).random((300, 300), "float32")
+    kw = dict(resampling="average", resolution=0.002)
+    with rio.Env(TERRIO_GDAL_COMPAT="3.13"):
+        expected = _utm(data).terrio.reproject("EPSG:4326", **kw)
+        out = _utm(dask.array.from_array(data, chunks=100)).terrio.reproject("EPSG:4326", **kw)
+    xr.testing.assert_identical(pickle.loads(pickle.dumps(out)).compute(), expected)
 
 
 @pytest.mark.filterwarnings("error:terrio's COG writer does not store band scales")

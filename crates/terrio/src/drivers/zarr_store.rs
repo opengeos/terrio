@@ -696,6 +696,12 @@ impl Node {
     pub(crate) fn is_served(&self) -> bool {
         self.store.is_served()
     }
+
+    /// Whether the store's objects are fetched by the caller and some that a read needed are not
+    /// fetched yet: the open runs again once they are (see [`crate::sparse::SparseObjects`]).
+    pub(crate) fn awaits_objects(&self) -> bool {
+        matches!(&self.store.backend, Backend::Sparse(objects) if objects.has_missing())
+    }
 }
 
 #[cfg(test)]

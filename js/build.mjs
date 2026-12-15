@@ -2,12 +2,21 @@
 // lighter `terrio-js/core` module (without GeoParquet and Arrow, netCDF/HDF5, point clouds,
 // JPEG 2000, Zarr, AVIF and OSM) in `core/`, the Zarr-only `terrio-js/zarr` module (its own
 // crate, js/zarr) in `zarr/`, the GeoTIFF-only `terrio-js/cog` module (js/cog) in `cog/`, the
-// GeoParquet-only `terrio-js/geoparquet` module (js/geoparquet) in `geoparquet/`, the threaded
-// `terrio-js/threads` module (every format, with `initThreadPool`) in `threads/`, the
-// `terrio-js/memory64` module (every format, with 64-bit memory, for datasets larger than 4 GB) in
-// `memory64/`, and `terrio-js/load`, which picks the module a page or process can run. All are
-// optimized for size (the `wasm-release` profile, and wasm-opt -Oz but for memory64, whose 64-bit
-// tables the wasm-opt wasm-pack downloads cannot read). The package's `exports` name them.
+// GeoParquet-only `terrio-js/geoparquet` module (js/geoparquet) in `geoparquet/`, and
+// `terrio-js/load`, which picks the module a page or process can run. The package's `exports`
+// name them.
+//
+// The threaded module (every format, with `initThreadPool`) and the memory64 module (every
+// format, with 64-bit memory, for datasets larger than 4 GB) are packages of their own,
+// `terrio-js-threads` and `terrio-js-memory64`, built next to the output directory (`pkg-threads/`
+// and `pkg-memory64/` for `pkg/`). In one package with the others they made terrio-js larger than
+// the 150 MB CDNs such as jsDelivr serve. terrio-js names both as optional dependencies, so npm
+// installs them with it, and `terrio-js/threads` and `terrio-js/memory64` re-export them.
+// `node_modules/` links in the output directory make it resolve them as an installed package
+// would, for the tests and benchmarks that load it from there; npm never packs `node_modules/`.
+//
+// All are optimized for size (the `wasm-release` profile, and wasm-opt -Oz but for memory64,
+// whose 64-bit tables the wasm-opt wasm-pack downloads cannot read).
 //
 // The threaded and memory64 modules need a nightly Rust with `rust-src` and the wasm32 target
 // (`NIGHTLY`, below; TERRIO_JS_NIGHTLY overrides it), as they rebuild the standard library (with
@@ -20,9 +29,9 @@
 // (run from the repository's root; the output directory is relative to js/, as wasm-pack's is).
 
 import { execFileSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -49,6 +58,12 @@ const threads = !selective && values.target === "web" && !values["no-threads"];
 const memory64 = !selective && values.target === "web" && !values["no-memory64"];
 const crate = fileURLToPath(new URL(".", import.meta.url));
 const out = join(crate, values["out-dir"]);
+/** The packages built next to terrio-js: their names, directories and what they hold. */
+const SPLIT = [
+  ...(threads ? [{ name: "terrio-js-threads", sub: "threads", dir: `${out.replace(/[\\/]+$/, "")}-threads`, what: "the threaded module (every format, and `initThreadPool`)" }] : []),
+  ...(memory64 ? [{ name: "terrio-js-memory64", sub: "memory64", dir: `${out.replace(/[\\/]+$/, "")}-memory64`, what: "the memory64 module (every format, with 64-bit memory, for datasets larger than 4 GB)" }] : []),
+];
+const splitDir = (sub) => SPLIT.find((p) => p.sub === sub).dir;
 const profile = values.profile === "release" ? ["--release"] : ["--profile", values.profile];
 
 /** Runs wasm-pack on a crate (terrio-js by default), with cargo's options after `--`. */
@@ -77,15 +92,28 @@ if (threads) {
   const link = ["--allow-undefined", "--shared-memory", "--max-memory=4294967296", "--import-memory"];
   link.push(...["__wasm_init_tls", "__tls_size", "__tls_align", "__tls_base"].map((s) => `--export=${s}`));
   const rustflags = ["-C", "target-feature=+atomics,+bulk-memory", ...link.flatMap((a) => ["-C", `link-arg=${a}`])];
-  wasmPack(join(out, "threads"), ["--no-pack"], ["--features", "threads", "-Z", "build-std=panic_abort,std"], {
+  rmSync(splitDir("threads"), { recursive: true, force: true });
+  wasmPack(splitDir("threads"), ["--no-pack"], ["--features", "threads", "-Z", "build-std=panic_abort,std"], {
     RUSTFLAGS: rustflags.join(" "),
     // Its own target directory: the standard library rebuilt with atomics.
     CARGO_TARGET_DIR: join(crate, "..", "target", "wasm-threads"),
   });
 }
-if (memory64) buildMemory64(join(out, "memory64"));
+if (memory64) {
+  rmSync(splitDir("memory64"), { recursive: true, force: true });
+  buildMemory64(splitDir("memory64"));
+}
 // wasm-pack ignores everything in its output directories; npm must still pack them.
-for (const sub of (selective ? [] : ["core", "zarr", "cog", "geoparquet", "threads"])) rmSync(join(out, sub, ".gitignore"), { force: true });
+for (const sub of (selective ? [] : ["core", "zarr", "cog", "geoparquet"])) rmSync(join(out, sub, ".gitignore"), { force: true });
+// No module of the package is left from an earlier build that put them in it, and no package,
+// link or re-export from an earlier build that made one this build leaves out.
+for (const sub of (selective ? [] : ["threads", "memory64"])) {
+  rmSync(join(out, sub), { recursive: true, force: true });
+  if (SPLIT.some((p) => p.sub === sub)) continue;
+  rmSync(`${out.replace(/[\\/]+$/, "")}-${sub}`, { recursive: true, force: true });
+  rmSync(join(out, "node_modules", `terrio-js-${sub}`), { recursive: true, force: true });
+  for (const f of [`${sub}.js`, `${sub}.d.ts`]) rmSync(join(out, f), { force: true });
+}
 // The loader, which picks a module.
 for (const f of (selective ? [] : ["load.js", "load.d.ts"])) copyFileSync(join(crate, f), join(out, f));
 
@@ -93,30 +121,81 @@ const path = join(out, "package.json");
 const pkg = JSON.parse(readFileSync(path, "utf8"));
 // A module's files, and the JavaScript its glue imports (wasm-bindgen snippets), when it has some.
 const module = (dir) => [`${dir}terrio_bg.wasm`, `${dir}terrio_bg.wasm.d.ts`, `${dir}terrio.js`, `${dir}terrio.d.ts`, ...(existsSync(join(out, dir, "snippets")) ? [`${dir}snippets/`] : [])];
-// The threaded module's worker script is a wasm-bindgen snippet, in `threads/snippets/`.
-const files = [...module(""), ...(selective ? [] : [...module("core/"), ...module("zarr/"), ...module("cog/"), ...module("geoparquet/")]), ...(threads ? ["threads/"] : []), ...(memory64 ? module("memory64/") : []), ...(selective ? [] : ["load.js", "load.d.ts"])];
+// `terrio-js/threads` and `terrio-js/memory64`: the packages of their own, re-exported.
+for (const { name, sub } of SPLIT) {
+  const reexport = `export * from "${name}";\nexport { default } from "${name}";\n`;
+  writeFileSync(join(out, `${sub}.js`), `// terrio-js/${sub}: the package ${name}, which npm installs with terrio-js.\n${reexport}`);
+  writeFileSync(join(out, `${sub}.d.ts`), reexport);
+}
+const files = [...module(""), ...(selective ? [] : [...module("core/"), ...module("zarr/"), ...module("cog/"), ...module("geoparquet/")]), ...SPLIT.flatMap(({ sub }) => [`${sub}.js`, `${sub}.d.ts`]), ...(selective ? [] : ["load.js", "load.d.ts"])];
 // Carry project attribution alongside generated glue, declarations and WASM.
 const notices = ["LICENSE", "NOTICE", "LICENSE-THIRD-PARTY.md"];
 for (const name of notices) copyFileSync(join(crate, "..", name), join(out, name));
 files.push(...notices);
-pkg.files = [...new Set([...(pkg.files ?? []), ...files])];
-// The worker script runs on its own when loaded: bundlers must keep it whole.
-if (threads) pkg.sideEffects = [...new Set([...(pkg.sideEffects ?? []), "./threads/snippets/*"])];
+// An earlier build's entries for the modules now in packages of their own are dropped.
+pkg.files = [...new Set([...(pkg.files ?? []).filter((f) => !/^(threads|memory64)\//.test(f)), ...files])];
+if (pkg.sideEffects) pkg.sideEffects = pkg.sideEffects.filter((f) => !f.startsWith("./threads/"));
 const entry = (dir, name = "terrio") => ({ types: `./${dir}${name}.d.ts`, default: `./${dir}${name}.js` });
 // The files stay importable by their paths (`terrio-js/terrio_bg.wasm`), as without `exports`.
 pkg.exports = {
   ".": entry(""),
   ...(!selective ? { "./core": entry("core/"), "./zarr": entry("zarr/"), "./cog": entry("cog/"), "./geoparquet": entry("geoparquet/") } : {}),
-  ...(threads ? { "./threads": entry("threads/") } : {}),
-  ...(memory64 ? { "./memory64": entry("memory64/") } : {}),
+  ...Object.fromEntries(SPLIT.map(({ sub }) => [`./${sub}`, entry("", sub)])),
   ...(!selective ? { "./load": entry("", "load") } : {}),
   "./package.json": "./package.json",
   "./*": "./*",
 };
+// At terrio-js's own version: a module from another release would not match its API.
+if (SPLIT.length) pkg.optionalDependencies = { ...pkg.optionalDependencies, ...Object.fromEntries(SPLIT.map(({ name }) => [name, pkg.version])) };
 writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n");
+for (const split of SPLIT) writeSplitPackage(split, pkg);
 
-for (const f of ["terrio_bg.wasm", "core/terrio_bg.wasm", "zarr/terrio_bg.wasm", "cog/terrio_bg.wasm", "geoparquet/terrio_bg.wasm", "threads/terrio_bg.wasm", "memory64/terrio_bg.wasm"].filter((f) => existsSync(join(out, f)))) {
+for (const f of ["terrio_bg.wasm", "core/terrio_bg.wasm", "zarr/terrio_bg.wasm", "cog/terrio_bg.wasm", "geoparquet/terrio_bg.wasm"].filter((f) => existsSync(join(out, f)))) {
   console.log(`${values["out-dir"]}/${f}: ${(statSync(join(out, f)).size / 1e6).toFixed(2)} MB`);
+}
+for (const { dir } of SPLIT) console.log(`${dir}/terrio_bg.wasm: ${(statSync(join(dir, "terrio_bg.wasm")).size / 1e6).toFixed(2)} MB`);
+
+/**
+ * Writes the package.json, README and license files of a package built next to terrio-js
+ * (`terrio-js-threads`, `terrio-js-memory64`), and links it into the output directory's
+ * `node_modules/`, so that `load.js` there resolves it.
+ */
+function writeSplitPackage({ name, sub, dir, what }, main) {
+  rmSync(join(dir, ".gitignore"), { force: true });
+  // The threaded module's worker script is a wasm-bindgen snippet, in `snippets/`.
+  const snippets = existsSync(join(dir, "snippets")) ? ["snippets/"] : [];
+  for (const notice of notices) copyFileSync(join(crate, "..", notice), join(dir, notice));
+  const pkgJson = {
+    name,
+    type: "module",
+    description: `terrio-js's ${what.replace(/^the /, "")}. Install terrio-js, which brings it, and load it with terrio-js/load.`,
+    version: main.version,
+    ...(main.license && { license: main.license }),
+    ...(main.repository && { repository: main.repository }),
+    ...(main.homepage && { homepage: main.homepage }),
+    ...(main.collaborators && { collaborators: main.collaborators }),
+    keywords: [...new Set([...(main.keywords ?? []), sub])],
+    files: ["terrio_bg.wasm", "terrio_bg.wasm.d.ts", "terrio.js", "terrio.d.ts", ...snippets, "README.md", ...notices],
+    main: "terrio.js",
+    types: "terrio.d.ts",
+    // The threaded module's worker script runs on its own when loaded: bundlers must keep it whole.
+    ...(snippets.length && { sideEffects: ["./snippets/*"] }),
+    exports: { ".": entry(""), "./package.json": "./package.json", "./*": "./*" },
+  };
+  writeFileSync(join(dir, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n");
+  writeFileSync(
+    join(dir, "README.md"),
+    `# ${name}\n\n${what[0].toUpperCase()}${what.slice(1)}, from [terrio-js](https://www.npmjs.com/package/terrio-js), pure-Rust geospatial data I/O compiled to WebAssembly.\n\n` +
+      `It is a package of its own so that terrio-js stays small enough for CDNs to serve. Install terrio-js, which installs this package with it, and load the module with \`terrio-js/load\` or import \`terrio-js/${sub}\`:\n\n` +
+      "```js\nimport { load } from \"terrio-js/load\";\n" +
+      (sub === "threads" ? "const terrio = await load(); // the threaded module where threads run\n" : "const terrio = await load({ memory64: true });\n") +
+      "```\n\nSee the [terrio-js documentation](https://terrio.dev/javascript/).\n",
+  );
+  const link = join(out, "node_modules", name);
+  rmSync(link, { recursive: true, force: true });
+  mkdirSync(join(out, "node_modules"), { recursive: true });
+  // Relative, so that the directory can move; Windows makes a junction's target absolute itself.
+  symlinkSync(relative(join(out, "node_modules"), dir), link, "junction");
 }
 
 /**

@@ -1142,7 +1142,7 @@ impl Client {
                 Err(e) if attempt < self.options.max_retry && transient(&e) => {
                     self.check_cancelled()?;
                     retry_warning(0, &self.url, self.options.retry_delay, attempt);
-                    self.backoff(&mut attempt)?;
+                    self.backoff(&mut attempt, Duration::ZERO)?;
                     continue;
                 }
                 Err(e) => return Err(http_error(&url, e)),
@@ -1204,10 +1204,16 @@ impl Client {
                 // A refused signed request, returned to a caller that handles it.
                 403 if self.refused_ok => return Ok(response),
                 429 | 500 | 502 | 503 | 504 if attempt < self.options.max_retry => {
+                    // A `Retry-After` (at most a minute) is the least wait; the backoff is never shorter.
+                    let asked = header("retry-after")
+                        .as_deref()
+                        .and_then(retry_after_seconds)
+                        .map_or(Duration::ZERO, |s| Duration::from_secs(s.min(60)));
                     record_discarded(&self.url, &self.stats_name(), response, 0);
                     self.check_cancelled()?;
-                    retry_warning(status, &self.url, self.options.retry_delay, attempt);
-                    self.backoff(&mut attempt)?
+                    let wait = asked.max(self.options.retry_delay.saturating_mul(1 << attempt.min(16)));
+                    retry_warning(status, &self.url, wait, 0);
+                    self.backoff(&mut attempt, asked)?
                 }
                 400..=599 if self.service_errors => return Ok(response),
                 _ => {
@@ -1224,10 +1230,11 @@ impl Client {
         }
     }
 
-    /// Waits before a retry, for longer at each `attempt`. The wait ends early, with an error,
-    /// when the client's requests are cancelled (see [`Client::cancel`]).
-    fn backoff(&self, attempt: &mut u32) -> Result<()> {
-        let delay = self.options.retry_delay.saturating_mul(1 << (*attempt).min(16));
+    /// Waits before a retry, for longer at each `attempt` and at least `asked` (a server's
+    /// `Retry-After`). The wait ends early, with an error, when the client's requests are
+    /// cancelled (see [`Client::cancel`]).
+    fn backoff(&self, attempt: &mut u32, asked: Duration) -> Result<()> {
+        let delay = self.options.retry_delay.saturating_mul(1 << (*attempt).min(16)).max(asked);
         if self.cancel.is_some() || CANCEL_READS.with_borrow(|flags| !flags.is_empty()) {
             let until = Instant::now() + delay;
             while let Some(left) = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
@@ -1363,7 +1370,7 @@ impl Client {
                 Err(ref e) if !is_tls_io(e) && attempt < self.options.max_retry => {
                     self.check_cancelled()?;
                     retry_warning(status, &self.url, self.options.retry_delay, attempt);
-                    self.backoff(&mut attempt)?;
+                    self.backoff(&mut attempt, Duration::ZERO)?;
                     continue;
                 }
                 Err(e) => return Err(http_io_error(&self.url, e)),
@@ -2336,6 +2343,122 @@ fn redact(url: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A service's reply quoted in an error: its first 300 bytes, with the request's own `names` shown
+/// as [`echoes_redacted`] shows them. They are redacted before the excerpt is cut, over as much of
+/// the reply as the excerpt draws from and the longest echo spans, so that an echo across the
+/// excerpt's end is not left in part, however long.
+fn quoted_reply(body: &[u8], names: &[&str]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let needles = echo_needles(names);
+    let longest = needles.iter().map(|(_, needle)| needle.len()).max().unwrap_or(0);
+    let mut window = 4096;
+    loop {
+        let end = (0..=window.min(text.len())).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+        let (excerpt, consumed) = redacted(&text[..end], &echo_spans(&text[..end], &needles), 300);
+        // Each echo that starts in what the excerpt was read from ends within the window.
+        if end == text.len() || consumed + longest <= end {
+            return excerpt.trim().to_string();
+        }
+        window *= 2;
+    }
+}
+
+/// `text`, a service's reply, without what follows the `?` or `#` of the request's own `names` (an
+/// object key, which may hold one, or a URL, whose query may hold a signature) wherever the reply
+/// repeats them: each echo, raw, XML-escaped, percent-decoded or percent-encoded, is shown up to
+/// its `?` or `#` (`<Key>dem.tif?<redacted></Key>`), as terrio names such an object. A parameter
+/// value long enough to be a credential (8 bytes or more) is redacted wherever else the reply
+/// repeats it, however it escapes the parameters around it. Echoes are found in `text` as given,
+/// and those that overlap are redacted as one, whatever the order of `names`.
+fn echoes_redacted(text: &str, names: &[&str]) -> String {
+    redacted(text, &echo_spans(text, &echo_needles(names)), usize::MAX).0
+}
+
+/// What [`echoes_redacted`] looks for, in ASCII lowercase, each with the length of the separator
+/// shown before its `<redacted>`.
+fn echo_needles(names: &[&str]) -> Vec<(usize, String)> {
+    let mut needles = Vec::new();
+    for name in names {
+        let Some(at) = name.find(['?', '#']) else { continue };
+        let (separator, private) = (&name[at..=at], &name[at + 1..]);
+        if private.is_empty() {
+            continue;
+        }
+        let encoded = if separator == "?" { "%3F" } else { "%23" };
+        let escaped =
+            private.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
+        let decoded = crate::vsi::listing::percent_decoded(private);
+        let sent = crate::vsi::listing::uri_encode(private, false);
+        let sent_slashes = crate::vsi::listing::uri_encode(private, true);
+        for (separator, form) in
+            [(separator, private), (separator, &escaped), (separator, &decoded), (encoded, &sent), (encoded, &sent_slashes)]
+        {
+            needles.push((separator.len(), format!("{separator}{form}").to_ascii_lowercase()));
+        }
+        for value in private.split(['&', ';']).map(|p| p.split_once('=').map_or(p, |(_, v)| v)).filter(|v| v.len() >= 8) {
+            for form in [
+                value.to_string(),
+                crate::vsi::listing::percent_decoded(value),
+                crate::vsi::listing::uri_encode(value, false),
+                crate::vsi::listing::uri_encode(value, true),
+            ] {
+                needles.push((0, form.to_ascii_lowercase()));
+            }
+        }
+    }
+    needles.sort_unstable();
+    needles.dedup();
+    needles
+}
+
+/// Where `text` holds the `needles`, ASCII case aside: each occurrence from the end of its
+/// separator to its own end, in order, those that overlap or touch merged.
+fn echo_spans(text: &str, needles: &[(usize, String)]) -> Vec<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (separator, needle) in needles {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(needle.as_str()).map(|i| from + i) {
+            spans.push((at + separator, at + needle.len()));
+            from = at + lower[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// `text` with each of its `spans` (in order, apart) shown as `<redacted>`, cut to `limit` bytes on
+/// a character boundary; with the length of `text` read to write it.
+fn redacted(text: &str, spans: &[(usize, usize)], limit: usize) -> (String, usize) {
+    const MARKER: &str = "<redacted>";
+    let (mut out, mut read) = (String::new(), 0);
+    for &(start, end) in spans {
+        if out.len().saturating_add(start - read) >= limit {
+            break;
+        }
+        if out.len().saturating_add(start - read).saturating_add(MARKER.len()) > limit {
+            out.push_str(&text[read..start]);
+            return (out, start);
+        }
+        out.push_str(&text[read..start]);
+        out.push_str(MARKER);
+        read = end;
+    }
+    let mut cut = read.saturating_add(limit.saturating_sub(out.len())).min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.push_str(&text[read..cut]);
+    (out, cut)
+}
+
 /// The first byte and the length of a `bytes=first-last` range.
 fn explicit_range(range: Option<&str>) -> Option<(u64, u64)> {
     let (a, b) = range?.strip_prefix("bytes=")?.split_once('-')?;
@@ -2785,8 +2908,8 @@ pub(crate) fn request_response(
             return Err(over_cap(&url, cap));
         }
         if !(200..300).contains(&status) {
-            let text = String::from_utf8_lossy(&data[..data.len().min(300)]).into_owned();
-            return Err(Error::Http(format!("{}: status {status}: {}", redact(&url), text.trim())));
+            let text = quoted_reply(&data, &[asked, &url]);
+            return Err(Error::Http(format!("{}: status {status}: {text}", redact(&url))));
         }
         return Ok(JsonResponse { body: data, url });
     }
@@ -5081,6 +5204,88 @@ pub(crate) mod tests {
         assert!(error.contains("/bucket/dem.tif%3F<redacted>") && !error.contains("FAKE"), "{error}");
     }
 
+    /// Catches a service's reply, quoted in an error, repeating what follows the `?` or `#` of the
+    /// request's own names (an object key, a URL): each echo, raw, XML-escaped, percent-decoded or
+    /// percent-encoded (in either case), is shown up to its `?` or `#`, and a credential-length
+    /// value escaped otherwise is redacted; the rest of the reply, a short value elsewhere, and a
+    /// name without a query stay as they are. Echoes that overlap (a name's query the start of
+    /// another's, a value the start of another, a value repeated over itself) are redacted whole,
+    /// whatever the names' order, and no part of a token is left at the excerpt's end, also when
+    /// an echo runs past the reply's first 4096 bytes.
+    #[test]
+    fn quoted_replies_show_the_requests_names_without_what_follows_their_query() {
+        let key = "dem.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN";
+        let sas = "http://127.0.0.1:9/c/b.tif?sv=2024&sig=AB%2BCD%3D1234";
+        for (reply, name, quoted) in [
+            (
+                "<Code>AccessDenied</Code><Key>dem.tif?X-Amz-Algorithm=AWS4&amp;X-Amz-Signature=FAKE-TOKEN</Key>",
+                key,
+                "<Code>AccessDenied</Code><Key>dem.tif?<redacted></Key>",
+            ),
+            (
+                "<Resource>/bucket/dem.tif%3fX-Amz-Algorithm%3dAWS4%26X-Amz-Signature%3dFAKE-TOKEN</Resource>",
+                key,
+                "<Resource>/bucket/dem.tif%3f<redacted></Resource>",
+            ),
+            (
+                "The requested URL /bucket/dem.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN was not found",
+                key,
+                "The requested URL /bucket/dem.tif?<redacted> was not found",
+            ),
+            (
+                r#"{"key":"dem.tif?X-Amz-Algorithm=AWS4\u0026X-Amz-Signature=FAKE-TOKEN"}"#,
+                key,
+                r#"{"key":"dem.tif?X-Amz-Algorithm=AWS4\u0026X-Amz-Signature=<redacted>"}"#,
+            ),
+            ("<Key>dem.tif#sig=FAKE-TOKEN</Key>", "dem.tif#sig=FAKE-TOKEN", "<Key>dem.tif#<redacted></Key>"),
+            ("denied: /c/b.tif?sv=2024&sig=AB+CD=1234", sas, "denied: /c/b.tif?<redacted>"),
+            ("<Key>a.tif?v=1</Key><Code>1</Code>", "a.tif?v=1", "<Key>a.tif?<redacted></Key><Code>1</Code>"),
+            ("<Code>AccessDenied</Code><Key>plain.tif</Key>", "plain.tif", "<Code>AccessDenied</Code><Key>plain.tif</Key>"),
+            ("<Message>ABABABABAB</Message>", "x.tif?k=ABABABAB", "<Message><redacted></Message>"),
+            ("<Message>sig=AB%2FCD1234</Message>", "x.tif?sig=AB/CD1234", "<Message>sig=<redacted></Message>"),
+        ] {
+            assert_eq!(echoes_redacted(reply, &[name]), quoted, "{reply}");
+        }
+        let (to, from) = ("a.tif?sig=FAKE1234", "b.tif?sig=FAKE1234TAIL5678");
+        let reply = "<Key>b.tif?sig=FAKE1234TAIL5678</Key><Key>a.tif?sig=FAKE1234</Key>";
+        for names in [[to, from], [from, to]] {
+            assert_eq!(echoes_redacted(reply, &names), "<Key>b.tif?<redacted></Key><Key>a.tif?<redacted></Key>", "{names:?}");
+        }
+        for (name, reply, quoted) in [
+            (
+                "/api?a=FAKEFAKE&b=FAKEFAKETAIL",
+                r#"{"url":"/api?a=FAKEFAKE\u0026b=FAKEFAKETAIL"}"#,
+                r#"{"url":"/api?a=<redacted>\u0026b=<redacted>"}"#,
+            ),
+            (
+                "/api?b=FAKEFAKETAIL&a=FAKEFAKE",
+                r#"{"url":"/api?b=FAKEFAKETAIL\u0026a=FAKEFAKE"}"#,
+                r#"{"url":"/api?b=<redacted>\u0026a=<redacted>"}"#,
+            ),
+        ] {
+            assert_eq!(echoes_redacted(reply, &[name]), quoted, "{name}");
+        }
+        let pad = "x".repeat(300 - 4 - "<Key>".len() - key.find("FAKE").unwrap());
+        let quoted = quoted_reply(format!("{pad}<Key>{key}</Key>").as_bytes(), &[key]);
+        assert!(quoted.len() <= 300 && quoted.ends_with("<Key>dem.tif?<redacted></Key>") && !quoted.contains("FAKE"), "{quoted}");
+        // When the `<redacted>` marker itself would cross the 300-byte limit, stop cleanly before it.
+        let near = "x".repeat(300 - "dem.tif?".len() - 5);
+        let quoted = quoted_reply(format!("{near}{key}</Key>").as_bytes(), &[key]);
+        assert_eq!(quoted, format!("{near}dem.tif?"));
+        let long = format!("k.tif?sig=FAKE{}", "A".repeat(5000));
+        let quoted = quoted_reply(format!("<Key>{long}</Key>").repeat(3).as_bytes(), &[&long]);
+        assert_eq!(quoted, "<Key>k.tif?<redacted></Key>".repeat(3));
+        let (base, _) = test_routes(vec![(
+            "/api".into(),
+            401,
+            Vec::new(),
+            br#"{"code":"Unauthorized","description":"invalid key for /api?key=FAKE-TOKEN"}"#.to_vec(),
+        )]);
+        let url = format!("{base}/api?key=FAKE-TOKEN");
+        let error = request_response("GET", &url, None, &[], 1 << 20, Redirects::SameOrigin).err().unwrap().to_string();
+        assert!(error.contains("invalid key for /api?<redacted>") && !error.contains("FAKE"), "{error}");
+    }
+
     #[test]
     fn malformed_url_hosts_are_http_errors_even_from_the_default_tls_connector() {
         assert!(matches!(http_error("https://bad..example/data", ureq::Error::Tls("invalid dns name")), Error::Http(_)));
@@ -6777,6 +6982,88 @@ pub(crate) mod tests {
         assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
         let name = format!("/vsicurl/{url}");
         assert!(fetch_stats_by_file().iter().all(|(n, _)| n != &name), "{:?}", fetch_stats_by_file());
+    }
+
+    /// A server answering 429 with `retry_after` as the header's value until `busy` has passed
+    /// since its first request, then 206 with 100 bytes; with the times its requests came.
+    fn serve_busy(retry_after: &'static str, busy: Duration) -> (String, Arc<Mutex<Vec<Instant>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/busy", listener.local_addr().unwrap());
+        let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let seen = times.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let mut seen = seen.lock().unwrap();
+                seen.push(Instant::now());
+                let answer = if seen[0].elapsed() < busy {
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}",
+                        "x".repeat(100)
+                    )
+                };
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        (url, times)
+    }
+
+    /// A range read waits as long as a 429's `Retry-After` asks, though its own retries would all
+    /// come and fail before: 1 ms, 2 ms and 4 ms, against a server busy for a second.
+    #[test]
+    fn a_range_read_waits_for_retry_after() {
+        let (url, times) = serve_busy("1", Duration::from_millis(900));
+        let mut client = Client::new(&Remote::Url(url), HttpOptions { max_retry: 3, ..options() });
+        let fetched = client.fetch_range_limited(Some("bytes=0-99".to_string()), None).unwrap();
+        assert_eq!(fetched.data.len(), 100);
+        let times = times.lock().unwrap();
+        assert_eq!(times.len(), 2, "one 429, then the retry");
+        assert!(times[1] - times[0] >= Duration::from_secs(1), "retried after {:?}", times[1] - times[0]);
+    }
+
+    /// `Retry-After: 0` is no wait of its own: the retry delay still applies, and each 429 counts
+    /// as an attempt, so a server saying 0 does not use the attempts up at once.
+    #[test]
+    fn a_retry_after_of_zero_keeps_the_retry_delay() {
+        let (url, times) = serve_busy("0", Duration::from_secs(60));
+        let opts = HttpOptions { max_retry: 2, retry_delay: Duration::from_millis(100), ..options() };
+        let mut client = Client::new(&Remote::Url(url), opts);
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        let times = times.lock().unwrap();
+        assert_eq!(times.len(), 3, "the first request and two retries");
+        assert!(times[2] - times[0] >= Duration::from_millis(300), "asked again after {:?}", times[2] - times[0]);
+    }
+
+    /// A cancelled read does not sit out a long `Retry-After`.
+    #[test]
+    fn a_cancel_ends_a_retry_after_wait() {
+        let (url, times) = serve_busy("60", Duration::from_secs(600));
+        let mut client = Client::new(&Remote::Url(url), HttpOptions { max_retry: 3, ..options() });
+        let flag = Arc::new(AtomicBool::new(false));
+        client.cancel = Some(flag.clone());
+        let asked = times.clone();
+        let canceller = std::thread::spawn(move || {
+            while asked.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let error = client.fetch_range_limited(Some("bytes=0-99".to_string()), None).err().expect("cancelled");
+        canceller.join().unwrap();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+        assert_eq!(times.lock().unwrap().len(), 1, "no retry after the cancel");
     }
 
     /// A server that reads each request's head (and a declared body) and answers it with `answer`

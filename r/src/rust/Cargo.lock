@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "terrio"
-version = "0.13.1"
+version = "0.14.1"
 dependencies = [
  "bytemuck",
  "encoding_rs",
@@ -972,6 +972,7 @@ dependencies = [
  "quick-xml",
  "rayon",
  "rstar",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",
@@ -994,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "geographiclib-rs",
  "libc",
@@ -1008,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-r"
-version = "0.13.1"
+version = "0.14.1"
 dependencies = [
  "savvy",
  "serde_json",

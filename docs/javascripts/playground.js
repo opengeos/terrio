@@ -3,8 +3,10 @@
 (function () {
   "use strict";
 
-  const VERSION = "0.13.1";
-  const CDN = `https://cdn.jsdelivr.net/npm/terrio-js@${VERSION}/terrio.js`;
+  const VERSION = "0.14.0";
+  // unpkg, not jsDelivr: jsDelivr refuses npm packages over 150 MB, and terrio-js 0.14.0 is
+  // 168 MB unpacked with its threads and memory64 builds.
+  const CDN = `https://unpkg.com/terrio-js@${VERSION}/terrio.js`;
 
   const RASTER_FORMATS = [
     ["GeoTIFF", "GTiff", "tif"],
@@ -36,10 +38,16 @@
   /** Loads and initialises the WebAssembly module once. */
   function terrio() {
     if (!modulePromise) {
-      modulePromise = import(CDN).then(async (m) => {
-        await m.default();
-        return m;
-      });
+      modulePromise = import(CDN)
+        .then(async (m) => {
+          await m.default();
+          return m;
+        })
+        .catch((error) => {
+          // Let the next operation retry instead of failing until the page is reloaded.
+          modulePromise = null;
+          throw error;
+        });
     }
     return modulePromise;
   }

@@ -151,7 +151,9 @@ row IDs require eight bytes per matching row, in addition to the row selections.
 An unselective LIKE regression records this behavior with HTTP ranges and a
 one-row conversion limit. Remote conversion
 regressions also check credentialed STAC policy refusal before any request and
-removal of a partial output after a corrupt Parquet page fails decoding.
+removal of a partial output after a corrupt Parquet page fails decoding. A streamed conversion that
+fails after it started writing over an output that was already there leaves that file as it was, with
+no temporary file, and one that succeeds writes the file a new output gets.
 
 A bbox read of a GeoParquet file with a covering column through the Arrow stream
 (`open_geoparquet`, `terrio.pyogrio`, `open_stream(bbox=...)`) reads the covering
@@ -275,6 +277,11 @@ as such a key) is requested with them percent-encoded (`%3F`, `%23`).
 `cargo test -p terrio --lib without_what_follows` checks that the HTTP layer's messages name its
 request URL without what follows them, and that the errors of its copy and batched deletion, and a
 copy report's entries, name it as the rest of terrio does (`s3://bucket/dem.tif?<redacted>`).
+An error that quotes a service's reply (a refused write, copy, deletion or service request) shows
+the keys and URLs the request names up to their `?` or `#` wherever the reply repeats them, raw,
+XML-escaped, percent-decoded or percent-encoded, also where echoes overlap or run across the end of
+the quoted excerpt; each test answers with a reply that does:
+`cargo test -p terrio --lib -- quoted_replies refusals_quote`.
 A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.open`,
 `terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
 errors name the file without its query; the whole exception chain is checked. The native
@@ -2915,7 +2922,8 @@ calling thread. The packed conformance comparison requires synthetic COG overvie
 and verifies each overview's stored NBITS as well as its independently decoded values.
 GTiff/COG translation-output regressions check that clipping warnings reach Python.
 The native strip-writer test preserves parent diagnostics and relays worker warnings
-on successful finish, failed sends and drop, while incomplete files are removed.
+on successful finish, failed sends and drop, while an incomplete new file is removed and a file
+that was already there is kept with its `.aux.xml`.
 Selected external-overview tag reads also preserve a missing-file error rather
 than replacing it with a missing-image-directory diagnostic.
 The four-bit bright-edge CUBIC control matches an independent GDAL 3.13.3 pyramid
@@ -5070,6 +5078,17 @@ permissions and child-process umasks 022, 027, 077, 0200 and 0700, and check pri
 and MCP discovery/write annotations. Python checks the same APIs, dtype mismatches, inconsistent
 record counts, fill, exact integers and byte-order normalization with
 `python -m pytest python/tests/test_netcdf_incremental.py python/tests/test_multidim.py`.
+`cargo test -p terrio --lib writers_refuse_remote_outputs` writes snapshots (`.nc`, `.zarr`), an
+incremental netCDF file, an XYZ file, a dataset index, tile directories (through `DirectorySink`
+and both `to_directory` functions, with options their plans refuse) and a partitioned dataset to
+`s3://`, `gs://`, `https://` and `/vsis3/` names, most with a signed query or a password, to
+members of archives and byte ranges (`out.zip!store.zarr`, `/vsizip/`, `/vsisubfile/`), and to
+`s3://` and `az://` names whose bucket or account is not valid, which `Location::parse` reads as
+local paths: each writer refuses them as outputs that are not local before creating anything,
+naming them without their credentials, and no `s3:`, `gs:`, `az:` or `https:` directory appears
+in the working directory. `write_raster` refuses such an `s3://` name too, a scheme terrio does
+not read (`ftp://`) still names a local path, and a local output named as an archive
+(`parts.zip`) is still written.
 
 Existing multidimensional snapshot and NetCDF reader tests remain required: they cover native
 numeric and compound attribute snapshots (the latter use the compatible buffered encoder),

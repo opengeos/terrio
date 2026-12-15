@@ -69,11 +69,12 @@ support browser and Python callers. Remote Zarr stores retain their existing ran
 ## Snapshots
 
 `Dataset.write(destination)` chooses netCDF-4 for `.nc` and Zarr v2 for `.zarr`. The destination
-must be new. `_FillValue` must be numeric (or a floating nonfinite marker) and
-representable in the array's numeric type; an explicitly declared `_FillValue` attribute type
-must match the array type. A fill read with another type, which netCDF-C permits, is written in the
-array type when its value is representable there. Explicit chunk shapes need one positive size per
-dimension. Snapshots preserve groups, numeric values/types, coordinate variables, attribute
+must be a new local path: a remote destination (a URL, `s3://`, `/vsis3/`...) or a member of an
+archive is refused before anything is written. `_FillValue` must be numeric (or a floating
+nonfinite marker) and representable in the array's numeric type; an explicitly declared `_FillValue`
+attribute type must match the array type. A fill read with another type, which netCDF-C permits, is
+written in the array type when its value is representable there. Explicit chunk shapes need one
+positive size per dimension. Snapshots preserve groups, numeric values/types, coordinate variables, attribute
 values and source chunk shapes where the destination permits them. netCDF output clamps chunks
 to fixed-axis lengths, while retaining chunk sizes on unlimited axes and the unlimited flags.
 Zarr output uses
@@ -282,7 +283,8 @@ startup, termination and input transfer are outside the timed decode sections.
 windows, and reopens supported NetCDF-4 files for updates and shared record appends. It uses
 `rust-hdf5` for native HDF5 encoding and chunk indexes, with pure-Rust DEFLATE. The existing
 readers, classic CDF writers, Zarr stores and JavaScript/WASM byte APIs remain available.
-The incremental filesystem API is native only; Pyodide and JavaScript continue to use byte exports.
+The incremental filesystem API is native only and writes local files, refusing a remote destination;
+Pyodide and JavaScript continue to use byte exports.
 
 Declare a schema with the existing Rust `Dataset`, `Group`, `Dimension` and `ArrayInfo` types and
 `Array::declare(info)`, which has no readable payload. `Group::set_attribute_type` and

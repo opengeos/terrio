@@ -505,8 +505,9 @@ impl Db {
     /// Opens a database file. Native builds map it into memory rather than reading it: a
     /// GeoPackage's pages are then read as they are used, and a summary of a multi-gigabyte file
     /// reads only its metadata. The file must not be changed while it is open, as with any
-    /// SQLite reader that does not lock it.
+    /// SQLite reader that does not lock it. A file with a pending write-ahead log is refused.
     pub(crate) fn open(path: &std::path::Path) -> Result<Self> {
+        super::sqlite_edit::ensure_no_wal(path)?;
         #[cfg(not(target_family = "wasm"))]
         {
             let file = std::fs::File::open(path)?;

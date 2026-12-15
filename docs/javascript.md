@@ -254,13 +254,13 @@ const [xs, ys] = transformPoints([-105.0], [40.0], "EPSG:4326", "EPSG:32613");
 
 ## Threads: `terrio-js/load` and `terrio-js/threads`
 
-A separate module, `terrio-js/threads`, has every format and a thread pool of Web Workers (or
-Node.js worker threads) over shared memory: GeoTIFF tiles and strips, JPEG 2000 tiles and Zarr
-chunks decode in parallel, and GeoTIFF/COG tiles, overviews and Zarr chunks are compressed in
-parallel, as natively. `terrio-js/load` picks it where WebAssembly threads run (Node.js 22 or
-later, and pages that are cross-origin isolated, served with `Cross-Origin-Opener-Policy:
-same-origin` and `Cross-Origin-Embedder-Policy: require-corp`), starts its pool, and loads the
-single-threaded module everywhere else:
+A separate module, `terrio-js/threads` (the package `terrio-js-threads`, see below), has every
+format and a thread pool of Web Workers (or Node.js worker threads) over shared memory: GeoTIFF
+tiles and strips, JPEG 2000 tiles and Zarr chunks decode in parallel, and GeoTIFF/COG tiles,
+overviews and Zarr chunks are compressed in parallel, as natively. `terrio-js/load` picks it where
+WebAssembly threads run (Node.js 22 or later, and pages that are cross-origin isolated, served with
+`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`), starts
+its pool, and loads the single-threaded module everywhere else:
 
 ```js
 import { load } from "terrio-js/load";
@@ -285,6 +285,34 @@ Work on vector features (parsing and writing GeoJSON, FlatGeobuf, GeoPackage...)
 calling thread in WebAssembly: its many small allocations contend on WebAssembly's allocator, one
 lock for all threads, and ran several times slower on more threads.
 
+### Packages of their own: `terrio-js-threads` and `terrio-js-memory64`
+
+The threaded and memory64 modules are published as packages of their own, `terrio-js-threads` and
+`terrio-js-memory64`, at terrio-js's version: with them inside, terrio-js was larger than the 150 MB
+per package that CDNs such as jsDelivr serve. terrio-js names both as optional dependencies, so `npm
+install terrio-js` installs them with it, and `terrio-js/threads` and `terrio-js/memory64` re-export
+them, so imports of those names keep working. Their files are in their own packages:
+`terrio-js-threads/terrio_bg.wasm` (in Node.js,
+`import.meta.resolve("terrio-js-threads/terrio_bg.wasm")`) where it was
+`terrio-js/threads/terrio_bg.wasm`, and `terrio-js-memory64/terrio_bg.wasm` likewise.
+
+`load` imports them by these names. Installed without optional dependencies (`npm install
+--omit=optional`), or on a page without a bundler or an import map that maps the names, it falls
+back to the single-threaded module, as where threads cannot run, and `onFallback` reports why.
+Only `load` falls back: there, an import of `terrio-js/threads` or `terrio-js/memory64` itself fails
+(`ERR_MODULE_NOT_FOUND` in Node.js). The fallback happens when the page or process runs, so a
+bundler (webpack, Vite, Rollup), which resolves `load`'s imports when it builds, fails the build
+instead: an app bundled with `terrio-js/load` needs both packages installed. A page loading
+terrio-js from a CDN maps them itself:
+
+```html
+<script type="importmap">
+  { "imports": {
+      "terrio-js-threads": "https://cdn.jsdelivr.net/npm/terrio-js-threads@VERSION/terrio.js",
+      "terrio-js-memory64": "https://cdn.jsdelivr.net/npm/terrio-js-memory64@VERSION/terrio.js" } }
+</script>
+```
+
 ## The block cache
 
 `blockCacheMax()` returns the most bytes of decoded chunks the cache keeps (64 MiB by
@@ -296,11 +324,11 @@ rewritten in the store meanwhile is read anew only by an array opened after the 
 
 ## Datasets larger than 4 GB: `terrio-js/memory64`
 
-WebAssembly modules have 32-bit memories, at most 4 GB. The `terrio-js/memory64` module (every
-format, single-threaded) is built for WebAssembly's 64-bit memories (memory64), up to 16 GB, the
-limit of V8. `load({ memory64: true })` loads it where the runtime has memory64 (Node.js 24 and
-later, Chrome and Edge 133, Firefox 134), and the usual 32-bit module elsewhere (Safari), which
-`onFallback` reports and `features().build` tells:
+WebAssembly modules have 32-bit memories, at most 4 GB. The `terrio-js/memory64` module (the package
+`terrio-js-memory64`; every format, single-threaded) is built for WebAssembly's 64-bit memories
+(memory64), up to 16 GB, the limit of V8. `load({ memory64: true })` loads it where the runtime has
+memory64 (Node.js 24 and later, Chrome and Edge 133, Firefox 134), and the usual 32-bit module
+elsewhere (Safari), which `onFallback` reports and `features().build` tells:
 
 ```js
 import { load, memory64Supported } from "terrio-js/load";
@@ -600,10 +628,12 @@ read only from files, by the command line, Python and Rust). See
 
 `toBytes` takes a vector dataset's layer creation options in `creationOptions`, by their GDAL
 names, as `terrio convert --lco` takes them (CSV `GEOMETRY` and `SEPARATOR`, GeoJSON `RFC7946`,
-XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME`, FlatGeobuf `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` (`ZSTD`
-needs a build with the `libzstd` feature, which the WebAssembly package does not have), vector
-tile `MAXZOOM`...). A name no writer of the output takes, or a name given twice (names are
-case-insensitive), is an error; as with `--lco`, outputs other than XLSX and vector
+XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`
+(`ZSTD` is compressed with `zrip`, which writes levels outside -7 to 4, the default 9 included,
+at the nearest), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`,
+`GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME`, FlatGeobuf `SPATIAL_INDEX`,
+`TITLE` and `DESCRIPTION`, vector tile `MAXZOOM`...). A name no writer of the output takes,
+or a name given twice (names are case-insensitive), is an error; as with `--lco`, outputs other than XLSX and vector
 tiles accept both the CSV and the GeoJSON names, and each applies to its own format
 only:
 

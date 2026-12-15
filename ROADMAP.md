@@ -23,6 +23,30 @@ of GDAL: the long tail of formats stays reachable through an optional GDAL backe
 - Proprietary formats that need vendor SDKs (MrSID, ECW, FileGDB raster).
 - Database drivers (PostGIS, Oracle, SQL Server) in the core crate.
 
+## R bindings
+
+Thin, pure-Rust R bindings under `r/` built with `savvy` (zero mandatory R `Imports:` and
+no external `libgdal`/`libproj`/`libgeos`/`libhdf5`/`libsqlite3` dependencies), delegating
+all geospatial algorithms to `crates/terrio` and targeting both native R and WebR/WASM.
+
+- [x] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
+      `Cargo.lock` files during `R CMD INSTALL`, support `R CMD check`, and accurately
+      document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
+- [x] Minimal initial R API (`tr_*` S3 classes with copy-on-modify semantics and consistent
+      extent/bbox coordinate ordering): raster/vector I/O (`tr_rast`, `tr_vect`, `tr_write`,
+      `tr_info`, `tr_drivers`, `tr_version`), metadata & lazy window/overview reads (`tr_ext`,
+      `tr_res`, `tr_crs`, `tr_window`, `tr_values`, `dim`, `names`, `as.array`, `as.matrix`,
+      `as.data.frame`), and safe dead-pointer handling across `readRDS()`.
+- [x] Core spatial operations as thin wrappers over `crates/terrio`: `tr_project_xy`,
+      `tr_warp`, `tr_crop`, `tr_dem`, and `tr_zonal`.
+- [x] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`
+      (preserving in-memory CRS/name overrides), and `as_sf()`, with numerical conformance
+      tests against `terra`/`sf`/GDAL.
+
+The R interface should reflect capabilities available in `terrio` core; additional core
+features (such as GeoArrow/GeoParquet, multidimensional Zarr cubes, and remote range reads)
+can be exposed in follow-up PRs rather than re-implemented on the R side.
+
 ## Hyperspectral data I/O (#1414)
 
 Pure-Rust hyperspectral data I/O behind the `hyperspectral` feature (enabled in default
@@ -614,6 +638,12 @@ Python:
       synthetic and real files (257 checks, none differing); subdatasets (`group=`,
       `variable=`), GCPs and RPCs as rioxarray opens, stores, writes and (GCPs) reprojects them,
       identical to rioxarray on an ESA CCI soil moisture netCDF and ICEYE GCP and RPC images.
+    - [x] STAC items as a lazy time cube. Done: `terrio.xarray.open_stac` opens pystac or dict
+      items on one grid (one CRS and pixel lattice) as a `(time, y, x)` Dataset, one variable per
+      asset, footprints filtered by `geometry` before any file is opened, chunks aligned with the
+      COG tiles, `masked` and `mask_and_scale` from each item's `raster:bands`.
+    - [ ] STAC items on several grids or resolutions: reprojection onto one grid, overviews for a
+      coarser `resolution`, search URLs and signing, merging the items of one acquisition (#1844).
 - [x] terrio's raster operations on the `.terrio` accessor: `dem`, `sieve`, `proximity`,
       `fill_nodata`, `reclassify`, `viewshed` (DataArrays and Datasets, band by band),
       `polygonize`, `contour`, `footprint` and `zonal_stats` (a `terrio.Layer`), and

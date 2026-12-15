@@ -747,6 +747,8 @@ JPEG with `--compress JPEG`; one-band Int16, UInt16 and Float32 rasters as gridd
 (16-bit PNG or float TIFF tiles), with every zoom level of the pyramid. A GeoPackage holding
 vector layers and rasters opens as its layers, and `terrio info` lists its rasters as
 subdatasets, opened as `GPKG:file.gpkg:table`. Written layers get an R-tree spatial index.
+Writing a raster to an existing GeoPackage replaces the whole file, as GDAL does, with a warning
+that names the other layers it drops.
 
 GeoPackage raster declaration limits count the logical raster rather than padded tile storage.
 A gridded coverage obtains its returned band count from its first tile's header, before decoding
@@ -1714,9 +1716,12 @@ geometry-column options to distinguish it from coordinate-like attributes.
   R*-tree splits them), dropped layers' pages put on the freelist and reused, and only the pages
   that change are written, in a transaction protected by a rollback journal (`<file>-journal`,
   played back by SQLite, GDAL and terrio after a crash) and under SQLite's file locks. Appending
-  1,000 points to a 2-million-point file takes about as long as `ogr2ogr -append`. Files in
-  write-ahead-log mode with a pending log, with auto-vacuum, or with triggers on the layer other
-  than GDAL's are rewritten whole instead.
+  1,000 points to a 2-million-point file takes about as long as `ogr2ogr -append`. Files with
+  auto-vacuum, or with triggers on the layer other than GDAL's, are rewritten whole instead. A
+  file with a write-ahead log (a `-wal` file that is not empty) is refused, on reading too, as its
+  latest changes may be only in that log: run `PRAGMA wal_checkpoint(TRUNCATE)` on it in SQLite
+  first (other checkpoints leave the log in place). Builds with the optional GDAL backend can
+  read such a file through GDAL, which applies the log.
 - **Native FlatGeobuf validation** rejects incomplete record framing, truncated indexes and
   payloads, mismatches with nonzero declared feature counts, and invalid declared coordinate
   dimensions or out-of-bounds/decreasing part ends. In builds with the optional GDAL backend,
@@ -1798,10 +1803,14 @@ geometry-column options to distinguish it from coordinate-like attributes.
 - **GeoParquet** is written as GeoParquet 1.1: the CRS as PROJJSON (none for EPSG:4326, which
   the specification makes the default), a `geometry_bbox` covering column (Float32 as GDAL
   writes it, rounded outward so each box contains its geometry; a bounding-box read still
-  tests the geometry, so its rows are exact), and row groups of
-  65536 rows with statistics, Snappy-compressed; the `COMPRESSION` (`ZSTD` needs the `libzstd`
-  feature), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
-  GDAL's do. Reading with a bounding box (`terrio convert --spat` on a Parquet
+  tests the geometry, so its rows are exact), and row groups of 65536 rows with statistics,
+  Snappy-compressed; the `COMPRESSION` (`ZSTD` with the zstd C library in builds with the
+  `libzstd` feature, else with `zrip`, whose levels outside -7 to 4 are written at the
+  nearest, so GDAL's default level for ZSTD, 9, is written at 4), `COMPRESSION_LEVEL` and
+  `ROW_GROUP_SIZE` layer creation options change them, as GDAL's do. `zrip` compresses a row
+  group's encoded pages after encoding them, so it holds the row group in memory both
+  uncompressed and compressed meanwhile (the WebAssembly package included); a smaller
+  `ROW_GROUP_SIZE` bounds that. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
   `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's
