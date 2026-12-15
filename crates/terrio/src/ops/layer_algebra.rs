@@ -18,7 +18,7 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::sync::{Arc, OnceLock};
 
-use super::topology::{from_polygons, require_valid, to_geo, union};
+use super::topology::{from_polygons, require_valid, to_geo};
 use super::vector_clip::Mask;
 
 type C = geo::Coord<f64>;
@@ -92,6 +92,21 @@ fn polygon_components_overlap(polygons: &geo::MultiPolygon<f64>) -> bool {
                 .any(|candidate| candidate.data < i && polygon.intersection(&polygons.0[candidate.data]).unsigned_area() > 0.)
         })
     })
+}
+
+/// Whether any two polygons in `polygons` have intersecting bounding rectangles (meaning they may
+/// touch or overlap and need a union pass).
+fn polygon_bounds_meet(polygons: &geo::MultiPolygon<f64>) -> bool {
+    let bounds =
+        |polygon: &geo::Polygon<f64>| polygon.bounding_rect().map(|r| AABB::from_corners([r.min().x, r.min().y], [r.max().x, r.max().y]));
+    let index = RTree::bulk_load(
+        polygons.0.iter().enumerate().filter_map(|(i, p)| bounds(p).map(|b| GeomWithData::new(Rectangle::from_aabb(b), i))).collect(),
+    );
+    polygons
+        .0
+        .iter()
+        .enumerate()
+        .any(|(i, polygon)| bounds(polygon).is_some_and(|b| index.locate_in_envelope_intersecting(b).any(|candidate| candidate.data < i)))
 }
 
 /// Combines two layers without modifying either. All seven operations support
@@ -378,18 +393,17 @@ impl Set {
         Ok(out)
     }
     fn difference(&self, other: &Self) -> Result<Self> {
-        // Subtract original polygons separately. Unioning a larger mask first
-        // changes its quantization grid and can leave artificial boundary slivers.
+        // Subtract original polygons separately through `Mask::polygon_difference` so output
+        // vertices are restored to exact floating-point coordinates rather than retaining `geo`'s
+        // integer-grid rounding, and so unioning a larger mask first cannot leave boundary slivers.
         let mut area = self.area.clone();
         for p in &other.area.0 {
             area.0.retain(|source| source != p);
             if area.0.is_empty() {
                 break;
             }
-            let mask = geo::MultiPolygon(vec![p.clone()]);
-            if !area.intersection(&mask).0.is_empty() {
-                area = area.difference(&mask);
-            }
+            let mask = Mask::new(geo::MultiPolygon(vec![p.clone()]));
+            area = mask.polygon_difference(&area)?;
         }
         let mut out = Self { area, ..Self::default() };
         if !self.lines.is_empty() || !self.points.is_empty() {
@@ -409,7 +423,11 @@ impl Set {
         Ok(out)
     }
     fn normalized(&self) -> Result<Self> {
-        let area = if self.area.0.len() > 1 { union(std::iter::once(&self.area)) } else { self.area.clone() };
+        let area = if self.area.0.len() > 1 && polygon_bounds_meet(&self.area) {
+            super::vector_clip::union_regions(std::slice::from_ref(&self.area))?
+        } else {
+            self.area.clone()
+        };
         let mut out = Self { area, multi: self.multi, collection: self.collection, ..Self::default() };
         for l in &self.lines {
             let pieces = cut_line(l, &out, false).0;
@@ -854,5 +872,61 @@ mod tests {
         );
         let out = layer_algebra(&a, &b, LayerAlgebraOperation::Erase, &Default::default()).unwrap();
         assert!(matches!(out.features[0].geometry, Some(Geometry::GeometryCollection(_))));
+    }
+    #[test]
+    fn erase_preserves_untouched_input_vertices_at_utm_coordinates() {
+        let rect = |x0: f64, y0: f64, w: f64, h: f64| Geometry::Polygon {
+            exterior: crate::vector::Ring(vec![
+                Coord::xy(x0, y0),
+                Coord::xy(x0 + w, y0),
+                Coord::xy(x0 + w, y0 + h),
+                Coord::xy(x0, y0 + h),
+                Coord::xy(x0, y0),
+            ]),
+            interiors: vec![],
+        };
+        let (x0, y0) = (565_000.0_f64, 5_935_000.0_f64);
+        for size in [100.0_f64, 1_000.0, 10_000.0] {
+            let src = layer("src", rect(x0, y0, size, size), 1);
+            let cut_right = layer("cut", rect(x0 + size / 3.0, y0 - 1.0, size, size + 2.0), 2);
+            let erased = layer_algebra(&src, &cut_right, LayerAlgebraOperation::Erase, &Default::default()).unwrap();
+            assert_eq!(erased.features.len(), 1);
+            let coords = erased.features[0].geometry.as_ref().unwrap().all_coords();
+            for corner in [(x0, y0), (x0, y0 + size)] {
+                assert!(
+                    coords.iter().any(|c| c.x == corner.0 && c.y == corner.1),
+                    "size {size}: untouched corner {corner:?} drifted in {coords:?}"
+                );
+            }
+            // Splitting a polygon into two disjoint parts via erase must also keep all four
+            // original corners exact through `Set::normalized`.
+            let cut_mid = layer("mid", rect(x0 + size / 3.0, y0 - 1.0, size / 3.0, size + 2.0), 3);
+            let split = layer_algebra(&src, &cut_mid, LayerAlgebraOperation::Erase, &Default::default()).unwrap();
+            assert_eq!(split.features.len(), 1);
+            let split_coords = split.features[0].geometry.as_ref().unwrap().all_coords();
+            for corner in [(x0, y0), (x0 + size, y0), (x0 + size, y0 + size), (x0, y0 + size)] {
+                assert!(
+                    split_coords.iter().any(|c| c.x == corner.0 && c.y == corner.1),
+                    "size {size}: split erase corner {corner:?} drifted"
+                );
+            }
+            // Punching an interior hole must keep all exterior and hole corners exact.
+            let hole_box = rect(x0 + size / 4.0, y0 + size / 4.0, size / 2.0, size / 2.0);
+            let punched = layer_algebra(&src, &layer("hole", hole_box, 4), LayerAlgebraOperation::Erase, &Default::default()).unwrap();
+            let punched_coords = punched.features[0].geometry.as_ref().unwrap().all_coords();
+            for corner in [
+                (x0, y0),
+                (x0 + size, y0),
+                (x0 + size, y0 + size),
+                (x0, y0 + size),
+                (x0 + size / 4.0, y0 + size / 4.0),
+                (x0 + 3.0 * size / 4.0, y0 + 3.0 * size / 4.0),
+            ] {
+                assert!(
+                    punched_coords.iter().any(|c| c.x == corner.0 && c.y == corner.1),
+                    "size {size}: hole erase corner {corner:?} drifted"
+                );
+            }
+        }
     }
 }
