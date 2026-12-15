@@ -18,6 +18,7 @@ import dask  # noqa: E402
 import terrio  # noqa: E402
 import terrio.xarray as txr  # noqa: E402,F401
 from terrio import _terrio  # noqa: E402
+from terrio.rio.errors import RasterioIOError  # noqa: E402
 from terrio.rio.io import DatasetWriter  # noqa: E402
 
 
@@ -230,7 +231,7 @@ def test_a_store_that_exists_is_refused_and_left_alone(tmp_path):
     calls = []
     counted = da.copy(data=da.data.map_blocks(lambda b: calls.append(1) or b, dtype="float32"))
     calls.clear()  # dask calls the function once on an empty block to learn its type
-    with pytest.raises(Exception, match="already exists"):
+    with pytest.raises(RasterioIOError, match="already exists"):
         counted.terrio.to_raster(path)
     assert _tree(path) == before
     assert not calls, "nothing is computed for a store that cannot be written"
@@ -345,3 +346,14 @@ def test_no_pixels_are_held_by_the_dataset(tmp_path, monkeypatch):
     )
     _written(tmp_path, "w", da)
     assert not allocated
+
+
+def test_three_byte_bands_with_a_blocksize_write_without_a_warning(tmp_path):
+    # GDAL's PHOTOMETRIC=RGB default for three Byte bands is a GeoTIFF option that no Zarr write
+    # is given, and BLOCKSIZE is a Zarr option: warnings as errors fail neither write.
+    da = _array(3, 70, 90, dtype="uint8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        whole = _written(tmp_path, "whole", da, blocksize="1,32,32")
+        blocks = _written(tmp_path, "blocks", da.chunk({"y": 32, "x": 32}), blocksize="1,32,32")
+    assert _tree(blocks) == _tree(whole)

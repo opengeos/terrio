@@ -108,8 +108,8 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   block to the whole chunks it covers (the dask chunks are rounded to the store's chunk shape,
   the `blocksize` option or 256), so that peak memory is a few blocks; a failed computation
   removes the store. Overviews, ground control points, RPCs, complex data and rotated
-  transforms are written from the whole array, and `region=` and `append_dim=` writes to an existing store are not supported
-  (use xarray's `to_zarr`).
+  transforms are written from the whole array, and `region=` and `append_dim=` writes to an
+  existing store are not supported (use xarray's `to_zarr`).
 
 ## API
 
