@@ -2650,9 +2650,12 @@ fn proj_crs_read<const ENGINE: bool>(a: &Value) -> (Option<CrsInfo>, Option<(&st
 /// Text shaped as a WKT definition, a keyword and then its bracket (`PROJCRS[`): not an authority
 /// code, a PROJ string or PROJJSON, which [`SpatialRef::parse_literal`] reads too but GDAL's
 /// `importFromWkt` refuses. The shape only: which keywords name a CRS, and whether the definition
-/// reads, the CRS engine decides.
+/// reads, the CRS engine decides. Looser than [`is_crs_definition`], which a `proj:wkt2` the
+/// engine cannot read must also pass to be kept: that checks a CRS keyword and balanced brackets
+/// and quotes, but also takes a CRS reference (`is_crs_reference`), which this refuses.
 ///
 /// [`SpatialRef::parse_literal`]: crate::crs::SpatialRef::parse_literal
+/// [`is_crs_definition`]: crate::drivers::vector::stored_crs::is_crs_definition
 fn wkt_shaped(s: &str) -> bool {
     let s = s.trim_start();
     let key = s.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
