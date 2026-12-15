@@ -2601,8 +2601,9 @@ struct Level {
     bds: Vec<usize>,
     /// Rows stored south first (latitudes increasing), read north-up.
     south_up: bool,
-    /// An overview level's own north-up geotransform (its `spatial:` attributes), when it has
-    /// one; `None` otherwise, and the full resolution's transform scaled to its size is used.
+    /// An overview level's own north-up geotransform, from its array, its layout entry or the
+    /// group holding it (`multiscales_level_geo_transform`), when one places it; `None`
+    /// otherwise, and the full resolution's transform scaled to its size is used.
     gt: Option<[f64; 6]>,
 }
 
