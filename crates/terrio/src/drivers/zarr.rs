@@ -3257,14 +3257,14 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
 /// `spatial:bbox`) of its array, of its layout entry or else of a group holding it (read only
 /// then), which the multiscales convention (v0.1, "Absolute Positioning") makes the level's own.
 /// Each is tried in turn (its transform, then its bbox, whose rows are taken in the full
-/// resolution's order) and the first that fits the level is taken: one with a pixel size that is not positive, whose rows run the other way from the full
-/// resolution's, or that does not cover the size of the full resolution's extent (`base_gt` over
-/// `cols` x `rows`; its position is not compared) does not, such as the full resolution's
-/// transform kept on a level's array.
-/// The registration and spatial dimensions may come from any of them, then from the full
-/// resolution's attributes (`base`); its transform may not. None when none fits; an error when
-/// the group's metadata cannot be read (not when it is missing, nor when a served store answers
-/// with a body that is not JSON), since the level's position is then unknown.
+/// resolution's order) and the first that fits the level is taken: one with a pixel size that is
+/// not positive, whose rows run the other way from the full resolution's, or that does not cover
+/// the size of the full resolution's extent (`base_gt` over `cols` x `rows`; its position is not
+/// compared) does not, such as the full resolution's transform kept on a level's array. The
+/// registration and spatial dimensions may come from any of them, then from the full resolution's
+/// attributes (`base`); its transform may not. None when none fits; an error when the group's
+/// metadata cannot be read (not when it is missing, nor when a served store answers with a body
+/// that is not JSON), since the level's position is then unknown.
 fn multiscales_level_geo_transform(
     a: &Array,
     node: &Node,
