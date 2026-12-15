@@ -4242,6 +4242,7 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
 
 /// Writes one array (metadata and chunks), returning its metadata documents by file name.
 fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
+    debug_assert!(a.shard.is_none() || version == Version::V3, "Zarr v2 has no shards");
     memfs::create_dir_all(dir)?;
     let (_, compressor_meta, blosc) = compressor;
     let size = a.data_type.size_bytes();

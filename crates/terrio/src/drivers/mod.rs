@@ -675,7 +675,6 @@ pub(crate) fn write(
                 "BLOSC_BLOCKSIZE",
                 "BLOSC_NUM_THREADS",
                 "LZ4_ACCELERATION",
-                "BLOCKSIZE",
                 "SHARD_SIZE",
                 "GEOREFERENCING_CONVENTION",
                 "OVERVIEW_LEVELS",

@@ -453,6 +453,8 @@ pub(super) fn shard_shape(value: Option<&str>, nd: usize) -> Result<Option<Vec<u
                 "y" => nd - 2,
                 "x" => nd - 1,
                 "band" | "bands" if nd == 3 => 0,
+                // A 2-D array has no band dimension: the size of its one band is that of every
+                // band, as with several, rather than a refusal the band count would decide.
                 "band" | "bands" => continue,
                 _ => return Err(invalid()),
             };
@@ -470,7 +472,10 @@ pub(super) fn shard_shape(value: Option<&str>, nd: usize) -> Result<Option<Vec<u
 
 /// The shard of an array of `shape` and `chunks` for a `SHARD_SIZE` of `requested` (see
 /// [`shard_shape`]): a 0 is the chunk; a size past the array's, the array's rounded up to chunks.
-/// Refused: a size that is not a multiple of its dimension's chunk.
+/// Refused: a size within the array's that is not a multiple of its dimension's chunk. A size past
+/// the array's is clamped first, as an overview's chunk can be smaller than the full resolution's
+/// (its own size), of which the size given is a multiple: [`write_with`](super::write_with)
+/// refuses a size that is not a multiple of the full resolution's chunks.
 pub(super) fn level_shard(requested: &[usize], shape: &[usize], chunks: &[usize]) -> Result<Vec<usize>> {
     (0..shape.len())
         .map(|d| {
