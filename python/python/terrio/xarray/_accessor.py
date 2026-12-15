@@ -1282,10 +1282,12 @@ class TerrioArray(XRasterBase):
         """Reprojects the array with terrio's warper, as `rio.reproject` does with GDAL's.
 
         A dask array stays lazy: each chunk of the result reads the source pixels it needs, and
-        the pixels are the same as for the array in memory. It is computed first when it is
-        georeferenced by GCPs or RPCs, or when an option needs the whole array
-        (`grid_invariant=False`, alpha bands). The bands of a 3-D array are warped together, in
-        one chunk, unless the array has no nodata value and the target's is NaN.
+        the pixels are the same as for the array in memory, which is warped from the source pixels
+        the result needs, copied once. The bands of a 3-D dask array are warped together,
+        in one chunk, unless the array has no nodata value and the target's is NaN. An array
+        georeferenced by GCPs or RPCs, or with an option that needs the whole array
+        (`grid_invariant=False`, alpha bands), is computed first and warped by
+        `terrio.rio.warp.reproject`.
 
         Args:
             dst_crs: The target CRS.
@@ -1353,8 +1355,10 @@ class TerrioArray(XRasterBase):
         # source's far edge inside it.
         options = {k: v for k, v in kwargs.items() if k not in ("dst_width", "dst_height")}
         data = self._obj.variable._data
-        if _warp.can_stay_lazy(data, resampling, options):
-            dst_data = _warp.reproject_dask(
+        if not _warp.is_dask_collection(data):
+            data = self._obj.values
+        if _warp.can_warp_by_region(data, resampling, options):
+            dst_data = _warp.reproject_by_region(
                 data,
                 src_transform=src_affine,
                 src_crs=self.crs,
@@ -1370,7 +1374,9 @@ class TerrioArray(XRasterBase):
         else:
             dst_data = np.zeros(dst_shape, dtype=self._obj.dtype.type)
             warp.reproject(
-                source=np.ascontiguousarray(self._obj.values),
+                source=np.ascontiguousarray(
+                    self._obj.values if _warp.is_dask_collection(data) else data
+                ),
                 destination=dst_data,
                 src_transform=None if georef else src_affine,
                 src_crs=self.crs,
