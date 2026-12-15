@@ -3256,8 +3256,8 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
 /// is not compared) does not, such as the full resolution's transform kept on a level's array.
 /// The registration and spatial dimensions may come from any of them, then from the full
 /// resolution's attributes (`base`); its transform may not. None when none fits; an error when
-/// the group's metadata cannot be read (not when it is missing), since the level's position is
-/// then unknown.
+/// the group's metadata cannot be read (not when it is missing, nor when a served store answers
+/// with a body that is not JSON), since the level's position is then unknown.
 fn multiscales_level_geo_transform(
     a: &Array,
     node: &Node,
@@ -3297,10 +3297,17 @@ fn multiscales_level_geo_transform(
     if gt.is_none()
         && let Some(g) = node.parent().filter(|g| *g != ms.group)
     {
-        // Read strictly: a group whose metadata cannot be read may place the level.
-        let group = match g.json(".zattrs")? {
+        // Read strictly: a group whose metadata cannot be read may place the level. On a served
+        // store, a document that is not JSON counts as missing, as some servers answer unknown
+        // paths with a page (as `zarr_store::Store::probe` does).
+        let served = g.is_served();
+        let doc = |f: &str| match g.json(f) {
+            Err(crate::Error::InvalidData(_)) if served => Ok(None),
+            r => r,
+        };
+        let group = match doc(".zattrs")? {
             Some(v) => v,
-            None => g.json("zarr.json")?.map(|m| m["attributes"].clone()).filter(Value::is_object).unwrap_or(json!({})),
+            None => doc("zarr.json")?.map(|m| m["attributes"].clone()).filter(Value::is_object).unwrap_or(json!({})),
         };
         gt = placed(&group, &context(&[&a.attrs, item, &group]));
     }

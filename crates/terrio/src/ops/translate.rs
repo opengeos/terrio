@@ -1469,7 +1469,8 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     }
     // The request in full-resolution pixels, which `read_resampled` scales to a level read
     // alone as `gdal_translate -ovr` does, rounding it there as the VRT source does. A window on
-    // the level's own grid is not the full-resolution window scaled: its level pixels are scaled up.
+    // the level's own grid is not the full-resolution window scaled: it is in level pixels, and is
+    // converted here to full-resolution pixels (times the size ratio) for that read to divide back.
     let window = request.map(|r| match level {
         Some(_) if r == geom.win && !own_grid => full.win,
         Some(i) => {
