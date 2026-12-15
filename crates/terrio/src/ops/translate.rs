@@ -1280,7 +1280,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // A level read alone (`-ovr`): the window scaled to it, the output's geotransform from its
     // own, and, without an output size, explicit level numbers use its resolution.
     // AUTO-n keeps the full-resolution output size, as GDAL 3.13.3 does.
-    let (level_header, level_options) = match level {
+    let (level_header, level_options, own_grid) = match level {
         Some(i) => {
             let (lw, lh) = overviews[i];
             let (w, h) = (header.raster.cols as f64, header.raster.rows as f64);
@@ -1331,9 +1331,9 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 out_size: Some((Size::Pixels(ow), Size::Pixels(oh))),
                 ..o.clone()
             };
-            (lh_ds, lo)
+            (lh_ds, lo, own_grid)
         }
-        None => (header, o.clone()),
+        None => (header, o.clone(), false),
     };
     let resampling = o.resampling.unwrap_or_default();
     let nearest = resampling == Resampling::Nearest;
@@ -1465,9 +1465,10 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         return Ok(Planned::Translated(out, mask));
     }
     // The request in full-resolution pixels, which `read_resampled` scales to a level read
-    // alone as `gdal_translate -ovr` does, rounding it there as the VRT source does.
+    // alone as `gdal_translate -ovr` does, rounding it there as the VRT source does. A window on
+    // the level's own grid is not the full-resolution window scaled: its level pixels are scaled up.
     let window = request.map(|r| match level {
-        Some(_) if r == geom.win => full.win,
+        Some(_) if r == geom.win && !own_grid => full.win,
         Some(i) => {
             let (lw, lh) = overviews[i];
             let (sx, sy) = (src.width() as f64 / lw as f64, src.height() as f64 / lh as f64);

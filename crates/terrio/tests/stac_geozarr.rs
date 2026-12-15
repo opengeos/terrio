@@ -344,6 +344,25 @@ fn ground_windows_and_band_views_of_offset_multiscales_levels() {
     assert_eq!(level.raster.data.to_f64_vec(), [14.0, 16.0]);
 }
 
+/// A ground window of a level placed three quarters of its pixel from the scaled full resolution
+/// (15 m east) is read from the level's own columns through the lazy resampled read: full-resolution
+/// column 4 is 1.25 level pixels in, so the output's centre falls in level column 1, not the scaled
+/// window's column 2.
+#[test]
+fn ground_windows_of_offset_multiscales_levels_read_lazily_from_their_own_grid() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500015.0, 0.0, -20.0, 5000000.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500015.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let options = TranslateOptions { proj_win: Some((500040.0, 5000000.0, 500060.0, 4999980.0)), ..Default::default() };
+    let out = translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap();
+    assert_eq!((out.raster.cols, out.raster.rows), (1, 1));
+    assert_eq!(out.geo_transform(), [500040.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), [2.0]);
+}
+
 /// A south-up store (rows stored south first, a positive row step): its levels are read north-up,
 /// each at its own `spatial:transform` turned north-up (origin at the level's top).
 #[test]

@@ -2602,7 +2602,7 @@ struct Level {
     /// Rows stored south first (latitudes increasing), read north-up.
     south_up: bool,
     /// An overview level's own north-up geotransform (its `spatial:` attributes), when it has
-    /// one; else the full resolution's, scaled to its size.
+    /// one; `None` otherwise, and the full resolution's transform scaled to its size is used.
     gt: Option<[f64; 6]>,
 }
 
@@ -3240,7 +3240,8 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
 /// The registration and spatial dimensions may come from the full resolution's attributes
 /// (`base`), its transform may not. None when the level has none, or one with a pixel size that
 /// is not positive, whose rows run the other way from the full resolution's, or that does not
-/// cover the full resolution's extent (`base_gt` over `cols` x `rows`).
+/// cover the size of the full resolution's extent (`base_gt` over `cols` x `rows`; its position
+/// is not compared).
 fn multiscales_level_geo_transform(
     a: &Array,
     node: &Node,
@@ -3266,7 +3267,9 @@ fn multiscales_level_geo_transform(
         return None;
     }
     // A level covers the full resolution's extent, to within one of its pixels (its size rounded):
-    // a transform that does not (a group's of another resolution) is not the level's.
+    // a transform that does not (a group's of another resolution) is not the level's. Only the
+    // extent's size is compared, not its position: a level may be placed apart from the full
+    // resolution.
     let covers = |res: f64, n: usize, base_res: f64, base_n: usize| (res * n as f64 - base_res * base_n as f64).abs() <= res * (1.0 + 1e-9);
     if !covers(gt[1], a.shape[xd], base_gt[1], cols) || !covers(gt[5].abs(), a.shape[yd], base_gt[5].abs(), rows) {
         return None;
