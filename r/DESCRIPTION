@@ -33,7 +33,6 @@ Depends: R (>= 4.2.0)
 Suggests:
     jsonlite,
     sf,
-    spelling,
     terra (>= 1.7-46),
     testthat (>= 3.0.0)
 SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.90.0)
