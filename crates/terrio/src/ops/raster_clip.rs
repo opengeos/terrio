@@ -7,8 +7,9 @@
 use crate::{Error, Result, Window};
 
 /// The window of a north-up `width` x `height` grid with geotransform `gt` that covers `bbox`
-/// (`[xmin, ymin, xmax, ymax]`), snapped outward to whole pixels with GDAL's 0.001-pixel
-/// tolerance.
+/// (`[xmin, ymin, xmax, ymax]`), rounded to whole pixels: an edge within GDAL's 0.001-pixel
+/// tolerance of a pixel boundary snaps to that boundary (inward or outward), and other edges
+/// round outward.
 ///
 /// # Errors
 ///
