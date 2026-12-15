@@ -299,15 +299,19 @@ jobs:
         run: |
           node js/build.mjs
           node .github/scripts/npm-notices.mjs js/pkg
-      - name: Publish unless this version is already on npm
-        working-directory: js/pkg
+      # terrio-js-threads and terrio-js-memory64 first: terrio-js names them as optional
+      # dependencies at its version, so they are on npm before it is.
+      - name: Publish each package unless this version is already on npm
         run: |
-          version=$(node -p "require('./package.json').version")
-          if npm view "terrio-js@$version" version > /dev/null 2>&1; then
-            echo "terrio-js $version is already on npm"
-          else
-            npm publish --access public
-          fi
+          for dir in js/pkg-threads js/pkg-memory64 js/pkg; do
+            name=$(node -p "require('./$dir/package.json').name")
+            version=$(node -p "require('./$dir/package.json').version")
+            if npm view "$name@$version" version > /dev/null 2>&1; then
+              echo "$name $version is already on npm"
+            else
+              (cd "$dir" && npm publish --access public)
+            fi
+          done
 
   # The npm package `terrio-crs`: the CRS engine alone (js/crs), at the terrio-crs crate's
   # version, so a release that leaves the crate's version alone publishes nothing here. A job of

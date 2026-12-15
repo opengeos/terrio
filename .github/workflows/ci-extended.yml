@@ -165,8 +165,8 @@ jobs:
           TERRIO_JS_LOAD=../pkg/load.js node --test js/tests/node.test.mjs
           # And on the memory64 module.
           TERRIO_JS_LOAD=../pkg/load.js TERRIO_MEMORY64=1 node --test js/tests/node.test.mjs
-          ls -l js/pkg/terrio_bg.wasm js/pkg/core/terrio_bg.wasm js/pkg/threads/terrio_bg.wasm js/pkg/memory64/terrio_bg.wasm
-          cd js/pkg && npm pack --dry-run
+          ls -l js/pkg/terrio_bg.wasm js/pkg/core/terrio_bg.wasm js/pkg-threads/terrio_bg.wasm js/pkg-memory64/terrio_bg.wasm
+          for d in js/pkg js/pkg-threads js/pkg-memory64; do (cd "$d" && npm pack --dry-run); done
       - name: In headless Chromium and Firefox, threaded on a cross-origin isolated page
         run: |
           mkdir -p "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw"
@@ -179,7 +179,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
           npm init -y > /dev/null
-          npm install "$GITHUB_WORKSPACE/js/pkg"
+          # As from the registry: the packed packages, terrio-js with its optional dependencies.
+          for d in pkg-threads pkg-memory64 pkg; do (cd "$GITHUB_WORKSPACE/js/$d" && npm pack --pack-destination "$RUNNER_TEMP" > /dev/null); done
+          npm install "$RUNNER_TEMP"/terrio-js-threads-*.tgz "$RUNNER_TEMP"/terrio-js-memory64-*.tgz "$RUNNER_TEMP"/terrio-js-[0-9]*.tgz
           node --input-type=module -e '
             import { readFileSync } from "node:fs";
             import { createRequire } from "node:module";
@@ -189,6 +191,12 @@ jobs:
               const wasm = require.resolve(name === "terrio-js" ? "terrio-js/terrio_bg.wasm" : "terrio-js/core/terrio_bg.wasm");
               await m.default({ module_or_path: readFileSync(wasm) });
               console.log(name, m.version(), JSON.stringify(m.features()));
+            }
+            // terrio-js/threads and terrio-js/memory64 re-export their packages.
+            for (const sub of ["threads", "memory64"]) {
+              const m = await import(`terrio-js/${sub}`);
+              await m.default({ module_or_path: readFileSync(require.resolve(`terrio-js-${sub}/terrio_bg.wasm`)) });
+              if (m.features().build !== `terrio-js/${sub}`) throw new Error(`terrio-js/${sub} is ${m.features().build}`);
             }
             const { load } = await import("terrio-js/load");
             const threaded = await load();
@@ -200,7 +208,10 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: npm-package
-          path: js/pkg
+          path: |
+            js/pkg
+            js/pkg-threads
+            js/pkg-memory64
 
   conformance:
     name: point clouds and conformance vs GDAL
