@@ -127,7 +127,9 @@ impl WindowSource for View {
     /// A view of the whole source reads its levels whole (`read_data`), so they keep the
     /// source's own geotransform. A crop's levels sample the source's (`overview_coordinates`):
     /// of a level the source places itself, the crop's is that placement mapped through the
-    /// sampling; otherwise `None`, the scaled crop's. A poisoned lock or a level the source or
+    /// crop's affine map onto the level; otherwise `None`, the scaled crop's. As for any crop of
+    /// a level, each pixel is read from the level pixel holding its centre (nearest sampling),
+    /// whose centre is within half a level pixel of it. A poisoned lock or a level the source or
     /// view does not have gives `None` here, and fails the level's read itself.
     fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
         let source = self.lock().ok()?;

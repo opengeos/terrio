@@ -3291,8 +3291,8 @@ fn multiscales_level_geo_transform(
     let placed = |set: &Value, ctx: &Value| geozarr::<false>(&[ctx, set], shape).gt.filter(fits);
     // The level's own attributes, then its layout entry, then a group holding it (which may hold
     // other levels' arrays too), whose metadata is read only when neither places the level.
-    let own = context(&[&a.attrs, item]);
-    let mut gt = placed(&a.attrs, &own).or_else(|| placed(item, &own));
+    let ctx = context(&[&a.attrs, item]);
+    let mut gt = placed(&a.attrs, &ctx).or_else(|| placed(item, &ctx));
     if gt.is_none()
         && let Some(g) = node.parent().filter(|g| *g != ms.group)
     {
