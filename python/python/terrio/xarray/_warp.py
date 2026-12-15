@@ -164,11 +164,16 @@ def reproject_dask(
     ]
     # `source_window` transforms without the GIL, so the chunks' windows are found in parallel,
     # each in a copy of this context: a `terrio.cancel_scope` in effect still applies. After an
-    # error or an interrupt, `map` drops the calls not started yet.
-    contexts = [contextvars.copy_context() for _ in regions]
-    with ThreadPoolExecutor() as pool:
-        found = pool.map(lambda c, r: c.run(warper.source_window, r), contexts, regions)
-        windows = dict(zip(regions, found, strict=True))
+    # error or an interrupt, the calls not started yet are dropped.
+    pool = ThreadPoolExecutor()
+    try:
+        found = {
+            region: pool.submit(contextvars.copy_context().run, warper.source_window, region)
+            for region in regions
+        }
+        windows = {region: window.result() for region, window in found.items()}
+    finally:
+        pool.shutdown(cancel_futures=True)
     blocks: list[list[Any]] = []
     for y, height in zip(accumulate(rows, initial=0), rows, strict=False):
         blocks.append([])
