@@ -3295,7 +3295,8 @@ fn multiscales_level_geo_transform(
             && covers(gt[1], a.shape[xd], base_gt[1], cols)
             && covers(gt[5].abs(), a.shape[yd], base_gt[5].abs(), rows)
     };
-    // Without the CRS engine: only the geotransform is taken (the CRS is the full resolution's).
+    // Only the geotransform is taken, so the CRS engine is not used (`geozarr::<false>`): the CRS
+    // stays the full resolution's.
     // A set's `spatial:transform` is tried first, then, when it does not fit (the full
     // resolution's kept on a level's array), the set's own `spatial:bbox`. A bbox has no row
     // order (`geozarr` places it north-up): in a south-up store its rows are stored south first,
