@@ -713,6 +713,9 @@ tr_write <- function(
   }
 
   drv <- if (is.null(driver)) "" else as.character(driver)[1L]
+  if (isTRUE(cog) && nzchar(drv) && !identical(toupper(drv), "COG")) {
+    stop(sprintf("`cog = TRUE` writes a COG; it conflicts with `driver = \"%s\"`.", drv), call. = FALSE)
+  }
   co <- .split_creation_options(creation_options)
 
   if (inherits(x, "terrio_rast")) {

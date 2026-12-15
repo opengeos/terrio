@@ -226,3 +226,12 @@ test_that("review fixes: raster y in another CRS, factor coordinates, refused re
   expect_error(tr_vect("POINT (1 2)", ext = c(xmin = 0, ymin = 0, xmax = 1, ymax = 1)), "apply only")
   expect_error(tr_vect(cbind(x = 1:3, y = 1:3), max_features = 1L), "apply only")
 })
+
+test_that("review fixes: geom_cols checked, numeric coordinates exact, cog with another driver refused", {
+  df <- data.frame(lon = 0.1 + 0.2, lat = 1)
+  expect_error(tr_vect(df, geom_cols = c("lng", "lat")), "geom_cols")
+  v <- tr_vect(df, crs = "EPSG:4326")
+  expect_identical(unname(tr_ext(v))[1L], 0.1 + 0.2)
+  r <- tr_rast(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  expect_error(tr_write(r, tempfile(fileext = ".png"), driver = "PNG", cog = TRUE), "conflicts")
+})

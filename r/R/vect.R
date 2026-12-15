@@ -243,9 +243,13 @@ tr_vect <- function(
     }
     geom_cols <- cn[c(xi, yi)]
   }
-  # Through character, so a factor column gives its labels rather than its level codes.
-  xs <- as.double(as.character(df[[geom_cols[1L]]]))
-  ys <- as.double(as.character(df[[geom_cols[2L]]]))
+  if (length(geom_cols) != 2L || !all(geom_cols %in% cn)) {
+    stop(sprintf("`geom_cols` must name two columns of `x`; it has %s.", paste(cn, collapse = ", ")), call. = FALSE)
+  }
+  # A factor column gives its labels, not its level codes; numbers stay as they are.
+  coord <- function(v) as.double(if (is.factor(v)) as.character(v) else v)
+  xs <- coord(df[[geom_cols[1L]]])
+  ys <- coord(df[[geom_cols[2L]]])
   wkb_list <- Map(.encode_point_wkb_le, xs, ys)
   attr_df <- df[, setdiff(cn, geom_cols), drop = FALSE]
   .vect_from_wkb_and_df(wkb_list, attr_df, crs = crs, layer_name = "points")
