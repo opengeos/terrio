@@ -4,7 +4,7 @@
 test_that("integer rasters (uint8, uint16, int16) and float -9999 preserve exact NA semantics", {
   for (dt in c("uint8", "uint16", "int16")) {
     m <- matrix(c(0, NA, 10, 42), nrow = 2, ncol = 2, byrow = TRUE)
-    r <- tr_rast(m, ext = c(0, 2, 0, 2), crs = "EPSG:4326", data_type = dt)
+    r <- tr_rast(m, ext = c(0, 0, 2, 2), crs = "EPSG:4326", data_type = dt)
     out <- as.matrix(r, wide = TRUE)
     expect_equal(out[1, 1], 0)
     expect_true(is.na(out[1, 2]))
@@ -15,7 +15,7 @@ test_that("integer rasters (uint8, uint16, int16) and float -9999 preserve exact
   # Polygon masking on uint8 raster masks outside pixels to NA without corrupting valid 0s
   m_u8 <- matrix(0, nrow = 6, ncol = 6)
   m_u8[3:4, 3:4] <- 100
-  r_u8 <- tr_rast(m_u8, ext = c(0, 6, 0, 6), crs = "EPSG:4326", data_type = "uint8")
+  r_u8 <- tr_rast(m_u8, ext = c(0, 0, 6, 6), crs = "EPSG:4326", data_type = "uint8")
   tri <- tr_vect("POLYGON ((1 1, 5 1, 5 5, 1 1))", crs = "EPSG:4326")
   masked <- tr_crop(r_u8, tri, mask = TRUE)
   vals <- tr_values(masked)
@@ -24,14 +24,14 @@ test_that("integer rasters (uint8, uint16, int16) and float -9999 preserve exact
 
   # Legitimate -9999 measurement in float64 raster is preserved when nodata is unset
   m_f <- matrix(c(-9999, NA, 1.5, 2.5), nrow = 2, ncol = 2, byrow = TRUE)
-  r_f <- tr_rast(m_f, ext = c(0, 2, 0, 2), crs = "EPSG:4326")
+  r_f <- tr_rast(m_f, ext = c(0, 0, 2, 2), crs = "EPSG:4326")
   out_f <- as.matrix(r_f, wide = TRUE)
   expect_equal(out_f[1, 1], -9999)
   expect_true(is.na(out_f[1, 2]))
 })
 
 test_that("copy-on-modify semantics hold for names<-, tr_crs<-, and cube tr_slice/tr_isel/aperm", {
-  r1 <- tr_rast(matrix(1:9, 3, 3), ext = c(0, 3, 0, 3), crs = "EPSG:4326", names = "orig")
+  r1 <- tr_rast(matrix(1:9, 3, 3), ext = c(0, 0, 3, 3), crs = "EPSG:4326", names = "orig")
   r2 <- r1
   names(r2) <- "modified"
   tr_crs(r2) <- "EPSG:3857"
@@ -42,7 +42,7 @@ test_that("copy-on-modify semantics hold for names<-, tr_crs<-, and cube tr_slic
   expect_identical(tr_crs(r2)$epsg, 3857L)
 
   arr <- array(as.double(1:60), dim = c(3, 4, 5))
-  rc <- tr_rast(arr, ext = c(0, 4, 0, 3), crs = "EPSG:4326")
+  rc <- tr_rast(arr, ext = c(0, 0, 4, 3), crs = "EPSG:4326")
   zdir <- tempfile(fileext = ".zarr")
   on.exit(unlink(zdir, recursive = TRUE), add = TRUE)
   tr_write(rc, zdir, driver = "Zarr")
@@ -61,7 +61,7 @@ test_that("copy-on-modify semantics hold for names<-, tr_crs<-, and cube tr_slic
 
 test_that("non-point tr_sample errors cleanly, NA points align, and 0-feature vectors work", {
   r <- tr_rast(matrix(as.double(1:16), 4, 4, byrow = TRUE),
-               ext = c(0, 4, 0, 4), crs = "EPSG:4326", names = "b1")
+               ext = c(0, 0, 4, 4), crs = "EPSG:4326", names = "b1")
   line_v <- tr_vect("LINESTRING (0.5 0.5, 3.5 3.5)", crs = "EPSG:4326")
   expect_error(tr_sample(r, line_v), "Point")
 
@@ -84,7 +84,7 @@ test_that("non-point tr_sample errors cleanly, NA points align, and 0-feature ve
 
 test_that("remote Zarr SparseObjects streaming and SpatRaster band-subset bridge work", {
   r <- tr_rast(matrix(as.double(1:16), 4, 4, byrow = TRUE),
-               ext = c(0, 4, 0, 4), crs = "EPSG:4326")
+               ext = c(0, 0, 4, 4), crs = "EPSG:4326")
   zdir <- tempfile(fileext = ".zarr")
   on.exit(unlink(zdir, recursive = TRUE), add = TRUE)
   tr_write(r, zdir, driver = "Zarr")
@@ -114,7 +114,7 @@ test_that("SpatRaster disk band-subset bridge preserves selected band only", {
   tf <- tempfile(fileext = ".tif")
   on.exit(unlink(tf), add = TRUE)
   r2b <- tr_rast(array(as.double(1:32), dim = c(4, 4, 2)),
-                 ext = c(0, 4, 0, 4), crs = "EPSG:4326", names = c("a", "b"))
+                 ext = c(0, 0, 4, 4), crs = "EPSG:4326", names = c("a", "b"))
   tr_write(r2b, tf)
   sr_b2 <- terra::rast(tf)[[2L]]
   back_b2 <- as_terrio(sr_b2)
@@ -127,7 +127,7 @@ test_that("zonal mean/sd, staged Zarr overwrite, sparse validation, and remote r
   # Grid rows (top-down): [1,2,3,4], [5,6,7,8], [9,10,11,12], [13,14,15,16]
   # Polygon [0,2] x [0,2] covers bottom-left 2x2 cells c(9, 10, 13, 14):
   # Exact mean = 11.5; exact population sd = sqrt(((9-11.5)^2 + (10-11.5)^2 + (13-11.5)^2 + (14-11.5)^2) / 4) = sqrt(4.25)
-  r <- tr_rast(matrix(as.double(1:16), 4, 4, byrow = TRUE), ext = c(0, 4, 0, 4), crs = "EPSG:4326")
+  r <- tr_rast(matrix(as.double(1:16), 4, 4, byrow = TRUE), ext = c(0, 0, 4, 4), crs = "EPSG:4326")
   poly <- tr_vect("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:4326")
   expected_cells <- c(9.0, 10.0, 13.0, 14.0)
   expected_mean <- mean(expected_cells)
@@ -141,7 +141,7 @@ test_that("zonal mean/sd, staged Zarr overwrite, sparse validation, and remote r
   expect_equal(z_area[[1L]], expected_mean, tolerance = 1e-6)
   expect_equal(z_area[[2L]], expected_pop_sd, tolerance = 1e-6)
 
-  w_rast <- tr_rast(matrix(2.0, 4, 4), ext = c(0, 4, 0, 4), crs = "EPSG:4326")
+  w_rast <- tr_rast(matrix(2.0, 4, 4), ext = c(0, 0, 4, 4), crs = "EPSG:4326")
   z_wr <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "area", weight_rast = w_rast)
   expect_equal(z_wr[[1L]], expected_mean, tolerance = 1e-6)
   expect_equal(z_wr[[2L]], expected_pop_sd, tolerance = 1e-6)
@@ -179,7 +179,7 @@ test_that("zonal mean/sd, staged Zarr overwrite, sparse validation, and remote r
 
   # 5. Masked crop on uint8 raster without nodata preserves interior 255 while masking outside cells to NA
   m_u8 <- matrix(c(255, 255, 10, 10), nrow = 2, ncol = 2, byrow = TRUE)
-  r_u8 <- tr_rast(m_u8, ext = c(0, 2, 0, 2), crs = "EPSG:4326", data_type = "uint8")
+  r_u8 <- tr_rast(m_u8, ext = c(0, 0, 2, 2), crs = "EPSG:4326", data_type = "uint8")
   l_poly <- tr_vect("POLYGON ((0 0, 1 0, 1 1, 2 1, 2 2, 0 2, 0 0))", crs = "EPSG:4326")
   mat_masked <- as.matrix(tr_crop(r_u8, l_poly, mask = TRUE), wide = TRUE)
   expect_equal(mat_masked[1, 1], 255)
@@ -192,7 +192,7 @@ test_that("zonal mean/sd, staged Zarr overwrite, sparse validation, and remote r
 
   tf_cog <- tempfile(fileext = ".tif")
   on.exit(unlink(tf_cog), add = TRUE)
-  r_big <- tr_rast(matrix(as.double(seq_len(128L * 128L)), 128L, 128L), ext = c(0, 128, 0, 128), crs = "EPSG:4326")
+  r_big <- tr_rast(matrix(as.double(seq_len(128L * 128L)), 128L, 128L), ext = c(0, 0, 128, 128), crs = "EPSG:4326")
   tr_write(r_big, tf_cog, cog = TRUE, tile_size = 64L, overviews = 2L)
   r_lazy <- tr_rast(tf_cog)
   expect_gte(nrow(tr_overviews(r_lazy)), 1L)
@@ -209,7 +209,7 @@ test_that("zonal mean/sd, staged Zarr overwrite, sparse validation, and remote r
   tf_gj <- tempfile(fileext = ".geojson")
   on.exit(unlink(tf_gj), add = TRUE)
   writeLines(gj, tf_gj)
-  v_gj <- tr_vect(tf_gj, ext = c(-1, 1, -1, 1), skip = 1L, max_features = 1L)
+  v_gj <- tr_vect(tf_gj, ext = c(-1, -1, 1, 1), skip = 1L, max_features = 1L)
   expect_identical(nrow(v_gj), 1L)
   expect_equal(as.data.frame(v_gj)$id, 2)
 

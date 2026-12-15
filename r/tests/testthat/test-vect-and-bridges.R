@@ -36,7 +36,7 @@ test_that("vector formats (FlatGeobuf, GeoPackage, GeoJSON, Shapefile) round-tri
   }
   v_sub <- tr_vect(
     "https://example.invalid/cities.fgb",
-    ext = c(-100, -98, 19, 20),
+    ext = c(-100, 19, -98, 20),
     fetch_fn = fetch_cb,
     file_size = length(fgb_raw)
   )
@@ -70,7 +70,7 @@ test_that("as_terra S3 generic round-trips rasters/vectors and preserves disk CR
   skip_if_not_installed("terra")
 
   m <- matrix(as.double(1:16), 4, 4, byrow = TRUE)
-  r <- tr_rast(m, ext = c(-100, -96, 18, 22), crs = "EPSG:4326", names = "band_a")
+  r <- tr_rast(m, ext = c(-100, 18, -96, 22), crs = "EPSG:4326", names = "band_a")
   sr <- as_terra(r)
   expect_s4_class(sr, "SpatRaster")
   expect_identical(names(sr), "band_a")

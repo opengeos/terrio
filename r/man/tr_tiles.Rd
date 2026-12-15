@@ -30,7 +30,7 @@ tile payloads.
 }
 \examples{
 r <- tr_rast(matrix(as.numeric(1:64), 8, 8),
-             ext = c(-1, 1, -1, 1), crs = "EPSG:4326", data_type = "uint8")
+             ext = c(-1, -1, 1, 1), crs = "EPSG:4326", data_type = "uint8")
 tf <- tempfile(fileext = ".pmtiles")
 tr_write(r, tf, driver = "PMTiles")
 arch <- tr_tiles(tf)

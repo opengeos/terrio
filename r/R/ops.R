@@ -21,13 +21,13 @@
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(seq_len(100), 10, 10, byrow = TRUE),
-#'              ext = c(0, 10, 0, 10), crs = "EPSG:4326")
+#'              ext = c(0, 0, 10, 10), crs = "EPSG:4326")
 #' poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 #' rc <- tr_crop(r, poly, mask = TRUE)
 #' dim(rc)
 tr_crop <- function(r, y, mask = FALSE, snap = c("near", "in", "out"), touches = FALSE) {
   snap <- match.arg(snap)
-  ext <- if (inherits(y, "terrio_rast")) as.double(tr_ext(y)) else .ext_terra_order(y)
+  ext <- if (inherits(y, "terrio_rast")) .ext_internal(y) else .ext_terra_order(y)
   if (!is.null(ext)) {
     h <- .with_rast_io(r, function(rh) tr_crop_bbox_impl(rh, ext, snap))
     return(.new_terrio_rast(h))
@@ -61,7 +61,7 @@ tr_crop <- function(r, y, mask = FALSE, snap = c("near", "in", "out"), touches =
 #' @return A warped `terrio_rast`.
 #' @export
 #' @examples
-#' r <- tr_rast(matrix(runif(64), 8, 8), ext = c(-100, -98, 18, 20), crs = "EPSG:4326")
+#' r <- tr_rast(matrix(runif(64), 8, 8), ext = c(-100, 18, -98, 20), crs = "EPSG:4326")
 #' rw <- tr_warp(r, "EPSG:3857", method = "bilinear")
 #' tr_crs(rw)$epsg
 tr_warp <- function(
@@ -76,7 +76,7 @@ tr_warp <- function(
   if (inherits(crs, "terrio_rast")) {
     tmpl <- crs
     crs <- tr_crs(tmpl)$wkt
-    if (is.null(ext)) ext <- as.double(tr_ext(tmpl))
+    if (is.null(ext)) ext <- tr_ext(tmpl)
     if (is.null(size) && is.null(res)) {
       d <- dim(tmpl)
       size <- c(d[2L], d[1L])
@@ -85,7 +85,7 @@ tr_warp <- function(
   dst_str <- if (is.null(crs)) "" else as.character(crs)[1L]
   src_str <- if (is.null(src_crs)) "" else as.character(src_crs)[1L]
   res_vec <- if (is.null(res)) numeric() else as.double(res)
-  ext_vec <- if (is.null(ext)) numeric() else as.double(ext)
+  ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
   sz_vec <- if (is.null(size)) integer() else as.integer(size)
 
   h <- .with_rast_io(r, function(rh) {
@@ -195,7 +195,7 @@ tr_project <- function(x, crs, ...) {
 #' @return A `terrio_rast`.
 #' @export
 #' @examples
-#' tmpl <- tr_rast(matrix(0, 10, 10), ext = c(0, 10, 0, 10), crs = "EPSG:4326")
+#' tmpl <- tr_rast(matrix(0, 10, 10), ext = c(0, 0, 10, 10), crs = "EPSG:4326")
 #' poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 #' burned <- tr_rasterize(poly, tmpl, burn = 5, nodata = 0)
 #' table(tr_values(burned))
@@ -261,7 +261,7 @@ tr_rasterize <- function(
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
-#'              ext = c(0, 4, 0, 4), crs = "EPSG:4326", names = "bio1")
+#'              ext = c(0, 0, 4, 4), crs = "EPSG:4326", names = "bio1")
 #' tr_sample(r, cbind(c(0.5, 2.5), c(3.5, 1.5)))
 tr_sample <- function(
     r,
@@ -349,7 +349,7 @@ tr_sample <- function(
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
-#'              ext = c(0, 4, 0, 4), crs = "EPSG:4326")
+#'              ext = c(0, 0, 4, 4), crs = "EPSG:4326")
 #' z <- tr_vect("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
 #'              crs = "EPSG:4326")
 #' tr_zonal(r, z, stats = c("mean", "min", "max", "quantile_50"))
@@ -423,7 +423,7 @@ tr_zonal <- function(
 #' @export
 #' @examples
 #' m <- outer(1:12, 1:12, function(i, j) i * 10 + j * 5)
-#' r <- tr_rast(m, ext = c(0, 12, 0, 12), crs = "EPSG:4326")
+#' r <- tr_rast(m, ext = c(0, 0, 12, 12), crs = "EPSG:4326")
 #' ct <- tr_contour(r, interval = 25)
 #' ct
 tr_contour <- function(
@@ -476,7 +476,7 @@ tr_contour <- function(
 #' @examples
 #' m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
 #'            function(x, y) 500 * exp(-(x^2 + y^2)))
-#' dem <- tr_rast(m, ext = c(0, 1600, 0, 1600), crs = "EPSG:3857")
+#' dem <- tr_rast(m, ext = c(0, 0, 1600, 1600), crs = "EPSG:3857")
 #' slp <- tr_dem(dem, "slope")
 #' summary(tr_values(slp))
 tr_dem <- function(

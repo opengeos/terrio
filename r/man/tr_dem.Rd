@@ -52,7 +52,7 @@ Computes GDAL 3.13-conformant terrain analysis products (\code{"hillshade"},
 \examples{
 m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
            function(x, y) 500 * exp(-(x^2 + y^2)))
-dem <- tr_rast(m, ext = c(0, 1600, 0, 1600), crs = "EPSG:3857")
+dem <- tr_rast(m, ext = c(0, 0, 1600, 1600), crs = "EPSG:3857")
 slp <- tr_dem(dem, "slope")
 summary(tr_values(slp))
 }

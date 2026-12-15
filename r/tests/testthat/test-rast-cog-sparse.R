@@ -3,18 +3,18 @@
 
 test_that("matrix and 3D array rasters preserve exact cell layout and metadata", {
   m <- matrix(as.double(1:12), nrow = 3, ncol = 4, byrow = TRUE)
-  r <- tr_rast(m, ext = c(-100, -96, 18, 21), crs = "EPSG:4326", names = "bio1")
+  r <- tr_rast(m, ext = c(-100, 18, -96, 21), crs = "EPSG:4326", names = "bio1")
 
   expect_s3_class(r, "terrio_rast")
   expect_identical(dim(r), c(3L, 4L, 1L))
   expect_identical(names(r), "bio1")
-  expect_equal(as.double(tr_ext(r)), c(-100, -96, 18, 21))
+  expect_equal(as.double(tr_ext(r)), c(-100, 18, -96, 21))
   expect_equal(as.double(tr_res(r)), c(1, 1))
   expect_identical(tr_crs(r)$epsg, 4326L)
   expect_equal(as.matrix(r, wide = TRUE), m)
 
   arr <- array(as.double(1:24), dim = c(3, 4, 2))
-  r3 <- tr_rast(arr, ext = c(0, 4, 0, 3), crs = "EPSG:4326", names = c("b1", "b2"))
+  r3 <- tr_rast(arr, ext = c(0, 0, 4, 3), crs = "EPSG:4326", names = c("b1", "b2"))
   expect_identical(dim(r3), c(3L, 4L, 2L))
   out_arr <- as.array(r3)
   expect_equal(as.numeric(out_arr), as.numeric(arr))
@@ -27,7 +27,7 @@ test_that("matrix and 3D array rasters preserve exact cell layout and metadata",
 
 test_that("COG write, validation, raw byte I/O, windowing, and overview preview work", {
   mat <- outer(seq_len(64), seq_len(64), function(i, j) as.double(i * 10 + j))
-  r <- tr_rast(mat, ext = c(-105, -101, 20, 24), crs = "EPSG:4326", names = "dem")
+  r <- tr_rast(mat, ext = c(-105, 20, -101, 24), crs = "EPSG:4326", names = "dem")
 
   cog_bytes <- tr_write_bytes(r, "scene.tif", cog = TRUE, overviews = c(2L, 4L))
   expect_true(is.raw(cog_bytes) && length(cog_bytes) > 200L)
@@ -50,7 +50,7 @@ test_that("zero-TLS SparseFile range state machine streams remote COGs in minima
   # Use an incompressible multi-block (256x256 float64 = 512 KiB > multiple 64 KiB cache blocks) COG
   set.seed(42L)
   mat <- matrix(rnorm(256L * 256L), nrow = 256L, ncol = 256L)
-  r <- tr_rast(mat, ext = c(0, 256, 0, 256), crs = "EPSG:3857")
+  r <- tr_rast(mat, ext = c(0, 0, 256, 256), crs = "EPSG:3857")
   cog_raw <- tr_write_bytes(r, "remote_cog.tif", cog = TRUE, compress = "NONE", tile_size = 64L, overviews = 2L)
   expect_gt(length(cog_raw), 4L * 65536L)
 
@@ -80,7 +80,7 @@ test_that("zero-TLS SparseFile range state machine streams remote COGs in minima
 
 test_that("tr_pack preserves copy-on-modify on sparse COGs and rehydrates after readRDS", {
   m <- matrix(c(1, NA, 3, 4), nrow = 2, ncol = 2, byrow = TRUE)
-  r <- tr_rast(m, ext = c(0, 2, 0, 2), crs = "EPSG:4326")
+  r <- tr_rast(m, ext = c(0, 0, 2, 2), crs = "EPSG:4326")
   rp <- tr_pack(r)
   tf <- tempfile(fileext = ".rds")
   on.exit(unlink(tf), add = TRUE)
@@ -93,7 +93,7 @@ test_that("tr_pack preserves copy-on-modify on sparse COGs and rehydrates after 
   # Packing a live SparseFile remote COG returns an independent byte-backed handle
   # that supports tr_preview / tr_window in the same session while keeping original usable
   mat64 <- outer(seq_len(64L), seq_len(64L), function(i, j) as.double(i + j))
-  r64 <- tr_rast(mat64, ext = c(0, 64, 0, 64), crs = "EPSG:3857")
+  r64 <- tr_rast(mat64, ext = c(0, 0, 64, 64), crs = "EPSG:3857")
   cog_raw <- tr_write_bytes(r64, "remote_pack.tif", cog = TRUE, compress = "NONE", tile_size = 32L, overviews = 2L)
   r_sp <- tr_rast(
     "https://example.invalid/remote_pack.tif",

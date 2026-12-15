@@ -52,7 +52,7 @@
 #' @export
 #' @examples
 #' r <- tr_rast(array(seq_len(24), dim = c(3, 4, 2)),
-#'              ext = c(0, 4, 0, 3), crs = "EPSG:4326")
+#'              ext = c(0, 0, 4, 3), crs = "EPSG:4326")
 #' zdir <- tempfile(fileext = ".zarr")
 #' tr_write(r, zdir, driver = "Zarr")
 #' cb <- tr_cube(zdir)
@@ -223,7 +223,7 @@ print.terrio_cube <- function(x, ...) {
 #' @return A window-streamable `terrio_rast`.
 #' @export
 #' @examples
-#' r <- tr_rast(matrix(as.double(1:16), 4, 4), ext = c(0, 4, 0, 4), crs = "EPSG:4326")
+#' r <- tr_rast(matrix(as.double(1:16), 4, 4), ext = c(0, 0, 4, 4), crs = "EPSG:4326")
 #' zdir <- tempfile(fileext = ".zarr")
 #' tr_write(r, zdir, driver = "Zarr")
 #' mock_fetch <- function(key, kind, off, len) {
@@ -288,7 +288,7 @@ tr_rast_zarr_remote <- function(url, key = "", fetch_obj_fn = NULL, headers = NU
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(as.numeric(1:64), 8, 8),
-#'              ext = c(-1, 1, -1, 1), crs = "EPSG:4326", data_type = "uint8")
+#'              ext = c(-1, -1, 1, 1), crs = "EPSG:4326", data_type = "uint8")
 #' tf <- tempfile(fileext = ".pmtiles")
 #' tr_write(r, tf, driver = "PMTiles")
 #' arch <- tr_tiles(tf)
@@ -382,7 +382,7 @@ print.terrio_tiles <- function(x, ...) {
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(1:12, 3, 4, byrow = TRUE),
-#'              ext = c(-100, -96, 18, 21), crs = "EPSG:4326")
+#'              ext = c(-100, 18, -96, 21), crs = "EPSG:4326")
 #' if (requireNamespace("terra", quietly = TRUE)) {
 #'   sr <- as_terra(r)
 #'   r_back <- as_terrio(sr)
@@ -411,7 +411,7 @@ as_terra.terrio_rast <- function(x, ...) {
     }
   }
   d <- dim(x)
-  ext <- as.double(tr_ext(x))
+  ext <- .ext_internal(x)
   crs_wkt <- tr_crs(x)$wkt
   sr <- terra::rast(
     nrows = d[1L],
@@ -499,7 +499,7 @@ as_terrio.SpatRaster <- function(x, ...) {
     if (length(unique_files) == 1L && nzchar(unique_files[1L]) && file.exists(unique_files[1L])) {
       r_full <- tr_rast(unique_files[1L], ...)
       if (identical(as.integer(src_df$bands), seq_len(dim(r_full)[3L])) &&
-          isTRUE(all.equal(as.double(tr_ext(r_full)), as.double(as.vector(terra::ext(x))), tolerance = 1e-9))) {
+          isTRUE(all.equal(.ext_internal(r_full), as.double(as.vector(terra::ext(x))), tolerance = 1e-9))) {
         in_crs <- terra::crs(x)
         if (is.na(in_crs)) in_crs <- ""
         file_crs <- tr_crs(r_full)

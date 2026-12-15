@@ -43,7 +43,7 @@ sharding) as a lazy multidimensional hyperslab view (\code{terrio_cube}).
 }
 \examples{
 r <- tr_rast(array(seq_len(24), dim = c(3, 4, 2)),
-             ext = c(0, 4, 0, 3), crs = "EPSG:4326")
+             ext = c(0, 0, 4, 3), crs = "EPSG:4326")
 zdir <- tempfile(fileext = ".zarr")
 tr_write(r, zdir, driver = "Zarr")
 cb <- tr_cube(zdir)

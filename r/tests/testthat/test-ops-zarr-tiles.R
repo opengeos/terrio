@@ -25,13 +25,13 @@ test_that("tr_warp verifies projected Web Mercator extent, pixel values, and ter
   lons <- seq(-99.95, -98.05, length.out = 20L)
   lats <- seq(19.95, 18.05, length.out = 20L)
   m <- outer(lats, lons, function(lat, lon) 100.0 + 2.0 * (lon + 100.0) + 5.0 * (lat - 18.0))
-  r <- tr_rast(m, ext = c(-100, -98, 18, 20), crs = "EPSG:4326", names = "field")
+  r <- tr_rast(m, ext = c(-100, 18, -98, 20), crs = "EPSG:4326", names = "field")
 
   rw <- tr_warp(r, "EPSG:3857", method = "bilinear")
   expect_identical(tr_crs(rw)$epsg, 3857L)
 
   corners_3857 <- unname(tr_project_xy(cbind(c(-100, -98), c(18, 20)), "EPSG:4326", "EPSG:3857"))
-  ext_w <- as.double(tr_ext(rw))
+  ext_w <- as.double(tr_ext(rw))[c(1L, 3L, 2L, 4L)]
   expect_equal(ext_w[1L], corners_3857[1L, 1L], tolerance = 1.0)
   expect_equal(ext_w[2L], corners_3857[2L, 1L], tolerance = 1.0)
   expect_equal(ext_w[3L], corners_3857[1L, 2L], tolerance = 1.0)
@@ -46,7 +46,7 @@ test_that("tr_warp verifies projected Web Mercator extent, pixel values, and ter
   if (requireNamespace("terra", quietly = TRUE)) {
     tmpl <- tr_rast(
       matrix(0.0, 16L, 16L),
-      ext = c(corners_3857[1L, 1L], corners_3857[2L, 1L], corners_3857[1L, 2L], corners_3857[2L, 2L]),
+      ext = c(corners_3857[1L, 1L], corners_3857[1L, 2L], corners_3857[2L, 1L], corners_3857[2L, 2L]),
       crs = "EPSG:3857"
     )
     rw_tmpl <- tr_warp(r, tmpl, method = "bilinear")
@@ -59,7 +59,7 @@ test_that("tr_warp verifies projected Web Mercator extent, pixel values, and ter
 
 test_that("tr_crop, tr_rasterize, tr_sample, tr_contour, and all 6 tr_dem products match analytical solutions", {
   # Crop + Polygon mask
-  r10 <- tr_rast(matrix(10, 10, 10), ext = c(0, 10, 0, 10), crs = "EPSG:4326")
+  r10 <- tr_rast(matrix(10, 10, 10), ext = c(0, 0, 10, 10), crs = "EPSG:4326")
   poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
   rc <- tr_crop(r10, poly, mask = TRUE)
   expect_identical(dim(rc), c(6L, 6L, 1L))
@@ -71,7 +71,7 @@ test_that("tr_crop, tr_rasterize, tr_sample, tr_contour, and all 6 tr_dem produc
 
   # Point sampling (nearest + bilinear)
   r_grid <- tr_rast(matrix(as.double(1:16), 4, 4, byrow = TRUE),
-                    ext = c(0, 4, 0, 4), crs = "EPSG:4326", names = "v")
+                    ext = c(0, 0, 4, 4), crs = "EPSG:4326", names = "v")
   smp <- tr_sample(r_grid, cbind(c(0.5, 3.5), c(3.5, 0.5)), method = "nearest")
   expect_equal(smp$v, c(1, 16))
   smp_bi <- tr_sample(r_grid, cbind(1.0, 3.0), method = "bilinear")
@@ -81,7 +81,7 @@ test_that("tr_crop, tr_rasterize, tr_sample, tr_contour, and all 6 tr_dem produc
   # Cell centers at x = 5, 15, ..., 95 -> z = 50, 150, ..., 950
   xs_c <- seq(5, 95, by = 10)
   ramp_c <- matrix(rep(10.0 * xs_c, each = 10L), nrow = 10L, ncol = 10L)
-  r_ramp <- tr_rast(ramp_c, ext = c(0, 100, 0, 100), crs = "EPSG:3857")
+  r_ramp <- tr_rast(ramp_c, ext = c(0, 0, 100, 100), crs = "EPSG:3857")
   ct <- tr_contour(r_ramp, levels = c(250, 500, 750))
   ct_df <- as.data.frame(ct, geom = "wkt")
   expect_equal(sort(ct_df$ELEV), c(250, 500, 750))
@@ -98,7 +98,7 @@ test_that("tr_crop, tr_rasterize, tr_sample, tr_contour, and all 6 tr_dem produc
   x_centers <- seq(5, 195, by = 10)
   y_centers <- seq(195, 5, by = -10)
   plane_mat <- outer(y_centers, x_centers, function(y, x) 3.0 * x + 4.0 * y)
-  dem_plane <- tr_rast(plane_mat, ext = c(0, 200, 0, 200), crs = "EPSG:3857")
+  dem_plane <- tr_rast(plane_mat, ext = c(0, 0, 200, 200), crs = "EPSG:3857")
 
   # 1. Slope: exact degrees = atan(5) * 180 / pi, exact percent = 500%
   slp_deg <- as.matrix(tr_dem(dem_plane, "slope"), wide = TRUE)[3:18, 3:18]
@@ -130,7 +130,7 @@ test_that("tr_crop, tr_rasterize, tr_sample, tr_contour, and all 6 tr_dem produc
   hs_plane <- as.matrix(tr_dem(dem_plane, "hillshade", azimuth = 216.8698976, altitude = 45), wide = TRUE)[3:18, 3:18]
   expect_lt(max(hs_plane) - min(hs_plane), 1e-3)
   expect_gt(hs_plane[1L, 1L], 180.0)
-  dem_flat <- tr_rast(matrix(100.0, 10L, 10L), ext = c(0, 100, 0, 100), crs = "EPSG:3857")
+  dem_flat <- tr_rast(matrix(100.0, 10L, 10L), ext = c(0, 0, 100, 100), crs = "EPSG:3857")
   hs_flat <- as.matrix(tr_dem(dem_flat, "hillshade", azimuth = 315, altitude = 45), wide = TRUE)[3:8, 3:8]
   expect_equal(hs_flat, matrix(hs_flat[1L, 1L], 6L, 6L), tolerance = 1e-5)
   expect_equal(hs_flat[1L, 1L], 255.0 * sin(45.0 * pi / 180.0), tolerance = 1.5)
@@ -150,7 +150,7 @@ test_that("tr_crop, tr_rasterize, tr_sample, tr_contour, and all 6 tr_dem produc
 
 test_that("tr_zonal computes exact fractional pixel-area coverage reductions", {
   r <- tr_rast(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
-               ext = c(0, 2, 0, 2), crs = "EPSG:3857")
+               ext = c(0, 0, 2, 2), crs = "EPSG:3857")
   zone <- tr_vect("POLYGON ((0 1, 1.5 1, 1.5 2, 0 2, 0 1))", crs = "EPSG:3857")
   zres <- tr_zonal(r, zone, stats = c("mean", "sum", "min", "max", "quantile_50"), weights = "area")
   expect_equal(zres$mean, (1.0 * 10 + 0.5 * 30) / 1.5, tolerance = 1e-6)
@@ -161,7 +161,7 @@ test_that("tr_zonal computes exact fractional pixel-area coverage reductions", {
 
 test_that("Zarr v2/v3 GeoZarr cubes and PMTiles archives work and rehydrate across saveRDS / readRDS", {
   arr <- array(as.double(seq_len(24)), dim = c(3, 4, 2))
-  r <- tr_rast(arr, ext = c(0, 4, 0, 3), crs = "EPSG:4326")
+  r <- tr_rast(arr, ext = c(0, 0, 4, 3), crs = "EPSG:4326")
 
   zdir <- tempfile(fileext = ".zarr")
   on.exit(unlink(zdir, recursive = TRUE), add = TRUE)
@@ -190,7 +190,7 @@ test_that("Zarr v2/v3 GeoZarr cubes and PMTiles archives work and rehydrate acro
 
   # PMTiles v3 raster archive + RDS pointer rehydration
   r_u8 <- tr_rast(matrix(as.double(1:64), 8, 8),
-                  ext = c(-1, 1, -1, 1), crs = "EPSG:4326", data_type = "uint8")
+                  ext = c(-1, -1, 1, 1), crs = "EPSG:4326", data_type = "uint8")
   pm_path <- tempfile(fileext = ".pmtiles")
   on.exit(unlink(pm_path), add = TRUE)
   tr_write(r_u8, pm_path, driver = "PMTiles")

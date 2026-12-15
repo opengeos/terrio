@@ -234,7 +234,7 @@ tr_vect <- function(
   }
   b <- .ext_terra_order(ext)
   if (is.null(b)) {
-    stop("`ext` must be length-4 numeric `c(xmin, xmax, ymin, ymax)`, a named vector, `sf::st_bbox()`, `terra::ext()`, or a `terrio_ext` object.", call. = FALSE)
+    stop("`ext` must be length-4 numeric `c(xmin, ymin, xmax, ymax)`, a named vector, `sf::st_bbox()`, `terra::ext()`, or a `terrio_ext` object.", call. = FALSE)
   }
   c(b[1L], b[3L], b[2L], b[4L])
 }
@@ -386,8 +386,8 @@ print.terrio_vect <- function(x, ...) {
   cat(sprintf("  dimensions : %d feature(s), %d field(s)\n", d[1L], d[2L]))
   if (!anyNA(ext)) {
     cat(sprintf(
-      "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, xmax, ymin, ymax)\n",
-      ext[1L], ext[2L], ext[3L], ext[4L]
+      "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, ymin, xmax, ymax)\n",
+      ext[1L], ext[3L], ext[2L], ext[4L]
     ))
   }
   crs_lbl <- if (nzchar(crs$input)) crs$input else if (!is.na(crs$epsg)) paste0("EPSG:", crs$epsg) else "(none)"

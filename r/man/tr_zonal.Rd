@@ -49,7 +49,7 @@ fractions (\code{fractional = TRUE}).
 }
 \examples{
 r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
-             ext = c(0, 4, 0, 4), crs = "EPSG:4326")
+             ext = c(0, 0, 4, 4), crs = "EPSG:4326")
 z <- tr_vect("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
              crs = "EPSG:4326")
 tr_zonal(r, z, stats = c("mean", "min", "max", "quantile_50"))

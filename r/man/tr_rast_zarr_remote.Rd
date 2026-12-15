@@ -28,7 +28,7 @@ Opens a remote HTTP/S3 Zarr v2/v3 or GeoZarr raster store lazily by driving
 callback \code{fetch_obj_fn(key, kind, offset, length)}).
 }
 \examples{
-r <- tr_rast(matrix(as.double(1:16), 4, 4), ext = c(0, 4, 0, 4), crs = "EPSG:4326")
+r <- tr_rast(matrix(as.double(1:16), 4, 4), ext = c(0, 0, 4, 4), crs = "EPSG:4326")
 zdir <- tempfile(fileext = ".zarr")
 tr_write(r, zdir, driver = "Zarr")
 mock_fetch <- function(key, kind, off, len) {

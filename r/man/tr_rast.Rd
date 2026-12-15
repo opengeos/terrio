@@ -67,7 +67,7 @@ in-memory \code{raw} byte vector, or constructs an in-memory raster from a
 }
 \examples{
 m <- matrix(seq_len(12), nrow = 3, ncol = 4, byrow = TRUE)
-r <- tr_rast(m, ext = c(-100, -96, 18, 21), crs = "EPSG:4326", names = "elev")
+r <- tr_rast(m, ext = c(-100, 18, -96, 21), crs = "EPSG:4326", names = "elev")
 r
 dim(r)
 tr_ext(r)

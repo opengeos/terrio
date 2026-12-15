@@ -101,7 +101,7 @@
 #' @export
 #' @examples
 #' m <- matrix(seq_len(12), nrow = 3, ncol = 4, byrow = TRUE)
-#' r <- tr_rast(m, ext = c(-100, -96, 18, 21), crs = "EPSG:4326", names = "elev")
+#' r <- tr_rast(m, ext = c(-100, 18, -96, 21), crs = "EPSG:4326", names = "elev")
 #' r
 #' dim(r)
 #' tr_ext(r)
@@ -147,10 +147,8 @@ tr_rast <- function(
     ext_num <- if (is.null(ext)) {
       c(0.0, as.double(nc), 0.0, as.double(nr))
     } else {
-      as.double(ext)
-    }
-    if (length(ext_num) != 4L || anyNA(ext_num)) {
-      stop("`ext` must be length-4 numeric `c(xmin, xmax, ymin, ymax)`.", call. = FALSE)
+      .ext_terra_order(ext) %||%
+        stop("`ext` must be length-4 numeric `c(xmin, ymin, xmax, ymax)`, a named vector, `terra::ext()`, or `sf::st_bbox()`.", call. = FALSE)
     }
     dx <- (ext_num[2L] - ext_num[1L]) / nc
     dy <- (ext_num[4L] - ext_num[3L]) / nr
@@ -291,8 +289,8 @@ print.terrio_rast <- function(x, ...) {
   cat(sprintf("  dimensions : %d, %d, %d  (nrow, ncol, nlyr)\n", d[1L], d[2L], d[3L]))
   cat(sprintf("  resolution : %.6g, %.6g  (x, y)\n", res[1L], res[2L]))
   cat(sprintf(
-    "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, xmax, ymin, ymax)\n",
-    ext[1L], ext[2L], ext[3L], ext[4L]
+    "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, ymin, xmax, ymax)\n",
+    ext[1L], ext[3L], ext[2L], ext[4L]
   ))
   crs_lbl <- if (nzchar(crs$input)) crs$input else if (!is.na(crs$epsg)) paste0("EPSG:", crs$epsg) else "(none)"
   cat(sprintf("  coord. ref.: %s\n", crs_lbl))
@@ -447,12 +445,20 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 #'   installed).
 #' @export
 #' @examples
-#' r <- tr_rast(matrix(1:16, 4, 4), ext = c(0, 4, 0, 4), crs = "EPSG:4326")
+#' r <- tr_rast(matrix(1:16, 4, 4), ext = c(0, 0, 4, 4), crs = "EPSG:4326")
 #' tr_ext(r)
 #' tr_res(r)
 #' tr_crs(r)$epsg
 tr_ext <- function(x) {
-  vals <- if (inherits(x, "terrio_rast")) {
+  v <- .ext_internal(x)
+  vals <- c(xmin = v[1L], ymin = v[3L], xmax = v[2L], ymax = v[4L])
+  class(vals) <- c("terrio_ext", "numeric")
+  vals
+}
+
+# Internal extent in terra order `c(xmin, xmax, ymin, ymax)`, as the Rust glue expects.
+.ext_internal <- function(x) {
+  if (inherits(x, "terrio_rast")) {
     .rast_handle(x)$extent()
   } else if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$extent()
@@ -462,24 +468,19 @@ tr_ext <- function(x) {
     .ext_terra_order(x) %||%
       stop(sprintf("`tr_ext()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
   }
-  names(vals) <- c("xmin", "xmax", "ymin", "ymax")
-  class(vals) <- c("terrio_ext", "numeric")
-  vals
 }
 
-# Normalize an extent-like object to `c(xmin, xmax, ymin, ymax)`, or `NULL` if `x` is
-# not extent-like. Named vectors (including `sf::st_bbox()`) are read by name; unnamed
-# numerics are taken in terra order.
+# Normalize an extent-like object to terra order `c(xmin, xmax, ymin, ymax)` for internal
+# use, or `NULL` if `x` is not extent-like. `terra::ext()`, `sf::st_bbox()`, `terrio_ext` and
+# named vectors are read by class or name; unnamed numerics are `c(xmin, ymin, xmax, ymax)`.
 .ext_terra_order <- function(x) {
   nms <- names(x)
-  v <- if (inherits(x, "terrio_ext")) {
-    as.double(x)
-  } else if (inherits(x, "SpatExtent")) {
+  v <- if (inherits(x, "SpatExtent")) {
     as.double(as.vector(x))
   } else if (is.numeric(x) && length(x) == 4L && all(c("xmin", "xmax", "ymin", "ymax") %in% nms)) {
     as.double(c(x[["xmin"]], x[["xmax"]], x[["ymin"]], x[["ymax"]]))
   } else if (is.numeric(x) && length(x) == 4L && is.null(nms)) {
-    as.double(x)
+    as.double(x)[c(1L, 3L, 2L, 4L)]
   } else {
     return(NULL)
   }
@@ -488,8 +489,8 @@ tr_ext <- function(x) {
   }
   if (v[2L] < v[1L] || v[4L] < v[3L]) {
     stop(sprintf(
-      "Invalid extent: xmax < xmin or ymax < ymin (got %s). Numeric extents are `c(xmin, xmax, ymin, ymax)`; use a named vector or `sf::st_bbox()` for other orders.",
-      paste(format(v, digits = 8), collapse = ", ")
+      "Invalid extent: xmax < xmin or ymax < ymin (xmin = %.8g, xmax = %.8g, ymin = %.8g, ymax = %.8g). Unnamed numeric extents are `c(xmin, ymin, xmax, ymax)`; pass `terra::ext()` or a named vector for terra order.",
+      v[1L], v[2L], v[3L], v[4L]
     ), call. = FALSE)
   }
   v
@@ -498,7 +499,7 @@ tr_ext <- function(x) {
 #' @export
 print.terrio_ext <- function(x, ...) {
   cat(sprintf(
-    "terrio_ext(xmin = %.8g, xmax = %.8g, ymin = %.8g, ymax = %.8g)\n",
+    "terrio_ext(xmin = %.8g, ymin = %.8g, xmax = %.8g, ymax = %.8g)\n",
     x[1L], x[2L], x[3L], x[4L]
   ))
   invisible(x)

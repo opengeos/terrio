@@ -39,7 +39,7 @@ multi-polygons (\code{polygons = TRUE}) from a \code{terrio_rast} band.
 }
 \examples{
 m <- outer(1:12, 1:12, function(i, j) i * 10 + j * 5)
-r <- tr_rast(m, ext = c(0, 12, 0, 12), crs = "EPSG:4326")
+r <- tr_rast(m, ext = c(0, 0, 12, 12), crs = "EPSG:4326")
 ct <- tr_contour(r, interval = 25)
 ct
 }
