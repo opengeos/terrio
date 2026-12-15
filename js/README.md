@@ -309,8 +309,9 @@ them, so imports of those names keep working. Their files are in their own packa
 
 `load` imports them by these names. Installed without optional dependencies (`npm install
 --omit=optional`), or on a page without a bundler or an import map that maps the names, it falls
-back to the single-threaded module, as where threads cannot run, and `onFallback` reports why. A
-page loading terrio-js from a CDN maps them itself:
+back to the single-threaded module, as where threads cannot run, and `onFallback` reports why.
+Only `load` falls back: there, an import of `terrio-js/threads` or `terrio-js/memory64` itself fails
+(`ERR_MODULE_NOT_FOUND` in Node.js). A page loading terrio-js from a CDN maps them itself:
 
 ```html
 <script type="importmap">

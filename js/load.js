@@ -37,8 +37,9 @@ function source(url) {
  */
 async function initPackage(mod, name) {
   if (!isNode) return mod.default();
-  const wasm = name === "terrio-js-threads" ? import.meta.resolve("terrio-js-threads/terrio_bg.wasm") : import.meta.resolve("terrio-js-memory64/terrio_bg.wasm");
-  return mod.default({ module_or_path: source(new URL(wasm)) });
+  const resolve = { "terrio-js-threads": () => import.meta.resolve("terrio-js-threads/terrio_bg.wasm"), "terrio-js-memory64": () => import.meta.resolve("terrio-js-memory64/terrio_bg.wasm") }[name];
+  if (!resolve) throw new Error(`not a terrio-js package: ${name}`);
+  return mod.default({ module_or_path: source(new URL(resolve())) });
 }
 
 /** The number of threads to start when not given: the processors, up to 16. */
