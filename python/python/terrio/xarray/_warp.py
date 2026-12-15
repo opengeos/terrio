@@ -1,4 +1,4 @@
-"""Reprojection of dask arrays, one destination chunk at a time."""
+"""Reprojection of arrays from the source window of each region of the destination."""
 
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ _CHUNK_OPTIONS = {
 }
 
 
-def can_stay_lazy(data: Any, resampling: Any, options: dict[str, Any]) -> bool:
-    """Whether `reproject_dask` gives the pixels `terrio.rio.warp.reproject` gives.
+def can_warp_by_region(data: Any, resampling: Any, options: dict[str, Any]) -> bool:
+    """Whether `reproject_by_region` gives the pixels `terrio.rio.warp.reproject` gives.
 
     Args:
         data: The source pixels.
@@ -40,16 +40,15 @@ def can_stay_lazy(data: Any, resampling: Any, options: dict[str, Any]) -> bool:
         options: The options of `terrio.rio.warp.reproject`.
 
     Returns:
-        bool: False for an array that is not a dask array, and for what only the whole array
-        can be warped with: GCPs, RPCs, alpha bands, GDAL's chunk-dependent sampling...
+        bool: False for what only `terrio.rio.warp.reproject` warps: GCPs, RPCs, alpha bands,
+        GDAL's chunk-dependent sampling...
     """
     grid_invariant = options.get("grid_invariant")
     if grid_invariant is None:
         grid = _terrio.config_get("TERRIO_WARP_GRID") or ""
         grid_invariant = grid.strip().upper() != "GDAL"
     return (
-        is_dask_collection(data)
-        and data.dtype.name in _WINDOW_TYPES
+        data.dtype.name in _WINDOW_TYPES
         and resampling in _WARP_NAMES
         and bool(grid_invariant)
         and set(options) <= _CHUNK_OPTIONS
@@ -84,7 +83,7 @@ def _warp_chunk(
     return np.asarray(warped).reshape(*block.shape[:-2], region[3], region[2])
 
 
-def reproject_dask(
+def reproject_by_region(
     data: Any,
     *,
     src_transform: Affine,
@@ -100,12 +99,14 @@ def reproject_dask(
     periodic_longitude: bool | None = None,
     **_: Any,
 ) -> Any:
-    """Reprojects a dask array lazily: each destination chunk reads its own source window.
+    """Reprojects an array from the source window of each region of the destination.
 
-    The pixels are those of the whole array reprojected at once, whatever the chunks.
+    A dask array stays lazy: each destination chunk reads its own source window. A NumPy array is
+    warped from one window, without the copies `terrio.rio.warp.reproject` makes. The pixels are
+    those of the whole array reprojected at once, whatever the chunks.
 
     Args:
-        data: The dask array, `(y, x)` or `(band, y, x)`.
+        data: The NumPy or dask array, `(y, x)` or `(band, y, x)`.
         src_transform: Its transform.
         src_crs: Its CRS.
         src_nodata: Its nodata value, or None.
@@ -114,22 +115,14 @@ def reproject_dask(
         dst_nodata: The destination nodata value, or None.
         dst_shape: The destination's `(height, width)`.
         resampling: The resampling method.
-        chunks: The destination's chunks along y and x, or a dict of them (default: the size of
-            the source's).
+        chunks: For a dask array, the destination's chunks along y and x, or a dict of them
+            (default: the size of the source's).
         tolerance: The approximate transformer's maximum error, in pixels.
         periodic_longitude: See `terrio.rio.warp.reproject`.
 
     Returns:
-        dask.array.Array: The reprojected array.
+        The reprojected array, a dask array for a dask array.
     """
-    import dask.array as da
-
-    if chunks is None or isinstance(chunks, Mapping):
-        named = dict(chunks or {})
-        if set(named) - {"y", "x"}:
-            raise ValueError(f"chunks are along the target's y and x, not {tuple(named)}")
-        chunks = (named.get("y", data.chunksize[-2]), named.get("x", data.chunksize[-1]))
-    rows, cols = da.core.normalize_chunks(chunks, dst_shape, dtype=data.dtype)
     nodata = None if src_nodata is None else float(src_nodata)
     init = 0.0 if dst_nodata is None else float(dst_nodata)
     grid: dict[str, Any] = dict(
@@ -148,12 +141,29 @@ def reproject_dask(
         periodic_longitude=periodic_longitude,
         resolve_working_type=True,
     )
+    warper = _terrio.RegionWarp(src_nodata=[nodata], **grid)
+    fill = _warp_fill_scalar(init, data.dtype)
+    if not is_dask_collection(data):
+        region = (0, 0, dst_shape[1], dst_shape[0])
+        window = warper.source_window(region)
+        if window is None or not (window[2] and window[3]):
+            return np.full((*data.shape[:-2], *dst_shape), fill, dtype=data.dtype)
+        left, top, w, h = window
+        return _warp_chunk(
+            data[..., top : top + h, left : left + w], grid, nodata, region, window, init
+        )
+    import dask.array as da
+
+    if chunks is None or isinstance(chunks, Mapping):
+        named = dict(chunks or {})
+        if set(named) - {"y", "x"}:
+            raise ValueError(f"chunks are along the target's y and x, not {tuple(named)}")
+        chunks = (named.get("y", data.chunksize[-2]), named.get("x", data.chunksize[-1]))
+    rows, cols = da.core.normalize_chunks(chunks, dst_shape, dtype=data.dtype)
     if data.ndim == 3 and not (nodata is None and np.isnan(init)):
         # A source pixel is nodata when all its bands are, and a result is moved off the target's
         # nodata value when all its bands are at it: the bands are warped together.
         data = data.rechunk({0: -1})
-    warper = _terrio.RegionWarp(src_nodata=[nodata], **grid)
-    fill = _warp_fill_scalar(init, data.dtype)
     lead = data.chunks[:-2]
     blocks: list[list[Any]] = []
     for y, height in zip(accumulate(rows, initial=0), rows, strict=False):

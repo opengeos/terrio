@@ -3503,11 +3503,33 @@ fn square_scales(p: [(f64, f64); 4]) -> Option<(f64, f64)> {
     (x > 1e-10 && y > 1e-10).then_some((1.0 / x, 1.0 / y))
 }
 
+/// Whether every pixel footprint between corner rows `top` and `bottom` has all four edges under
+/// 1.98 pixels, its corners transformed: then [`square_scales_above_half`] holds for it, the
+/// products of its squared opposite edges being under 1.98^4 < 15.4, and twice its area under
+/// 2 * 1.98^2 < 7.9 (twice the area of each of the two triangles it splits into, 0-1-3 and
+/// 0-3-2, is at most the product of two of its edges). It must change with that function.
+fn short_edges(top: &CornerRow, bottom: &CornerRow) -> bool {
+    const LONGEST2: f64 = 1.98 * 1.98;
+    let n = top.x.len();
+    let length2 = |dx: f64, dy: f64| dx * dx + dy * dy;
+    // Accumulated without an early exit, so that the loop vectorizes; NaN fails `<=`.
+    let mut short = top.ok.iter().chain(&bottom.ok).all(|&ok| ok);
+    for i in 0..n {
+        short &= length2(bottom.x[i] - top.x[i], bottom.y[i] - top.y[i]) <= LONGEST2;
+    }
+    for row in [top, bottom] {
+        for i in 1..n {
+            short &= length2(row.x[i] - row.x[i - 1], row.y[i] - row.y[i - 1]) <= LONGEST2;
+        }
+    }
+    short
+}
+
 /// Whether both of [`square_scales`]'s scales of `p` are surely above 0.5 (or it has none),
 /// without its square roots: a margin below the threshold leaves rounding out of the question.
 /// `false` means "compute them". It repeats `square_scales`' choice between GDAL 3.13.3's
 /// transformed-square formulas (the edge tests and their 0.35 and 0.1 thresholds): the two must
-/// change together.
+/// change together, and [`short_edges`]' bound with them.
 fn square_scales_above_half(p: [(f64, f64); 4]) -> bool {
     let edge = |a: usize, b: usize| (p[b].0 - p[a].0, p[b].1 - p[a].1);
     let length2 = |v: (f64, f64)| v.0 * v.0 + v.1 * v.1;
@@ -3556,6 +3578,15 @@ static GENERAL_ROWS: AtomicBool = AtomicBool::new(false);
 /// In tests, the pixels `warp_row_with`'s lean loop sampled.
 #[cfg(test)]
 static LEAN_PIXELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// In tests, gives every pixel of a grid-invariant row its own kernel even when one kernel at
+/// scales (1, 1) serves them all, to compare with that shared kernel.
+#[cfg(test)]
+static PER_PIXEL_KERNELS: AtomicBool = AtomicBool::new(false);
+
+/// In tests, the grid-invariant rows that shared one kernel at scales (1, 1).
+#[cfg(test)]
+static UNIT_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -5575,6 +5606,19 @@ impl WarpContext<'_> {
         if per_pixel_scales && self.scales_from_corners() {
             // Stable kernels take each pixel's scales from its corners: rows in groups, a few for
             // each thread, so a row of corners between two rows of a group is transformed once.
+            // A row whose pixels all take scales (1, 1), or all take bilinear's or cubic's four-tap
+            // kernel (which reads no scale), shares one kernel at scales (1, 1), sampled as one
+            // kernel serves a whole chunk without grid invariance: `scales` is `None` for it.
+            let mut unit = Kernel::new(src, *c, 1.0, 1.0, self.resampling);
+            (unit.periodic_x, unit.has_alpha, unit.seq_accum) = (k.periodic_x, k.has_alpha, k.seq_accum);
+            unit.tap_scales = Some((1.0, 1.0));
+            let four_tap = matches!(self.resampling, Resampling::Bilinear | Resampling::Cubic);
+            // With GDAL 3.13.3's rule, they take it when every edge of a footprint is under 1.98
+            // pixels: the row's scales need not be computed. `footprint_scales` moves longitudes
+            // only for corners more than half a turn apart, and these lie under 2 * 1.98 columns
+            // apart: a turn over 8 columns moves none.
+            let short_edges_suffice =
+                four_tap && self.kernel_version == KernelVersion::Gdal313 && self.longitude_turn().is_none_or(|turn| turn > 8.0);
             let group = crate::par::chunk_len(nrows, 1);
             let mut rows = rows.into_iter();
             let groups: Vec<Vec<RowOut<O>>> = (0..nrows.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
@@ -5590,8 +5634,20 @@ impl WarpContext<'_> {
                     }
                     let row = base + j;
                     let bottom = self.corner_row(c.dx, c.dy + row + 1, c.dw);
-                    let scales = self.scales_between(c.dx, c.dy + row, c.dw, &top, &bottom);
-                    self.warp_row(c, &k, sink, row, Some(scales), &mut out);
+                    #[cfg(test)]
+                    let unit_rows = !PER_PIXEL_KERNELS.load(Ordering::Relaxed);
+                    #[cfg(not(test))]
+                    let unit_rows = true;
+                    let scales = (!(unit_rows && short_edges_suffice && short_edges(&top, &bottom)))
+                        .then(|| self.scales_between(c.dx, c.dy + row, c.dw, &top, &bottom))
+                        .filter(|scales| {
+                            !(unit_rows && scales.iter().all(|&(x, y)| (x, y) == (1.0, 1.0) || (four_tap && self.is_four_tap(x, y))))
+                        });
+                    #[cfg(test)]
+                    if scales.is_none() {
+                        UNIT_ROWS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.warp_row(c, if scales.is_none() { &unit } else { &k }, sink, row, scales, &mut out);
                     top = bottom;
                 }
             });
@@ -5801,7 +5857,7 @@ impl WarpContext<'_> {
                 };
                 (xs[i], ys[i]) = (px, py);
                 if self.guessed && !(px >= sxo + margin && py >= syo + margin && px <= sxo + sw - margin && py <= syo + sh - margin) {
-                    self.check_taps(c, (px, py), scales.as_ref().map(|s| s[i]));
+                    self.check_taps(c, (px, py), scales.as_ref().map(|s| s[i]).or(k.tap_scales));
                 }
                 if px < sxo || py < syo || px + 1e-10 > sxo + sw || py + 1e-10 > syo + sh {
                     continue;
@@ -5890,7 +5946,7 @@ impl WarpContext<'_> {
             };
             (xs[i], ys[i]) = (px, py);
             if self.guessed {
-                self.check_taps(c, (px, py), scales.as_ref().map(|s| s[i]));
+                self.check_taps(c, (px, py), scales.as_ref().map(|s| s[i]).or(k.tap_scales));
             }
             if px < sxo || py < syo || px + 1e-10 > sxo + sw || py + 1e-10 > syo + sh {
                 continue;
@@ -7490,6 +7546,9 @@ struct Kernel<'a, T> {
     has_alpha: bool,
     /// Preserve sequential tap accumulation even for non-`f64` outputs.
     seq_accum: bool,
+    /// The scales [`WarpContext::check_taps`] takes for a pixel without scales of its own: those
+    /// of a grid-invariant row whose pixels share one kernel at scales (1, 1).
+    tap_scales: Option<(f64, f64)>,
 }
 
 /// First tap offset of [`Kernel::general`] along an axis of reach `reach` and scale `scale`.
@@ -7514,7 +7573,19 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let xr = if xscale < 1.0 { ceil_i(radius as f64 / xscale) } else { radius as i64 };
         let yr = if yscale < 1.0 { ceil_i(radius as f64 / yscale) } else { radius as i64 };
         let init = (general_init_offset(method, xr, xscale), general_init_offset(method, yr, yscale));
-        Self { src, win, xscale, yscale, method, reach: (xr, yr), init, periodic_x: false, has_alpha: false, seq_accum: false }
+        Self {
+            src,
+            win,
+            xscale,
+            yscale,
+            method,
+            reach: (xr, yr),
+            init,
+            periodic_x: false,
+            has_alpha: false,
+            seq_accum: false,
+            tap_scales: None,
+        }
     }
 
     #[inline]
@@ -14204,6 +14275,151 @@ mod tests {
             }
         }
         assert!(LEAN_PIXELS.load(Ordering::Relaxed) > lean_before, "the lean loop sampled pixels");
+    }
+
+    /// [`short_edges`] holds only for footprints that [`square_scales_above_half`] passes: random
+    /// quadrilaterals with edges up to 2.1 pixels, squares at 1.98 pixels, rotated and far from
+    /// the origin, and self-intersecting ones.
+    #[test]
+    fn short_edges_imply_scales_above_half() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut short, mut long) = (0, 0);
+        for i in 0..200_000 {
+            let (ox, oy) = (random() * 1e5, random() * 1e5);
+            let p: [(f64, f64); 4] = if i % 4 == 0 {
+                // A square of side 1.98, rotated: the largest area under the bound.
+                let (sin, cos) = (random() * std::f64::consts::TAU).sin_cos();
+                let side = 1.98 * (1.0 - 1e-12);
+                let at = |u: f64, v: f64| (ox + side * (u * cos - v * sin), oy + side * (u * sin + v * cos));
+                [at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)]
+            } else {
+                let mut corner = || (ox + random() * 2.1, oy + random() * 2.1);
+                [corner(), corner(), corner(), corner()]
+            };
+            let top = CornerRow { x: vec![p[0].0, p[1].0], y: vec![p[0].1, p[1].1], ok: vec![true; 2] };
+            let bottom = CornerRow { x: vec![p[2].0, p[3].0], y: vec![p[2].1, p[3].1], ok: vec![true; 2] };
+            if short_edges(&top, &bottom) {
+                short += 1;
+                assert!(square_scales_above_half(p), "{p:?}");
+            } else {
+                long += 1;
+            }
+        }
+        assert!(short > 40_000 && long > 40_000, "{short} short, {long} long");
+    }
+
+    /// A grid-invariant row whose pixels all take scales (1, 1), or all take the four-tap kernel,
+    /// samples with one kernel at scales (1, 1), giving bit for bit the values of a kernel for
+    /// each pixel, for bilinear and cubic under both kernel rules and three output types. The
+    /// cases: a UTM source warped to longitudes and latitudes (unit scales in GDAL 3.13.3's rule
+    /// everywhere), also exactly, with nodata holes, with an output alpha band and with a partly
+    /// transparent source alpha band (sampled with its density); the same at a
+    /// resolution whose footprints span 2.4 source pixels; Web Mercator from 50 to 72 degrees
+    /// north, whose footprints cross two source pixels inside the grid; a polar grid whose
+    /// corner at the pole does not transform; a source in longitudes across the antimeridian;
+    /// and GCPs; in chunks small enough that many pixels lie near a window's edge, and in one.
+    /// (`guessed_windows_missing_taps_warp_again_from_exact_ones` checks the shared kernel's taps
+    /// against guessed windows.)
+    #[test]
+    fn unit_scale_rows_sample_as_per_pixel_kernels() {
+        let utm = raster(97, 83, [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0], 32631, |c, r| {
+            ((c * 37 + r * 91) % 251) as f64 * 1.25 - 40.0 + (c as f64 * 0.13).sin()
+        });
+        let holes = raster(97, 83, [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0], 32631, |c, r| {
+            if (c * 5 + r * 3) % 7 == 0 { -9999.0 } else { ((c * 37 + r * 91) % 251) as f64 * 1.25 - 40.0 }
+        });
+        let grey_alpha = {
+            let n = 97 * 83;
+            let mut pixels: Vec<u8> = (0..n).map(|i| ((i * 37) % 251) as u8).collect();
+            pixels.extend((0..n).map(|i| {
+                if i % 11 == 0 {
+                    0
+                } else if i % 5 == 0 {
+                    128
+                } else {
+                    255
+                }
+            }));
+            let grid = Grid { width: 97, height: 83, geo_transform: [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0] };
+            let mut ds = output_dataset(grid, RasterData::U8(pixels), 2, None, &SpatialRef::from_epsg(32631).unwrap()).unwrap();
+            ds.band_metadata =
+                ["Gray", "Alpha"].iter().map(|c| crate::BandMetadata { color_interp: Some((*c).into()), ..Default::default() }).collect();
+            ds
+        };
+        // 6.43 to 11.0 million metres north: latitudes 50 to 72, where the scale doubles.
+        let mercator = raster(90, 120, [0.0, 20_000.0, 0.0, 11_000_000.0, 0.0, -38_000.0], 3857, |c, r| {
+            ((c * 53 + r * 29) % 197) as f64 - 60.0 + (r as f64 * 0.21).cos() * 9.0
+        });
+        // Latitudes 60 to 85, warped to a polar grid with the pole at the corner of pixel (20, 20).
+        let arctic = raster(100, 100, [-10_000_000.0, 200_000.0, 0.0, 19_900_000.0, 0.0, -115_000.0], 3857, |c, r| {
+            ((c * 17 + r * 43) % 113) as f64 * 0.5
+        });
+        let antimeridian = raster(60, 40, [170.0, 0.25, 0.0, 10.0, 0.0, -0.25], 4326, |c, r| ((c * 7 + r * 19) % 89) as f64);
+        let gcp = |pixel: f64, line: f64, x: f64, y: f64| crate::Gcp { pixel, line, x, y, ..Default::default() };
+        let gcps = vec![
+            gcp(0.0, 0.0, 500_000.0, 4_650_000.0),
+            gcp(97.0, 0.0, 502_910.0, 4_650_050.0),
+            gcp(0.0, 83.0, 499_950.0, 4_647_510.0),
+            gcp(97.0, 83.0, 502_890.0, 4_647_480.0),
+            gcp(48.0, 40.0, 501_445.0, 4_648_790.0),
+        ];
+        let geographic = || Some(SpatialRef::from_epsg(4326).unwrap());
+        let cases: Vec<(&str, &RasterDataset, WarpOptions)> = vec![
+            ("utm", &utm, WarpOptions { dst_srs: geographic(), ..Default::default() }),
+            ("utm, exact", &utm, WarpOptions { dst_srs: geographic(), error_threshold: 0.0, ..Default::default() }),
+            ("utm, nodata", &holes, WarpOptions { dst_srs: geographic(), src_nodata: Nodata::Values(vec![-9999.0]), ..Default::default() }),
+            ("utm, alpha", &utm, WarpOptions { dst_srs: geographic(), dst_alpha: AlphaBand::Last, ..Default::default() }),
+            ("utm, source alpha", &grey_alpha, WarpOptions { dst_srs: geographic(), ..Default::default() }),
+            ("utm, coarse", &utm, WarpOptions { dst_srs: geographic(), size: Some((40, 34)), ..Default::default() }),
+            ("mercator", &mercator, WarpOptions { dst_srs: geographic(), size: Some((57, 77)), ..Default::default() }),
+            (
+                "polar",
+                &arctic,
+                WarpOptions {
+                    dst_srs: Some(SpatialRef::from_epsg(3413).unwrap()),
+                    dst_transform: Some([-1_000_000.0, 50_000.0, 0.0, 1_000_000.0, 0.0, -50_000.0]),
+                    size: Some((40, 40)),
+                    ..Default::default()
+                },
+            ),
+            ("antimeridian", &antimeridian, WarpOptions { dst_srs: Some(SpatialRef::from_epsg(3832).unwrap()), ..Default::default() }),
+            ("gcps", &utm, WarpOptions { gcps: gcps.clone(), ..Default::default() }),
+        ];
+        for (name, source, base) in &cases {
+            let unit_rows = UNIT_ROWS.load(Ordering::Relaxed);
+            for kernel_version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+                for resampling in [Resampling::Bilinear, Resampling::Cubic] {
+                    for output_type in [DataType::F32, DataType::F64, DataType::U8] {
+                        for memory_limit in [4096.0, 64.0 * 1024.0 * 1024.0] {
+                            let options = WarpOptions {
+                                resampling,
+                                output_type: Some(output_type),
+                                kernel_version,
+                                grid_invariant: true,
+                                memory_limit,
+                                ..base.clone()
+                            };
+                            let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+                            PER_PIXEL_KERNELS.store(true, Ordering::Relaxed);
+                            let per_pixel = warp(&[*source], &options).unwrap().raster.data.to_f64_vec();
+                            PER_PIXEL_KERNELS.store(false, Ordering::Relaxed);
+                            let rows = warp(&[*source], &options).unwrap().raster.data.to_f64_vec();
+                            let case = format!("{name} {kernel_version:?} {resampling:?} {output_type:?} {memory_limit}");
+                            assert_eq!(bits(rows), bits(per_pixel), "{case}");
+                        }
+                    }
+                }
+            }
+            if name.starts_with("utm") && !name.ends_with("coarse") {
+                assert!(UNIT_ROWS.load(Ordering::Relaxed) > unit_rows, "{name}: rows shared a kernel");
+            }
+        }
     }
 
     /// A point at the stored east edge of a one-turn regional source wide enough that `1e-10` is
