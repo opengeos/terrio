@@ -135,6 +135,8 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expect_identical(names(w_ov0), "elev_renamed")
   expect_identical(tr_crs(w_ov0)$epsg, 3857L)
   expect_identical(tr_info(r_lazy, stats = FALSE)$bands$description, "elev_renamed")
+  # Warps keep band descriptions, as gdalwarp does.
+  expect_identical(names(tr_warp(r_lazy, "EPSG:4326")), "elev_renamed")
 
   # 7. GeoJSON `ext = c(xmin, xmax, ymin, ymax)` + skip/max_features filtering and RDS persistence
   gj <- '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[0,0]}},{"type":"Feature","properties":{"id":2},"geometry":{"type":"Point","coordinates":[0.5,0.5]}},{"type":"Feature","properties":{"id":3},"geometry":{"type":"Point","coordinates":[10,10]}}]}'
