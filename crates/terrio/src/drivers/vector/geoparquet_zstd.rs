@@ -339,7 +339,10 @@ fn compress_page(page: Page, level: i32) -> Result<parquet::column::page::Compre
         Page::DataPageV2 {
             buf, num_values, encoding, num_nulls, num_rows, def_levels_byte_len, rep_levels_byte_len, statistics, ..
         } => {
-            let levels = (def_levels_byte_len as usize + rep_levels_byte_len as usize).min(buf.len());
+            let levels = def_levels_byte_len as usize + rep_levels_byte_len as usize;
+            if levels > buf.len() {
+                return Err(ParquetError::General("Parquet ZSTD: page levels longer than the page".into()));
+            }
             let mut b = buf[..levels].to_vec();
             b.extend(z(&buf[levels..])?);
             Page::DataPageV2 {
