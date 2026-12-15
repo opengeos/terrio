@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import weakref
 
 import numpy as np
@@ -887,6 +888,26 @@ def test_reproject_of_a_dask_array_stops_in_a_cancelled_scope():
     with terrio.cancel_scope(token), pytest.raises(CancelledError):
         da.terrio.reproject("EPSG:4326", chunks=50)
     assert dask.is_dask_collection(da.terrio.reproject("EPSG:4326", chunks=50).data)
+
+
+def test_reproject_of_a_dask_array_drops_the_windows_left_after_an_error(monkeypatch):
+    """An error or an interrupt while the graph is built does not wait for every chunk's window."""
+    calls = []
+
+    class Warper:
+        def __init__(self, **options):
+            pass
+
+        def source_window(self, region):
+            calls.append(region)
+            time.sleep(0.002)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("terrio.xarray._warp._terrio.RegionWarp", Warper)
+    da = _utm(dask.array.zeros((300, 300), chunks=(100, 90)))
+    with pytest.raises(KeyboardInterrupt):
+        da.terrio.reproject("EPSG:4326", chunks=4)
+    assert len(calls) < 1000  # of about 5,600 chunks
 
 
 def test_reproject_chunks_by_dimension():
