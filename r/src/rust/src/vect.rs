@@ -12,7 +12,7 @@ use terrio::{
     crs::SpatialRef, formats::VectorDriver, info::vector_info,
 };
 
-use crate::adapter::{parse_srs_opt, parse_vector_driver, srs_to_sexp, to_err};
+use crate::adapter::{extent_to_r, parse_srs_opt, parse_vector_driver, srs_to_sexp, to_err};
 
 #[savvy]
 pub struct TrVect {
@@ -30,22 +30,12 @@ impl TrVect {
     }
 }
 
-fn select_layer_index(ds: &VectorDataset, layer_name: &str) -> savvy::Result<usize> {
-    if ds.layers.is_empty() {
-        return Err(savvy::Error::new("Vector dataset contains zero layers"));
-    }
-    if layer_name.trim().is_empty() {
-        return Ok(0);
-    }
-    ds.layers.iter().position(|l| l.name == layer_name).ok_or_else(|| savvy::Error::new(format!("Layer '{layer_name}' not found")))
-}
-
-fn select_opened_layer_index(ds: &VectorDataset, requested_layer: &str) -> savvy::Result<usize> {
+fn select_layer_index(ds: &VectorDataset, requested_layer: &str, single_layer_fallback: bool) -> savvy::Result<usize> {
     if ds.layers.is_empty() {
         return Err(savvy::Error::new("Vector dataset contains zero layers"));
     }
     let trimmed = requested_layer.trim();
-    if trimmed.is_empty() || ds.layers.len() == 1 {
+    if trimmed.is_empty() || (single_layer_fallback && ds.layers.len() == 1) {
         return Ok(0);
     }
     if let Some(pos) = ds.layers.iter().position(|l| l.name == trimmed) {
@@ -57,42 +47,17 @@ fn select_opened_layer_index(ds: &VectorDataset, requested_layer: &str) -> savvy
     Err(savvy::Error::new(format!("Layer '{requested_layer}' not found")))
 }
 
-fn bbox_intersects_geom(geom: &Geometry, filter: (f64, f64, f64, f64)) -> bool {
-    let Some(bb) = geom.bbox() else {
-        return false;
-    };
-    let (q_xmin, q_ymin, q_xmax, q_ymax) = filter;
-    if bb.max_y < q_ymin || bb.min_y > q_ymax {
-        return false;
+fn build_vector_open_options(layer: &str, bbox: RealSexp, skip: i32, max_features: i32) -> savvy::Result<VectorOpenOptions> {
+    let filter = parse_bbox_opt(bbox)?;
+    let skip_n = skip.max(0) as usize;
+    let max_opt = if max_features >= 0 { Some(max_features as usize) } else { None };
+    let mut opts = VectorOpenOptions { spatial_filter: filter, skip_features: skip_n, max_features: max_opt, ..Default::default() };
+    if !layer.trim().is_empty() {
+        opts.layers.push(layer.to_string());
     }
-    if q_xmin <= q_xmax {
-        if bb.min_x <= bb.max_x { bb.max_x >= q_xmin && bb.min_x <= q_xmax } else { bb.max_x >= q_xmin || bb.min_x <= q_xmax }
-    } else if bb.min_x <= bb.max_x {
-        bb.max_x >= q_xmin || bb.min_x <= q_xmax
-    } else {
-        true
-    }
+    Ok(opts)
 }
 
-fn post_filter_and_slice_dataset(ds: &mut VectorDataset, filter: Option<(f64, f64, f64, f64)>, skip: usize, max_features: Option<usize>) {
-    for lyr in &mut ds.layers {
-        if let Some(flt) = filter {
-            lyr.features.retain(|f| f.geometry.as_ref().is_some_and(|g| bbox_intersects_geom(g, flt)));
-        }
-        if skip > 0 {
-            if skip >= lyr.features.len() {
-                lyr.features.clear();
-            } else {
-                lyr.features.drain(0..skip);
-            }
-        }
-        if let Some(max_n) = max_features
-            && lyr.features.len() > max_n
-        {
-            lyr.features.truncate(max_n);
-        }
-    }
-}
 fn parse_bbox_opt(bbox: RealSexp) -> savvy::Result<Option<(f64, f64, f64, f64)>> {
     if bbox.is_empty() {
         return Ok(None);
@@ -117,46 +82,16 @@ pub(crate) fn field_value_to_text(fv: Option<&FieldValue>) -> Option<String> {
 #[savvy]
 impl TrVect {
     pub fn open_path(path: &str, layer: &str, bbox: RealSexp, skip: i32, max_features: i32) -> savvy::Result<Self> {
-        let filter = parse_bbox_opt(bbox)?;
-        let skip_n = skip.max(0) as usize;
-        let max_opt = if max_features >= 0 { Some(max_features as usize) } else { None };
-        // When `bbox` is requested, defer `skip`/`max_features` until after exact bbox filtering
-        // so non-filtering readers (such as GeoJSON) filter before slicing.
-        let mut opts = VectorOpenOptions {
-            spatial_filter: filter,
-            skip_features: if filter.is_some() { 0 } else { skip_n },
-            max_features: if filter.is_some() { None } else { max_opt },
-            ..Default::default()
-        };
-        if !layer.trim().is_empty() {
-            opts.layers.push(layer.to_string());
-        }
-        let mut ds = terrio::open_vector(path, &opts).map_err(to_err)?;
-        if filter.is_some() {
-            post_filter_and_slice_dataset(&mut ds, filter, skip_n, max_opt);
-        }
-        let idx = select_opened_layer_index(&ds, layer)?;
+        let opts = build_vector_open_options(layer, bbox, skip, max_features)?;
+        let ds = terrio::open_vector(path, &opts).map_err(to_err)?;
+        let idx = select_layer_index(&ds, layer, true)?;
         Ok(Self { ds, layer_idx: idx })
     }
 
     pub fn open_bytes(raw: RawSexp, name: &str, layer: &str, bbox: RealSexp, skip: i32, max_features: i32) -> savvy::Result<Self> {
-        let filter = parse_bbox_opt(bbox)?;
-        let skip_n = skip.max(0) as usize;
-        let max_opt = if max_features >= 0 { Some(max_features as usize) } else { None };
-        let mut opts = VectorOpenOptions {
-            spatial_filter: filter,
-            skip_features: if filter.is_some() { 0 } else { skip_n },
-            max_features: if filter.is_some() { None } else { max_opt },
-            ..Default::default()
-        };
-        if !layer.trim().is_empty() {
-            opts.layers.push(layer.to_string());
-        }
-        let mut ds = terrio::memory::open_vector_bytes(raw.as_slice().to_vec(), name, &opts).map_err(to_err)?;
-        if filter.is_some() {
-            post_filter_and_slice_dataset(&mut ds, filter, skip_n, max_opt);
-        }
-        let idx = select_opened_layer_index(&ds, layer)?;
+        let opts = build_vector_open_options(layer, bbox, skip, max_features)?;
+        let ds = terrio::memory::open_vector_bytes(raw.as_slice().to_vec(), name, &opts).map_err(to_err)?;
+        let idx = select_layer_index(&ds, layer, true)?;
         Ok(Self { ds, layer_idx: idx })
     }
 
@@ -286,7 +221,7 @@ impl TrVect {
 
     // Return a new `TrVect` pointing at `layer` without mutating the original object.
     pub fn with_active_layer(&self, layer: &str) -> savvy::Result<Self> {
-        let idx = select_layer_index(&self.ds, layer)?;
+        let idx = select_layer_index(&self.ds, layer, false)?;
         Ok(Self { ds: VectorDataset::new(self.ds.layers.clone(), self.ds.driver), layer_idx: idx })
     }
 
@@ -316,7 +251,7 @@ impl TrVect {
         let l = self.active_layer()?;
         let mut out = OwnedRealSexp::new(4)?;
         if let Some((min_x, min_y, max_x, max_y)) = terrio::vector::layer_extent(l) {
-            out.as_mut_slice().copy_from_slice(&[min_x, max_x, min_y, max_y]);
+            out.as_mut_slice().copy_from_slice(&extent_to_r(min_x, min_y, max_x, max_y));
         } else {
             for i in 0..4 {
                 out.set_na(i)?;
