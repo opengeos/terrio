@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.14.2 (2026-12-15)
+
+0.14.1 reached crates.io and npm only: a Windows-only test failure stopped its release before
+PyPI, the GitHub release, Docker, Homebrew, AUR and COPR. 0.14.2 is the first release of 0.14.1's
+changes on those channels, and fixes the tests that failed (#1929, #1944).
+
+### Features
+
+- `DataArray.terrio.to_raster("out.zarr")` and `Dataset.terrio.to_raster` of a dask array write a
+  new Zarr store one block at a time as dask computes it, instead of holding the whole array in
+  memory: a 16000 x 16000 float32 array in 2048-pixel chunks takes 1.5 s and 0.5 GB peak, instead
+  of 4.3 s and 2.3 GB (#1897).
+- Zarr stores can be written with Zarr v3 sharding. The new `SHARD_SIZE` creation option (`--co`
+  on `terrio convert`/`translate` and MCP, `creation_options` in Rust, Python and JavaScript) puts
+  each level's `BLOCKSIZE` chunks into `sharding_indexed` shards, the `OVERVIEW_LEVELS` levels
+  included, with the index at the end of each shard (`bytes` + `crc32c`) as zarr-python writes it.
+  It takes one size for Y and X (`SHARD_SIZE=4096`), one per dimension, or named sizes
+  (`y=8192,x=8192,band=4`). A store with 256² chunks in 4096² shards writes 256 times fewer
+  objects; chunks holding only the fill value are left out, and an empty shard is not written. The
+  native Zarr writer also applies the `BLOSC_*` options, validates `BLOSC_NUM_THREADS` as GDAL
+  does and records `LZ4_ACCELERATION`, instead of warning that they are unsupported (#1932).
+- `MULTISCALES_LAYOUT=LEVEL_GROUPS` writes a Zarr pyramid in the layout of the GeoZarr multiscales
+  convention's examples and the EOPF Sentinel-2 products: every level, the full resolution
+  included, in a child group named `0`, `1`, `2`, ... or by `MULTISCALES_LEVEL_NAMES` (for example
+  `r10m,r20m,r60m`), so `xr.open_datatree` opens one node per level. The default,
+  `MULTISCALES_LAYOUT=GDAL`, keeps the layout written until now. terrio opens either layout at the
+  root, at full resolution, with the other levels as overviews (#1934).
+- Converting to Zarr (`terrio convert`/`translate`, CLI and MCP; `terrio.convert` in Python;
+  `LazyRaster::write` and `translate_lazy_to_file` in Rust) reads the source a strip of rows at a
+  time, `OVERVIEW_LEVELS` included, instead of holding the whole raster and every overview in
+  memory: a 16384² float32 GeoTIFF with `OVERVIEW_LEVELS=2,4,8` peaks at 325 MB instead of 3.7 GB.
+  Each overview after the first is now resampled from the level above it rather than from the full
+  resolution, so overviews other than `nearest` ones can differ from those written before. The part
+  of an edge chunk past the array now holds the fill value (NaN for a v3 float raster without
+  nodata, where it held 0), and chunks holding only the fill value are no longer written. UInt64
+  and Int64 sources are still written whole, so their samples are stored exactly (#1940).
+
+### Fixes
+
+- Multi-threaded GeoTIFF and COG reads bound their queue of decoded tiles by batch size, instead
+  of holding `workers * 2` full batches: on 16 or more cores a whole-image read held about 12 MiB
+  more than the output buffer (#1936).
+- Reading GeoJSON under a thread limit above 1 (`terrio.thread_limit(n)` in Python,
+  `with_thread_limit` in Rust) no longer panics with `range end index … out of range` (#1941).
+- Reads that choose a GeoZarr `multiscales` overview level themselves (`read_resampled` and
+  `translate -outsize`, warps, pipeline `resize` and `clip`) sample it at its own
+  `spatial:transform`. Before, a level offset by part of a pixel was sampled off by that offset
+  (#1928).
+
+### Performance
+
+- `convert` to GeoTIFF or COG uses 25 to 45% less memory for most local sources, in about the same
+  time, writing the same file: a 32768² UInt16 Zarr store converted to GeoTIFF on 4 threads peaks
+  at 130 MB instead of 226 MB (#1935).
+- Reading a whole contiguous (not chunked) HDF5 dataset in the machine's byte order is about 1.8
+  times faster: 0.73 s instead of 1.34 s for a 1 GB Float32 file of three bands (#1943).
+
+### Other changes
+
+- `terrio::ops::raster_clip::bbox_window` crops to a bounding box as `gdal raster clip --bbox`
+  does, for language bindings to call. The pipeline's raster `clip` step now also rejects inverted
+  or non-finite bboxes and a bbox that snaps to no whole pixel (#1946).
+
 ## 0.14.1 (2026-12-15)
 
 ### Breaking changes
