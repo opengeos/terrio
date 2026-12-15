@@ -629,7 +629,7 @@ read only from files, by the command line, Python and Rust). See
 `toBytes` takes a vector dataset's layer creation options in `creationOptions`, by their GDAL
 names, as `terrio convert --lco` takes them (CSV `GEOMETRY` and `SEPARATOR`, GeoJSON `RFC7946`,
 XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME`, FlatGeobuf `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` (`ZSTD`
-is compressed with `zrip` in the WebAssembly package, which writes levels above 4 at 4), vector
+is written in every build; the WebAssembly package compresses it with `zrip`, which writes levels above 4 at 4), vector
 tile `MAXZOOM`...). A name no writer of the output takes, or a name given twice (names are
 case-insensitive), is an error; as with `--lco`, outputs other than XLSX and vector
 tiles accept both the CSV and the GeoJSON names, and each applies to its own format

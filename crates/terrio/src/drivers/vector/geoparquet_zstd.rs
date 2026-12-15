@@ -295,7 +295,9 @@ fn compress_chunk(
     let is_dictionary = |s: &parquet::column::page::PageWriteSpec| s.page_type == parquet::basic::PageType::DICTIONARY_PAGE;
     let dictionary = specs.iter().find(|s| is_dictionary(s)).map(|s| s.offset as i64);
     let data: Vec<_> = specs.iter().filter(|s| !is_dictionary(s)).collect();
-    let first = data.first().map_or(0, |s| s.offset as i64);
+    let Some(first) = data.first().map(|s| s.offset as i64) else {
+        return Err(ParquetError::General("Parquet ZSTD: column chunk without data pages".into()));
+    };
     let size = |f: fn(&parquet::column::page::PageWriteSpec) -> usize| specs.iter().map(f).sum::<usize>() as i64;
     close.metadata = meta
         .clone()
