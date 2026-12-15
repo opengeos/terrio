@@ -477,7 +477,7 @@ mod tests {
         // The bloom filters, written after the chunks, are the crate's and read back.
         {
             use parquet::file::properties::ReaderProperties;
-            use parquet::file::reader::{FileReader, RowGroupReader};
+            use parquet::file::reader::FileReader;
             use parquet::file::serialized_reader::{ReadOptionsBuilder, SerializedFileReader};
             let options =
                 ReadOptionsBuilder::new().with_reader_properties(ReaderProperties::builder().set_read_bloom_filter(true).build()).build();
