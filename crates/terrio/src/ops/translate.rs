@@ -685,15 +685,16 @@ pub fn translate_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: Over
 /// with `options`, the same file. An output read by window and written as a GeoTIFF, a COG or a
 /// Zarr store (its `OVERVIEW_LEVELS` each resampled from the level above, a strip at a time, by
 /// [`crate::ZarrWriter::finish`]) is read, converted and written a strip of rows at a time, so
-/// that neither it nor the source is held whole (`gdal_translate` of GDAL 3.13.3 copies its output in chunks too), from a source
-/// whose windows read only what they cover ([`LazyRaster::reads_by_window`]), when it copies a window of the
-/// source or is resampled by nearest neighbour or a bilinear, cubic or cubic spline kernel from
-/// the overview `RasterIO` chooses (`OverviewSelection::Auto`). Other outputs (resampled by
-/// average, RMS, mode or Lanczos, from a level read alone, of complex bands or of another
-/// format, and Zarr stores of masked bands), those that [`translate_lazy`] translates from the source read whole, and outputs
-/// that replace one of the source's files are written from the output translated whole. A source
-/// without a geotransform of its own (an unreferenced GeoTIFF or JPEG 2000 file) gives an output
-/// without one, unless `assign_ullr` gives it one ([`LazyRaster::keep_unreferenced`]).
+/// that neither it nor the source is held whole (`gdal_translate` of GDAL 3.13.3 copies its
+/// output in chunks too), from a source whose windows read only what they cover
+/// ([`LazyRaster::reads_by_window`]), when it copies a window of the source or is resampled by
+/// nearest neighbour or a bilinear, cubic or cubic spline kernel from the overview `RasterIO`
+/// chooses (`OverviewSelection::Auto`). Other outputs (resampled by average, RMS, mode or
+/// Lanczos, from a level read alone, of complex bands or of another format, and Zarr stores of
+/// masked bands), those that [`translate_lazy`] translates from the source read whole, and
+/// outputs that replace one of the source's files are written from the output translated whole.
+/// A source without a geotransform of its own (an unreferenced GeoTIFF or JPEG 2000 file) gives
+/// an output without one, unless `assign_ullr` gives it one ([`LazyRaster::keep_unreferenced`]).
 ///
 /// # Errors
 ///
@@ -2158,6 +2159,58 @@ mod tests {
             let back = crate::open_raster(&strips).unwrap();
             let source = crate::open_raster(input).unwrap();
             assert_eq!(back.raster.data.to_f64_vec(), source.raster.data.to_f64_vec(), "case {k}");
+        }
+    }
+
+    /// A raster read by window and written as a Zarr store ([`LazyRaster::write`], as `terrio
+    /// convert` writes it) is written a strip of rows at a time, overviews included, to the store
+    /// its whole read writes, file for file: a GeoTIFF of two bands with nodata, a CRS and a
+    /// metadata item, and one of a band without nodata.
+    #[test]
+    fn rasters_read_by_window_write_the_zarr_store_their_whole_read_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut two = RasterDataset::new(ds(70, 53).raster, true);
+        two.raster.crs = crate::raster::CrsInfo::from_epsg(32631);
+        two.raster.metadata = vec![("SENSOR".into(), "test".into())];
+        let mut one = ds(70, 53);
+        one.raster.bands = 1;
+        one.raster.data = RasterData::U16((0..70 * 53).map(|i| (i * 37 % 1000) as u16).collect());
+        one.raster.data_type = DataType::U16;
+        let (two_tif, one_tif) = (at("two.tif"), at("one.tif"));
+        crate::write_raster_dataset(&two, &two_tif, &crate::RasterWriteOptions::default()).unwrap();
+        crate::write_raster_dataset(&one, &one_tif, &crate::RasterWriteOptions::default()).unwrap();
+        for (k, (input, format, levels, resampling, block)) in [
+            (&two_tif, "ZARR_V3", "2,4", "AVERAGE", "1,16,16"),
+            (&one_tif, "ZARR_V2", "2", "NEAREST", "16,16"),
+            (&one_tif, "ZARR_V3", "NONE", "NEAREST", "16,16"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let co = |key: &str, value: &str| (key.to_string(), value.to_string());
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![
+                    co("FORMAT", format),
+                    co("GEOREFERENCING_CONVENTION", "SPATIAL_PROJ"),
+                    co("OVERVIEW_LEVELS", levels),
+                    co("OVERVIEW_RESAMPLING", resampling),
+                    co("BLOCKSIZE", block),
+                ],
+                ..Default::default()
+            };
+            std::fs::create_dir_all(at(&format!("whole{k}"))).unwrap();
+            std::fs::create_dir_all(at(&format!("lazy{k}"))).unwrap();
+            let (whole, lazy) = (at(&format!("whole{k}/s.zarr")), at(&format!("lazy{k}/s.zarr")));
+            crate::write_raster_dataset(&crate::open_raster(input).unwrap(), &whole, &options).unwrap();
+            let mut src = crate::open_raster_by_window(input).unwrap();
+            assert!(src.reads_by_window(), "case {k}");
+            src.write(&lazy, &options).unwrap();
+            let (whole_files, lazy_files) = (store_files(std::path::Path::new(&whole)), store_files(std::path::Path::new(&lazy)));
+            assert_eq!(whole_files.keys().collect::<Vec<_>>(), lazy_files.keys().collect::<Vec<_>>(), "case {k}: the files");
+            for (name, bytes) in &whole_files {
+                assert!(lazy_files[name] == *bytes, "case {k}: {name} differs");
+            }
         }
     }
 

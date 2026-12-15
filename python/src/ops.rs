@@ -739,11 +739,11 @@ fn convert(
         {
             return r.write(dst, options);
         }
-        // A raster written as a GeoTIFF or COG is read and written a strip of rows at a time, as
-        // the CLI's convert does.
+        // A raster written as a GeoTIFF, a COG or a Zarr store (its overviews each from the level
+        // above) is read and written a strip of rows at a time, as the CLI's convert does.
         if plain_raster
             && let Some(options) = &raster_options
-            && matches!(output, Some(D::GTiff | D::Cog))
+            && matches!(output, Some(D::GTiff | D::Cog | D::Zarr))
             && let Some(mut r) = terrio::open_raster_by_window(src)
         {
             let mut options = options.clone();
