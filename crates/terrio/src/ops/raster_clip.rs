@@ -12,10 +12,13 @@ use crate::{Error, Result, Window};
 ///
 /// # Errors
 ///
-/// [`Error::InvalidArgument`] when the grid is rotated or not north-up, when the bbox is
+/// [`Error::InvalidArgument`] when the geotransform is not finite, when the grid is rotated or not north-up, when the bbox is
 /// inverted, when it does not lie within the grid, or when it snaps to an empty window.
 pub fn bbox_window(gt: &[f64; 6], width: usize, height: usize, bbox: [f64; 4]) -> Result<Window> {
     let invalid = |s: &str| Error::InvalidArgument(s.to_string());
+    if !gt.iter().all(|v| v.is_finite()) {
+        return Err(invalid("raster bbox clip requires a finite geotransform"));
+    }
     if gt[2] != 0. || gt[4] != 0. || gt[1] <= 0. || gt[5] >= 0. {
         return Err(invalid("raster bbox clip requires a north-up grid; reproject first"));
     }
@@ -65,5 +68,14 @@ mod tests {
         // 0.0005 px wide, straddling the x = 110 pixel edge.
         assert!(bbox_window(&GT, 10, 10, [110.0, 150.0, 110.005, 180.0]).is_err());
         assert!(bbox_window(&GT, 10, 10, [110.0, 179.995, 130.0, 180.0]).is_err());
+    }
+
+    #[test]
+    fn non_finite_geotransform_is_an_error() {
+        for i in [0, 1, 3, 5] {
+            let mut gt = GT;
+            gt[i] = f64::NAN;
+            assert!(bbox_window(&gt, 10, 10, [110.0, 150.0, 130.0, 180.0]).is_err(), "NaN at gt[{i}]");
+        }
     }
 }

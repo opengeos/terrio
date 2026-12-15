@@ -1963,9 +1963,11 @@ impl LazyRaster {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when `descriptions` does not have one entry per band.
+    /// [`Error::InvalidArgument`] when `descriptions` does not have one entry per band (per complex
+    /// band for a complex raster).
     pub fn assign_band_descriptions(&mut self, descriptions: &[String]) -> Result<()> {
-        let n = self.band_count();
+        // A complex band's real and imaginary parts share one description, as one GDAL band.
+        let n = if self.is_complex() { self.band_count() / 2 } else { self.band_count() };
         if descriptions.len() != n {
             return Err(Error::InvalidArgument(format!("{} band descriptions for {n} bands", descriptions.len())));
         }
