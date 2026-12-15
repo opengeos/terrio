@@ -410,7 +410,7 @@ fn resampled_reads_choosing_an_offset_multiscales_level_sample_it_where_their_pi
 }
 
 /// A level placed further from the window read than a level pixel (100 m west: the 20 m level
-/// spans 499900 to 499960, west of the 10 m full resolution) is declined: a resampled read, by a
+/// spans 499900 to 499960, west of the 10 m full resolution; or 30 m east) is declined: a resampled read, by a
 /// kernel that would read past the level, reads the full resolution, as `-ovr NONE` does.
 #[test]
 fn resampled_reads_decline_a_multiscales_level_placed_past_their_window() {
@@ -418,19 +418,24 @@ fn resampled_reads_decline_a_multiscales_level_placed_past_their_window() {
     use terrio::ops::Resampling;
     use terrio::ops::overview::OverviewSelection;
     use terrio::ops::translate::{Size, TranslateOptions, translate_lazy};
-    let dir = tempfile::tempdir().unwrap();
-    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 499900.0, 0.0, -20.0, 5000000.0]);
-    let mut r = terrio::open_raster_lazy(&p).unwrap();
-    for resampling in [Resampling::Bilinear, Resampling::Cubic, Resampling::Nearest] {
-        let out = r.read_resampled(&ResampledReadOptions { size: (3, 2), resampling, ..Default::default() }).unwrap();
-        let options =
-            TranslateOptions { out_size: Some((Size::Pixels(3), Size::Pixels(2))), resampling: Some(resampling), ..Default::default() };
-        let full = translate_lazy(&mut r, &options, OverviewSelection::None).unwrap();
-        assert_eq!(out.raster.data.to_f64_vec(), full.raster.data.to_f64_vec(), "{resampling:?}");
-        assert_eq!(
-            translate_lazy(&mut r, &options, OverviewSelection::Auto).unwrap().raster.data.to_f64_vec(),
-            full.raster.data.to_f64_vec()
-        );
+    // So is one that overlaps the window but starts more than a level pixel east of it (30 m: a level
+    // pixel and a half), which a read of the window's west edge would read past.
+    for (k, x) in [499900.0, 500030.0].into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, x, 0.0, -20.0, 5000000.0]);
+        let mut r = terrio::open_raster_lazy(&p).unwrap();
+        for resampling in [Resampling::Bilinear, Resampling::Cubic, Resampling::Nearest] {
+            let out = r.read_resampled(&ResampledReadOptions { size: (3, 2), resampling, ..Default::default() }).unwrap();
+            let options =
+                TranslateOptions { out_size: Some((Size::Pixels(3), Size::Pixels(2))), resampling: Some(resampling), ..Default::default() };
+            let full = translate_lazy(&mut r, &options, OverviewSelection::None).unwrap();
+            assert_eq!(out.raster.data.to_f64_vec(), full.raster.data.to_f64_vec(), "case {k}: {resampling:?}");
+            assert_eq!(
+                translate_lazy(&mut r, &options, OverviewSelection::Auto).unwrap().raster.data.to_f64_vec(),
+                full.raster.data.to_f64_vec(),
+                "case {k}: {resampling:?}"
+            );
+        }
     }
 }
 
