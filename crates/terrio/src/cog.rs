@@ -2398,9 +2398,11 @@ impl LazyRaster {
     /// raster [`LazyRaster::read`] reads. A GeoTIFF or JPEG 2000 file read in place, or a VRT of
     /// such files copied or picked by nearest neighbour, written as a GeoTIFF or a COG (in a
     /// compression terrio's own writer encodes) is read and written a strip of rows at a time,
-    /// so that it is never held whole; a PMTiles or MBTiles archive is built a tile row at a
-    /// time (and a raster already on its zoom level's Web Mercator pixel grid read a strip at a
-    /// time); other rasters are read whole, then written.
+    /// so that it is never held whole; a Zarr store of a raster without a mask is written as
+    /// [`crate::ops::translate::translate_lazy_to_file`] writes a copy (by strips when the raster
+    /// reads by window, its `OVERVIEW_LEVELS` each from the level above); a PMTiles or MBTiles
+    /// archive is built a tile row at a time (and a raster already on its zoom level's Web
+    /// Mercator pixel grid read a strip at a time); other rasters are read whole, then written.
     ///
     /// ```no_run
     /// use terrio::RasterWriteOptions;
@@ -2426,6 +2428,28 @@ impl LazyRaster {
             options.check_written_by_tiff_writer(d)?;
         }
         let source_mask = options.mask.is_none() && self.has_mask() && matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
+        // A Zarr store is written as `translate` writes a copy: a strip of rows at a time, then
+        // each of its `OVERVIEW_LEVELS` from the level above, when the source is read by window
+        // (else, and for a masked source, the copy is written whole, as here). A 64-bit integer source is
+        // written whole too: its samples are stored as they are, where `translate` passes them through f64.
+        // So is a sharded store, whose shards are built from the whole raster.
+        #[cfg(feature = "zarr")]
+        if driver == Some(RasterDriver::Zarr)
+            && self.reads_by_window()
+            && options.mask.is_none()
+            && !crate::drivers::zarr::asks_for_shards(&options.creation_options)
+            && !self.has_mask()
+            && !matches!(self.data_type(), crate::raster::DataType::U64 | crate::raster::DataType::I64)
+        {
+            let copy = crate::ops::translate::TranslateOptions::default();
+            return crate::ops::translate::translate_lazy_to_file(
+                self,
+                &copy,
+                crate::ops::overview::OverviewSelection::None,
+                path,
+                options,
+            );
+        }
         // Tile archives are built a tile row at a time (see `crate::tiles`). A source that cannot
         // list the files it reads, or an output replacing one of them, is read whole, as before.
         #[cfg(all(feature = "tiles", not(target_family = "wasm")))]

@@ -211,8 +211,8 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
     Ok(terrio::stream::can_convert_stream(&a.input, &a.output, &options).then_some(options))
 }
 
-/// A GeoTIFF, JPEG 2000 or raw-layout file converted to a GeoTIFF or COG, or to a PMTiles or
-/// MBTiles archive, with no option that needs the raster whole: the input opened lazily, to be
+/// A GeoTIFF, JPEG 2000 or raw-layout file converted to a GeoTIFF, a COG or a Zarr store, or to
+/// a PMTiles or MBTiles archive, with no option that needs the raster whole: the input opened lazily, to be
 /// written a strip of rows (or a tile row) at a time (see `terrio::LazyRaster::write`), and the
 /// write options. `None` otherwise.
 fn streamed_raster(a: &Args) -> terrio::Result<Option<(terrio::LazyRaster, RasterWriteOptions)>> {
@@ -224,7 +224,8 @@ fn streamed_raster(a: &Args) -> terrio::Result<Option<(terrio::LazyRaster, Raste
         None => None,
     };
     let out = driver.or_else(|| RasterDriver::for_extension(&a.output));
-    let tiff_out = matches!(out, Some(RasterDriver::GTiff | RasterDriver::Cog));
+    // A Zarr store is written by strips as well, its overviews from the levels written.
+    let strips_out = matches!(out, Some(RasterDriver::GTiff | RasterDriver::Cog | RasterDriver::Zarr));
     let tiles_out = matches!(out, Some(RasterDriver::PMTiles | RasterDriver::MBTiles));
     let plain = a.srcwin.is_none()
         && a.overview.is_none()
@@ -234,12 +235,16 @@ fn streamed_raster(a: &Args) -> terrio::Result<Option<(terrio::LazyRaster, Raste
         && (tiles_out || (a.minzoom.is_none() && a.maxzoom.is_none()))
         && a.layers.is_empty()
         && a.open_options.is_empty();
-    if !(tiff_out || tiles_out) || !plain {
+    if !(strips_out || tiles_out) || !plain {
         return Ok(None);
     }
     let Some(r) = super::quiet(|| terrio::open_raster_by_window(&a.input)) else {
         return Ok(None);
     };
+    // A Zarr store holds no dataset mask: the whole conversion refuses a masked source.
+    if out == Some(RasterDriver::Zarr) && r.has_mask() {
+        return Ok(None);
+    }
     let mut creation_options: Vec<(String, String)> =
         key_values(&a.raster_options)?.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     creation_options.extend(a.minzoom.map(|z| ("MINZOOM".to_string(), z.to_string())));

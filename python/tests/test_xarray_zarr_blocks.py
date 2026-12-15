@@ -111,6 +111,25 @@ MATRIX = [
     (3, (70, 90), (40, 40), (False, False), "int64", 7, {"compress": "gzip"}),
     (None, (70, 90), (40, 40), (False, False), "float64", -1.5, {}),
     (3, (70, 90), (32, 32), (False, False), "uint8", None, {"blocksize": "1,512,512"}),
+    (None, (300, 300), (100, 100), (False, False), "float32", None, {"overview_levels": "2,4"}),
+    (
+        3,
+        (150, 130),
+        (64, 64),
+        (True, False),
+        "uint16",
+        0,
+        {"overview_levels": "2,4", "overview_resampling": "average", "format": "ZARR_V3"},
+    ),
+    (
+        1,
+        (150, 130),
+        (50, 50),
+        (False, False),
+        "float32",
+        -1.0,
+        {"overview_levels": "3", "overview_resampling": "cubic", "blocksize": "32,32"},
+    ),
 ]
 
 
@@ -248,13 +267,17 @@ def test_a_store_is_created_when_the_delayed_write_is_computed(tmp_path):
     assert _tree(path) == _tree(whole)
 
 
-def test_options_that_need_the_whole_array_write_the_whole_array(tmp_path):
+def test_overviews_of_a_dask_array_are_written_from_the_levels_written(tmp_path, monkeypatch):
     da = _array(None, 300, 300)
     lazy = da.chunk({"y": 100, "x": 100})
     options = {"overview_levels": "2,4"}
+    finished = []
+    finish = _terrio.ZarrWriter.finish
+    monkeypatch.setattr(_terrio.ZarrWriter, "finish", lambda w: finished.append(1) or finish(w))
     blocks = _written(tmp_path, "blocks", lazy, **options)
+    assert finished == [1]
     assert _tree(blocks) == _tree(_written(tmp_path, "whole", da, **options))
-    assert any(name.startswith("ovr_2x") for name in _tree(blocks))
+    assert any(name.startswith("ovr_4x") for name in _tree(blocks))
 
 
 def test_a_level_in_its_own_group_is_written_block_by_block(tmp_path):
