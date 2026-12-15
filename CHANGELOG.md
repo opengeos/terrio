@@ -23,6 +23,17 @@
   of the result reads the source pixels it needs and is warped when computed, instead of the whole
   array being loaded first. The pixels are those of the same array in memory. `chunks=` sets the
   result's chunks (by default, the size of the source's) (#1887).
+- `terrio.xarray.open_stac(items, assets, ...)` opens STAC items as a lazy `(time, y, x)` `Dataset`,
+  one variable per asset, read window by window from local files or remote COGs as dask computes it.
+  Items must share one CRS and pixel lattice, as the Sentinel-2 tiles of one UTM zone do (#1912).
+- GeoParquet writes with `COMPRESSION=ZSTD` work in every build, the WebAssembly package included:
+  builds without the `libzstd` feature compress ZSTD pages in pure Rust. They were refused before.
+  Without `libzstd`, a `COMPRESSION_LEVEL` outside -7 to 4 is written at the nearest of them
+  (#1913).
+- `SpatialRef::vertical_axis()` gives the unit, direction (`down` for depths) and EPSG code of a
+  CRS's vertical CRS, as PROJ 9.9.0 reads it, from EPSG codes, `A+B` codes, WKT 1 and 2, ESRI
+  `VERTCS`, PROJJSON and PROJ strings; `None` for a CRS without one. This is new terrio-crs API,
+  released on crates.io with the next terrio-crs version (#1910).
 
 ### Fixes
 
@@ -62,6 +73,14 @@
   no longer lose features: one runs at a time, and another started meanwhile fails without changing
   the file. Each used to report success while the last to finish dropped what the others added
   (#1876).
+- GeoZarr `multiscales` overview levels are georeferenced at their own `spatial:transform` (or
+  `spatial:bbox`) instead of the full resolution's transform scaled to their size, so a level offset
+  from the full resolution is read, windowed and copied by `translate -ovr` at its true position
+  (#1904).
+- A GeoZarr store whose `proj:code` terrio cannot resolve reads its CRS from the `proj:epsg`,
+  `proj:wkt2` or `proj:projjson` beside it, and an unreadable `proj:wkt2` gives way, with a warning,
+  to a `proj:projjson` or a group's CRS. Before, the lookup stopped there, so the array read with no
+  CRS, an unknown one, or one from a group above it (#1908).
 
 ### Performance
 
@@ -69,6 +88,14 @@
   least 128 output rows and 32 columns with nearest, bilinear, cubic, cubic spline or Lanczos
   resampling: a bilinear read of a whole 8,000 x 8,000 source takes 4.1 s instead of 33 s on 4
   cores. The pixels are unchanged (#1864).
+- `.terrio.reproject` and `.terrio.reproject_match` of an array in memory warp from the source
+  pixels the result needs, copied once, instead of copying the whole array into a terrio raster and
+  the result back; the pixels are unchanged (#1893). For a dask array they build the graph faster:
+  0.25 s instead of 0.70 s for a 16000 x 16000 array in 2048-pixel chunks on 4 cores (#1915).
+- With GDAL 3.13's resampling rule (`TERRIO_GDAL_COMPAT=3.13` or `kernel_version="3.13"`), bilinear
+  and cubic warps at about the source's resolution are faster with the same pixels: a 16000 x 16000
+  float32 reprojection from UTM to EPSG:4326 takes 6.1 s instead of 8.1 s on 4 cores. With the
+  default GDAL 3.12 rule this case is no faster (#1914).
 
 ### Other changes
 
