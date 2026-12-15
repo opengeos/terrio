@@ -1492,8 +1492,8 @@ impl ParquetEncoder {
             self.native = Some((kind, z, m));
         }
         self.schema = Arc::new(Schema::new(fields));
-        // Resolved now, so that a codec the build cannot write is refused before the output file
-        // is created.
+        // Resolved now, so that a level the codec does not take (Gzip, Brotli, ZSTD with
+        // `libzstd`) is refused before the output file is created.
         self.compression()?;
         Ok(self)
     }
@@ -3829,8 +3829,8 @@ mod tests {
     }
 
     /// Options set as fields, not through `set`, are checked too: an empty row group size is
-    /// refused (it would panic or never finish). ZSTD set as a field is written without `libzstd`
-    /// too, compressed with `zrip`.
+    /// refused (it would panic or never finish). ZSTD set as a field is written in every build,
+    /// compressed with `zrip` without `libzstd`.
     #[test]
     fn options_set_as_fields_are_checked_and_applied() {
         let mut l = Layer::new("t").with_epsg(4326);
@@ -3838,7 +3838,6 @@ mod tests {
         l.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
         let empty = ParquetOptions { row_group_size: 0, ..Default::default() };
         assert!(matches!(to_bytes_with(&l, &empty), Err(Error::InvalidArgument(_))));
-        #[cfg(not(feature = "libzstd"))]
         {
             let dir = tempfile::tempdir().unwrap();
             let (src, dst) = (dir.path().join("in.parquet"), dir.path().join("out.parquet"));
