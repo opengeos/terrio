@@ -3575,6 +3575,10 @@ Polygon holes and boundary points/lines are included. Null/empty intersections
 are omitted. Single geometry layers split multipart results and discard
 lower-dimensional contacts, as GDAL does. Multi geometry layers retain their
 declared type; unspecified/collection layers retain boundary-only intersections.
+Curves are clipped as straight segments, so a layer declared with a curve type
+(`CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`)
+is declared with its straight counterpart (`LineString`, `Polygon`,
+`MultiLineString`, `MultiPolygon`), as `simplify` and `segmentize` declare it.
 Attributes, schema, layer name and CRS are retained, with output IDs sequential
 from 1. Points retain Z/M; line cuts interpolate source Z/M, while constructed
 polygon topology is XY.
