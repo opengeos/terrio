@@ -776,11 +776,13 @@ fn write_lazy(
         }
         Planned::Read(read) => read,
     };
-    // A Zarr store is written a strip of rows at a time, its overviews from the levels written.
+    // A Zarr store is written a strip of rows at a time, its overviews from the levels written. A 64-bit
+    // integer source or output is written whole, as `LazyRaster::write` writes it.
     #[cfg(feature = "zarr")]
     if driver == Some(crate::formats::RasterDriver::Zarr)
         && options.mask.is_none()
         && !crate::drivers::zarr::asks_for_shards(&options.creation_options)
+        && ![src.data_type(), o.output_type.unwrap_or(src.data_type())].iter().any(|t| matches!(t, DataType::U64 | DataType::I64))
         && read.by_strips
         && !read.has_mask
         && !src.is_complex()
