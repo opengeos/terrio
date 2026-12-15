@@ -736,10 +736,17 @@ impl Transformer {
     /// output Z; `promote_to_3d` transforms heights while keeping 2D geometries 2D). Emits any
     /// new transformation warnings and enforces strict coordinate-operation policy.
     pub fn transform_geometry(&self, geometry: &crate::Geometry) -> Result<crate::Geometry> {
-        let res = self.transform_geometry_unchecked(geometry);
-        self.flush_warnings();
-        let out = res?;
-        self.check_policy()?;
+        let out = match self.transform_geometry_unchecked(geometry) {
+            Ok(out) => out,
+            Err(err) => {
+                self.inner.discard_pending_warnings();
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.check_policy() {
+            self.inner.discard_pending_warnings();
+            return Err(err);
+        }
         Ok(out)
     }
     /// The coordinate operation [`Transformer::transform_3d`] uses for a point (see the
@@ -758,6 +765,11 @@ impl Transformer {
     /// Emit new diagnostics on this thread through Terrio's warning sink.
     pub fn flush_warnings(&self) {
         self.inner.flush_warnings();
+    }
+    /// Discard un-emitted diagnostics recorded during a failed operation while retaining any
+    /// strict `only_best` failure state for [`Self::check_policy`].
+    pub fn discard_pending_warnings(&self) {
+        self.inner.discard_pending_warnings();
     }
     /// Check strict coordinate-operation failures recorded by workers.
     pub fn check_policy(&self) -> Result<()> {

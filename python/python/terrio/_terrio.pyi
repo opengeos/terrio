@@ -545,9 +545,17 @@ class Geometry:
     @staticmethod
     def from_geojson(geojson: str) -> Geometry: ...
     @staticmethod
-    def from_wkb(data: bytes | bytearray | memoryview) -> Geometry: ...
+    def from_wkb(
+        data: bytes | bytearray | memoryview,
+        *,
+        warn_unclosed_ring: bool = True,
+    ) -> Geometry: ...
     @staticmethod
-    def from_ewkb(data: bytes | bytearray | memoryview) -> tuple[Geometry, int | None]: ...
+    def from_ewkb(
+        data: bytes | bytearray | memoryview,
+        *,
+        warn_unclosed_ring: bool = True,
+    ) -> tuple[Geometry, int | None]: ...
     @staticmethod
     def from_wkt(wkt: str) -> Geometry: ...
     def to_gml(
@@ -2232,6 +2240,7 @@ def wkb_to_gml(
     gml_id: str | None = None,
     namespace_decl: bool = False,
     compound_curve: Literal["composite_curve", "curve"] | str = "composite_curve",
+    warn_unclosed_ring: bool = True,
 ) -> str: ...
 @overload
 def wkb_to_gml(
@@ -2242,6 +2251,7 @@ def wkb_to_gml(
     gml_id: str | None = None,
     namespace_decl: bool = False,
     compound_curve: Literal["composite_curve", "curve"] | str = "composite_curve",
+    warn_unclosed_ring: bool = True,
 ) -> list[str | None]: ...
 @overload
 def geojson_to_wkb(geojson: str, *, srid: int | None = None) -> bytes: ...  # type: ignore[overload-overlap]
@@ -2256,6 +2266,7 @@ def wkb_to_geojson(
     allow_curve: bool = False,
     rfc7946: bool = False,
     max_angle_step_deg: float | None = None,
+    warn_unclosed_ring: bool = True,
 ) -> str: ...
 @overload
 def wkb_to_geojson(
@@ -2264,6 +2275,7 @@ def wkb_to_geojson(
     allow_curve: bool = False,
     rfc7946: bool = False,
     max_angle_step_deg: float | None = None,
+    warn_unclosed_ring: bool = True,
 ) -> list[str | None]: ...
 @overload
 def reproject_wkb(
@@ -2277,6 +2289,7 @@ def reproject_wkb(
     only_best: bool = False,
     promote_to_3d: bool = False,
     srid: int | None = None,
+    warn_unclosed_ring: bool = True,
 ) -> bytes: ...
 @overload
 def reproject_wkb(
@@ -2290,6 +2303,7 @@ def reproject_wkb(
     only_best: bool = False,
     promote_to_3d: bool = False,
     srid: int | None = None,
+    warn_unclosed_ring: bool = True,
 ) -> Any: ...
 @overload
 def to_linear_wkb(
@@ -2297,6 +2311,7 @@ def to_linear_wkb(
     max_angle_step_deg: float | None = None,
     *,
     srid: int | None = None,
+    warn_unclosed_ring: bool = True,
 ) -> bytes: ...
 @overload
 def to_linear_wkb(
@@ -2304,33 +2319,79 @@ def to_linear_wkb(
     max_angle_step_deg: float | None = None,
     *,
     srid: int | None = None,
+    warn_unclosed_ring: bool = True,
 ) -> Any: ...
 @overload
-def to_curve_wkb(wkb: bytes | bytearray | memoryview, *, srid: int | None = None) -> bytes: ...
+def to_curve_wkb(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
 @overload
-def to_curve_wkb(wkb: Any, *, srid: int | None = None) -> Any: ...
+def to_curve_wkb(
+    wkb: Any,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
 @overload
-def is_curved_wkb(wkb: bytes | bytearray | memoryview, *, arcs_only: bool = False) -> bool: ...
+def is_curved_wkb(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    arcs_only: bool = False,
+    warn_unclosed_ring: bool = True,
+) -> bool: ...
 @overload
-def is_curved_wkb(wkb: Any, *, arcs_only: bool = False) -> list[bool | None]: ...
+def is_curved_wkb(
+    wkb: Any,
+    *,
+    arcs_only: bool = False,
+    warn_unclosed_ring: bool = True,
+) -> list[bool | None]: ...
 @overload
-def wkb_bounds(wkb: bytes | bytearray | memoryview) -> _Bounds | None: ...
+def wkb_bounds(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    warn_unclosed_ring: bool = True,
+) -> _Bounds | None: ...
 @overload
-def wkb_bounds(wkb: Any) -> list[_Bounds | None]: ...
+def wkb_bounds(wkb: Any, *, warn_unclosed_ring: bool = True) -> list[_Bounds | None]: ...
 @overload
-def to_multi_wkb(wkb: bytes | bytearray | memoryview, *, srid: int | None = None) -> bytes: ...
+def to_multi_wkb(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
 @overload
-def to_multi_wkb(wkb: Any, *, srid: int | None = None) -> Any: ...
+def to_multi_wkb(
+    wkb: Any,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
 @overload
-def to_single_wkb(wkb: bytes | bytearray | memoryview, *, srid: int | None = None) -> bytes: ...
+def to_single_wkb(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
 @overload
-def to_single_wkb(wkb: Any, *, srid: int | None = None) -> Any: ...
+def to_single_wkb(
+    wkb: Any,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
 @overload
 def force_to_wkb(
     wkb: bytes | bytearray | memoryview,
     geometry_type: str,
     *,
     srid: int | None = None,
+    warn_unclosed_ring: bool = True,
 ) -> bytes: ...
 @overload
 def force_to_wkb(
@@ -2338,11 +2399,22 @@ def force_to_wkb(
     geometry_type: str,
     *,
     srid: int | None = None,
+    warn_unclosed_ring: bool = True,
 ) -> Any: ...
 @overload
-def wkb_to_ewkb(wkb: bytes | bytearray | memoryview, srid: int | None = None) -> bytes: ...
+def wkb_to_ewkb(
+    wkb: bytes | bytearray | memoryview,
+    srid: int | None = None,
+    *,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
 @overload
-def wkb_to_ewkb(wkb: Any, srid: int | None = None) -> Any: ...
+def wkb_to_ewkb(
+    wkb: Any,
+    srid: int | None = None,
+    *,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
 def segmentize(src: Any, max_length: float, *, layer: str | None = None) -> Layer:
     """Add vertices so that no segment is longer than ``max_length`` (OGR segmentize)."""
     ...
