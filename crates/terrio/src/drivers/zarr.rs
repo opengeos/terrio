@@ -41,6 +41,7 @@ use super::zarr_store::{Node, Range};
 mod cube;
 mod encode;
 mod multidim;
+use crate::drivers::vector::stored_crs::{is_crs_definition, quote_text};
 use crate::formats::RasterDriver;
 use crate::memfs;
 use crate::ops::window::avx2_rows;
@@ -2578,17 +2579,13 @@ fn proj_crs_of<const ENGINE: bool>(sets: &[&Value]) -> Option<CrsInfo> {
             break;
         }
     }
-    let kept = if crs.is_none() {
-        unread.iter().position(|(w, _)| wkt_shaped(w) && crate::drivers::vector::stored_crs::is_crs_definition(w))
-    } else {
-        None
-    };
+    let kept = if crs.is_none() { unread.iter().position(|(w, _)| wkt_shaped(w) && is_crs_definition(w)) } else { None };
     for (i, (_, e)) in unread.iter().enumerate() {
         let what = if Some(i) == kept { "kept as an unknown CRS" } else { "not used" };
         // The error may quote the attribute, which is not bounded: its first characters, with its
         // line breaks, control codes and format controls (terminal escapes, bidi overrides) shown
         // as spaces, as the vector drivers quote a stored definition.
-        let quoted = crate::drivers::vector::stored_crs::quote_text(&e.to_string());
+        let quoted = quote_text(&e.to_string());
         crate::warnings::warn(format!("Zarr: proj:wkt2 {what} ({})", truncated(&quoted, 200)));
     }
     crs.or_else(|| kept.map(|i| crate::crs::SpatialRef::from_wkt(unread[i].0.trim()).to_crs_info()))
@@ -2603,13 +2600,15 @@ fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
 /// The CRS of one set of `proj:` attributes, and an unreadable `proj:wkt2` passed over (its text
 /// and why). Terrio tries `proj:code`, the EOPF samples' `proj:epsg`, `proj:wkt2` and
 /// `proj:projjson` in that order, and takes the first that gives a CRS. The keys encode the same
-/// CRS (the STAC projection extension's keys), so a key that does not resolve falls through to
-/// the next. A `proj:wkt2` is read only when it is WKT that the CRS engine reads
-/// ([`SpatialRef::parse_literal`], whose WKT reader is meant to refuse what GDAL 3.13.3's
-/// `importFromWkt` refuses; unverified against GDAL itself): an empty one is skipped, and any
-/// other is passed over. Its leading byte-order marks are skipped with its leading whitespace, as
-/// in the stored definition of a vector driver (`stored_crs::definition`). Without the CRS engine
-/// (`ENGINE` false), only the EPSG code they name.
+/// CRS (the STAC projection extension's keys), so a key that does not resolve falls through to the
+/// next, and a key that does is not checked against the later ones: a readable `proj:wkt2` gives
+/// its CRS, identified or not, and a `proj:projjson` beside it is not read. A `proj:wkt2` is read
+/// only when it is WKT that the CRS engine reads ([`SpatialRef::parse_literal`], whose WKT reader
+/// is meant to refuse what GDAL 3.13.3's `importFromWkt` refuses; unverified against GDAL itself):
+/// an empty one is skipped, and any other is passed over. Its leading byte-order marks are skipped
+/// with its leading whitespace, as in the stored definition of a vector driver
+/// (`stored_crs::definition`). Without the CRS engine (`ENGINE` false), only the EPSG code they
+/// name.
 ///
 /// [`SpatialRef::parse_literal`]: crate::crs::SpatialRef::parse_literal
 fn proj_crs_read<const ENGINE: bool>(a: &Value) -> (Option<CrsInfo>, Option<(&str, crate::Error)>) {
@@ -2634,31 +2633,27 @@ fn proj_crs_read<const ENGINE: bool>(a: &Value) -> (Option<CrsInfo>, Option<(&st
             None => Some(SpatialRef::from_wkt(&terrio_crs::wkt_for_files(&crate::drivers::vector::projjson::to_wkt1(v)?))),
         }
     };
-    let mut unread = None;
-    let s = a["proj:code"]
+    let coded = a["proj:code"]
         .as_str()
         .and_then(|code| SpatialRef::parse_literal(code).ok())
-        .or_else(|| a["proj:epsg"].as_u64().and_then(|c| u32::try_from(c).ok()).and_then(|c| SpatialRef::from_epsg(c).ok()))
-        .or_else(|| {
-            let wkt = a["proj:wkt2"]
-                .as_str()
-                .map(|wkt| wkt.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
-                .filter(|wkt| !wkt.trim().is_empty())?;
-            let read = if wkt_shaped(wkt) {
-                SpatialRef::parse_literal(wkt)
-            } else {
-                Err(crate::Error::InvalidData("not a WKT definition".into()))
-            };
-            match read {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    unread = Some((wkt, e));
-                    None
-                }
-            }
-        })
-        .or_else(projjson_crs);
-    (s.map(|s| s.to_crs_info()), unread)
+        .or_else(|| a["proj:epsg"].as_u64().and_then(|c| u32::try_from(c).ok()).and_then(|c| SpatialRef::from_epsg(c).ok()));
+    if let Some(s) = coded {
+        return (Some(s.to_crs_info()), None);
+    }
+    let wkt = a["proj:wkt2"]
+        .as_str()
+        .map(|wkt| wkt.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
+        .filter(|wkt| !wkt.trim().is_empty());
+    let mut unread = None;
+    if let Some(wkt) = wkt {
+        let read =
+            if wkt_shaped(wkt) { SpatialRef::parse_literal(wkt) } else { Err(crate::Error::InvalidData("not a WKT definition".into())) };
+        match read {
+            Ok(s) => return (Some(s.to_crs_info()), None),
+            Err(e) => unread = Some((wkt, e)),
+        }
+    }
+    (projjson_crs().map(|s| s.to_crs_info()), unread)
 }
 
 /// Text shaped as a WKT definition, a keyword and then its bracket (`PROJCRS[`): not an authority
