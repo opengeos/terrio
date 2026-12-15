@@ -4548,9 +4548,9 @@ impl ZarrWriter {
         let written = crate::write_raster_dataset(header, path, &o);
         drop(guard);
         if let Err(e) = written {
-            if !existed {
-                // The write's error is the one returned.
-                let _ = memfs::remove_dir_all(dir);
+            // The write's error is the one returned; a store left in place is reported as a warning.
+            if !existed && let Err(cleanup) = memfs::remove_dir_all(dir) {
+                crate::warnings::warn(format!("the incomplete Zarr store {path} was not removed: {cleanup}"));
             }
             return Err(e);
         }
