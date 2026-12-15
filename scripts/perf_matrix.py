@@ -2870,8 +2870,8 @@ class GeoParquetWrite:
 
     terrio writes WKB with a covering bbox column, Snappy compression and row groups of 65536
     rows, in the features' order, unless a case's `CASE_LCO` sets the `COMPRESSION`,
-    `COMPRESSION_LEVEL` or `ROW_GROUP_SIZE` layer creation option (`ZSTD` needs a terrio built
-    with its `libzstd` feature, so it has no case). GDAL is given the same (`gdal.VectorTranslate`
+    `COMPRESSION_LEVEL` or `ROW_GROUP_SIZE` layer creation option (`ZSTD` is written with `zrip`
+    in builds without terrio's `libzstd` feature). GDAL is given the same (`gdal.VectorTranslate`
     with `layerCreationOptions`). The time is the write call's, from
     the source loaded in memory beforehand (terrio's `open_vector`, a GDAL `MEM` copy). After each terrio sample, the
     output is compared with GDAL's reference: every feature's attributes and normalized geometry,
@@ -2890,11 +2890,13 @@ class GeoParquetWrite:
         "point_wkb_snappy_rg64k_bbox": "point_wkb_rg64k_zstd_bbox_sorted",
         "line_wkb_snappy_rg64k_bbox": "line_wkb_rg64k_zstd_bbox_sorted",
         "polygon_wkb_gzip_rg64k_bbox": "poly_wkb_rg64k_zstd_bbox_sorted",
+        "polygon_wkb_zstd_rg64k_bbox": "poly_wkb_rg64k_zstd_bbox_sorted",
         "polygon_wkb_none_rg64k_bbox": "poly_wkb_rg64k_zstd_bbox_sorted",
         "polygon_wkb_snappy_rg10k_bbox": "poly_wkb_rg64k_zstd_bbox_sorted",
     }
     CASE_LCO = {  # name: the layer creation options that differ from the defaults, for both writers
         "polygon_wkb_gzip_rg64k_bbox": ["COMPRESSION=GZIP"],
+        "polygon_wkb_zstd_rg64k_bbox": ["COMPRESSION=ZSTD"],
         "polygon_wkb_none_rg64k_bbox": ["COMPRESSION=NONE"],
         "polygon_wkb_snappy_rg10k_bbox": ["ROW_GROUP_SIZE=10000"],
     }
