@@ -404,6 +404,24 @@ fn a_multiscales_level_transform_of_another_resolution_keeps_the_scaled_transfor
     assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
 }
 
+/// A level array that keeps the full resolution's `spatial:transform` (as attributes copied when
+/// a writer coarsens an array) does not place the level: its layout entry's transform does.
+#[test]
+fn a_multiscales_level_array_keeping_the_full_resolution_transform_is_placed_by_its_layout_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0];
+    let p = offset_store(dir.path(), full, [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let array = Path::new(&p).join("r20m/b04/zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&array).unwrap()).unwrap();
+    meta["attributes"]["spatial:transform"] = json!(full);
+    std::fs::write(&array, meta.to_string()).unwrap();
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
 /// The spec store of [`write_spec_store`] at `store`, with the 20 m level's `spatial:transform`
 /// (`level`) on the group holding its array (`r20m`) in place of its layout entry.
 fn group_transform_store(store: &Path, level: [f64; 6]) -> String {
