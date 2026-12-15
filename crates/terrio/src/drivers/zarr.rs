@@ -4515,7 +4515,8 @@ mod tests {
         pj.as_object_mut().unwrap().remove("id");
         let wkt = crate::crs::SpatialRef::from_epsg(32631).unwrap().to_wkt().unwrap();
         let proj4 = |c: Option<CrsInfo>| crate::crs::SpatialRef::from_raster_crs(&c.unwrap()).to_proj4();
-        for (key, value) in [("proj:epsg", serde_json::json!(32631)), ("proj:wkt2", serde_json::json!(wkt)), ("proj:projjson", pj.clone())] {
+        for (key, value) in [("proj:epsg", serde_json::json!(32631)), ("proj:wkt2", serde_json::json!(wkt)), ("proj:projjson", pj.clone())]
+        {
             let alone = proj_crs::<true>(&serde_json::json!({ key: value.clone() }));
             assert!(alone.is_some(), "{key}");
             let beside = proj_crs::<true>(&serde_json::json!({ "proj:code": unresolved, key: value }));
