@@ -363,14 +363,18 @@ test("GeoParquet ZSTD is written with zrip and read back", { skip: needs("parque
   };
   const plain = ds.toBytes("pts.parquet", { creationOptions: { COMPRESSION: "NONE", ROW_GROUP_SIZE: "16" } });
   assert.equal(frames(plain), 0);
-  const expected = terrio.open(plain, "pts.parquet").toGeoJSON();
+  const opened = terrio.open(plain, "pts.parquet");
+  const expected = opened.toGeoJSON();
+  opened.free();
   // Levels inside and outside zrip's -7 to 4, the default (9) included.
   for (const level of [undefined, "1", "-10"]) {
     const creationOptions = { COMPRESSION: "ZSTD", ROW_GROUP_SIZE: "16", ...(level && { COMPRESSION_LEVEL: level }) };
     const bytes = ds.toBytes("pts.parquet", { creationOptions });
     // Each page of the 4 row groups is a Zstandard frame.
     assert.ok(frames(bytes) >= 4, `level ${level}: ${frames(bytes)} frames`);
-    assert.deepEqual(terrio.open(bytes, "pts.parquet").toGeoJSON(), expected);
+    const back = terrio.open(bytes, "pts.parquet");
+    assert.deepEqual(back.toGeoJSON(), expected);
+    back.free();
   }
   ds.free();
 });

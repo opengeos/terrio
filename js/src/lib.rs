@@ -1050,9 +1050,11 @@ impl Dataset {
     /// or `NONE` to drop the geometries), `kmzResources` (files packed into a KMZ, such as icon
     /// images: `{ "icons/pin.png": Uint8Array }`) and `creationOptions` (layer creation options, as
     /// `terrio convert --lco` takes them: CSV `GEOMETRY` and `SEPARATOR`, GeoJSON `RFC7946`, XLSX
-    /// `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`,
-    /// `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME`, FlatGeobuf `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` (`ZSTD` in every build;
-    /// levels outside -7 to 4 are written at the nearest of them), vector tile `MAXZOOM`...; a name no writer of the output takes is
+    /// `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`
+    /// (`ZSTD` is compressed with `zrip`, which writes levels outside -7 to 4, the default 9
+    /// included, at the nearest), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`,
+    /// `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME`, FlatGeobuf
+    /// `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION`, vector tile `MAXZOOM`...; a name no writer of the output takes is
     /// an error, and outputs other than XLSX and vector tiles take both the CSV and
     /// the GeoJSON names, each for its own format only), for rasters `srcwin`, `overview`, `bands`, `compress`
     /// (GeoTIFF/COG: `NONE`, `LZW`, `DEFLATE`, `PACKBITS`, `ZSTD`, `LERC`, `LERC_DEFLATE`,
