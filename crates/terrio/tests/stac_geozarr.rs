@@ -479,6 +479,43 @@ fn a_multiscales_level_whose_group_cannot_be_read_is_not_an_overview() {
     assert!(warnings.iter().any(|w| w.contains("overview level") && w.contains("not used")), "{warnings:?}");
 }
 
+/// A store whose objects the caller fetches (terrio-js): a level that only its group places, whose
+/// group's `zarr.json` is not fetched yet, waits for it (the open runs again), with no warning
+/// that it is not used, and is then placed by the group.
+#[test]
+fn a_multiscales_level_whose_group_is_not_fetched_yet_waits_for_it() {
+    use terrio::sparse::{ObjectRange, SparseObjects};
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("fetched.zarr");
+    group_transform_store(&store, [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let root = store.join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    meta["attributes"]["multiscales"]["layout"][0]["asset"] = json!("r10m/b04");
+    meta["attributes"]["multiscales"]["layout"][1]["asset"] = json!("r20m/b04");
+    std::fs::write(&root, meta.to_string()).unwrap();
+    let objects = std::sync::Arc::new(SparseObjects::new());
+    let _ = terrio::warnings::take();
+    let mut warnings = Vec::new();
+    let r = loop {
+        let opened = terrio::LazyRaster::from_zarr_objects(objects.clone(), "fetched.zarr", "r10m/b04");
+        warnings.extend(terrio::warnings::take());
+        match opened {
+            Ok(r) if !objects.has_missing() => break r,
+            _ => {
+                let missing = objects.missing();
+                assert!(!missing.is_empty(), "{:?}", opened.err());
+                for (key, range) in missing {
+                    assert_eq!(range, ObjectRange::Whole, "{key}");
+                    objects.insert(&key, range, std::fs::read(store.join(&key)).ok());
+                }
+            }
+        }
+    };
+    assert_eq!(r.overviews(), [(3, 2)]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    assert!(!warnings.iter().any(|w| w.contains("overview level")), "{warnings:?}");
+}
+
 /// A level of a store keeping its attributes in `.zattrs` (Zarr v2) that neither its array nor
 /// its layout entry places keeps the `spatial:transform` of the group holding it, and is not an
 /// overview when that `.zattrs` is not JSON.

@@ -3230,11 +3230,15 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
                     Ok(None)
                 };
                 // A level whose position cannot be read is not an overview, as one whose array
-                // cannot be read is not: read at a guessed position, it would be misplaced.
+                // cannot be read is not: read at a guessed position, it would be misplaced. On a
+                // store whose objects the caller fetches, a read waiting for them is no failure:
+                // the open runs again once they are fetched, so no warning is left from it.
                 let own = match own {
                     Ok(own) => own,
                     Err(e) => {
-                        crate::warnings::warn(format!("Zarr: overview level {} not used: {e}", n.display()));
+                        if !n.awaits_objects() {
+                            crate::warnings::warn(format!("Zarr: overview level {} not used: {e}", n.display()));
+                        }
                         continue;
                     }
                 };
@@ -3493,22 +3497,25 @@ impl LocalRedaction {
 
     /// Replaces any matched pattern in a single left-to-right pass (longest match first) so text
     /// inserted by an earlier replacement is never re-matched.
+    fn text(&self, m: &str) -> String {
+        let mut out = String::with_capacity(m.len());
+        let mut rest = m;
+        while !rest.is_empty() {
+            if let Some((pat, repl)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
+                out.push_str(repl);
+                rest = &rest[pat.len()..];
+            } else if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
+    }
+
+    /// [`LocalRedaction::text`] of an error's message.
     fn apply(&self, err: Error) -> Error {
         match err {
-            Error::InvalidData(m) => {
-                let mut out = String::with_capacity(m.len());
-                let mut rest = m.as_str();
-                while !rest.is_empty() {
-                    if let Some((pat, repl)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
-                        out.push_str(repl);
-                        rest = &rest[pat.len()..];
-                    } else if let Some(ch) = rest.chars().next() {
-                        out.push(ch);
-                        rest = &rest[ch.len_utf8()..];
-                    }
-                }
-                Error::InvalidData(out)
-            }
+            Error::InvalidData(m) => Error::InvalidData(self.text(&m)),
             e => e,
         }
     }
@@ -3521,11 +3528,22 @@ fn redact_local_error(redaction: &Option<std::sync::Arc<LocalRedaction>>, err: E
     }
 }
 
+/// Runs `f` (an open of a node of a local store), redacting the warnings it raises as its errors
+/// are (see [`LocalRedaction`]), such as an overview level not used.
+fn redacting_warnings<T>(redaction: &Option<std::sync::Arc<LocalRedaction>>, f: impl FnOnce() -> T) -> T {
+    let Some(r) = redaction else { return f() };
+    let (out, raised) = crate::warnings::capture(f);
+    for w in raised {
+        crate::warnings::warn(r.text(&w));
+    }
+    out
+}
+
 /// Reads a local Zarr store or array as a raster.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let node = Node::local(path);
     let redaction = LocalRedaction::new(&node, None, path).map(std::sync::Arc::new);
-    read_node(&node).map_err(|e| redact_local_error(&redaction, e))
+    redacting_warnings(&redaction, || read_node(&node)).map_err(|e| redact_local_error(&redaction, e))
 }
 
 fn read_node(node: &Node) -> Result<RasterDataset> {
@@ -3605,7 +3623,8 @@ pub(crate) fn open_lazy(name: &str) -> Option<Result<crate::LazyRaster>> {
     // A local store is found by its layout whatever its name: read only if Zarr is allowed.
     Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(
         |(node, redaction)| {
-            let (header, mut source) = open_node(&node, true).map_err(|e| redact_local_error(&redaction, e))?;
+            let (header, mut source) =
+                redacting_warnings(&redaction, || open_node(&node, true)).map_err(|e| redact_local_error(&redaction, e))?;
             source.redaction = redaction;
             Ok(crate::LazyRaster::from_source(header, Box::new(source)))
         },
@@ -3628,9 +3647,9 @@ pub(crate) fn open_objects(objects: std::sync::Arc<crate::sparse::SparseObjects>
 pub(crate) fn open_named(name: &str) -> Option<Result<RasterDataset>> {
     let (store, array) = parse_name(name)?;
     Some(
-        super::check_recognised(RasterDriver::Zarr, name)
-            .and_then(|()| open_name(&store, array.as_deref()))
-            .and_then(|(node, redaction)| read_node(&node).map_err(|e| redact_local_error(&redaction, e))),
+        super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(
+            |(node, redaction)| redacting_warnings(&redaction, || read_node(&node)).map_err(|e| redact_local_error(&redaction, e)),
+        ),
     )
 }
 
@@ -6674,6 +6693,58 @@ mod tests {
         // Uncancelled sampled read still succeeds and preserves sparse chunk selection.
         let ok = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), None).unwrap();
         assert!(ok.is_some());
+    }
+
+    /// The warning that an overview level is not used, raised while a local store named as a
+    /// location is opened, is redacted as the open's errors are.
+    #[cfg(unix)]
+    #[test]
+    fn local_open_warnings_redact_the_store_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("ftp:/user:FAKE-TOKEN@h/ms.zarr");
+        let write = |p: std::path::PathBuf, v: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, v).unwrap();
+        };
+        let array = |p: &str, w: usize, h: usize| {
+            write(
+                store.join(p).join(".zarray"),
+                &json!({"zarr_format": 2, "shape": [h, w], "chunks": [h, w], "dtype": "<f4", "compressor": null,
+                        "fill_value": "NaN", "order": "C", "filters": null})
+                .to_string(),
+            );
+            write(store.join(p).join(".zattrs"), r#"{"_ARRAY_DIMENSIONS": ["y", "x"]}"#);
+        };
+        write(store.join(".zgroup"), r#"{"zarr_format": 2}"#);
+        write(
+            store.join(".zattrs"),
+            &json!({
+                "multiscales": {"layout": [
+                    {"asset": "r10m/b04", "spatial:shape": [4, 6], "spatial:transform": [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]},
+                    {"asset": "r20m/b04", "derived_from": "r10m/b04", "spatial:shape": [2, 3]}
+                ]},
+                "proj:code": "EPSG:32633",
+                "spatial:dimensions": ["y", "x"]
+            })
+            .to_string(),
+        );
+        for g in ["r10m", "r20m"] {
+            write(store.join(g).join(".zgroup"), r#"{"zarr_format": 2}"#);
+        }
+        array("r10m/b04", 6, 4);
+        array("r20m/b04", 3, 2);
+        // The group that alone could place the level is not JSON.
+        write(store.join("r20m/.zattrs"), "{");
+        let node = Node::local(&store).join("r10m/b04");
+        let base = Node::local(&store);
+        let redaction =
+            LocalRedaction::new(&base, Some((&node, "/r10m/b04")), Path::new("ftp://user:FAKE-TOKEN@h/ms.zarr")).map(std::sync::Arc::new);
+        let ((header, source), warnings) = crate::warnings::capture(|| redacting_warnings(&redaction, || open_node(&node, true).unwrap()));
+        assert_eq!(source.levels.len(), 1, "the level is not used");
+        assert_eq!((header.raster.cols, header.raster.rows), (6, 4));
+        let w = warnings.iter().find(|w| w.contains("overview level")).unwrap_or_else(|| panic!("{warnings:?}"));
+        assert!(w.contains("ftp://h/ms.zarr"), "expected the redacted location: {w}");
+        assert!(!w.contains("FAKE-TOKEN") && !w.contains("user:"), "leaked credentials: {w}");
     }
 
     #[cfg(unix)]
