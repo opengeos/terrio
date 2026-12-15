@@ -2229,7 +2229,7 @@ impl LazyRaster {
     /// The geotransform the source places an overview at itself
     /// ([`WindowSource::overview_geo_transform`]): none for GeoTIFFs, rasters in memory and
     /// overviews of an external `.ovr`.
-    fn source_overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+    pub(crate) fn source_overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
         match (&self.inner, &self.sidecar_ovr) {
             (Inner::Source(_, s), None) => s.overview_geo_transform(overview),
             _ => None,

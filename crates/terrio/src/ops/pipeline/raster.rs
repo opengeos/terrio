@@ -125,13 +125,22 @@ impl WindowSource for View {
         self.overviews.clone()
     }
     /// A view of the whole source reads its levels whole (`read_data`), so they keep the
-    /// source's own geotransform; a crop's are the scaled crop's. A poisoned lock or a level the
-    /// source does not have gives `None` here, and fails the level's read itself.
+    /// source's own geotransform. A crop's levels sample the source's (`overview_coordinates`):
+    /// of a level the source places itself, the crop's is that placement mapped through the
+    /// sampling; otherwise `None`, the scaled crop's. A poisoned lock or a level the source or
+    /// view does not have gives `None` here, and fails the level's read itself.
     fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
-        if self.crop != Window::full(self.full_size.0, self.full_size.1) {
-            return None;
+        let source = self.lock().ok()?;
+        if self.crop == Window::full(self.full_size.0, self.full_size.1) {
+            return source.level_geo_transform(Some(overview)).ok();
         }
-        self.lock().ok()?.level_geo_transform(Some(overview)).ok()
+        let g = source.source_overview_geo_transform(overview)?;
+        let (&(sw, sh), &(vw, vh)) = (source.overviews().get(overview)?, self.overviews.get(overview)?);
+        // A view level pixel at (u, v) samples the source level at (a + u * s, b + v * t).
+        let (fx, fy) = (sw as f64 / self.full_size.0 as f64, sh as f64 / self.full_size.1 as f64);
+        let (a, s) = (self.crop.x as f64 * fx, self.crop.width as f64 / vw as f64 * fx);
+        let (b, t) = (self.crop.y as f64 * fy, self.crop.height as f64 / vh as f64 * fy);
+        Some([g[0] + a * g[1] + b * g[2], g[1] * s, g[2] * t, g[3] + a * g[4] + b * g[5], g[4] * s, g[5] * t])
     }
     fn level_band_overviews(&self, level: usize) -> Vec<usize> {
         level.checked_sub(1).and_then(|i| self.level_overviews.get(i).cloned()).unwrap_or_default()
@@ -497,7 +506,10 @@ mod tests {
         let whole = view(source.shared(), vec![], None).unwrap();
         assert_eq!(whole.level_geo_transform(Some(0)).unwrap(), placed);
         let crop = view(source.shared(), vec![], Some(Window { x: 2, y: 2, width: 4, height: 4 })).unwrap();
-        assert_eq!(crop.level_geo_transform(Some(0)).unwrap(), [120.0, 20.0, 0.0, 180.0, 0.0, -20.0]);
+        // The crop's 2x2 level samples the placed 4x3 level from its pixel (1, 1): the placed
+        // origin shifted by one of its pixels, not the scaled crop's (120, 180).
+        assert_eq!(crop.overviews(), vec![(2, 2)]);
+        assert_eq!(crop.level_geo_transform(Some(0)).unwrap(), [125.0, 20.0, 0.0, 175.0, 0.0, -20.0]);
     }
 
     #[test]
