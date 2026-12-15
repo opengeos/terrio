@@ -2564,8 +2564,10 @@ fn geozarr<const ENGINE: bool>(attrs: &[&Value], shape: impl Fn(&str, &str) -> O
 /// falls through to the next. A `proj:wkt2` is read only when it is WKT that the CRS engine reads
 /// ([`SpatialRef::parse_literal`], whose WKT reader is meant to refuse what GDAL 3.13.3's
 /// `importFromWkt` refuses; unverified against GDAL itself): an empty one is skipped, and an
-/// unreadable one is skipped with a warning. Without the CRS engine (`ENGINE` false), only the EPSG
-/// code they name.
+/// unreadable one is skipped with a warning, also when a `proj:projjson` then gives the CRS (the
+/// store's keys disagree). Unreadable includes WKT whose root the CRS engine does not list
+/// (`TIMECRS`, `PARAMETRICCRS`, `DERIVEDPROJCRS`, `IMAGECRS`, `FITTED_CS`; #1292), which GDAL may
+/// read. Without the CRS engine (`ENGINE` false), only the EPSG code they name.
 fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
     use crate::crs::SpatialRef;
     if !ENGINE {
