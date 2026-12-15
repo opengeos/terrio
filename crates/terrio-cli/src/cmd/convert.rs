@@ -71,8 +71,9 @@ pub struct Args {
     /// COLUMN_WIDTH=AUTO|<n>, DATE_FORMAT, DATETIME_FORMAT, CREATION_TIME; GeoJSON: RFC7946=YES,
     /// ID_FIELD, ID_TYPE; GeoPackage: FID, the primary key column (default fid); GeoJSONSeq:
     /// ID_FIELD, ID_TYPE; GML: SRSNAME_FORMAT=SHORT|OGC_URN|OGC_URL,
-    /// COMPOUND_CURVE=COMPOSITE_CURVE|CURVE; GeoParquet: COMPRESSION=NONE|SNAPPY|GZIP|BROTLI|ZSTD|LZ4_RAW|LZ4_HADOOP (ZSTD
-    /// in builds with the libzstd feature), COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536),
+    /// COMPOUND_CURVE=COMPOSITE_CURVE|CURVE; GeoParquet: COMPRESSION=NONE|SNAPPY|GZIP|BROTLI|ZSTD|LZ4_RAW|LZ4_HADOOP
+    /// (ZSTD in every build; without the libzstd feature, levels outside -7 to 4 are written at the nearest),
+    /// COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536),
     /// GEOMETRY_ENCODING=WKB|GEOARROW|GEOARROW_INTERLEAVED (a native GeoArrow column of the features' one geometry type, with the coordinates in a struct or in fixed-size lists),
     /// SORT_BY_BBOX=YES (rows in Hilbert order of their bounding boxes; the layer is held in memory, and refused beyond what the process can use when a memory limit is known),
     /// GEOMETRY_NAME (default geometry), WRITE_COVERING_BBOX=NO, COVERING_BBOX_NAME (default <geometry>_bbox);

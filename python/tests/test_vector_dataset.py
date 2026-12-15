@@ -386,6 +386,28 @@ def test_geoparquet_sort_by_bbox_orders_rows_by_position(tmp_path):
         layer.write(str(tmp_path / "bad.csv"), options={"SORT_BY_BBOX": "YES"})
 
 
+@pytest.mark.parametrize("level", [None, "1", "9", "-10"])
+def test_geoparquet_zstd_is_written_and_read_back(tmp_path, level):
+    # ZSTD is written in every build: with the zstd C library under `libzstd`, else with zrip,
+    # which writes a level outside -7 to 4 at the nearest of them.
+    layer = points("pts", [(f"p{i % 3}", i) for i in range(50)])
+    path = str(tmp_path / "zstd.parquet")
+    options = {"COMPRESSION": "ZSTD", "ROW_GROUP_SIZE": "16"}
+    if level is not None:
+        options["COMPRESSION_LEVEL"] = level
+    layer.write(path, options=options)
+    back = terrio.open_vector(path)[0].columns()
+    assert list(back["n"]) == list(range(50))
+    assert list(back["name"]) == [f"p{i % 3}" for i in range(50)]
+    pq = pytest.importorskip("pyarrow.parquet")
+    meta = pq.ParquetFile(path).metadata
+    assert meta.num_row_groups == 4
+    codecs = {
+        meta.row_group(r).column(c).compression for r in range(4) for c in range(meta.num_columns)
+    }
+    assert codecs == {"ZSTD"}
+
+
 def test_geoparquet_names_the_geometry_and_covering_columns(tmp_path):
     pq = pytest.importorskip("pyarrow.parquet")
     layer = terrio.Layer.from_geojson(

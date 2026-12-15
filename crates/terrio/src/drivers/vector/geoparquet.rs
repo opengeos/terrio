@@ -1492,8 +1492,8 @@ impl ParquetEncoder {
             self.native = Some((kind, z, m));
         }
         self.schema = Arc::new(Schema::new(fields));
-        // Resolved now, so that a codec the build cannot write is refused before the output file
-        // is created.
+        // Resolved now, so that a level the codec does not take (Gzip, Brotli, ZSTD with
+        // `libzstd`) is refused before the output file is created.
         self.compression()?;
         Ok(self)
     }
@@ -1509,10 +1509,9 @@ impl ParquetEncoder {
             ParquetCompression::Brotli => Compression::BROTLI(BrotliLevel::try_new(level as u32).map_err(bad)?),
             #[cfg(feature = "libzstd")]
             ParquetCompression::Zstd => Compression::ZSTD(parquet::basic::ZstdLevel::try_new(level).map_err(bad)?),
+            // Encoded uncompressed, then compressed with `zrip` (`geoparquet_zstd::compress_chunks`).
             #[cfg(not(feature = "libzstd"))]
-            ParquetCompression::Zstd => {
-                return Err(Error::Unsupported("Parquet ZSTD compression needs a build with the libzstd feature".into()));
-            }
+            ParquetCompression::Zstd => Compression::UNCOMPRESSED,
             ParquetCompression::Lz4Raw => Compression::LZ4_RAW,
             ParquetCompression::Lz4Hadoop => Compression::LZ4,
         })
@@ -1552,6 +1551,8 @@ impl ParquetEncoder {
             covering_name: self.options.covering_name(),
             crs: self.crs.clone(),
             geo: GeoStats::default(),
+            zrip_level: (cfg!(not(feature = "libzstd")) && self.options.compression == ParquetCompression::Zstd)
+                .then(|| self.options.level()),
         })
     }
 
@@ -1663,6 +1664,9 @@ pub(crate) struct ParquetFileWriter<W: std::io::Write + Send> {
     /// The `crs` of the `geo` metadata (see `geo_metadata`).
     crs: Option<Value>,
     geo: GeoStats,
+    /// The Zstandard level of a ZSTD file written without the `libzstd` feature: its chunks are
+    /// encoded uncompressed and compressed with `zrip` (`geoparquet_zstd::compress_chunks`).
+    zrip_level: Option<i32>,
 }
 
 impl<W: std::io::Write + Send> ParquetFileWriter<W> {
@@ -1711,11 +1715,22 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
             }
             writer.close().map_err(|e| perr(&e))
         });
-        let mut group = self.writer.next_row_group().map_err(|e| perr(&e))?;
-        for chunk in chunks {
-            chunk?.append_to_row_group(&mut group).map_err(|e| perr(&e))?;
+        if let Some(level) = self.zrip_level {
+            let chunks = chunks.into_iter().collect::<Result<Vec<_>>>()?;
+            let root = self.writer.schema_descr().root_schema_ptr();
+            let compressed = geoparquet_zstd::compress_chunks(chunks, root, level).map_err(|e| perr(&e))?;
+            let mut group = self.writer.next_row_group().map_err(|e| perr(&e))?;
+            for (bytes, close) in compressed {
+                group.append_column(&bytes, close).map_err(|e| perr(&e))?;
+            }
+            group.close().map_err(|e| perr(&e))?;
+        } else {
+            let mut group = self.writer.next_row_group().map_err(|e| perr(&e))?;
+            for chunk in chunks {
+                chunk?.append_to_row_group(&mut group).map_err(|e| perr(&e))?;
+            }
+            group.close().map_err(|e| perr(&e))?;
         }
-        group.close().map_err(|e| perr(&e))?;
         self.groups += 1;
         self.rows = 0;
         Ok(())
@@ -3096,18 +3111,17 @@ mod tests {
             // A footer does not keep the level.
             assert!(codecs.iter().all(|c| std::mem::discriminant(c) == std::mem::discriminant(&expected)), "{name}: {codecs:?}");
         }
-        #[cfg(feature = "libzstd")]
-        {
+        // ZSTD in every build: with the zstd C library (`libzstd`), else with `zrip`.
+        for level in [None, Some("1"), Some("9")] {
             let mut o = ParquetOptions::default();
             o.set("COMPRESSION", "ZSTD").unwrap();
-            let (codecs, _) = layout(&o);
+            o.set("ROW_GROUP_SIZE", "10").unwrap();
+            if let Some(level) = level {
+                o.set("COMPRESSION_LEVEL", level).unwrap();
+            }
+            let (codecs, rows) = layout(&o);
             assert!(codecs.iter().all(|c| matches!(c, Compression::ZSTD(_))), "{codecs:?}");
-        }
-        #[cfg(not(feature = "libzstd"))]
-        {
-            let mut o = ParquetOptions::default();
-            o.set("COMPRESSION", "ZSTD").unwrap();
-            assert!(matches!(to_bytes_with(&l, &o), Err(Error::Unsupported(_))));
+            assert_eq!(rows, [10, 10, 5]);
         }
     }
 
@@ -3815,26 +3829,29 @@ mod tests {
     }
 
     /// Options set as fields, not through `set`, are checked too: an empty row group size is
-    /// refused (it would panic or never finish), and so is a codec this build cannot write, before
-    /// an output file is created or emptied.
+    /// refused (it would panic or never finish). ZSTD set as a field is written in every build,
+    /// compressed with `zrip` without `libzstd`.
     #[test]
-    fn options_set_as_fields_are_refused_before_writing() {
+    fn options_set_as_fields_are_checked_and_applied() {
         let mut l = Layer::new("t").with_epsg(4326);
         l.add_field(FieldDef::new("n", FieldType::Integer));
         l.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
         let empty = ParquetOptions { row_group_size: 0, ..Default::default() };
         assert!(matches!(to_bytes_with(&l, &empty), Err(Error::InvalidArgument(_))));
-        #[cfg(not(feature = "libzstd"))]
         {
             let dir = tempfile::tempdir().unwrap();
             let (src, dst) = (dir.path().join("in.parquet"), dir.path().join("out.parquet"));
             write(&l, src.to_str().unwrap()).unwrap();
-            std::fs::write(&dst, b"existing output").unwrap();
             let mut options = crate::stream::ConvertOptions::default();
             options.write.parquet.compression = ParquetCompression::Zstd;
-            let err = crate::stream::convert(src.to_str().unwrap(), dst.to_str().unwrap(), &options).unwrap_err();
-            assert!(matches!(err, Error::Unsupported(_)), "{err}");
-            assert_eq!(std::fs::read(&dst).unwrap(), b"existing output");
+            crate::stream::convert(src.to_str().unwrap(), dst.to_str().unwrap(), &options).unwrap();
+            let file = parquet::file::reader::SerializedFileReader::new(std::fs::File::open(&dst).unwrap()).unwrap();
+            use parquet::file::reader::FileReader;
+            let codecs = file.metadata().row_group(0).columns().iter().map(|c| c.compression()).collect::<Vec<_>>();
+            assert!(codecs.iter().all(|c| matches!(c, Compression::ZSTD(_))), "{codecs:?}");
+            let back = read_filtered(dst.to_str().unwrap(), None).unwrap();
+            let rows = |l: &Layer| l.features.iter().map(|f| (f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+            assert_eq!(rows(&back), rows(&l));
         }
     }
 

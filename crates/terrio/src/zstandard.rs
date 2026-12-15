@@ -116,6 +116,20 @@ mod tests {
         (0..n as u32).map(|i| (i.wrapping_mul(seed) >> 3) as u8).collect()
     }
 
+    /// Levels outside `zrip`'s -7 to 4 are written at the nearest of them, and 0 at zstd's
+    /// default, 3; the bounds themselves write different streams, so the comparison means something.
+    #[test]
+    fn zrip_writes_level_0_at_3_and_levels_outside_its_range_at_the_nearest() {
+        let a = [data(1 << 16, 2_654_435_761), data(1 << 16, 40_503)].concat();
+        let at = |level| pure::compress(&a, level).unwrap();
+        assert_ne!(at(zrip::MAX_LEVEL), at(zrip::MIN_LEVEL));
+        assert_eq!(at(9), at(zrip::MAX_LEVEL));
+        assert_eq!(at(22), at(zrip::MAX_LEVEL));
+        assert_eq!(at(-10), at(zrip::MIN_LEVEL));
+        assert_eq!(at(0), at(3));
+        assert_eq!(pure::decompress(&at(9), a.len()).unwrap(), a);
+    }
+
     #[test]
     fn frames_are_read_one_after_another() {
         let (a, b) = (data(100_000, 31), data(70_000, 97));
