@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import weakref
 
 import numpy as np
@@ -25,6 +26,7 @@ from affine import Affine  # noqa: E402
 import terrio  # noqa: E402
 import terrio.rio as rio  # noqa: E402
 import terrio.xarray as txr  # noqa: E402
+from terrio.errors import CancelledError  # noqa: E402
 from terrio.rio import _tiff  # noqa: E402
 from terrio.xarray import _io, _warp  # noqa: E402
 from terrio.xarray.exceptions import MissingCRS  # noqa: E402
@@ -882,6 +884,52 @@ def test_reproject_of_a_dask_array_computes_the_chunks_it_needs():
     xr.testing.assert_identical(
         match.compute(), _utm(data).terrio.reproject_match(expected, resampling="bilinear")
     )
+
+
+def test_reproject_of_a_dask_array_stops_in_a_cancelled_scope():
+    """The chunks' source windows, found in parallel, check the caller's cancellation scope."""
+    da = _utm(dask.array.zeros((300, 300), chunks=(100, 90)))
+    token = terrio.CancelToken()
+    token.cancel()
+    with terrio.cancel_scope(token), pytest.raises(CancelledError):
+        da.terrio.reproject("EPSG:4326", chunks=50)
+    assert dask.is_dask_collection(da.terrio.reproject("EPSG:4326", chunks=50).data)
+
+
+def test_reproject_of_a_dask_array_drops_the_windows_left_after_an_error(monkeypatch):
+    """An error or an interrupt while the graph is built does not wait for every chunk's window."""
+    calls = []
+
+    class Warper:
+        def __init__(self, **options):
+            pass
+
+        def source_window(self, region):
+            calls.append(region)
+            time.sleep(0.02)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("terrio.xarray._warp._terrio.RegionWarp", Warper)
+    da = _utm(dask.array.zeros((300, 300), chunks=(100, 90)))
+    with pytest.raises(KeyboardInterrupt):
+        da.terrio.reproject("EPSG:4326", chunks=4)
+    assert len(calls) < 4000  # of about 5,600 chunks, which take 3 s or more on 32 threads
+
+
+@pytest.mark.parametrize("case", ["thread_limit", "emscripten"])
+def test_reproject_of_a_dask_array_finds_its_windows_without_threads(case, monkeypatch):
+    """`terrio.thread_limit(1)` holds while the graph is built; Pyodide cannot start a thread."""
+    da = _utm(dask.array.ones((300, 300), chunks=(100, 90)))
+    expected = da.terrio.reproject("EPSG:4326", chunks=50)
+    monkeypatch.setattr("terrio.xarray._warp.ThreadPoolExecutor", None)
+    if case == "emscripten":
+        monkeypatch.setattr(sys, "platform", "emscripten")
+        out = da.terrio.reproject("EPSG:4326", chunks=50)
+    else:
+        with terrio.thread_limit(1):
+            out = da.terrio.reproject("EPSG:4326", chunks=50)
+    monkeypatch.undo()
+    np.testing.assert_array_equal(out.values, expected.values)
 
 
 def test_reproject_chunks_by_dimension():

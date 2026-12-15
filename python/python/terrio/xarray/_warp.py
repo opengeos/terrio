@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import contextvars
+import os
+import sys
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from itertools import accumulate
 from typing import Any
 
@@ -81,6 +85,28 @@ def _warp_chunk(
     warper = _terrio.RegionWarp(src_nodata=[nodata] * len(bands), **grid)
     warped, _ = warper.warp(region, window, bands, None, init)
     return np.asarray(warped).reshape(*block.shape[:-2], region[3], region[2])
+
+
+def _source_windows(warper, regions):
+    """Each region's source window, found in parallel: `source_window` transforms without the GIL.
+
+    As many threads as terrio may use: one, or Pyodide, which cannot start any, takes none.
+    """
+    limits = (_terrio._scoped_thread_limit(), _terrio.max_threads(), os.cpu_count() or 1)
+    workers = min(n for n in limits if n is not None)
+    if workers == 1 or sys.platform == "emscripten":
+        return {region: warper.source_window(region) for region in regions}
+    pool = ThreadPoolExecutor(workers)
+    try:
+        # Each call runs in a copy of this context: a `terrio.cancel_scope` in effect applies.
+        found = {
+            region: pool.submit(contextvars.copy_context().run, warper.source_window, region)
+            for region in regions
+        }
+        return {region: window.result() for region, window in found.items()}
+    finally:
+        # After an error or an interrupt, the calls not started yet are dropped.
+        pool.shutdown(cancel_futures=True)
 
 
 def reproject_by_region(
@@ -165,12 +191,18 @@ def reproject_by_region(
         # nodata value when all its bands are at it: the bands are warped together.
         data = data.rechunk({0: -1})
     lead = data.chunks[:-2]
+    regions = [
+        (x, y, width, height)
+        for y, height in zip(accumulate(rows, initial=0), rows, strict=False)
+        for x, width in zip(accumulate(cols, initial=0), cols, strict=False)
+    ]
+    windows = _source_windows(warper, regions)
     blocks: list[list[Any]] = []
     for y, height in zip(accumulate(rows, initial=0), rows, strict=False):
         blocks.append([])
         for x, width in zip(accumulate(cols, initial=0), cols, strict=False):
             region = (x, y, width, height)
-            window = warper.source_window(region)
+            window = windows[region]
             out_chunks = (*lead, (height,), (width,))
             if window is None or not (window[2] and window[3]):
                 shape = (*data.shape[:-2], height, width)
