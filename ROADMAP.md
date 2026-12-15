@@ -638,6 +638,10 @@ Python:
       synthetic and real files (257 checks, none differing); subdatasets (`group=`,
       `variable=`), GCPs and RPCs as rioxarray opens, stores, writes and (GCPs) reprojects them,
       identical to rioxarray on an ESA CCI soil moisture netCDF and ICEYE GCP and RPC images.
+    - [x] STAC items as a lazy time cube. Done: `terrio.xarray.open_stac` opens pystac or dict
+      items on one grid (one CRS and pixel lattice) as a `(time, y, x)` Dataset, one variable per
+      asset, footprints filtered by `geometry` before any file is opened, chunks aligned with the
+      COG tiles, `masked` and `mask_and_scale` from each item's `raster:bands`.
 - [x] terrio's raster operations on the `.terrio` accessor: `dem`, `sieve`, `proximity`,
       `fill_nodata`, `reclassify`, `viewshed` (DataArrays and Datasets, band by band),
       `polygonize`, `contour`, `footprint` and `zonal_stats` (a `terrio.Layer`), and
