@@ -665,6 +665,7 @@ pub(crate) fn write(
             co.allow(&[
                 "FORMAT",
                 "COMPRESS",
+                "BLOCKSIZE",
                 "ZLIB_LEVEL",
                 "GZIP_LEVEL",
                 "ZSTD_LEVEL",

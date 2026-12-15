@@ -13,11 +13,13 @@
 
 Metadata handling follows rioxarray's `raster_writer` (Apache-2.0, Copyright (c) 2019-2023
 rioxarray Contributors). terrio's writers hold the pixels in memory and write the file when it is
-closed: dask arrays are computed chunk by chunk into that buffer.
+closed: dask arrays are computed chunk by chunk into that buffer. A new Zarr store is the
+exception: each dask block is written to its chunks as it is computed.
 """
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import warnings
 from collections.abc import Hashable
@@ -27,6 +29,7 @@ import numpy as np
 import xarray
 from xarray.conventions import encode_cf_variable
 
+from terrio import _terrio
 from terrio.rio import open as rio_open
 from terrio.rio.io import driver_from_extension
 from terrio.rio.windows import Window
@@ -227,6 +230,99 @@ class _StoreTarget:
         self.rds.write(np.asarray(item), indexes, window=Window(x0, y0, w, h))
 
 
+class _ZarrBlocksTarget:
+    """A `dask.array.store` target writing blocks of whole chunks into a Zarr store."""
+
+    def __init__(self, writer: Any, ndim: int) -> None:
+        """Creates the target.
+
+        Args:
+            writer: The `terrio._terrio.ZarrWriter` of the store.
+            ndim: The array's number of dimensions (2 or 3).
+        """
+        self.writer = writer
+        self.ndim = ndim
+
+    def __setitem__(self, key: tuple[slice, ...], item: np.ndarray) -> None:
+        """Writes a block (blocks may be written from several threads at once, unserialized).
+
+        Args:
+            key: The block's slices.
+            item: Its pixels.
+        """
+        if self.ndim == 3:
+            bands, yy, xx = key
+            band = bands.start or 0
+        else:
+            yy, xx = key
+            band = 0
+            item = item[np.newaxis]
+        self.writer.write_block(np.ascontiguousarray(item), band, yy.start or 0, xx.start or 0)
+
+
+def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> bool:
+    """Whether a dask array is written to its Zarr store block by block.
+
+    Not with overviews (resampled from the whole array), shards (`SHARD_SIZE`, built from the
+    whole array), GCPs, RPCs, complex samples or a rotated transform: the whole array is then
+    written when it is complete, and refused as ever if the store cannot hold it.
+
+    Args:
+        kwargs: The `terrio.rio.open` options.
+        numpy_dtype: The data type of the pixels written.
+
+    Returns:
+        bool: True for a new Zarr store of real samples.
+    """
+    options = {str(k).upper(): v for k, v in kwargs.items()}
+    transform = kwargs["transform"]
+    return (
+        _terrio.canonical_driver_name(kwargs["driver"]) == "ZARR"
+        and not kwargs.get("gcps")
+        and not kwargs.get("rpcs")
+        and str(options.get("OVERVIEW_LEVELS", "NONE")).upper() in ("NONE", "")
+        and not str(options.get("SHARD_SIZE", "")).strip()
+        and numpy_dtype.kind != "c"
+        and transform.b == 0
+        and transform.d == 0
+    )
+
+
+def _store_zarr_blocks(rds: Any, data: Any) -> None:
+    """Computes a dask array into the Zarr store of an open writer, block by block.
+
+    The store is created first, so that a path that exists is refused before anything is
+    computed, and removed if the computation fails. The blocks are made of whole chunks, the
+    dask chunks rounded to the store's.
+
+    Args:
+        rds: The writer, opened with `_zarr_blocks`.
+        data: The dask array, in the order it is written.
+    """
+    import dask.array
+
+    writer = rds._start_zarr_blocks()
+    try:
+        chunk_shape = writer.chunk_shape[-data.ndim :]
+        # A flipped array's chunks start with the ragged one: they are cut again from the start.
+        data = data.rechunk(
+            tuple(
+                zarr_chunk * max(1, round(max(dask_chunks) / zarr_chunk))
+                for zarr_chunk, dask_chunks in zip(chunk_shape, data.chunks, strict=True)
+            )
+        )
+        target: Any = _ZarrBlocksTarget(writer, data.ndim)
+        dask.array.store(data, target, lock=False)
+    except BaseException:
+        try:
+            writer.remove()
+        except OSError as err:
+            # The computation's error is the one raised, warnings as errors included.
+            with contextlib.suppress(Warning):
+                warnings.warn(f"the incomplete Zarr store was not removed: {err}", stacklevel=2)
+        raise
+
+
 def _flip_index(start: int, stop: int, size: int, flipped: bool) -> slice:
     """The source rows (or columns) of an output range.
 
@@ -264,6 +360,9 @@ def _write(
         windowed: Write block by block.
         kwargs: Options of `terrio.rio.open` in `w` mode.
     """
+    # A copy: a delayed write run again (after a failure) starts from the caller's options,
+    # not from a transform already made north-up.
+    kwargs = dict(kwargs)
     transform = kwargs["transform"]
     # Rows and columns of an image georeferenced by GCPs or RPCs (its transform the identity)
     # are written as they are; a south-up or east-left grid is written north-up.
@@ -280,7 +379,9 @@ def _write(
         kwargs["transform"] = type(transform)(a, b, c, d, e, f)
     yd, xd = da.terrio.y_dim, da.terrio.x_dim
     height, width = kwargs["height"], kwargs["width"]
-    with rio_open(raster_path, "w", **kwargs) as rds:
+    zarr_blocks = is_dask_collection(da.data) and _writes_zarr_blocks(kwargs, numpy_dtype)
+    open_options: dict[str, Any] = {**kwargs, "_zarr_blocks": True} if zarr_blocks else kwargs
+    with rio_open(raster_path, "w", **open_options) as rds:
         _write_metadata(raster_handle=rds, xarray_dataset=da, tags=tags)
         if is_dask_collection(da.data):
             import dask.array
@@ -290,6 +391,9 @@ def _write(
                 data = data[..., ::-1, :]
             if flip_x:
                 data = data[..., :, ::-1]
+            if zarr_blocks:
+                _store_zarr_blocks(rds, data)
+                return
             target: Any = _StoreTarget(rds, data.ndim)
             dask.array.store(data, target, lock=threading.Lock())
             return
