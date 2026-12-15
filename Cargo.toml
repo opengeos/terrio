@@ -61,8 +61,6 @@ half = "2"
 bytemuck = { version = "1", default-features = false }
 flate2 = "1"
 fdeflate = "0.3"
-# DEFLATE tiles with the libdeflate C library (terrio's optional `libdeflate` feature).
-libdeflater = "1.27"
 weezl = "0.2"
 png = "0.18"
 lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"] }

@@ -157,12 +157,6 @@ sqlite = ["dep:memmap2"]
 ## so ZSTD datum grids, which terrio-crs reads with the crate, are not read (PROJ's are
 ## DEFLATE-compressed). Also the `ZSTD` compression of GeoParquet written with `COMPRESSION=ZSTD`.
 libzstd = ["dep:zstd", "parquet?/zstd"]
-## DEFLATE-compressed GeoTIFF and COG tiles and strips decoded whole with the libdeflate C library,
-## natively: 1.27 to 1.5 times `fdeflate`'s speed on pixel-interleaved tiles, as GDAL's libtiff
-## uses it. A stream libdeflate refuses (cut in its trailer, or going on past the samples) is
-## decoded again with `fdeflate`, so the pixels and the streams accepted are the same as without
-## it. Streamed strip rows, Zarr chunks and WebAssembly builds use `fdeflate`.
-libdeflate = ["dep:libdeflater"]
 ## Open any format GDAL reads, through the same data model, when terrio has no driver for it.
 gdal = ["dep:gdal", "dep:gdal-sys", "dep:chrono"]
 ## Raster pixels as `ndarray` arrays without copying them: borrowed and mutable views, owned
@@ -177,8 +171,6 @@ rust-hdf5 = { workspace = true, optional = true }
 memmap2 = { workspace = true, optional = true }
 # `libzstd`: EPT tiles' Zstandard, natively (without it, and in WebAssembly, `zrip`).
 zstd = { workspace = true, optional = true }
-# `libdeflate`: GeoTIFF Deflate chunks, natively (without it, and in WebAssembly, `fdeflate`).
-libdeflater = { workspace = true, optional = true }
 tempfile.workspace = true
 # Listing and extracting tar archives (`terrio::vsi`).
 tar.workspace = true
