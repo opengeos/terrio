@@ -24,8 +24,9 @@ or \code{SpatVector}.}
 \item{layer}{Optional layer name for multi-layer containers (\code{GeoPackage},
 \code{KML}, \code{PMTiles}).}
 
-\item{ext}{Optional spatial filter extent — numeric \code{c(xmin, xmax, ymin, ymax)},
-\code{terrio_ext}, \code{SpatExtent}, or an \code{sf} \code{bbox}.}
+\item{ext}{Optional spatial filter extent: a named numeric
+\code{c(xmin = , ymin = , xmax = , ymax = )} (in any order), \code{terra::ext()},
+\code{sf::st_bbox()} or \code{terrio_ext}. Unnamed numerics are an error.}
 
 \item{crs}{Coordinate reference system string when constructing from text,
 WKB, or coordinates.}

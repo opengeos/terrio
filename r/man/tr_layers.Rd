@@ -25,8 +25,7 @@ tr_wkt(x)
 }
 \value{
 Character vector (\code{tr_layers()}, \code{tr_wkt()}) or a plain \code{list} of
-\code{raw} ISO WKB vectors (\code{tr_wkb()}, regardless of whether \code{wk} is installed;
-use \code{wk::as_wkb(x)} for a \code{"wk_wkb"} vector).
+\code{raw} ISO WKB vectors (\code{tr_wkb()}).
 }
 \description{
 \code{tr_layers()} lists layer names inside a vector file or \code{terrio_vect}.

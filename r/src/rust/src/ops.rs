@@ -240,6 +240,7 @@ pub fn tr_dem_impl(
     azimuth: f64,
     altitude: f64,
     alg: &str,
+    shading: &str,
     slope_percent: bool,
     compute_edges: bool,
 ) -> savvy::Result<TrRast> {
@@ -255,30 +256,20 @@ pub fn tr_dem_impl(
         altitude,
         slope_percent,
         compute_edges,
+        shading: match shading {
+            "standard" => Shading::Standard,
+            "combined" => Shading::Combined,
+            "multidirectional" => Shading::MultiDirectional,
+            "igor" => Shading::Igor,
+            other => return Err(savvy::Error::new(format!("unknown shading '{other}'"))),
+        },
         ..Default::default()
     };
-    match alg.trim().to_ascii_lowercase().as_str() {
-        "" | "horn" | "standard" => {}
-        "zevenbergenthorne" | "zevenbergen_thorne" | "zt" => {
-            opts.gradient = GradientAlg::ZevenbergenThorne;
-        }
-        "wilson" => {
-            opts.tri = TriAlg::Wilson;
-        }
-        "riley" => {
-            opts.tri = TriAlg::Riley;
-        }
-        "multidirectional" => {
-            opts.shading = Shading::MultiDirectional;
-        }
-        "combined" => {
-            opts.shading = Shading::Combined;
-        }
-        "igor" => {
-            opts.shading = Shading::Igor;
-        }
-        other => {
-            return Err(savvy::Error::new(format!("Unsupported DEM algorithm option: '{other}'")));
+    if !alg.is_empty() {
+        match product {
+            DemProduct::Tri => opts.tri = TriAlg::parse(alg).map_err(to_err)?,
+            DemProduct::Hillshade | DemProduct::Slope | DemProduct::Aspect => opts.gradient = GradientAlg::parse(alg).map_err(to_err)?,
+            _ => return Err(savvy::Error::new("`alg` applies to hillshade, slope, aspect and TRI")),
         }
     }
 

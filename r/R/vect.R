@@ -88,8 +88,9 @@
 #'   or `SpatVector`.
 #' @param layer Optional layer name for multi-layer containers (`GeoPackage`,
 #'   `KML`, `PMTiles`).
-#' @param ext Optional spatial filter extent — numeric `c(xmin, xmax, ymin, ymax)`,
-#'   `terrio_ext`, `SpatExtent`, or an `sf` `bbox`.
+#' @param ext Optional spatial filter extent: a named numeric
+#'   `c(xmin = , ymin = , xmax = , ymax = )` (in any order), `terra::ext()`,
+#'   `sf::st_bbox()` or `terrio_ext`. Unnamed numerics are an error.
 #' @param crs Coordinate reference system string when constructing from text,
 #'   WKB, or coordinates.
 #' @param skip Number of initial features to skip (`0L` default).
@@ -201,7 +202,7 @@ tr_vect <- function(
   stop(sprintf("Cannot construct `terrio_vect` from object of class '%s'.", class(x)[1L]), call. = FALSE)
 }
 
-# Normalize an extent (`c(xmin, xmax, ymin, ymax)`, `terrio_ext`, `SpatExtent`, or named `sf` `bbox`)
+# Normalize an extent (named numeric, `terrio_ext`, `SpatExtent`, or `sf` `bbox`)
 # into Rust `VectorOpenOptions::spatial_filter` order `(min_x, min_y, max_x, max_y)`.
 .normalize_filter_ext <- function(ext) {
   if (is.null(ext)) {
@@ -293,8 +294,7 @@ tr_vect <- function(
 #'
 #' @param x A `terrio_vect` (or file path for `tr_layers()`).
 #' @return Character vector (`tr_layers()`, `tr_wkt()`) or a plain `list` of
-#'   `raw` ISO WKB vectors (`tr_wkb()`, regardless of whether `wk` is installed;
-#'   use `wk::as_wkb(x)` for a `"wk_wkb"` vector).
+#'   `raw` ISO WKB vectors (`tr_wkb()`).
 #' @export
 #' @examples
 #' v <- tr_vect("POINT (-99.13 19.43)", crs = "EPSG:4326")

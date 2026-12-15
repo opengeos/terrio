@@ -21,13 +21,15 @@ tr_warp(
 \item{crs}{Target CRS string (\code{"EPSG:3857"}, WKT, PROJ, PROJJSON), or a
 template \code{terrio_rast} from which \code{crs}, \code{ext}, and \code{size} are inherited.}
 
-\item{res}{Optional target resolution \code{c(xres, yres)} (or scalar).}
+\item{res}{Optional target resolution: one number for both axes, or named
+\code{c(x = , y = )}.}
 
 \item{ext}{Optional target extent: a named numeric
 \code{c(xmin = , ymin = , xmax = , ymax = )}, \code{terra::ext()}, \code{sf::st_bbox()} or
 \code{terrio_ext}.}
 
-\item{size}{Optional integer output dimensions \code{c(ncol, nrow)}.}
+\item{size}{Optional output size in pixels, named
+\code{c(width = , height = )}.}
 
 \item{resampling}{Resampling method, as in \verb{gdal raster reproject}: \code{"nearest"}
 (default), \code{"bilinear"},

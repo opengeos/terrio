@@ -64,8 +64,10 @@
 #' @param ... Additional arguments passed to methods.
 #' @param lazy Logical; when `TRUE` (default), opens window-capable formats
 #'   lazily without decoding full pixel arrays into memory.
-#' @param ext Numeric vector `c(xmin, xmax, ymin, ymax)` or `terrio_ext` when
-#'   constructing from a `matrix` or `array`. Defaults to `c(0, ncol, 0, nrow)`.
+#' @param ext Extent when constructing from a `matrix` or `array`: a named numeric
+#'   `c(xmin = , ymin = , xmax = , ymax = )` (in any order), `terra::ext()`,
+#'   `sf::st_bbox()` or `terrio_ext`. Unnamed numerics are an error.
+#'   Defaults to `c(xmin = 0, ymin = 0, xmax = ncol, ymax = nrow)`.
 #' @param crs Coordinate reference system string (`"EPSG:4326"`, WKT, PROJ, or
 #'   PROJJSON) when constructing from a `matrix` or `array`.
 #' @param nodata Optional numeric nodata sentinel value.
@@ -374,7 +376,7 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 
 #' Spatial Extent, Resolution, CRS, and Metadata Inspection
 #'
-#' Query bounding extent (`c(xmin, xmax, ymin, ymax)`), pixel resolution
+#' Query bounding extent, pixel resolution
 #' (`c(xres, yres)`), coordinate reference system metadata, overview pyramid
 #' levels, or structured dataset metadata (`terrio::info`).
 #'
@@ -382,8 +384,8 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 #'   file path.
 #' @param stats Logical; compute band min/max/mean/sd statistics in `tr_info()`.
 #' @return
-#' - `tr_ext()`: Named numeric vector `c(xmin, xmax, ymin, ymax)` of class
-#'   `"terrio_ext"`.
+#' - `tr_ext()`: Named numeric vector `c(xmin, ymin, xmax, ymax)` of class
+#'   `"terrio_ext"`, in GDAL order.
 #' - `tr_res()`: Named numeric vector `c(xres, yres)`.
 #' - `tr_crs()`: Named list of class `"terrio_crs"` containing `input`, `wkt`,
 #'   `proj4`, `projjson`, `epsg`, `is_geographic`, and `is_empty`.
@@ -610,7 +612,7 @@ tr_window <- function(
 #'   `"DEFLATE"`, `"ZSTD"`, `"LZW"`, `"NONE"`, `"WEBP"`, `"JPEG"`). When `NULL`
 #'   (default), uses the target driver's native default (`"DEFLATE"` when
 #'   `cog = TRUE`).
-#' @param cog Logical; write a validated Cloud Optimized GeoTIFF when `TRUE`.
+#' @param cog Logical; write a Cloud Optimized GeoTIFF when `TRUE`.
 #' @param tile_size Optional internal TIFF/COG tile dimension (e.g. `256L` or
 #'   `512L`).
 #' @param overviews Optional integer vector of overview decimation factors (e.g.

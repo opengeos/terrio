@@ -31,7 +31,7 @@ from \code{path} extension when \code{NULL}.}
 (default), uses the target driver's native default (\code{"DEFLATE"} when
 \code{cog = TRUE}).}
 
-\item{cog}{Logical; write a validated Cloud Optimized GeoTIFF when \code{TRUE}.}
+\item{cog}{Logical; write a Cloud Optimized GeoTIFF when \code{TRUE}.}
 
 \item{tile_size}{Optional internal TIFF/COG tile dimension (e.g. \code{256L} or
 \code{512L}).}

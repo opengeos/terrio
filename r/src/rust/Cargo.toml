@@ -9,7 +9,7 @@ resolver = "3"
 [package]
 name = "terrio-r"
 description = "R bindings for terrio"
-version = "0.13.1"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT AND MPL-2.0 AND Apache-2.0"

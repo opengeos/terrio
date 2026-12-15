@@ -54,8 +54,8 @@ SEXP savvy_tr_crop_vect_impl__impl(SEXP c_arg__r, SEXP c_arg__v, SEXP c_arg__mas
     return handle_result(res);
 }
 
-SEXP savvy_tr_dem_impl__impl(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, SEXP c_arg__z_factor, SEXP c_arg__scale, SEXP c_arg__has_scale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__alg, SEXP c_arg__slope_percent, SEXP c_arg__compute_edges) {
-    SEXP res = savvy_tr_dem_impl__ffi(c_arg__r, c_arg__mode, c_arg__band, c_arg__z_factor, c_arg__scale, c_arg__has_scale, c_arg__azimuth, c_arg__altitude, c_arg__alg, c_arg__slope_percent, c_arg__compute_edges);
+SEXP savvy_tr_dem_impl__impl(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, SEXP c_arg__z_factor, SEXP c_arg__scale, SEXP c_arg__has_scale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__alg, SEXP c_arg__shading, SEXP c_arg__slope_percent, SEXP c_arg__compute_edges) {
+    SEXP res = savvy_tr_dem_impl__ffi(c_arg__r, c_arg__mode, c_arg__band, c_arg__z_factor, c_arg__scale, c_arg__has_scale, c_arg__azimuth, c_arg__altitude, c_arg__alg, c_arg__shading, c_arg__slope_percent, c_arg__compute_edges);
     return handle_result(res);
 }
 
@@ -323,7 +323,7 @@ SEXP savvy_TrVect_write_path__impl(SEXP self__, SEXP c_arg__path, SEXP c_arg__dr
 static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_crop_bbox_impl__impl", (DL_FUNC) &savvy_tr_crop_bbox_impl__impl, 2},
     {"savvy_tr_crop_vect_impl__impl", (DL_FUNC) &savvy_tr_crop_vect_impl__impl, 4},
-    {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 11},
+    {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 12},
     {"savvy_tr_drivers_impl__impl", (DL_FUNC) &savvy_tr_drivers_impl__impl, 1},
     {"savvy_tr_info_path_impl__impl", (DL_FUNC) &savvy_tr_info_path_impl__impl, 2},
     {"savvy_tr_is_null_xptr_impl__impl", (DL_FUNC) &savvy_tr_is_null_xptr_impl__impl, 1},

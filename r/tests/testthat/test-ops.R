@@ -8,7 +8,7 @@ test_that("tr_project_xy matches exact analytical Web Mercator meters and sf::sf
   expected_x <- a_wgs84 * (lon * pi / 180.0)
   expected_y <- a_wgs84 * log(tan(pi / 4.0 + (lat * pi / 180.0) / 2.0))
 
-  xy_3857 <- tr_project_xy(cbind(lon, lat), crs = "EPSG:3857", src_crs = "EPSG:4326")
+  xy_3857 <- tr_project_xy(cbind(x = lon, y = lat), crs = "EPSG:3857", src_crs = "EPSG:4326")
   expect_equal(as.numeric(xy_3857), c(expected_x, expected_y), tolerance = 1e-3)
 
   xy_back <- tr_project_xy(xy_3857, crs = "EPSG:4326", src_crs = "EPSG:3857")
@@ -131,3 +131,30 @@ test_that("tr_zonal computes exact fractional pixel-area coverage reductions", {
   expect_equal(zres$max, 30)
 })
 
+
+test_that("tr_dem leaves edge cells as nodata unless compute_edges = TRUE, as gdaldem does", {
+  m <- outer(1:6, 1:6, function(i, j) 3 * i + 4 * j)
+  dem <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 60, ymax = 60), crs = "EPSG:3857")
+  slp <- as.matrix(tr_dem(dem, "slope"), wide = TRUE)
+  expect_true(all(is.na(c(slp[1L, ], slp[6L, ], slp[, 1L], slp[, 6L]))))
+  expect_false(anyNA(slp[2:5, 2:5]))
+  expect_false(anyNA(as.matrix(tr_dem(dem, "slope", compute_edges = TRUE), wide = TRUE)))
+  expect_error(tr_dem(dem, "slope", alg = "Wilson"), "gradient")
+  expect_error(tr_dem(dem, "TPI", alg = "Horn"), "alg")
+})
+
+test_that("coordinates and grid sizes are read by name, never by guessed position", {
+  expect_error(
+    tr_project_xy(data.frame(lat = 19.4, lon = -99.1), crs = "EPSG:3857", src_crs = "EPSG:4326"),
+    "named `x` and `y`"
+  )
+  expect_equal(
+    unname(tr_project_xy(c(-99.1, 19.4), crs = "EPSG:3857", src_crs = "EPSG:4326")),
+    unname(tr_project_xy(cbind(x = -99.1, y = 19.4), crs = "EPSG:3857", src_crs = "EPSG:4326"))
+  )
+  r <- tr_rast(matrix(1, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:3857")
+  expect_error(tr_warp(r, res = c(1, 2)), "must be named")
+  expect_error(tr_warp(r, size = c(2L, 3L)), "must be named")
+  expect_identical(dim(tr_warp(r, size = c(height = 3L, width = 2L))), c(3L, 2L, 1L))
+  expect_identical(dim(tr_warp(r, res = c(y = 2, x = 1))), c(2L, 4L, 1L))
+})

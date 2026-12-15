@@ -10,9 +10,9 @@ tr_project_xy(x, crs, src_crs)
 tr_project(x, crs, ...)
 }
 \arguments{
-\item{x}{For \code{tr_project_xy()}, a 2-column numeric matrix, \code{data.frame}
-(first two numeric columns or \code{x}/\code{y}), or length-2 numeric vector
-\code{c(x, y)}. For \code{tr_project()}, a \code{terrio_vect} or \code{terrio_rast}.}
+\item{x}{For \code{tr_project_xy()}, a matrix or \code{data.frame} with columns named
+\code{x} and \code{y} (other columns are kept), an unnamed 2-column numeric matrix
+read as \verb{(x, y)}, or a length-2 numeric vector \code{c(x, y)}. For \code{tr_project()}, a \code{terrio_vect} or \code{terrio_rast}.}
 
 \item{crs}{Destination CRS string (\code{"EPSG:4326"}, WKT, PROJ, PROJJSON).}
 
@@ -22,7 +22,7 @@ tr_project(x, crs, ...)
 }
 \value{
 For \code{tr_project_xy()}, a 2-column numeric matrix with columns \code{"x"}
-and \code{"y"} (or \code{data.frame} when \code{xy} is a \code{data.frame}). For \code{tr_project()},
+and \code{"y"} (or \code{data.frame} when \code{x} is a \code{data.frame}). For \code{tr_project()},
 a reprojected \code{terrio_vect} or \code{terrio_rast}.
 }
 \description{

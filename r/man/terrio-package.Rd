@@ -4,9 +4,9 @@
 \name{terrio-package}
 \alias{terrio}
 \alias{terrio-package}
-\title{terrio: Geospatial Raster, Vector, and Cube I/O in Pure 'Rust'}
+\title{terrio: Geospatial Raster and Vector I/O and Operations in Pure 'Rust'}
 \description{
-Zero-system-dependency geospatial raster, vector, tile archive, and multidimensional 'Zarr' data input/output and spatial operations powered by pure 'Rust' via 'savvy', requiring no external 'GDAL', 'PROJ', 'GEOS', 'HDF5', or 'SQLite' C/C++ system libraries. Supports Cloud Optimized 'GeoTIFF' ('COG') windowed streaming, overview pyramids, validation, and caller-driven 'HTTP' range requests, 'Zarr' v2/v3 and 'GeoZarr' cubes, 'FlatGeobuf', 'GeoPackage', 'GeoJSON', 'Shapefile', 'PMTiles', and 'MBTiles' archives, coordinate reference system transformations, raster warping, polygon masking and rasterization, point sampling, exact fractional-coverage zonal statistics, contours, and terrain derivatives.
+Reads and writes geospatial rasters and vectors, and reprojects, crops, masks and summarises them, through the pure 'Rust' 'terrio' engine via 'savvy'. Needs no 'GDAL', 'PROJ' or 'GEOS' system libraries; results follow 'GDAL'. Supports lazy windowed and overview reads of Cloud Optimized 'GeoTIFF' ('COG'), 'GeoPackage', 'FlatGeobuf', 'GeoJSON' and 'Shapefile', coordinate transformations, raster warping, polygon crops and masks, zonal statistics and terrain products, and conversion to and from 'terra' and 'sf' objects.
 }
 \seealso{
 Useful links:
@@ -18,7 +18,7 @@ Useful links:
 
 }
 \author{
-\strong{Maintainer}: Angel Luis Robles Fernandez \email{a.l.robles.fernandez@gmail.com} (\href{https://orcid.org/0000-0002-4674-4270}{ORCID})
+\strong{Maintainer}: Andrew Brown \email{brown.andrewg@gmail.com} (\href{https://orcid.org/0000-0002-4565-533X}{ORCID})
 
 Authors:
 \itemize{

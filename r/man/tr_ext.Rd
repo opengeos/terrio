@@ -31,8 +31,8 @@ file path.}
 }
 \value{
 \itemize{
-\item \code{tr_ext()}: Named numeric vector \code{c(xmin, xmax, ymin, ymax)} of class
-\code{"terrio_ext"}.
+\item \code{tr_ext()}: Named numeric vector \code{c(xmin, ymin, xmax, ymax)} of class
+\code{"terrio_ext"}, in GDAL order.
 \item \code{tr_res()}: Named numeric vector \code{c(xres, yres)}.
 \item \code{tr_crs()}: Named list of class \code{"terrio_crs"} containing \code{input}, \code{wkt},
 \code{proj4}, \code{projjson}, \code{epsg}, \code{is_geographic}, and \code{is_empty}.
@@ -42,7 +42,7 @@ installed).
 }
 }
 \description{
-Query bounding extent (\code{c(xmin, xmax, ymin, ymax)}), pixel resolution
+Query bounding extent, pixel resolution
 (\code{c(xres, yres)}), coordinate reference system metadata, overview pyramid
 levels, or structured dataset metadata (\code{terrio::info}).
 }

@@ -12,9 +12,10 @@ tr_dem(
   scale = NULL,
   azimuth = 315,
   altitude = 45,
-  alg = "",
+  alg = NULL,
+  shading = c("standard", "combined", "multidirectional", "igor"),
   slope_percent = FALSE,
-  compute_edges = TRUE
+  compute_edges = FALSE
 )
 }
 \arguments{
@@ -33,21 +34,26 @@ geographic degrees vs. elevation in meters).}
 \item{azimuth, altitude}{Illumination azimuth (default \code{315}) and altitude
 angle in degrees (default \code{45}) for \code{"hillshade"}.}
 
-\item{alg}{Optional algorithm selector: \code{"horn"} (default) or
-\code{"zevenbergen_thorne"} for slope/aspect; \code{"riley"} or \code{"wilson"} for TRI;
-\code{"multidirectional"}, \code{"combined"}, or \code{"igor"} for hillshade.}
+\item{alg}{Optional formula, as \code{gdaldem -alg}: \code{"Horn"} (default) or
+\code{"ZevenbergenThorne"} for hillshade, slope and aspect; \code{"Riley"} (default)
+or \code{"Wilson"} for TRI.}
+
+\item{shading}{Hillshade variant: \code{"standard"} (default), \code{"combined"},
+\code{"multidirectional"} or \code{"igor"}.}
 
 \item{slope_percent}{Logical; express slope as percent rather than degrees.}
 
-\item{compute_edges}{Logical; extrapolate 3x3 neighborhoods at raster borders
-(default \code{TRUE}).}
+\item{compute_edges}{Logical; also compute cells at the raster edge and next
+to nodata (default \code{FALSE}, as in GDAL).}
 }
 \value{
 A \code{terrio_rast}.
 }
 \description{
-Computes GDAL 3.13-conformant terrain analysis products (\code{"hillshade"},
-\code{"slope"}, \code{"aspect"}, \code{"TRI"}, \code{"TPI"}, \code{"roughness"}) on a \code{terrio_rast}.
+Computes terrain products of a \code{terrio_rast} as \code{gdaldem} does
+(\code{"hillshade"}, \code{"slope"}, \code{"aspect"}, \code{"TRI"}, \code{"TPI"}, \code{"roughness"}).
+As in GDAL, cells at the raster edge and next to nodata are nodata unless
+\code{compute_edges = TRUE}.
 }
 \examples{
 m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),

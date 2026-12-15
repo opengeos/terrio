@@ -1,12 +1,16 @@
 Package: terrio
 Type: Package
-Title: Geospatial Raster, Vector, and Cube I/O in Pure 'Rust'
-Version: 0.13.1
+Title: Geospatial Raster and Vector I/O and Operations in Pure 'Rust'
+Version: 0.14.0
 Authors@R: c(
     person(given = "Angel Luis", family = "Robles Fernandez",
-           role = c("aut", "cre"),
+           role = "aut",
            email = "a.l.robles.fernandez@gmail.com",
            comment = c(ORCID = "0000-0002-4674-4270")),
+    person(given = "Andrew", family = "Brown",
+           role = c("aut", "cre"),
+           email = "brown.andrewg@gmail.com",
+           comment = c(ORCID = "0000-0002-4565-533X")),
     person(given = "Qiusheng", family = "Wu",
            role = "cph",
            comment = "Author and copyright holder of upstream 'terrio'"),
@@ -15,16 +19,14 @@ Authors@R: c(
     person(given = "The authors of the dependency Rust crates",
            role = "cph",
            comment = "see inst/COPYRIGHTS for details"))
-Description: Zero-system-dependency geospatial raster, vector, tile archive,
-    and multidimensional 'Zarr' data input/output and spatial operations powered
-    by pure 'Rust' via 'savvy', requiring no external 'GDAL', 'PROJ', 'GEOS',
-    'HDF5', or 'SQLite' C/C++ system libraries. Supports Cloud Optimized
-    'GeoTIFF' ('COG') windowed streaming, overview pyramids, validation, and
-    caller-driven 'HTTP' range requests, 'Zarr' v2/v3 and 'GeoZarr' cubes,
-    'FlatGeobuf', 'GeoPackage', 'GeoJSON', 'Shapefile', 'PMTiles', and 'MBTiles'
-    archives, coordinate reference system transformations, raster warping,
-    polygon masking and rasterization, point sampling, exact fractional-coverage
-    zonal statistics, contours, and terrain derivatives.
+Description: Reads and writes geospatial rasters and vectors, and reprojects,
+    crops, masks and summarises them, through the pure 'Rust' 'terrio' engine
+    via 'savvy'. Needs no 'GDAL', 'PROJ' or 'GEOS' system libraries; results
+    follow 'GDAL'. Supports lazy windowed and overview reads of Cloud Optimized
+    'GeoTIFF' ('COG'), 'GeoPackage', 'FlatGeobuf', 'GeoJSON' and 'Shapefile',
+    coordinate transformations, raster warping, polygon crops and masks, zonal
+    statistics and terrain products, and conversion to and from 'terra' and
+    'sf' objects.
 URL: https://terrio.dev, https://github.com/opengeos/terrio
 BugReports: https://github.com/opengeos/terrio/issues
 License: MPL-2.0

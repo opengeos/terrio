@@ -50,11 +50,13 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #' @param x A `terrio_rast`.
 #' @param crs Target CRS string (`"EPSG:3857"`, WKT, PROJ, PROJJSON), or a
 #'   template `terrio_rast` from which `crs`, `ext`, and `size` are inherited.
-#' @param res Optional target resolution `c(xres, yres)` (or scalar).
+#' @param res Optional target resolution: one number for both axes, or named
+#'   `c(x = , y = )`.
 #' @param ext Optional target extent: a named numeric
 #'   `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`, `sf::st_bbox()` or
 #'   `terrio_ext`.
-#' @param size Optional integer output dimensions `c(ncol, nrow)`.
+#' @param size Optional output size in pixels, named
+#'   `c(width = , height = )`.
 #' @param resampling Resampling method, as in `gdal raster reproject`: `"nearest"`
 #'   (default), `"bilinear"`,
 #'   `"cubic"`, `"cubicspline"`, `"lanczos"`, `"average"`, `"rms"`, `"mode"`,
@@ -84,14 +86,14 @@ tr_warp <- function(
     if (is.null(ext)) ext <- tr_ext(tmpl)
     if (is.null(size) && is.null(res)) {
       d <- dim(tmpl)
-      size <- c(d[2L], d[1L])
+      size <- c(width = d[2L], height = d[1L])
     }
   }
   dst_str <- if (is.null(crs)) "" else as.character(crs)[1L]
   src_str <- if (is.null(src_crs)) "" else as.character(src_crs)[1L]
-  res_vec <- if (is.null(res)) numeric() else as.double(res)
+  res_vec <- if (is.null(res) || length(res) == 1L) as.double(res) else .named_pair(res, c("x", "y"), "res")
   ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
-  sz_vec <- if (is.null(size)) integer() else as.integer(size)
+  sz_vec <- if (is.null(size)) integer() else as.integer(.named_pair(size, c("width", "height"), "size"))
 
   h <- .with_rast_io(x, function(rh) {
     tr_warp_impl(
@@ -114,13 +116,13 @@ tr_warp <- function(
 #' `src_crs` to `crs` via `terrio::crs::Transformer`. `tr_project()`
 #' reprojects either a `terrio_vect` or `terrio_rast`.
 #'
-#' @param x For `tr_project_xy()`, a 2-column numeric matrix, `data.frame`
-#'   (first two numeric columns or `x`/`y`), or length-2 numeric vector
-#'   `c(x, y)`. For `tr_project()`, a `terrio_vect` or `terrio_rast`.
+#' @param x For `tr_project_xy()`, a matrix or `data.frame` with columns named
+#'   `x` and `y` (other columns are kept), an unnamed 2-column numeric matrix
+#'   read as `(x, y)`, or a length-2 numeric vector `c(x, y)`. For `tr_project()`, a `terrio_vect` or `terrio_rast`.
 #' @param crs Destination CRS string (`"EPSG:4326"`, WKT, PROJ, PROJJSON).
 #' @param src_crs Source CRS string.
 #' @return For `tr_project_xy()`, a 2-column numeric matrix with columns `"x"`
-#'   and `"y"` (or `data.frame` when `xy` is a `data.frame`). For `tr_project()`,
+#'   and `"y"` (or `data.frame` when `x` is a `data.frame`). For `tr_project()`,
 #'   a reprojected `terrio_vect` or `terrio_rast`.
 #' @export
 #' @examples
@@ -131,31 +133,22 @@ tr_project_xy <- function(x, crs, src_crs) {
   if (is.numeric(xy) && is.null(dim(xy)) && length(xy) == 2L) {
     xy <- matrix(xy, nrow = 1L, ncol = 2L)
   }
-  if (is_df) {
-    nms <- colnames(xy)
-    xy_cols <- if (!is.null(nms) && all(c("x", "y") %in% nms)) {
-      c(match("x", nms), match("y", nms))
-    } else {
-      num_idx <- which(vapply(xy, is.numeric, logical(1L)))
-      if (length(num_idx) < 2L) {
-        stop("`x` data.frame must have `x` and `y` columns or at least two numeric columns.", call. = FALSE)
-      }
-      num_idx[1:2]
-    }
-    xs <- as.double(xy[[xy_cols[1L]]])
-    ys <- as.double(xy[[xy_cols[2L]]])
-  } else if (is.matrix(xy) && ncol(xy) >= 2L) {
-    nms <- colnames(xy)
-    xy_cols <- if (!is.null(nms) && all(c("x", "y") %in% nms)) {
-      c(match("x", nms), match("y", nms))
-    } else {
-      c(1L, 2L)
-    }
-    xs <- as.double(xy[, xy_cols[1L]])
-    ys <- as.double(xy[, xy_cols[2L]])
-  } else {
-    stop("`x` must be a 2-column matrix, data.frame, or length-2 numeric vector.", call. = FALSE)
+  if (!is_df && !(is.matrix(xy) && is.numeric(xy) && ncol(xy) >= 2L)) {
+    stop("`x` must be a matrix, data.frame, or length-2 numeric vector `c(x, y)`.", call. = FALSE)
   }
+  nms <- colnames(xy)
+  xy_cols <- if (is.null(nms) && !is_df && ncol(xy) == 2L) {
+    c(1L, 2L)
+  } else if (!is.null(nms) && all(c("x", "y") %in% nms)) {
+    c(match("x", nms), match("y", nms))
+  } else {
+    stop(
+      "`x` needs columns named `x` and `y`; only an unnamed 2-column matrix is read by position.",
+      call. = FALSE
+    )
+  }
+  xs <- as.double(xy[, xy_cols[1L], drop = TRUE])
+  ys <- as.double(xy[, xy_cols[2L], drop = TRUE])
   out <- tr_project_xy_impl(xs, ys, as.character(src_crs)[1L], as.character(crs)[1L])
   if (is_df) {
     res_df <- xy
@@ -248,8 +241,10 @@ tr_zonal <- function(
 
 #' Digital Elevation Model (DEM) Terrain Derivatives
 #'
-#' Computes GDAL 3.13-conformant terrain analysis products (`"hillshade"`,
-#' `"slope"`, `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`) on a `terrio_rast`.
+#' Computes terrain products of a `terrio_rast` as `gdaldem` does
+#' (`"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`).
+#' As in GDAL, cells at the raster edge and next to nodata are nodata unless
+#' `compute_edges = TRUE`.
 #'
 #' @param x A `terrio_rast`.
 #' @param mode Terrain product: `"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`,
@@ -260,12 +255,14 @@ tr_zonal <- function(
 #'   geographic degrees vs. elevation in meters).
 #' @param azimuth,altitude Illumination azimuth (default `315`) and altitude
 #'   angle in degrees (default `45`) for `"hillshade"`.
-#' @param alg Optional algorithm selector: `"horn"` (default) or
-#'   `"zevenbergen_thorne"` for slope/aspect; `"riley"` or `"wilson"` for TRI;
-#'   `"multidirectional"`, `"combined"`, or `"igor"` for hillshade.
+#' @param alg Optional formula, as `gdaldem -alg`: `"Horn"` (default) or
+#'   `"ZevenbergenThorne"` for hillshade, slope and aspect; `"Riley"` (default)
+#'   or `"Wilson"` for TRI.
+#' @param shading Hillshade variant: `"standard"` (default), `"combined"`,
+#'   `"multidirectional"` or `"igor"`.
 #' @param slope_percent Logical; express slope as percent rather than degrees.
-#' @param compute_edges Logical; extrapolate 3x3 neighborhoods at raster borders
-#'   (default `TRUE`).
+#' @param compute_edges Logical; also compute cells at the raster edge and next
+#'   to nodata (default `FALSE`, as in GDAL).
 #' @return A `terrio_rast`.
 #' @export
 #' @examples
@@ -282,10 +279,12 @@ tr_dem <- function(
     scale = NULL,
     azimuth = 315,
     altitude = 45,
-    alg = "",
+    alg = NULL,
+    shading = c("standard", "combined", "multidirectional", "igor"),
     slope_percent = FALSE,
-    compute_edges = TRUE) {
+    compute_edges = FALSE) {
   mode <- match.arg(mode)
+  shading <- match.arg(shading)
   has_sc <- !is.null(scale) && !is.na(scale)
   sc_val <- if (has_sc) as.double(scale)[1L] else 1.0
   h <- .with_rast_io(x, function(rh) {
@@ -298,10 +297,19 @@ tr_dem <- function(
       has_sc,
       as.double(azimuth)[1L],
       as.double(altitude)[1L],
-      as.character(alg)[1L],
+      if (is.null(alg)) "" else as.character(alg)[1L],
+      shading,
       isTRUE(slope_percent),
       isTRUE(compute_edges)
     )
   })
   .new_terrio_rast(h)
+}
+
+# A length-2 input whose order is ambiguous, read only by name.
+.named_pair <- function(v, nms, arg) {
+  if (length(v) != 2L || !all(nms %in% names(v))) {
+    stop(sprintf("`%s` must be named, e.g. `c(%s = , %s = )`.", arg, nms[1L], nms[2L]), call. = FALSE)
+  }
+  as.double(v[nms])
 }
