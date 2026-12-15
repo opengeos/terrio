@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextvars
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from itertools import accumulate
 from typing import Any
 
@@ -155,12 +157,24 @@ def reproject_dask(
     warper = _terrio.RegionWarp(src_nodata=[nodata], **grid)
     fill = _warp_fill_scalar(init, data.dtype)
     lead = data.chunks[:-2]
+    regions = [
+        (x, y, width, height)
+        for y, height in zip(accumulate(rows, initial=0), rows, strict=False)
+        for x, width in zip(accumulate(cols, initial=0), cols, strict=False)
+    ]
+    # `source_window` transforms without the GIL, so the chunks' windows are found in parallel,
+    # each in a copy of this context: a `terrio.cancel_scope` in effect still applies.
+    with ThreadPoolExecutor() as pool:
+        found = [
+            pool.submit(contextvars.copy_context().run, warper.source_window, r) for r in regions
+        ]
+    windows = iter([f.result() for f in found])
     blocks: list[list[Any]] = []
     for y, height in zip(accumulate(rows, initial=0), rows, strict=False):
         blocks.append([])
         for x, width in zip(accumulate(cols, initial=0), cols, strict=False):
             region = (x, y, width, height)
-            window = warper.source_window(region)
+            window = next(windows)
             out_chunks = (*lead, (height,), (width,))
             if window is None or not (window[2] and window[3]):
                 shape = (*data.shape[:-2], height, width)

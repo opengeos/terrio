@@ -25,6 +25,7 @@ from affine import Affine  # noqa: E402
 import terrio  # noqa: E402
 import terrio.rio as rio  # noqa: E402
 import terrio.xarray as txr  # noqa: E402
+from terrio.errors import CancelledError  # noqa: E402
 from terrio.rio import _tiff  # noqa: E402
 from terrio.xarray import _io  # noqa: E402
 from terrio.xarray.exceptions import MissingCRS  # noqa: E402
@@ -876,6 +877,16 @@ def test_reproject_of_a_dask_array_computes_the_chunks_it_needs():
     xr.testing.assert_identical(
         match.compute(), _utm(data).terrio.reproject_match(expected, resampling="bilinear")
     )
+
+
+def test_reproject_of_a_dask_array_stops_in_a_cancelled_scope():
+    """The chunks' source windows, found in parallel, check the caller's cancellation scope."""
+    da = _utm(dask.array.zeros((300, 300), chunks=(100, 90)))
+    token = terrio.CancelToken()
+    token.cancel()
+    with terrio.cancel_scope(token), pytest.raises(CancelledError):
+        da.terrio.reproject("EPSG:4326", chunks=50)
+    assert dask.is_dask_collection(da.terrio.reproject("EPSG:4326", chunks=50).data)
 
 
 def test_reproject_chunks_by_dimension():
