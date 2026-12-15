@@ -47,7 +47,8 @@ Query bounding extent (\code{c(xmin, xmax, ymin, ymax)}), pixel resolution
 levels, or structured dataset metadata (\code{terrio::info}).
 }
 \examples{
-r <- tr_rast(matrix(1:16, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
+r <- tr_rast(matrix(1:16, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+             crs = "EPSG:4326")
 tr_ext(r)
 tr_res(r)
 tr_crs(r)$epsg

@@ -78,7 +78,8 @@
 #' @export
 #' @examples
 #' m <- matrix(seq_len(12), nrow = 3, ncol = 4, byrow = TRUE)
-#' r <- tr_rast(m, ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 21), crs = "EPSG:4326", names = "elev")
+#' r <- tr_rast(m, ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 21),
+#'              crs = "EPSG:4326", names = "elev")
 #' r
 #' dim(r)
 #' tr_ext(r)
@@ -391,7 +392,8 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 #'   installed).
 #' @export
 #' @examples
-#' r <- tr_rast(matrix(1:16, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
+#' r <- tr_rast(matrix(1:16, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4),
+#'              crs = "EPSG:4326")
 #' tr_ext(r)
 #' tr_res(r)
 #' tr_crs(r)$epsg

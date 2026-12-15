@@ -24,7 +24,8 @@ WKT/GeoJSON string.}
 A cropped (and optionally masked) \code{terrio_rast}.
 }
 \description{
-Crops a \code{terrio_rast} to an extent, snapped outward to the source grid as \verb{gdal raster clip --bbox} does (the
+Crops a \code{terrio_rast} to an extent, snapped outward to the source grid as
+\verb{gdal raster clip --bbox} does (the
 extent must lie within the raster), or a
 vector cutline (\code{terrio_vect}, \code{sf}, \code{SpatVector}, WKT/GeoJSON string) using
 lazy window reads. When \code{mask = TRUE} and \code{y} is a polygon vector, pixels

@@ -3,7 +3,8 @@
 
 #' Crop and optionally Mask a Raster
 #'
-#' Crops a `terrio_rast` to an extent, snapped outward to the source grid as `gdal raster clip --bbox` does (the
+#' Crops a `terrio_rast` to an extent, snapped outward to the source grid as
+#' `gdal raster clip --bbox` does (the
 #' extent must lie within the raster), or a
 #' vector cutline (`terrio_vect`, `sf`, `SpatVector`, WKT/GeoJSON string) using
 #' lazy window reads. When `mask = TRUE` and `y` is a polygon vector, pixels
@@ -64,7 +65,8 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #' @return A warped `terrio_rast`.
 #' @export
 #' @examples
-#' r <- tr_rast(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20), crs = "EPSG:4326")
+#' r <- tr_rast(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
+#'              crs = "EPSG:4326")
 #' rw <- tr_warp(r, "EPSG:3857", resampling = "bilinear")
 #' tr_crs(rw)$epsg
 tr_warp <- function(
