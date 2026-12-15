@@ -1054,8 +1054,8 @@ impl Dataset {
     /// (`ZSTD` is compressed with `zrip`, which writes levels outside -7 to 4, the default 9
     /// included, at the nearest), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`,
     /// `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME`, FlatGeobuf
-    /// `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION`, vector tile `MAXZOOM`...; a name no writer of the output takes is
-    /// an error, and outputs other than XLSX and vector tiles take both the CSV and
+    /// `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION`, vector tile `MAXZOOM`...; a name no writer of
+    /// the output takes is an error, and outputs other than XLSX and vector tiles take both the CSV and
     /// the GeoJSON names, each for its own format only), for rasters `srcwin`, `overview`, `bands`, `compress`
     /// (GeoTIFF/COG: `NONE`, `LZW`, `DEFLATE`, `PACKBITS`, `ZSTD`, `LERC`, `LERC_DEFLATE`,
     /// `LERC_ZSTD`, `JXL`, `JPEG`), `tileSize` and `creationOptions` (GDAL's: `MAX_Z_ERROR`,
