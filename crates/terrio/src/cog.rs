@@ -2512,8 +2512,9 @@ impl LazyRaster {
         {
             header.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
         }
-        // A COG write holds a slab and overview copies besides: its strips stay as they were.
-        // Tiled sources also keep `strip_rows`, even when a single tile covers the full width.
+        // Strips of about 32 MB, or a row of blocks when that is larger. Only a GeoTIFF in strips
+        // copied to a GeoTIFF takes larger ones: its blocks may be as wide as the image. A COG holds
+        // a slab and overview copies besides.
         let block_width = match &self.inner {
             Inner::Tiff(t) if driver != Some(RasterDriver::Cog) && !t.levels[0].tiled => Some(t.levels[0].block.0),
             _ => None,
@@ -2824,22 +2825,28 @@ impl LazyRaster {
         header
     }
 
+    /// The rows of the strips overview `i`, of `width` pixels, is copied to a COG in, and whether
+    /// they are whole rows of its blocks.
+    fn overview_strip_rows(&self, i: usize, width: usize) -> (usize, bool) {
+        let (bands, value_size) = (self.band_count(), self.data_type().size_bytes());
+        let block = match &self.inner {
+            Inner::Tiff(t) => t.levels.get(i + 1).map(|l| l.block.1),
+            _ => None,
+        };
+        let aligned = crate::ops::strips::bounded_alignment(width, bands, value_size, block);
+        (crate::ops::strips::strip_rows_of_blocks(width, bands, value_size, aligned, None), aligned.is_some())
+    }
+
     /// The rows of the overviews `copy` describes, written to `out` a strip at a time, each strip
-    /// of the rows of the overview's blocks that fit about 64 MB.
+    /// of the rows of the overview's blocks that fit about 32 MB.
     pub(crate) fn write_overviews(
         &mut self,
         copy: &crate::ops::strips::OverviewCopy,
         out: &mut crate::ops::strips::StripWriter,
         source_mask: bool,
     ) -> Result<()> {
-        let (bands, value_size) = (self.band_count(), self.data_type().size_bytes());
         for (i, &(width, height)) in copy.sizes.iter().enumerate() {
-            let block = match &self.inner {
-                Inner::Tiff(t) => t.levels.get(i + 1).map(|l| l.block.1),
-                _ => None,
-            };
-            let aligned = crate::ops::strips::bounded_alignment(width, bands, value_size, block);
-            let rows = crate::ops::strips::strip_rows(width, bands, value_size, aligned);
+            let (rows, aligned) = self.overview_strip_rows(i, width);
             let read = WindowOptions { bands: Vec::new(), overview: Some(i) };
             // As the full resolution's strips (see `LazyRaster::write`).
             for y in (0..height).step_by(rows) {
@@ -2852,7 +2859,7 @@ impl LazyRaster {
                     None
                 };
                 let mut pixels = || self.read_window(window, &read);
-                let data = if aligned.is_some() { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
+                let data = if aligned { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
                 out.write_level(i + 1, data, window.height, mask)?;
             }
         }
@@ -6235,6 +6242,24 @@ mod tests {
         assert_eq!(pixels.load(Ordering::Relaxed), 36);
     }
 
+    /// Copied overviews are held in strips of the size of the full resolution's.
+    #[test]
+    fn copied_overviews_are_read_in_strips_of_32_mb() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overviews.tif").to_string_lossy().into_owned();
+        let cfg = crate::RasterConfig { cols: 256, rows: 256, bands: 1, data_type: DataType::U16, nodata: 0.0, ..Default::default() };
+        let ds = RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0; 256 * 256]).unwrap(), true);
+        let options =
+            crate::RasterWriteOptions { tile_size: Some(64), creation_options: vec![("TILED".into(), "YES".into())], ..Default::default() };
+        crate::write_raster_dataset(&ds, &path, &options).unwrap();
+        let levels = crate::ops::overview::OverviewOptions { levels: vec![2], ..Default::default() };
+        crate::ops::overview::add_overviews(&path, &levels).unwrap();
+        let r = LazyRaster::open(&path).unwrap();
+        // As wide as a 65536-pixel-wide source's first overview: 64 KB a row. A memory limit may lower it.
+        let (rows, aligned) = r.overview_strip_rows(0, 32768);
+        assert!(aligned && rows <= 512, "{rows} rows of 64 KB");
+    }
+
     /// A masked input larger than one strip must never be requested whole, for pixels or masks.
     #[test]
     fn masked_geotiff_writes_keep_pixel_and_mask_reads_windowed() {
@@ -6277,8 +6302,8 @@ mod tests {
         source
             .write(path.to_str().unwrap(), &crate::RasterWriteOptions { compression: Some("DEFLATE".into()), ..Default::default() })
             .unwrap();
-        // A pixel read and a mask read per strip (two strips of 64 MiB; more under a memory limit).
-        let strips = HEIGHT.div_ceil(crate::ops::strips::strip_rows(WIDTH, 1, 8, Some(16)));
+        // A pixel read and a mask read per strip (three strips of 32 MiB; more under a memory limit).
+        let strips = HEIGHT.div_ceil(crate::ops::strips::strip_rows_of_blocks(WIDTH, 1, 8, Some(16), None));
         assert_eq!(reads.load(Ordering::Relaxed), 2 * strips);
         let mut output = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
         let window = Window::new(WIDTH / 2 - 1, HEIGHT - 2, 2, 2);
