@@ -1551,7 +1551,8 @@ impl ParquetEncoder {
             covering_name: self.options.covering_name(),
             crs: self.crs.clone(),
             geo: GeoStats::default(),
-            zstd: (cfg!(not(feature = "libzstd")) && self.options.compression == ParquetCompression::Zstd).then(|| self.options.level()),
+            zrip_level: (cfg!(not(feature = "libzstd")) && self.options.compression == ParquetCompression::Zstd)
+                .then(|| self.options.level()),
         })
     }
 
@@ -1665,7 +1666,7 @@ pub(crate) struct ParquetFileWriter<W: std::io::Write + Send> {
     geo: GeoStats,
     /// The Zstandard level of a ZSTD file written without the `libzstd` feature: its chunks are
     /// encoded uncompressed and compressed with `zrip` (`geoparquet_zstd::compress_chunks`).
-    zstd: Option<i32>,
+    zrip_level: Option<i32>,
 }
 
 impl<W: std::io::Write + Send> ParquetFileWriter<W> {
@@ -1714,7 +1715,7 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
             }
             writer.close().map_err(|e| perr(&e))
         });
-        if let Some(level) = self.zstd {
+        if let Some(level) = self.zrip_level {
             let chunks = chunks.into_iter().collect::<Result<Vec<_>>>()?;
             let root = self.writer.schema_descr().root_schema_ptr();
             let compressed = geoparquet_zstd::compress_chunks(chunks, root, level).map_err(|e| perr(&e))?;
