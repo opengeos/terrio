@@ -63,7 +63,8 @@
 #'   3D numeric `array` (`c(nrow, ncol, nlyr)`), or `SpatRaster`.
 #' @param ... Additional arguments passed to methods.
 #' @param lazy Logical; when `TRUE` (default), opens window-capable formats
-#'   lazily without decoding full pixel arrays into memory.
+#'   lazily without decoding full pixel arrays into memory, and reads other
+#'   formats whole. An error opening the file is reported, not retried.
 #' @param ext Extent when constructing from a `matrix` or `array`: a named numeric
 #'   `c(xmin = , ymin = , xmax = , ymax = )` (in any order), `terra::ext()`,
 #'   `sf::st_bbox()` or `terrio_ext`. Unnamed numerics are an error.
@@ -631,52 +632,62 @@ tr_write <- function(
     use_staging <- TRUE
   }
 
-  write_target <- if (use_staging) {
-    parent_dir <- dirname(normalizePath(path, mustWork = FALSE))
-    ext_sfx <- tools::file_ext(path)
-    sfx <- if (nzchar(ext_sfx)) paste0(".", ext_sfx) else ""
-    tempfile(pattern = paste0(".terrio_stage_", basename(path), "_"), tmpdir = parent_dir, fileext = sfx)
-  } else {
-    path
+  # Staged writes go to a fresh sibling directory under the target's own name, so every file a
+  # writer produces (a shapefile's .shx, .dbf, .prj and .cpg included) moves into place together.
+  parent_dir <- dirname(normalizePath(path, mustWork = FALSE))
+  stage_dir <- if (use_staging) tempfile(pattern = paste0(".terrio_stage_", basename(path), "_"), tmpdir = parent_dir) else NULL
+  if (use_staging && !dir.create(stage_dir)) {
+    stop(sprintf("Failed to create a staging directory next to '%s'.", path), call. = FALSE)
   }
+  write_target <- if (use_staging) file.path(stage_dir, basename(path)) else path
   keep_staged <- FALSE
   if (use_staging) {
-    on.exit(
-      if (!keep_staged && (file.exists(write_target) || dir.exists(write_target))) {
-        unlink(write_target, recursive = TRUE)
-      },
-      add = TRUE
-    )
+    on.exit(if (!keep_staged) unlink(stage_dir, recursive = TRUE), add = TRUE)
+  }
+
+  # The existing files the new output replaces: the target, the files the writer produced, and,
+  # for a shapefile, its other sidecars, so no stale .shx or .dbf is left beside a new .shp.
+  replaced_paths <- function(staged) {
+    names <- c(basename(path), staged)
+    if (tolower(tools::file_ext(path)) == "shp") {
+      stem <- tools::file_path_sans_ext(basename(path))
+      names <- c(names, paste0(stem, ".", c("shx", "dbf", "prj", "cpg", "qix", "sbn", "sbx", "qpj")))
+    }
+    out <- file.path(parent_dir, unique(names))
+    out[file.exists(out) | dir.exists(out)]
   }
 
   commit_staged <- function() {
     if (!use_staging) return(invisible(path))
-    backup_path <- NULL
-    if (dir.exists(path) || file.exists(path)) {
-      parent_dir <- dirname(normalizePath(path, mustWork = FALSE))
-      backup_path <- tempfile(pattern = paste0(".terrio_bak_", basename(path), "_"), tmpdir = parent_dir)
-      if (!file.rename(path, backup_path)) {
-        stop(sprintf("Failed to back up existing target '%s' before staged replacement.", path), call. = FALSE)
+    staged <- list.files(stage_dir, all.files = TRUE, no.. = TRUE)
+    old <- replaced_paths(staged)
+    backup_dir <- tempfile(pattern = paste0(".terrio_bak_", basename(path), "_"), tmpdir = parent_dir)
+    if (length(old) && !dir.create(backup_dir)) {
+      stop(sprintf("Failed to back up existing target '%s' before staged replacement.", path), call. = FALSE)
+    }
+    backups <- file.path(backup_dir, basename(old))
+    restore <- function(moved_new) {
+      unlink(moved_new, recursive = TRUE)
+      back <- file.exists(backups) | dir.exists(backups)
+      ok <- all(file.rename(backups[back], old[back]))
+      if (!ok) keep_staged <<- TRUE
+      ok
+    }
+    if (length(old) && !all(file.rename(old, backups))) {
+      restore(character())
+      stop(sprintf("Failed to back up existing target '%s' before staged replacement.", path), call. = FALSE)
+    }
+    dest <- file.path(parent_dir, staged)
+    if (!all(file.rename(file.path(stage_dir, staged), dest))) {
+      if (!restore(dest)) {
+        stop(
+          sprintf("Failed to replace '%s'; original files preserved in '%s' and staged output in '%s'.", path, backup_dir, stage_dir),
+          call. = FALSE
+        )
       }
+      stop(sprintf("Failed to replace '%s' from staged output; original target restored.", path), call. = FALSE)
     }
-    if (!file.rename(write_target, path)) {
-      if (!is.null(backup_path)) {
-        if (!file.rename(backup_path, path)) {
-          keep_staged <<- TRUE
-          stop(
-            sprintf(
-              "Failed to replace '%s'; original backup preserved at '%s' and staged output preserved at '%s'.",
-              path, backup_path, write_target
-            ),
-            call. = FALSE
-          )
-        }
-      }
-      stop(sprintf("Failed to replace '%s' from staged output '%s'; original target restored.", path, write_target), call. = FALSE)
-    }
-    if (!is.null(backup_path) && (file.exists(backup_path) || dir.exists(backup_path))) {
-      unlink(backup_path, recursive = TRUE)
-    }
+    unlink(backup_dir, recursive = TRUE)
     invisible(path)
   }
 

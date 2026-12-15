@@ -179,3 +179,26 @@ test_that("review fixes: named points, mask needs polygons, bad indices, lat/lon
   expect_error(tr_write(r, tf, overwrite = TRUE, driver = "NoSuchDriver"))
   expect_identical(readBin(tf, "raw", file.size(tf)), before)
 })
+
+test_that("review fixes: shapefile overwrite keeps sidecars in step, crs applies to sf input", {
+  d <- tempfile("shp")
+  dir.create(d)
+  on.exit(unlink(d, recursive = TRUE), add = TRUE)
+  shp <- file.path(d, "pts.shp")
+  tr_write(tr_vect(cbind(x = 1:3, y = 1:3), crs = "EPSG:4326"), shp)
+  tr_write(tr_vect(cbind(x = 1:5, y = 1:5), crs = "EPSG:4326"), shp, overwrite = TRUE)
+  expect_equal(dim(tr_vect(shp))[1L], 5L)
+  expect_false(any(grepl("^\\.terrio_", list.files(d, all.files = TRUE))))
+
+  skip_if_not_installed("sf")
+  s <- sf::st_as_sf(data.frame(x = 1, y = 2), coords = c("x", "y"))
+  expect_match(tr_crs(tr_vect(s, crs = "EPSG:3857"))$wkt, "Pseudo-Mercator")
+})
+
+test_that("a SpatVector's WKB round-trips", {
+  skip_if_not_installed("terra")
+  sv <- terra::vect(c("POLYGON ((0 0, 1 0, 1 1, 0 0))", "POLYGON ((0 1, 1 1, 1 2, 0 1))"), crs = "EPSG:4326")
+  v <- as_terrio(sv)
+  expect_equal(dim(v)[1L], 2L)
+  expect_equal(unname(tr_ext(v)), c(0, 0, 1, 2))
+})

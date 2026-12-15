@@ -23,7 +23,8 @@ tr_rast(
 \item{...}{Additional arguments passed to methods.}
 
 \item{lazy}{Logical; when \code{TRUE} (default), opens window-capable formats
-lazily without decoding full pixel arrays into memory.}
+lazily without decoding full pixel arrays into memory, and reads other
+formats whole. An error opening the file is reported, not retried.}
 
 \item{ext}{Extent when constructing from a \code{matrix} or \code{array}: a named numeric
 \code{c(xmin = , ymin = , xmax = , ymax = )} (in any order), \code{terra::ext()},

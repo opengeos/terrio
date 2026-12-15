@@ -92,7 +92,8 @@
 #'   `c(xmin = , ymin = , xmax = , ymax = )` (in any order), `terra::ext()`,
 #'   `sf::st_bbox()` or `terrio_ext`. Unnamed numerics are an error.
 #' @param crs Coordinate reference system string when constructing from text,
-#'   WKB, or coordinates.
+#'   WKB, or coordinates. For `sf`, `sfc` and `SpatVector` input it replaces
+#'   the object's own CRS.
 #' @param skip Number of initial features to skip (`0L` default).
 #' @param max_features Maximum number of features to read (`-1L` for all).
 #' @param geom_cols Character vector of length 2 naming coordinate columns when
@@ -125,7 +126,9 @@ tr_vect <- function(
     return(x)
   }
   if (inherits(x, c("sf", "sfc", "SpatVector"))) {
-    return(as_terrio(x, crs = crs))
+    out <- as_terrio(x)
+    if (nzchar(crs)) tr_crs(out) <- crs
+    return(out)
   }
   bbox_vec <- .normalize_filter_ext(ext)
 

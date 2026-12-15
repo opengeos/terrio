@@ -121,14 +121,9 @@ fn build_write_options(
 #[savvy]
 impl TrRast {
     pub fn open_path(path: &str, lazy: bool) -> savvy::Result<Self> {
+        // Core reads formats without a windowed reader whole, so its errors are real ones.
         if lazy {
-            match LazyRaster::open(path) {
-                Ok(l) => Ok(Self::from_lazy(l)),
-                Err(_) => {
-                    let ds = terrio::open_raster(path).map_err(to_err)?;
-                    Ok(Self::from_dataset(ds))
-                }
-            }
+            Ok(Self::from_lazy(LazyRaster::open(path).map_err(to_err)?))
         } else {
             let ds = terrio::open_raster(path).map_err(to_err)?;
             Ok(Self::from_dataset(ds))
@@ -138,13 +133,7 @@ impl TrRast {
     pub fn open_bytes(raw: RawSexp, name: &str, lazy: bool) -> savvy::Result<Self> {
         let bytes = raw.as_slice().to_vec();
         if lazy {
-            match terrio::memory::open_raster_lazy_bytes(bytes.clone(), name) {
-                Ok(l) => Ok(Self::from_lazy(l)),
-                Err(_) => {
-                    let ds = terrio::memory::open_raster_bytes(bytes, name).map_err(to_err)?;
-                    Ok(Self::from_dataset(ds))
-                }
-            }
+            Ok(Self::from_lazy(terrio::memory::open_raster_lazy_bytes(bytes, name).map_err(to_err)?))
         } else {
             let ds = terrio::memory::open_raster_bytes(bytes, name).map_err(to_err)?;
             Ok(Self::from_dataset(ds))

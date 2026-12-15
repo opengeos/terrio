@@ -269,12 +269,14 @@ impl TrVect {
     // Copy-on-modify CRS replacement returning a new `TrVect`.
     pub fn with_crs(&self, crs: &str) -> savvy::Result<Self> {
         let srs_opt = parse_srs_opt(crs)?;
-        let mut layer = self.active_layer()?.clone();
+        // Every layer is kept; only the active one takes the new CRS.
+        let mut layers = self.ds.layers.clone();
+        let layer = layers.get_mut(self.layer_idx).ok_or_else(|| savvy::Error::new("VectorDataset has no layers"))?;
         match srs_opt {
-            Some(srs) => srs.apply_to_layer(&mut layer),
+            Some(srs) => srs.apply_to_layer(layer),
             None => layer.crs = None,
         }
-        Ok(Self::from_layer(layer, self.ds.driver))
+        Ok(Self { ds: VectorDataset::new(layers, self.ds.driver), layer_idx: self.layer_idx })
     }
 
     pub fn field_names(&self) -> savvy::Result<Sexp> {
@@ -506,7 +508,15 @@ fn iso_date_to_days(s: &str) -> Option<i64> {
     let y: i64 = s[..4].parse().ok()?;
     let m: i64 = s[5..7].parse().ok()?;
     let d: i64 = s[8..10].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&d) {
         return None;
     }
     let y = if m <= 2 { y - 1 } else { y };
@@ -528,5 +538,9 @@ mod date_tests {
         assert_eq!(iso_date_to_days("1969-12-31"), Some(-1));
         assert_eq!(iso_date_to_days("2020/01/02"), None);
         assert_eq!(iso_date_to_days("2020-13-01"), None);
+        assert_eq!(iso_date_to_days("2021-02-31"), None);
+        assert_eq!(iso_date_to_days("2021-02-29"), None);
+        assert_eq!(iso_date_to_days("2020-02-29"), Some(18321));
+        assert_eq!(iso_date_to_days("2021-04-31"), None);
     }
 }

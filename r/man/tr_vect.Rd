@@ -29,7 +29,8 @@ or \code{SpatVector}.}
 \code{sf::st_bbox()} or \code{terrio_ext}. Unnamed numerics are an error.}
 
 \item{crs}{Coordinate reference system string when constructing from text,
-WKB, or coordinates.}
+WKB, or coordinates. For \code{sf}, \code{sfc} and \code{SpatVector} input it replaces
+the object's own CRS.}
 
 \item{skip}{Number of initial features to skip (\code{0L} default).}
 
