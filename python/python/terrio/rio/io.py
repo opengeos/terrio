@@ -2746,6 +2746,9 @@ class DatasetWriter(DatasetReader):
     _overview_data: list[Any] = []
     # The temporary file that holds the pixels, above the in-memory limit.
     _data_spill: _Spill | None = None
+    # Whether a Zarr store is written block by block (`_start_zarr_blocks`) rather than from pixels
+    # the dataset holds, which it then does not.
+    _zarr_blocks = False
 
     def __init__(
         self,
@@ -2807,6 +2810,8 @@ class DatasetWriter(DatasetReader):
         rpcs = kwargs.pop("rpcs", None)
         copy_of = kwargs.pop("_copy_of", None)
         copy_mask = bool(kwargs.pop("_copy_mask", False))
+        # A Zarr store written block by block (`_start_zarr_blocks`): no pixels are held.
+        self._zarr_blocks = bool(kwargs.pop("_zarr_blocks", False))
         self._overview_data = list(kwargs.pop("_overview_data", None) or [])
         complex_sample = kwargs.pop("_complex_dtype", None)
         if mode in ("w", "w+"):
@@ -2867,6 +2872,8 @@ class DatasetWriter(DatasetReader):
             ):
                 self._copy_of = copy_of
                 self._copy_mask = copy_mask
+                self._data = np.empty((0, 0, 0), storage_dtype)
+            elif self._zarr_blocks:
                 self._data = np.empty((0, 0, 0), storage_dtype)
             else:
                 fill = self._nodata if self._nodata is not None else 0
@@ -3730,12 +3737,16 @@ class DatasetWriter(DatasetReader):
             ResourceLimitError: If a resource policy refuses the write.
             RasterioIOError: If the file cannot otherwise be written.
         """
+        if self._zarr_blocks:
+            # The store's pixels were written block by block: overviews, resampled from the
+            # whole array, would be lost without notice.
+            if self._overview_factors or self._overview_data:
+                raise RasterioIOError("Zarr overviews are not written block by block")
+            if self.structure.colormap or self._mask is not None:
+                raise RasterioIOError("a colormap or mask is not written block by block")
+            return
         s = self.structure
-        t = self._transform
-        georef = not (t == Affine.identity() or [abs(v) for v in t[:6]] == [0, 1, 0, 0, 0, 1])
-        gt = t.to_gdal() if georef else (0.0, 1.0, 0.0, float(self.height), 0.0, -1.0)
-        crs_obj = self._crs if self._crs is not None else (self._gcp_crs if self._gcps else None)
-        crs = crs_obj.to_wkt() if crs_obj else None
+        georef, gt, crs = self._georeferencing()
         # The GeoTIFF writer writes `AREA_OR_POINT=Point` as the key RasterPixelIsPoint; other
         # formats have no raster type to write it to. The key needs a CRS (of the dataset or of its
         # GCPs): alone, it would stand for a local CRS, so without one the raster stays PixelIsArea.
@@ -3794,41 +3805,7 @@ class DatasetWriter(DatasetReader):
             self._options.pop("PHOTOMETRIC", None)
         opts = dict(self._options)
         compress = opts.pop("COMPRESS", None)
-        band_md: list[dict[str, Any]] = []
-        defaults = self._new_structure_defaults()
-        # JP2 needs the whole role vector: once any role is written, omitted entries mean
-        # Undefined rather than the band-count default, so every role is sent explicitly.
-        inherited_associations = getattr(self, "_jp2_associations", [])
-        explicit_jp2_roles = (
-            self._colorinterp_set or bool(inherited_associations)
-        ) and _terrio.canonical_driver_name(driver) == "JP2"
-        # GDAL 3.13.3 ignores the interpretations set on the first three bands of a YCbCr
-        # GeoTIFF it creates: they read red, green and blue, where the writer, as GDAL's
-        # CreateCopy, keeps those other than Undefined.
-        ycbcr = (
-            _terrio.canonical_driver_name(driver) == "GTIFF"
-            and opts.get("PHOTOMETRIC", "").upper() == "YCBCR"
-        )
-        for b in range(self._count):
-            md: dict[str, Any] = {}
-            if s.descriptions[b]:
-                md["description"] = s.descriptions[b]
-            if s.scales[b] != 1.0:
-                md["scale"] = float(s.scales[b])
-            if s.offsets[b] != 0.0:
-                md["offset"] = float(s.offsets[b])
-            if s.units[b]:
-                md["unit"] = s.units[b]
-            if s.band_tags[b]:
-                md["items"] = dict(s.band_tags[b])
-            ci = s.colorinterp[b]
-            if (ci != defaults[b] or explicit_jp2_roles) and not (
-                (ci == ColorInterp.palette and s.colormap) or (ycbcr and b < 3)
-            ):
-                md["color_interp"] = _tiff.COLOR_INTERP_NAMES.get(ci, "Undefined")
-            if b < len(inherited_associations) and inherited_associations[b] is not None:
-                md["color_association"] = inherited_associations[b]
-            band_md.append(md)
+        band_md = self._band_metadata()
         colormap: list[tuple[int, int, int, int]] | None = None
         if s.colormap:
             n = 65536 if self._dtype == "uint16" else 256
@@ -3904,6 +3881,106 @@ class DatasetWriter(DatasetReader):
                 raise
             raise RasterioIOError(f"Write failed: {err}") from err
         self._dirty = False
+
+    def _georeferencing(self) -> tuple[bool, Sequence[float], str | None]:
+        """The geotransform and CRS the file is written with.
+
+        Returns:
+            tuple: Whether the dataset is georeferenced, its GDAL geotransform (north-up pixels
+            of one unit when it is not) and its CRS as WKT.
+        """
+        t = self._transform
+        georef = not (t == Affine.identity() or [abs(v) for v in t[:6]] == [0, 1, 0, 0, 0, 1])
+        gt = t.to_gdal() if georef else (0.0, 1.0, 0.0, float(self.height), 0.0, -1.0)
+        crs_obj = self._crs if self._crs is not None else (self._gcp_crs if self._gcps else None)
+        return georef, gt, (crs_obj.to_wkt() if crs_obj else None)
+
+    def _band_metadata(self) -> list[dict[str, Any]]:
+        """The bands' metadata the writers are given: those that differ from the defaults.
+
+        Returns:
+            list: One dictionary per band.
+        """
+        s = self.structure
+        driver = self._out_driver
+        opts = self._options
+        band_md: list[dict[str, Any]] = []
+        defaults = self._new_structure_defaults()
+        # JP2 needs the whole role vector: once any role is written, omitted entries mean
+        # Undefined rather than the band-count default, so every role is sent explicitly.
+        inherited_associations = getattr(self, "_jp2_associations", [])
+        explicit_jp2_roles = (
+            self._colorinterp_set or bool(inherited_associations)
+        ) and _terrio.canonical_driver_name(driver) == "JP2"
+        # GDAL 3.13.3 ignores the interpretations set on the first three bands of a YCbCr
+        # GeoTIFF it creates: they read red, green and blue, where the writer, as GDAL's
+        # CreateCopy, keeps those other than Undefined.
+        ycbcr = (
+            _terrio.canonical_driver_name(driver) == "GTIFF"
+            and opts.get("PHOTOMETRIC", "").upper() == "YCBCR"
+        )
+        for b in range(self._count):
+            md: dict[str, Any] = {}
+            if s.descriptions[b]:
+                md["description"] = s.descriptions[b]
+            if s.scales[b] != 1.0:
+                md["scale"] = float(s.scales[b])
+            if s.offsets[b] != 0.0:
+                md["offset"] = float(s.offsets[b])
+            if s.units[b]:
+                md["unit"] = s.units[b]
+            if s.band_tags[b]:
+                md["items"] = dict(s.band_tags[b])
+            ci = s.colorinterp[b]
+            if (ci != defaults[b] or explicit_jp2_roles) and not (
+                (ci == ColorInterp.palette and s.colormap) or (ycbcr and b < 3)
+            ):
+                md["color_interp"] = _tiff.COLOR_INTERP_NAMES.get(ci, "Undefined")
+            if b < len(inherited_associations) and inherited_associations[b] is not None:
+                md["color_association"] = inherited_associations[b]
+            band_md.append(md)
+        return band_md
+
+    def _start_zarr_blocks(self) -> Any:
+        """Creates the Zarr store that `_zarr_blocks` datasets write: all of it but the pixels.
+
+        The caller then writes the pixels with the writer's `write_block`, block by block: the
+        files are those `_flush` would write from the whole array, as the same options and
+        metadata are used.
+
+        Returns:
+            terrio._terrio.ZarrWriter: The writer of the store's chunks.
+
+        Raises:
+            RasterioIOError: If the store exists or cannot be created, or a colormap or mask is set.
+        """
+        if self.structure.colormap or self._mask is not None:
+            # The whole-array write gives them to the writer; the block writer takes neither.
+            raise RasterioIOError("a colormap or mask is not written block by block")
+        georef, gt, crs = self._georeferencing()
+        opts = dict(self._options)
+        compress = opts.pop("COMPRESS", None)
+        if not georef:
+            opts["GEOREFERENCED"] = "NO"
+        band_md = self._band_metadata()
+        try:
+            return _terrio.ZarrWriter(
+                self._path,
+                self.width,
+                self.height,
+                self._count,
+                self._dtype,
+                gt,
+                crs or None,
+                self._nodata,
+                compress=compress,
+                options=opts,
+                band_metadata=band_md if any(band_md) else None,
+            )
+        except (ResourceLimitError, CancelledError):
+            raise
+        except Exception as err:
+            raise RasterioIOError(f"Write failed: {err}") from err
 
     def _put_in_place(self, target: str, msk_tmp: str | None) -> None:
         """Moves a written dataset, and its sidecar mask, to their paths.
