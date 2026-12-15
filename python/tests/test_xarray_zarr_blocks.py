@@ -1,0 +1,411 @@
+"""`to_raster` of a dask array to a new Zarr store, written block by block as dask computes it.
+
+The store must be the one the array written whole gives, byte for byte.
+"""
+
+import os
+import threading
+import warnings
+
+import numpy as np
+import pytest
+
+xr = pytest.importorskip("xarray")
+pytest.importorskip("dask")
+
+import dask  # noqa: E402
+
+import terrio  # noqa: E402
+import terrio.xarray as txr  # noqa: E402,F401
+from terrio import _terrio  # noqa: E402
+from terrio.rio.errors import RasterioIOError  # noqa: E402
+from terrio.rio.io import DatasetWriter  # noqa: E402
+
+
+def _array(bands, height, width, *, dtype="float32", flip_y=False, flip_x=False, nodata=None):
+    """A georeferenced array of `bands` (None for a 2-D one), north-up unless flipped."""
+    ys = 4100000.0 - 30.0 * (np.arange(height) + 0.5)
+    xs = 500000.0 + 30.0 * (np.arange(width) + 0.5)
+    if flip_y:
+        ys = ys[::-1]
+    if flip_x:
+        xs = xs[::-1]
+    shape = (height, width) if bands is None else (bands, height, width)
+    values = (np.arange(np.prod(shape)) * 7 % 1013).reshape(shape).astype(dtype)
+    dims = ("y", "x") if bands is None else ("band", "y", "x")
+    coords = (
+        {"y": ys, "x": xs} if bands is None else {"band": np.arange(1, bands + 1), "y": ys, "x": xs}
+    )
+    da = xr.DataArray(values, dims=dims, coords=coords, name="data")
+    da = da.terrio.write_crs("EPSG:32631")
+    if nodata is not None:
+        da = da.terrio.write_nodata(nodata)
+    return da
+
+
+def _tree(path):
+    """The files of a store with their bytes."""
+    out = {}
+    for root, _, names in os.walk(path):
+        for name in names:
+            full = os.path.join(root, name)
+            with open(full, "rb") as f:
+                out[os.path.relpath(full, path)] = f.read()
+    return out
+
+
+def _written(tmp_path, name, da, **kw):
+    path = str(tmp_path / name / "out.zarr")
+    os.mkdir(tmp_path / name)
+    da.terrio.to_raster(path, **kw)
+    return path
+
+
+MATRIX = [
+    # bands, size, chunks, flips, dtype, nodata, options
+    (None, (70, 90), (32, 32), (False, False), "float32", None, {}),
+    (3, (70, 90), (32, 64), (False, False), "uint16", 7, {"compress": "zstd"}),
+    (1, (70, 90), (50, 50), (True, False), "float32", -9999.0, {"format": "ZARR_V3"}),
+    (3, (70, 90), (16, 16), (True, True), "int16", None, {"format": "ZARR_V3", "compress": "gzip"}),
+    (3, (300, 260), (100, 100), (False, True), "float32", -1.0, {"blocksize": "1,64,128"}),
+    (None, (300, 260), (300, 260), (False, False), "uint8", 0, {"georeferencing_convention": "CF"}),
+    (
+        3,
+        (40, 50),
+        (20, 25),
+        (False, False),
+        "float32",
+        None,
+        {"georeferencing_convention": "SPATIAL_PROJ", "compress": "zstd", "zstd_level": 3},
+    ),
+    (
+        1,
+        (300, 260),
+        (256, 100),
+        (True, True),
+        "float64",
+        None,
+        {"format": "ZARR_V2", "compress": "blosc"},
+    ),
+    (
+        None,
+        (300, 260),
+        (64, 64),
+        (False, False),
+        "float32",
+        None,
+        {"compress": "zlib", "ZLIB_LEVEL": "9", "blocksize": "100,0"},
+    ),
+    (
+        3,
+        (300, 260),
+        (3, 128, 100),
+        (False, False),
+        "float32",
+        None,
+        {"blocksize": "3,64,128", "format": "ZARR_V3"},
+    ),
+    (None, (70, 90), (32, 32), (False, False), "float32", float("nan"), {"format": "ZARR_V3"}),
+    (1, (70, 90), (40, 40), (False, False), "int8", -5, {}),
+    (None, (70, 90), (40, 40), (False, False), "uint32", 99, {"format": "ZARR_V3"}),
+    (3, (70, 90), (40, 40), (False, False), "int64", 7, {"compress": "gzip"}),
+    (None, (70, 90), (40, 40), (False, False), "float64", -1.5, {}),
+    (3, (70, 90), (32, 32), (False, False), "uint8", None, {"blocksize": "1,512,512"}),
+]
+
+
+@pytest.mark.parametrize("bands,size,chunks,flips,dtype,nodata,options", MATRIX)
+def test_blocks_give_the_store_of_the_whole_array(
+    tmp_path, bands, size, chunks, flips, dtype, nodata, options
+):
+    da = _array(bands, *size, dtype=dtype, flip_y=flips[0], flip_x=flips[1], nodata=nodata)
+    whole = _written(tmp_path, "whole", da, **options)
+    lazy = da.chunk(dict(zip(da.dims[-len(chunks) :], chunks, strict=True)))
+    assert dask.is_dask_collection(lazy.data)
+    blocks = _written(tmp_path, "blocks", lazy, **options)
+    assert _tree(blocks) == _tree(whole)
+
+
+def test_a_dataset_is_written_block_by_block_like_the_array_of_its_variables(tmp_path):
+    a, b = _array(None, 70, 90), _array(None, 70, 90) * 2
+    ds = xr.Dataset({"a": a, "b": b.assign_attrs(long_name="b")})
+    ds.terrio.to_raster(_written_path(tmp_path, "whole"))
+    ds.chunk({"y": 32, "x": 32}).terrio.to_raster(_written_path(tmp_path, "blocks"))
+    assert _tree(_written_path(tmp_path, "blocks")) == _tree(_written_path(tmp_path, "whole"))
+
+
+def _written_path(tmp_path, name):
+    os.makedirs(tmp_path / name, exist_ok=True)
+    return str(tmp_path / name / "out.zarr")
+
+
+def test_an_array_without_georeferencing_gives_the_store_of_the_whole_array(tmp_path):
+    plain = xr.DataArray(np.arange(60 * 70, dtype="float32").reshape(60, 70), dims=("y", "x"))
+    whole = _written(tmp_path, "whole", plain)
+    blocks = _written(tmp_path, "blocks", plain.chunk({"y": 25, "x": 33}))
+    assert _tree(blocks) == _tree(whole)
+
+
+def test_blocks_read_back_through_terrio_and_zarr_python(tmp_path):
+    zarr = pytest.importorskip("zarr")
+    da = _array(3, 300, 260, nodata=-1.0)
+    path = _written(tmp_path, "w", da.chunk({"y": 128, "x": 100}), compress="zstd")
+    np.testing.assert_array_equal(txr.open_rasterio(path).values, da.values)
+    np.testing.assert_array_equal(np.asarray(zarr.open_group(path, mode="r")["out"]), da.values)
+    np.testing.assert_array_equal(
+        np.asarray(xr.open_zarr(path, consolidated=True)["out"].values), da.values
+    )
+
+
+def test_a_failed_computation_removes_the_store_it_created(tmp_path):
+    da = _array(None, 300, 300)
+
+    def fail(block):
+        if block[0, 0] > 0:
+            raise RuntimeError("block failed")
+        return block
+
+    lazy = da.chunk({"y": 100, "x": 100}).copy(
+        data=da.chunk({"y": 100, "x": 100}).data.map_blocks(fail, dtype="float32")
+    )
+    path = str(tmp_path / "fails.zarr")
+    with pytest.raises(RuntimeError, match="block failed"):
+        lazy.terrio.to_raster(path)
+    assert not os.path.exists(path)
+    # The rerun does not find a store in its way.
+    da.chunk({"y": 100, "x": 100}).terrio.to_raster(path)
+    assert os.path.isdir(path)
+
+
+def test_blocks_still_being_written_when_a_computation_fails_do_not_bring_the_store_back(
+    tmp_path, monkeypatch
+):
+    from terrio.xarray import _writer
+
+    da = _array(None, 128, 128).chunk({"y": 64, "x": 64})
+    entered = threading.Event()  # a block is in the writer
+    release = threading.Event()  # the store is removed: let the blocks in the writer go on
+    state = threading.Condition()
+    inside = [0]
+
+    def work(block, block_info=None):
+        if block_info[0]["chunk-location"] == (0, 0):
+            assert entered.wait(10)
+            raise RuntimeError("block failed")
+        return block
+
+    original = _writer._ZarrBlocksTarget.__setitem__
+
+    def held(self, key, item):
+        with state:
+            inside[0] += 1
+        entered.set()
+        try:
+            assert release.wait(10)
+            original(self, key, item)
+        finally:
+            with state:
+                inside[0] -= 1
+                state.notify_all()
+
+    monkeypatch.setattr(_writer._ZarrBlocksTarget, "__setitem__", held)
+    lazy = da.copy(data=da.data.map_blocks(work, dtype="float32", meta=np.empty((0, 0), "float32")))
+    path = str(tmp_path / "late.zarr")
+    # One worker per block, whatever the runner's CPU count: the failure and the writes overlap.
+    with dask.config.set(scheduler="threads", num_workers=4):
+        with pytest.raises(RuntimeError, match="block failed"):
+            lazy.terrio.to_raster(path, format="ZARR_V3", blocksize="64,64")
+    # The failure removed the store while at least one block was still waiting to be written.
+    assert entered.is_set()
+    release.set()
+    with state:
+        assert state.wait_for(lambda: inside[0] == 0, timeout=10)
+    assert not os.path.exists(path)
+
+
+def test_a_store_that_exists_is_refused_and_left_alone(tmp_path):
+    da = _array(None, 100, 100).chunk({"y": 50, "x": 50})
+    path = str(tmp_path / "there.zarr")
+    da.terrio.to_raster(path)
+    before = _tree(path)
+    calls = []
+    counted = da.copy(data=da.data.map_blocks(lambda b: calls.append(1) or b, dtype="float32"))
+    calls.clear()  # dask calls the function once on an empty block to learn its type
+    with pytest.raises(RasterioIOError, match="already exists"):
+        counted.terrio.to_raster(path)
+    assert _tree(path) == before
+    assert not calls, "nothing is computed for a store that cannot be written"
+
+
+def test_a_store_is_created_when_the_delayed_write_is_computed(tmp_path):
+    da = _array(None, 100, 100).chunk({"y": 50, "x": 50})
+    os.mkdir(tmp_path / "later")
+    path = str(tmp_path / "later" / "out.zarr")
+    delayed = da.terrio.to_raster(path, compute=False)
+    assert not os.path.exists(path)
+    delayed.compute()
+    whole = _written(tmp_path, "whole", _array(None, 100, 100))
+    assert _tree(path) == _tree(whole)
+
+
+def test_options_that_need_the_whole_array_write_the_whole_array(tmp_path):
+    da = _array(None, 300, 300)
+    lazy = da.chunk({"y": 100, "x": 100})
+    options = {"overview_levels": "2,4"}
+    blocks = _written(tmp_path, "blocks", lazy, **options)
+    assert _tree(blocks) == _tree(_written(tmp_path, "whole", da, **options))
+    assert any(name.startswith("ovr_2x") for name in _tree(blocks))
+
+
+def test_the_writer_refuses_blocks_that_are_not_whole_chunks(tmp_path):
+    w = _terrio.ZarrWriter(
+        str(tmp_path / "w.zarr"),
+        300,
+        200,
+        1,
+        "uint8",
+        (0.0, 1.0, 0.0, 200.0, 0.0, -1.0),
+        options={"BLOCKSIZE": "64,64"},
+    )
+    assert w.chunk_shape == (1, 64, 64)
+    block = lambda r, c: np.ones((1, r, c), "uint8")  # noqa: E731
+    for args in [
+        (block(64, 64), 0, 1, 0),  # starts inside a chunk
+        (block(32, 64), 0, 32, 0),  # starts inside a chunk and ends on a boundary
+        (block(63, 64), 0, 0, 0),  # ends inside a chunk that is not the last
+        (block(64, 64), 0, 192, 0),  # ends past the array
+        (block(64, 64).astype("uint16"), 0, 0, 0),  # another data type
+        (block(64, 64), 1, 0, 0),  # another band
+    ]:
+        with pytest.raises(terrio.TerrioError):
+            w.write_block(*args)
+    w.write_block(block(8, 44), 0, 192, 256)  # the last chunks, ragged
+    w.write_block(block(64, 300), 0, 0, 0)
+    w.remove()
+    assert not os.path.exists(tmp_path / "w.zarr")
+    # A second removal is refused and leaves what was made at the path since.
+    os.mkdir(tmp_path / "w.zarr")
+    with pytest.raises(terrio.TerrioError, match="already removed"):
+        w.remove()
+    assert os.path.isdir(tmp_path / "w.zarr")
+
+
+def test_a_writer_whose_warning_is_an_error_leaves_no_store(tmp_path):
+    path = tmp_path / "w.zarr"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="UNKNOWN_OPTION"):
+            _terrio.ZarrWriter(
+                str(path),
+                64,
+                64,
+                1,
+                "uint8",
+                (0.0, 1.0, 0.0, 64.0, 0.0, -1.0),
+                options={"UNKNOWN_OPTION": "x"},
+            )
+    assert not path.exists()
+
+
+def test_a_store_that_cannot_be_removed_after_a_failure_warns_and_keeps_the_error(
+    tmp_path, monkeypatch
+):
+    class Unremovable:
+        def __init__(self, writer):
+            self.writer = writer
+
+        def __getattr__(self, name):
+            return getattr(self.writer, name)
+
+        def remove(self):
+            raise terrio.TerrioIOError("permission denied")
+
+    original = DatasetWriter._start_zarr_blocks
+    monkeypatch.setattr(
+        DatasetWriter, "_start_zarr_blocks", lambda self: Unremovable(original(self))
+    )
+
+    def work(block):
+        raise RuntimeError("block failed")
+
+    da = _array(None, 64, 64).chunk({"y": 32, "x": 32})
+    lazy = da.copy(data=da.data.map_blocks(work, dtype="float32", meta=np.empty((0, 0), "float32")))
+    with pytest.warns(UserWarning, match="not removed: permission denied"):
+        with pytest.raises(RuntimeError, match="block failed"):
+            lazy.terrio.to_raster(str(tmp_path / "kept.zarr"), format="ZARR_V3")
+    # With warnings as errors, the computation's error is still the one raised.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(RuntimeError, match="block failed"):
+            lazy.terrio.to_raster(str(tmp_path / "kept2.zarr"), format="ZARR_V3")
+
+
+def test_no_pixels_are_held_by_the_dataset(tmp_path, monkeypatch):
+    da = _array(None, 300, 300).chunk({"y": 100, "x": 100})
+    allocated = []
+    original = DatasetWriter._allocate
+    monkeypatch.setattr(
+        DatasetWriter,
+        "_allocate",
+        lambda self, *a, **k: allocated.append(a) or original(self, *a, **k),
+    )
+    _written(tmp_path, "w", da)
+    assert not allocated
+
+
+def test_three_byte_bands_with_a_blocksize_write_without_a_warning(tmp_path):
+    # GDAL's PHOTOMETRIC=RGB default for three Byte bands is a GeoTIFF option that no Zarr write
+    # is given, and BLOCKSIZE is a Zarr option: warnings as errors fail neither write.
+    da = _array(3, 70, 90, dtype="uint8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        whole = _written(tmp_path, "whole", da, blocksize="1,32,32")
+        blocks = _written(tmp_path, "blocks", da.chunk({"y": 32, "x": 32}), blocksize="1,32,32")
+    assert _tree(blocks) == _tree(whole)
+
+
+def test_overviews_asked_of_a_block_written_store_are_refused(tmp_path):
+    path = str(tmp_path / "ovr.zarr")
+    profile = {
+        "driver": "Zarr",
+        "width": 64,
+        "height": 64,
+        "count": 1,
+        "dtype": "uint8",
+        "transform": terrio.rio.Affine(1.0, 0.0, 0.0, 0.0, -1.0, 64.0),
+    }
+    rds = terrio.rio.open(path, "w", _zarr_blocks=True, **profile)
+    rds.build_overviews([2])
+    with pytest.raises(RasterioIOError, match="overviews are not written block by block"):
+        rds.close()
+
+
+def test_a_delayed_write_of_a_flipped_array_run_again_gives_the_same_store(tmp_path):
+    import shutil
+
+    da = _array(None, 100, 100, flip_y=True, flip_x=True)
+    os.mkdir(tmp_path / "later")
+    path = str(tmp_path / "later" / "out.zarr")
+    delayed = da.chunk({"y": 50, "x": 50}).terrio.to_raster(path, compute=False)
+    delayed.compute()
+    shutil.rmtree(path)
+    # As after a failed computation, which removes the store: the retry flips the grid again.
+    delayed.compute()
+    assert _tree(path) == _tree(_written(tmp_path, "whole", da))
+
+
+def test_a_colormap_on_a_block_written_store_is_refused(tmp_path):
+    profile = {
+        "driver": "Zarr",
+        "width": 64,
+        "height": 64,
+        "count": 1,
+        "dtype": "uint8",
+        "transform": terrio.rio.Affine(1.0, 0.0, 0.0, 0.0, -1.0, 64.0),
+    }
+    rds = terrio.rio.open(str(tmp_path / "cmap.zarr"), "w", _zarr_blocks=True, **profile)
+    rds.write_colormap(1, {0: (0, 0, 0, 255), 1: (255, 0, 0, 255)})
+    with pytest.raises(RasterioIOError, match="colormap or mask"):
+        rds._start_zarr_blocks()
+    with pytest.raises(RasterioIOError, match="colormap or mask"):
+        rds.close()

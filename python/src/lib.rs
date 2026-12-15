@@ -38,6 +38,7 @@ mod vector;
 mod vector_dataset;
 mod vector_geom;
 mod vsi;
+mod zarr_writer;
 
 use pyo3::prelude::*;
 use pyo3::types::PyType;
@@ -267,6 +268,7 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<raster::PyRaster>()?;
     m.add_class::<raster::PyGeoTiffWriter>()?;
     m.add_class::<cog_writer::PyCogWriter>()?;
+    m.add_class::<zarr_writer::PyZarrWriter>()?;
     m.add_class::<vector::PyLayer>()?;
     geometry::register(m)?;
     m.add_function(wrap_pyfunction!(vector::geojson_crs_name, m)?)?;

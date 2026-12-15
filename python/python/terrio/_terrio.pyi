@@ -201,6 +201,7 @@ __all__ = [
     "update_vector",
     "cli_main",
     "CogWriter",
+    "ZarrWriter",
     "_panic_for_tests",
     "_redact_diagnostic_location",
     "usable_memory",
@@ -342,6 +343,28 @@ class CogWriter:
     def rows_written(self) -> int: ...
     def write(self, array: NDArray[Any], mask: NDArray[Any] | None = None) -> None: ...
     def close(self) -> None: ...
+
+@final
+class ZarrWriter:
+    def __new__(
+        cls,
+        path: str,
+        width: int,
+        height: int,
+        count: int,
+        dtype: str,
+        transform: Sequence[float],
+        crs: str | None = None,
+        nodata: float | None = None,
+        *,
+        compress: str | None = None,
+        options: Mapping[str, str] | None = None,
+        band_metadata: Sequence[Mapping[str, Any]] | None = None,
+    ) -> ZarrWriter: ...
+    @property
+    def chunk_shape(self) -> tuple[int, int, int]: ...
+    def write_block(self, array: NDArray[Any], band: int, row: int, column: int) -> None: ...
+    def remove(self) -> None: ...
 
 @final
 class Raster:
