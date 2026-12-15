@@ -86,7 +86,7 @@ pub struct Args {
     /// with the GDAL backend only; GDAL drivers also take `--lco` as GDAL defines it.
     #[arg(long = "dsco", value_name = "KEY=VALUE")]
     dataset_options: Vec<String>,
-    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3, BLOCKSIZE=Y,X (Band,Y,X with several bands), BLOSC_CNAME, BLOSC_CLEVEL, BLOSC_SHUFFLE, BLOSC_BLOCKSIZE, LZ4_ACCELERATION, OVERVIEW_LEVELS, MULTISCALES_LAYOUT=GDAL|LEVEL_GROUPS, MULTISCALES_LEVEL_NAMES;
+    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3, BLOCKSIZE=Y,X (Band,Y,X with several bands), SHARD_SIZE (v3), BLOSC_CNAME, BLOSC_CLEVEL, BLOSC_SHUFFLE, BLOSC_BLOCKSIZE, LZ4_ACCELERATION, OVERVIEW_LEVELS, MULTISCALES_LAYOUT=GDAL|LEVEL_GROUPS, MULTISCALES_LEVEL_NAMES;
     /// netCDF: FORMAT=NC|NC2|NC5; PMTiles and MBTiles: TILE_FORMAT, RESAMPLING,
     /// ZOOM_LEVEL_STRATEGY, MINZOOM, MAXZOOM, QUALITY, NAME, DESCRIPTION, TYPE).
     #[arg(long = "co", value_name = "KEY=VALUE")]

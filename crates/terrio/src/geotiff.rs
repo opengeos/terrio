@@ -1954,6 +1954,14 @@ impl Drop for TaskBarrierGuard {
 #[cfg(all(test, not(target_family = "wasm")))]
 static RECORDED_DECODE_WORKERS: std::sync::Mutex<Option<Vec<std::thread::ThreadId>>> = std::sync::Mutex::new(None);
 
+/// Queue slots for [`decode_in_threads`]: about `workers * 2` chunks in flight. The floor of 2
+/// keeps `sync_channel` from becoming a rendezvous channel, so when `batch` exceeds `workers` up
+/// to `2 * batch` chunks can be queued (each slot still bounded by its bytes).
+#[cfg(not(target_family = "wasm"))]
+fn decode_channel_capacity(workers: usize, batch: usize) -> usize {
+    (workers * 2 / batch.max(1)).max(2)
+}
+
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). An explicit
@@ -2016,8 +2024,10 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     // and avoid per-strip channel wakeups; small chunk counts keep batch = 1 for load balance.
     let batch = (chunks.len() / (workers * 4)).clamp(1, 32);
     const CHANNEL_BATCH_BYTES: usize = 512 * 1024;
-    // A bounded queue: decoding never runs far ahead of placing.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<crate::Result<Vec<DecodedChunk>>>(workers * 2);
+    // A bounded queue: decoding never runs far ahead of placing. Each slot holds up to `batch`
+    // chunks (or `CHANNEL_BATCH_BYTES`), so scale the slot count down with `batch` instead of
+    // buffering `workers * 2` full batches in flight at once.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<crate::Result<Vec<DecodedChunk>>>(decode_channel_capacity(workers, batch));
     let barrier = TaskBarrier::new(workers);
     let mut tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -2678,6 +2688,16 @@ impl<R: Seek> Seek for PatchedReader<R> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn decode_channel_capacity_scales_with_batch_size() {
+        assert_eq!(super::decode_channel_capacity(1, 1), 2);
+        assert_eq!(super::decode_channel_capacity(4, 1), 8);
+        assert_eq!(super::decode_channel_capacity(16, 1), 32);
+        assert_eq!(super::decode_channel_capacity(16, 8), 4);
+        assert_eq!(super::decode_channel_capacity(16, 32), 2);
+    }
+
     /// Reference: GDAL 3.13.3 reads this GDAL-authored CFloat16 fixture through the optional
     /// backend. Both native entry points must preserve Unsupported rather than guess its type.
     #[test]
