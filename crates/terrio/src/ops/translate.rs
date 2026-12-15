@@ -1277,8 +1277,9 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         Some(None) => (OverviewSelection::None, None),
         None => (OverviewSelection::Auto, None),
     };
-    // A level read alone (`-ovr`): the window scaled to it, the output's geotransform from its
-    // own, and, without an output size, explicit level numbers use its resolution.
+    // A level read alone (`-ovr`): the window on its grid (scaled to it, or converted through
+    // ground coordinates for a level placed apart), the output's geotransform from its own, and,
+    // without an output size, explicit level numbers use its resolution.
     // AUTO-n keeps the full-resolution output size, as GDAL 3.13.3 does.
     let (level_header, level_options, own_grid) = match level {
         Some(i) => {
@@ -1302,9 +1303,10 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             // A rotated grid is scaled: the conversion below takes each axis on its own.
             let rotated = [bgt[2], bgt[4], lgt[2], lgt[4]] != [0.0; 4];
             // Placed as scaled to within rounding (a transform from a `spatial:bbox`, or decimals
-            // that round otherwise than the scaled product): within a billionth of a level pixel.
-            let tolerance = 1e-9 * lgt[1].abs().max(lgt[5].abs());
-            let aligned = lgt.iter().zip(&scaled).all(|(l, s)| (l - s).abs() <= tolerance);
+            // that round otherwise than the scaled product): within a billionth of a level pixel,
+            // and a few units in the last place of each term (an origin of millions of metres).
+            let pixel = 1e-9 * lgt[1].abs().max(lgt[5].abs());
+            let aligned = lgt.iter().zip(&scaled).all(|(l, s)| (l - s).abs() <= pixel + 16.0 * f64::EPSILON * l.abs().max(s.abs()));
             let own_grid = windowed && !aligned && !rotated;
             let src_win = if !own_grid {
                 (x / rx, y / ry, xs / rx, ys / ry)

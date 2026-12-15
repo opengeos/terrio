@@ -516,6 +516,32 @@ fn ground_windows_of_a_multiscales_level_aligned_within_rounding() {
     assert_eq!(out.geo_transform(), [500000.0 + step, step, 0.0, 5000000.0, 0.0, -step]);
 }
 
+/// A level whose origin is a few units in the last place from the scaled full resolution's (a
+/// transform rounded at an origin of millions of metres, on a 1 m grid) is aligned: a ground
+/// window is translated as from the exactly aligned level, at the level's own origin, not
+/// converted onto the level's grid through ground coordinates (which gives the window's origin).
+#[test]
+fn ground_windows_of_a_multiscales_level_aligned_within_rounding_at_large_origins() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let options = TranslateOptions { proj_win: Some((500001.0, 5000000.0, 500005.4, 4999998.0)), ..Default::default() };
+    let read = |dir: &Path, north: f64| {
+        let p = offset_store(dir, [1.0, 0.0, 500000.0, 0.0, -1.0, 5000000.0], [2.0, 0.0, 500000.0, 0.0, -2.0, north]);
+        let mut r = terrio::open_raster_lazy(&p).unwrap();
+        assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 2.0, 0.0, north, 0.0, -2.0]);
+        translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap()
+    };
+    let (rounded, exact) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let north = f64::from_bits(5000000.0f64.to_bits() + 4);
+    let (out, aligned) = (read(rounded.path(), north), read(exact.path(), 5000000.0));
+    assert_eq!((aligned.raster.cols, aligned.raster.rows), (3, 1));
+    assert_eq!((out.raster.cols, out.raster.rows), (3, 1));
+    let (a, o) = (aligned.geo_transform(), out.geo_transform());
+    assert_eq!([o[0], o[1], o[2], o[4], o[5]], [a[0], a[1], a[2], a[4], a[5]]);
+    assert_eq!(o[3], north);
+    assert_eq!(out.raster.data.to_f64_vec(), aligned.raster.data.to_f64_vec());
+}
+
 fn sample_raster() -> RasterDataset {
     let cfg = RasterConfig {
         cols: 600,
