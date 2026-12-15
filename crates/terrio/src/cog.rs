@@ -2236,6 +2236,34 @@ impl LazyRaster {
         }
     }
 
+    /// Where overview `to` is, in its pixels, of a pixel position of level `from` (`None` for full
+    /// resolution), when the source places `to` apart from the full resolution's transform scaled
+    /// to its size (a GeoZarr multiscales level's own `spatial:transform`, see
+    /// [`placed_apart`]): `[ax, bx, ay, by]`, a column `c` of `from` being column `ax * c + bx` of
+    /// `to` and a row `r` row `ay * r + by`, through ground coordinates. `None` for a level the
+    /// scaled transform places, whose pixels are mapped by the ratio of the levels' sizes, and
+    /// for rotated grids, whose axes are not mapped one by one.
+    pub(crate) fn placed_level_pixel_map(&self, from: Option<usize>, to: usize) -> Option<[f64; 4]> {
+        let placed = self.placed_overview_geo_transform(to)?;
+        let f = self.level_geo_transform(from).ok()?;
+        if f[2] != 0.0 || f[4] != 0.0 {
+            return None;
+        }
+        Some([f[1] / placed[1], (f[0] - placed[0]) / placed[1], f[5] / placed[5], (f[3] - placed[3]) / placed[5]])
+    }
+
+    /// The geotransform of an overview the source places apart from the full resolution's
+    /// transform scaled to its size ([`placed_apart`]); `None` for a level the scaled transform
+    /// places, to within rounding, and for rotated grids.
+    pub(crate) fn placed_overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        let placed = self.source_overview_geo_transform(overview)?;
+        let (w, h) = self.level_size(Some(overview)).ok()?;
+        let gt = self.geo_transform();
+        let (sx, sy) = (self.width() as f64 / w as f64, self.height() as f64 / h as f64);
+        let scaled = [gt[0], gt[1] * sx, gt[2] * sy, gt[3], gt[4] * sx, gt[5] * sy];
+        placed_apart(&placed, &scaled).then_some(placed)
+    }
+
     pub(crate) fn level_size(&self, overview: Option<usize>) -> Result<(usize, usize)> {
         match overview {
             None => Ok((self.width(), self.height())),
@@ -4455,6 +4483,20 @@ fn tiff_err(e: tiff::TiffError) -> Error {
 }
 
 /// The external TIFF pyramid of a local raster (`dem.flt.ovr`, `dem.tif.ovr`).
+/// Whether a level's geotransform `level` places it apart from `scaled`, the full resolution's
+/// transform scaled to the level's size, and is not rotated: a GeoZarr multiscales level whose
+/// own `spatial:transform` is offset from the full resolution's. Placed as scaled to within
+/// rounding (a transform from a `spatial:bbox`, or decimals that round otherwise than the scaled
+/// product) is not apart: within a billionth of a level pixel, and a few units in the last place
+/// of each term (an origin of millions of metres).
+pub(crate) fn placed_apart(level: &[f64; 6], scaled: &[f64; 6]) -> bool {
+    if [level[2], level[4], scaled[2], scaled[4]] != [0.0; 4] {
+        return false;
+    }
+    let pixel = 1e-9 * level[1].abs().max(level[5].abs());
+    !level.iter().zip(scaled).all(|(l, s)| (l - s).abs() <= pixel + 16.0 * f64::EPSILON * l.abs().max(s.abs()))
+}
+
 pub(crate) fn ovr_path(file: &std::path::Path) -> std::path::PathBuf {
     let mut path = file.as_os_str().to_owned();
     path.push(".ovr");

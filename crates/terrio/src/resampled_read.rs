@@ -998,7 +998,8 @@ impl LazyRaster {
         let level = best_overview_filtered(base.size, candidates, base.window, read.buf, threshold, |i| {
             !self.level_resampling(i).is_some_and(|r| r.to_ascii_uppercase().starts_with("AVERAGE_BIT2"))
         })?;
-        Some(overview_request(base, level, overviews[level], read.window_sampling))
+        let placed = self.placed_level_pixel_map(base.level, level);
+        Some(placed_overview_request(base, level, overviews[level], read.window_sampling, placed))
     }
 
     /// Reads a part of a read.
@@ -1283,7 +1284,10 @@ impl LazyRaster {
                 let mut request = read.full;
                 let mut next = best_overview(request.size, &mask_overviews, request.window, read.buf, threshold);
                 while let Some(j) = next {
-                    request = overview_request(request, j, mask_overviews[j], read.window_sampling);
+                    // The data level of the mask's size, whose placement the mask shares.
+                    let level = self.overviews().iter().position(|s| *s == mask_overviews[j]);
+                    let placed = level.and_then(|i| self.placed_level_pixel_map(request.level, i));
+                    request = placed_overview_request(request, j, mask_overviews[j], read.window_sampling, placed);
                     if read.window_sampling == WindowSampling::Fractional || !request.reduces(read.buf) {
                         break;
                     }
@@ -1536,6 +1540,41 @@ fn overview_request(base: Request, level: usize, (ow, oh): (usize, usize), windo
         WindowSampling::Fractional => {
             let (fx, fy, fxs, fys) = base.fwindow;
             (fx / xf, fy / yf, fxs / xf, fys / yf)
+        }
+        WindowSampling::Integer => (ox as f64, oy as f64, oxs as f64, oys as f64),
+    };
+    Request { level: Some(level), size: (ow, oh), window: (ox, oy, oxs, oys), fwindow }
+}
+
+/// [`overview_request`], or, of a level placed apart from the scaled full resolution
+/// (`placed`, from [`LazyRaster::placed_level_pixel_map`]), the request of the same ground
+/// window on the level's own grid: the floating-point window mapped through it (it may start
+/// before the level's first pixel or end past its last by up to a level pixel, the level's
+/// offset, where the samples are taken from the level's edge pixels), and the integer window
+/// rounded from it, as `overview_request` rounds it, clamped to the level.
+fn placed_overview_request(
+    base: Request,
+    level: usize,
+    (ow, oh): (usize, usize),
+    window_sampling: WindowSampling,
+    placed: Option<[f64; 4]>,
+) -> Request {
+    let Some([ax, bx, ay, by]) = placed else { return overview_request(base, level, (ow, oh), window_sampling) };
+    let axis = |off: f64, len: f64, a: f64, b: f64, n: usize| {
+        let (off, len) = (a * off + b, a * len);
+        let start = ((off + 0.5).max(0.0) as usize).min(n - 1);
+        let size = ((len + 0.5) as usize).max(1).min(n - start);
+        (off, len, start, size)
+    };
+    let (x, y, xs, ys) = base.window;
+    let (_, _, ox, oxs) = axis(x as f64, xs as f64, ax, bx, ow);
+    let (_, _, oy, oys) = axis(y as f64, ys as f64, ay, by, oh);
+    let fwindow = match window_sampling {
+        WindowSampling::Fractional => {
+            let (fx, fy, fxs, fys) = base.fwindow;
+            let (fx, fxs, _, _) = axis(fx, fxs, ax, bx, ow);
+            let (fy, fys, _, _) = axis(fy, fys, ay, by, oh);
+            (fx, fy, fxs, fys)
         }
         WindowSampling::Integer => (ox as f64, oy as f64, oxs as f64, oys as f64),
     };

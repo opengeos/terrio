@@ -1301,14 +1301,9 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             let scaled = [bgt[0], bgt[1] * rx, bgt[2] * ry, bgt[3], bgt[4] * rx, bgt[5] * ry];
             let windowed = o.src_win.is_some() || o.proj_win.is_some();
             // A rotated grid's window is scaled: the conversion to the level's grid below maps each
-            // axis on its own, ignoring the off-diagonal terms.
-            let rotated = [bgt[2], bgt[4], lgt[2], lgt[4]] != [0.0; 4];
-            // Placed as scaled to within rounding (a transform from a `spatial:bbox`, or decimals
-            // that round otherwise than the scaled product): within a billionth of a level pixel,
-            // and a few units in the last place of each term (an origin of millions of metres).
-            let pixel = 1e-9 * lgt[1].abs().max(lgt[5].abs());
-            let aligned = lgt.iter().zip(&scaled).all(|(l, s)| (l - s).abs() <= pixel + 16.0 * f64::EPSILON * l.abs().max(s.abs()));
-            let own_grid = windowed && !aligned && !rotated;
+            // axis on its own, ignoring the off-diagonal terms. A level placed as scaled to within
+            // rounding is scaled too (`placed_apart`).
+            let own_grid = windowed && crate::cog::placed_apart(&lgt, &scaled);
             let src_win = if !own_grid {
                 (x / rx, y / ry, xs / rx, ys / ry)
             } else {

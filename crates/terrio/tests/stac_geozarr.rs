@@ -363,6 +363,92 @@ fn ground_windows_of_offset_multiscales_levels_read_lazily_from_their_own_grid()
     assert_eq!(out.raster.data.to_f64_vec(), [2.0]);
 }
 
+/// The store of `ground_windows_of_offset_multiscales_levels_read_lazily_from_their_own_grid`: a
+/// 20 m level (values 0, 2, 4 over 12, 14, 16) placed 15 m east of the 10 m full resolution's
+/// origin, three quarters of its pixel, so that its columns span 500015 to 500075.
+fn store_offset_15m(dir: &Path) -> String {
+    offset_store(dir, [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500015.0, 0.0, -20.0, 5000000.0])
+}
+
+/// The values a 3x2 grid of 20 m pixels over the full resolution's extent samples by nearest
+/// neighbour from the 15 m-offset level of [`store_offset_15m`]: centres at x 500010, 500030 and
+/// 500050 are in its columns 0 (500010 is west of the level, whose edge pixel stands for it), 0
+/// and 1. Mapped by the ratio of the levels' sizes, they were its columns 0, 1 and 2
+/// (`[0, 2, 4, 12, 14, 16]`).
+const OFFSET_15M_AT_20M: [f64; 6] = [0.0, 0.0, 2.0, 12.0, 12.0, 14.0];
+
+/// Reads that choose an overview themselves (`RasterIO`'s choice for an output smaller than the
+/// window: `read_resampled`, `translate -outsize`) sample a level the store places apart from the
+/// scaled full resolution where the output's pixels are.
+#[test]
+fn resampled_reads_choosing_an_offset_multiscales_level_sample_it_where_their_pixels_are() {
+    use terrio::ResampledReadOptions;
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{Size, TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let p = store_offset_15m(dir.path());
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    let out = r.read_resampled(&ResampledReadOptions { size: (3, 2), ..Default::default() }).unwrap();
+    assert_eq!(out.geo_transform(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), OFFSET_15M_AT_20M);
+    let options = TranslateOptions { out_size: Some((Size::Pixels(3), Size::Pixels(2))), ..Default::default() };
+    let out = translate_lazy(&mut r, &options, OverviewSelection::Auto).unwrap();
+    assert_eq!(out.geo_transform(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), OFFSET_15M_AT_20M);
+    // A window: full-resolution columns 2..6, whose 20 m pixels' centres (500030, 500050) are in
+    // the level's columns 0 and 1.
+    let window = ResampledReadOptions { window: Some((2.0, 0.0, 4.0, 4.0)), size: (2, 2), ..Default::default() };
+    let out = r.read_resampled(&window).unwrap();
+    assert_eq!(out.geo_transform(), [500020.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), [0.0, 2.0, 12.0, 14.0]);
+    // Bilinear: the level's pixel centres are at x 500025, 500045 and 500065, so the output's
+    // centres are a quarter of a level pixel east of the first and second (500010 is held at the
+    // first, west of the level's first centre).
+    let bilinear = ResampledReadOptions { size: (3, 2), resampling: terrio::ops::Resampling::Bilinear, ..Default::default() };
+    let out = r.read_resampled(&bilinear).unwrap();
+    assert_eq!(out.raster.data.to_f64_vec(), [0.0, 0.25 * 2.0, 2.0 + 0.25 * 2.0, 12.0, 12.5, 14.5]);
+}
+
+/// A warp choosing an overview level the store places apart from the scaled full resolution
+/// warps it from where the level is. As a warp of any source, a pixel whose centre is past the
+/// level's edge (x 500010, west of the level's 500015) is nodata, where resampled reads take the
+/// level's edge pixel; by the ratio of the levels' sizes, the warp read `[0, 2, 4, 12, 14, 16]`.
+#[test]
+fn warps_choosing_an_offset_multiscales_level_warp_it_from_where_it_is() {
+    use terrio::ops::warp::{WarpOptions, warp_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let p = store_offset_15m(dir.path());
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    let out = warp_lazy(&mut r, &WarpOptions { resolution: Some((20.0, 20.0)), ..Default::default() }).unwrap();
+    assert_eq!(out.geo_transform(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let values = out.raster.data.to_f64_vec();
+    assert!(values[0].is_nan() && values[3].is_nan(), "{values:?}");
+    assert_eq!([values[1], values[2], values[4], values[5]], [0.0, 2.0, 12.0, 14.0]);
+}
+
+/// A pipeline's crop of a store whose level is placed apart from the scaled full resolution keeps
+/// the crop's extent at the level's size, sampling the level where the crop's pixels are, as the
+/// store itself is sampled.
+#[test]
+fn crops_of_offset_multiscales_levels_sample_the_level_where_their_pixels_are() {
+    use terrio::ResampledReadOptions;
+    use terrio::ops::pipeline::{Pipeline, PipelineData};
+    let dir = tempfile::tempdir().unwrap();
+    let p = store_offset_15m(dir.path());
+    let tokens: Vec<String> = ["read", &p, "!", "clip", "--bbox", "500020,4999960,500060,5000000"].iter().map(|s| s.to_string()).collect();
+    let Some(PipelineData::Raster(mut crop)) = Pipeline::from_tokens(&tokens).unwrap().run().unwrap().data else { panic!("raster") };
+    assert_eq!((crop.width(), crop.height()), (4, 4));
+    assert_eq!(crop.overviews(), [(2, 2)]);
+    // The crop's level is its extent in 20 m pixels, whose centres (500030, 500050) are in the
+    // level's columns 0 and 1; by index, the crop's level took its columns 1 and 2.
+    assert_eq!(crop.level_geo_transform(Some(0)).unwrap(), [500020.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let level = overview(&mut crop, Window::new(0, 0, 2, 2));
+    assert_eq!(level.raster.data.to_f64_vec(), [0.0, 2.0, 12.0, 14.0]);
+    let out = crop.read_resampled(&ResampledReadOptions { size: (2, 2), ..Default::default() }).unwrap();
+    assert_eq!(out.geo_transform(), [500020.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), [0.0, 2.0, 12.0, 14.0]);
+}
+
 /// A south-up store (rows stored south first, a positive row step): its levels are read north-up,
 /// each at its own `spatial:transform` turned north-up (origin at the level's top).
 #[test]

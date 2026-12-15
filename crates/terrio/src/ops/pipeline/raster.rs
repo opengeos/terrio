@@ -45,20 +45,32 @@ impl View {
             })
             .collect()
     }
+    /// The source level's columns and rows a crop's level samples for a window of it: of each of
+    /// its pixels, the source level's pixel holding its centre (nearest sampling). The crop's level
+    /// is the crop's extent at the level's size (the scaled crop's transform); its centres are
+    /// mapped to the source level by the ratio of their sizes or, of a level the source places
+    /// apart from that scaled transform (a GeoZarr multiscales level's own `spatial:transform`),
+    /// through ground coordinates onto its own grid, the level's edge pixels standing for centres
+    /// past them.
     fn overview_coordinates(&self, source: &LazyRaster, level: usize, window: Window) -> Result<(Vec<usize>, Vec<usize>)> {
         let &(sw, sh) = source.overviews().get(level - 1).ok_or_else(|| Error::InvalidArgument("invalid source overview".into()))?;
         let &(vw, vh) = self.overviews.get(level - 1).ok_or_else(|| Error::InvalidArgument("invalid view overview".into()))?;
-        let axis = |offset: usize, length: usize, start: usize, count: usize, view: usize, full: usize, source: usize| {
+        let [ax, bx, ay, by] = source.placed_level_pixel_map(None, level - 1).unwrap_or([
+            sw as f64 / self.full_size.0 as f64,
+            0.0,
+            sh as f64 / self.full_size.1 as f64,
+            0.0,
+        ]);
+        let axis = |offset: usize, length: usize, start: usize, count: usize, view: usize, (a, b): (f64, f64), source: usize| {
             (start..start + count)
                 .map(|i| {
-                    (((offset as f64 + (i as f64 + 0.5) * length as f64 / view as f64) * source as f64 / full as f64).floor() as usize)
-                        .min(source - 1)
+                    (((offset as f64 + (i as f64 + 0.5) * length as f64 / view as f64) * a + b).floor().max(0.0) as usize).min(source - 1)
                 })
                 .collect()
         };
         Ok((
-            axis(self.crop.x, self.crop.width, window.x, window.width, vw, self.full_size.0, sw),
-            axis(self.crop.y, self.crop.height, window.y, window.height, vh, self.full_size.1, sh),
+            axis(self.crop.x, self.crop.width, window.x, window.width, vw, (ax, bx), sw),
+            axis(self.crop.y, self.crop.height, window.y, window.height, vh, (ay, by), sh),
         ))
     }
     fn read_data(&self, level: usize, window: Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
@@ -125,27 +137,15 @@ impl WindowSource for View {
         self.overviews.clone()
     }
     /// A view of the whole source reads its levels whole (`read_data`), so they keep the source's
-    /// own geotransform. A crop's levels sample the source's (`overview_coordinates`): of a level
-    /// the source places itself, the crop's is that placement mapped through the crop's affine map
-    /// onto the level; otherwise `None`, the scaled crop's. As for any crop of a level, each pixel
-    /// is read from the level pixel holding its centre (nearest sampling), whose centre is within
-    /// half a level pixel of it. The crop's level is the crop's window scaled onto the level, by
-    /// index: of a placed level, it covers that window shifted by the level's offset from the
-    /// scaled transform, at the position this transform gives. Only `translate`'s explicit windows
-    /// are mapped onto a placed level through ground coordinates. A poisoned lock or a level the
-    /// source or view does not have gives `None` here, and fails the level's read itself.
+    /// own geotransform. A crop's level is the crop's extent at the level's size, the scaled
+    /// crop's transform (`None`), whose pixels sample the source's level where their centres are
+    /// (`overview_coordinates`), also of a level the source places apart from its scaled full
+    /// resolution. A poisoned lock gives `None` here, and fails the level's read itself.
     fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
-        let source = self.lock().ok()?;
-        if self.crop == Window::full(self.full_size.0, self.full_size.1) {
-            return source.level_geo_transform(Some(overview)).ok();
+        if self.crop != Window::full(self.full_size.0, self.full_size.1) {
+            return None;
         }
-        let g = source.source_overview_geo_transform(overview)?;
-        let (&(sw, sh), &(vw, vh)) = (source.overviews().get(overview)?, self.overviews.get(overview)?);
-        // A view level pixel at (u, v) samples the source level at (a + u * s, b + v * t).
-        let (fx, fy) = (sw as f64 / self.full_size.0 as f64, sh as f64 / self.full_size.1 as f64);
-        let (a, s) = (self.crop.x as f64 * fx, self.crop.width as f64 / vw as f64 * fx);
-        let (b, t) = (self.crop.y as f64 * fy, self.crop.height as f64 / vh as f64 * fy);
-        Some([g[0] + a * g[1] + b * g[2], g[1] * s, g[2] * t, g[3] + a * g[4] + b * g[5], g[4] * s, g[5] * t])
+        self.lock().ok()?.level_geo_transform(Some(overview)).ok()
     }
     fn level_band_overviews(&self, level: usize) -> Vec<usize> {
         level.checked_sub(1).and_then(|i| self.level_overviews.get(i).cloned()).unwrap_or_default()
@@ -489,7 +489,8 @@ mod tests {
     }
 
     /// The mask of a level placed apart from its scaled full resolution is placed where the level
-    /// is, and so is the level of a whole view; a crop's level keeps the scaled crop's.
+    /// is, and so is the level of a whole view; a crop's level keeps the scaled crop's, sampling
+    /// the placed level where its pixels' centres are.
     #[test]
     fn masks_and_views_of_a_placed_level_keep_its_transform() {
         let cfg = crate::RasterConfig {
@@ -511,10 +512,12 @@ mod tests {
         let whole = view(source.shared(), vec![], None).unwrap();
         assert_eq!(whole.level_geo_transform(Some(0)).unwrap(), placed);
         let crop = view(source.shared(), vec![], Some(Window { x: 2, y: 2, width: 4, height: 4 })).unwrap();
-        // The crop's 2x2 level samples the placed 4x3 level from its pixel (1, 1): the placed
-        // origin shifted by one of its pixels, not the scaled crop's (120, 180).
+        // The crop's 2x2 level is the crop's extent, (120, 180) to (160, 140), in 20-unit pixels,
+        // whose centres the placed level's pixels holding them stand for
+        // (`crops_of_offset_multiscales_levels_sample_the_level_where_their_pixels_are` in
+        // `tests/stac_geozarr.rs` checks the values).
         assert_eq!(crop.overviews(), vec![(2, 2)]);
-        assert_eq!(crop.level_geo_transform(Some(0)).unwrap(), [125.0, 20.0, 0.0, 175.0, 0.0, -20.0]);
+        assert_eq!(crop.level_geo_transform(Some(0)).unwrap(), [120.0, 20.0, 0.0, 180.0, 0.0, -20.0]);
     }
 
     #[test]
