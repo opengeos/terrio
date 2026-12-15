@@ -3742,6 +3742,8 @@ class DatasetWriter(DatasetReader):
             # whole array, would be lost without notice.
             if self._overview_factors or self._overview_data:
                 raise RasterioIOError("Zarr overviews are not written block by block")
+            if self.structure.colormap or self._mask is not None:
+                raise RasterioIOError("a colormap or mask is not written block by block")
             return
         s = self.structure
         georef, gt, crs = self._georeferencing()
@@ -3950,8 +3952,11 @@ class DatasetWriter(DatasetReader):
             terrio._terrio.ZarrWriter: The writer of the store's chunks.
 
         Raises:
-            RasterioIOError: If the store exists or cannot be created.
+            RasterioIOError: If the store exists or cannot be created, or a colormap or mask is set.
         """
+        if self.structure.colormap or self._mask is not None:
+            # The whole-array write gives them to the writer; the block writer takes neither.
+            raise RasterioIOError("a colormap or mask is not written block by block")
         georef, gt, crs = self._georeferencing()
         opts = dict(self._options)
         compress = opts.pop("COMPRESS", None)

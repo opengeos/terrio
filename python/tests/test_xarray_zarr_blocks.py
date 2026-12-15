@@ -392,3 +392,20 @@ def test_a_delayed_write_of_a_flipped_array_run_again_gives_the_same_store(tmp_p
     # As after a failed computation, which removes the store: the retry flips the grid again.
     delayed.compute()
     assert _tree(path) == _tree(_written(tmp_path, "whole", da))
+
+
+def test_a_colormap_on_a_block_written_store_is_refused(tmp_path):
+    profile = {
+        "driver": "Zarr",
+        "width": 64,
+        "height": 64,
+        "count": 1,
+        "dtype": "uint8",
+        "transform": terrio.rio.Affine(1.0, 0.0, 0.0, 0.0, -1.0, 64.0),
+    }
+    rds = terrio.rio.open(str(tmp_path / "cmap.zarr"), "w", _zarr_blocks=True, **profile)
+    rds.write_colormap(1, {0: (0, 0, 0, 255), 1: (255, 0, 0, 255)})
+    with pytest.raises(RasterioIOError, match="colormap or mask"):
+        rds._start_zarr_blocks()
+    with pytest.raises(RasterioIOError, match="colormap or mask"):
+        rds.close()
