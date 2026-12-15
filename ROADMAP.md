@@ -432,7 +432,8 @@ Command-group progress:
       (`ogr2ogr -append`: 6.7 s).
 - [x] Zarr 2 and 3, and GeoZarr conventions. Done: GeoZarr's `spatial:`, `proj:` and `multiscales`
       conventions read (multiscales levels as overviews, read by window) and written
-      (`GEOREFERENCING_CONVENTION=SPATIAL_PROJ`, overviews laid out as GDAL lays them out), and CF grid
+      (`GEOREFERENCING_CONVENTION=SPATIAL_PROJ`, overviews laid out as GDAL lays them out, or every
+      level in a group of its own with `MULTISCALES_LAYOUT=LEVEL_GROUPS`), and CF grid
       mappings written as rioxarray writes them; remote stores (HTTP(S), S3, Google Cloud Storage,
       Azure, and GDAL's `/vsicurl/`-style names) read in place, Zarr 2 and 3 with consolidated
       metadata, the v3 sharding codec (shard indexes, then only the inner chunks needed), float16 and

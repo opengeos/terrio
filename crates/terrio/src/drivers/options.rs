@@ -187,7 +187,13 @@ mod tests {
                 "valid.zarr",
                 RasterDriver::Zarr,
                 false,
-                &[("FORMAT", "ZARR_V3"), ("COMPRESS", "NONE"), ("GEOREFERENCING_CONVENTION", "GDAL")],
+                &[
+                    ("FORMAT", "ZARR_V3"),
+                    ("COMPRESS", "NONE"),
+                    ("GEOREFERENCING_CONVENTION", "GDAL"),
+                    ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"),
+                    ("MULTISCALES_LEVEL_NAMES", "full"),
+                ],
             ),
             #[cfg(feature = "netcdf-hdf5")]
             ("valid.nc", RasterDriver::NetCDF, false, &[("FORMAT", "NC4"), ("COMPRESS", "DEFLATE"), ("ZLEVEL", "4")]),

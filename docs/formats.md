@@ -798,10 +798,13 @@ options say how a written store is compressed and georeferenced and whether it h
 | `GEOREFERENCING_CONVENTION` | `GDAL` (default), `SPATIAL_PROJ` (GeoZarr, plus `_CRS` for GDAL 3.12), `CF` (rioxarray's `spatial_ref`) |
 | `OVERVIEW_LEVELS` | `2,4,8`..., or `AUTO` (halving until 256 pixels): `ovr_<N>x` groups and a `multiscales` layout, as GDAL lays out Zarr overviews |
 | `OVERVIEW_RESAMPLING` | `nearest` (default, sampled as `gdaladdo` samples), or any `terrio translate` method |
+| `MULTISCALES_LAYOUT` | terrio's: `GDAL` (default: the full resolution in the root group, overviews in `ovr_<N>x` groups), or `LEVEL_GROUPS`: every level, the full resolution first, in a child group of the multiscales group, as the [multiscales convention](https://github.com/zarr-conventions/multiscales)'s examples and the EOPF Sentinel-2 products lay them out, for `xr.open_datatree` (one node a level). Each layout entry has `asset`, `derived_from` (the level above), `transform` (`scale` relative to that level, `translation`) and `resampling_method`, and with `GEOREFERENCING_CONVENTION=SPATIAL_PROJ` its `spatial:shape` and `spatial:transform`. Without `OVERVIEW_LEVELS`, the full resolution alone is in its group under a layout of one level. terrio opens either layout at the root, at its full resolution with the other levels as overviews |
+| `MULTISCALES_LEVEL_NAMES` | With `MULTISCALES_LAYOUT=LEVEL_GROUPS`: the levels' group names, the full resolution first, one for each level (`r10m,r20m,r60m`); `0,1,2`... by default. A repeated name, or one that is not a child group's (`/`, starting with `.`, `zarr.json`), is refused before writing |
 
 ```sh
 terrio convert dem.tif dem.zarr --co FORMAT=ZARR_V3 --co GEOREFERENCING_CONVENTION=SPATIAL_PROJ --co OVERVIEW_LEVELS=AUTO
 terrio convert dem.zarr preview.tif --overview 0
+terrio convert dem.tif dem_levels.zarr --co FORMAT=ZARR_V3 --co GEOREFERENCING_CONVENTION=SPATIAL_PROJ --co OVERVIEW_LEVELS=2,4 --co MULTISCALES_LAYOUT=LEVEL_GROUPS
 ```
 
 ## STAC
