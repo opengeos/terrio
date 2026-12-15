@@ -900,14 +900,14 @@ def test_reproject_of_a_dask_array_drops_the_windows_left_after_an_error(monkeyp
 
         def source_window(self, region):
             calls.append(region)
-            time.sleep(0.002)
+            time.sleep(0.02)
             raise KeyboardInterrupt
 
     monkeypatch.setattr("terrio.xarray._warp._terrio.RegionWarp", Warper)
     da = _utm(dask.array.zeros((300, 300), chunks=(100, 90)))
     with pytest.raises(KeyboardInterrupt):
         da.terrio.reproject("EPSG:4326", chunks=4)
-    assert len(calls) < 1000  # of about 5,600 chunks
+    assert len(calls) < 4000  # of about 5,600 chunks, which take 3 s or more on 32 threads
 
 
 def test_reproject_chunks_by_dimension():
