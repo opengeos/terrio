@@ -264,7 +264,7 @@ def test_a_level_in_its_own_group_is_written_block_by_block(tmp_path):
     options = {"format": "ZARR_V3", "multiscales_layout": "LEVEL_GROUPS"}
     blocks = _written(tmp_path, "blocks", lazy, **options)
     assert _tree(blocks) == _tree(_written(tmp_path, "whole", da, **options))
-    assert os.path.join("0", "out", "c", "0", "0", "0") in _tree(blocks)
+    assert "0/out/c/0/0/0" in _tree(blocks)
     np.testing.assert_array_equal(txr.open_rasterio(blocks).values, da.values)
 
 
