@@ -5,9 +5,9 @@
 \title{Lazy Window and Overview Pyramid Streaming}
 \usage{
 tr_window(
-  r,
-  col_off,
-  row_off,
+  x,
+  col,
+  row,
   width,
   height,
   bands = NULL,
@@ -16,31 +16,28 @@ tr_window(
 )
 }
 \arguments{
-\item{r}{A \code{terrio_rast}.}
+\item{x}{A \code{terrio_rast}.}
 
-\item{col_off, row_off}{Zero-based starting column and row offsets.}
+\item{col, row}{1-based column and row of the window's top-left pixel.}
 
 \item{width, height}{Window width (columns) and height (rows) in pixels.}
 
 \item{bands}{Optional 1-based integer band indices (or band names).}
 
-\item{overview}{Optional 0-based overview pyramid level (\code{NULL} for full
-resolution).}
+\item{overview}{Optional overview level, counted from 0 as in GDAL and
+\code{\link[=tr_overviews]{tr_overviews()}} (\code{NULL} for full resolution).}
 
 \item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE}.}
 }
 \value{
-A \code{terrio_rast} covering the requested window or overview preview.
+A \code{terrio_rast} covering the requested window.
 }
 \description{
-\code{tr_window()} reads a rectangular pixel sub-window (\code{0}-based \code{col_off} and
-\code{row_off}, matching GDAL/COG tile conventions) without decoding the full
-raster. \code{tr_preview()} generates a downsampled overview raster capped at
-\code{max_dim} pixels along its longest side, automatically selecting the best
-COG/GeoZarr overview pyramid level.
+\code{tr_window()} reads a rectangular pixel window without decoding the full
+raster.
 }
 \examples{
 r <- tr_rast(matrix(seq_len(100), 10, 10, byrow = TRUE), crs = "EPSG:4326")
-w <- tr_window(r, col_off = 2, row_off = 3, width = 4, height = 5)
+w <- tr_window(r, col = 3, row = 4, width = 4, height = 5)
 dim(w)
 }

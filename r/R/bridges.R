@@ -1,30 +1,5 @@
-
-
-
-
-
-
-.resolve_cube_axis0 <- function(cube, dim) {
-  nd <- length(.cube_handle(cube)$dim_names())
-  idx <- as.integer(dim)[1L]
-  if (is.na(idx) || idx < 1L || idx > nd) {
-    stop(sprintf("Cube dimension axis %s out of range (1..%d).", as.character(dim)[1L], nd), call. = FALSE)
-  }
-  idx - 1L
-}
-
-
-
-
-
-
-
-
-
-
-
-
-# ── Seamless `terra` and `sf` Interoperability Bridges ────────────────
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
 
 #' Convert Between 'terrio' and 'terra' / 'sf' Objects
 #'

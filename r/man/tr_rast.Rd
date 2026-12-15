@@ -12,7 +12,7 @@ tr_rast(
   crs = "",
   nodata = NA_real_,
   names = NULL,
-  data_type = "float64",
+  datatype = "float64",
   name = "memory.tif"
 )
 }
@@ -35,7 +35,7 @@ PROJJSON) when constructing from a \code{matrix} or \code{array}.}
 
 \item{names}{Optional character vector of band names.}
 
-\item{data_type}{Storage pixel type for matrix/array inputs (default
+\item{datatype}{Storage pixel type for matrix/array inputs (default
 \code{"float64"}, or \code{"float32"}, \code{"int16"}, \code{"uint8"}, etc.).}
 
 \item{name}{Virtual filename hint (e.g. \code{"memory.tif"}) when \code{x} is a \code{raw}

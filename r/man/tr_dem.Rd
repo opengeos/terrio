@@ -5,7 +5,7 @@
 \title{Digital Elevation Model (DEM) Terrain Derivatives}
 \usage{
 tr_dem(
-  r,
+  x,
   mode = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),
   band = 1L,
   z_factor = 1,
@@ -18,7 +18,7 @@ tr_dem(
 )
 }
 \arguments{
-\item{r}{A \code{terrio_rast}.}
+\item{x}{A \code{terrio_rast}.}
 
 \item{mode}{Terrain product: \code{"hillshade"}, \code{"slope"}, \code{"aspect"}, \code{"TRI"},
 \code{"TPI"}, or \code{"roughness"}.}

@@ -5,36 +5,39 @@
 \title{Reproject and Resample a Raster (\verb{terrio::ops::warp})}
 \usage{
 tr_warp(
-  r,
+  x,
   crs = NULL,
   res = NULL,
   ext = NULL,
   size = NULL,
-  method = "bilinear",
-  tap = FALSE,
+  resampling = "nearest",
+  target_aligned_pixels = FALSE,
   src_crs = NULL
 )
 }
 \arguments{
-\item{r}{A \code{terrio_rast}.}
+\item{x}{A \code{terrio_rast}.}
 
 \item{crs}{Target CRS string (\code{"EPSG:3857"}, WKT, PROJ, PROJJSON), or a
 template \code{terrio_rast} from which \code{crs}, \code{ext}, and \code{size} are inherited.}
 
 \item{res}{Optional target resolution \code{c(xres, yres)} (or scalar).}
 
-\item{ext}{Optional target extent \code{c(xmin, xmax, ymin, ymax)}.}
+\item{ext}{Optional target extent: a named numeric
+\code{c(xmin = , ymin = , xmax = , ymax = )}, \code{terra::ext()}, \code{sf::st_bbox()} or
+\code{terrio_ext}.}
 
 \item{size}{Optional integer output dimensions \code{c(ncol, nrow)}.}
 
-\item{method}{Resampling kernel: \code{"bilinear"} (default), \code{"nearest"},
+\item{resampling}{Resampling method, as in \verb{gdal raster reproject}: \code{"nearest"}
+(default), \code{"bilinear"},
 \code{"cubic"}, \code{"cubicspline"}, \code{"lanczos"}, \code{"average"}, \code{"rms"}, \code{"mode"},
 \code{"min"}, \code{"max"}, \code{"med"}, \code{"q1"}, \code{"q3"}, or \code{"sum"}.}
 
-\item{tap}{Logical; align output extent to multiples of target resolution
-(\code{-tap}).}
+\item{target_aligned_pixels}{Logical; round the output extent to multiples of
+\code{res}.}
 
-\item{src_crs}{Optional override for source CRS when missing on \code{r}.}
+\item{src_crs}{Optional override for source CRS when missing on \code{x}.}
 }
 \value{
 A warped \code{terrio_rast}.
@@ -47,6 +50,6 @@ using pure-Rust \code{terrio-crs} (matching GDAL 3.13 transformations without
 }
 \examples{
 r <- tr_rast(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20), crs = "EPSG:4326")
-rw <- tr_warp(r, "EPSG:3857", method = "bilinear")
+rw <- tr_warp(r, "EPSG:3857", resampling = "bilinear")
 tr_crs(rw)$epsg
 }

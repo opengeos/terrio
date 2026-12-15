@@ -8,10 +8,10 @@ test_that("tr_project_xy matches exact analytical Web Mercator meters and sf::sf
   expected_x <- a_wgs84 * (lon * pi / 180.0)
   expected_y <- a_wgs84 * log(tan(pi / 4.0 + (lat * pi / 180.0) / 2.0))
 
-  xy_3857 <- tr_project_xy(cbind(lon, lat), "EPSG:4326", "EPSG:3857")
+  xy_3857 <- tr_project_xy(cbind(lon, lat), crs = "EPSG:3857", src_crs = "EPSG:4326")
   expect_equal(as.numeric(xy_3857), c(expected_x, expected_y), tolerance = 1e-3)
 
-  xy_back <- tr_project_xy(xy_3857, "EPSG:3857", "EPSG:4326")
+  xy_back <- tr_project_xy(xy_3857, crs = "EPSG:4326", src_crs = "EPSG:3857")
   expect_equal(as.numeric(xy_back), c(lon, lat), tolerance = 1e-9)
 
   if (requireNamespace("sf", quietly = TRUE)) {
@@ -27,10 +27,10 @@ test_that("tr_warp verifies projected Web Mercator extent, pixel values, and ter
   m <- outer(lats, lons, function(lat, lon) 100.0 + 2.0 * (lon + 100.0) + 5.0 * (lat - 18.0))
   r <- tr_rast(m, ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20), crs = "EPSG:4326", names = "field")
 
-  rw <- tr_warp(r, "EPSG:3857", method = "bilinear")
+  rw <- tr_warp(r, "EPSG:3857", resampling = "bilinear")
   expect_identical(tr_crs(rw)$epsg, 3857L)
 
-  corners_3857 <- unname(tr_project_xy(cbind(c(-100, -98), c(18, 20)), "EPSG:4326", "EPSG:3857"))
+  corners_3857 <- unname(tr_project_xy(cbind(c(-100, -98), c(18, 20)), crs = "EPSG:3857", src_crs = "EPSG:4326"))
   ext_w <- as.double(tr_ext(rw))[c(1L, 3L, 2L, 4L)]
   expect_equal(ext_w[1L], corners_3857[1L, 1L], tolerance = 1.0)
   expect_equal(ext_w[2L], corners_3857[2L, 1L], tolerance = 1.0)
@@ -49,7 +49,7 @@ test_that("tr_warp verifies projected Web Mercator extent, pixel values, and ter
       ext = c(xmin = corners_3857[1L, 1L], ymin = corners_3857[1L, 2L], xmax = corners_3857[2L, 1L], ymax = corners_3857[2L, 2L]),
       crs = "EPSG:3857"
     )
-    rw_tmpl <- tr_warp(r, tmpl, method = "bilinear")
+    rw_tmpl <- tr_warp(r, tmpl, resampling = "bilinear")
     sr_warped <- terra::project(as_terra(r), as_terra(tmpl), method = "bilinear")
     m_tr <- as.matrix(rw_tmpl, wide = TRUE)[2:15, 2:15]
     m_te <- matrix(terra::values(sr_warped), 16L, 16L, byrow = TRUE)[2:15, 2:15]
@@ -124,7 +124,7 @@ test_that("tr_zonal computes exact fractional pixel-area coverage reductions", {
   r <- tr_rast(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
                ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
   zone <- tr_vect("POLYGON ((0 1, 1.5 1, 1.5 2, 0 2, 0 1))", crs = "EPSG:3857")
-  zres <- tr_zonal(r, zone, stats = c("mean", "sum", "min", "max", "quantile_50"), weights = "area")
+  zres <- tr_zonal(r, zone, stats = c("mean", "sum", "min", "max", "quantile_50"), fractional = TRUE)
   expect_equal(zres$mean, (1.0 * 10 + 0.5 * 30) / 1.5, tolerance = 1e-6)
   expect_equal(zres$sum, 1.0 * 10 + 0.5 * 30, tolerance = 1e-6)
   expect_equal(zres$min, 10)

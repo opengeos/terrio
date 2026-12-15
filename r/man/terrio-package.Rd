@@ -20,6 +20,11 @@ Useful links:
 \author{
 \strong{Maintainer}: Angel Luis Robles Fernandez \email{a.l.robles.fernandez@gmail.com} (\href{https://orcid.org/0000-0002-4674-4270}{ORCID})
 
+Authors:
+\itemize{
+  \item Angel Luis Robles Fernandez \email{a.l.robles.fernandez@gmail.com} (\href{https://orcid.org/0000-0002-4674-4270}{ORCID})
+}
+
 Other contributors:
 \itemize{
   \item Qiusheng Wu (Author and copyright holder of upstream 'terrio') [copyright holder]

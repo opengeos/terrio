@@ -4,10 +4,10 @@
 \alias{tr_crop}
 \title{Crop and optionally Mask a Raster}
 \usage{
-tr_crop(r, y, mask = FALSE, touches = FALSE)
+tr_crop(x, y, mask = FALSE, all_touched = FALSE)
 }
 \arguments{
-\item{r}{A \code{terrio_rast}.}
+\item{x}{A \code{terrio_rast}.}
 
 \item{y}{A named numeric extent \code{c(xmin = , ymin = , xmax = , ymax = )}, \code{terra::ext()},
 \code{sf::st_bbox()}, \code{terrio_ext},
@@ -17,7 +17,8 @@ WKT/GeoJSON string.}
 \item{mask}{Logical; mask pixels outside vector polygons to nodata when
 \code{TRUE}.}
 
-\item{touches}{Logical; include all boundary-touched pixels when \code{mask = TRUE}.}
+\item{all_touched}{Logical; include every pixel the polygons touch when
+\code{mask = TRUE}. Not supported yet.}
 }
 \value{
 A cropped (and optionally masked) \code{terrio_rast}.

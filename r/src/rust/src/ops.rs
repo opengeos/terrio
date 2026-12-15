@@ -31,10 +31,10 @@ pub fn tr_warp_impl(
     res: RealSexp,
     extent: RealSexp,
     size: IntegerSexp,
-    method: &str,
-    tap: bool,
+    resampling: &str,
+    target_aligned_pixels: bool,
 ) -> savvy::Result<TrRast> {
-    let resampling = Resampling::parse(method).map_err(to_err)?;
+    let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let explicit_src = parse_srs_opt(src_crs)?;
     let effective_src = if explicit_src.is_some() {
         explicit_src
@@ -44,13 +44,8 @@ pub fn tr_warp_impl(
     } else {
         None
     };
-    let mut opts = WarpOptions {
-        src_srs: effective_src,
-        dst_srs: parse_srs_opt(dst_crs)?,
-        resampling,
-        target_aligned_pixels: tap,
-        ..Default::default()
-    };
+    let mut opts =
+        WarpOptions { src_srs: effective_src, dst_srs: parse_srs_opt(dst_crs)?, resampling, target_aligned_pixels, ..Default::default() };
 
     if !res.is_empty() {
         let s = res.as_slice();
@@ -108,7 +103,7 @@ pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
 // Crop a raster to a polygon layer's extent (`gdal raster clip --geometry --only-bbox`), or crop
 // and mask it to the polygons (`gdalwarp -cutline -crop_to_cutline`).
 #[savvy]
-pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, touches: bool) -> savvy::Result<TrRast> {
+pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, all_touched: bool) -> savvy::Result<TrRast> {
     let layer = v.active_layer()?;
     if !mask {
         let r_srs = r.effective_srs()?;
@@ -124,8 +119,8 @@ pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, touches: bool) -> s
         ext_sxp.as_mut_slice().copy_from_slice(&[min_x, max_x, min_y, max_y]);
         return tr_crop_bbox_impl(r, RealSexp::try_from(Sexp::from(ext_sxp))?);
     }
-    if touches {
-        return Err(savvy::Error::new("`touches = TRUE` is not supported for cutline masks yet"));
+    if all_touched {
+        return Err(savvy::Error::new("`all_touched = TRUE` is not supported for cutline masks yet"));
     }
     let cutline = Cutline::from_vector(&terrio::VectorDataset::new(vec![layer.clone()], VectorDriver::GeoJSON)).map_err(to_err)?;
     let src_srs = if r.crs_override.is_some() { Some(r.effective_srs()?).filter(|s| !s.is_unknown()) } else { None };
@@ -171,87 +166,39 @@ pub fn tr_project_xy_impl(x: RealSexp, y: RealSexp, from_crs: &str, to_crs: &str
     Ok(out.into())
 }
 
-// Exact fractional-coverage or center/all-touched zonal statistics (`terrio::ops::zonal::zonal_stats`).
+// Zonal statistics (`terrio::ops::zonal::zonal_stats`, as `terrio zonal-stats`).
 #[savvy]
-pub fn tr_zonal_impl(r: &TrRast, zones: &TrVect, stats: StringSexp, fractional: bool, touches: bool) -> savvy::Result<Sexp> {
-    let mut parsed_stats = Vec::with_capacity(stats.len());
-    for s in stats.iter() {
-        let normalized = match s.trim().to_ascii_lowercase().as_str() {
-            "sd" | "stdev" | "std" | "std_dev" => "stddev".to_string(),
-            other => other.to_string(),
-        };
-        let st = Statistic::parse(&normalized).map_err(to_err)?;
-        parsed_stats.push(st);
-    }
-    if parsed_stats.is_empty() {
-        parsed_stats.push(Statistic::Mean);
-    }
-
-    let eff_names = r.effective_names()?;
-    let eff_srs = r.effective_srs()?;
-    let lazy = r.to_lazy_handle()?;
-    let nbands = lazy.band_count();
-    let zbands: Vec<ZonalBand> = (1..=nbands)
-        .map(|b1| {
-            let prefix = if nbands == 1 {
-                "__z_".to_string()
-            } else {
-                let nm = eff_names.get(b1 - 1).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("b{b1}"));
-                format!("{nm}_")
-            };
-            ZonalBand::new(b1, prefix)
-        })
-        .collect();
-
-    let mut zone_work = zones.active_layer()?.clone();
-    if r.crs_override.is_some() {
-        let z_srs = SpatialRef::from_layer(&zone_work);
-        if !z_srs.is_unknown() && !eff_srs.is_unknown() && !z_srs.same_as(&eff_srs) {
-            zone_work = terrio::vector::reproject_layer(&zone_work, &eff_srs).map_err(to_err)?;
-        }
-        lazy.crs().apply_to_layer(&mut zone_work);
-    }
-
-    let mut sources = vec![ZonalSource { raster: ZonalRaster::Open(lazy), bands: zbands }];
-
-    let opts = ZonalOptions {
-        fractional,
-        weights: None,
-        stats: parsed_stats,
-        all_touched: if fractional { false } else { touches },
-        dst_srs: None,
-        decimal_places: None,
-    };
-
-    let res_layer = zonal_stats(&zone_work, &mut sources, &opts).map_err(to_err)?;
-    layer_attributes_to_sexp(&res_layer)
+pub fn tr_zonal_impl(r: &TrRast, zones: &TrVect, stats: StringSexp, fractional: bool, all_touched: bool) -> savvy::Result<Sexp> {
+    zonal(r, zones, stats, fractional, all_touched, None)
 }
 
-// Weighted zonal statistics with an explicit weight raster (`WeightedMean`, `WeightedSum`, `WeightedStdDev`).
+// Zonal statistics with a weighting raster (`--weights`).
 #[savvy]
 pub fn tr_zonal_weighted_impl(
     r: &TrRast,
     zones: &TrVect,
-    weight_rast: &TrRast,
+    weights: &TrRast,
     stats: StringSexp,
     fractional: bool,
-    touches: bool,
+    all_touched: bool,
 ) -> savvy::Result<Sexp> {
-    let mut parsed_stats = Vec::with_capacity(stats.len());
-    for s in stats.iter() {
-        let normalized = match s.trim().to_ascii_lowercase().as_str() {
-            "mean" | "weighted_mean" => "weighted_mean".to_string(),
-            "sum" | "weighted_sum" => "weighted_sum".to_string(),
-            "sd" | "stdev" | "std" | "std_dev" | "weighted_std_dev" | "weighted_sd" | "weighted_stddev" => "weighted_stddev".to_string(),
-            other => other.to_string(),
-        };
-        parsed_stats.push(Statistic::parse(&normalized).map_err(to_err)?);
-    }
+    zonal(r, zones, stats, fractional, all_touched, Some(weights))
+}
+
+fn zonal(
+    r: &TrRast,
+    zones: &TrVect,
+    stats: StringSexp,
+    fractional: bool,
+    all_touched: bool,
+    weights: Option<&TrRast>,
+) -> savvy::Result<Sexp> {
+    let stats = stats.iter().map(|s| Statistic::parse(s.trim())).collect::<terrio::Result<Vec<_>>>().map_err(to_err)?;
+    let weights = weights.map(|w| w.to_lazy_handle().map(|lazy| ZonalWeight::new(lazy, 1))).transpose()?;
 
     let eff_names = r.effective_names()?;
     let eff_srs = r.effective_srs()?;
     let lazy = r.to_lazy_handle()?;
-    let w_lazy = weight_rast.to_lazy_handle()?;
     let nbands = lazy.band_count();
     let zbands: Vec<ZonalBand> = (1..=nbands)
         .map(|b1| {
@@ -275,16 +222,7 @@ pub fn tr_zonal_weighted_impl(
     }
 
     let mut sources = vec![ZonalSource { raster: ZonalRaster::Open(lazy), bands: zbands }];
-
-    let opts = ZonalOptions {
-        fractional,
-        weights: Some(ZonalWeight::new(w_lazy, 1)),
-        stats: parsed_stats,
-        all_touched: if fractional { false } else { touches },
-        dst_srs: None,
-        decimal_places: None,
-    };
-
+    let opts = ZonalOptions { fractional, weights, stats, all_touched, dst_srs: None, decimal_places: None };
     let res_layer = zonal_stats(&zone_work, &mut sources, &opts).map_err(to_err)?;
     layer_attributes_to_sexp(&res_layer)
 }

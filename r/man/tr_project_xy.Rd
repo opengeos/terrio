@@ -5,20 +5,18 @@
 \alias{tr_project}
 \title{Project Coordinates, Vectors, or Rasters Between Coordinate Reference Systems}
 \usage{
-tr_project_xy(xy, from_crs, to_crs)
+tr_project_xy(x, crs, src_crs)
 
 tr_project(x, crs, ...)
 }
 \arguments{
-\item{xy}{A 2-column numeric matrix, \code{data.frame} (first two numeric columns
-or \code{x}/\code{y}), or length-2 numeric vector \code{c(x, y)}.}
+\item{x}{For \code{tr_project_xy()}, a 2-column numeric matrix, \code{data.frame}
+(first two numeric columns or \code{x}/\code{y}), or length-2 numeric vector
+\code{c(x, y)}. For \code{tr_project()}, a \code{terrio_vect} or \code{terrio_rast}.}
 
-\item{from_crs, to_crs}{Source and destination CRS strings (\code{"EPSG:4326"},
-WKT, PROJ, PROJJSON).}
+\item{crs}{Destination CRS string (\code{"EPSG:4326"}, WKT, PROJ, PROJJSON).}
 
-\item{x}{A \code{terrio_vect} or \code{terrio_rast}.}
-
-\item{crs}{Destination CRS string.}
+\item{src_crs}{Source CRS string.}
 
 \item{...}{Forwarded to \code{\link[=tr_warp]{tr_warp()}} when \code{x} is a \code{terrio_rast}.}
 }
@@ -29,9 +27,9 @@ a reprojected \code{terrio_vect} or \code{terrio_rast}.
 }
 \description{
 \code{tr_project_xy()} transforms 2D coordinate matrices or data frames from
-\code{from_crs} to \code{to_crs} via \verb{terrio::crs::Transformer}. \code{tr_project()}
+\code{src_crs} to \code{crs} via \verb{terrio::crs::Transformer}. \code{tr_project()}
 reprojects either a \code{terrio_vect} or \code{terrio_rast}.
 }
 \examples{
-tr_project_xy(cbind(-99.1332, 19.4326), "EPSG:4326", "EPSG:3857")
+tr_project_xy(cbind(-99.1332, 19.4326), crs = "EPSG:3857", src_crs = "EPSG:4326")
 }

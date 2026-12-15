@@ -35,7 +35,7 @@ test_that("COG write, lazy reopen and windowing work", {
   r_lazy <- tr_rast(tf)
   expect_identical(dim(r_lazy), c(64L, 64L, 1L))
 
-  win <- tr_window(r_lazy, col_off = 10L, row_off = 5L, width = 8L, height = 6L)
+  win <- tr_window(r_lazy, col = 11L, row = 6L, width = 8L, height = 6L)
   expect_identical(dim(win), c(6L, 8L, 1L))
   expect_equal(as.matrix(win, wide = TRUE), mat[6:11, 11:18])
 })
@@ -53,4 +53,21 @@ test_that("tr_pack rehydrates an in-memory raster after readRDS", {
   expect_equal(as.matrix(r_reloaded, wide = TRUE), m)
 
 
+})
+
+test_that("windows are 1-based, writes keep existing files and warps default to nearest, as in GDAL", {
+  m <- matrix(as.double(1:16), 4, 4, byrow = TRUE)
+  r <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:3857")
+
+  expect_equal(as.matrix(tr_window(r, col = 1L, row = 1L, width = 2L, height = 2L), wide = TRUE), m[1:2, 1:2])
+  expect_error(tr_window(r, col = 0L, row = 1L, width = 2L, height = 2L), "1-based")
+
+  tf <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf), add = TRUE)
+  tr_write(r, tf)
+  expect_error(tr_write(r, tf), "already exists")
+  expect_no_error(tr_write(r, tf, overwrite = TRUE))
+
+  half <- tr_warp(r, res = 0.5)
+  expect_true(all(tr_values(half) %in% as.double(1:16)))
 })

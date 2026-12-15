@@ -4,7 +4,7 @@
 test_that("integer rasters (uint8, uint16, int16) and float -9999 preserve exact NA semantics", {
   for (dt in c("uint8", "uint16", "int16")) {
     m <- matrix(c(0, NA, 10, 42), nrow = 2, ncol = 2, byrow = TRUE)
-    r <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326", data_type = dt)
+    r <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326", datatype = dt)
     out <- as.matrix(r, wide = TRUE)
     expect_equal(out[1, 1], 0)
     expect_true(is.na(out[1, 2]))
@@ -16,7 +16,7 @@ test_that("integer rasters (uint8, uint16, int16) and float -9999 preserve exact
   # no nodata, as `gdalwarp -cutline -crop_to_cutline` does (GDAL 3.11.4)
   m_u8 <- matrix(0, nrow = 6, ncol = 6)
   m_u8[3:4, 3:4] <- 100
-  r_u8 <- tr_rast(m_u8, ext = c(xmin = 0, ymin = 0, xmax = 6, ymax = 6), crs = "EPSG:4326", data_type = "uint8")
+  r_u8 <- tr_rast(m_u8, ext = c(xmin = 0, ymin = 0, xmax = 6, ymax = 6), crs = "EPSG:4326", datatype = "uint8")
   tri <- tr_vect("POLYGON ((1 1, 5 1, 5 5, 1 1))", crs = "EPSG:4326")
   masked <- tr_crop(r_u8, tri, mask = TRUE)
   vals <- tr_values(masked)
@@ -88,22 +88,22 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expected_mean <- mean(expected_cells)
   expected_pop_sd <- sqrt(mean((expected_cells - expected_mean)^2))
 
-  z_unw <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "none")
+  z_unw <- tr_zonal(r, poly, stats = c("mean", "stddev"))
   expect_equal(z_unw[[1L]], expected_mean, tolerance = 1e-6)
   expect_equal(z_unw[[2L]], expected_pop_sd, tolerance = 1e-6)
 
-  z_area <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "area")
+  z_area <- tr_zonal(r, poly, stats = c("mean", "stddev"), fractional = TRUE)
   expect_equal(z_area[[1L]], expected_mean, tolerance = 1e-6)
   expect_equal(z_area[[2L]], expected_pop_sd, tolerance = 1e-6)
 
   w_rast <- tr_rast(matrix(2.0, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
-  z_wr <- tr_zonal(r, poly, stats = c("mean", "sd"), weights = "area", weight_rast = w_rast)
+  z_wr <- tr_zonal(r, poly, stats = c("weighted_mean", "weighted_stddev"), fractional = TRUE, weights = w_rast)
   expect_equal(z_wr[[1L]], expected_mean, tolerance = 1e-6)
   expect_equal(z_wr[[2L]], expected_pop_sd, tolerance = 1e-6)
 
   # 4. tr_project_xy preserves leading non-coordinate columns in data.frame
   df_in <- data.frame(id = 7L, x = -99.1332, y = 19.4326, tag = "cdmx", stringsAsFactors = FALSE)
-  df_prj <- tr_project_xy(df_in, "EPSG:4326", "EPSG:3857")
+  df_prj <- tr_project_xy(df_in, crs = "EPSG:3857", src_crs = "EPSG:4326")
   expect_identical(df_prj$id, 7L)
   expect_identical(df_prj$tag, "cdmx")
   expect_equal(df_prj$x, -11035458.5008, tolerance = 1e-2)
@@ -111,7 +111,7 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   # 5. Masked crop on a uint8 raster without nodata keeps interior values and fills outside cells
   #    with 0, as `gdalwarp -cutline -crop_to_cutline` does (GDAL 3.11.4)
   m_u8 <- matrix(c(255, 255, 10, 10), nrow = 2, ncol = 2, byrow = TRUE)
-  r_u8 <- tr_rast(m_u8, ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326", data_type = "uint8")
+  r_u8 <- tr_rast(m_u8, ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326", datatype = "uint8")
   l_poly <- tr_vect("POLYGON ((0 0, 1 0, 1 1, 2 1, 2 2, 0 2, 0 0))", crs = "EPSG:4326")
   mat_masked <- as.matrix(tr_crop(r_u8, l_poly, mask = TRUE), wide = TRUE)
   expect_equal(mat_masked[1, 1], 255)
@@ -131,7 +131,7 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expect_gte(nrow(tr_overviews(r_lazy)), 1L)
   tr_crs(r_lazy) <- "EPSG:3857"
   names(r_lazy) <- "elev_renamed"
-  w_ov0 <- tr_window(r_lazy, 0L, 0L, 16L, 16L, overview = 0L)
+  w_ov0 <- tr_window(r_lazy, 1L, 1L, 16L, 16L, overview = 0L)
   expect_identical(dim(w_ov0), c(16L, 16L, 1L))
   expect_identical(names(w_ov0), "elev_renamed")
   expect_identical(tr_crs(w_ov0)$epsg, 3857L)
@@ -160,9 +160,9 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expect_match(df_gattr$wkt_geometry, "^POINT")
 
   # 8. Input validation: nodata bounds
-  expect_error(tr_rast(matrix(c(NA_real_, 1), 1, 2), data_type = "uint8", nodata = 1e-10), "integral")
-  expect_error(tr_rast(matrix(c(NA_real_, 1), 1, 2), data_type = "float32", nodata = 1e40), "Float32")
-  expect_error(tr_rast(matrix(c(2^64, 1), 1, 2), data_type = "uint64"), "outside the representable range")
+  expect_error(tr_rast(matrix(c(NA_real_, 1), 1, 2), datatype = "uint8", nodata = 1e-10), "integral")
+  expect_error(tr_rast(matrix(c(NA_real_, 1), 1, 2), datatype = "float32", nodata = 1e40), "Float32")
+  expect_error(tr_rast(matrix(c(2^64, 1), 1, 2), datatype = "uint64"), "outside the representable range")
 
 
 })

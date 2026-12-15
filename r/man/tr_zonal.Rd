@@ -2,55 +2,53 @@
 % Please edit documentation in R/ops.R
 \name{tr_zonal}
 \alias{tr_zonal}
-\title{Exact Fractional-Coverage Zonal Statistics}
+\title{Zonal Statistics}
 \usage{
 tr_zonal(
-  r,
-  zones_vect,
-  stats = c("mean", "sd", "min", "max"),
-  weights = c("area", "none"),
-  weight_rast = NULL,
-  touches = FALSE,
+  x,
+  y,
+  stats = c("count", "min", "max", "mean", "sum", "stddev"),
+  all_touched = FALSE,
+  fractional = FALSE,
+  weights = NULL,
   bind = FALSE
 )
 }
 \arguments{
-\item{r}{A \code{terrio_rast}.}
+\item{x}{A \code{terrio_rast}.}
 
-\item{zones_vect}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, or
-WKT/GeoJSON string).}
+\item{y}{Polygon zones (\code{terrio_vect}, \code{sf}, \code{SpatVector}, or WKT/GeoJSON
+string).}
 
-\item{stats}{Character vector of statistics to compute: \code{"mean"}, \code{"sd"}
-(or \code{"std_dev"}), \code{"min"}, \code{"max"}, \code{"sum"}, \code{"count"}, \code{"median"},
-\code{"variance"}, \code{"cv"}, \code{"mode"}, \code{"minority"}, \code{"variety"}, or arbitrary
-quantiles \code{"quantile_25"}, \code{"quantile_50"}, \code{"quantile_90"}, etc.}
+\item{stats}{Character vector of statistics: \code{"count"}, \code{"min"}, \code{"max"},
+\code{"mean"}, \code{"sum"}, \code{"stddev"} (population), \code{"variance"}, \code{"cv"},
+\code{"median"}, \code{"quantile_P"} (P from 0 to 100), \code{"mode"}, \code{"minority"},
+\code{"variety"}, and with \code{weights}, \code{"weighted_mean"}, \code{"weighted_sum"} and
+\code{"weighted_stddev"}.}
 
-\item{weights}{Either \code{"area"} (default, exact fractional pixel coverage) or
-\code{"none"} (pixel-center or \code{touches} inclusion).}
+\item{all_touched}{Logical; include every pixel the polygon touches.}
 
-\item{weight_rast}{Optional secondary \code{terrio_rast} providing per-pixel
-weights (\code{weighted_mean}, \code{weighted_sum}, \code{weighted_std_dev}).}
+\item{fractional}{Logical; weight pixels by the fraction of the cell the
+polygon covers. Cannot be combined with \code{all_touched}.}
 
-\item{touches}{Logical; include all boundary-touched pixels when
-\code{weights = "none"}.}
+\item{weights}{Optional \code{terrio_rast} of per-pixel weights, aligned to \code{x},
+for the weighted statistics.}
 
-\item{bind}{Logical; when \code{FALSE} (default), returns only the newly computed
-zonal statistic columns (or all columns including zone attributes when
-\code{TRUE}).}
+\item{bind}{Logical; when \code{TRUE}, return the zone attributes as well as the
+statistic columns.}
 }
 \value{
 A \code{data.frame} with one row per polygon zone.
 }
 \description{
-Computes zonal reductions of a \code{terrio_rast} over polygon zones
-(\code{terrio_vect}, \code{sf}, \code{SpatVector}, WKT/GeoJSON). When \code{weights = "area"}
-(the default), uses \code{exactextract}-grade analytical polygon-cell intersection
-fractions (\code{fractional = TRUE}).
+Computes statistics of a \code{terrio_rast} over polygon zones, as
+\verb{terrio zonal-stats} does. By default a pixel belongs to a zone when its
+centre is inside the polygon.
 }
 \examples{
 r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
 z <- tr_vect("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
              crs = "EPSG:4326")
-tr_zonal(r, z, stats = c("mean", "min", "max", "quantile_50"))
+tr_zonal(r, z, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE)
 }

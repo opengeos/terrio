@@ -22,7 +22,7 @@ tr_overviews(x)
 tr_info(x, stats = FALSE)
 }
 \arguments{
-\item{x}{A \code{terrio_rast}, \code{terrio_vect}, \code{terrio_cube}, \code{terrio_tiles}, or
+\item{x}{A \code{terrio_rast}, \code{terrio_vect}, or
 file path.}
 
 \item{value}{Replacement CRS string (\code{"EPSG:XXXX"}, WKT, PROJ, or \code{""}).}

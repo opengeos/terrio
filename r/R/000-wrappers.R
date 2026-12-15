@@ -44,10 +44,10 @@ NULL
 }
 
 
-`tr_crop_vect_impl` <- function(`r`, `v`, `mask`, `touches`) {
+`tr_crop_vect_impl` <- function(`r`, `v`, `mask`, `all_touched`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   `v` <- .savvy_extract_ptr(`v`, "terrio::TrVect")
-  .savvy_wrap_TrRast(.Call(savvy_tr_crop_vect_impl__impl, `r`, `v`, `mask`, `touches`))
+  .savvy_wrap_TrRast(.Call(savvy_tr_crop_vect_impl__impl, `r`, `v`, `mask`, `all_touched`))
 }
 
 
@@ -97,24 +97,24 @@ NULL
 }
 
 
-`tr_warp_impl` <- function(`r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `method`, `tap`) {
+`tr_warp_impl` <- function(`r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `resampling`, `target_aligned_pixels`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
-  .savvy_wrap_TrRast(.Call(savvy_tr_warp_impl__impl, `r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `method`, `tap`))
+  .savvy_wrap_TrRast(.Call(savvy_tr_warp_impl__impl, `r`, `dst_crs`, `src_crs`, `res`, `extent`, `size`, `resampling`, `target_aligned_pixels`))
 }
 
 
-`tr_zonal_impl` <- function(`r`, `zones`, `stats`, `fractional`, `touches`) {
+`tr_zonal_impl` <- function(`r`, `zones`, `stats`, `fractional`, `all_touched`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   `zones` <- .savvy_extract_ptr(`zones`, "terrio::TrVect")
-  .Call(savvy_tr_zonal_impl__impl, `r`, `zones`, `stats`, `fractional`, `touches`)
+  .Call(savvy_tr_zonal_impl__impl, `r`, `zones`, `stats`, `fractional`, `all_touched`)
 }
 
 
-`tr_zonal_weighted_impl` <- function(`r`, `zones`, `weight_rast`, `stats`, `fractional`, `touches`) {
+`tr_zonal_weighted_impl` <- function(`r`, `zones`, `weights`, `stats`, `fractional`, `all_touched`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
   `zones` <- .savvy_extract_ptr(`zones`, "terrio::TrVect")
-  `weight_rast` <- .savvy_extract_ptr(`weight_rast`, "terrio::TrRast")
-  .Call(savvy_tr_zonal_weighted_impl__impl, `r`, `zones`, `weight_rast`, `stats`, `fractional`, `touches`)
+  `weights` <- .savvy_extract_ptr(`weights`, "terrio::TrRast")
+  .Call(savvy_tr_zonal_weighted_impl__impl, `r`, `zones`, `weights`, `stats`, `fractional`, `all_touched`)
 }
 
 ### wrapper functions for TrRast

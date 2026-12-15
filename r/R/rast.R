@@ -70,7 +70,7 @@
 #'   PROJJSON) when constructing from a `matrix` or `array`.
 #' @param nodata Optional numeric nodata sentinel value.
 #' @param names Optional character vector of band names.
-#' @param data_type Storage pixel type for matrix/array inputs (default
+#' @param datatype Storage pixel type for matrix/array inputs (default
 #'   `"float64"`, or `"float32"`, `"int16"`, `"uint8"`, etc.).
 #' @param name Virtual filename hint (e.g. `"memory.tif"`) when `x` is a `raw`
 #'   vector.
@@ -90,7 +90,7 @@ tr_rast <- function(
     crs = "",
     nodata = NA_real_,
     names = NULL,
-    data_type = "float64",
+    datatype = "float64",
     name = "memory.tif") {
   if (inherits(x, "terrio_rast")) {
     return(x)
@@ -148,7 +148,7 @@ tr_rast <- function(
       has_nd,
       nd_val,
       bnames,
-      as.character(data_type)[1L]
+      as.character(datatype)[1L]
     )
     return(.new_terrio_rast(h))
   }
@@ -313,7 +313,7 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
   # Single-index `r[bands]` selects bands (pipe-friendly)
   if (n_args == 2L && !missing(i)) {
     bands <- .resolve_band_indices(x, i)
-    return(tr_window(x, 0L, 0L, d[2L], d[1L], bands = bands, unscale = FALSE))
+    return(tr_window(x, 1L, 1L, d[2L], d[1L], bands = bands, unscale = FALSE))
   }
   rows <- if (missing(i)) seq_len(d[1L]) else .validate_pos_indices(i, d[1L], "row")
   cols <- if (missing(j)) seq_len(d[2L]) else .validate_pos_indices(j, d[2L], "column")
@@ -326,8 +326,8 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
   }
   tr_window(
     x,
-    col_off = min(cols) - 1L,
-    row_off = min(rows) - 1L,
+    col = min(cols),
+    row = min(rows),
     width = length(cols),
     height = length(rows),
     bands = bands,
@@ -339,7 +339,7 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 `[[.terrio_rast` <- function(x, i, ...) {
   d <- dim(x)
   bands <- .resolve_band_indices(x, i)
-  tr_window(x, 0L, 0L, d[2L], d[1L], bands = bands, unscale = FALSE)
+  tr_window(x, 1L, 1L, d[2L], d[1L], bands = bands, unscale = FALSE)
 }
 
 .resolve_band_indices <- function(x, idx) {
@@ -377,7 +377,7 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 #' (`c(xres, yres)`), coordinate reference system metadata, overview pyramid
 #' levels, or structured dataset metadata (`terrio::info`).
 #'
-#' @param x A `terrio_rast`, `terrio_vect`, `terrio_cube`, `terrio_tiles`, or
+#' @param x A `terrio_rast`, `terrio_vect`, or
 #'   file path.
 #' @param stats Logical; compute band min/max/mean/sd statistics in `tr_info()`.
 #' @return
@@ -408,8 +408,6 @@ tr_ext <- function(x) {
     .rast_handle(x)$extent()
   } else if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$extent()
-  } else if (inherits(x, "terrio_tiles")) {
-    .tiles_handle(x)$info()$extent
   } else {
     .ext_terra_order(x) %||%
       stop(sprintf("`tr_ext()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
@@ -532,17 +530,6 @@ tr_info <- function(x, stats = FALSE) {
     .with_rast_io(x, function(h) h$info_json(isTRUE(stats)))
   } else if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$info_json()
-  } else if (inherits(x, "terrio_tiles")) {
-    return(.tiles_handle(x)$info())
-  } else if (inherits(x, "terrio_cube")) {
-    ch <- .cube_handle(x)
-    return(list(
-      driver = ch$driver_name(),
-      active_array = ch$active_array(),
-      arrays = ch$array_paths(),
-      dims = structure(ch$shape(), names = ch$dim_names()),
-      data_type = ch$data_type()
-    ))
   } else if (is.character(x) && length(x) == 1L) {
     p <- if (file.exists(x)) normalizePath(x, mustWork = TRUE) else x
     tr_info_path_impl(p, isTRUE(stats))
@@ -560,40 +547,42 @@ tr_info <- function(x, stats = FALSE) {
 
 #' Lazy Window and Overview Pyramid Streaming
 #'
-#' `tr_window()` reads a rectangular pixel sub-window (`0`-based `col_off` and
-#' `row_off`, matching GDAL/COG tile conventions) without decoding the full
-#' raster. `tr_preview()` generates a downsampled overview raster capped at
-#' `max_dim` pixels along its longest side, automatically selecting the best
-#' COG/GeoZarr overview pyramid level.
+#' `tr_window()` reads a rectangular pixel window without decoding the full
+#' raster.
 #'
-#' @param r A `terrio_rast`.
-#' @param col_off,row_off Zero-based starting column and row offsets.
+#' @param x A `terrio_rast`.
+#' @param col,row 1-based column and row of the window's top-left pixel.
 #' @param width,height Window width (columns) and height (rows) in pixels.
 #' @param bands Optional 1-based integer band indices (or band names).
-#' @param overview Optional 0-based overview pyramid level (`NULL` for full
-#'   resolution).
+#' @param overview Optional overview level, counted from 0 as in GDAL and
+#'   [tr_overviews()] (`NULL` for full resolution).
 #' @param unscale Logical; apply band scale/offset metadata when `TRUE`.
-#' @return A `terrio_rast` covering the requested window or overview preview.
+#' @return A `terrio_rast` covering the requested window.
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(seq_len(100), 10, 10, byrow = TRUE), crs = "EPSG:4326")
-#' w <- tr_window(r, col_off = 2, row_off = 3, width = 4, height = 5)
+#' w <- tr_window(r, col = 3, row = 4, width = 4, height = 5)
 #' dim(w)
 tr_window <- function(
-    r,
-    col_off,
-    row_off,
+    x,
+    col,
+    row,
     width,
     height,
     bands = NULL,
     overview = NULL,
     unscale = TRUE) {
-  band_idx <- if (is.null(bands)) integer() else .resolve_band_indices(r, bands)
+  col <- as.integer(col)[1L]
+  row <- as.integer(row)[1L]
+  if (is.na(col) || is.na(row) || col < 1L || row < 1L) {
+    stop("`col` and `row` are 1-based and must be at least 1.", call. = FALSE)
+  }
+  band_idx <- if (is.null(bands)) integer() else .resolve_band_indices(x, bands)
   ov_int <- if (is.null(overview)) -1L else as.integer(overview)[1L]
-  h_sub <- .with_rast_io(r, function(h) {
+  h_sub <- .with_rast_io(x, function(h) {
     h$read_window(
-      as.integer(col_off)[1L],
-      as.integer(row_off)[1L],
+      col - 1L,
+      row - 1L,
       as.integer(width)[1L],
       as.integer(height)[1L],
       band_idx,
@@ -606,8 +595,11 @@ tr_window <- function(
 
 
 
-#' @rdname tr_open_bytes
-#' @param x A `terrio_rast`, `terrio_vect`, or `terrio_cube`.
+#' Write a Raster or Vector
+#'
+#' Writes a `terrio_rast` or `terrio_vect` to a file.
+#'
+#' @param x A `terrio_rast` or `terrio_vect`.
 #' @param path Output file or directory path.
 #' @param driver Optional explicit driver name (e.g. `"GTiff"`, `"COG"`,
 #'   `"Zarr"`, `"FlatGeobuf"`, `"GPKG"`, `"GeoJSON"`, `"Shapefile"`). Inferred
@@ -621,13 +613,14 @@ tr_window <- function(
 #'   `512L`).
 #' @param overviews Optional integer vector of overview decimation factors (e.g.
 #'   `c(2L, 4L, 8L)`).
-#' @param options Optional named character vector of driver creation options
+#' @param creation_options Optional named character vector of driver creation options
 #'   (e.g. `c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")`).
-#' @param overwrite Logical; remove existing target before writing (default
-#'   `TRUE`).
+#' @param overwrite Logical; replace an existing target. By default an
+#'   existing target is an error, as in GDAL.
 #' @param all_layers Logical; when `TRUE` and `x` is a multi-layer
 #'   `terrio_vect`, writes every layer in the dataset rather than only the
 #'   active layer (for multi-layer drivers such as `GPKG`).
+#' @return `path`, invisibly.
 #' @export
 tr_write <- function(
     x,
@@ -637,8 +630,8 @@ tr_write <- function(
     cog = FALSE,
     tile_size = NULL,
     overviews = integer(),
-    options = character(),
-    overwrite = TRUE,
+    creation_options = character(),
+    overwrite = FALSE,
     all_layers = FALSE) {
   path <- path.expand(as.character(path)[1L])
   target_is_dir <- dir.exists(path)
@@ -721,7 +714,7 @@ tr_write <- function(
   }
 
   drv <- if (is.null(driver)) "" else as.character(driver)[1L]
-  co <- .split_creation_options(options)
+  co <- .split_creation_options(creation_options)
 
   if (inherits(x, "terrio_rast")) {
     comp <- if (!is.null(compress)) as.character(compress)[1L] else if (isTRUE(cog)) "DEFLATE" else ""
@@ -742,10 +735,6 @@ tr_write <- function(
   }
   if (inherits(x, "terrio_vect")) {
     .vect_handle(x)$write_path(write_target, drv, co$keys, co$vals, isTRUE(all_layers))
-    return(commit_staged())
-  }
-  if (inherits(x, "terrio_cube")) {
-    .cube_handle(x)$write_zarr(write_target)
     return(commit_staged())
   }
   stop(sprintf("`tr_write()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
@@ -799,7 +788,7 @@ tr_write <- function(
   # Also accept "KEY=VALUE" strings
   eq <- regexpr("=", options, fixed = TRUE)
   if (any(eq <= 1L)) {
-    stop("`options` must be a named character vector or `'KEY=VALUE'` strings.", call. = FALSE)
+    stop("`creation_options` must be a named character vector or `'KEY=VALUE'` strings.", call. = FALSE)
   }
   list(
     keys = substr(options, 1L, eq - 1L),
