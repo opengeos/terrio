@@ -2657,8 +2657,8 @@ fn proj_crs_read<const ENGINE: bool>(a: &Value) -> (Option<CrsInfo>, Option<(&st
 /// code, a PROJ string or PROJJSON, which [`SpatialRef::parse_literal`] reads too but GDAL's
 /// `importFromWkt` refuses. The shape only: which keywords name a CRS, and whether the definition
 /// reads, the CRS engine decides. A `proj:wkt2` the engine cannot read must also pass
-/// [`is_crs_definition`] to be kept. That check is stricter on the definition (its root must be a
-/// CRS keyword, and its brackets and quotes must balance) but takes a CRS reference too
+/// [`is_crs_definition`] to be kept. That check is stricter about the definition (its root must
+/// be a CRS keyword, and its brackets and quotes must balance), but also accepts a CRS reference
 /// (`is_crs_reference`), which this shape check refuses.
 ///
 /// [`SpatialRef::parse_literal`]: crate::crs::SpatialRef::parse_literal
@@ -4645,6 +4645,8 @@ mod tests {
         let group = serde_json::json!({ "proj:code": "EPSG:32631" });
         let projjson_text = pj.to_string();
         let not_wkt = ["not wkt", "EPSG:32631", "+proj=utm +zone=31 +datum=WGS84 +units=m +no_defs", projjson_text.as_str()];
+        // A root the CRS engine does not list yet (#1292): once it does, it reads this one, which
+        // then leaves this list.
         let time_crs = "TIMECRS[\"GPS time\",TDATUM[\"Time origin\",TIMEORIGIN[1980-01-01]],CS[temporal,1],AXIS[\"time (T)\",future],TIMEUNIT[\"day\",86400.0]]";
         let shaped = [time_crs, " PROJCRS[\"x\"] "];
         let unshaped = ["PROJCRS[\"x\",BASEGEOGCRS[", "FOO[\"x\"]", "PROJCRS[\"x\"] trailing"].into_iter().chain(not_wkt);
