@@ -290,18 +290,56 @@ def test_a_level_in_its_own_group_is_written_block_by_block(tmp_path):
     np.testing.assert_array_equal(txr.open_rasterio(blocks).values, da.values)
 
 
-@pytest.mark.parametrize("shard_size", ["128", 0])
-def test_shards_of_a_dask_array_are_written_from_the_whole_array(tmp_path, shard_size):
+@pytest.mark.parametrize(
+    "shard_size,flip_y,overviews", [("128", False, None), (0, False, None), ("128", True, "2,4")]
+)
+def test_shards_of_a_dask_array_are_written_shard_by_shard(
+    tmp_path, monkeypatch, shard_size, flip_y, overviews
+):
     # 0 is a shard of one chunk, not the absence of shards.
-    da = _array(None, 300, 300)
-    lazy = da.chunk({"y": 100, "x": 100})
+    da = _array(None, 300, 300, flip_y=flip_y)
+    # Of 70 rows: rounded to the chunks, 64; to the shards of 128, 128.
+    lazy = da.chunk({"y": 70, "x": 70})
     options = {"format": "ZARR_V3", "blocksize": "64,64", "shard_size": shard_size}
+    if overviews:
+        options["overview_levels"] = overviews
+    shapes = []
+    write_block = _terrio.ZarrWriter.write_block
+    monkeypatch.setattr(
+        _terrio.ZarrWriter,
+        "write_block",
+        lambda w, a, *at: shapes.append(a.shape) or write_block(w, a, *at),
+    )
     blocks = _written(tmp_path, "blocks", lazy, **options)
+    # The dask chunks are rounded to whole shards: of 128 rows, or of one 64-row chunk.
+    unit = 128 if shard_size == "128" else 64
+    assert shapes and all(s[1] == unit or s[1] == 300 % unit for s in shapes), shapes
+    monkeypatch.undo()
     assert _tree(blocks) == _tree(_written(tmp_path, "whole", da, **options))
     assert "out/c/0/0" in _tree(blocks)
     if shard_size == "128":
         assert "out/c/0/3" not in _tree(blocks), "a shard file, not a chunk file"
-    np.testing.assert_array_equal(txr.open_rasterio(blocks).values[0], da.values)
+    if overviews:
+        assert "ovr_4x/out/c/0/0" in _tree(blocks)
+    else:
+        np.testing.assert_array_equal(txr.open_rasterio(blocks).values[0], da.values)
+
+
+def test_a_sharded_writer_takes_blocks_of_whole_shards(tmp_path):
+    w = _terrio.ZarrWriter(
+        str(tmp_path / "w.zarr"),
+        300,
+        200,
+        1,
+        "uint8",
+        (0.0, 1.0, 0.0, 200.0, 0.0, -1.0),
+        options={"FORMAT": "ZARR_V3", "BLOCKSIZE": "32,32", "SHARD_SIZE": "64"},
+    )
+    assert (w.chunk_shape, w.block_shape) == ((1, 32, 32), (1, 64, 64))
+    with pytest.raises(terrio.TerrioError, match="whole shards"):
+        w.write_block(np.ones((1, 32, 64), "uint8"), 0, 0, 0)  # a whole chunk, half a shard
+    w.write_block(np.ones((1, 8, 44), "uint8"), 0, 192, 256)  # the last shard, ragged
+    w.remove()
 
 
 def test_the_writer_refuses_blocks_that_are_not_whole_chunks(tmp_path):
@@ -314,7 +352,7 @@ def test_the_writer_refuses_blocks_that_are_not_whole_chunks(tmp_path):
         (0.0, 1.0, 0.0, 200.0, 0.0, -1.0),
         options={"BLOCKSIZE": "64,64"},
     )
-    assert w.chunk_shape == (1, 64, 64)
+    assert w.chunk_shape == w.block_shape == (1, 64, 64)
     block = lambda r, c: np.ones((1, r, c), "uint8")  # noqa: E731
     for args in [
         (block(64, 64), 0, 1, 0),  # starts inside a chunk

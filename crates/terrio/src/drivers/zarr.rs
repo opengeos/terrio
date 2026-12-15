@@ -4243,7 +4243,17 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
                 }
                 compress(codec, blosc, chunk, size).map(Some)
             };
-            write_shards(a.chunks, shard, &grid, batch, encode, chunk_file)?;
+            // The block's shards, whole shards of the array (see [`ZarrWriter::write_block`]): the grid
+            // index of its first in the array's grid of shards.
+            let shard_origin: Vec<usize> = (0..nd).map(|d| origin[d] * a.chunks[d] / shard[d]).collect();
+            let shard_path = |idx: &[usize]| -> Result<std::path::PathBuf> {
+                let mut p = dir.join("c");
+                for (i, o) in idx.iter().zip(&shard_origin) {
+                    p.push((i + o).to_string());
+                }
+                Ok(p)
+            };
+            write_shards(a.chunks, shard, &grid, batch, encode, shard_path)?;
         }
         None => {
             let write_chunk = |k: usize| -> Result<()> {
@@ -4395,7 +4405,7 @@ fn grid_index(k: usize, grid: &[usize]) -> Vec<usize> {
 /// shard is written as soon as its chunks are: a batch and a shard are held at once, the shard as
 /// an entry for each of its chunks, so that many small chunks in a large shard (1-pixel chunks in a
 /// 4096 x 4096 shard: 16.7 million) cost their entries as well as their bytes.
-fn write_shards<E, F>(chunks: &[usize], shard: &[usize], grid: &[usize], batch: usize, encode_chunk: E, file: F) -> Result<()>
+fn write_shards<E, F>(chunks: &[usize], shard: &[usize], grid: &[usize], batch: usize, encode_chunk: E, path: F) -> Result<()>
 where
     E: Fn(&[usize]) -> Result<Option<Vec<u8>>> + Sync,
     F: Fn(&[usize]) -> Result<std::path::PathBuf>,
@@ -4419,9 +4429,15 @@ where
             if held.len() < inner {
                 continue;
             }
+            let file = path(&grid_index((start + i) / inner, &shards))?;
             if held.iter().any(Option::is_some) {
-                let s = grid_index((start + i) / inner, &shards);
-                memfs::write(&file(&s)?, encode::shard(&held))?;
+                if let Some(parent) = file.parent() {
+                    memfs::create_dir_all(parent)?;
+                }
+                memfs::write(&file, encode::shard(&held))?;
+            } else {
+                // A block written again ([`ZarrWriter::write_block`]) may have written the shard before.
+                remove_chunk(&file)?;
             }
             held.clear();
         }
@@ -4829,13 +4845,6 @@ fn compressor_and_block(
     Ok((compressor, block))
 }
 
-/// Whether `SHARD_SIZE` in `co` asks for shards (a value it refuses counts, for the write that refuses it):
-/// shards are built from the whole raster, which [`ZarrWriter`] does not hold.
-pub(crate) fn asks_for_shards(co: &[(String, String)]) -> bool {
-    let value = co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("SHARD_SIZE")).map(|(_, v)| v.as_str());
-    !matches!(encode::shard_shape(value, 3), Ok(None))
-}
-
 /// terrio's `SHARD_SIZE` (Zarr v3; see [`encode::shard_shape`]), checked against the full
 /// resolution before anything is written, as [`encode::level_shard`] checks each level: a size
 /// past the array is the array rounded up to chunks (a 4096 shard of a 200-pixel raster is one
@@ -4888,9 +4897,6 @@ pub(crate) fn write_with(
     let (compressor, block) = compressor_and_block(r, compression, co, version)?;
     let block = block.as_deref();
     let shard = shard_option(r, co, version, block)?;
-    if stream && shard.is_some() {
-        return Err(Error::Unsupported("Zarr shards are written from the whole raster, not chunk by chunk".into()));
-    }
     let shard = shard.as_deref();
     if memfs::exists(path) {
         return Err(Error::InvalidArgument(format!("{} already exists", path.display())));
@@ -5055,6 +5061,8 @@ thread_local! {
 /// value. [`write_block`](ZarrWriter::write_block) then writes the chunks of a block, the same bytes that the whole
 /// raster's write gives them. With `OVERVIEW_LEVELS`, [`finish`](ZarrWriter::finish) then writes the overviews, each
 /// from the level above it as written, a strip of rows at a time: the chunks the whole raster's write gives them.
+/// In a sharded store (`SHARD_SIZE`), a block is made of whole shards ([`block_shape`](ZarrWriter::block_shape)), each
+/// written at once with the chunks it holds, and `finish` writes strips of whole shard rows.
 /// The overviews' metadata is written by `create`, so a store whose writer is dropped before `finish` (or
 /// [`remove`](ZarrWriter::remove)) reads its overviews as the fill value, and one with a block written after
 /// `finish` holds stale overviews: the drop warns of either.
@@ -5071,6 +5079,8 @@ pub struct ZarrWriter {
     chunks: Vec<usize>,
     data_type: DataType,
     fill: Option<f64>,
+    /// The shape of the array's shards (`SHARD_SIZE`, Zarr v3; `None`: none), a multiple of `chunks`.
+    shard: Option<Vec<usize>>,
     /// The overviews, largest first, which [`ZarrWriter::finish`] writes.
     levels: Vec<WriterLevel>,
     /// Whether the store was removed: blocks being written (which hold a shared guard) end before it is, and
@@ -5092,12 +5102,23 @@ impl Drop for ZarrWriter {
     }
 }
 
+/// The `(bands, rows, columns)` of the shape of a raster's array, `[Y, X]` or `[Band, Y, X]`.
+fn raster_shape(shape: &[usize]) -> [usize; 3] {
+    match shape[..] {
+        [y, x] => [1, y, x],
+        [b, y, x] => [b, y, x],
+        _ => unreachable!("a raster's array has two or three dimensions"),
+    }
+}
+
 /// An overview level of a [`ZarrWriter`]'s store.
 #[derive(Debug)]
 struct WriterLevel {
     array_dir: PathBuf,
     shape: Vec<usize>,
     chunks: Vec<usize>,
+    /// Its shards, as [`write_level`] gives them: the store's `SHARD_SIZE` within the level.
+    shard: Option<Vec<usize>>,
     /// How it is computed from the level above.
     step: pyramid::Step,
 }
@@ -5165,6 +5186,10 @@ impl ZarrWriter {
             return Err(e);
         }
         let (shape, chunks) = array_extent(&header.raster, block.as_deref());
+        // The shards of each level, as [`write_level`] gives them.
+        let requested = shard_option(r, &o.creation_options, version, block.as_deref())?;
+        let shards = |shape: &[usize], chunks: &[usize]| requested.as_ref().map(|s| encode::level_shard(s, shape, chunks)).transpose();
+        let shard = shards(&shape, &chunks)?;
         let name = array_name(dir);
         let array_dir = match &group {
             Some(group) => dir.join(group).join(name),
@@ -5178,10 +5203,11 @@ impl ZarrWriter {
             .enumerate()
             .map(|(k, (f, level, step))| {
                 let (shape, chunks) = array_extent(&level, block.as_deref());
+                let shard = shards(&shape, &chunks)?;
                 let group = names.as_ref().map_or_else(|| format!("ovr_{f}x"), |names| names[k + 1].clone());
-                WriterLevel { array_dir: dir.join(group).join(name), shape, chunks, step }
+                Ok(WriterLevel { array_dir: dir.join(group).join(name), shape, chunks, shard, step })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         Ok(Self {
             dir: dir.to_path_buf(),
             array_dir,
@@ -5191,28 +5217,30 @@ impl ZarrWriter {
             chunks,
             data_type: header.raster.data_type,
             fill: header.nodata(),
+            shard,
             levels,
             removed: std::sync::RwLock::new(false),
             finished: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    /// The chunk shape of the array, as `(bands, rows, columns)`: a block written whole chunks at a time is a
-    /// multiple of it along each dimension (but at the array's edge).
+    /// The chunk shape of the array, as `(bands, rows, columns)`.
     pub fn chunk_shape(&self) -> [usize; 3] {
-        match self.chunks[..] {
-            [y, x] => [1, y, x],
-            [b, y, x] => [b, y, x],
-            _ => unreachable!("a raster's array has two or three dimensions"),
-        }
+        raster_shape(&self.chunks)
+    }
+
+    /// The shape of the units a block is made of, as `(bands, rows, columns)`: the array's shards (`SHARD_SIZE`), or
+    /// its chunks without shards. A block is a multiple of it along each dimension (but at the array's edge).
+    pub fn block_shape(&self) -> [usize; 3] {
+        raster_shape(self.shard.as_deref().unwrap_or(&self.chunks))
     }
 
     /// Writes the chunks of a block of `shape` `(bands, rows, columns)` at `offset`, its samples band-major, each band
     /// row-major, in the writer's data type. Blocks are independent: they may be written in any order and at the same time.
     ///
     /// # Errors
-    /// When the block is not made of whole chunks (it starts on a chunk boundary, and ends on one or at the array's
-    /// edge), lies beyond the array, or does not match the data type or the number of samples. A failed write may leave
+    /// When the block is not made of whole units of [`block_shape`](ZarrWriter::block_shape), chunks or shards (it
+    /// starts on such a boundary, and ends on one or at the array's edge), lies beyond the array, or does not match the data type or the number of samples. A failed write may leave
     /// some of the block's chunks written.
     pub fn write_block(&self, offset: [usize; 3], shape: [usize; 3], data: &RasterData) -> Result<()> {
         let skip = 3 - self.shape.len();
@@ -5228,12 +5256,17 @@ impl ZarrWriter {
                 self.data_type
             )));
         }
+        // Whole shards: a shard is written at once, from the chunks it holds.
+        let (unit, units) = match &self.shard {
+            Some(shard) => (shard, "shards"),
+            None => (&self.chunks, "chunks"),
+        };
         for d in 0..shape.len() {
-            let (start, n, chunk, size) = (offset[d], shape[d], self.chunks[d], self.shape[d]);
+            let (start, n, chunk, size) = (offset[d], shape[d], unit[d], self.shape[d]);
             let end = start.saturating_add(n);
             if n == 0 || start % chunk != 0 || end > size || (end % chunk != 0 && end != size) {
                 return Err(Error::InvalidArgument(format!(
-                    "a block of {n} at {start} along dimension {d} is not made of whole chunks of {chunk} in {size}"
+                    "a block of {n} at {start} along dimension {d} is not made of whole {units} of {chunk} in {size}"
                 )));
             }
         }
@@ -5252,7 +5285,7 @@ impl ZarrWriter {
             fill: self.fill,
             dims: Value::Null,
             attrs: Value::Null,
-            shard: None,
+            shard: self.shard.as_deref(),
         };
         write_chunks(&self.array_dir, &block, &self.compressor, self.version, &origin)
     }
@@ -5280,8 +5313,10 @@ impl ZarrWriter {
             let ((w, h), (aw, ah)) = (step.size, step.above);
             let nd = level.shape.len();
             let chunk_rows = level.chunks[nd - 2];
-            // About 64 MB of values, counted as 8-byte values, a whole number of chunk rows.
-            let rows = crate::ops::strips::strip_rows(w, step.bands, 8, Some(chunk_rows));
+            // About 64 MB of values, counted as 8-byte values, a whole number of chunk rows, or of shard
+            // rows (a shard is written at once): at least one.
+            let unit_rows = level.shard.as_ref().map_or(chunk_rows, |s| s[nd - 2]);
+            let rows = crate::ops::strips::strip_rows(w, step.bands, 8, Some(unit_rows));
             // The rows of a strip are computed a few at a time, each from about 64 MB of the level above
             // (its rows as read, and as samples), however many of its rows an overview row needs: whole
             // chunk rows of it, so that each of its chunks is decoded once.
@@ -5318,7 +5353,7 @@ impl ZarrWriter {
                     fill: self.fill,
                     dims: Value::Null,
                     attrs: Value::Null,
-                    shard: None,
+                    shard: level.shard.as_deref(),
                 };
                 write_chunks(&level.array_dir, &array, &self.compressor, self.version, &origin)?;
             }
@@ -6462,6 +6497,96 @@ mod tests {
         out
     }
 
+    /// A sharded store written block by block, a block of whole shards at a time, in any order, holds
+    /// the same files, byte for byte, as the store written whole: its shards, those at the array's
+    /// edge and its overviews' included (each level's shards clamped to it). A block written again
+    /// replaces its shards, and removes a shard left with only the fill value.
+    #[test]
+    fn sharded_stores_written_by_blocks_are_the_stores_written_whole() {
+        let (cols, rows) = (150, 110);
+        for (bands, nodata, layout) in [(1, Some(0.0), None), (3, None, None), (2, Some(7.0), Some("full,half,quarter"))] {
+            // A nodata corner, whose chunks (and a shard, with one band) hold only the fill value.
+            let values: Vec<u16> = (0..bands * rows * cols)
+                .map(|i| if (i % cols) < 70 && (i / cols) % rows < 70 { nodata.unwrap_or(0.0) as u16 } else { (i % 1013) as u16 + 10 })
+                .collect();
+            let r = common::make_raster(
+                cols,
+                rows,
+                bands,
+                RasterData::U16(values.clone()),
+                [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+                CrsInfo { epsg: Some(32631), ..Default::default() },
+                nodata,
+            )
+            .unwrap();
+            let block = if bands == 1 { "16,32" } else { "1,16,32" };
+            let shard = if bands == 1 { "64" } else { "band=2,y=64,x=64" };
+            let mut options = crate::RasterWriteOptions {
+                compression: Some("ZSTD".into()),
+                creation_options: [("FORMAT", "ZARR_V3"), ("BLOCKSIZE", block), ("SHARD_SIZE", shard), ("OVERVIEW_LEVELS", "2,4")]
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .to_vec(),
+                ..Default::default()
+            };
+            if let Some(names) = layout {
+                options.creation_options.push(("MULTISCALES_LAYOUT".into(), "LEVEL_GROUPS".into()));
+                options.creation_options.push(("MULTISCALES_LEVEL_NAMES".into(), names.into()));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let at = |name: &str| {
+                let p = dir.path().join(name).join("a.zarr");
+                std::fs::create_dir(p.parent().unwrap()).unwrap();
+                p
+            };
+            let whole = at("whole");
+            let ds = RasterDataset::with_driver(r.clone(), RasterDriver::Zarr, nodata.is_some());
+            crate::write_raster_dataset(&ds, whole.to_str().unwrap(), &options).unwrap();
+            let expected = tree(&whole);
+            // The corner's first shard holds only the fill value and is not written; the blocks
+            // write it first with other values, so writing the corner again must remove it.
+            let (corner, edge) = if bands == 1 { ("a/c/0/0", "a/c/1/2") } else { ("a/c/0/0/0", "a/c/0/1/2") };
+            let group = if layout.is_some() { "full/" } else { "" };
+            let shards = expected.keys().filter(|k| k.contains("/c/")).cloned().collect::<Vec<_>>();
+            assert!(!shards.contains(&format!("{group}{corner}")) && shards.contains(&format!("{group}{edge}")), "{shards:?}");
+
+            let blocks = at("blocks");
+            let header = RasterDataset::with_driver(
+                Raster { data: RasterData::new_filled(DataType::U16, 0, 0.0), ..r.clone() },
+                RasterDriver::Zarr,
+                nodata.is_some(),
+            );
+            let writer = ZarrWriter::create(blocks.to_str().unwrap(), &header, &options).unwrap();
+            let [sb, sy, sx] = writer.block_shape();
+            assert_eq!([sb, sy, sx], [bands.min(2), 64, 64]);
+            let part = |b: usize, y: usize, x: usize, nb: usize, ny: usize, nx: usize, values: &[u16]| {
+                let mut part = Vec::new();
+                for band in b..b + nb {
+                    for row in y..y + ny {
+                        part.extend_from_slice(&values[(band * rows + row) * cols + x..][..nx]);
+                    }
+                }
+                RasterData::U16(part)
+            };
+            // First, blocks of other values everywhere, then the raster's own, a shard at a time, last first.
+            let other: Vec<u16> = values.iter().map(|v| v + 1).collect();
+            writer.write_block([0, 0, 0], [bands, rows, cols], &RasterData::U16(other)).unwrap();
+            let mut jobs = Vec::new();
+            for b in (0..bands).step_by(sb) {
+                for y in (0..rows).step_by(sy) {
+                    for x in (0..cols).step_by(sx) {
+                        jobs.push((b, y, x));
+                    }
+                }
+            }
+            for (b, y, x) in jobs.into_iter().rev() {
+                let (nb, ny, nx) = (sb.min(bands - b), sy.min(rows - y), sx.min(cols - x));
+                writer.write_block([b, y, x], [nb, ny, nx], &part(b, y, x, nb, ny, nx, &values)).unwrap();
+            }
+            writer.finish().unwrap();
+            assert_eq!(tree(&blocks), expected, "{bands} bands, nodata {nodata:?}, layout {layout:?}");
+        }
+    }
+
     /// A store written block by block, in any order, holds the same files, byte for byte, as the whole
     /// raster written at once, for both Zarr versions, a compression, several bands, a nodata value and
     /// edges that are not a whole chunk; a block that is not made of whole chunks is refused.
@@ -6580,11 +6705,14 @@ mod tests {
             );
             assert!(ZarrWriter::create(gone.to_str().unwrap(), &header, &grouped).is_err());
             assert!(!gone.exists());
-            // Shards are built from the whole raster: a writer of chunks is refused them.
+            // A sharded store takes blocks of whole shards, not of chunks alone.
             let mut sharded = options.clone();
-            sharded.creation_options.extend([("FORMAT".into(), "ZARR_V3".into()), ("SHARD_SIZE".into(), "64".into())]);
-            let e = ZarrWriter::create(gone.to_str().unwrap(), &header, &sharded).unwrap_err();
-            assert_eq!(e.to_string(), "Zarr shards are written from the whole raster, not chunk by chunk");
+            sharded.creation_options.extend([("FORMAT".into(), "ZARR_V3".into()), ("SHARD_SIZE".into(), "32".into())]);
+            let shards = ZarrWriter::create(gone.to_str().unwrap(), &header, &sharded).unwrap();
+            assert_eq!(shards.block_shape()[1..], [32, 32]);
+            let e = shards.write_block([0, 0, 0], [1, 16, 32], &one(16 * 32)).unwrap_err().to_string();
+            assert!(e.contains("whole shards of 32"), "{e}");
+            shards.remove().unwrap();
             assert!(!gone.exists());
             // `SHARD_SIZE=NONE` is no shards, so a writer of chunks takes it.
             let mut unsharded = options.clone();
