@@ -608,11 +608,13 @@ pub struct VectorOpenOptions {
     pub csv: crate::drivers::vector::csv::CsvOptions,
     /// How to read shapefiles: how the rings of a polygon record make polygons.
     pub shapefile: crate::drivers::vector::shapefile::ShapefileOptions,
-    /// A rectangle `(min_x, min_y, max_x, max_y)` in the layer's CRS: drivers that index their
-    /// features (GeoParquet's bounding-box covering column and row group statistics, GeoPackage's
-    /// R-tree, FlatGeobuf's R-tree, Shapefile's `.qix` quadtree and record bounding boxes) skip
-    /// those whose bounding box is outside it. Callers still filter the features they get by their
-    /// geometries.
+    /// A rectangle `(min_x, min_y, max_x, max_y)` in the layer's CRS: keeps only features whose
+    /// geometry envelope intersects it, boundary included, dropping features without a geometry
+    /// (`OGRLayer::SetSpatialFilterRect` of GDAL 3.13.3). Drivers with spatial indexes
+    /// (GeoParquet's bounding-box covering column and row group statistics, GeoPackage's R-tree,
+    /// FlatGeobuf's R-tree, Shapefile's `.qix` quadtree and record bounding boxes) also skip
+    /// non-matching records before reading. Callers that need exact geometry intersection rather
+    /// than envelope intersection still filter the returned features.
     pub spatial_filter: Option<(f64, f64, f64, f64)>,
     /// How to read tile archives (PMTiles, MBTiles, MVT): the zoom level, clipping.
     pub tiles: crate::tiles::TileOpenOptions,
