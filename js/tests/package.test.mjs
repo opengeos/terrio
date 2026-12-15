@@ -33,8 +33,13 @@ test("the package names both modules and ships their files", () => {
   assert.ok(!existsSync(join(dir, "threads")) && !existsSync(join(dir, "memory64")));
   for (const sub of ["threads", "memory64"]) {
     const other = join(dir, "..", `${basename(dir)}-${sub}`);
-    if (!existsSync(other)) continue;
     const name = `terrio-js-${sub}`;
+    // A build that leaves the module out (`--no-threads`, ...) neither names nor writes it.
+    if (!pkg.optionalDependencies?.[name]) {
+      assert.ok(!existsSync(other) && pkg.exports[`./${sub}`] === undefined, `${name}: not named, yet built`);
+      continue;
+    }
+    assert.ok(existsSync(other), `${name}: named, but ${other} is missing`);
     assert.deepEqual(pkg.exports[`./${sub}`], { types: `./${sub}.d.ts`, default: `./${sub}.js` });
     assert.equal(pkg.optionalDependencies[name], pkg.version);
     const own = JSON.parse(readFileSync(join(other, "package.json"), "utf8"));
@@ -47,7 +52,8 @@ test("the package names both modules and ships their files", () => {
 
 test("each package is small enough for CDNs to serve (jsDelivr: 150 MB unpacked)", () => {
   const size = (d) => readdirSync(d, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && !join(e.parentPath, e.name).includes(`${sep}node_modules${sep}`)).reduce((n, e) => n + statSync(join(e.parentPath, e.name)).size, 0);
-  for (const d of [dir, ...["threads", "memory64"].map((sub) => join(dir, "..", `${basename(dir)}-${sub}`)).filter(existsSync)]) {
+  const named = ["threads", "memory64"].filter((sub) => pkg.optionalDependencies?.[`terrio-js-${sub}`]);
+  for (const d of [dir, ...named.map((sub) => join(dir, "..", `${basename(dir)}-${sub}`))]) {
     assert.ok(size(d) < 140e6, `${d}: ${(size(d) / 1e6).toFixed(1)} MB`);
   }
 });
