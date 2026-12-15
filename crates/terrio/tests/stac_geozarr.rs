@@ -272,6 +272,490 @@ fn geozarr_conventions_are_read() {
     }
 }
 
+/// The spec store of [`write_spec_store`] with the `spatial:transform` of each layout entry
+/// replaced: the full resolution's (`base`) and the 20 m level's (`level`). The 20 m level's
+/// `transform.translation` is set as a pyramid of pixel centres would set it; terrio does not
+/// read it (the absolute `spatial:transform` places the level).
+fn offset_store(dir: &Path, base: [f64; 6], level: [f64; 6]) -> String {
+    let store = dir.join("s2_offset.zarr");
+    write_spec_store(&store, false);
+    let root = store.join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    let layout = &mut meta["attributes"]["multiscales"]["layout"];
+    layout[0]["spatial:transform"] = json!(base);
+    layout[1]["transform"]["translation"] = json!([0.5, 0.5]);
+    layout[1]["spatial:transform"] = json!(level);
+    std::fs::write(&root, meta.to_string()).unwrap();
+    store.to_str().unwrap().to_string()
+}
+
+/// Window `w` of `r`'s first overview, all bands.
+fn overview(r: &mut terrio::LazyRaster, w: Window) -> RasterDataset {
+    r.read_window(w, &WindowOptions { bands: vec![], overview: Some(0) }).unwrap()
+}
+
+/// A multiscales level placed apart from the full resolution keeps its own position: the
+/// `spatial:transform` of its layout entry, which the multiscales convention (v0.1, "Absolute
+/// Positioning") makes the level's absolute georeferencing, not the full resolution's transform
+/// scaled to the level's size.
+#[test]
+fn multiscales_levels_keep_their_own_spatial_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    // The 20 m level offset by half a 10 m pixel (5 m east and south).
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.geo_transform(), [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
+    assert_eq!(r.overviews(), [(3, 2)]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let whole = overview(&mut r, Window::new(0, 0, 3, 2));
+    assert_eq!(whole.geo_transform(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    assert_eq!(whole.raster.data.to_f64_vec(), [0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
+    // A window of the level: offset from the level's origin, not the full resolution's.
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
+/// A ground window read from an offset multiscales level (`-ovr 0 -projwin`) is the window
+/// asked for, on the level's own grid; a pipeline's band selection keeps the level's position.
+#[test]
+fn ground_windows_and_band_views_of_offset_multiscales_levels() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::pipeline::{Pipeline, PipelineData};
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    // Full-resolution columns 2..6 and rows 0..4: the output starts where they do, its pixels'
+    // centres in the level's columns 1 and 2 and rows 0 and 1.
+    let options = TranslateOptions { proj_win: Some((500020.0, 5000000.0, 500060.0, 4999960.0)), ..Default::default() };
+    let out = translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap();
+    assert_eq!((out.raster.cols, out.raster.rows), (2, 2));
+    assert_eq!(out.geo_transform(), [500020.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), [2.0, 4.0, 14.0, 16.0]);
+    let whole = translate_lazy(&mut r, &TranslateOptions::default(), OverviewSelection::Level(0)).unwrap();
+    assert_eq!(whole.geo_transform(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    assert_eq!(whole.raster.data.to_f64_vec(), [0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
+    let tokens: Vec<String> = ["read", &p, "!", "select", "1"].iter().map(|s| s.to_string()).collect();
+    let Some(PipelineData::Raster(mut view)) = Pipeline::from_tokens(&tokens).unwrap().run().unwrap().data else { panic!("raster") };
+    assert_eq!(view.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let level = overview(&mut view, Window::new(1, 1, 2, 1));
+    assert_eq!(level.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(level.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
+/// A ground window of a level placed three quarters of its pixel from the scaled full resolution
+/// (15 m east) is read from the level's own columns through the lazy resampled read: full-resolution
+/// column 4 is 1.25 level pixels in, so the output's centre falls in level column 1, not the scaled
+/// window's column 2.
+#[test]
+fn ground_windows_of_offset_multiscales_levels_read_lazily_from_their_own_grid() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500015.0, 0.0, -20.0, 5000000.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500015.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let options = TranslateOptions { proj_win: Some((500040.0, 5000000.0, 500060.0, 4999980.0)), ..Default::default() };
+    let out = translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap();
+    assert_eq!((out.raster.cols, out.raster.rows), (1, 1));
+    assert_eq!(out.geo_transform(), [500040.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), [2.0]);
+}
+
+/// A south-up store (rows stored south first, a positive row step): its levels are read north-up,
+/// each at its own `spatial:transform` turned north-up (origin at the level's top).
+#[test]
+fn south_up_multiscales_levels_keep_their_own_spatial_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    // Origins at the bottom: the 10 m level spans 4999960 to 5000000, the 20 m level 4999965 to
+    // 5000005, offset 5 m east and north.
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, 10.0, 4999960.0], [20.0, 0.0, 500005.0, 0.0, 20.0, 4999965.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.geo_transform(), [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 5000005.0, 0.0, -20.0]);
+    let whole = overview(&mut r, Window::new(0, 0, 3, 2));
+    assert_eq!(whole.geo_transform(), [500005.0, 20.0, 0.0, 5000005.0, 0.0, -20.0]);
+    // The stored rows reversed: the northern row first.
+    assert_eq!(whole.raster.data.to_f64_vec(), [12.0, 14.0, 16.0, 0.0, 2.0, 4.0]);
+}
+
+/// A south-up store whose level gives its extent as a `spatial:bbox`, which has no row order: the
+/// level is placed by it, read north-up as a level placed by its own `spatial:transform` is.
+#[test]
+fn south_up_multiscales_levels_placed_by_a_bbox_keep_its_extent() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, 10.0, 4999960.0], [20.0, 0.0, 500005.0, 0.0, 20.0, 4999965.0]);
+    let root = Path::new(&p).join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    let level = meta["attributes"]["multiscales"]["layout"][1].as_object_mut().unwrap();
+    level.remove("spatial:transform");
+    // The extent of the level of `south_up_multiscales_levels_keep_their_own_spatial_transform`.
+    level.insert("spatial:bbox".into(), json!([500005.0, 4999965.0, 500065.0, 5000005.0]));
+    std::fs::write(&root, meta.to_string()).unwrap();
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.geo_transform(), [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 5000005.0, 0.0, -20.0]);
+    let whole = overview(&mut r, Window::new(0, 0, 3, 2));
+    assert_eq!(whole.geo_transform(), [500005.0, 20.0, 0.0, 5000005.0, 0.0, -20.0]);
+    // The stored rows reversed: the northern row first.
+    assert_eq!(whole.raster.data.to_f64_vec(), [12.0, 14.0, 16.0, 0.0, 2.0, 4.0]);
+}
+
+/// A level whose rows run the other way from the full resolution's keeps the full resolution's
+/// transform scaled to its size, as a level without a `spatial:transform` of its own.
+#[test]
+fn a_multiscales_level_flipped_from_the_full_resolution_keeps_the_scaled_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500005.0, 0.0, 20.0, 4999965.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let whole = overview(&mut r, Window::new(0, 0, 3, 2));
+    assert_eq!(whole.geo_transform(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(whole.raster.data.to_f64_vec(), [0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
+}
+
+/// A level's `spatial:transform` with rotation terms is not read (as the full resolution's is
+/// not: terrio refuses a rotated grid), so the level keeps the scaled transform, stored north-up
+/// or south-up: a south-up level never loses rotation terms it was placed with.
+#[test]
+fn a_multiscales_level_with_a_rotated_transform_keeps_the_scaled_transform() {
+    for (base, level) in [
+        ([10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.5, 500005.0, 0.0, -20.0, 4999995.0]),
+        ([10.0, 0.0, 500000.0, 0.0, 10.0, 4999960.0], [20.0, 0.5, 500005.0, 0.0, 20.0, 4999965.0]),
+        ([10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500005.0, 0.5, -20.0, 4999995.0]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = offset_store(dir.path(), base, level);
+        let r = terrio::open_raster_lazy(&p).unwrap();
+        assert_eq!(r.overviews(), [(3, 2)], "{level:?}");
+        assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0], "{level:?}");
+    }
+}
+
+/// A level's `spatial:transform` that does not cover the full resolution's extent (a 10 m
+/// transform given to the 3x2 level of the 6x4 10 m grid, as a group holding arrays of several
+/// resolutions may give) is not the level's: the level keeps the scaled transform.
+#[test]
+fn a_multiscales_level_transform_of_another_resolution_keeps_the_scaled_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]);
+    let r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+}
+
+/// A level array that keeps the full resolution's `spatial:transform` (as attributes copied when
+/// a writer coarsens an array) does not place the level: its layout entry's transform does.
+#[test]
+fn a_multiscales_level_array_keeping_the_full_resolution_transform_is_placed_by_its_layout_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0];
+    let p = offset_store(dir.path(), full, [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let array = Path::new(&p).join("r20m/b04/zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&array).unwrap()).unwrap();
+    meta["attributes"]["spatial:transform"] = json!(full);
+    std::fs::write(&array, meta.to_string()).unwrap();
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
+/// A level array that keeps the full resolution's `spatial:transform` beside its own
+/// `spatial:bbox` is placed by that bbox, before its layout entry is read.
+#[test]
+fn a_multiscales_level_array_keeping_the_full_resolution_transform_is_placed_by_its_bbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0];
+    // The layout entry places the level at the scaled transform; the array's bbox 5 m east and
+    // south of it.
+    let p = offset_store(dir.path(), full, [20.0, 0.0, 500000.0, 0.0, -20.0, 5000000.0]);
+    let array = Path::new(&p).join("r20m/b04/zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&array).unwrap()).unwrap();
+    meta["attributes"]["spatial:transform"] = json!(full);
+    meta["attributes"]["spatial:bbox"] = json!([500005.0, 4999955.0, 500065.0, 4999995.0]);
+    std::fs::write(&array, meta.to_string()).unwrap();
+    let r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+}
+
+/// The spec store of [`write_spec_store`] at `store`, with the 20 m level's `spatial:transform`
+/// (`level`) on the group holding its array (`r20m`) in place of its layout entry.
+fn group_transform_store(store: &Path, level: [f64; 6]) -> String {
+    write_spec_store(store, false);
+    let edit = |path: std::path::PathBuf, f: &dyn Fn(&mut serde_json::Value)| {
+        let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        f(&mut meta);
+        std::fs::write(&path, meta.to_string()).unwrap();
+    };
+    edit(store.join("zarr.json"), &|m| {
+        m["attributes"]["multiscales"]["layout"][1].as_object_mut().unwrap().remove("spatial:transform");
+    });
+    edit(store.join("r20m/zarr.json"), &|m| m["attributes"]["spatial:transform"] = json!(level));
+    store.to_str().unwrap().to_string()
+}
+
+/// A level that neither its array nor its layout entry places keeps the `spatial:transform` of
+/// the group holding it; a group's transform of another resolution (one that does not cover the
+/// full resolution's extent at the level's size) is not the level's, which keeps the scaled one.
+#[test]
+fn a_multiscales_level_placed_by_its_group_keeps_the_group_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let offset = [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0];
+    let mut r = terrio::open_raster_lazy(&group_transform_store(&dir.path().join("offset.zarr"), offset)).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+    let other = [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0];
+    let r = terrio::open_raster_lazy(&group_transform_store(&dir.path().join("other.zarr"), other)).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+}
+
+/// A level whose layout entry names its array (`r20m/b04`) and that only the group holding it
+/// places is not an overview when that group's metadata cannot be read: its position is unknown,
+/// and a scaled transform could misplace it.
+#[test]
+fn a_multiscales_level_whose_group_cannot_be_read_is_not_an_overview() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("unreadable.zarr");
+    let p = group_transform_store(&store, [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let root = store.join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    meta["attributes"]["multiscales"]["layout"][1]["asset"] = json!("r20m/b04");
+    std::fs::write(&root, meta.to_string()).unwrap();
+    // Its group read: the level is placed by it.
+    let r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    // Its group's metadata not JSON: the level is dropped, with a warning.
+    std::fs::write(store.join("r20m/zarr.json"), "{").unwrap();
+    let _ = terrio::warnings::take();
+    let r = terrio::open_raster_lazy(&p).unwrap();
+    assert!(r.overviews().is_empty());
+    let warnings = terrio::warnings::take();
+    assert!(warnings.iter().any(|w| w.contains("overview level") && w.contains("not used")), "{warnings:?}");
+}
+
+/// A store whose objects the caller fetches (terrio-js): a level that only its group places, whose
+/// group's `zarr.json` is not fetched yet, waits for it (the open runs again), with no warning
+/// that it is not used, and is then placed by the group.
+#[test]
+fn a_multiscales_level_whose_group_is_not_fetched_yet_waits_for_it() {
+    use terrio::sparse::{ObjectRange, SparseObjects};
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("fetched.zarr");
+    group_transform_store(&store, [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]);
+    let root = store.join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    meta["attributes"]["multiscales"]["layout"][0]["asset"] = json!("r10m/b04");
+    meta["attributes"]["multiscales"]["layout"][1]["asset"] = json!("r20m/b04");
+    std::fs::write(&root, meta.to_string()).unwrap();
+    let objects = std::sync::Arc::new(SparseObjects::new());
+    let _ = terrio::warnings::take();
+    let mut warnings = Vec::new();
+    let r = loop {
+        let opened = terrio::LazyRaster::from_zarr_objects(objects.clone(), "fetched.zarr", "r10m/b04");
+        warnings.extend(terrio::warnings::take());
+        match opened {
+            Ok(r) if !objects.has_missing() => break r,
+            _ => {
+                let missing = objects.missing();
+                assert!(!missing.is_empty(), "{:?}", opened.err());
+                for (key, range) in missing {
+                    assert_eq!(range, ObjectRange::Whole, "{key}");
+                    objects.insert(&key, range, std::fs::read(store.join(&key)).ok());
+                }
+            }
+        }
+    };
+    assert_eq!(r.overviews(), [(3, 2)]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    assert!(!warnings.iter().any(|w| w.contains("overview level")), "{warnings:?}");
+}
+
+/// A level of a store keeping its attributes in `.zattrs` (Zarr v2) that neither its array nor
+/// its layout entry places keeps the `spatial:transform` of the group holding it, and is not an
+/// overview when that `.zattrs` is not JSON.
+#[test]
+fn a_multiscales_level_placed_by_its_group_zattrs_keeps_the_group_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("v2.zarr");
+    let write = |p: std::path::PathBuf, v: serde_json::Value| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, v.to_string()).unwrap();
+    };
+    let group = |p: &Path, attrs: serde_json::Value| {
+        write(p.join(".zgroup"), json!({"zarr_format": 2}));
+        write(p.join(".zattrs"), attrs);
+    };
+    let arr = |p: &Path, w: usize, h: usize, values: &[f32]| {
+        write(
+            p.join(".zarray"),
+            json!({"zarr_format": 2, "shape": [h, w], "chunks": [h, w], "dtype": "<f4", "compressor": null,
+                   "fill_value": "NaN", "order": "C", "filters": null}),
+        );
+        write(p.join(".zattrs"), json!({"_ARRAY_DIMENSIONS": ["y", "x"]}));
+        std::fs::write(p.join("0.0"), values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    };
+    group(
+        &store,
+        json!({
+            "multiscales": {"layout": [
+                {"asset": "r10m", "spatial:shape": [4, 6], "spatial:transform": [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]},
+                {"asset": "r20m", "derived_from": "r10m", "spatial:shape": [2, 3]}
+            ]},
+            "proj:code": "EPSG:32633",
+            "spatial:dimensions": ["y", "x"]
+        }),
+    );
+    let full: Vec<f32> = (0..6 * 4).map(|i| i as f32).collect();
+    group(&store.join("r10m"), json!({}));
+    arr(&store.join("r10m/b04"), 6, 4, &full);
+    group(&store.join("r20m"), json!({"spatial:transform": [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0]}));
+    arr(&store.join("r20m/b04"), 3, 2, &[0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
+    let mut r = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+    assert_eq!(r.geo_transform(), [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
+    assert_eq!(r.overviews(), [(3, 2)]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+    // The group's `.zattrs` not JSON: the level is dropped, with a warning.
+    std::fs::write(store.join("r20m/.zattrs"), "{").unwrap();
+    let _ = terrio::warnings::take();
+    let r = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+    assert!(r.overviews().is_empty());
+    let warnings = terrio::warnings::take();
+    assert!(warnings.iter().any(|w| w.contains("overview level") && w.contains("not used")), "{warnings:?}");
+}
+
+/// A level whose layout entry gives its extent as a `spatial:bbox` (no `spatial:transform`) is
+/// placed by it: the bbox spread over the level's shape.
+#[test]
+fn a_multiscales_level_placed_by_a_layout_bbox_keeps_its_extent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("bbox.zarr");
+    write_spec_store(&store, false);
+    let root = store.join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    let level = meta["attributes"]["multiscales"]["layout"][1].as_object_mut().unwrap();
+    level.remove("spatial:transform");
+    // 3x2 pixels of 20 m from (500005, 4999995), offset 5 m east and south.
+    level.insert("spatial:bbox".into(), json!([500005.0, 4999955.0, 500065.0, 4999995.0]));
+    std::fs::write(&root, meta.to_string()).unwrap();
+    let mut r = terrio::open_raster_lazy(store.to_str().unwrap()).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+}
+
+/// A multiscales store of one row-major float32 array (`b04`, values numbering its pixels) at 10 m
+/// in `r10m`, `cols` x `rows` from (500000, 5000000), and in `r20m` its `level` x 1 level placed
+/// by `level_gt`.
+fn one_level_store(store: &Path, (cols, rows): (usize, usize), level: usize, level_gt: [f64; 6]) -> String {
+    let arr = |p: &Path, w: usize, h: usize| {
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        let meta = json!({
+            "zarr_format": 3, "node_type": "array", "shape": [h, w], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [h, w]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "attributes": {}, "dimension_names": ["y", "x"]
+        });
+        std::fs::write(p.join("zarr.json"), meta.to_string()).unwrap();
+        let bytes: Vec<u8> = (0..w * h).flat_map(|v| (v as f32).to_le_bytes()).collect();
+        std::fs::write(p.join("c/0/0"), bytes).unwrap();
+    };
+    let group = |p: &Path, attrs: serde_json::Value| {
+        std::fs::create_dir_all(p).unwrap();
+        std::fs::write(p.join("zarr.json"), json!({"zarr_format": 3, "node_type": "group", "attributes": attrs}).to_string()).unwrap();
+    };
+    group(
+        store,
+        json!({
+            "zarr_conventions": [
+                {"uuid": "d35379db-88df-4056-af3a-620245f8e347", "name": "multiscales"},
+                {"uuid": "689b58e2-cf7b-45e0-9fff-9cfc0883d6b4", "name": "spatial"}
+            ],
+            "multiscales": {"layout": [
+                {"asset": "r10m", "spatial:shape": [rows, cols], "spatial:transform": [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]},
+                {"asset": "r20m", "derived_from": "r10m", "spatial:shape": [1, level], "spatial:transform": level_gt}
+            ]},
+            "spatial:dimensions": ["y", "x"]
+        }),
+    );
+    for (name, w, h) in [("r10m", cols, rows), ("r20m", level, 1)] {
+        group(&store.join(name), json!({}));
+        arr(&store.join(name).join("b04"), w, h);
+    }
+    store.to_str().unwrap().to_string()
+}
+
+/// A ground window of a level whose pixel size is not the full resolution's times the size
+/// ratio (a 501-pixel 20 m level of a 1001-pixel 10 m grid, a ratio near 1.998) is read at the
+/// level's own pixel size: 250 of its 20 m pixels, not 251 of about 19.92 m.
+#[test]
+fn ground_windows_of_a_multiscales_level_keep_its_pixel_size() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let p = one_level_store(&dir.path().join("odd.zarr"), (1001, 2), 501, [20.0, 0.0, 500000.0, 0.0, -20.0, 5000000.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.overviews(), [(501, 1)]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let options = TranslateOptions { proj_win: Some((500000.0, 5000000.0, 505000.0, 4999980.0)), ..Default::default() };
+    let out = translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap();
+    assert_eq!((out.raster.cols, out.raster.rows), (250, 1));
+    assert_eq!(out.geo_transform(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), (0..250).map(f64::from).collect::<Vec<_>>());
+}
+
+/// A ground window of a level placed as the scaled full resolution to within rounding (a pixel
+/// size one bit above 20 m) reads the pixels of the scaled window, as an aligned level does.
+#[test]
+fn ground_windows_of_a_multiscales_level_aligned_within_rounding() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let step = f64::from_bits(20.0f64.to_bits() + 1);
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [step, 0.0, 500000.0, 0.0, -step, 5000000.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, step, 0.0, 5000000.0, 0.0, -step]);
+    let options = TranslateOptions { proj_win: Some((500020.0, 5000000.0, 500060.0, 4999960.0)), ..Default::default() };
+    let out = translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap();
+    assert_eq!((out.raster.cols, out.raster.rows), (2, 2));
+    assert_eq!(out.raster.data.to_f64_vec(), [2.0, 4.0, 14.0, 16.0]);
+    assert_eq!(out.geo_transform(), [500000.0 + step, step, 0.0, 5000000.0, 0.0, -step]);
+}
+
+/// A level whose origin is a few units in the last place from the scaled full resolution's (a
+/// transform rounded at an origin of millions of metres, on a 1 m grid) is aligned: a ground
+/// window is translated as from the exactly aligned level, at the level's own origin, not
+/// converted onto the level's grid through ground coordinates (which gives the window's origin).
+#[test]
+fn ground_windows_of_a_multiscales_level_aligned_within_rounding_at_large_origins() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let options = TranslateOptions { proj_win: Some((500001.0, 5000000.0, 500005.4, 4999998.0)), ..Default::default() };
+    let read = |dir: &Path, north: f64| {
+        let p = offset_store(dir, [1.0, 0.0, 500000.0, 0.0, -1.0, 5000000.0], [2.0, 0.0, 500000.0, 0.0, -2.0, north]);
+        let mut r = terrio::open_raster_lazy(&p).unwrap();
+        assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 2.0, 0.0, north, 0.0, -2.0]);
+        translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap()
+    };
+    let (rounded, exact) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let north = f64::from_bits(5000000.0f64.to_bits() + 4);
+    let (out, aligned) = (read(rounded.path(), north), read(exact.path(), 5000000.0));
+    assert_eq!((aligned.raster.cols, aligned.raster.rows), (3, 1));
+    assert_eq!((out.raster.cols, out.raster.rows), (3, 1));
+    let (a, o) = (aligned.geo_transform(), out.geo_transform());
+    assert_eq!([o[0], o[1], o[2], o[4], o[5]], [a[0], a[1], a[2], a[4], a[5]]);
+    assert_eq!(o[3], north);
+    assert_eq!(out.raster.data.to_f64_vec(), aligned.raster.data.to_f64_vec());
+}
+
 fn sample_raster() -> RasterDataset {
     let cfg = RasterConfig {
         cols: 600,
@@ -366,4 +850,36 @@ fn gdal_checksum(values: &[f64], w: usize, h: usize) -> i32 {
         sum &= 0xffff;
     }
     sum
+}
+
+/// A window of an offset multiscales level (`-ovr 0`) that leaves its own grid is read as one that
+/// leaves any raster: wholly outside the level (though inside the full resolution) it is refused,
+/// and partly outside, the pixels past the level are its nodata (NaN), on either side.
+#[test]
+fn windows_leaving_an_offset_multiscales_level() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    // The 20 m level starts 15 m east of the full resolution: its column 0 spans 500015 to 500035.
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500015.0, 0.0, -20.0, 5000000.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    let read = |r: &mut terrio::LazyRaster, o: TranslateOptions| translate_lazy(r, &o, OverviewSelection::Level(0));
+    // Full-resolution column 0 (500000 to 500010) lies west of the level.
+    let west = TranslateOptions { proj_win: Some((500000.0, 5000000.0, 500010.0, 4999980.0)), ..Default::default() };
+    let err = read(&mut r, west).unwrap_err().to_string();
+    assert!(err.contains("falls completely outside"), "{err}");
+    // Past the level's east edge (500075): the third pixel, centred at 500090, is nodata.
+    let east = TranslateOptions { proj_win: Some((500040.0, 5000000.0, 500100.0, 4999980.0)), ..Default::default() };
+    let out = read(&mut r, east).unwrap();
+    assert_eq!(out.geo_transform(), [500040.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let v = out.raster.data.to_f64_vec();
+    assert_eq!(&v[..2], [2.0, 4.0]);
+    assert!(v[2].is_nan(), "{v:?}");
+    // Two level pixels west of the full resolution: the first, centred at 499995, is nodata.
+    let before = TranslateOptions { src_win: Some((-1.5, 0.0, 4.0, 2.0)), ..Default::default() };
+    let out = read(&mut r, before).unwrap();
+    assert_eq!(out.geo_transform(), [499985.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let v = out.raster.data.to_f64_vec();
+    assert!(v[0].is_nan(), "{v:?}");
+    assert_eq!(v[1], 0.0);
 }

@@ -1277,10 +1277,11 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         Some(None) => (OverviewSelection::None, None),
         None => (OverviewSelection::Auto, None),
     };
-    // A level read alone (`-ovr`): the window scaled to it, the output's geotransform from its
-    // own, and, without an output size, explicit level numbers use its resolution.
+    // A level read alone (`-ovr`): the window on its grid (scaled to it, or converted through
+    // ground coordinates for a level placed apart), the output's geotransform from its own, and,
+    // without an output size, explicit level numbers use its resolution.
     // AUTO-n keeps the full-resolution output size, as GDAL 3.13.3 does.
-    let (level_header, level_options) = match level {
+    let (level_header, level_options, own_grid) = match level {
         Some(i) => {
             let (lw, lh) = overviews[i];
             let (w, h) = (header.raster.cols as f64, header.raster.rows as f64);
@@ -1291,23 +1292,51 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             for g in &mut lh_ds.gcps {
                 (g.pixel, g.line) = (g.pixel * lw as f64 / w, g.line * lh as f64 / h);
             }
+            let (x, y, xs, ys) = full.win;
+            // The window on the level's own grid: scaled, or, for an explicit window of a level
+            // placed apart from the scaled full resolution (a GeoZarr multiscales level's own
+            // `spatial:transform`), the same ground window on its grid. The whole level is copied
+            // on its own grid.
+            let (bgt, lgt) = (header.geo_transform(), lh_ds.geo_transform());
+            let scaled = [bgt[0], bgt[1] * rx, bgt[2] * ry, bgt[3], bgt[4] * rx, bgt[5] * ry];
+            let windowed = o.src_win.is_some() || o.proj_win.is_some();
+            // A rotated grid's window is scaled: the conversion to the level's grid below maps each
+            // axis on its own, ignoring the off-diagonal terms.
+            let rotated = [bgt[2], bgt[4], lgt[2], lgt[4]] != [0.0; 4];
+            // Placed as scaled to within rounding (a transform from a `spatial:bbox`, or decimals
+            // that round otherwise than the scaled product): within a billionth of a level pixel,
+            // and a few units in the last place of each term (an origin of millions of metres).
+            let pixel = 1e-9 * lgt[1].abs().max(lgt[5].abs());
+            let aligned = lgt.iter().zip(&scaled).all(|(l, s)| (l - s).abs() <= pixel + 16.0 * f64::EPSILON * l.abs().max(s.abs()));
+            let own_grid = windowed && !aligned && !rotated;
+            let src_win = if !own_grid {
+                (x / rx, y / ry, xs / rx, ys / ry)
+            } else {
+                let (px, py) = (|g: f64| (g - lgt[0]) / lgt[1], |g: f64| (g - lgt[3]) / lgt[5]);
+                let (x0, y0) = (px(bgt[0] + x * bgt[1]), py(bgt[3] + y * bgt[5]));
+                (x0, y0, px(bgt[0] + (x + xs) * bgt[1]) - x0, py(bgt[3] + (y + ys) * bgt[5]) - y0)
+            };
+            // Without an output size, the level's resolution: the full resolution's size over the
+            // size ratio, or, on the level's own grid, the window's size in its pixels (whose size
+            // need not be the full resolution's times the ratio).
+            let level_pixels = |n: f64| ((n - 0.001).ceil() as usize).max(1);
             let (ow, oh) = if o.out_size.is_some() || o.resolution.is_some() || matches!(overview, OverviewSelection::AutoOffset(_)) {
                 full.size
+            } else if own_grid {
+                (level_pixels(src_win.2), level_pixels(src_win.3))
             } else {
-                let at = |n: usize, r: f64| ((n as f64 / r - 0.001).ceil() as usize).max(1);
-                (at(full.size.0, rx), at(full.size.1, ry))
+                (level_pixels(full.size.0 as f64 / rx), level_pixels(full.size.1 as f64 / ry))
             };
-            let (x, y, xs, ys) = full.win;
             let lo = TranslateOptions {
-                src_win: Some((x / rx, y / ry, xs / rx, ys / ry)),
+                src_win: Some(src_win),
                 proj_win: None,
                 proj_win_srs: None,
                 out_size: Some((Size::Pixels(ow), Size::Pixels(oh))),
                 ..o.clone()
             };
-            (lh_ds, lo)
+            (lh_ds, lo, own_grid)
         }
-        None => (header, o.clone()),
+        None => (header, o.clone(), false),
     };
     let resampling = o.resampling.unwrap_or_default();
     let nearest = resampling == Resampling::Nearest;
@@ -1439,9 +1468,11 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         return Ok(Planned::Translated(out, mask));
     }
     // The request in full-resolution pixels, which `read_resampled` scales to a level read
-    // alone as `gdal_translate -ovr` does, rounding it there as the VRT source does.
+    // alone as `gdal_translate -ovr` does, rounding it there as the VRT source does. A window on
+    // the level's own grid is not the full-resolution window scaled: it is in level pixels, and is
+    // converted here to full-resolution pixels (times the size ratio) for that read to divide back.
     let window = request.map(|r| match level {
-        Some(_) if r == geom.win => full.win,
+        Some(_) if r == geom.win && !own_grid => full.win,
         Some(i) => {
             let (lw, lh) = overviews[i];
             let (sx, sy) = (src.width() as f64 / lw as f64, src.height() as f64 / lh as f64);

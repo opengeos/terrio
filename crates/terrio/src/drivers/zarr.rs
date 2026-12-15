@@ -2691,6 +2691,10 @@ struct Level {
     bds: Vec<usize>,
     /// Rows stored south first (latitudes increasing), read north-up.
     south_up: bool,
+    /// An overview level's own north-up geotransform, from its array, its layout entry or the
+    /// group holding it (`multiscales_level_geo_transform`), when one places it; `None`
+    /// otherwise, and the full resolution's transform scaled to its size is used.
+    gt: Option<[f64; 6]>,
 }
 
 impl Level {
@@ -3060,6 +3064,12 @@ impl crate::cog::WindowSource for ZarrSource {
         self.levels[1..].iter().map(Level::size).collect()
     }
 
+    /// The level's own transform, if it has one: `levels[0]` is the full resolution, so overview
+    /// `i` is `levels[i + 1]`.
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        self.levels.get(overview.checked_add(1)?)?.gt
+    }
+
     /// A window reads the chunks it covers alone. A group that lists arrays (it holds more than
     /// one), opened by its name, is left to the whole read (as it was), which lists none of them.
     fn reads_by_window(&self) -> bool {
@@ -3304,13 +3314,121 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
             }
             let (w, h) = (a.shape[xd], a.shape[yd]);
             if w <= cols && h <= rows && (w, h) != (cols, rows) && w > 0 && h > 0 && bds.iter().all(|&d| a.shape[d] == array.shape[d]) {
-                levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up });
+                let own = if has_gt {
+                    multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, (xd, yd), (gt, cols, rows))
+                } else {
+                    Ok(None)
+                };
+                // A level whose position cannot be read is not an overview, as one whose array
+                // cannot be read is not: read at a guessed position, it would be misplaced. On a
+                // store whose objects the caller fetches, a read waiting for them is no failure:
+                // the open runs again once they are fetched, so no warning is left from it. The
+                // warning names the store as the caller did, less the credentials of its URL.
+                let own = match own {
+                    Ok(own) => own,
+                    Err(e) => {
+                        if !n.awaits_objects() {
+                            let message = format!("Zarr: overview level {} not used: {e}", n.display());
+                            crate::warnings::warn(crate::vsi::redact_diagnostic_location(&message).into_owned());
+                        }
+                        continue;
+                    }
+                };
+                levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up, gt: own });
             }
         }
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
-    levels.insert(0, Level { array, xd, yd, bds, south_up });
+    levels.insert(0, Level { array, xd, yd, bds, south_up, gt: None });
     Ok((header, ZarrSource { levels, lists_subdatasets, redaction: None }))
+}
+
+/// The north-up geotransform a multiscales level gives itself: the `spatial:transform` (or
+/// `spatial:bbox`) of its array, of its layout entry or else of a group holding it (read only
+/// then), which the multiscales convention (v0.1, "Absolute Positioning") makes the level's own.
+/// Each is tried in turn (its transform, then its bbox, whose rows are taken in the full
+/// resolution's order) and the first that fits the level is taken: one with a pixel size that is
+/// not positive, whose rows run the other way from the full resolution's, or that does not cover
+/// the size of the full resolution's extent (`base_gt` over `cols` x `rows`; its position is not
+/// compared) does not, such as the full resolution's transform kept on a level's array. The
+/// registration and spatial dimensions may come from any of them, then from the full resolution's
+/// attributes (`base`); its transform may not. None when none fits; an error when the group's
+/// metadata cannot be read (not when it is missing, nor when a served store answers with a body
+/// that is not JSON), since the level's position is then unknown.
+fn multiscales_level_geo_transform(
+    a: &Array,
+    node: &Node,
+    item: &Value,
+    ms: &Multiscales,
+    base: &[&Value],
+    (xd, yd): (usize, usize),
+    (base_gt, cols, rows): ([f64; 6], usize, usize),
+) -> Result<Option<[f64; 6]>> {
+    let south_up = base_gt[5] > 0.0;
+    // The registration and spatial dimensions, from the first of `sets`, then of `base`, that has
+    // them: a position is taken from its own set alone.
+    let context = |sets: &[&Value]| {
+        let first = |key: &str| sets.iter().chain(base).map(|v| &v[key]).find(|v| !v.is_null()).cloned().unwrap_or(Value::Null);
+        json!({"spatial:registration": first("spatial:registration"), "spatial:dimensions": first("spatial:dimensions")})
+    };
+    let dim_size = |name: &str| a.dims.iter().position(|d| d == name).map(|i| a.shape[i]);
+    let shape = |y: &str, x: &str| Some((dim_size(y)?, dim_size(x)?));
+    // A level covers the full resolution's extent, to within one of its pixels (its size rounded):
+    // a transform that does not (the full resolution's, a group's of another resolution) is not
+    // the level's. Only the extent's size is compared, not its position: a level may be placed
+    // apart from the full resolution.
+    let covers = |res: f64, n: usize, base_res: f64, base_n: usize| (res * n as f64 - base_res * base_n as f64).abs() <= res * (1.0 + 1e-9);
+    let fits = |gt: &[f64; 6]| {
+        (gt[5] > 0.0) == south_up
+            && gt[1] > 0.0
+            && gt[5] != 0.0
+            && covers(gt[1], a.shape[xd], base_gt[1], cols)
+            && covers(gt[5].abs(), a.shape[yd], base_gt[5].abs(), rows)
+    };
+    // Only the geotransform is taken, so the CRS engine is not used (`geozarr::<false>`): the CRS
+    // stays the full resolution's.
+    // A set's `spatial:transform` is tried first, then, when it does not fit (the full
+    // resolution's kept on a level's array), the set's own `spatial:bbox`. A bbox has no row
+    // order (`geozarr` places it north-up): in a south-up store its rows are stored south first,
+    // as the full resolution's, so its origin is at its bottom (turned north-up again below).
+    let without = |set: &Value, key: &str| {
+        let mut v = set.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove(key);
+        }
+        v
+    };
+    // In a south-up store, a north-up transform as the rows are stored, and back again.
+    let flip_rows = |gt: [f64; 6]| if south_up { [gt[0], gt[1], 0.0, gt[3] + gt[5] * a.shape[yd] as f64, 0.0, -gt[5]] } else { gt };
+    let placed = |set: &Value, ctx: &Value| {
+        geozarr::<false>(&[ctx, &without(set, "spatial:bbox")], shape)
+            .gt
+            .filter(fits)
+            .or_else(|| geozarr::<false>(&[ctx, &without(set, "spatial:transform")], shape).gt.map(flip_rows).filter(fits))
+    };
+    // The level's own attributes, then its layout entry, then a group holding it (which may hold
+    // other levels' arrays too), whose metadata is read only when neither places the level.
+    let ctx = context(&[&a.attrs, item]);
+    let mut gt = placed(&a.attrs, &ctx).or_else(|| placed(item, &ctx));
+    if gt.is_none()
+        && let Some(g) = node.parent().filter(|g| *g != ms.group)
+    {
+        // Read strictly: a group whose metadata cannot be read may place the level. On a served
+        // store, a document that is not JSON counts as missing, as some servers answer unknown
+        // paths with a page (as `zarr_store::Store::probe` does).
+        let served = g.is_served();
+        let doc = |f: &str| match g.json(f) {
+            Err(crate::Error::InvalidData(_)) if served => Ok(None),
+            r => r,
+        };
+        let group = match doc(".zattrs")? {
+            Some(v) => v,
+            None => doc("zarr.json")?.map(|m| m["attributes"].clone()).filter(Value::is_object).unwrap_or(json!({})),
+        };
+        gt = placed(&group, &context(&[&a.attrs, item, &group]));
+    }
+    // Stored south first, read north-up: the origin at the level's top.
+    Ok(gt.map(flip_rows))
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
@@ -3487,22 +3605,25 @@ impl LocalRedaction {
 
     /// Replaces any matched pattern in a single left-to-right pass (longest match first) so text
     /// inserted by an earlier replacement is never re-matched.
+    fn text(&self, m: &str) -> String {
+        let mut out = String::with_capacity(m.len());
+        let mut rest = m;
+        while !rest.is_empty() {
+            if let Some((pat, repl)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
+                out.push_str(repl);
+                rest = &rest[pat.len()..];
+            } else if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
+    }
+
+    /// [`LocalRedaction::text`] of an error's message.
     fn apply(&self, err: Error) -> Error {
         match err {
-            Error::InvalidData(m) => {
-                let mut out = String::with_capacity(m.len());
-                let mut rest = m.as_str();
-                while !rest.is_empty() {
-                    if let Some((pat, repl)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p.as_str())) {
-                        out.push_str(repl);
-                        rest = &rest[pat.len()..];
-                    } else if let Some(ch) = rest.chars().next() {
-                        out.push(ch);
-                        rest = &rest[ch.len_utf8()..];
-                    }
-                }
-                Error::InvalidData(out)
-            }
+            Error::InvalidData(m) => Error::InvalidData(self.text(&m)),
             e => e,
         }
     }
@@ -3515,11 +3636,22 @@ fn redact_local_error(redaction: &Option<std::sync::Arc<LocalRedaction>>, err: E
     }
 }
 
+/// Runs `f` (an open of a node of a local store), redacting the warnings it raises as its errors
+/// are (see [`LocalRedaction`]), such as an overview level not used.
+fn redacting_warnings<T>(redaction: &Option<std::sync::Arc<LocalRedaction>>, f: impl FnOnce() -> T) -> T {
+    let Some(r) = redaction else { return f() };
+    let (out, raised) = crate::warnings::capture(f);
+    for w in raised {
+        crate::warnings::warn(r.text(&w));
+    }
+    out
+}
+
 /// Reads a local Zarr store or array as a raster.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let node = Node::local(path);
     let redaction = LocalRedaction::new(&node, None, path).map(std::sync::Arc::new);
-    read_node(&node).map_err(|e| redact_local_error(&redaction, e))
+    redacting_warnings(&redaction, || read_node(&node)).map_err(|e| redact_local_error(&redaction, e))
 }
 
 fn read_node(node: &Node) -> Result<RasterDataset> {
@@ -3599,7 +3731,8 @@ pub(crate) fn open_lazy(name: &str) -> Option<Result<crate::LazyRaster>> {
     // A local store is found by its layout whatever its name: read only if Zarr is allowed.
     Some(super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(
         |(node, redaction)| {
-            let (header, mut source) = open_node(&node, true).map_err(|e| redact_local_error(&redaction, e))?;
+            let (header, mut source) =
+                redacting_warnings(&redaction, || open_node(&node, true)).map_err(|e| redact_local_error(&redaction, e))?;
             source.redaction = redaction;
             Ok(crate::LazyRaster::from_source(header, Box::new(source)))
         },
@@ -3622,9 +3755,9 @@ pub(crate) fn open_objects(objects: std::sync::Arc<crate::sparse::SparseObjects>
 pub(crate) fn open_named(name: &str) -> Option<Result<RasterDataset>> {
     let (store, array) = parse_name(name)?;
     Some(
-        super::check_recognised(RasterDriver::Zarr, name)
-            .and_then(|()| open_name(&store, array.as_deref()))
-            .and_then(|(node, redaction)| read_node(&node).map_err(|e| redact_local_error(&redaction, e))),
+        super::check_recognised(RasterDriver::Zarr, name).and_then(|()| open_name(&store, array.as_deref())).and_then(
+            |(node, redaction)| redacting_warnings(&redaction, || read_node(&node)).map_err(|e| redact_local_error(&redaction, e)),
+        ),
     )
 }
 
@@ -6819,6 +6952,58 @@ mod tests {
         // Uncancelled sampled read still succeeds and preserves sparse chunk selection.
         let ok = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), None).unwrap();
         assert!(ok.is_some());
+    }
+
+    /// The warning that an overview level is not used, raised while a local store named as a
+    /// location is opened, is redacted as the open's errors are.
+    #[cfg(unix)]
+    #[test]
+    fn local_open_warnings_redact_the_store_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("ftp:/user:FAKE-TOKEN@h/ms.zarr");
+        let write = |p: std::path::PathBuf, v: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, v).unwrap();
+        };
+        let array = |p: &str, w: usize, h: usize| {
+            write(
+                store.join(p).join(".zarray"),
+                &json!({"zarr_format": 2, "shape": [h, w], "chunks": [h, w], "dtype": "<f4", "compressor": null,
+                        "fill_value": "NaN", "order": "C", "filters": null})
+                .to_string(),
+            );
+            write(store.join(p).join(".zattrs"), r#"{"_ARRAY_DIMENSIONS": ["y", "x"]}"#);
+        };
+        write(store.join(".zgroup"), r#"{"zarr_format": 2}"#);
+        write(
+            store.join(".zattrs"),
+            &json!({
+                "multiscales": {"layout": [
+                    {"asset": "r10m/b04", "spatial:shape": [4, 6], "spatial:transform": [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]},
+                    {"asset": "r20m/b04", "derived_from": "r10m/b04", "spatial:shape": [2, 3]}
+                ]},
+                "proj:code": "EPSG:32633",
+                "spatial:dimensions": ["y", "x"]
+            })
+            .to_string(),
+        );
+        for g in ["r10m", "r20m"] {
+            write(store.join(g).join(".zgroup"), r#"{"zarr_format": 2}"#);
+        }
+        array("r10m/b04", 6, 4);
+        array("r20m/b04", 3, 2);
+        // The group that alone could place the level is not JSON.
+        write(store.join("r20m/.zattrs"), "{");
+        let node = Node::local(&store).join("r10m/b04");
+        let base = Node::local(&store);
+        let redaction =
+            LocalRedaction::new(&base, Some((&node, "/r10m/b04")), Path::new("ftp://user:FAKE-TOKEN@h/ms.zarr")).map(std::sync::Arc::new);
+        let ((header, source), warnings) = crate::warnings::capture(|| redacting_warnings(&redaction, || open_node(&node, true).unwrap()));
+        assert_eq!(source.levels.len(), 1, "the level is not used");
+        assert_eq!((header.raster.cols, header.raster.rows), (6, 4));
+        let w = warnings.iter().find(|w| w.contains("overview level")).unwrap_or_else(|| panic!("{warnings:?}"));
+        assert!(w.contains("ftp://h/ms.zarr"), "expected the redacted location: {w}");
+        assert!(!w.contains("FAKE-TOKEN") && !w.contains("user:"), "leaked credentials: {w}");
     }
 
     #[cfg(unix)]

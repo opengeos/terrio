@@ -124,6 +124,29 @@ impl WindowSource for View {
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.overviews.clone()
     }
+    /// A view of the whole source reads its levels whole (`read_data`), so they keep the source's
+    /// own geotransform. A crop's levels sample the source's (`overview_coordinates`): of a level
+    /// the source places itself, the crop's is that placement mapped through the crop's affine map
+    /// onto the level; otherwise `None`, the scaled crop's. As for any crop of a level, each pixel
+    /// is read from the level pixel holding its centre (nearest sampling), whose centre is within
+    /// half a level pixel of it. The crop's level is the crop's window scaled onto the level, by
+    /// index: of a placed level, it covers that window shifted by the level's offset from the
+    /// scaled transform, at the position this transform gives. Only `translate`'s explicit windows
+    /// are mapped onto a placed level through ground coordinates. A poisoned lock or a level the
+    /// source or view does not have gives `None` here, and fails the level's read itself.
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        let source = self.lock().ok()?;
+        if self.crop == Window::full(self.full_size.0, self.full_size.1) {
+            return source.level_geo_transform(Some(overview)).ok();
+        }
+        let g = source.source_overview_geo_transform(overview)?;
+        let (&(sw, sh), &(vw, vh)) = (source.overviews().get(overview)?, self.overviews.get(overview)?);
+        // A view level pixel at (u, v) samples the source level at (a + u * s, b + v * t).
+        let (fx, fy) = (sw as f64 / self.full_size.0 as f64, sh as f64 / self.full_size.1 as f64);
+        let (a, s) = (self.crop.x as f64 * fx, self.crop.width as f64 / vw as f64 * fx);
+        let (b, t) = (self.crop.y as f64 * fy, self.crop.height as f64 / vh as f64 * fy);
+        Some([g[0] + a * g[1] + b * g[2], g[1] * s, g[2] * t, g[3] + a * g[4] + b * g[5], g[4] * s, g[5] * t])
+    }
     fn level_band_overviews(&self, level: usize) -> Vec<usize> {
         level.checked_sub(1).and_then(|i| self.level_overviews.get(i).cloned()).unwrap_or_default()
     }
@@ -327,6 +350,11 @@ impl WindowSource for MaskSource {
     fn whole_read_keeps_metadata(&self) -> bool {
         true
     }
+    /// The mask of a level is placed where the level is (a GeoZarr multiscales level's own
+    /// `spatial:transform`). A poisoned lock gives `None` here, and fails the level's read itself.
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        self.source.lock().ok()?.level_geo_transform(Some(overview)).ok()
+    }
     fn read(&mut self, level: usize, window: Window, _bands: &[usize]) -> Result<RasterData> {
         let source = self.source.get_mut().map_err(|_| Error::InvalidData("pipeline mask lock poisoned".into()))?;
         Ok(RasterData::U8(source.read_mask(window, level.checked_sub(1))?.unwrap_or_else(|| vec![255; window.width * window.height])))
@@ -444,6 +472,49 @@ mod tests {
         header.geotransform_present = Some(false);
         let unsaid = LazyRaster::from_source(header, Box::new(NestedSource));
         assert!(!unsaid.geotransform_present() && !unsaid.has_geo_transform(), "a source without its own flag");
+    }
+
+    /// A source whose one overview is placed apart from its scaled full resolution.
+    struct PlacedSource;
+    impl WindowSource for PlacedSource {
+        fn overviews(&self) -> Vec<(usize, usize)> {
+            vec![(4, 3)]
+        }
+        fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+            (overview == 0).then_some([105.0, 20.0, 0.0, 195.0, 0.0, -20.0])
+        }
+        fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+            Ok(RasterData::U8(vec![0; window.width * window.height * bands.len()]))
+        }
+    }
+
+    /// The mask of a level placed apart from its scaled full resolution is placed where the level
+    /// is, and so is the level of a whole view; a crop's level keeps the scaled crop's.
+    #[test]
+    fn masks_and_views_of_a_placed_level_keep_its_transform() {
+        let cfg = crate::RasterConfig {
+            cols: 8,
+            rows: 6,
+            bands: 1,
+            data_type: DataType::U8,
+            x_min: 100.0,
+            y_min: 140.0,
+            cell_size: 10.0,
+            ..Default::default()
+        };
+        let memory = LazyRaster::from(RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0; 48]).unwrap(), false));
+        let mut source = LazyRaster::from_source(memory.header(), Box::new(PlacedSource));
+        assert_eq!(source.geo_transform(), [100.0, 10.0, 0.0, 200.0, 0.0, -10.0]);
+        let placed = [105.0, 20.0, 0.0, 195.0, 0.0, -20.0];
+        assert_eq!(source.level_geo_transform(Some(0)).unwrap(), placed);
+        assert_eq!(mask_source(&mut source).unwrap().level_geo_transform(Some(0)).unwrap(), placed);
+        let whole = view(source.shared(), vec![], None).unwrap();
+        assert_eq!(whole.level_geo_transform(Some(0)).unwrap(), placed);
+        let crop = view(source.shared(), vec![], Some(Window { x: 2, y: 2, width: 4, height: 4 })).unwrap();
+        // The crop's 2x2 level samples the placed 4x3 level from its pixel (1, 1): the placed
+        // origin shifted by one of its pixels, not the scaled crop's (120, 180).
+        assert_eq!(crop.overviews(), vec![(2, 2)]);
+        assert_eq!(crop.level_geo_transform(Some(0)).unwrap(), [125.0, 20.0, 0.0, 175.0, 0.0, -20.0]);
     }
 
     #[test]
