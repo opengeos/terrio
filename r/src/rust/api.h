@@ -1,6 +1,6 @@
 SEXP savvy_terrio_init_hook__ffi(DllInfo* c_arg___dll);
 SEXP savvy_tr_contour_impl__ffi(SEXP c_arg__r, SEXP c_arg__interval, SEXP c_arg__has_interval, SEXP c_arg__levels, SEXP c_arg__offset, SEXP c_arg__band, SEXP c_arg__polygons, SEXP c_arg__field_name);
-SEXP savvy_tr_crop_bbox_impl__ffi(SEXP c_arg__r, SEXP c_arg__ext, SEXP c_arg__snap);
+SEXP savvy_tr_crop_bbox_impl__ffi(SEXP c_arg__r, SEXP c_arg__ext);
 SEXP savvy_tr_crop_vect_impl__ffi(SEXP c_arg__r, SEXP c_arg__v, SEXP c_arg__mask, SEXP c_arg__touches);
 SEXP savvy_tr_dem_impl__ffi(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, SEXP c_arg__z_factor, SEXP c_arg__scale, SEXP c_arg__has_scale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__alg, SEXP c_arg__slope_percent, SEXP c_arg__compute_edges);
 SEXP savvy_tr_detect_bytes_kind_impl__ffi(SEXP c_arg__raw, SEXP c_arg__name);

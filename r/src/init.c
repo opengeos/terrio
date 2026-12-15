@@ -49,8 +49,8 @@ SEXP savvy_tr_contour_impl__impl(SEXP c_arg__r, SEXP c_arg__interval, SEXP c_arg
     return handle_result(res);
 }
 
-SEXP savvy_tr_crop_bbox_impl__impl(SEXP c_arg__r, SEXP c_arg__ext, SEXP c_arg__snap) {
-    SEXP res = savvy_tr_crop_bbox_impl__ffi(c_arg__r, c_arg__ext, c_arg__snap);
+SEXP savvy_tr_crop_bbox_impl__impl(SEXP c_arg__r, SEXP c_arg__ext) {
+    SEXP res = savvy_tr_crop_bbox_impl__ffi(c_arg__r, c_arg__ext);
     return handle_result(res);
 }
 
@@ -517,7 +517,7 @@ SEXP savvy_TrVect_write_path__impl(SEXP self__, SEXP c_arg__path, SEXP c_arg__dr
 
 static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_contour_impl__impl", (DL_FUNC) &savvy_tr_contour_impl__impl, 8},
-    {"savvy_tr_crop_bbox_impl__impl", (DL_FUNC) &savvy_tr_crop_bbox_impl__impl, 3},
+    {"savvy_tr_crop_bbox_impl__impl", (DL_FUNC) &savvy_tr_crop_bbox_impl__impl, 2},
     {"savvy_tr_crop_vect_impl__impl", (DL_FUNC) &savvy_tr_crop_vect_impl__impl, 4},
     {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 11},
     {"savvy_tr_detect_bytes_kind_impl__impl", (DL_FUNC) &savvy_tr_detect_bytes_kind_impl__impl, 2},

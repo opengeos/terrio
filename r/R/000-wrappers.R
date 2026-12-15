@@ -44,9 +44,9 @@ NULL
 }
 
 
-`tr_crop_bbox_impl` <- function(`r`, `ext`, `snap`) {
+`tr_crop_bbox_impl` <- function(`r`, `ext`) {
   `r` <- .savvy_extract_ptr(`r`, "terrio::TrRast")
-  .savvy_wrap_TrRast(.Call(savvy_tr_crop_bbox_impl__impl, `r`, `ext`, `snap`))
+  .savvy_wrap_TrRast(.Call(savvy_tr_crop_bbox_impl__impl, `r`, `ext`))
 }
 
 
@@ -768,3 +768,4 @@ class(`TrVect`) <- c("terrio::TrVect__bundle", "savvy_terrio__sealed")
 `print.terrio::TrVect__bundle` <- function(x, ...) {
   cat('terrio::TrVect\n')
 }
+

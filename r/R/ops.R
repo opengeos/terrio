@@ -3,19 +3,19 @@
 
 #' Crop and optionally Mask a Raster
 #'
-#' Crops a `terrio_rast` to a bounding extent (`c(xmin, xmax, ymin, ymax)`) or
+#' Crops a `terrio_rast` to an extent, snapped outward to the source grid as `gdal raster clip --bbox` does (the
+#' extent must lie within the raster), or a
 #' vector cutline (`terrio_vect`, `sf`, `SpatVector`, WKT/GeoJSON string) using
 #' lazy window reads. When `mask = TRUE` and `y` is a polygon vector, pixels
 #' outside the polygon(s) are set to nodata (`NA`).
 #'
 #' @param r A `terrio_rast`.
-#' @param y A length-4 numeric vector `c(xmin, xmax, ymin, ymax)`, `terrio_ext`,
+#' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`,
+#'   `sf::st_bbox()`, `terrio_ext`,
 #'   `terrio_vect`, `terrio_rast` (uses its extent), `sf`, `SpatVector`, or
 #'   WKT/GeoJSON string.
 #' @param mask Logical; mask pixels outside vector polygons to nodata when
 #'   `TRUE`.
-#' @param snap Grid snapping rule for extent crops: `"near"` (default), `"out"`,
-#'   or `"in"`.
 #' @param touches Logical; include all boundary-touched pixels when `mask = TRUE`.
 #' @return A cropped (and optionally masked) `terrio_rast`.
 #' @export
@@ -25,11 +25,10 @@
 #' poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 #' rc <- tr_crop(r, poly, mask = TRUE)
 #' dim(rc)
-tr_crop <- function(r, y, mask = FALSE, snap = c("near", "in", "out"), touches = FALSE) {
-  snap <- match.arg(snap)
+tr_crop <- function(r, y, mask = FALSE, touches = FALSE) {
   ext <- if (inherits(y, "terrio_rast")) .ext_internal(y) else .ext_terra_order(y)
   if (!is.null(ext)) {
-    h <- .with_rast_io(r, function(rh) tr_crop_bbox_impl(rh, ext, snap))
+    h <- .with_rast_io(r, function(rh) tr_crop_bbox_impl(rh, ext))
     return(.new_terrio_rast(h))
   }
   v <- if (inherits(y, "terrio_vect")) y else tr_vect(y)

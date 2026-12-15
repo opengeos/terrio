@@ -12,15 +12,17 @@ test_that("integer rasters (uint8, uint16, int16) and float -9999 preserve exact
     expect_equal(out[2, 2], 42)
   }
 
-  # Polygon masking on uint8 raster masks outside pixels to NA without corrupting valid 0s
+  # Polygon masking on a uint8 raster without nodata fills outside pixels with 0 and declares
+  # no nodata, as `gdalwarp -cutline -crop_to_cutline` does (GDAL 3.11.4)
   m_u8 <- matrix(0, nrow = 6, ncol = 6)
   m_u8[3:4, 3:4] <- 100
   r_u8 <- tr_rast(m_u8, ext = c(xmin = 0, ymin = 0, xmax = 6, ymax = 6), crs = "EPSG:4326", data_type = "uint8")
   tri <- tr_vect("POLYGON ((1 1, 5 1, 5 5, 1 1))", crs = "EPSG:4326")
   masked <- tr_crop(r_u8, tri, mask = TRUE)
   vals <- tr_values(masked)
-  expect_true(anyNA(vals))
-  expect_true(any(vals == 0, na.rm = TRUE))
+  expect_false(anyNA(vals))
+  expect_true(all(vals %in% c(0, 100)))
+  expect_true(any(vals == 100))
 
   # Legitimate -9999 measurement in float64 raster is preserved when nodata is unset
   m_f <- matrix(c(-9999, NA, 1.5, 2.5), nrow = 2, ncol = 2, byrow = TRUE)
@@ -177,13 +179,15 @@ test_that("zonal mean/sd, staged Zarr overwrite, sparse validation, and remote r
   expect_identical(df_prj$tag, "cdmx")
   expect_equal(df_prj$x, -11035458.5008, tolerance = 1e-2)
 
-  # 5. Masked crop on uint8 raster without nodata preserves interior 255 while masking outside cells to NA
+  # 5. Masked crop on a uint8 raster without nodata keeps interior values and fills outside cells
+  #    with 0, as `gdalwarp -cutline -crop_to_cutline` does (GDAL 3.11.4)
   m_u8 <- matrix(c(255, 255, 10, 10), nrow = 2, ncol = 2, byrow = TRUE)
   r_u8 <- tr_rast(m_u8, ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326", data_type = "uint8")
   l_poly <- tr_vect("POLYGON ((0 0, 1 0, 1 1, 2 1, 2 2, 0 2, 0 0))", crs = "EPSG:4326")
   mat_masked <- as.matrix(tr_crop(r_u8, l_poly, mask = TRUE), wide = TRUE)
   expect_equal(mat_masked[1, 1], 255)
-  expect_true(is.na(mat_masked[2, 2]))
+  expect_equal(mat_masked[2, 1], 10)
+  expect_equal(mat_masked[2, 2], 0)
 
   # 6. Singleton 1-row as.matrix(..., wide = TRUE), empty band rejection, and lazy CRS override keeping overviews
   r_1row <- tr_rast(matrix(as.double(1:3), nrow = 1, ncol = 3), crs = "EPSG:4326")

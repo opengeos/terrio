@@ -13,13 +13,14 @@ use terrio::{
         contour::{ContourOptions, contour_lazy},
         dem::{DemOptions, DemProduct, GradientAlg, Shading, TriAlg, dem},
         pixel_info::{IncludeFields, PixelInfoOptions, Position, PositionCrs, pixel_info},
+        raster_clip::bbox_window,
         rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         warp::{Cutline, WarpOptions, warp_lazy},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
 };
 
-use crate::adapter::{default_nodata_for, gt_to_extent, int_dtype_bounds, is_float_dtype, parse_srs_opt, to_err};
+use crate::adapter::{parse_srs_opt, to_err};
 use crate::rast::{TrRast, set_band_descriptions};
 use crate::vect::{TrVect, layer_attributes_to_sexp};
 
@@ -95,250 +96,48 @@ pub fn tr_warp_impl(
 
 // Crop a raster to `[xmin, xmax, ymin, ymax]` using lazy window reads, with optional polygon masking.
 #[savvy]
-pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp, snap: &str) -> savvy::Result<TrRast> {
-    if ext.len() != 4 {
-        return Err(savvy::Error::new("`ext` must be length-4 numeric `c(xmin, xmax, ymin, ymax)`"));
-    }
+pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
     let e = ext.as_slice();
-    let (xmin, xmax, ymin, ymax) = (e[0], e[1], e[2], e[3]);
-    if xmin >= xmax || ymin >= ymax {
-        return Err(savvy::Error::new("Invalid crop extent: require xmin < xmax and ymin < ymax"));
+    if e.len() != 4 {
+        return Err(savvy::Error::new("`ext` must have 4 values"));
     }
-
-    let lazy = r.to_lazy_handle()?;
-    let gt = lazy.geo_transform();
-    let cols = lazy.width();
-    let rows = lazy.height();
-
-    // Fast path for north-up rasters (`gt[2] == 0 && gt[4] == 0 && gt[5] < 0`)
-    if gt[2].abs() <= 1e-15 && gt[4].abs() <= 1e-15 && gt[1] > 0.0 && gt[5] < 0.0 {
-        let rx_min = gt[0];
-        let ry_max = gt[3];
-        let dx = gt[1];
-        let dy = -gt[5];
-
-        let c0_f = (xmin - rx_min) / dx;
-        let c1_f = (xmax - rx_min) / dx;
-        let r0_f = (ry_max - ymax) / dy;
-        let r1_f = (ry_max - ymin) / dy;
-
-        let (c0, c1, r0, r1) = match snap {
-            "out" => (c0_f.floor(), c1_f.ceil(), r0_f.floor(), r1_f.ceil()),
-            "in" => (c0_f.ceil(), c1_f.floor(), r0_f.ceil(), r1_f.floor()),
-            _ => (c0_f.round(), c1_f.round(), r0_f.round(), r1_f.round()),
-        };
-
-        let col_start = (c0.max(0.0) as usize).min(cols);
-        let col_end = (c1.max(0.0) as usize).min(cols);
-        let row_start = (r0.max(0.0) as usize).min(rows);
-        let row_end = (r1.max(0.0) as usize).min(rows);
-
-        if col_end <= col_start || row_end <= row_start {
-            return Err(savvy::Error::new("Crop extent does not intersect raster bounds"));
-        }
-
-        let empty_bands = savvy::OwnedIntegerSexp::new(0)?;
-        return r.read_window(
-            col_start as i32,
-            row_start as i32,
-            (col_end - col_start) as i32,
-            (row_end - row_start) as i32,
-            IntegerSexp::try_from(Sexp::from(empty_bands))?,
-            -1,
-            false,
-        );
-    }
-
-    // Rotated / non-north-up affine geotransform: snap in continuous source pixel coordinates `(col_f, row_f)`
-    let det = gt[1] * gt[5] - gt[2] * gt[4];
-    if det.abs() > 1e-18 {
-        let corners = [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)];
-        let mut min_c = f64::INFINITY;
-        let mut max_c = f64::NEG_INFINITY;
-        let mut min_r = f64::INFINITY;
-        let mut max_r = f64::NEG_INFINITY;
-        for (wx, wy) in corners {
-            let dx = wx - gt[0];
-            let dy = wy - gt[3];
-            let cf = (gt[5] * dx - gt[2] * dy) / det;
-            let rf = (-gt[4] * dx + gt[1] * dy) / det;
-            min_c = min_c.min(cf);
-            max_c = max_c.max(cf);
-            min_r = min_r.min(rf);
-            max_r = max_r.max(rf);
-        }
-
-        if snap == "out" || snap == "in" || snap == "near" {
-            if snap == "in" && (gt[2].abs() > 1e-15 || gt[4].abs() > 1e-15) {
-                return Err(savvy::Error::new(
-                    "`snap = \"in\"` is ambiguous on rotated rasters; use `snap = \"out\"` or warp to a north-up grid first",
-                ));
-            }
-            let (c0, c1, r0, r1) = match snap {
-                "out" => (min_c.floor(), max_c.ceil(), min_r.floor(), max_r.ceil()),
-                "in" => (min_c.ceil(), max_c.floor(), min_r.ceil(), max_r.floor()),
-                _ => (min_c.round(), max_c.round(), min_r.round(), max_r.round()),
-            };
-            let col_start = (c0.max(0.0) as usize).min(cols);
-            let col_end = (c1.max(0.0) as usize).min(cols);
-            let row_start = (r0.max(0.0) as usize).min(rows);
-            let row_end = (r1.max(0.0) as usize).min(rows);
-            if col_end <= col_start || row_end <= row_start {
-                return Err(savvy::Error::new("Crop extent does not intersect raster bounds"));
-            }
-            let empty_bands = savvy::OwnedIntegerSexp::new(0)?;
-            return r.read_window(
-                col_start as i32,
-                row_start as i32,
-                (col_end - col_start) as i32,
-                (row_end - row_start) as i32,
-                IntegerSexp::try_from(Sexp::from(empty_bands))?,
-                -1,
-                false,
-            );
-        }
-    } else if snap == "in" || snap == "out" {
-        return Err(savvy::Error::new("Cannot apply pixel `snap` on a raster without an invertible affine geotransform"));
-    }
-
-    // Degenerate geotransform fallback via `warp_lazy`
-    let mut lazy_mut = lazy;
-    let src_srs_opt = if r.crs_override.is_some() {
-        let s = r.effective_srs()?;
-        if s.is_unknown() { None } else { Some(s) }
-    } else {
-        None
-    };
-    let opts = WarpOptions { src_srs: src_srs_opt, extent: Some((xmin, ymin, xmax, ymax)), ..Default::default() };
-    let mut ds = warp_lazy(&mut lazy_mut, &opts).map_err(to_err)?;
-    if r.names_override.is_some() {
-        set_band_descriptions(&mut ds, &r.effective_names()?);
-    }
-    Ok(TrRast::from_dataset(ds, None))
+    // `gdal raster clip --bbox`: snapped outward; the bbox must lie within the raster.
+    let (gt, width, height, _) = r.grid_metadata()?;
+    let w = bbox_window(&gt, width, height, [e[0], e[2], e[1], e[3]]).map_err(to_err)?;
+    let empty_bands = savvy::OwnedIntegerSexp::new(0)?;
+    r.read_window(w.x as i32, w.y as i32, w.width as i32, w.height as i32, IntegerSexp::try_from(Sexp::from(empty_bands))?, -1, false)
 }
 
-fn pick_unused_int_sentinel(dt: terrio::DataType, retained_vals: &[f64]) -> Option<f64> {
-    let (lo_f, hi_f) = int_dtype_bounds(dt)?;
-    let default_cand = default_nodata_for(dt);
-    if !retained_vals.contains(&default_cand) {
-        return Some(default_cand);
-    }
-    if lo_f <= 0.0 && hi_f >= 0.0 && !retained_vals.contains(&0.0) {
-        return Some(0.0);
-    }
-    // Search downward from `hi` (bounded to 65,536 probes so 32/64-bit searches finish in microseconds)
-    let hi_i = hi_f.min(f64::from(i32::MAX)) as i64;
-    let lo_i = lo_f.max(f64::from(i32::MIN)) as i64;
-    let max_probes = 65_536i64;
-    for step in 0..=max_probes.min(hi_i.saturating_sub(lo_i)) {
-        let cand = (hi_i - step) as f64;
-        if cand >= lo_f && cand <= hi_f && !retained_vals.contains(&cand) {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-fn promote_dtype_for_mask(dt: terrio::DataType) -> (terrio::DataType, f64) {
-    use terrio::DataType;
-    match dt {
-        DataType::U8 => (DataType::U16, f64::from(u16::MAX)),
-        DataType::I8 => (DataType::I16, f64::from(i16::MIN)),
-        DataType::U16 => (DataType::U32, f64::from(u32::MAX)),
-        DataType::I16 => (DataType::I32, f64::from(i32::MIN)),
-        _ => (DataType::F64, f64::NAN),
-    }
-}
-
-// Crop and/or mask a raster against a polygon `TrVect` cutline.
+// Crop a raster to a polygon layer's extent (`gdal raster clip --geometry --only-bbox`), or crop
+// and mask it to the polygons (`gdalwarp -cutline -crop_to_cutline`).
 #[savvy]
 pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, touches: bool) -> savvy::Result<TrRast> {
     let layer = v.active_layer()?;
-    let mut work_layer = layer.clone();
-    let r_srs = r.effective_srs()?;
-    let v_srs = SpatialRef::from_layer(layer);
-    if !r_srs.is_unknown() && !v_srs.is_unknown() && !r_srs.same_as(&v_srs) {
-        work_layer = terrio::vector::reproject_layer(layer, &r_srs).map_err(to_err)?;
-    }
-
-    let (min_x, min_y, max_x, max_y) =
-        terrio::vector::layer_extent(&work_layer).ok_or_else(|| savvy::Error::new("Vector cutline has empty geometry extent"))?;
-    let mut ext_sxp = OwnedRealSexp::new(4)?;
-    ext_sxp.as_mut_slice().copy_from_slice(&[min_x, max_x, min_y, max_y]);
-    let cropped = tr_crop_bbox_impl(r, RealSexp::try_from(Sexp::from(ext_sxp))?, "out")?;
     if !mask {
-        return Ok(cropped);
-    }
-
-    let mut ds = cropped.materialize_dataset()?;
-    let grid = Grid::like(&ds);
-    let ropts = RasterizeOptions {
-        burn_values: vec![1.0],
-        init: vec![0.0],
-        nodata: Some(0.0),
-        all_touched: touches,
-        grid: Some(grid),
-        ..Default::default()
-    };
-    let mask_ds = rasterize(&[work_layer], &ropts).map_err(to_err)?;
-    let mask_vals = mask_ds.raster.band_to_vec_f64(0);
-
-    let npix = ds.raster.rows * ds.raster.cols;
-    let nbands = ds.band_count();
-    let mut out_dt = ds.raster.data_type;
-
-    let band_pixels: Vec<Vec<f64>> = (0..nbands).map(|b| ds.raster.band_to_vec_f64(b)).collect();
-    let mut per_band_nd: Vec<f64> = Vec::with_capacity(nbands);
-    let mut needs_promotion = false;
-
-    for (b, bvals) in band_pixels.iter().enumerate() {
-        let declared = ds.band_nodata.get(b).copied().flatten().or(ds.has_nodata.then_some(ds.raster.nodata));
-        if let Some(bnd) = declared {
-            per_band_nd.push(bnd);
-        } else if is_float_dtype(out_dt) {
-            per_band_nd.push(f64::NAN);
+        let r_srs = r.effective_srs()?;
+        let v_srs = SpatialRef::from_layer(layer);
+        let work = if !r_srs.is_unknown() && !v_srs.is_unknown() && !r_srs.same_as(&v_srs) {
+            terrio::vector::reproject_layer(layer, &r_srs).map_err(to_err)?
         } else {
-            let retained: Vec<f64> = bvals.iter().enumerate().filter(|(i, _)| mask_vals[*i] != 0.0).map(|(_, &v)| v).collect();
-            if let Some(unused) = pick_unused_int_sentinel(out_dt, &retained) {
-                per_band_nd.push(unused);
-            } else {
-                needs_promotion = true;
-                break;
-            }
-        }
+            layer.clone()
+        };
+        let (min_x, min_y, max_x, max_y) =
+            terrio::vector::layer_extent(&work).ok_or_else(|| savvy::Error::new("the vector layer has no geometry"))?;
+        let mut ext_sxp = OwnedRealSexp::new(4)?;
+        ext_sxp.as_mut_slice().copy_from_slice(&[min_x, max_x, min_y, max_y]);
+        return tr_crop_bbox_impl(r, RealSexp::try_from(Sexp::from(ext_sxp))?);
     }
-
-    let orig_has_nd = ds.has_nodata;
-    let orig_rast_nd = ds.raster.nodata;
-    let orig_band_nd = ds.band_nodata.clone();
-
-    if needs_promotion {
-        let (prom_dt, prom_nd) = promote_dtype_for_mask(out_dt);
-        out_dt = prom_dt;
-        ds.raster.data_type = out_dt;
-        per_band_nd = vec![prom_nd; nbands];
+    if touches {
+        return Err(savvy::Error::new("`touches = TRUE` is not supported for cutline masks yet"));
     }
-
-    ds.has_nodata = true;
-    ds.raster.nodata = per_band_nd.first().copied().unwrap_or(f64::NAN);
-    ds.band_nodata = per_band_nd.iter().map(|&nd| Some(nd)).collect();
-
-    // Apply polygon mask across all bands using each band's own nodata sentinel
-    let mut all_vals = Vec::with_capacity(nbands * npix);
-    for (b, bvals) in band_pixels.into_iter().enumerate() {
-        let band_nd = per_band_nd[b];
-        let old_nd = orig_band_nd.get(b).copied().flatten().or(orig_has_nd.then_some(orig_rast_nd));
-        for (idx, val) in bvals.into_iter().enumerate() {
-            let was_existing_nd = old_nd.is_some_and(|nd| (nd.is_nan() && val.is_nan()) || (!nd.is_nan() && val == nd));
-            if mask_vals[idx] == 0.0 || was_existing_nd {
-                all_vals.push(band_nd);
-            } else {
-                all_vals.push(val);
-            }
-        }
+    let cutline = Cutline::from_vector(&terrio::VectorDataset::new(vec![layer.clone()], VectorDriver::GeoJSON)).map_err(to_err)?;
+    let src_srs = if r.crs_override.is_some() { Some(r.effective_srs()?).filter(|s| !s.is_unknown()) } else { None };
+    let opts = WarpOptions { src_srs, cutline: Some(cutline), crop_to_cutline: true, ..Default::default() };
+    let mut lazy = r.to_lazy_handle()?;
+    let mut ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
+    if r.names_override.is_some() {
+        set_band_descriptions(&mut ds, &r.effective_names()?);
     }
-    ds.raster.data = terrio::raster::RasterData::from_f64_vec(out_dt, all_vals);
-    let _ = Cutline::from_vector;
     Ok(TrRast::from_dataset(ds, None))
 }
 
@@ -746,7 +545,6 @@ pub fn tr_dem_impl(
     }
 
     let ds = r.materialize_dataset()?;
-    let _ = gt_to_extent;
     let out_ds = dem(&ds, product, &opts).map_err(to_err)?;
     Ok(TrRast::from_dataset(out_ds, None))
 }

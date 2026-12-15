@@ -15,50 +15,22 @@ pub fn to_err(e: impl std::fmt::Display) -> savvy::Error {
     savvy::Error::new(e.to_string())
 }
 
+// Driver names are resolved by core, which accepts GDAL's names and aliases; an empty name
+// lets the writer choose from the path.
 pub fn parse_raster_driver(name: &str) -> savvy::Result<Option<RasterDriver>> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
+    let name = name.trim();
+    if name.is_empty() {
         return Ok(None);
     }
-    if trimmed.eq_ignore_ascii_case("geotiff") || trimmed.eq_ignore_ascii_case("tif") {
-        return Ok(Some(RasterDriver::GTiff));
-    }
-    if trimmed.eq_ignore_ascii_case("geozarr") {
-        return Ok(Some(RasterDriver::Zarr));
-    }
-    for drv in RasterDriver::ALL {
-        let info = drv.info();
-        if info.name.eq_ignore_ascii_case(trimmed) || info.extensions.iter().any(|ext| ext.eq_ignore_ascii_case(trimmed)) {
-            return Ok(Some(*drv));
-        }
-    }
-    Err(savvy::Error::new(format!("Unsupported raster driver: '{trimmed}'")))
+    RasterDriver::from_name(name).map(Some).ok_or_else(|| savvy::Error::new(format!("Unsupported raster driver: '{name}'")))
 }
 
 pub fn parse_vector_driver(name: &str) -> savvy::Result<Option<VectorDriver>> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
+    let name = name.trim();
+    if name.is_empty() {
         return Ok(None);
     }
-    if trimmed.eq_ignore_ascii_case("esri shapefile") || trimmed.eq_ignore_ascii_case("shp") {
-        return Ok(Some(VectorDriver::Shapefile));
-    }
-    if trimmed.eq_ignore_ascii_case("fgb") {
-        return Ok(Some(VectorDriver::FlatGeobuf));
-    }
-    if trimmed.eq_ignore_ascii_case("geopackage") {
-        return Ok(Some(VectorDriver::GPKG));
-    }
-    for drv in VectorDriver::ALL {
-        let info = drv.info();
-        if info.name.eq_ignore_ascii_case(trimmed)
-            || info.long_name.eq_ignore_ascii_case(trimmed)
-            || info.extensions.iter().any(|ext| ext.eq_ignore_ascii_case(trimmed))
-        {
-            return Ok(Some(*drv));
-        }
-    }
-    Err(savvy::Error::new(format!("Unsupported vector driver: '{trimmed}'")))
+    VectorDriver::from_name(name).map(Some).ok_or_else(|| savvy::Error::new(format!("Unsupported vector driver: '{name}'")))
 }
 
 // Compute `[xmin, xmax, ymin, ymax]` from a 6-element GDAL affine geotransform.
