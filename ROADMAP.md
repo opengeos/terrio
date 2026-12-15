@@ -444,7 +444,10 @@ Command-group progress:
       a group's arrays listed as GDAL's subdatasets, identical to `gdalinfo` on an OME-Zarr image
       of EBI's S3 and on CMIP6 on GCS; arrays of more than three dimensions read with their
       other dimensions as bands, as GDAL reads them, identical to GDAL on CMIP6's 4D air
-      temperature on GCS (37,620 bands, `DIM_*` metadata included).
+      temperature on GCS (37,620 bands, `DIM_*` metadata included). GeoZarr pyramids written in
+      bounded memory: a file converted with `OVERVIEW_LEVELS` and a dask array written by blocks
+      take the base level by strips and each overview from the level above, a strip at a time,
+      to the bytes of the store written whole (#1906).
 - [x] KML/KMZ, GPX, GML, TopoJSON.
 - [x] GML repeated and `maxOccurs` properties retain typed list values and OGR list
       metadata through file, memory, streaming and schema reads

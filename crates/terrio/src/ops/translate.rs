@@ -682,14 +682,15 @@ pub fn translate_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: Over
 }
 
 /// [`translate_lazy`], written to `path` as [`crate::write_raster_dataset`] writes its output
-/// with `options`, the same file. An output read by window and written as a GeoTIFF or a COG is
-/// read, converted and written a strip of rows at a time, so that neither it nor the source is
-/// held whole (`gdal_translate` of GDAL 3.13.3 copies its output in chunks too), from a source
+/// with `options`, the same file. An output read by window and written as a GeoTIFF, a COG or a
+/// Zarr store (its `OVERVIEW_LEVELS` each resampled from the level above, a strip at a time, by
+/// [`crate::ZarrWriter::finish`]) is read, converted and written a strip of rows at a time, so
+/// that neither it nor the source is held whole (`gdal_translate` of GDAL 3.13.3 copies its output in chunks too), from a source
 /// whose windows read only what they cover ([`LazyRaster::reads_by_window`]), when it copies a window of the
 /// source or is resampled by nearest neighbour or a bilinear, cubic or cubic spline kernel from
 /// the overview `RasterIO` chooses (`OverviewSelection::Auto`). Other outputs (resampled by
 /// average, RMS, mode or Lanczos, from a level read alone, of complex bands or of another
-/// format), those that [`translate_lazy`] translates from the source read whole, and outputs
+/// format, and Zarr stores of masked bands), those that [`translate_lazy`] translates from the source read whole, and outputs
 /// that replace one of the source's files are written from the output translated whole. A source
 /// without a geotransform of its own (an unreferenced GeoTIFF or JPEG 2000 file) gives an output
 /// without one, unless `assign_ullr` gives it one ([`LazyRaster::keep_unreferenced`]).
@@ -774,6 +775,15 @@ fn write_lazy(
         }
         Planned::Read(read) => read,
     };
+    // A Zarr store is written a strip of rows at a time, its overviews from the levels written.
+    if driver == Some(crate::formats::RasterDriver::Zarr)
+        && read.by_strips
+        && !read.has_mask
+        && !src.is_complex()
+        && src.input_paths().is_ok_and(|inputs| !super::strips::overwrites(path, &inputs))
+    {
+        return write_zarr_by_strips(src, &read, path, options, rows_per_strip);
+    }
     let (ow, oh) = read.read.size;
     let source_mask = read.has_mask;
     let streams = matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog))
@@ -912,6 +922,43 @@ fn write_lazy(
         }
     }
     out.finish()
+}
+
+/// [`write_lazy`] of a Zarr store, a strip of rows at a time: the store's metadata is written first
+/// ([`crate::ZarrWriter`]), then each strip's chunks as it is read (in strips of `rows_per_strip`
+/// rows rounded up to whole chunks, by default about 64 MB), then the overviews, each from the
+/// level above it. A failed write removes the store.
+fn write_zarr_by_strips(
+    src: &mut LazyRaster,
+    read: &LazyRead,
+    path: &str,
+    options: &crate::RasterWriteOptions,
+    rows_per_strip: Option<usize>,
+) -> Result<()> {
+    let (ow, oh) = read.read.size;
+    let bands = read.read.bands.len();
+    let mut first = read.rows(src, 0, 1)?;
+    first.raster.data = RasterData::new_filled(first.raster.data_type, 0, 0.0);
+    let header = read.header(src, first, oh);
+    let out = crate::ZarrWriter::create(path, &header, options)?;
+    let chunk = out.chunk_shape()[1];
+    let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, bands, 8, Some(chunk))).clamp(1, oh).div_ceil(chunk) * chunk;
+    let written = super::strips::pipelined(
+        oh.div_ceil(rows),
+        |i| {
+            let (y, n) = (i * rows, rows.min(oh - i * rows));
+            Ok((y, n, read.rows(src, y, n)?.raster.data))
+        },
+        |_, (y, n, data)| out.write_block([0, y, 0], [bands, n, ow], &data),
+    )
+    .and_then(|()| out.finish());
+    if let Err(e) = written {
+        if let Err(cleanup) = out.remove() {
+            crate::warnings::warn(format!("the incomplete Zarr store {path} was not removed: {cleanup}"));
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Whether the output is the whole source as it is.
@@ -2020,6 +2067,98 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    /// The files of a directory and those below it, by path, with their bytes.
+    fn store_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else {
+                    out.insert(p.strip_prefix(dir).unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// A Zarr store written from a raster read by window, a strip of rows at a time, with its
+    /// overviews computed from the levels written, is the store written from the raster read
+    /// whole, file for file: for both Zarr versions, every georeferencing convention, compressed
+    /// or not, of one band and of two, with nodata and without, and overviews by nearest
+    /// neighbour, average and cubic convolution. The chunks of the nodata corner are not written.
+    #[test]
+    fn zarr_stores_written_by_strips_are_the_stores_written_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        // Two Float32 bands with nodata, their top left 40 by 30 corner nodata; one UInt16 band without nodata.
+        let mut two = RasterDataset::new(ds(70, 53).raster, true);
+        if let RasterData::F32(v) = &mut two.raster.data {
+            for b in 0..2 {
+                for y in 0..30 {
+                    v[b * 70 * 53 + y * 70..][..40].fill(-1.0);
+                }
+            }
+        }
+        let mut one = ds(70, 53);
+        one.raster.bands = 1;
+        one.raster.data = RasterData::U16((0..70 * 53).map(|i| (i * 37 % 1000) as u16).collect());
+        one.raster.data_type = DataType::U16;
+        let (two_tif, one_tif) = (at("two.tif"), at("one.tif"));
+        crate::write_raster_dataset(&two, &two_tif, &crate::RasterWriteOptions::default()).unwrap();
+        crate::write_raster_dataset(&one, &one_tif, &crate::RasterWriteOptions::default()).unwrap();
+        let cases = [
+            (&two_tif, "ZARR_V2", "GDAL", "ZSTD", "2,4", "NEAREST", "1,16,16"),
+            (&two_tif, "ZARR_V3", "SPATIAL_PROJ", "BLOSC", "2,4", "AVERAGE", "2,16,16"),
+            (&two_tif, "ZARR_V3", "CF", "NONE", "3", "CUBIC", "1,16,32"),
+            (&one_tif, "ZARR_V3", "GDAL", "GZIP", "2,4,8", "AVERAGE", "16,16"),
+            (&one_tif, "ZARR_V2", "SPATIAL_PROJ", "NONE", "NONE", "NEAREST", "16,16"),
+        ];
+        for (k, (input, format, convention, compress, levels, resampling, block)) in cases.into_iter().enumerate() {
+            let co = |key: &str, value: &str| (key.to_string(), value.to_string());
+            let options = crate::RasterWriteOptions {
+                driver: Some(crate::formats::RasterDriver::Zarr),
+                creation_options: vec![
+                    co("FORMAT", format),
+                    co("GEOREFERENCING_CONVENTION", convention),
+                    co("COMPRESS", compress),
+                    co("OVERVIEW_LEVELS", levels),
+                    co("OVERVIEW_RESAMPLING", resampling),
+                    co("BLOCKSIZE", block),
+                ],
+                ..Default::default()
+            };
+            // Stores of the same name, whose array is named after them.
+            std::fs::create_dir_all(at(&format!("whole{k}"))).unwrap();
+            std::fs::create_dir_all(at(&format!("strips{k}"))).unwrap();
+            let (whole, strips) = (at(&format!("whole{k}/s.zarr")), at(&format!("strips{k}/s.zarr")));
+            let o = TranslateOptions::default();
+            let mut src = crate::open_raster_lazy(input).unwrap();
+            let Planned::Read(read) = plan_lazy(&mut src, &o, OverviewSelection::Auto, MaskPlan::Refuse).unwrap() else {
+                panic!("case {k}: a GeoTIFF is read by window")
+            };
+            assert!(read.by_strips, "case {k}");
+            crate::write_raster_dataset(&read.rows(&mut src, 0, 53).unwrap(), &whole, &options).unwrap();
+            write_lazy(&mut src, &o, OverviewSelection::Auto, &strips, &options, Some(16)).unwrap();
+            let (whole_files, strip_files) = (store_files(std::path::Path::new(&whole)), store_files(std::path::Path::new(&strips)));
+            assert_eq!(whole_files.keys().collect::<Vec<_>>(), strip_files.keys().collect::<Vec<_>>(), "case {k}: the files");
+            for (name, bytes) in &whole_files {
+                assert!(strip_files[name] == *bytes, "case {k}: {name} differs");
+            }
+            // The corner's chunks hold only the fill value: not written.
+            if *input == two_tif {
+                let first = if format == "ZARR_V2" { "s/0.0.0" } else { "s/c/0/0/0" };
+                assert!(!whole_files.contains_key(first), "case {k}: {first} is written");
+            }
+            // The store reads back as the source.
+            let back = crate::open_raster(&strips).unwrap();
+            let source = crate::open_raster(input).unwrap();
+            assert_eq!(back.raster.data.to_f64_vec(), source.raster.data.to_f64_vec(), "case {k}");
+        }
     }
 
     /// A translate written a few rows at a time writes the file the whole translate writes:

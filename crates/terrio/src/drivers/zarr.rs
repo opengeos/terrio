@@ -28,8 +28,9 @@
 //! 3.12 and earlier read) or `CF` (a `spatial_ref` grid mapping variable, as rioxarray writes it). With
 //! `OVERVIEW_LEVELS=2,4,...` (or `AUTO`, halving until 256 pixels), lower resolutions are written
 //! in `ovr_<N>x` groups described by a `multiscales` layout, as GDAL's overview builder lays
-//! them out, resampled with `OVERVIEW_RESAMPLING` (`NEAREST` by default; any `terrio translate`
-//! method).
+//! them out, each resampled from the level above it with `OVERVIEW_RESAMPLING` (`NEAREST` by
+//! default; any `terrio translate` method), a strip at a time when the store is written by blocks
+//! ([`ZarrWriter::finish`]).
 //!
 //! `COMPRESS` takes `NONE`, `ZLIB` (v2), `GZIP`, `ZSTD`, `LZ4` (v2) and `BLOSC`, with GDAL's `*_LEVEL`,
 //! `LZ4_ACCELERATION` and `BLOSC_*` options, and `BLOCKSIZE` sets the chunk size (the `encode`
@@ -41,9 +42,11 @@ use super::zarr_store::{Node, Range};
 mod cube;
 mod encode;
 mod multidim;
+mod pyramid;
 use crate::drivers::vector::stored_crs::{is_crs_definition, quote_text};
 use crate::formats::RasterDriver;
 use crate::memfs;
+use crate::ops::Resampling;
 use crate::ops::window::avx2_rows;
 use crate::raster::RasterData;
 use crate::raster::{CrsInfo, DataType, Raster};
@@ -4145,12 +4148,22 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
     let (size, nd) = (a.data_type.size_bytes(), a.shape.len());
     let grid: Vec<usize> = a.shape.iter().zip(a.chunks).map(|(s, c)| s.div_ceil(*c)).collect();
     let chunk_len: usize = a.chunks.iter().product();
+    // The fill value readers give a chunk that is not written: the nodata value, or in v3 (where
+    // one is always given) NaN for floats and 0 for integers; v2 without nodata has none.
+    let fill_value = match (a.fill, version) {
+        (Some(f), _) => Some(f),
+        (None, Version::V3) => Some(if matches!(a.data_type, DataType::F32 | DataType::F64) { f64::NAN } else { 0.0 }),
+        (None, Version::V2) => None,
+    };
     let mut fill = vec![0u8; size];
-    if let Some(f) = a.fill {
+    if let Some(f) = fill_value {
         let mut one = Vec::new();
         super::gtiff_write::encode_sample_le(a.data_type, f, &mut one);
         fill = one;
     }
+    // A raster's chunk that holds only the fill value is not written (as terrazarr and GDAL leave
+    // it out), but for a scalar's.
+    let skips_fill = fill_value.is_some() && nd > 0 && matches!(a.data, Samples::Typed(_));
     // Chunks are built, compressed and written in parallel, in batches that hold at most
     // [`CHUNK_BATCH_BYTES`] of chunks and their compressed copies at once (a `BLOCKSIZE` makes chunks
     // of up to 1 GiB): one batch is all the chunks, except for large ones.
@@ -4170,7 +4183,7 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
         let mut chunk = crate::dataset::fallible::filled(chunk_len * size, 0u8, "a Zarr chunk")?;
         // Only a chunk past the array's edge keeps samples of its fill value.
         let partial = (0..nd).any(|d| (idx[d] + 1) * a.chunks[d] > a.shape[d]);
-        if a.fill.is_some() && partial {
+        if (a.fill.is_some() || skips_fill) && partial {
             for c in chunk.chunks_mut(size) {
                 c.copy_from_slice(&fill);
             }
@@ -4180,6 +4193,9 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
             put_le(a.data, size, 0, &mut chunk);
         } else {
             copy_rows(a, &idx, &mut chunk);
+        }
+        if skips_fill && chunk.chunks_exact(size).all(|v| v == fill.as_slice()) {
+            return Ok(());
         }
         let names: Vec<String> = idx.iter().zip(origin).map(|(i, o)| (i + o).to_string()).collect();
         let file = match version {
@@ -4472,37 +4488,40 @@ fn write_level(
     Ok(())
 }
 
-/// A nearest-neighbour overview of `w` x `h` pixels, sampled as GDAL's overview builder samples
-/// them (`GDALRegenerateOverviews()`: source pixel `floor(0.5 + i * ratio)`).
-fn nearest_overview(r: &Raster, w: usize, h: usize) -> Raster {
+/// The raster of an overview of `w` x `h` pixels of `r`, without its samples: its size and
+/// georeferencing, the pixels `r.cols / w` (and `r.rows / h`) times larger, from the same corner.
+fn overview_header(r: &Raster, w: usize, h: usize) -> Raster {
     let (rx, ry) = (r.cols as f64 / w as f64, r.rows as f64 / h as f64);
-    let xs: Vec<usize> = (0..w).map(|i| ((0.5 + i as f64 * rx) as usize).min(r.cols - 1)).collect();
-    let ys: Vec<usize> = (0..h).map(|i| ((0.5 + i as f64 * ry) as usize).min(r.rows - 1)).collect();
-    macro_rules! pick {
-        ($($v:ident),*) => {
-            match &r.data {
-                $(RasterData::$v(src) => {
-                    let mut out = Vec::with_capacity(w * h * r.bands);
-                    for b in 0..r.bands {
-                        for &y in &ys {
-                            let row = b * r.cols * r.rows + y * r.cols;
-                            out.extend(xs.iter().map(|&x| src[row + x]));
-                        }
-                    }
-                    RasterData::$v(out)
-                })*
-            }
-        };
+    let cell_size_y = r.cell_size_y * ry;
+    Raster {
+        cols: w,
+        rows: h,
+        bands: r.bands,
+        x_min: r.x_min,
+        y_min: r.y_max() - h as f64 * cell_size_y,
+        cell_size_x: r.cell_size_x * rx,
+        cell_size_y,
+        nodata: r.nodata,
+        data_type: r.data_type,
+        crs: r.crs.clone(),
+        metadata: r.metadata.clone(),
+        data: RasterData::new_filled(r.data_type, 0, 0.0),
     }
-    let data = pick!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
-    let mut out = r.clone();
-    out.data = data;
-    out.cols = w;
-    out.rows = h;
-    out.cell_size_x = r.cell_size_x * rx;
-    out.cell_size_y = r.cell_size_y * ry;
-    out.y_min = r.y_max() - h as f64 * out.cell_size_y;
-    out
+}
+
+/// The overview levels of `OVERVIEW_LEVELS` `factors` of a raster `r` (`ovr_<factor>x`), without
+/// their samples, and how each is computed from the level above it.
+fn overview_levels(r: &Raster, nodata: Option<f64>, factors: &[usize], resampling: Resampling) -> Vec<(usize, Raster, pyramid::Step)> {
+    let mut above = (r.cols, r.rows);
+    factors
+        .iter()
+        .map(|&f| {
+            let size = (r.cols.div_ceil(f), r.rows.div_ceil(f));
+            let step = pyramid::Step { above, size, bands: r.bands, data_type: r.data_type, nodata, resampling };
+            above = size;
+            (f, overview_header(r, size.0, size.1), step)
+        })
+        .collect()
 }
 
 /// The overview factors of an `OVERVIEW_LEVELS` creation option: `2,4,8`, or `AUTO` (halving
@@ -4601,15 +4620,9 @@ pub(crate) fn write_with(
         }
     };
     let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
-    let resampling = match opt("OVERVIEW_RESAMPLING") {
-        Some(m) => crate::ops::Resampling::parse(m)?,
-        None => crate::ops::Resampling::Nearest,
-    };
-    // The pixels are written later, chunk by chunk (see [`ZarrWriter`]): not with overviews, which resample them.
+    let resampling = overview_resampling(co)?;
+    // The pixels are written later, chunk by chunk, and the overviews from them (see [`ZarrWriter`]).
     let stream = HEADER_ONLY.with(std::cell::Cell::get);
-    if stream && !factors.is_empty() {
-        return Err(Error::Unsupported("Zarr overviews are resampled from the whole raster, which is not written chunk by chunk".into()));
-    }
     let (compressor, block) = compressor_and_block(r, compression, co, version)?;
     let block = block.as_deref();
     if memfs::exists(path) {
@@ -4618,22 +4631,13 @@ pub(crate) fn write_with(
     let name = array_name(path).to_string();
     let mut meta = serde_json::Map::new();
 
-    // The overviews, resampled from the full resolution.
-    let mut levels: Vec<(usize, RasterDataset)> = Vec::new();
-    if !factors.is_empty() {
-        let full = RasterDataset::with_driver(r.clone(), RasterDriver::Zarr, nodata.is_some());
-        for f in &factors {
-            let (w, h) = (r.cols.div_ceil(*f), r.rows.div_ceil(*f));
-            if resampling == crate::ops::Resampling::Nearest {
-                levels.push((*f, RasterDataset { raster: nearest_overview(r, w, h), ..full.clone() }));
-                continue;
-            }
-            let o = crate::ops::translate::TranslateOptions {
-                out_size: Some((crate::ops::translate::Size::Pixels(w), crate::ops::translate::Size::Pixels(h))),
-                resampling: Some(resampling),
-                ..Default::default()
-            };
-            levels.push((*f, crate::ops::translate::translate(&full, &o)?));
+    // The overviews, each resampled from the level above it (see the `pyramid` module); written
+    // without their samples with the full resolution's.
+    let mut levels = overview_levels(r, nodata, &factors, resampling);
+    if !stream {
+        for k in 0..levels.len() {
+            let data = pyramid_level(r, &levels, k)?;
+            levels[k].1.data = data;
         }
     }
 
@@ -4644,9 +4648,9 @@ pub(crate) fn write_with(
         let ones: Vec<f64> = vec![1.0; nd];
         let mut layout = vec![json!({"asset": name, "transform": {"scale": ones}})];
         let mut prev = (name.clone(), r.cols, r.rows);
-        for (f, l) in &levels {
+        for (f, l, _) in &levels {
             let asset = format!("ovr_{f}x");
-            let (w, h) = (l.raster.cols, l.raster.rows);
+            let (w, h) = (l.cols, l.rows);
             let mut scale = vec![prev.2 as f64 / h as f64, prev.1 as f64 / w as f64];
             if nd == 3 {
                 scale.insert(0, 1.0);
@@ -4659,7 +4663,7 @@ pub(crate) fn write_with(
             });
             if conv == Convention::SpatialProj {
                 let mut sa = json!({});
-                spatial_attrs(&l.raster, ["Y", "X"], &mut sa);
+                spatial_attrs(l, ["Y", "X"], &mut sa);
                 item["spatial:shape"] = sa["spatial:shape"].clone();
                 item["spatial:transform"] = sa["spatial:transform"].clone();
             }
@@ -4681,30 +4685,32 @@ pub(crate) fn write_with(
     }
     write_group(path, &root, version, &mut meta, "")?;
     write_level(path, &name, r, nodata, &compressor, block, band_metadata, version, conv, stream, &mut meta, "")?;
-    for (f, l) in &levels {
+    for (f, l, _) in &levels {
         let group = format!("ovr_{f}x");
         let dir = path.join(&group);
         write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
-        write_level(
-            &dir,
-            &name,
-            &l.raster,
-            nodata,
-            &compressor,
-            block,
-            band_metadata,
-            version,
-            conv,
-            false,
-            &mut meta,
-            &format!("{group}/"),
-        )?;
+        write_level(&dir, &name, l, nodata, &compressor, block, band_metadata, version, conv, stream, &mut meta, &format!("{group}/"))?;
     }
     if version == Version::V2 {
         let consolidated = json!({"metadata": meta, "zarr_consolidated_format": 1});
         memfs::write(&path.join(".zmetadata"), serde_json::to_string_pretty(&consolidated).unwrap_or_default())?;
     }
     Ok(())
+}
+
+/// The samples of overview level `k` of `levels` ([`overview_levels`]) of the raster `r`, from the
+/// level above it, whose samples are computed.
+fn pyramid_level(r: &Raster, levels: &[(usize, Raster, pyramid::Step)], k: usize) -> Result<RasterData> {
+    let above = if k == 0 { &r.data } else { &levels[k - 1].1.data };
+    levels[k].2.level(above)
+}
+
+/// The `OVERVIEW_RESAMPLING` creation option: nearest neighbour by default.
+fn overview_resampling(co: &[(String, String)]) -> Result<Resampling> {
+    match co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("OVERVIEW_RESAMPLING")) {
+        Some((_, m)) => Resampling::parse(m),
+        None => Ok(Resampling::Nearest),
+    }
 }
 
 /// The name of the array of a raster written to the store `path`: the store's stem, or `data`.
@@ -4726,7 +4732,8 @@ thread_local! {
 /// does for a raster of the same size and options (the group, the array's metadata, the coordinate arrays, the
 /// georeferencing and the consolidated metadata): the store is then complete, its missing chunks reading as the fill
 /// value. [`write_block`](ZarrWriter::write_block) then writes the chunks of a block, the same bytes that the whole
-/// raster's write gives them. Overviews, which resample the whole raster, are not written this way.
+/// raster's write gives them. With `OVERVIEW_LEVELS`, [`finish`](ZarrWriter::finish) then writes the overviews, each
+/// from the level above it as written, a strip of rows at a time: the chunks the whole raster's write gives them.
 #[derive(Debug)]
 pub struct ZarrWriter {
     /// The store.
@@ -4740,9 +4747,35 @@ pub struct ZarrWriter {
     chunks: Vec<usize>,
     data_type: DataType,
     fill: Option<f64>,
+    /// The overviews, largest first, which [`ZarrWriter::finish`] writes.
+    levels: Vec<WriterLevel>,
     /// Whether the store was removed: blocks being written (which hold a shared guard) end before it is, and
     /// none is written after, which would bring part of it back.
     removed: std::sync::RwLock<bool>,
+}
+
+/// An overview level of a [`ZarrWriter`]'s store.
+#[derive(Debug)]
+struct WriterLevel {
+    array_dir: PathBuf,
+    shape: Vec<usize>,
+    chunks: Vec<usize>,
+    /// How it is computed from the level above.
+    step: pyramid::Step,
+}
+
+/// Samples of `data_type` from their little-endian bytes.
+fn le_samples(data_type: DataType, bytes: &[u8]) -> RasterData {
+    macro_rules! from_le {
+        ($($v:ident: $t:ty),*) => {
+            match data_type {
+                $(DataType::$v => RasterData::$v(
+                    bytes.chunks_exact(size_of::<$t>()).map(|e| <$t>::from_le_bytes(e.try_into().unwrap_or_default())).collect(),
+                ),)*
+            }
+        };
+    }
+    from_le!(U8: u8, I8: i8, U16: u16, I16: i16, U32: u32, I32: i32, U64: u64, I64: i64, F32: f32, F64: f64)
 }
 
 impl ZarrWriter {
@@ -4750,8 +4783,8 @@ impl ZarrWriter {
     /// geotransform; it holds no pixels) with the creation options and compression of `options`.
     ///
     /// # Errors
-    /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster,
-    /// and overviews), or the store cannot be written (what was created is removed).
+    /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster),
+    /// or the store cannot be written (what was created is removed).
     pub fn create(path: &str, header: &RasterDataset, options: &crate::RasterWriteOptions) -> Result<Self> {
         let dir = Path::new(path);
         let existed = memfs::exists(dir);
@@ -4788,6 +4821,16 @@ impl ZarrWriter {
         }
         let (shape, chunks) = array_extent(&header.raster, block.as_deref());
         let name = array_name(dir);
+        // The overviews, as the write gives them (it refused their options otherwise).
+        let opt = |key: &str| o.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+        let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
+        let levels = overview_levels(r, header.nodata(), &factors, overview_resampling(&o.creation_options)?)
+            .into_iter()
+            .map(|(f, level, step)| {
+                let (shape, chunks) = array_extent(&level, block.as_deref());
+                WriterLevel { array_dir: dir.join(format!("ovr_{f}x")).join(name), shape, chunks, step }
+            })
+            .collect();
         Ok(Self {
             dir: dir.to_path_buf(),
             array_dir: dir.join(name),
@@ -4797,6 +4840,7 @@ impl ZarrWriter {
             chunks,
             data_type: header.raster.data_type,
             fill: header.nodata(),
+            levels,
             removed: std::sync::RwLock::new(false),
         })
     }
@@ -4856,6 +4900,53 @@ impl ZarrWriter {
             attrs: Value::Null,
         };
         write_chunks(&self.array_dir, &block, &self.compressor, self.version, &origin)
+    }
+
+    /// Writes the overviews of `OVERVIEW_LEVELS`, once every block is written: each from the level above it, read
+    /// back from the store a strip of rows at a time, so that no level is held whole. Without overviews, there is
+    /// nothing to write.
+    ///
+    /// # Errors
+    /// When the store was removed, or a level cannot be read or written (some of its chunks may be written).
+    pub fn finish(&self) -> Result<()> {
+        let removed = self.removed.read().unwrap_or_else(|e| e.into_inner());
+        if *removed {
+            return Err(Error::InvalidArgument("the store was removed".into()));
+        }
+        for (k, level) in self.levels.iter().enumerate() {
+            let above = read_array(&Node::local(if k == 0 { &self.array_dir } else { &self.levels[k - 1].array_dir }))?;
+            let step = &level.step;
+            let ((w, h), (aw, _)) = (step.size, step.above);
+            let nd = level.shape.len();
+            let chunk_rows = level.chunks[nd - 2];
+            // About 64 MB of values, counted as 8-byte values, a whole number of chunk rows.
+            let rows = crate::ops::strips::strip_rows(w, step.bands, 8, Some(chunk_rows));
+            for y in (0..h).step_by(rows) {
+                let n = rows.min(h - y);
+                let need = step.needed(y..y + n).ok_or_else(|| Error::InvalidData(format!("overview rows {y}..{} read no row", y + n)))?;
+                let (mut start, mut region) = (vec![0, need.start, 0], vec![step.bands, need.len(), aw]);
+                let mut block = vec![step.bands, n, w];
+                let mut origin = vec![0, y / chunk_rows, 0];
+                if nd == 2 {
+                    for v in [&mut start, &mut region, &mut block, &mut origin] {
+                        v.remove(0);
+                    }
+                }
+                let held = le_samples(self.data_type, &read_region(&above, &start, &region)?);
+                let data = step.rows(&held, need.start, y..y + n)?;
+                let array = NewArray {
+                    shape: &block,
+                    chunks: &level.chunks,
+                    data_type: self.data_type,
+                    data: Samples::Typed(&data),
+                    fill: self.fill,
+                    dims: Value::Null,
+                    attrs: Value::Null,
+                };
+                write_chunks(&level.array_dir, &array, &self.compressor, self.version, &origin)?;
+            }
+        }
+        Ok(())
     }
 
     /// Removes the store, after a failure that leaves it incomplete (the writer is then of no use): once the
