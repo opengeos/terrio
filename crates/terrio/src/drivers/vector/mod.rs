@@ -100,7 +100,7 @@ pub mod shapefile;
 pub(crate) mod shapefile_remote;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
-mod stored_crs;
+pub(crate) mod stored_crs;
 pub mod tab;
 pub mod topojson;
 pub mod wfs;
