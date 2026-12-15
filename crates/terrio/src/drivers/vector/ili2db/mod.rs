@@ -15,7 +15,7 @@ mod tables;
 use std::collections::HashSet;
 
 use self::system::{ClassTable, Column, Source};
-use super::ili::{self, Catalog, Class, Topic, Type};
+use super::ili::{self, Catalog, Class, Origin, Topic, Type};
 use super::interlis;
 use super::interlis_gpkg::InterlisImport;
 use crate::{Error, Result};
@@ -118,11 +118,6 @@ fn unsupported(what: impl std::fmt::Display) -> Error {
 /// The GeoPackage of the tables of the model the file names, and what was written.
 fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result<(Vec<u8>, InterlisImport)> {
     let catalog = Catalog::from_files(files)?;
-    // ili2gpkg refuses to compile an annotation it cannot parse; the other imports ignore it.
-    let refused = catalog.models.iter().zip(&catalog.origins).find_map(|(m, o)| m.malformed.as_deref().map(|e| (o.0, e)));
-    if let Some((file, m)) = refused {
-        return Err(Error::InvalidData(format!("{}: INTERLIS model: {m}", files[file].0)));
-    }
     if !empty {
         return Err(unsupported("the objects of a file"));
     }
@@ -131,7 +126,12 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     };
     let found = catalog.models.iter().position(|m| &m.name == name);
     let at = found.ok_or_else(|| Error::InvalidArgument(format!("the model '{name}' was not given")))?;
-    let (model, (file, models_in_file)) = (&catalog.models[at], catalog.origins[at]);
+    let (model, Origin { file, models_in_file }) = (&catalog.models[at], catalog.origins[at]);
+    // ili2gpkg refuses to compile an annotation it cannot parse, in the model it imports and not in
+    // the other files it is given; the other imports ignore it.
+    if let Some(m) = &model.malformed {
+        return Err(Error::InvalidData(format!("{}: INTERLIS model: {m}", files[file].0)));
+    }
     if models_in_file != 1 {
         return Err(unsupported("a model file that holds several models"));
     }
@@ -284,6 +284,11 @@ mod tests {
         let ili = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  !!@ flag\n  CLASS C =\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
         let files = [("m.ili".to_string(), ili.as_bytes().to_vec())];
         assert!(Catalog::from_files(&files).is_ok());
+        // A malformed annotation in a model that is not the one imported is not read.
+        let clean = ili.replace("  !!@ flag\n", "");
+        let other = ili.replace("MODEL M ", "MODEL Z ").replace("END M.", "END Z.");
+        let both = [("m.ili".to_string(), clean.into_bytes()), ("z.ili".to_string(), other.into_bytes())];
+        assert!(import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &both).is_ok());
         let err = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &files).unwrap_err().to_string();
         assert!(err.contains("m.ili: INTERLIS model: line 5: failed to parse Metavalue") && !err.contains("flag"), "{err}");
     }

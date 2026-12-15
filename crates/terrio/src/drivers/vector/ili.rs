@@ -496,7 +496,7 @@ struct Parser {
 
 impl Parser {
     /// Records that `ili2c` reads the annotation before the current token, which it refuses when it is
-    /// not `key=value` pairs. It reads them where a model, topic, class, structure, association, view,
+    /// not `key=value` pairs; the line is the one of the token that reads it, as `ili2c` reports. It reads them where a model, topic, class, structure, association, view,
     /// function, constraint, attribute, role, domain or enumeration element begins, and nowhere else.
     fn reads(&mut self) {
         if self.refused.is_none() && self.malformed.binary_search(&self.i).is_ok() {
@@ -933,10 +933,6 @@ impl Parser {
                             self.skip_statement()?;
                         }
                     }
-                    "CONTINUOUS" | "SUBDIVISION" => {
-                        self.reads();
-                        self.i += 1;
-                    }
                     _ => class.attributes.push(self.attribute()?),
                 },
                 Some(_) => return self.fail("unexpected token in a class"),
@@ -961,11 +957,10 @@ impl Parser {
     }
 
     fn attribute(&mut self) -> Res<Attribute> {
-        // The annotation before `CONTINUOUS` or `SUBDIVISION` is read, not the one before the name.
-        if !matches!(self.t.get(self.i.wrapping_sub(1)), Some((Tok::Id(k), _)) if matches!(k.as_str(), "CONTINUOUS" | "SUBDIVISION")) {
-            self.reads();
-        }
+        // `ili2c` reads the annotation once, before `CONTINUOUS SUBDIVISION` and not before the name.
+        self.reads();
         let display_name = self.display_name_here();
+        while self.eat_kw("CONTINUOUS") || self.eat_kw("SUBDIVISION") {}
         let name = self.ident()?;
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
         let extended = flags.iter().any(|f| f == "EXTENDED");
@@ -1036,10 +1031,6 @@ impl Parser {
                     "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
                         self.reads();
                         self.skip_statement()?;
-                    }
-                    "CONTINUOUS" | "SUBDIVISION" => {
-                        self.reads();
-                        self.i += 1;
                     }
                     "ATTRIBUTE" => self.i += 1,
                     _ => {
@@ -1616,8 +1607,15 @@ enum Defined<'a> {
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub models: Vec<Model>,
-    /// For each model, the file it was read from and how many models that file holds.
-    pub origins: Vec<(usize, usize)>,
+    /// For each model, where it was read from.
+    pub origins: Vec<Origin>,
+}
+
+/// The file a model was read from, and how many models that file holds.
+#[derive(Clone, Copy)]
+pub(crate) struct Origin {
+    pub file: usize,
+    pub models_in_file: usize,
 }
 
 impl Catalog {
@@ -1707,7 +1705,7 @@ impl Catalog {
                     None => {
                         sources.push(name);
                         catalog.models.push(model);
-                        catalog.origins.push((file, count));
+                        catalog.origins.push(Origin { file, models_in_file: count });
                     }
                 }
             }
@@ -2632,6 +2630,14 @@ mod tests {
         // Not before a name after `CLASS`, which `ili2c` does not read.
         let after_keyword = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS\n!!@ flag\n  C = x : TEXT*5; END C;\n END T;\nEND M.\n";
         assert_eq!(parse(after_keyword.as_bytes()).unwrap()[0].malformed, None);
+        let named = |lines: &str| {
+            let ili = format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n{lines}   x : TEXT*5;\n  END C;\n END T;\nEND M.\n"
+            );
+            parse(ili.as_bytes()).unwrap()[0].topics[0].classes[0].attributes[0].display_name.clone()
+        };
+        assert_eq!(named("!!@ ili2db.dispName=Caja\n   CONTINUOUS SUBDIVISION\n").as_deref(), Some("Caja"));
+        assert_eq!(named("   CONTINUOUS\n!!@ ili2db.dispName=Caja\n   SUBDIVISION\n"), None, "ili2c does not read it there");
         let after_continuous = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n   CONTINUOUS\n!!@ flag\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
         assert_eq!(parse(after_continuous.as_bytes()).unwrap()[0].malformed, None);
     }
