@@ -12520,14 +12520,13 @@ mod tests {
     /// Through the RPCs of a source and a DEM, whose long rows of points sample the DEM together,
     /// a `sum` does not depend on the chunks either: in one chunk and in many, with the corners
     /// transformed exactly and interpolated, the output is the same, bit for bit.
-    #[test]
-    fn sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks() {
+    fn sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks(error_thresholds: &[f64]) {
         use super::super::rpc::{RpcOptions, tests};
         let dir = tempfile::tempdir().unwrap();
         let dem = tests::dem(dir.path()).to_str().unwrap().to_string();
         let mut src = raster(100, 100, [0.0, 1.0, 0.0, 100.0, 0.0, -1.0], 4326, |c, r| ((c * 7 + r * 13) % 50) as f64 + 0.25);
         src.has_nodata = false;
-        for error_threshold in [0.0, 0.125, 4.0] {
+        for &error_threshold in error_thresholds {
             let warped = |memory_limit: f64| {
                 let o = WarpOptions {
                     rpc: Some(tests::rpc()),
@@ -12555,6 +12554,17 @@ mod tests {
                 assert_eq!(differ, 0, "error threshold {error_threshold}, {memory_limit} bytes");
             }
         }
+    }
+
+    // Two tests, so that neither is over the 30 s after which `.config/nextest.toml` lists it as slow.
+    #[test]
+    fn sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks_exact() {
+        sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks(&[0.0]);
+    }
+
+    #[test]
+    fn sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks_interpolated() {
+        sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks(&[0.125, 4.0]);
     }
 
     /// The shares of a `sum` footprint's pixels, computed a few rows at a time, are the same, bit
