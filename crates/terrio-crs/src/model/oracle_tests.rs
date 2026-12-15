@@ -472,8 +472,12 @@ fn the_model_reads_no_value_worse_than_the_writer() {
                 s.spawn(move || {
                     part.iter()
                         .filter_map(|(code, form, text, proj)| {
-                            let writer = writer_differences(text, proj)?;
                             let model = paths(&differences(text, proj));
+                            // Names aside, the model reads this text as PROJ does: nothing to be worse.
+                            if model.keys().all(|p| naming(p)) {
+                                return None;
+                            }
+                            let writer = writer_differences(text, proj)?;
                             let m = read(text);
                             let unnamed = m.as_ref().is_some_and(|m| unnamed_method(&m.crs));
                             let extended = text.contains("\"PROJ4\"");
