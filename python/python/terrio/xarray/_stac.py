@@ -832,7 +832,7 @@ def open_stac(
             others = [
                 _entry(d, n, d["assets"][n]) for d in missed for n in names if n in d["assets"]
             ]
-            same = next((e for e in others if e.crs == dst_crs), None)
+            same = next((e for e in others if e.known and e.crs == dst_crs), None)
             if same is None:
                 _open_all([e for e in others if not e.known])
                 same = next((e for e in others if e.crs == dst_crs), None)

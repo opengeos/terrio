@@ -1004,9 +1004,13 @@ def test_a_masked_cube_with_reprojected_items_is_written_and_read_back(
     other = next_zone("2023-07-09T00:00:00Z")
     if nodata is not None:
         other["assets"]["red"]["raster:bands"] = [{"nodata": nodata}]
-    # Cubic gives valid pixels the nodata value, 0.
+    # Cubic gives valid pixels the nodata value, 0. They stay 0 when the floats are written, and
+    # move off it when they are packed with 0 as the fill value.
     kw = dict(dst_crs="EPSG:32631", resampling="cubic", masked=True)
     ds = txr.open_stac([*items, other], ["red"], **kw)
+    packed = nodata is None
+    assert ("_FillValue" in ds.red.encoding) == packed
+    assert bool((ds.red == 0).any()) != packed
     ds.to_netcdf(tmp_path / "cube.nc")
     with xr.open_dataset(tmp_path / "cube.nc") as back:
         np.testing.assert_array_equal(back.red, ds.red)
@@ -1056,12 +1060,18 @@ def test_an_area_whose_edges_do_not_bound_it_in_an_items_crs_keeps_the_item(item
     assert set(ds.id.values) == {"w", "a", "b", "c"}
 
 
-@pytest.mark.parametrize("proj", [True, False])
+@pytest.mark.parametrize("proj", ["grid", "crs", "none"])  # what its metadata gives
 def test_an_item_in_dst_crs_the_area_misses_sets_the_grid(items, next_zone, cog_dir, proj):
     name, when, col, row = ITEMS[0]
     home = _item(
-        name, when, lambda n, b: str(cog_dir / f"{n}_{b}.tif"), _transform(col, row), proj=proj
+        name,
+        when,
+        lambda n, b: str(cog_dir / f"{n}_{b}.tif"),
+        _transform(col, row),
+        proj=proj == "grid",
     )
+    if proj == "crs":
+        home["properties"]["proj:code"] = "EPSG:32631"
     other = next_zone("2023-07-09T00:00:00Z")
     area = (X0 + 800, Y0 - 1500, X0 + 1500, Y0 - 800)
     kw = dict(geometry=area, crs="EPSG:32631", dst_crs="EPSG:32631")
