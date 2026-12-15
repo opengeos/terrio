@@ -18,7 +18,7 @@ use terrio::{
 };
 
 use crate::adapter::{parse_srs_opt, to_err};
-use crate::rast::{TrRast, set_band_descriptions};
+use crate::rast::TrRast;
 use crate::vect::{TrVect, layer_attributes_to_sexp};
 
 // Reproject, resample, clip, or align a raster (`terrio::ops::warp::warp_lazy`).
@@ -35,17 +35,13 @@ pub fn tr_warp_impl(
     target_aligned_pixels: bool,
 ) -> savvy::Result<TrRast> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
-    let explicit_src = parse_srs_opt(src_crs)?;
-    let effective_src = if explicit_src.is_some() {
-        explicit_src
-    } else if r.crs_override.is_some() {
-        let s = r.effective_srs()?;
-        if s.is_unknown() { None } else { Some(s) }
-    } else {
-        None
+    let mut opts = WarpOptions {
+        src_srs: parse_srs_opt(src_crs)?,
+        dst_srs: parse_srs_opt(dst_crs)?,
+        resampling,
+        target_aligned_pixels,
+        ..Default::default()
     };
-    let mut opts =
-        WarpOptions { src_srs: effective_src, dst_srs: parse_srs_opt(dst_crs)?, resampling, target_aligned_pixels, ..Default::default() };
 
     if !res.is_empty() {
         let s = res.as_slice();
@@ -79,10 +75,7 @@ pub fn tr_warp_impl(
     }
 
     let mut lazy = r.to_lazy_handle()?;
-    let mut ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
-    if r.names_override.is_some() {
-        set_band_descriptions(&mut ds, &r.effective_names()?);
-    }
+    let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
     Ok(TrRast::from_dataset(ds, None))
 }
 
@@ -106,7 +99,7 @@ pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
 pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, all_touched: bool) -> savvy::Result<TrRast> {
     let layer = v.active_layer()?;
     if !mask {
-        let r_srs = r.effective_srs()?;
+        let r_srs = r.srs()?;
         let v_srs = SpatialRef::from_layer(layer);
         let work = if !r_srs.is_unknown() && !v_srs.is_unknown() && !r_srs.same_as(&v_srs) {
             terrio::vector::reproject_layer(layer, &r_srs).map_err(to_err)?
@@ -123,13 +116,9 @@ pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, all_touched: bool) 
         return Err(savvy::Error::new("`all_touched = TRUE` is not supported for cutline masks yet"));
     }
     let cutline = Cutline::from_vector(&terrio::VectorDataset::new(vec![layer.clone()], VectorDriver::GeoJSON)).map_err(to_err)?;
-    let src_srs = if r.crs_override.is_some() { Some(r.effective_srs()?).filter(|s| !s.is_unknown()) } else { None };
-    let opts = WarpOptions { src_srs, cutline: Some(cutline), crop_to_cutline: true, ..Default::default() };
+    let opts = WarpOptions { cutline: Some(cutline), crop_to_cutline: true, ..Default::default() };
     let mut lazy = r.to_lazy_handle()?;
-    let mut ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
-    if r.names_override.is_some() {
-        set_band_descriptions(&mut ds, &r.effective_names()?);
-    }
+    let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
     Ok(TrRast::from_dataset(ds, None))
 }
 
@@ -196,8 +185,7 @@ fn zonal(
     let stats = stats.iter().map(|s| Statistic::parse(s.trim())).collect::<terrio::Result<Vec<_>>>().map_err(to_err)?;
     let weights = weights.map(|w| w.to_lazy_handle().map(|lazy| ZonalWeight::new(lazy, 1))).transpose()?;
 
-    let eff_names = r.effective_names()?;
-    let eff_srs = r.effective_srs()?;
+    let eff_names = r.descriptions()?;
     let lazy = r.to_lazy_handle()?;
     let nbands = lazy.band_count();
     let zbands: Vec<ZonalBand> = (1..=nbands)
@@ -212,14 +200,7 @@ fn zonal(
         })
         .collect();
 
-    let mut zone_work = zones.active_layer()?.clone();
-    if r.crs_override.is_some() {
-        let z_srs = SpatialRef::from_layer(&zone_work);
-        if !z_srs.is_unknown() && !eff_srs.is_unknown() && !z_srs.same_as(&eff_srs) {
-            zone_work = terrio::vector::reproject_layer(&zone_work, &eff_srs).map_err(to_err)?;
-        }
-        lazy.crs().apply_to_layer(&mut zone_work);
-    }
+    let zone_work = zones.active_layer()?.clone();
 
     let mut sources = vec![ZonalSource { raster: ZonalRaster::Open(lazy), bands: zbands }];
     let opts = ZonalOptions { fractional, weights, stats, all_touched, dst_srs: None, decimal_places: None };
