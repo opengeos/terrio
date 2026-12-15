@@ -50,7 +50,7 @@ use crate::{Error, RasterDataset, Result};
 pub(crate) use cube::write as write_cube;
 pub(crate) use multidim::{MdSource, md_open, md_write};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("Zarr: {msg}"))
@@ -3881,6 +3881,8 @@ enum Samples<'a> {
     Le(&'a [u8]),
     /// A raster's samples, written without an encoded copy of the whole raster.
     Typed(&'a RasterData),
+    /// No samples: the array's chunks are written later, by a [`ZarrWriter`].
+    Absent,
 }
 
 /// Writes the samples of `data` from sample `start` into `dst`, little-endian, `size` bytes each:
@@ -3889,6 +3891,7 @@ fn put_le(data: Samples, size: usize, start: usize, dst: &mut [u8]) {
     let data = match data {
         Samples::Le(b) => return dst.copy_from_slice(&b[start * size..][..dst.len()]),
         Samples::Typed(t) => t,
+        Samples::Absent => unreachable!("an array without samples has no chunk to fill"),
     };
     macro_rules! put {
         ($($v:ident),*) => {
@@ -3912,10 +3915,10 @@ fn chunks_in_flight(peak_bytes: usize) -> usize {
     (CHUNK_BATCH_BYTES / peak_bytes.max(1)).max(1)
 }
 
-/// Writes one array (metadata and chunks), returning its metadata documents by file name.
-fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
-    memfs::create_dir_all(dir)?;
-    let (codec, compressor_meta, blosc) = compressor;
+/// Writes the chunks of `a` (the whole array, or a block of it that starts at the chunk `origin` of
+/// the grid of the array it belongs to, and ends on a chunk boundary or at the array's edge).
+fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version, origin: &[usize]) -> Result<()> {
+    let (codec, _, blosc) = compressor;
     let (size, nd) = (a.data_type.size_bytes(), a.shape.len());
     let grid: Vec<usize> = a.shape.iter().zip(a.chunks).map(|(s, c)| s.div_ceil(*c)).collect();
     let chunk_len: usize = a.chunks.iter().product();
@@ -3955,7 +3958,7 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
         } else {
             copy_rows(a, &idx, &mut chunk);
         }
-        let names: Vec<String> = idx.iter().map(|i| i.to_string()).collect();
+        let names: Vec<String> = idx.iter().zip(origin).map(|(i, o)| (i + o).to_string()).collect();
         let file = match version {
             // A scalar's one chunk is `0` (v2) or `c` (v3).
             Version::V2 if nd == 0 => dir.join("0"),
@@ -3977,6 +3980,17 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
     for start in (0..total).step_by(batch) {
         let results = crate::par::map_range_coarse(batch.min(total - start), |i| write_chunk(start + i));
         results.into_iter().collect::<Result<Vec<()>>>()?;
+    }
+    Ok(())
+}
+
+/// Writes one array (metadata and chunks), returning its metadata documents by file name.
+fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
+    memfs::create_dir_all(dir)?;
+    let (_, compressor_meta, blosc) = compressor;
+    let size = a.data_type.size_bytes();
+    if !matches!(a.data, Samples::Absent) {
+        write_chunks(dir, a, compressor, version, &vec![0; a.shape.len()])?;
     }
     let docs = match version {
         Version::V2 => {
@@ -4096,8 +4110,24 @@ fn write_group(dir: &Path, attrs: &Value, version: Version, meta: &mut serde_jso
     Ok(())
 }
 
+/// The shape and chunk shape of a raster's array: `[Y, X]`, or `[Band, Y, X]` with several bands, in
+/// chunks of up to 256 rows and columns (one band), or GDAL's `BLOCKSIZE`, a 0 keeping the default of
+/// its dimension.
+fn array_extent(r: &Raster, block: Option<&[usize]>) -> (Vec<usize>, Vec<usize>) {
+    let (shape, chunks) = if r.bands == 1 {
+        (vec![r.rows, r.cols], vec![r.rows.min(256), r.cols.min(256)])
+    } else {
+        (vec![r.bands, r.rows, r.cols], vec![1, r.rows.min(256), r.cols.min(256)])
+    };
+    let chunks = match block {
+        Some(b) => b.iter().zip(&chunks).map(|(&n, &d)| if n == 0 { d } else { n }).collect(),
+        None => chunks,
+    };
+    (shape, chunks)
+}
+
 /// Writes a raster as the array `name` of the group `dir`, with its coordinate arrays (and grid
-/// mapping variable), adding their metadata to `meta` under `prefix`.
+/// mapping variable), adding their metadata to `meta` under `prefix`; its chunks too, unless `stream`.
 #[allow(clippy::too_many_arguments)]
 fn write_level(
     dir: &Path,
@@ -4109,20 +4139,13 @@ fn write_level(
     band_metadata: &[crate::BandMetadata],
     version: Version,
     conv: Convention,
+    stream: bool,
     meta: &mut serde_json::Map<String, Value>,
     prefix: &str,
 ) -> Result<()> {
     let (xname, yname) = if conv == Convention::Cf { ("x", "y") } else { ("X", "Y") };
-    let (shape, chunks, dims) = if r.bands == 1 {
-        (vec![r.rows, r.cols], vec![r.rows.min(256), r.cols.min(256)], json!([yname, xname]))
-    } else {
-        (vec![r.bands, r.rows, r.cols], vec![1, r.rows.min(256), r.cols.min(256)], json!(["Band", yname, xname]))
-    };
-    // GDAL's `BLOCKSIZE`, a 0 keeping the default of its dimension.
-    let chunks = match block {
-        Some(b) => b.iter().zip(&chunks).map(|(&n, &d)| if n == 0 { d } else { n }).collect(),
-        None => chunks,
-    };
+    let (shape, chunks) = array_extent(r, block);
+    let dims = if r.bands == 1 { json!([yname, xname]) } else { json!(["Band", yname, xname]) };
     let colors: Vec<_> = (0..r.bands)
         .map(|i| band_metadata.get(i).and_then(|b| b.color_interp.as_deref()).unwrap_or(if r.bands == 1 { "Gray" } else { "Undefined" }))
         .collect();
@@ -4158,8 +4181,9 @@ fn write_level(
         attrs["zarr_conventions"] = json!(conventions);
     }
     // Band-major, each band row-major: the array's C order.
-    let array =
-        NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, data: Samples::Typed(&r.data), fill: nodata, dims, attrs };
+    // With `stream`, the raster has no samples: a [`ZarrWriter`] writes the chunks.
+    let data = if stream { Samples::Absent } else { Samples::Typed(&r.data) };
+    let array = NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, data, fill: nodata, dims, attrs };
     for (file, doc) in write_array(&dir.join(name), &array, compressor, version)? {
         meta.insert(format!("{prefix}{name}/{file}"), doc);
     }
@@ -4298,6 +4322,34 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
     write_with(r, nodata, path, compression, &co, &[])
 }
 
+/// The Zarr version of the `FORMAT` creation option: `ZARR_V2` (the default) or `ZARR_V3`.
+fn format_version(co: &[(String, String)]) -> Result<Version> {
+    match co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("FORMAT")).map(|(_, v)| v.to_ascii_uppercase()).as_deref() {
+        None | Some("ZARR_V2") | Some("V2") | Some("2") => Ok(Version::V2),
+        Some("ZARR_V3") | Some("V3") | Some("3") => Ok(Version::V3),
+        Some(other) => Err(Error::InvalidArgument(format!("Zarr format '{other}' is not supported (ZARR_V2, ZARR_V3)"))),
+    }
+}
+
+/// The compressor of `compression` or the `COMPRESS` creation option, and the `BLOCKSIZE` of a raster `r`'s
+/// chunks (`None` when not given). Fails on an unknown compression or level before anything is created.
+fn compressor_and_block(
+    r: &Raster,
+    compression: Option<&str>,
+    co: &[(String, String)],
+    version: Version,
+) -> Result<(Compressor, Option<Vec<usize>>)> {
+    let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    // GDAL's `COMPRESS` creation option, unless the compression is given apart (as for GeoTIFF).
+    let compressor = compressor(compression.or(opt("COMPRESS")), co, version)?;
+    let mut defaults = vec![r.rows.min(256), r.cols.min(256)];
+    if r.bands > 1 {
+        defaults.insert(0, 1);
+    }
+    let block = encode::block_shape(opt("BLOCKSIZE"), &defaults, r.data_type.size_bytes())?;
+    Ok((compressor, block))
+}
+
 /// Writes a raster as a Zarr group (see the module's documentation), with GDAL's creation options
 /// `FORMAT` (`ZARR_V2`, the default, or `ZARR_V3`), `COMPRESS` (`NONE`, `GZIP`, `ZSTD`, and `ZLIB`
 /// in v2; the `compression` argument takes precedence over it) at `ZLIB_LEVEL`, `GZIP_LEVEL` or
@@ -4314,11 +4366,7 @@ pub(crate) fn write_with(
 ) -> Result<()> {
     // The last of a repeated option wins, as in the GeoTIFF writer.
     let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
-    let version = match opt("FORMAT").map(str::to_ascii_uppercase).as_deref() {
-        None | Some("ZARR_V2") | Some("V2") | Some("2") => Version::V2,
-        Some("ZARR_V3") | Some("V3") | Some("3") => Version::V3,
-        Some(other) => return Err(Error::InvalidArgument(format!("Zarr format '{other}' is not supported (ZARR_V2, ZARR_V3)"))),
-    };
+    let version = format_version(co)?;
     let conv = match opt("GEOREFERENCING_CONVENTION").map(str::to_ascii_uppercase).as_deref() {
         None | Some("GDAL") => Convention::Gdal,
         Some("SPATIAL_PROJ") | Some("GEOZARR") => Convention::SpatialProj,
@@ -4334,15 +4382,12 @@ pub(crate) fn write_with(
         Some(m) => crate::ops::Resampling::parse(m)?,
         None => crate::ops::Resampling::Nearest,
     };
-    // GDAL's `COMPRESS` creation option, unless the compression is given apart (as for GeoTIFF).
-    let compression = compression.or(opt("COMPRESS"));
-    // Fail on an unknown compression or level before creating anything.
-    let compressor = compressor(compression, co, version)?;
-    let mut defaults = vec![r.rows.min(256), r.cols.min(256)];
-    if r.bands > 1 {
-        defaults.insert(0, 1);
+    // The pixels are written later, chunk by chunk (see [`ZarrWriter`]): not with overviews, which resample them.
+    let stream = opt("@ZARR_STREAM").is_some();
+    if stream && !factors.is_empty() {
+        return Err(Error::Unsupported("Zarr overviews are resampled from the whole raster, which is not written chunk by chunk".into()));
     }
-    let block = encode::block_shape(opt("BLOCKSIZE"), &defaults, r.data_type.size_bytes())?;
+    let (compressor, block) = compressor_and_block(r, compression, co, version)?;
     let block = block.as_deref();
     if memfs::exists(path) {
         return Err(Error::InvalidArgument(format!("{} already exists", path.display())));
@@ -4412,18 +4457,159 @@ pub(crate) fn write_with(
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
     }
     write_group(path, &root, version, &mut meta, "")?;
-    write_level(path, &name, r, nodata, &compressor, block, band_metadata, version, conv, &mut meta, "")?;
+    write_level(path, &name, r, nodata, &compressor, block, band_metadata, version, conv, stream, &mut meta, "")?;
     for (f, l) in &levels {
         let group = format!("ovr_{f}x");
         let dir = path.join(&group);
         write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
-        write_level(&dir, &name, &l.raster, nodata, &compressor, block, band_metadata, version, conv, &mut meta, &format!("{group}/"))?;
+        write_level(
+            &dir,
+            &name,
+            &l.raster,
+            nodata,
+            &compressor,
+            block,
+            band_metadata,
+            version,
+            conv,
+            false,
+            &mut meta,
+            &format!("{group}/"),
+        )?;
     }
     if version == Version::V2 {
         let consolidated = json!({"metadata": meta, "zarr_consolidated_format": 1});
         memfs::write(&path.join(".zmetadata"), serde_json::to_string_pretty(&consolidated).unwrap_or_default())?;
     }
     Ok(())
+}
+
+/// A new Zarr store whose array is written one block at a time, in any order, from several threads,
+/// so that a raster larger than memory (computed block by block) is never held whole.
+///
+/// [`ZarrWriter::create`] writes everything but the array's chunks, as [`write_raster_dataset`](crate::write_raster_dataset)
+/// does for a raster of the same size and options (the group, the array's metadata, the coordinate arrays, the
+/// georeferencing and the consolidated metadata): the store is then complete, its missing chunks reading as the fill
+/// value. [`write_block`](ZarrWriter::write_block) then writes the chunks of a block, the same bytes that the whole
+/// raster's write gives them. Overviews, which resample the whole raster, are not written this way.
+#[derive(Debug)]
+pub struct ZarrWriter {
+    /// The store.
+    dir: PathBuf,
+    /// The array, in the store.
+    array_dir: PathBuf,
+    version: Version,
+    compressor: Compressor,
+    /// The array's shape and chunk shape: `[Y, X]`, or `[Band, Y, X]` with several bands.
+    shape: Vec<usize>,
+    chunks: Vec<usize>,
+    data_type: DataType,
+    fill: Option<f64>,
+    /// Whether the store was removed: blocks being written (which hold a shared guard) end before it is, and
+    /// none is written after, which would bring part of it back.
+    removed: std::sync::RwLock<bool>,
+}
+
+impl ZarrWriter {
+    /// Creates the store at `path` for the raster described by `header` (its size, bands, data type, nodata, CRS and
+    /// geotransform; it holds no pixels) with the creation options and compression of `options`.
+    ///
+    /// # Errors
+    /// When `path` exists (it is left as it is), the options are refused (as for a whole raster, and overviews), or the
+    /// store cannot be written (what was created is removed).
+    pub fn create(path: &str, header: &RasterDataset, options: &crate::RasterWriteOptions) -> Result<Self> {
+        let dir = Path::new(path);
+        let existed = memfs::exists(dir);
+        let mut o = options.clone();
+        o.driver = Some(RasterDriver::Zarr);
+        o.creation_options.push(("@ZARR_STREAM".into(), "YES".into()));
+        if let Err(e) = crate::write_raster_dataset(header, path, &o) {
+            if !existed {
+                memfs::remove_dir_all(dir);
+            }
+            return Err(e);
+        }
+        let version = format_version(&o.creation_options)?;
+        let (compressor, block) = compressor_and_block(&header.raster, o.compression.as_deref(), &o.creation_options, version)?;
+        let (shape, chunks) = array_extent(&header.raster, block.as_deref());
+        let name = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            array_dir: dir.join(name),
+            version,
+            compressor,
+            shape,
+            chunks,
+            data_type: header.raster.data_type,
+            fill: header.nodata(),
+            removed: std::sync::RwLock::new(false),
+        })
+    }
+
+    /// The chunk shape of the array, as `(bands, rows, columns)`: a block written whole chunks at a time is a
+    /// multiple of it along each dimension (but at the array's edge).
+    pub fn chunk_shape(&self) -> [usize; 3] {
+        match self.chunks[..] {
+            [y, x] => [1, y, x],
+            [b, y, x] => [b, y, x],
+            _ => unreachable!("a raster's array has two or three dimensions"),
+        }
+    }
+
+    /// Writes the chunks of a block of `shape` `(bands, rows, columns)` at `offset`, its samples band-major, each band
+    /// row-major, in the writer's data type. Blocks are independent: they may be written in any order and at the same time.
+    ///
+    /// # Errors
+    /// When the block is not made of whole chunks (it starts on a chunk boundary, and ends on one or at the array's
+    /// edge), lies beyond the array, or does not match the data type or the number of samples. A failed write may leave
+    /// some of the block's chunks written.
+    pub fn write_block(&self, offset: [usize; 3], shape: [usize; 3], data: &RasterData) -> Result<()> {
+        let skip = 3 - self.shape.len();
+        if offset[..skip].iter().any(|o| *o != 0) || shape[..skip].iter().any(|n| *n != 1) {
+            return Err(Error::InvalidArgument("the array has one band".into()));
+        }
+        let (offset, shape) = (&offset[skip..], &shape[skip..]);
+        if data.data_type() != self.data_type || data.len() != shape.iter().product::<usize>() {
+            return Err(Error::InvalidArgument(format!(
+                "a block of {shape:?} {:?} samples is not {} samples of {:?}",
+                data.data_type(),
+                shape.iter().product::<usize>(),
+                self.data_type
+            )));
+        }
+        for d in 0..shape.len() {
+            let (start, n, chunk, size) = (offset[d], shape[d], self.chunks[d], self.shape[d]);
+            let end = start.saturating_add(n);
+            if n == 0 || start % chunk != 0 || end > size || (end % chunk != 0 && end != size) {
+                return Err(Error::InvalidArgument(format!(
+                    "a block of {n} at {start} along dimension {d} is not made of whole chunks of {chunk} in {size}"
+                )));
+            }
+        }
+        let removed = self.removed.read().unwrap_or_else(|e| e.into_inner());
+        if *removed {
+            return Err(Error::InvalidArgument("the store was removed".into()));
+        }
+        let origin: Vec<usize> = offset.iter().zip(&self.chunks).map(|(o, c)| o / c).collect();
+        let block = NewArray {
+            shape,
+            chunks: &self.chunks,
+            data_type: self.data_type,
+            data: Samples::Typed(data),
+            fill: self.fill,
+            dims: Value::Null,
+            attrs: Value::Null,
+        };
+        write_chunks(&self.array_dir, &block, &self.compressor, self.version, &origin)
+    }
+
+    /// Removes the store, after a failure that leaves it incomplete (the writer is then of no use): once the
+    /// blocks being written have ended, and no other is written.
+    pub fn remove(&self) {
+        let mut removed = self.removed.write().unwrap_or_else(|e| e.into_inner());
+        *removed = true;
+        memfs::remove_dir_all(&self.dir);
+    }
 }
 
 #[cfg(test)]
@@ -5248,6 +5434,123 @@ mod tests {
         assert_eq!(chunks_in_flight(2 * 128 * 1024), 4096);
         assert_eq!(chunks_in_flight(0), 1 << 30);
         assert_eq!(chunks_in_flight(usize::MAX), 1);
+    }
+
+    /// The files of a store, by path relative to it, with their bytes.
+    fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, prefix: &str, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let name = format!("{prefix}{}", e.file_name().to_string_lossy());
+                if e.path().is_dir() {
+                    walk(&e.path(), &format!("{name}/"), out);
+                } else {
+                    out.insert(name, std::fs::read(e.path()).unwrap());
+                }
+            }
+        }
+        let mut out = Default::default();
+        walk(dir, "", &mut out);
+        out
+    }
+
+    /// A store written block by block, in any order, holds the same files, byte for byte, as the whole
+    /// raster written at once, for both Zarr versions, a compression, several bands, a nodata value and
+    /// edges that are not a whole chunk; a block that is not made of whole chunks is refused.
+    #[test]
+    fn a_store_written_block_by_block_is_the_store_written_whole() {
+        let (cols, rows) = (70, 50);
+        let crs = CrsInfo { epsg: Some(32631), ..Default::default() };
+        for (bands, version, compress, nodata) in
+            [(1, "ZARR_V2", "ZSTD", Some(-1.0)), (3, "ZARR_V3", "GZIP", None), (3, "ZARR_V2", "NONE", Some(0.0))]
+        {
+            let values: Vec<u16> = (0..bands * rows * cols).map(|i| (i % 1013) as u16).collect();
+            let r = common::make_raster(
+                cols,
+                rows,
+                bands,
+                RasterData::U16(values.clone()),
+                [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+                crs.clone(),
+                nodata,
+            )
+            .unwrap();
+            let ds = RasterDataset::with_driver(r.clone(), RasterDriver::Zarr, nodata.is_some());
+            let options = crate::RasterWriteOptions {
+                compression: Some(compress.into()),
+                creation_options: vec![
+                    ("FORMAT".into(), version.into()),
+                    ("BLOCKSIZE".into(), if bands == 1 { "16,32" } else { "1,16,32" }.into()),
+                ],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let whole = dir.path().join("whole").join("a.zarr");
+            std::fs::create_dir(whole.parent().unwrap()).unwrap();
+            crate::write_raster_dataset(&ds, whole.to_str().unwrap(), &options).unwrap();
+
+            let blocks = dir.path().join("blocks").join("a.zarr");
+            std::fs::create_dir(blocks.parent().unwrap()).unwrap();
+            let header = RasterDataset::with_driver(
+                Raster { data: RasterData::new_filled(DataType::U16, 0, 0.0), ..r.clone() },
+                RasterDriver::Zarr,
+                nodata.is_some(),
+            );
+            let writer = ZarrWriter::create(blocks.to_str().unwrap(), &header, &options).unwrap();
+            let [cb, cy, cx] = writer.chunk_shape();
+            assert_eq!([cy, cx], [16, 32]);
+            // Blocks of 2 by 1 chunks, the last ones ragged, written last first, as threads would.
+            let mut jobs = Vec::new();
+            for b in (0..bands).step_by(cb) {
+                for y in (0..rows).step_by(2 * cy) {
+                    for x in (0..cols).step_by(cx) {
+                        jobs.push((b, y, x));
+                    }
+                }
+            }
+            for (b, y, x) in jobs.into_iter().rev() {
+                let (nb, ny, nx) = (cb.min(bands - b), (2 * cy).min(rows - y), cx.min(cols - x));
+                let mut part = Vec::new();
+                for band in b..b + nb {
+                    for row in y..y + ny {
+                        part.extend_from_slice(&values[(band * rows + row) * cols + x..][..nx]);
+                    }
+                }
+                writer.write_block([b, y, x], [nb, ny, nx], &RasterData::U16(part)).unwrap();
+            }
+            assert_eq!(tree(&blocks), tree(&whole), "{version} {compress} {bands} bands");
+
+            // Only whole chunks: a start inside a chunk, an end inside one that is not the array's last, a block past the edge.
+            let one = |n: usize| RasterData::U16(vec![1; n]);
+            assert!(writer.write_block([0, 1, 0], [1, 16, 32], &one(16 * 32)).is_err());
+            assert!(
+                writer.write_block([0, 8, 0], [1, 8, 32], &one(8 * 32)).is_err(),
+                "ends on a chunk boundary, but starts inside a chunk"
+            );
+            assert!(writer.write_block([0, 0, 0], [1, 15, 32], &one(15 * 32)).is_err());
+            assert!(writer.write_block([0, 32, 32], [1, 32, 64], &one(32 * 64)).is_err());
+            assert!(writer.write_block([0, 0, 0], [1, 16, 32], &RasterData::F32(vec![1.0; 16 * 32])).is_err());
+            assert_eq!(tree(&blocks), tree(&whole), "refused blocks write nothing");
+
+            // A path that exists is refused and left as it is; a store that fails is removed.
+            assert!(ZarrWriter::create(blocks.to_str().unwrap(), &header, &options).is_err());
+            assert_eq!(tree(&blocks), tree(&whole));
+            let gone = dir.path().join("gone.zarr");
+            let bad = crate::RasterWriteOptions { compression: Some("NOPE".into()), ..options.clone() };
+            assert!(ZarrWriter::create(gone.to_str().unwrap(), &header, &bad).is_err());
+            assert!(!gone.exists());
+            writer.remove();
+            assert!(!blocks.exists());
+            // In memory (`/vsimem/`) too.
+            let name = format!("/vsimem/zarr-writer-test-{}/a.zarr", crate::process_id());
+            let memory = ZarrWriter::create(&name, &header, &options).unwrap();
+            assert!(memfs::exists(Path::new(&name)));
+            memory.remove();
+            assert!(!memfs::exists(Path::new(&name)));
+            // A block still being computed when the store is removed does not bring part of it back.
+            assert!(writer.write_block([0, 0, 0], [1, 16, 32], &one(16 * 32)).is_err());
+            assert!(!blocks.exists());
+        }
     }
 
     /// ZLIB and GZIP chunks are standard zlib streams and gzip members (read here by flate2, not

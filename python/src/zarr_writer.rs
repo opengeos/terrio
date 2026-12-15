@@ -1,0 +1,128 @@
+//! The Zarr writer that writes a block of chunks at a time: `to_raster` of a dask array streams through it.
+
+use crate::raster::{
+    parse_band_metadata, promote_band1_color_table, raster_array_data, storage_type, validated_creation_options, write_options,
+};
+use crate::{PyResultExt, invalid, with_warnings};
+use numpy::{PyUntypedArray, PyUntypedArrayMethods};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use terrio::crs::SpatialRef;
+use terrio::raster::RasterData;
+use terrio::{DataType, RasterDataset};
+
+/// A new Zarr store whose array is written block by block, in any order and from several threads
+/// (each call releases the GIL), so that an array computed in blocks is never held whole. The store
+/// is complete when it is created, its chunks not yet written reading as the fill value; the chunks of
+/// a block are the bytes that `Raster.write(..., driver="Zarr")` gives them. Overviews (which resample
+/// the whole raster), GCPs and complex samples are not written this way.
+///
+/// Args:
+///     path: The store's path, which must not exist.
+///     width: The number of columns.
+///     height: The number of rows.
+///     count: The number of bands.
+///     dtype: The NumPy data type name, such as `"uint16"`.
+///     transform: The GDAL-style geotransform.
+///     crs: The CRS, or `None`.
+///     nodata: The nodata value (the fill value), or `None`.
+///     compress: The compression, as for `Raster.write`.
+///     options: GDAL creation options (`FORMAT`, `BLOCKSIZE`, `GEOREFERENCING_CONVENTION`...).
+///     band_metadata: One dictionary per band, as for `Raster.write`.
+///
+/// Raises:
+///     TerrioError: If the path exists or the options are not supported.
+#[pyclass(module = "terrio", name = "ZarrWriter", frozen)]
+pub struct PyZarrWriter {
+    inner: terrio::ZarrWriter,
+    data_type: DataType,
+}
+
+#[pymethods]
+impl PyZarrWriter {
+    #[new]
+    #[pyo3(signature = (
+        path, width, height, count, dtype, transform, crs=None, nodata=None, *,
+        compress=None, options=None, band_metadata=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        path: &str,
+        width: usize,
+        height: usize,
+        count: usize,
+        dtype: &str,
+        transform: [f64; 6],
+        crs: Option<&str>,
+        nodata: Option<f64>,
+        compress: Option<String>,
+        options: Option<std::collections::BTreeMap<String, String>>,
+        band_metadata: Option<Vec<Bound<'_, PyDict>>>,
+    ) -> PyResult<Self> {
+        if width == 0 || height == 0 || count == 0 {
+            return Err(invalid("the raster is empty"));
+        }
+        let (data_type, complex) = storage_type(dtype)?;
+        if complex {
+            return Err(invalid("complex samples are not written block by block"));
+        }
+        let crs = crs.map(SpatialRef::parse_literal).transpose().py()?.unwrap_or_default();
+        let cfg = terrio::RasterConfig {
+            cols: 1,
+            rows: 1,
+            bands: 1,
+            nodata: nodata.unwrap_or(-9999.0),
+            data_type,
+            crs: crs.to_crs_info(),
+            ..Default::default()
+        };
+        let mut raster = terrio::Raster::new(cfg);
+        raster.cols = width;
+        raster.rows = height;
+        raster.bands = count;
+        raster.data = RasterData::new_filled(data_type, 0, 0.0);
+        let mut header = RasterDataset::new(raster, nodata.is_some());
+        header.set_geo_transform(transform);
+        let mut o = write_options(Some("Zarr"), compress, None, false)?;
+        o.creation_options = validated_creation_options(options)?;
+        o.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
+        o.color_table = promote_band1_color_table(&mut o.band_metadata, Vec::new())?;
+        let inner = with_warnings(py, || terrio::ZarrWriter::create(path, &header, &o))?;
+        Ok(Self { inner, data_type })
+    }
+
+    /// The chunk shape `(bands, rows, columns)`: a block is made of whole chunks.
+    #[getter]
+    fn chunk_shape(&self) -> (usize, usize, usize) {
+        let [b, y, x] = self.inner.chunk_shape();
+        (b, y, x)
+    }
+
+    /// Writes the chunks of a block.
+    ///
+    /// Args:
+    ///     array: The block, `(bands, rows, columns)`, of the writer's dtype.
+    ///     band: The block's first band (0-based).
+    ///     row: Its first row.
+    ///     column: Its first column.
+    ///
+    /// Raises:
+    ///     InvalidArgumentError: If the block is not made of whole chunks (it starts on a chunk
+    ///         boundary and ends on one or at the array's edge), lies outside the array, or is not
+    ///         of the writer's dtype.
+    fn write_block(&self, py: Python<'_>, array: &Bound<'_, PyUntypedArray>, band: usize, row: usize, column: usize) -> PyResult<()> {
+        let [bands, rows, cols] = array.shape()[..] else { return Err(invalid("expected a 3-D array (bands, rows, columns)")) };
+        let (data, complex) = raster_array_data(array, None)?;
+        if complex || data.data_type() != self.data_type {
+            return Err(invalid("the array's dtype is not the writer's"));
+        }
+        with_warnings(py, || self.inner.write_block([band, row, column], [bands, rows, cols], &data))
+    }
+
+    /// Removes the store, after a failure that leaves it incomplete.
+    fn remove(&self, py: Python<'_>) {
+        // Without the GIL: it waits for the blocks being written, which may need it to end.
+        py.detach(|| self.inner.remove());
+    }
+}

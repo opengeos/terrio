@@ -103,6 +103,12 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   xarray's own `to_zarr` (the `spatial_ref` coordinate and `grid_mapping`, as rioxarray writes
   them): terrio, rioxarray and GDAL read it back (open with `decode_coords="all"`).
   `to_raster("x.zarr")` writes GeoZarr with terrio's Zarr writer, read by GDAL and rioxarray.
+  A dask array written to a new store is written one block at a time as dask computes it, each
+  block to the whole chunks it covers (the dask chunks are rounded to the store's chunk shape,
+  the `blocksize` option or 256), so that peak memory is a few blocks; a failed computation
+  removes the store. Overviews, ground control points, RPCs, complex data and rotated
+  transforms are written from the whole array, and `region=` and `append_dim=` writes to an existing store are not supported
+  (use xarray's `to_zarr`).
 
 ## API
 
