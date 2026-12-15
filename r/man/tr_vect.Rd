@@ -35,7 +35,9 @@ the object's own CRS.}
 
 \item{skip}{Number of initial features to skip (\code{0L} default).}
 
-\item{max_features}{Maximum number of features to read (\code{-1L} for all).}
+\item{max_features}{Maximum number of features to read (\code{-1L} for all).
+\code{ext}, \code{skip} and \code{max_features} apply when reading a file or raw bytes;
+they are an error for other input.}
 
 \item{geom_cols}{Character vector of length 2 naming coordinate columns when
 \code{x} is a point \code{data.frame} (defaults to auto-detecting \code{x}/\code{y} or

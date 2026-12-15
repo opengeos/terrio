@@ -211,3 +211,18 @@ test_that("a bbox in another CRS than the raster is an error in tr_crop", {
   b3857 <- sf::st_bbox(c(xmin = 1, ymin = 1, xmax = 5, ymax = 5), crs = sf::st_crs(3857))
   expect_equal(dim(tr_crop(r, b3857))[1:2], c(4L, 4L))
 })
+
+test_that("review fixes: raster y in another CRS, factor coordinates, refused read filters", {
+  r <- tr_rast(matrix(1:100, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:3857")
+  y4326 <- tr_rast(matrix(1:4, 2, 2), ext = c(xmin = 1, ymin = 1, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  expect_error(tr_crop(r, y4326), "CRS differs")
+  y3857 <- tr_rast(matrix(1:4, 2, 2), ext = c(xmin = 1, ymin = 1, xmax = 5, ymax = 5), crs = "EPSG:3857")
+  expect_equal(dim(tr_crop(r, y3857))[1:2], c(4L, 4L))
+
+  df <- data.frame(x = factor(c("10", "20")), y = factor(c("5", "6")))
+  v <- tr_vect(df, crs = "EPSG:4326")
+  expect_equal(unname(tr_ext(v)), c(10, 5, 20, 6))
+
+  expect_error(tr_vect("POINT (1 2)", ext = c(xmin = 0, ymin = 0, xmax = 1, ymax = 1)), "apply only")
+  expect_error(tr_vect(cbind(x = 1:3, y = 1:3), max_features = 1L), "apply only")
+})

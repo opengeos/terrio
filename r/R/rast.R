@@ -386,6 +386,14 @@ tr_ext <- function(x) {
   }
 }
 
+# Whether two `tr_crs()` summaries name the same CRS: both empty, the same EPSG code, or the same
+# PROJ string.
+.same_crs <- function(a, b) {
+  if (isTRUE(a$is_empty) || isTRUE(b$is_empty)) return(isTRUE(a$is_empty) && isTRUE(b$is_empty))
+  (!is.na(a$epsg) && !is.na(b$epsg) && identical(a$epsg, b$epsg)) ||
+    (isTRUE(nzchar(a$proj4)) && identical(a$proj4, b$proj4))
+}
+
 # Stops when `y` is an `sf::st_bbox()` whose CRS differs from raster `x`'s: its numbers would be
 # read in the wrong units. Other extents carry no CRS and are taken in `x`'s.
 .check_bbox_crs <- function(y, x) {

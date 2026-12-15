@@ -97,6 +97,8 @@
 #'   the object's own CRS.
 #' @param skip Number of initial features to skip (`0L` default).
 #' @param max_features Maximum number of features to read (`-1L` for all).
+#'   `ext`, `skip` and `max_features` apply when reading a file or raw bytes;
+#'   they are an error for other input.
 #' @param geom_cols Character vector of length 2 naming coordinate columns when
 #'   `x` is a point `data.frame` (defaults to auto-detecting `x`/`y` or
 #'   `lon`/`lat`).
@@ -125,6 +127,11 @@ tr_vect <- function(
       return(.clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm))
     }
     return(x)
+  }
+  # Only file paths and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
+  from_memory <- !is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L]))
+  if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
+    stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
   }
   if (inherits(x, c("sf", "sfc", "SpatVector"))) {
     out <- as_terrio(x)
@@ -236,8 +243,9 @@ tr_vect <- function(
     }
     geom_cols <- cn[c(xi, yi)]
   }
-  xs <- as.double(df[[geom_cols[1L]]])
-  ys <- as.double(df[[geom_cols[2L]]])
+  # Through character, so a factor column gives its labels rather than its level codes.
+  xs <- as.double(as.character(df[[geom_cols[1L]]]))
+  ys <- as.double(as.character(df[[geom_cols[2L]]]))
   wkb_list <- Map(.encode_point_wkb_le, xs, ys)
   attr_df <- df[, setdiff(cn, geom_cols), drop = FALSE]
   .vect_from_wkb_and_df(wkb_list, attr_df, crs = crs, layer_name = "points")

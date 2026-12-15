@@ -30,6 +30,9 @@
 #' dim(rc)
 tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
   .check_bbox_crs(y, x)
+  if (inherits(y, "terrio_rast") && !.same_crs(tr_crs(y), tr_crs(x))) {
+    stop("`y`'s CRS differs from `x`'s; reproject it first, e.g. with `tr_warp()`.", call. = FALSE)
+  }
   ext <- if (inherits(y, "terrio_rast")) .ext_internal(y) else .ext_terra_order(y)
   if (!is.null(ext)) {
     if (isTRUE(mask)) {
