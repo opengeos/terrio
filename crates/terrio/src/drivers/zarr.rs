@@ -28,8 +28,11 @@
 //! 3.12 and earlier read) or `CF` (a `spatial_ref` grid mapping variable, as rioxarray writes it). With
 //! `OVERVIEW_LEVELS=2,4,...` (or `AUTO`, halving until 256 pixels), lower resolutions are written
 //! in `ovr_<N>x` groups described by a `multiscales` layout, as GDAL's overview builder lays
-//! them out, resampled with `OVERVIEW_RESAMPLING` (`NEAREST` by default; any `terrio translate`
-//! method).
+//! them out, each resampled from the level above it with `OVERVIEW_RESAMPLING` (`NEAREST` by
+//! default; any `terrio translate` method), a strip at a time when the store is written by blocks
+//! ([`ZarrWriter::finish`]). terrio's `MULTISCALES_LAYOUT=LEVEL_GROUPS` writes instead every level,
+//! the full resolution included, in a group of its own (`0`, `1`... or `MULTISCALES_LEVEL_NAMES`),
+//! as the multiscales convention's examples and the EOPF products lay them out.
 //!
 //! `COMPRESS` takes `NONE`, `ZLIB` (v2), `GZIP`, `ZSTD`, `LZ4` (v2) and `BLOSC`, with GDAL's `*_LEVEL`,
 //! `LZ4_ACCELERATION` and `BLOSC_*` options, and `BLOCKSIZE` sets the chunk size (the `encode`
@@ -44,9 +47,11 @@ use super::zarr_store::{Node, Range};
 mod cube;
 mod encode;
 mod multidim;
+mod pyramid;
 use crate::drivers::vector::stored_crs::{is_crs_definition, quote_text};
 use crate::formats::RasterDriver;
 use crate::memfs;
+use crate::ops::Resampling;
 use crate::ops::window::avx2_rows;
 use crate::raster::RasterData;
 use crate::raster::{CrsInfo, DataType, Raster};
@@ -4151,12 +4156,22 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
     let (size, nd) = (a.data_type.size_bytes(), a.shape.len());
     let grid: Vec<usize> = a.shape.iter().zip(a.chunks).map(|(s, c)| s.div_ceil(*c)).collect();
     let chunk_len: usize = a.chunks.iter().product();
+    // The fill value readers give a chunk that is not written: the nodata value, or in v3 (where
+    // one is always given) NaN for floats and 0 for integers; v2 without nodata has none.
+    let fill_value = match (a.fill, version) {
+        (Some(f), _) => Some(f),
+        (None, Version::V3) => Some(v3_fill(a)),
+        (None, Version::V2) => None,
+    };
     let mut fill = vec![0u8; size];
-    if let Some(f) = a.fill {
+    if let Some(f) = fill_value {
         let mut one = Vec::new();
         super::gtiff_write::encode_sample_le(a.data_type, f, &mut one);
         fill = one;
     }
+    // A raster's chunk that holds only the fill value is not written (as terrazarr leaves it out);
+    // a scalar's one chunk is always written.
+    let skips_fill = fill_value.is_some() && nd > 0 && matches!(a.data, Samples::Typed(_));
     // Chunks are built, compressed and written in parallel, in batches that hold at most
     // [`CHUNK_BATCH_BYTES`] of chunks and their compressed copies at once (a `BLOCKSIZE` makes chunks
     // of up to 1 GiB): one batch is all the chunks, except for large ones.
@@ -4170,7 +4185,7 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
         let mut chunk = crate::dataset::fallible::filled(chunk_len * size, 0u8, "a Zarr chunk")?;
         // Only a chunk past the array's edge keeps samples of its fill value.
         let partial = (0..nd).any(|d| (idx[d] + 1) * a.chunks[d] > a.shape[d]);
-        if a.fill.is_some() && partial {
+        if (a.fill.is_some() || skips_fill) && partial {
             for c in chunk.chunks_mut(size) {
                 c.copy_from_slice(&fill);
             }
@@ -4185,7 +4200,7 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
     };
     // The file of the chunk (or shard) of the grid index `idx`, in the grid of the array the block
     // belongs to.
-    let chunk_file = |idx: &[usize]| -> Result<std::path::PathBuf> {
+    let chunk_path = |idx: &[usize]| -> Result<std::path::PathBuf> {
         let names: Vec<String> = idx.iter().zip(origin).map(|(i, o)| (i + o).to_string()).collect();
         Ok(match version {
             // A scalar's one chunk is `0` (v2) or `c` (v3).
@@ -4196,12 +4211,17 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
                 for n in &names {
                     p.push(n);
                 }
-                if let Some(parent) = p.parent() {
-                    memfs::create_dir_all(parent)?;
-                }
                 p
             }
         })
+    };
+    // That file, with the directory it is in (v3).
+    let chunk_file = |idx: &[usize]| -> Result<std::path::PathBuf> {
+        let file = chunk_path(idx)?;
+        if let Some(parent) = file.parent().filter(|_| version == Version::V3) {
+            memfs::create_dir_all(parent)?;
+        }
+        Ok(file)
     };
     match a.shard {
         Some(shard) => {
@@ -4228,7 +4248,12 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
         None => {
             let write_chunk = |k: usize| -> Result<()> {
                 let idx = grid_index(k, &grid);
-                memfs::write(&chunk_file(&idx)?, compress(codec, blosc, build_chunk(&idx)?, size)?)?;
+                let chunk = build_chunk(&idx)?;
+                if skips_fill && chunk.chunks_exact(size).all(|v| v == fill.as_slice()) {
+                    // A block written again ([`ZarrWriter::write_block`]) may have written the chunk before.
+                    return remove_chunk(&chunk_path(&idx)?);
+                }
+                memfs::write(&chunk_file(&idx)?, compress(codec, blosc, chunk, size)?)?;
                 Ok(())
             };
             for start in (0..total).step_by(batch) {
@@ -4240,13 +4265,49 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
     Ok(())
 }
 
-/// Writes one array (metadata and chunks), returning its metadata documents by file name.
+/// The `n` rows of `bands` bands of `w` samples that `parts` hold in turn (each its number of rows, and
+/// those rows of every band, band after band), band after band.
+fn band_rows(data_type: DataType, bands: usize, w: usize, n: usize, parts: &[(usize, RasterData)]) -> RasterData {
+    let mut out = RasterData::new_filled(data_type, bands * n * w, 0.0);
+    macro_rules! join {
+        ($($v:ident),*) => {
+            match &mut out {
+                $(RasterData::$v(out) => {
+                    let mut row = 0;
+                    for (m, part) in parts {
+                        let RasterData::$v(part) = part else { unreachable!("the parts are of the level's type") };
+                        for b in 0..bands {
+                            out[(b * n + row) * w..][..m * w].copy_from_slice(&part[b * m * w..][..m * w]);
+                        }
+                        row += m;
+                    }
+                })*
+            }
+        };
+    }
+    join!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+    out
+}
+
+/// Removes chunk `file` if there is one, so that readers give the fill value it holds.
+fn remove_chunk(file: &Path) -> Result<()> {
+    if memfs::is_virtual(file) {
+        memfs::remove_file(file);
+        return Ok(());
+    }
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// The fill value a Zarr v3 array records, which v3 requires: the array's own, or, as GDAL 3.13.3
 /// writes it, NaN for floats and 0 for integers. A sharded write leaves out the chunks all of it.
 fn v3_fill(a: &NewArray) -> f64 {
     a.fill.unwrap_or(if matches!(a.data_type, DataType::F32 | DataType::F64) { f64::NAN } else { 0.0 })
 }
 
+/// Writes one array (metadata and chunks), returning its metadata documents by file name.
 fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
     debug_assert!(a.shard.is_none() || version == Version::V3, "Zarr v2 has no shards");
     memfs::create_dir_all(dir)?;
@@ -4587,37 +4648,40 @@ fn write_level(
     Ok(())
 }
 
-/// A nearest-neighbour overview of `w` x `h` pixels, sampled as GDAL's overview builder samples
-/// them (`GDALRegenerateOverviews()`: source pixel `floor(0.5 + i * ratio)`).
-fn nearest_overview(r: &Raster, w: usize, h: usize) -> Raster {
+/// The raster of an overview of `w` x `h` pixels of `r`, without its samples: its size and
+/// georeferencing, the pixels `r.cols / w` (and `r.rows / h`) times larger, from the same corner.
+fn overview_header(r: &Raster, w: usize, h: usize) -> Raster {
     let (rx, ry) = (r.cols as f64 / w as f64, r.rows as f64 / h as f64);
-    let xs: Vec<usize> = (0..w).map(|i| ((0.5 + i as f64 * rx) as usize).min(r.cols - 1)).collect();
-    let ys: Vec<usize> = (0..h).map(|i| ((0.5 + i as f64 * ry) as usize).min(r.rows - 1)).collect();
-    macro_rules! pick {
-        ($($v:ident),*) => {
-            match &r.data {
-                $(RasterData::$v(src) => {
-                    let mut out = Vec::with_capacity(w * h * r.bands);
-                    for b in 0..r.bands {
-                        for &y in &ys {
-                            let row = b * r.cols * r.rows + y * r.cols;
-                            out.extend(xs.iter().map(|&x| src[row + x]));
-                        }
-                    }
-                    RasterData::$v(out)
-                })*
-            }
-        };
+    let cell_size_y = r.cell_size_y * ry;
+    Raster {
+        cols: w,
+        rows: h,
+        bands: r.bands,
+        x_min: r.x_min,
+        y_min: r.y_max() - h as f64 * cell_size_y,
+        cell_size_x: r.cell_size_x * rx,
+        cell_size_y,
+        nodata: r.nodata,
+        data_type: r.data_type,
+        crs: r.crs.clone(),
+        metadata: r.metadata.clone(),
+        data: RasterData::new_filled(r.data_type, 0, 0.0),
     }
-    let data = pick!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
-    let mut out = r.clone();
-    out.data = data;
-    out.cols = w;
-    out.rows = h;
-    out.cell_size_x = r.cell_size_x * rx;
-    out.cell_size_y = r.cell_size_y * ry;
-    out.y_min = r.y_max() - h as f64 * out.cell_size_y;
-    out
+}
+
+/// The overview levels of `OVERVIEW_LEVELS` `factors` of a raster `r` (`ovr_<factor>x`), without
+/// their samples, and how each is computed from the level above it.
+fn overview_levels(r: &Raster, nodata: Option<f64>, factors: &[usize], resampling: Resampling) -> Vec<(usize, Raster, pyramid::Step)> {
+    let mut above = (r.cols, r.rows);
+    factors
+        .iter()
+        .map(|&f| {
+            let size = (r.cols.div_ceil(f), r.rows.div_ceil(f));
+            let step = pyramid::Step { above, size, bands: r.bands, data_type: r.data_type, nodata, resampling };
+            above = size;
+            (f, overview_header(r, size.0, size.1), step)
+        })
+        .collect()
 }
 
 /// The overview factors of an `OVERVIEW_LEVELS` creation option: `2,4,8`, or `AUTO` (halving
@@ -4660,6 +4724,83 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
     write_with(r, nodata, path, compression, &co, &[])
 }
 
+/// The groups of the levels of a raster of `cols` by `rows`, full resolution first, then each of
+/// `OVERVIEW_LEVELS`, with `MULTISCALES_LAYOUT=LEVEL_GROUPS` (`None` with GDAL's layout):
+/// `MULTISCALES_LEVEL_NAMES`, one for each level, or by default `0`, `1`, `2`..., each without the
+/// spaces around it. Refused: names given with GDAL's layout, a count other than the levels', and
+/// a name that is not a child group's (empty, `zarr.json`, starting with `.`, or with `/` or `\`
+/// in it), that one of Windows' file systems refuses (with `<>:"|?*` or a control character in it,
+/// ending in a `.`, or a device name such as `CON`, `COM1` or `CONIN$`), or that repeats another,
+/// its case aside, as the case-insensitive file systems of macOS and Windows would hold both in
+/// one directory. [`write_with`] and [`ZarrWriter::create`] both take the names from here.
+fn level_groups(co: &[(String, String)], cols: usize, rows: usize) -> Result<Option<Vec<String>>> {
+    let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    let count = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), cols, rows)?.len() + 1;
+    // terrio's `MULTISCALES_LAYOUT`: GDAL's (the full resolution in the root group, overviews in
+    // `ovr_<N>x` groups) or every level in a group of its own, named by `MULTISCALES_LEVEL_NAMES`.
+    let per_level = match opt("MULTISCALES_LAYOUT").map(str::to_ascii_uppercase).as_deref() {
+        None | Some("GDAL") => false,
+        Some("LEVEL_GROUPS") => true,
+        Some(other) => {
+            return Err(Error::InvalidArgument(format!("Zarr multiscales layout '{other}' is not supported (GDAL, LEVEL_GROUPS)")));
+        }
+    };
+    let value = opt("MULTISCALES_LEVEL_NAMES");
+    if !per_level {
+        return match value {
+            Some(_) => Err(Error::InvalidArgument("MULTISCALES_LEVEL_NAMES needs MULTISCALES_LAYOUT=LEVEL_GROUPS".into())),
+            None => Ok(None),
+        };
+    }
+    let Some(v) = value else { return Ok(Some((0..count).map(|i| i.to_string()).collect())) };
+    let names: Vec<String> = v.split(',').map(|n| n.trim().to_string()).collect();
+    if names.len() != count {
+        return Err(Error::InvalidArgument(format!(
+            "MULTISCALES_LEVEL_NAMES '{v}' has {} name{}, {count} expected (the full resolution and each of OVERVIEW_LEVELS)",
+            names.len(),
+            if names.len() == 1 { "" } else { "s" }
+        )));
+    }
+    // Windows' device names, which no file or directory can take, an extension or not: `COM` and
+    // `LPT` take a digit from 1 to 9 or a superscript 1, 2 or 3.
+    let device = |n: &str| {
+        let stem = n.split('.').next().unwrap_or(n).trim_end().to_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
+            || ["COM", "LPT"].iter().any(|p| {
+                stem.strip_prefix(p).is_some_and(|d| matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+            })
+    };
+    // Names compared as case-insensitive volumes compare them: case folded (`Σ`, `σ` and `ς` alike; `ß` as `ss`).
+    let folded = |n: &str| n.to_uppercase().to_lowercase();
+    for (i, n) in names.iter().enumerate() {
+        let lower = n.to_lowercase();
+        let why = if n.is_empty() {
+            "is empty"
+        } else if n.contains(['/', '\\']) {
+            "has a path separator in it"
+        } else if n.contains(['<', '>', ':', '"', '|', '?', '*']) || n.chars().any(char::is_control) {
+            "has a character Windows refuses in it"
+        } else if n.contains(['#', '%']) {
+            "has '#' or '%' in it, which a URL of the store reads otherwise"
+        } else if n.starts_with('.') {
+            "starts with '.'"
+        } else if n.ends_with('.') {
+            "ends with '.', which Windows leaves out"
+        } else if lower == "zarr.json" {
+            "is the group's metadata file"
+        } else if device(n) {
+            "is a Windows device name"
+        } else if names[..i].iter().any(|m| folded(m) == folded(n)) {
+            // Unicode case aside, as APFS and NTFS fold it (their normalization is not checked).
+            "repeats another level's name, its case aside"
+        } else {
+            continue;
+        };
+        return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{n}' {why}")));
+    }
+    Ok(Some(names))
+}
+
 /// The Zarr version of the `FORMAT` creation option: `ZARR_V2` (the default) or `ZARR_V3`.
 fn format_version(co: &[(String, String)]) -> Result<Version> {
     match co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("FORMAT")).map(|(_, v)| v.to_ascii_uppercase()).as_deref() {
@@ -4688,6 +4829,13 @@ fn compressor_and_block(
     Ok((compressor, block))
 }
 
+/// Whether `SHARD_SIZE` in `co` asks for shards (a value it refuses counts, for the write that refuses it):
+/// shards are built from the whole raster, which [`ZarrWriter`] does not hold.
+pub(crate) fn asks_for_shards(co: &[(String, String)]) -> bool {
+    let value = co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("SHARD_SIZE")).map(|(_, v)| v.as_str());
+    !matches!(encode::shard_shape(value, 3), Ok(None))
+}
+
 /// terrio's `SHARD_SIZE` (Zarr v3; see [`encode::shard_shape`]), checked against the full
 /// resolution before anything is written, as [`encode::level_shard`] checks each level: a size
 /// past the array is the array rounded up to chunks (a 4096 shard of a 200-pixel raster is one
@@ -4708,8 +4856,8 @@ fn shard_option(r: &Raster, co: &[(String, String)], version: Version, block: Op
 /// in v2; the `compression` argument takes precedence over it) at `ZLIB_LEVEL`, `GZIP_LEVEL` or
 /// `ZSTD_LEVEL` (see [`compressor`]); `BLOSC` and `LZ4` (v2) with their options, `BLOCKSIZE`
 /// (the chunk size; see the `encode` module) and terrio's `SHARD_SIZE` (v3: the shards holding
-/// the chunks); `GEOREFERENCING_CONVENTION`
-/// (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's `OVERVIEW_LEVELS` and `OVERVIEW_RESAMPLING`.
+/// the chunks); `GEOREFERENCING_CONVENTION` (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's
+/// `OVERVIEW_LEVELS`, `OVERVIEW_RESAMPLING`, `MULTISCALES_LAYOUT` and `MULTISCALES_LEVEL_NAMES`.
 pub(crate) fn write_with(
     r: &Raster,
     nodata: Option<f64>,
@@ -4732,15 +4880,11 @@ pub(crate) fn write_with(
         }
     };
     let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
-    let resampling = match opt("OVERVIEW_RESAMPLING") {
-        Some(m) => crate::ops::Resampling::parse(m)?,
-        None => crate::ops::Resampling::Nearest,
-    };
-    // The pixels are written later, chunk by chunk (see [`ZarrWriter`]): not with overviews, which resample them.
+    let level_names = level_groups(co, r.cols, r.rows)?;
+    let per_level = level_names.is_some();
+    let resampling = overview_resampling(co)?;
+    // The pixels are written later, chunk by chunk, and the overviews from them (see [`ZarrWriter`]).
     let stream = HEADER_ONLY.with(std::cell::Cell::get);
-    if stream && !factors.is_empty() {
-        return Err(Error::Unsupported("Zarr overviews are resampled from the whole raster, which is not written chunk by chunk".into()));
-    }
     let (compressor, block) = compressor_and_block(r, compression, co, version)?;
     let block = block.as_deref();
     let shard = shard_option(r, co, version, block)?;
@@ -4754,35 +4898,46 @@ pub(crate) fn write_with(
     let name = array_name(path).to_string();
     let mut meta = serde_json::Map::new();
 
-    // The overviews, resampled from the full resolution.
-    let mut levels: Vec<(usize, RasterDataset)> = Vec::new();
-    if !factors.is_empty() {
-        let full = RasterDataset::with_driver(r.clone(), RasterDriver::Zarr, nodata.is_some());
-        for f in &factors {
-            let (w, h) = (r.cols.div_ceil(*f), r.rows.div_ceil(*f));
-            if resampling == crate::ops::Resampling::Nearest {
-                levels.push((*f, RasterDataset { raster: nearest_overview(r, w, h), ..full.clone() }));
-                continue;
-            }
-            let o = crate::ops::translate::TranslateOptions {
-                out_size: Some((crate::ops::translate::Size::Pixels(w), crate::ops::translate::Size::Pixels(h))),
-                resampling: Some(resampling),
-                ..Default::default()
-            };
-            levels.push((*f, crate::ops::translate::translate(&full, &o)?));
+    // The overviews, each resampled from the level above it (see the `pyramid` module); written
+    // without their samples with the full resolution's.
+    let mut levels = overview_levels(r, nodata, &factors, resampling);
+    if !stream {
+        for k in 0..levels.len() {
+            let data = pyramid_level(r, &levels, k)?;
+            levels[k].1.data = data;
         }
     }
 
-    // The root group: a multiscales layout when there are overviews.
+    // The groups of the levels below the root: GDAL's `ovr_<N>x` overviews, or every level's.
+    let groups: Vec<String> = match &level_names {
+        Some(names) => names.clone(),
+        None => levels.iter().map(|(f, _, _)| format!("ovr_{f}x")).collect(),
+    };
+    let (base, overviews) = if per_level { (Some(groups[0].clone()), &groups[1..]) } else { (None, &groups[..]) };
+
+    // The root group: a multiscales layout when there are overviews (or levels in groups).
     let mut root = json!({});
-    if !levels.is_empty() {
+    if !levels.is_empty() || per_level {
         let nd = if r.bands == 1 { 2 } else { 3 };
         let ones: Vec<f64> = vec![1.0; nd];
-        let mut layout = vec![json!({"asset": name, "transform": {"scale": ones}})];
-        let mut prev = (name.clone(), r.cols, r.rows);
-        for (f, l) in &levels {
-            let asset = format!("ovr_{f}x");
-            let (w, h) = (l.raster.cols, l.raster.rows);
+        let mut layout = vec![match &base {
+            // The full resolution as the convention's examples give it, with its position.
+            Some(group) => {
+                let mut item = json!({"asset": group, "transform": {"scale": ones, "translation": vec![0.0; nd]}});
+                if conv == Convention::SpatialProj {
+                    let mut sa = json!({});
+                    spatial_attrs(r, ["Y", "X"], &mut sa);
+                    item["spatial:shape"] = sa["spatial:shape"].clone();
+                    item["spatial:transform"] = sa["spatial:transform"].clone();
+                }
+                item
+            }
+            None => json!({"asset": name, "transform": {"scale": ones}}),
+        }];
+        let mut prev = (base.clone().unwrap_or_else(|| name.clone()), r.cols, r.rows);
+        for ((_, l, _), asset) in levels.iter().zip(overviews) {
+            let asset = asset.clone();
+            let (w, h) = (l.cols, l.rows);
             let mut scale = vec![prev.2 as f64 / h as f64, prev.1 as f64 / w as f64];
             if nd == 3 {
                 scale.insert(0, 1.0);
@@ -4795,7 +4950,7 @@ pub(crate) fn write_with(
             });
             if conv == Convention::SpatialProj {
                 let mut sa = json!({});
-                spatial_attrs(&l.raster, ["Y", "X"], &mut sa);
+                spatial_attrs(l, ["Y", "X"], &mut sa);
                 item["spatial:shape"] = sa["spatial:shape"].clone();
                 item["spatial:transform"] = sa["spatial:transform"].clone();
             }
@@ -4816,15 +4971,35 @@ pub(crate) fn write_with(
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
     }
     write_group(path, &root, version, &mut meta, "")?;
-    write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, stream, &mut meta, "")?;
-    for (f, l) in &levels {
-        let group = format!("ovr_{f}x");
-        let dir = path.join(&group);
+    match &base {
+        Some(group) => {
+            let dir = path.join(group);
+            write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
+            write_level(
+                &dir,
+                &name,
+                r,
+                nodata,
+                &compressor,
+                block,
+                shard,
+                band_metadata,
+                version,
+                conv,
+                stream,
+                &mut meta,
+                &format!("{group}/"),
+            )?;
+        }
+        None => write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, stream, &mut meta, "")?,
+    }
+    for ((_, l, _), group) in levels.iter().zip(overviews) {
+        let dir = path.join(group);
         write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
         write_level(
             &dir,
             &name,
-            &l.raster,
+            l,
             nodata,
             &compressor,
             block,
@@ -4832,7 +5007,7 @@ pub(crate) fn write_with(
             band_metadata,
             version,
             conv,
-            false,
+            stream,
             &mut meta,
             &format!("{group}/"),
         )?;
@@ -4842,6 +5017,21 @@ pub(crate) fn write_with(
         memfs::write(&path.join(".zmetadata"), serde_json::to_string_pretty(&consolidated).unwrap_or_default())?;
     }
     Ok(())
+}
+
+/// The samples of overview level `k` of `levels` ([`overview_levels`]) of the raster `r`, from the
+/// level above it, whose samples are computed.
+fn pyramid_level(r: &Raster, levels: &[(usize, Raster, pyramid::Step)], k: usize) -> Result<RasterData> {
+    let above = if k == 0 { &r.data } else { &levels[k - 1].1.data };
+    levels[k].2.level(above)
+}
+
+/// The `OVERVIEW_RESAMPLING` creation option: nearest neighbour by default.
+fn overview_resampling(co: &[(String, String)]) -> Result<Resampling> {
+    match co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("OVERVIEW_RESAMPLING")) {
+        Some((_, m)) => Resampling::parse(m),
+        None => Ok(Resampling::Nearest),
+    }
 }
 
 /// The name of the array of a raster written to the store `path`: the store's stem, or `data`.
@@ -4863,7 +5053,11 @@ thread_local! {
 /// does for a raster of the same size and options (the group, the array's metadata, the coordinate arrays, the
 /// georeferencing and the consolidated metadata): the store is then complete, its missing chunks reading as the fill
 /// value. [`write_block`](ZarrWriter::write_block) then writes the chunks of a block, the same bytes that the whole
-/// raster's write gives them. Overviews, which resample the whole raster, are not written this way.
+/// raster's write gives them. With `OVERVIEW_LEVELS`, [`finish`](ZarrWriter::finish) then writes the overviews, each
+/// from the level above it as written, a strip of rows at a time: the chunks the whole raster's write gives them.
+/// The overviews' metadata is written by `create`, so a store whose writer is dropped before `finish` (or
+/// [`remove`](ZarrWriter::remove)) reads its overviews as the fill value, and one with a block written after
+/// `finish` holds stale overviews: the drop warns of either.
 #[derive(Debug)]
 pub struct ZarrWriter {
     /// The store.
@@ -4877,18 +5071,60 @@ pub struct ZarrWriter {
     chunks: Vec<usize>,
     data_type: DataType,
     fill: Option<f64>,
+    /// The overviews, largest first, which [`ZarrWriter::finish`] writes.
+    levels: Vec<WriterLevel>,
     /// Whether the store was removed: blocks being written (which hold a shared guard) end before it is, and
     /// none is written after, which would bring part of it back.
     removed: std::sync::RwLock<bool>,
+    /// Whether [`ZarrWriter::finish`] wrote the overviews.
+    finished: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for ZarrWriter {
+    fn drop(&mut self) {
+        let removed = *self.removed.read().unwrap_or_else(|e| e.into_inner());
+        if !self.levels.is_empty() && !removed && !self.finished.load(std::sync::atomic::Ordering::Acquire) {
+            crate::warnings::warn(format!(
+                "the Zarr store {} was left without its overviews (ZarrWriter::finish was not called after its last block): they read as the fill value, or are stale",
+                self.dir.display()
+            ));
+        }
+    }
+}
+
+/// An overview level of a [`ZarrWriter`]'s store.
+#[derive(Debug)]
+struct WriterLevel {
+    array_dir: PathBuf,
+    shape: Vec<usize>,
+    chunks: Vec<usize>,
+    /// How it is computed from the level above.
+    step: pyramid::Step,
+}
+
+/// Samples of `data_type` from their little-endian bytes.
+fn le_samples(data_type: DataType, bytes: &[u8]) -> RasterData {
+    macro_rules! from_le {
+        ($($v:ident: $t:ty),*) => {
+            match data_type {
+                $(DataType::$v => RasterData::$v(
+                    bytes.chunks_exact(size_of::<$t>()).map(|e| <$t>::from_le_bytes(e.try_into().unwrap_or_default())).collect(),
+                ),)*
+            }
+        };
+    }
+    from_le!(U8: u8, I8: i8, U16: u16, I16: i16, U32: u32, I32: i32, U64: u64, I64: i64, F32: f32, F64: f64)
 }
 
 impl ZarrWriter {
     /// Creates the store at `path` for the raster described by `header` (its size, bands, data type, nodata, CRS and
-    /// geotransform; it holds no pixels) with the creation options and compression of `options`.
+    /// geotransform; it holds no pixels) with the creation options and compression of `options`. With
+    /// `OVERVIEW_LEVELS`, call [`ZarrWriter::finish`] once every block is written: until then the overviews read as
+    /// the fill value.
     ///
     /// # Errors
-    /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster,
-    /// and overviews), or the store cannot be written (what was created is removed).
+    /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster),
+    /// or the store cannot be written (what was created is removed).
     pub fn create(path: &str, header: &RasterDataset, options: &crate::RasterWriteOptions) -> Result<Self> {
         let dir = Path::new(path);
         let existed = memfs::exists(dir);
@@ -4901,6 +5137,11 @@ impl ZarrWriter {
         }
         let version = format_version(&o.creation_options)?;
         let (compressor, block) = compressor_and_block(&header.raster, o.compression.as_deref(), &o.creation_options, version)?;
+        // The array is in the root group, or with `MULTISCALES_LAYOUT=LEVEL_GROUPS` in the group of
+        // the full resolution, and each overview in its own. Names are counted against every level
+        // asked for, as `write_with` counts them.
+        let names = level_groups(&o.creation_options, r.cols, r.rows)?;
+        let group = names.as_ref().map(|names| names[0].clone());
         // Cleared on the way out, a panic included, so that the thread's later writes have their chunks.
         struct HeaderOnly;
         impl Drop for HeaderOnly {
@@ -4925,16 +5166,34 @@ impl ZarrWriter {
         }
         let (shape, chunks) = array_extent(&header.raster, block.as_deref());
         let name = array_name(dir);
+        let array_dir = match &group {
+            Some(group) => dir.join(group).join(name),
+            None => dir.join(name),
+        };
+        // The overviews, as the write gives them (it refused their options otherwise), in their groups.
+        let opt = |key: &str| o.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+        let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
+        let levels = overview_levels(r, header.nodata(), &factors, overview_resampling(&o.creation_options)?)
+            .into_iter()
+            .enumerate()
+            .map(|(k, (f, level, step))| {
+                let (shape, chunks) = array_extent(&level, block.as_deref());
+                let group = names.as_ref().map_or_else(|| format!("ovr_{f}x"), |names| names[k + 1].clone());
+                WriterLevel { array_dir: dir.join(group).join(name), shape, chunks, step }
+            })
+            .collect();
         Ok(Self {
             dir: dir.to_path_buf(),
-            array_dir: dir.join(name),
+            array_dir,
             version,
             compressor,
             shape,
             chunks,
             data_type: header.raster.data_type,
             fill: header.nodata(),
+            levels,
             removed: std::sync::RwLock::new(false),
+            finished: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -4982,6 +5241,8 @@ impl ZarrWriter {
         if *removed {
             return Err(Error::InvalidArgument("the store was removed".into()));
         }
+        // Overviews written before this block are stale until `finish` writes them again.
+        self.finished.store(false, std::sync::atomic::Ordering::Release);
         let origin: Vec<usize> = offset.iter().zip(&self.chunks).map(|(o, c)| o / c).collect();
         let block = NewArray {
             shape,
@@ -4994,6 +5255,76 @@ impl ZarrWriter {
             shard: None,
         };
         write_chunks(&self.array_dir, &block, &self.compressor, self.version, &origin)
+    }
+
+    /// Writes the overviews of `OVERVIEW_LEVELS`, once every block is written: each from the level above it, read
+    /// back from the store a strip of rows at a time, so that no level is held whole. Without overviews, there is
+    /// nothing to write.
+    ///
+    /// # Errors
+    /// When the store was removed, or a level cannot be read or written (some of its chunks may be written).
+    pub fn finish(&self) -> Result<()> {
+        self.finish_reading(None)
+    }
+
+    /// [`ZarrWriter::finish`], computing `per_read` rows of a level from each read of the level above (by
+    /// default, as many as about 64 MB of it holds).
+    fn finish_reading(&self, per_read: Option<usize>) -> Result<()> {
+        let removed = self.removed.read().unwrap_or_else(|e| e.into_inner());
+        if *removed {
+            return Err(Error::InvalidArgument("the store was removed".into()));
+        }
+        for (k, level) in self.levels.iter().enumerate() {
+            let above = read_array(&Node::local(if k == 0 { &self.array_dir } else { &self.levels[k - 1].array_dir }))?;
+            let step = &level.step;
+            let ((w, h), (aw, ah)) = (step.size, step.above);
+            let nd = level.shape.len();
+            let chunk_rows = level.chunks[nd - 2];
+            // About 64 MB of values, counted as 8-byte values, a whole number of chunk rows.
+            let rows = crate::ops::strips::strip_rows(w, step.bands, 8, Some(chunk_rows));
+            // The rows of a strip are computed a few at a time, each from about 64 MB of the level above
+            // (its rows as read, and as samples), however many of its rows an overview row needs: whole
+            // chunk rows of it, so that each of its chunks is decoded once.
+            let above_chunks = if k == 0 { &self.chunks } else { &self.levels[k - 1].chunks };
+            let above_rows = crate::ops::strips::strip_rows(aw, step.bands, 16, Some(above_chunks[nd - 2]));
+            let per_read = per_read.unwrap_or((above_rows * h / ah.max(1)).max(1));
+            for y in (0..h).step_by(rows) {
+                let n = rows.min(h - y);
+                let mut parts = Vec::new();
+                for y0 in (y..y + n).step_by(per_read) {
+                    let m = per_read.min(y + n - y0);
+                    let need =
+                        step.needed(y0..y0 + m).ok_or_else(|| Error::InvalidData(format!("overview rows {y0}..{} read no row", y0 + m)))?;
+                    let (mut start, mut region) = (vec![0, need.start, 0], vec![step.bands, need.len(), aw]);
+                    if nd == 2 {
+                        start.remove(0);
+                        region.remove(0);
+                    }
+                    let held = le_samples(self.data_type, &read_region(&above, &start, &region)?);
+                    parts.push((m, step.rows(&held, need.start, y0..y0 + m)?));
+                }
+                let data = if parts.len() == 1 { parts.remove(0).1 } else { band_rows(self.data_type, step.bands, w, n, &parts) };
+                let mut block = vec![step.bands, n, w];
+                let mut origin = vec![0, y / chunk_rows, 0];
+                if nd == 2 {
+                    block.remove(0);
+                    origin.remove(0);
+                }
+                let array = NewArray {
+                    shape: &block,
+                    chunks: &level.chunks,
+                    data_type: self.data_type,
+                    data: Samples::Typed(&data),
+                    fill: self.fill,
+                    dims: Value::Null,
+                    attrs: Value::Null,
+                    shard: None,
+                };
+                write_chunks(&level.array_dir, &array, &self.compressor, self.version, &origin)?;
+            }
+        }
+        self.finished.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// Removes the store, after a failure that leaves it incomplete (the writer is then of no use): once the
@@ -6138,9 +6469,15 @@ mod tests {
     fn a_store_written_block_by_block_is_the_store_written_whole() {
         let (cols, rows) = (70, 50);
         let crs = CrsInfo { epsg: Some(32631), ..Default::default() };
-        for (bands, version, compress, nodata) in
-            [(1, "ZARR_V2", "ZSTD", Some(-1.0)), (3, "ZARR_V3", "GZIP", None), (3, "ZARR_V2", "NONE", Some(0.0))]
-        {
+        // The last two: every level in a group of its own, the full resolution alone, then with an
+        // overview, which `finish` writes in its group.
+        for (bands, version, compress, nodata, level) in [
+            (1, "ZARR_V2", "ZSTD", Some(-1.0), None),
+            (3, "ZARR_V3", "GZIP", None, None),
+            (3, "ZARR_V2", "NONE", Some(0.0), None),
+            (1, "ZARR_V3", "ZSTD", None, Some("r10m")),
+            (3, "ZARR_V3", "ZSTD", Some(0.0), Some("r10m,r20m")),
+        ] {
             let values: Vec<u16> = (0..bands * rows * cols).map(|i| (i % 1013) as u16).collect();
             let r = common::make_raster(
                 cols,
@@ -6153,7 +6490,7 @@ mod tests {
             )
             .unwrap();
             let ds = RasterDataset::with_driver(r.clone(), RasterDriver::Zarr, nodata.is_some());
-            let options = crate::RasterWriteOptions {
+            let mut options = crate::RasterWriteOptions {
                 compression: Some(compress.into()),
                 creation_options: vec![
                     ("FORMAT".into(), version.into()),
@@ -6161,6 +6498,13 @@ mod tests {
                 ],
                 ..Default::default()
             };
+            if let Some(names) = level {
+                options.creation_options.push(("MULTISCALES_LAYOUT".into(), "LEVEL_GROUPS".into()));
+                options.creation_options.push(("MULTISCALES_LEVEL_NAMES".into(), names.into()));
+                if names.contains(',') {
+                    options.creation_options.push(("OVERVIEW_LEVELS".into(), "2".into()));
+                }
+            }
             let dir = tempfile::tempdir().unwrap();
             let whole = dir.path().join("whole").join("a.zarr");
             std::fs::create_dir(whole.parent().unwrap()).unwrap();
@@ -6195,7 +6539,11 @@ mod tests {
                 }
                 writer.write_block([b, y, x], [nb, ny, nx], &RasterData::U16(part)).unwrap();
             }
-            assert_eq!(tree(&blocks), tree(&whole), "{version} {compress} {bands} bands");
+            writer.finish().unwrap();
+            assert_eq!(tree(&blocks), tree(&whole), "{version} {compress} {bands} bands {level:?}");
+            for name in level.into_iter().flat_map(|names| names.split(',')) {
+                assert!(tree(&blocks).keys().any(|k| k.starts_with(&format!("{name}/a/c/"))), "the chunks in the level's group {name}");
+            }
 
             // After a writer's store on this thread, a whole write has its chunks, whatever its options say.
             let again = dir.path().join("again").join("a.zarr");
@@ -6223,6 +6571,14 @@ mod tests {
             let gone = dir.path().join("gone.zarr");
             let bad = crate::RasterWriteOptions { compression: Some("NOPE".into()), ..options.clone() };
             assert!(ZarrWriter::create(gone.to_str().unwrap(), &header, &bad).is_err());
+            assert!(!gone.exists());
+            // A count of names that is not the count of levels is refused.
+            let mut grouped = options.clone();
+            grouped.creation_options.extend(
+                [("OVERVIEW_LEVELS", "2,4"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,b")]
+                    .map(|(k, v)| (k.to_string(), v.to_string())),
+            );
+            assert!(ZarrWriter::create(gone.to_str().unwrap(), &header, &grouped).is_err());
             assert!(!gone.exists());
             // Shards are built from the whole raster: a writer of chunks is refused them.
             let mut sharded = options.clone();
@@ -6261,6 +6617,93 @@ mod tests {
             // A block still being computed when the store is removed does not bring part of it back.
             assert!(writer.write_block([0, 0, 0], [1, 16, 32], &one(16 * 32)).is_err());
             assert!(!blocks.exists());
+        }
+    }
+
+    /// Overviews computed from reads of a row or three of a level at a time (as a level of a large
+    /// factor is, to bound what is read of the level above) are those computed from one read of
+    /// each strip, for nearest neighbour and averaging, of one band and of two; and a block that is
+    /// written again with only the fill value removes the chunk it wrote before.
+    #[test]
+    fn overviews_computed_from_reads_of_a_few_rows_are_those_of_one_read() {
+        let (cols, rows) = (70, 50);
+        for (bands, resampling) in [(1, "NEAREST"), (2, "AVERAGE")] {
+            let values: Vec<f32> = (0..bands * rows * cols).map(|i| ((i * 7919) % 251) as f32).collect();
+            let r = common::make_raster(
+                cols,
+                rows,
+                bands,
+                RasterData::F32(values.clone()),
+                [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+                CrsInfo::default(),
+                Some(-1.0),
+            )
+            .unwrap();
+            let header =
+                RasterDataset::with_driver(Raster { data: RasterData::new_filled(DataType::F32, 0, 0.0), ..r }, RasterDriver::Zarr, true);
+            let block = if bands == 1 { "8,16" } else { "1,8,16" };
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![
+                    ("FORMAT".into(), "ZARR_V3".into()),
+                    ("BLOCKSIZE".into(), block.into()),
+                    ("OVERVIEW_LEVELS".into(), "2,8".into()),
+                    ("OVERVIEW_RESAMPLING".into(), resampling.into()),
+                ],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut trees = Vec::new();
+            for per_read in [None, Some(1), Some(3)] {
+                let path = dir.path().join(format!("{per_read:?}")).join("a.zarr");
+                std::fs::create_dir(path.parent().unwrap()).unwrap();
+                let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+                writer.write_block([0, 0, 0], [bands, rows, cols], &RasterData::F32(values.clone())).unwrap();
+                writer.finish_reading(per_read).unwrap();
+                trees.push(tree(&path));
+            }
+            assert_eq!(trees[1], trees[0], "{resampling}: a row a read");
+            assert_eq!(trees[2], trees[0], "{resampling}: three rows a read");
+            // A writer dropped before `finish`, or with a block written after it, warns that its overviews
+            // read as the fill value (or are stale); one finished or removed does not.
+            for (name, end) in [("dropped", 0), ("finished", 1), ("removed", 2), ("written after finishing", 3)] {
+                let path = dir.path().join(name).join("a.zarr");
+                std::fs::create_dir(path.parent().unwrap()).unwrap();
+                let (_, warned) = crate::warnings::capture(|| {
+                    let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+                    writer.write_block([0, 0, 0], [bands, rows, cols], &RasterData::F32(values.clone())).unwrap();
+                    match end {
+                        1 => writer.finish().unwrap(),
+                        2 => writer.remove().unwrap(),
+                        3 => {
+                            writer.finish().unwrap();
+                            writer.write_block([0, 0, 0], [bands, rows, cols], &RasterData::F32(values.clone())).unwrap();
+                        }
+                        _ => {}
+                    }
+                });
+                let warns = warned.iter().any(|w| w.contains("ZarrWriter::finish was not called"));
+                assert_eq!(warns, end == 0 || end == 3, "{name}: {warned:?}");
+            }
+        }
+
+        let r =
+            common::make_raster(40, 30, 1, RasterData::U16(vec![0; 1200]), common::NO_GEOTRANSFORM, CrsInfo::default(), Some(0.0)).unwrap();
+        let header = RasterDataset::with_driver(r, RasterDriver::Zarr, true);
+        let dir = tempfile::tempdir().unwrap();
+        for (version, name) in [("ZARR_V2", "0.0"), ("ZARR_V3", "c/0/0")] {
+            let path = dir.path().join(version).join("a.zarr");
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("FORMAT".into(), version.into()), ("BLOCKSIZE".into(), "16,16".into())],
+                ..Default::default()
+            };
+            let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+            let chunk = path.join("a").join(name);
+            writer.write_block([0, 0, 0], [1, 16, 16], &RasterData::U16(vec![7; 256])).unwrap();
+            assert!(chunk.is_file(), "{version}");
+            writer.write_block([0, 0, 0], [1, 16, 16], &RasterData::U16(vec![0; 256])).unwrap();
+            assert!(!chunk.exists(), "{version}: the fill-only block removes the chunk");
+            writer.write_block([0, 0, 0], [1, 16, 16], &RasterData::U16(vec![0; 256])).unwrap();
         }
     }
 
@@ -7802,6 +8245,173 @@ mod tests {
             let query_esc_err = redact_local_error(&query_esc_redaction, read_node(&query_escaped).unwrap_err()).to_string();
             assert!(query_esc_err.contains("ftp://h/root.zarr") && !query_esc_err.contains("ftp://h/missing"), "{query_esc_err}");
             assert!(!query_esc_err.contains("FAKE-SIG") && !query_esc_err.contains("sig="), "leaked signed query: {query_esc_err}");
+        }
+    }
+
+    /// `MULTISCALES_LAYOUT=LEVEL_GROUPS` writes every level, the full resolution first, in a group
+    /// of its own (`0`, `1`... or `MULTISCALES_LEVEL_NAMES`) under the multiscales group, each
+    /// layout entry with its position, as the convention's examples lay them out: opened at the
+    /// root, the store reads as the one GDAL's layout writes, its overviews included.
+    #[test]
+    fn level_groups_write_every_multiscales_level_in_a_group_of_its_own() {
+        let (cols, rows) = (64usize, 48usize);
+        let values: Vec<f32> = (0..rows * cols).map(|i| (i % 97) as f32).collect();
+        let gt = [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0];
+        let r = common::make_raster(cols, rows, 1, RasterData::F32(values.clone()), gt, CrsInfo::from_epsg(32632), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(&r, None, &p, None, &co, &[]).map(|()| p)
+        };
+        let geozarr = [("FORMAT", "ZARR_V3"), ("GEOREFERENCING_CONVENTION", "SPATIAL_PROJ"), ("OVERVIEW_LEVELS", "2,4")];
+        let gdal = write("gdal", &geozarr).unwrap();
+        let p = write("dem", &[geozarr[0], geozarr[1], geozarr[2], ("MULTISCALES_LAYOUT", "level_groups")]).unwrap();
+        for level in ["0", "1", "2"] {
+            for array in ["dem", "X", "Y"] {
+                assert!(p.join(level).join(array).join("zarr.json").exists(), "{level}/{array}");
+            }
+        }
+        assert!(!p.join("dem").exists(), "no array in the root group");
+        let root: Value = serde_json::from_slice(&std::fs::read(p.join("zarr.json")).unwrap()).unwrap();
+        let attrs = &root["attributes"];
+        assert_eq!(attrs["spatial:dimensions"], json!(["Y", "X"]));
+        assert_eq!(attrs["proj:code"], "EPSG:32632");
+        let layout = attrs["multiscales"]["layout"].as_array().unwrap();
+        assert_eq!(layout.iter().map(|l| l["asset"].as_str().unwrap()).collect::<Vec<_>>(), ["0", "1", "2"]);
+        assert_eq!(layout[0]["transform"], json!({"scale": [1.0, 1.0], "translation": [0.0, 0.0]}));
+        assert!(layout[0].get("derived_from").is_none());
+        assert_eq!(layout[0]["spatial:shape"], json!([48, 64]));
+        assert_eq!(layout[0]["spatial:transform"], json!([10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]));
+        assert_eq!(layout[1]["derived_from"], "0");
+        assert_eq!(layout[1]["transform"]["scale"], json!([2.0, 2.0]));
+        assert_eq!(layout[1]["spatial:shape"], json!([24, 32]));
+        assert_eq!(layout[1]["spatial:transform"], json!([20.0, 0.0, 500000.0, 0.0, -20.0, 5000000.0]));
+        assert_eq!(layout[2]["derived_from"], "1");
+        assert_eq!(layout[2]["transform"]["scale"], json!([2.0, 2.0]));
+        assert_eq!(layout[2]["spatial:transform"], json!([40.0, 0.0, 500000.0, 0.0, -40.0, 5000000.0]));
+
+        // Opened at the root as the store of GDAL's layout: size, georeferencing, values, overviews.
+        let same = |p: &Path| {
+            let (mut a, mut b) =
+                (crate::LazyRaster::open(gdal.to_str().unwrap()).unwrap(), crate::LazyRaster::open(p.to_str().unwrap()).unwrap());
+            assert_eq!((b.width(), b.height()), (cols, rows));
+            assert_eq!(b.geo_transform(), a.geo_transform());
+            assert_eq!(b.overviews(), a.overviews());
+            assert_eq!(b.overviews(), [(32, 24), (16, 12)]);
+            assert_eq!(read(p).unwrap().raster.crs.epsg, Some(32632));
+            for overview in [None, Some(0), Some(1)] {
+                let options = crate::WindowOptions { bands: vec![1], overview };
+                let (w, h) = b.level_size(overview).unwrap();
+                let window = crate::Window::new(0, 0, w, h);
+                let (x, y) = (a.read_window(window, &options).unwrap(), b.read_window(window, &options).unwrap());
+                assert_eq!(x.raster.data_f32().unwrap(), y.raster.data_f32().unwrap(), "{overview:?}");
+                assert_eq!(
+                    (x.raster.x_min, x.raster.y_min, x.raster.cell_size_x),
+                    (y.raster.x_min, y.raster.y_min, y.raster.cell_size_x),
+                    "{overview:?}"
+                );
+            }
+        };
+        same(&p);
+
+        // Zarr v2 with names of its own, in the consolidated metadata.
+        let named = write(
+            "named",
+            &[
+                ("GEOREFERENCING_CONVENTION", "SPATIAL_PROJ"),
+                ("OVERVIEW_LEVELS", "2,4"),
+                ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"),
+                ("MULTISCALES_LEVEL_NAMES", "r10m, r20m,r40m"),
+            ],
+        )
+        .unwrap();
+        let consolidated: Value = serde_json::from_slice(&std::fs::read(named.join(".zmetadata")).unwrap()).unwrap();
+        for key in ["r10m/.zgroup", "r10m/named/.zarray", "r20m/named/.zarray", "r40m/Y/.zarray"] {
+            assert!(consolidated["metadata"].get(key).is_some(), "{key}");
+        }
+        let root: Value = serde_json::from_slice(&std::fs::read(named.join(".zattrs")).unwrap()).unwrap();
+        assert_eq!(root["multiscales"]["layout"][2]["derived_from"], "r20m");
+        same(&named);
+
+        // Without overviews: the full resolution alone in its group, under a layout of one level.
+        let one = write("one", &[("FORMAT", "ZARR_V3"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS")]).unwrap();
+        assert!(one.join("0/one/zarr.json").exists());
+        assert_eq!(read(&one).unwrap().raster.data_f32().unwrap(), &values[..]);
+        assert!(crate::LazyRaster::open(one.to_str().unwrap()).unwrap().overviews().is_empty());
+
+        // Refused before anything is written.
+        for (name, co, message) in [
+            ("layout", vec![("MULTISCALES_LAYOUT", "PYRAMID")], "Zarr multiscales layout 'PYRAMID' is not supported (GDAL, LEVEL_GROUPS)"),
+            ("gdal_names", vec![("MULTISCALES_LEVEL_NAMES", "a")], "MULTISCALES_LEVEL_NAMES needs MULTISCALES_LAYOUT=LEVEL_GROUPS"),
+            (
+                "count",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a")],
+                "MULTISCALES_LEVEL_NAMES 'a' has 1 name, 2 expected (the full resolution and each of OVERVIEW_LEVELS)",
+            ),
+            (
+                "repeated",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,a")],
+                "MULTISCALES_LEVEL_NAMES 'a,a': 'a' repeats another level's name, its case aside",
+            ),
+            (
+                "parent",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,../b")],
+                "MULTISCALES_LEVEL_NAMES 'a,../b': '../b' has a path separator in it",
+            ),
+            (
+                "case",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "R10m,r10m")],
+                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' repeats another level's name, its case aside",
+            ),
+            (
+                "unicode",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Ré,ré")],
+                "MULTISCALES_LEVEL_NAMES 'Ré,ré': 'ré' repeats another level's name, its case aside",
+            ),
+            (
+                "sigma",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Σ,ς")],
+                "MULTISCALES_LEVEL_NAMES 'Σ,ς': 'ς' repeats another level's name, its case aside",
+            ),
+            (
+                "url",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,r#0")],
+                "MULTISCALES_LEVEL_NAMES 'a,r#0': 'r#0' has '#' or '%' in it, which a URL of the store reads otherwise",
+            ),
+            (
+                "escape",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,r%200")],
+                "MULTISCALES_LEVEL_NAMES 'a,r%200': 'r%200' has '#' or '%' in it, which a URL of the store reads otherwise",
+            ),
+            (
+                "windows",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,b:c")],
+                "MULTISCALES_LEVEL_NAMES 'a,b:c': 'b:c' has a character Windows refuses in it",
+            ),
+            (
+                "device",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,com1.x")],
+                "MULTISCALES_LEVEL_NAMES 'a,com1.x': 'com1.x' is a Windows device name",
+            ),
+            (
+                "superscript",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,LPT²")],
+                "MULTISCALES_LEVEL_NAMES 'a,LPT²': 'LPT²' is a Windows device name",
+            ),
+            (
+                "console",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,conin$")],
+                "MULTISCALES_LEVEL_NAMES 'a,conin$': 'conin$' is a Windows device name",
+            ),
+            (
+                "trailing",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,b.")],
+                "MULTISCALES_LEVEL_NAMES 'a,b.': 'b.' ends with '.', which Windows leaves out",
+            ),
+        ] {
+            assert_eq!(write(name, &co).unwrap_err().to_string(), message);
+            assert!(!dir.path().join(format!("{name}.zarr")).exists());
         }
     }
 

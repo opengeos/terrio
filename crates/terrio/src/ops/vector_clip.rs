@@ -182,7 +182,8 @@ impl ClipRegion {
 
 /// Clips features to a region, preserving attributes, schema, layer name and CRS.
 /// Null/empty results are omitted. Single-type layers split multipart results and
-/// omit lower-dimensional contacts; multi-type layers retain their declared type.
+/// omit lower-dimensional contacts; multi-type layers keep their declared type, or its straight
+/// counterpart for curves: curves become straight segments.
 /// Unspecified/collection layers retain boundary-only line/point intersections.
 /// Output feature IDs are sequential from 1, including after multipart splitting.
 /// Invalid geometries and explicit known/unknown CRS mismatches are errors.
@@ -214,7 +215,8 @@ pub fn clip(layer: &Layer, region: &ClipRegion) -> Result<Layer> {
     }
     let mask = Mask::new(polygons(geometry, 0)?).with_noded_lines();
     let keep_lower = matches!(layer.geom_type, None | Some(GeometryType::GeometryCollection));
-    let mut out = super::geometry::header(layer, layer.geom_type);
+    // The mask strokes curves, so the parts are straight.
+    let mut out = super::geometry::header(layer, layer.geom_type.map(GeometryType::to_linear));
     // The pool pays off only for many features.
     let chunked = crate::par::threads() > 1 && layer.features.len() >= 512;
     out.features = clip_features(layer, &mask, keep_lower, chunked)?;
@@ -787,7 +789,9 @@ fn fit_type(parts: Vec<Geometry>, ty: Option<GeometryType>) -> Vec<Geometry> {
     if parts.is_empty() {
         return vec![];
     }
-    match ty.map(GeometryType::to_linear) {
+    // Clipped curves are straight segments.
+    let ty = ty.map(GeometryType::to_linear);
+    match ty {
         Some(T::Point | T::LineString | T::Polygon) => parts.into_iter().filter(|g| Some(g.geom_type()) == ty).collect(),
         Some(T::MultiPoint) => {
             let cs = parts.into_iter().filter_map(|g| if let Geometry::Point(c) = g { Some(c) } else { None }).collect::<Vec<_>>();
@@ -845,6 +849,42 @@ mod tests {
     }
     fn bbox() -> ClipRegion {
         ClipRegion::bbox([0., 0., 2., 2.], None).unwrap()
+    }
+    /// A layer declared with any type keeps its clipped features. Curves become straight segments, and
+    /// the declared type the straight one, which a GeoPackage can keep.
+    #[test]
+    fn layers_of_every_type_keep_their_clipped_features() {
+        use GeometryType as T;
+        let arc = "CIRCULARSTRING (-1 1,1 1.5,3 1)";
+        let line = "COMPOUNDCURVE ((-1 0.5,1 0.5),CIRCULARSTRING (1 0.5,2 1,3 0.5))";
+        let area = "CURVEPOLYGON (COMPOUNDCURVE ((-1 0.5,1 0.5),CIRCULARSTRING (1 0.5,1.5 1,1 1.5),(1 1.5,-1 1.5,-1 0.5)))";
+        for (wkt, declared, clipped) in [
+            ("POINT (1 1)", T::Point, T::Point),
+            ("LINESTRING (-1 1,3 1)", T::LineString, T::LineString),
+            ("POLYGON ((-1 0.5,1 0.5,1 1.5,-1 1.5,-1 0.5))", T::Polygon, T::Polygon),
+            (arc, T::CircularString, T::LineString),
+            (line, T::CompoundCurve, T::LineString),
+            (area, T::CurvePolygon, T::Polygon),
+            (&format!("MULTICURVE ({arc})"), T::MultiCurve, T::MultiLineString),
+            (&format!("MULTISURFACE ({area})"), T::MultiSurface, T::MultiPolygon),
+        ] {
+            let untyped = clip(&layer(wkt, None), &bbox()).unwrap();
+            assert_eq!(untyped.features.len(), 1, "{wkt}");
+            let out = clip(&layer(wkt, Some(declared)), &bbox()).unwrap();
+            assert_eq!(out.geom_type, Some(clipped), "{wkt}");
+            assert_eq!(out.features.len(), 1, "{wkt}");
+            assert_eq!(out.features[0].geometry.as_ref().unwrap().geom_type(), clipped, "{wkt}");
+            assert_eq!(out.features[0].attributes, [FieldValue::Integer(5)], "{wkt}");
+            for preserve_declared_geometry_type in [false, true].into_iter().filter(|_| cfg!(feature = "sqlite")) {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("out.gpkg").to_str().unwrap().to_string();
+                let options = crate::VectorWriteOptions { preserve_declared_geometry_type, ..Default::default() };
+                crate::write_vector(std::slice::from_ref(&out), &path, &options).unwrap();
+                let back = crate::open_vector(&path, &Default::default()).unwrap().layers.remove(0);
+                assert_eq!((back.geom_type, back.features.len()), (Some(clipped), 1), "{wkt}");
+                assert_eq!(back.features[0].geometry.as_ref().unwrap().geom_type(), clipped, "{wkt}");
+            }
+        }
     }
     /// A polygon inside the region keeps all its vertices, and a clipped one those collinear with
     /// their neighbours on the result's boundary, as `gdal vector clip` (GDAL 3.13.3, GEOS) keeps

@@ -437,20 +437,24 @@ Command-group progress:
       (`ogr2ogr -append`: 6.7 s).
 - [x] Zarr 2 and 3, and GeoZarr conventions. Done: GeoZarr's `spatial:`, `proj:` and `multiscales`
       conventions read (multiscales levels as overviews, read by window) and written
-      (`GEOREFERENCING_CONVENTION=SPATIAL_PROJ`, overviews laid out as GDAL lays them out, and v3
-      shards with `SHARD_SIZE`), and CF grid mappings written as rioxarray writes them; remote
-      stores (HTTP(S), S3, Google Cloud Storage, Azure, and GDAL's `/vsicurl/`-style names) read in
-      place, Zarr 2 and 3 with consolidated metadata, the v3 sharding codec (shard indexes, then
-      only the inner chunks needed), float16 and the `scale_offset`/`cast_value` codecs, windows
-      fetching only the chunks they touch in parallel, GeoZarr multiscales as overviews;
-      identical to GDAL's Zarr driver and xarray on EOPF Sentinel-2 (v2 and sharded GeoZarr v3),
-      NOAA HRRR on S3, CMIP6 on GCS and Daymet on Azure
+      (`GEOREFERENCING_CONVENTION=SPATIAL_PROJ`, overviews laid out as GDAL lays them out, or every
+      level in a group of its own with `MULTISCALES_LAYOUT=LEVEL_GROUPS`, and v3 shards with
+      `SHARD_SIZE`), and CF grid mappings written as rioxarray writes them; remote stores (HTTP(S),
+      S3, Google Cloud Storage, Azure, and GDAL's `/vsicurl/`-style names) read in place, Zarr 2 and
+      3 with consolidated metadata, the v3 sharding codec (shard indexes, then only the inner chunks
+      needed), float16 and the `scale_offset`/`cast_value` codecs, windows fetching only the chunks
+      they touch in parallel, GeoZarr multiscales as overviews; identical to GDAL's Zarr driver and
+      xarray on EOPF Sentinel-2 (v2 and sharded GeoZarr v3), NOAA HRRR on S3, CMIP6 on GCS and
+      Daymet on Azure
       (`scripts/compare_remote_zarr.py`); remote groups without consolidated metadata listed
       through the object store's listing (S3 and S3-compatible, Google Cloud Storage, Azure), and
       a group's arrays listed as GDAL's subdatasets, identical to `gdalinfo` on an OME-Zarr image
       of EBI's S3 and on CMIP6 on GCS; arrays of more than three dimensions read with their
       other dimensions as bands, as GDAL reads them, identical to GDAL on CMIP6's 4D air
-      temperature on GCS (37,620 bands, `DIM_*` metadata included).
+      temperature on GCS (37,620 bands, `DIM_*` metadata included). GeoZarr pyramids written in
+      bounded memory: a file converted with `OVERVIEW_LEVELS` and a dask array written by blocks
+      take the base level by strips and each overview from the level above, a strip at a time,
+      to the bytes of the store written whole (#1906).
 - [x] KML/KMZ, GPX, GML, TopoJSON.
 - [x] GML repeated and `maxOccurs` properties retain typed list values and OGR list
       metadata through file, memory, streaming and schema reads

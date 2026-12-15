@@ -6093,6 +6093,7 @@ mod tests {
                 }
                 crate::write_raster_dataset(&raster(300), path.to_str().unwrap(), &options).unwrap();
                 std::fs::hard_link(&path, &link).unwrap();
+                let old = std::fs::read(&path).unwrap();
                 write(&path);
                 write(&fresh);
                 let expected = std::fs::read(&fresh).unwrap();
@@ -6101,6 +6102,8 @@ mod tests {
                 // and renamed over it, and the link keeps the old file (see `stage_existing`).
                 if cfg!(unix) || !streamed {
                     assert_eq!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}, link");
+                } else {
+                    assert_eq!(std::fs::read(&link).unwrap(), old, "{driver:?}, streamed {streamed}, link");
                 }
             }
         }
