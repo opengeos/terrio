@@ -2016,8 +2016,11 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     // and avoid per-strip channel wakeups; small chunk counts keep batch = 1 for load balance.
     let batch = (chunks.len() / (workers * 4)).clamp(1, 32);
     const CHANNEL_BATCH_BYTES: usize = 512 * 1024;
-    // A bounded queue: decoding never runs far ahead of placing.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<crate::Result<Vec<DecodedChunk>>>(workers * 2);
+    // A bounded queue: decoding never runs far ahead of placing. Each slot holds up to `batch`
+    // chunks (or `CHANNEL_BATCH_BYTES`), so scale the slot count down with `batch` instead of
+    // buffering `workers * 2` full batches in flight at once.
+    let channel_cap = (workers * 2 / batch).max(2);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<crate::Result<Vec<DecodedChunk>>>(channel_cap);
     let barrier = TaskBarrier::new(workers);
     let mut tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(workers);
     for _ in 0..workers {
