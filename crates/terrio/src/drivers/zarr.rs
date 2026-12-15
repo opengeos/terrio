@@ -2608,7 +2608,8 @@ fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
 /// ([`SpatialRef::parse_literal`], whose WKT reader is meant to refuse what GDAL 3.13.3's
 /// `importFromWkt` refuses; unverified against GDAL itself): an empty one is skipped, and any
 /// other is passed over. Its leading byte-order marks are skipped with its leading whitespace, as
-/// in the stored definition of a vector driver (`stored_crs::definition`). Without the CRS engine (`ENGINE` false), only the EPSG code they name.
+/// in the stored definition of a vector driver (`stored_crs::definition`). Without the CRS engine
+/// (`ENGINE` false), only the EPSG code they name.
 ///
 /// [`SpatialRef::parse_literal`]: crate::crs::SpatialRef::parse_literal
 fn proj_crs_read<const ENGINE: bool>(a: &Value) -> (Option<CrsInfo>, Option<(&str, crate::Error)>) {
@@ -4661,10 +4662,10 @@ mod tests {
         let time_crs_with_id = "TIMECRS[\"t\",ID[\"EPSG\",32631]]";
         let fitted_cs = "FITTED_CS[\"x\",PARAM_MT[\"Affine\"],PROJCS[\"y\",AUTHORITY[\"EPSG\",\"32631\"]],AUTHORITY[\"EPSG\",\"32631\"]]";
         let deep = format!("PROJCS[\"x\",{}AUTHORITY[\"EPSG\",\"32631\"]{}]", "FOO[".repeat(200), "]".repeat(200));
-        let shaped = [time_crs, " PROJCRS[\"x\"] ", time_crs_with_id, fitted_cs, deep.as_str()];
-        let unshaped = ["PROJCRS[\"x\",BASEGEOGCRS[", "FOO[\"x\"]", "PROJCRS[\"x\"] trailing"].into_iter().chain(not_wkt);
-        for unreadable in shaped.into_iter().chain(unshaped) {
-            let kept = shaped.contains(&unreadable);
+        let kept_inputs = [time_crs, " PROJCRS[\"x\"] ", time_crs_with_id, fitted_cs, deep.as_str()];
+        let refused_inputs = ["PROJCRS[\"x\",BASEGEOGCRS[", "FOO[\"x\"]", "PROJCRS[\"x\"] trailing"].into_iter().chain(not_wkt);
+        for unreadable in kept_inputs.into_iter().chain(refused_inputs) {
+            let kept = kept_inputs.contains(&unreadable);
             // Each input given to the CRS engine (shaped as WKT) is one it refuses. The others
             // never reach it: it reads some of them (`EPSG:32631`) elsewhere.
             assert!(!kept || wkt_shaped(unreadable), "{unreadable}");
