@@ -1168,13 +1168,16 @@ impl SpatialRef {
     /// # Ok::<(), terrio_crs::Error>(())
     /// ```
     pub fn vertical_axis(&self) -> Option<VerticalAxis> {
-        // A vertical CRS alone, by its code or its WKT (`VERT_CS`, ESRI's `VERTCS`, `VERTCRS`).
+        // A vertical CRS alone, by its code or its WKT (`VERT_CS`, ESRI's `VERTCS`, `VERTCRS`). A
+        // WKT whose unit is unreadable (not a positive number) has no axis to give: `None`.
         if let Some(code) = self.epsg
             && let Some(v) = epsg::vertical(code)
         {
             return Some(VerticalAxis { epsg: Some(code), to_meter: v.to_meter, down: v.down });
         }
-        if let Some(w) = self.wkt.as_deref()
+        // A PROJ string beside the WKT defines the CRS instead, as `Def::build` reads it.
+        if self.proj4.is_none()
+            && let Some(w) = self.wkt.as_deref()
             && keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS)
         {
             let (to_meter, down) = vertical_axis(w)?;

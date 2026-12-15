@@ -112,3 +112,16 @@ fn geoid_grid_proj_strings_give_their_vertical_unit_as_proj() {
         assert!(!down, "{proj}: direction");
     }
 }
+
+#[test]
+fn a_proj_string_beside_a_vertical_wkt_gives_its_axis() {
+    // A SpatialRef with both is read by its PROJ string, as for transformations: PROJ 9.9.0 reads
+    // this one as a compound CRS with heights in metres, up (as above), not the WKT's feet down.
+    let crs = SpatialRef {
+        epsg: None,
+        wkt: Some(r#"VERT_CS["custom depth",VERT_DATUM["d",2005],UNIT["foot",0.3048],AXIS["Depth",DOWN]]"#.into()),
+        proj4: Some("+proj=longlat +datum=WGS84 +geoidgrids=egm96_15.gtx +type=crs".into()),
+        esri: None,
+    };
+    assert_eq!(axis(&crs), Some((None, 1.0, false)));
+}
