@@ -918,7 +918,12 @@ impl Parser {
                         class.has_oid = true;
                         self.skip_statement()?;
                     }
-                    "NO" => self.skip_statement()?,
+                    // The grammar has only `NO OID`.
+                    "NO" => {
+                        self.i += 1;
+                        self.expect_kw("OID")?;
+                        self.skip_statement()?;
+                    }
                     "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
                         self.reads();
                         self.skip_statement()?;
@@ -1034,7 +1039,12 @@ impl Parser {
                         association.has_oid |= matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "AS");
                         self.skip_statement()?;
                     }
-                    "NO" | "CARDINALITY" => self.skip_statement()?,
+                    "NO" => {
+                        self.i += 1;
+                        self.expect_kw("OID")?;
+                        self.skip_statement()?;
+                    }
+                    "CARDINALITY" => self.skip_statement()?,
                     "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
                         self.reads();
                         self.skip_statement()?;
@@ -2588,6 +2598,22 @@ mod tests {
         assert_eq!(metavalue(&body), Ok(Some("Dos".to_string())));
         let body: Vec<char> = "ili2db.dispName=\"\tBox \"".chars().collect();
         assert_eq!(metavalue(&body), Ok(Some("Box".to_string())), "the white space at its ends goes");
+    }
+
+    #[test]
+    fn ili_no_is_followed_by_oid_as_in_ili2c() {
+        // Checked against ili2gpkg 5.3.1: `NO CARDINALITY` is refused (`expecting "OID"`).
+        let parses = |body: &str| {
+            let text = format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\nTOPIC T = CLASS A = END A; CLASS B = END B; {body} END T;\nEND M.\n"
+            );
+            parse(text.as_bytes()).is_ok()
+        };
+        assert!(parses("CLASS C = NO OID; END C;"));
+        assert!(!parses("CLASS C = NO CARDINALITY; END C;"));
+        assert!(parses("ASSOCIATION X = NO OID; a -- {0..*} A; b -- {0..1} B; END X;"));
+        assert!(parses("ASSOCIATION X = a -- {0..*} A; b -- {0..1} B; CARDINALITY = {0..*}; END X;"));
+        assert!(!parses("ASSOCIATION X = NO CARDINALITY; a -- {0..*} A; b -- {0..1} B; END X;"));
     }
 
     #[test]

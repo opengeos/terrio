@@ -4039,7 +4039,8 @@ opens the result: a model of one class, with no objects, was imported into it an
 and `!!@ ili2db.dispName` names a class or an attribute, as in ili2gpkg. The `!!@` lines before one
 element are read as one annotation, joined with `;`. With `--ili2db`, one that is not `key=value`
 pairs, such as `!!@ flag` or an unquoted value with a space, is refused before a model, topic, class,
-structure, association, view, function, constraint, attribute or role, as in ili2gpkg. Before other
+structure, association, view, function, constraint, attribute, role, enumeration element or domain
+name (the one after `DOMAIN`), as in ili2gpkg. Before other
 keywords (`DOMAIN`, `UNIT`, `OID`, `BASKET`, `END`) and at the end of the file it is ignored, and the
 plain import ignores it everywhere.
 
