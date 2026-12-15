@@ -5297,12 +5297,13 @@ impl ZarrWriter {
     /// # Errors
     /// When the store was removed, or a level cannot be read or written (some of its chunks may be written).
     pub fn finish(&self) -> Result<()> {
-        self.finish_reading(None)
+        self.finish_reading(None, None)
     }
 
     /// [`ZarrWriter::finish`], computing `per_read` rows of a level from each read of the level above (by
-    /// default, as many as about 64 MB of it holds).
-    fn finish_reading(&self, per_read: Option<usize>) -> Result<()> {
+    /// default, as many as about 64 MB of it holds), and writing each level in strips of `strip` rows rounded up to
+    /// whole chunk or shard rows (by default, about 64 MB).
+    fn finish_reading(&self, per_read: Option<usize>, strip: Option<usize>) -> Result<()> {
         let removed = self.removed.read().unwrap_or_else(|e| e.into_inner());
         if *removed {
             return Err(Error::InvalidArgument("the store was removed".into()));
@@ -5316,7 +5317,10 @@ impl ZarrWriter {
             // About 64 MB of values, counted as 8-byte values, a whole number of chunk rows, or of shard
             // rows (a shard is written at once): at least one.
             let unit_rows = level.shard.as_ref().map_or(chunk_rows, |s| s[nd - 2]);
-            let rows = crate::ops::strips::strip_rows(w, step.bands, 8, Some(unit_rows));
+            let rows = match strip {
+                Some(n) => n.max(1).div_ceil(unit_rows) * unit_rows,
+                None => crate::ops::strips::strip_rows(w, step.bands, 8, Some(unit_rows)),
+            };
             // The rows of a strip are computed a few at a time, each from about 64 MB of the level above
             // (its rows as read, and as samples), however many of its rows an overview row needs: whole
             // chunk rows of it, so that each of its chunks is decoded once.
@@ -6748,6 +6752,54 @@ mod tests {
         }
     }
 
+    /// Overviews written in strips of one chunk row, or of one shard row, at a time (several strips of
+    /// each level, each written at its own chunk or shard origin) are those of one strip a level: the
+    /// store written whole, byte for byte, for nearest neighbour and averaging, with and without shards.
+    #[test]
+    fn overviews_written_in_strips_of_a_unit_row_are_those_written_whole() {
+        let (cols, rows) = (90, 150);
+        let values: Vec<u16> = (0..2 * rows * cols).map(|i| ((i * 7919) % 1009) as u16 + 1).collect();
+        let r = common::make_raster(
+            cols,
+            rows,
+            2,
+            RasterData::U16(values.clone()),
+            [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+            CrsInfo { epsg: Some(32631), ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let header = RasterDataset::with_driver(
+            Raster { data: RasterData::new_filled(DataType::U16, 0, 0.0), ..r.clone() },
+            RasterDriver::Zarr,
+            false,
+        );
+        for (resampling, shard) in [("NEAREST", None), ("AVERAGE", None), ("NEAREST", Some("band=2,y=32,x=32")), ("AVERAGE", Some("32"))] {
+            let mut co =
+                vec![("FORMAT", "ZARR_V3"), ("BLOCKSIZE", "1,16,16"), ("OVERVIEW_LEVELS", "2,3"), ("OVERVIEW_RESAMPLING", resampling)];
+            co.extend(shard.map(|s| ("SHARD_SIZE", s)));
+            let options = crate::RasterWriteOptions {
+                creation_options: co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let whole = dir.path().join("whole").join("a.zarr");
+            std::fs::create_dir(whole.parent().unwrap()).unwrap();
+            let ds = RasterDataset::with_driver(r.clone(), RasterDriver::Zarr, false);
+            crate::write_raster_dataset(&ds, whole.to_str().unwrap(), &options).unwrap();
+            let strips = dir.path().join("strips").join("a.zarr");
+            std::fs::create_dir(strips.parent().unwrap()).unwrap();
+            let writer = ZarrWriter::create(strips.to_str().unwrap(), &header, &options).unwrap();
+            writer.write_block([0, 0, 0], [2, rows, cols], &RasterData::U16(values.clone())).unwrap();
+            // One row, rounded up to a chunk row (16) or a shard row (32): 75 and 50 overview rows in
+            // several strips, the last ragged.
+            writer.finish_reading(None, Some(1)).unwrap();
+            let (written, expected) = (tree(&strips), tree(&whole));
+            assert!(expected.keys().any(|k| k.starts_with("ovr_3x/a/c/0/1/")), "{:?}", expected.keys());
+            assert_eq!(written, expected, "{resampling}, shards {shard:?}");
+        }
+    }
+
     /// Overviews computed from reads of a row or three of a level at a time (as a level of a large
     /// factor is, to bound what is read of the level above) are those computed from one read of
     /// each strip, for nearest neighbour and averaging, of one band and of two; and a block that is
@@ -6786,7 +6838,7 @@ mod tests {
                 std::fs::create_dir(path.parent().unwrap()).unwrap();
                 let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
                 writer.write_block([0, 0, 0], [bands, rows, cols], &RasterData::F32(values.clone())).unwrap();
-                writer.finish_reading(per_read).unwrap();
+                writer.finish_reading(per_read, None).unwrap();
                 trees.push(tree(&path));
             }
             assert_eq!(trees[1], trees[0], "{resampling}: a row a read");
