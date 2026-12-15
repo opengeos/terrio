@@ -1954,19 +1954,20 @@ impl Drop for TaskBarrierGuard {
 #[cfg(all(test, not(target_family = "wasm")))]
 static RECORDED_DECODE_WORKERS: std::sync::Mutex<Option<Vec<std::thread::ThreadId>>> = std::sync::Mutex::new(None);
 
+/// Queue slots for [`decode_in_threads`]: about `workers * 2` chunks in flight. The floor of 2
+/// keeps `sync_channel` from becoming a rendezvous channel, so when `batch` exceeds `workers` up
+/// to `2 * batch` chunks can be queued (each slot still bounded by its bytes).
+#[cfg(not(target_family = "wasm"))]
+fn decode_channel_capacity(workers: usize, batch: usize) -> usize {
+    (workers * 2 / batch.max(1)).max(2)
+}
+
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). An explicit
 /// thread limit counts the caller and leaves codecs that use the CPU pool to the primary decoder.
 /// Returns how many of the first chunks were decoded: a thread that cannot open the file leaves
 /// its share to the caller.
-/// Queue slots for [`decode_in_threads`]: about `workers * 2` chunks in flight whatever the batch
-/// size, floored at 2 so `sync_channel` never degenerates to a rendezvous channel.
-#[cfg(not(target_family = "wasm"))]
-fn decode_channel_capacity(workers: usize, batch: usize) -> usize {
-    (workers * 2 / batch.max(1)).max(2)
-}
-
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
