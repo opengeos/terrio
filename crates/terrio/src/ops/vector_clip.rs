@@ -182,8 +182,8 @@ impl ClipRegion {
 
 /// Clips features to a region, preserving attributes, schema, layer name and CRS.
 /// Null/empty results are omitted. Single-type layers split multipart results and
-/// omit lower-dimensional contacts; multi-type layers retain their declared type.
-/// Curves become straight segments, and a declared curve type its straight counterpart.
+/// omit lower-dimensional contacts; multi-type layers keep their declared type, or its straight
+/// counterpart for curves: curves become straight segments.
 /// Unspecified/collection layers retain boundary-only line/point intersections.
 /// Output feature IDs are sequential from 1, including after multipart splitting.
 /// Invalid geometries and explicit known/unknown CRS mismatches are errors.
