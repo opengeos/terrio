@@ -101,6 +101,52 @@ appearance require a separate future design.
 - [ ] Mutation/idempotency metadata and conditional command effects, shared with
       MCP hints, as a separate follow-up.
 
+## Polars plugin
+
+Vector layers as Polars LazyFrames and terrio's vector operations as Polars expressions, so that
+they run inside lazy and streaming queries rather than after a round trip through Arrow. A
+separate wheel, `terrio-polars`, built with `pyo3-polars` against one pinned Polars release, so
+that neither `crates/terrio` nor the `terrio` wheel depends on Polars and the Polars upgrade cadence
+stays out of the core. The kernels stay in `crates/terrio`; the plugin only adapts Arrow arrays
+and Polars schemas.
+
+- Geometry columns are GeoArrow extension types, WKB or native (the encodings `terrio::arrow`
+  already reads and writes), with the CRS as PROJJSON in the column's `crs` metadata. Columns
+  therefore interchange with GeoPolars and GeoPandas without conversion. The namespace is
+  `.terrio`, not `.geo`, so that both plugins can be loaded together.
+- Every expression declares its output type, so that a wrong geometry type or a CRS mismatch
+  fails at `collect_schema()`, before any data is read.
+- Two-input expressions refuse inputs in different CRSs with an error that names both and points
+  to `to_crs`, and refuse a column with a CRS paired with one without. This is the rule
+  `ops::layer_algebra` and `ops::topology::overlay` already apply, compared with
+  `SpatialRef::same_as`.
+- Lengths, areas and distances on geographic CRSs are ellipsoidal by default, in metres, with a
+  `method="planar"` option, once the core provides geodesic measures.
+
+Steps:
+
+- [ ] Chunk kernels in `crates/terrio`: element-wise geometry operations on Arrow arrays, one
+      batch at a time, without building a `Layer`. The existing `Layer` operations then call them.
+- [ ] `terrio_polars.scan_vector(path, layer=, bbox=, columns=)` as a Polars IO source, for
+      every format `open_vector` reads. Column projection and bounding boxes are pushed down to
+      terrio's streaming readers: the FlatGeobuf index, GeoParquet row groups, the GeoPackage
+      R-tree and remote range reads. Also `write_vector`/`sink_vector` from a LazyFrame's batches.
+      Bytes read are measured against a full scan.
+- [ ] Constructors and conversions: `point(x, y, crs=)`, `from_wkb`, `from_wkt`, `to_wkb`,
+      `to_wkt`, `to_geojson`, `set_crs`, `to_crs`.
+- [ ] Unary operations, with the options of their `terrio` counterparts: `area`, `length`,
+      `bounds`, `centroid`, `is_valid`, `make_valid`, `simplify`, `segmentize`, `convex_hull`,
+      `concave_hull`, `swap_xy`, `buffer`.
+- [ ] Binary operations: `distance`, predicates (`intersects`, `contains`, `within`,
+      `touches`), and `intersection`, `difference`, `union` row by row.
+- [ ] Aggregations and joins: dissolve as an aggregation (`group_by(...).agg(...)`), and
+      `join_spatial` on an STRtree (`ops::strtree`) with the predicates above.
+- Validation: every expression compared with the `terrio` Python operation it wraps and, through
+  `scripts/conformance.py`, with OGR on real data; the in-memory and streaming engines give the
+  same results.
+- Out of scope: a GEOS or PROJ dependency, a Polars dependency in the Rust core, and the other
+  surfaces (the CLI/MCP, the Python API and JavaScript already expose the operations).
+
 ## Completed: Practical GDAL feature parity
 
 The items in [#238](https://github.com/opengeos/terrio/issues/238) are complete
