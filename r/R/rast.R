@@ -70,7 +70,8 @@
 #'   `sf::st_bbox()` or `terrio_ext`, in `crs`. Unnamed numerics are an error.
 #'   Defaults to `c(xmin = 0, ymin = 0, xmax = ncol, ymax = nrow)`.
 #' @param crs Coordinate reference system string (`"EPSG:4326"`, WKT, PROJ, or
-#'   PROJJSON) when constructing from a `matrix` or `array`.
+#'   PROJJSON) when constructing from a `matrix` or `array`. `ext`, `crs`,
+#'   `nodata`, `names` and `datatype` are an error for a file, URL or bytes.
 #' @param nodata Optional numeric nodata sentinel value.
 #' @param names Optional character vector of band names.
 #' @param datatype Storage pixel type for matrix/array inputs (default
@@ -101,6 +102,11 @@ tr_rast <- function(
   }
   if (inherits(x, "SpatRaster")) {
     return(as_terrio(x))
+  }
+  # A file, URL or bytes carry their own; refuse these rather than drop them.
+  if ((is.raw(x) || (is.character(x) && is.null(dim(x)))) &&
+    (nzchar(crs) || !is.null(ext) || !is.na(nodata) || !is.null(names) || !identical(datatype, "float64"))) {
+    stop("`ext`, `crs`, `nodata`, `names` and `datatype` apply only to a matrix or array; set them after opening a file, e.g. with `tr_crs<-`.", call. = FALSE)
   }
   if (is.raw(x)) {
     nm <- as.character(name)[1L]

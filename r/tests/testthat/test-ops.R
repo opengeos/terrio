@@ -235,3 +235,19 @@ test_that("review fixes: geom_cols checked, numeric coordinates exact, cog with 
   r <- tr_rast(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
   expect_error(tr_write(r, tempfile(fileext = ".png"), driver = "PNG", cog = TRUE), "conflicts")
 })
+
+test_that("review fixes: multi-band weights and file-read arguments are refused", {
+  r <- tr_rast(matrix(1:100, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
+  w2 <- tr_rast(array(1, c(10, 10, 2)), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
+  zones <- tr_vect("POLYGON ((1 1, 9 1, 9 9, 1 9, 1 1))", crs = "EPSG:4326")
+  expect_error(tr_zonal_stats(zones, r, weights = w2), "single-band")
+
+  f <- tempfile(fileext = ".tif")
+  tr_write(r, f)
+  expect_error(tr_rast(f, crs = "EPSG:3857"), "apply only")
+  expect_error(tr_rast(readBin(f, "raw", file.size(f)), nodata = 0), "apply only")
+
+  g <- tempfile(fileext = ".geojson")
+  tr_write(zones, g)
+  expect_error(tr_vect(g, crs = "EPSG:3857"), "carry their own")
+})

@@ -31,7 +31,7 @@ an error.}
 
 \item{crs}{Coordinate reference system string when constructing from text,
 WKB, or coordinates. For \code{sf}, \code{sfc} and \code{SpatVector} input it replaces
-the object's own CRS.}
+the object's own CRS. It is an error for a file or raw bytes.}
 
 \item{skip}{Number of initial features to skip (\code{0L} default).}
 

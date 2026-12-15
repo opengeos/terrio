@@ -183,7 +183,16 @@ fn zonal(
     weights: Option<&TrRast>,
 ) -> savvy::Result<Sexp> {
     let stats = stats.iter().map(|s| Statistic::parse(s.trim())).collect::<terrio::Result<Vec<_>>>().map_err(to_err)?;
-    let weights = weights.map(|w| w.to_lazy_handle().map(|lazy| ZonalWeight::new(lazy, 1))).transpose()?;
+    let weights = match weights {
+        Some(w) => {
+            let lazy = w.to_lazy_handle()?;
+            if lazy.band_count() != 1 {
+                return Err(savvy::Error::new("`weights` must be a single-band raster"));
+            }
+            Some(ZonalWeight::new(lazy, 1))
+        }
+        None => None,
+    };
 
     let eff_names = r.descriptions()?;
     let lazy = r.to_lazy_handle()?;

@@ -94,7 +94,7 @@
 #'   an error.
 #' @param crs Coordinate reference system string when constructing from text,
 #'   WKB, or coordinates. For `sf`, `sfc` and `SpatVector` input it replaces
-#'   the object's own CRS.
+#'   the object's own CRS. It is an error for a file or raw bytes.
 #' @param skip Number of initial features to skip (`0L` default).
 #' @param max_features Maximum number of features to read (`-1L` for all).
 #'   `ext`, `skip` and `max_features` apply when reading a file or raw bytes;
@@ -132,6 +132,9 @@ tr_vect <- function(
   from_memory <- !is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L]))
   if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
     stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
+  }
+  if (!from_memory && nzchar(crs)) {
+    stop("`crs` doesn't apply to a file or raw bytes, which carry their own; set it after reading with `tr_crs<-`.", call. = FALSE)
   }
   if (inherits(x, c("sf", "sfc", "SpatVector"))) {
     out <- as_terrio(x)
