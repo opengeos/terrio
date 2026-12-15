@@ -189,8 +189,9 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
 /// (all of them without one). Filtering twice changes nothing, so a driver's own filter is no
 /// reason to skip it. A CSV or XLSX layer read without coordinates has no geometry field and keeps
 /// every feature: GDAL 3.13.3 refuses a spatial filter on a layer with no geometry field, so it
-/// reads all of them. Other formats always have a geometry field, so a feature without a geometry
-/// is dropped there, even when no feature in the layer has one.
+/// reads all of them. Elsewhere a feature without a geometry is dropped, even when no feature in the
+/// layer has one: layers do not yet record whether they have a geometry field, so an attribute-only
+/// GeoParquet, FlatGeobuf, Shapefile or GeoPackage layer comes back empty where GDAL keeps its rows.
 pub(crate) fn keep_in_filter(mut layers: Vec<Layer>, driver: VectorDriver, options: &VectorOpenOptions) -> Vec<Layer> {
     let may_lack_geometry_field = matches!(driver, VectorDriver::CSV | VectorDriver::XLSX);
     if let Some(rect) = options.spatial_filter {
