@@ -1565,8 +1565,9 @@ fn overview_request(base: Request, level: usize, (ow, oh): (usize, usize), windo
 /// before the level's first pixel or end past its last by up to a level pixel, the level's
 /// offset, where the samples are taken from the level's edge pixels), and the integer window
 /// rounded from it, as `overview_request` rounds it, clamped to the level. `None`, the level
-/// declined, when the window reaches further past the level than a level pixel: the kernels
-/// read no farther than that past the window the level is read in.
+/// declined, when the window reaches further past the level than a level pixel (the kernels
+/// read no farther than that past the window the level is read in), and when the level's pixels
+/// run the other way from the level they are mapped from (a scale `ax` or `ay` not positive).
 fn placed_overview_request(
     base: Request,
     level: usize,
@@ -1575,6 +1576,9 @@ fn placed_overview_request(
     placed: Option<[f64; 4]>,
 ) -> Option<Request> {
     let Some([ax, bx, ay, by]) = placed else { return Some(overview_request(base, level, (ow, oh), window_sampling)) };
+    if ax <= 0.0 || ay <= 0.0 {
+        return None;
+    }
     let within = |off: f64, len: f64, a: f64, b: f64, n: usize| {
         let (start, end) = (a * off + b, a * (off + len) + b);
         start.min(end) >= -1.0 && start.max(end) <= n as f64 + 1.0

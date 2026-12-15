@@ -2237,16 +2237,20 @@ impl LazyRaster {
     }
 
     /// Where overview `to` is, in its pixels, of a pixel position of level `from` (`None` for full
-    /// resolution), when the source places `to` apart from the full resolution's transform scaled
-    /// to its size (a GeoZarr multiscales level's own `spatial:transform`, see
+    /// resolution), when the source places `to` or `from` apart from the full resolution's
+    /// transform scaled to its size (a GeoZarr multiscales level's own `spatial:transform`, see
     /// [`placed_apart`]): `[ax, bx, ay, by]`, a column `c` of `from` being column `ax * c + bx` of
-    /// `to` and a row `r` row `ay * r + by`, through ground coordinates. `None` for a level the
-    /// scaled transform places, whose pixels are mapped by the ratio of the levels' sizes, and
-    /// for rotated grids, whose axes are not mapped one by one.
+    /// `to` and a row `r` row `ay * r + by`, through ground coordinates. `None` when the scaled
+    /// transform places both, whose pixels are mapped by the ratio of the levels' sizes, and for
+    /// rotated grids, whose axes are not mapped one by one.
     pub(crate) fn placed_level_pixel_map(&self, from: Option<usize>, to: usize) -> Option<[f64; 4]> {
-        let placed = self.placed_overview_geo_transform(to)?;
+        let apart = |level: Option<usize>| level.is_some_and(|i| self.placed_overview_geo_transform(i).is_some());
+        if !apart(Some(to)) && !apart(from) {
+            return None;
+        }
+        let placed = self.level_geo_transform(Some(to)).ok()?;
         let f = self.level_geo_transform(from).ok()?;
-        if f[2] != 0.0 || f[4] != 0.0 {
+        if [f[2], f[4], placed[2], placed[4]].iter().any(|r| *r != 0.0) {
             return None;
         }
         Some([f[1] / placed[1], (f[0] - placed[0]) / placed[1], f[5] / placed[5], (f[3] - placed[3]) / placed[5]])

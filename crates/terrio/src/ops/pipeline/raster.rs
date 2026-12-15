@@ -57,8 +57,8 @@ impl View {
         let &(vw, vh) = self.overviews.get(level - 1).ok_or_else(|| Error::InvalidArgument("invalid view overview".into()))?;
         let placed = source.placed_level_pixel_map(None, level - 1);
         // A level placed apart maps centres through its affine map; another by the ratio of the
-        // sizes, multiplied before it is divided as it always was (`centre * (3 / 5)` floors
-        // otherwise than `centre * 3 / 5`).
+        // sizes, multiplied before it is divided (`centre * (3 / 5)` floors otherwise than
+        // `centre * 3 / 5`).
         let axis =
             |offset: usize, length: usize, start: usize, count: usize, view: usize, map: Option<(f64, f64)>, full: usize, source: usize| {
                 (start..start + count)

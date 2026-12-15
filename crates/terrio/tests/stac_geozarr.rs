@@ -465,7 +465,7 @@ fn crops_of_offset_multiscales_levels_sample_the_level_where_their_pixels_are() 
     assert_eq!((crop.width(), crop.height()), (4, 4));
     assert_eq!(crop.overviews(), [(2, 2)]);
     // The crop's level is its extent in 20 m pixels, whose centres (500030, 500050) are in the
-    // level's columns 0 and 1; by index, the crop's level took its columns 1 and 2.
+    // level's columns 0 and 1, not 1 and 2, the crop's window scaled onto the level.
     assert_eq!(crop.level_geo_transform(Some(0)).unwrap(), [500020.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
     let level = overview(&mut crop, Window::new(0, 0, 2, 2));
     assert_eq!(level.raster.data.to_f64_vec(), [0.0, 2.0, 12.0, 14.0]);
