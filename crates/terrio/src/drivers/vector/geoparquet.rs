@@ -1509,7 +1509,7 @@ impl ParquetEncoder {
             ParquetCompression::Brotli => Compression::BROTLI(BrotliLevel::try_new(level as u32).map_err(bad)?),
             #[cfg(feature = "libzstd")]
             ParquetCompression::Zstd => Compression::ZSTD(parquet::basic::ZstdLevel::try_new(level).map_err(bad)?),
-            // Encoded uncompressed, then compressed with `zrip` (`ParquetFileWriter::zstd`).
+            // Encoded uncompressed, then compressed with `zrip` (`geoparquet_zstd::compress_chunks`).
             #[cfg(not(feature = "libzstd"))]
             ParquetCompression::Zstd => Compression::UNCOMPRESSED,
             ParquetCompression::Lz4Raw => Compression::LZ4_RAW,

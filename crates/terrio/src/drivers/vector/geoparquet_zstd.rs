@@ -251,7 +251,7 @@ impl<R: ChunkReader> PageReader for ZstdPages<R> {
 /// is then compressed (a v2 data page's levels stay uncompressed, as the format has them) and
 /// written again, and the chunk's metadata takes the ZSTD codec, its new sizes and offsets, and an
 /// offset index of the new pages. Values, statistics, encodings, the column index and the bloom
-/// filter are the crate's. `zrip` writes levels up to 4, so a higher level is written at 4. The
+/// filter are the crate's. `zrip` writes levels -7 to 4, so another level is written at the nearest of them. The
 /// row group is held in memory twice meanwhile, uncompressed and compressed.
 pub(super) fn compress_chunks(
     chunks: Vec<parquet::arrow::arrow_writer::ArrowColumnChunk>,

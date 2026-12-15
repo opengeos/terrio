@@ -1052,7 +1052,7 @@ impl Dataset {
     /// `terrio convert --lco` takes them: CSV `GEOMETRY` and `SEPARATOR`, GeoJSON `RFC7946`, XLSX
     /// `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`,
     /// `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME`, FlatGeobuf `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` (`ZSTD` in every build;
-    /// levels above 4 are written at 4), vector tile `MAXZOOM`...; a name no writer of the output takes is
+    /// levels outside -7 to 4 are written at the nearest of them), vector tile `MAXZOOM`...; a name no writer of the output takes is
     /// an error, and outputs other than XLSX and vector tiles take both the CSV and
     /// the GeoJSON names, each for its own format only), for rasters `srcwin`, `overview`, `bands`, `compress`
     /// (GeoTIFF/COG: `NONE`, `LZW`, `DEFLATE`, `PACKBITS`, `ZSTD`, `LERC`, `LERC_DEFLATE`,
