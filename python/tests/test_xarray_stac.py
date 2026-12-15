@@ -7,6 +7,8 @@ the cube's grid.
 
 import copy
 import re
+import threading
+import time
 import warnings
 
 import numpy as np
@@ -21,7 +23,8 @@ from test_remote_reads import Server  # noqa: E402
 import terrio  # noqa: E402
 import terrio.rio as rio  # noqa: E402
 import terrio.xarray as txr  # noqa: E402
-from terrio.xarray import _io  # noqa: E402
+from terrio import _terrio  # noqa: E402
+from terrio.xarray import _io, _stac  # noqa: E402
 from terrio.xarray.exceptions import NoDataInBounds  # noqa: E402
 
 SIZE = 200
@@ -459,7 +462,6 @@ def test_a_raster_bands_nodata_is_the_value_masked(items):
 
 def test_reads_hold_the_http_cache_to_16_mib_unless_the_environment_sets_it(monkeypatch):
     from terrio.rio.env import getenv
-    from terrio.xarray import _stac
 
     for var in (
         "TERRIO_HTTP_MULTIRANGE",
@@ -506,8 +508,6 @@ def test_a_raster_bands_nodata_the_data_type_cannot_hold_is_the_files_instead(it
 
 
 def test_rasters_opened_for_their_grids_are_not_kept_until_read(items, cog_dir):
-    from terrio.xarray import _stac
-
     bare = _item(
         "a",
         "2023-07-05T10:30:00Z",
@@ -607,7 +607,6 @@ def test_a_resolution_given_as_an_array_is_accepted(items):
 
 def test_a_callers_env_reaches_the_threads_opening_items_without_proj(cog_dir, monkeypatch):
     from terrio.rio.env import Env
-    from terrio.xarray import _stac
 
     seen = []
     original = _stac._open_source
@@ -627,8 +626,6 @@ def test_a_callers_env_reaches_the_threads_opening_items_without_proj(cog_dir, m
 
 
 def test_an_assets_own_crs_overrides_the_items(items):
-    from terrio.xarray import _stac
-
     item = dict(items[0], properties=dict(items[0]["properties"], **{"proj:code": "EPSG:32632"}))
     asset = dict(item["assets"]["red"], **{"proj:epsg": 32631})
     assert _stac._entry(item, "red", asset).crs == "EPSG:32631"
@@ -653,8 +650,6 @@ def test_a_masked_cube_without_nodata_keeps_its_nans_when_written(items, tmp_pat
 
 
 def test_datetimes_keep_nine_fraction_digits_with_any_offset():
-    from terrio.xarray import _stac
-
     def at(text):
         return _stac._datetime({"id": "a", "properties": {"datetime": text}})
 
@@ -670,8 +665,6 @@ def test_datetimes_keep_nine_fraction_digits_with_any_offset():
 
 
 def test_an_asset_with_a_null_crs_does_not_inherit_its_items(items):
-    from terrio.xarray import _stac
-
     item = dict(items[0], properties=dict(items[0]["properties"], **{"proj:code": "EPSG:32631"}))
     asset = {k: v for k, v in item["assets"]["red"].items() if not k.startswith("proj:")}
     asset["proj:code"] = None
@@ -700,8 +693,6 @@ def test_items_with_different_nodata_or_scales_are_written_as_floats(items, tmp_
 
 
 def test_an_asset_with_its_own_crs_takes_none_of_its_items_grid(items):
-    from terrio.xarray import _stac
-
     props = dict(items[0]["properties"], **{"proj:transform": [10, 0, 0, 0, -10, 0]})
     props["proj:shape"] = [5, 5]
     item = dict(items[0], properties=props)
@@ -1175,9 +1166,97 @@ def test_an_item_at_the_antimeridian_needs_no_area(tmp_path, crs, grid, resampli
 
 
 def test_bounds_stretched_by_a_projection_are_bounds():
-    from terrio.xarray import _stac
-
     # The last of the 20 steps up to the pole makes most of the height, without a jump.
     box = _stac._bounds_in("EPSG:4326", "EPSG:3857", (0.0, 0.0, 1.0, 89.999999))
     assert box is not None and box[0] < 1 and box[1] < 1 and box[3] > 1e8
     assert _stac._bounds_in("EPSG:4326", "EPSG:3857", (179.0, 0.0, 181.0, 1.0)) is None
+
+
+@pytest.mark.parametrize("scheduler", ["synchronous", "threads"])
+@pytest.mark.parametrize("masked", [False, True])
+def test_a_block_of_several_time_steps_reads_them_at_once(
+    items, next_zone, monkeypatch, masked, scheduler
+):
+    cube = [*items, next_zone("2023-07-05T00:00:00Z")]
+    kw = dict(dst_crs="EPSG:32631", masked=masked)
+    one = txr.open_stac(cube, ["red"], chunks=(1, 64, 64), **kw).red.compute()
+    for chunks in (-1, (2, 64, 100), (3, 150, 64)):
+        red = txr.open_stac(cube, ["red"], chunks=chunks, **kw).red
+        np.testing.assert_array_equal(red.compute(scheduler=scheduler), one)
+
+    # Each read waits for the others: reads one after the other would break the barrier.
+    together = threading.Barrier(len(cube), timeout=20)
+    options = []
+    real = _io._RasterPool.acquire
+
+    def acquire(self):
+        together.wait()
+        options.append(_terrio.config_get("AWS_NO_SIGN_REQUEST"))
+        return real(self)
+
+    red = txr.open_stac(cube, ["red"], chunks=-1, **kw).red
+    monkeypatch.setattr(_io._RasterPool, "acquire", acquire)
+    with rio.Env(AWS_NO_SIGN_REQUEST="YES"):
+        np.testing.assert_array_equal(red.compute(scheduler="synchronous"), one)
+    assert options == ["YES"] * len(cube)
+
+
+def test_an_error_in_one_of_several_reads_is_raised(items, tmp_path):
+    grid = Affine(*items[2]["properties"]["proj:transform"])
+    _write(tmp_path / "f.tif", 3, grid, dtype="float32")
+    items[2]["assets"]["red"]["href"] = str(tmp_path / "f.tif")
+    with pytest.raises(ValueError, match="data type float32"):
+        txr.open_stac(items, ["red"], chunks=-1).red.compute()
+
+
+@pytest.mark.parametrize("limit, reads, native", [(1, 1, 1), (2, 2, 1), (6, 3, 2)])
+def test_several_reads_stay_under_the_callers_thread_limit(
+    items, monkeypatch, limit, reads, native
+):
+    at_once, most, limits = 0, 0, set()
+    lock, real = threading.Lock(), _stac._AssetReader._read
+
+    def read(self, *args):
+        nonlocal at_once, most
+        with lock:
+            at_once += 1
+            most = max(most, at_once)
+            limits.add(_terrio._scoped_thread_limit())
+        try:
+            time.sleep(0.05)
+            return real(self, *args)
+        finally:
+            with lock:
+                at_once -= 1
+
+    assert len(items) == 3
+    red = txr.open_stac(items, ["red"], chunks=-1).red
+    monkeypatch.setattr(_stac._AssetReader, "_read", read)
+    with terrio.thread_limit(limit):
+        red.compute(scheduler="synchronous")
+    assert (most, limits) == (reads, {native})
+
+
+def test_several_reads_are_cancelled_with_the_callers_scope(items):
+    red = txr.open_stac(items, ["red"], chunks=-1).red
+    token = terrio.CancelToken()
+    token.cancel()
+    with terrio.cancel_scope(token), pytest.raises(terrio.errors.CancelledError):
+        red.compute(scheduler="synchronous")
+
+
+def test_no_read_starts_after_an_error(items, monkeypatch):
+    started = []
+
+    def read(self, step, box):
+        started.append(step)
+        if step == 1:
+            raise ValueError("step 1")
+        time.sleep(1 if step == 0 else 0.05)  # the first read is the last to end
+
+    red = txr.open_stac([copy.deepcopy(items[0]) for _ in range(12)], ["red"], chunks=-1).red
+    monkeypatch.setattr(_stac, "_BLOCK_THREADS", 2)
+    monkeypatch.setattr(_stac._AssetReader, "_read", read)
+    with pytest.raises(ValueError, match="step 1"):
+        red.compute(scheduler="synchronous")
+    assert len(started) < 12

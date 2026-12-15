@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import math
 import os
 import re
+import sys
+import threading
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -21,7 +24,7 @@ import numpy as np
 import xarray
 from affine import Affine
 
-from terrio import _terrio
+from terrio import _terrio, thread_limit
 from terrio._terrio import _redact_diagnostic_location as _redact
 from terrio.rio import warp
 from terrio.rio.crs import CRS
@@ -52,6 +55,10 @@ _POINT_METHODS = (
 )
 # A variable of more chunks warns: dask needs over 1 kB for each before anything is read.
 _MANY_CHUNKS = 500_000
+# The files one block of several time steps reads at once, and all such blocks together: each
+# read holds its source pixels, and dask computes several blocks at once.
+_BLOCK_THREADS = 8
+_BLOCK_READS = threading.BoundedSemaphore(16)
 
 
 @dataclass
@@ -177,56 +184,100 @@ class _AssetReader:
             numpy.ndarray: The block, `(time, y, x)`.
         """
         (t0, t1), (r0, r1), (c0, c1) = block_info[None]["array-location"]
-        out: np.ndarray[Any, Any] | None = None
-        for k, (pool, row, col, rows, cols) in enumerate(self.parts[t0:t1]):
-            step = t0 + k
-            top, bottom = max(r0, row), min(r1, row + rows)
-            left, right = max(c0, col), min(c1, col + cols)
-            covered = top < bottom and left < right
-            whole = covered and (top, bottom, left, right) == (r0, r1, c0, c1)
-            if not covered:
-                if out is None:
-                    out = np.full((t1 - t0, r1 - r0, c1 - c0), self.fill, dtype=self.dtype)
-                out[k] = self.fill
-                continue
-            grid = None if self.warps is None else self.warps[step]
-            region = (left, top, right - left, bottom - top)
-            window = (left - col, top - row, *region[2:])
-            invalid = None
-            if grid is not None:
-                warper = _terrio.RegionWarp(**grid)
-                window = warper.source_window(region) or (0, 0, 0, 0)
-            if window[2] and window[3]:
-                with _read_options(), pool.acquire() as raster:
-                    if raster.count != 1:
-                        raise ValueError(
-                            f"{_redact(pool.path)} has {raster.count} bands: open_stac reads "
-                            "single-band assets"
-                        )
-                    if np.dtype(raster.dtype) != self.native:
-                        raise ValueError(
-                            f"{_redact(pool.path)} has data type {raster.dtype}, but the cube's "
-                            f"variable is {self.native} (that of the first item's file)"
-                        )
-                    if grid is None:
-                        data = raster.read([1], window=window, overview=None)
-                    else:
-                        init = grid["dst_nodata"] or 0.0
-                        data, valid = warper._warp_from(raster, None, region, window, [1], init)
-                        invalid = ~valid[None]
-                del raster  # its cached bytes go now, not after the next item's read
-                data = self._decoded(np.asarray(data), step, invalid)
-            else:  # the item has no pixel here
-                data = np.full((1, bottom - top, right - left), self.fill, self.dtype)
-            if whole and t1 - t0 == 1:
-                return data  # the block is the item's window: no block to allocate and fill
-            if out is None:
-                out = np.empty((t1 - t0, r1 - r0, c1 - c0), dtype=self.dtype)
-            if not whole:
-                out[k] = self.fill
-            out[k, top - r0 : bottom - r0, left - c0 : right - c0] = data[0]
-        assert out is not None
+        shape = (t1 - t0, r1 - r0, c1 - c0)
+        covering = [  # (time step, the part of the block its item covers)
+            (step, (top, bottom, left, right))
+            for step, (_, row, col, rows, cols) in enumerate(self.parts[t0:t1], t0)
+            if (top := max(r0, row)) < (bottom := min(r1, row + rows))
+            and (left := max(c0, col)) < (right := min(c1, col + cols))
+        ]
+        if shape[0] == 1 and covering and covering[0][1] == (r0, r1, c0, c1):
+            data = self._read(*covering[0])  # the item's window is the block: no other to fill
+            if data is not None:
+                return data
+            covering = []
+        out: np.ndarray[Any, Any] = np.full(shape, self.fill, self.dtype)
+
+        def place(step: int, box: tuple[int, int, int, int]) -> None:
+            data = self._read(step, box)
+            if data is not None:
+                top, bottom, left, right = box
+                out[step - t0, top - r0 : bottom - r0, left - c0 : right - c0] = data[0]
+
+        # A read waits for the network most of its time, so several files are read at once, within
+        # the threads terrio may use: one, or Pyodide, which cannot start any, takes none.
+        limit = _terrio._scoped_thread_limit()
+        limits = (limit, _terrio.max_threads(), _BLOCK_THREADS, len(covering))
+        workers = min(n for n in limits if n is not None)
+        if workers < 2 or sys.platform == "emscripten":
+            for step, box in covering:
+                place(step, box)
+            return out
+        callers = [dict(env.options) for env in _env_stack()]
+
+        def one(step: int, box: tuple[int, int, int, int]) -> None:
+            with contextlib.ExitStack() as scope:
+                for options in callers:  # the caller's Envs and limit, in this pool thread too
+                    scope.enter_context(Env(**options))
+                if limit is not None:
+                    scope.enter_context(thread_limit(limit // workers))
+                scope.enter_context(_BLOCK_READS)
+                place(step, box)
+
+        pool = ThreadPoolExecutor(workers)
+        try:
+            # Each read runs in a copy of this context: a `terrio.cancel_scope` in effect applies.
+            reads = [
+                pool.submit(contextvars.copy_context().run, one, step, box)
+                for step, box in covering
+            ]
+            for read in as_completed(reads):
+                read.result()
+        finally:
+            # After an error or an interrupt, the reads not started yet are dropped.
+            pool.shutdown(cancel_futures=True)
         return out
+
+    def _read(self, step: int, box: tuple[int, int, int, int]) -> np.ndarray[Any, Any] | None:
+        """The pixels of a time step's item, in the variable's data type.
+
+        Args:
+            step: The time step.
+            box: The (top, bottom, left, right) pixels of the cube to read, in the item's part.
+
+        Returns:
+            numpy.ndarray | None: The pixels, `(1, y, x)`, or None when the item has none there.
+        """
+        pool, row, col = self.parts[step][:3]
+        top, bottom, left, right = box
+        grid = None if self.warps is None else self.warps[step]
+        region = (left, top, right - left, bottom - top)
+        window = (left - col, top - row, *region[2:])
+        if grid is not None:
+            warper = _terrio.RegionWarp(**grid)
+            window = warper.source_window(region) or (0, 0, 0, 0)
+            if not (window[2] and window[3]):
+                return None
+        invalid = None
+        with _read_options(), pool.acquire() as raster:
+            if raster.count != 1:
+                raise ValueError(
+                    f"{_redact(pool.path)} has {raster.count} bands: open_stac reads "
+                    "single-band assets"
+                )
+            if np.dtype(raster.dtype) != self.native:
+                raise ValueError(
+                    f"{_redact(pool.path)} has data type {raster.dtype}, but the cube's variable "
+                    f"is {self.native} (that of the first item's file)"
+                )
+            if grid is None:
+                data = raster.read([1], window=window, overview=None)
+            else:
+                init = grid["dst_nodata"] or 0.0
+                data, valid = warper._warp_from(raster, None, region, window, [1], init)
+                invalid = ~valid[None]
+        del raster  # its cached bytes go now, not after the next read
+        return self._decoded(np.asarray(data), step, invalid)
 
 
 def _read_options() -> contextlib.AbstractContextManager[Any]:
