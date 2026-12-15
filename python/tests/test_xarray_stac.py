@@ -1111,16 +1111,17 @@ def test_the_edge_pixels_of_a_turned_item_are_read(tmp_path, framed, resampling)
     np.testing.assert_array_equal(ds.red[1], expected)
 
 
-@pytest.mark.parametrize("cube_crs", ["EPSG:32760", "EPSG:4326"])
+@pytest.mark.parametrize("cube_crs", ["EPSG:32760", "EPSG:4326", "EPSG:3857"])
 def test_items_and_areas_past_the_antimeridian(tmp_path, cube_crs):
     from terrio.rio.warp import transform
 
-    # One place, at 179.99 degrees west: in UTM, and in degrees from 0 to 360.
+    # One place, at 179.99 degrees west: in UTM, and past the edge of two world CRSs.
     (x,), (y,) = transform("EPSG:4326", "EPSG:32760", [-179.99], [-17.0])
     grids = {
         "EPSG:32760": Affine(10.0, 0.0, round(x, -1), 0.0, -10.0, round(y, -1)),
         "EPSG:4326": Affine(1e-4, 0.0, 180.01, 0.0, -1e-4, -17.0),
     }
+    grids.setdefault(cube_crs, Affine(10.0, 0.0, 20_038_620.0, 0.0, -10.0, -1_920_830.0))
     cube = []
     for crs, grid in grids.items():
         href = str(tmp_path / f"{crs[5:]}.tif")
@@ -1134,8 +1135,8 @@ def test_items_and_areas_past_the_antimeridian(tmp_path, cube_crs):
     t = grids[cube_crs]
     frame = (t.c, t.f + 60 * t.e, t.c + 60 * t.a, t.f)
     ds = txr.open_stac(cube, ["red"], geometry=frame, crs=cube_crs, dst_crs=cube_crs)
-    assert sorted(ds.id.values) == ["32760", "4326"]
-    other = next(c for c in grids if c != cube_crs)[5:]
-    expected = _reprojected(ds, tmp_path / f"{other}.tif", "nearest")
-    assert (expected != 0).sum() > 1000
-    np.testing.assert_array_equal(ds.red[list(ds.id.values).index(other)], expected)
+    assert sorted(ds.id.values) == sorted(c[5:] for c in grids)
+    for other in (c[5:] for c in grids if c != cube_crs):
+        expected = _reprojected(ds, tmp_path / f"{other}.tif", "nearest")
+        assert (expected != 0).sum() > 1000
+        np.testing.assert_array_equal(ds.red[list(ds.id.values).index(other)], expected)
