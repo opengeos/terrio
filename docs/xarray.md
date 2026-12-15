@@ -86,6 +86,11 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
 - **Operations.** `clip_box` and `isel_window` select windows (lazily); `clip` rasterizes the
   geometries with terrio's rasterizer (as `gdal_rasterize`); `reproject` and `reproject_match`
   warp with terrio's implementation of GDAL's warper; `merge_arrays` runs `terrio.rio.merge`.
+  A dask array is reprojected lazily, with the pixels of the same array in memory: each chunk of
+  the result (`chunks=`, by default the size of the source's) reads the source pixels it needs.
+  The bands of a 3-D array are then warped together, in one chunk, unless the array has no nodata
+  value and the target's is NaN (the default for floating-point values). An array georeferenced
+  by GCPs or RPCs is computed first.
   South-up arrays are flipped for the warper and the writers, and back.
 - **Writing.** `to_raster` writes with terrio's writers: GeoTIFF (`driver="COG"` for Cloud
   Optimized GeoTIFFs, GDAL creation options such as `compress`, `tiled`, `blockxsize`,
@@ -105,7 +110,7 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
 |---|---|
 | `open_rasterio` | `filename` (paths, URLs, `terrio.rio` datasets), `parse_coordinates`, `chunks`, `cache`, `lock`, `masked`, `mask_and_scale` (with `_Unsigned`), `default_name`, `decode_times`, `decode_timedelta`, `band_as_variable`, `overview_level`; netCDF extra dimensions and ENVI metadata as coordinates |
 | `xr.open_dataset(..., engine="terrio")`, `xr.open_dataarray` | rioxarray's backend options (`mask_and_scale=True` by default), `overview_level`, `open_kwargs`, `drop_variables` |
-| DataArray and Dataset `.terrio` | `crs`, `write_crs`, `set_crs`, `estimate_utm_crs`, `grid_mapping`, `write_grid_mapping`, `transform(recalc=)`, `write_transform`, `write_coordinate_system`, `bounds`, `transform_bounds`, `resolution`, `shape`, `width`, `height`, `count`, `x_dim`, `y_dim`, `set_spatial_dims`, `set_attrs`, `update_attrs`, `set_encoding`, `update_encoding`, `isel_window` (`pad`), `slice_xy`, `clip_box` (`crs`, `auto_expand`), `clip` (`crs`, `all_touched`, `drop`, `invert`, `from_disk`), `pad_box`, `reproject` (`dst_crs`, `resolution`, `shape`, `transform`, `resampling`, `nodata`), `reproject_match`, `interpolate_na` (with SciPy), `to_raster` (`driver`, `dtype`, `tags`, `windowed`, `recalc_transform`, `compute`, creation options); Datasets: `vars` |
+| DataArray and Dataset `.terrio` | `crs`, `write_crs`, `set_crs`, `estimate_utm_crs`, `grid_mapping`, `write_grid_mapping`, `transform(recalc=)`, `write_transform`, `write_coordinate_system`, `bounds`, `transform_bounds`, `resolution`, `shape`, `width`, `height`, `count`, `x_dim`, `y_dim`, `set_spatial_dims`, `set_attrs`, `update_attrs`, `set_encoding`, `update_encoding`, `isel_window` (`pad`), `slice_xy`, `clip_box` (`crs`, `auto_expand`), `clip` (`crs`, `all_touched`, `drop`, `invert`, `from_disk`), `pad_box`, `reproject` (`dst_crs`, `resolution`, `shape`, `transform`, `resampling`, `nodata`, `chunks`), `reproject_match`, `interpolate_na` (with SciPy), `to_raster` (`driver`, `dtype`, `tags`, `windowed`, `recalc_transform`, `compute`, creation options); Datasets: `vars` |
 | DataArray `.terrio` only | `nodata`, `encoded_nodata`, `write_nodata` (`encoded`), `set_nodata`, `pad_xy`, `to_rasterio_dataset` |
 | `terrio.xarray` | `merge_arrays`, `merge_datasets` (`bounds`, `res`, `nodata`, `method`, `crs`), `register_rio_accessor`, `set_options` (`export_grid_mapping`, `skip_missing_spatial_dims`), `crs_to_cf`, `exceptions` |
 
