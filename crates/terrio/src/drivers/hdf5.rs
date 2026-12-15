@@ -1234,6 +1234,44 @@ impl Hdf5Window {
             D::F64 => RasterData::F64(slices!(f64)),
         })
     }
+
+    /// The whole of a non-chunked dataset whose stored bytes are already the pixels (the host's
+    /// byte order and size), read straight into them: no raw buffer, and no sample-by-sample copy
+    /// of it into a second one (`decode_parts`).
+    /// `None` for any other type or byte order; the caller reads and decodes those as before.
+    fn read_whole_into_pixels(&self) -> Result<Option<RasterData>> {
+        use hdf5_reader::H5Type;
+        let (p, dataset) = (&self.inner.plan, &self.inner.dataset);
+        let n = fallible::len(&[p.cols, p.rows, p.bands], "an HDF5 raster")?;
+        // `read_into` needs the dataset's every element; a plan can cover fewer (one band over a 3-D
+        // swath dataset), which the whole read cuts from its first elements.
+        if n.checked_mul(p.t.element_size()) != Some(p.whole_len) {
+            return Ok(None);
+        }
+        macro_rules! into {
+            ($t:ty, $variant:ident) => {{
+                if size_of::<$t>() != p.t.element_size() || !<$t as H5Type>::native_copy_compatible(dataset.dtype()) {
+                    return Ok(None);
+                }
+                let mut out: Vec<$t> = fallible::filled(n, 0 as $t, "an HDF5 raster")?;
+                dataset.read_into(&mut out).map_err(|e| err(&self.inner.path, e))?;
+                RasterData::$variant(out)
+            }};
+        }
+        use crate::raster::DataType as D;
+        Ok(Some(match p.t.data_type {
+            D::U8 => into!(u8, U8),
+            D::I8 => into!(i8, I8),
+            D::U16 => into!(u16, U16),
+            D::I16 => into!(i16, I16),
+            D::U32 => into!(u32, U32),
+            D::I32 => into!(i32, I32),
+            D::U64 => into!(u64, U64),
+            D::I64 => into!(i64, I64),
+            D::F32 => into!(f32, F32),
+            D::F64 => into!(f64, F64),
+        }))
+    }
 }
 
 impl Plan {
@@ -1291,9 +1329,18 @@ impl crate::cog::WindowSource for Hdf5Window {
         let bands = crate::cog::read_bands(bands, bands_of_dataset)?;
         fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), p.t.data_type)?;
         if window == crate::Window::full(p.cols, p.rows) && bands.iter().copied().eq(1..=bands_of_dataset) {
-            // The whole dataset, as the whole read reads it: its raw bytes, decoded; the raw and
-            // decoded buffers coexist, as in the whole read.
+            // The whole dataset. A non-chunked one of a host-order type is read straight into the
+            // pixels (`read_whole_into_pixels`). Any other is read as the whole read reads it: its
+            // raw bytes, decoded; the raw and decoded buffers coexist.
             checked_peak_bytes(&[p.whole_len, p.output_len], fallible::usable_memory(), &p.path)?;
+            if self.inner.dataset.chunks().is_none()
+                && let Some(data) = self.read_whole_into_pixels()?
+            {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                return Ok(data);
+            }
             let raw = self.inner.dataset.read_raw_bytes().map_err(|e| err(&self.inner.path, e))?;
             let n = fallible::len(&[p.cols, p.rows, bands_of_dataset], "an HDF5 raster")?;
             let used = raw.get(..n * p.t.element_size()).ok_or_else(|| err(&self.inner.path, "dataset shorter than its shape"))?;
@@ -1864,6 +1911,98 @@ mod tests {
             Opened::Window(..) => panic!("only positional-storage targets open user-block HDF5 lazily"),
             Opened::Whole(..) => panic!("Unix/Windows must open user-block HDF5 by window"),
             Opened::WholeFailed(e) => panic!("unexpected whole-read failure: {e}"),
+        }
+    }
+
+    /// The whole-dataset read straight into the pixels (`read_whole_into_pixels`) gives the whole
+    /// read's values for the layouts that reach it: written, never written (a fill value of 7.5 or
+    /// -3, not 0) and compact datasets of `<f4` and `<i2`, written by libhdf5 (h5py 3.16). A
+    /// big-endian dataset is not read that way: it is decoded. Read through `read_with_cancel` over
+    /// the full window and all bands, every case, chunked ones included, gives the whole read's
+    /// values. (No plan is made for an enumeration or a string, which have no pixel type, nor for a
+    /// complex compound, so none reaches this read.)
+    #[test]
+    fn whole_dataset_read_into_pixels_equals_the_whole_read() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        // The window source of a dataset, with `bands` bands in its plan when given, and the whole read.
+        let window = |file: &str, dataset: &str, bands: Option<usize>| {
+            let path = data.join(file);
+            let f = open_file(&path).unwrap();
+            let sub = format!("//{dataset}");
+            let Read::Window(_, mut plan) = read_selected(&f, &path, file, Some(&sub), true, true).unwrap() else {
+                panic!("{dataset}: not by window")
+            };
+            plan.bands = bands.unwrap_or(plan.bands);
+            let dataset = f.dataset(&plan.path).unwrap();
+            let inner = Hdf5WindowInner { dataset, _file: f, path: path.clone(), plan, _keep: Box::new(()) };
+            (Hdf5Window { inner: std::sync::Arc::new(inner), inputs: Vec::new() }, read(&path, file, Some(&sub)).unwrap())
+        };
+        let full_read = |source: &mut Hdf5Window| {
+            let p = &source.inner.plan;
+            let (window, bands) = (crate::Window::full(p.cols, p.rows), (1..=p.bands).collect::<Vec<_>>());
+            crate::cog::WindowSource::read_with_cancel(source, 0, window, &bands, None).unwrap()
+        };
+        let cases = [
+            ("hdf5_layouts.h5", "written_f4", Some(true)),
+            ("hdf5_layouts.h5", "written_i2", Some(true)),
+            ("hdf5_layouts.h5", "fill_f4", Some(true)),
+            ("hdf5_layouts.h5", "fill_i2", Some(true)),
+            ("hdf5_layouts.h5", "compact_f4", Some(true)),
+            ("hdf5_layouts.h5", "compact_i2", Some(true)),
+            ("hdf5_big_endian.h5", "f4_contiguous", Some(false)),
+            ("hdf5_big_endian.h5", "i2_contiguous", Some(false)),
+            ("hdf5_user_block.h5", "d", Some(true)),
+            // Chunked datasets are not read that way, whatever their type: `into` is not asked.
+            ("hdf5_big_endian.h5", "f4_chunked", None),
+            ("hdf5_big_endian.h5", "u2_chunked", None),
+            ("hdf5_user_block.h5", "chunked", None),
+        ];
+        for (file, dataset, into) in cases {
+            let (mut source, whole) = window(file, dataset, None);
+            // The gate on a chunked dataset is the caller's: only the others are asked.
+            if source.inner.dataset.chunks().is_none() {
+                let got = source.read_whole_into_pixels().unwrap();
+                assert_eq!(got.is_some(), into == Some(true), "{dataset}");
+                if let Some(got) = got {
+                    assert_eq!(got.to_f64_vec(), whole.raster.data.to_f64_vec(), "{dataset}");
+                    assert_eq!(got.data_type(), whole.raster.data.data_type(), "{dataset}");
+                }
+            }
+            let read = full_read(&mut source);
+            assert_eq!(read.to_f64_vec(), whole.raster.data.to_f64_vec(), "{dataset}: the full window");
+            assert_eq!(read.data_type(), whole.raster.data.data_type(), "{dataset}");
+        }
+        // The values themselves, not only agreement: the fill value fills and the written ones are
+        // `3 i - 20`.
+        let fill = window("hdf5_layouts.h5", "fill_f4", None).0.read_whole_into_pixels().unwrap().unwrap().to_f64_vec();
+        assert_eq!(fill, vec![7.5; 24]);
+        let compact = window("hdf5_layouts.h5", "compact_i2", None).0.read_whole_into_pixels().unwrap().unwrap().to_f64_vec();
+        assert_eq!(compact, (0..24).map(|i| (i * 3 - 20) as f64).collect::<Vec<_>>());
+    }
+
+    /// A plan of fewer bands than the dataset has layers (a swath field with no band dimension, on a
+    /// 3-D dataset) reads its first layer, as the whole read does: the read straight into the pixels,
+    /// which needs the dataset's every element, is not made.
+    #[test]
+    fn a_plan_of_one_band_over_a_three_dimensional_dataset_reads_its_first_layer() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let path = data.join("hdf5_layouts.h5");
+        for dataset in ["written_f4", "compact_i2"] {
+            let f = open_file(&path).unwrap();
+            let Read::Window(_, mut plan) = read_selected(&f, &path, "hdf5_layouts.h5", Some(&format!("//{dataset}")), true, true).unwrap()
+            else {
+                panic!("{dataset}: not by window")
+            };
+            assert_eq!(plan.bands, 2);
+            plan.bands = 1;
+            let layer = plan.cols * plan.rows;
+            let dataset_in_file = f.dataset(&plan.path).unwrap();
+            let inner = Hdf5WindowInner { dataset: dataset_in_file, _file: f, path: path.clone(), plan, _keep: Box::new(()) };
+            let mut source = Hdf5Window { inner: std::sync::Arc::new(inner), inputs: Vec::new() };
+            assert!(source.read_whole_into_pixels().unwrap().is_none(), "{dataset}");
+            let window = crate::Window::full(source.inner.plan.cols, source.inner.plan.rows);
+            let got = crate::cog::WindowSource::read_with_cancel(&mut source, 0, window, &[1], None).unwrap().to_f64_vec();
+            assert_eq!(got, (0..layer).map(|i| (i * 3) as f64 - 20.0).collect::<Vec<_>>(), "{dataset}");
         }
     }
 

@@ -307,8 +307,14 @@ static LARGEST: AtomicUsize = AtomicUsize::new(0);
 /// The bytes allocated and not yet freed, and the most there were since the last reset.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// The bytes allocated since the start, freed or not, except those of an allocation freed straight
+/// away, before any other: the reservation that checks a large allocation can be made is no buffer.
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
+/// The latest allocation (address) while no other has been made since, else 0.
+static LATEST: AtomicUsize = AtomicUsize::new(0);
 
 fn grow(bytes: usize) {
+    TOTAL.fetch_add(bytes, Ordering::Relaxed);
     let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
     PEAK.fetch_max(live, Ordering::Relaxed);
 }
@@ -329,17 +335,22 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
+            LATEST.store(ptr as usize, Ordering::Relaxed);
             LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
             grow(layout.size());
         }
         ptr
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if LATEST.compare_exchange(ptr as usize, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            TOTAL.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        LATEST.store(0, Ordering::Relaxed);
         if !new_ptr.is_null() {
             LARGEST.fetch_max(new_size, Ordering::Relaxed);
             if new_size >= layout.size() {
@@ -420,6 +431,35 @@ fn a_window_reads_only_what_it_covers() {
             terrio::open_raster(path).unwrap();
         });
         assert!(largest >= whole_bytes, "{path}: the whole variable asked for {largest} bytes at once");
+    }
+}
+
+/// The whole of a contiguous HDF5 dataset of a host-order type is read once into its pixels: the
+/// file's bytes are read into one buffer and copied into the result, with no third buffer for a
+/// raw copy that is then decoded, and the values are the whole read's.
+#[test]
+fn a_whole_contiguous_hdf5_dataset_is_read_into_its_pixels() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (cols, rows) = (512, 256);
+    for data_type in [DataType::F32, DataType::I16, DataType::U8] {
+        let cfg = RasterConfig { cols, rows, bands: 2, data_type, nodata: 7.0, cell_size: 1.0, ..Default::default() };
+        let values = (0..cols * rows * 2).map(|i| ((i * 31 + i / cols) % 120) as f64).collect();
+        let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::from_f64_vec(data_type, values)).unwrap(), true);
+        let nc = write(dir.path(), &format!("{data_type:?}.nc"), &ds, &[("FORMAT", "NC4")], None);
+        let h5 = dir.path().join(format!("{data_type:?}.h5"));
+        std::fs::copy(&nc, &h5).unwrap();
+        let path = h5.to_str().unwrap();
+        let eager = terrio::open_raster(path).unwrap();
+        let mut lazy = LazyRaster::open(path).unwrap();
+        assert!(lazy.is_lazy(), "{path}");
+        let bytes = cols * rows * 2 * data_type.size_bytes();
+        let all = Window { x: 0, y: 0, width: cols, height: rows };
+        TOTAL.store(0, Ordering::SeqCst);
+        let read = lazy.read_window(all, &WindowOptions::default()).unwrap();
+        let total = TOTAL.load(Ordering::SeqCst);
+        assert!(same_data(&read.raster.data, &eager.raster.data), "{path}");
+        assert!(total < 2 * bytes + bytes / 4, "{path}: reading {bytes} bytes allocated {total}");
     }
 }
 
