@@ -455,15 +455,17 @@ def _region(geometry: Any, crs: Any) -> Any:
 def _footprint_hits(bbox: Sequence[float] | None, area: tuple[float, float, float, float]) -> bool:
     """Whether an item's footprint (`bbox`, EPSG:4326) can touch an area (EPSG:4326).
 
-    Footprints without a usable bbox, or across the antimeridian, are kept, and so are all for an
-    area past it.
+    Footprints without a usable bbox, or across the antimeridian, are kept. An area past it (181
+    degrees) is also where its longitudes a turn away are (-179).
     """
     if bbox is None or len(bbox) not in (4, 6):
         return True
     west, south, east, north = (bbox[0], bbox[1], bbox[-3], bbox[-2]) if len(bbox) == 6 else bbox
-    if west > east or area[0] > area[2] or area[0] < -180 or area[2] > 180:
+    if west > east or area[0] > area[2]:
         return True
-    return not (east < area[0] or west > area[2] or north < area[1] or south > area[3])
+    if north < area[1] or south > area[3]:
+        return False
+    return any(east >= area[0] + turn and west <= area[2] + turn for turn in (-360, 0, 360))
 
 
 def _open_all(entries: list[_Entry]) -> None:

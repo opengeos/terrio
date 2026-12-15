@@ -1127,6 +1127,10 @@ def test_items_and_areas_past_the_antimeridian(tmp_path, cube_crs):
         _write(tmp_path / f"{crs[5:]}.tif", 1, grid, crs=crs, size=60)
         kw = dict(crs=crs, size=60, bbox=[-180, -18, -179, -16])
         cube.append(_item(crs[5:], "2023-07-05T00:00:00Z", lambda n, b, h=href: h, grid, **kw))
+    # And one far away, left out from its footprint alone: its file does not exist.
+    kw = dict(crs="EPSG:32633", size=60, bbox=[14, 46, 15, 47])
+    far = Affine(10.0, 0.0, 500_000, 0.0, -10.0, 5_200_000)
+    cube.append(_item("far", "2023-07-05T00:00:00Z", lambda n, b: "missing.tif", far, **kw))
     t = grids[cube_crs]
     frame = (t.c, t.f + 60 * t.e, t.c + 60 * t.a, t.f)
     ds = txr.open_stac(cube, ["red"], geometry=frame, crs=cube_crs, dst_crs=cube_crs)
