@@ -393,6 +393,24 @@ fn a_multiscales_level_flipped_from_the_full_resolution_keeps_the_scaled_transfo
     assert_eq!(whole.raster.data.to_f64_vec(), [0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
 }
 
+/// A level's `spatial:transform` with rotation terms is not read (as the full resolution's is
+/// not: terrio refuses a rotated grid), so the level keeps the scaled transform, stored north-up
+/// or south-up: a south-up level never loses rotation terms it was placed with.
+#[test]
+fn a_multiscales_level_with_a_rotated_transform_keeps_the_scaled_transform() {
+    for (base, level) in [
+        ([10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.5, 500005.0, 0.0, -20.0, 4999995.0]),
+        ([10.0, 0.0, 500000.0, 0.0, 10.0, 4999960.0], [20.0, 0.5, 500005.0, 0.0, 20.0, 4999965.0]),
+        ([10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500005.0, 0.5, -20.0, 4999995.0]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = offset_store(dir.path(), base, level);
+        let r = terrio::open_raster_lazy(&p).unwrap();
+        assert_eq!(r.overviews(), [(3, 2)], "{level:?}");
+        assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0], "{level:?}");
+    }
+}
+
 /// A level's `spatial:transform` that does not cover the full resolution's extent (a 10 m
 /// transform given to the 3x2 level of the 6x4 10 m grid, as a group holding arrays of several
 /// resolutions may give) is not the level's: the level keeps the scaled transform.
