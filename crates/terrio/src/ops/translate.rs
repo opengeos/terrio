@@ -1304,8 +1304,10 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             // on its own grid.
             let (bgt, lgt) = (header.geo_transform(), lh_ds.geo_transform());
             let scaled = [bgt[0], bgt[1] * rx, bgt[2] * ry, bgt[3], bgt[4] * rx, bgt[5] * ry];
-            let explicit = o.src_win.is_some() || o.proj_win.is_some();
-            let src_win = if !explicit || lgt == scaled || [bgt[2], bgt[4], lgt[2], lgt[4]] != [0.0; 4] {
+            let windowed = o.src_win.is_some() || o.proj_win.is_some();
+            // A rotated grid is scaled: the conversion below takes each axis on its own.
+            let rotated = [bgt[2], bgt[4], lgt[2], lgt[4]] != [0.0; 4];
+            let src_win = if !windowed || lgt == scaled || rotated {
                 (x / rx, y / ry, xs / rx, ys / ry)
             } else {
                 let (px, py) = (|g: f64| (g - lgt[0]) / lgt[1], |g: f64| (g - lgt[3]) / lgt[5]);

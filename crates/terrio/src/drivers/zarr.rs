@@ -3221,7 +3221,8 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
             }
             let (w, h) = (a.shape[xd], a.shape[yd]);
             if w <= cols && h <= rows && (w, h) != (cols, rows) && w > 0 && h > 0 && bds.iter().all(|&d| a.shape[d] == array.shape[d]) {
-                let gt = if has_gt { multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, yd, south_up) } else { None };
+                let gt =
+                    if has_gt { multiscales_level_geo_transform(&a, &n, item, ms, &attr_sets, (xd, yd), gt, (cols, rows)) } else { None };
                 levels.push(Level { array: a, xd, yd, bds: bds.clone(), south_up, gt });
             }
         }
@@ -3232,26 +3233,41 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
 }
 
 /// The north-up geotransform a multiscales level gives itself: the `spatial:transform` (or
-/// `spatial:bbox`) of its array, of its group or of its layout entry, which the multiscales
-/// convention (v0.1, "Absolute Positioning") makes the level's own. The registration and spatial
-/// dimensions may come from the full resolution's attributes (`base`), its transform may not.
-/// None when the level has none, or one whose rows run the other way from the full resolution's.
+/// `spatial:bbox`) of its array, of its layout entry or else of a group holding it (read only
+/// then), which the multiscales convention (v0.1, "Absolute Positioning") makes the level's own.
+/// The registration and spatial dimensions may come from the full resolution's attributes
+/// (`base`), its transform may not. None when the level has none, or one with a pixel size that
+/// is not positive, whose rows run the other way from the full resolution's, or that does not
+/// cover the full resolution's extent (`base_gt` over `cols` x `rows`).
 fn multiscales_level_geo_transform(
     a: &Array,
     node: &Node,
     item: &Value,
     ms: &Multiscales,
     base: &[&Value],
-    yd: usize,
-    south_up: bool,
+    (xd, yd): (usize, usize),
+    base_gt: [f64; 6],
+    (cols, rows): (usize, usize),
 ) -> Option<[f64; 6]> {
-    let group = node.parent().filter(|g| *g != ms.group).map(|g| group_attrs(&g)).unwrap_or(json!({}));
+    let south_up = base_gt[5] > 0.0;
     let inherited = |key: &str| base.iter().map(|v| &v[key]).find(|v| !v.is_null()).cloned().unwrap_or(Value::Null);
     let context = json!({"spatial:registration": inherited("spatial:registration"), "spatial:dimensions": inherited("spatial:dimensions")});
     let dim_size = |name: &str| a.dims.iter().position(|d| d == name).map(|i| a.shape[i]);
     // Without the CRS engine: only the geotransform is taken (the CRS is the full resolution's).
-    let gt = geozarr::<false>(&[&a.attrs, &group, item, &context], |y, x| Some((dim_size(y)?, dim_size(x)?))).gt?;
+    // The level's own attributes, then its layout entry, then a group holding it (which may hold
+    // other levels' arrays too), whose metadata is read only when they place it nowhere.
+    let shape = |y: &str, x: &str| Some((dim_size(y)?, dim_size(x)?));
+    let gt = geozarr::<false>(&[&a.attrs, item, &context], shape).gt.or_else(|| {
+        let group = node.parent().filter(|g| *g != ms.group).map(|g| group_attrs(&g))?;
+        geozarr::<false>(&[&a.attrs, item, &group, &context], shape).gt
+    })?;
     if (gt[5] > 0.0) != south_up || gt[1] <= 0.0 || gt[5] == 0.0 {
+        return None;
+    }
+    // A level covers the full resolution's extent, to within one of its pixels (its size rounded):
+    // a transform that does not (a group's of another resolution) is not the level's.
+    let covers = |res: f64, n: usize, base_res: f64, base_n: usize| (res * n as f64 - base_res * base_n as f64).abs() <= res * (1.0 + 1e-9);
+    if !covers(gt[1], a.shape[xd], base_gt[1], cols) || !covers(gt[5].abs(), a.shape[yd], base_gt[5].abs(), rows) {
         return None;
     }
     if !south_up {

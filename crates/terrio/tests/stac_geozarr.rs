@@ -289,6 +289,7 @@ fn offset_store(dir: &Path, base: [f64; 6], level: [f64; 6]) -> String {
     store.to_str().unwrap().to_string()
 }
 
+/// Window `w` of `r`'s first overview, all bands.
 fn overview(r: &mut terrio::LazyRaster, w: Window) -> RasterDataset {
     r.read_window(w, &WindowOptions { bands: vec![], overview: Some(0) }).unwrap()
 }
@@ -371,6 +372,17 @@ fn a_multiscales_level_flipped_from_the_full_resolution_keeps_the_scaled_transfo
     let whole = overview(&mut r, Window::new(0, 0, 3, 2));
     assert_eq!(whole.geo_transform(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
     assert_eq!(whole.raster.data.to_f64_vec(), [0.0, 2.0, 4.0, 12.0, 14.0, 16.0]);
+}
+
+/// A level's `spatial:transform` that does not cover the full resolution's extent (a 10 m
+/// transform given to the 3x2 level of the 6x4 10 m grid, as a group holding arrays of several
+/// resolutions may give) is not the level's: the level keeps the scaled transform.
+#[test]
+fn a_multiscales_level_transform_of_another_resolution_keeps_the_scaled_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]);
+    let r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
 }
 
 fn sample_raster() -> RasterDataset {

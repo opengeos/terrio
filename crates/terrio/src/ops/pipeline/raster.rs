@@ -125,7 +125,8 @@ impl WindowSource for View {
         self.overviews.clone()
     }
     /// A view of the whole source reads its levels whole (`read_data`), so they keep the
-    /// source's own geotransform; a crop's are the scaled crop's.
+    /// source's own geotransform; a crop's are the scaled crop's. A poisoned lock or a level the
+    /// source does not have gives `None` here, and fails the level's read itself.
     fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
         if self.crop != Window::full(self.full_size.0, self.full_size.1) {
             return None;
