@@ -3612,6 +3612,21 @@ PROJ_CASES = {
             "EPSG and ESRI registry PROJ strings keep their WKT's ellipsoid", IDENTICAL, "within 1e-6 m",
         ),
     },
+    "vertical_axis": {
+        "codes_give_their_vertical_crs_axis_as_proj": (
+            "Vertical CRS unit, direction and code of EPSG codes and A+B compounds (heights in metres,"
+            " US survey and international feet, depths)", TOLERANCE,
+            "PROJ 9.9.0 (pyproj axis_info): same code and direction, unit within 1e-12; None without a vertical CRS",
+        ),
+        "wkt_gives_its_vertical_crs_axis_as_proj": (
+            "Vertical axis of WKT 1, WKT 2 and ESRI VERTCS (alone and after a horizontal CRS)", TOLERANCE,
+            "PROJ 9.9.0: same code and direction, unit within 1e-12, also through PROJJSON",
+        ),
+        "geoid_grid_proj_strings_give_their_vertical_unit_as_proj": (
+            "Vertical unit of PROJ strings with +geoidgrids and +vunits", TOLERANCE,
+            "PROJ 9.9.0: unit within 1e-12, up, no code",
+        ),
+    },
     "geodetic_3d": {
         "custom_shift_beside_geocentric_keeps_chain_height": (
             "Custom 2D datum shift through WGS 84 into PZ-90 and PZ-90.11, forward and reverse", TOLERANCE,

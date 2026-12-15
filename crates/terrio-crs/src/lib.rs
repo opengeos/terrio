@@ -428,6 +428,20 @@ pub struct ProjParams {
     pub to_meter: f64,
 }
 
+/// The gravity-related height (or depth) axis of a CRS's vertical CRS (see
+/// [`SpatialRef::vertical_axis`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct VerticalAxis {
+    /// The vertical CRS's EPSG code, when known (5701 for EPSG:7405, ODN height's compound).
+    pub epsg: Option<u32>,
+    /// Metres per unit of heights: 0.3048 for the international foot, 0.3048006096012192 for
+    /// the US survey foot (1200 / 3937, as the EPSG registry gives it).
+    pub to_meter: f64,
+    /// Whether the axis points down: depths, positive below the datum (EPSG:5715, MSL depth).
+    pub down: bool,
+}
+
 /// The order of a CRS's first two axes (see [`SpatialRef::axis_order`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -1130,6 +1144,44 @@ impl SpatialRef {
     /// transforms heights between two such CRSs.
     pub fn has_height(&self) -> bool {
         Def::shared(self).is_ok_and(|d| d.has_height())
+    }
+
+    /// The unit and direction of the CRS's gravity-related height (or depth) axis: that of a
+    /// vertical CRS, or of a compound CRS's vertical CRS, as PROJ 9.9.0 reads the axis of
+    /// `proj_crs_get_sub_crs(crs, 1)`. It is given for EPSG codes, `A+B` codes, WKT 1, WKT 2,
+    /// ESRI's `VERTCS` (alone or after a horizontal CRS), PROJJSON, and PROJ strings with
+    /// `+geoidgrids` (in `+vunits`).
+    ///
+    /// `None` for a CRS without a vertical CRS. A geographic 3D or a geocentric CRS has heights
+    /// ([`Self::has_height`]), but ellipsoidal ones on its geodetic axes, not a vertical CRS's;
+    /// a 2D CRS has none.
+    /// ```
+    /// use terrio_crs::SpatialRef;
+    /// // WGS 84 + NAVD88 height (ftUS): heights in US survey feet, positive up.
+    /// let axis = SpatialRef::parse("EPSG:4326+6360")?.vertical_axis().unwrap();
+    /// assert_eq!((axis.epsg, axis.down), (Some(6360), false));
+    /// assert!((axis.to_meter - 1200.0 / 3937.0).abs() < 1e-15);
+    /// // MSL depth: depths in metres, positive down.
+    /// assert!(SpatialRef::from_epsg(5715)?.vertical_axis().unwrap().down);
+    /// assert_eq!(SpatialRef::from_epsg(4979)?.vertical_axis(), None);
+    /// # Ok::<(), terrio_crs::Error>(())
+    /// ```
+    pub fn vertical_axis(&self) -> Option<VerticalAxis> {
+        // A vertical CRS alone, by its code or its WKT (`VERT_CS`, ESRI's `VERTCS`, `VERTCRS`).
+        if let Some(code) = self.epsg
+            && let Some(v) = epsg::vertical(code)
+        {
+            return Some(VerticalAxis { epsg: Some(code), to_meter: v.to_meter, down: v.down });
+        }
+        if let Some(w) = self.wkt.as_deref()
+            && keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS)
+        {
+            let (to_meter, down) = vertical_axis(w)?;
+            return Some(VerticalAxis { epsg: def::vertical_code(w), to_meter, down });
+        }
+        let def = Def::shared(self).ok()?;
+        let v = def.vertical()?;
+        Some(VerticalAxis { epsg: v.code, to_meter: v.to_meter, down: v.down })
     }
 
     /// Whether the enabled engines recognize a geographic (longitude/latitude) CRS.
