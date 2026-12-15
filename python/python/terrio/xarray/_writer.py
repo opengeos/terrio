@@ -244,7 +244,7 @@ class _ZarrBlocksTarget:
         self.ndim = ndim
 
     def __setitem__(self, key: tuple[slice, ...], item: np.ndarray) -> None:
-        """Writes a block (from several threads: the writer takes no lock).
+        """Writes a block (blocks may be written from several threads at once, unserialized).
 
         Args:
             key: The block's slices.

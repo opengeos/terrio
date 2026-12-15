@@ -214,7 +214,7 @@ def test_blocks_still_being_written_when_a_computation_fails_do_not_bring_the_st
     with dask.config.set(scheduler="threads", num_workers=4):
         with pytest.raises(RuntimeError, match="block failed"):
             lazy.terrio.to_raster(path, format="ZARR_V3", blocksize="64,64")
-    # The failure removed the store while at least one block was still in the writer.
+    # The failure removed the store while at least one block was still waiting to be written.
     assert entered.is_set()
     release.set()
     with state:
