@@ -4593,6 +4593,8 @@ fn level_groups(co: &[(String, String)], cols: usize, rows: usize) -> Result<Opt
                 stem.strip_prefix(p).is_some_and(|d| matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
             })
     };
+    // Names compared as case-insensitive volumes compare them: case folded (`Σ`, `σ` and `ς` alike; `ß` as `ss`).
+    let folded = |n: &str| n.to_uppercase().to_lowercase();
     for (i, n) in names.iter().enumerate() {
         let lower = n.to_lowercase();
         let why = if n.is_empty() {
@@ -4601,6 +4603,8 @@ fn level_groups(co: &[(String, String)], cols: usize, rows: usize) -> Result<Opt
             "has a path separator in it"
         } else if n.contains(['<', '>', ':', '"', '|', '?', '*']) || n.chars().any(char::is_control) {
             "has a character Windows refuses in it"
+        } else if n.contains(['#', '%']) {
+            "has '#' or '%' in it, which a URL of the store reads otherwise"
         } else if n.starts_with('.') {
             "starts with '.'"
         } else if n.ends_with('.') {
@@ -4609,7 +4613,7 @@ fn level_groups(co: &[(String, String)], cols: usize, rows: usize) -> Result<Opt
             "is the group's metadata file"
         } else if device(n) {
             "is a Windows device name"
-        } else if names[..i].iter().any(|m| m.to_lowercase() == lower) {
+        } else if names[..i].iter().any(|m| folded(m) == folded(n)) {
             // Unicode case aside, as APFS and NTFS fold it (their normalization is not checked).
             "repeats another level's name, its case aside"
         } else {
@@ -7782,6 +7786,21 @@ mod tests {
                 "unicode",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Ré,ré")],
                 "MULTISCALES_LEVEL_NAMES 'Ré,ré': 'ré' repeats another level's name, its case aside",
+            ),
+            (
+                "sigma",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Σ,ς")],
+                "MULTISCALES_LEVEL_NAMES 'Σ,ς': 'ς' repeats another level's name, its case aside",
+            ),
+            (
+                "url",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,r#0")],
+                "MULTISCALES_LEVEL_NAMES 'a,r#0': 'r#0' has '#' or '%' in it, which a URL of the store reads otherwise",
+            ),
+            (
+                "escape",
+                vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,r%200")],
+                "MULTISCALES_LEVEL_NAMES 'a,r%200': 'r%200' has '#' or '%' in it, which a URL of the store reads otherwise",
             ),
             (
                 "windows",
