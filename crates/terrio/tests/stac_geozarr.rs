@@ -440,6 +440,24 @@ fn a_multiscales_level_array_keeping_the_full_resolution_transform_is_placed_by_
     assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
 }
 
+/// A level array that keeps the full resolution's `spatial:transform` beside its own
+/// `spatial:bbox` is placed by that bbox, before its layout entry is read.
+#[test]
+fn a_multiscales_level_array_keeping_the_full_resolution_transform_is_placed_by_its_bbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0];
+    // The layout entry places the level at the scaled transform; the array's bbox 5 m east and
+    // south of it.
+    let p = offset_store(dir.path(), full, [20.0, 0.0, 500000.0, 0.0, -20.0, 5000000.0]);
+    let array = Path::new(&p).join("r20m/b04/zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&array).unwrap()).unwrap();
+    meta["attributes"]["spatial:transform"] = json!(full);
+    meta["attributes"]["spatial:bbox"] = json!([500005.0, 4999955.0, 500065.0, 4999995.0]);
+    std::fs::write(&array, meta.to_string()).unwrap();
+    let r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+}
+
 /// The spec store of [`write_spec_store`] at `store`, with the 20 m level's `spatial:transform`
 /// (`level`) on the group holding its array (`r20m`) in place of its layout entry.
 fn group_transform_store(store: &Path, level: [f64; 6]) -> String {

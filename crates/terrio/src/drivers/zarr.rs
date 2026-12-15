@@ -3256,10 +3256,11 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
 /// The north-up geotransform a multiscales level gives itself: the `spatial:transform` (or
 /// `spatial:bbox`) of its array, of its layout entry or else of a group holding it (read only
 /// then), which the multiscales convention (v0.1, "Absolute Positioning") makes the level's own.
-/// Each is tried in turn and the first that fits the level is taken: one with a pixel size that
-/// is not positive, whose rows run the other way from the full resolution's, or that does not
-/// cover the size of the full resolution's extent (`base_gt` over `cols` x `rows`; its position
-/// is not compared) does not, such as the full resolution's transform kept on a level's array.
+/// Each is tried in turn (its transform, then its bbox) and the first that fits the level is
+/// taken: one with a pixel size that is not positive, whose rows run the other way from the full
+/// resolution's, or that does not cover the size of the full resolution's extent (`base_gt` over
+/// `cols` x `rows`; its position is not compared) does not, such as the full resolution's
+/// transform kept on a level's array.
 /// The registration and spatial dimensions may come from any of them, then from the full
 /// resolution's attributes (`base`); its transform may not. None when none fits; an error when
 /// the group's metadata cannot be read (not when it is missing, nor when a served store answers
@@ -3295,7 +3296,15 @@ fn multiscales_level_geo_transform(
             && covers(gt[5].abs(), a.shape[yd], base_gt[5].abs(), rows)
     };
     // Without the CRS engine: only the geotransform is taken (the CRS is the full resolution's).
-    let placed = |set: &Value, ctx: &Value| geozarr::<false>(&[ctx, set], shape).gt.filter(fits);
+    // A set's `spatial:transform` is tried first, then, when it does not fit (the full
+    // resolution's kept on a level's array), the set's own `spatial:bbox`.
+    let placed = |set: &Value, ctx: &Value| {
+        geozarr::<false>(&[ctx, set], shape).gt.filter(fits).or_else(|| {
+            let mut bbox = set.clone();
+            bbox.as_object_mut()?.remove("spatial:transform")?;
+            geozarr::<false>(&[ctx, &bbox], shape).gt.filter(fits)
+        })
+    };
     // The level's own attributes, then its layout entry, then a group holding it (which may hold
     // other levels' arrays too), whose metadata is read only when neither places the level.
     let ctx = context(&[&a.attrs, item]);
