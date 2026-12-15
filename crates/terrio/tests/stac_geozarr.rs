@@ -385,6 +385,57 @@ fn a_multiscales_level_transform_of_another_resolution_keeps_the_scaled_transfor
     assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
 }
 
+/// The spec store of [`write_spec_store`] at `store`, with the 20 m level's `spatial:transform`
+/// (`level`) on the group holding its array (`r20m`) in place of its layout entry.
+fn group_transform_store(store: &Path, level: [f64; 6]) -> String {
+    write_spec_store(store, false);
+    let edit = |path: std::path::PathBuf, f: &dyn Fn(&mut serde_json::Value)| {
+        let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        f(&mut meta);
+        std::fs::write(&path, meta.to_string()).unwrap();
+    };
+    edit(store.join("zarr.json"), &|m| {
+        m["attributes"]["multiscales"]["layout"][1].as_object_mut().unwrap().remove("spatial:transform");
+    });
+    edit(store.join("r20m/zarr.json"), &|m| m["attributes"]["spatial:transform"] = json!(level));
+    store.to_str().unwrap().to_string()
+}
+
+/// A level that neither its array nor its layout entry places keeps the `spatial:transform` of
+/// the group holding it; a group's transform of another resolution (one that does not cover the
+/// full resolution's extent at the level's size) is not the level's, which keeps the scaled one.
+#[test]
+fn a_multiscales_level_placed_by_its_group_keeps_the_group_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let offset = [20.0, 0.0, 500005.0, 0.0, -20.0, 4999995.0];
+    let mut r = terrio::open_raster_lazy(&group_transform_store(&dir.path().join("offset.zarr"), offset)).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 4999995.0, 0.0, -20.0]);
+    let part = overview(&mut r, Window::new(1, 1, 2, 1));
+    assert_eq!(part.geo_transform(), [500025.0, 20.0, 0.0, 4999975.0, 0.0, -20.0]);
+    assert_eq!(part.raster.data.to_f64_vec(), [14.0, 16.0]);
+    let other = [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0];
+    let r = terrio::open_raster_lazy(&group_transform_store(&dir.path().join("other.zarr"), other)).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+}
+
+/// A ground window of a level placed as the scaled full resolution to within rounding (a pixel
+/// size one bit above 20 m) reads the pixels of the scaled window, as an aligned level does.
+#[test]
+fn ground_windows_of_a_multiscales_level_aligned_within_rounding() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let step = f64::from_bits(20.0f64.to_bits() + 1);
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [step, 0.0, 500000.0, 0.0, -step, 5000000.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, step, 0.0, 5000000.0, 0.0, -step]);
+    let options = TranslateOptions { proj_win: Some((500020.0, 5000000.0, 500060.0, 4999960.0)), ..Default::default() };
+    let out = translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap();
+    assert_eq!((out.raster.cols, out.raster.rows), (2, 2));
+    assert_eq!(out.raster.data.to_f64_vec(), [2.0, 4.0, 14.0, 16.0]);
+    assert_eq!(out.geo_transform(), [500000.0 + step, step, 0.0, 5000000.0, 0.0, -step]);
+}
+
 fn sample_raster() -> RasterDataset {
     let cfg = RasterConfig {
         cols: 600,

@@ -726,7 +726,8 @@ impl WindowSource for SharedRaster {
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.lock().map(|reader| reader.overviews()).unwrap_or_default()
     }
-    // A poisoned lock gives `None` here, and fails the level's read itself.
+    // A poisoned lock gives `None` here (the scaled transform); the level's read itself then
+    // fails on the same lock (`SharedRaster::lock`).
     fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
         self.lock().ok()?.source_overview_geo_transform(overview)
     }
