@@ -247,6 +247,12 @@ Coverage-weighted medians adapt the interpolated weighted quantiles of
 [exactextract](https://github.com/isciences/exactextract) (ISciences, Apache-2.0).
 Polygon coverage fractions use Terrio's existing pure-Rust geo topology engine.
 
+## ili2db
+
+The GeoPackage that `interlis-import --ili2db` writes is made to match the output of
+[ili2db](https://github.com/claeis/ili2db)'s `ili2gpkg` 5.3.1: its tables, their declarations
+and its settings. It is written from that output, without translating ili2db's code.
+
 ## Notices and licenses
 
 [`NOTICE`](https://github.com/opengeos/terrio/blob/main/NOTICE) holds the copyright and license
