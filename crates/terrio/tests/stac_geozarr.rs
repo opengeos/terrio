@@ -380,6 +380,28 @@ fn south_up_multiscales_levels_keep_their_own_spatial_transform() {
     assert_eq!(whole.raster.data.to_f64_vec(), [12.0, 14.0, 16.0, 0.0, 2.0, 4.0]);
 }
 
+/// A south-up store whose level gives its extent as a `spatial:bbox`, which has no row order: the
+/// level is placed by it, read north-up as a level placed by its own `spatial:transform` is.
+#[test]
+fn south_up_multiscales_levels_placed_by_a_bbox_keep_its_extent() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, 10.0, 4999960.0], [20.0, 0.0, 500005.0, 0.0, 20.0, 4999965.0]);
+    let root = Path::new(&p).join("zarr.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&root).unwrap()).unwrap();
+    let level = meta["attributes"]["multiscales"]["layout"][1].as_object_mut().unwrap();
+    level.remove("spatial:transform");
+    // The extent of the level of `south_up_multiscales_levels_keep_their_own_spatial_transform`.
+    level.insert("spatial:bbox".into(), json!([500005.0, 4999965.0, 500065.0, 5000005.0]));
+    std::fs::write(&root, meta.to_string()).unwrap();
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.geo_transform(), [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500005.0, 20.0, 0.0, 5000005.0, 0.0, -20.0]);
+    let whole = overview(&mut r, Window::new(0, 0, 3, 2));
+    assert_eq!(whole.geo_transform(), [500005.0, 20.0, 0.0, 5000005.0, 0.0, -20.0]);
+    // The stored rows reversed: the northern row first.
+    assert_eq!(whole.raster.data.to_f64_vec(), [12.0, 14.0, 16.0, 0.0, 2.0, 4.0]);
+}
+
 /// A level whose rows run the other way from the full resolution's keeps the full resolution's
 /// transform scaled to its size, as a level without a `spatial:transform` of its own.
 #[test]

@@ -129,7 +129,10 @@ impl WindowSource for View {
     /// of a level the source places itself, the crop's is that placement mapped through the
     /// crop's affine map onto the level; otherwise `None`, the scaled crop's. As for any crop of
     /// a level, each pixel is read from the level pixel holding its centre (nearest sampling),
-    /// whose centre is within half a level pixel of it. A poisoned lock or a level the source or
+    /// whose centre is within half a level pixel of it. The crop's level is the crop's window
+    /// scaled onto the level, by index: of a placed level, it covers that window shifted by the
+    /// level's offset from the scaled transform, at the position this transform gives. Only
+    /// `translate`'s explicit windows are mapped onto a placed level through ground coordinates. A poisoned lock or a level the source or
     /// view does not have gives `None` here, and fails the level's read itself.
     fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
         let source = self.lock().ok()?;
