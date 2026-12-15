@@ -362,3 +362,19 @@ def test_three_byte_bands_with_a_blocksize_write_without_a_warning(tmp_path):
         whole = _written(tmp_path, "whole", da, blocksize="1,32,32")
         blocks = _written(tmp_path, "blocks", da.chunk({"y": 32, "x": 32}), blocksize="1,32,32")
     assert _tree(blocks) == _tree(whole)
+
+
+def test_overviews_asked_of_a_block_written_store_are_refused(tmp_path):
+    path = str(tmp_path / "ovr.zarr")
+    profile = {
+        "driver": "Zarr",
+        "width": 64,
+        "height": 64,
+        "count": 1,
+        "dtype": "uint8",
+        "transform": terrio.rio.Affine(1.0, 0.0, 0.0, 0.0, -1.0, 64.0),
+    }
+    rds = terrio.rio.open(path, "w", _zarr_blocks=True, **profile)
+    rds.build_overviews([2])
+    with pytest.raises(RasterioIOError, match="overviews are not written block by block"):
+        rds.close()

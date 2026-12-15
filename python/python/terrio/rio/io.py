@@ -3738,6 +3738,10 @@ class DatasetWriter(DatasetReader):
             RasterioIOError: If the file cannot otherwise be written.
         """
         if self._zarr_blocks:
+            # The store's pixels were written block by block: overviews, resampled from the
+            # whole array, would be lost without notice.
+            if self._overview_factors or self._overview_data:
+                raise RasterioIOError("Zarr overviews are not written block by block")
             return
         s = self.structure
         georef, gt, crs = self._georeferencing()
