@@ -683,3 +683,12 @@ def test_items_with_different_nodata_or_scales_are_written_as_floats(items, tmp_
         ds.drop_vars("spatial_ref").to_netcdf(out)
         with xr.open_dataset(out) as back:
             np.testing.assert_array_equal(back.red.values, ds.red.values)
+    # A scale alone that differs: the masked cube is packed, the scaled one is not.
+    _bands(items, "red", nodata=0, scale=0.25)
+    items[2]["assets"]["red"]["raster:bands"] = [{"nodata": 0, "scale": 0.5}]
+    assert txr.open_stac(items, ["red"], masked=True).red.encoding["_FillValue"] == 0
+    ds = txr.open_stac(items, ["red"], mask_and_scale=True)
+    assert not {"dtype", "_FillValue", "scale_factor"} & set(ds.red.encoding)
+    ds.drop_vars("spatial_ref").to_netcdf(tmp_path / "scale.nc")
+    with xr.open_dataset(tmp_path / "scale.nc") as back:
+        np.testing.assert_array_equal(back.red.values, ds.red.values)
