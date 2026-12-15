@@ -12,7 +12,8 @@ tr_crop(x, y, mask = FALSE, all_touched = FALSE)
 \item{y}{A named numeric extent \code{c(xmin = , ymin = , xmax = , ymax = )}, \code{terra::ext()},
 \code{sf::st_bbox()}, \code{terrio_ext},
 \code{terrio_vect}, \code{terrio_rast} (uses its extent), \code{sf}, \code{SpatVector}, or
-WKT/GeoJSON string.}
+WKT/GeoJSON string. An \code{sf::st_bbox()} in another CRS than \code{x} is an
+error.}
 
 \item{mask}{Logical; mask pixels outside vector polygons to nodata when
 \code{TRUE}.}

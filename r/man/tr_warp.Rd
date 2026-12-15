@@ -26,7 +26,8 @@ template \code{terrio_rast} from which the CRS, \code{ext} and \code{size} are t
 
 \item{ext}{Optional target extent: a named numeric
 \code{c(xmin = , ymin = , xmax = , ymax = )}, \code{terra::ext()}, \code{sf::st_bbox()} or
-\code{terrio_ext}.}
+\code{terrio_ext}, in the destination CRS. An \code{sf::st_bbox()}'s own CRS is not
+used.}
 
 \item{size}{Optional output size in pixels, named
 \code{c(width = , height = )}.}

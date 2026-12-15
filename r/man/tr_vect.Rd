@@ -26,7 +26,8 @@ or \code{SpatVector}.}
 
 \item{ext}{Optional spatial filter extent: a named numeric
 \code{c(xmin = , ymin = , xmax = , ymax = )} (in any order), \code{terra::ext()},
-\code{sf::st_bbox()} or \code{terrio_ext}. Unnamed numerics are an error.}
+\code{sf::st_bbox()} or \code{terrio_ext}, in the layer's CRS. Unnamed numerics are
+an error.}
 
 \item{crs}{Coordinate reference system string when constructing from text,
 WKB, or coordinates. For \code{sf}, \code{sfc} and \code{SpatVector} input it replaces

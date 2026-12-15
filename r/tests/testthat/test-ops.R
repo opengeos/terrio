@@ -202,3 +202,12 @@ test_that("a SpatVector's WKB round-trips", {
   expect_equal(dim(v)[1L], 2L)
   expect_equal(unname(tr_ext(v)), c(0, 0, 1, 2))
 })
+
+test_that("a bbox in another CRS than the raster is an error in tr_crop", {
+  skip_if_not_installed("sf")
+  r <- tr_rast(matrix(1:100, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:3857")
+  b4326 <- sf::st_bbox(c(xmin = 1, ymin = 1, xmax = 2, ymax = 2), crs = sf::st_crs(4326))
+  expect_error(tr_crop(r, b4326), "CRS differs")
+  b3857 <- sf::st_bbox(c(xmin = 1, ymin = 1, xmax = 5, ymax = 5), crs = sf::st_crs(3857))
+  expect_equal(dim(tr_crop(r, b3857))[1:2], c(4L, 4L))
+})

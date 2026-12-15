@@ -28,7 +28,7 @@ formats whole. An error opening the file is reported, not retried.}
 
 \item{ext}{Extent when constructing from a \code{matrix} or \code{array}: a named numeric
 \code{c(xmin = , ymin = , xmax = , ymax = )} (in any order), \code{terra::ext()},
-\code{sf::st_bbox()} or \code{terrio_ext}. Unnamed numerics are an error.
+\code{sf::st_bbox()} or \code{terrio_ext}, in \code{crs}. Unnamed numerics are an error.
 Defaults to \code{c(xmin = 0, ymin = 0, xmax = ncol, ymax = nrow)}.}
 
 \item{crs}{Coordinate reference system string (\code{"EPSG:4326"}, WKT, PROJ, or

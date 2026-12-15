@@ -67,7 +67,7 @@
 #'   formats whole. An error opening the file is reported, not retried.
 #' @param ext Extent when constructing from a `matrix` or `array`: a named numeric
 #'   `c(xmin = , ymin = , xmax = , ymax = )` (in any order), `terra::ext()`,
-#'   `sf::st_bbox()` or `terrio_ext`. Unnamed numerics are an error.
+#'   `sf::st_bbox()` or `terrio_ext`, in `crs`. Unnamed numerics are an error.
 #'   Defaults to `c(xmin = 0, ymin = 0, xmax = ncol, ymax = nrow)`.
 #' @param crs Coordinate reference system string (`"EPSG:4326"`, WKT, PROJ, or
 #'   PROJJSON) when constructing from a `matrix` or `array`.
@@ -384,6 +384,19 @@ tr_ext <- function(x) {
     .ext_terra_order(x) %||%
       stop(sprintf("`tr_ext()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
   }
+}
+
+# Stops when `y` is an `sf::st_bbox()` whose CRS differs from raster `x`'s: its numbers would be
+# read in the wrong units. Other extents carry no CRS and are taken in `x`'s.
+.check_bbox_crs <- function(y, x) {
+  if (!inherits(y, "bbox") || !requireNamespace("sf", quietly = TRUE)) return(invisible())
+  y_crs <- sf::st_crs(y)
+  x_wkt <- tr_crs(x)$wkt
+  if (is.na(y_crs) || !nzchar(x_wkt) || y_crs == sf::st_crs(x_wkt)) return(invisible())
+  stop(
+    "The bbox's CRS differs from the raster's; transform it first, e.g. with `sf::st_transform()`.",
+    call. = FALSE
+  )
 }
 
 # Normalize an extent-like object to terra order `c(xmin, xmax, ymin, ymax)` for internal

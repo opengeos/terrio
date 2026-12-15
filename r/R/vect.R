@@ -90,7 +90,8 @@
 #'   `KML`, `PMTiles`).
 #' @param ext Optional spatial filter extent: a named numeric
 #'   `c(xmin = , ymin = , xmax = , ymax = )` (in any order), `terra::ext()`,
-#'   `sf::st_bbox()` or `terrio_ext`. Unnamed numerics are an error.
+#'   `sf::st_bbox()` or `terrio_ext`, in the layer's CRS. Unnamed numerics are
+#'   an error.
 #' @param crs Coordinate reference system string when constructing from text,
 #'   WKB, or coordinates. For `sf`, `sfc` and `SpatVector` input it replaces
 #'   the object's own CRS.

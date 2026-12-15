@@ -137,6 +137,7 @@ as_terrio.SpatRaster <- function(x, ...) {
     if (length(unique_files) == 1L && nzchar(unique_files[1L]) && file.exists(unique_files[1L])) {
       r_full <- tr_rast(unique_files[1L], ...)
       if (identical(as.integer(src_df$bands), seq_len(dim(r_full)[3L])) &&
+          identical(as.integer(c(terra::nrow(x), terra::ncol(x))), as.integer(dim(r_full)[1:2])) &&
           isTRUE(all.equal(.ext_internal(r_full), as.double(as.vector(terra::ext(x))), tolerance = 1e-9))) {
         in_crs <- terra::crs(x)
         if (is.na(in_crs)) in_crs <- ""

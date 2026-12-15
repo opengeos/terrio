@@ -14,7 +14,8 @@
 #' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`,
 #'   `sf::st_bbox()`, `terrio_ext`,
 #'   `terrio_vect`, `terrio_rast` (uses its extent), `sf`, `SpatVector`, or
-#'   WKT/GeoJSON string.
+#'   WKT/GeoJSON string. An `sf::st_bbox()` in another CRS than `x` is an
+#'   error.
 #' @param mask Logical; mask pixels outside vector polygons to nodata when
 #'   `TRUE`.
 #' @param all_touched Logical; include every pixel the polygons touch when
@@ -28,6 +29,7 @@
 #' rc <- tr_crop(r, poly, mask = TRUE)
 #' dim(rc)
 tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
+  .check_bbox_crs(y, x)
   ext <- if (inherits(y, "terrio_rast")) .ext_internal(y) else .ext_terra_order(y)
   if (!is.null(ext)) {
     if (isTRUE(mask)) {
@@ -57,7 +59,8 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #'   `c(x = , y = )`.
 #' @param ext Optional target extent: a named numeric
 #'   `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`, `sf::st_bbox()` or
-#'   `terrio_ext`.
+#'   `terrio_ext`, in the destination CRS. An `sf::st_bbox()`'s own CRS is not
+#'   used.
 #' @param size Optional output size in pixels, named
 #'   `c(width = , height = )`.
 #' @param resampling Resampling method, as in `gdal raster reproject`: `"nearest"`
