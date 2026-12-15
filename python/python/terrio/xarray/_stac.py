@@ -289,8 +289,11 @@ def _datetime(item: Mapping[str, Any]) -> np.datetime64:
         parsed = datetime.fromisoformat(whole)
     except ValueError:
         raise ValueError(f"item {item.get('id')!r} has an invalid datetime {text!r}") from None
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    try:
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    except OverflowError:
+        parsed = datetime.min  # out of range, as the next check says
     if not 1678 <= parsed.year <= 2261:  # datetime64[ns] would wrap
         raise ValueError(f"item {item.get('id')!r}: datetime {text!r} is out of range")
     return np.datetime64(parsed, "ns") + np.timedelta64(nanoseconds, "ns")
@@ -316,10 +319,6 @@ def _entry(item: Mapping[str, Any], name: str, asset: Mapping[str, Any]) -> _Ent
     """
     props = item.get("properties") or {}
 
-    def get(key: str) -> Any:
-        value = asset.get(key)
-        return props.get(key) if value is None else value
-
     bands = asset.get("raster:bands") or [{}]
     band = bands[0] if isinstance(bands[0], Mapping) else {}
 
@@ -327,13 +326,14 @@ def _entry(item: Mapping[str, Any], name: str, asset: Mapping[str, Any]) -> _Ent
         value = band.get(key)
         return None if value is None else float(value)
 
-    # The asset's CRS keys first, then the item's: an asset's own CRS overrides the item's.
+    # An asset with any CRS key of its own (even null: no CRS) takes none of its item's grid,
+    # whose transform and shape are in the item's CRS.
     keys = ("proj:code", "proj:epsg", "proj:wkt2")
-    # An asset with any CRS key (even null: no CRS) does not inherit its item's.
     owner = asset if any(k in asset for k in keys) else props
     code = next((owner[k] for k in keys if owner.get(k)), None)
-    transform = get("proj:transform")
-    shape = get("proj:shape")
+    grid = {} if owner is asset else props
+    transform = asset.get("proj:transform") or grid.get("proj:transform")
+    shape = asset.get("proj:shape") or grid.get("proj:shape")
     return _Entry(
         item=str(item.get("id")),
         asset=name,
@@ -631,8 +631,8 @@ def open_stac(
     `proj:*` metadata: the others are trusted. The items' hrefs are opened as given (local paths
     and any URL; a relative href is relative to the current directory), so items should come
     from a trusted catalog. Files are read in dask's threads,
-    so their credentials and options come from the process environment or a `terrio.rio.Env`
-    around `open_stac` (for opening) and around the computation (for reading in its thread).
+    so their credentials and options come from the process environment, or from a
+    `terrio.rio.Env` around `open_stac`, which reaches the opens only, not the threaded reads.
 
     Args:
         items: pystac Items or an ItemCollection (pystac is not needed otherwise), a STAC

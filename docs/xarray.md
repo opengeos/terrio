@@ -118,6 +118,7 @@ cube = txr.open_stac(
     ["red", "green", "nir"],     # one variable each (default: the data GeoTIFF assets)
     geometry=(-105.2, 40.0, -105.1, 40.1),  # bounds, GeoJSON, a GeoDataFrame, a file...
     chunks=True,                 # whole multiples of the COGs' tiles
+    masked=True,                 # nodata and uncovered pixels as NaN, left out of the mean
 )
 cube.red.mean("time").compute()
 ```

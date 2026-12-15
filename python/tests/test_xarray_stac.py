@@ -662,6 +662,8 @@ def test_datetimes_keep_nine_fraction_digits_with_any_offset():
         at("July 3rd")
     with pytest.raises(ValueError, match="out of range"):
         at("1600-01-01T00:00:00Z")
+    with pytest.raises(ValueError, match="out of range"):
+        at("0001-01-01T00:00:00+01:00")
 
 
 def test_an_asset_with_a_null_crs_does_not_inherit_its_items(items):
@@ -692,3 +694,16 @@ def test_items_with_different_nodata_or_scales_are_written_as_floats(items, tmp_
     ds.drop_vars("spatial_ref").to_netcdf(tmp_path / "scale.nc")
     with xr.open_dataset(tmp_path / "scale.nc") as back:
         np.testing.assert_array_equal(back.red.values, ds.red.values)
+
+
+def test_an_asset_with_its_own_crs_takes_none_of_its_items_grid(items):
+    from terrio.xarray import _stac
+
+    props = dict(items[0]["properties"], **{"proj:transform": [10, 0, 0, 0, -10, 0]})
+    props["proj:shape"] = [5, 5]
+    item = dict(items[0], properties=props)
+    bare = {k: v for k, v in item["assets"]["red"].items() if not k.startswith("proj:")}
+    own = _stac._entry(item, "red", dict(bare, **{"proj:code": "EPSG:32631"}))
+    assert own.crs is not None and own.transform is None and own.shape is None
+    inherited = _stac._entry(item, "red", bare)
+    assert inherited.transform is not None and inherited.shape == (5, 5)
