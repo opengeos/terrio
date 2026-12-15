@@ -466,8 +466,8 @@ pub(super) fn shard_shape(value: Option<&str>, nd: usize) -> Result<Option<Vec<u
                 "y" => nd - 2,
                 "x" => nd - 1,
                 _ if nd == 3 => 0,
-                // A 2-D array has no band dimension: the size of its one band is that of every
-                // band, as with several, rather than a refusal the band count would decide.
+                // A 2-D array has no band dimension: a band size is checked and otherwise ignored,
+                // rather than refused for a band count of one.
                 _ => {
                     number(n)?;
                     continue;

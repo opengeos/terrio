@@ -4212,8 +4212,7 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
                 Some(_) => fill.clone(),
                 None => {
                     let mut one = Vec::new();
-                    let empty_value = if matches!(a.data_type, DataType::F32 | DataType::F64) { f64::NAN } else { 0.0 };
-                    super::gtiff_write::encode_sample_le(a.data_type, empty_value, &mut one);
+                    super::gtiff_write::encode_sample_le(a.data_type, v3_fill(a), &mut one);
                     one
                 }
             };
@@ -4242,6 +4241,12 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
 }
 
 /// Writes one array (metadata and chunks), returning its metadata documents by file name.
+/// The fill value a Zarr v3 array records, which v3 requires: the array's own, or, as GDAL 3.13.3
+/// writes it, NaN for floats and 0 for integers. A sharded write leaves out the chunks all of it.
+fn v3_fill(a: &NewArray) -> f64 {
+    a.fill.unwrap_or(if matches!(a.data_type, DataType::F32 | DataType::F64) { f64::NAN } else { 0.0 })
+}
+
 fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
     debug_assert!(a.shard.is_none() || version == Version::V3, "Zarr v2 has no shards");
     memfs::create_dir_all(dir)?;
@@ -4288,12 +4293,7 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
                 })];
                 chunk_shape = shard;
             }
-            // Zarr v3 needs a fill value: GDAL uses NaN for floats and 0 for integers.
-            let fill = match a.fill {
-                Some(f) => fill_json(Some(f)),
-                None if matches!(a.data_type, DataType::F32 | DataType::F64) => json!("NaN"),
-                None => json!(0),
-            };
+            let fill = fill_json(Some(v3_fill(a)));
             let meta = json!({
                 "zarr_format": 3,
                 "node_type": "array",
