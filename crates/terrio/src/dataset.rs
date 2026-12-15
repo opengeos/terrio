@@ -614,7 +614,8 @@ pub struct VectorOpenOptions {
     /// (GeoParquet's bounding-box covering column and row group statistics, GeoPackage's R-tree,
     /// FlatGeobuf's R-tree, Shapefile's `.qix` quadtree and record bounding boxes) also skip
     /// non-matching records before reading. A CSV or XLSX layer without coordinates has no
-    /// geometry field and keeps every feature, as GDAL refuses the filter there. The remote
+    /// geometry field and keeps every feature, as GDAL refuses the filter there; an attribute-only
+    /// layer in another format comes back empty, where GDAL keeps its rows. The remote
     /// GeoParquet, FlatGeobuf and Shapefile reads, KML/KMZ, remote GML, MVT and tile archives rely
     /// on their own filtering, if any. Callers that need exact geometry intersection rather than envelope
     /// intersection still filter the returned features.
