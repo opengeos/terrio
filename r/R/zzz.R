@@ -16,22 +16,31 @@ tr_version <- function() {
   tr_version_impl()
 }
 
-#' Query or Configure 'terrio' Worker Threads
+#' Worker Thread Limit
 #'
-#' Gets or sets the maximum number of worker threads used by internal `terrio`
-#' parallel operations. When `_R_CHECK_LIMIT_CORES_` is active, `terrio`
-#' automatically caps threads at `2` during package load.
+#' `tr_set_max_threads()` caps the worker threads `terrio` uses, and
+#' `tr_max_threads()` returns the cap, as Python's `terrio.set_max_threads()`
+#' and `terrio.max_threads()` do. When `_R_CHECK_LIMIT_CORES_` is set, the
+#' package caps threads at 2 when it loads.
 #'
-#' @param n Optional positive integer thread limit, or `NULL` to query the
-#'   current limit (`0L` if unconstrained by an explicit cap).
-#' @return Integer scalar giving the active thread limit (`0L` when default
-#'   pool sizing is active).
+#' @param threads Positive integer thread limit.
+#' @return `tr_max_threads()`: the limit, or `0L` when none is set.
+#'   `tr_set_max_threads()`: the new limit, invisibly.
 #' @export
 #' @examples
-#' tr_threads()
-tr_threads <- function(n = NULL) {
-  n_int <- if (is.null(n)) 0L else as.integer(n)[1L]
-  tr_threads_impl(n_int)
+#' tr_max_threads()
+tr_set_max_threads <- function(threads) {
+  n <- as.integer(threads)[1L]
+  if (is.na(n) || n < 1L) {
+    stop("`threads` must be a positive integer.", call. = FALSE)
+  }
+  invisible(tr_threads_impl(n))
+}
+
+#' @rdname tr_set_max_threads
+#' @export
+tr_max_threads <- function() {
+  tr_threads_impl(0L)
 }
 
 #' List Compiled 'terrio' Format Drivers

@@ -40,19 +40,21 @@ test_that("COG write, lazy reopen and windowing work", {
   expect_equal(as.matrix(win, wide = TRUE), mat[6:11, 11:18])
 })
 
-test_that("tr_pack rehydrates an in-memory raster after readRDS", {
+test_that("after readRDS, file-backed rasters reopen and in-memory rasters give a clear error", {
   m <- matrix(c(1, NA, 3, 4), nrow = 2, ncol = 2, byrow = TRUE)
   r <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
-  rp <- tr_pack(r)
-  tf <- tempfile(fileext = ".rds")
-  on.exit(unlink(tf), add = TRUE)
-  saveRDS(rp, tf)
+  tif <- tempfile(fileext = ".tif")
+  rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(c(tif, rds)), add = TRUE)
 
-  r_reloaded <- readRDS(tf)
+  saveRDS(r, rds)
+  expect_error(dim(readRDS(rds)), "built in memory")
+
+  tr_write(r, tif)
+  saveRDS(tr_rast(tif), rds)
+  r_reloaded <- readRDS(rds)
   expect_identical(dim(r_reloaded), c(2L, 2L, 1L))
   expect_equal(as.matrix(r_reloaded, wide = TRUE), m)
-
-
 })
 
 test_that("windows are 1-based, writes keep existing files and warps default to nearest, as in GDAL", {

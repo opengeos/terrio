@@ -13,8 +13,8 @@ This package is experimental and its API may change before the first release.
   GeoTIFF, with lazy window reads (`tr_window()`) and overviews.
 - Read and write vectors (`tr_vect()`): GeoPackage, FlatGeobuf, GeoJSON,
   Shapefile and the other formats `terrio` supports.
-- Reproject (`tr_warp()`, `tr_project()`, `tr_project_xy()`), crop and mask
-  (`tr_crop()`), zonal statistics (`tr_zonal()`) and terrain products
+- Reproject (`tr_warp()`, `tr_transform_points()`), crop and mask
+  (`tr_crop()`), zonal statistics (`tr_zonal_stats()`) and terrain products
   (`tr_dem()`).
 - Convert to and from `terra` and `sf` (`as_terra()`, `as_sf()`, `as_terrio()`).
 
@@ -50,7 +50,7 @@ slope <- tr_dem(r_utm, "slope")
 
 zone <- tr_vect("POLYGON ((-99.5 18.5, -98.5 18.5, -98.5 19.5, -99.5 19.5, -99.5 18.5))",
                 crs = "EPSG:4326")
-tr_zonal(r_cog, zone, stats = c("mean", "stddev", "min", "max", "quantile_50"), fractional = TRUE)
+tr_zonal_stats(zone, r_cog, stats = c("mean", "stddev", "min", "max", "quantile_50"), fractional = TRUE)
 ```
 
 ## License

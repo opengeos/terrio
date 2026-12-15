@@ -58,8 +58,8 @@
       h <- TrVect$open_path(x$path, olyr, bb, sk, mf)
     } else {
       stop(
-        "External pointer in `terrio_vect` is expired (e.g. after `readRDS()`). ",
-        "Call `tr_pack(v)` before `saveRDS(v, ...)` for in-memory vectors.",
+        "This vector was built in memory and did not survive `saveRDS()`/`readRDS()`. ",
+        "Write it with `tr_write()` before saving, and save the file path.",
         call. = FALSE
       )
     }
@@ -286,54 +286,25 @@ tr_vect <- function(
   .new_terrio_vect(h)
 }
 
-#' Inspect Vector Layers and Export WKB / WKT Geometries
+#' List Vector Layers
 #'
-#' `tr_layers()` lists layer names inside a vector file or `terrio_vect`.
-#' `tr_wkb()` returns a list of ISO little-endian WKB `raw` vectors, and
-#' `tr_wkt()` returns a `character` vector of WKT strings.
+#' Lists the layer names of a vector file or `terrio_vect`, as Python's
+#' `terrio.list_layers()` does.
 #'
-#' @param x A `terrio_vect` (or file path for `tr_layers()`).
-#' @return Character vector (`tr_layers()`, `tr_wkt()`) or a plain `list` of
-#'   `raw` ISO WKB vectors (`tr_wkb()`).
+#' @param x A file path or `terrio_vect`.
+#' @return A character vector of layer names.
 #' @export
 #' @examples
 #' v <- tr_vect("POINT (-99.13 19.43)", crs = "EPSG:4326")
-#' tr_wkt(v)
-#' length(tr_wkb(v)[[1]])
-tr_layers <- function(x) {
+#' tr_list_layers(v)
+tr_list_layers <- function(x) {
   if (inherits(x, "terrio_vect")) {
     return(.vect_handle(x)$layer_names())
   }
   if (is.character(x) && length(x) == 1L) {
     return(tr_list_layers_impl(normalizePath(x, mustWork = TRUE)))
   }
-  stop("`tr_layers()` expects a file path or `terrio_vect`.", call. = FALSE)
-}
-
-#' @rdname tr_layers
-#' @export
-tr_active_layer <- function(x) {
-  .vect_handle(x)$active_layer_name()
-}
-
-#' @rdname tr_layers
-#' @param value Name of the layer to activate (returns a new `terrio_vect`).
-#' @export
-`tr_active_layer<-` <- function(x, value) {
-  lyr_nm <- as.character(value)[1L]
-  .clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm)
-}
-
-#' @rdname tr_layers
-#' @export
-tr_wkb <- function(x) {
-  .vect_handle(x)$wkb_list()
-}
-
-#' @rdname tr_layers
-#' @export
-tr_wkt <- function(x) {
-  .vect_handle(x)$wkt_vec()
+  stop("`tr_list_layers()` expects a file path or `terrio_vect`.", call. = FALSE)
 }
 
 #' @export
@@ -421,7 +392,7 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   if (!missing(j)) {
     df <- as.data.frame(sub_v, geom = "none")[, j, drop = FALSE]
     crs_wkt <- tr_crs(sub_v)$wkt
-    return(.vect_from_wkb_and_df(tr_wkb(sub_v), df, crs = crs_wkt, layer_name = h$active_layer_name()))
+    return(.vect_from_wkb_and_df(.vect_handle(sub_v)$wkb_list(), df, crs = crs_wkt, layer_name = h$active_layer_name()))
   }
   sub_v
 }

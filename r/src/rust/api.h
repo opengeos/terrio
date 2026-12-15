@@ -32,7 +32,6 @@ SEXP savvy_TrRast_res__ffi(SEXP self__);
 SEXP savvy_TrRast_values__ffi(SEXP self__, SEXP c_arg__unscale);
 SEXP savvy_TrRast_with_band_names__ffi(SEXP self__, SEXP c_arg__names);
 SEXP savvy_TrRast_with_crs__ffi(SEXP self__, SEXP c_arg__crs);
-SEXP savvy_TrRast_write_bytes__ffi(SEXP self__, SEXP c_arg__name, SEXP c_arg__driver, SEXP c_arg__compress, SEXP c_arg__cog, SEXP c_arg__tile_size, SEXP c_arg__overviews, SEXP c_arg__co_keys, SEXP c_arg__co_vals);
 SEXP savvy_TrRast_write_path__ffi(SEXP self__, SEXP c_arg__path, SEXP c_arg__driver, SEXP c_arg__compress, SEXP c_arg__cog, SEXP c_arg__tile_size, SEXP c_arg__overviews, SEXP c_arg__co_keys, SEXP c_arg__co_vals);
 
 // methods and associated functions for TrVect
@@ -50,11 +49,9 @@ SEXP savvy_TrVect_info_json__ffi(SEXP self__);
 SEXP savvy_TrVect_layer_names__ffi(SEXP self__);
 SEXP savvy_TrVect_open_bytes__ffi(SEXP c_arg__raw, SEXP c_arg__name, SEXP c_arg__layer, SEXP c_arg__bbox, SEXP c_arg__skip, SEXP c_arg__max_features);
 SEXP savvy_TrVect_open_path__ffi(SEXP c_arg__path, SEXP c_arg__layer, SEXP c_arg__bbox, SEXP c_arg__skip, SEXP c_arg__max_features);
-SEXP savvy_TrVect_reproject__ffi(SEXP self__, SEXP c_arg__target_crs);
 SEXP savvy_TrVect_subset_rows__ffi(SEXP self__, SEXP c_arg__indices_1based);
 SEXP savvy_TrVect_with_active_layer__ffi(SEXP self__, SEXP c_arg__layer);
 SEXP savvy_TrVect_with_crs__ffi(SEXP self__, SEXP c_arg__crs);
 SEXP savvy_TrVect_wkb_list__ffi(SEXP self__);
 SEXP savvy_TrVect_wkt_vec__ffi(SEXP self__);
-SEXP savvy_TrVect_write_bytes__ffi(SEXP self__, SEXP c_arg__name, SEXP c_arg__driver);
 SEXP savvy_TrVect_write_path__ffi(SEXP self__, SEXP c_arg__path, SEXP c_arg__driver, SEXP c_arg__co_keys, SEXP c_arg__co_vals, SEXP c_arg__all_layers);

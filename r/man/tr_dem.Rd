@@ -6,7 +6,7 @@
 \usage{
 tr_dem(
   x,
-  mode = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),
+  processing = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),
   band = 1L,
   z_factor = 1,
   scale = NULL,
@@ -21,7 +21,7 @@ tr_dem(
 \arguments{
 \item{x}{A \code{terrio_rast}.}
 
-\item{mode}{Terrain product: \code{"hillshade"}, \code{"slope"}, \code{"aspect"}, \code{"TRI"},
+\item{processing}{Terrain product: \code{"hillshade"}, \code{"slope"}, \code{"aspect"}, \code{"TRI"},
 \code{"TPI"}, or \code{"roughness"}.}
 
 \item{band}{1-based band index (default \code{1L}).}

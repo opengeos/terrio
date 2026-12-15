@@ -6,8 +6,8 @@
 use std::sync::Mutex;
 
 use savvy::{
-    IntegerSexp, NotAvailableValue, OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedRawSexp, OwnedRealSexp, OwnedStringSexp,
-    RawSexp, RealSexp, Sexp, StringSexp, savvy,
+    IntegerSexp, NotAvailableValue, OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedRealSexp, OwnedStringSexp, RawSexp, RealSexp,
+    Sexp, StringSexp, savvy,
 };
 use terrio::{
     FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions, Window, WindowOptions,
@@ -547,26 +547,6 @@ impl TrRast {
                 g.write(path, &opts).map_err(to_err)
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn write_bytes(
-        &self,
-        name: &str,
-        driver: &str,
-        compress: &str,
-        cog: bool,
-        tile_size: i32,
-        overviews: IntegerSexp,
-        co_keys: StringSexp,
-        co_vals: StringSexp,
-    ) -> savvy::Result<Sexp> {
-        let opts = build_write_options(driver, compress, cog, tile_size, overviews, co_keys, co_vals)?;
-        let ds = self.materialize_dataset()?;
-        let bytes = terrio::memory::write_raster_bytes(&ds, name, &opts).map_err(to_err)?;
-        let mut out = OwnedRawSexp::new(bytes.len())?;
-        out.as_mut_slice().copy_from_slice(&bytes);
-        Ok(out.into())
     }
 }
 

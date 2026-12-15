@@ -1,17 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 # SPDX-License-Identifier: MIT
 
-test_that("tr_project_xy matches exact analytical Web Mercator meters and sf::sf_project", {
+test_that("tr_transform_points matches exact analytical Web Mercator meters and sf::sf_project", {
   lon <- -99.1332
   lat <- 19.4326
   a_wgs84 <- 6378137.0
   expected_x <- a_wgs84 * (lon * pi / 180.0)
   expected_y <- a_wgs84 * log(tan(pi / 4.0 + (lat * pi / 180.0) / 2.0))
 
-  xy_3857 <- tr_project_xy(cbind(x = lon, y = lat), crs = "EPSG:3857", src_crs = "EPSG:4326")
+  xy_3857 <- tr_transform_points(cbind(x = lon, y = lat), src_crs = "EPSG:4326", dst_crs = "EPSG:3857")
   expect_equal(as.numeric(xy_3857), c(expected_x, expected_y), tolerance = 1e-3)
 
-  xy_back <- tr_project_xy(xy_3857, crs = "EPSG:4326", src_crs = "EPSG:3857")
+  xy_back <- tr_transform_points(xy_3857, src_crs = "EPSG:3857", dst_crs = "EPSG:4326")
   expect_equal(as.numeric(xy_back), c(lon, lat), tolerance = 1e-9)
 
   if (requireNamespace("sf", quietly = TRUE)) {
@@ -30,7 +30,7 @@ test_that("tr_warp verifies projected Web Mercator extent, pixel values, and ter
   rw <- tr_warp(r, "EPSG:3857", resampling = "bilinear")
   expect_identical(tr_crs(rw)$epsg, 3857L)
 
-  corners_3857 <- unname(tr_project_xy(cbind(c(-100, -98), c(18, 20)), crs = "EPSG:3857", src_crs = "EPSG:4326"))
+  corners_3857 <- unname(tr_transform_points(cbind(c(-100, -98), c(18, 20)), src_crs = "EPSG:4326", dst_crs = "EPSG:3857"))
   ext_w <- as.double(tr_ext(rw))[c(1L, 3L, 2L, 4L)]
   expect_equal(ext_w[1L], corners_3857[1L, 1L], tolerance = 1.0)
   expect_equal(ext_w[2L], corners_3857[2L, 1L], tolerance = 1.0)
@@ -124,7 +124,7 @@ test_that("tr_zonal computes exact fractional pixel-area coverage reductions", {
   r <- tr_rast(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
                ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
   zone <- tr_vect("POLYGON ((0 1, 1.5 1, 1.5 2, 0 2, 0 1))", crs = "EPSG:3857")
-  zres <- tr_zonal(r, zone, stats = c("mean", "sum", "min", "max", "quantile_50"), fractional = TRUE)
+  zres <- tr_zonal_stats(zone, r, stats = c("mean", "sum", "min", "max", "quantile_50"), fractional = TRUE)
   expect_equal(zres$mean, (1.0 * 10 + 0.5 * 30) / 1.5, tolerance = 1e-6)
   expect_equal(zres$sum, 1.0 * 10 + 0.5 * 30, tolerance = 1e-6)
   expect_equal(zres$min, 10)
@@ -145,12 +145,12 @@ test_that("tr_dem leaves edge cells as nodata unless compute_edges = TRUE, as gd
 
 test_that("coordinates and grid sizes are read by name, never by guessed position", {
   expect_error(
-    tr_project_xy(data.frame(lat = 19.4, lon = -99.1), crs = "EPSG:3857", src_crs = "EPSG:4326"),
+    tr_transform_points(data.frame(lat = 19.4, lon = -99.1), src_crs = "EPSG:4326", dst_crs = "EPSG:3857"),
     "named `x` and `y`"
   )
   expect_equal(
-    unname(tr_project_xy(c(-99.1, 19.4), crs = "EPSG:3857", src_crs = "EPSG:4326")),
-    unname(tr_project_xy(cbind(x = -99.1, y = 19.4), crs = "EPSG:3857", src_crs = "EPSG:4326"))
+    unname(tr_transform_points(c(-99.1, 19.4), src_crs = "EPSG:4326", dst_crs = "EPSG:3857")),
+    unname(tr_transform_points(cbind(x = -99.1, y = 19.4), src_crs = "EPSG:4326", dst_crs = "EPSG:3857"))
   )
   r <- tr_rast(matrix(1, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:3857")
   expect_error(tr_warp(r, res = c(1, 2)), "must be named")

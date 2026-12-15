@@ -31,8 +31,8 @@
       h <- TrRast$open_path(x$path, TRUE)
     } else {
       stop(
-        "External pointer in `terrio_rast` is expired (e.g. after `readRDS()`). ",
-        "Call `tr_pack(r)` before `saveRDS(r, ...)` for in-memory rasters.",
+        "This raster was built in memory and did not survive `saveRDS()`/`readRDS()`. ",
+        "Write it with `tr_write()` before saving, and save the file path.",
         call. = FALSE
       )
     }
@@ -166,39 +166,6 @@ tr_rast <- function(
     return(.new_terrio_rast(h, path = norm_path))
   }
   stop(sprintf("Cannot construct `terrio_rast` from object of class '%s'.", class(x)[1L]), call. = FALSE)
-}
-
-#' Pack a 'terrio' Object into Embedded Bytes for `saveRDS()` Persistence
-#'
-#' Returns a new byte-backed `terrio_rast` or `terrio_vect` containing
-#' compressed embedded `raw` bytes (`DEFLATE` GeoTIFF for rasters, `FlatGeobuf`
-#' for vectors) with an independent in-memory handle. The returned object works
-#' immediately in the active R session without mutating `x` and transparently
-#' rehydrates its external pointer after `saveRDS()` and `readRDS()`.
-#'
-#' @param x A `terrio_rast` or `terrio_vect`.
-#' @return A new byte-backed `terrio_rast` or `terrio_vect`.
-#' @export
-#' @examples
-#' r <- tr_rast(matrix(1:9, 3, 3), crs = "EPSG:4326")
-#' rp <- tr_pack(r)
-#' tf <- tempfile(fileext = ".rds")
-#' saveRDS(rp, tf)
-#' r2 <- readRDS(tf)
-#' dim(r2)
-#' unlink(tf)
-tr_pack <- function(x) {
-  if (inherits(x, "terrio_rast")) {
-    raw_bytes <- .tr_write_bytes(x, name = "packed.tif", compress = "DEFLATE")
-    h_new <- TrRast$open_bytes(raw_bytes, "packed.tif", TRUE)
-    return(.new_terrio_rast(h_new, raw = raw_bytes, raw_name = "packed.tif"))
-  }
-  if (inherits(x, "terrio_vect")) {
-    raw_bytes <- .tr_write_bytes(x, name = "packed.fgb", driver = "FlatGeobuf")
-    h_new <- TrVect$open_bytes(raw_bytes, "packed.fgb", "", numeric(), 0L, -1L)
-    return(.new_terrio_vect(h_new, raw = raw_bytes, raw_name = "packed.fgb"))
-  }
-  stop("`tr_pack()` supports `terrio_rast` and `terrio_vect`.", call. = FALSE)
 }
 
 #' @export
@@ -742,43 +709,6 @@ tr_write <- function(
     return(commit_staged())
   }
   stop(sprintf("`tr_write()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
-}
-
-# Write a raster or vector to an in-memory file (`raw`); used by `tr_pack()`.
-.tr_write_bytes <- function(
-    x,
-    name = NULL,
-    driver = NULL,
-    compress = NULL,
-    cog = FALSE,
-    tile_size = NULL,
-    overviews = integer(),
-    options = character()) {
-  drv <- if (is.null(driver)) "" else as.character(driver)[1L]
-  co <- .split_creation_options(options)
-
-  if (inherits(x, "terrio_rast")) {
-    nm <- if (is.null(name)) "memory.tif" else as.character(name)[1L]
-    comp <- if (!is.null(compress)) as.character(compress)[1L] else if (isTRUE(cog)) "DEFLATE" else ""
-    ts <- if (is.null(tile_size)) 0L else as.integer(tile_size)[1L]
-    return(.with_rast_io(x, function(h) {
-      h$write_bytes(
-        nm,
-        drv,
-        comp,
-        isTRUE(cog),
-        ts,
-        as.integer(overviews),
-        co$keys,
-        co$vals
-      )
-    }))
-  }
-  if (inherits(x, "terrio_vect")) {
-    nm <- if (is.null(name)) "memory.geojson" else as.character(name)[1L]
-    return(.vect_handle(x)$write_bytes(nm, drv))
-  }
-  stop(sprintf("`tr_write_bytes()` is not defined for class '%s'.", class(x)[1L]), call. = FALSE)
 }
 
 .split_creation_options <- function(options) {

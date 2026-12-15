@@ -48,8 +48,8 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #' `libproj` or `libgdal`).
 #'
 #' @param x A `terrio_rast`.
-#' @param crs Target CRS string (`"EPSG:3857"`, WKT, PROJ, PROJJSON), or a
-#'   template `terrio_rast` from which `crs`, `ext`, and `size` are inherited.
+#' @param dst_crs Target CRS string (`"EPSG:3857"`, WKT, PROJ, PROJJSON), or a
+#'   template `terrio_rast` from which the CRS, `ext` and `size` are taken.
 #' @param res Optional target resolution: one number for both axes, or named
 #'   `c(x = , y = )`.
 #' @param ext Optional target extent: a named numeric
@@ -73,23 +73,23 @@ tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
 #' tr_crs(rw)$epsg
 tr_warp <- function(
     x,
-    crs = NULL,
+    dst_crs = NULL,
     res = NULL,
     ext = NULL,
     size = NULL,
     resampling = "nearest",
     target_aligned_pixels = FALSE,
     src_crs = NULL) {
-  if (inherits(crs, "terrio_rast")) {
-    tmpl <- crs
-    crs <- tr_crs(tmpl)$wkt
+  if (inherits(dst_crs, "terrio_rast")) {
+    tmpl <- dst_crs
+    dst_crs <- tr_crs(tmpl)$wkt
     if (is.null(ext)) ext <- tr_ext(tmpl)
     if (is.null(size) && is.null(res)) {
       d <- dim(tmpl)
       size <- c(width = d[2L], height = d[1L])
     }
   }
-  dst_str <- if (is.null(crs)) "" else as.character(crs)[1L]
+  dst_str <- if (is.null(dst_crs)) "" else as.character(dst_crs)[1L]
   src_str <- if (is.null(src_crs)) "" else as.character(src_crs)[1L]
   res_vec <- if (is.null(res) || length(res) == 1L) as.double(res) else .named_pair(res, c("x", "y"), "res")
   ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
@@ -110,24 +110,22 @@ tr_warp <- function(
   .new_terrio_rast(h)
 }
 
-#' Project Coordinates, Vectors, or Rasters Between Coordinate Reference Systems
+#' Transform Point Coordinates Between Coordinate Reference Systems
 #'
-#' `tr_project_xy()` transforms 2D coordinate matrices or data frames from
-#' `src_crs` to `crs` via `terrio::crs::Transformer`. `tr_project()`
-#' reprojects either a `terrio_vect` or `terrio_rast`.
+#' Transforms coordinates from `src_crs` to `dst_crs`, as Python's
+#' `terrio.transform_points()` does.
 #'
-#' @param x For `tr_project_xy()`, a matrix or `data.frame` with columns named
-#'   `x` and `y` (other columns are kept), an unnamed 2-column numeric matrix
-#'   read as `(x, y)`, or a length-2 numeric vector `c(x, y)`. For `tr_project()`, a `terrio_vect` or `terrio_rast`.
-#' @param crs Destination CRS string (`"EPSG:4326"`, WKT, PROJ, PROJJSON).
-#' @param src_crs Source CRS string.
-#' @return For `tr_project_xy()`, a 2-column numeric matrix with columns `"x"`
-#'   and `"y"` (or `data.frame` when `x` is a `data.frame`). For `tr_project()`,
-#'   a reprojected `terrio_vect` or `terrio_rast`.
+#' @param x A matrix or `data.frame` with columns named `x` and `y` (other
+#'   columns are kept), an unnamed 2-column numeric matrix read as `(x, y)`, or
+#'   a length-2 numeric vector `c(x, y)`.
+#' @param src_crs,dst_crs Source and destination CRS strings (`"EPSG:4326"`,
+#'   WKT, PROJ, PROJJSON).
+#' @return A 2-column numeric matrix with columns `"x"` and `"y"`, or a
+#'   `data.frame` when `x` is a `data.frame`.
 #' @export
 #' @examples
-#' tr_project_xy(cbind(-99.1332, 19.4326), crs = "EPSG:3857", src_crs = "EPSG:4326")
-tr_project_xy <- function(x, crs, src_crs) {
+#' tr_transform_points(c(x = -99.1332, y = 19.4326), src_crs = "EPSG:4326", dst_crs = "EPSG:3857")
+tr_transform_points <- function(x, src_crs, dst_crs) {
   xy <- x
   is_df <- is.data.frame(xy)
   if (is.numeric(xy) && is.null(dim(xy)) && length(xy) == 2L) {
@@ -149,7 +147,7 @@ tr_project_xy <- function(x, crs, src_crs) {
   }
   xs <- as.double(xy[, xy_cols[1L], drop = TRUE])
   ys <- as.double(xy[, xy_cols[2L], drop = TRUE])
-  out <- tr_project_xy_impl(xs, ys, as.character(src_crs)[1L], as.character(crs)[1L])
+  out <- tr_project_xy_impl(xs, ys, as.character(src_crs)[1L], as.character(dst_crs)[1L])
   if (is_df) {
     res_df <- xy
     res_df[[xy_cols[1L]]] <- out$x
@@ -159,31 +157,15 @@ tr_project_xy <- function(x, crs, src_crs) {
   cbind(x = out$x, y = out$y)
 }
 
-#' @rdname tr_project_xy
-#' @param ... Forwarded to [tr_warp()] when `x` is a `terrio_rast`.
-#' @export
-tr_project <- function(x, crs, ...) {
-  if (inherits(x, "terrio_vect")) {
-    h <- .vect_handle(x)$reproject(as.character(crs)[1L])
-    return(.new_terrio_vect(h))
-  }
-  if (inherits(x, "terrio_rast")) {
-    return(tr_warp(x, crs = crs, ...))
-  }
-  stop("`tr_project()` supports `terrio_vect` and `terrio_rast`.", call. = FALSE)
-}
-
-
-
 #' Zonal Statistics
 #'
-#' Computes statistics of a `terrio_rast` over polygon zones, as
-#' `terrio zonal-stats` does. By default a pixel belongs to a zone when its
-#' centre is inside the polygon.
+#' Computes statistics of a raster over polygon zones, as `terrio zonal-stats`
+#' and Python's `terrio.zonal_stats()` do. By default a pixel belongs to a zone
+#' when its centre is inside the polygon.
 #'
-#' @param x A `terrio_rast`.
-#' @param y Polygon zones (`terrio_vect`, `sf`, `SpatVector`, or WKT/GeoJSON
+#' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, or WKT/GeoJSON
 #'   string).
+#' @param y A `terrio_rast`.
 #' @param stats Character vector of statistics: `"count"`, `"min"`, `"max"`,
 #'   `"mean"`, `"sum"`, `"stddev"` (population), `"variance"`, `"cv"`,
 #'   `"median"`, `"quantile_P"` (P from 0 to 100), `"mode"`, `"minority"`,
@@ -192,7 +174,7 @@ tr_project <- function(x, crs, ...) {
 #' @param all_touched Logical; include every pixel the polygon touches.
 #' @param fractional Logical; weight pixels by the fraction of the cell the
 #'   polygon covers. Cannot be combined with `all_touched`.
-#' @param weights Optional `terrio_rast` of per-pixel weights, aligned to `x`,
+#' @param weights Optional `terrio_rast` of per-pixel weights, aligned to `y`,
 #'   for the weighted statistics.
 #' @param bind Logical; when `TRUE`, return the zone attributes as well as the
 #'   statistic columns.
@@ -203,8 +185,8 @@ tr_project <- function(x, crs, ...) {
 #'              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
 #' z <- tr_vect("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
 #'              crs = "EPSG:4326")
-#' tr_zonal(r, z, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE)
-tr_zonal <- function(
+#' tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE)
+tr_zonal_stats <- function(
     x,
     y,
     stats = c("count", "min", "max", "mean", "sum", "stddev"),
@@ -212,10 +194,10 @@ tr_zonal <- function(
     fractional = FALSE,
     weights = NULL,
     bind = FALSE) {
-  zones <- if (inherits(y, "terrio_vect")) y else tr_vect(y)
+  zones <- if (inherits(x, "terrio_vect")) x else tr_vect(x)
   orig_cols <- names(zones)
   stats <- as.character(stats)
-  lst <- .with_rast_io(x, function(rh) {
+  lst <- .with_rast_io(y, function(rh) {
     if (is.null(weights)) {
       tr_zonal_impl(rh, .vect_handle(zones), stats, isTRUE(fractional), isTRUE(all_touched))
     } else {
@@ -247,7 +229,7 @@ tr_zonal <- function(
 #' `compute_edges = TRUE`.
 #'
 #' @param x A `terrio_rast`.
-#' @param mode Terrain product: `"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`,
+#' @param processing Terrain product: `"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`,
 #'   `"TPI"`, or `"roughness"`.
 #' @param band 1-based band index (default `1L`).
 #' @param z_factor Vertical exaggeration factor (default `1`).
@@ -273,7 +255,7 @@ tr_zonal <- function(
 #' summary(tr_values(slp))
 tr_dem <- function(
     x,
-    mode = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),
+    processing = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),
     band = 1L,
     z_factor = 1,
     scale = NULL,
@@ -283,14 +265,14 @@ tr_dem <- function(
     shading = c("standard", "combined", "multidirectional", "igor"),
     slope_percent = FALSE,
     compute_edges = FALSE) {
-  mode <- match.arg(mode)
+  processing <- match.arg(processing)
   shading <- match.arg(shading)
   has_sc <- !is.null(scale) && !is.na(scale)
   sc_val <- if (has_sc) as.double(scale)[1L] else 1.0
   h <- .with_rast_io(x, function(rh) {
     tr_dem_impl(
       rh,
-      mode,
+      processing,
       as.integer(band)[1L],
       as.double(z_factor)[1L],
       sc_val,

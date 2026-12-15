@@ -54,8 +54,7 @@ test_that("0-feature vectors work", {
   v_empty <- pts_na[integer(0)]
   expect_identical(dim(v_empty), c(0L, 1L))
   expect_identical(nrow(as.data.frame(v_empty)), 0L)
-  expect_identical(length(tr_wkb(v_empty)), 0L)
-  expect_identical(length(tr_wkt(v_empty)), 0L)
+  expect_identical(nrow(as.data.frame(v_empty, geom = "wkt")), 0L)
 })
 
 test_that("tr_drivers lists readable or writable drivers", {
@@ -88,22 +87,22 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expected_mean <- mean(expected_cells)
   expected_pop_sd <- sqrt(mean((expected_cells - expected_mean)^2))
 
-  z_unw <- tr_zonal(r, poly, stats = c("mean", "stddev"))
+  z_unw <- tr_zonal_stats(poly, r, stats = c("mean", "stddev"))
   expect_equal(z_unw[[1L]], expected_mean, tolerance = 1e-6)
   expect_equal(z_unw[[2L]], expected_pop_sd, tolerance = 1e-6)
 
-  z_area <- tr_zonal(r, poly, stats = c("mean", "stddev"), fractional = TRUE)
+  z_area <- tr_zonal_stats(poly, r, stats = c("mean", "stddev"), fractional = TRUE)
   expect_equal(z_area[[1L]], expected_mean, tolerance = 1e-6)
   expect_equal(z_area[[2L]], expected_pop_sd, tolerance = 1e-6)
 
   w_rast <- tr_rast(matrix(2.0, 4, 4), ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
-  z_wr <- tr_zonal(r, poly, stats = c("weighted_mean", "weighted_stddev"), fractional = TRUE, weights = w_rast)
+  z_wr <- tr_zonal_stats(poly, r, stats = c("weighted_mean", "weighted_stddev"), fractional = TRUE, weights = w_rast)
   expect_equal(z_wr[[1L]], expected_mean, tolerance = 1e-6)
   expect_equal(z_wr[[2L]], expected_pop_sd, tolerance = 1e-6)
 
-  # 4. tr_project_xy preserves leading non-coordinate columns in data.frame
+  # 4. tr_transform_points preserves leading non-coordinate columns in data.frame
   df_in <- data.frame(id = 7L, x = -99.1332, y = 19.4326, tag = "cdmx", stringsAsFactors = FALSE)
-  df_prj <- tr_project_xy(df_in, crs = "EPSG:3857", src_crs = "EPSG:4326")
+  df_prj <- tr_transform_points(df_in, src_crs = "EPSG:4326", dst_crs = "EPSG:3857")
   expect_identical(df_prj$id, 7L)
   expect_identical(df_prj$tag, "cdmx")
   expect_equal(df_prj$x, -11035458.5008, tolerance = 1e-2)

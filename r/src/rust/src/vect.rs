@@ -9,7 +9,7 @@ use savvy::{
 };
 use terrio::{
     Dataset, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, VectorDataset, VectorOpenOptions, VectorWriteOptions,
-    crs::SpatialRef, formats::VectorDriver, info::vector_info, vector::reproject_layer,
+    crs::SpatialRef, formats::VectorDriver, info::vector_info,
 };
 
 use crate::adapter::{parse_srs_opt, parse_vector_driver, srs_to_sexp, to_err};
@@ -342,17 +342,6 @@ impl TrVect {
         Ok(Self::from_layer(layer, self.ds.driver))
     }
 
-    pub fn reproject(&self, target_crs: &str) -> savvy::Result<Self> {
-        let dst = SpatialRef::parse(target_crs).map_err(to_err)?;
-        let layer = self.active_layer()?;
-        let src = SpatialRef::from_layer(layer);
-        if src.is_unknown() {
-            return Err(savvy::Error::new("Cannot reproject a vector layer with unknown source CRS"));
-        }
-        let reproj = reproject_layer(layer, &dst).map_err(to_err)?;
-        Ok(Self::from_layer(reproj, self.ds.driver))
-    }
-
     pub fn field_names(&self) -> savvy::Result<Sexp> {
         let l = self.active_layer()?;
         let fields = l.schema.fields();
@@ -436,15 +425,6 @@ impl TrVect {
             let layer = self.active_layer()?.clone();
             terrio::write_vector(&[layer], path, &opts).map_err(to_err)
         }
-    }
-
-    pub fn write_bytes(&self, name: &str, driver: &str) -> savvy::Result<Sexp> {
-        let opts = VectorWriteOptions { driver: parse_vector_driver(driver)?, ..Default::default() };
-        let layer = self.active_layer()?.clone();
-        let bytes = terrio::memory::write_vector_bytes(&[layer], name, &opts).map_err(to_err)?;
-        let mut out = OwnedRawSexp::new(bytes.len())?;
-        out.as_mut_slice().copy_from_slice(&bytes);
-        Ok(out.into())
     }
 }
 

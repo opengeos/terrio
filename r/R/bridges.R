@@ -71,7 +71,7 @@ as_terra.terrio_vect <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
     stop("Package 'terra' is required for `as_terra()`.", call. = FALSE)
   }
-  wkt <- tr_wkt(x)
+  wkt <- .vect_handle(x)$wkt_vec()
   attrs <- as.data.frame(x, geom = "none")
   crs_wkt <- tr_crs(x)$wkt
   sv <- terra::vect(wkt, crs = crs_wkt)
@@ -97,7 +97,7 @@ as_sf.terrio_vect <- function(x, ...) {
   if (!requireNamespace("sf", quietly = TRUE)) {
     stop("Package 'sf' is required for `as_sf()`.", call. = FALSE)
   }
-  wkb <- structure(tr_wkb(x), class = "WKB")
+  wkb <- structure(.vect_handle(x)$wkb_list(), class = "WKB")
   crs_info <- tr_crs(x)
   crs_arg <- if (!isTRUE(crs_info$is_empty) && nzchar(crs_info$wkt)) {
     sf::st_crs(crs_info$wkt)

@@ -203,12 +203,6 @@ NULL
   }
 }
 
-`TrRast_write_bytes` <- function(self) {
-  function(`name`, `driver`, `compress`, `cog`, `tile_size`, `overviews`, `co_keys`, `co_vals`) {
-    .Call(savvy_TrRast_write_bytes__impl, `self`, `name`, `driver`, `compress`, `cog`, `tile_size`, `overviews`, `co_keys`, `co_vals`)
-  }
-}
-
 `TrRast_write_path` <- function(self) {
   function(`path`, `driver`, `compress`, `cog`, `tile_size`, `overviews`, `co_keys`, `co_vals`) {
     invisible(.Call(savvy_TrRast_write_path__impl, `self`, `path`, `driver`, `compress`, `cog`, `tile_size`, `overviews`, `co_keys`, `co_vals`))
@@ -232,7 +226,6 @@ NULL
   e$`values` <- `TrRast_values`(ptr)
   e$`with_band_names` <- `TrRast_with_band_names`(ptr)
   e$`with_crs` <- `TrRast_with_crs`(ptr)
-  e$`write_bytes` <- `TrRast_write_bytes`(ptr)
   e$`write_path` <- `TrRast_write_path`(ptr)
 
   class(e) <- c("terrio::TrRast", "TrRast", "savvy_terrio__sealed")
@@ -327,12 +320,6 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
   }
 }
 
-`TrVect_reproject` <- function(self) {
-  function(`target_crs`) {
-    .savvy_wrap_TrVect(.Call(savvy_TrVect_reproject__impl, `self`, `target_crs`))
-  }
-}
-
 `TrVect_subset_rows` <- function(self) {
   function(`indices_1based`) {
     .savvy_wrap_TrVect(.Call(savvy_TrVect_subset_rows__impl, `self`, `indices_1based`))
@@ -363,12 +350,6 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
   }
 }
 
-`TrVect_write_bytes` <- function(self) {
-  function(`name`, `driver`) {
-    .Call(savvy_TrVect_write_bytes__impl, `self`, `name`, `driver`)
-  }
-}
-
 `TrVect_write_path` <- function(self) {
   function(`path`, `driver`, `co_keys`, `co_vals`, `all_layers`) {
     invisible(.Call(savvy_TrVect_write_path__impl, `self`, `path`, `driver`, `co_keys`, `co_vals`, `all_layers`))
@@ -388,13 +369,11 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
   e$`geom_type` <- `TrVect_geom_type`(ptr)
   e$`info_json` <- `TrVect_info_json`(ptr)
   e$`layer_names` <- `TrVect_layer_names`(ptr)
-  e$`reproject` <- `TrVect_reproject`(ptr)
   e$`subset_rows` <- `TrVect_subset_rows`(ptr)
   e$`with_active_layer` <- `TrVect_with_active_layer`(ptr)
   e$`with_crs` <- `TrVect_with_crs`(ptr)
   e$`wkb_list` <- `TrVect_wkb_list`(ptr)
   e$`wkt_vec` <- `TrVect_wkt_vec`(ptr)
-  e$`write_bytes` <- `TrVect_write_bytes`(ptr)
   e$`write_path` <- `TrVect_write_path`(ptr)
 
   class(e) <- c("terrio::TrVect", "TrVect", "savvy_terrio__sealed")

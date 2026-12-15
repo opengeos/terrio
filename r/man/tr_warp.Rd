@@ -6,7 +6,7 @@
 \usage{
 tr_warp(
   x,
-  crs = NULL,
+  dst_crs = NULL,
   res = NULL,
   ext = NULL,
   size = NULL,
@@ -18,8 +18,8 @@ tr_warp(
 \arguments{
 \item{x}{A \code{terrio_rast}.}
 
-\item{crs}{Target CRS string (\code{"EPSG:3857"}, WKT, PROJ, PROJJSON), or a
-template \code{terrio_rast} from which \code{crs}, \code{ext}, and \code{size} are inherited.}
+\item{dst_crs}{Target CRS string (\code{"EPSG:3857"}, WKT, PROJ, PROJJSON), or a
+template \code{terrio_rast} from which the CRS, \code{ext} and \code{size} are taken.}
 
 \item{res}{Optional target resolution: one number for both axes, or named
 \code{c(x = , y = )}.}
