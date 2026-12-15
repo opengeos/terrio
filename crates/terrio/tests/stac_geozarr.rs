@@ -793,3 +793,35 @@ fn gdal_checksum(values: &[f64], w: usize, h: usize) -> i32 {
     }
     sum
 }
+
+/// A window of an offset multiscales level (`-ovr 0`) that leaves its own grid is read as one that
+/// leaves any raster: wholly outside the level (though inside the full resolution) it is refused,
+/// and partly outside, the pixels past the level are its nodata (NaN), on either side.
+#[test]
+fn windows_leaving_an_offset_multiscales_level() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    // The 20 m level starts 15 m east of the full resolution: its column 0 spans 500015 to 500035.
+    let p = offset_store(dir.path(), [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0], [20.0, 0.0, 500015.0, 0.0, -20.0, 5000000.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    let read = |r: &mut terrio::LazyRaster, o: TranslateOptions| translate_lazy(r, &o, OverviewSelection::Level(0));
+    // Full-resolution column 0 (500000 to 500010) lies west of the level.
+    let west = TranslateOptions { proj_win: Some((500000.0, 5000000.0, 500010.0, 4999980.0)), ..Default::default() };
+    let err = read(&mut r, west).unwrap_err().to_string();
+    assert!(err.contains("falls completely outside"), "{err}");
+    // Past the level's east edge (500075): the third pixel, centred at 500090, is nodata.
+    let east = TranslateOptions { proj_win: Some((500040.0, 5000000.0, 500100.0, 4999980.0)), ..Default::default() };
+    let out = read(&mut r, east).unwrap();
+    assert_eq!(out.geo_transform(), [500040.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let v = out.raster.data.to_f64_vec();
+    assert_eq!(&v[..2], [2.0, 4.0]);
+    assert!(v[2].is_nan(), "{v:?}");
+    // Two level pixels west of the full resolution: the first, centred at 499995, is nodata.
+    let before = TranslateOptions { src_win: Some((-1.5, 0.0, 4.0, 2.0)), ..Default::default() };
+    let out = read(&mut r, before).unwrap();
+    assert_eq!(out.geo_transform(), [499985.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let v = out.raster.data.to_f64_vec();
+    assert!(v[0].is_nan(), "{v:?}");
+    assert_eq!(v[1], 0.0);
+}

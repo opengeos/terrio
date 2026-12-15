@@ -3232,12 +3232,14 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
                 // A level whose position cannot be read is not an overview, as one whose array
                 // cannot be read is not: read at a guessed position, it would be misplaced. On a
                 // store whose objects the caller fetches, a read waiting for them is no failure:
-                // the open runs again once they are fetched, so no warning is left from it.
+                // the open runs again once they are fetched, so no warning is left from it. The
+                // warning names the store as the caller did, less the credentials of its URL.
                 let own = match own {
                     Ok(own) => own,
                     Err(e) => {
                         if !n.awaits_objects() {
-                            crate::warnings::warn(format!("Zarr: overview level {} not used: {e}", n.display()));
+                            let message = format!("Zarr: overview level {} not used: {e}", n.display());
+                            crate::warnings::warn(crate::vsi::redact_diagnostic_location(&message).into_owned());
                         }
                         continue;
                     }

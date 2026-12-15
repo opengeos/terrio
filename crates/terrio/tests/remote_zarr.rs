@@ -607,6 +607,14 @@ fn a_served_multiscales_group_answered_with_a_page_is_missing() {
     assert!(r.overviews().is_empty());
     let warnings = terrio::warnings::take();
     assert!(warnings.iter().any(|w| w.contains("overview level") && w.contains("not used")), "{warnings:?}");
+    // The warning names the store without the credentials of its URL.
+    let with_userinfo = remote.replacen("://", "://user:FAKE-TOKEN@", 1);
+    let r = terrio::open_raster_lazy(&with_userinfo).unwrap();
+    assert!(r.overviews().is_empty());
+    let warnings = terrio::warnings::take();
+    let w = warnings.iter().find(|w| w.contains("overview level")).unwrap_or_else(|| panic!("{warnings:?}"));
+    assert!(!w.contains("FAKE-TOKEN") && !w.contains("user:"), "{w}");
+    assert!(w.contains(&remote.replace("/r10m/b04", "/r20m/b04")), "{w}");
 }
 
 /// Little-endian bytes of the CRC32C checksum (Castagnoli) of `data`.
