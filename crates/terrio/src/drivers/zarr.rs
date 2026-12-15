@@ -4688,8 +4688,10 @@ fn compressor_and_block(
     Ok((compressor, block))
 }
 
-/// terrio's `SHARD_SIZE` (Zarr v3; see [`encode::shard_shape`]), checked against the chunks of the
-/// full resolution: each size a multiple of its dimension's chunk.
+/// terrio's `SHARD_SIZE` (Zarr v3; see [`encode::shard_shape`]), checked against the full
+/// resolution before anything is written, as [`encode::level_shard`] checks each level: a size
+/// past the array is the array rounded up to chunks (a 4096 shard of a 200-pixel raster is one
+/// shard), and one within it is a multiple of its dimension's chunk.
 fn shard_option(r: &Raster, co: &[(String, String)], version: Version, block: Option<&[usize]>) -> Result<Option<Vec<usize>>> {
     let value = co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("SHARD_SIZE")).map(|(_, v)| v.as_str());
     let (shape, chunks) = array_extent(r, block);
@@ -4697,12 +4699,7 @@ fn shard_option(r: &Raster, co: &[(String, String)], version: Version, block: Op
     if version != Version::V3 {
         return Err(Error::InvalidArgument("SHARD_SIZE needs FORMAT=ZARR_V3 (Zarr v2 has no sharding)".into()));
     }
-    if let Some(d) = (0..shape.len()).find(|&d| s[d] != 0 && s[d] % chunks[d] != 0) {
-        return Err(Error::InvalidArgument(format!(
-            "SHARD_SIZE: {} is not a multiple of the chunk size {} of its dimension (BLOCKSIZE)",
-            s[d], chunks[d]
-        )));
-    }
+    encode::level_shard(&s, &shape, &chunks)?;
     Ok(Some(s))
 }
 
@@ -5971,11 +5968,6 @@ mod tests {
                 vec![v3[0], v3[2], ("SHARD_SIZE", "96")],
                 "SHARD_SIZE: 96 is not a multiple of the chunk size 64 of its dimension (BLOCKSIZE)",
             ),
-            (
-                "past",
-                vec![v3[0], v3[2], ("SHARD_SIZE", "1000")],
-                "SHARD_SIZE: 1000 is not a multiple of the chunk size 64 of its dimension (BLOCKSIZE)",
-            ),
             ("bad", vec![v3[0], ("SHARD_SIZE", "z=4")], "invalid SHARD_SIZE 'z=4' (a size, or one for each dimension, as BLOCKSIZE)"),
         ] {
             let r = common::make_raster(cols, rows, 1, RasterData::U16(values.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None)
@@ -5985,6 +5977,11 @@ mod tests {
             assert_eq!(write_with(&r, None, &p, None, &co, &[]).unwrap_err().to_string(), message);
             assert!(!p.exists());
         }
+        // A size past the array is the array rounded up to chunks: one shard of 256 by 320.
+        let p = write("past", &[v3[0], v3[2], ("SHARD_SIZE", "1000")]).unwrap();
+        let meta: Value = serde_json::from_slice(&std::fs::read(p.join("past").join("zarr.json")).unwrap()).unwrap();
+        assert_eq!(meta["chunk_grid"]["configuration"]["chunk_shape"], json!([256, 320]));
+        assert_eq!(read(&p).unwrap().raster.data_u16().unwrap(), &values[..]);
         // An empty `SHARD_SIZE` or `NONE` writes no shards, in v2 as in v3.
         for (name, co) in [("none_v3", vec![v3[0], v3[2], ("SHARD_SIZE", "none")]), ("empty_v2", vec![("SHARD_SIZE", "")])] {
             let p = write(name, &co).unwrap();

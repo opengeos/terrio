@@ -281,7 +281,7 @@ def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> b
         and not kwargs.get("gcps")
         and not kwargs.get("rpcs")
         and str(options.get("OVERVIEW_LEVELS", "NONE")).upper() in ("NONE", "")
-        and str(options.get("SHARD_SIZE") or "").strip().upper() in ("", "NONE")
+        and str(options.get("SHARD_SIZE", "")).strip().upper() in ("", "NONE")
         and numpy_dtype.kind != "c"
         and transform.b == 0
         and transform.d == 0

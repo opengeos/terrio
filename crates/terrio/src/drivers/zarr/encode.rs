@@ -439,8 +439,9 @@ pub(super) fn block_shape(value: Option<&str>, defaults: &[usize], bytes: usize)
 /// X]`, as one value for each dimension (as `BLOCKSIZE`), named ones (`y=4096,x=4096,band=4`, as
 /// terrazarr's `--shard-size`), or one size for Y and X. A 0, or a dimension not named or not given
 /// by one size, is the chunk of that dimension. `None` when not given, empty or `NONE` (as
-/// `OVERVIEW_LEVELS`). Refused: a count of values other than the array's, an unknown name, and a
-/// value that is not a number, a band's on a 2-D array included.
+/// `OVERVIEW_LEVELS`). Refused: a count of values other than the array's, an unknown name, a name
+/// given twice (`band` and `bands` are one), and a value that is not a number, a band's on a 2-D
+/// array included.
 pub(super) fn shard_shape(value: Option<&str>, nd: usize) -> Result<Option<Vec<usize>>> {
     let Some(v) = value.filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("NONE")) else { return Ok(None) };
     let invalid = || Error::InvalidArgument(format!("invalid SHARD_SIZE '{v}' (a size, or one for each dimension, as BLOCKSIZE)"));
@@ -448,19 +449,29 @@ pub(super) fn shard_shape(value: Option<&str>, nd: usize) -> Result<Option<Vec<u
     let parts: Vec<&str> = v.split(',').collect();
     if parts.iter().any(|p| p.contains('=')) {
         let mut shape = vec![0; nd];
+        let mut named: Vec<&str> = Vec::new();
         for p in parts {
             let (name, n) = p.split_once('=').ok_or_else(invalid)?;
-            let d = match name.trim().to_ascii_lowercase().as_str() {
+            let name = match name.trim().to_ascii_lowercase().as_str() {
+                "y" => "y",
+                "x" => "x",
+                "band" | "bands" => "band",
+                _ => return Err(invalid()),
+            };
+            if named.contains(&name) {
+                return Err(Error::InvalidArgument(format!("SHARD_SIZE '{v}' gives the size of {name} twice")));
+            }
+            named.push(name);
+            let d = match name {
                 "y" => nd - 2,
                 "x" => nd - 1,
-                "band" | "bands" if nd == 3 => 0,
+                _ if nd == 3 => 0,
                 // A 2-D array has no band dimension: the size of its one band is that of every
                 // band, as with several, rather than a refusal the band count would decide.
-                "band" | "bands" => {
+                _ => {
                     number(n)?;
                     continue;
                 }
-                _ => return Err(invalid()),
             };
             shape[d] = number(n)?;
         }
@@ -562,7 +573,7 @@ mod tests {
         assert_eq!(shard_shape(Some("y=8192,x=4096,band=4"), 3).unwrap(), Some(vec![4, 8192, 4096]));
         assert_eq!(shard_shape(Some("X=512"), 2).unwrap(), Some(vec![0, 512]));
         assert_eq!(shard_shape(Some("y=512,band=4"), 2).unwrap(), Some(vec![512, 0]));
-        for bad in ["x", "1,2,3", "z=4", "y=a", "-1", "y", "y=512,band=abc", "band=-1"] {
+        for bad in ["x", "1,2,3", "z=4", "y=a", "-1", "y", "y=512,band=abc", "band=-1", "y=512,Y=1024", "band=2,bands=4"] {
             assert!(shard_shape(Some(bad), 2).is_err(), "{bad}");
         }
         assert_eq!(level_shard(&[0, 512, 512], &[3, 1000, 300], &[1, 256, 256]).unwrap(), vec![1, 512, 512]);
