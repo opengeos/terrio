@@ -258,6 +258,30 @@ def test_options_that_need_the_whole_array_write_the_whole_array(tmp_path):
     assert any(name.startswith("ovr_2x") for name in _tree(blocks))
 
 
+def test_a_level_in_its_own_group_is_written_block_by_block(tmp_path):
+    da = _array(3, 300, 260)
+    lazy = da.chunk({"y": 128, "x": 128})
+    options = {"format": "ZARR_V3", "multiscales_layout": "LEVEL_GROUPS"}
+    blocks = _written(tmp_path, "blocks", lazy, **options)
+    assert _tree(blocks) == _tree(_written(tmp_path, "whole", da, **options))
+    assert os.path.join("0", "out", "c", "0", "0", "0") in _tree(blocks)
+    np.testing.assert_array_equal(txr.open_rasterio(blocks).values, da.values)
+
+
+@pytest.mark.parametrize("shard_size", ["128", 0])
+def test_shards_of_a_dask_array_are_written_from_the_whole_array(tmp_path, shard_size):
+    # 0 is a shard of one chunk, not the absence of shards.
+    da = _array(None, 300, 300)
+    lazy = da.chunk({"y": 100, "x": 100})
+    options = {"format": "ZARR_V3", "blocksize": "64,64", "shard_size": shard_size}
+    blocks = _written(tmp_path, "blocks", lazy, **options)
+    assert _tree(blocks) == _tree(_written(tmp_path, "whole", da, **options))
+    assert "out/c/0/0" in _tree(blocks)
+    if shard_size == "128":
+        assert "out/c/0/3" not in _tree(blocks), "a shard file, not a chunk file"
+    np.testing.assert_array_equal(txr.open_rasterio(blocks).values[0], da.values)
+
+
 def test_the_writer_refuses_blocks_that_are_not_whole_chunks(tmp_path):
     w = _terrio.ZarrWriter(
         str(tmp_path / "w.zarr"),
