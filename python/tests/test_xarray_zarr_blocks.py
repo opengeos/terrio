@@ -4,7 +4,7 @@ The store must be the one the array written whole gives, byte for byte.
 """
 
 import os
-import time
+import threading
 
 import numpy as np
 import pytest
@@ -181,27 +181,41 @@ def test_blocks_still_being_written_when_a_computation_fails_do_not_bring_the_st
     from terrio.xarray import _writer
 
     da = _array(None, 128, 128).chunk({"y": 64, "x": 64})
+    entered = threading.Event()  # a block is in the writer
+    release = threading.Event()  # the store is removed: let the blocks in the writer go on
+    state = threading.Condition()
+    inside = [0]
 
     def work(block, block_info=None):
         if block_info[0]["chunk-location"] == (0, 0):
-            time.sleep(0.3)  # the others are in the writer by then
+            assert entered.wait(10)
             raise RuntimeError("block failed")
         return block
 
     original = _writer._ZarrBlocksTarget.__setitem__
 
-    def slow(self, key, item):
-        time.sleep(
-            0.5
-        )  # the failure is raised, and the store removed, while the others are in here
-        original(self, key, item)
+    def held(self, key, item):
+        with state:
+            inside[0] += 1
+        entered.set()
+        try:
+            assert release.wait(10)
+            original(self, key, item)
+        finally:
+            with state:
+                inside[0] -= 1
+                state.notify_all()
 
-    monkeypatch.setattr(_writer._ZarrBlocksTarget, "__setitem__", slow)
+    monkeypatch.setattr(_writer._ZarrBlocksTarget, "__setitem__", held)
     lazy = da.copy(data=da.data.map_blocks(work, dtype="float32", meta=np.empty((0, 0), "float32")))
     path = str(tmp_path / "late.zarr")
     with pytest.raises(RuntimeError, match="block failed"):
         lazy.terrio.to_raster(path, format="ZARR_V3", blocksize="64,64")
-    time.sleep(1.5)
+    # The failure removed the store while at least one block was still in the writer.
+    assert entered.is_set()
+    release.set()
+    with state:
+        assert state.wait_for(lambda: inside[0] == 0, timeout=10)
     assert not os.path.exists(path)
 
 

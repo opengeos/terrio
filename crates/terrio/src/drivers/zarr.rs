@@ -4383,7 +4383,7 @@ pub(crate) fn write_with(
         None => crate::ops::Resampling::Nearest,
     };
     // The pixels are written later, chunk by chunk (see [`ZarrWriter`]): not with overviews, which resample them.
-    let stream = opt("@ZARR_STREAM").is_some();
+    let stream = HEADER_ONLY.with(std::cell::Cell::get);
     if stream && !factors.is_empty() {
         return Err(Error::Unsupported("Zarr overviews are resampled from the whole raster, which is not written chunk by chunk".into()));
     }
@@ -4484,6 +4484,13 @@ pub(crate) fn write_with(
     Ok(())
 }
 
+thread_local! {
+    /// Set by [`ZarrWriter::create`] while it writes the store: [`write_with`] then leaves the array's chunks to
+    /// [`ZarrWriter::write_block`]. A flag of the thread rather than a creation option, so that no caller's options
+    /// can give a store without its pixels.
+    static HEADER_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A new Zarr store whose array is written one block at a time, in any order, from several threads,
 /// so that a raster larger than memory (computed block by block) is never held whole.
 ///
@@ -4522,15 +4529,26 @@ impl ZarrWriter {
         let existed = memfs::exists(dir);
         let mut o = options.clone();
         o.driver = Some(RasterDriver::Zarr);
-        o.creation_options.push(("@ZARR_STREAM".into(), "YES".into()));
-        if let Err(e) = crate::write_raster_dataset(header, path, &o) {
+        // Refused before anything is created.
+        let version = format_version(&o.creation_options)?;
+        let (compressor, block) = compressor_and_block(&header.raster, o.compression.as_deref(), &o.creation_options, version)?;
+        // Cleared on the way out, a panic included, so that the thread's later writes have their chunks.
+        struct HeaderOnly;
+        impl Drop for HeaderOnly {
+            fn drop(&mut self) {
+                HEADER_ONLY.with(|h| h.set(false));
+            }
+        }
+        HEADER_ONLY.with(|h| h.set(true));
+        let guard = HeaderOnly;
+        let written = crate::write_raster_dataset(header, path, &o);
+        drop(guard);
+        if let Err(e) = written {
             if !existed {
                 memfs::remove_dir_all(dir);
             }
             return Err(e);
         }
-        let version = format_version(&o.creation_options)?;
-        let (compressor, block) = compressor_and_block(&header.raster, o.compression.as_deref(), &o.creation_options, version)?;
         let (shape, chunks) = array_extent(&header.raster, block.as_deref());
         let name = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
         Ok(Self {
@@ -5519,6 +5537,14 @@ mod tests {
                 writer.write_block([b, y, x], [nb, ny, nx], &RasterData::U16(part)).unwrap();
             }
             assert_eq!(tree(&blocks), tree(&whole), "{version} {compress} {bands} bands");
+
+            // After a writer's store on this thread, a whole write has its chunks, whatever its options say.
+            let again = dir.path().join("again").join("a.zarr");
+            std::fs::create_dir(again.parent().unwrap()).unwrap();
+            let mut forged = options.clone();
+            forged.creation_options.push(("@ZARR_STREAM".into(), "YES".into()));
+            crate::write_raster_dataset(&ds, again.to_str().unwrap(), &forged).unwrap();
+            assert_eq!(tree(&again), tree(&whole), "a whole write after a writer's store, with an internal-looking option");
 
             // Only whole chunks: a start inside a chunk, an end inside one that is not the array's last, a block past the edge.
             let one = |n: usize| RasterData::U16(vec![1; n]);
