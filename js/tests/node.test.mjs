@@ -370,8 +370,9 @@ test("GeoParquet ZSTD is written with zrip and read back", { skip: needs("parque
   for (const level of [undefined, "1", "-10"]) {
     const creationOptions = { COMPRESSION: "ZSTD", ROW_GROUP_SIZE: "16", ...(level && { COMPRESSION_LEVEL: level }) };
     const bytes = ds.toBytes("pts.parquet", { creationOptions });
-    // Each page of the 4 row groups is a Zstandard frame.
-    assert.ok(frames(bytes) >= 4, `level ${level}: ${frames(bytes)} frames`);
+    // Every chunk of the 4 row groups' 3 columns (n, name, geometry) holds a compressed
+    // page; the plain file, with no frame, shows the data itself holds no stray magic.
+    assert.ok(frames(bytes) >= 12, `level ${level}: ${frames(bytes)} frames`);
     const back = terrio.open(bytes, "pts.parquet");
     assert.deepEqual(back.toGeoJSON(), expected);
     back.free();
