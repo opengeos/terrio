@@ -311,7 +311,10 @@ them, so imports of those names keep working. Their files are in their own packa
 --omit=optional`), or on a page without a bundler or an import map that maps the names, it falls
 back to the single-threaded module, as where threads cannot run, and `onFallback` reports why.
 Only `load` falls back: there, an import of `terrio-js/threads` or `terrio-js/memory64` itself fails
-(`ERR_MODULE_NOT_FOUND` in Node.js). A page loading terrio-js from a CDN maps them itself:
+(`ERR_MODULE_NOT_FOUND` in Node.js). The fallback happens when the page or process runs, so a
+bundler (webpack, Vite, Rollup), which resolves `load`'s imports when it builds, fails the build
+instead: an app bundled with `terrio-js/load` needs both packages installed. A page loading
+terrio-js from a CDN maps them itself:
 
 ```html
 <script type="importmap">
