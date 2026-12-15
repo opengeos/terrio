@@ -32,7 +32,7 @@ outside the polygon(s) are set to nodata (\code{NA}).
 }
 \examples{
 r <- tr_rast(matrix(seq_len(100), 10, 10, byrow = TRUE),
-             ext = c(0, 0, 10, 10), crs = "EPSG:4326")
+             ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
 poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 rc <- tr_crop(r, poly, mask = TRUE)
 dim(rc)

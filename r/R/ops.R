@@ -21,7 +21,7 @@
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(seq_len(100), 10, 10, byrow = TRUE),
-#'              ext = c(0, 0, 10, 10), crs = "EPSG:4326")
+#'              ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
 #' poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 #' rc <- tr_crop(r, poly, mask = TRUE)
 #' dim(rc)
@@ -61,7 +61,7 @@ tr_crop <- function(r, y, mask = FALSE, snap = c("near", "in", "out"), touches =
 #' @return A warped `terrio_rast`.
 #' @export
 #' @examples
-#' r <- tr_rast(matrix(runif(64), 8, 8), ext = c(-100, 18, -98, 20), crs = "EPSG:4326")
+#' r <- tr_rast(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20), crs = "EPSG:4326")
 #' rw <- tr_warp(r, "EPSG:3857", method = "bilinear")
 #' tr_crs(rw)$epsg
 tr_warp <- function(
@@ -195,7 +195,7 @@ tr_project <- function(x, crs, ...) {
 #' @return A `terrio_rast`.
 #' @export
 #' @examples
-#' tmpl <- tr_rast(matrix(0, 10, 10), ext = c(0, 0, 10, 10), crs = "EPSG:4326")
+#' tmpl <- tr_rast(matrix(0, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
 #' poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 #' burned <- tr_rasterize(poly, tmpl, burn = 5, nodata = 0)
 #' table(tr_values(burned))
@@ -261,7 +261,7 @@ tr_rasterize <- function(
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
-#'              ext = c(0, 0, 4, 4), crs = "EPSG:4326", names = "bio1")
+#'              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326", names = "bio1")
 #' tr_sample(r, cbind(c(0.5, 2.5), c(3.5, 1.5)))
 tr_sample <- function(
     r,
@@ -349,7 +349,7 @@ tr_sample <- function(
 #' @export
 #' @examples
 #' r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
-#'              ext = c(0, 0, 4, 4), crs = "EPSG:4326")
+#'              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
 #' z <- tr_vect("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
 #'              crs = "EPSG:4326")
 #' tr_zonal(r, z, stats = c("mean", "min", "max", "quantile_50"))
@@ -423,7 +423,7 @@ tr_zonal <- function(
 #' @export
 #' @examples
 #' m <- outer(1:12, 1:12, function(i, j) i * 10 + j * 5)
-#' r <- tr_rast(m, ext = c(0, 0, 12, 12), crs = "EPSG:4326")
+#' r <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 12, ymax = 12), crs = "EPSG:4326")
 #' ct <- tr_contour(r, interval = 25)
 #' ct
 tr_contour <- function(
@@ -476,7 +476,7 @@ tr_contour <- function(
 #' @examples
 #' m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
 #'            function(x, y) 500 * exp(-(x^2 + y^2)))
-#' dem <- tr_rast(m, ext = c(0, 0, 1600, 1600), crs = "EPSG:3857")
+#' dem <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 1600, ymax = 1600), crs = "EPSG:3857")
 #' slp <- tr_dem(dem, "slope")
 #' summary(tr_values(slp))
 tr_dem <- function(

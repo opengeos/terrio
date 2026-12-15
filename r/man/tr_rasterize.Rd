@@ -46,7 +46,7 @@ Burns vector features (\code{terrio_vect}, \code{sf}, \code{SpatVector}, WKT/Geo
 onto the grid geometry of \code{template_rast}.
 }
 \examples{
-tmpl <- tr_rast(matrix(0, 10, 10), ext = c(0, 0, 10, 10), crs = "EPSG:4326")
+tmpl <- tr_rast(matrix(0, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
 poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
 burned <- tr_rasterize(poly, tmpl, burn = 5, nodata = 0)
 table(tr_values(burned))

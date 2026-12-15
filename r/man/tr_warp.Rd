@@ -46,7 +46,7 @@ using pure-Rust \code{terrio-crs} (matching GDAL 3.13 transformations without
 \code{libproj} or \code{libgdal}).
 }
 \examples{
-r <- tr_rast(matrix(runif(64), 8, 8), ext = c(-100, 18, -98, 20), crs = "EPSG:4326")
+r <- tr_rast(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20), crs = "EPSG:4326")
 rw <- tr_warp(r, "EPSG:3857", method = "bilinear")
 tr_crs(rw)$epsg
 }

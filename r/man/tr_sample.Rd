@@ -49,6 +49,6 @@ coordinate transformation when \code{crs} differs from the raster CRS and option
 }
 \examples{
 r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
-             ext = c(0, 0, 4, 4), crs = "EPSG:4326", names = "bio1")
+             ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326", names = "bio1")
 tr_sample(r, cbind(c(0.5, 2.5), c(3.5, 1.5)))
 }

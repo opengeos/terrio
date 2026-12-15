@@ -35,7 +35,7 @@ into an \code{sf::sf} data frame via WKB. \code{as_terrio()} converts \code{Spat
 }
 \examples{
 r <- tr_rast(matrix(1:12, 3, 4, byrow = TRUE),
-             ext = c(-100, 18, -96, 21), crs = "EPSG:4326")
+             ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 21), crs = "EPSG:4326")
 if (requireNamespace("terra", quietly = TRUE)) {
   sr <- as_terra(r)
   r_back <- as_terrio(sr)

@@ -234,7 +234,7 @@ tr_vect <- function(
   }
   b <- .ext_terra_order(ext)
   if (is.null(b)) {
-    stop("`ext` must be length-4 numeric `c(xmin, ymin, xmax, ymax)`, a named vector, `sf::st_bbox()`, `terra::ext()`, or a `terrio_ext` object.", call. = FALSE)
+    stop("`ext` must be a named numeric vector `c(xmin = , ymin = , xmax = , ymax = )`, `sf::st_bbox()`, `terra::ext()`, or a `terrio_ext` object.", call. = FALSE)
   }
   c(b[1L], b[3L], b[2L], b[4L])
 }
