@@ -1960,6 +1960,13 @@ static RECORDED_DECODE_WORKERS: std::sync::Mutex<Option<Vec<std::thread::ThreadI
 /// thread limit counts the caller and leaves codecs that use the CPU pool to the primary decoder.
 /// Returns how many of the first chunks were decoded: a thread that cannot open the file leaves
 /// its share to the caller.
+/// Queue slots for [`decode_in_threads`]: about `workers * 2` chunks in flight whatever the batch
+/// size, floored at 2 so `sync_channel` never degenerates to a rendezvous channel.
+#[cfg(not(target_family = "wasm"))]
+fn decode_channel_capacity(workers: usize, batch: usize) -> usize {
+    (workers * 2 / batch.max(1)).max(2)
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
@@ -2019,8 +2026,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     // A bounded queue: decoding never runs far ahead of placing. Each slot holds up to `batch`
     // chunks (or `CHANNEL_BATCH_BYTES`), so scale the slot count down with `batch` instead of
     // buffering `workers * 2` full batches in flight at once.
-    let channel_cap = (workers * 2 / batch).max(2);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<crate::Result<Vec<DecodedChunk>>>(channel_cap);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<crate::Result<Vec<DecodedChunk>>>(decode_channel_capacity(workers, batch));
     let barrier = TaskBarrier::new(workers);
     let mut tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -2681,6 +2687,16 @@ impl<R: Seek> Seek for PatchedReader<R> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn decode_channel_capacity_scales_with_batch_size() {
+        assert_eq!(super::decode_channel_capacity(1, 1), 2);
+        assert_eq!(super::decode_channel_capacity(4, 1), 8);
+        assert_eq!(super::decode_channel_capacity(16, 1), 32);
+        assert_eq!(super::decode_channel_capacity(16, 8), 4);
+        assert_eq!(super::decode_channel_capacity(16, 32), 2);
+    }
+
     /// Reference: GDAL 3.13.3 reads this GDAL-authored CFloat16 fixture through the optional
     /// backend. Both native entry points must preserve Unsupported rather than guess its type.
     #[test]
