@@ -451,6 +451,21 @@ fn warps_choosing_an_offset_multiscales_level_warp_it_from_where_it_is() {
     assert_eq!([values[1], values[2], values[4], values[5]], [0.0, 2.0, 12.0, 14.0]);
 }
 
+/// A pipeline's resize of a store, which warps its raw pixels, reads a level the store places
+/// apart from the scaled full resolution from where the level is, as a warp does.
+#[test]
+fn resizes_choosing_an_offset_multiscales_level_warp_it_from_where_it_is() {
+    use terrio::ops::pipeline::{Pipeline, PipelineData};
+    let dir = tempfile::tempdir().unwrap();
+    let p = store_with_a_level_placed_east(dir.path());
+    let tokens: Vec<String> = ["read", &p, "!", "resize", "--size", "3,2"].iter().map(|s| s.to_string()).collect();
+    let Some(PipelineData::Raster(mut out)) = Pipeline::from_tokens(&tokens).unwrap().run().unwrap().data else { panic!("raster") };
+    let out = out.read_window(Window::new(0, 0, 3, 2), &Default::default()).unwrap();
+    assert_eq!(out.geo_transform(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let values = out.raster.data.to_f64_vec();
+    assert_eq!([values[1], values[2], values[4], values[5]], [0.0, 2.0, 12.0, 14.0], "{values:?}");
+}
+
 /// A pipeline's crop of a store whose level is placed apart from the scaled full resolution keeps
 /// the crop's extent at the level's size, sampling the level where the crop's pixels are, as the
 /// store itself is sampled.

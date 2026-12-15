@@ -395,6 +395,9 @@ impl WarpSource for RawPixels<'_> {
     fn info(&mut self) -> Result<WarpSourceInfo> {
         self.0.info()
     }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        WarpSource::overview_geo_transform(self.0, overview)
+    }
     fn has_mask(&mut self) -> Result<bool> {
         Ok(false)
     }
