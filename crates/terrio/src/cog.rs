@@ -2282,6 +2282,38 @@ impl LazyRaster {
         }
     }
 
+    /// Where overview `to` is, in its pixels, of a pixel position of level `from` (`None` for full
+    /// resolution), when the source places `to` or `from` apart from the full resolution's
+    /// transform scaled to its size (a GeoZarr multiscales level's own `spatial:transform`, see
+    /// [`placed_apart`]): `[ax, bx, ay, by]`, a column `c` of `from` being column `ax * c + bx` of
+    /// `to` and a row `r` row `ay * r + by`, through ground coordinates. `None` when the scaled
+    /// transform places both, whose pixels are mapped by the ratio of the levels' sizes, and for
+    /// rotated grids, whose axes are not mapped one by one.
+    pub(crate) fn placed_level_pixel_map(&self, from: Option<usize>, to: usize) -> Option<[f64; 4]> {
+        let apart = |level: Option<usize>| level.is_some_and(|i| self.placed_overview_geo_transform(i).is_some());
+        if !apart(Some(to)) && !apart(from) {
+            return None;
+        }
+        let placed = self.level_geo_transform(Some(to)).ok()?;
+        let f = self.level_geo_transform(from).ok()?;
+        if [f[2], f[4], placed[2], placed[4]].iter().any(|r| *r != 0.0) {
+            return None;
+        }
+        Some([f[1] / placed[1], (f[0] - placed[0]) / placed[1], f[5] / placed[5], (f[3] - placed[3]) / placed[5]])
+    }
+
+    /// The geotransform of an overview the source places apart from the full resolution's
+    /// transform scaled to its size ([`placed_apart`]); `None` for a level the scaled transform
+    /// places, to within rounding, and for rotated grids.
+    pub(crate) fn placed_overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        let placed = self.source_overview_geo_transform(overview)?;
+        let (w, h) = self.level_size(Some(overview)).ok()?;
+        let gt = self.geo_transform();
+        let (sx, sy) = (self.width() as f64 / w as f64, self.height() as f64 / h as f64);
+        let scaled = [gt[0], gt[1] * sx, gt[2] * sy, gt[3], gt[4] * sx, gt[5] * sy];
+        placed_apart(&placed, &scaled).then_some(placed)
+    }
+
     pub(crate) fn level_size(&self, overview: Option<usize>) -> Result<(usize, usize)> {
         match overview {
             None => Ok((self.width(), self.height())),
@@ -2412,9 +2444,11 @@ impl LazyRaster {
     /// raster [`LazyRaster::read`] reads. A GeoTIFF or JPEG 2000 file read in place, or a VRT of
     /// such files copied or picked by nearest neighbour, written as a GeoTIFF or a COG (in a
     /// compression terrio's own writer encodes) is read and written a strip of rows at a time,
-    /// so that it is never held whole; a PMTiles or MBTiles archive is built a tile row at a
-    /// time (and a raster already on its zoom level's Web Mercator pixel grid read a strip at a
-    /// time); other rasters are read whole, then written.
+    /// so that it is never held whole; a Zarr store of a raster without a mask is written as
+    /// [`crate::ops::translate::translate_lazy_to_file`] writes a copy (by strips when the raster
+    /// reads by window, its `OVERVIEW_LEVELS` each from the level above); a PMTiles or MBTiles
+    /// archive is built a tile row at a time (and a raster already on its zoom level's Web
+    /// Mercator pixel grid read a strip at a time); other rasters are read whole, then written.
     ///
     /// ```no_run
     /// use terrio::RasterWriteOptions;
@@ -2440,6 +2474,28 @@ impl LazyRaster {
             options.check_written_by_tiff_writer(d)?;
         }
         let source_mask = options.mask.is_none() && self.has_mask() && matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
+        // A Zarr store is written as `translate` writes a copy: a strip of rows at a time, then
+        // each of its `OVERVIEW_LEVELS` from the level above, when the source is read by window
+        // (else, and for a masked source, the copy is written whole, as here). A 64-bit integer source is
+        // written whole too: its samples are stored as they are, where `translate` passes them through f64.
+        // So is a sharded store, whose shards are built from the whole raster.
+        #[cfg(feature = "zarr")]
+        if driver == Some(RasterDriver::Zarr)
+            && self.reads_by_window()
+            && options.mask.is_none()
+            && !crate::drivers::zarr::asks_for_shards(&options.creation_options)
+            && !self.has_mask()
+            && !matches!(self.data_type(), crate::raster::DataType::U64 | crate::raster::DataType::I64)
+        {
+            let copy = crate::ops::translate::TranslateOptions::default();
+            return crate::ops::translate::translate_lazy_to_file(
+                self,
+                &copy,
+                crate::ops::overview::OverviewSelection::None,
+                path,
+                options,
+            );
+        }
         // Tile archives are built a tile row at a time (see `crate::tiles`). A source that cannot
         // list the files it reads, or an output replacing one of them, is read whole, as before.
         #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
@@ -3804,6 +3860,12 @@ impl LazyRaster {
         }
     }
 
+    /// Whether the per-dataset mask band's levels are placed as the data levels of their sizes
+    /// ([`LazyRaster::placed_level_pixel_map`]): not a `.msk` sidecar's, a TIFF of its own grid.
+    pub(crate) fn mask_band_shares_placement(&self) -> bool {
+        self.sidecar_mask.is_none()
+    }
+
     /// The overviews of GDAL's per-dataset mask band (a band's `GetMaskBand()` when the dataset
     /// has a mask), largest first: the sidecar's overviews, or the levels of a GeoTIFF with an
     /// internal mask of their own. A mask read into another size chooses among these, and reads
@@ -4505,6 +4567,20 @@ fn tiff_err(e: tiff::TiffError) -> Error {
         }
         e => Error::InvalidData(format!("TIFF: {e}")),
     }
+}
+
+/// Whether a level's geotransform `level` places it apart from `scaled`, the full resolution's
+/// transform scaled to the level's size, and is not rotated: a GeoZarr multiscales level whose
+/// own `spatial:transform` is offset from the full resolution's. Placed as scaled to within
+/// rounding (a transform from a `spatial:bbox`, or decimals that round otherwise than the scaled
+/// product) is not apart: within a billionth of a level pixel, and a few units in the last place
+/// of each term (an origin of millions of metres).
+pub(crate) fn placed_apart(level: &[f64; 6], scaled: &[f64; 6]) -> bool {
+    if [level[2], level[4], scaled[2], scaled[4]] != [0.0; 4] {
+        return false;
+    }
+    let pixel = 1e-9 * level[1].abs().max(level[5].abs());
+    !level.iter().zip(scaled).all(|(l, s)| (l - s).abs() <= pixel + 16.0 * f64::EPSILON * l.abs().max(s.abs()))
 }
 
 /// The external TIFF pyramid of a local raster (`dem.flt.ovr`, `dem.tif.ovr`).

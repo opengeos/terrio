@@ -739,11 +739,11 @@ fn convert(
         {
             return r.write(dst, options);
         }
-        // A raster written as a GeoTIFF or COG is read and written a strip of rows at a time, as
-        // the CLI's convert does.
+        // A raster written as a GeoTIFF, a COG or a Zarr store (its overviews each from the level
+        // above) is read and written a strip of rows at a time, as the CLI's convert does.
         if plain_raster
             && let Some(options) = &raster_options
-            && matches!(output, Some(D::GTiff | D::Cog))
+            && matches!(output, Some(D::GTiff | D::Cog | D::Zarr))
             && let Some(mut r) = terrio::open_raster_by_window(src)
         {
             let mut options = options.clone();
@@ -1885,6 +1885,17 @@ fn warp(
                 Self::Python(obj) => Python::attach(|py| {
                     let mut r = obj.bind(py).try_borrow_mut().map_err(|e| terrio::Error::InvalidArgument(e.to_string()))?;
                     terrio::ops::warp::WarpSource::info(&mut r.inner)
+                }),
+            }
+        }
+        fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+            match self {
+                Self::File(r) => terrio::ops::warp::WarpSource::overview_geo_transform(r.as_mut(), overview),
+                // A raster in use here is in use for the window reads that follow, which refuse it:
+                // the warp fails rather than read the scaled level.
+                Self::Python(obj) => Python::attach(|py| {
+                    let mut r = obj.bind(py).try_borrow_mut().ok()?;
+                    terrio::ops::warp::WarpSource::overview_geo_transform(&mut r.inner, overview)
                 }),
             }
         }

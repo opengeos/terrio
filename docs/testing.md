@@ -4719,6 +4719,22 @@ Scalar-text checks require filesystem support. A separate public WASM check used
 fill-only file declaring 300 MiB of raw Float64 pixels: its 600 MiB combined raw/decoded
 buffers were refused by the 512 MiB fallback budget, below the wasm32 address-space bound.
 
+## HDF5 whole reads of non-chunked datasets
+
+A whole non-chunked HDF5 dataset of a host-order type is read straight into its pixels. The unit
+tests in `drivers::hdf5::tests` check that read against the whole read, with
+`crates/terrio/tests/data/hdf5_layouts.h5` (5 KB, written with h5py 3.16) for the layouts that
+reach it, and the `netcdf_hdf5_windows` integration test counts the buffers it allocates. Recreate
+the file with h5py. `vals = (np.arange(24).reshape(2, 3, 4) * 3 - 20)`. `written_f4` and
+`written_i2` are contiguous datasets of `vals` in the root group (`<f4` with `fillvalue=7.5`, and
+`<i2` without a fill value). `fill_f4`
+(shape `(2, 3, 4)`, `<f4`, `fillvalue=7.5`) and `fill_i2` (shape `(3, 4)`, `<i2`,
+`fillvalue=-3`) are created without assigning values. `compact_f4` and `compact_i2` are `vals` in
+a compact layout: `dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)`, `dcpl.set_layout(h5py.h5d.COMPACT)`,
+`h5py.h5d.create(f.id, name, h5py.h5t.py_create(dtype), h5py.h5s.create_simple((2, 3, 4)), dcpl)`,
+then assign `vals`. Big-endian and chunked datasets come from `hdf5_big_endian.h5` and
+`hdf5_user_block.h5`.
+
 ## Rasterize background initialization
 
 The `vector-ops` conformance suite includes 21 Natural Earth country comparisons for

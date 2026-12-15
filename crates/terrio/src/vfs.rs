@@ -2267,9 +2267,10 @@ mod tests {
     /// relative local names are covered by the Python spare-reader tests, which change directory.
     #[test]
     fn absolutize_reader_path_keeps_names_independent_of_the_working_directory() {
-        for name in
-            ["https://example.com/a.tif", "/vsicurl/https://example.com/a.tif", "NETCDF:\"/data/cube.nc\":v", "HDF5:\"/data/a.h5\"://d"]
-        {
+        // `/data` depends on the current drive on Windows: a name there needs one.
+        let root = if cfg!(windows) { "C:/data" } else { "/data" };
+        let (netcdf, hdf5) = (format!("NETCDF:\"{root}/cube.nc\":v"), format!("HDF5:\"{root}/a.h5\"://d"));
+        for name in ["https://example.com/a.tif", "/vsicurl/https://example.com/a.tif", &netcdf, &hdf5] {
             assert_eq!(absolutize_reader_path(name), (name.to_owned(), true), "{name}");
         }
     }
