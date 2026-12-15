@@ -283,6 +283,11 @@ def test_the_writer_refuses_blocks_that_are_not_whole_chunks(tmp_path):
     w.write_block(block(64, 300), 0, 0, 0)
     w.remove()
     assert not os.path.exists(tmp_path / "w.zarr")
+    # A second removal is refused and leaves what was made at the path since.
+    os.mkdir(tmp_path / "w.zarr")
+    with pytest.raises(terrio.TerrioError, match="already removed"):
+        w.remove()
+    assert os.path.isdir(tmp_path / "w.zarr")
 
 
 def test_a_writer_whose_warning_is_an_error_leaves_no_store(tmp_path):

@@ -68,6 +68,7 @@ impl PyZarrWriter {
             return Err(invalid("complex samples are not written block by block"));
         }
         let crs = crs.map(SpatialRef::parse_literal).transpose().py()?.unwrap_or_default();
+        // A header without pixels: a 1 by 1 raster whose size is then set, with no samples allocated.
         let cfg = terrio::RasterConfig {
             cols: 1,
             rows: 1,
@@ -143,6 +144,7 @@ impl PyZarrWriter {
     ///
     /// Raises:
     ///     OSError: If part of the store could not be removed (it is left).
+    ///     TerrioError: If the store was removed before (nothing is removed again).
     fn remove(&self, py: Python<'_>) -> PyResult<()> {
         // Without the GIL: it waits for the blocks being written, which may need it to end.
         py.detach_result(|| self.inner.remove()).py()

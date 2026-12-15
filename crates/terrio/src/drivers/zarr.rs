@@ -4482,7 +4482,7 @@ pub(crate) fn write_with(
     if memfs::exists(path) {
         return Err(Error::InvalidArgument(format!("{} already exists", path.display())));
     }
-    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("data").to_string();
+    let name = array_name(path).to_string();
     let mut meta = serde_json::Map::new();
 
     // The overviews, resampled from the full resolution.
@@ -4574,6 +4574,11 @@ pub(crate) fn write_with(
     Ok(())
 }
 
+/// The name of the array of a raster written to the store `path`: the store's stem, or `data`.
+fn array_name(path: &Path) -> &str {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("data")
+}
+
 thread_local! {
     /// Set by [`ZarrWriter::create`] while it writes the store: [`write_with`] then leaves the array's chunks to
     /// [`ZarrWriter::write_block`]. A flag of the thread rather than a creation option, so that no caller's options
@@ -4649,7 +4654,7 @@ impl ZarrWriter {
             return Err(e);
         }
         let (shape, chunks) = array_extent(&header.raster, block.as_deref());
-        let name = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
+        let name = array_name(dir);
         Ok(Self {
             dir: dir.to_path_buf(),
             array_dir: dir.join(name),
@@ -4724,9 +4729,13 @@ impl ZarrWriter {
     /// blocks being written have ended, and no other is written.
     ///
     /// # Errors
-    /// When part of the store could not be removed (it is left; no block is written to it after this call).
+    /// When part of the store could not be removed (it is left; no block is written to it after this call), or
+    /// it was removed before: a second call removes nothing, not even a store made at the path since.
     pub fn remove(&self) -> Result<()> {
         let mut removed = self.removed.write().unwrap_or_else(|e| e.into_inner());
+        if *removed {
+            return Err(Error::InvalidArgument("the store was already removed".into()));
+        }
         *removed = true;
         Ok(memfs::remove_dir_all(&self.dir)?)
     }
@@ -5830,6 +5839,11 @@ mod tests {
             }
             writer.remove().unwrap();
             assert!(!blocks.exists());
+            // A second removal is refused, and leaves a store made at the path since.
+            std::fs::create_dir(&blocks).unwrap();
+            assert!(writer.remove().is_err());
+            assert!(blocks.exists());
+            std::fs::remove_dir(&blocks).unwrap();
             // In memory (`/vsimem/`) too.
             let name = format!("/vsimem/zarr-writer-test-{}/a.zarr", crate::process_id());
             let memory = ZarrWriter::create(&name, &header, &options).unwrap();
