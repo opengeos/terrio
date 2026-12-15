@@ -785,7 +785,7 @@ other dimensions, the last varying fastest, as GDAL numbers them, each band's po
 GDAL's `DIM_<name>_INDEX`, `DIM_<name>_VALUE` and `DIM_<name>_UNIT` band metadata (terrio's
 `BAND_<n>_DIM_<name>_...` items); only the chunks of the bands read are fetched
 (`terrio translate -b`). The creation
-options say how a written store is compressed and georeferenced and whether it holds overviews (the last of a repeated option wins). A chunk of a raster with nodata (or of a v3 raster, whose fill is NaN or 0) that holds only the fill value is not written, as GDAL leaves it out:
+options say how a written store is compressed and georeferenced and whether it holds overviews (the last of a repeated option wins). A chunk of a raster with nodata (or of a v3 raster, whose fill is NaN or 0) that holds only the fill value is not written (a block written again removes such a chunk), so readers give the fill value for it; this was not compared with GDAL:
 
 | Creation option | Values |
 |---|---|
@@ -796,7 +796,7 @@ options say how a written store is compressed and georeferenced and whether it h
 | `LZ4_ACCELERATION` | With `COMPRESS=LZ4` (v2 only, as in GDAL): 1 or more, recorded in the metadata; terrio's encoder has one speed |
 | `BLOCKSIZE` | The chunk size along each dimension: `Y,X`, or `Band,Y,X` with several bands; another count, a single value included, is refused as GDAL 3.13.3 refuses it (terrio ignored `BLOCKSIZE` before); a 0 is the default of its dimension (the array's size, at most 256; a band: 1); applied to overviews too; a chunk over 1 GiB is refused |
 | `GEOREFERENCING_CONVENTION` | `GDAL` (default), `SPATIAL_PROJ` (GeoZarr, plus `_CRS` for GDAL 3.12), `CF` (rioxarray's `spatial_ref`) |
-| `OVERVIEW_LEVELS` | `2,4,8`..., or `AUTO` (halving until 256 pixels): `ovr_<N>x` groups and a `multiscales` layout, as GDAL lays out Zarr overviews. Each level is resampled from the level above it, as `gdaladdo` builds them, a strip at a time: a file converted to Zarr (`terrio convert`, `translate`) and a dask array written by blocks (`to_raster`) are written with overviews in bounded memory, as the store written whole |
+| `OVERVIEW_LEVELS` | `2,4,8`..., or `AUTO` (halving until 256 pixels): `ovr_<N>x` groups and a `multiscales` layout, as GDAL lays out Zarr overviews. Each level is resampled from the level above it, a strip at a time (compared with terrio's own whole write, not with `gdaladdo`): a file converted to Zarr (`terrio convert`, `translate`) and a dask array written by blocks (`to_raster`) are written with overviews in bounded memory, as the store written whole |
 | `OVERVIEW_RESAMPLING` | `nearest` (default, sampled as `gdaladdo` samples), or any `terrio translate` method |
 
 ```sh

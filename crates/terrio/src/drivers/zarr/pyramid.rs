@@ -8,6 +8,9 @@
 //! `gdal_translate -outsize` of the level above does ([`crate::ops::translate::translate`]): its
 //! rows are computed as its whole read computes them ([`SourceRead::read_rows`]), whatever the
 //! strips.
+//!
+//! Reference: GDAL 3.12.2, the version the conformance checks run. The levels written are compared
+//! with the levels terrio writes whole, not with GDAL's.
 
 use crate::ops::vrt::SourceRead;
 use crate::ops::{BandView, Resampling, convert_value};

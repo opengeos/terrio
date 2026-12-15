@@ -131,6 +131,8 @@ def test_a_converted_geotiff_keeps_its_mask_and_its_lack_of_georeferencing(tmp_p
         assert d.transform == s.transform and d.crs == s.crs
 
 
+# The resident-set limit is the memory terrio sizes its strips by (as SIZE's comment says), not one
+# Linux enforces: the bound is the VmHWM peak the test asserts.
 ZARR_CHILD = """
 import resource
 import sys

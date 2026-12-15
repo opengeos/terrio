@@ -4161,8 +4161,8 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
         super::gtiff_write::encode_sample_le(a.data_type, f, &mut one);
         fill = one;
     }
-    // A raster's chunk that holds only the fill value is not written (as terrazarr and GDAL leave
-    // it out), but for a scalar's.
+    // A raster's chunk that holds only the fill value is not written (as terrazarr leaves it out);
+    // a scalar's one chunk is always written.
     let skips_fill = fill_value.is_some() && nd > 0 && matches!(a.data, Samples::Typed(_));
     // Chunks are built, compressed and written in parallel, in batches that hold at most
     // [`CHUNK_BATCH_BYTES`] of chunks and their compressed copies at once (a `BLOCKSIZE` makes chunks
@@ -4194,9 +4194,6 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
         } else {
             copy_rows(a, &idx, &mut chunk);
         }
-        if skips_fill && chunk.chunks_exact(size).all(|v| v == fill.as_slice()) {
-            return Ok(());
-        }
         let names: Vec<String> = idx.iter().zip(origin).map(|(i, o)| (i + o).to_string()).collect();
         let file = match version {
             // A scalar's one chunk is `0` (v2) or `c` (v3).
@@ -4207,12 +4204,16 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
                 for n in &names {
                     p.push(n);
                 }
-                if let Some(parent) = p.parent() {
-                    memfs::create_dir_all(parent)?;
-                }
                 p
             }
         };
+        if skips_fill && chunk.chunks_exact(size).all(|v| v == fill.as_slice()) {
+            // A block written again ([`ZarrWriter::write_block`]) may have written the chunk before.
+            return remove_chunk(&file);
+        }
+        if let Some(parent) = file.parent().filter(|_| version == Version::V3) {
+            memfs::create_dir_all(parent)?;
+        }
         memfs::write(&file, compress(codec, blosc, chunk, size)?)?;
         Ok(())
     };
@@ -4221,6 +4222,42 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
         results.into_iter().collect::<Result<Vec<()>>>()?;
     }
     Ok(())
+}
+
+/// The `n` rows of `bands` bands of `w` samples that `parts` hold in turn (each its number of rows, and
+/// those rows of every band, band after band), band after band.
+fn band_rows(data_type: DataType, bands: usize, w: usize, n: usize, parts: &[(usize, RasterData)]) -> RasterData {
+    let mut out = RasterData::new_filled(data_type, bands * n * w, 0.0);
+    macro_rules! join {
+        ($($v:ident),*) => {
+            match &mut out {
+                $(RasterData::$v(out) => {
+                    let mut row = 0;
+                    for (m, part) in parts {
+                        let RasterData::$v(part) = part else { unreachable!("the parts are of the level's type") };
+                        for b in 0..bands {
+                            out[(b * n + row) * w..][..m * w].copy_from_slice(&part[b * m * w..][..m * w]);
+                        }
+                        row += m;
+                    }
+                })*
+            }
+        };
+    }
+    join!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+    out
+}
+
+/// Removes chunk `file` if there is one, so that readers give the fill value it holds.
+fn remove_chunk(file: &Path) -> Result<()> {
+    if memfs::is_virtual(file) {
+        memfs::remove_file(file);
+        return Ok(());
+    }
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Writes one array (metadata and chunks), returning its metadata documents by file name.
@@ -4909,6 +4946,12 @@ impl ZarrWriter {
     /// # Errors
     /// When the store was removed, or a level cannot be read or written (some of its chunks may be written).
     pub fn finish(&self) -> Result<()> {
+        self.finish_reading(None)
+    }
+
+    /// [`ZarrWriter::finish`], computing `per_read` rows of a level from each read of the level above (by
+    /// default, as many as about 64 MB of it holds).
+    fn finish_reading(&self, per_read: Option<usize>) -> Result<()> {
         let removed = self.removed.read().unwrap_or_else(|e| e.into_inner());
         if *removed {
             return Err(Error::InvalidArgument("the store was removed".into()));
@@ -4916,24 +4959,39 @@ impl ZarrWriter {
         for (k, level) in self.levels.iter().enumerate() {
             let above = read_array(&Node::local(if k == 0 { &self.array_dir } else { &self.levels[k - 1].array_dir }))?;
             let step = &level.step;
-            let ((w, h), (aw, _)) = (step.size, step.above);
+            let ((w, h), (aw, ah)) = (step.size, step.above);
             let nd = level.shape.len();
             let chunk_rows = level.chunks[nd - 2];
             // About 64 MB of values, counted as 8-byte values, a whole number of chunk rows.
             let rows = crate::ops::strips::strip_rows(w, step.bands, 8, Some(chunk_rows));
+            // The rows of a strip are computed a few at a time, each from about 64 MB of the level above
+            // (its rows as read, and as samples), however many of its rows an overview row needs: whole
+            // chunk rows of it, so that each of its chunks is decoded once.
+            let above_chunks = if k == 0 { &self.chunks } else { &self.levels[k - 1].chunks };
+            let above_rows = crate::ops::strips::strip_rows(aw, step.bands, 16, Some(above_chunks[nd - 2]));
+            let per_read = per_read.unwrap_or((above_rows * h / ah.max(1)).max(1));
             for y in (0..h).step_by(rows) {
                 let n = rows.min(h - y);
-                let need = step.needed(y..y + n).ok_or_else(|| Error::InvalidData(format!("overview rows {y}..{} read no row", y + n)))?;
-                let (mut start, mut region) = (vec![0, need.start, 0], vec![step.bands, need.len(), aw]);
+                let mut parts = Vec::new();
+                for y0 in (y..y + n).step_by(per_read) {
+                    let m = per_read.min(y + n - y0);
+                    let need =
+                        step.needed(y0..y0 + m).ok_or_else(|| Error::InvalidData(format!("overview rows {y0}..{} read no row", y0 + m)))?;
+                    let (mut start, mut region) = (vec![0, need.start, 0], vec![step.bands, need.len(), aw]);
+                    if nd == 2 {
+                        start.remove(0);
+                        region.remove(0);
+                    }
+                    let held = le_samples(self.data_type, &read_region(&above, &start, &region)?);
+                    parts.push((m, step.rows(&held, need.start, y0..y0 + m)?));
+                }
+                let data = if parts.len() == 1 { parts.remove(0).1 } else { band_rows(self.data_type, step.bands, w, n, &parts) };
                 let mut block = vec![step.bands, n, w];
                 let mut origin = vec![0, y / chunk_rows, 0];
                 if nd == 2 {
-                    for v in [&mut start, &mut region, &mut block, &mut origin] {
-                        v.remove(0);
-                    }
+                    block.remove(0);
+                    origin.remove(0);
                 }
-                let held = le_samples(self.data_type, &read_region(&above, &start, &region)?);
-                let data = step.rows(&held, need.start, y..y + n)?;
                 let array = NewArray {
                     shape: &block,
                     chunks: &level.chunks,
@@ -6077,6 +6135,72 @@ mod tests {
             // A block still being computed when the store is removed does not bring part of it back.
             assert!(writer.write_block([0, 0, 0], [1, 16, 32], &one(16 * 32)).is_err());
             assert!(!blocks.exists());
+        }
+    }
+
+    /// Overviews computed from reads of a row or three of a level at a time (as a level of a large
+    /// factor is, to bound what is read of the level above) are those computed from one read of
+    /// each strip, for nearest neighbour and averaging, of one band and of two; and a block that is
+    /// written again with only the fill value removes the chunk it wrote before.
+    #[test]
+    fn overviews_computed_from_reads_of_a_few_rows_are_those_of_one_read() {
+        let (cols, rows) = (70, 50);
+        for (bands, resampling) in [(1, "NEAREST"), (2, "AVERAGE")] {
+            let values: Vec<f32> = (0..bands * rows * cols).map(|i| ((i * 7919) % 251) as f32).collect();
+            let r = common::make_raster(
+                cols,
+                rows,
+                bands,
+                RasterData::F32(values.clone()),
+                [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+                CrsInfo::default(),
+                Some(-1.0),
+            )
+            .unwrap();
+            let header =
+                RasterDataset::with_driver(Raster { data: RasterData::new_filled(DataType::F32, 0, 0.0), ..r }, RasterDriver::Zarr, true);
+            let block = if bands == 1 { "8,16" } else { "1,8,16" };
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![
+                    ("FORMAT".into(), "ZARR_V3".into()),
+                    ("BLOCKSIZE".into(), block.into()),
+                    ("OVERVIEW_LEVELS".into(), "2,8".into()),
+                    ("OVERVIEW_RESAMPLING".into(), resampling.into()),
+                ],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut trees = Vec::new();
+            for per_read in [None, Some(1), Some(3)] {
+                let path = dir.path().join(format!("{per_read:?}")).join("a.zarr");
+                std::fs::create_dir(path.parent().unwrap()).unwrap();
+                let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+                writer.write_block([0, 0, 0], [bands, rows, cols], &RasterData::F32(values.clone())).unwrap();
+                writer.finish_reading(per_read).unwrap();
+                trees.push(tree(&path));
+            }
+            assert_eq!(trees[1], trees[0], "{resampling}: a row a read");
+            assert_eq!(trees[2], trees[0], "{resampling}: three rows a read");
+        }
+
+        let r =
+            common::make_raster(40, 30, 1, RasterData::U16(vec![0; 1200]), common::NO_GEOTRANSFORM, CrsInfo::default(), Some(0.0)).unwrap();
+        let header = RasterDataset::with_driver(r, RasterDriver::Zarr, true);
+        let dir = tempfile::tempdir().unwrap();
+        for (version, name) in [("ZARR_V2", "0.0"), ("ZARR_V3", "c/0/0")] {
+            let path = dir.path().join(version).join("a.zarr");
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("FORMAT".into(), version.into()), ("BLOCKSIZE".into(), "16,16".into())],
+                ..Default::default()
+            };
+            let writer = ZarrWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+            let chunk = path.join("a").join(name);
+            writer.write_block([0, 0, 0], [1, 16, 16], &RasterData::U16(vec![7; 256])).unwrap();
+            assert!(chunk.is_file(), "{version}");
+            writer.write_block([0, 0, 0], [1, 16, 16], &RasterData::U16(vec![0; 256])).unwrap();
+            assert!(!chunk.exists(), "{version}: the fill-only block removes the chunk");
+            writer.write_block([0, 0, 0], [1, 16, 16], &RasterData::U16(vec![0; 256])).unwrap();
         }
     }
 

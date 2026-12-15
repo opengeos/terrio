@@ -2398,9 +2398,14 @@ impl LazyRaster {
         let source_mask = options.mask.is_none() && self.has_mask() && matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
         // A Zarr store is written as `translate` writes a copy: a strip of rows at a time, then
         // each of its `OVERVIEW_LEVELS` from the level above, when the source is read by window
-        // (else, and for a masked source, the copy is written whole, as here).
+        // (else, and for a masked source, the copy is written whole, as here). A 64-bit integer source is
+        // written whole too: its samples are stored as they are, where `translate` passes them through f64.
         #[cfg(feature = "zarr")]
-        if driver == Some(RasterDriver::Zarr) && options.mask.is_none() && !self.has_mask() {
+        if driver == Some(RasterDriver::Zarr)
+            && options.mask.is_none()
+            && !self.has_mask()
+            && !matches!(self.data_type(), crate::raster::DataType::U64 | crate::raster::DataType::I64)
+        {
             let copy = crate::ops::translate::TranslateOptions::default();
             return crate::ops::translate::translate_lazy_to_file(
                 self,

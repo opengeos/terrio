@@ -777,6 +777,7 @@ fn write_lazy(
         Planned::Read(read) => read,
     };
     // A Zarr store is written a strip of rows at a time, its overviews from the levels written.
+    #[cfg(feature = "zarr")]
     if driver == Some(crate::formats::RasterDriver::Zarr)
         && read.by_strips
         && !read.has_mask
@@ -929,6 +930,7 @@ fn write_lazy(
 /// ([`crate::ZarrWriter`]), then each strip's chunks as it is read (in strips of `rows_per_strip`
 /// rows rounded up to whole chunks, by default about 64 MB), then the overviews, each from the
 /// level above it. A failed write removes the store.
+#[cfg(feature = "zarr")]
 fn write_zarr_by_strips(
     src: &mut LazyRaster,
     read: &LazyRead,
@@ -2093,6 +2095,7 @@ mod tests {
     /// or not, of one band and of two, with nodata and without, and overviews by nearest
     /// neighbour, average and cubic convolution. The chunks of the nodata corner are not written.
     #[test]
+    #[cfg(feature = "zarr")]
     fn zarr_stores_written_by_strips_are_the_stores_written_whole() {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
@@ -2167,6 +2170,7 @@ mod tests {
     /// its whole read writes, file for file: a GeoTIFF of two bands with nodata, a CRS and a
     /// metadata item, and one of a band without nodata.
     #[test]
+    #[cfg(feature = "zarr")]
     fn rasters_read_by_window_write_the_zarr_store_their_whole_read_writes() {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
@@ -2211,6 +2215,37 @@ mod tests {
             for (name, bytes) in &whole_files {
                 assert!(lazy_files[name] == *bytes, "case {k}: {name} differs");
             }
+        }
+    }
+
+    /// A 64-bit integer raster read by window and written as a Zarr store keeps samples above 2^53
+    /// as they are, which `translate` would round through f64.
+    #[test]
+    #[cfg(feature = "zarr")]
+    fn rasters_of_64_bit_integers_write_their_samples_to_a_zarr_store_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let big = (1u64 << 53) + 1;
+        for (k, data) in [
+            RasterData::U64((0..20 * 10).map(|i| big + i as u64 * 2).collect()),
+            RasterData::I64((0..20 * 10).map(|i| -(big as i64) - i * 2).collect()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut one = ds(20, 10);
+            one.raster.bands = 1;
+            one.raster.data_type = data.data_type();
+            one.raster.data = data.clone();
+            let tif = at(&format!("{k}.tif"));
+            crate::write_raster_dataset(&one, &tif, &crate::RasterWriteOptions::default()).unwrap();
+            std::fs::create_dir_all(at(&format!("lazy{k}"))).unwrap();
+            let lazy = at(&format!("lazy{k}/s.zarr"));
+            let mut src = crate::open_raster_by_window(&tif).unwrap();
+            assert!(src.reads_by_window(), "case {k}");
+            src.write(&lazy, &crate::RasterWriteOptions::default()).unwrap();
+            let back = crate::open_raster(&lazy).unwrap().raster.data;
+            assert_eq!((back.as_u64_slice(), back.as_i64_slice()), (data.as_u64_slice(), data.as_i64_slice()), "case {k}");
         }
     }
 
