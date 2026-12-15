@@ -18,7 +18,7 @@ Authors@R: c(
            role = "cph"),
     person(given = "The authors of the dependency Rust crates",
            role = "cph",
-           comment = "see inst/COPYRIGHTS for details"))
+           comment = "see inst/AUTHORS for details"))
 Description: Reads and writes geospatial rasters and vectors, and reprojects,
     crops, masks and summarises them, through the pure 'Rust' 'terrio' engine
     via 'savvy'. Needs no 'GDAL', 'PROJ' or 'GEOS' system libraries; results
@@ -29,7 +29,7 @@ Description: Reads and writes geospatial rasters and vectors, and reprojects,
     'sf' objects.
 URL: https://terrio.dev, https://github.com/opengeos/terrio
 BugReports: https://github.com/opengeos/terrio/issues
-License: MPL-2.0
+License: MIT + file LICENSE
 Copyright: file inst/COPYRIGHTS
 Depends: R (>= 4.2.0)
 Suggests:
