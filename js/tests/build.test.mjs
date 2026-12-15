@@ -111,6 +111,7 @@ test("the threaded module is a package of its own, which terrio-js depends on an
   assert.equal(t.pkg.name, "terrio-js-threads");
   assert.equal(t.pkg.version, "1.2.3");
   assert.equal(t.pkg.license, "MIT");
+  assert.match(t.pkg.description, /^terrio-js's threaded module \(/);
   assert.deepEqual(t.pkg.exports["."], { types: "./terrio.d.ts", default: "./terrio.js" });
   assert.deepEqual(t.pkg.sideEffects, ["./snippets/*"]);
   for (const f of ["terrio.js", "terrio.d.ts", "terrio_bg.wasm", "terrio_bg.wasm.d.ts", "snippets/", "README.md", "LICENSE", "NOTICE", "LICENSE-THIRD-PARTY.md"]) {
