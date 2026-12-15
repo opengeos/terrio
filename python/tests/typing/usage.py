@@ -496,7 +496,23 @@ def xarray_api(tmp: Path) -> None:
     reprojected.terrio.to_raster(str(tmp / "xr_4326.tif"), compress="DEFLATE")
     merged = txr.merge_arrays([opened, opened])
     ds = xr.open_dataset(str(tmp / "xr.tif"), engine="terrio")
-    print(acc.crs, acc.transform(), acc.resolution(), merged.shape, ds.terrio.crs)
+    cube = txr.open_stac(
+        [
+            {
+                "id": "item",
+                "bbox": [-180.0, -90.0, 180.0, 90.0],
+                "properties": {"datetime": "2023-07-05T00:00:00Z"},
+                "assets": {"data": {"href": str(tmp / "xr.tif")}},
+            }
+        ],
+        ["data"],
+        geometry=(left, bottom, right, top),
+        crs="EPSG:32611",
+        mask_and_scale=True,
+        chunks=True,
+    )
+    assert isinstance(cube, xr.Dataset)
+    print(acc.crs, acc.transform(), acc.resolution(), merged.shape, ds.terrio.crs, cube.sizes)
 
 
 def rpf_metadata_api(

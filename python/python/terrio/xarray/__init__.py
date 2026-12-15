@@ -51,6 +51,7 @@ from terrio.xarray._merge import merge_arrays, merge_datasets  # noqa: E402
 from terrio.xarray._multidim import open_multidim  # noqa: E402
 from terrio.xarray._ops import rasterize  # noqa: E402
 from terrio.xarray._options import set_options  # noqa: E402
+from terrio.xarray._stac import open_stac  # noqa: E402
 
 
 def register_rio_accessor(force: bool = False) -> bool:
@@ -85,6 +86,7 @@ __all__ = [
     "merge_datasets",
     "open_multidim",
     "open_rasterio",
+    "open_stac",
     "rasterize",
     "register_rio_accessor",
     "set_options",
