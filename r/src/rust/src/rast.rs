@@ -16,9 +16,7 @@ use terrio::{
     info::{InfoOptions, lazy_raster_info, raster_info},
 };
 
-use crate::adapter::{
-    dataset_from_values, gt_to_extent, gt_to_res, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err,
-};
+use crate::adapter::{dataset_from_values, extent_to_r, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err};
 
 pub(crate) enum RastInner {
     Lazy { lazy: Mutex<LazyRaster> },
@@ -216,8 +214,19 @@ impl TrRast {
     }
 
     pub fn extent(&self) -> savvy::Result<Sexp> {
-        let (gt, cols, rows, _) = self.grid_metadata()?;
-        let ext = gt_to_extent(&gt, cols, rows);
+        let ext = match &self.inner {
+            RastInner::Eager { ds, .. } => {
+                let e = ds.raster.extent();
+                extent_to_r(e.x_min, e.y_min, e.x_max, e.y_max)
+            }
+            RastInner::Lazy { lazy, .. } => {
+                let g = lazy.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
+                let (gt, w, h) = (g.geo_transform(), g.width() as f64, g.height() as f64);
+                let (x0, x1) = (gt[0], gt[0] + w * gt[1] + h * gt[2]);
+                let (y0, y1) = (gt[3], gt[3] + w * gt[4] + h * gt[5]);
+                extent_to_r(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+            }
+        };
         let mut out = OwnedRealSexp::new(4)?;
         out.as_mut_slice().copy_from_slice(&ext);
         Ok(out.into())
@@ -225,7 +234,7 @@ impl TrRast {
 
     pub fn res(&self) -> savvy::Result<Sexp> {
         let (gt, _, _, _) = self.grid_metadata()?;
-        let r = gt_to_res(&gt);
+        let r = [gt[1].hypot(gt[4]), gt[2].hypot(gt[5])];
         let mut out = OwnedRealSexp::new(2)?;
         out.as_mut_slice().copy_from_slice(&r);
         Ok(out.into())
@@ -393,10 +402,7 @@ impl TrRast {
 
         let fopts = FloatReadOptions { bands: chosen_bands.clone(), overview: ov, unscale: true };
         let vals = lazy.read_window_f64(win, &fopts).map_err(to_err)?;
-        let base_gt = lazy.level_geo_transform(ov).map_err(to_err)?;
-        let x0 = base_gt[0] + (win.x as f64) * base_gt[1] + (win.y as f64) * base_gt[2];
-        let y0 = base_gt[3] + (win.x as f64) * base_gt[4] + (win.y as f64) * base_gt[5];
-        let new_gt = [x0, base_gt[1], base_gt[2], y0, base_gt[4], base_gt[5]];
+        let new_gt = lazy.window_geo_transform(win, ov).map_err(to_err)?;
         let crs_wkt = srs.to_wkt().unwrap_or_default();
         // Unscaled physical values already encode invalid pixels as `NaN` (do not reapply raw stored sentinel).
         let ds = dataset_from_values(&vals, win.height, win.width, chosen_bands.len(), new_gt, &crs_wkt, None, &chosen_names, "float64")?;

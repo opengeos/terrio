@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 
-//! GDAL-3.13 conformance geospatial operations (`warp`, `crop`, `project_xy`,
+//! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
 //! `rasterize`, `sample`, `zonal`, `contour`, `dem`).
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
@@ -17,7 +17,7 @@ use terrio::{
     },
 };
 
-use crate::adapter::{parse_srs_opt, to_err};
+use crate::adapter::{extent_to_r, parse_srs_opt, to_err};
 use crate::rast::TrRast;
 use crate::vect::{TrVect, layer_attributes_to_sexp};
 
@@ -109,7 +109,7 @@ pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, all_touched: bool) 
         let (min_x, min_y, max_x, max_y) =
             terrio::vector::layer_extent(&work).ok_or_else(|| savvy::Error::new("the vector layer has no geometry"))?;
         let mut ext_sxp = OwnedRealSexp::new(4)?;
-        ext_sxp.as_mut_slice().copy_from_slice(&[min_x, max_x, min_y, max_y]);
+        ext_sxp.as_mut_slice().copy_from_slice(&extent_to_r(min_x, min_y, max_x, max_y));
         return tr_crop_bbox_impl(r, RealSexp::try_from(Sexp::from(ext_sxp))?);
     }
     if all_touched {
@@ -237,13 +237,7 @@ pub fn tr_dem_impl(
         altitude,
         slope_percent,
         compute_edges,
-        shading: match shading {
-            "standard" => Shading::Standard,
-            "combined" => Shading::Combined,
-            "multidirectional" => Shading::MultiDirectional,
-            "igor" => Shading::Igor,
-            other => return Err(savvy::Error::new(format!("unknown shading '{other}'"))),
-        },
+        shading: Shading::parse(shading).map_err(to_err)?,
         ..Default::default()
     };
     if !alg.is_empty() {

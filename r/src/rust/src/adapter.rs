@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 
-//! Internal adapter isolating `terrio 0.13.1` types from `savvy` FFI wrappers.
+//! Internal adapter isolating `terrio` types from `savvy` FFI wrappers.
 
 use savvy::{OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedRealSexp, OwnedStringSexp, Sexp};
 use terrio::{
@@ -33,31 +33,9 @@ pub fn parse_vector_driver(name: &str) -> savvy::Result<Option<VectorDriver>> {
     VectorDriver::from_name(name).map(Some).ok_or_else(|| savvy::Error::new(format!("Unsupported vector driver: '{name}'")))
 }
 
-// Compute `[xmin, xmax, ymin, ymax]` from a 6-element GDAL affine geotransform.
-pub fn gt_to_extent(gt: &[f64; 6], cols: usize, rows: usize) -> [f64; 4] {
-    let w = cols as f64;
-    let h = rows as f64;
-    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)];
-    let mut xmin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for (px, py) in corners {
-        let x = gt[0] + px * gt[1] + py * gt[2];
-        let y = gt[3] + px * gt[4] + py * gt[5];
-        xmin = xmin.min(x);
-        xmax = xmax.max(x);
-        ymin = ymin.min(y);
-        ymax = ymax.max(y);
-    }
-    [xmin, xmax, ymin, ymax]
-}
-
-// Compute `[xres, yres]` pixel sizes from a 6-element GDAL affine geotransform.
-pub fn gt_to_res(gt: &[f64; 6]) -> [f64; 2] {
-    let xres = (gt[1] * gt[1] + gt[4] * gt[4]).sqrt();
-    let yres = (gt[2] * gt[2] + gt[5] * gt[5]).sqrt();
-    [xres, yres]
+// Convert core `(min_x, min_y, max_x, max_y)` bounds to R's `[xmin, xmax, ymin, ymax]` order.
+pub(crate) fn extent_to_r(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> [f64; 4] {
+    [min_x, max_x, min_y, max_y]
 }
 
 pub fn srs_to_sexp(srs: &SpatialRef) -> savvy::Result<Sexp> {
@@ -280,17 +258,17 @@ pub fn dataset_from_values(
         None => CrsInfo::new(),
     };
 
-    let ext = gt_to_extent(&gt, cols, rows);
-    let res = gt_to_res(&gt);
+    let x_min = gt[0].min(gt[0] + cols as f64 * gt[1] + rows as f64 * gt[2]);
+    let y_min = gt[3].min(gt[3] + cols as f64 * gt[4] + rows as f64 * gt[5]);
 
     let cfg = RasterConfig {
         cols,
         rows,
         bands,
-        x_min: ext[0],
-        y_min: ext[2],
-        cell_size: res[0],
-        cell_size_y: Some(res[1]),
+        x_min,
+        y_min,
+        cell_size: gt[1].hypot(gt[4]),
+        cell_size_y: Some(gt[2].hypot(gt[5])),
         nodata: nd_val,
         data_type: dt,
         crs: crs_info,
