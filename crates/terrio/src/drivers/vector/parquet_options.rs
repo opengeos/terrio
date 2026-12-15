@@ -15,7 +15,8 @@ pub enum ParquetCompression {
     /// `BROTLI`.
     Brotli,
     /// `ZSTD`: with the zstd C library in builds with the `libzstd` feature, else with `zrip`
-    /// (pure Rust), which writes levels -7 to 4: a level outside them is written at the nearest.
+    /// (pure Rust), which writes levels -7 to 4 (0 at zstd's default, 3): a level outside them is
+    /// written at the nearest.
     Zstd,
     /// `LZ4_RAW`.
     Lz4Raw,
