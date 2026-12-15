@@ -147,7 +147,7 @@ pub(crate) enum Type {
     /// `NAME`, `URI`, formatted values, object identifiers, black boxes, class
     /// types and text alignments: values written as text.
     Text,
-    /// `TEXT` and `MTEXT`, with the length of `*n`; values written as text.
+    /// `TEXT` and `MTEXT` (the flag is `MTEXT`), with the length of `*n`; values written as text.
     String(Option<u32>, bool),
     Boolean,
     /// `integer`: the bounds are whole numbers, written without scaling.
@@ -368,10 +368,11 @@ fn lex(text: &str) -> Res<Lexed> {
 }
 
 /// The `ili2db.dispName` of the `key=value; ...` pairs of a `!!@` annotation, as `ili2gpkg` reads
-/// it: a quoted value keeps its backslashes, and an empty one is no name.
+/// it: a quoted value keeps its backslashes, the last of two wins, and an empty one is no name.
 fn display_name(body: &[char]) -> Option<String> {
     let text: String = body.iter().collect();
     let mut rest = text.trim();
+    let mut name = None;
     while let Some((key, after)) = rest.split_once('=') {
         let after = after.trim_start();
         let (value, next) = match after.strip_prefix('"') {
@@ -387,11 +388,11 @@ fn display_name(body: &[char]) -> Option<String> {
             None => after.split_once(';').map_or((after.trim_end(), ""), |(v, n)| (v.trim_end(), n)),
         };
         if key.trim() == "ili2db.dispName" {
-            return (!value.is_empty()).then(|| value.to_string());
+            name = Some(value.to_string());
         }
         rest = next.trim_start();
     }
-    None
+    name.filter(|n| !n.is_empty())
 }
 
 /// The text of a `/** */` comment as `ili2gpkg` keeps it: each line without its indentation and its
@@ -2463,6 +2464,12 @@ mod tests {
         assert_eq!(r[0].targets, ["A", "B"]);
         assert_eq!(r[1].targets, ["A", "B"]);
         assert_eq!(r[2].targets, ["A", "B"]);
+    }
+
+    #[test]
+    fn ili_the_last_display_name_of_an_annotation_wins() {
+        let body: Vec<char> = " ili2db.dispName=Uno; a=1; ili2db.dispName=Dos".chars().collect();
+        assert_eq!(display_name(&body).as_deref(), Some("Dos"));
     }
 
     #[test]

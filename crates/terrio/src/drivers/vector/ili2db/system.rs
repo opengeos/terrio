@@ -65,10 +65,12 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
     let changed = now();
     let mut srs: Vec<(i64, Vec<Value>)> = SPATIAL_REF_SYS
         .lines()
-        .filter_map(|line| {
+        .map(|line| {
             let mut fields = line.split('\t');
-            let (name, code, organization, definition) = (fields.next()?, fields.next()?.parse().ok()?, fields.next()?, fields.next()?);
-            Some((code, vec![text(name), Value::Null, text(organization), Value::Int(code), text(definition), Value::Null]))
+            let mut field = || fields.next().expect("four fields in each line of spatial_ref_sys.tsv");
+            let (name, code, organization, definition) = (field(), field(), field(), field());
+            let code = code.parse().expect("a numeric code in spatial_ref_sys.tsv");
+            (code, vec![text(name), Value::Null, text(organization), Value::Int(code), text(definition), Value::Null])
         })
         .collect();
     srs.sort_by_key(|(id, _)| *id);
@@ -124,8 +126,9 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
         .collect();
     let model = vec![text(source.file_name), text("2.3"), text(source.name), text(source.content), Value::Int(now_ms())];
 
-    let gpkg_rows = [srs, numbered(contents), vec![], numbered(extensions), vec![], vec![]];
-    let system_rows =
+    // One entry per table: a different count does not compile.
+    let gpkg_rows: [_; GEOPACKAGE.len()] = [srs, numbered(contents), vec![], numbered(extensions), vec![], vec![]];
+    let system_rows: [_; SYSTEM.len()] =
         [vec![], vec![], inheritance, settings, trafo, vec![model], class_names, attribute_names, column_props, table_props, vec![]];
     let mut tables: Vec<Table> = GEOPACKAGE.iter().zip(gpkg_rows).map(|(t, rows)| declared(t, rows)).collect();
     let mut indexes = Vec::new();
