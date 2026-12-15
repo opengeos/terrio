@@ -779,6 +779,7 @@ fn write_lazy(
     // A Zarr store is written a strip of rows at a time, its overviews from the levels written.
     #[cfg(feature = "zarr")]
     if driver == Some(crate::formats::RasterDriver::Zarr)
+        && options.mask.is_none()
         && read.by_strips
         && !read.has_mask
         && !src.is_complex()
@@ -2216,6 +2217,23 @@ mod tests {
                 assert!(lazy_files[name] == *bytes, "case {k}: {name} differs");
             }
         }
+    }
+
+    /// A mask given to a Zarr write read by strips is refused, as the whole write refuses it: a
+    /// Zarr store holds no mask.
+    #[test]
+    #[cfg(feature = "zarr")]
+    fn a_mask_given_to_a_zarr_write_by_strips_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let tif = at("one.tif");
+        crate::write_raster_dataset(&ds(20, 10), &tif, &crate::RasterWriteOptions::default()).unwrap();
+        let options = crate::RasterWriteOptions { mask: Some(vec![255; 20 * 10]), ..Default::default() };
+        let mut src = crate::open_raster_by_window(&tif).unwrap();
+        let out = at("s.zarr");
+        let copy = TranslateOptions::default();
+        assert!(translate_lazy_to_file(&mut src, &copy, OverviewSelection::None, &out, &options).is_err());
+        assert!(!std::path::Path::new(&out).exists());
     }
 
     /// A 64-bit integer raster read by window and written as a Zarr store keeps samples above 2^53

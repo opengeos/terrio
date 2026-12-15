@@ -2402,6 +2402,7 @@ impl LazyRaster {
         // written whole too: its samples are stored as they are, where `translate` passes them through f64.
         #[cfg(feature = "zarr")]
         if driver == Some(RasterDriver::Zarr)
+            && self.reads_by_window()
             && options.mask.is_none()
             && !self.has_mask()
             && !matches!(self.data_type(), crate::raster::DataType::U64 | crate::raster::DataType::I64)
