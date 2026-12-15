@@ -418,6 +418,67 @@ fn a_multiscales_level_placed_by_its_group_keeps_the_group_transform() {
     assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
 }
 
+/// A multiscales store of one row-major float32 array (`b04`, values numbering its pixels) at 10 m
+/// in `r10m`, `cols` x `rows` from (500000, 5000000), and in `r20m` its `level` x 1 level placed
+/// by `level_gt`.
+fn one_level_store(store: &Path, (cols, rows): (usize, usize), level: usize, level_gt: [f64; 6]) -> String {
+    let arr = |p: &Path, w: usize, h: usize| {
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        let meta = json!({
+            "zarr_format": 3, "node_type": "array", "shape": [h, w], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [h, w]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "attributes": {}, "dimension_names": ["y", "x"]
+        });
+        std::fs::write(p.join("zarr.json"), meta.to_string()).unwrap();
+        let bytes: Vec<u8> = (0..w * h).flat_map(|v| (v as f32).to_le_bytes()).collect();
+        std::fs::write(p.join("c/0/0"), bytes).unwrap();
+    };
+    let group = |p: &Path, attrs: serde_json::Value| {
+        std::fs::create_dir_all(p).unwrap();
+        std::fs::write(p.join("zarr.json"), json!({"zarr_format": 3, "node_type": "group", "attributes": attrs}).to_string()).unwrap();
+    };
+    group(
+        store,
+        json!({
+            "zarr_conventions": [
+                {"uuid": "d35379db-88df-4056-af3a-620245f8e347", "name": "multiscales"},
+                {"uuid": "689b58e2-cf7b-45e0-9fff-9cfc0883d6b4", "name": "spatial"}
+            ],
+            "multiscales": {"layout": [
+                {"asset": "r10m", "spatial:shape": [rows, cols], "spatial:transform": [10.0, 0.0, 500000.0, 0.0, -10.0, 5000000.0]},
+                {"asset": "r20m", "derived_from": "r10m", "spatial:shape": [1, level], "spatial:transform": level_gt}
+            ]},
+            "spatial:dimensions": ["y", "x"]
+        }),
+    );
+    for (name, w, h) in [("r10m", cols, rows), ("r20m", level, 1)] {
+        group(&store.join(name), json!({}));
+        arr(&store.join(name).join("b04"), w, h);
+    }
+    store.to_str().unwrap().to_string()
+}
+
+/// A ground window of a level whose pixel size is not the full resolution's times the size
+/// ratio (a 501-pixel 20 m level of a 1001-pixel 10 m grid, a ratio near 1.998) is read at the
+/// level's own pixel size: 250 of its 20 m pixels, not 251 of about 19.92 m.
+#[test]
+fn ground_windows_of_a_multiscales_level_keep_its_pixel_size() {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_lazy};
+    let dir = tempfile::tempdir().unwrap();
+    let p = one_level_store(&dir.path().join("odd.zarr"), (1001, 2), 501, [20.0, 0.0, 500000.0, 0.0, -20.0, 5000000.0]);
+    let mut r = terrio::open_raster_lazy(&p).unwrap();
+    assert_eq!(r.overviews(), [(501, 1)]);
+    assert_eq!(r.level_geo_transform(Some(0)).unwrap(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    let options = TranslateOptions { proj_win: Some((500000.0, 5000000.0, 505000.0, 4999980.0)), ..Default::default() };
+    let out = translate_lazy(&mut r, &options, OverviewSelection::Level(0)).unwrap();
+    assert_eq!((out.raster.cols, out.raster.rows), (250, 1));
+    assert_eq!(out.geo_transform(), [500000.0, 20.0, 0.0, 5000000.0, 0.0, -20.0]);
+    assert_eq!(out.raster.data.to_f64_vec(), (0..250).map(f64::from).collect::<Vec<_>>());
+}
+
 /// A ground window of a level placed as the scaled full resolution to within rounding (a pixel
 /// size one bit above 20 m) reads the pixels of the scaled window, as an aligned level does.
 #[test]

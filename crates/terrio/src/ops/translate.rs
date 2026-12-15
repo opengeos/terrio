@@ -1291,12 +1291,6 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             for g in &mut lh_ds.gcps {
                 (g.pixel, g.line) = (g.pixel * lw as f64 / w, g.line * lh as f64 / h);
             }
-            let (ow, oh) = if o.out_size.is_some() || o.resolution.is_some() || matches!(overview, OverviewSelection::AutoOffset(_)) {
-                full.size
-            } else {
-                let at = |n: usize, r: f64| ((n as f64 / r - 0.001).ceil() as usize).max(1);
-                (at(full.size.0, rx), at(full.size.1, ry))
-            };
             let (x, y, xs, ys) = full.win;
             // The window on the level's own grid: scaled, or, for an explicit window of a level
             // placed apart from the scaled full resolution (a GeoZarr multiscales level's own
@@ -1311,12 +1305,24 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             // that round otherwise than the scaled product): within a billionth of a level pixel.
             let tolerance = 1e-9 * lgt[1].abs().max(lgt[5].abs());
             let aligned = lgt.iter().zip(&scaled).all(|(l, s)| (l - s).abs() <= tolerance);
-            let src_win = if !windowed || aligned || rotated {
+            let own_grid = windowed && !aligned && !rotated;
+            let src_win = if !own_grid {
                 (x / rx, y / ry, xs / rx, ys / ry)
             } else {
                 let (px, py) = (|g: f64| (g - lgt[0]) / lgt[1], |g: f64| (g - lgt[3]) / lgt[5]);
                 let (x0, y0) = (px(bgt[0] + x * bgt[1]), py(bgt[3] + y * bgt[5]));
                 (x0, y0, px(bgt[0] + (x + xs) * bgt[1]) - x0, py(bgt[3] + (y + ys) * bgt[5]) - y0)
+            };
+            // Without an output size, the level's resolution: the full resolution's size over the
+            // size ratio, or, on the level's own grid, the window's size in its pixels (whose size
+            // need not be the full resolution's times the ratio).
+            let at = |n: f64| ((n - 0.001).ceil() as usize).max(1);
+            let (ow, oh) = if o.out_size.is_some() || o.resolution.is_some() || matches!(overview, OverviewSelection::AutoOffset(_)) {
+                full.size
+            } else if own_grid {
+                (at(src_win.2), at(src_win.3))
+            } else {
+                (at(full.size.0 as f64 / rx), at(full.size.1 as f64 / ry))
             };
             let lo = TranslateOptions {
                 src_win: Some(src_win),
