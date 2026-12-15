@@ -3779,6 +3779,12 @@ impl LazyRaster {
         }
     }
 
+    /// Whether the per-dataset mask band's levels are placed as the data levels of their sizes
+    /// ([`LazyRaster::placed_level_pixel_map`]): not a `.msk` sidecar's, a TIFF of its own grid.
+    pub(crate) fn mask_band_shares_placement(&self) -> bool {
+        self.sidecar_mask.is_none()
+    }
+
     /// The overviews of GDAL's per-dataset mask band (a band's `GetMaskBand()` when the dataset
     /// has a mask), largest first: the sidecar's overviews, or the levels of a GeoTIFF with an
     /// internal mask of their own. A mask read into another size chooses among these, and reads
@@ -4482,7 +4488,6 @@ fn tiff_err(e: tiff::TiffError) -> Error {
     }
 }
 
-/// The external TIFF pyramid of a local raster (`dem.flt.ovr`, `dem.tif.ovr`).
 /// Whether a level's geotransform `level` places it apart from `scaled`, the full resolution's
 /// transform scaled to the level's size, and is not rotated: a GeoZarr multiscales level whose
 /// own `spatial:transform` is offset from the full resolution's. Placed as scaled to within
@@ -4497,6 +4502,7 @@ pub(crate) fn placed_apart(level: &[f64; 6], scaled: &[f64; 6]) -> bool {
     !level.iter().zip(scaled).all(|(l, s)| (l - s).abs() <= pixel + 16.0 * f64::EPSILON * l.abs().max(s.abs()))
 }
 
+/// The external TIFF pyramid of a local raster (`dem.flt.ovr`, `dem.tif.ovr`).
 pub(crate) fn ovr_path(file: &std::path::Path) -> std::path::PathBuf {
     let mut path = file.as_os_str().to_owned();
     path.push(".ovr");

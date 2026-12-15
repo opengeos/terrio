@@ -999,7 +999,8 @@ impl LazyRaster {
             !self.level_resampling(i).is_some_and(|r| r.to_ascii_uppercase().starts_with("AVERAGE_BIT2"))
         })?;
         let placed = self.placed_level_pixel_map(base.level, level);
-        Some(placed_overview_request(base, level, overviews[level], read.window_sampling, placed))
+        // A placed level the window reaches too far past is declined: `base` is read.
+        placed_overview_request(base, level, overviews[level], read.window_sampling, placed)
     }
 
     /// Reads a part of a read.
@@ -1283,11 +1284,23 @@ impl LazyRaster {
                 let threshold = oversampling_threshold(read.resampling);
                 let mut request = read.full;
                 let mut next = best_overview(request.size, &mask_overviews, request.window, read.buf, threshold);
+                // The data level of a mask level's size, whose placement the mask shares, unless it
+                // is a `.msk` sidecar's, a TIFF on a grid of its own, mapped by the ratio of sizes.
+                let shares = self.mask_band_shares_placement();
+                let data_level = |r: &Self, j: usize| r.overviews().iter().position(|s| *s == mask_overviews[j]);
                 while let Some(j) = next {
-                    // The data level of the mask's size, whose placement the mask shares.
-                    let level = self.overviews().iter().position(|s| *s == mask_overviews[j]);
-                    let placed = level.and_then(|i| self.placed_level_pixel_map(request.level, i));
-                    request = placed_overview_request(request, j, mask_overviews[j], read.window_sampling, placed);
+                    let level = data_level(self, j).filter(|_| shares);
+                    // The level read so far as a data level: its mask index `j` names another list.
+                    let from = match request.level {
+                        None => Some(None),
+                        Some(k) => data_level(self, k).map(Some),
+                    };
+                    let placed = level.zip(from).and_then(|(i, from)| self.placed_level_pixel_map(from, i));
+                    // A placed level the window reaches too far past is declined, as for pixels.
+                    let Some(found) = placed_overview_request(request, j, mask_overviews[j], read.window_sampling, placed) else {
+                        break;
+                    };
+                    request = found;
                     if read.window_sampling == WindowSampling::Fractional || !request.reduces(read.buf) {
                         break;
                     }
@@ -1551,15 +1564,31 @@ fn overview_request(base: Request, level: usize, (ow, oh): (usize, usize), windo
 /// window on the level's own grid: the floating-point window mapped through it (it may start
 /// before the level's first pixel or end past its last by up to a level pixel, the level's
 /// offset, where the samples are taken from the level's edge pixels), and the integer window
-/// rounded from it, as `overview_request` rounds it, clamped to the level.
+/// rounded from it, as `overview_request` rounds it, clamped to the level. `None`, the level
+/// declined, when the window reaches further past the level than a level pixel: the kernels
+/// read no farther than that past the window the level is read in.
 fn placed_overview_request(
     base: Request,
     level: usize,
     (ow, oh): (usize, usize),
     window_sampling: WindowSampling,
     placed: Option<[f64; 4]>,
-) -> Request {
-    let Some([ax, bx, ay, by]) = placed else { return overview_request(base, level, (ow, oh), window_sampling) };
+) -> Option<Request> {
+    let Some([ax, bx, ay, by]) = placed else { return Some(overview_request(base, level, (ow, oh), window_sampling)) };
+    let within = |off: f64, len: f64, a: f64, b: f64, n: usize| {
+        let (start, end) = (a * off + b, a * (off + len) + b);
+        start.min(end) >= -1.0 && start.max(end) <= n as f64 + 1.0
+    };
+    let (wx, wy, wxs, wys) = match window_sampling {
+        WindowSampling::Fractional => base.fwindow,
+        WindowSampling::Integer => {
+            let (x, y, xs, ys) = base.window;
+            (x as f64, y as f64, xs as f64, ys as f64)
+        }
+    };
+    if !within(wx, wxs, ax, bx, ow) || !within(wy, wys, ay, by, oh) {
+        return None;
+    }
     let axis = |off: f64, len: f64, a: f64, b: f64, n: usize| {
         let (off, len) = (a * off + b, a * len);
         let start = ((off + 0.5).max(0.0) as usize).min(n - 1);
@@ -1578,7 +1607,7 @@ fn placed_overview_request(
         }
         WindowSampling::Integer => (ox as f64, oy as f64, oxs as f64, oys as f64),
     };
-    Request { level: Some(level), size: (ow, oh), window: (ox, oy, oxs, oys), fwindow }
+    Some(Request { level: Some(level), size: (ow, oh), window: (ox, oy, oxs, oys), fwindow })
 }
 
 /// The level `gdal_translate -ovr` reads alone, `Some(None)` for full resolution; `None` when

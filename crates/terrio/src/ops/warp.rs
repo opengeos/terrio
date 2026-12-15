@@ -1940,11 +1940,13 @@ impl<'a> Plan<'a> {
     /// Places source `k`'s level read, `level` (from [`Self::select_overview`]), at the
     /// geotransform its source gives it, `placed`, when the source places it apart from the
     /// scaled transform (see [`WarpSource::overview_geo_transform`]). A source georeferenced by
-    /// GCPs or RPCs keeps the scaled level, whose pixels its transformer scales back.
-    fn place_overview(&mut self, k: usize, level: Option<usize>, placed: Option<[f64; 6]>) {
+    /// GCPs or RPCs keeps the scaled level, whose pixels its transformer scales back, and so does
+    /// a source given a transform of its own (`src_transform`), which places its levels scaled.
+    fn place_overview(&mut self, k: usize, level: Option<usize>, placed: Option<[f64; 6]>, o: &WarpOptions) {
         let source = &mut self.srcs[k];
         if let (Some(_), Some(gt)) = (level, placed)
             && source.gcp.is_none()
+            && o.src_transform.is_none()
         {
             source.grid.geo_transform = gt;
         }
@@ -2554,7 +2556,7 @@ fn warp_reader_selected(
     // transformer. Selecting again would double-scale its source coordinates.
     let overview = if working.is_some() { source_overview } else { p.select_overview(0, &info.overviews, o)? };
     if working.is_none() {
-        p.place_overview(0, overview, overview.and_then(|i| src.overview_geo_transform(i)));
+        p.place_overview(0, overview, overview.and_then(|i| src.overview_geo_transform(i)), o);
     }
     let read_options = crate::WindowOptions { bands: selection.map_or_else(Vec::new, |v| v.to_vec()), overview };
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
@@ -2854,7 +2856,7 @@ fn warp_sources_with_alpha_bits(
     let mut p = Plan::new(&refs, o)?;
     let overviews = (0..sources.len()).map(|k| p.select_overview(k, &info[k].overviews, o)).collect::<Result<Vec<_>>>()?;
     for (k, source) in sources.iter_mut().enumerate() {
-        p.place_overview(k, overviews[k], overviews[k].and_then(|i| source.overview_geo_transform(i)));
+        p.place_overview(k, overviews[k], overviews[k].and_then(|i| source.overview_geo_transform(i)), o);
     }
     if o.resampling == Resampling::Sum {
         // Every source is read whole.
@@ -3013,7 +3015,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let o = &*with_file_gcps(o, &paths[0], &header)?;
     let mut p = Plan::new(&[&header], o)?;
     let overview = p.select_overview(0, &src.overviews(), o)?;
-    p.place_overview(0, overview, overview.and_then(|i| src.placed_overview_geo_transform(i)));
+    p.place_overview(0, overview, overview.and_then(|i| src.placed_overview_geo_transform(i)), o);
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let w = grid.width;
     let t = p.transformer(0)?;

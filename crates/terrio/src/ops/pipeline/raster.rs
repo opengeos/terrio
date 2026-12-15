@@ -55,22 +55,26 @@ impl View {
     fn overview_coordinates(&self, source: &LazyRaster, level: usize, window: Window) -> Result<(Vec<usize>, Vec<usize>)> {
         let &(sw, sh) = source.overviews().get(level - 1).ok_or_else(|| Error::InvalidArgument("invalid source overview".into()))?;
         let &(vw, vh) = self.overviews.get(level - 1).ok_or_else(|| Error::InvalidArgument("invalid view overview".into()))?;
-        let [ax, bx, ay, by] = source.placed_level_pixel_map(None, level - 1).unwrap_or([
-            sw as f64 / self.full_size.0 as f64,
-            0.0,
-            sh as f64 / self.full_size.1 as f64,
-            0.0,
-        ]);
-        let axis = |offset: usize, length: usize, start: usize, count: usize, view: usize, (a, b): (f64, f64), source: usize| {
-            (start..start + count)
-                .map(|i| {
-                    (((offset as f64 + (i as f64 + 0.5) * length as f64 / view as f64) * a + b).floor().max(0.0) as usize).min(source - 1)
-                })
-                .collect()
-        };
+        let placed = source.placed_level_pixel_map(None, level - 1);
+        // A level placed apart maps centres through its affine map; another by the ratio of the
+        // sizes, multiplied before it is divided as it always was (`centre * (3 / 5)` floors
+        // otherwise than `centre * 3 / 5`).
+        let axis =
+            |offset: usize, length: usize, start: usize, count: usize, view: usize, map: Option<(f64, f64)>, full: usize, source: usize| {
+                (start..start + count)
+                    .map(|i| {
+                        let centre = offset as f64 + (i as f64 + 0.5) * length as f64 / view as f64;
+                        let at = match map {
+                            Some((a, b)) => centre * a + b,
+                            None => centre * source as f64 / full as f64,
+                        };
+                        (at.floor().max(0.0) as usize).min(source - 1)
+                    })
+                    .collect()
+            };
         Ok((
-            axis(self.crop.x, self.crop.width, window.x, window.width, vw, (ax, bx), sw),
-            axis(self.crop.y, self.crop.height, window.y, window.height, vh, (ay, by), sh),
+            axis(self.crop.x, self.crop.width, window.x, window.width, vw, placed.map(|[a, b, _, _]| (a, b)), self.full_size.0, sw),
+            axis(self.crop.y, self.crop.height, window.y, window.height, vh, placed.map(|[_, _, a, b]| (a, b)), self.full_size.1, sh),
         ))
     }
     fn read_data(&self, level: usize, window: Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
