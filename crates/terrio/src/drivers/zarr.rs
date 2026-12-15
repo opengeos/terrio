@@ -4645,7 +4645,8 @@ mod tests {
     /// WKT whose root is not a CRS keyword or whose brackets do not close, or an authority code, a
     /// PROJ string or PROJJSON, which terrio reads elsewhere but are not WKT. With that form (a
     /// root the CRS engine does not list, #1292, or a definition it refuses), it is kept as an
-    /// unknown CRS, as GDAL may read it.
+    /// unknown CRS, as GDAL may read it: without a code, also when it declares one (an `ID` or
+    /// `AUTHORITY` node), which is not identified from a definition the engine refuses.
     #[test]
     fn an_unreadable_proj_wkt2_is_kept_only_in_a_crs_definition_form() {
         let pj = utm31_projjson_without_code();
@@ -4655,7 +4656,12 @@ mod tests {
         // A root the CRS engine does not list yet (#1292): once it does, it reads this one, which
         // then leaves this list.
         let time_crs = "TIMECRS[\"GPS time\",TDATUM[\"Time origin\",TIMEORIGIN[1980-01-01]],CS[temporal,1],AXIS[\"time (T)\",future],TIMEUNIT[\"day\",86400.0]]";
-        let shaped = [time_crs, " PROJCRS[\"x\"] "];
+        // Definitions declaring EPSG:32631 that the CRS engine refuses: roots it does not list, and
+        // one nested deeper than its WKT reader allows.
+        let time_crs_with_id = "TIMECRS[\"t\",ID[\"EPSG\",32631]]";
+        let fitted_cs = "FITTED_CS[\"x\",PARAM_MT[\"Affine\"],PROJCS[\"y\",AUTHORITY[\"EPSG\",\"32631\"]],AUTHORITY[\"EPSG\",\"32631\"]]";
+        let deep = format!("PROJCS[\"x\",{}AUTHORITY[\"EPSG\",\"32631\"]{}]", "FOO[".repeat(200), "]".repeat(200));
+        let shaped = [time_crs, " PROJCRS[\"x\"] ", time_crs_with_id, fitted_cs, deep.as_str()];
         let unshaped = ["PROJCRS[\"x\",BASEGEOGCRS[", "FOO[\"x\"]", "PROJCRS[\"x\"] trailing"].into_iter().chain(not_wkt);
         for unreadable in shaped.into_iter().chain(unshaped) {
             let kept = shaped.contains(&unreadable);
