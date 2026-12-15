@@ -33,7 +33,10 @@
 //!
 //! `COMPRESS` takes `NONE`, `ZLIB` (v2), `GZIP`, `ZSTD`, `LZ4` (v2) and `BLOSC`, with GDAL's `*_LEVEL`,
 //! `LZ4_ACCELERATION` and `BLOSC_*` options, and `BLOCKSIZE` sets the chunk size (the `encode`
-//! module). GDAL 3.13.3 has no creation option for sharding, which terrio does not write.
+//! module). GDAL 3.13.3 has no creation option for sharding: terrio's `SHARD_SIZE` (Zarr v3)
+//! writes the chunks of every level in shards (`sharding_indexed`, the index at the end with a
+//! CRC32C, as zarr-python writes it), leaving out of a shard's index the chunks all of the fill
+//! value, and not writing a shard none of whose chunks remain.
 
 use super::common;
 use super::zarr_store::{Node, Range};
@@ -4058,6 +4061,9 @@ struct NewArray<'a> {
     fill: Option<f64>,
     dims: Value,
     attrs: Value,
+    /// Zarr v3 only: the shape of the shards holding the `chunks`, each a multiple of them (`None`:
+    /// one object per chunk).
+    shard: Option<&'a [usize]>,
 }
 
 /// Copies into a chunk (of the chunk grid index `idx`) the rows, runs along the last dimension,
@@ -4158,14 +4164,8 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
     let chunk_bytes = chunk_len * size;
     // A chunk, and its compressed copy (Blosc: its buffer, a block and a stream).
     let batch = chunks_in_flight(chunk_bytes.saturating_add(blosc.as_ref().map_or(chunk_bytes, |b| b.peak_bytes(chunk_bytes, size))));
-    let write_chunk = |k: usize| -> Result<()> {
-        // The chunk's index along each dimension (C order).
-        let mut idx = vec![0usize; nd];
-        let mut rest = k;
-        for d in (0..nd).rev() {
-            idx[d] = rest % grid[d];
-            rest /= grid[d];
-        }
+    // The chunk of the chunk grid index `idx`.
+    let build_chunk = |idx: &[usize]| -> Result<Vec<u8>> {
         // Fallibly: a `BLOCKSIZE` allows chunks of up to 1 GiB, which the machine may not hold.
         let mut chunk = crate::dataset::fallible::filled(chunk_len * size, 0u8, "a Zarr chunk")?;
         // Only a chunk past the array's edge keeps samples of its fill value.
@@ -4179,10 +4179,15 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
             // A scalar (0-dimensional) array: its one value.
             put_le(a.data, size, 0, &mut chunk);
         } else {
-            copy_rows(a, &idx, &mut chunk);
+            copy_rows(a, idx, &mut chunk);
         }
+        Ok(chunk)
+    };
+    // The file of the chunk (or shard) of the grid index `idx`, in the grid of the array the block
+    // belongs to.
+    let chunk_file = |idx: &[usize]| -> Result<std::path::PathBuf> {
         let names: Vec<String> = idx.iter().zip(origin).map(|(i, o)| (i + o).to_string()).collect();
-        let file = match version {
+        Ok(match version {
             // A scalar's one chunk is `0` (v2) or `c` (v3).
             Version::V2 if nd == 0 => dir.join("0"),
             Version::V2 => dir.join(names.join(".")),
@@ -4196,19 +4201,54 @@ fn write_chunks(dir: &Path, a: &NewArray, compressor: &Compressor, version: Vers
                 }
                 p
             }
-        };
-        memfs::write(&file, compress(codec, blosc, chunk, size)?)?;
-        Ok(())
+        })
     };
-    for start in (0..total).step_by(batch) {
-        let results = crate::par::map_range_coarse(batch.min(total - start), |i| write_chunk(start + i));
-        results.into_iter().collect::<Result<Vec<()>>>()?;
+    match a.shard {
+        Some(shard) => {
+            // An inner chunk all of the fill value of the array's metadata is left out, as zarr-python
+            // leaves out empty chunks: with no fill value, each type's default fill, NaN for floats
+            // and 0 for integers.
+            let empty = match a.fill {
+                Some(_) => fill.clone(),
+                None => {
+                    let mut one = Vec::new();
+                    super::gtiff_write::encode_sample_le(a.data_type, v3_fill(a), &mut one);
+                    one
+                }
+            };
+            let encode = |idx: &[usize]| -> Result<Option<Vec<u8>>> {
+                let chunk = build_chunk(idx)?;
+                if chunk.chunks_exact(size).all(|c| c == empty.as_slice()) {
+                    return Ok(None);
+                }
+                compress(codec, blosc, chunk, size).map(Some)
+            };
+            write_shards(a.chunks, shard, &grid, batch, encode, chunk_file)?;
+        }
+        None => {
+            let write_chunk = |k: usize| -> Result<()> {
+                let idx = grid_index(k, &grid);
+                memfs::write(&chunk_file(&idx)?, compress(codec, blosc, build_chunk(&idx)?, size)?)?;
+                Ok(())
+            };
+            for start in (0..total).step_by(batch) {
+                let results = crate::par::map_range_coarse(batch.min(total - start), |i| write_chunk(start + i));
+                results.into_iter().collect::<Result<Vec<()>>>()?;
+            }
+        }
     }
     Ok(())
 }
 
 /// Writes one array (metadata and chunks), returning its metadata documents by file name.
+/// The fill value a Zarr v3 array records, which v3 requires: the array's own, or, as GDAL 3.13.3
+/// writes it, NaN for floats and 0 for integers. A sharded write leaves out the chunks all of it.
+fn v3_fill(a: &NewArray) -> f64 {
+    a.fill.unwrap_or(if matches!(a.data_type, DataType::F32 | DataType::F64) { f64::NAN } else { 0.0 })
+}
+
 fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
+    debug_assert!(a.shard.is_none() || version == Version::V3, "Zarr v2 has no shards");
     memfs::create_dir_all(dir)?;
     let (_, compressor_meta, blosc) = compressor;
     let size = a.data_type.size_bytes();
@@ -4238,18 +4278,28 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
             } else if !compressor_meta.is_null() {
                 codecs.push(compressor_meta.clone());
             }
-            // Zarr v3 needs a fill value: GDAL uses NaN for floats and 0 for integers.
-            let fill = match a.fill {
-                Some(f) => fill_json(Some(f)),
-                None if matches!(a.data_type, DataType::F32 | DataType::F64) => json!("NaN"),
-                None => json!(0),
-            };
+            // Sharded: the chunk grid is of shards, whose codec holds the chunks' codecs and an index
+            // at the end, with a CRC32C checksum (as zarr-python writes it).
+            let mut chunk_shape = a.chunks;
+            if let Some(shard) = a.shard {
+                codecs = vec![json!({
+                    "name": "sharding_indexed",
+                    "configuration": {
+                        "chunk_shape": a.chunks,
+                        "codecs": codecs,
+                        "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
+                        "index_location": "end",
+                    },
+                })];
+                chunk_shape = shard;
+            }
+            let fill = fill_json(Some(v3_fill(a)));
             let meta = json!({
                 "zarr_format": 3,
                 "node_type": "array",
                 "shape": a.shape,
                 "data_type": a.data_type.as_str(),
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": a.chunks}},
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk_shape}},
                 "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
                 "fill_value": fill,
                 "codecs": codecs,
@@ -4263,6 +4313,59 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
         memfs::write(&dir.join(name), serde_json::to_string_pretty(doc).unwrap_or_default())?;
     }
     Ok(docs)
+}
+
+/// The index along each dimension (C order) of the `k`-th cell of a grid of `grid` cells.
+fn grid_index(k: usize, grid: &[usize]) -> Vec<usize> {
+    let mut idx = vec![0usize; grid.len()];
+    let mut rest = k;
+    for d in (0..grid.len()).rev() {
+        idx[d] = rest % grid[d];
+        rest /= grid[d];
+    }
+    idx
+}
+
+/// Writes the shards (of shape `shard`, a multiple of `chunks`) of an array of `grid` chunks: each
+/// file holds its inner chunks encoded by `encode_chunk` (`None`: absent, as is one past the array's
+/// edge), one after another in C order, then the index of their `(offset, length)` (`u64`,
+/// little-endian; absent: both `u64::MAX`) and its CRC32C. A shard with none of its chunks is not
+/// written. Chunks are encoded in parallel, `batch` at once, in the order of the shards, and a
+/// shard is written as soon as its chunks are: a batch and a shard are held at once, the shard as
+/// an entry for each of its chunks, so that many small chunks in a large shard (1-pixel chunks in a
+/// 4096 x 4096 shard: 16.7 million) cost their entries as well as their bytes.
+fn write_shards<E, F>(chunks: &[usize], shard: &[usize], grid: &[usize], batch: usize, encode_chunk: E, file: F) -> Result<()>
+where
+    E: Fn(&[usize]) -> Result<Option<Vec<u8>>> + Sync,
+    F: Fn(&[usize]) -> Result<std::path::PathBuf>,
+{
+    let per: Vec<usize> = shard.iter().zip(chunks).map(|(s, c)| s / c).collect();
+    let shards: Vec<usize> = grid.iter().zip(&per).map(|(g, p)| g.div_ceil(*p)).collect();
+    let (inner, total) = (per.iter().product::<usize>(), shards.iter().product::<usize>());
+    let chunk_of = |k: usize| -> Vec<usize> {
+        let (s, i) = (grid_index(k / inner, &shards), grid_index(k % inner, &per));
+        (0..grid.len()).map(|d| s[d] * per[d] + i[d]).collect()
+    };
+    let mut held: Vec<Option<Vec<u8>>> = Vec::with_capacity(inner);
+    let count = total * inner;
+    for start in (0..count).step_by(batch) {
+        let results = crate::par::map_range_coarse(batch.min(count - start), |i| {
+            let idx = chunk_of(start + i);
+            if idx.iter().zip(grid).any(|(i, g)| i >= g) { Ok(None) } else { encode_chunk(&idx) }
+        });
+        for (i, r) in results.into_iter().enumerate() {
+            held.push(r?);
+            if held.len() < inner {
+                continue;
+            }
+            if held.iter().any(Option::is_some) {
+                let s = grid_index((start + i) / inner, &shards);
+                memfs::write(&file(&s)?, encode::shard(&held))?;
+            }
+            held.clear();
+        }
+    }
+    Ok(())
 }
 
 /// How a written store records its georeferencing (GDAL's `GEOREFERENCING_CONVENTION`).
@@ -4359,6 +4462,7 @@ fn write_level(
     nodata: Option<f64>,
     compressor: &Compressor,
     block: Option<&[usize]>,
+    shard: Option<&[usize]>,
     band_metadata: &[crate::BandMetadata],
     version: Version,
     conv: Convention,
@@ -4403,10 +4507,12 @@ fn write_level(
         spatial_attrs(r, [yname, xname], &mut attrs);
         attrs["zarr_conventions"] = json!(conventions);
     }
+    let shard = shard.map(|s| encode::level_shard(s, &shape, &chunks)).transpose()?;
     // Band-major, each band row-major: the array's C order.
     // With `stream`, the raster has no samples: a [`ZarrWriter`] writes the chunks.
     let data = if stream { Samples::Absent } else { Samples::Typed(&r.data) };
-    let array = NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, data, fill: nodata, dims, attrs };
+    let array =
+        NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, data, fill: nodata, dims, attrs, shard: shard.as_deref() };
     for (file, doc) in write_array(&dir.join(name), &array, compressor, version)? {
         meta.insert(format!("{prefix}{name}/{file}"), doc);
     }
@@ -4440,8 +4546,16 @@ fn write_level(
         } else {
             json!({})
         };
-        let coord =
-            NewArray { shape: &[n], chunks: &[n], data_type: DataType::F64, data: Samples::Le(&data), fill, dims: json!([dim]), attrs };
+        let coord = NewArray {
+            shape: &[n],
+            chunks: &[n],
+            data_type: DataType::F64,
+            data: Samples::Le(&data),
+            fill,
+            dims: json!([dim]),
+            attrs,
+            shard: None,
+        };
         for (file, doc) in write_array(&dir.join(dim), &coord, &(None, Value::Null, None), version)? {
             meta.insert(format!("{prefix}{dim}/{file}"), doc);
         }
@@ -4464,6 +4578,7 @@ fn write_level(
             fill: Some(0.0),
             dims: json!([]),
             attrs: gm,
+            shard: None,
         };
         for (file, doc) in write_array(&dir.join("spatial_ref"), &var, &(None, Value::Null, None), version)? {
             meta.insert(format!("{prefix}spatial_ref/{file}"), doc);
@@ -4573,11 +4688,27 @@ fn compressor_and_block(
     Ok((compressor, block))
 }
 
+/// terrio's `SHARD_SIZE` (Zarr v3; see [`encode::shard_shape`]), checked against the full
+/// resolution before anything is written, as [`encode::level_shard`] checks each level: a size
+/// past the array is the array rounded up to chunks (a 4096 shard of a 200-pixel raster is one
+/// shard), and one within it is a multiple of its dimension's chunk.
+fn shard_option(r: &Raster, co: &[(String, String)], version: Version, block: Option<&[usize]>) -> Result<Option<Vec<usize>>> {
+    let value = co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("SHARD_SIZE")).map(|(_, v)| v.as_str());
+    let (shape, chunks) = array_extent(r, block);
+    let Some(s) = encode::shard_shape(value, shape.len())? else { return Ok(None) };
+    if version != Version::V3 {
+        return Err(Error::InvalidArgument("SHARD_SIZE needs FORMAT=ZARR_V3 (Zarr v2 has no sharding)".into()));
+    }
+    encode::level_shard(&s, &shape, &chunks)?;
+    Ok(Some(s))
+}
+
 /// Writes a raster as a Zarr group (see the module's documentation), with GDAL's creation options
 /// `FORMAT` (`ZARR_V2`, the default, or `ZARR_V3`), `COMPRESS` (`NONE`, `GZIP`, `ZSTD`, and `ZLIB`
 /// in v2; the `compression` argument takes precedence over it) at `ZLIB_LEVEL`, `GZIP_LEVEL` or
-/// `ZSTD_LEVEL` (see [`compressor`]); `BLOSC` and `LZ4` (v2) with their options, and `BLOCKSIZE`
-/// (the chunk size; see the `encode` module); `GEOREFERENCING_CONVENTION`
+/// `ZSTD_LEVEL` (see [`compressor`]); `BLOSC` and `LZ4` (v2) with their options, `BLOCKSIZE`
+/// (the chunk size; see the `encode` module) and terrio's `SHARD_SIZE` (v3: the shards holding
+/// the chunks); `GEOREFERENCING_CONVENTION`
 /// (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's `OVERVIEW_LEVELS` and `OVERVIEW_RESAMPLING`.
 pub(crate) fn write_with(
     r: &Raster,
@@ -4612,6 +4743,11 @@ pub(crate) fn write_with(
     }
     let (compressor, block) = compressor_and_block(r, compression, co, version)?;
     let block = block.as_deref();
+    let shard = shard_option(r, co, version, block)?;
+    if stream && shard.is_some() {
+        return Err(Error::Unsupported("Zarr shards are written from the whole raster, not chunk by chunk".into()));
+    }
+    let shard = shard.as_deref();
     if memfs::exists(path) {
         return Err(Error::InvalidArgument(format!("{} already exists", path.display())));
     }
@@ -4680,7 +4816,7 @@ pub(crate) fn write_with(
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
     }
     write_group(path, &root, version, &mut meta, "")?;
-    write_level(path, &name, r, nodata, &compressor, block, band_metadata, version, conv, stream, &mut meta, "")?;
+    write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, stream, &mut meta, "")?;
     for (f, l) in &levels {
         let group = format!("ovr_{f}x");
         let dir = path.join(&group);
@@ -4692,6 +4828,7 @@ pub(crate) fn write_with(
             nodata,
             &compressor,
             block,
+            shard,
             band_metadata,
             version,
             conv,
@@ -4854,6 +4991,7 @@ impl ZarrWriter {
             fill: self.fill,
             dims: Value::Null,
             attrs: Value::Null,
+            shard: None,
         };
         write_chunks(&self.array_dir, &block, &self.compressor, self.version, &origin)
     }
@@ -5727,6 +5865,132 @@ mod tests {
         }
     }
 
+    /// `SHARD_SIZE` writes Zarr v3 shards of `BLOCKSIZE` chunks that read back as the raster: one
+    /// object for each shard holding a chunk, an index at its end that leaves out chunks all of the
+    /// fill value and those past the array's edge, and the index's CRC32C.
+    #[test]
+    fn shard_size_writes_indexed_shards_that_read_back_as_the_raster() {
+        let (cols, rows) = (300usize, 200usize);
+        // 0 (the nodata, the fill value) in the shard (0, 0) and in the chunks (2, 2) and (3, 2).
+        let values: Vec<u16> = (0..rows * cols)
+            .map(|i| {
+                let (r, c) = (i / cols, i % cols);
+                if (r < 128 && c < 128) || (r >= 128 && (128..192).contains(&c)) { 0 } else { (i % 1000 + 1) as u16 }
+            })
+            .collect();
+        let r =
+            common::make_raster(cols, rows, 1, RasterData::U16(values.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(&r, Some(0.0), &p, None, &co, &[]).map(|()| p)
+        };
+        let v3 = [("FORMAT", "ZARR_V3"), ("COMPRESS", "ZSTD"), ("BLOCKSIZE", "64,64")];
+        let p = write("sharded", &[v3[0], v3[1], v3[2], ("SHARD_SIZE", "128")]).unwrap();
+        assert_eq!(read(&p).unwrap().raster.data_u16().unwrap(), &values[..]);
+        let mut lazy = crate::LazyRaster::open(p.to_str().unwrap()).unwrap();
+        let got = lazy.read_window(crate::Window::new(100, 120, 90, 70), &crate::WindowOptions::default()).unwrap();
+        let want: Vec<u16> = (120..190).flat_map(|y| (100..190).map(move |x| (y, x))).map(|(y, x)| values[y * cols + x]).collect();
+        assert_eq!(got.raster.data_u16().unwrap(), &want[..]);
+
+        let array = p.join("sharded");
+        let meta: Value = serde_json::from_slice(&std::fs::read(array.join("zarr.json")).unwrap()).unwrap();
+        assert_eq!(meta["chunk_grid"]["configuration"]["chunk_shape"], json!([128, 128]));
+        let codecs = meta["codecs"].as_array().unwrap();
+        assert_eq!(codecs.len(), 1);
+        let config = &codecs[0]["configuration"];
+        assert_eq!(codecs[0]["name"], "sharding_indexed");
+        assert_eq!(config["chunk_shape"], json!([64, 64]));
+        assert_eq!(config["codecs"][0]["name"], "bytes");
+        assert_eq!(config["codecs"][1]["name"], "zstd");
+        assert_eq!(config["index_codecs"], json!([{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}]));
+        assert_eq!(config["index_location"], "end");
+
+        // Shards of 2 x 2 chunks, 2 x 3 of them: (0, 0) holds no chunk and is not written.
+        let mut files: Vec<String> = Vec::new();
+        for y in std::fs::read_dir(array.join("c")).unwrap() {
+            let y = y.unwrap();
+            for x in std::fs::read_dir(y.path()).unwrap() {
+                files.push(format!("{}/{}", y.file_name().to_str().unwrap(), x.unwrap().file_name().to_str().unwrap()));
+            }
+        }
+        files.sort();
+        assert_eq!(files, ["0/1", "0/2", "1/0", "1/1", "1/2"]);
+        let index = |shard: &str| -> Vec<bool> {
+            let b = std::fs::read(array.join("c").join(shard)).unwrap();
+            let (index, crc) = b[b.len() - 4 - 64..].split_at(64);
+            assert_eq!(crc, encode::crc32c(index).to_le_bytes(), "{shard}");
+            index.chunks(16).map(|e| e != [0xFF; 16]).collect()
+        };
+        assert_eq!(index("0/1"), [true; 4]);
+        // The chunks of column 5 are past the array's edge.
+        assert_eq!(index("0/2"), [true, false, true, false]);
+        // The chunks (2, 2) and (3, 2) hold only the fill value.
+        assert_eq!(index("1/1"), [false, true, false, true]);
+
+        // Several bands, overviews and named sizes: each level sharded, read back as the unsharded store.
+        let bands: Vec<u16> = (0..3 * rows * cols).map(|i| (i % 997) as u16).collect();
+        let r =
+            common::make_raster(cols, rows, 3, RasterData::U16(bands.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let co = |shard: Option<&str>| -> Vec<(String, String)> {
+            let mut co = vec![("FORMAT", "ZARR_V3"), ("BLOCKSIZE", "1,64,64"), ("OVERVIEW_LEVELS", "2,4")];
+            co.extend(shard.map(|s| ("SHARD_SIZE", s)));
+            co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let (plain, sharded) = (dir.path().join("plain.zarr"), dir.path().join("bands.zarr"));
+        write_with(&r, None, &plain, None, &co(None), &[]).unwrap();
+        write_with(&r, None, &sharded, None, &co(Some("band=2,y=128,x=256")), &[]).unwrap();
+        let level = |p: &Path| {
+            let g = p.join("ovr_2x").join(p.file_stem().unwrap());
+            serde_json::from_slice::<Value>(&std::fs::read(g.join("zarr.json")).unwrap()).unwrap()["chunk_grid"].clone()
+        };
+        // The overview of 150 x 100: shards of 2 bands, 128 rows (past its 100) and 192 columns.
+        assert_eq!(level(&sharded)["configuration"]["chunk_shape"], json!([2, 128, 192]));
+        assert_eq!(read(&sharded).unwrap().raster.data_u16().unwrap(), &bands[..]);
+        let (mut a, mut b) =
+            (crate::LazyRaster::open(plain.to_str().unwrap()).unwrap(), crate::LazyRaster::open(sharded.to_str().unwrap()).unwrap());
+        for overview in [0, 1] {
+            let options = crate::WindowOptions { bands: vec![1, 2, 3], overview: Some(overview) };
+            let (w, h) = b.level_size(Some(overview)).unwrap();
+            let window = crate::Window::new(0, 0, w, h);
+            assert_eq!(
+                a.read_window(window, &options).unwrap().raster.data_u16().unwrap(),
+                b.read_window(window, &options).unwrap().raster.data_u16().unwrap()
+            );
+        }
+
+        // Refused before anything is written: Zarr v2, and a size that is not a multiple of the chunk.
+        for (name, co, message) in [
+            ("v2", vec![("SHARD_SIZE", "512")], "SHARD_SIZE needs FORMAT=ZARR_V3 (Zarr v2 has no sharding)"),
+            (
+                "odd",
+                vec![v3[0], v3[2], ("SHARD_SIZE", "96")],
+                "SHARD_SIZE: 96 is not a multiple of the chunk size 64 of its dimension (BLOCKSIZE)",
+            ),
+            ("bad", vec![v3[0], ("SHARD_SIZE", "z=4")], "invalid SHARD_SIZE 'z=4' (a size, or one for each dimension, as BLOCKSIZE)"),
+        ] {
+            let r = common::make_raster(cols, rows, 1, RasterData::U16(values.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None)
+                .unwrap();
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            assert_eq!(write_with(&r, None, &p, None, &co, &[]).unwrap_err().to_string(), message);
+            assert!(!p.exists());
+        }
+        // A size past the array is the array rounded up to chunks: one shard of 256 by 320.
+        let p = write("past", &[v3[0], v3[2], ("SHARD_SIZE", "1000")]).unwrap();
+        let meta: Value = serde_json::from_slice(&std::fs::read(p.join("past").join("zarr.json")).unwrap()).unwrap();
+        assert_eq!(meta["chunk_grid"]["configuration"]["chunk_shape"], json!([256, 320]));
+        assert_eq!(read(&p).unwrap().raster.data_u16().unwrap(), &values[..]);
+        // An empty `SHARD_SIZE` or `NONE` writes no shards, in v2 as in v3.
+        for (name, co) in [("none_v3", vec![v3[0], v3[2], ("SHARD_SIZE", "none")]), ("empty_v2", vec![("SHARD_SIZE", "")])] {
+            let p = write(name, &co).unwrap();
+            let meta = std::fs::read_to_string(p.join(name).join(if name.ends_with("v3") { "zarr.json" } else { ".zarray" })).unwrap();
+            assert!(!meta.contains("sharding_indexed"), "{name}");
+            assert_eq!(read(&p).unwrap().raster.data_u16().unwrap(), &values[..]);
+        }
+    }
+
     /// `COMPRESS=BLOSC` (with `BLOSC_CNAME`, `BLOSC_CLEVEL`, `BLOSC_SHUFFLE`, `BLOSC_BLOCKSIZE`), `COMPRESS=LZ4`
     /// and `BLOCKSIZE` write stores that read back as the raster, with the metadata GDAL 3.13.3 writes (the
     /// shuffle of Zarr v2 as numcodecs' number); a bad value is refused before anything is written.
@@ -5960,6 +6224,17 @@ mod tests {
             let bad = crate::RasterWriteOptions { compression: Some("NOPE".into()), ..options.clone() };
             assert!(ZarrWriter::create(gone.to_str().unwrap(), &header, &bad).is_err());
             assert!(!gone.exists());
+            // Shards are built from the whole raster: a writer of chunks is refused them.
+            let mut sharded = options.clone();
+            sharded.creation_options.extend([("FORMAT".into(), "ZARR_V3".into()), ("SHARD_SIZE".into(), "64".into())]);
+            let e = ZarrWriter::create(gone.to_str().unwrap(), &header, &sharded).unwrap_err();
+            assert_eq!(e.to_string(), "Zarr shards are written from the whole raster, not chunk by chunk");
+            assert!(!gone.exists());
+            // `SHARD_SIZE=NONE` is no shards, so a writer of chunks takes it.
+            let mut unsharded = options.clone();
+            unsharded.creation_options.push(("SHARD_SIZE".into(), "NONE".into()));
+            let none = dir.path().join("none.zarr");
+            drop(ZarrWriter::create(none.to_str().unwrap(), &header, &unsharded).unwrap());
             // A raster without a column, a row or a band is refused before anything is written.
             for (c, r, b) in [(0, rows, bands), (cols, 0, bands), (cols, rows, 0)] {
                 let empty = RasterDataset::with_driver(

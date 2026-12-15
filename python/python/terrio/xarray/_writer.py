@@ -263,9 +263,9 @@ class _ZarrBlocksTarget:
 def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> bool:
     """Whether a dask array is written to its Zarr store block by block.
 
-    Not with overviews (resampled from the whole array), GCPs, RPCs, complex samples or a
-    rotated transform: the whole array is then written when it is complete, and refused as ever
-    if the store cannot hold it.
+    Not with overviews (resampled from the whole array), shards (`SHARD_SIZE`, built from the
+    whole array), GCPs, RPCs, complex samples or a rotated transform: the whole array is then
+    written when it is complete, and refused as ever if the store cannot hold it.
 
     Args:
         kwargs: The `terrio.rio.open` options.
@@ -281,6 +281,7 @@ def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> b
         and not kwargs.get("gcps")
         and not kwargs.get("rpcs")
         and str(options.get("OVERVIEW_LEVELS", "NONE")).upper() in ("NONE", "")
+        and str(options.get("SHARD_SIZE", "")).strip().upper() in ("", "NONE")
         and numpy_dtype.kind != "c"
         and transform.b == 0
         and transform.d == 0
