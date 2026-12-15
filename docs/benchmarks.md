@@ -503,9 +503,9 @@ to 8192 x 8192 pixels, built before the timing: in memory (`numpy`), or in dask 
 need. Each tool computes the grid in its timed call and has the same number of threads (dask's
 workers for the chunks of terrio and odc-geo). The peak memory includes the source. terrio runs
 GDAL 3.13's kernel (`TERRIO_GDAL_COMPAT=3.13`) with its default, grid-invariant sampling. Each
-tool's output is compared with rioxarray's, pixel by pixel, to within 10: terrio and GDAL each place a sample within
-0.125 pixel of its exact position, which moves values on this noisy DEM (up to 6.14 between
-them). Pixel centres must match to 1e-6 pixel, and pixels on the edge of the footprint that are
+tool's output is compared with rioxarray's, pixel by pixel, to within 10: terrio and GDAL each
+place a sample within 0.125 pixel of its exact position, which moves values on this noisy DEM (up
+to 6.14 between them). Pixel centres must match to 1e-6 pixel, and pixels on the edge of the footprint that are
 NaN for one tool only are allowed up to 1 in 100,000. The report adds terrio's time and peak
 memory against the lowest of the other tools'. It needs rioxarray, odc-geo and dask, with a rasterio that uses the environment's GDAL
 (conda-forge's, not PyPI's wheel), and runs locally: `/perf-matrix` does not offer it.

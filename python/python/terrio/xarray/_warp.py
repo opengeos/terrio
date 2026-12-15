@@ -125,14 +125,14 @@ def reproject_dask(
     import dask.array as da
 
     if chunks is None or isinstance(chunks, Mapping):
-        sizes = {"y": data.chunksize[-2], "x": data.chunksize[-1], **(chunks or {})}
-        if len(sizes) > 2:
-            raise ValueError(f"chunks are along the target's y and x, not {tuple(chunks)}")
-        chunks = tuple(sizes.values())
+        named = dict(chunks or {})
+        if set(named) - {"y", "x"}:
+            raise ValueError(f"chunks are along the target's y and x, not {tuple(named)}")
+        chunks = (named.get("y", data.chunksize[-2]), named.get("x", data.chunksize[-1]))
     rows, cols = da.core.normalize_chunks(chunks, dst_shape, dtype=data.dtype)
     nodata = None if src_nodata is None else float(src_nodata)
     init = 0.0 if dst_nodata is None else float(dst_nodata)
-    grid = dict(
+    grid: dict[str, Any] = dict(
         src_size=(data.shape[-1], data.shape[-2]),
         src_transform=src_transform.to_gdal(),
         src_crs=_crs_text(src_crs),
@@ -155,7 +155,7 @@ def reproject_dask(
     warper = _terrio.RegionWarp(src_nodata=[nodata], **grid)
     fill = _warp_fill_scalar(init, data.dtype)
     lead = data.chunks[:-2]
-    blocks = []
+    blocks: list[list[Any]] = []
     for y, height in zip(accumulate(rows, initial=0), rows, strict=False):
         blocks.append([])
         for x, width in zip(accumulate(cols, initial=0), cols, strict=False):
