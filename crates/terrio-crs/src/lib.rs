@@ -433,7 +433,8 @@ pub struct ProjParams {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct VerticalAxis {
-    /// The vertical CRS's EPSG code, when known (5701 for EPSG:7405, ODN height's compound).
+    /// The vertical CRS's EPSG code, when known: 5701 (ODN height) for EPSG:7405 (British National
+    /// Grid + ODN height).
     pub epsg: Option<u32>,
     /// Metres per unit of heights: 0.3048 for the international foot, 0.3048006096012192 for
     /// the US survey foot (1200 / 3937, as the EPSG registry gives it).
