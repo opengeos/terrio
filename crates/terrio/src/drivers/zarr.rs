@@ -2558,10 +2558,12 @@ fn geozarr<const ENGINE: bool>(attrs: &[&Value], shape: impl Fn(&str, &str) -> O
     g
 }
 
-/// The CRS of `proj:` attributes (`proj:code`, `proj:wkt2`, `proj:projjson`, or the EOPF
-/// samples' `proj:epsg`): the first of them, in that order, that terrio reads, so that a code it
-/// cannot resolve leaves the WKT or PROJJSON beside it to be read. Without the CRS engine
-/// (`ENGINE` false), only the EPSG code they name.
+/// The CRS of `proj:` attributes, tried in this order: `proj:code`, the EOPF samples'
+/// `proj:epsg`, `proj:wkt2` and `proj:projjson`, the first that gives a CRS. A code or a
+/// PROJJSON terrio cannot resolve, or an empty `proj:wkt2`, leaves the keys after it to be read;
+/// any other `proj:wkt2` is taken as given, as terrio keeps any WKT (one it cannot parse included,
+/// so that its use reports the error). Without the CRS engine (`ENGINE` false), only the EPSG code
+/// they name.
 fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
     use crate::crs::SpatialRef;
     if !ENGINE {
@@ -2573,7 +2575,7 @@ fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
         return Some(epsg_only(code));
     }
     let projjson = || {
-        let v = a["proj:projjson"].as_object().map(|_| &a["proj:projjson"])?;
+        let v = Some(&a["proj:projjson"]).filter(|v| v.is_object())?;
         match crate::drivers::vector::projjson::epsg(v) {
             Some(code) => SpatialRef::from_epsg(code).ok(),
             // WKT built from PROJJSON, whose names keep a NUL JSON gives (`\u0000`): its names
@@ -2585,7 +2587,7 @@ fn proj_crs<const ENGINE: bool>(a: &Value) -> Option<CrsInfo> {
         .as_str()
         .and_then(|code| SpatialRef::parse_literal(code).ok())
         .or_else(|| a["proj:epsg"].as_u64().and_then(|c| u32::try_from(c).ok()).and_then(|c| SpatialRef::from_epsg(c).ok()))
-        .or_else(|| a["proj:wkt2"].as_str().map(SpatialRef::from_wkt))
+        .or_else(|| a["proj:wkt2"].as_str().filter(|wkt| !wkt.trim().is_empty()).map(SpatialRef::from_wkt))
         .or_else(projjson)?;
     Some(s.to_crs_info())
 }
@@ -4515,6 +4517,13 @@ mod tests {
             assert_eq!(beside, alone, "{key}");
             assert!(proj4(beside).is_some_and(|p| p.contains("+zone=31")), "{key}");
         }
+        // An empty `proj:wkt2` beside the unresolved code names no CRS, so that the group's is read.
+        let array = serde_json::json!({ "proj:code": unresolved, "proj:wkt2": " " });
+        assert_eq!(proj_crs::<true>(&array), None);
+        let group = serde_json::json!({ "proj:code": "EPSG:32631" });
+        let g = geozarr::<true>(&[&array, &group], |_, _| None);
+        assert_eq!(g.crs, proj_crs::<true>(&group));
+        assert!(proj4(g.crs).is_some_and(|p| p.contains("+zone=31")));
     }
 
     /// Authority codes name their EPSG code in either form; other authorities name none.
