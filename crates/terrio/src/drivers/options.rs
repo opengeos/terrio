@@ -198,6 +198,8 @@ mod tests {
                     ("BLOCKSIZE", "2,2"),
                     ("SHARD_SIZE", "4"),
                     ("GEOREFERENCING_CONVENTION", "GDAL"),
+                    ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"),
+                    ("MULTISCALES_LEVEL_NAMES", "full"),
                 ],
             ),
             #[cfg(feature = "netcdf-hdf5")]

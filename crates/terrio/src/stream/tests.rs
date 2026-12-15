@@ -372,6 +372,40 @@ fn shapefiles_streamed_match_whole() {
     }
 }
 
+/// Reading GeoJSON, whole or as a stream, gives the same layer whatever the caller's thread limit,
+/// with more or fewer features than threads: the field of the last feature is found too.
+#[test]
+fn geojson_reads_the_same_under_any_thread_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in [1, 2, 3, 10, 100] {
+        let features: Vec<String> = (0..n)
+            .map(|i| {
+                let last = if i + 1 == n { r#","last":true"# } else { "" };
+                format!(r#"{{"type":"Feature","properties":{{"id":{i}{last}}},"geometry":{{"type":"Point","coordinates":[{i},{i}]}}}}"#)
+            })
+            .collect();
+        for (ext, text) in [
+            ("geojson", format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","))),
+            ("geojsonl", features.join("\n")),
+        ] {
+            let src = dir.path().join(format!("p{n}.{ext}")).to_str().unwrap().to_string();
+            std::fs::write(&src, text).unwrap();
+            let read = || {
+                let csv = format!("{src}.csv");
+                convert(&src, &csv, &Default::default()).unwrap();
+                let whole = crate::open_vector(&src, &Default::default()).unwrap().layers.remove(0);
+                (format!("{:?} {:?} {:?}", whole.schema.fields(), whole.geom_type, whole.features), std::fs::read_to_string(&csv).unwrap())
+            };
+            let want = read();
+            assert!(want.1.lines().next().unwrap().contains("last"), "{}", want.1);
+            assert_eq!(want.1.lines().count(), n + 1);
+            for limit in 1..=4 {
+                assert_eq!(crate::with_thread_limit(limit, read), want, "{n} features, {limit} threads, {ext}");
+            }
+        }
+    }
+}
+
 #[test]
 fn reads_geojson_members_after_the_features() {
     let dir = tempfile::tempdir().unwrap();

@@ -1034,9 +1034,11 @@ fn observe_batch(scan: &mut geojson::SchemaScan, raw: &mut Vec<Vec<u8>>, sequenc
         start = 1;
     }
     let base = scan.empty_like();
-    let parts = crate::par::map_range(crate::par::threads().max(1), |t| -> Result<geojson::SchemaScan> {
+    // Read once: on a worker, `threads()` may differ from the caller's.
+    let threads = crate::par::threads().max(1);
+    let parts = crate::par::map_range(threads, |t| -> Result<geojson::SchemaScan> {
         let n = raw.len() - start;
-        let (a, b) = (start + n * t / crate::par::threads().max(1), start + n * (t + 1) / crate::par::threads().max(1));
+        let (a, b) = (start + n * t / threads, start + n * (t + 1) / threads);
         let mut s = base.clone();
         for r in &raw[a..b] {
             observe(&mut s, r)?;

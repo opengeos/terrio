@@ -679,6 +679,8 @@ pub(crate) fn write(
                 "GEOREFERENCING_CONVENTION",
                 "OVERVIEW_LEVELS",
                 "OVERVIEW_RESAMPLING",
+                "MULTISCALES_LAYOUT",
+                "MULTISCALES_LEVEL_NAMES",
             ]);
             co.warn_unknown(driver.name());
             zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata)
