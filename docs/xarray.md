@@ -106,11 +106,12 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   `to_raster("x.zarr")` writes GeoZarr with terrio's Zarr writer, read by GDAL and rioxarray.
   A dask array written to a new store is written one block at a time as dask computes it, each
   block to the whole chunks it covers (the dask chunks are rounded to the store's chunk shape,
-  the `blocksize` option or 256), so that peak memory is a few blocks; a failed computation
-  removes the store, but a killed process leaves it with the chunks written so far (the others
-  read as the fill value), and it must be deleted before the path is written again. Overviews,
-  ground control points, RPCs, complex data and rotated transforms are written from the whole
-  array. `to_raster` writes a new store only: to write a region of an existing store or append
+  the `blocksize` option or 256, or to its shards with `shard_size`), so that peak memory is a
+  few blocks; a failed computation removes the store, but a killed process leaves it with the
+  chunks written so far (the others read as the fill value), and it must be deleted before the
+  path is written again. Overviews (`overview_levels`) are written once the blocks are, each
+  from the level above it a strip at a time. Ground control points, RPCs, complex data and
+  rotated transforms are written from the whole array. `to_raster` writes a new store only: to write a region of an existing store or append
   to one, use xarray's `to_zarr` with `region=` or `append_dim=`.
 
 ## STAC items as a cube

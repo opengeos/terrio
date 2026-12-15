@@ -4404,7 +4404,10 @@ fn grid_index(k: usize, grid: &[usize]) -> Vec<usize> {
 /// written. Chunks are encoded in parallel, `batch` at once, in the order of the shards, and a
 /// shard is written as soon as its chunks are: a batch and a shard are held at once, the shard as
 /// an entry for each of its chunks, so that many small chunks in a large shard (1-pixel chunks in a
-/// 4096 x 4096 shard: 16.7 million) cost their entries as well as their bytes.
+/// 4096 x 4096 shard: 16.7 million) cost their entries as well as their bytes. `grid` is the chunk
+/// grid of what is written (a whole array, or a block of whole shards), and `path` gives the file
+/// of each of its shards from the shard's index within it (the block's shard origin added by the
+/// caller).
 fn write_shards<E, F>(chunks: &[usize], shard: &[usize], grid: &[usize], batch: usize, encode_chunk: E, path: F) -> Result<()>
 where
     E: Fn(&[usize]) -> Result<Option<Vec<u8>>> + Sync,
@@ -5240,8 +5243,9 @@ impl ZarrWriter {
     ///
     /// # Errors
     /// When the block is not made of whole units of [`block_shape`](ZarrWriter::block_shape), chunks or shards (it
-    /// starts on such a boundary, and ends on one or at the array's edge), lies beyond the array, or does not match the data type or the number of samples. A failed write may leave
-    /// some of the block's chunks written.
+    /// starts on such a boundary, and ends on one or at the array's edge), lies beyond the array, or does not match
+    /// the data type or the number of samples. A failed write may leave some of the block's chunks (or shards)
+    /// written.
     pub fn write_block(&self, offset: [usize; 3], shape: [usize; 3], data: &RasterData) -> Result<()> {
         let skip = 3 - self.shape.len();
         if offset[..skip].iter().any(|o| *o != 0) || shape[..skip].iter().any(|n| *n != 1) {
