@@ -216,6 +216,8 @@ fn lex(text: &str) -> Res<Lexed> {
     let (mut i, mut line) = (0usize, 1u32);
     let mut tokens: Vec<(Tok, u32)> = Vec::new();
     let mut notes: Vec<(usize, Note)> = Vec::new();
+    // The `!!@` annotations that are not `key=value` pairs: the token after each, the line and the text.
+    let mut malformed: Vec<(usize, u32, String)> = Vec::new();
     while i < c.len() {
         let ch = c[i];
         let next = c.get(i + 1).copied();
@@ -252,10 +254,12 @@ fn lex(text: &str) -> Res<Lexed> {
                 while i < c.len() && c[i] != '\n' {
                     i += 1;
                 }
-                if c.get(start + 2) == Some(&'@')
-                    && let Some(name) = display_name(&c[start + 3..i])
-                {
-                    notes.push((tokens.len(), Note::DisplayName(name)));
+                if c.get(start + 2) == Some(&'@') {
+                    match metavalue(&c[start + 3..i]) {
+                        Ok(Some(name)) => notes.push((tokens.len(), Note::DisplayName(name))),
+                        Ok(None) => {}
+                        Err(()) => malformed.push((tokens.len(), line, c[start + 3..i].iter().collect())),
+                    }
                 }
             }
             // An explanation, `// ... //` (manual 2.2.6), is a comment too.
@@ -364,16 +368,39 @@ fn lex(text: &str) -> Res<Lexed> {
             }
         }
     }
+    // `ili2gpkg` refuses a malformed annotation before anything it describes, and ignores it before
+    // `DOMAIN`, `OID`, `BASKET`, `END` and at the end of the text.
+    for (at, line, text) in malformed {
+        let ignored = match tokens.get(at) {
+            None => true,
+            Some((Tok::Id(k), _)) => matches!(k.as_str(), "DOMAIN" | "OID" | "BASKET" | "END"),
+            Some(_) => false,
+        };
+        if !ignored {
+            return Err(format!("line {line}: failed to parse Metavalue <{}>", text.trim()));
+        }
+    }
     Ok(Lexed { tokens, end: line, notes })
 }
 
 /// The `ili2db.dispName` of the `key=value; ...` pairs of a `!!@` annotation, as `ili2gpkg` reads
 /// it: a quoted value keeps its backslashes, the last of two wins, and an empty one is no name.
-fn display_name(body: &[char]) -> Option<String> {
+/// `Err` when the text is not such pairs: a key with no `=`, an empty or an unquoted value with a
+/// space or a quote, or a quote that does not close.
+fn metavalue(body: &[char]) -> std::result::Result<Option<String>, ()> {
     let text: String = body.iter().collect();
     let mut rest = text.trim();
     let mut name = None;
-    while let Some((key, after)) = rest.split_once('=') {
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix(';') {
+            rest = r.trim_start();
+            continue;
+        }
+        let (key, after) = rest.split_once('=').ok_or(())?;
+        let key = key.trim();
+        if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c == ';' || c == '"') {
+            return Err(());
+        }
         let after = after.trim_start();
         let (value, next) = match after.strip_prefix('"') {
             Some(quoted) => {
@@ -382,17 +409,25 @@ fn display_name(body: &[char]) -> Option<String> {
                     let close = c == '"' && !escaped;
                     escaped = c == '\\' && !escaped;
                     close
-                })?;
-                (&quoted[..end], quoted[end + 1..].split_once(';').map_or("", |p| p.1))
+                });
+                let end = end.ok_or(())?;
+                (&quoted[..end], &quoted[end + 1..])
             }
-            None => after.split_once(';').map_or((after.trim_end(), ""), |(v, n)| (v.trim_end(), n)),
+            None => {
+                let end = after.find(|c: char| c == ';' || c.is_whitespace()).unwrap_or(after.len());
+                if end == 0 || after[..end].contains('"') {
+                    return Err(());
+                }
+                (&after[..end], &after[end..])
+            }
         };
-        if key.trim() == "ili2db.dispName" {
+        if key == "ili2db.dispName" {
             name = Some(value.to_string());
         }
-        rest = next.trim_start();
+        let next = next.trim_start();
+        rest = if next.is_empty() { next } else { next.strip_prefix(';').ok_or(())?.trim_start() };
     }
-    name.filter(|n| !n.is_empty())
+    Ok(name.filter(|n| !n.is_empty()))
 }
 
 /// The text of a `/** */` comment as `ili2gpkg` keeps it: each line without its indentation and its
@@ -2469,7 +2504,35 @@ mod tests {
     #[test]
     fn ili_the_last_display_name_of_an_annotation_wins() {
         let body: Vec<char> = " ili2db.dispName=Uno; a=1; ili2db.dispName=Dos".chars().collect();
-        assert_eq!(display_name(&body).as_deref(), Some("Dos"));
+        assert_eq!(metavalue(&body), Ok(Some("Dos".to_string())));
+    }
+
+    #[test]
+    fn ili_an_annotation_that_ili2gpkg_cannot_parse_is_refused_where_it_reads_it() {
+        for bad in [
+            "ili2db.dispName=\"Caja",
+            "ili2db.dispName=\"Uno\"; ili2db.dispName=\"Dos",
+            "flag; ili2db.dispName=Caja",
+            "ili2db.dispName=Caja; flag",
+            "ili2db.dispName=",
+            "ili2db.dispName=Caja grande",
+            "ili2db.dispName=ab\"c",
+            "a b=1",
+            "hola mundo",
+        ] {
+            let ili = format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"http://u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n!!@ {bad}\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n"
+            );
+            let err = lex(&ili).map(|_| ()).unwrap_err();
+            assert!(err.contains("failed to parse Metavalue"), "{bad}: {err}");
+        }
+        for fine in ["ili2db.dispName=\"\"; otro=1", "ili2db.dispName=\"A\";", "a=1;; b=2", "ili2db.dispName = \"con espacios\" ", ""] {
+            let body: Vec<char> = fine.chars().collect();
+            assert!(metavalue(&body).is_ok(), "{fine}");
+        }
+        // Before `END`, `DOMAIN`, `OID`, `BASKET` and at the end it is not read.
+        let loose = "INTERLIS 2.3;\nMODEL M (en) AT \"http://u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n   x : TEXT*5;\n!!@ flag\n  END C;\n END T;\nEND M.\n!!@ flag\n";
+        assert!(lex(loose).is_ok());
     }
 
     #[test]

@@ -4036,7 +4036,8 @@ and other virtual paths, which `convert` reads, are not.
 the model the file names: the GeoPackage tables with ili2gpkg's spatial reference systems, the tables
 of the classes, the `T_ILI2DB_*` system tables that describe the mapping and `T_KEY_OBJECT`. ili2gpkg
 can import data into the result and export it. `/** */` comments before a class describe its table,
-and `!!@ ili2db.dispName` names a class or an attribute, as in ili2gpkg.
+and `!!@ ili2db.dispName` names a class or an attribute, as in ili2gpkg. A `!!@` annotation that is
+not `key=value` pairs, such as `!!@ flag` or an unquoted value with a space, is refused, as in ili2gpkg.
 
 It is a first step: the transfer file must be empty (baskets are not recorded), and only classes with
 `TEXT` and `MTEXT` attributes are written. Anything else is an error, among it objects in the file,
