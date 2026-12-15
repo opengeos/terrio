@@ -25,19 +25,24 @@ from terrio import _terrio
 from terrio._terrio import _redact_diagnostic_location as _redact
 from terrio.rio import warp
 from terrio.rio.crs import CRS
+from terrio.rio.dtypes import _gdal_typename
+from terrio.rio.enums import Resampling
 from terrio.rio.env import Env
 from terrio.rio.env import _stack as _env_stack
 from terrio.rio.io import _terrio_path
+from terrio.rio.warp import _WARP_NAMES, _WINDOW_TYPES, _crs_text
 from terrio.xarray._crs import crs_from_user_input
 from terrio.xarray._io import _open_source, _RasterPool, _Source, maybe_promote
 from terrio.xarray._ops import geometry_input
-from terrio.xarray._spatial import generate_spatial_coords
+from terrio.xarray._spatial import convert_str_to_resampling, generate_spatial_coords
 from terrio.xarray.exceptions import NoDataInBounds
 
 # The relative tolerance of pixel sizes, and the tolerance (in pixels) of origins off the lattice.
 _SIZE_TOLERANCE = 1e-9
 _ORIGIN_TOLERANCE = 1e-3
 _OPEN_THREADS = 16
+# A variable of more chunks warns: dask needs over 1 kB for each before anything is read.
+_MANY_CHUNKS = 500_000
 
 
 @dataclass
@@ -100,6 +105,7 @@ class _AssetReader:
         fill: Any,
         native: np.dtype[Any] | None = None,
         decode: list[tuple[Any, float, float]] | None = None,
+        warps: list[dict[str, Any] | None] | None = None,
     ) -> None:
         """Creates the reader.
 
@@ -111,19 +117,25 @@ class _AssetReader:
             native: The data type of the files, when it is not the variable's (masked).
             decode: Per time step, when masked: the nodata value masked with NaN, and the scale
                 and offset applied then (1 and 0 when not scaled).
+            warps: Per time step: the arguments of the `RegionWarp` into the cube's grid of an
+                item in another CRS (whose part is then the box it covers), else None.
         """
         self.parts = parts
         self.dtype = dtype
         self.fill = fill
         self.native = dtype if native is None else native
         self.decode = decode
+        self.warps = warps
 
-    def _decoded(self, data: np.ndarray[Any, Any], k: int) -> np.ndarray[Any, Any]:
+    def _decoded(
+        self, data: np.ndarray[Any, Any], k: int, invalid: np.ndarray[Any, Any] | None = None
+    ) -> np.ndarray[Any, Any]:
         """A time step's pixels with nodata masked and the scale and offset applied.
 
         Args:
             data: The pixels as read.
             k: The time step.
+            invalid: The pixels to mask, when known (a warp's), else those at the nodata value.
 
         Returns:
             numpy.ndarray: The pixels in the variable's data type.
@@ -132,15 +144,13 @@ class _AssetReader:
             return data
         nodata, scale, offset = self.decode[k]
         out = data.astype(self.dtype)
-        if nodata is not None:
+        if invalid is None and nodata is not None:
             if np.isnan(nodata):
                 invalid = np.isnan(data) if data.dtype.kind == "f" else None
-            elif not _holds(data.dtype, nodata):
-                invalid = None  # a value the file's type cannot hold masks nothing
-            else:
+            elif _holds(data.dtype, nodata):  # else it masks nothing
                 invalid = data == np.array(nodata).astype(data.dtype)
-            if invalid is not None:
-                np.copyto(out, self.fill, where=invalid)
+        if invalid is not None:
+            np.copyto(out, self.fill, where=invalid)
         # In place, and not at all when it changes nothing, as `open_rasterio` does.
         if scale != 1:
             np.multiply(out, scale, out=out)
@@ -170,23 +180,35 @@ class _AssetReader:
                     out = np.full((t1 - t0, r1 - r0, c1 - c0), self.fill, dtype=self.dtype)
                 out[k] = self.fill
                 continue
-            with _read_options(), pool.acquire() as raster:
-                if raster.count != 1:
-                    raise ValueError(
-                        f"{_redact(pool.path)} has {raster.count} bands: open_stac reads "
-                        "single-band assets"
-                    )
-                data = raster.read(
-                    [1], window=(left - col, top - row, right - left, bottom - top), overview=None
-                )
-            del raster  # its cached bytes go now, not after the next item's read
-            data = np.asarray(data)
-            if data.dtype != self.native:
-                raise ValueError(
-                    f"{_redact(pool.path)} has data type {data.dtype}, but the cube's variable is "
-                    f"{self.native} (that of the first item's file)"
-                )
-            data = self._decoded(data, step)
+            grid = None if self.warps is None else self.warps[step]
+            region = (left, top, right - left, bottom - top)
+            window = (left - col, top - row, *region[2:])
+            invalid = None
+            if grid is not None:
+                warper = _terrio.RegionWarp(**grid)
+                window = warper.source_window(region) or (0, 0, 0, 0)
+            if window[2] and window[3]:
+                with _read_options(), pool.acquire() as raster:
+                    if raster.count != 1:
+                        raise ValueError(
+                            f"{_redact(pool.path)} has {raster.count} bands: open_stac reads "
+                            "single-band assets"
+                        )
+                    if np.dtype(raster.dtype) != self.native:
+                        raise ValueError(
+                            f"{_redact(pool.path)} has data type {raster.dtype}, but the cube's "
+                            f"variable is {self.native} (that of the first item's file)"
+                        )
+                    if grid is None:
+                        data = raster.read([1], window=window, overview=None)
+                    else:
+                        init = 0.0 if self.decode is not None else float(self.fill)
+                        data, valid = warper._warp_from(raster, None, region, window, [1], init)
+                        invalid = ~valid[None]
+                del raster  # its cached bytes go now, not after the next item's read
+                data = self._decoded(np.asarray(data), step, invalid)
+            else:  # the item has no pixel here
+                data = np.full((1, bottom - top, right - left), self.fill, self.dtype)
             if whole and t1 - t0 == 1:
                 return data  # the block is the item's window: no block to allocate and fill
             if out is None:
@@ -502,11 +524,10 @@ def _lattice(ref: _Entry, entry: _Entry) -> tuple[int, int]:
     assert ref.crs is not None and ref.transform is not None and entry.crs is not None
     assert entry.transform is not None
     where = f"item {entry.item!r}, asset {entry.asset!r}"
-    limit = "items must share one CRS and pixel lattice (reprojection is not supported)"
     if entry.crs != ref.crs:
         raise ValueError(
             f"{where} is in {entry.crs.to_string()}, but item {ref.item!r} is in "
-            f"{ref.crs.to_string()}: {limit}"
+            f"{ref.crs.to_string()}: pass dst_crs, the one to reproject the others to"
         )
     r, t = ref.transform, entry.transform
     same_size = all(
@@ -524,9 +545,49 @@ def _lattice(ref: _Entry, entry: _Entry) -> tuple[int, int]:
     if abs(col - round(col)) > _ORIGIN_TOLERANCE or abs(row - round(row)) > _ORIGIN_TOLERANCE:
         raise ValueError(
             f"{where} is off the pixel lattice of item {ref.item!r} by "
-            f"{col - round(col):.3f} x {row - round(row):.3f} pixels: {limit}"
+            f"{col - round(col):.3f} x {row - round(row):.3f} pixels: items "
+            "of one CRS must share one pixel lattice"
         )
     return round(row), round(col)
+
+
+def _extent(entry: _Entry) -> tuple[float, float, float, float]:
+    """The (left, bottom, right, top) of an entry, in its CRS."""
+    assert entry.transform is not None and entry.shape is not None
+    t = entry.transform
+    corners = [(c, w) for c in (0, entry.shape[1]) for w in (0, entry.shape[0])]
+    xs = [t.a * c + t.b * w + t.c for c, w in corners]
+    ys = [t.d * c + t.e * w + t.f for c, w in corners]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _warped_box(ref: _Entry, entry: _Entry) -> tuple[int, int, int, int]:
+    """The (row0, row1, col0, col1) an entry in another CRS covers on the reference's lattice.
+
+    A pixel larger on each side: its edges curve in the reference's CRS.
+    """
+    assert ref.transform is not None
+    r = ref.transform
+    box = warp.transform_bounds(entry.crs, ref.crs, *_extent(entry), densify_pts=101)
+    cols = sorted((x - r.c) / r.a for x in (box[0], box[2]))
+    rows = sorted((y - r.f) / r.e for y in (box[1], box[3]))
+    return (
+        math.floor(rows[0]) - 1,
+        math.ceil(rows[1]) + 1,
+        math.floor(cols[0]) - 1,
+        math.ceil(cols[1]) + 1,
+    )
+
+
+def _meets(entry: _Entry, crs: CRS, bounds: tuple[float, float, float, float]) -> bool:
+    """Whether an entry's extent meets bounds in another CRS, seen from the entry's CRS.
+
+    With the same test in the other CRS, it leaves out the bounds in an empty corner of the box
+    of an entry whose grid is turned there.
+    """
+    left, bottom, right, top = _extent(entry)
+    b = warp.transform_bounds(crs, entry.crs, *bounds, densify_pts=101)
+    return b[0] < right and b[2] > left and b[1] < top and b[3] > bottom
 
 
 def _shifted(sizes: tuple[int, ...], origin: int, tile: int) -> tuple[int, ...]:
@@ -587,6 +648,14 @@ def _normalized_chunks(
                 "shared by chunks are decoded again",
                 stacklevel=3,
             )
+    count = math.prod(len(sizes) for sizes in norm)
+    if count > _MANY_CHUNKS:
+        warnings.warn(
+            f"the cube is {shape[1]} x {shape[2]} pixels and {shape[0]} items, {count} chunks per "
+            "asset, which dask holds in memory: pass geometry to cover an area only, or larger "
+            "chunks",
+            stacklevel=3,
+        )
     return tuple(norm)
 
 
@@ -619,7 +688,9 @@ def open_stac(
     *,
     geometry: Any = None,
     crs: Any = None,
+    dst_crs: Any = None,
     resolution: float | Sequence[float] | None = None,
+    resampling: Resampling | str = Resampling.nearest,
     chunks: Any = True,
     masked: bool = False,
     mask_and_scale: bool = False,
@@ -627,21 +698,22 @@ def open_stac(
     """Opens STAC items as a lazy Dataset, one variable per asset along (time, y, x).
 
     The items' assets must share one CRS and one pixel lattice (the same pixel size, origins a
-    whole number of pixels apart), as the tiles of a Sentinel-2 UTM zone do. Each item is one
+    whole number of pixels apart), as the tiles of a Sentinel-2 UTM zone do; with `dst_crs`,
+    items in other CRSs (the tiles of the next zone) are reprojected onto it. Each item is one
     time step (tiles of one acquisition are separate steps). Pixels are read when computed: one
     dask task per variable and chunk reads the windows of the items covering the chunk, with the
     tiles it needs only, from local files or remote COGs.
 
-    The earliest item kept (the first item, below) sets each asset's data type, nodata value
-    and chunk alignment. The data type is that of its file (an item with another data type
-    raises an error when read); the nodata value (`_FillValue`) is its `raster:bands` nodata,
-    else its file's (another value in a later item is not detected); pixels no item covers are
-    filled with it (0 without nodata). Only the first item's file is checked against its
-    `proj:*` metadata: the others are trusted. The items' hrefs are opened as given (local paths
-    and any URL; a relative href is relative to the current directory), so items should come
-    from a trusted catalog. Files are read in dask's threads,
-    so their credentials and options come from the process environment, or from a
-    `terrio.rio.Env` around `open_stac`, which reaches the opens only, not the threaded reads.
+    The earliest item kept (the first item, below; with `dst_crs`, the earliest one in it, if
+    any) sets each asset's data type, nodata value and chunk alignment. The data type is that of
+    its file (an item with another data type raises an error when read); the nodata value
+    (`_FillValue`) is its `raster:bands` nodata, else its file's (another value in a later item is
+    not detected); pixels no item covers are filled with it (0 without nodata). Only the first
+    item's file is checked against its `proj:*` metadata: the others are trusted. The items' hrefs
+    are opened as given (local paths and any URL; a relative href is relative to the current
+    directory), so items should come from a trusted catalog. Files are read in dask's threads, so
+    their credentials and options come from the process environment, or from a `terrio.rio.Env`
+    around `open_stac`, which reaches the opens only, not the threaded reads.
 
     Args:
         items: pystac Items or an ItemCollection (pystac is not needed otherwise), a STAC
@@ -654,8 +726,15 @@ def open_stac(
             lattice (without it: the union of the items). Pixels outside the geometry itself are
             not masked: use `clip` for that.
         crs: The CRS of a geometry that has none (default: EPSG:4326).
-        resolution: The pixel size, which must be the items' (overviews and resampling are not
-            supported).
+        dst_crs: The cube's CRS, which must be that of one item at least: their pixel lattice is
+            the cube's, and their pixels are read as they are. The items in other CRSs are
+            reprojected when computed, each chunk from the window it needs, with the pixels
+            `terrio.rio.warp.reproject` gives for the whole file (with its default sampling: they
+            do not depend on the chunks, whatever `TERRIO_WARP_GRID`).
+        resolution: The pixel size, which must be that of the items in the cube's CRS (overviews
+            and other resolutions are not supported).
+        resampling: How items in other CRSs are resampled (a name or a
+            `terrio.rio.enums.Resampling`).
         chunks: `True` or `"auto"` for whole multiples of the source tiles, aligned with the
             first item's tiles, one time step per chunk; or an int, a tuple or a dict of `time`,
             `y` and `x` as dask takes them.
@@ -673,8 +752,10 @@ def open_stac(
         `id` (the item ids along `time`), `y`, `x` and the CRS as `spatial_ref`.
 
     Raises:
-        ValueError: If an item is in another CRS or off the pixel lattice of the first one, an
-            asset has several bands, or an item lacks an asset or a datetime.
+        ValueError: If an item is in another CRS and `dst_crs` is not given, no item is in
+            `dst_crs`, an item is off the pixel lattice, an asset has several bands, an item
+            lacks an asset or a datetime, `resampling` is not one `terrio.rio.warp` supports, or
+            an asset to reproject is not of 8 to 64 bit integers, float32 or float64.
         NoDataInBounds: If no item touches `geometry`.
         TypeError: If `items` is not STAC items.
     """
@@ -684,6 +765,13 @@ def open_stac(
     from dask.base import tokenize
 
     masked = masked or mask_and_scale
+    if isinstance(resampling, str):
+        resampling = convert_str_to_resampling(resampling)
+    method = Resampling(resampling)
+    if method not in _WARP_NAMES:
+        raise ValueError(f"resampling {method.name!r} is not supported")
+    if dst_crs is not None:
+        dst_crs = crs_from_user_input(dst_crs)
     dicts = _item_dicts(items)
     if not dicts:
         raise ValueError("no items")
@@ -706,20 +794,35 @@ def open_stac(
     ]
     _open_all([e for r in records for e in r.entries.values() if not e.known])
     ref = records[0].entries[names[0]]
-    lattice = {  # (item index, asset) -> (row, col) of its first pixel on the reference's lattice
+    if dst_crs is not None:
+        entries = [e for r in records for e in r.entries.values()]
+        same = next((e for e in entries if e.crs == dst_crs), None)
+        if same is None:
+            found = sorted({e.crs.to_string() for e in entries if e.crs is not None})
+            raise ValueError(
+                f"no item is in dst_crs ({dst_crs.to_string()}), whose pixel lattice the cube "
+                f"takes: the items are in {', '.join(found)}"
+            )
+        ref = same
+    # (item index, asset) -> (row, col) of its first pixel on the reference's lattice, for the
+    # entries read as they are (the others, in another CRS than `dst_crs`, are reprojected).
+    lattice = {
         (i, name): _lattice(ref, entry)
         for i, rec in enumerate(records)
         for name, entry in rec.entries.items()
+        if dst_crs is None or entry.crs == ref.crs
     }
     assert ref.transform is not None and ref.crs is not None
     if resolution is not None:
         _check_resolution(resolution, ref.transform)
 
-    ref_wkt = ref.crs.to_wkt()
+    grid_crs, ref_wkt = ref.crs, ref.crs.to_wkt()
     t0 = ref.transform
 
     def pixel_box(i: int, name: str) -> tuple[int, int, int, int]:
         """(row0, row1, col0, col1) of an item's asset on the lattice."""
+        if (i, name) not in lattice:
+            return _warped_box(ref, records[i].entries[name])
         row, col = lattice[i, name]
         shape = records[i].entries[name].shape
         assert shape is not None
@@ -733,14 +836,21 @@ def open_stac(
         row0, row1 = math.floor(round(rows[0], 6)), math.ceil(round(rows[1], 6))
         col0, col1 = math.floor(round(cols[0], 6)), math.ceil(round(cols[1], 6))
         row1, col1 = max(row1, row0 + 1), max(col1, col0 + 1)
-        keep = [
-            i
-            for i in range(len(records))
-            if any(
-                b[0] < row1 and b[1] > row0 and b[2] < col1 and b[3] > col0
-                for b in (pixel_box(i, n) for n in names)
+        xs = sorted(t0.c + c * t0.a for c in (col0, col1))
+        ys = sorted(t0.f + r * t0.e for r in (row0, row1))
+        bounds = (xs[0], ys[0], xs[1], ys[1])
+
+        def in_area(i: int, name: str) -> bool:
+            b = pixel_box(i, name)
+            return (
+                b[0] < row1
+                and b[1] > row0
+                and b[2] < col1
+                and b[3] > col0
+                and ((i, name) in lattice or _meets(records[i].entries[name], grid_crs, bounds))
             )
-        ]
+
+        keep = [i for i in range(len(records)) if any(in_area(i, n) for n in names)]
         if not keep:
             raise NoDataInBounds("no item's pixels are in the geometry's bounds")
     else:
@@ -752,8 +862,10 @@ def open_stac(
     shape = (len(keep), row1 - row0, col1 - col0)
     transform = Affine(t0.a, 0.0, t0.c + col0 * t0.a, 0.0, t0.e, t0.f + row0 * t0.e)
 
-    # One file per asset is opened for its type, nodata and tiles (a header read).
-    first = {n: records[keep[0]].entries[n] for n in names}
+    # One file per asset is opened for its type, nodata and tiles (a header read): the earliest
+    # item's that is read as it is, when there is one.
+    lead = {n: next((i for i in keep if (i, n) in lattice), keep[0]) for n in names}
+    first = {n: records[i].entries[n] for n, i in lead.items()}
     _open_all_for_metadata(first)
 
     pools: list[_RasterPool] = []
@@ -767,7 +879,10 @@ def open_stac(
                 "reads single-band assets"
             )
         dtype = np.dtype(src.dtypes[0])
+        nodata0 = _nodata(first[name], dtype, src.nodata)
+        fill = nodata0 if nodata0 is not None else 0
         parts = []
+        warps: list[dict[str, Any] | None] = []
         for i in keep:
             entry = records[i].entries[name]
             pool = (
@@ -776,14 +891,37 @@ def open_stac(
                 else _RasterPool(_terrio_path(entry.href), retain=False)
             )
             pools.append(pool)
-            row, col = lattice[i, name]
-            assert entry.shape is not None
-            parts.append((pool, row - row0, col - col0, entry.shape[0], entry.shape[1]))
+            top, bottom, left, right = pixel_box(i, name)
+            parts.append((pool, top - row0, left - col0, bottom - top, right - left))
+            if (i, name) in lattice:
+                warps.append(None)
+                continue
+            if dtype.name not in _WINDOW_TYPES:
+                raise ValueError(
+                    f"item {entry.item!r}, asset {name!r}: {dtype} pixels are not reprojected"
+                )
+            assert entry.transform is not None and entry.shape is not None
+            grid: dict[str, Any] = dict(
+                src_size=(entry.shape[1], entry.shape[0]),
+                src_transform=entry.transform.to_gdal(),
+                src_crs=_crs_text(entry.crs),
+                dst_crs=_crs_text(ref.crs),
+                dst_transform=transform.to_gdal(),
+                resampling=_WARP_NAMES[method],
+                error_threshold=0.125,
+                dtype=_gdal_typename(dtype.name),
+                src_nodata=(_nodata(entry, dtype, src.nodata),),
+                # Masked pixels are known from the warp: no valid pixel moves off a nodata value.
+                dst_nodata=None if masked or nodata0 is None else float(nodata0),
+                # Set here, not where the chunks are computed, as `.terrio.reproject` does.
+                kernel_version=_terrio.gdal_compat(),
+                grid_invariant=True,
+                resolve_working_type=True,
+            )
+            warps.append(grid)
 
-        nodata0 = _nodata(first[name], dtype, src.nodata)
-        fill = nodata0 if nodata0 is not None else 0
-        # On the tiles of the first item (the earliest kept), whose block size this is.
-        first_row, first_col = lattice[keep[0], name]
+        # On the tiles of that first item, whose block size this is.
+        first_row, first_col = lattice.get((lead[name], name), (row0, col0))
         native, decode, out_dtype = dtype, None, dtype
         if masked:
             out_dtype, fill = maybe_promote(dtype)
@@ -818,9 +956,10 @@ def open_stac(
             str(out_dtype),
             fill,
             str(dtype),
+            warps,
         )
         array = dask.array.map_blocks(  # type: ignore[no-untyped-call]
-            _AssetReader(parts, out_dtype, fill, native, decode),
+            _AssetReader(parts, out_dtype, fill, native, decode, warps if any(warps) else None),
             chunks=norm,
             dtype=out_dtype,
             meta=np.empty((0, 0, 0), out_dtype),
