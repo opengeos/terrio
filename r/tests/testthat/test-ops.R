@@ -333,3 +333,10 @@ test_that("tr_rast() refuses read arguments for an existing raster and tracks it
   # The file was replaced: as_terra() must not hand terra the new file for this handle.
   expect_false(identical(r_lazy$file_stamp, terrio:::.file_stamp(tf)))
 })
+
+test_that("tr_transform_points() keeps a named 2-column matrix's column order", {
+  m <- matrix(c(19.4326, -99.1332), nrow = 1L, dimnames = list(NULL, c("y", "x")))
+  out <- tr_transform_points(m, src_crs = "EPSG:4326", dst_crs = "EPSG:3857")
+  expect_identical(colnames(out), c("y", "x"))
+  expect_lt(abs(out[1L, "x"] - 6378137 * -99.1332 * pi / 180), 1e-3)
+})

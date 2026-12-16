@@ -141,7 +141,7 @@ tr_warp <- function(
 #' @param src_crs,dst_crs Source and destination CRS strings (`"EPSG:4326"`,
 #'   WKT, PROJ, PROJJSON).
 #' @return `x` with its `x` and `y` columns transformed: a `data.frame` for a
-#'   `data.frame`, a matrix with the same columns for a named matrix, and
+#'   `data.frame`, a matrix with the same columns in the same order for a named matrix, and
 #'   otherwise a 2-column numeric matrix with columns `"x"` and `"y"`.
 #' @export
 #' @examples
@@ -149,6 +149,7 @@ tr_warp <- function(
 tr_transform_points <- function(x, src_crs, dst_crs) {
   xy <- x
   is_df <- is.data.frame(xy)
+  from_vector <- is.numeric(xy) && is.null(dim(xy))
   if (is.numeric(xy) && is.null(dim(xy)) && length(xy) == 2L) {
     nv <- names(xy)
     xy <- matrix(xy, nrow = 1L, ncol = 2L, dimnames = if (!is.null(nv)) list(NULL, nv) else NULL)
@@ -176,7 +177,7 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
     res_df[[xy_cols[2L]]] <- out$y
     return(res_df)
   }
-  if (!is.null(nms) && ncol(xy) > 2L) {
+  if (!is.null(nms) && !from_vector) {
     res_mat <- xy
     res_mat[, xy_cols[1L]] <- out$x
     res_mat[, xy_cols[2L]] <- out$y

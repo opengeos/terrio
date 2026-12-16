@@ -35,14 +35,18 @@ as_terra.terrio_rast <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
     stop("Package 'terra' is required for `as_terra()`.", call. = FALSE)
   }
-  # terra grids are axis-aligned: refuse a rotated or sheared one rather than move its pixels.
+  # terra grids are axis-aligned and north-up: refuse a rotated or sheared grid rather than
+  # move its pixels. A south-up grid (positive pixel height) keeps its rows south first, so
+  # only terra reading the file itself places them correctly.
   info <- .rast_handle(x)$info_json(FALSE)
   gt_txt <- regmatches(info, regexec('"geo_transform":\\[([^]]*)\\]', info))[[1L]]
+  south_up <- FALSE
   if (length(gt_txt) == 2L) {
     gt <- as.numeric(strsplit(gt_txt[2L], ",", fixed = TRUE)[[1L]])
     if (length(gt) == 6L && (gt[3L] != 0 || gt[5L] != 0)) {
       stop("`as_terra()` cannot convert a rotated or sheared raster: terra grids are axis-aligned. Warp it first with `tr_warp()`.", call. = FALSE)
     }
+    south_up <- length(gt) == 6L && gt[6L] > 0
   }
   # Fast zero-copy file handoff when lazily backed by a local raster file that is still the
   # one the handle opened (a replaced file would give terra other values than the handle).
@@ -57,6 +61,9 @@ as_terra.terrio_rast <- function(x, ...) {
       names(sr_try) <- names(x)
       return(sr_try)
     }
+  }
+  if (south_up) {
+    stop("`as_terra()` cannot convert a south-up raster held in memory: terra grids are north-up. Warp it first with `tr_warp()`.", call. = FALSE)
   }
   d <- dim(x)
   ext <- .ext_internal(x)

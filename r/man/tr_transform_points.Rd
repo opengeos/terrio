@@ -16,7 +16,7 @@ WKT, PROJ, PROJJSON).}
 }
 \value{
 \code{x} with its \code{x} and \code{y} columns transformed: a \code{data.frame} for a
-\code{data.frame}, a matrix with the same columns for a named matrix, and
+\code{data.frame}, a matrix with the same columns in the same order for a named matrix, and
 otherwise a 2-column numeric matrix with columns \code{"x"} and \code{"y"}.
 }
 \description{

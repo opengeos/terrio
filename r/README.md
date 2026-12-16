@@ -12,7 +12,7 @@ This package is experimental and its API may change before the first release.
 - Read and write rasters (`tr_rast()`, `tr_write()`), including Cloud Optimized
   GeoTIFF, with lazy window reads (`tr_window()`) and overviews.
 - Read and write vectors (`tr_vect()`): GeoPackage, FlatGeobuf, GeoJSON,
-  Shapefile and the other formats `terrio` supports.
+  Shapefile and the other formats `terrio` supports by default.
 - Reproject (`tr_warp()`, `tr_transform_points()`), crop and mask
   (`tr_crop()`), zonal statistics (`tr_zonal_stats()`) and terrain products
   (`tr_dem()`).
@@ -30,6 +30,14 @@ R CMD INSTALL r
 
 `install_github(subdir = "r")`, R-universe and CRAN packages are not available
 yet.
+
+The package builds the engine without its optional Cargo features except
+`zarr`, `flatgeobuf` and `tiles`, to keep the build small. Formats and codecs
+behind other features, such as LZMA, LERC, JPEG 2000, JPEG XL and AVIF
+compression, NetCDF/HDF5, GRIB, Parquet, point clouds and remote (HTTP/S3)
+reads, give a "built without the ... feature" error. To include some, name
+the engine's features in `SAVVY_FEATURES` when installing, for example
+`SAVVY_FEATURES=terrio/lzma,terrio/lerc R CMD INSTALL r`.
 
 ## Quick start
 
