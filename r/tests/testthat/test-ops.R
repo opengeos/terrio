@@ -251,3 +251,16 @@ test_that("review fixes: multi-band weights and file-read arguments are refused"
   tr_write(zones, g)
   expect_error(tr_vect(g, crs = "EPSG:3857"), "carry their own")
 })
+
+test_that("review fixes: bad overview factors, a saved raster whose file is gone", {
+  r <- tr_rast(matrix(1:64, 8, 8), ext = c(xmin = 0, ymin = 0, xmax = 8, ymax = 8), crs = "EPSG:4326")
+  expect_error(tr_write(r, tempfile(fileext = ".tif"), overviews = -2L), ">= 2")
+  expect_error(tr_write(r, tempfile(fileext = ".tif"), overviews = 1L), ">= 2")
+
+  f <- tempfile(fileext = ".tif")
+  tr_write(r, f)
+  rds <- tempfile(fileext = ".rds")
+  saveRDS(tr_rast(f), rds)
+  unlink(f)
+  expect_error(dim(readRDS(rds)), "no longer exists")
+})

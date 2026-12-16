@@ -104,9 +104,10 @@ fn build_write_options(
     let ts = if tile_size > 0 { Some(tile_size as u32) } else { None };
     let mut ovs = Vec::new();
     for &v in overviews.iter() {
-        if v > 1 {
-            ovs.push(v as usize);
+        if v.is_na() || v < 2 {
+            return Err(savvy::Error::new("overview decimation factors must be integers >= 2"));
         }
+        ovs.push(v as usize);
     }
     if co_keys.len() != co_vals.len() {
         return Err(savvy::Error::new("creation_options keys and values must have equal length"));

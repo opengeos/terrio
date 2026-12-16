@@ -56,6 +56,8 @@
       h <- TrVect$open_bytes(x$raw, x$raw_name %||% "rehydrated.fgb", olyr, bb, sk, mf)
     } else if (!is.null(x$path) && nzchar(x$path) && file.exists(x$path)) {
       h <- TrVect$open_path(x$path, olyr, bb, sk, mf)
+    } else if (!is.null(x$path) && nzchar(x$path)) {
+      stop(sprintf("This vector's file '%s' no longer exists, so it can't be reopened after `readRDS()`.", x$path), call. = FALSE)
     } else {
       stop(
         "This vector was built in memory and did not survive `saveRDS()`/`readRDS()`. ",
@@ -422,5 +424,3 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   }
   sub_v
 }
-
-

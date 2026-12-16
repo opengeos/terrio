@@ -29,6 +29,8 @@
       h <- TrRast$open_bytes(x$raw, rnm, TRUE)
     } else if (!is.null(x$path) && nzchar(x$path) && (file.exists(x$path) || dir.exists(x$path))) {
       h <- TrRast$open_path(x$path, TRUE)
+    } else if (!is.null(x$path) && nzchar(x$path)) {
+      stop(sprintf("This raster's file '%s' no longer exists, so it can't be reopened after `readRDS()`.", x$path), call. = FALSE)
     } else {
       stop(
         "This raster was built in memory and did not survive `saveRDS()`/`readRDS()`. ",

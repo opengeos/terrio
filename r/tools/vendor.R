@@ -61,8 +61,8 @@ pkg_status <- system2(
   "cargo",
   c(
     "package", "--no-verify", "--allow-dirty", "--locked", "--offline",
-    "--manifest-path", file.path(repo_root, "Cargo.toml"),
-    "--target-dir", pkg_target,
+    "--manifest-path", shQuote(file.path(repo_root, "Cargo.toml")),
+    "--target-dir", shQuote(pkg_target),
     "-p", "terrio-crs", "-p", "terrio"
   ),
   stdout = FALSE
@@ -72,8 +72,8 @@ if (pkg_status != 0L) {
     "cargo",
     c(
       "package", "--no-verify", "--allow-dirty", "--locked",
-      "--manifest-path", file.path(repo_root, "Cargo.toml"),
-      "--target-dir", pkg_target,
+      "--manifest-path", shQuote(file.path(repo_root, "Cargo.toml")),
+      "--target-dir", shQuote(pkg_target),
       "-p", "terrio-crs", "-p", "terrio"
     ),
     stdout = FALSE
@@ -127,9 +127,9 @@ r_toml_lines <- sub('path\\s*=\\s*"\\.\\./\\.\\./\\.\\./crates/terrio"', 'path =
 writeLines(r_toml_lines, r_toml, useBytes = TRUE)
 
 # Refresh ONLY the staged lockfile offline after stripping engine `[dev-dependencies]`
-lock_status <- system2("cargo", c("update", "--offline", "-w", "--manifest-path", r_toml), stdout = FALSE)
+lock_status <- system2("cargo", c("update", "--offline", "-w", "--manifest-path", shQuote(r_toml)), stdout = FALSE)
 if (lock_status != 0L) {
-  lock_status <- system2("cargo", c("update", "-w", "--manifest-path", r_toml), stdout = FALSE)
+  lock_status <- system2("cargo", c("update", "-w", "--manifest-path", shQuote(r_toml)), stdout = FALSE)
 }
 if (lock_status != 0L) {
   stop("Failed to synchronize staged Cargo.lock with pruned engine manifest.", call. = FALSE)
@@ -138,7 +138,7 @@ if (lock_status != 0L) {
 vendor_dir <- file.path(stage_rust, "vendor")
 status <- system2(
   "cargo",
-  c("vendor", "--locked", vendor_dir, "--manifest-path", r_toml),
+  c("vendor", "--locked", shQuote(vendor_dir), "--manifest-path", shQuote(r_toml)),
   stdout = FALSE
 )
 if (status != 0L) {
@@ -276,7 +276,7 @@ if (tar_status != 0L || !file.exists(archive_path)) {
 
 r_bin <- file.path(R.home("bin"), "R")
 old_wd2 <- setwd(out_dir)
-build_status <- system2(r_bin, c("CMD", "build", "--no-manual", stage_pkg))
+build_status <- system2(shQuote(r_bin), c("CMD", "build", "--no-manual", shQuote(stage_pkg)))
 setwd(old_wd2)
 if (build_status != 0L) {
   stop("R CMD build failed for staged standalone package.", call. = FALSE)

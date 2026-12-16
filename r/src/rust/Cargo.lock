@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "terrio"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "bytemuck",
  "encoding_rs",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-r"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "savvy",
  "serde_json",

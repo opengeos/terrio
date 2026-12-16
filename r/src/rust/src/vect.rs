@@ -500,9 +500,9 @@ fn date_column_days(l: &Layer, col_idx: usize) -> Option<Vec<Option<i64>>> {
 
 // Howard Hinnant's days_from_civil for the proleptic Gregorian calendar.
 fn iso_date_to_days(s: &str) -> Option<i64> {
-    let s = s.get(..10)?;
     let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' {
+    let well_formed = b.len() == 10 && b.iter().enumerate().all(|(i, &c)| if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() });
+    if !well_formed {
         return None;
     }
     let y: i64 = s[..4].parse().ok()?;
@@ -537,6 +537,8 @@ mod date_tests {
         assert_eq!(iso_date_to_days("2020-01-02"), Some(18263));
         assert_eq!(iso_date_to_days("1969-12-31"), Some(-1));
         assert_eq!(iso_date_to_days("2020/01/02"), None);
+        assert_eq!(iso_date_to_days("2020-01-02T10:00:00"), None);
+        assert_eq!(iso_date_to_days("+020-01-01"), None);
         assert_eq!(iso_date_to_days("2020-13-01"), None);
         assert_eq!(iso_date_to_days("2021-02-31"), None);
         assert_eq!(iso_date_to_days("2021-02-29"), None);
