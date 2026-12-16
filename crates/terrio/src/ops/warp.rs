@@ -7766,6 +7766,90 @@ struct Kernel<'a, T> {
     tap_scales: Option<(f64, f64)>,
 }
 
+/// The Lanczos weights of the taps along one axis, one after another from the first, as GDAL
+/// 3.13.3's `GWKResampleOptimizedLanczos()` computes them (`alg/gdalwarpkernel.cpp`), without a
+/// `sin` per tap: at a scale of 1 or more, from three constants of the offset, as
+/// `sin(pi * (k - d)) = ±sin(pi * d)`; below 1, by rotating the sines and cosines of the first tap
+/// by the scale's. Below 1 the weights carry GDAL's constant factor of `pi^4`, which their sum
+/// divides out. The same arithmetic in the same order, so the same weights.
+#[derive(Clone, Copy)]
+enum LanczosTaps {
+    /// Scale 1 or more: the weight of tap `i` is `cst[(i + 3) % 3] / (i - delta)^2`.
+    Unit { cst: [f64; 3], delta: f64, i: i64 },
+    /// Scale below 1: the tap at `x` (in scaled pixels), the sines and cosines of `pi * x` and
+    /// `pi * x / 3`, those of `pi * scale` and `pi * scale / 3` (`step`), and whether the first
+    /// tap was given (`started`).
+    Scaled { x: f64, scale: f64, sin: f64, cos: f64, sin3: f64, cos3: f64, step: [f64; 4], started: bool },
+}
+
+impl LanczosTaps {
+    /// The taps from `first` at offset `delta` (the sample's position less its pixel's) and the
+    /// axis's `scale`.
+    fn new(first: i64, delta: f64, scale: f64) -> Self {
+        use std::f64::consts::PI;
+        if scale < 1.0 {
+            // GWKResampleCreateWrkStruct()
+            let cos_s3 = (PI / 3.0 * scale).cos();
+            let sin_s3 = (1.0 - cos_s3 * cos_s3).sqrt();
+            let cos_s = (4.0 * cos_s3 * cos_s3 - 3.0) * cos_s3;
+            let sin_s = (1.0 - cos_s * cos_s).sqrt();
+            let x = (first as f64 - delta) * scale;
+            let p3 = PI / 3.0 * x;
+            let (cos3, sin3) = (p3.cos(), p3.sin());
+            let sin = (3.0 - 4.0 * sin3 * sin3) * sin3;
+            let cos = (4.0 * cos3 * cos3 - 3.0) * cos3;
+            Self::Scaled { x, scale, sin, cos, sin3, cos3, step: [cos_s, sin_s, cos_s3, sin_s3], started: false }
+        } else {
+            let s3 = ((-PI / 3.0) * delta).sin();
+            let s3_sq = s3 * s3;
+            // Ok to use sqrt(1 - sin^2) since pi / 3 * delta < pi / 2.
+            let c3 = (1.0 - s3_sq).sqrt();
+            let sin = (3.0 - 4.0 * s3_sq) * s3;
+            let a = 3.0 / (PI * PI) * sin;
+            let b = -0.5 * a * s3;
+            let c = 0.8660254037844386 * a * c3;
+            Self::Unit { cst: [a * s3, b - c, b + c], delta, i: first }
+        }
+    }
+
+    /// The next tap's weight.
+    #[inline(always)]
+    fn next(&mut self) -> f64 {
+        const THREE_PI_PI: f64 = 3.0 * std::f64::consts::PI * std::f64::consts::PI;
+        match self {
+            Self::Unit { cst, delta, i } => {
+                let x = *i as f64 - *delta;
+                let w = if x == 0.0 { 1.0 } else { cst[(*i + 3).rem_euclid(3) as usize] / (x * x) };
+                *i += 1;
+                w
+            }
+            Self::Scaled { x, scale, sin, cos, sin3, cos3, step: [cos_s, sin_s, cos_s3, sin_s3], started } => {
+                if !*started {
+                    *started = true;
+                    return if *x == 0.0 { 1.0 } else { THREE_PI_PI * *sin * *sin3 / (*x * *x) };
+                }
+                *x += *scale;
+                let new_sin = *sin * *cos_s + *cos * *sin_s;
+                let new_sin3 = *sin3 * *cos_s3 + *cos3 * *sin_s3;
+                let w = if *x == 0.0 { 1.0 } else { THREE_PI_PI * new_sin * new_sin3 / (*x * *x) };
+                let new_cos = *cos * *cos_s - *sin * *sin_s;
+                let new_cos3 = *cos3 * *cos_s3 - *sin3 * *sin_s3;
+                (*sin, *cos, *sin3, *cos3) = (new_sin, new_cos, new_sin3, new_cos3);
+                w
+            }
+        }
+    }
+
+    /// The weights of `out.len()` taps from `first`.
+    #[inline(always)]
+    fn fill(first: i64, delta: f64, scale: f64, out: &mut [f64]) {
+        let mut taps = Self::new(first, delta, scale);
+        for w in out {
+            *w = taps.next();
+        }
+    }
+}
+
 /// First tap offset of [`Kernel::general`] along an axis of reach `reach` and scale `scale`.
 /// Starts at `1 - reach` for bilinear, cubic and cubic spline when `-reach` has zero weight at
 /// `dx = 0` (`reach * scale.min(1.0) >= radius`); retains `-reach` for Lanczos and for the rare
@@ -8009,21 +8093,28 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             }
         }
         let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
+        let lanczos = self.method == Resampling::Lanczos;
         // The column weights are the same on every row: computed once (the same values, summed
         // in the same order, so the same result).
         let mut wxs = [0.0f64; 64];
         let nx = (i1 - i0 + 1).max(0) as usize;
         let hoisted = nx <= wxs.len();
-        if hoisted {
+        if hoisted && lanczos {
+            LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
+        } else if hoisted {
             // Counted loops: inclusive ranges compile to slow iterators here.
             for (n, w) in wxs[..nx].iter_mut().enumerate() {
                 *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
             }
         }
+        let mut rows = lanczos.then(|| LanczosTaps::new(j0, dy, self.yscale));
         let (data, valid) = (self.src.bands[b], self.src.valid[b].as_deref());
         let (mut acc, mut wsum) = (0.0, 0.0);
         for j in j0..j1 + 1 {
-            let wy = wfn(j as f64 - dy, self.yscale);
+            let wy = match rows.as_mut() {
+                Some(t) => t.next(),
+                None => wfn(j as f64 - dy, self.yscale),
+            };
             let line = self.index(0, (iy + j) as usize);
             let (mut la, mut lw) = (0.0, 0.0);
             if hoisted && !self.periodic_x && nx > 0 {
@@ -8048,12 +8139,19 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                     }
                 }
             } else {
+                // Past 64 columns, a Lanczos row's weights tap after tap, whichever are valid.
+                let mut cols = (lanczos && !hoisted).then(|| LanczosTaps::new(i0, dx, self.xscale));
                 for i in i0..i1 + 1 {
+                    let wl = cols.as_mut().map(LanczosTaps::next);
                     let at = line + self.column(ix + i) as usize;
                     if valid.is_some_and(|m| !m[at]) {
                         continue;
                     }
-                    let wx = if hoisted { wxs[(i - i0) as usize] } else { wfn(i as f64 - dx, self.xscale) };
+                    let wx = match wl {
+                        Some(w) => w,
+                        None if hoisted => wxs[(i - i0) as usize],
+                        None => wfn(i as f64 - dx, self.xscale),
+                    };
                     la += crate::pixel::Pixel::to_f64(data[at]) * wx;
                     lw += wx;
                 }
@@ -8259,22 +8357,32 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             // Keep the common small footprint in 64-byte arrays (no 1 KB stack zeroing per pixel).
             let mut wxs = [0.0f64; 8];
             let mut wys = [0.0f64; 8];
-            for (n, w) in wxs[..nx].iter_mut().enumerate() {
-                *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
-            }
-            for (n, w) in wys[..ny].iter_mut().enumerate() {
-                *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
+            if self.method == Resampling::Lanczos {
+                LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
+                LanczosTaps::fill(j0, dy, self.yscale, &mut wys[..ny]);
+            } else {
+                for (n, w) in wxs[..nx].iter_mut().enumerate() {
+                    *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
+                }
+                for (n, w) in wys[..ny].iter_mut().enumerate() {
+                    *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
+                }
             }
             return self.apply_unmasked_weights(ix + i0, iy + j0, &wxs[..nx], &wys[..ny], sink, bands, out_i);
         }
         if !self.periodic_x && nx <= 64 && ny <= 64 {
             let mut wxs = [0.0f64; 64];
             let mut wys = [0.0f64; 64];
-            for (n, w) in wxs[..nx].iter_mut().enumerate() {
-                *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
-            }
-            for (n, w) in wys[..ny].iter_mut().enumerate() {
-                *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
+            if self.method == Resampling::Lanczos {
+                LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
+                LanczosTaps::fill(j0, dy, self.yscale, &mut wys[..ny]);
+            } else {
+                for (n, w) in wxs[..nx].iter_mut().enumerate() {
+                    *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
+                }
+                for (n, w) in wys[..ny].iter_mut().enumerate() {
+                    *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
+                }
             }
             return self.apply_unmasked_weights(ix + i0, iy + j0, &wxs[..nx], &wys[..ny], sink, bands, out_i);
         }
@@ -8551,21 +8659,31 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             }
         }
         let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
+        let lanczos = self.method == Resampling::Lanczos;
         let mut wxs = [0.0f64; 64];
         let nx = (i1 - i0 + 1).max(0) as usize;
         let hoisted = nx <= wxs.len();
-        if hoisted {
+        if hoisted && lanczos {
+            LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
+        } else if hoisted {
             for (n, w) in wxs[..nx].iter_mut().enumerate() {
                 *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
             }
         }
+        let mut rows = lanczos.then(|| LanczosTaps::new(j0, dy, self.yscale));
         let (data, valid, density) = (self.src.bands[b], self.src.valid[b].as_deref(), self.src.density);
         let (mut acc, mut d_acc, mut wsum) = (0.0, 0.0, 0.0);
         for j in j0..j1 + 1 {
-            let wy = wfn(j as f64 - dy, self.yscale);
+            let wy = match rows.as_mut() {
+                Some(t) => t.next(),
+                None => wfn(j as f64 - dy, self.yscale),
+            };
             let line = self.index(0, (iy + j) as usize);
             let (mut la, mut lda, mut lw) = (0.0, 0.0, 0.0);
+            // Past 64 columns, a Lanczos row's weights tap after tap, whichever are valid.
+            let mut cols = (lanczos && !hoisted).then(|| LanczosTaps::new(i0, dx, self.xscale));
             for i in i0..i1 + 1 {
+                let wl = cols.as_mut().map(LanczosTaps::next);
                 let at = line + self.column(ix + i) as usize;
                 if valid.is_some_and(|m| !m[at]) {
                     continue;
@@ -8574,7 +8692,11 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 if d < 1e-9 {
                     continue;
                 }
-                let wx = if hoisted { wxs[(i - i0) as usize] } else { wfn(i as f64 - dx, self.xscale) };
+                let wx = match wl {
+                    Some(w) => w,
+                    None if hoisted => wxs[(i - i0) as usize],
+                    None => wfn(i as f64 - dx, self.xscale),
+                };
                 la += crate::pixel::Pixel::to_f64(data[at]) * wx;
                 lda += d as f64 * wx;
                 lw += wx;
@@ -14730,6 +14852,68 @@ mod tests {
     /// source warped to longitudes and latitudes in GDAL's chunk-dependent sampling, in chunks
     /// small enough that many points fall within a pixel of a window's edge (where the general
     /// loop transforms them again exactly), for every point kernel and two output types.
+    /// The Lanczos weights of GDAL's optimised kernel are the windowed sinc's, tap after tap: at a
+    /// scale of 1 or more as they are, below 1 times GDAL's `pi^4`, which the weight sum divides
+    /// out. Offsets across a pixel, taps from -3 on, scales above and below 1.
+    #[test]
+    fn lanczos_taps_follow_the_windowed_sinc() {
+        let pi4 = std::f64::consts::PI.powi(4);
+        for k in 0..=20 {
+            let delta = k as f64 / 20.0;
+            for scale in [1.0, 1.5, 0.75, 0.5, 0.31, 0.125] {
+                let factor = if scale < 1.0 { pi4 } else { 1.0 };
+                let first = if scale < 1.0 { -(3.0f64 / scale).ceil() as i64 } else { -3 };
+                let n = (2 * -first + 2) as usize;
+                let mut got = vec![0.0; n];
+                LanczosTaps::fill(first, delta, scale, &mut got);
+                for (t, w) in got.iter().enumerate() {
+                    let d = (first + t as i64) as f64 - delta;
+                    let x = if scale < 1.0 { d * scale } else { d };
+                    // Below 1, GDAL steps the tap's position by the scale: one meant to be 0
+                    // lands a rounding error away, and its weight is that of two such sines.
+                    if x.abs() > 3.0 || (scale < 1.0 && x.abs() < 1e-6) {
+                        continue;
+                    }
+                    let want = Resampling::Lanczos.weight(x) * if x == 0.0 { 1.0 } else { factor };
+                    assert!(
+                        (w - want).abs() <= 1e-9 * factor,
+                        "delta {delta}, scale {scale}, tap {}: {w} against {want}",
+                        first + t as i64
+                    );
+                }
+            }
+        }
+    }
+
+    /// A Float32 raster reduced 3 times by Lanczos (30 x 30 to 10 x 10, EPSG:4326 to itself, in
+    /// GDAL's chunk-dependent sampling) has GDAL's values bit for bit. Reference: GDAL 3.12.2's
+    /// `GDALReprojectImage` (rasterio 1.5.2, one thread, source nodata -9999); its
+    /// `GWKResampleOptimizedLanczos()` is 3.13.3's. Each output pixel's centre falls on a source
+    /// pixel's, the tap GDAL's stepped positions miss: the windowed sinc's own weights give other
+    /// values.
+    #[test]
+    fn a_lanczos_reduction_matches_gdal_bit_for_bit() {
+        #[rustfmt::skip]
+        const GDAL_LANCZOS_10: [u32; 100] = [0x41cafbf4, 0x42f5187e, 0x42ecdfa6, 0x42a6ac18, 0x4311a983, 0x42a3d2ef, 0x431cee5b, 0x42c6dbfa, 0x43181bcd, 0x42e3d9d8, 0x42975910, 0x42ed5032, 0x430f6efc, 0x42e2e7d0, 0x42dfa129, 0x42bf0a1a, 0x430880db, 0x42c6fe59, 0x430392ac, 0x42dab66d, 0x42cb9fcf, 0x4300cc8a, 0x42d9542c, 0x42f06578, 0x4306c333, 0x42c7ad96, 0x432264e1, 0x42d9bb6f, 0x43034ce9, 0x42a5e64c, 0x4329e2f9, 0x4246a2da, 0x43313703, 0x42c0fbaf, 0x43022abd, 0x43233f10, 0x42c38c00, 0x4305076b, 0x42407ccb, 0x4346ff2a, 0x426c1cfc, 0x42411434, 0x432faf0a, 0x4223259b, 0x432bdf0e, 0x42b0a93b, 0x42f43c69, 0x431f8229, 0x42927f5c, 0x4360e149, 0x42ab8a0b, 0x4292893a, 0x4348ab98, 0x4296f8d4, 0x431ec617, 0x4207c4cc, 0x4323cc8f, 0x42a17e95, 0x42e5713a, 0x4325546f, 0x42d46680, 0x42e54cdf, 0x43131c4b, 0x42796c47, 0x434176d6, 0x426b7d34, 0x433cd6f9, 0x42d67971, 0x430b0a06, 0x42ac3210, 0x430526ca, 0x430b8227, 0x4289c829, 0x42d0334a, 0x4309d040, 0x426467b6, 0x433b25a4, 0x424a18a7, 0x4331b164, 0x42dc67bc, 0x41d2791c, 0x4332c75a, 0x42b967e2, 0x43006eb1, 0x4321ba28, 0x42c00638, 0x43030fa5, 0x4242b797, 0x4330902a, 0x4245164d, 0x428540be, 0x43275bfc, 0x421b074c, 0x432aedea, 0x42abbb94, 0x42f238f9, 0x431ceace, 0x4293a1e3, 0x434b0a99, 0x4295698c];
+        let source = raster(30, 30, [2.0, 0.001, 0.0, 45.0, 0.0, -0.001], 4326, |c, r| {
+            ((c * 37 + r * 91) % 251) as f64 * 1.25 - 40.0 + c as f64 * 0.13
+        });
+        let options = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            resampling: Resampling::Lanczos,
+            size: Some((10, 10)),
+            grid_invariant: false,
+            kernel_version: KernelVersion::Gdal313,
+            ..Default::default()
+        };
+        let out = warp(&[&source], &options).unwrap().raster;
+        assert_eq!((out.x_min, out.cols, out.rows), (2.0, 10, 10));
+        assert!((out.cell_size_x - 0.003).abs() < 1e-15 && (out.cell_size_y - 0.003).abs() < 1e-15);
+        let RasterData::F32(values) = &out.data else { panic!("expected Float32, got {:?}", out.data.data_type()) };
+        let bits: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(bits, GDAL_LANCZOS_10);
+    }
+
     #[test]
     fn lean_rows_sample_as_the_general_loop() {
         let source = raster(97, 83, [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0], 32631, |c, r| {
