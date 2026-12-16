@@ -44,7 +44,11 @@ def test_versions_of_a_raster_in_an_icechunk_repository(tmp_path):
         assert dem.terrio.encoded_nodata == -9999
         assert dem.terrio.bounds() == source.terrio.bounds()
         np.testing.assert_array_equal(dem.values, masked.values)
-    second = opened(branch="main").values
+    current = opened(branch="main")
+    assert current.terrio.crs.to_epsg() == 32631
+    assert current.terrio.encoded_nodata == -9999
+    assert current.terrio.bounds() == source.terrio.bounds()
+    second = current.values
     np.testing.assert_array_equal(second[0, 4:], values[4:] + 1)
 
     expected = masked.terrio.reproject("EPSG:4326")

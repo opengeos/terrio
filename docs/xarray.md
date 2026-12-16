@@ -119,8 +119,10 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   to one, use xarray's `to_zarr` with `region=` or `append_dim=`.
 - **Icechunk.** The arrays of an [Icechunk](https://icechunk.io/) repository (Zarr with commits, branches
   and tags) are opened by xarray through the `icechunk` package, and `.terrio` then works on them; they
-  are written the same way. `terrio.open_raster` and the CLI do not read a repository. The
-  example needs the `icechunk` package, which `terrio[xarray]` does not install: `pip install icechunk`.
+  are written the same way. `terrio.open_raster` and the CLI read a repository too, at the last
+  commit of `main` (see [Icechunk](formats.md#icechunk)); xarray also opens other branches, tags and
+  commits. The example needs the `icechunk` package, which `terrio[xarray]` does not install:
+  `pip install icechunk`.
 
   ```python
   import icechunk
