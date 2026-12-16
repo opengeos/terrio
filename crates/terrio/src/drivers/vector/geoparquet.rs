@@ -1496,28 +1496,37 @@ struct GroupGeoStats {
     y: Option<[f64; 2]>,
     z: Option<[f64; 2]>,
     m: Option<[f64; 2]>,
+    unbounded_xy: bool,
+    unbounded_z: bool,
+    unbounded_m: bool,
     wkb_types: Vec<i32>,
 }
 
 impl GroupGeoStats {
-    fn extend_range(slot: &mut Option<[f64; 2]>, r: [f64; 2]) {
+    fn extend_range(slot: &mut Option<[f64; 2]>, r: [f64; 2]) -> bool {
         if !(r[0].is_finite() && r[1].is_finite() && r[0] <= r[1]) {
-            return;
+            return false;
         }
         *slot = Some(match *slot {
             None => r,
             Some([lo, hi]) => [lo.min(r[0]), hi.max(r[1])],
         });
+        true
     }
 
     fn add(&mut self, s: &RowGeoStat) {
-        Self::extend_range(&mut self.x, s.x);
-        Self::extend_range(&mut self.y, s.y);
-        if let Some(z) = s.z {
-            Self::extend_range(&mut self.z, z);
+        if !Self::extend_range(&mut self.x, s.x) || !Self::extend_range(&mut self.y, s.y) {
+            self.unbounded_xy = true;
         }
-        if let Some(m) = s.m {
-            Self::extend_range(&mut self.m, m);
+        if let Some(z) = s.z
+            && !Self::extend_range(&mut self.z, z)
+        {
+            self.unbounded_z = true;
+        }
+        if let Some(m) = s.m
+            && !Self::extend_range(&mut self.m, m)
+        {
+            self.unbounded_m = true;
         }
         if !self.wkb_types.contains(&s.wkb_type) {
             self.wkb_types.push(s.wkb_type);
@@ -1525,18 +1534,26 @@ impl GroupGeoStats {
     }
 
     fn into_parquet(mut self) -> Option<GeospatialStatistics> {
-        let bbox = match (self.x, self.y) {
-            (Some([xmin, xmax]), Some([ymin, ymax])) => {
-                let mut b = BoundingBox::new(xmin, xmax, ymin, ymax);
-                if let Some([zmin, zmax]) = self.z {
-                    b = b.with_zrange(zmin, zmax);
+        let bbox = if self.unbounded_xy {
+            None
+        } else {
+            match (self.x, self.y) {
+                (Some([xmin, xmax]), Some([ymin, ymax])) => {
+                    let mut b = BoundingBox::new(xmin, xmax, ymin, ymax);
+                    if !self.unbounded_z
+                        && let Some([zmin, zmax]) = self.z
+                    {
+                        b = b.with_zrange(zmin, zmax);
+                    }
+                    if !self.unbounded_m
+                        && let Some([mmin, mmax]) = self.m
+                    {
+                        b = b.with_mrange(mmin, mmax);
+                    }
+                    Some(b)
                 }
-                if let Some([mmin, mmax]) = self.m {
-                    b = b.with_mrange(mmin, mmax);
-                }
-                Some(b)
+                _ => None,
             }
-            _ => None,
         };
         self.wkb_types.sort_unstable();
         let types = (!self.wkb_types.is_empty()).then_some(self.wkb_types);
@@ -1544,21 +1561,31 @@ impl GroupGeoStats {
     }
 }
 
-/// Finite Z and M ordinate ranges of `g`, matching the coordinates written by `write_iso_wkb`
-/// (which fills missing Z or M ordinates with `0.0` in mixed-dimension geometries).
+/// Z and M ordinate ranges of `g`, matching the coordinates written by `write_iso_wkb` (which fills
+/// missing Z or M ordinates with `0.0` in mixed-dimension geometries). A non-finite ordinate yields
+/// a non-finite range so [`GroupGeoStats`] drops that dimension's range rather than writing a
+/// truncated finite bound.
 fn geometry_zm_bounds(g: &Geometry, has_z: bool, has_m: bool) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
-    fn visit(g: &Geometry, has_z: bool, has_m: bool, z: &mut Option<[f64; 2]>, m: &mut Option<[f64; 2]>) {
+    fn visit(
+        g: &Geometry,
+        has_z: bool,
+        has_m: bool,
+        z: &mut Option<[f64; 2]>,
+        m: &mut Option<[f64; 2]>,
+        bad_z: &mut bool,
+        bad_m: &mut bool,
+    ) {
         let mut add = |c: &Coord| {
             if has_z {
                 let zv = c.z.unwrap_or(0.0);
-                if zv.is_finite() {
-                    GroupGeoStats::extend_range(z, [zv, zv]);
+                if !GroupGeoStats::extend_range(z, [zv, zv]) {
+                    *bad_z = true;
                 }
             }
             if has_m {
                 let mv = c.m.unwrap_or(0.0);
-                if mv.is_finite() {
-                    GroupGeoStats::extend_range(m, [mv, mv]);
+                if !GroupGeoStats::extend_range(m, [mv, mv]) {
+                    *bad_m = true;
                 }
             }
         };
@@ -1580,13 +1607,20 @@ fn geometry_zm_bounds(g: &Geometry, has_z: bool, has_m: bool) -> (Option<[f64; 2
             Geometry::MultiSurface(ss) => ss.iter().flat_map(Surface::all_coords).for_each(&mut add),
             Geometry::GeometryCollection(gs) => {
                 for child in gs {
-                    visit(child, has_z, has_m, z, m);
+                    visit(child, has_z, has_m, z, m, bad_z, bad_m);
                 }
             }
         }
     }
     let (mut z, mut m) = (None, None);
-    visit(g, has_z, has_m, &mut z, &mut m);
+    let (mut bad_z, mut bad_m) = (false, false);
+    visit(g, has_z, has_m, &mut z, &mut m, &mut bad_z, &mut bad_m);
+    if bad_z {
+        z = Some([f64::NAN, f64::NAN]);
+    }
+    if bad_m {
+        m = Some([f64::NAN, f64::NAN]);
+    }
     (z, m)
 }
 
@@ -4318,6 +4352,17 @@ mod tests {
         let mixed_meta = ParquetRecordBatchReaderBuilder::try_new(mixed_bytes).unwrap().metadata().clone();
         let mixed_bb = mixed_meta.row_group(0).column(0).geo_statistics().unwrap().bounding_box().unwrap();
         assert_eq!((mixed_bb.get_zmin(), mixed_bb.get_zmax()), (Some(0.0), Some(5.0)));
+
+        // A row group with a non-finite XY vertex omits its native bbox (so readers cannot prune it)
+        // while still recording geospatial_types.
+        let mut unbounded = Layer::new("unbounded").with_epsg(4326);
+        unbounded.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![] });
+        unbounded.push(Feature { fid: 1, geometry: Some(Geometry::point(f64::INFINITY, 2.0)), attributes: vec![] });
+        let unb_bytes = bytes::Bytes::from(to_bytes_with(&unbounded, &o).unwrap());
+        let unb_meta = ParquetRecordBatchReaderBuilder::try_new(unb_bytes).unwrap().metadata().clone();
+        let unb_gs = unb_meta.row_group(0).column(0).geo_statistics().expect("types still recorded");
+        assert!(unb_gs.bounding_box().is_none(), "non-finite XY must omit native bbox");
+        assert_eq!(unb_gs.geospatial_types().map(Vec::as_slice), Some(&[1][..]));
 
         // ONLY with explicit WRITE_COVERING_BBOX=YES keeps the covering column while omitting geo metadata.
         let only_bbox = write_opts(&[("USE_PARQUET_GEO_TYPES", "ONLY"), ("WRITE_COVERING_BBOX", "YES")]);
