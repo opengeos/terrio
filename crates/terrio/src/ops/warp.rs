@@ -7777,8 +7777,8 @@ enum LanczosTaps {
     /// Scale 1 or more: the weight of tap `i` is `cst[(i + 3) % 3] / (i - delta)^2`.
     Unit { cst: [f64; 3], delta: f64, i: i64 },
     /// Scale below 1: the tap at `x` (in scaled pixels), the sines and cosines of `pi * x` and
-    /// `pi * x / 3`, those of `pi * scale` and `pi * scale / 3` (`step`), and whether the first
-    /// tap was given (`started`).
+    /// `pi * x / 3`, the rotation `step` (the cosine and sine of `pi * scale`, then those of
+    /// `pi * scale / 3`), and whether the first tap was given (`started`).
     Scaled { x: f64, scale: f64, sin: f64, cos: f64, sin3: f64, cos3: f64, step: [f64; 4], started: bool },
 }
 
