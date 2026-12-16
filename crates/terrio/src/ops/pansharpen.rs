@@ -444,6 +444,8 @@ fn process_aligned(
             width: ds.raster.cols,
             height: ds.raster.rows,
             row0: 0,
+            col0: 0,
+            stride: ds.raster.cols,
             src_type: ds.raster.data_type,
             src_rect: rect,
             dst_rect: [0.0, 0.0, grid.width as f64, grid.height as f64],

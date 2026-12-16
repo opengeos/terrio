@@ -3328,7 +3328,9 @@ impl crate::cog::WindowSource for ZarrSource {
     }
 
     /// A window reads the chunks it covers alone. A group that lists arrays (it holds more than
-    /// one), opened by its name, is left to the whole read (as it was), which lists none of them.
+    /// one), opened by its name, is still written from the whole read (as it was), which lists none
+    /// of them, so it reports `false`; its windows read only the chunks they cover all the same,
+    /// which `translate_lazy` relies on to read the part of it a window past its edge covers.
     fn reads_by_window(&self) -> bool {
         !self.lists_subdatasets
     }

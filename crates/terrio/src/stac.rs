@@ -2085,6 +2085,8 @@ impl WindowSource for Mosaic {
                     width: sw,
                     height: sh,
                     row0: 0,
+                    col0: 0,
+                    stride: sw,
                     src_type: sub.raster.data_type,
                     src_rect: [-(c.src.x as f64), -(c.src.y as f64), item.width as f64, item.height as f64],
                     dst_rect: c.dst_rect,

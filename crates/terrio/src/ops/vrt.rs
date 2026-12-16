@@ -387,6 +387,8 @@ impl VrtDataset {
                     width: r.cols,
                     height: r.rows,
                     row0: 0,
+                    col0: 0,
+                    stride: r.cols,
                     src_type: r.data_type,
                     src_rect,
                     dst_rect: src.dst_rect,
@@ -844,9 +846,15 @@ pub(crate) struct SourceRead<'a> {
     pub width: usize,
     /// The source's height.
     pub height: usize,
-    /// The source row `values` (and `valid`) start at: they hold rows `row0..`, the source's
-    /// whole width each ([`SourceRead::source_rows`] tells which rows a read needs).
+    /// The source row `values` (and `valid`) start at: they hold rows `row0..`
+    /// ([`SourceRead::source_rows`] tells which rows a read needs).
     pub row0: usize,
+    /// The source column `values` (and `valid`) start at: each of their rows holds the columns
+    /// `col0..col0 + stride`. A read uses the source's pixels where they are in the source
+    /// (`width` and `height` place its edges), so `values` may hold only the part it uses.
+    pub col0: usize,
+    /// The pixels of each row of `values`: `width` when they hold whole rows.
+    pub stride: usize,
     /// The source's data type (resampled values are rounded to it, as GDAL does).
     /// A `sum` is not: its value goes to the output's type as it is.
     pub src_type: DataType,
@@ -893,7 +901,8 @@ impl SourceRead<'_> {
     /// The source pixel `(x, y)`'s index in `values`.
     #[inline]
     fn at(&self, x: usize, y: usize) -> usize {
-        (y - self.row0) * self.width + x
+        debug_assert!(x >= self.col0 && x - self.col0 < self.stride && y >= self.row0, "({x}, {y}) is outside the values read");
+        (y - self.row0) * self.stride + x - self.col0
     }
 
     /// The rows `rows` of a read of the whole destination of `dw × dh` pixels ([`Self::read`])
@@ -2060,14 +2069,15 @@ fn resample_window(
                     let (x0, wxs) = &xt[c];
                     rows.clear();
                     for j in 0..wys.len() {
-                        let row = s.at(0, y0 + j);
+                        // The index of the row's first tap (none for a row without taps).
+                        let row = if wxs.is_empty() { 0 } else { s.at(*x0, y0 + j) };
                         let (mut acc, mut wsum) = (0.0, 0.0);
                         // An infinite nodata value (weight 0) makes the row NaN, as GDAL adds
                         // `value * weight * mask` for every pixel.
                         let mut infinite = false;
                         let (mut run, mut longest) = (0, 0);
                         for (i, wx) in wxs.iter().enumerate() {
-                            let idx = row + x0 + i;
+                            let idx = row + i;
                             if is_valid(idx) {
                                 acc += s.values.get(idx) * wx;
                                 wsum += wx;
@@ -2370,6 +2380,8 @@ mod tests {
             width: 4,
             height: 4,
             row0: 0,
+            col0: 0,
+            stride: 4,
             src_type: DataType::F32,
             src_rect: [0.0, 0.0, 4.0, 4.0],
             dst_rect: [2.0, 1.0, 4.0, 4.0],
@@ -2424,6 +2436,8 @@ mod tests {
                     width: w,
                     height: h,
                     row0: 0,
+                    col0: 0,
+                    stride: w,
                     src_type: *src_type,
                     src_rect,
                     dst_rect,
@@ -2466,6 +2480,8 @@ mod tests {
                 width: 20,
                 height: 20,
                 row0: 0,
+                col0: 0,
+                stride: 20,
                 src_type: DataType::F32,
                 src_rect: [0.0, 0.0, 20.0, 20.0],
                 dst_rect: [0.0, 0.0, 40.0, 40.0],
@@ -2512,6 +2528,8 @@ mod tests {
             width: 2,
             height: 2,
             row0: 0,
+            col0: 0,
+            stride: 2,
             src_type: DataType::F32,
             src_rect: [0.0, 0.0, 2.0, 2.0],
             dst_rect: [0.0, 0.0, 4.0, 4.0],
@@ -2531,6 +2549,8 @@ mod tests {
             width: 3,
             height: 3,
             row0: 0,
+            col0: 0,
+            stride: 3,
             src_rect: [0.0, 0.0, 3.0, 3.0],
             dst_rect: [0.0, 0.0, 2.0, 2.0],
             ..r
@@ -2561,6 +2581,8 @@ mod tests {
             width: 3,
             height: 3,
             row0: 0,
+            col0: 0,
+            stride: 3,
             src_type: DataType::F64,
             src_rect: [0.0, 0.0, 2.0, 2.0],
             dst_rect: [0.0, 0.0, 2.0, 2.0],
@@ -2606,6 +2628,8 @@ mod tests {
             width: 1,
             height: 1,
             row0: 0,
+            col0: 0,
+            stride: 1,
             src_type: DataType::U8,
             src_rect: [0.0, 0.0, 1.0, 1.0],
             dst_rect: [0.0, 0.0, 2.0, 2.0],
@@ -2622,6 +2646,8 @@ mod tests {
             width: 2,
             height: 2,
             row0: 0,
+            col0: 0,
+            stride: 2,
             src_rect: [0.0, 0.0, 2.0, 2.0],
             dst_rect: [0.0, 0.0, 1.0, 1.0],
             ..r
@@ -2665,6 +2691,8 @@ mod tests {
                     width,
                     height,
                     row0: 0,
+                    col0: 0,
+                    stride: width,
                     src_type: DataType::F64,
                     src_rect,
                     dst_rect,
@@ -2695,6 +2723,8 @@ mod tests {
             width: 3,
             height: 1,
             row0: 0,
+            col0: 0,
+            stride: 3,
             src_type: DataType::F64,
             src_rect: [0.0, 0.0, 1.0, 1.0],
             dst_rect: [0.0, 0.0, 2.5 + 1.5e-10, 1.0],
