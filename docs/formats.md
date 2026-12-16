@@ -768,7 +768,8 @@ levels are the raster's overviews (`terrio info` lists them, `--overview N` read
 `grid_mapping` variable without `crs_wkt` gives its CRS by its CF parameters, as GDAL reads them,
 and coordinate arrays and grid mappings are looked for in the groups above the array too. Stores
 are read chunk by chunk, local or remote (see [Remote data](remote-data.md)), with the codecs
-none, zlib, gzip, Zstandard, LZ4 and Blosc, transposition, CRC32C checksums, v3 sharding
+none, zlib, gzip, Zstandard, LZ4 and Blosc, byte shuffle (numcodecs' `shuffle`, as netCDF and HDF5
+files have), transposition, CRC32C checksums, v3 sharding
 (`sharding_indexed`, inner chunks read by range), and the `scale_offset` and `cast_value` codecs
 of the EOPF GeoZarr samples; `float16` arrays (NOAA's HRRR) are read as Float32. A chunk whose
 elements take more than 1 GiB as stored (for a shard read by parts, an inner chunk), or more than
