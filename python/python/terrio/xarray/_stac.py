@@ -72,6 +72,9 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_renew_block_reads)
 
 
+_Box = tuple[int, int, int, int]  # (top, bottom, left, right), in the cube's pixels
+
+
 @dataclass
 class _Entry:
     """One asset of one item: where it is, and the grid its `proj:*` metadata gives."""
@@ -127,55 +130,61 @@ class _AssetReader:
 
     def __init__(
         self,
+        steps: list[list[int]],
+        merged: bool,
         parts: list[tuple[_RasterPool, int, int, int, int]],
         dtype: np.dtype[Any],
         fill: Any,
-        native: np.dtype[Any] | None = None,
-        decode: list[tuple[Any, float, float]] | None = None,
-        warps: list[dict[str, Any] | None] | None = None,
+        native: np.dtype[Any],
+        masked: bool,
+        decode: list[tuple[Any, float, float]],
+        warps: list[dict[str, Any] | None],
     ) -> None:
         """Creates the reader.
 
         Args:
-            parts: Per time step: the raster's pool, the (row, col) of its first pixel in the
-                cube, and its (rows, cols).
+            steps: Per time step: its items, as indices of the lists below.
+            merged: Whether a time step takes the first valid pixel of its items, and `fill` where
+                there is none. Else it has one item, whose pixels are kept.
+            parts: Per item: the raster's pool, the (row, col) of its first pixel in the cube,
+                and its (rows, cols).
             dtype: The data type of the variable.
             fill: The value of pixels no item covers.
-            native: The data type of the files, when it is not the variable's (masked).
-            decode: Per time step, when masked: the nodata value masked with NaN, and the scale
-                and offset applied then (1 and 0 when not scaled).
-            warps: Per time step: the arguments of the `RegionWarp` into the cube's grid of an
-                item in another CRS (whose part is then the box it covers), else None.
+            native: The data type of the files.
+            masked: Whether nodata is masked with NaN, and the scales and offsets applied.
+            decode: Per item: its nodata value, and its scale and offset (1 and 0 when not
+                scaled).
+            warps: Per item: the arguments of the `RegionWarp` into the cube's grid of an item
+                in another CRS (whose part is then the box it covers), else None.
         """
+        self.steps = steps
+        self.merged = merged
         self.parts = parts
         self.dtype = dtype
         self.fill = fill
-        self.native = dtype if native is None else native
+        self.native = native
+        self.masked = masked
         self.decode = decode
         self.warps = warps
 
+    def _at_nodata(self, data: np.ndarray[Any, Any], item: int) -> np.ndarray[Any, Any] | None:
+        """The pixels at an item's nodata value, None when there is none."""
+        nodata = self.decode[item][0]
+        if nodata is None:
+            return None
+        if np.isnan(nodata):
+            return np.isnan(data) if data.dtype.kind == "f" else None
+        if not _holds(data.dtype, nodata):  # it masks nothing
+            return None
+        at: np.ndarray[Any, Any] = data == np.array(nodata).astype(data.dtype)
+        return at
+
     def _decoded(
-        self, data: np.ndarray[Any, Any], k: int, invalid: np.ndarray[Any, Any] | None = None
+        self, data: np.ndarray[Any, Any], item: int, invalid: np.ndarray[Any, Any] | None
     ) -> np.ndarray[Any, Any]:
-        """A time step's pixels with nodata masked and the scale and offset applied.
-
-        Args:
-            data: The pixels as read.
-            k: The time step.
-            invalid: The pixels to mask, when known (a warp's), else those at the nodata value.
-
-        Returns:
-            numpy.ndarray: The pixels in the variable's data type.
-        """
-        if self.decode is None:
-            return data
-        nodata, scale, offset = self.decode[k]
+        """An item's pixels with the invalid ones masked and the scale and offset applied."""
+        _, scale, offset = self.decode[item]
         out = data.astype(self.dtype)
-        if invalid is None and nodata is not None:
-            if np.isnan(nodata):
-                invalid = np.isnan(data) if data.dtype.kind == "f" else None
-            elif _holds(data.dtype, nodata):  # else it masks nothing
-                invalid = data == np.array(nodata).astype(data.dtype)
         if invalid is not None:
             np.copyto(out, self.fill, where=invalid)
         # In place, and not at all when it changes nothing, as `open_rasterio` does.
@@ -196,24 +205,35 @@ class _AssetReader:
         """
         (t0, t1), (r0, r1), (c0, c1) = block_info[None]["array-location"]
         shape = (t1 - t0, r1 - r0, c1 - c0)
-        covering = [  # (time step, the part of the block its item covers)
-            (step, (top, bottom, left, right))
-            for step, (_, row, col, rows, cols) in enumerate(self.parts[t0:t1], t0)
-            if (top := max(r0, row)) < (bottom := min(r1, row + rows))
-            and (left := max(c0, col)) < (right := min(c1, col + cols))
-        ]
-        if shape[0] == 1 and covering and covering[0][1] == (r0, r1, c0, c1):
-            data = self._read(*covering[0])  # the item's window is the block: no other to fill
-            if data is not None:
-                return data
-            covering = []
+        covering = []  # (time step, its items in the block, each with the part it covers)
+        for step in range(t0, t1):
+            boxes = []
+            for item in self.steps[step]:
+                _, row, col, rows, cols = self.parts[item]
+                top, bottom = max(r0, row), min(r1, row + rows)
+                left, right = max(c0, col), min(c1, col + cols)
+                if top < bottom and left < right:
+                    boxes.append((item, (top, bottom, left, right)))
+            if boxes:
+                covering.append((step, boxes))
+        if shape[0] == 1 and not self.merged and covering:
+            item, box = covering[0][1][0]
+            if box == (r0, r1, c0, c1):  # the item's window is the block: no other to fill
+                whole = self._read(item, box)
+                if whole is not None:
+                    return whole[0]
+                covering = []
         out: np.ndarray[Any, Any] = np.full(shape, self.fill, self.dtype)
+        stop = threading.Event()  # set by the first error: no other read starts
 
-        def place(step: int, box: tuple[int, int, int, int]) -> None:
-            data = self._read(step, box)
-            if data is not None:
-                top, bottom, left, right = box
-                out[step - t0, top - r0 : bottom - r0, left - c0 : right - c0] = data[0]
+        def place(step: int, boxes: list[tuple[int, _Box]]) -> None:
+            if self.merged:
+                self._merge(out[step - t0], boxes, (r0, c0), stop)
+                return
+            ((item, box),) = boxes
+            part = self._read(item, box)
+            if part is not None:
+                out[step - t0][_slices(box, (r0, c0))] = part[0][0]
 
         # A read waits for the network most of its time, so several files are read at once, within
         # the threads terrio may use: one, or Pyodide, which cannot start any, takes none.
@@ -221,13 +241,12 @@ class _AssetReader:
         limit = min((n for n in limits if n is not None), default=None)
         workers = min(limit or _BLOCK_THREADS, _BLOCK_THREADS, len(covering))
         if workers < 2 or sys.platform == "emscripten":
-            for step, box in covering:
-                place(step, box)
+            for step, boxes in covering:
+                place(step, boxes)
             return out
         callers = [dict(env.options) for env in _env_stack()]
-        stop = threading.Event()  # set by the first error: no other read starts
 
-        def one(step: int, box: tuple[int, int, int, int]) -> None:
+        def one(step: int, boxes: list[tuple[int, _Box]]) -> None:
             while not _BLOCK_READS.acquire(timeout=0.1):
                 _check_cancelled()
                 if stop.is_set():
@@ -240,7 +259,7 @@ class _AssetReader:
                         scope.enter_context(Env(**options))
                     if limit is not None:
                         scope.enter_context(thread_limit(limit // workers))
-                    place(step, box)
+                    place(step, boxes)
             except BaseException:
                 stop.set()
                 raise
@@ -251,8 +270,8 @@ class _AssetReader:
         try:
             # Each read runs in a copy of this context: a `terrio.cancel_scope` in effect applies.
             reads = [
-                pool.submit(contextvars.copy_context().run, one, step, box)
-                for step, box in covering
+                pool.submit(contextvars.copy_context().run, one, step, boxes)
+                for step, boxes in covering
             ]
             for read in as_completed(reads):
                 read.result()
@@ -261,19 +280,65 @@ class _AssetReader:
             pool.shutdown(cancel_futures=True)
         return out
 
-    def _read(self, step: int, box: tuple[int, int, int, int]) -> np.ndarray[Any, Any] | None:
-        """The pixels of a time step's item, in the variable's data type.
+    def _merge(
+        self,
+        out: np.ndarray[Any, Any],
+        boxes: list[tuple[int, _Box]],
+        origin: tuple[int, int],
+        stop: threading.Event,
+    ) -> None:
+        """Writes the items of one time step into a block: at each pixel, the first valid one.
 
         Args:
-            step: The time step.
-            box: The (top, bottom, left, right) pixels of the cube to read, in the item's part.
+            out: The block's pixels of the time step, filled.
+            boxes: The items, each with the part of the block it covers.
+            origin: The (row, col) of the block's first pixel in the cube.
+            stop: Set when another time step of the block failed: no other item is read.
+        """
+        missing = np.ones(out.shape, bool)
+        for item, box in boxes:
+            # Read only around the pixels that the items before left out.
+            todo = missing[_slices(box, origin)]
+            rows, cols = np.flatnonzero(todo.any(axis=1)), np.flatnonzero(todo.any(axis=0))
+            if not rows.size:
+                continue
+            if stop.is_set():
+                return
+            top, left = box[0], box[2]
+            box = (
+                top + int(rows[0]),
+                top + int(rows[-1]) + 1,
+                left + int(cols[0]),
+                left + int(cols[-1]) + 1,
+            )
+            read = self._read(item, box, merged=True)
+            if read is None:
+                continue
+            data, invalid = read
+            part = _slices(box, origin)
+            new = missing[part] if invalid is None else missing[part] & ~invalid[0]
+            np.copyto(out[part], data[0], where=new)
+            if self.native.kind == "f":  # a NaN that is not nodata gives way to the next item
+                new = new & ~np.isnan(data[0])
+            missing[part] &= ~new
+
+    def _read(
+        self, item: int, box: _Box, merged: bool = False
+    ) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any] | None] | None:
+        """The pixels of an item, in the variable's data type.
+
+        Args:
+            item: The item.
+            box: The pixels of the cube to read, in the item's part.
+            merged: Whether the invalid pixels are wanted, even when they are not masked.
 
         Returns:
-            numpy.ndarray | None: The pixels, `(1, y, x)`, or None when the item has none there.
+            tuple | None: The pixels, `(1, y, x)`, and which are invalid (None when none is, or
+            they are not wanted); or None when the item has no pixel there.
         """
-        pool, row, col = self.parts[step][:3]
+        pool, row, col = self.parts[item][:3]
         top, bottom, left, right = box
-        grid = None if self.warps is None else self.warps[step]
+        grid = self.warps[item]
         region = (left, top, right - left, bottom - top)
         window = (left - col, top - row, *region[2:])
         if grid is not None:
@@ -300,7 +365,16 @@ class _AssetReader:
                 data, valid = warper._warp_from(raster, None, region, window, [1], init)
                 invalid = ~valid[None]
         del raster  # its cached bytes go now, not after the next read
-        return self._decoded(np.asarray(data), step, invalid)
+        data = np.asarray(data)
+        if grid is None and (self.masked or merged):
+            invalid = self._at_nodata(data, item)
+        return (self._decoded(data, item, invalid) if self.masked else data), invalid
+
+
+def _slices(box: _Box, origin: tuple[int, int]) -> tuple[slice, slice]:
+    """A box of the cube as slices of a block whose first pixel is `origin`."""
+    (top, bottom, left, right), (row, col) = box, origin
+    return slice(top - row, bottom - row), slice(left - col, right - col)
 
 
 def _read_options() -> contextlib.AbstractContextManager[Any]:
@@ -815,9 +889,9 @@ def _normalized_chunks(
     count = math.prod(len(sizes) for sizes in norm)
     if count > _MANY_CHUNKS:
         warnings.warn(
-            f"the cube is {shape[1]} x {shape[2]} pixels and {shape[0]} items, {count} chunks per "
-            "asset, and dask's list of them takes over 1 kB each: pass geometry to cover an area "
-            "only, or larger chunks",
+            f"the cube is {shape[1]} x {shape[2]} pixels and {shape[0]} time steps, {count} "
+            "chunks per asset, and dask's list of them takes over 1 kB each: pass geometry to "
+            "cover an area only, or larger chunks",
             stacklevel=3,
         )
     return tuple(norm)
@@ -855,6 +929,7 @@ def open_stac(
     dst_crs: Any = None,
     resolution: float | Sequence[float] | None = None,
     resampling: Resampling | str = Resampling.nearest,
+    merge_days: bool = False,
     chunks: Any = True,
     masked: bool = False,
     mask_and_scale: bool = False,
@@ -864,9 +939,9 @@ def open_stac(
     The items' assets must share one CRS and one pixel lattice (the same pixel size, origins a
     whole number of pixels apart), as the tiles of a Sentinel-2 UTM zone do; with `dst_crs`,
     items in other CRSs (the tiles of the next zone) are reprojected onto it. Each item is one
-    time step (tiles of one acquisition are separate steps). Pixels are read when computed: one
-    dask task per variable and chunk reads the windows of the items covering the chunk, with the
-    tiles it needs only, from local files or remote COGs.
+    time step, unless `merge_days` makes one of the tiles of a day. Pixels are read when
+    computed: one dask task per variable and chunk reads the windows of the items covering the
+    chunk, with the tiles it needs only, from local files or remote COGs.
 
     The earliest item kept (the first item, below; with `dst_crs`, the earliest one in it, if
     any) sets each asset's data type, nodata value and chunk alignment (when every item kept is
@@ -900,6 +975,12 @@ def open_stac(
             and other resolutions are not supported).
         resampling: How items in other CRSs are resampled (a name or a
             `terrio.rio.enums.Resampling`).
+        merge_days: Make one time step of the items of each day, such as the tiles of one
+            satellite pass: the solar day at the cube's centre, which a pass near midnight UTC
+            does not split. Each pixel is the first valid one, from the items in the cube's CRS,
+            then from the reprojected ones, in time order; an item is read only where the ones
+            before left pixels out. A pixel valid in none of them is as one no item covers. The
+            step has the `time` of its earliest item, and their ids joined with commas as `id`.
         chunks: `True` or `"auto"` for whole multiples of the source tiles, aligned with the
             first item's tiles, one time step per chunk; or an int, a tuple or a dict of `time`,
             `y` and `x` as dask takes them.
@@ -913,8 +994,9 @@ def open_stac(
             can differ, as Sentinel-2's offsets do since 2022).
 
     Returns:
-        xarray.Dataset: The cube, with the coordinates `time` (the items' datetimes, UTC, sorted),
-        `id` (the item ids along `time`), `y`, `x` and the CRS as `spatial_ref`.
+        xarray.Dataset: The cube, with the coordinates `time` (the items' datetimes, UTC, sorted;
+        one per day with `merge_days`), `id` (the item ids along `time`), `y`, `x` and the CRS as
+        `spatial_ref`.
 
     Raises:
         ValueError: If an item is in another CRS and `dst_crs` is not given, no item is in
@@ -1056,8 +1138,20 @@ def open_stac(
         col0, col1 = min(b[2] for b in boxes), max(b[3] for b in boxes)
         past = len(lattice) < len(boxes) and _past_edge(grid_crs, cube_bounds())
     keep.sort(key=lambda i: (records[i].time, records[i].id))
-    shape = (len(keep), row1 - row0, col1 - col0)
     transform = Affine(t0.a, 0.0, t0.c + col0 * t0.a, 0.0, t0.e, t0.f + row0 * t0.e)
+
+    steps = [[k] for k in range(len(keep))]  # the items of each time step, as indices of `keep`
+    if merge_days:
+        x, y = t0.c + (col0 + col1) / 2 * t0.a, t0.f + (row0 + row1) / 2 * t0.e
+        (lon,), _ = warp.transform(ref_wkt, "EPSG:4326", [x], [y])
+        ahead = np.timedelta64(round(lon / 15 * 3600e9), "ns")  # the solar time there, from UTC
+        days: dict[Any, list[int]] = {}
+        for k, i in enumerate(keep):
+            days.setdefault((records[i].time + ahead).astype("datetime64[D]"), []).append(k)
+        steps = list(days.values())
+    times = [records[keep[step[0]]].time for step in steps]
+    ids = [",".join(records[keep[k]].id for k in step) for step in steps]
+    shape = (len(steps), row1 - row0, col1 - col0)
 
     # One file per asset is opened for its type, nodata and tiles (a header read): the earliest
     # item's that is read as it is, when there is one.
@@ -1078,18 +1172,16 @@ def open_stac(
         dtype = np.dtype(src.dtypes[0])
         nodata0 = _nodata(first[name], dtype, src.nodata)
         fill = nodata0 if nodata0 is not None else 0
-        decode: list[tuple[Any, float, float]] | None = None
-        if masked:
-            decode = []
-            for i in keep:
-                e = records[i].entries[name]
-                nodata = _nodata(e, dtype, src.nodata)
-                scale = e.scale if e.scale is not None else float(src.scales[0])
-                offset = e.offset if e.offset is not None else float(src.offsets[0])
-                decode.append((nodata, scale, offset) if mask_and_scale else (nodata, 1.0, 0.0))
+        decode: list[tuple[Any, float, float]] = []
+        for i in keep:
+            e = records[i].entries[name]
+            nodata = _nodata(e, dtype, src.nodata)
+            scale = e.scale if e.scale is not None else float(src.scales[0])
+            offset = e.offset if e.offset is not None else float(src.offsets[0])
+            decode.append((nodata, scale, offset) if mask_and_scale else (nodata, 1.0, 0.0))
         # Packed back into the native type only when one nodata, scale and offset fit every item;
         # otherwise (or without nodata for the NaNs) the floats are written.
-        packed = decode is not None and nodata0 is not None and len(set(decode)) == 1
+        packed = masked and nodata0 is not None and len(set(decode)) == 1
         parts = []
         warps: list[dict[str, Any] | None] = []
         for i in keep:
@@ -1133,7 +1225,7 @@ def open_stac(
 
         # On the tiles of that first item, whose block size this is.
         first_row, first_col = lattice.get((lead[name], name), (row0, col0))
-        native, out_dtype = dtype, dtype
+        out_dtype = dtype
         if masked:
             out_dtype, fill = maybe_promote(dtype)
         # Sized for the blocks computed: a masked uint8 asset's are float32, 4 times larger.
@@ -1142,7 +1234,7 @@ def open_stac(
         )
         encoding: dict[str, Any] = {}
         if packed:
-            assert decode is not None and nodata0 is not None
+            assert nodata0 is not None
             encoding["dtype"] = dtype
             encoding["_FillValue"] = dtype.type(nodata0)
             scale, offset = decode[0][1:]
@@ -1150,10 +1242,16 @@ def open_stac(
                 encoding["scale_factor"] = scale
             if offset != 0:
                 encoding["add_offset"] = offset
+        # In a time step, the items read as they are come first.
+        warped = [w is not None for w in warps]
+        order = [sorted(step, key=warped.__getitem__) for step in steps]
         token = tokenize(
+            order,
+            merge_days,
             [p[0].path for p in parts],
             [p[1:] for p in parts],
             norm,
+            masked,
             decode,
             str(out_dtype),
             fill,
@@ -1161,7 +1259,7 @@ def open_stac(
             warps,
         )
         array = dask.array.map_blocks(  # type: ignore[no-untyped-call]
-            _AssetReader(parts, out_dtype, fill, native, decode, warps if any(warps) else None),
+            _AssetReader(order, merge_days, parts, out_dtype, fill, dtype, masked, decode, warps),
             chunks=norm,
             dtype=out_dtype,
             meta=np.empty((0, 0, 0), out_dtype),
@@ -1175,8 +1273,8 @@ def open_stac(
             attrs["long_name"] = title
         data_vars[name] = xarray.Variable(("time", "y", "x"), array, attrs, encoding)
     coords: dict[Any, Any] = {
-        "time": ("time", np.array([records[i].time for i in keep], dtype="datetime64[ns]")),
-        "id": ("time", [records[i].id for i in keep]),
+        "time": ("time", np.array(times, dtype="datetime64[ns]")),
+        "id": ("time", ids),
         **generate_spatial_coords(affine=transform, width=shape[2], height=shape[1]),
     }
     ds = xarray.Dataset(data_vars, coords)

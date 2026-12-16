@@ -1328,3 +1328,176 @@ def test_a_forked_child_does_not_wait_for_its_parents_reads(items):
     finally:
         for _ in range(16):
             _stac._BLOCK_READS.release()
+
+
+@pytest.mark.parametrize("chunks", [(1, 64, 64), (1, 100, 350), (-1, 300, 70)])
+@pytest.mark.parametrize("zone_first", [True, False])
+@pytest.mark.parametrize("options", [{}, {"masked": True}, {"mask_and_scale": True}])
+@pytest.mark.parametrize("nodata", [True, False])
+def test_merged_days_hold_the_first_valid_pixel_of_their_items(
+    items, next_zone, tmp_path, chunks, zone_first, options, nodata
+):
+    # 5 July: "a", "c" and the next zone's item, overlapping; 3 July: "b" alone.
+    other = next_zone("2023-07-05T09:00:00Z" if zone_first else "2023-07-05T12:00:00Z")
+    cube = [other, *copy.deepcopy(items)]
+    for k, item in enumerate(cube):  # each with its own scale, and one with its own nodata
+        band = {"nodata": 0 if k else 4000, "scale": 0.5 + k, "offset": -k}
+        if not nodata:  # nor in the files: each item covers its whole extent
+            del band["nodata"]
+            path = tmp_path / f"{item['id']}.tif"
+            with rio.open(item["assets"]["red"]["href"]) as src:
+                profile, pixels = {**src.profile, "nodata": None}, src.read()
+            with rio.open(path, "w", **profile) as dst:
+                dst.write(pixels)
+            item["assets"]["red"]["href"] = str(path)
+        item["assets"]["red"]["raster:bands"] = [band]
+    kw = dict(dst_crs="EPSG:32631", **options)
+    steps = txr.open_stac(cube, ["red"], **{**kw, "masked": True}).red.compute()
+    merged = txr.open_stac(cube, ["red"], merge_days=True, chunks=chunks, **kw)
+    assert list(merged.id.values) == ["b", "z,a,c" if zone_first else "a,c,z"]
+    first = "2023-07-05T09:00" if zone_first else "2023-07-05T10:30"
+    assert str(merged.time.values[1]).startswith(first)
+    # The items in the cube's CRS come first, whatever their times.
+    by_id = {str(i): steps[k].values for k, i in enumerate(steps.id.values)}
+    expected = by_id["a"]
+    for name in ("c", "z"):
+        expected = np.where(np.isnan(expected), by_id[name], expected)
+    assert np.isnan(expected).any()
+    assert all((expected == by_id[name]).sum() > 1000 for name in ("a", "c", "z"))
+    if not options:
+        expected = np.nan_to_num(expected, nan=0)
+        by_id["b"] = np.nan_to_num(by_id["b"], nan=0)
+    np.testing.assert_array_equal(merged.red[1], expected)
+    np.testing.assert_array_equal(merged.red[0], by_id["b"])
+
+
+def _one_day(tmp_path, pixels, nodata=None):
+    """Items of one day on one grid, one for each array of pixels, in time order."""
+    day = []
+    for k, data in enumerate(pixels):
+        path, grid = str(tmp_path / f"{k}.tif"), _transform(0, 0)
+        profile = dict(driver="GTiff", height=SIZE, width=SIZE, count=1, crs="EPSG:32631")
+        tiles = dict(tiled=True, blockxsize=64, blockysize=64)
+        with rio.open(
+            path, "w", dtype=data.dtype, transform=grid, nodata=nodata, **profile, **tiles
+        ) as dst:
+            dst.write(data, 1)
+        day.append(_item(str(k), f"2023-07-05T10:30:0{k}Z", lambda n, b, path=path: path, grid))
+    return day
+
+
+def test_a_merged_item_is_read_only_where_pixels_are_missing(tmp_path, monkeypatch):
+    pixels = [np.full((SIZE, SIZE), k + 1, "uint16") for k in range(3)]
+    pixels[0][:5, :7] = 0
+    reads, real = [], _stac._AssetReader._read
+
+    def read(self, item, box, merged=False):
+        reads.append((item, box))
+        return real(self, item, box, merged)
+
+    monkeypatch.setattr(_stac._AssetReader, "_read", read)
+    ds = txr.open_stac(_one_day(tmp_path, pixels, 0), ["red"], merge_days=True, chunks=-1)
+    red = ds.red.values[0]
+    assert (red[:5, :7] == 2).all() and (red == 1).sum() == SIZE * SIZE - 35
+    assert reads == [(0, (0, SIZE, 0, SIZE)), (1, (0, 5, 0, 7))]  # the third is not read
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("nodata", [None, -9999.0, np.nan])
+def test_a_nan_gives_way_to_the_next_item_of_the_day(tmp_path, nodata, masked):
+    first, second = (np.full((SIZE, SIZE), v, "float32") for v in (1.0, 2.0))
+    first[:10] = np.nan
+    second[:5] = np.nan
+    day = _one_day(tmp_path, (first, second), nodata)
+    red = txr.open_stac(day, ["red"], merge_days=True, masked=masked, chunks=(1, 64, 64)).red[0]
+    assert np.isnan(red[:5]).all()  # not 0, which no file has there
+    assert (red[5:10] == 2).all() and (red[10:] == 1).all()
+
+
+def test_no_other_item_of_a_day_is_read_after_an_error(tmp_path, monkeypatch):
+    # Two days of two items, each needed. The error comes while the other day's first is read.
+    day = _one_day(tmp_path, [np.zeros((SIZE, SIZE), "uint16")] * 2, 0)
+    cube = [*day, *copy.deepcopy(day)]
+    for k, item in enumerate(cube):
+        item["id"] = str(k)
+        item["properties"]["datetime"] = f"2023-07-0{5 + k // 2}T10:30:0{k}Z"
+    started, failed, real = [], threading.Event(), _stac._AssetReader._read
+
+    def read(self, item, box, merged=False):
+        started.append(item)
+        if item == 2:
+            failed.set()
+            raise ValueError("bad file")
+        assert failed.wait(20)
+        time.sleep(0.2)
+        return real(self, item, box, merged)
+
+    red = txr.open_stac(cube, ["red"], merge_days=True, chunks=-1).red
+    monkeypatch.setattr(_stac._AssetReader, "_read", read)
+    with pytest.raises(ValueError, match="bad file"):
+        red.compute(scheduler="synchronous")
+    assert sorted(started) == [0, 2]
+
+
+def test_each_asset_of_a_day_starts_with_its_items_in_the_cubes_crs(items, next_zone):
+    here, there = items[0], next_zone("2023-07-05T10:30:05Z")
+
+    def asset(item, name):
+        props = {k: v for k, v in item["properties"].items() if k.startswith("proj:")}
+        return {**item["assets"][name], **props}
+
+    # One item has "red" in the cube's CRS and "nir" in the other, the next one the opposite.
+    one, two = copy.deepcopy(here), copy.deepcopy(there)
+    one["assets"] = {"red": asset(here, "red"), "nir": asset(there, "nir")}
+    two["assets"] = {"red": asset(there, "red"), "nir": asset(here, "nir")}
+    kw = dict(dst_crs="EPSG:32631")
+    whole = txr.open_stac(items[:1], ["red", "nir"], **kw).compute()
+    day = txr.open_stac([one, two], ["red", "nir"], merge_days=True, **kw).compute()
+    day = day.sel(x=whole.x, y=whole.y)
+    for name in ("red", "nir"):
+        valid = whole[name].values[0] != 0
+        assert (day[name].values[0][valid] == whole[name].values[0][valid]).all()
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("chunks", [-1, (1, 64, 64)])
+def test_a_day_of_one_item_has_the_cubes_nodata_too(tmp_path, chunks, masked):
+    pixels = [np.full((SIZE, SIZE), k + 1, "uint16") for k in range(2)]
+    pixels[1][:5] = 9999
+    first, other = _one_day(tmp_path, pixels, 0)
+    other["assets"]["red"]["raster:bands"] = [{"nodata": 9999}]
+    other["properties"]["datetime"] = "2023-07-06T10:30:00Z"
+    kw = dict(chunks=chunks, masked=masked)
+    each = txr.open_stac([first, other], ["red"], **kw).red
+    days = txr.open_stac([first, other], ["red"], merge_days=True, **kw).red
+    assert each.data.name != days.data.name  # not the same pixels, so not the same dask keys
+    none = np.nan if masked else 0
+    np.testing.assert_array_equal(days[1, :5], np.full((5, SIZE), none))
+    np.testing.assert_array_equal(each[1, :5], np.full((5, SIZE), none if masked else 9999))
+    np.testing.assert_array_equal(days[:, 5:], each[:, 5:])
+
+
+def test_the_solar_day_counts_fractions_of_a_second(tmp_path):
+    # At 0.001 degrees east, solar time is 0.24 s ahead of UTC: both are on 6 July.
+    grid, path = Affine(1e-5, 0.0, 0.0, 0.0, -1e-5, 1e-3), str(tmp_path / "a.tif")
+    _write(path, 0, grid, crs="EPSG:4326")
+    whens = ("2023-07-05T23:59:59.900Z", "2023-07-06T00:00:00.100Z")
+    cube = [
+        _item(str(k), when, lambda n, b: path, grid, crs="EPSG:4326")
+        for k, when in enumerate(whens)
+    ]
+    assert list(txr.open_stac(cube, ["red"], merge_days=True).id.values) == ["0,1"]
+
+
+def test_days_are_solar_days_at_the_cube(tmp_path):
+    # 23:50 and 00:10 UTC at 177 degrees east: one pass, around noon there.
+    cube = []
+    for k, when in enumerate(("05T23:50:00Z", "06T00:10:00Z", "06T23:50:00Z")):
+        path, grid = str(tmp_path / f"{k}.tif"), _transform(150 * k, 0)
+        _write(path, k, grid, crs="EPSG:32660")
+        cube.append(
+            _item(str(k), f"2023-07-{when}", lambda n, b, path=path: path, grid, crs="EPSG:32660")
+        )
+    ds = txr.open_stac(cube, ["red"], merge_days=True)
+    assert list(ds.id.values) == ["0,1", "2"]
+    assert [str(t)[:16] for t in ds.time.values] == ["2023-07-05T23:50", "2023-07-06T23:50"]
