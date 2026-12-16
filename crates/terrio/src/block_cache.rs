@@ -858,8 +858,18 @@ pub(crate) fn insert_within(handle: u64, ifd: usize, chunk: u32, samples: Decodi
     drop(evicted);
 }
 
-/// [`insert_within`] for a Zarr chunk decoded from a file with `stamp` by the array `owner`.
-pub(crate) fn insert_stamped(handle: u64, ifd: usize, chunk: u32, samples: DecodingResult, (owner, stamp): (u64, u64), most: u64) {
+/// [`insert_within`] for a Zarr chunk decoded from a file with `stamp` by the array `owner`. The byte
+/// buffers of the chunks it evicts that no reader holds any longer are handed to `reuse` (after the
+/// lock is released) rather than freed, so that the caller's next chunk fills pages already mapped.
+pub(crate) fn insert_stamped(
+    handle: u64,
+    ifd: usize,
+    chunk: u32,
+    samples: DecodingResult,
+    (owner, stamp): (u64, u64),
+    most: u64,
+    reuse: impl FnMut(Vec<u8>),
+) {
     if max_bytes() == 0 {
         return;
     }
@@ -869,7 +879,13 @@ pub(crate) fn insert_stamped(handle: u64, ifd: usize, chunk: u32, samples: Decod
         let value = CachedChunk { stamp, owner, ..CachedChunk::new(samples, (len, 1)) };
         cache().insert_within_evicting(handle, ifd, chunk, value, most, &mut evicted);
     }
-    drop(evicted);
+    evicted
+        .into_iter()
+        .filter_map(|c| match Arc::try_unwrap(c).ok()?.samples {
+            DecodingResult::U8(bytes) => Some(bytes),
+            _ => None,
+        })
+        .for_each(reuse);
 }
 
 /// Caches the rows from `first_row` on of a decoded image of size `dims`, as [`insert`] caches a
@@ -1493,6 +1509,34 @@ pub(crate) mod tests {
         assert_eq!(parse_gdal_cachemax("1G"), Some(1 << 30));
         assert_eq!(parse_gdal_cachemax("5%"), None);
         assert_eq!(parse_gdal_cachemax("x"), None);
+    }
+
+    /// A kept Zarr chunk that evicts others hands their byte buffers back for reuse, except one a
+    /// reader still holds, which is left to it.
+    #[test]
+    fn a_kept_zarr_chunk_hands_back_the_buffers_it_evicts() {
+        let _serial = cache_test_guard(cost(3000));
+        let handle = new_handle();
+        let kept = |i: u32, n: usize, reused: &mut Vec<(usize, usize)>| {
+            insert_stamped(handle, 0, i, chunk(n, i as u8), (handle, 0), u64::MAX, |b| reused.push((b.len(), b.capacity())));
+        };
+        let mut reused = Vec::new();
+        kept(0, 1000, &mut reused);
+        kept(1, 1000, &mut reused);
+        assert!(reused.is_empty(), "nothing evicted yet: {reused:?}");
+        // Chunk 0, the least recently used, goes: its buffer comes back whole.
+        kept(2, 1500, &mut reused);
+        assert_eq!(reused, [(1000, 1000)]);
+        // Chunk 1 goes next (chunk 2 used after it), but a reader still holds it: it is not handed
+        // back.
+        let held = get(handle, 0, 1).expect("chunk 1 is kept");
+        assert!(get(handle, 0, 2).is_some());
+        reused.clear();
+        kept(3, 1000, &mut reused);
+        assert!(reused.is_empty(), "a held chunk was handed back: {reused:?}");
+        assert!(matches!(&held.samples, DecodingResult::U8(b) if b.len() == 1000 && b[0] == 1));
+        assert!(get(handle, 0, 1).is_none() && get(handle, 0, 2).is_some() && get(handle, 0, 3).is_some());
+        remove_handle(handle);
     }
 
     fn assert_lru_integrity(c: &Cache) {
