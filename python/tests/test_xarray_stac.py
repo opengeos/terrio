@@ -1683,6 +1683,116 @@ def test_a_resampling_of_a_band_not_read_is_an_error(pyramids):
         txr.open_stac(pyramids[:1], ["red"], resampling={"red": "gauss"})
 
 
+def _grid(crs, transform, height, width):
+    da = xr.DataArray(
+        np.zeros((height, width), "uint8"),
+        dims=("y", "x"),
+        coords={
+            "y": transform.f + transform.e * (np.arange(height) + 0.5),
+            "x": transform.c + transform.a * (np.arange(width) + 0.5),
+        },
+    )
+    return da.terrio.write_crs(crs)
+
+
+# Per grid: its CRS, transform, shape, and the levels `red` and `nir` are read from. The last ones
+# are in a CRS that no item is in.
+GRIDS = {
+    "the lattice": ("EPSG:32631", (10, 0, X0 + 400, 0, -10, Y0 - 250), (165, 220), (None, None)),
+    "between pixels": ("EPSG:32631", (10, 0, X0 + 403, 0, -10, Y0 - 254), (165, 220), (None, None)),
+    "upwards": ("EPSG:32631", (10, 0, X0 + 400, 0, 10, Y0 - 1900), (165, 220), (None, None)),
+    "coarser": ("EPSG:32631", (40, 0, X0 + 403, 0, -40, Y0 - 254), (41, 55), (1, 0)),
+    "next zone": ("EPSG:32632", (10, 0, 2600, 0, -10, 4616000), (200, 260), (None, None)),
+    "EPSG:3035": ("EPSG:3035", (12, 0, 3735900, 0, -12, 2076800), (180, 210), (None, None)),
+    "degrees": ("EPSG:4326", (1e-4, 0, 3.004, 0, -1e-4, 41.548), (180, 260), (None, None)),
+}
+
+
+@pytest.mark.parametrize("name", GRIDS)
+@pytest.mark.parametrize("resampling", ["nearest", "bilinear", "average"])
+def test_a_cube_takes_the_grid_of_another_array(pyramids, name, resampling):
+    from terrio.rio.warp import Resampling, reproject
+
+    crs, transform, shape, levels = GRIDS[name]
+    transform = Affine(*map(float, transform))
+    like = _grid(crs, transform, *shape)
+    ds = txr.open_stac(pyramids, ["red", "nir"], like=like, resampling=resampling, chunks=-1)
+    xr.align(ds, like, join="exact")
+    assert ds.terrio.crs == like.terrio.crs
+    assert ds.terrio.transform().almost_equals(transform, 1e-6)
+    seen = 0
+    for j, band in enumerate(("red", "nir")):
+        for k, when in enumerate(ds.id.values):
+            level = levels[j] if when != "c" else None
+            path = next(i for i in pyramids if i["id"] == when)["assets"][band]["href"]
+            expected = np.zeros(shape, "uint16")
+            with rio.open(path, **({} if level is None else {"overview_level": level})) as src:
+                reproject(
+                    src.read(1),
+                    expected,
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    src_nodata=0,
+                    dst_transform=ds.terrio.transform(),
+                    dst_crs=crs,
+                    dst_nodata=0,
+                    resampling=Resampling[resampling],
+                )
+            seen += (expected != 0).sum()
+            np.testing.assert_array_equal(ds[band][k], expected, f"{when} {band}")
+    assert seen > 1000
+    small = txr.open_stac(
+        pyramids, ["red", "nir"], like=like, resampling=resampling, chunks={"y": 64, "x": 64}
+    )
+    xr.testing.assert_identical(small.compute(), ds.compute())
+
+
+def test_a_cube_like_a_part_of_another_is_that_part(pyramids):
+    ds = txr.open_stac(pyramids, ["red", "nir"], dst_crs="EPSG:32631")
+    part = ds.isel(x=slice(30, 150), y=slice(20, 99))
+    again = txr.open_stac(pyramids[:3], ["red", "nir"], like=part).compute()
+    expected = part.sel(time=again.time).compute()
+    for band in ("red", "nir"):
+        np.testing.assert_array_equal(again[band], expected[band])
+    xr.align(again, part.red.isel(time=0), join="exact", exclude=["time"])
+
+
+def test_a_day_like_another_cube(pyramids):
+    pyramids = copy.deepcopy(pyramids)
+    for k, item in enumerate(pyramids):
+        item["properties"]["datetime"] = f"2023-07-01T10:30:0{k}Z"
+    crs, transform, shape, _ = GRIDS["EPSG:3035"]
+    like = _grid(crs, Affine(*map(float, transform)), *shape)
+    items = txr.open_stac(pyramids, ["red"], like=like).red.compute()
+    day = txr.open_stac(pyramids, ["red"], like=like, merge_days=True, masked=True).red
+    expected = np.zeros(shape, "uint16")
+    for step in items:
+        expected = np.where(expected == 0, step, expected)
+    np.testing.assert_array_equal(day[0].fillna(0), expected)
+
+
+def test_a_grid_that_cannot_be_taken_is_an_error(pyramids):
+    like = _grid("EPSG:32631", Affine(10.0, 0.0, X0, 0.0, -10.0, Y0), 20, 30)
+    for other in (
+        {"geometry": (X0, Y0 - 100, X0 + 100, Y0)},
+        {"crs": "EPSG:32631"},
+        {"dst_crs": "EPSG:32631"},
+        {"resolution": 10},
+    ):
+        with pytest.raises(ValueError, match="like sets the grid"):
+            txr.open_stac(pyramids, ["red"], like=like, **other)
+    with pytest.raises(ValueError, match="like has no CRS"):
+        txr.open_stac(
+            pyramids,
+            ["red"],
+            like=xr.DataArray(like.values, like.coords, like.dims).drop_vars("spatial_ref"),
+        )
+    with pytest.raises(ValueError, match="like needs x and y coordinates"):
+        txr.open_stac(pyramids, ["red"], like=like.drop_vars(["x", "y"]))
+    with pytest.raises(NoDataInBounds):
+        txr.open_stac(pyramids, ["red"], like=like.assign_coords(x=like.x + 1e6))
+
+
 def test_a_band_alone_is_enlarged_to_a_finer_resolution(pyramids):
     nir = txr.open_stac(pyramids[:1], ["nir"])
     ds = txr.open_stac(pyramids[:1], ["nir"], resolution=10)

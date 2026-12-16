@@ -759,6 +759,15 @@ def _lattice(ref: _Entry, entry: _Entry) -> _Box:
     return round(row), round(row) + entry.shape[0], round(col), round(col) + entry.shape[1]
 
 
+def _on_lattice(ref: _Entry, entry: _Entry) -> bool:
+    """Whether an entry of the reference's CRS and pixel size is on its lattice."""
+    try:
+        _lattice(ref, entry)
+    except ValueError:
+        return False
+    return True
+
+
 def _resampled_box(ref: _Entry, entry: _Entry) -> _Box:
     """The (row0, row1, col0, col1) an entry of another pixel size covers on that lattice.
 
@@ -988,6 +997,25 @@ def _normalized_chunks(
     return tuple(norm)
 
 
+def _cube_like(like: xarray.DataArray | xarray.Dataset) -> tuple[_Entry, Any, Any]:
+    """The grid of an array as an entry, and its x and y coordinates.
+
+    Raises:
+        ValueError: If it has no CRS, no x and y coordinates, or a rotated grid.
+    """
+    grid = like.terrio
+    if grid.crs is None:
+        raise ValueError("like has no CRS: set it with .terrio.write_crs")
+    # `in`: xarray makes up the coordinates of a dimension that has none.
+    known = grid.x_dim in like.coords and grid.y_dim in like.coords
+    # From the coordinates: the written transform is that of the array before any selection.
+    transform = grid.transform(recalc=True)
+    if not known or transform.b != 0 or transform.d != 0:
+        raise ValueError("like needs x and y coordinates, of a grid that is not rotated")
+    entry = _Entry("like", "like", "", grid.crs, transform, grid.shape)
+    return entry, like[grid.x_dim].values, like[grid.y_dim].values
+
+
 def _method(resampling: Resampling | str) -> Resampling:
     """A resampling method from its name or value.
 
@@ -1026,6 +1054,7 @@ def open_stac(
     crs: Any = None,
     dst_crs: Any = None,
     resolution: float | Sequence[float] | None = None,
+    like: xarray.DataArray | xarray.Dataset | None = None,
     resampling: Resampling | str | Mapping[str, Resampling | str] = Resampling.nearest,
     merge_days: bool = False,
     chunks: Any = True,
@@ -1078,6 +1107,11 @@ def open_stac(
             of it, and each file is resampled from its coarsest overview whose pixels are not
             larger (by over a tenth of a full-resolution pixel: `gdalwarp`'s rule), or from its
             full resolution when it has none.
+        like: A DataArray or Dataset with a CRS, whose grid the cube takes: its CRS, pixels and
+            extent, with the same `x` and `y` coordinates, to compute on both together (Landsat
+            on a cube of Sentinel-2). Instead of `geometry`, `crs`, `dst_crs` and `resolution`; no
+            item has to be in its CRS. The items with its pixels are read as they are, the others
+            are resampled as with a `resolution`.
         resampling: How items in other CRSs, assets of larger pixels, and all at another
             `resolution`, are resampled (a name or a `terrio.rio.enums.Resampling`), or a dict of
             one per asset, with `"*"` for the others (default: nearest): `{"scl": "nearest", "*":
@@ -1110,7 +1144,9 @@ def open_stac(
             `dst_crs`, an item is off the pixel lattice, the items of an asset have several pixel
             sizes and `resolution` is not given, an asset has several bands, an item
             lacks an asset or a datetime, `resampling` is not one `terrio.rio.warp` supports, or
-            an asset to resample is not of 8 to 64 bit integers, float32 or float64.
+            `like` has no CRS, no `x` and `y` coordinates or a rotated grid, or is given with
+            another grid option, or an asset to resample is not of 8 to 64 bit integers, float32
+            or float64.
         NoDataInBounds: If no item touches `geometry`.
         TypeError: If `items` is not STAC items.
     """
@@ -1122,6 +1158,13 @@ def open_stac(
     masked = masked or mask_and_scale
     given = resampling if isinstance(resampling, Mapping) else {"*": resampling}
     by_key = {key: _method(value) for key, value in given.items()}
+    cube: _Entry | None = None
+    if like is not None:
+        if any(v is not None for v in (geometry, crs, dst_crs, resolution)):
+            raise ValueError("like sets the grid: pass no geometry, crs, dst_crs or resolution")
+        cube, like_x, like_y = _cube_like(like)
+        geometry, crs = _extent(cube), cube.crs
+        dst_crs = crs
     if dst_crs is not None:
         dst_crs = crs_from_user_input(dst_crs)
     dicts = _item_dicts(items)
@@ -1155,8 +1198,8 @@ def open_stac(
     entries = [e for r in records for e in r.entries.values()]
     first_crs = entries[0].crs
     assert first_crs is not None
-    ref = _finest(entries, first_crs)
-    if dst_crs is not None:
+    ref = cube or _finest(entries, first_crs)
+    if cube is None and dst_crs is not None:
         same = _finest(entries, dst_crs)
         if same is None:  # an item the area misses sets the grid too, opened only if it must be
             others = [
@@ -1182,7 +1225,7 @@ def open_stac(
         for name, entry in rec.entries.items()
         if dst_crs is None or entry.crs == ref.crs
     }
-    if resolution is None:  # one finer item does not make the whole cube finer
+    if cube is None and resolution is None:  # one finer item does not make the whole cube finer
         firsts: dict[str, _Entry] = {}
         for (_, name), e in aligned.items():
             one = firsts.setdefault(name, e)
@@ -1195,11 +1238,13 @@ def open_stac(
     resampled = not _same_size(size, _size(ref))
     if resampled:  # the lattice of that pixel size from the CRS's origin, whatever the items
         step = math.copysign(size[0], ref.transform.a), math.copysign(size[1], ref.transform.e)
-        cube = replace(ref, transform=Affine(step[0], 0.0, 0.0, 0.0, step[1], 0.0))
-        _resampled_box(cube, ref)  # checked too when it is not among the items kept
-        ref = cube
+        coarse = replace(ref, transform=Affine(step[0], 0.0, 0.0, 0.0, step[1], 0.0))
+        _resampled_box(coarse, ref)  # checked too when it is not among the items kept
+        ref = coarse
     # Read as they are: the files with the cube's pixels, which are those of the finest.
     stored = {k for k, e in aligned.items() if not resampled and _same_size(size, _size(e))}
+    if cube is not None:  # a file between its pixels is resampled
+        stored = {k for k in stored if _on_lattice(cube, aligned[k])}
     # (item index, asset) -> its box on that lattice.
     lattice = {k: (_lattice if k in stored else _resampled_box)(ref, e) for k, e in aligned.items()}
     assert ref.transform is not None and ref.crs is not None
@@ -1234,6 +1279,8 @@ def open_stac(
         row0, row1 = math.floor(round(rows[0], 6)), math.ceil(round(rows[1], 6))
         col0, col1 = math.floor(round(cols[0], 6)), math.ceil(round(cols[1], 6))
         row1, col1 = max(row1, row0 + 1), max(col1, col0 + 1)
+        if cube is not None and cube.shape is not None:
+            (row1, col1), row0, col0 = cube.shape, 0, 0
         bounds = cube_bounds()
         past = _past_edge(grid_crs, bounds)
 
@@ -1324,7 +1371,7 @@ def open_stac(
             top, bottom, left, right = box or (row0, row1, col0, col1)
             parts.append((pool, top - row0, left - col0, bottom - top, right - left))
             # A sum counts every pixel: it takes none from an overview.
-            choose = resampled and methods[name] != Resampling.sum
+            choose = (resampled or cube is not None) and methods[name] != Resampling.sum
             ratios.append(_ratios(ref, entry) if choose else None)
             if (i, name) in stored:
                 warps.append(None)
@@ -1417,6 +1464,8 @@ def open_stac(
         "id": ("time", ids),
         **generate_spatial_coords(affine=transform, width=shape[2], height=shape[1]),
     }
+    if like is not None:  # those of `like` to the last bit, for xarray to align them
+        coords.update(x=("x", like_x, coords["x"].attrs), y=("y", like_y, coords["y"].attrs))
     ds = xarray.Dataset(data_vars, coords)
     ds.terrio.write_crs(ref.crs, inplace=True)
     ds.terrio.write_transform(transform, inplace=True)

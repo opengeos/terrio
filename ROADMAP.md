@@ -656,7 +656,7 @@ Python:
       CRSs reprojected onto the grid of those in `dst_crs`, the items of a day as one time
       step (`merge_days`), bands of several pixel sizes in one cube, and a finer or coarser
       `resolution` (a coarser one is read from the files' overviews).
-    - [ ] STAC items: a `dst_crs` no item is in, search URLs and signing
+    - [ ] STAC items: a `dst_crs` no item is in (but with `like`), search URLs and signing
       (#1844).
 - [x] terrio's raster operations on the `.terrio` accessor: `dem`, `sieve`, `proximity`,
       `fill_nodata`, `reclassify`, `viewshed` (DataArrays and Datasets, band by band),
