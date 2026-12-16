@@ -982,8 +982,9 @@ fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value]) -> Resu
                     match (&*value, field.field_type) {
                         (FieldValue::Null, _) => {}
                         (FieldValue::Text(_), FieldType::Text) => {}
-                        // The text of an array of arrays or objects (see `end_collection`).
-                        (FieldValue::Text(t), FieldType::Json) if serde_json::from_str::<Value>(t).is_ok_and(|v| v.is_array()) => {}
+                        // The text of an array or object (see `end_collection`), or a string,
+                        // as a JSON field of GDAL's holds it.
+                        (FieldValue::Text(_), FieldType::Json) => {}
                         (FieldValue::Integer(v), FieldType::Float) => *value = FieldValue::Float(*v as f64),
                         (FieldValue::Float(v), FieldType::Integer)
                             if v.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(v) =>
@@ -1123,6 +1124,15 @@ mod tests {
             assert_eq!(text("mixed", 0), Some(json!([1, "a"])));
             assert_eq!(text("links", 0), Some(json!([{"a":1}])));
         }
+        // A property declared an array holding an object or a string keeps its text.
+        let mut r = at_schema(json!({"properties":{"tags":{"type":"array"}}}));
+        let rows = vec![feature(json!(1), json!({"tags":{"a":1}})), feature(json!(2), json!({"tags":"x"}))];
+        accept(&mut r, page(rows, None));
+        let l = r.finish().unwrap().layers.remove(0);
+        let i = l.schema.field_index("tags").unwrap();
+        assert_eq!(l.schema.fields()[i].field_type, FieldType::Json);
+        assert_eq!(l.features[0].attributes[i], FieldValue::Text(r#"{"a":1}"#.into()));
+        assert_eq!(l.features[1].attributes[i], FieldValue::Text("x".into()));
     }
     #[test]
     fn schema_strings_preserve_mixed_text_dates_and_times_without_stringifying_numbers() {

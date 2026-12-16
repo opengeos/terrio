@@ -709,8 +709,9 @@ pub(crate) fn open_bytes_with(bytes: Vec<u8>, name: &str, options: &VectorOpenOp
             let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
             for l in &mut v.layers {
                 if l.name.starts_with("/vsimem/") || l.name.starts_with("terrio-") {
+                    // Layers renamed alike keep the types of the first.
                     if let Some(lists) = v.list_types.remove(&l.name) {
-                        v.list_types.insert(stem.clone(), lists);
+                        v.list_types.entry(stem.clone()).or_insert(lists);
                     }
                     l.name = stem.clone();
                 }
