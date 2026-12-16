@@ -587,6 +587,19 @@ pub(crate) fn declare_list_types(layer: &str, types: Vec<(String, OgrType)>) {
     });
 }
 
+/// Forgets the list fields recorded on this thread for the layers named, which a read left out
+/// (see [`with_list_types`]).
+pub(crate) fn forget_list_types(layers: &[String]) {
+    if layers.is_empty() {
+        return;
+    }
+    LISTS.with(|d| {
+        if let Some(lists) = d.borrow_mut().as_mut() {
+            lists.retain(|(name, _)| !layers.contains(name));
+        }
+    });
+}
+
 /// Records the type GDAL declares for a layer read with these geometries (see
 /// [`with_declared_geometry_types`]).
 fn declare(geom: LayerGeom) {

@@ -467,6 +467,8 @@ Command-group progress:
       fallback record the OGR list type of each list field (`IntegerList`, `Integer64List`,
       `RealList`, `StringList`, `IntegerList(Boolean)`) as GDAL types it, with values as typed
       JSON arrays; Python (`list_types`) and JavaScript (`listTypes`) datasets expose them.
+      Parquet lists of binaries stay JSON text (GDAL: a `StringList` of the raw bytes), and
+      lists of dates and dictionaries, which GDAL leaves out, too.
 - [x] PMTiles and MBTiles archives. Done: raster tiles (PNG, JPEG, WebP) read as rasters with their
       zoom levels as overviews, and vector tiles (MVT) as layers, as GDAL's MBTiles, PMTiles and MVT
       drivers read them; PMTiles read in place over HTTP; rasters written as tile pyramids and vector

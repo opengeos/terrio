@@ -2193,7 +2193,14 @@ pub(crate) fn layer_selection(requested: &[String], available: &[&str], path: Op
     if let Some(missing) = requested.iter().find(|n| !available.iter().any(|l| matches(l, n))) {
         return Err(Error::InvalidArgument(format!("no layer named {missing} (layers: {})", available.join(", "))));
     }
-    Ok(available.iter().map(|l| requested.is_empty() || requested.iter().any(|n| matches(l, n))).collect())
+    let selected: Vec<bool> = available.iter().map(|l| requested.is_empty() || requested.iter().any(|n| matches(l, n))).collect();
+    // The list types recorded for the layers left out are not those of the layers kept, which a
+    // dataset of one layer would otherwise take (see `VectorDataset::with_list_types`).
+    let kept = |name: &str| available.iter().zip(&selected).any(|(l, keep)| *keep && *l == name);
+    let dropped: Vec<String> =
+        available.iter().zip(&selected).filter(|(l, keep)| !**keep && !kept(l)).map(|(l, _)| l.to_string()).collect();
+    crate::drivers::vector::geojson::forget_list_types(&dropped);
+    Ok(selected)
 }
 
 /// Normalizes what drivers leave inconsistent: the layer name and the CRS of formats that are

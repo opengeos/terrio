@@ -226,3 +226,25 @@ fn gml_list_types_are_exported_in_the_schema() {
     let of = |name: &str| fields.iter().find(|f| f.name.as_deref() == Some(name)).unwrap().field_type.as_deref();
     assert_eq!((of("ints"), of("texts"), of("single")), (Some("IntegerList"), Some("StringList"), Some("Integer")));
 }
+
+/// A layer left out of a read gives its list types to no other: a GML file whose layer `a` has a
+/// list field, opened for its layer `b` alone.
+#[test]
+fn list_types_of_layers_left_out_are_not_kept() {
+    let gml = r#"<?xml version="1.0" encoding="utf-8" ?>
+<ogr:FeatureCollection xmlns:ogr="http://ogr.maptools.org/" xmlns:gml="http://www.opengis.net/gml/3.2">
+  <ogr:featureMember><ogr:a gml:id="a.0"><ogr:tags>1</ogr:tags><ogr:tags>2</ogr:tags></ogr:a></ogr:featureMember>
+  <ogr:featureMember><ogr:b gml:id="b.0"><ogr:name>x</ogr:name></ogr:b></ogr:featureMember>
+</ogr:FeatureCollection>
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two.gml");
+    std::fs::write(&path, gml).unwrap();
+    let path = path.to_str().unwrap();
+    let all = terrio::open_vector(path, &Default::default()).unwrap();
+    assert_eq!(all.list_types["a"]["tags"].field_type.name(), "IntegerList");
+    let options = terrio::VectorOpenOptions { layers: vec!["b".into()], ..Default::default() };
+    let b = terrio::open_vector(path, &options).unwrap();
+    assert_eq!(b.layers.len(), 1);
+    assert!(b.list_types.is_empty(), "{:?}", b.list_types);
+}
