@@ -1620,9 +1620,9 @@ Used by:
 - [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
-- [serde 1.0.229](https://github.com/serde-rs/serde)
-- [serde_core 1.0.229](https://github.com/serde-rs/serde)
-- [serde_derive 1.0.229](https://github.com/serde-rs/serde)
+- [serde 1.0.230](https://github.com/serde-rs/serde)
+- [serde_core 1.0.230](https://github.com/serde-rs/serde)
+- [serde_derive 1.0.230](https://github.com/serde-rs/serde)
 - [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [syn 2.0.119](https://github.com/dtolnay/syn)
 - [syn 3.0.10](https://github.com/dtolnay/syn)
@@ -1995,7 +1995,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [byteorder-lite 0.1.0](https://github.com/image-rs/byteorder-lite)
-- [memchr 2.8.3](https://github.com/BurntSushi/memchr)
+- [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 
 ```text
 The MIT License (MIT)
