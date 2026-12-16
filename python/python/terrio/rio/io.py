@@ -3745,6 +3745,9 @@ class DatasetWriter(DatasetReader):
             if self.structure.colormap or self._mask is not None:
                 raise RasterioIOError("a colormap or mask is not written block by block")
             return
+        if self.mode == "r+" and _is_remote(self._path):
+            # An update is written beside the dataset, then renamed over it, which is local.
+            raise RasterioIOError("Write failed: a remote dataset is not updated")
         s = self.structure
         georef, gt, crs = self._georeferencing()
         # The GeoTIFF writer writes `AREA_OR_POINT=Point` as the key RasterPixelIsPoint; other

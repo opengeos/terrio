@@ -447,9 +447,10 @@ Command-group progress:
       xarray on EOPF Sentinel-2 (v2 and sharded GeoZarr v3), NOAA HRRR on S3, CMIP6 on GCS and
       Daymet on Azure
       (`scripts/compare_remote_zarr.py`); remote groups without consolidated metadata listed
-      through the object store's listing (S3 and S3-compatible, Google Cloud Storage, Azure), and
-      a group's arrays listed as GDAL's subdatasets, identical to `gdalinfo` on an OME-Zarr image
-      of EBI's S3 and on CMIP6 on GCS; arrays of more than three dimensions read with their
+      through the object store's listing (S3 and S3-compatible, Google Cloud Storage, Azure); rasters
+      written to S3 and Azure, without overviews; and a group's arrays listed as GDAL's
+      subdatasets, identical to `gdalinfo` on an OME-Zarr image of EBI's S3 and on CMIP6 on GCS;
+      arrays of more than three dimensions read with their
       other dimensions as bands, as GDAL reads them, identical to GDAL on CMIP6's 4D air
       temperature on GCS (37,620 bands, `DIM_*` metadata included). GeoZarr pyramids written in
       bounded memory: a file converted with `OVERVIEW_LEVELS` and a dask array written by blocks
