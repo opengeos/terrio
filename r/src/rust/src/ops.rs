@@ -6,6 +6,7 @@
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
+    Window, WindowOptions,
     crs::{SpatialRef, Transformer},
     formats::VectorDriver,
     ops::{
@@ -17,7 +18,7 @@ use terrio::{
     },
 };
 
-use crate::adapter::{extent_to_r, parse_srs_opt, to_err};
+use crate::adapter::{parse_srs_opt, to_err};
 use crate::rast::TrRast;
 use crate::vect::{TrVect, layer_attributes_to_sexp};
 
@@ -79,6 +80,16 @@ pub fn tr_warp_impl(
     Ok(TrRast::from_dataset(ds))
 }
 
+fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4]) -> savvy::Result<TrRast> {
+    // `gdal raster clip --bbox`: snapped outward; the bbox must lie within the raster.
+    let (gt, width, height, _) = r.grid_metadata()?;
+    let w = bbox_window(&gt, width, height, bbox).map_err(to_err)?;
+    let win = Window::new(w.x, w.y, w.width, w.height);
+    let mut lazy = r.to_lazy_handle()?;
+    let ds = lazy.read_window(win, &WindowOptions { bands: Vec::new(), overview: None }).map_err(to_err)?;
+    Ok(TrRast::from_dataset(ds))
+}
+
 // Crop a raster to `[xmin, xmax, ymin, ymax]` using lazy window reads, with optional polygon masking.
 #[savvy]
 pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
@@ -86,11 +97,7 @@ pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
     if e.len() != 4 {
         return Err(savvy::Error::new("`ext` must have 4 values"));
     }
-    // `gdal raster clip --bbox`: snapped outward; the bbox must lie within the raster.
-    let (gt, width, height, _) = r.grid_metadata()?;
-    let w = bbox_window(&gt, width, height, [e[0], e[2], e[1], e[3]]).map_err(to_err)?;
-    let empty_bands = savvy::OwnedIntegerSexp::new(0)?;
-    r.read_window(w.x as i32, w.y as i32, w.width as i32, w.height as i32, IntegerSexp::try_from(Sexp::from(empty_bands))?, -1, false)
+    crop_bbox_inner(r, [e[0], e[2], e[1], e[3]])
 }
 
 // Crop a raster to a polygon layer's extent (`gdal raster clip --geometry --only-bbox`), or crop
@@ -108,9 +115,7 @@ pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, all_touched: bool) 
         };
         let (min_x, min_y, max_x, max_y) =
             terrio::vector::layer_extent(&work).ok_or_else(|| savvy::Error::new("the vector layer has no geometry"))?;
-        let mut ext_sxp = OwnedRealSexp::new(4)?;
-        ext_sxp.as_mut_slice().copy_from_slice(&extent_to_r(min_x, min_y, max_x, max_y));
-        return tr_crop_bbox_impl(r, RealSexp::try_from(Sexp::from(ext_sxp))?);
+        return crop_bbox_inner(r, [min_x, min_y, max_x, max_y]);
     }
     if all_touched {
         return Err(savvy::Error::new("`all_touched = TRUE` is not supported for cutline masks yet"));
