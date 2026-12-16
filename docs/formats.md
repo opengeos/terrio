@@ -14,7 +14,7 @@ GDAL's drivers (the formats marked * are written that way): see
 | GTiff | GeoTIFF, BigTIFF | ✓ | ✓ | tif, tiff |
 | COG | Cloud Optimized GeoTIFF | ✓ | ✓ | tif, tiff |
 | JP2 | JPEG 2000 | ✓ | ✓ | jp2, j2k |
-| Zarr | Zarr v2 and v3, GeoZarr (`spatial:`, `proj:`, `multiscales`) | ✓ | ✓ | zarr |
+| Zarr | Zarr v2 and v3, GeoZarr (`spatial:`, `proj:`, `multiscales`); local Icechunk repositories (read only) | ✓ | ✓ | zarr |
 | netCDF | netCDF classic and netCDF-4 (groups included); writes CDF-1/2/5 and netCDF-4 | ✓ | ✓ | nc, nc4, cdf |
 | HDF5 | HDF5 datasets, as GDAL's HDF5 driver reads them | ✓ | | h5, hdf5, he5 |
 | GRIB | GRIB editions 1 and 2, as GDAL's GRIB driver reads them | ✓ | ✓ | grb, grb2, grib, grib2 |
@@ -808,6 +808,24 @@ terrio convert dem.zarr preview.tif --overview 0
 terrio convert dem.tif dem_levels.zarr --co FORMAT=ZARR_V3 --co GEOREFERENCING_CONVENTION=SPATIAL_PROJ --co OVERVIEW_LEVELS=2,4 --co MULTISCALES_LAYOUT=LEVEL_GROUPS
 terrio convert dem.tif dem_sharded.zarr --co FORMAT=ZARR_V3 --co COMPRESS=ZSTD --co BLOCKSIZE=256,256 --co SHARD_SIZE=4096
 ```
+
+### Icechunk
+
+A local [Icechunk](https://icechunk.io) repository (Zarr arrays with commits, branches and tags) is
+opened by its directory, as a Zarr store is, whatever its name: `terrio info repo`, or
+`ZARR:"repo":/group/array` for one of its arrays. It is read only, at the last commit of `main` when
+it was opened. A window reads the chunks it covers, found through the repository's manifests.
+
+Format versions 1 and 2 (2.1 included) are read. The next version, whose format is not settled, is
+refused with an error naming its number. Not read yet: repositories on a server or an object store,
+other branches, tags and earlier commits, and virtual chunks (parts of netCDF, HDF5 or TIFF files
+outside the repository), which are an error when a read needs one.
+
+The reader is terrio's own, in pure Rust, from the format's
+[specification](https://icechunk.io/en/stable/reference/spec/) and the FlatBuffers schemas of Icechunk
+2.4.2. The official `icechunk` crate is asynchronous and adds about a hundred crates to terrio's, for
+commits that terrio does not make; `icechunk-format` needs the C Zstandard library and a newer Rust
+than terrio supports. `crates/terrio/src/drivers/icechunk.rs` says what to compare for a new version.
 
 ## STAC
 
