@@ -7757,8 +7757,9 @@ struct Kernel<'a, T> {
     init: (i64, i64),
     /// This window holds every longitude once, so interpolation taps can cross its cut.
     periodic_x: bool,
-    /// Whether source or destination alpha is active (in GDAL 3.13.3, Lanczos then runs
-    /// `GWKResample` instead of `GWKResampleOptimizedLanczos`).
+    /// Whether source or destination alpha is active: GDAL 3.13.3's
+    /// `GWKResampleOptimizedLanczos()`, which every Lanczos warp runs, then has no half-valid
+    /// rejection (GDAL 3.12's kept it).
     has_alpha: bool,
     /// Preserve sequential tap accumulation even for non-`f64` outputs.
     seq_accum: bool,
@@ -8035,8 +8036,8 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         Some(cy[0] * rows[0] + cy[1] * rows[1] + cy[2] * rows[2] + cy[3] * rows[3])
     }
 
-    /// `GWKResample()`: a separable kernel, stretched when downsampling, renormalized over the
-    /// valid pixels.
+    /// `GWKResample()`, and for Lanczos `GWKResampleOptimizedLanczos()`: a separable kernel,
+    /// stretched when downsampling, renormalized over the valid pixels.
     fn general(&self, b: usize, sx: f64, sy: f64) -> Option<f64> {
         // The kernel's weight function, chosen once per sample rather than per tap: each arm
         // compiles a loop with its weights inlined (the same arithmetic, so the same values).
