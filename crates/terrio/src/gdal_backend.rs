@@ -707,16 +707,17 @@ pub(crate) fn open_bytes_with(bytes: Vec<u8>, name: &str, options: &VectorOpenOp
         // Name the layers after the file, not the in-memory path.
         Dataset::Vector(mut v) => {
             let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
+            let mut renamed = Vec::new();
             for l in &mut v.layers {
                 if l.name.starts_with("/vsimem/") || l.name.starts_with("terrio-") {
-                    // Layers renamed alike keep the types of the first.
                     if let Some(lists) = v.list_types.remove(&l.name) {
-                        v.list_types.entry(stem.clone()).or_insert(lists);
+                        renamed.push((stem.clone(), lists.into_iter().collect()));
                     }
                     l.name = stem.clone();
                 }
             }
-            Dataset::Vector(v)
+            // Layers renamed alike keep a field's list type only when they agree on it.
+            Dataset::Vector(v.with_list_types(renamed))
         }
         r => r,
     })
