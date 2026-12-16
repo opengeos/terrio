@@ -681,9 +681,9 @@ fn wkb_to_geojson<'py>(
 /// Instances are immutable and safe to share across threads for coordinate transformations.
 /// Once-per-transformer advisory diagnostics (such as ballpark or outside-area warnings) share
 /// state on the instance, so warning attribution across simultaneous calls from multiple threads
-/// is best-effort: a call that fails while another succeeds can defer that call's warning to a
-/// later call on the same instance. Create one `Transformer` per thread if strict per-call
-/// warning delivery is required.
+/// is best-effort: a call that fails while another succeeds can clear that call's unflushed
+/// warning, which is then reported only if a later call on the same instance records it again.
+/// Create one `Transformer` per thread if strict per-call warning delivery is required.
 #[pyclass(module = "terrio", name = "Transformer", frozen)]
 pub struct PyTransformer {
     /// `None` when the transform is an exact identity operation.

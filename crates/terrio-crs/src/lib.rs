@@ -3090,6 +3090,9 @@ impl Transformer {
     /// Emit recorded diagnostics on the caller's thread. Repeated calls emit only new warnings.
     /// Operations should call this before draining their warning sink; Drop is a fallback.
     pub fn flush_warnings(&self) {
+        // Read bit 2 and the missing-grid names under one lock, so a concurrent rollback
+        // (`restore_diagnostics_on_error`) cannot clear the names between the two reads.
+        let names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
         // Under ONLY_BEST=YES, a missing grid is a refusal (returned as an error from
         // `transform` and `check_policy`), not a fallback warning.
@@ -3098,12 +3101,9 @@ impl Transformer {
         }
         let previous = self.emitted_diagnostics.fetch_or(flags, std::sync::atomic::Ordering::Relaxed);
         let flags = flags & !previous;
-        let missing = if flags & 2 != 0 {
-            let names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default();
-            missing_grid_message(&names)
-        } else {
-            String::new()
-        };
+        let missing = if flags & 2 != 0 { missing_grid_message(names.as_deref().unwrap_or_default()) } else { String::new() };
+        // Release the lock before running the warning handler.
+        drop(names);
         for (bit, message) in [
             (1, "ballpark coordinate operation used between different ellipsoids; datum shift is unknown"),
             (2, missing.as_str()),
@@ -3146,12 +3146,12 @@ impl Transformer {
     pub fn restore_diagnostics_on_error(&self, before: u8) {
         let before_flags = before & Self::DIAGNOSTIC_BITS_MASK;
         let before_checked = (before & Self::MISSING_GRID_CHECKED_BIT) != 0;
+        // Hold the names lock across the bit rollback so it pairs with `record_missing_grid`,
+        // which stores the names and sets bit 2 under the same lock, and with `flush_warnings` /
+        // `check_policy`, which read both under it: bit 2 is never seen set without names.
+        let mut names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let emitted = self.emitted_diagnostics.load(std::sync::atomic::Ordering::Relaxed) & Self::DIAGNOSTIC_BITS_MASK;
         let keep = before_flags | emitted;
-        // Hold the names lock across the bit rollback so it pairs with `record_missing_grid`,
-        // which stores the names and sets bit 2 under the same lock: bit 2 is never left set
-        // without names, and names another thread just recorded are not cleared under its bit.
-        let mut names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = self.diagnostics.fetch_and(keep, std::sync::atomic::Ordering::Relaxed);
         if (keep & 2) == 0 {
             if (prev & 2) != 0 {
@@ -3172,11 +3172,13 @@ impl Transformer {
     /// Return any strict coordinate-operation failure observed by this transformer, including
     /// those encountered by raster workers which represent failed points as invalid pixels.
     pub fn check_policy(&self) -> Result<()> {
+        // Read bit 2 and the names under one lock (see `flush_warnings`).
+        let names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
         if self.policy.only_best && flags & 2 != 0 {
-            let names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default();
-            return Err(Error::MissingGrid(format!("ONLY_BEST=YES: {}", missing_grid_message(&names))));
+            return Err(Error::MissingGrid(format!("ONLY_BEST=YES: {}", missing_grid_message(names.as_deref().unwrap_or_default()))));
         }
+        drop(names);
         self.flush_warnings();
         Ok(())
     }
