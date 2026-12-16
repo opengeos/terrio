@@ -613,8 +613,8 @@ pub struct VectorOpenOptions {
     /// (`OGRLayer::SetSpatialFilterRect` of GDAL 3.13.3). Drivers with spatial indexes
     /// (GeoParquet's bounding-box covering column and row group statistics, GeoPackage's R-tree,
     /// FlatGeobuf's R-tree, Shapefile's `.qix` quadtree and record bounding boxes) also skip
-    /// non-matching records before reading. A CSV or XLSX layer without coordinates has no
-    /// geometry field and keeps every feature, as GDAL refuses the filter there; an attribute-only
+    /// non-matching records before reading. A CSV or XLSX layer without coordinates, or a
+    /// GeoPackage table without a geometry column, has no geometry field and keeps every feature, as GDAL refuses the filter there; an attribute-only
     /// GeoParquet, FlatGeobuf or Shapefile layer comes back empty, where GDAL keeps its rows. The remote
     /// GeoParquet, FlatGeobuf and Shapefile reads, KML/KMZ, remote GML, MVT and tile archives rely
     /// on their own filtering, if any. Callers that need exact geometry intersection rather than envelope
