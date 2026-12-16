@@ -177,7 +177,8 @@ cube.red.mean("time").compute()
   file), item by item: Sentinel-2's offset changed in 2022.
 - `dst_crs` is for an area whose items are in several CRSs, such as Sentinel-2 tiles on both sides
   of a UTM zone boundary: `open_stac(items, ["red"], geometry=area, dst_crs="EPSG:32631")`. It must
-  be the CRS of one item at least. The items in it are read as they are; the others are reprojected
+  be the CRS of one item at least. The items in it are read as they are (without a coarser
+  `resolution`); the others are reprojected
   when computed, each chunk from the window it needs, with `resampling` (default `"nearest"`) and
   the pixels `terrio.rio.warp.reproject` gives for the whole file. Without `geometry`, the cube
   covers all the items; it is lazy, so only the parts selected and computed are read.
@@ -187,11 +188,17 @@ cube.red.mean("time").compute()
   order: each item is read only around the pixels that the ones before left out. A pixel valid in
   none of them is as one no item covers. Without `mask_and_scale`, valid pixels keep their stored
   values, so items of one day should share a scale and offset.
-- Without `dst_crs`, an item in another CRS raises an error naming it, and so does an item of the
-  cube's CRS that is off the lattice. A `resolution` other than the pixel size is not supported,
-  nor search URLs. An item whose footprint touches the geometry is checked against the grid even
-  when none of its pixels is in the cube. Remote files are read in dask's threads, so their
-  credentials come from the environment variables of the process.
+- `resolution` coarser than the items' pixels, such as `resolution=60` for Sentinel-2, reads much
+  less: each file is resampled with `resampling` from its coarsest overview whose pixels are not
+  larger than that (its full resolution when it has none, or for `"sum"`). Bands of several pixel
+  sizes can then share a cube: `open_stac(items, ["red", "swir16"], resolution=20)`. The cube's
+  pixel edges are at whole multiples of the resolution, so cubes of different searches line up.
+- Without `dst_crs`, an item in another CRS raises an error naming it, and so does, without a
+  coarser `resolution`, an item of the cube's CRS that is off the lattice. A `resolution` finer than
+  the pixels of the items in the cube's CRS is not supported, nor search URLs. An item whose
+  footprint touches the geometry is checked against the grid even when none of its pixels is in the
+  cube. Remote files are read in dask's threads, so their credentials come from the environment
+  variables of the process.
 - Hrefs are opened as given, with the process's credentials: any local path, URL or bucket those
   credentials reach. Open items from catalogs you trust.
 

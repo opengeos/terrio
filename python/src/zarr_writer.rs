@@ -12,10 +12,11 @@ use terrio::raster::RasterData;
 use terrio::{DataType, RasterDataset};
 
 /// A new Zarr store whose array is written block by block, in any order and from several threads
-/// (each call releases the GIL), so that an array computed in blocks is never held whole. The store
-/// is complete when it is created, its chunks not yet written reading as the fill value; the chunks of
-/// a block are the bytes that `Raster.write(..., driver="Zarr")` gives them. Overviews (which resample
-/// the whole raster), GCPs and complex samples are not written this way.
+/// (each call releases the GIL), so that an array computed in blocks is never held whole. The
+/// store is complete when it is created, its chunks not yet written reading as the fill value (in
+/// an object store, once `finish` wrote its metadata documents); the chunks of a block are the
+/// bytes that `Raster.write(..., driver="Zarr")` gives them. Overviews (which resample the whole
+/// raster), GCPs and complex samples are not written this way.
 ///
 /// Args:
 ///     path: The store's path, which must not exist.
@@ -149,7 +150,9 @@ impl PyZarrWriter {
     }
 
     /// Writes the overviews (``OVERVIEW_LEVELS``), once every block is written: each from the
-    /// level above it, read back from the store a strip of rows at a time.
+    /// level above it, read back from the store a strip of rows at a time. In an object store
+    /// (``s3://``, ``az://``), writes the metadata documents, without which the store does not open,
+    /// and no block is written after.
     ///
     /// Raises:
     ///     TerrioError: If the store was removed, or a level cannot be read or written.
