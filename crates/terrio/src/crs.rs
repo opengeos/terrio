@@ -623,6 +623,10 @@ impl From<terrio_crs::TransformOptions> for TransformOptions {
     }
 }
 impl TransformOptions {
+    /// Validates option values, rejecting non-finite coordinate epochs.
+    pub fn validate(&self) -> Result<()> {
+        terrio_crs::TransformOptions::from(self).validate().map_err(Into::into)
+    }
     /// Parse dedicated coordinate-operation options, rejecting unknown keys.
     pub fn from_strict_options<K: AsRef<str>, V: AsRef<str>>(items: &[(K, V)]) -> Result<Self> {
         terrio_crs::TransformOptions::from_strict_options(items).map(Into::into).map_err(Into::into)
@@ -764,10 +768,10 @@ impl Transformer {
                 return Err(err);
             }
         };
-        if let Err(err) = self.check_policy() {
-            self.inner.restore_diagnostics_on_error(before);
-            return Err(err);
-        }
+        // Every coordinate call above propagates `ONLY_BEST=YES` / `ALLOW_BALLPARK=NO` directly;
+        // avoid `check_policy()` here so a concurrent failing call on a shared `Transformer`
+        // cannot spuriously fail this call via shared diagnostic bits.
+        self.flush_warnings();
         Ok(out)
     }
     /// The coordinate operation [`Transformer::transform_3d`] uses for a point (see the

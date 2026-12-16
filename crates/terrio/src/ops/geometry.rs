@@ -317,6 +317,16 @@ pub fn encode_wkb_optional_srid(geometry: &Geometry, srid: Option<i32>) -> Vec<u
     }
 }
 
+/// Returns whether reprojection from `src` to `dst` with `options` is an exact identity transform
+/// (same known CRS and no differing or one-sided coordinate epochs).
+pub fn is_identity_reprojection(
+    src: &crate::crs::SpatialRef,
+    dst: &crate::crs::SpatialRef,
+    options: &crate::crs::TransformOptions,
+) -> bool {
+    crate::vector::geometry::is_identity_transform(src, dst, options)
+}
+
 /// Reprojects WKB/EWKB geometries in parallel using a single [`crate::crs::Transformer`],
 /// preserving circular-arc control points and Z/M dimensions.
 ///
@@ -341,7 +351,8 @@ pub fn reproject_wkb_many_with_options<B: AsRef<[u8]> + Sync>(
     srid: Option<i32>,
     wkb_options: &crate::vector::WkbReadOptions,
 ) -> Result<Vec<Option<Vec<u8>>>> {
-    if crate::vector::geometry::is_identity_transform(src, dst, options) {
+    options.validate()?;
+    if is_identity_reprojection(src, dst, options) {
         return map_opt_many(items, |bytes| {
             let geom = Geometry::from_wkb_with_options(bytes.as_ref(), wkb_options).map_err(Error::from)?;
             Ok(encode_wkb_optional_srid(&geom, srid))
@@ -374,9 +385,9 @@ pub fn reproject_wkb_many_with_transformer<B: AsRef<[u8]> + Sync>(
             return Err(err);
         }
     };
-    if let Err(err) = t.check_policy() {
-        t.restore_diagnostics_on_error(before);
-        return Err(err);
-    }
+    // Every coordinate call above propagates `ONLY_BEST=YES` / `ALLOW_BALLPARK=NO` directly;
+    // avoid `check_policy()` here so a concurrent failing call on a shared `Transformer` cannot
+    // spuriously fail this batch via shared diagnostic bits.
+    t.flush_warnings();
     Ok(out)
 }

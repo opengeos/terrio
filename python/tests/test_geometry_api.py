@@ -533,6 +533,278 @@ def test_is_curved_arcs_only_and_has_arcs() -> None:
         assert terrio.is_curved_wkb(wkb, arcs_only=True) is bool(g_gdal.HasCurveGeometry(True)), wkt
 
 
+def test_reusable_transformer_matches_reproject_wkb_and_handles_all_inputs() -> None:
+    square = "POLYGON (({0} {1}, {2} {1}, {2} {3}, {0} {3}, {0} {1}))"
+    geoms = [
+        terrio.Geometry.from_wkt(square.format(565000 + i * 10, 5935000, 565010 + i * 10, 5935010))
+        for i in range(5)
+    ]
+    wkbs = [g.to_wkb() for g in geoms]
+
+    tx = terrio.Transformer("EPSG:25832", "EPSG:4326")
+    assert tx.src_crs == "EPSG:25832"
+    assert tx.dst_crs == "EPSG:4326"
+    assert not tx.is_identity
+    assert "EPSG:25832" in repr(tx) and "EPSG:4326" in repr(tx)
+
+    # Single WKB bytes match reproject_wkb identically.
+    single_out = [tx.transform_wkb(w) for w in wkbs]
+    ref_out = [terrio.reproject_wkb(w, "EPSG:25832", "EPSG:4326") for w in wkbs]
+    assert single_out == ref_out
+
+    # Sequence with None and optional srid match reproject_wkb.
+    seq_in = [wkbs[0], None, wkbs[1]]
+    assert tx.transform_wkb(seq_in, srid=4326) == terrio.reproject_wkb(
+        seq_in, "EPSG:25832", "EPSG:4326", srid=4326
+    )
+
+    # transform_geometry matches Geometry.reproject.
+    assert (
+        tx.transform_geometry(geoms[0]).to_wkb()
+        == geoms[0].reproject("EPSG:25832", "EPSG:4326").to_wkb()
+    )
+
+    # inverse() round-trips coordinates back to EPSG:25832.
+    inv = tx.inverse()
+    assert (inv.src_crs, inv.dst_crs) == ("EPSG:4326", "EPSG:25832")
+    roundtrip = terrio.Geometry.from_wkb(inv.transform_wkb(single_out[0]))
+    orig_b = geoms[0].bounds
+    rt_b = roundtrip.bounds
+    assert orig_b is not None and rt_b is not None
+    assert all(abs(a - b) < 1e-4 for a, b in zip(orig_b, rt_b, strict=True))
+
+    # Identity transformer fast path preserves WKB and handles srid.
+    ident = terrio.Transformer("EPSG:25832", "EPSG:25832")
+    assert ident.is_identity
+    assert ident.transform_wkb(wkbs[0]) == wkbs[0]
+    assert ident.transform_wkb([wkbs[0], None]) == [wkbs[0], None]
+    assert ident.transform_geometry(geoms[0]).to_wkb() == wkbs[0]
+    ewkb = ident.transform_wkb(wkbs[0], srid=25832)
+    _, srid = terrio.Geometry.from_ewkb(ewkb)
+    assert srid == 25832
+
+    # Invalid CRS is refused at construction.
+    with pytest.raises(terrio.CRSError):
+        terrio.Transformer("NOT_A_CRS", "EPSG:4326")
+
+    # GeoArrow binary array updates CRS metadata while keeping unrelated keys.
+    pa = pytest.importorskip("pyarrow")
+    import json
+    import warnings
+
+    geo_field = pa.field(
+        "geometry",
+        pa.binary(),
+        metadata={
+            b"ARROW:extension:name": b"geoarrow.wkb",
+            b"ARROW:extension:metadata": json.dumps(
+                {"crs": "EPSG:25832", "edges": "planar"}
+            ).encode(),
+            b"custom_key": b"keep_me",
+        },
+    )
+    geo_values = pa.array([wkbs[0], None, wkbs[1]], type=pa.binary())
+
+    class _GeoArrowColumn:
+        def __arrow_c_array__(self, requested_schema=None):
+            return geo_field.__arrow_c_schema__(), geo_values.__arrow_c_array__(requested_schema)[1]
+
+    reproj_geoarrow = tx.transform_wkb(_GeoArrowColumn())
+    schema_capsule, _ = reproj_geoarrow.__arrow_c_array__()
+    schema_out = pa.Field._import_from_c_capsule(schema_capsule)
+    meta = {k.decode(): v.decode() for k, v in (schema_out.metadata or {}).items()}
+    assert meta.get("custom_key") == "keep_me"
+    ext_meta = json.loads(meta["ARROW:extension:metadata"])
+    assert ext_meta.get("edges") == "planar"
+    assert "25832" not in json.dumps(ext_meta.get("crs"))
+    assert "4326" in json.dumps(ext_meta.get("crs"))
+    assert pa.array(reproj_geoarrow).to_pylist() == [single_out[0], None, single_out[1]]
+
+    # warn_unclosed_ring=False silences unclosed-ring warnings on single and batch calls.
+    unclosed_poly = struct.pack("<BIII", 1, 3, 1, 4) + b"".join(
+        struct.pack("<dd", *p)
+        for p in [(565000, 5935000), (565010, 5935000), (565010, 5935010), (565000, 5935010)]
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tx.transform_wkb(unclosed_poly, warn_unclosed_ring=False)
+        tx.transform_wkb([unclosed_poly, None], warn_unclosed_ring=False)
+    assert not [w for w in caught if issubclass(w.category, UserWarning)], caught
+
+
+def test_reused_only_best_transformer_is_not_poisoned_by_missing_grid_refusal() -> None:
+    import warnings
+
+    terrio.set_network_enabled(False)
+    terrio.set_grid_search_paths([])
+    try:
+        tx = terrio.Transformer("EPSG:25832", "EPSG:31467", only_best=True)
+        in_grid = terrio.Geometry.from_wkt("POINT (565000 5935000)")
+        outside_grid = terrio.Geometry.from_wkt("POINT (0 0)")
+
+        # First call inside BETA2007 coverage refuses with CRSError and emits no warning.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*de_adv_BETA2007"):
+                tx.transform_wkb(in_grid.to_wkb())
+        assert not [w for w in caught if issubclass(w.category, UserWarning)], caught
+
+        # Subsequent call outside grid coverage must still succeed (transformer not poisoned).
+        out_wkb = tx.transform_wkb(outside_grid.to_wkb())
+        assert terrio.Geometry.from_wkb(out_wkb).geometry_type == "Point"
+        out_geom = tx.transform_geometry(outside_grid)
+        assert out_geom.geometry_type == "Point"
+
+        # Another call inside grid coverage still refuses with ONLY_BEST=YES.
+        with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*de_adv_BETA2007"):
+            tx.transform_geometry(in_grid)
+    finally:
+        terrio.set_grid_search_paths(None)
+        terrio.set_network_enabled(None)
+
+
+def test_non_finite_coordinate_epochs_raise_value_error() -> None:
+    geom = terrio.Geometry.from_wkt("POINT (565000 5935000)")
+    wkb = geom.to_wkb()
+    bad_epochs = [float("inf"), float("-inf"), float("nan")]
+
+    for bad in bad_epochs:
+        for src, dst in [("EPSG:25832", "EPSG:25832"), ("EPSG:25832", "EPSG:4326")]:
+            for kwargs in (
+                {"s_coord_epoch": bad},
+                {"t_coord_epoch": bad},
+                {"s_coord_epoch": bad, "t_coord_epoch": bad},
+            ):
+                with pytest.raises(ValueError, match="epoch must be finite"):
+                    terrio.Transformer(src, dst, **kwargs)
+                with pytest.raises(ValueError, match="epoch must be finite"):
+                    terrio.reproject_wkb(wkb, src, dst, **kwargs)
+                with pytest.raises(ValueError, match="epoch must be finite"):
+                    terrio.reproject_wkb([wkb], src, dst, **kwargs)
+                with pytest.raises(ValueError, match="epoch must be finite"):
+                    geom.reproject(src, dst, **kwargs)
+
+
+def test_shared_transformer_concurrent_threads() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    tx = terrio.Transformer("EPSG:25832", "EPSG:4326")
+    wkbs = [
+        terrio.Geometry.from_wkt(f"POINT ({565000 + i * 10} {5935000 + i * 10})").to_wkb()
+        for i in range(64)
+    ]
+    expected = [tx.transform_wkb(w) for w in wkbs]
+
+    def run_chunk(chunk: list[bytes]) -> list[bytes]:
+        return [tx.transform_wkb(w) for w in chunk]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        chunks = [wkbs[i::4] for i in range(4)]
+        futures = [pool.submit(run_chunk, c) for c in chunks]
+        results = [f.result() for f in futures]
+
+    for offset, res in enumerate(results):
+        assert res == expected[offset::4]
+
+
+def test_shared_only_best_transformer_concurrent_refusal_does_not_fail_good_batch() -> None:
+    import threading
+    import warnings
+    from concurrent.futures import ThreadPoolExecutor
+
+    terrio.set_network_enabled(False)
+    terrio.set_grid_search_paths([])
+    try:
+        tx = terrio.Transformer("EPSG:25832", "EPSG:31467", only_best=True)
+        in_grid = terrio.Geometry.from_wkt("POINT (565000 5935000)").to_wkb()
+        good_batch = [terrio.Geometry.from_wkt(f"POINT ({i} {i})").to_wkb() for i in range(64)]
+        expected_good = tx.transform_wkb(good_batch)
+        barrier = threading.Barrier(2)
+
+        def fail_loop() -> int:
+            barrier.wait()
+            refusals = 0
+            for _ in range(100):
+                with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*de_adv_BETA2007"):
+                    tx.transform_wkb(in_grid)
+                refusals += 1
+            return refusals
+
+        def good_loop() -> None:
+            barrier.wait()
+            for _ in range(100):
+                assert tx.transform_wkb(good_batch) == expected_good
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_bad = pool.submit(fail_loop)
+                f_good = pool.submit(good_loop)
+                assert f_bad.result() == 100
+                f_good.result()
+    finally:
+        terrio.set_grid_search_paths(None)
+        terrio.set_network_enabled(None)
+
+
+def test_failed_batch_rollback_clears_missing_grid_names_and_restores_gate() -> None:
+    import warnings
+
+    terrio.set_network_enabled(False)
+    terrio.set_grid_search_paths([])
+    try:
+        # 1. Rolled-back CONUS missing-grid names must not leak into a later Alaska warning.
+        tx_nad = terrio.Transformer("EPSG:4267", "EPSG:4326")
+        conus = terrio.Geometry.from_wkt("POINT (-100 40)").to_wkb()
+        alaska = terrio.Geometry.from_wkt("POINT (-150 62)").to_wkb()
+        with warnings.catch_warnings(record=True) as caught_fail:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.InvalidDataError):
+                tx_nad.transform_wkb([conus, b""])
+        assert not [w for w in caught_fail if issubclass(w.category, UserWarning)], caught_fail
+
+        with warnings.catch_warnings(record=True) as caught_ak:
+            warnings.simplefilter("always")
+            tx_nad.transform_wkb(alaska)
+        ak_msgs = [str(w.message) for w in caught_ak if issubclass(w.category, UserWarning)]
+        assert any("us_noaa_alaska.tif" in m for m in ak_msgs), ak_msgs
+        assert not any("us_noaa_conus.tif" in m for m in ak_msgs), ak_msgs
+
+        # 2. Failed batch that consumed missing_grid_checked without setting bit 2 must restore
+        # the advisory gate so the next successful in-grid call still warns.
+        tx_de = terrio.Transformer("EPSG:25832", "EPSG:31467")
+        outside = terrio.Geometry.from_wkt("POINT (0 0)").to_wkb()
+        inside = terrio.Geometry.from_wkt("POINT (565000 5935000)").to_wkb()
+        with warnings.catch_warnings(record=True) as caught_fail2:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.InvalidDataError):
+                tx_de.transform_wkb([outside, b""])
+        assert not [w for w in caught_fail2 if issubclass(w.category, UserWarning)], caught_fail2
+
+        with warnings.catch_warnings(record=True) as caught_de:
+            warnings.simplefilter("always")
+            tx_de.transform_wkb(inside)
+        de_msgs = [str(w.message) for w in caught_de if issubclass(w.category, UserWarning)]
+        assert any("de_adv_BETA2007" in m for m in de_msgs), de_msgs
+
+        # 3. A gate already consumed by an earlier successful call stays consumed after a later
+        # failed batch.
+        tx_consumed = terrio.Transformer("EPSG:25832", "EPSG:31467")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            tx_consumed.transform_wkb(outside)
+        with pytest.raises(terrio.InvalidDataError):
+            tx_consumed.transform_wkb([outside, b""])
+        with warnings.catch_warnings(record=True) as caught_after:
+            warnings.simplefilter("always")
+            tx_consumed.transform_wkb(inside)
+        after_msgs = [str(w.message) for w in caught_after if issubclass(w.category, UserWarning)]
+        assert not any("de_adv_BETA2007" in m for m in after_msgs), after_msgs
+    finally:
+        terrio.set_grid_search_paths(None)
+        terrio.set_network_enabled(None)
+
+
 def test_unsupported_iso_wkb_types_raise_unsupported_error() -> None:
     ring = struct.pack("<I", 4) + b"".join(
         struct.pack("<dd", *p) for p in [(0, 0), (1, 0), (1, 1), (0, 0)]

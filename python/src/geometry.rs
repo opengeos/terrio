@@ -7,16 +7,19 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyString, PyTuple};
 use terrio::arrow::arrow_schema::Field;
 use terrio::crs::{SpatialRef, TransformOptions};
-use terrio::ops::geometry::{encode_wkb_optional_srid, map_opt_many, reproject_wkb_many_with_options};
+use terrio::ops::geometry::{
+    encode_wkb_optional_srid, is_identity_reprojection, map_opt_many, reproject_wkb_many_with_options, reproject_wkb_many_with_transformer,
+};
 use terrio::ops::vector_geom::GeometryTypeSpec;
 use terrio::{
     GeoJsonGeometryOptions, Geometry, GmlCompoundCurve, GmlGeometryOptions, GmlGeometryReadOptions, GmlSrsNameFormat, GmlSwapCoordinates,
     WkbReadOptions,
 };
 
-/// Registers `Geometry` and the WKB-in/WKB-out geometry functions on the module.
+/// Registers `Geometry`, `Transformer`, and the WKB-in/WKB-out geometry functions on the module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGeometry>()?;
+    m.add_class::<PyTransformer>()?;
     m.add_function(wrap_pyfunction!(gml_to_wkb, m)?)?;
     m.add_function(wrap_pyfunction!(wkb_to_gml, m)?)?;
     m.add_function(wrap_pyfunction!(geojson_to_wkb, m)?)?;
@@ -669,6 +672,153 @@ fn wkb_to_geojson<'py>(
             })?;
             str_list(py, out)
         }
+    }
+}
+
+/// A reusable coordinate operation between two CRSs, built once and applied to many geometries
+/// (`Geometry`, single WKB/EWKB bytes, sequences of WKB, or GeoArrow binary arrays).
+///
+/// Instances are immutable and safe to share across threads for coordinate transformations.
+/// Once-per-transformer advisory diagnostics (such as ballpark or outside-area warnings) share
+/// state on the instance, so warning attribution across simultaneous calls from multiple threads
+/// is best-effort: a call that fails while another succeeds can clear that call's unflushed
+/// warning, which is then reported only if a later call on the same instance records it again.
+/// Create one `Transformer` per thread if strict per-call warning delivery is required.
+#[pyclass(module = "terrio", name = "Transformer", frozen)]
+pub struct PyTransformer {
+    /// `None` when the transform is an exact identity operation.
+    inner: Option<terrio::crs::Transformer>,
+    src: SpatialRef,
+    dst: SpatialRef,
+    src_crs: String,
+    dst_crs: String,
+}
+
+#[pymethods]
+impl PyTransformer {
+    /// Builds a coordinate operation from `src_crs` to `dst_crs` once so repeated calls to
+    /// `transform_wkb` or `transform_geometry` avoid re-resolving the CRSs and operation.
+    #[new]
+    #[pyo3(signature = (src_crs, dst_crs, *, s_coord_epoch=None, t_coord_epoch=None, allow_ballpark=None, only_best=false, promote_to_3d=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        src_crs: &str,
+        dst_crs: &str,
+        s_coord_epoch: Option<f64>,
+        t_coord_epoch: Option<f64>,
+        allow_ballpark: Option<bool>,
+        only_best: bool,
+        promote_to_3d: bool,
+    ) -> PyResult<Self> {
+        let src = SpatialRef::parse_literal(src_crs).py()?;
+        let dst = SpatialRef::parse_literal(dst_crs).py()?;
+        let opts = TransformOptions {
+            source_coordinate_epoch: s_coord_epoch,
+            target_coordinate_epoch: t_coord_epoch,
+            allow_ballpark,
+            only_best,
+            promote_to_3d,
+        };
+        opts.validate().py()?;
+        let inner = if is_identity_reprojection(&src, &dst, &opts) {
+            None
+        } else {
+            let t = with_warnings(py, || terrio::crs::Transformer::with_options(&src, &dst, &opts))?;
+            Some(t)
+        };
+        Ok(Self { inner, src, dst, src_crs: src_crs.to_owned(), dst_crs: dst_crs.to_owned() })
+    }
+
+    /// Source CRS definition string passed at construction.
+    #[getter]
+    fn src_crs(&self) -> &str {
+        &self.src_crs
+    }
+
+    /// Target CRS definition string passed at construction.
+    #[getter]
+    fn dst_crs(&self) -> &str {
+        &self.dst_crs
+    }
+
+    /// Whether this transformer is an exact identity operation.
+    #[getter]
+    fn is_identity(&self) -> bool {
+        self.inner.is_none()
+    }
+
+    /// Returns the inverse transformer (`dst_crs` -> `src_crs`) with the same options and swapped
+    /// coordinate epochs.
+    fn inverse(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = match &self.inner {
+            Some(t) => Some(with_warnings(py, || t.inverse())?),
+            None => None,
+        };
+        Ok(Self { inner, src: self.dst.clone(), dst: self.src.clone(), src_crs: self.dst_crs.clone(), dst_crs: self.src_crs.clone() })
+    }
+
+    /// Transforms a single `Geometry`, preserving circular-arc control points and Z/M dimensions.
+    fn transform_geometry(&self, py: Python<'_>, geometry: &PyGeometry) -> PyResult<PyGeometry> {
+        let inner = &self.inner;
+        let geom = &geometry.inner;
+        let out = with_warnings(py, || match inner {
+            Some(t) => t.transform_geometry(geom),
+            None => Ok(geom.clone()),
+        })?;
+        Ok(PyGeometry { inner: out })
+    }
+
+    /// Reprojects one WKB/EWKB geometry (`bytes`), a sequence of `bytes | None`, or an Arrow
+    /// binary array using this transformer, preserving circular-arc control points and Z/M.
+    #[pyo3(signature = (wkb, *, srid=None, warn_unclosed_ring=true))]
+    fn transform_wkb<'py>(
+        &self,
+        py: Python<'py>,
+        wkb: &Bound<'py, PyAny>,
+        srid: Option<i32>,
+        warn_unclosed_ring: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = &self.inner;
+        let wkb_opts = WkbReadOptions { warn_unclosed_ring };
+        match read_wkb_input(py, wkb)? {
+            WkbInput::Single(bytes) => {
+                let out = with_warnings(py, || {
+                    let geom = Geometry::from_wkb_with_options(&bytes, &wkb_opts).map_err(terrio::Error::from)?;
+                    let projected = match inner {
+                        Some(t) => t.transform_geometry(&geom)?,
+                        None => geom,
+                    };
+                    Ok(encode_wkb_optional_srid(&projected, srid))
+                })?;
+                Ok(PyBytes::new(py, &out).into_any())
+            }
+            WkbInput::Arrow(field, items) => {
+                let updated_field = update_geoarrow_crs_metadata(field, &self.dst);
+                let out = with_warnings(py, || match inner {
+                    Some(t) => reproject_wkb_many_with_transformer(&items, t, srid, &wkb_opts),
+                    None => map_opt_many(&items, |bytes| {
+                        let geom = Geometry::from_wkb_with_options(bytes.as_ref(), &wkb_opts).map_err(terrio::Error::from)?;
+                        Ok(encode_wkb_optional_srid(&geom, srid))
+                    }),
+                })?;
+                export_binary_arrow(py, updated_field, out)
+            }
+            WkbInput::Seq(items) => {
+                let out = with_warnings(py, || match inner {
+                    Some(t) => reproject_wkb_many_with_transformer(&items, t, srid, &wkb_opts),
+                    None => map_opt_many(&items, |bytes| {
+                        let geom = Geometry::from_wkb_with_options(bytes.as_ref(), &wkb_opts).map_err(terrio::Error::from)?;
+                        Ok(encode_wkb_optional_srid(&geom, srid))
+                    }),
+                })?;
+                bytes_list(py, out)
+            }
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Transformer({:?}, {:?})", self.src_crs, self.dst_crs)
     }
 }
 

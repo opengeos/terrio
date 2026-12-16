@@ -2406,6 +2406,17 @@ pub struct TransformOptions {
 }
 
 impl TransformOptions {
+    /// Validates option values, rejecting non-finite coordinate epochs.
+    pub fn validate(&self) -> Result<()> {
+        if self.source_coordinate_epoch.is_some_and(|e| !e.is_finite()) {
+            return Err(Error::InvalidArgument("source coordinate epoch must be finite".into()));
+        }
+        if self.target_coordinate_epoch.is_some_and(|e| !e.is_finite()) {
+            return Err(Error::InvalidArgument("target coordinate epoch must be finite".into()));
+        }
+        Ok(())
+    }
+
     /// Parse a dedicated coordinate-operation option list, rejecting unknown keys.
     pub fn from_strict_options<K: AsRef<str>, V: AsRef<str>>(items: &[(K, V)]) -> Result<Self> {
         for (key, _) in items {
@@ -2465,8 +2476,8 @@ pub struct Transformer {
     policy: TransformOptions,
     missing_grid_checked: std::sync::atomic::AtomicBool,
     /// The missing grids of the best operation, for the warning: those of the first point it
-    /// was found missing for.
-    missing_grids: std::sync::OnceLock<String>,
+    /// was found missing for. Cleared on error rollback when bit 2 is rolled back.
+    missing_grids: std::sync::Mutex<Option<String>>,
     /// The geoid models with grids of the source and target vertical CRSs, found on first use.
     src_geoid_grids: std::sync::OnceLock<Vec<std::sync::Arc<datum::Op>>>,
     dst_geoid_grids: std::sync::OnceLock<Vec<std::sync::Arc<datum::Op>>>,
@@ -2785,6 +2796,7 @@ impl Transformer {
     /// static, the target epoch when the target is dynamic and the source static, and the source
     /// epoch when both are dynamic and both epochs are given.
     pub fn with_options(src: &SpatialRef, dst: &SpatialRef, opts: &TransformOptions) -> Result<Self> {
+        opts.validate()?;
         let (mut s, mut d) = (Def::new(src)?, Def::new(dst)?);
         if let Some(why) = s.no_pipeline.as_ref().or(d.no_pipeline.as_ref()) {
             return Err(Error::Crs(why.to_string()));
@@ -2909,7 +2921,7 @@ impl Transformer {
             bounds_reverse_route: std::sync::OnceLock::new(),
             policy: opts.clone(),
             missing_grid_checked: std::sync::atomic::AtomicBool::new(false),
-            missing_grids: std::sync::OnceLock::new(),
+            missing_grids: std::sync::Mutex::new(None),
             src_geoid_grids: std::sync::OnceLock::new(),
             dst_geoid_grids: std::sync::OnceLock::new(),
             emitted_diagnostics: std::sync::atomic::AtomicU8::new(0),
@@ -3078,6 +3090,9 @@ impl Transformer {
     /// Emit recorded diagnostics on the caller's thread. Repeated calls emit only new warnings.
     /// Operations should call this before draining their warning sink; Drop is a fallback.
     pub fn flush_warnings(&self) {
+        // Read bit 2 and the missing-grid names under one lock, so a concurrent rollback
+        // (`restore_diagnostics_on_error`) cannot clear the names between the two reads.
+        let names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
         // Under ONLY_BEST=YES, a missing grid is a refusal (returned as an error from
         // `transform` and `check_policy`), not a fallback warning.
@@ -3086,8 +3101,9 @@ impl Transformer {
         }
         let previous = self.emitted_diagnostics.fetch_or(flags, std::sync::atomic::Ordering::Relaxed);
         let flags = flags & !previous;
-        let missing =
-            if flags & 2 != 0 { missing_grid_message(self.missing_grids.get().map_or("", String::as_str)) } else { String::new() };
+        let missing = if flags & 2 != 0 { missing_grid_message(names.as_deref().unwrap_or_default()) } else { String::new() };
+        // Release the lock before running the warning handler.
+        drop(names);
         for (bit, message) in [
             (1, "ballpark coordinate operation used between different ellipsoids; datum shift is unknown"),
             (2, missing.as_str()),
@@ -3108,24 +3124,42 @@ impl Transformer {
         }
     }
 
-    /// Snapshot of currently recorded diagnostic bits before a compound operation.
+    /// Diagnostic bit mask (bits 0..=4); bit 7 carries `missing_grid_checked` in snapshots.
+    const DIAGNOSTIC_BITS_MASK: u8 = 0x1f;
+    const MISSING_GRID_CHECKED_BIT: u8 = 1 << 7;
+
+    /// Snapshot of currently recorded diagnostic bits and advisory-check gate before a compound
+    /// operation.
     pub fn diagnostic_snapshot(&self) -> u8 {
-        self.diagnostics.load(std::sync::atomic::Ordering::Relaxed)
+        let flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed) & Self::DIAGNOSTIC_BITS_MASK;
+        let checked = if self.missing_grid_checked.load(std::sync::atomic::Ordering::Relaxed) { Self::MISSING_GRID_CHECKED_BIT } else { 0 };
+        flags | checked
     }
 
-    /// Restores recorded diagnostic bits to `before` after a failed compound operation (such as
-    /// `transform_geometry` or `reproject_wkb_many_with_transformer`), so warnings triggered only
-    /// by the failed call are not emitted alongside the error while preserving constructor-time
-    /// diagnostics (bit 16) and any previously recorded unflushed warnings for later successful
-    /// calls on the same transformer. Retains strict `only_best` failure state (bit 2) for
-    /// [`Self::check_policy`], and re-arms the advisory missing-grid check when bit 2 was newly
-    /// recorded and rolled back.
+    /// Restores recorded diagnostic bits and the advisory missing-grid check gate to `before`
+    /// after a failed compound operation (such as `transform_geometry` or
+    /// `reproject_wkb_many_with_transformer`), so warnings, stored missing-grid names, and strict
+    /// `only_best` failure state triggered only by the failed call are not emitted alongside the
+    /// error or left behind to poison later calls on a reused transformer, while preserving
+    /// constructor-time diagnostics (bit 16) and any previously recorded unflushed warnings or
+    /// previously consumed advisory gate.
     pub fn restore_diagnostics_on_error(&self, before: u8) {
-        let emitted = self.emitted_diagnostics.load(std::sync::atomic::Ordering::Relaxed);
-        let keep = before | emitted | if self.policy.only_best { 2 } else { 0 };
+        let before_flags = before & Self::DIAGNOSTIC_BITS_MASK;
+        let before_checked = (before & Self::MISSING_GRID_CHECKED_BIT) != 0;
+        // Hold the names lock across the bit rollback so it pairs with `record_missing_grid`,
+        // which stores the names and sets bit 2 under the same lock, and with `flush_warnings` /
+        // `check_policy`, which read both under it: bit 2 is never seen set without names.
+        let mut names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let emitted = self.emitted_diagnostics.load(std::sync::atomic::Ordering::Relaxed) & Self::DIAGNOSTIC_BITS_MASK;
+        let keep = before_flags | emitted;
         let prev = self.diagnostics.fetch_and(keep, std::sync::atomic::Ordering::Relaxed);
-        if !self.policy.only_best && (prev & 2) != 0 && (keep & 2) == 0 {
-            self.missing_grid_checked.store(false, std::sync::atomic::Ordering::Relaxed);
+        if (keep & 2) == 0 {
+            if (prev & 2) != 0 {
+                *names = None;
+            }
+            if !before_checked {
+                self.missing_grid_checked.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -3138,13 +3172,13 @@ impl Transformer {
     /// Return any strict coordinate-operation failure observed by this transformer, including
     /// those encountered by raster workers which represent failed points as invalid pixels.
     pub fn check_policy(&self) -> Result<()> {
+        // Read bit 2 and the names under one lock (see `flush_warnings`).
+        let names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
         if self.policy.only_best && flags & 2 != 0 {
-            return Err(Error::MissingGrid(format!(
-                "ONLY_BEST=YES: {}",
-                missing_grid_message(self.missing_grids.get().map_or("", String::as_str))
-            )));
+            return Err(Error::MissingGrid(format!("ONLY_BEST=YES: {}", missing_grid_message(names.as_deref().unwrap_or_default()))));
         }
+        drop(names);
         self.flush_warnings();
         Ok(())
     }
@@ -3159,8 +3193,13 @@ impl Transformer {
             .map(|(n, _)| grid::diagnostic_grid_name(&grid::grid_use(&n, false).name))
             .collect();
         let names = names.join(", ");
-        self.missing_grids.get_or_init(|| names.clone());
+        let mut stored = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stored.is_none() {
+            *stored = Some(names.clone());
+        }
+        // Set bit 2 while still holding the lock (see `restore_diagnostics_on_error`).
         self.diagnostics.fetch_or(2, std::sync::atomic::Ordering::Relaxed);
+        drop(stored);
         names
     }
 
