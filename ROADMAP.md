@@ -651,9 +651,10 @@ Python:
     - [x] STAC items as a lazy time cube. Done: `terrio.xarray.open_stac` opens pystac or dict
       items on one grid (one CRS and pixel lattice) as a `(time, y, x)` Dataset, one variable per
       asset, footprints filtered by `geometry` before any file is opened, chunks aligned with the
-      COG tiles, `masked` and `mask_and_scale` from each item's `raster:bands`.
-    - [ ] STAC items on several grids or resolutions: reprojection onto one grid, overviews for a
-      coarser `resolution`, search URLs and signing, merging the items of one acquisition (#1844).
+      COG tiles, `masked` and `mask_and_scale` from each item's `raster:bands`, and items in other
+      CRSs reprojected onto the grid of those in `dst_crs`.
+    - [ ] STAC items at several resolutions: a `dst_crs` no item is in, overviews for a coarser
+      `resolution`, search URLs and signing, merging the items of one acquisition (#1844).
 - [x] terrio's raster operations on the `.terrio` accessor: `dem`, `sieve`, `proximity`,
       `fill_nodata`, `reclassify`, `viewshed` (DataArrays and Datasets, band by band),
       `polygonize`, `contour`, `footprint` and `zonal_stats` (a `terrio.Layer`), and

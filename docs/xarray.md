@@ -117,7 +117,8 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
 
 `open_stac` opens STAC items as a lazy Dataset with one variable per asset along `time`, `y` and
 `x`, for items whose assets share one CRS and one pixel lattice (the same pixel size, origins a
-whole number of pixels apart), such as the Sentinel-2 tiles of one UTM zone:
+whole number of pixels apart), such as the Sentinel-2 tiles of one UTM zone. With `dst_crs`, items
+in other CRSs are reprojected onto that lattice:
 
 ```python
 import terrio.xarray as txr
@@ -149,11 +150,18 @@ cube.red.mean("time").compute()
   of up to 16 bits become float32, as with `open_rasterio(masked=True)`. `mask_and_scale=True`
   also applies each item's `raster:bands` scale and offset (else those of the first item's
   file), item by item: Sentinel-2's offset changed in 2022.
-- An item in another CRS or off the lattice raises an error naming it: reprojection is not
-  supported, nor a `resolution` other than the pixel size, nor search URLs. Each item is one time
-  step (tiles of one acquisition are not merged). An item whose footprint touches the geometry
-  is checked against the grid even when none of its pixels is in the cube. Remote files are read
-  in dask's threads, so their credentials come from the environment variables of the process.
+- `dst_crs` is for an area whose items are in several CRSs, such as Sentinel-2 tiles on both sides
+  of a UTM zone boundary: `open_stac(items, ["red"], geometry=area, dst_crs="EPSG:32631")`. It must
+  be the CRS of one item at least. The items in it are read as they are; the others are reprojected
+  when computed, each chunk from the window it needs, with `resampling` (default `"nearest"`) and
+  the pixels `terrio.rio.warp.reproject` gives for the whole file. Without `geometry`, the cube
+  covers all the items; it is lazy, so only the parts selected and computed are read.
+- Without `dst_crs`, an item in another CRS raises an error naming it, and so does an item of the
+  cube's CRS that is off the lattice. A `resolution` other than the pixel size is not supported,
+  nor search URLs. Each item is one time step (tiles of one acquisition are not merged). An item
+  whose footprint touches the geometry is checked against the grid even when none of its pixels
+  is in the cube. Remote files are read in dask's threads, so their credentials come from the
+  environment variables of the process.
 - Hrefs are opened as given, with the process's credentials: any local path, URL or bucket those
   credentials reach. Open items from catalogs you trust.
 
@@ -165,7 +173,7 @@ cube.red.mean("time").compute()
 | `xr.open_dataset(..., engine="terrio")`, `xr.open_dataarray` | rioxarray's backend options (`mask_and_scale=True` by default), `overview_level`, `open_kwargs`, `drop_variables` |
 | DataArray and Dataset `.terrio` | `crs`, `write_crs`, `set_crs`, `estimate_utm_crs`, `grid_mapping`, `write_grid_mapping`, `transform(recalc=)`, `write_transform`, `write_coordinate_system`, `bounds`, `transform_bounds`, `resolution`, `shape`, `width`, `height`, `count`, `x_dim`, `y_dim`, `set_spatial_dims`, `set_attrs`, `update_attrs`, `set_encoding`, `update_encoding`, `isel_window` (`pad`), `slice_xy`, `clip_box` (`crs`, `auto_expand`), `clip` (`crs`, `all_touched`, `drop`, `invert`, `from_disk`), `pad_box`, `reproject` (`dst_crs`, `resolution`, `shape`, `transform`, `resampling`, `nodata`, `chunks`), `reproject_match`, `interpolate_na` (with SciPy), `to_raster` (`driver`, `dtype`, `tags`, `windowed`, `recalc_transform`, `compute`, creation options); Datasets: `vars` |
 | DataArray `.terrio` only | `nodata`, `encoded_nodata`, `write_nodata` (`encoded`), `set_nodata`, `pad_xy`, `to_rasterio_dataset` |
-| `terrio.xarray` | `open_stac` (`assets`, `geometry`, `crs`, `resolution`, `chunks`, `masked`, `mask_and_scale`), `merge_arrays`, `merge_datasets` (`bounds`, `res`, `nodata`, `method`, `crs`), `register_rio_accessor`, `set_options` (`export_grid_mapping`, `skip_missing_spatial_dims`), `crs_to_cf`, `exceptions` |
+| `terrio.xarray` | `open_stac` (`assets`, `geometry`, `crs`, `dst_crs`, `resolution`, `resampling`, `chunks`, `masked`, `mask_and_scale`), `merge_arrays`, `merge_datasets` (`bounds`, `res`, `nodata`, `method`, `crs`), `register_rio_accessor`, `set_options` (`export_grid_mapping`, `skip_missing_spatial_dims`), `crs_to_cf`, `exceptions` |
 
 ## terrio operations
 
