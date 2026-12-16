@@ -32,7 +32,7 @@ R CMD INSTALL r
 yet.
 
 The package builds the engine without its optional Cargo features except
-`zarr`, `flatgeobuf` and `tiles`, to keep the build small. Formats and codecs
+`zarr`, `flatgeobuf`, `tiles` and `webp`, to keep the build small. Formats and codecs
 behind other features, such as LZMA, LERC, JPEG 2000, JPEG XL and AVIF
 compression, NetCDF/HDF5, GRIB, Parquet, point clouds and remote (HTTP/S3)
 reads, give a "built without the ... feature" error. To include some, name

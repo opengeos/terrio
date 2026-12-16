@@ -65,8 +65,9 @@ jpeg-decoder.workspace = true
 laz = { workspace = true, optional = true }
 e57 = { workspace = true, optional = true }
 delaunator = { workspace = true, optional = true }
-image-webp.workspace = true
-webp-rust.workspace = true
+# WebP: the WebP driver, WebP tiles of GeoPackage, MBTiles and PMTiles, and WebP GeoTIFF chunks.
+image-webp = { workspace = true, optional = true }
+webp-rust = { workspace = true, optional = true }
 # JPEG 2000, in WebAssembly builds too (see `drivers::jp2` for the allocator it links against).
 openjp2 = { workspace = true, optional = true }
 lerc-reader = { workspace = true, optional = true }
@@ -94,13 +95,13 @@ chrono = { version = "0.4", default-features = false, features = ["alloc"], opti
 ndarray = { workspace = true, optional = true }
 
 # Every driver is on by default. A build with `default-features = false` keeps the core: GeoTIFF
-# and COG (deflate, LZW, PackBits, ZSTD, WebP, JPEG, JPEG XL), the raw and ASCII rasters (AAIGrid,
+# and COG (deflate, LZW, PackBits, ZSTD, JPEG), the raw and ASCII rasters (AAIGrid,
 # EHdr, ENVI, ERS, HFA, RST, SAGA, GSBG, XYZ...), PNG, JPEG, VRT, GeoJSON, Shapefile, KML/KMZ,
 # GML, GPX, CSV, MapInfo, the CRS engine and the operations, without C (Zstandard with `zrip`).
 # Disabled drivers stay in the API (`RasterDriver`, `VectorDriver`) and fail with "built without
 # the `...` feature".
 [features]
-default = ["cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
+default = ["cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
 ## GeoTIFF and COG reading and writing. Always built (it is the core): the feature exists so that
 ## `features = ["geotiff"]` states what a build needs.
 geotiff = []
@@ -142,6 +143,9 @@ grib = ["dep:rust-aec"]
 lerc = ["dep:lerc-reader", "dep:lerc-core", "dep:lerc-writer"]
 ## JPEG XL-compressed GeoTIFFs, read with jxl-oxide (writing them needs no feature).
 jxl = ["dep:jxl-oxide"]
+## WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and
+## WebP-compressed GeoTIFF chunks (read and written), with image-webp and webp-rust.
+webp = ["dep:image-webp", "dep:webp-rust", "tiff/webp"]
 ## Point clouds: LAS, LAZ, COPC, EPT, E57, PLY (the `pointcloud` module).
 pointcloud = ["dep:laz", "dep:e57", "dep:delaunator"]
 ## Raster and vector tiles: MBTiles, PMTiles and MVT (the `tiles` module).
