@@ -75,7 +75,8 @@
         call. = FALSE
       )
     }
-    target_lyr <- if (nzchar(alyr)) alyr else h$active_layer_name()
+    # The canonical name: `alyr` is the `layer=` the user passed, possibly another case.
+    target_lyr <- if (nzchar(alyr)) h$with_active_layer(alyr)$active_layer_name() else h$active_layer_name()
     crs_overrides <- x$crs_overrides %||%
       if (!is.null(x$crs_override)) {
         # Objects saved before overrides were kept per layer hold one, set on the active layer.

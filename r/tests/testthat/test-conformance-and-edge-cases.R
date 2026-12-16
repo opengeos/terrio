@@ -252,6 +252,14 @@ test_that("per-layer vector CRS overrides survive layer switching and readRDS()"
   va_legacy <- tr_vect(readRDS(tf_rds), layer = "layer_a")
   expect_identical(tr_crs(va_legacy)$epsg, 32615L)
 
+  # A legacy override set after switching with another case of the layer name.
+  v_case <- tr_vect(tr_vect(tf), layer = "LAYER_B")
+  v_case$crs_overrides <- NULL
+  v_case$crs_override <- "EPSG:32616"
+  saveRDS(v_case, tf_rds)
+  v_case_back <- readRDS(tf_rds)
+  expect_no_warning(expect_identical(tr_crs(v_case_back)$epsg, 32616L))
+
   # An override for a layer no longer in the source is dropped with a warning.
   v_stale <- tr_vect(tf)
   v_stale$crs_overrides <- list(gone = "EPSG:32615", layer_b = "EPSG:32616")
