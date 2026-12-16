@@ -218,7 +218,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: fsfe/reuse-action@v6
+      # The tool from PyPI, not fsfe/reuse-action, whose image comes from Docker Hub: a failed
+      # Docker Hub login (429, then 401) on the runners stopped this check on every pull request.
+      - run: pipx run --spec "reuse>=6,<7" reuse lint
 
   # The pull request template and the issue forms: the unfilled template gives the changelog
   # drafter no entry, and the forms have the structure GitHub's schema requires (a subset of it:
@@ -666,7 +668,7 @@ jobs:
         shell: bash
         # rasterio (with its bundled GDAL) and shapely: terrio.rio is compared with rasterio.
         # xarray, dask, rioxarray, zarr and scipy: terrio.xarray is compared with rioxarray.
-        run: python -m pip install pytest pytest-xdist mypy "jsonschema>=4.18" rasterio shapely xarray "dask[array]" rioxarray zarr scipy python/dist/*.whl
+        run: python -m pip install pytest pytest-xdist mypy "jsonschema>=4.18" rasterio shapely xarray "dask[array]" rioxarray zarr icechunk scipy python/dist/*.whl
       - name: Test
         working-directory: python
         run: python -m pytest -v -n auto --dist loadfile

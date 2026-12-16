@@ -4,6 +4,7 @@
 //! the store has consolidated metadata), chunks one by one, or byte ranges of them (the index and
 //! inner chunks of a shard).
 
+use super::icechunk::{MAIN, Revision, split_revision};
 use crate::Result;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -40,6 +41,9 @@ enum RemoteBase {
         prefix: String,
     },
 }
+
+/// What GDAL 3.14 names the files of an Icechunk repository with: `/vsiicechunk/{repository?tag=name}`.
+pub(crate) const ICECHUNK_FILES: &str = "/vsiicechunk/{";
 
 /// The metadata documents a store's consolidated metadata holds.
 const METADATA_FILES: [&str; 4] = [".zarray", ".zattrs", ".zgroup", "zarr.json"];
@@ -492,15 +496,46 @@ impl Node {
             return Ok(Self::local(path));
         }
         let path = absolute(path);
-        Self::icechunk(Store::directory(&path), String::new())?
+        Self::icechunk(Store::directory(&path), path.display().to_string(), String::new(), MAIN)?
             .ok_or_else(|| crate::Error::InvalidData(format!("Icechunk: {} has no 'main' branch", path.display())))
     }
 
-    /// The node at `key` of the Icechunk repository whose files `files` are: `None` when they are
-    /// not a repository's.
-    fn icechunk(files: Store, key: String) -> Result<Option<Node>> {
-        let name = files.name.clone();
-        let Some((repository, documents)) = super::icechunk::Repository::open(files)? else { return Ok(None) };
+    /// The root of the Icechunk repository `name`, at the branch, the tag or the snapshot it ends with
+    /// (see [`split_revision`]).
+    pub(crate) fn repository(name: &str) -> Result<Node> {
+        use crate::vfs::Location;
+        // GDAL's names of the arrays keep the prefix: `/vsiicechunk/{ICECHUNK:repository?tag=name}`.
+        let name = if super::has_prefix(name, "ICECHUNK:") { &name[9..] } else { name };
+        let (path, revision) = split_revision(name)?;
+        // Named without the query of a URL, which may hold its signature.
+        #[cfg(remote)]
+        let served = |base| {
+            let name = path.split_once('?').map_or(path, |(p, _)| p).to_string();
+            Store::new(Backend::Remote { base, fetcher: Box::new(crate::http::ObjectFetcher::new()) }, name)
+        };
+        let files = match Location::parse(path) {
+            Location::Local(p) => Store::directory(&absolute(&p)),
+            #[cfg(remote)]
+            Location::Url(url) => {
+                let (prefix, query) = url.split_once('?').map_or((&*url, String::new()), |(p, q)| (p, format!("?{q}")));
+                served(RemoteBase::Url { prefix: prefix.trim_end_matches('/').to_string(), query })
+            }
+            #[cfg(remote)]
+            Location::S3 { bucket, key } => served(RemoteBase::S3 { bucket, prefix: key.trim_end_matches('/').to_string() }),
+            _ => return Err(crate::Error::Unsupported("Icechunk: a repository in an archive or a part of a file".into())),
+        };
+        // GDAL's name for it, which the names of its arrays are made from: they keep the revision.
+        let named = format!("{ICECHUNK_FILES}{}{}}}", files.name, &name[path.len()..]);
+        Self::icechunk(files, named, String::new(), revision)?.ok_or_else(|| {
+            let path = crate::vsi::redact_diagnostic_location(path);
+            crate::Error::InvalidData(format!("Icechunk: {path} is not a repository with the {revision}"))
+        })
+    }
+
+    /// The node at `key` of the store `name`, the Icechunk repository whose files `files` are: `None`
+    /// when they are not a repository's.
+    fn icechunk(files: Store, name: String, key: String, revision: Revision) -> Result<Option<Node>> {
+        let Some((repository, documents)) = super::icechunk::Repository::open(files, revision)? else { return Ok(None) };
         let mut store = Store::new(Backend::Icechunk(repository), name);
         store.consolidated = Some(documents);
         store.v3 = true;
@@ -572,7 +607,18 @@ impl Node {
         let named = match &base {
             RemoteBase::Url { prefix, .. } | RemoteBase::S3 { prefix, .. } => prefix.to_ascii_lowercase().ends_with(".icechunk"),
         };
-        if named && let Some(node) = Self::icechunk(files(), key.clone())? {
+        // A server ignores what it does not know of a query: `main` would be read.
+        let revision =
+            matches!(&base, RemoteBase::Url { query, .. } if ["?branch=", "?tag=", "?snapshot="].iter().any(|r| query.contains(r)));
+        let icechunk = |key: String| {
+            if revision {
+                return Err(crate::Error::InvalidArgument(
+                    "a branch, a tag or a snapshot is chosen in a name that starts with ICECHUNK: (ICECHUNK:repository?tag=name)".into(),
+                ));
+            }
+            Self::icechunk(files(), name.clone(), key, MAIN)
+        };
+        if named && let Some(node) = icechunk(key.clone())? {
             return Ok(node);
         }
         let mut store = files();
@@ -592,7 +638,7 @@ impl Node {
                 node.store.forget(k);
             }
             found?;
-            if !named && let Some(node) = Self::icechunk(files(), node.key.clone())? {
+            if !named && let Some(node) = icechunk(node.key.clone())? {
                 return Ok(node);
             }
             return Err(crate::Error::InvalidData(format!("Zarr: no Zarr metadata at {}", node.display())));
@@ -629,6 +675,11 @@ impl Node {
     /// The node at a path relative to this one (`..` going up; a leading `/` from the root).
     pub(crate) fn join(&self, rel: &str) -> Node {
         Node { store: self.store.clone(), key: join_key(&self.key, rel) }
+    }
+
+    /// Whether the node is in an Icechunk repository.
+    pub(super) fn in_repository(&self) -> bool {
+        matches!(self.store.backend, Backend::Icechunk(_))
     }
 
     /// The node above, when this is not the store's root.

@@ -866,6 +866,7 @@ fn named_drivers(trimmed: &str) -> Named {
         ("STACTA:", "STACTA"),
         ("STAC:", "STAC"),
         ("ZARR:", "ZARR"),
+        ("ICECHUNK:", "ZARR"),
         ("NETCDF:", "NETCDF"),
         ("HDF5:", "HDF5"),
         ("GPKG:", "GPKG"),

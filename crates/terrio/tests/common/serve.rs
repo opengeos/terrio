@@ -41,8 +41,8 @@ pub fn serve(root: PathBuf) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
                             year = v.split(' ').nth(3).and_then(|y| y.parse::<u64>().ok());
                         }
                     }
-                    let name = first.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
-                    let path = root.join(name);
+                    let name = first.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/');
+                    let path = root.join(name.split('?').next().unwrap_or(name));
                     let Ok(data) = std::fs::read(&path) else {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                         continue;
@@ -54,14 +54,16 @@ pub fn serve(root: PathBuf) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
                         let _ = stream.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n");
                         continue;
                     }
-                    let (status, a, b) = match range {
-                        Some((a, b)) => ("206 Partial Content", a, b.unwrap_or(len - 1).min(len - 1)),
-                        None => ("200 OK", 0, len - 1),
+                    let (status, a, end) = match range {
+                        Some((a, b)) => ("206 Partial Content", a, b.map_or(len, |b| len.min(b + 1))),
+                        None => ("200 OK", 0, len),
                     };
-                    let body = &data[a as usize..=b as usize];
+                    let body = &data[a as usize..end as usize];
                     requests.fetch_add(1, Ordering::SeqCst);
                     sent.fetch_add(body.len() as u64, Ordering::SeqCst);
-                    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{len}\r\n\r\n", body.len());
+                    let last = end.saturating_sub(1);
+                    let head =
+                        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{last}/{len}\r\n\r\n", body.len());
                     if stream.write_all(&[head.into_bytes(), body.to_vec()].concat()).is_err() {
                         return;
                     }

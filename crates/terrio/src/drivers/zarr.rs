@@ -42,7 +42,7 @@
 //! value, and not writing a shard none of whose chunks remain.
 
 use super::common;
-use super::zarr_store::{Node, Range};
+use super::zarr_store::{ICECHUNK_FILES, Node, Range};
 
 mod cube;
 mod destination;
@@ -784,8 +784,9 @@ thread_local! {
     /// chunk's file and its decoded bytes are each allocated and freed in turn, and the allocator
     /// returns such blocks to the kernel at every free, so that each chunk faults its pages in
     /// again (22,700 faults, 30 ms of a 75 ms read of a 64 MB array). A thread's buffers are
-    /// those of the chunk it holds, so the memory kept is at most what a chunk in flight holds,
-    /// and a buffer over [`SPARE_KEPT`] is not kept at all.
+    /// those of the chunk it holds and of the cached chunks its reads evict, which may be of other
+    /// arrays or drivers: at most [`SPARE_BUFFERS`] of them, a buffer over [`SPARE_KEPT`] not kept
+    /// at all, so about 24 MiB a thread stays resident after its reads.
     static SPARE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2132,6 +2133,11 @@ fn decode_chunk(
                 tiff::decoder::DecodingResult::U8(buf.bytes),
                 (a.id, stamp),
                 kept_per_array(),
+                // The chunks it evicts offer their allocations to this thread's spares (up to
+                // `SPARE_BUFFERS`), for its next chunks, whose pages are then mapped already: a
+                // chunk kept is not recycled, so each chunk read whole would otherwise fault a new
+                // buffer's pages in.
+                recycle,
             );
         } else {
             // Placed and not kept: its allocation serves this thread's next chunk.
@@ -3306,7 +3312,7 @@ impl Level {
 /// A Zarr raster read by window: its full-resolution array and the lower-resolution levels of
 /// its multiscales layout.
 struct ZarrSource {
-    levels: Vec<Level>,
+    levels: std::sync::Arc<Vec<Level>>,
     /// Whether its header lists the arrays of the group it was opened by (`SUBDATASET_*` items),
     /// which the whole read ([`read_node`]) does not give.
     lists_subdatasets: bool,
@@ -3324,6 +3330,19 @@ impl ZarrSource {
 }
 
 impl crate::cog::WindowSource for ZarrSource {
+    /// A store's reader is opened again by its name, but for an Icechunk repository, whose branch may
+    /// have moved to another commit: its clones read the commit it was opened at.
+    fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
+        self.clones_pin_open_file().then(|| {
+            Box::new(Self { levels: self.levels.clone(), lists_subdatasets: self.lists_subdatasets, redaction: self.redaction.clone() })
+                as _
+        })
+    }
+
+    fn clones_pin_open_file(&self) -> bool {
+        self.levels[0].array.node.in_repository()
+    }
+
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.levels[1..].iter().map(Level::size).collect()
     }
@@ -3606,7 +3625,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
     levels.insert(0, Level { array, xd, yd, bds, south_up, gt: None });
-    Ok((header, ZarrSource { levels, lists_subdatasets, redaction: None }))
+    Ok((header, ZarrSource { levels: levels.into(), lists_subdatasets, redaction: None }))
 }
 
 /// The north-up geotransform a multiscales level gives itself: the `spatial:transform` (or
@@ -3933,10 +3952,14 @@ fn read_node(node: &Node) -> Result<RasterDataset> {
 /// The store and node a dataset name designates: GDAL's `ZARR:"store"` and
 /// `ZARR:"store":/path/to/array` names, a local directory, or a remote location (HTTP(S),
 /// `s3://`, `gs://`, `az://` or GDAL's `/vsi` names) with a path component ending in `.zarr`
-/// or `.icechunk`.
+/// or `.icechunk`; or a branch, a tag or a commit of an Icechunk repository, as GDAL 3.14 names them:
+/// `ICECHUNK:repository?tag=name`, whose arrays are `ZARR:"/vsiicechunk/{repository?tag=name}":/path`.
 /// `None` when the name is none of these.
 pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     let t = name.trim();
+    if super::has_prefix(t, "ICECHUNK:") {
+        return Some((format!("{ICECHUNK_FILES}{}}}", &t[9..]), None));
+    }
     if t.len() > 5 && t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ZARR:")) {
         let rest = &t[5..];
         if let Some(q) = rest.strip_prefix('"') {
@@ -3963,6 +3986,10 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
 fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::sync::Arc<LocalRedaction>>)> {
     let loc = crate::vfs::Location::parse(store);
     let (base, local_path) = match &loc {
+        _ if store.starts_with(ICECHUNK_FILES) => {
+            let repository = store[ICECHUNK_FILES.len()..].strip_suffix('}');
+            (Node::repository(repository.ok_or_else(|| bad("no '}' ends the name of the Icechunk repository"))?)?, None)
+        }
         crate::vfs::Location::Local(p) => {
             if !is_zarr(p) {
                 return Err(bad(format!("{} is not a Zarr store", crate::vfs::shown_path(p))));
@@ -8152,6 +8179,46 @@ mod tests {
             }
             assert!(!kept(&a, 0));
             assert_eq!(*a.part_run.lock().unwrap(), (None, 0));
+            true
+        });
+    }
+
+    /// The chunks a read's kept chunks evict from the block cache give their buffers to the
+    /// reading thread's spares, for its next chunks: small reads, each in a chunk of its own, keep
+    /// more chunks than a 64 KiB cache holds, and afterwards the thread has a chunk's buffer to
+    /// spare. Without the eviction's buffers it has none: a kept chunk is not recycled.
+    #[test]
+    fn chunks_evicted_by_kept_chunks_leave_their_buffers_to_the_thread() {
+        crate::par::alone(60, || {
+            let _guard = crate::block_cache::tests::cache_test_guard(64 << 10);
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("e.zarr");
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("zarr.json"),
+                r#"{"zarr_format": 3, "node_type": "array", "shape": [512, 512], "data_type": "uint16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+            )
+            .unwrap();
+            for y in 0..32 {
+                std::fs::create_dir_all(p.join(format!("c/{y}"))).unwrap();
+                for x in 0..32 {
+                    std::fs::write(p.join(format!("c/{y}/{x}")), vec![1u8; 16 * 16 * 2]).unwrap();
+                }
+            }
+            crate::set_max_threads(1).unwrap();
+            while spare(0).is_some() {}
+            let a = read_array(&Node::local(&p)).unwrap();
+            // 1,024 chunks of 512 bytes kept in turn: about 0.6 MB, ten times the cache.
+            for y in 0..32 {
+                for x in 0..32 {
+                    read_region(&a, &[y * 16 + 4, x * 16 + 4], &[4, 4]).unwrap();
+                }
+            }
+            let spares: Vec<usize> = std::iter::from_fn(|| spare(0)).map(|b| b.capacity()).collect();
+            assert!(spares.iter().any(|&c| c >= 512), "spares {spares:?}");
             true
         });
     }
