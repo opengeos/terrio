@@ -96,8 +96,8 @@ pub struct InterlisImportArgs {
     /// tables.
     #[arg(long = "models", value_name = "PATH")]
     models: Vec<String>,
-    /// Write the layout of ili2gpkg from the models: so far the empty tables of classes with text
-    /// attributes, from a file without objects; anything else is an error.
+    /// Write the layout of ili2gpkg from the models: its system tables and the empty tables of
+    /// classes with text attributes, from a file without objects; anything else is an error.
     #[arg(long)]
     ili2db: bool,
     /// Print what was written as JSON.

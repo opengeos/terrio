@@ -8,13 +8,16 @@
 //! What is read is parsed to the manual's grammar and nothing is guessed: a construct the reader
 //! does not know, a string or comment that does not end, a character outside the language, a
 //! model that stops short or nests deeper than [`MAX_NESTING`] is an error that names its line.
-//! What is only skipped, because it does not describe data, is skipped by its own end (units,
-//! functions, views, graphics, constraints, parameters and meta data baskets).
+//! What does not describe data (units, functions, views, graphics, constraints, parameters and meta
+//! data baskets) is skipped by its own end when it is read for the typing, and then read again by
+//! [`syntax`], which checks the whole file against the syntax of the manual.
 //!
 //! The file is UTF-8, or Latin-1 when it is not (models in use have accented comments); outside
 //! comments and strings the language is ASCII (manual 2.2.1).
 //!
 //! Written from the manual; no code is translated.
+
+mod syntax;
 
 use super::xml;
 use crate::{Error, Result};
@@ -40,13 +43,17 @@ enum Tok {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Model {
     pub name: String,
+    /// Where a [`Catalog`] read it from; unset for a model that [`parse`] returns.
+    pub origin: Origin,
     pub imports: Vec<Import>,
     pub domains: Vec<Domain>,
     /// Classes and structures outside any topic.
     pub classes: Vec<Class>,
     pub topics: Vec<Topic>,
-    /// Whether the model declares external `CONSTRAINTS OF` blocks.
-    pub has_constraints: bool,
+    /// A `VIEW`, `GRAPHIC`, `SIGN` or `REFSYSTEM` definition of the model, which is skipped.
+    pub unmapped: Option<&'static str>,
+    /// The first `!!@` annotation of its file that `ili2gpkg` refuses to read, as its error says.
+    pub malformed: Option<String>,
     /// A hash of what the model says, without comments or layout: two models with the same name are the
     /// same when this is (a collision, 2^-64, would keep the first). The tokens are not kept: they are
     /// several times the size of the file.
@@ -68,8 +75,6 @@ pub(crate) struct Topic {
     pub extends: Option<String>,
     /// `OID AS` or `BASKET OID AS`: the objects or baskets of the topic have explicit identifiers.
     pub has_oid: bool,
-    /// Whether the topic declares external `CONSTRAINTS OF` blocks.
-    pub has_constraints: bool,
     pub domains: Vec<Domain>,
     /// Classes and structures.
     pub classes: Vec<Class>,
@@ -86,9 +91,10 @@ pub(crate) struct Class {
     pub extends: Option<String>,
     /// `OID AS`: the class gives its objects identifiers of a type.
     pub has_oid: bool,
-    /// Whether the class declares constraints (`UNIQUE`, `CONSTRAINT`, `EXISTENCE`, `SET`,
-    /// `MANDATORY`, or `NO`) skipped by the parser.
-    pub has_constraints: bool,
+    /// The text of the `/** */` comments before the class.
+    pub description: Option<String>,
+    /// The `!!@ ili2db.dispName` before the class.
+    pub display_name: Option<String>,
     pub attributes: Vec<Attribute>,
 }
 
@@ -114,6 +120,8 @@ pub(crate) struct Attribute {
     /// `(TRANSIENT)`: computed attribute not stored in transfer tables.
     pub transient: bool,
     pub ty: Type,
+    /// The `!!@ ili2db.dispName` before the attribute.
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -146,8 +154,11 @@ pub(crate) enum Type {
     /// `NAME`, `URI`, formatted values, object identifiers, black boxes, class
     /// types and text alignments: values written as text.
     Text,
-    /// `TEXT` and `MTEXT`, with the length of `*n`; values written as text.
-    String(Option<u32>),
+    /// `TEXT` and `MTEXT` (the flag is `MTEXT`), with the length of `*n`; values written as text.
+    String {
+        max: Option<u32>,
+        multiline: bool,
+    },
     Boolean,
     /// `integer`: the bounds are whole numbers, written without scaling.
     Numeric {
@@ -171,30 +182,42 @@ pub(crate) enum Type {
 type Res<T> = std::result::Result<T, String>;
 
 #[derive(Debug)]
+enum Note {
+    /// The text of a `/** */` comment.
+    Documentation(String),
+    /// The value of `!!@ ili2db.dispName`.
+    DisplayName(String),
+}
+
+#[derive(Debug)]
 struct Lexed {
     tokens: Vec<(Tok, u32)>,
     /// The line where the text ends.
     end: u32,
+    /// The comments that reach the database, with the index of the token that follows each.
+    notes: Vec<(usize, Note)>,
+    /// The index of the token after each `!!@` annotation that is not `key=value` pairs.
+    malformed: Vec<usize>,
 }
 
 fn is_blank(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{b}' | '\u{c}')
 }
 
-/// The reserved words (manual 2.2.7).
+/// The reserved words: the ones of the manual (2.2.7) that the compiler `ili2c` makes keywords. It accepts
+/// as names the others (`DATE`, `CODE`, `TABLE`, `TID`, ...), and a model that uses one is a model.
 const RESERVED: &str = "\
-    ABSTRACT ACCORDING AGGREGATES AGGREGATION ALL AND ANY ANYCLASS ANYSTRUCTURE ARCS AREA AS ASSOCIATION \
-    AT ATTRIBUTE ATTRIBUTES BAG BASE BASED BASKET BINARY BLACKBOX BLANK BOOLEAN BY CARDINALITY CIRCULAR \
-    CLASS CLOCKWISE CODE CONSTRAINT CONSTRAINTS CONTINUE CONTINUOUS CONTOUR CONTRACTED COORD \
-    COORD2 COORD3 COUNTERCLOCKWISE DATE DEFAULT DEFINED DEGREES DEPENDS DERIVATIVES DERIVED DIM1 DIM2 DIRECTED DOMAIN END \
-    ENUMTREEVAL ENUMVAL EQUAL EXISTENCE EXTENDED EXTENDS EXTERNAL FINAL FIRST FIX FONT FORM FORMAT FREE \
-    FROM FUNCTION GRADS GRAPHIC HALIGNMENT HIDING I16 I32 IDENT IMPORTS IN INHERITANCE INSPECTION INTERLIS JOIN \
-    LAST LINE LINEATTR LINESIZE LIST LNBASE LOCAL MANDATORY METAOBJECT MODEL MTEXT NAME NO NOT NULL \
-    NUMERIC OBJECT OBJECTS OF OID ON OPTIONAL OR ORDERED OTHERS OVERLAPS PARAMETER PARENT PERIPHERY PI \
-    POLYLINE PROJECTION RADIANS REFERENCE REFSYSTEM REQUIRED RESTRICTION ROTATION SET SIGN STRAIGHTS \
-    STRUCTURE SUBDIVISION SURFACE SYMBOLOGY TABLE TEXT THATAREA THIS THISAREA TID TIDSIZE TO TOPIC \
-    TRANSFER TRANSIENT TRANSLATION TYPE UNDEFINED UNION UNIQUE UNIT UNQUALIFIED URI VALIGNMENT VERSION \
-    VERTEX VERTEXINFO VIEW WHEN WHERE WITH WITHOUT";
+    ABSTRACT ACCORDING AGGREGATES AGGREGATION ALL AND ANY ANYCLASS ANYSTRUCTURE ARCS AREA AS \
+    ASSOCIATION AT ATTRIBUTE ATTRIBUTES BAG BASE BASED BASKET BINARY BLACKBOX BOOLEAN BY \
+    CARDINALITY CIRCULAR CLASS CLOCKWISE CONSTRAINT CONSTRAINTS CONTINUOUS CONTRACTED COORD \
+    COUNTERCLOCKWISE DATA DEFINED DEPENDS DERIVED DIRECTED DOMAIN END ENUMTREEVAL ENUMVAL EQUAL \
+    EXISTENCE EXTENDED EXTENDS EXTERNAL FINAL FIRST FORM FORMAT FROM FUNCTION GRAPHIC HALIGNMENT \
+    HIDING IMPORTS IN INHERITANCE INSPECTION INTERLIS JOIN LAST LINE LIST LNBASE LOCAL MANDATORY \
+    METAOBJECT MODEL MTEXT NAME NO NOT NULL NUMERIC OBJECT OBJECTS OF OID ON OR ORDERED OTHERS \
+    OVERLAPS PARAMETER PARENT PI POLYLINE PROJECTION REFERENCE REFSYSTEM REQUIRED RESTRICTION \
+    ROTATION SET SIGN STRAIGHTS STRUCTURE SUBDIVISION SURFACE SYMBOLOGY TEXT THATAREA THIS \
+    THISAREA TO TOPIC TRANSIENT TRANSLATION TYPE UNDEFINED UNION UNIQUE UNIT UNQUALIFIED URI \
+    VALIGNMENT VERSION VERTEX VIEW WHEN WHERE WITH WITHOUT XML";
 
 fn reserved(word: &str) -> bool {
     RESERVED.split_whitespace().any(|w| w == word)
@@ -204,6 +227,9 @@ fn lex(text: &str) -> Res<Lexed> {
     let c: Vec<char> = text.chars().collect();
     let (mut i, mut line) = (0usize, 1u32);
     let mut tokens: Vec<(Tok, u32)> = Vec::new();
+    let mut notes: Vec<(usize, Note)> = Vec::new();
+    // The text of each `!!@` line, trimmed, with the index of the token that follows it.
+    let mut annotations: Vec<(usize, String)> = Vec::new();
     while i < c.len() {
         let ch = c[i];
         let next = c.get(i + 1).copied();
@@ -217,6 +243,7 @@ fn lex(text: &str) -> Res<Lexed> {
             '/' if next == Some('*') => {
                 let opened = line;
                 i += 2;
+                let start = i;
                 loop {
                     match (c.get(i), c.get(i + 1)) {
                         (Some('*'), Some('/')) => break,
@@ -227,12 +254,21 @@ fn lex(text: &str) -> Res<Lexed> {
                         (None, _) => return Err(format!("line {opened}: a /* comment does not end")),
                     }
                 }
+                if c.get(start) == Some(&'*') && i > start {
+                    notes.push((tokens.len(), Note::Documentation(documentation(&c[start + 1..i]))));
+                }
                 i += 2;
             }
-            // A line comment, which includes `!!@` annotations: they say nothing of the data.
+            // A line comment, which includes `!!@` annotations: of those, only the display name reaches
+            // a database.
             '!' if next == Some('!') => {
+                let start = i;
                 while i < c.len() && c[i] != '\n' {
                     i += 1;
+                }
+                if c.get(start + 2) == Some(&'@') {
+                    let text: String = c[start + 3..i].iter().collect();
+                    annotations.push((tokens.len(), text.trim_matches(|x| x <= ' ').to_string()));
                 }
             }
             // An explanation, `// ... //` (manual 2.2.6), is a comment too.
@@ -341,7 +377,100 @@ fn lex(text: &str) -> Res<Lexed> {
             }
         }
     }
-    Ok(Lexed { tokens, end: line })
+    // The `!!@` lines before one token are one annotation, joined with `;`, as ili2c 5.6.3 reads them.
+    let mut malformed = Vec::new();
+    for group in annotations.chunk_by(|x, y| x.0 == y.0) {
+        let at = group[0].0;
+        let joined: Vec<char> = group.iter().map(|g| g.1.as_str()).collect::<Vec<_>>().join(";").chars().collect();
+        match metavalue(&joined) {
+            Ok(Some(name)) => notes.push((at, Note::DisplayName(name))),
+            Ok(None) => {}
+            Err(()) => malformed.push(at),
+        }
+    }
+    notes.sort_by_key(|n| n.0);
+    Ok(Lexed { tokens, end: line, notes, malformed })
+}
+
+/// The white space that ili2c 5.6.3 skips between the pairs of an annotation.
+fn blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\x0c' | '\r' | '\n')
+}
+
+/// The `ili2db.dispName` of the `key=value; ...` pairs of a `!!@` annotation, as `ili2gpkg` reads
+/// it (observed with ili2gpkg 5.3.1 and ili2c 5.6.3): the last of two wins, a quoted value keeps its
+/// backslashes and loses the white space at its ends, and an empty one clears the name. `Err` when
+/// the text is not such pairs: a key that is not made of plain characters, an empty or a plain value
+/// with `=`, `,`, `"` or white space, a quote that does not close, or a `\` that is not `\"`, `\\` or
+/// `\uXXXX`.
+fn metavalue(c: &[char]) -> std::result::Result<Option<String>, ()> {
+    let skip = |mut i: usize| {
+        while c.get(i).copied().is_some_and(blank) {
+            i += 1;
+        }
+        i
+    };
+    let plain = |i: usize| c[i..].iter().take_while(|&&x| !blank(x) && !"=;,\"".contains(x)).count();
+    let mut name = None;
+    let mut i = skip(0);
+    while i < c.len() {
+        let n = plain(i);
+        let key: String = c[i..i + n].iter().collect();
+        i = skip(i + n);
+        if n == 0 || c.get(i) != Some(&'=') {
+            return Err(());
+        }
+        i = skip(i + 1);
+        let value: String = if c.get(i) == Some(&'"') {
+            let start = i + 1;
+            i = start;
+            loop {
+                match c.get(i) {
+                    None => return Err(()),
+                    Some('"') => break,
+                    Some('\\') => match c.get(i + 1) {
+                        Some('"' | '\\') => i += 2,
+                        Some('u') => {
+                            hex4(c, i + 2).ok_or(())?;
+                            i += 6;
+                        }
+                        _ => return Err(()),
+                    },
+                    Some(_) => i += 1,
+                }
+            }
+            i += 1;
+            c[start..i - 1].iter().collect()
+        } else {
+            let n = plain(i);
+            if n == 0 {
+                return Err(());
+            }
+            i += n;
+            c[i - n..i].iter().collect()
+        };
+        if key == "ili2db.dispName" {
+            name = Some(value.trim_matches(|x| x <= ' ').to_string());
+        }
+        i = skip(i);
+        match c.get(i) {
+            None => break,
+            Some(';') => {}
+            Some(_) => return Err(()),
+        }
+        while c.get(i) == Some(&';') {
+            i = skip(i + 1);
+        }
+    }
+    Ok(name)
+}
+
+/// The text of a `/** */` comment as `ili2gpkg` keeps it: each line without its indentation and its
+/// leading `*`, and no empty line at either end.
+fn documentation(body: &[char]) -> String {
+    let text: String = body.iter().collect();
+    let lines: Vec<&str> = text.lines().map(|l| l.trim().strip_prefix('*').map_or(l.trim(), str::trim)).collect();
+    lines.join("\n").trim_matches('\n').to_string()
 }
 
 /// Four hexadecimal digits from `at`: the value, and the characters used (4).
@@ -364,9 +493,27 @@ struct Parser {
     t: Vec<(Tok, u32)>,
     end: u32,
     i: usize,
+    notes: Vec<(usize, Note)>,
+    /// The first definition of the model being read that may reach a database and is not kept.
+    unmapped: Option<&'static str>,
+    /// The tokens that follow a `!!@` annotation that is not `key=value` pairs, in order.
+    malformed: Vec<usize>,
+    /// The first of them that `ili2c` reads, in the model being read, as its error says.
+    refused: Option<String>,
 }
 
 impl Parser {
+    /// Records that `ili2c` reads the annotation before the current token, which it refuses when it is
+    /// not `key=value` pairs; the line is the one of the token that reads it, as `ili2c` reports. It reads
+    /// them where a model, topic, class, structure, association, view, function, constraint, attribute,
+    /// role, domain or enumeration element begins, and nowhere else.
+    fn reads(&mut self) {
+        if self.refused.is_none() && self.malformed.binary_search(&self.i).is_ok() {
+            // Without the text: a file that is not a model must not give its content back.
+            self.refused = Some(format!("line {}: failed to parse Metavalue", self.line()));
+        }
+    }
+
     fn line(&self) -> u32 {
         self.t.get(self.i).map_or(self.end, |t| t.1)
     }
@@ -411,6 +558,15 @@ impl Parser {
 
     fn expect_kw(&mut self, kw: &str) -> Res<()> {
         if self.eat_kw(kw) { Ok(()) } else { self.fail(format!("expected `{kw}`")) }
+    }
+
+    /// The name of what is declared: a reserved word is not one (a reference such as `INTERLIS.m`
+    /// may start with one, so those are read with [`Self::ident`]).
+    fn name(&mut self) -> Res<String> {
+        if matches!(self.peek(), Some(Tok::Id(k)) if reserved(k)) {
+            return self.fail("expected a name, and a reserved word is not one");
+        }
+        self.ident()
     }
 
     fn ident(&mut self) -> Res<String> {
@@ -520,7 +676,12 @@ impl Parser {
 
     fn model(&mut self) -> Res<Model> {
         let first = self.i;
+        self.unmapped = None;
+        self.refused = None;
+        self.reads();
         let mut model = self.model_body()?;
+        model.unmapped = self.unmapped;
+        model.malformed = self.refused.take();
         let mut hasher = std::hash::DefaultHasher::new();
         self.t[first..self.i].iter().for_each(|t| t.0.hash(&mut hasher));
         model.digest = hasher.finish();
@@ -531,7 +692,7 @@ impl Parser {
         self.eat_kw("CONTRACTED");
         let _ = self.eat_kw("TYPE") || self.eat_kw("REFSYSTEM") || self.eat_kw("SYMBOLOGY");
         self.expect_kw("MODEL")?;
-        let mut model = Model { name: self.ident()?, ..Default::default() };
+        let mut model = Model { name: self.name()?, ..Default::default() };
         if self.eat_sym("(") {
             self.ident()?;
             self.expect_sym(")")?;
@@ -573,15 +734,19 @@ impl Parser {
                         }
                         self.expect_sym(";")?;
                     }
-                    "TOPIC" => model.topics.push(self.topic()?),
+                    "TOPIC" => {
+                        self.reads();
+                        model.topics.push(self.topic()?);
+                    }
                     "VIEW" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "TOPIC") => {
+                        self.reads();
                         self.i += 1;
                         let mut topic = self.topic()?;
                         topic.is_view_topic = true;
                         model.topics.push(topic);
                     }
                     "STRUCTURE" | "CLASS" => model.classes.push(self.class()?),
-                    _ => self.definition(&mut model.domains, &mut model.has_constraints)?,
+                    _ => self.definition(&mut model.domains)?,
                 },
                 Some(_) => return self.fail("unexpected token in a model"),
             }
@@ -589,7 +754,7 @@ impl Parser {
     }
 
     /// A definition that a model and a topic share: domains, and what does not describe data.
-    fn definition(&mut self, domains: &mut Vec<Domain>, has_constraints: &mut bool) -> Res<()> {
+    fn definition(&mut self, domains: &mut Vec<Domain>) -> Res<()> {
         let Some(Tok::Id(k)) = self.peek() else { return self.fail("unexpected token") };
         match k.as_str() {
             "DOMAIN" => {
@@ -598,14 +763,23 @@ impl Parser {
             }
             "UNIT" | "PARAMETER" => self.section(),
             "LINE" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "FORM") => self.section(),
-            "FUNCTION" | "SIGN" | "REFSYSTEM" => self.skip_statement(),
+            "FUNCTION" => {
+                self.reads();
+                self.skip_statement()
+            }
+            "SIGN" | "REFSYSTEM" => {
+                self.reads();
+                self.unmapped = self.unmapped.or(Some("SIGN and REFSYSTEM baskets"));
+                self.skip_statement()
+            }
             "VIEW" | "GRAPHIC" => {
+                self.reads();
+                self.unmapped = self.unmapped.or(Some("VIEW and GRAPHIC definitions"));
                 self.i += 1;
-                let name = self.ident()?;
+                let name = self.name()?;
                 self.skip_to_end(&name)
             }
             "CONSTRAINTS" => {
-                *has_constraints = true;
                 let start = self.line();
                 while !(self.is_kw("END") && matches!(self.peek_at(1), Some(Tok::Sym(";")))) {
                     if self.peek().is_none() {
@@ -661,7 +835,8 @@ impl Parser {
             if reserved(k) {
                 break;
             }
-            let mut domain = Domain { name: self.ident()?, extends: None, ty: None, mandatory: false };
+            self.reads();
+            let mut domain = Domain { name: self.name()?, extends: None, ty: None, mandatory: false };
             self.properties(&["ABSTRACT", "FINAL"])?;
             if self.eat_kw("EXTENDS") {
                 domain.extends = Some(self.qname()?);
@@ -685,7 +860,7 @@ impl Parser {
 
     fn topic(&mut self) -> Res<Topic> {
         self.expect_kw("TOPIC")?;
-        let mut topic = Topic { name: self.ident()?, ..Default::default() };
+        let mut topic = Topic { name: self.name()?, ..Default::default() };
         topic.is_abstract = self.properties(&["ABSTRACT", "FINAL"])?.iter().any(|f| f == "ABSTRACT");
         if self.eat_kw("EXTENDS") {
             topic.extends = Some(self.qname()?);
@@ -711,7 +886,7 @@ impl Parser {
                     "DEPENDS" => self.skip_statement()?,
                     "STRUCTURE" | "CLASS" => topic.classes.push(self.class()?),
                     "ASSOCIATION" => topic.associations.push(self.association()?),
-                    _ => self.definition(&mut topic.domains, &mut topic.has_constraints)?,
+                    _ => self.definition(&mut topic.domains)?,
                 },
                 Some(_) => return self.fail("unexpected token in a topic"),
             }
@@ -719,9 +894,19 @@ impl Parser {
     }
 
     fn class(&mut self) -> Res<Class> {
+        self.reads();
         let is_structure = self.is_kw("STRUCTURE");
+        let docs: Vec<&str> = self
+            .notes_here()
+            .filter_map(|n| match n {
+                Note::Documentation(d) if !d.is_empty() => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        let description = (!docs.is_empty()).then(|| docs.join("\n"));
+        let display_name = self.display_name_here();
         self.i += 1;
-        let mut class = Class { name: self.ident()?, is_structure, ..Default::default() };
+        let mut class = Class { name: self.name()?, is_structure, description, display_name, ..Default::default() };
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL"])?;
         class.is_abstract = flags.iter().any(|f| f == "ABSTRACT");
         class.extended = flags.iter().any(|f| f == "EXTENDED");
@@ -749,12 +934,17 @@ impl Parser {
                         class.has_oid = true;
                         self.skip_statement()?;
                     }
-                    // `NO OID` declares objects without identifiers, not a constraint.
-                    "NO" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "OID") => self.skip_statement()?,
-                    "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
-                        class.has_constraints = true;
+                    // The grammar has only `NO OID`.
+                    "NO" => {
+                        self.i += 1;
+                        self.expect_kw("OID")?;
                         self.skip_statement()?;
                     }
+                    "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
+                        self.reads();
+                        self.skip_statement()?;
+                    }
+                    // A `!!@` before the keyword is not the attribute's: `ili2gpkg` drops it too.
                     "ATTRIBUTE" => self.i += 1,
                     // Parameters have the form of attributes and are not part of the data.
                     "PARAMETER" => {
@@ -766,7 +956,6 @@ impl Parser {
                             self.skip_statement()?;
                         }
                     }
-                    "CONTINUOUS" | "SUBDIVISION" => self.i += 1,
                     _ => class.attributes.push(self.attribute()?),
                 },
                 Some(_) => return self.fail("unexpected token in a class"),
@@ -774,8 +963,33 @@ impl Parser {
         }
     }
 
+    /// The notes before the current token.
+    fn notes_here(&self) -> impl Iterator<Item = &Note> {
+        // The notes are in the order of the tokens they precede.
+        let from = self.notes.partition_point(|n| n.0 < self.i);
+        self.notes[from..].iter().take_while(|n| n.0 == self.i).map(|n| &n.1)
+    }
+
+    /// The last display name before the current token.
+    fn display_name_here(&self) -> Option<String> {
+        let names = self.notes_here().filter_map(|n| match n {
+            Note::DisplayName(name) => Some(name.clone()),
+            Note::Documentation(_) => None,
+        });
+        names.last().filter(|n| !n.is_empty())
+    }
+
     fn attribute(&mut self) -> Res<Attribute> {
-        let name = self.ident()?;
+        // `ili2c` reads the annotation once, before `CONTINUOUS SUBDIVISION` and not before the name.
+        self.reads();
+        let display_name = self.display_name_here();
+        // The grammar is `[CONTINUOUS] SUBDIVISION`: `CONTINUOUS` alone, or twice, is an error.
+        if self.eat_kw("CONTINUOUS") {
+            self.expect_kw("SUBDIVISION")?;
+        } else {
+            self.eat_kw("SUBDIVISION");
+        }
+        let name = self.name()?;
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
         let extended = flags.iter().any(|f| f == "EXTENDED");
         let transient = flags.iter().any(|f| f == "TRANSIENT");
@@ -793,10 +1007,11 @@ impl Parser {
             }
         }
         self.expect_sym(";")?;
-        Ok(Attribute { name, mandatory, only_mandatory, extended, transient, ty })
+        Ok(Attribute { name, mandatory, only_mandatory, extended, transient, ty, display_name })
     }
 
     fn association(&mut self) -> Res<Association> {
+        self.reads();
         self.expect_kw("ASSOCIATION")?;
         let mut association = Association::default();
         let mut named = None;
@@ -840,8 +1055,17 @@ impl Parser {
                         association.has_oid |= matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "AS");
                         self.skip_statement()?;
                     }
-                    "NO" | "CARDINALITY" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
-                    "ATTRIBUTE" | "CONTINUOUS" | "SUBDIVISION" => self.i += 1,
+                    "NO" => {
+                        self.i += 1;
+                        self.expect_kw("OID")?;
+                        self.skip_statement()?;
+                    }
+                    "CARDINALITY" => self.skip_statement()?,
+                    "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => {
+                        self.reads();
+                        self.skip_statement()?;
+                    }
+                    "ATTRIBUTE" => self.i += 1,
                     _ => {
                         let role = matches!(self.peek_at(1), Some(Tok::Sym("--" | "-<>" | "-<#>")))
                             || (matches!(self.peek_at(1), Some(Tok::Sym("("))) && self.role_ahead());
@@ -867,7 +1091,8 @@ impl Parser {
     }
 
     fn role(&mut self) -> Res<Role> {
-        let name = self.ident()?;
+        self.reads();
+        let name = self.name()?;
         self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL"])?;
         let composition = self.is_sym("-<#>");
         if !(self.eat_sym("--") || self.eat_sym("-<>") || self.eat_sym("-<#>")) {
@@ -939,7 +1164,7 @@ impl Parser {
                 "TEXT" | "MTEXT" => {
                     self.i += 1;
                     let max = if self.eat_sym("*") { Some(self.count()?) } else { None };
-                    Ok(Type::String(max))
+                    Ok(Type::String { max, multiline: k == "MTEXT" })
                 }
                 "NAME" | "URI" | "HALIGNMENT" | "VALIGNMENT" => {
                     self.i += 1;
@@ -1052,7 +1277,20 @@ impl Parser {
                             self.qname()?;
                         }
                     }
-                    self.restriction()?;
+                    // What it restricts to are types, not names; `syntax` reads them.
+                    if self.eat_kw("RESTRICTION") {
+                        self.expect_sym("(")?;
+                        let mut depth = 1;
+                        while depth > 0 {
+                            match self.peek() {
+                                None => return self.fail("RESTRICTION does not end"),
+                                Some(Tok::Sym("(")) => depth += 1,
+                                Some(Tok::Sym(")")) => depth -= 1,
+                                _ => {}
+                            }
+                            self.i += 1;
+                        }
+                    }
                     Ok(Type::Text)
                 }
                 // `FORMAT domain "min" .. "max"` is a value of that formatted domain (manual 2.8.6); one built on a structure is text.
@@ -1246,9 +1484,10 @@ impl Parser {
                     return self.fail("an enumeration element is a name");
                 }
                 // `a.b` names an element of the base enumeration (manual 2.8.2).
-                self.ident()?;
+                self.reads();
+                self.name()?;
                 while self.eat_sym(".") {
-                    self.ident()?;
+                    self.name()?;
                 }
                 if self.is_sym("(") {
                     self.enumeration(depth + 1)?;
@@ -1269,7 +1508,7 @@ impl Parser {
 pub(crate) const MAX_MODEL_BYTES: u64 = 16 << 20;
 
 /// The largest size of all the model files read together, which are held in memory before they are parsed.
-const MAX_MODELS_BYTES: u64 = 128 << 20;
+pub(crate) const MAX_MODELS_BYTES: u64 = 128 << 20;
 
 /// Whether a path is a regular file; an error when it cannot be told.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -1300,8 +1539,12 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Model>> {
     let text = xml::decode(bytes);
     let fail = |e: String| Error::InvalidData(format!("INTERLIS model: {e}"));
     let lexed = lex(&text).map_err(fail)?;
-    let mut parser = Parser { t: lexed.tokens, end: lexed.end, i: 0 };
-    parser.models().map_err(fail)
+    let mut parser =
+        Parser { t: lexed.tokens, end: lexed.end, i: 0, notes: lexed.notes, unmapped: None, malformed: lexed.malformed, refused: None };
+    let models = parser.models().map_err(fail)?;
+    // What the typing skips is still the language: ili2c refuses a model that is not.
+    syntax::check(&parser.t, parser.end).map_err(fail)?;
+    Ok(models)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1415,6 +1658,13 @@ pub(crate) struct Catalog {
     pub models: Vec<Model>,
 }
 
+/// The file a model was read from, and how many models that file holds.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Origin {
+    pub file: usize,
+    pub models_in_file: usize,
+}
+
 impl Catalog {
     /// Reads the `.ili` files of the paths, a directory standing for its `.ili` files (in name
     /// order, so that the result does not depend on the order the system lists them in). A model
@@ -1427,6 +1677,12 @@ impl Catalog {
     /// [`Catalog::load`] with a cap on the size of all the files together.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn load_within(paths: &[String], limit: u64) -> Result<Self> {
+        Self::from_files(&Self::read_files(paths, limit)?)
+    }
+
+    /// The files of [`Catalog::load`] as (name, bytes), for what needs the text of a model.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn read_files(paths: &[String], limit: u64) -> Result<Vec<(String, Vec<u8>)>> {
         let mut files = Vec::new();
         for path in paths {
             let path = std::path::Path::new(path);
@@ -1459,7 +1715,7 @@ impl Catalog {
             }
             named.push((f.display().to_string(), bytes));
         }
-        Self::from_files(&named)
+        Ok(named)
     }
 
     /// The models of `.ili` files given as (name, bytes), which `IMPORTS` are resolved among.
@@ -1477,8 +1733,10 @@ impl Catalog {
         }
         let mut catalog = Self::default();
         let mut sources: Vec<&str> = Vec::new();
-        for (name, bytes) in files {
-            for model in parse(bytes).map_err(|e| Error::InvalidData(format!("{name}: {e}")))? {
+        for (file, (name, bytes)) in files.iter().enumerate() {
+            let parsed = parse(bytes).map_err(|e| Error::InvalidData(format!("{name}: {e}")))?;
+            let count = parsed.len();
+            for mut model in parsed {
                 match catalog.models.iter().position(|m| m.name == model.name) {
                     // The same model twice (copies of one file) is kept once.
                     Some(at) if catalog.models[at].digest == model.digest => {}
@@ -1493,6 +1751,7 @@ impl Catalog {
                     }
                     None => {
                         sources.push(name);
+                        model.origin = Origin { file, models_in_file: count };
                         catalog.models.push(model);
                     }
                 }
@@ -1895,7 +2154,7 @@ impl Catalog {
             Type::Numeric { integer: false } => Kind::Float,
             Type::Geometry => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
-            Type::Text | Type::String(_) | Type::Enumeration => Kind::Text,
+            Type::Text | Type::String { .. } | Type::Enumeration => Kind::Text,
             Type::Named(name) => match self.named(scope, name)? {
                 Named::Domain(scope, ty) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,
@@ -2366,9 +2625,212 @@ mod tests {
     }
 
     #[test]
+    fn ili_the_last_display_name_of_an_annotation_wins() {
+        let body: Vec<char> = " ili2db.dispName=Uno; a=1; ili2db.dispName=Dos".chars().collect();
+        assert_eq!(metavalue(&body), Ok(Some("Dos".to_string())));
+        let body: Vec<char> = "ili2db.dispName=\"\tBox \"".chars().collect();
+        assert_eq!(metavalue(&body), Ok(Some("Box".to_string())), "the white space at its ends goes");
+    }
+
+    #[test]
+    fn ili_the_syntax_is_the_one_of_ili2c_even_where_the_typing_does_not_look() {
+        // Each case was given to ili2c 5.6.3 (the compiler of ili2gpkg): it refuses the first list in its
+        // parser and does not refuse the second there.
+        let text = |body: &str| format!("INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n{body}\nEND M.\n");
+        for (what, body) in [
+            ("palabra_reservada_nombre", "TOPIC T = CLASS UNIQUE = END UNIQUE; END T;"),
+            ("xml_nombre", "TOPIC T = CLASS XML = END XML; END T;"),
+            ("data_nombre", "TOPIC T = CLASS C = DATA : TEXT*5; END C; END T;"),
+            ("dominio_alias", "DOMAIN A = TEXT; DOMAIN B = A;"),
+            ("join_uno", "TOPIC T = CLASS A = END A; VIEW V JOIN OF A; = END V; END T;"),
+            ("union_uno", "TOPIC T = CLASS A = END A; VIEW V UNION OF A; = END V; END T;"),
+            (
+                "base_con_puntoycoma",
+                "TOPIC T = CLASS A = END A; CLASS B = END B; VIEW V JOIN OF a ~ A, b ~ B; BASE c EXTENDED BY x ~ A; = END V; END T;",
+            ),
+            ("restriccion_entre_atributos", "TOPIC T = CLASS C = a : 0 .. 9; MANDATORY CONSTRAINT a < 5; b : 0 .. 9; END C; END T;"),
+            ("igual_simple", "TOPIC T = CLASS C = a : 0 .. 9; MANDATORY CONSTRAINT a = 5; END C; END T;"),
+            ("rango_lnbase", "DOMAIN X = 0 .. LNBASE;"),
+            ("rango_pi_negativo", "DOMAIN X = -PI .. PI;"),
+            ("no_cardinality", "TOPIC T = CLASS C = NO CARDINALITY; END C; END T;"),
+            ("continuous_solo", "TOPIC T = CLASS C = CONTINUOUS x : TEXT*5; END C; END T;"),
+            ("texto_sobra", "TOPIC T = CLASS C = x : TEXT*5 5; END C; END T;"),
+            ("oid_sin_dominio", "TOPIC T = CLASS C = OID AS ; END C; END T;"),
+            ("forma_interlis_sola", "DOMAIN X = POLYLINE WITH (INTERLIS);"),
+            ("set_vacio", "TOPIC T = CLASS C = x : 0 .. 9; SET CONSTRAINT ; END C; END T;"),
+            ("unidad_sin_cierre", "UNIT U [u] = 1 [INTERLIS.m]"),
+            ("existence_vacio", "TOPIC T = CLASS C = x : 0 .. 9; EXISTENCE CONSTRAINT x REQUIRED IN ; END C; END T;"),
+            ("enum_abierto", "TOPIC T = CLASS C = x : (a, b; END C; END T;"),
+            ("formato_sin_limites", "TOPIC T = CLASS C = x : FORMAT INTERLIS.XMLDate \"a\"; END C; END T;"),
+        ] {
+            assert!(parse(text(body).as_bytes()).is_err(), "{what} is refused");
+        }
+        for (what, body) in [
+            (
+                "asociacion_end_sin_nombre",
+                "TOPIC T = CLASS A = END A; CLASS B = END B; ASSOCIATION R = a -- {0..1} A; b -- {0..*} B; END ; END T;",
+            ),
+            ("enum_final", "DOMAIN X = (FINAL);"),
+            ("nombres_no_reservados", "TOPIC T = CLASS C = DATE : TEXT*5; CODE : TEXT*5; TID : TEXT*5; TABLE : TEXT*5; END C; END T;"),
+            ("importa_interlis", "IMPORTS UNQUALIFIED INTERLIS;"),
+            ("unidad", "UNIT U [u] = 1 [INTERLIS.m];"),
+            ("restriccion", "TOPIC T = CLASS C = x : 0 .. 9; MANDATORY CONSTRAINT x == 5 AND NOT (x > 7); END C; END T;"),
+            ("union_dos", "TOPIC T = CLASS A = END A; CLASS B = END B; VIEW V UNION OF A, B; = END V; END T;"),
+            (
+                "base_sin_puntoycoma",
+                "TOPIC T = CLASS A = END A; CLASS B = END B; VIEW V JOIN OF a ~ A, b ~ B; BASE c EXTENDED BY x ~ A = END V; END T;",
+            ),
+            ("atributo_restriccion", "TOPIC T = CLASS C = x : ATTRIBUTE RESTRICTION (TEXT*5; 0 .. 9); END C; END T;"),
+            // Reserved words that name a definition of the predefined model, as in most published models.
+            (
+                "interlis_predefinidos",
+                "TOPIC T = CLASS C = u : INTERLIS.URI; n : INTERLIS.NAME; b : INTERLIS.BOOLEAN; h : INTERLIS.HALIGNMENT; \
+                 v : INTERLIS.VALIGNMENT; END C; CLASS S EXTENDS INTERLIS.SIGN = END S; END T;",
+            ),
+            // The range of a formatted domain alone, as in the `CoordSys` and `Time` models of the manual.
+            (
+                "rango_formateado",
+                "STRUCTURE S = a : 0 .. 99; b : 0 .. 59; END S; DOMAIN F = FORMAT BASED ON S (a \":\" b); \
+                 G EXTENDS F = \"1:00\" .. \"2:00\"; H EXTENDS F = MANDATORY \"1:00\" .. \"2:00\";",
+            ),
+        ] {
+            assert!(parse(text(body).as_bytes()).is_ok(), "{what} is read");
+        }
+    }
+
+    #[test]
+    fn ili_models_that_use_every_kind_of_definition_are_not_refused() {
+        // Two models written for the tests with units, functions, line forms, domains of every kind,
+        // constraints of every form, views, graphics and signs: ili2c 5.6.3 accepts the first and refuses the
+        // second only for its meaning (a view alias).
+        for (name, text) in [("ancho.ili", include_str!("ili/models/ancho.ili")), ("ancho2.ili", include_str!("ili/models/ancho2.ili"))] {
+            assert!(parse(text.as_bytes()).is_ok(), "{name}: {:?}", parse(text.as_bytes()).err());
+        }
+    }
+
+    #[test]
+    fn ili_no_is_followed_by_oid_as_in_ili2c() {
+        // Checked against ili2gpkg 5.3.1: `NO CARDINALITY` is refused (`expecting "OID"`).
+        let parses = |body: &str| {
+            let text = format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\nTOPIC T = CLASS A = END A; CLASS B = END B; {body} END T;\nEND M.\n"
+            );
+            parse(text.as_bytes()).is_ok()
+        };
+        assert!(parses("CLASS C = NO OID; END C;"));
+        assert!(!parses("CLASS C = NO CARDINALITY; END C;"));
+        assert!(parses("ASSOCIATION X = NO OID; a -- {0..*} A; b -- {0..1} B; END X;"));
+        assert!(parses("ASSOCIATION X = a -- {0..*} A; b -- {0..1} B; CARDINALITY = {0..*}; END X;"));
+        assert!(!parses("ASSOCIATION X = NO CARDINALITY; a -- {0..*} A; b -- {0..1} B; END X;"));
+    }
+
+    #[test]
+    fn ili_the_prefix_of_an_attribute_is_continuous_subdivision_as_in_ili2c() {
+        let parses = |body: &str| {
+            let text = format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\nTOPIC T = CLASS A = END A; CLASS B = END B; {body} END T;\nEND M.\n"
+            );
+            parse(text.as_bytes()).is_ok()
+        };
+        let assoc = |first: &str, last: &str| format!("ASSOCIATION X = {first}a -- {{0..*}} A; b -- {{0..1}} B; {last} END X;");
+        // Each case was checked against ili2gpkg 5.3.1 (ili2c 5.6.3).
+        assert!(parses("CLASS C = CONTINUOUS SUBDIVISION x : TEXT*5; END C;"));
+        assert!(parses("CLASS C = SUBDIVISION x : TEXT*5; END C;"));
+        assert!(parses("STRUCTURE E = CONTINUOUS SUBDIVISION x : TEXT*5; END E;"));
+        assert!(!parses("CLASS C = CONTINUOUS x : TEXT*5; END C;"), "CONTINUOUS alone");
+        assert!(!parses("CLASS C = SUBDIVISION SUBDIVISION x : TEXT*5; END C;"), "twice");
+        assert!(!parses("CLASS C = CONTINUOUS CONTINUOUS SUBDIVISION x : TEXT*5; END C;"), "CONTINUOUS twice");
+        // In an association the attributes follow the roles, and a role takes no prefix.
+        assert!(parses(&assoc("", "CONTINUOUS SUBDIVISION n : TEXT*5;")));
+        assert!(parses(&assoc("", "SUBDIVISION n : TEXT*5;")));
+        assert!(!parses(&assoc("CONTINUOUS ", "")), "CONTINUOUS before a role");
+        assert!(!parses(&assoc("SUBDIVISION ", "")), "SUBDIVISION before a role");
+    }
+
+    #[test]
+    fn ili_an_annotation_that_ili2gpkg_cannot_parse_is_recorded_where_it_reads_it() {
+        for bad in [
+            "ili2db.dispName=\"Caja",
+            "ili2db.dispName=\"Uno\"; ili2db.dispName=\"Dos",
+            "flag; ili2db.dispName=Caja",
+            "ili2db.dispName=Caja; flag",
+            "ili2db.dispName=",
+            "ili2db.dispName=Caja grande",
+            "ili2db.dispName=ab\"c",
+            "a b=1",
+            "hola mundo",
+            "ili2db.dispName=A=B",
+            "ili2db.dispName=A,B",
+            "a,b=1",
+            "; ili2db.dispName=Caja",
+            "ili2db.dispName=\"a\\qb\"",
+            "ili2db.dispName=\"a\\u41b\"",
+            "ili2db.dispName=\"A\"x=1",
+        ] {
+            let ili = format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"http://u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n!!@ {bad}\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n"
+            );
+            let err = parse(ili.as_bytes()).unwrap()[0].malformed.clone().unwrap_or_default();
+            assert!(err.contains("failed to parse Metavalue"), "{bad}: {err}");
+        }
+        for fine in [
+            "ili2db.dispName=A\u{a0}B",
+            "ili2db.dispName=\"A=B,C\"",
+            "ili2db.dispName=\"a\\u0041b\"",
+            "ili2db.dispName=\"\"; otro=1",
+            "ili2db.dispName=\"A\";",
+            "a=1;; b=2",
+            "ili2db.dispName = \"con espacios\" ",
+            "",
+        ] {
+            let body: Vec<char> = fine.chars().collect();
+            assert!(metavalue(&body).is_ok(), "{fine}");
+        }
+        // Before `END`, `DOMAIN`, `UNIT`, `OID`, `BASKET`, a symbol and at the end it is not read.
+        let loose = "INTERLIS 2.3;\nMODEL M (en) AT \"http://u\" VERSION \"1\" =\n!!@ flag\n DOMAIN D = TEXT*3;\n!!@ flag\n UNIT Cm [cm] = 0.01 [INTERLIS.m];\n TOPIC T =\n!!@ flag\n  OID AS INTERLIS.UUIDOID;\n  CLASS C =\n   x : TEXT*5;\n!!@ flag\n  END C;\n END T;\nEND M.\n!!@ flag\n";
+        assert_eq!(parse(loose.as_bytes()).unwrap()[0].malformed, None);
+        // Not before a name after `CLASS`, which `ili2c` does not read.
+        let after_keyword = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS\n!!@ flag\n  C = x : TEXT*5; END C;\n END T;\nEND M.\n";
+        assert_eq!(parse(after_keyword.as_bytes()).unwrap()[0].malformed, None);
+        let named = |lines: &str| {
+            let ili = format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n{lines}   x : TEXT*5;\n  END C;\n END T;\nEND M.\n"
+            );
+            parse(ili.as_bytes()).unwrap()[0].topics[0].classes[0].attributes[0].display_name.clone()
+        };
+        assert_eq!(named("!!@ ili2db.dispName=Caja\n   CONTINUOUS SUBDIVISION\n").as_deref(), Some("Caja"));
+        assert_eq!(named("   CONTINUOUS\n!!@ ili2db.dispName=Caja\n   SUBDIVISION\n"), None, "ili2c does not read it there");
+        let after_continuous = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n   CONTINUOUS\n!!@ flag\n   SUBDIVISION x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
+        assert_eq!(parse(after_continuous.as_bytes()).unwrap()[0].malformed, None);
+    }
+
+    #[test]
+    fn ili_the_annotations_before_a_token_are_one_joined_with_a_semicolon() {
+        let model = |lines: &str| {
+            format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n{lines}  CLASS C =\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n"
+            )
+        };
+        let name = |lines: &str| {
+            let lexed = lex(&model(lines)).unwrap();
+            assert!(lexed.malformed.is_empty(), "{lines}");
+            lexed.notes.iter().find_map(|n| if let Note::DisplayName(d) = &n.1 { Some(d.clone()) } else { None })
+        };
+        // Joined: `a=1;ili2db.dispName=A`, which is fine, and `"A;B"`, a quote that closes on the next line.
+        assert_eq!(name("!!@ a=1\n!!@ ili2db.dispName=A\n").as_deref(), Some("A"));
+        assert_eq!(name("!!@ ili2db.dispName=\"A \n!!@  B\"\n").as_deref(), Some("A;B"));
+        assert_eq!(name("!!@ a=1;\n!!@ ;ili2db.dispName=A\n").as_deref(), Some("A"));
+        assert_eq!(name("!!@ ili2db.dispName=A\n/** d */\n\n!!@ ili2db.dispName=\"\"\n"), Some(String::new()));
+        // Joined they are not pairs: `a=;1`, `;ili2db.dispName=A` and `ili2db.dispName=A;flag`.
+        for lines in ["!!@ a=\n!!@ 1\n", "!!@\n!!@ ili2db.dispName=A\n", "!!@ ili2db.dispName=A\n!!@ flag\n"] {
+            assert!(parse(model(lines).as_bytes()).unwrap()[0].malformed.is_some(), "{lines}");
+        }
+    }
+
+    #[test]
     fn ili_a_mandatory_text_domain_is_text() {
         let m = one("DOMAIN X = MANDATORY TEXT*10; DOMAIN Y EXTENDS X = MANDATORY;");
-        assert_eq!(m.domains[0].ty, Some(Type::String(Some(10))));
+        assert_eq!(m.domains[0].ty, Some(Type::String { max: Some(10), multiline: false }));
         assert_eq!(m.domains[1].ty, None, "the type of its base");
         assert_eq!(domain_kind("DOMAIN D = MANDATORY TEXT*10;"), Kind::Text);
         assert_eq!(domain_kind("DOMAIN B = 1 .. 9; DOMAIN D EXTENDS B = MANDATORY;"), Kind::Integer);
@@ -2397,15 +2859,17 @@ mod tests {
 
     #[test]
     fn ili_constraints_with_enumeration_constants_are_skipped_whole() {
-        let m = one("TOPIC T = CLASS C = A : (a, b); MANDATORY CONSTRAINT A = #a OR A = #b; N : TEXT; END C; END T;");
+        let m = one("TOPIC T = CLASS C = A : (a, b); N : TEXT; MANDATORY CONSTRAINT A == #a OR A == #b; END C; END T;");
         assert_eq!(m.topics[0].classes[0].attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "N"]);
     }
 
     #[test]
     fn ili_uniqueness_constraints_of_every_form_are_skipped_whole() {
-        let m = one("TOPIC T = STRUCTURE S = Z : TEXT; END S; CLASS C = A : TEXT; B : BAG OF S; UNIQUE A, B; UNIQUE WHERE A > 1 : A; \
+        let m = one(
+            "TOPIC T = STRUCTURE S = Z : TEXT; END S; CLASS C = A : TEXT; B : BAG OF S; N : TEXT; UNIQUE A, B; UNIQUE WHERE A > 1 : A; \
              UNIQUE (LOCAL) B : Z; UNIQUE a->b; EXISTENCE CONSTRAINT A REQUIRED IN C : A OR C : B; SET CONSTRAINT WHERE A == 1 : A < 2; \
-             CONSTRAINT <= 95 % A == 1; N : TEXT; END C; END T;");
+             CONSTRAINT <= 95 % A == 1; END C; END T;",
+        );
         assert_eq!(m.topics[0].classes[1].attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "B", "N"]);
     }
 
@@ -2431,8 +2895,6 @@ mod tests {
         assert_eq!(domain_kind("DOMAIN D = NUMERIC;"), Kind::Float);
         assert_eq!(domain_kind("DOMAIN D = HALIGNMENT;"), Kind::Text);
         assert_eq!(domain_kind("DOMAIN D = VALIGNMENT;"), Kind::Text);
-        assert_eq!(domain_kind("DOMAIN D = -PI .. PI;"), Kind::Float);
-        assert_eq!(domain_kind("DOMAIN D = 0 .. LNBASE;"), Kind::Float);
         assert!(parse(model("FUNCTION F (E : ENUMVAL; T : ENUMTREEVAL) : TEXT;").as_bytes()).is_ok());
     }
 
@@ -2468,8 +2930,8 @@ mod tests {
                CLASS L = END L;\n\
                ASSOCIATION = k -- {0..1} K; l -- {0..*} L; END;\n\
                CONSTRAINTS OF K = MANDATORY CONSTRAINT N == \"a;b\"; END;\n\
-               VIEW V = PROJECTION OF K; ALL OF K; N : TEXT; MANDATORY CONSTRAINT N == \"x\"; END V;\n\
-               GRAPHIC G BASED ON V = Rule : Sign (x := 1); END G;\n\
+               VIEW V PROJECTION OF K; = ALL OF K; N2 : TEXT; MANDATORY CONSTRAINT N == \"x\"; END V;\n\
+               GRAPHIC G BASED ON V = Rule OF Sign : (x := 1); END G;\n\
              END T;");
         assert_eq!(m.topics[0].associations[0].name, "kl", "named by its roles (manual 2.7.1)");
         assert_eq!(m.topics[0].classes.len(), 2);
@@ -2687,9 +3149,9 @@ mod tests {
     #[test]
     fn ili_domains_that_refer_to_themselves_are_an_error_and_not_a_crash() {
         for domains in ["DOMAIN A = A;", "DOMAIN A = B; DOMAIN B = A;"] {
-            let c = catalog(&format!("{domains} TOPIC T = CLASS C = a : A; END C; END T;"));
-            let e = c.kind(scope(&c), &Type::Named("A".into())).unwrap_err();
-            assert!(e.name.contains("nested deeper than 32"), "{domains}: {}", e.name);
+            // INTERLIS has no domain that is another domain (ili2c refuses it), so the cycle is not read.
+            let text = model(&format!("{domains} TOPIC T = CLASS C = a : A; END C; END T;"));
+            assert!(parse(text.as_bytes()).is_err(), "{domains}");
         }
     }
 

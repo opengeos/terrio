@@ -4044,12 +4044,31 @@ and other virtual paths, which `convert` reads, are not.
 ### The layout of ili2gpkg
 
 `--ili2db` (with `--models`) writes, instead of the above, the GeoPackage that `ili2gpkg
---schemaimport --nameByTopic --createBasketCol --createFk --createFkIdx` declares for the model the
-file names. It is a first step: only the empty tables of classes with `TEXT` and `MTEXT` attributes,
-with `T_Id`, `T_basket` and its index, and no `T_ILI2DB_*` system tables, so ili2gpkg cannot read the
-file yet. Anything else is an error, among it objects in the file, `--epsg`, other types, inheritance,
-associations, structures, domains, `OID AS`, imports other than `INTERLIS`, and names that ili2gpkg
-would shorten or change.
+--schemaimport --nameByTopic --createBasketCol --createFk --createFkIdx --createEnumTabs` creates for
+the model the file names: the GeoPackage tables with ili2gpkg's spatial reference systems, the tables
+of the classes, the `T_ILI2DB_*` system tables that describe the mapping and `T_KEY_OBJECT`. ili2gpkg
+opens the result: a model of one class, with no objects, was imported into it and exported. `/** */` comments before a class describe its table,
+and `!!@ ili2db.dispName` names a class or an attribute, as in ili2gpkg. The `!!@` lines before one
+element are read as one annotation, joined with `;`. With `--ili2db`, one that is not `key=value`
+pairs, such as `!!@ flag` or an unquoted value with a space, is refused before a model, topic, class,
+structure, association, view, function, constraint, attribute, role, enumeration element or domain
+name (the one after `DOMAIN`), as in ili2gpkg. Before other
+keywords (`DOMAIN`, `UNIT`, `OID`, `BASKET`, `END`) and at the end of the file it is ignored, and the
+plain import ignores it everywhere.
+
+It is a first step: the transfer file must be empty (baskets are not recorded), and only classes with
+`TEXT` and `MTEXT` attributes are written. Anything else is an error, among it objects in the file,
+`--epsg`, other types, inheritance, associations, structures, domains, `OID AS`, imports other than
+`INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
+shorten or change. The model file must hold one model, in UTF-8 without a byte order mark,
+and no other file given may define that model differently.
+Constraints are accepted without being checked, and a `TRANSIENT` attribute has no column, as in
+ili2gpkg.
+
+The result differs from ili2gpkg's only in the dates, the program named in the `sender` setting, the
+order of the rows of the system tables and the order of the columns of their composite keys, which
+ili2gpkg does not repeat either. In the WebAssembly builds, which have no clock, the dates are the
+Unix epoch. As ili2gpkg's, the file does not pass `gpkg-validate`.
 
 ### With the models
 
@@ -4093,7 +4112,11 @@ INTERLIS 2.3 models. Without it the output is the same as before.
 - The models of the header are checked whole: a class with an undefined type or an attribute called
   `fid` fails the import even when the file has no object of it, and so do two classes of one model whose
   tables would differ only in case (`Parcel` and `parcel`), which a GeoPackage does not tell apart.
-- The models are read for what the columns need, not validated (use `ili2c` for that). A syntax error,
+- The syntax of a model is checked whole, constraints, units, views and graphics included, and a model that `ili2c`
+  refuses for its syntax is refused with the line. This holds for every use of `--models`, with or without `--ili2db`:
+  a model that earlier versions read although `ili2c` refuses it (a domain defined as another domain, `CONTINUOUS`
+  without `SUBDIVISION`, `NO` without `OID`, a reserved word as a name) is now an error. Its meaning is read only for what the columns need (use `ili2c` to
+  validate it). A syntax error,
   nesting deeper than 32 or a name over 256 characters is an error naming the file and line, and so is what would
   otherwise leave a column typed by a guess, each with its clause of the manual (2.2.5, 2.5.3, 2.5.4, 2.6.1, 2.8):
   a property the construct does not admit (`ABSTRAKT`), `EXTENDED` together with `EXTENDS`, an extension that

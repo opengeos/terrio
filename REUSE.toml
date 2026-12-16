@@ -73,6 +73,7 @@ path = [
     "crates/terrio-crs/data/epsg_vertical.tsv.zst",
     "crates/terrio-crs/data/point_motion.tsv",
     "crates/terrio-crs/data/datum_anchor_epochs.tsv",
+    "crates/terrio/src/drivers/vector/ili2db/spatial_ref_sys.tsv",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = ["International Association of Oil & Gas Producers (IOGP)", "Copyright (c) 2026 Qiusheng Wu and Terrio contributors"]
