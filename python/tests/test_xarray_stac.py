@@ -277,15 +277,15 @@ def test_items_off_the_lattice_are_an_error_naming_the_item(items, tmp_path):
     finer = Affine(5.0, 0.0, X0, 0.0, -5.0, Y0)
     _write(tmp_path / "f_red.tif", 9, finer)
     other = _item("f", "2023-07-08T10:00:00Z", lambda n, b: str(tmp_path / "f_red.tif"), finer)
-    with pytest.raises(ValueError, match=r"item 'f'.*pixels of 5"):
+    with pytest.raises(ValueError, match=r"item 'f'.*pixels of \(5.0, 5.0\).*pass resolution"):
         txr.open_stac([*items, other], ["red"])
+    assert txr.open_stac([*items, other], ["red"], resolution=10).sizes["x"] == 350
 
 
-def test_resolution_is_the_pixel_size_or_coarser(items):
+def test_resolution_is_a_positive_pixel_size(items):
     assert txr.open_stac(items, ["red"], resolution=10).sizes["x"] == 350
     assert txr.open_stac(items, ["red"], resolution=(10, 10)).sizes["x"] == 350
-    with pytest.raises(ValueError, match="5.0 is finer than the pixels of item"):
-        txr.open_stac(items, ["red"], resolution=5)
+    assert txr.open_stac(items, ["red"], resolution=5).sizes["x"] == 700
     for bad in ((10, 10, 10), -10, (10, -10), np.inf, "fine"):
         with pytest.raises(ValueError, match="not a positive pixel size"):
             txr.open_stac(items, ["red"], resolution=bad)
@@ -1552,21 +1552,32 @@ def pyramids(tmp_path_factory):
 
 
 # Per resolution, the level each band is read from where it has overviews: the coarsest whose
-# pixels are not larger (None: the full resolution).
-LEVELS = {20: (0, None), 30: (0, None), 40: (1, 0), (50, 25): (0, None), 90: (1, 1)}
+# pixels are not larger (None: the full resolution). Without a resolution, `red` sets the grid.
+LEVELS = {
+    None: (None, None),
+    5: (None, None),
+    10: (None, None),
+    15: (None, None),
+    20: (0, None),
+    30: (0, None),
+    40: (1, 0),
+    (50, 25): (0, None),
+    90: (1, 1),
+}
 
 
 @pytest.mark.parametrize("resolution", LEVELS)
 @pytest.mark.parametrize("resampling", ["nearest", "bilinear", "average", "max", "sum"])
 @pytest.mark.parametrize("area", [None, (X0 + 400, Y0 - 1900, X0 + 2600, Y0 - 250)])
-def test_a_coarser_resolution_is_warped_from_the_overview_next_to_it(
+def test_each_band_is_warped_to_the_cubes_pixels_from_the_overview_next_to_them(
     pyramids, resolution, resampling, area
 ):
     from terrio.rio.warp import Resampling, reproject
 
     kw = dict(geometry=area, crs="EPSG:32631", dst_crs="EPSG:32631", resampling=resampling)
-    ds = txr.open_stac(pyramids, ["red", "nir"], resolution=resolution, chunks=-1, **kw)
-    sizes = resolution if isinstance(resolution, tuple) else (resolution, resolution)
+    # `nir`, of larger pixels, first: the order of the bands does not matter.
+    ds = txr.open_stac(pyramids, ["nir", "red"], resolution=resolution, chunks=-1, **kw)
+    sizes = resolution if isinstance(resolution, tuple) else (resolution or 10,) * 2
     grid = ds.terrio.transform()
     assert (grid.a, -grid.e) == sizes
     assert (grid.c / grid.a).is_integer() and (grid.f / grid.e).is_integer()
@@ -1594,11 +1605,13 @@ def test_a_coarser_resolution_is_warped_from_the_overview_next_to_it(
             assert (expected != 0).sum() > 100
             np.testing.assert_array_equal(ds[band][k], expected, f"{item['id']} {band}")
     small = txr.open_stac(
-        pyramids, ["red", "nir"], resolution=resolution, chunks={"y": 64, "x": 64}, **kw
+        pyramids, ["nir", "red"], resolution=resolution, chunks={"y": 64, "x": 64}, **kw
     )
     xr.testing.assert_identical(small.compute(), ds.compute())
-    masked = txr.open_stac(pyramids, ["red"], resolution=resolution, masked=True, **kw).red
-    np.testing.assert_array_equal(masked, ds.red.where(ds.red != 0).astype("float32"))
+    masked = txr.open_stac(pyramids, ["nir", "red"], resolution=resolution, masked=True, **kw)
+    for band in ("red", "nir"):
+        values = ds[band].where(ds[band] != 0).astype("float32")
+        np.testing.assert_array_equal(masked[band], values, band)
 
 
 def test_a_day_at_a_coarser_resolution_starts_with_its_items_in_the_cubes_crs(pyramids):
@@ -1630,20 +1643,62 @@ def test_a_coarser_resolution_needs_dst_crs_for_several_crss(pyramids):
         txr.open_stac(pyramids, ["red"], resolution=20)
 
 
-def test_bands_of_two_pixel_sizes_need_a_resolution(pyramids):
-    with pytest.raises(ValueError, match="pass a resolution"):
-        txr.open_stac(pyramids[:3], ["red", "nir"])
-    with pytest.raises(ValueError, match=r"finer than the pixels of item 'a', asset 'nir'"):
-        txr.open_stac(pyramids[:3], ["red", "nir"], resolution=10)
+def test_bands_of_larger_pixels_are_enlarged_to_the_finest_ones(pyramids):
+    red = txr.open_stac(pyramids[:1], ["red"])
+    nir = txr.open_stac(pyramids[:1], ["nir"]).nir
+    ds = txr.open_stac(pyramids[:1], ["nir", "red"])
+    xr.testing.assert_identical(ds.red.compute(), red.red.compute())
+    assert ds.terrio.transform() == red.terrio.transform()
+    # Each 20 m pixel is four of 10 m.
+    np.testing.assert_array_equal(ds.nir, nir.values.repeat(2, axis=1).repeat(2, axis=2))
+    xr.testing.assert_identical(
+        txr.open_stac(pyramids[:1], ["nir", "red"], resolution=10).compute(), ds.compute()
+    )
 
 
-def test_a_finer_resolution_is_an_error_when_the_area_has_no_item_in_dst_crs(pyramids):
+def test_a_band_alone_is_enlarged_to_a_finer_resolution(pyramids):
+    nir = txr.open_stac(pyramids[:1], ["nir"])
+    ds = txr.open_stac(pyramids[:1], ["nir"], resolution=10)
+    assert ds.terrio.bounds() == nir.terrio.bounds()
+    np.testing.assert_array_equal(ds.nir, nir.nir.values.repeat(2, axis=1).repeat(2, axis=2))
+
+
+def test_a_day_merges_bands_of_two_pixel_sizes(pyramids):
+    pyramids = copy.deepcopy(pyramids)
+    for k, item in enumerate(pyramids):
+        item["properties"]["datetime"] = f"2023-07-01T10:30:0{k}Z"
+    kw = dict(dst_crs="EPSG:32631")
+    items = txr.open_stac(pyramids, ["red", "nir"], **kw).compute()
+    day = txr.open_stac(pyramids, ["red", "nir"], merge_days=True, **kw)
+    for band in ("red", "nir"):
+        expected = np.zeros(items.red.shape[1:], "uint16")
+        for step in items[band]:
+            expected = np.where(expected == 0, step, expected)
+        np.testing.assert_array_equal(day[band][0], expected, band)
+
+
+def test_the_finest_pixels_set_the_grid_when_the_area_has_no_item_in_dst_crs(pyramids):
     # Only `z`, in the other zone, is there: the cube takes the lattice of one the area misses.
     cube = [{**item, "bbox": [20.0, 41.5, 20.4, 41.9]} for item in pyramids[:3]] + pyramids[3:]
     kw = dict(geometry=(X0 + 900, Y0 - 1500, X0 + 1500, Y0 - 900), crs="EPSG:32631")
-    assert txr.open_stac(cube, ["red"], dst_crs="EPSG:32631", resolution=20, **kw).red.all()
-    with pytest.raises(ValueError, match="finer than the pixels of item"):
-        txr.open_stac(cube, ["red"], dst_crs="EPSG:32631", resolution=5, **kw)
+    for resolution, size in ((None, 10), (5, 5), (20, 20)):
+        ds = txr.open_stac(cube, ["nir", "red"], dst_crs="EPSG:32631", resolution=resolution, **kw)
+        assert ds.terrio.resolution() == (size, -size)
+        assert ds.red.all() and ds.nir.all()
+
+
+def test_chunks_follow_the_tiles_of_an_enlarged_band(tmp_path):
+    red, grid = _transform(0, 0), _transform(0, 0, size=20.0)
+    item = _item("a", "2023-07-01T10:30:00Z", lambda n, b: str(tmp_path / f"{b}.tif"), red)
+    _write(tmp_path / "red.tif", 1, red)
+    _write(tmp_path / "nir.tif", 2, grid, size=SIZE // 2)
+    item["assets"]["nir"].update(
+        {"proj:transform": list(grid)[:6], "proj:shape": [SIZE // 2, SIZE // 2]}
+    )
+    with rio.open(tmp_path / "nir.tif") as src:
+        tile = src.block_shapes[0][0]
+    with pytest.warns(UserWarning, match=f"tiles of {2 * tile} x {2 * tile}"):
+        txr.open_stac([item], ["red", "nir"], chunks={"y": tile, "x": tile})
 
 
 def test_a_rotated_item_is_an_error_at_a_coarser_resolution_too(items):
