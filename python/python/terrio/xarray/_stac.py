@@ -715,23 +715,25 @@ def _same_size(a: tuple[float, float], b: tuple[float, float]) -> bool:
 def _finest(entries: Iterable[_Entry], crs: CRS) -> _Entry | None:
     """The first of the entries in a CRS with the smallest pixels, None when none is in it."""
     same = [e for e in entries if e.transform is not None and e.crs == crs]
-    sizes = [_size(e) for e in same]
-    least = min(sizes, key=math.prod, default=(0.0, 0.0))
-    return next((e for e, size in zip(same, sizes, strict=True) if _same_size(size, least)), None)
+    if not same:
+        return None
+    # By area, then width: pixels of one area and other shapes do not depend on the order.
+    least = min((_size(e) for e in same), key=lambda size: (math.prod(size), size))
+    return next(e for e in same if _same_size(_size(e), least))
 
 
 def _lattice(ref: _Entry, entry: _Entry) -> _Box:
     """The (row0, row1, col0, col1) of an entry on the reference entry's pixel lattice.
 
     Args:
-        ref: The first entry, whose grid is the cube's.
+        ref: The entry whose grid is the cube's.
         entry: The entry.
 
     Returns:
         tuple: The box, in pixels.
 
     Raises:
-        ValueError: If the entry is in another CRS, has another pixel size or is off the lattice.
+        ValueError: If the entry is in another CRS, is rotated or turned, or is off the lattice.
     """
     _check_crs(ref, entry)
     assert ref.transform is not None and entry.transform is not None and entry.shape is not None
@@ -1157,6 +1159,7 @@ def open_stac(
                 f"takes: the items are in {', '.join(found)}"
             )
         ref = same
+    assert ref is not None and ref.transform is not None
     # Those in the cube's CRS (the others, when `dst_crs` is given, are reprojected).
     aligned = {
         (i, name): entry
@@ -1173,7 +1176,6 @@ def open_stac(
                     f"item {e.item!r}, asset {name!r} has pixels of {_size(e)}, but those of item "
                     f"{one.item!r} are of {_size(one)}: pass resolution, the cube's pixel size"
                 )
-    assert ref is not None and ref.transform is not None
     size = _size(ref) if resolution is None else _pixel_size(resolution)
     resampled = not _same_size(size, _size(ref))
     if resampled:  # the lattice of that pixel size from the CRS's origin, whatever the items
@@ -1346,8 +1348,8 @@ def open_stac(
         if (lead[name], name) in lattice:  # a tile of larger pixels covers more of the cube's
             width, height = _size(first[name])
             block = (
-                block[0] * max(1, round(height / abs(t0.e))),
-                block[1] * max(1, round(width / abs(t0.a))),
+                round(block[0] * max(1.0, height / abs(t0.e))),
+                round(block[1] * max(1.0, width / abs(t0.a))),
             )
         norm = _normalized_chunks(
             chunks, shape, out_dtype, block, (row0 - first_row, col0 - first_col)

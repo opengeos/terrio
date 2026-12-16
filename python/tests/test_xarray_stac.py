@@ -1687,18 +1687,23 @@ def test_the_finest_pixels_set_the_grid_when_the_area_has_no_item_in_dst_crs(pyr
         assert ds.red.all() and ds.nir.all()
 
 
-def test_chunks_follow_the_tiles_of_an_enlarged_band(tmp_path):
-    red, grid = _transform(0, 0), _transform(0, 0, size=20.0)
+@pytest.mark.parametrize("pixel, span", [(20, 2 * TILE), (15, TILE * 3 // 2)])
+def test_chunks_follow_the_tiles_of_an_enlarged_band(tmp_path, pixel, span):
+    import dask
+
+    red, grid, size = _transform(0, 0), _transform(0, 0, size=float(pixel)), SIZE * 10 // pixel
     item = _item("a", "2023-07-01T10:30:00Z", lambda n, b: str(tmp_path / f"{b}.tif"), red)
     _write(tmp_path / "red.tif", 1, red)
-    _write(tmp_path / "nir.tif", 2, grid, size=SIZE // 2)
-    item["assets"]["nir"].update(
-        {"proj:transform": list(grid)[:6], "proj:shape": [SIZE // 2, SIZE // 2]}
-    )
-    with rio.open(tmp_path / "nir.tif") as src:
-        tile = src.block_shapes[0][0]
-    with pytest.warns(UserWarning, match=f"tiles of {2 * tile} x {2 * tile}"):
-        txr.open_stac([item], ["red", "nir"], chunks={"y": tile, "x": tile})
+    _write(tmp_path / "nir.tif", 2, grid, size=size)
+    item["assets"]["nir"].update({"proj:transform": list(grid)[:6], "proj:shape": [size, size]})
+    with pytest.warns(UserWarning, match=f"tiles of {span} x {span}"):
+        txr.open_stac([item], ["red", "nir"], chunks={"y": TILE, "x": TILE})
+    # From pixel 20 of the cube: a short first chunk, then whole tiles.
+    area = (X0 + 200, Y0 - 1900, X0 + 1900, Y0 - 200)
+    with dask.config.set({"array.chunk-size": 2 * span**2}):
+        nir = txr.open_stac([item], ["red", "nir"], geometry=area, crs="EPSG:32631").nir
+    for sizes in nir.chunks[1:]:
+        assert len(sizes) > 1 and all((20 + e) % span == 0 for e in np.cumsum(sizes)[:-1]), sizes
 
 
 def test_a_rotated_item_is_an_error_at_a_coarser_resolution_too(items):
