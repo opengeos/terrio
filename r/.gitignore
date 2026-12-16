@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj
+*.tar.gz
+*.Rcheck/
+.cargo/
+src/.cargo/
+src/Makevars
+src/Makevars.win
+src/*.o
+src/*.so
+src/*.dll
+src/*.a
+src/symbols.rds
+src/rust/.cargo/
+src/rust/target/
+src/rust/vendor/
+src/rust/vendor.tar.xz
+tests/testthat/_problems/

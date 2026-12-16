@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+TARGET = @TARGET@
+PROFILE = @PROFILE@
+FEATURE_FLAGS = @FEATURE_FLAGS@
+VENDORING = @VENDORING@
+OFFLINE_OPTION = @OFFLINE_OPTION@
+CARGO_JOBS = @CARGO_JOBS@
+
+# Never add -C target-cpu=native (CRAN portability requirement)
+RUSTFLAGS =
+
+TARGET_DIR = ./rust/target
+LIBDIR = $(TARGET_DIR)/@TARGET_SUBDIR@@LIBDIR_PROFILE@
+STATLIB = $(LIBDIR)/libterrio_r.a
+PKG_LIBS = -L$(LIBDIR) -lterrio_r
+
+CARGO_BUILD_ARGS = --jobs $(CARGO_JOBS) --lib --profile $(PROFILE) $(OFFLINE_OPTION) $(FEATURE_FLAGS) --manifest-path=./Cargo.toml --target-dir ./target
+
+all: $(SHLIB) clean_intermediate
+
+$(SHLIB): $(STATLIB)
+
+force_cargo:
+
+$(STATLIB): force_cargo
+	if [ "$(VENDORING)" = "yes" ]; then \
+	  $(TAR) --extract --xz -f ./rust/vendor.tar.xz -C ./rust && \
+	  mkdir -p ./rust/.cargo && \
+	  cp ./cargo_vendor_config.toml ./rust/.cargo/config.toml; \
+	fi
+	cd ./rust && \
+	  export PATH="$(PATH):$(HOME)/.cargo/bin" && \
+	  export CC="$(CC)" && \
+	  export CFLAGS="$(CFLAGS) -fno-lto" && \
+	  export RUSTFLAGS="$(RUSTFLAGS)" && \
+	  @BEFORE_CARGO_BUILD@ \
+	  if [ "$(TARGET)" != "wasm32-unknown-emscripten" ]; then \
+	    cargo build $(CARGO_BUILD_ARGS); \
+	  else \
+	    export CARGO_PROFILE_DEV_PANIC="abort" && \
+	    export CARGO_PROFILE_RELEASE_PANIC="abort" && \
+	    export RUSTFLAGS="$(RUSTFLAGS) -Zdefault-visibility=hidden" && \
+	    cargo +nightly build $(CARGO_BUILD_ARGS) --target $(TARGET) -Zbuild-std=panic_abort,std; \
+	  fi
+
+clean_intermediate: $(SHLIB)
+	rm -f $(STATLIB)
+	if [ "$(VENDORING)" = "yes" ]; then \
+	  rm -Rf ./rust/.cargo ./rust/vendor ./rust/engine ./rust/target ./.cargo; \
+	fi
+
+clean:
+	rm -Rf $(SHLIB) $(OBJECTS) $(STATLIB) ./rust/.cargo ./rust/target ./rust/vendor ./rust/engine ./.cargo
+
+.PHONY: all clean_intermediate clean force_cargo

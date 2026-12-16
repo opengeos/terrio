@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+TARGET = @TARGET@
+PROFILE = @PROFILE@
+FEATURE_FLAGS = @FEATURE_FLAGS@
+VENDORING = @VENDORING@
+OFFLINE_OPTION = @OFFLINE_OPTION@
+USE_LIBGCC_MOCK = @USE_LIBGCC_MOCK@
+CARGO_JOBS = @CARGO_JOBS@
+
+# Never add -C target-cpu=native (CRAN portability requirement)
+RUSTFLAGS =
+
+TARGET_DIR = ./rust/target
+LIBDIR = $(TARGET_DIR)/$(TARGET)/@LIBDIR_PROFILE@
+STATLIB = $(LIBDIR)/libterrio_r.a
+PKG_LIBS = -L$(LIBDIR) -lterrio_r -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization
+
+all: $(SHLIB) clean_intermediate
+
+$(SHLIB): $(STATLIB)
+
+force_cargo:
+
+$(STATLIB): force_cargo
+	if [ "$(VENDORING)" = "yes" ]; then \
+	  $(TAR) --extract --xz -f ./rust/vendor.tar.xz -C ./rust && \
+	  mkdir -p ./rust/.cargo && \
+	  cp ./cargo_vendor_config.toml ./rust/.cargo/config.toml; \
+	fi
+	if [ "$(USE_LIBGCC_MOCK)" = "yes" ]; then \
+	  mkdir -p $(LIBDIR)/libgcc_mock && touch $(LIBDIR)/libgcc_mock/libgcc_eh.a; \
+	fi
+	LIBGCC_MOCK_DIR="$$(pwd)/$(LIBDIR)/libgcc_mock" && \
+	  cd ./rust && \
+	  export PATH="$(PATH):$(HOME)/.cargo/bin" && \
+	  @CARGO_LINKER_ENV@ \
+	  export CC="$(CC)" && \
+	  export CFLAGS="$(CFLAGS) -fno-lto" && \
+	  export RUSTFLAGS="$(RUSTFLAGS)" && \
+	  if [ "$(VENDORING)" = "yes" ]; then export CARGO_HOME="$$(pwd)/.cargo"; fi && \
+	  cargo build --jobs $(CARGO_JOBS) --target $(TARGET) --lib --profile $(PROFILE) $(OFFLINE_OPTION) $(FEATURE_FLAGS) --manifest-path ./Cargo.toml --target-dir ./target
+
+clean_intermediate: $(SHLIB)
+	rm -f $(STATLIB)
+	if [ "$(VENDORING)" = "yes" ]; then \
+	  rm -Rf ./rust/.cargo ./rust/vendor ./rust/engine ./rust/target ./.cargo; \
+	fi
+
+clean:
+	rm -Rf $(SHLIB) $(OBJECTS) $(STATLIB) ./rust/.cargo ./rust/target ./rust/vendor ./rust/engine ./.cargo
+
+.PHONY: all clean_intermediate clean force_cargo

@@ -1,0 +1,17 @@
+^ARCHITECTURE_AND_SPEC\.md$
+^README\.Rmd$
+^tools$
+^\.github$
+^src/rust/\.cargo$
+^src/rust/target$
+^src/rust/vendor$
+^src/rust/engine$
+^src/\.cargo$
+^\.cargo$
+^src/Makevars$
+^src/Makevars\.win$
+^src/symbols\.rds$
+^src/.*\.(o|so|dll|a)$
+^.*\.Rproj$
+^\.Rproj\.user$
+^tests/testthat/_problems$

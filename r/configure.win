@@ -1,0 +1,103 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+if [ -d "${HOME}/.cargo/bin" ]; then
+  export PATH="${PATH}:${HOME}/.cargo/bin"
+fi
+
+CARGO_VERSION="$(cargo --version 2>/dev/null)"
+if [ $? -ne 0 ] || [ -z "${CARGO_VERSION}" ]; then
+  echo "-------------- ERROR: CONFIGURATION FAILED --------------------"
+  echo ""
+  echo "The cargo command is not available. To install Rust (>= 1.90.0),"
+  echo "please refer to the official instructions:"
+  echo ""
+  echo "  https://www.rust-lang.org/tools/install"
+  echo ""
+  echo "---------------------------------------------------------------"
+  exit 1
+fi
+
+RUSTC_VERSION="$(rustc --version 2>/dev/null || true)"
+
+# Report Rust versions to comply with CRAN policy
+echo "using Rust package manager: '${CARGO_VERSION}'"
+echo "using Rust compiler: '${RUSTC_VERSION}'"
+
+RUSTC_VER_NUM="$(echo "${RUSTC_VERSION}" | awk '{print $2}' | cut -d'-' -f1)"
+if [ -n "${RUSTC_VER_NUM}" ]; then
+  MAJOR="$(echo "${RUSTC_VER_NUM}" | cut -d'.' -f1)"
+  MINOR="$(echo "${RUSTC_VER_NUM}" | cut -d'.' -f2)"
+  if [ "${MAJOR}" -lt 1 ] 2>/dev/null || { [ "${MAJOR}" -eq 1 ] 2>/dev/null && [ "${MINOR}" -lt 90 ] 2>/dev/null; }; then
+    echo "ERROR: rustc >= 1.90.0 is required by terrio (found ${RUSTC_VER_NUM})."
+    exit 1
+  fi
+fi
+
+if [ -n "${SAVVY_PROFILE}" ]; then
+  PROFILE="${SAVVY_PROFILE}"
+elif [ "${DEBUG}" = "true" ]; then
+  PROFILE="dev"
+else
+  PROFILE="release"
+fi
+
+case "${PROFILE}" in
+  dev|test) LIBDIR_PROFILE="debug" ;;
+  release|bench) LIBDIR_PROFILE="release" ;;
+  *) LIBDIR_PROFILE="${PROFILE}" ;;
+esac
+
+CARGO_JOBS_VAL="${CARGO_JOBS:-2}"
+
+FEATURE_FLAGS=""
+if [ -n "${SAVVY_FEATURES}" ]; then
+  FEATURE_FLAGS="--features ${SAVVY_FEATURES}"
+fi
+
+if [ -f "src/rust/vendor.tar.xz" ]; then
+  VENDORING="yes"
+  OFFLINE_OPTION="--locked --offline"
+else
+  VENDORING="no"
+  OFFLINE_OPTION="--locked"
+  # In a checkout, the lockfile comes from the root one (see tools/sync-lock.sh).
+  if [ -f tools/sync-lock.sh ]; then sh tools/sync-lock.sh src/rust || exit 1; fi
+fi
+
+CC="$("${R_HOME}/bin/R" CMD config CC)"
+case "$($CC -dumpmachine)" in
+  aarch64*|arm64*)
+    TARGET="aarch64-pc-windows-gnullvm"
+    USE_LIBGCC_MOCK="no"
+    CARGO_LINKER_ENV='export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER="$(CC)" \&\&'
+    ;;
+  *)
+    TARGET="x86_64-pc-windows-gnu"
+    # Rust's x86_64-pc-windows-gnu std links -lgcc_eh, which Rtools does not ship; an empty
+    # libgcc_eh.a, appended to LIBRARY_PATH (so it never shadows a real one), satisfies the
+    # linker. This is the workaround savvy's and extendr's templates use.
+    USE_LIBGCC_MOCK="yes"
+    CARGO_LINKER_ENV='export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="x86_64-w64-mingw32.static.posix-gcc.exe" \&\& export LIBRARY_PATH="$${LIBRARY_PATH};$${LIBGCC_MOCK_DIR}" \&\&'
+    ;;
+esac
+echo "using Rust target: '${TARGET}'"
+
+escape_sed_repl() {
+  printf '%s\n' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
+FEATURE_FLAGS_ESC="$(escape_sed_repl "${FEATURE_FLAGS}")"
+
+sed \
+  -e "s|@TARGET@|${TARGET}|g" \
+  -e "s|@PROFILE@|${PROFILE}|g" \
+  -e "s|@LIBDIR_PROFILE@|${LIBDIR_PROFILE}|g" \
+  -e "s|@CARGO_JOBS@|${CARGO_JOBS_VAL}|g" \
+  -e "s|@FEATURE_FLAGS@|${FEATURE_FLAGS_ESC}|g" \
+  -e "s|@VENDORING@|${VENDORING}|g" \
+  -e "s|@OFFLINE_OPTION@|${OFFLINE_OPTION}|g" \
+  -e "s|@USE_LIBGCC_MOCK@|${USE_LIBGCC_MOCK}|g" \
+  -e "s|@CARGO_LINKER_ENV@|${CARGO_LINKER_ENV}|g" \
+  src/Makevars.win.in > src/Makevars.win

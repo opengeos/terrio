@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+[workspace]
+members = ["."]
+exclude = ["engine", "vendor"]
+resolver = "3"
+
+[package]
+name = "terrio-r"
+description = "R bindings for terrio"
+version = "0.14.2"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+[lib]
+name = "terrio_r"
+crate-type = ["staticlib", "lib"]
+doctest = false
+
+[features]
+default = ["zarr", "flatgeobuf", "tiles"]
+# Pure-Rust Zarr v2/v3 and GeoZarr (adds only lz4_flex, WASM-safe).
+zarr = ["terrio/zarr"]
+# Hilbert spatial-indexed streaming vectors (pure Rust, WASM-safe).
+flatgeobuf = ["terrio/flatgeobuf"]
+# Pure-Rust PMTiles v3, MBTiles, MVT, and GeoPackage/SQLite reader & writer.
+tiles = ["terrio/tiles"]
+
+[dependencies]
+savvy = "0.11.0"
+serde_json = "1"
+terrio = { path = "../../../crates/terrio", default-features = false }
+
+[profile.release]
+panic = "unwind"

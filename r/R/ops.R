@@ -1,0 +1,340 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+#' Crop and optionally Mask a Raster
+#'
+#' Crops a `terrio_rast` to an extent, snapped outward to the source grid as
+#' `gdal raster clip --bbox` does (the
+#' extent must lie within the raster), or a
+#' vector cutline (`terrio_vect`, `sf`, `SpatVector`, WKT/GeoJSON string) using
+#' lazy window reads. When `mask = TRUE` and `y` is a polygon vector, pixels
+#' outside the polygon(s) are set to nodata (`NA`). A raster with no nodata
+#' value keeps `0` there, as `gdalwarp -cutline` does.
+#'
+#' @param x A `terrio_rast`.
+#' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`,
+#'   `sf::st_bbox()`, `terrio_ext`,
+#'   `terrio_vect`, `terrio_rast` (uses its extent), `sf`, `SpatVector`, or
+#'   WKT/GeoJSON string. An `sf::st_bbox()` in another CRS than `x` is an
+#'   error.
+#' @param mask Logical; mask pixels outside vector polygons to nodata when
+#'   `TRUE`.
+#' @param all_touched Logical; include every pixel the polygons touch when
+#'   `mask = TRUE`. Not supported yet.
+#' @return A cropped (and optionally masked) `terrio_rast`.
+#' @export
+#' @examples
+#' r <- tr_rast(matrix(seq_len(100), 10, 10, byrow = TRUE),
+#'              ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
+#' poly <- tr_vect("POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", crs = "EPSG:4326")
+#' rc <- tr_crop(r, poly, mask = TRUE)
+#' dim(rc)
+tr_crop <- function(x, y, mask = FALSE, all_touched = FALSE) {
+  .check_bbox_crs(y, x)
+  if (inherits(y, "terrio_rast") && !.same_crs(tr_crs(y), tr_crs(x))) {
+    stop("`y`'s CRS differs from `x`'s; reproject it first, e.g. with `tr_warp()`.", call. = FALSE)
+  }
+  ext <- if (inherits(y, "terrio_rast")) .ext_internal(y) else .ext_terra_order(y)
+  if (!is.null(ext)) {
+    if (isTRUE(mask)) {
+      stop("`mask = TRUE` needs polygons for `y`; an extent or a raster only crops.", call. = FALSE)
+    }
+    h <- .with_rast_io(x, function(rh) tr_crop_bbox_impl(rh, ext))
+    return(.new_terrio_rast(h))
+  }
+  v <- if (inherits(y, "terrio_vect")) y else tr_vect(y)
+  h <- .with_rast_io(x, function(rh) {
+    tr_crop_vect_impl(rh, .vect_handle(v), isTRUE(mask), isTRUE(all_touched))
+  })
+  .new_terrio_rast(h)
+}
+
+#' Reproject and Resample a Raster (`terrio::ops::warp`)
+#'
+#' Reprojects, resamples, and aligns a `terrio_rast` to a target coordinate
+#' reference system, pixel resolution, bounding extent, or output grid dimension
+#' using pure-Rust `terrio-crs` (matching GDAL 3.13.3 transformations without
+#' `libproj` or `libgdal`).
+#'
+#' @param x A `terrio_rast`.
+#' @param dst_crs Target CRS string (`"EPSG:3857"`, WKT, PROJ, PROJJSON), or a
+#'   template `terrio_rast` from which the CRS, `ext` and `size` are taken.
+#' @param res Optional target resolution: one number for both axes, or named
+#'   `c(x = , y = )`.
+#' @param ext Optional target extent: a named numeric
+#'   `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`, `sf::st_bbox()` or
+#'   `terrio_ext`, in the destination CRS. An `sf::st_bbox()`'s own CRS is not
+#'   used.
+#' @param size Optional output size in pixels, named
+#'   `c(width = , height = )`.
+#' @param resampling Resampling method, as in `gdal raster reproject`: `"nearest"`
+#'   (default), `"bilinear"`,
+#'   `"cubic"`, `"cubicspline"`, `"lanczos"`, `"average"`, `"rms"`, `"mode"`,
+#'   `"min"`, `"max"`, `"med"`, `"q1"`, `"q3"`, or `"sum"`.
+#' @param target_aligned_pixels Logical; round the output extent to multiples of
+#'   `res`.
+#' @param src_crs Optional source CRS. It replaces the CRS `x` declares, as
+#'   `gdalwarp -s_srs` does.
+#' @return A warped `terrio_rast`.
+#' @export
+#' @examples
+#' r <- tr_rast(matrix(runif(64), 8, 8), ext = c(xmin = -100, ymin = 18, xmax = -98, ymax = 20),
+#'              crs = "EPSG:4326")
+#' rw <- tr_warp(r, "EPSG:3857", resampling = "bilinear")
+#' tr_crs(rw)$epsg
+tr_warp <- function(
+    x,
+    dst_crs = NULL,
+    res = NULL,
+    ext = NULL,
+    size = NULL,
+    resampling = "nearest",
+    target_aligned_pixels = FALSE,
+    src_crs = NULL) {
+  if (inherits(dst_crs, "terrio_rast")) {
+    tmpl <- dst_crs
+    dst_crs <- tr_crs(tmpl)$wkt
+    if (is.null(ext)) ext <- tr_ext(tmpl)
+    if (is.null(size) && is.null(res)) {
+      d <- dim(tmpl)
+      size <- c(width = d[2L], height = d[1L])
+    }
+  }
+  if (!is.null(res) && !is.null(size)) {
+    stop("Specify either `res` or `size`, not both.", call. = FALSE)
+  }
+  dst_str <- if (is.null(dst_crs)) "" else as.character(dst_crs)[1L]
+  src_str <- if (is.null(src_crs)) "" else as.character(src_crs)[1L]
+  res_vec <- if (is.null(res) || length(res) == 1L) as.double(res) else .named_pair(res, c("x", "y"), "res")
+  if (length(res_vec) && (!all(is.finite(res_vec)) || any(res_vec <= 0))) {
+    stop("`res` must be finite and strictly positive.", call. = FALSE)
+  }
+  ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
+  if (length(ext_vec) == 4L && (ext_vec[2L] <= ext_vec[1L] || ext_vec[4L] <= ext_vec[3L])) {
+    stop("`ext` must have positive width (`xmax > xmin`) and height (`ymax > ymin`).", call. = FALSE)
+  }
+  sz_vec <- if (is.null(size)) integer() else as.integer(.named_pair(size, c("width", "height"), "size"))
+
+  h <- .with_rast_io(x, function(rh) {
+    tr_warp_impl(
+      rh,
+      dst_str,
+      src_str,
+      res_vec,
+      ext_vec,
+      sz_vec,
+      as.character(resampling)[1L],
+      isTRUE(target_aligned_pixels)
+    )
+  })
+  .new_terrio_rast(h)
+}
+
+#' Transform Point Coordinates Between Coordinate Reference Systems
+#'
+#' Transforms coordinates from `src_crs` to `dst_crs`, as Python's
+#' `terrio.transform_points()` does.
+#'
+#' @param x A matrix or `data.frame` with columns named `x` and `y` (other
+#'   columns are kept), an unnamed 2-column numeric matrix read as `(x, y)`, or
+#'   a length-2 numeric vector `c(x, y)`.
+#' @param src_crs,dst_crs Source and destination CRS strings (`"EPSG:4326"`,
+#'   WKT, PROJ, PROJJSON).
+#' @return `x` with its `x` and `y` columns transformed: a `data.frame` for a
+#'   `data.frame`, a matrix with the same columns in the same order for a named matrix, and
+#'   otherwise a 2-column numeric matrix with columns `"x"` and `"y"`.
+#' @export
+#' @examples
+#' tr_transform_points(c(x = -99.1332, y = 19.4326), src_crs = "EPSG:4326", dst_crs = "EPSG:3857")
+tr_transform_points <- function(x, src_crs, dst_crs) {
+  xy <- x
+  is_df <- is.data.frame(xy)
+  from_vector <- is.numeric(xy) && is.null(dim(xy))
+  if (is.numeric(xy) && is.null(dim(xy)) && length(xy) == 2L) {
+    nv <- names(xy)
+    xy <- matrix(xy, nrow = 1L, ncol = 2L, dimnames = if (!is.null(nv)) list(NULL, nv) else NULL)
+  }
+  if (!is_df && !(is.matrix(xy) && is.numeric(xy) && ncol(xy) >= 2L)) {
+    stop("`x` must be a matrix, data.frame, or length-2 numeric vector `c(x, y)`.", call. = FALSE)
+  }
+  nms <- colnames(xy)
+  xy_cols <- if (is.null(nms) && !is_df && ncol(xy) == 2L) {
+    c(1L, 2L)
+  } else if (!is.null(nms) && all(c("x", "y") %in% nms)) {
+    c(match("x", nms), match("y", nms))
+  } else {
+    stop(
+      "`x` needs columns named `x` and `y`; only an unnamed 2-column matrix is read by position.",
+      call. = FALSE
+    )
+  }
+  xs <- .coord_double(xy[, xy_cols[1L], drop = TRUE])
+  ys <- .coord_double(xy[, xy_cols[2L], drop = TRUE])
+  out <- tr_project_xy_impl(xs, ys, as.character(src_crs)[1L], as.character(dst_crs)[1L])
+  if (is_df) {
+    res_df <- xy
+    res_df[[xy_cols[1L]]] <- out$x
+    res_df[[xy_cols[2L]]] <- out$y
+    return(res_df)
+  }
+  if (!is.null(nms) && !from_vector) {
+    res_mat <- xy
+    res_mat[, xy_cols[1L]] <- out$x
+    res_mat[, xy_cols[2L]] <- out$y
+    return(res_mat)
+  }
+  cbind(x = out$x, y = out$y)
+}
+
+#' Zonal Statistics
+#'
+#' Computes statistics of a raster over polygon zones, as `terrio zonal-stats`
+#' and Python's `terrio.zonal_stats()` do. By default a pixel belongs to a zone
+#' when its centre is inside the polygon.
+#'
+#' @param x Polygon zones (`terrio_vect`, `sf`, `SpatVector`, or WKT/GeoJSON
+#'   string).
+#' @param y A `terrio_rast`.
+#' @param stats Character vector of statistics: `"count"`, `"min"`, `"max"`,
+#'   `"mean"`, `"sum"`, `"stddev"` (population), `"variance"`, `"cv"`,
+#'   `"median"`, `"quantile_P"` (P from 0 to 100), `"mode"`, `"minority"`,
+#'   `"variety"`, and with `weights`, `"weighted_mean"`, `"weighted_sum"` and
+#'   `"weighted_stddev"`.
+#' @param all_touched Logical; include every pixel the polygon touches.
+#' @param fractional Logical; weight pixels by the fraction of the cell the
+#'   polygon covers. Cannot be combined with `all_touched`.
+#' @param weights Optional `terrio_rast` of per-pixel weights, aligned to `y`,
+#'   for the weighted statistics.
+#' @param bind Logical; when `TRUE`, return the zone attributes as well as the
+#'   statistic columns.
+#' @return A `data.frame` with one row per polygon zone.
+#' @export
+#' @examples
+#' r <- tr_rast(matrix(seq_len(16), 4, 4, byrow = TRUE),
+#'              ext = c(xmin = 0, ymin = 0, xmax = 4, ymax = 4), crs = "EPSG:4326")
+#' z <- tr_vect("POLYGON ((0.5 0.5, 3.5 0.5, 3.5 3.5, 0.5 3.5, 0.5 0.5))",
+#'              crs = "EPSG:4326")
+#' tr_zonal_stats(z, r, stats = c("mean", "min", "max", "quantile_50"), fractional = TRUE)
+tr_zonal_stats <- function(
+    x,
+    y,
+    stats = c("count", "min", "max", "mean", "sum", "stddev"),
+    all_touched = FALSE,
+    fractional = FALSE,
+    weights = NULL,
+    bind = FALSE) {
+  zones <- if (inherits(x, "terrio_vect")) x else tr_vect(x)
+  orig_cols <- names(zones)
+  stats <- as.character(stats)
+  lst <- .with_rast_io(y, function(rh) {
+    if (is.null(weights)) {
+      tr_zonal_impl(rh, .vect_handle(zones), stats, isTRUE(fractional), isTRUE(all_touched))
+    } else {
+      .with_rast_io(weights, function(wh) {
+        tr_zonal_weighted_impl(rh, .vect_handle(zones), wh, stats, isTRUE(fractional), isTRUE(all_touched))
+      })
+    }
+  })
+  df <- as.data.frame(lst, stringsAsFactors = FALSE, check.names = FALSE)
+  n_orig <- length(orig_cols)
+  if (!isTRUE(bind) && n_orig > 0L && ncol(df) > n_orig) {
+    df <- df[, seq.int(n_orig + 1L, ncol(df)), drop = FALSE]
+  }
+  if (isTRUE(bind) && n_orig > 0L && ncol(df) > n_orig) {
+    stat_idx <- seq.int(n_orig + 1L, ncol(df))
+    stat_nms <- sub("^__z__?", "", colnames(df)[stat_idx])
+    clash <- intersect(stat_nms, orig_cols)
+    if (length(clash) > 0L) {
+      stop(
+        sprintf(
+          "`bind = TRUE` would give statistic column(s) %s the name of an attribute; rename the attribute or use `bind = FALSE`.",
+          paste0("'", clash, "'", collapse = ", ")
+        ),
+        call. = FALSE
+      )
+    }
+    colnames(df)[stat_idx] <- stat_nms
+  } else {
+    colnames(df) <- sub("^__z__?", "", colnames(df))
+  }
+  df
+}
+
+
+#' Digital Elevation Model (DEM) Terrain Derivatives
+#'
+#' Computes terrain products of a `terrio_rast` as `gdaldem` does
+#' (`"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`, `"TPI"`, `"roughness"`).
+#' As in GDAL, cells at the raster edge and next to nodata are nodata unless
+#' `compute_edges = TRUE`.
+#'
+#' @param x A `terrio_rast`.
+#' @param processing Terrain product: `"hillshade"`, `"slope"`, `"aspect"`, `"TRI"`,
+#'   `"TPI"`, or `"roughness"`.
+#' @param band 1-based band index (default `1L`).
+#' @param z_factor Vertical exaggeration factor (default `1`).
+#' @param scale Optional horizontal-to-vertical unit ratio (e.g. `111120` for
+#'   geographic degrees vs. elevation in meters).
+#' @param azimuth,altitude Illumination azimuth (default `315`) and altitude
+#'   angle in degrees (default `45`) for `"hillshade"`.
+#' @param alg Optional formula, as `gdaldem -alg`: `"Horn"` (default) or
+#'   `"ZevenbergenThorne"` for hillshade, slope and aspect; `"Riley"` (default)
+#'   or `"Wilson"` for TRI.
+#' @param shading Hillshade variant: `"standard"` (default), `"combined"`,
+#'   `"multidirectional"` or `"igor"`.
+#' @param slope_percent Logical; express slope as percent rather than degrees.
+#' @param compute_edges Logical; also compute cells at the raster edge and next
+#'   to nodata (default `FALSE`, as in GDAL).
+#' @return A `terrio_rast`.
+#' @export
+#' @examples
+#' m <- outer(seq(-2, 2, length.out = 16), seq(-2, 2, length.out = 16),
+#'            function(x, y) 500 * exp(-(x^2 + y^2)))
+#' dem <- tr_rast(m, ext = c(xmin = 0, ymin = 0, xmax = 1600, ymax = 1600), crs = "EPSG:3857")
+#' slp <- tr_dem(dem, "slope")
+#' summary(tr_values(slp))
+tr_dem <- function(
+    x,
+    processing = c("hillshade", "slope", "aspect", "TRI", "TPI", "roughness"),
+    band = 1L,
+    z_factor = 1,
+    scale = NULL,
+    azimuth = 315,
+    altitude = 45,
+    alg = NULL,
+    shading = c("standard", "combined", "multidirectional", "igor"),
+    slope_percent = FALSE,
+    compute_edges = FALSE) {
+  processing <- match.arg(processing)
+  shading <- match.arg(shading)
+  if (!is.null(scale) && length(scale) != 1L) {
+    stop("`scale` must be a single numeric value or `NULL`.", call. = FALSE)
+  }
+  has_sc <- !is.null(scale) && !is.na(scale)
+  sc_val <- if (has_sc) as.double(scale)[1L] else 1.0
+  h <- .with_rast_io(x, function(rh) {
+    tr_dem_impl(
+      rh,
+      processing,
+      as.integer(band)[1L],
+      as.double(z_factor)[1L],
+      sc_val,
+      has_sc,
+      as.double(azimuth)[1L],
+      as.double(altitude)[1L],
+      if (is.null(alg)) "" else as.character(alg)[1L],
+      shading,
+      isTRUE(slope_percent),
+      isTRUE(compute_edges)
+    )
+  })
+  .new_terrio_rast(h)
+}
+
+# A length-2 input whose order is ambiguous, read only by name.
+.named_pair <- function(v, nms, arg) {
+  if (length(v) != 2L || !all(nms %in% names(v))) {
+    stop(sprintf("`%s` must be named, e.g. `c(%s = , %s = )`.", arg, nms[1L], nms[2L]), call. = FALSE)
+  }
+  as.double(v[nms])
+}

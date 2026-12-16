@@ -1,0 +1,100 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+if [ -d "${HOME}/.cargo/bin" ]; then
+  export PATH="${PATH}:${HOME}/.cargo/bin"
+fi
+
+CARGO_VERSION="$(cargo --version 2>/dev/null)"
+if [ $? -ne 0 ] || [ -z "${CARGO_VERSION}" ]; then
+  echo "-------------- ERROR: CONFIGURATION FAILED --------------------"
+  echo ""
+  echo "The cargo command is not available. To install Rust (>= 1.90.0),"
+  echo "please refer to the official instructions:"
+  echo ""
+  echo "  https://www.rust-lang.org/tools/install"
+  echo ""
+  echo "---------------------------------------------------------------"
+  exit 1
+fi
+
+RUSTC_VERSION="$(rustc --version 2>/dev/null || true)"
+
+# Report Rust versions to comply with CRAN policy
+echo "using Rust package manager: '${CARGO_VERSION}'"
+echo "using Rust compiler: '${RUSTC_VERSION}'"
+
+RUSTC_VER_NUM="$(echo "${RUSTC_VERSION}" | awk '{print $2}' | cut -d'-' -f1)"
+if [ -n "${RUSTC_VER_NUM}" ]; then
+  MAJOR="$(echo "${RUSTC_VER_NUM}" | cut -d'.' -f1)"
+  MINOR="$(echo "${RUSTC_VER_NUM}" | cut -d'.' -f2)"
+  if [ "${MAJOR}" -lt 1 ] 2>/dev/null || { [ "${MAJOR}" -eq 1 ] 2>/dev/null && [ "${MINOR}" -lt 90 ] 2>/dev/null; }; then
+    echo "ERROR: rustc >= 1.90.0 is required by terrio (found ${RUSTC_VER_NUM})."
+    exit 1
+  fi
+fi
+
+TARGET=""
+TARGET_SUBDIR=""
+if [ "$(uname)" = "Emscripten" ]; then
+  TARGET="wasm32-unknown-emscripten"
+  TARGET_SUBDIR="wasm32-unknown-emscripten/"
+fi
+
+if [ -n "${SAVVY_PROFILE}" ]; then
+  PROFILE="${SAVVY_PROFILE}"
+elif [ "${DEBUG}" = "true" ]; then
+  PROFILE="dev"
+else
+  PROFILE="release"
+fi
+
+case "${PROFILE}" in
+  dev|test) LIBDIR_PROFILE="debug" ;;
+  release|bench) LIBDIR_PROFILE="release" ;;
+  *) LIBDIR_PROFILE="${PROFILE}" ;;
+esac
+
+CARGO_JOBS_VAL="${CARGO_JOBS:-2}"
+
+FEATURE_FLAGS=""
+if [ -n "${SAVVY_FEATURES}" ]; then
+  FEATURE_FLAGS="--features ${SAVVY_FEATURES}"
+fi
+
+BEFORE_CARGO_BUILD=""
+if [ -f "src/rust/vendor.tar.xz" ]; then
+  VENDORING="yes"
+  OFFLINE_OPTION="--locked --offline"
+  BEFORE_CARGO_BUILD="${BEFORE_CARGO_BUILD}"' export CARGO_HOME="$$(pwd)/.cargo" \&\&'
+else
+  VENDORING="no"
+  OFFLINE_OPTION="--locked"
+  # In a checkout, the lockfile comes from the root one (see tools/sync-lock.sh).
+  if [ -f tools/sync-lock.sh ]; then sh tools/sync-lock.sh src/rust || exit 1; fi
+fi
+
+if [ "$(uname)" = "Darwin" ]; then
+  MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+  echo "using macOS deployment target: ${MACOSX_DEPLOYMENT_TARGET}"
+  BEFORE_CARGO_BUILD="${BEFORE_CARGO_BUILD}"' export MACOSX_DEPLOYMENT_TARGET="'"${MACOSX_DEPLOYMENT_TARGET}"'" \&\&'
+fi
+
+escape_sed_repl() {
+  printf '%s\n' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
+FEATURE_FLAGS_ESC="$(escape_sed_repl "${FEATURE_FLAGS}")"
+
+sed \
+  -e "s|@TARGET@|${TARGET}|g" \
+  -e "s|@TARGET_SUBDIR@|${TARGET_SUBDIR}|g" \
+  -e "s|@PROFILE@|${PROFILE}|g" \
+  -e "s|@LIBDIR_PROFILE@|${LIBDIR_PROFILE}|g" \
+  -e "s|@CARGO_JOBS@|${CARGO_JOBS_VAL}|g" \
+  -e "s|@FEATURE_FLAGS@|${FEATURE_FLAGS_ESC}|g" \
+  -e "s|@VENDORING@|${VENDORING}|g" \
+  -e "s|@OFFLINE_OPTION@|${OFFLINE_OPTION}|g" \
+  -e "s|@BEFORE_CARGO_BUILD@|${BEFORE_CARGO_BUILD}|g" \
+  src/Makevars.in > src/Makevars
