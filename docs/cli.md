@@ -634,8 +634,9 @@ refused, as terrio's other GeoPackage readers refuse it, and a change to the fil
 (its length, modification or status-change time, or inode) fails the read. Remote files
 (`https://`, `s3://`, `gs://`, `az://`) are read in place by range requests, and a response
 showing another `ETag` or `Last-Modified` than the open's fails the read; a remote `-wal` is not
-looked for. `/vsimem/` files are read as they are. The
-MCP `gpkg-tables` tool is read-only.
+looked for. `/vsimem/` files are read as they are. The MCP `gpkg-tables` tool is read-only; MCP
+clips a tool's output at 100 KB, so pass `--limit` to read a large table's rows through it as
+whole JSON.
 
 ## convert
 

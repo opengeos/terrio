@@ -141,7 +141,13 @@ impl FileDb {
                 path.display()
             )));
         }
-        let file = std::fs::File::open(path)?;
+        // Without blocking, should the path have become a FIFO since the check above; the file type
+        // of what was opened is checked again below.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let file = options.open(path)?;
         let stamp = FileStamp::of(&file)?;
         if !file.metadata()?.is_file() {
             return Err(Error::InvalidArgument(format!("{}: not a regular file", path.display())));
