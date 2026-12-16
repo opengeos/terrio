@@ -1254,11 +1254,14 @@ def test_several_reads_are_cancelled_with_the_callers_scope(items):
 
 
 def test_no_read_starts_after_an_error(items, monkeypatch):
-    started = []
+    started, first = [], threading.Event()
 
     def read(self, step, box):
         started.append(step)
+        if step == 0:
+            first.set()
         if step == 1:
+            assert first.wait(20)  # its thread may start after this one
             raise ValueError("step 1")
         time.sleep(1 if step == 0 else 0.05)  # the first read is the last to end
 
@@ -1421,11 +1424,15 @@ def test_no_other_item_of_a_day_is_read_after_an_error(tmp_path, monkeypatch):
     for k, item in enumerate(cube):
         item["id"] = str(k)
         item["properties"]["datetime"] = f"2023-07-0{5 + k // 2}T10:30:0{k}Z"
-    started, failed, real = [], threading.Event(), _stac._AssetReader._read
+    started, first, failed = [], threading.Event(), threading.Event()
+    real = _stac._AssetReader._read
 
     def read(self, item, box, merged=False):
         started.append(item)
+        if item == 0:
+            first.set()
         if item == 2:
+            assert first.wait(20)  # its thread may start after this one
             failed.set()
             raise ValueError("bad file")
         assert failed.wait(20)
