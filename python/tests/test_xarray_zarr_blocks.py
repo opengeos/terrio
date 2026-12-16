@@ -3,6 +3,7 @@
 The store must be the one the array written whole gives, byte for byte.
 """
 
+import http.server
 import os
 import threading
 import warnings
@@ -538,3 +539,64 @@ def test_a_colormap_on_a_block_written_store_is_refused(tmp_path):
         rds._start_zarr_blocks()
     with pytest.raises(RasterioIOError, match="colormap or mask"):
         rds.close()
+
+
+def test_a_dask_array_is_written_to_s3_and_not_updated_there(tmp_path):
+    """Blocks written from dask's threads reach the endpoint and credentials of the calling thread's
+    `Env`; the store reads back, and opening it in `r+` uploads nothing beside it."""
+    objects = {}
+    puts = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, body=b""):
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_PUT(self):
+            puts.append(self.path)
+            objects[self.path] = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.reply(200 if "Credential=key/" in self.headers.get("Authorization", "") else 403)
+
+        def do_GET(self):
+            if "list-type=2" in self.path:
+                key = next((f"<Contents><Key>{k[8:]}</Key></Contents>" for k in objects), "")
+                page = f"<ListBucketResult><IsTruncated>false</IsTruncated>{key}</ListBucketResult>"
+                return self.reply(200, page.encode())
+            if self.path not in objects:
+                return self.reply(404)
+            self.reply(200, objects[self.path])
+
+        do_HEAD = do_GET
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    da = _array(3, 300, 200, dtype="uint16", nodata=0)
+    try:
+        with terrio.rio.Env(
+            AWS_S3_ENDPOINT=f"127.0.0.1:{server.server_port}",
+            AWS_HTTPS="NO",
+            AWS_VIRTUAL_HOSTING="FALSE",
+            AWS_ACCESS_KEY_ID="key",
+            AWS_SECRET_ACCESS_KEY="secret",
+            AWS_REGION="us-east-1",
+        ):
+            da.chunk(y=100, x=70).terrio.to_raster("s3://bucket/out.zarr", compress="ZSTD")
+            local = _written(tmp_path, "local", da, compress="ZSTD")
+            assert {k[len("/bucket/out.zarr/") :]: v for k, v in objects.items()} == _tree(local)
+            np.testing.assert_array_equal(terrio.open_raster("s3://bucket/out.zarr").read(), da)
+            puts.clear()
+            with pytest.raises(RasterioIOError, match="remote dataset is not updated"):
+                with terrio.rio.open("s3://bucket/out.zarr", "r+") as dst:
+                    dst.write(dst.read(1), 1)
+            assert not puts
+    finally:
+        server.shutdown()
+        server.server_close()
