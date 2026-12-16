@@ -5151,12 +5151,6 @@ fn write_store(
         }
     };
     let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
-    if path.is_remote() && !factors.is_empty() {
-        return Err(Error::Unsupported(format!(
-            "cannot write overviews (OVERVIEW_LEVELS) to '{}': they are written to local Zarr stores only",
-            path.shown()
-        )));
-    }
     let level_names = level_groups(co, r.cols, r.rows)?;
     let per_level = level_names.is_some();
     let resampling = overview_resampling(co)?;
@@ -5620,8 +5614,17 @@ impl ZarrWriter {
         if *removed {
             return Err(Error::InvalidArgument("the store was removed".into()));
         }
+        self.dir.with_options(|| self.write_overviews(per_read, strip))?;
+        self.documents.iter().try_for_each(|(file, bytes)| file.write(bytes.clone()))?;
+        self.finished.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Writes the chunks of the overviews: see [`ZarrWriter::finish_reading`].
+    fn write_overviews(&self, per_read: Option<usize>, strip: Option<usize>) -> Result<()> {
         for (k, level) in self.levels.iter().enumerate() {
-            let above = read_array(&if k == 0 { &self.array_dir } else { &self.levels[k - 1].array_dir }.reader()?)?;
+            let above = if k == 0 { &self.array_dir } else { &self.levels[k - 1].array_dir };
+            let above = read_array(&above.reader(&self.documents)?)?;
             let step = &level.step;
             let ((w, h), (aw, ah)) = (step.size, step.above);
             let nd = level.shape.len();
@@ -5674,8 +5677,6 @@ impl ZarrWriter {
                 write_chunks(&level.array_dir, &array, &self.compressor, self.version, &origin)?;
             }
         }
-        self.documents.iter().try_for_each(|(file, bytes)| file.write(bytes.clone()))?;
-        self.finished.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
