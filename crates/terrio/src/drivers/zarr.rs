@@ -779,9 +779,9 @@ thread_local! {
     /// chunk's file and its decoded bytes are each allocated and freed in turn, and the allocator
     /// returns such blocks to the kernel at every free, so that each chunk faults its pages in
     /// again (22,700 faults, 30 ms of a 75 ms read of a 64 MB array). A thread's buffers are
-    /// those of the chunk it holds and of the chunks its insertions evicted from the block cache:
-    /// at most [`SPARE_BUFFERS`] of at most [`SPARE_KEPT`] bytes each, kept after a read ends, and
-    /// a buffer over [`SPARE_KEPT`] is not kept at all.
+    /// those of the chunk it holds and of the cached chunks its reads evict, which may be of other
+    /// arrays or drivers: at most [`SPARE_BUFFERS`] of them, a buffer over [`SPARE_KEPT`] not kept
+    /// at all, so about 24 MiB a thread stays resident after its reads.
     static SPARE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
