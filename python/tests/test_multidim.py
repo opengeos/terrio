@@ -1,6 +1,7 @@
 """Native numeric scientific arrays: no optional xarray/zarr runtime needed."""
 
 import json
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -75,6 +76,37 @@ def test_native_lazy_named_views_and_exact_integer_snapshots(tmp_path):
         ds.write(tmp_path / "cube.nc")
     del ds, array, files
     np.testing.assert_array_equal(view.read(), expected[1, :, 1::2].T)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["|u1", "|i1", "<u2", "<i2", "<u4", "<i4", "<u8", "<i8", "<f4", "<f8"]
+)
+def test_read_gives_the_values_it_decoded_to_numpy_without_copies(dtype):
+    for shape in [(), (0, 3), (5,), (300, 1000)]:
+        values = np.arange(np.prod(shape, dtype=int)).astype(dtype).reshape(shape)
+        meta = {
+            "zarr_format": 2,
+            "shape": list(shape),
+            "chunks": [max(n, 1) for n in shape],
+            "dtype": dtype,
+            "compressor": None,
+            "fill_value": None,
+            "order": "C",
+            "filters": None,
+        }
+        files = {".zgroup": b'{"zarr_format":2}', "a/.zarray": json.dumps(meta).encode()}
+        files["a/" + ".".join("0" * len(shape) or "0")] = values.tobytes()
+        array = terrio.open_multidim(files).array("a")
+        array.read()
+        tracemalloc.start()
+        read = array.read()
+        copied = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert read.dtype == np.dtype(dtype) and read.shape == shape
+        np.testing.assert_array_equal(read, values)
+        assert read.flags.writeable and read.flags.aligned and read.flags.c_contiguous
+        # What numpy and Python allocate themselves: not the values again.
+        assert copied < max(values.nbytes, 100_000)
 
 
 def test_invalid_named_selections_are_clear_errors():

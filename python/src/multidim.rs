@@ -177,8 +177,9 @@ impl PyMdArray {
     /// Read the selected hyperslab as a writable NumPy array of its native type and shape.
     fn read<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let buffer = py.detach_result(|| self.view.read()).py()?;
-        let np = py.import("numpy")?;
-        let flat = np.call_method1("frombuffer", (PyBytes::new(py, &buffer.bytes), dtype(buffer.data_type)))?.call_method0("copy")?;
+        // numpy takes the bytes over; only ones not aligned for their type, if ever, are copied.
+        let flat = numpy::PyArray1::from_vec(py, buffer.bytes).call_method1("view", (dtype(buffer.data_type),))?;
+        let flat = py.import("numpy")?.call_method1("require", (flat, py.None(), "A"))?;
         flat.call_method1("reshape", (PyTuple::new(py, buffer.shape)?,))
     }
 }
