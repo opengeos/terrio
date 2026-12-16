@@ -475,6 +475,71 @@ def test_geoparquet_geoarrow_interleaved_keeps_a_vertex_in_a_fixed_size_list(tmp
         layer.write(str(tmp_path / "wkt.parquet"), options={"GEOMETRY_ENCODING": "WKT"})
 
 
+def test_geoparquet_use_parquet_geo_types(tmp_path):
+    pq = pytest.importorskip("pyarrow.parquet")
+    import json
+
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"id": 0},
+                    "geometry": {"type": "Point", "coordinates": [500000.0, 5000000.0]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"id": 1},
+                    "geometry": {"type": "Point", "coordinates": [600000.0, 5100000.0]},
+                },
+            ],
+        },
+        name="pts",
+        crs="EPSG:32632",
+    )
+
+    yes_path = str(tmp_path / "yes.parquet")
+    layer.write(yes_path, options={"USE_PARQUET_GEO_TYPES": "YES", "ROW_GROUP_SIZE": "1"})
+    yes_pf = pq.ParquetFile(yes_path)
+    assert yes_pf.schema_arrow.names == ["id", "geometry", "geometry_bbox"]
+    assert "Geometry(" in str(yes_pf.metadata.schema.column(1).logical_type)
+    assert b"geo" in (yes_pf.metadata.metadata or {})
+    assert json.loads(yes_pf.metadata.metadata[b"geo"])["version"] == "1.1.0"
+    gs0 = yes_pf.metadata.row_group(0).column(1).geo_statistics
+    assert gs0 is not None
+    assert (gs0.xmin, gs0.xmax, gs0.ymin, gs0.ymax) == (500000.0, 500000.0, 5000000.0, 5000000.0)
+    assert gs0.geospatial_types == [1]
+
+    only_path = str(tmp_path / "only.parquet")
+    layer.write(only_path, options={"USE_PARQUET_GEO_TYPES": "ONLY", "ROW_GROUP_SIZE": "1"})
+    only_pf = pq.ParquetFile(only_path)
+    assert only_pf.schema_arrow.names == ["id", "geometry"]
+    assert "Geometry(" in str(only_pf.metadata.schema.column(1).logical_type)
+    assert b"geo" not in (only_pf.metadata.metadata or {})
+    gs1 = only_pf.metadata.row_group(1).column(1).geo_statistics
+    assert gs1 is not None
+    assert (gs1.xmin, gs1.xmax, gs1.ymin, gs1.ymax) == (600000.0, 600000.0, 5100000.0, 5100000.0)
+
+    back = terrio.open_vector(only_path, bbox=(599999.0, 5099999.0, 600001.0, 5100001.0))[0]
+    assert back.crs == "EPSG:32632"
+    assert back.columns()["id"] == [1]
+
+    only_bbox_path = str(tmp_path / "only_bbox.parquet")
+    layer.write(
+        only_bbox_path,
+        options={"USE_PARQUET_GEO_TYPES": "ONLY", "WRITE_COVERING_BBOX": "YES"},
+    )
+    assert pq.ParquetFile(only_bbox_path).schema_arrow.names == ["id", "geometry", "geometry_bbox"]
+
+    for bad in (
+        {"USE_PARQUET_GEO_TYPES": "MAYBE"},
+        {"USE_PARQUET_GEO_TYPES": "YES", "GEOMETRY_ENCODING": "GEOARROW"},
+    ):
+        with pytest.raises(terrio.InvalidArgumentError):
+            layer.write(str(tmp_path / "bad.parquet"), options=bad)
+
+
 def _fgb_header(path):
     """index node size, title and description of a FlatGeobuf header (a flatbuffer table)."""
     import struct

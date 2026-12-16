@@ -7,7 +7,7 @@
 //! The row groups are decoded in parallel, a window of as many as there are threads at a time,
 //! and their batches come out in the file's order: memory holds a window's batches, not the file.
 
-use super::geoparquet::{covering_leaves, file_geo, group_bboxes, perr};
+use super::geoparquet::{covering_leaves, effective_geo, group_bboxes, perr};
 use super::geoparquet_zstd::{self, SharedInput};
 use crate::{Error, Result};
 use arrow_array::cast::AsArray;
@@ -482,7 +482,7 @@ impl GeoParquetBatches {
         let meta = ArrowReaderMetadata::load(&input, reader_options).map_err(|e| perr(&e))?;
         let pmeta = meta.metadata().clone();
         let file_schema = meta.schema().clone();
-        let geo = file_geo(&pmeta);
+        let geo = effective_geo(&pmeta);
         let geo_columns: HashMap<String, Value> =
             geo["columns"].as_object().map(|c| c.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
         let primary = geo["primary_column"].as_str().unwrap_or("geometry").to_string();
@@ -525,11 +525,17 @@ impl GeoParquetBatches {
             })
             .collect();
         let geom_index = index(&primary).filter(|_| !geo.is_null());
-        let filter = bbox.map(|rect| match covering.clone().filter(|(c, _)| index(c).is_some()) {
-            Some((c, members)) => (rect, Filter::Covering(c, members)),
-            None => (rect, geom_index.map_or(Filter::None, |g| Filter::Geometry(file_schema.field(g).name().clone()))),
+        let is_non_planar = primary_col["edges"].as_str().is_some_and(|e| !e.eq_ignore_ascii_case("planar"));
+        let filter = bbox.map(|rect| {
+            if is_non_planar {
+                return (rect, Filter::None);
+            }
+            match covering.clone().filter(|(c, _)| index(c).is_some()) {
+                Some((c, members)) => (rect, Filter::Covering(c, members)),
+                None => (rect, geom_index.map_or(Filter::None, |g| Filter::Geometry(file_schema.field(g).name().clone()))),
+            }
         });
-        let geometry_filter = geom_index.map(|g| Filter::Geometry(file_schema.field(g).name().clone()));
+        let geometry_filter = (!is_non_planar).then(|| geom_index.map(|g| Filter::Geometry(file_schema.field(g).name().clone()))).flatten();
         let mut read: Vec<usize> = wanted.clone();
         if let Some((_, Filter::Covering(c, _) | Filter::Geometry(c))) = &filter {
             read.extend(index(c));
@@ -577,15 +583,20 @@ impl GeoParquetBatches {
         }
         let schema = Arc::new(Schema::new_with_metadata(fields, schema_meta));
 
-        // The row groups whose statistics may hold rows in the rectangle.
-        let leaves = covering_leaves(&pmeta, &geo);
-        let bboxes = group_bboxes(&pmeta, leaves);
-        let groups: Vec<usize> = (0..pmeta.num_row_groups())
-            .filter(|&g| match (bbox, bboxes[g]) {
-                (Some((x0, y0, x1, y1)), Some(b)) => b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0,
-                _ => true,
-            })
-            .collect();
+        // The row groups whose statistics may hold rows in the rectangle. Skip planar pruning for
+        // non-planar (spherical / Geography) edges, which can bow outside planar vertex bounds.
+        let groups: Vec<usize> = if is_non_planar {
+            (0..pmeta.num_row_groups()).collect()
+        } else {
+            let leaves = covering_leaves(&pmeta, &geo);
+            let bboxes = group_bboxes(&pmeta, leaves);
+            (0..pmeta.num_row_groups())
+                .filter(|&g| match (bbox, bboxes[g]) {
+                    (Some((x0, y0, x1, y1)), Some(b)) => b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0,
+                    _ => true,
+                })
+                .collect()
+        };
 
         let batch_size = options.batch_size.max(1);
         let out = schema.clone();
@@ -820,7 +831,8 @@ fn geoarrow_field(f: &Field, col: &Value) -> Field {
             ext.insert("crs".into(), crs.clone());
         }
     }
-    if let Some(edges) = col.get("edges").filter(|e| e.as_str() == Some("spherical")) {
+    if let Some(edges) = col.get("edges").filter(|e| matches!(e.as_str(), Some("spherical" | "vincenty" | "thomas" | "andoyer" | "karney")))
+    {
         ext.insert("edges".into(), edges.clone());
     }
     let mut metadata = f.metadata().clone();
