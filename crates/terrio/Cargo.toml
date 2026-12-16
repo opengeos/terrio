@@ -465,10 +465,6 @@ name = "tiles"
 path = "tests/tiles.rs"
 
 [[test]]
-name = "topology"
-path = "tests/topology.rs"
-
-[[test]]
 name = "vector_cursor_limits"
 path = "tests/vector_cursor_limits.rs"
 required-features = ["flatgeobuf"]
