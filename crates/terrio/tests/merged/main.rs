@@ -88,6 +88,8 @@ mod hecras_synthetic;
 mod hfa_band_metadata;
 #[path = "../hyperspectral.rs"]
 mod hyperspectral;
+#[path = "../icechunk_remote.rs"]
+mod icechunk_remote;
 #[path = "../identify_features.rs"]
 mod identify_features;
 #[path = "../io_hardening.rs"]
