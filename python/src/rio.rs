@@ -333,6 +333,9 @@ fn crs_info<'py>(py: Python<'py>, crs: &str) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("proj4", if wkt_given { s.proj4_or_extension() } else { s.proj4.clone() })?;
     d.set_item("name", s.name())?;
     d.set_item("is_geographic", s.is_geographic())?;
+    let axes: Vec<(String, String, String, String, f64)> =
+        s.axes_for_definition(crs).into_iter().map(|a| (a.name, a.abbrev, a.direction, a.unit_name, a.unit_conversion_factor)).collect();
+    d.set_item("axes", axes)?;
     Ok(d)
 }
 

@@ -12,7 +12,7 @@ pub use crate::drivers::vector::geojson::with_declared_geometry_types;
 pub use crate::drivers::vector::shapefile::with_declared_encodings;
 pub use error::{GeoError, VectorResult};
 pub use feature::{Crs, Feature, FieldDef, FieldType, FieldValue, Layer, Schema};
-pub use geometry::{BBox, Coord, Curve, CurveSegment, Geometry, GeometryType, Ring, Surface};
+pub use geometry::{BBox, Coord, Curve, CurveSegment, Geometry, GeometryType, Ring, Surface, WkbReadOptions};
 
 #[cfg(any(feature = "flatgeobuf", feature = "sqlite"))]
 pub mod cursor;

@@ -40,6 +40,22 @@ pub enum ParquetGeometryEncoding {
     GeoArrowInterleaved,
 }
 
+/// Whether the geometry column uses the Parquet `Geometry` logical type and per-row-group
+/// geospatial statistics (GDAL's `USE_PARQUET_GEO_TYPES`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ParquetGeoTypes {
+    /// `NO`: plain `BYTE_ARRAY` geometry column with GeoParquet 1.1 `geo` metadata (default).
+    #[default]
+    No,
+    /// `YES`: Parquet `Geometry` logical type with per-row-group geospatial statistics, alongside
+    /// the GeoParquet `geo` metadata.
+    Yes,
+    /// `ONLY`: Parquet `Geometry` logical type with per-row-group geospatial statistics, and no
+    /// GeoParquet `geo` metadata; leaves out the covering bounding-box column when
+    /// `WRITE_COVERING_BBOX` is `AUTO` (default).
+    Only,
+}
+
 /// Options for writing GeoParquet files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParquetOptions {
@@ -63,12 +79,18 @@ pub struct ParquetOptions {
     /// (`GEOMETRY_NAME`): `geometry` by default, as GDAL.
     pub geometry_name: String,
     /// Whether the covering bounding-box column and its `geo` metadata are written
-    /// (`WRITE_COVERING_BBOX`): on by default, as GDAL 3.13.3. Without it a bounding-box read still
-    /// returns the same features, but cannot skip row groups.
-    pub write_covering_bbox: bool,
+    /// (`WRITE_COVERING_BBOX`): `None` (`AUTO`, default) writes it except with
+    /// [`ParquetGeoTypes::Only`], `Some(true)` (`YES`) always writes it, and `Some(false)` (`NO`)
+    /// omits it. Without a covering column or native geospatial statistics, a bounding-box read
+    /// still returns the same features but cannot skip row groups.
+    pub write_covering_bbox: Option<bool>,
     /// The name of the covering column (`COVERING_BBOX_NAME`): `<geometry name>_bbox` when `None`,
-    /// as GDAL. Ignored without [`write_covering_bbox`](Self::write_covering_bbox).
+    /// as GDAL. Ignored when [`writes_covering_bbox`](Self::writes_covering_bbox) is `false`.
     pub covering_bbox_name: Option<String>,
+    /// Whether the geometry column is annotated with the Parquet `Geometry` logical type and
+    /// per-row-group geospatial statistics (`USE_PARQUET_GEO_TYPES`): [`ParquetGeoTypes::No`] by
+    /// default, as GDAL 3.13.3.
+    pub use_parquet_geo_types: ParquetGeoTypes,
 }
 
 impl Default for ParquetOptions {
@@ -80,8 +102,9 @@ impl Default for ParquetOptions {
             geometry_encoding: ParquetGeometryEncoding::default(),
             sort_by_bbox: false,
             geometry_name: "geometry".into(),
-            write_covering_bbox: true,
+            write_covering_bbox: None,
             covering_bbox_name: None,
+            use_parquet_geo_types: ParquetGeoTypes::default(),
         }
     }
 }
@@ -154,21 +177,37 @@ impl ParquetOptions {
             "GEOMETRY_NAME" => self.geometry_name = value.to_string(),
             "WRITE_COVERING_BBOX" => {
                 self.write_covering_bbox = match value.to_ascii_uppercase().as_str() {
-                    "YES" | "TRUE" | "ON" | "1" => true,
-                    "NO" | "FALSE" | "OFF" | "0" => false,
-                    _ => return Err(Error::InvalidArgument(format!("Parquet WRITE_COVERING_BBOX '{value}' is not YES or NO"))),
+                    "AUTO" => None,
+                    "YES" | "TRUE" | "ON" | "1" => Some(true),
+                    "NO" | "FALSE" | "OFF" | "0" => Some(false),
+                    _ => return Err(Error::InvalidArgument(format!("Parquet WRITE_COVERING_BBOX '{value}' is not YES, NO or AUTO"))),
                 }
             }
             // An empty name is the default, as in GDAL.
             "COVERING_BBOX_NAME" => self.covering_bbox_name = Some(value.to_string()).filter(|n| !n.is_empty()),
+            "USE_PARQUET_GEO_TYPES" => {
+                self.use_parquet_geo_types = match value.to_ascii_uppercase().as_str() {
+                    "NO" | "FALSE" | "OFF" | "0" => ParquetGeoTypes::No,
+                    "YES" | "TRUE" | "ON" | "1" => ParquetGeoTypes::Yes,
+                    "ONLY" => ParquetGeoTypes::Only,
+                    _ => {
+                        return Err(Error::InvalidArgument(format!("unknown Parquet USE_PARQUET_GEO_TYPES '{value}' (YES, NO, ONLY)")));
+                    }
+                }
+            }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
+    /// Whether the covering bounding-box column is written for these options.
+    pub fn writes_covering_bbox(&self) -> bool {
+        self.write_covering_bbox.unwrap_or(self.use_parquet_geo_types != ParquetGeoTypes::Only)
+    }
+
     /// The name of the covering column, or `None` when it is not written.
     pub(crate) fn covering_name(&self) -> Option<String> {
-        self.write_covering_bbox.then(|| self.covering_bbox_name.clone().unwrap_or_else(|| format!("{}_bbox", self.geometry_name)))
+        self.writes_covering_bbox().then(|| self.covering_bbox_name.clone().unwrap_or_else(|| format!("{}_bbox", self.geometry_name)))
     }
 
     /// The level range of the codec, `(lowest, highest, default)`, or `None` when it has no levels.
@@ -190,6 +229,9 @@ impl ParquetOptions {
     pub fn check(&self) -> Result<()> {
         if self.row_group_size == 0 {
             return Err(Error::InvalidArgument("Parquet ROW_GROUP_SIZE must be a positive integer".into()));
+        }
+        if self.use_parquet_geo_types != ParquetGeoTypes::No && self.geometry_encoding != ParquetGeometryEncoding::Wkb {
+            return Err(Error::InvalidArgument("Parquet USE_PARQUET_GEO_TYPES requires GEOMETRY_ENCODING=WKB".into()));
         }
         let Some(level) = self.compression_level else { return Ok(()) };
         match self.levels() {
@@ -254,6 +296,28 @@ mod tests {
         for (k, v) in [("COMPRESSION", "BOGUS"), ("ROW_GROUP_SIZE", "0"), ("ROW_GROUP_SIZE", "-5"), ("ROW_GROUP_SIZE", "abc")] {
             assert!(o.set(k, v).is_err(), "{k}={v}");
         }
+        let mut o = ParquetOptions::default();
+        assert_eq!(o.use_parquet_geo_types, ParquetGeoTypes::No);
+        assert!(o.writes_covering_bbox());
+        assert!(o.set("use_parquet_geo_types", "yes").unwrap());
+        assert_eq!(o.use_parquet_geo_types, ParquetGeoTypes::Yes);
+        assert!(o.writes_covering_bbox());
+        assert!(o.set("USE_PARQUET_GEO_TYPES", "only").unwrap());
+        assert_eq!(o.use_parquet_geo_types, ParquetGeoTypes::Only);
+        assert!(!o.writes_covering_bbox());
+        assert_eq!(o.covering_name(), None);
+        assert!(o.set("WRITE_COVERING_BBOX", "YES").unwrap());
+        assert!(o.writes_covering_bbox());
+        assert_eq!(o.covering_name().as_deref(), Some("geometry_bbox"));
+        assert!(o.set("WRITE_COVERING_BBOX", "AUTO").unwrap());
+        assert!(!o.writes_covering_bbox());
+        assert!(o.set("USE_PARQUET_GEO_TYPES", "NO").unwrap());
+        assert!(o.writes_covering_bbox());
+        assert!(o.set("USE_PARQUET_GEO_TYPES", "MAYBE").is_err());
+        let mut bad = ParquetOptions::default();
+        bad.set("GEOMETRY_ENCODING", "GEOARROW").unwrap();
+        bad.set("USE_PARQUET_GEO_TYPES", "YES").unwrap();
+        assert!(bad.check().is_err());
     }
 
     #[test]

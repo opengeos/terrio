@@ -299,16 +299,17 @@ fn horizontal(s: &SpatialRef, wkt: &str, anchors: Anchors) -> Result<Value> {
         o["coordinate_system"] = geographic_cs(&root, base, def.has_height(), Some(&p), planetocentric);
         with_code(o)
     } else {
+        let projected_3d = def.has_height() || axes(&root).get(2).is_some_and(|(_, d)| matches!(d.as_str(), "up" | "down"));
         let base_name = base.name().unwrap_or("unknown");
         let mut b = json!({"type": "GeographicCRS", "name": base_name});
         b["datum"] = datum;
-        b["coordinate_system"] = geographic_cs(base, base, false, None, false);
+        b["coordinate_system"] = geographic_cs(base, base, projected_3d, None, false);
         let b = with_id(b, base.epsg());
         let mut o = json!({"type": "ProjectedCRS", "name": name, "base_crs": b});
         let (c, keys) = conversion(&p)?;
         o["conversion"] = c;
         written.extend(keys);
-        o["coordinate_system"] = projected_cs(&root, def.to_meter(), p.str("axis"));
+        o["coordinate_system"] = projected_cs(&root, def.to_meter(), p.str("axis"), projected_3d);
         with_code(o)
     };
     refuse_unwritten(&p, &written, entry.is_some())?;
@@ -515,10 +516,11 @@ fn geographic_cs(root: &Node, base: &Node, three_d: bool, p: Option<&Params>, pl
     json!({"subtype": if planetocentric { "spherical" } else { "ellipsoidal" }, "axis": axis})
 }
 
-fn projected_cs(root: &Node, to_meter: f64, axis: Option<&str>) -> Value {
+fn projected_cs(root: &Node, to_meter: f64, axis: Option<&str>, three_d: bool) -> Value {
     let unit_node = root.child("UNIT").or_else(|| root.child("LENGTHUNIT"));
     let unit = length_unit(to_meter, unit_node.and_then(Node::name).filter(|n| *n != "metre" && *n != "meter"));
-    let mut directions: Vec<String> = axes(root).into_iter().map(|(_, d)| d).collect();
+    let raw_axes = axes(root);
+    let mut directions: Vec<String> = raw_axes.iter().take(2).map(|(_, d)| d.clone()).collect();
     // The PROJ string's `+axis` (`+axis=wnu`), as terrio transforms: the WKT terrio writes for
     // a PROJ string keeps its axes in its PROJ4 extension.
     if let Some(a) = axis.filter(|a| a.len() >= 2) {
@@ -534,12 +536,25 @@ fn projected_cs(root: &Node, to_meter: f64, axis: Option<&str>) -> Value {
             .map(String::from)
             .collect();
     }
-    // Polar CSs give both axes along meridians ("north" along 90°E): east and north, as terrio
-    // and GDAL read them, rather than PROJ's axes with a `meridian`.
-    if directions.len() != 2 || directions[0] == directions[1] {
+    // Polar CSs give both axes along meridians ("north" along 90°E or "south" along 180°).
+    // terrio writes no axis meridians, so it writes such a CS as east and north axes, a listed
+    // difference from PROJ (docs/crs.md, "Writing PROJJSON"); `SpatialRef::axes` keeps the
+    // WKT's directions. Since the directions cannot tell the axes apart, the first axis's name
+    // gives northing-first vs easting-first order (EPSG:5482, EPSG:32661, EPSG:32761 are
+    // Northing, Easting; EPSG:3031, EPSG:3413 are Easting, Northing). The spellings matched are
+    // GDAL's WKT 1 (`"Northing"`), PROJ's WKT 2 (`"northing (N)"`, `"(N)"`) and the bare
+    // abbreviations of user WKT 1 (`"N"`, or `"Y"` for a northing written as Y).
+    if directions.len() != 2 {
         directions = vec!["east".into(), "north".into()];
+    } else if directions[0] == directions[1] {
+        let first_name = raw_axes.first().map(|(n, _)| n.as_str()).unwrap_or("");
+        if first_name.starts_with("northing") || first_name.contains("(n)") || first_name == "n" || first_name == "y" {
+            directions = vec!["north".into(), "east".into()];
+        } else {
+            directions = vec!["east".into(), "north".into()];
+        }
     }
-    let axis: Vec<Value> = directions
+    let mut axis: Vec<Value> = directions
         .iter()
         .map(|d| {
             let (name, abbreviation) = match d.as_str() {
@@ -551,6 +566,19 @@ fn projected_cs(root: &Node, to_meter: f64, axis: Option<&str>) -> Value {
             json!({"name": name, "abbreviation": abbreviation, "direction": d, "unit": unit})
         })
         .collect();
+    if three_d || raw_axes.get(2).is_some_and(|(_, d)| matches!(d.as_str(), "up" | "down")) {
+        let dir = raw_axes.get(2).map(|(_, d)| d.as_str()).filter(|d| matches!(*d, "up" | "down")).unwrap_or("up");
+        let z_unit = root
+            .children("AXIS")
+            .nth(2)
+            .and_then(|a| a.child("LENGTHUNIT").or_else(|| a.child("UNIT")))
+            .and_then(|u| Some((u.num(1)?, u.name())))
+            .map(|(f, name)| length_unit(f, name.filter(|n| *n != "metre" && *n != "meter")))
+            // A height axis without its own unit has the CS's (the root `LENGTHUNIT` of a 3D
+            // projected CRS), as PROJ 9.7.1 writes it.
+            .unwrap_or_else(|| unit.clone());
+        axis.push(json!({"name": "Ellipsoidal height", "abbreviation": "h", "direction": dir, "unit": z_unit}));
+    }
     json!({"subtype": "Cartesian", "axis": axis})
 }
 

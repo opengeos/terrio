@@ -63,7 +63,7 @@ pub(crate) fn to_py(e: terrio::Error) -> PyErr {
         terrio::Error::Io(_) | terrio::Error::Http(_) | terrio::Error::Tls(_) => "TerrioIOError",
         terrio::Error::Crs(_) => "CRSError",
         terrio::Error::InvalidArgument(_) => "InvalidArgumentError",
-        terrio::Error::Unsupported(_) => "UnsupportedError",
+        terrio::Error::Unsupported(_) | terrio::Error::Vector(terrio::vector::GeoError::UnsupportedWkbType(_)) => "UnsupportedError",
         terrio::Error::Raster(_) | terrio::Error::Vector(_) | terrio::Error::InvalidData(_) => "InvalidDataError",
         terrio::Error::Cancelled => "CancelledError",
         _ => "TerrioError",
