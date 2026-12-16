@@ -4219,6 +4219,28 @@ impl Drop for Shared {
     }
 }
 
+/// The blocks of `bs` bytes that `ranges` (offset, length) cover, as sorted, separate (first, last)
+/// spans, for [`in_spans`]: a prefetch may have thousands of ranges and the cache thousands of blocks,
+/// too many pairs to compare.
+fn block_spans(ranges: &[(u64, u64)], bs: u64) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> =
+        ranges.iter().filter(|r| r.1 > 0).map(|&(off, len)| (off / bs, (off.saturating_add(len) - 1) / bs)).collect();
+    spans.sort_unstable();
+    spans.dedup_by(|next, kept| {
+        let joins = next.0 <= kept.1;
+        if joins {
+            kept.1 = kept.1.max(next.1);
+        }
+        joins
+    });
+    spans
+}
+
+/// Whether block `b` is in one of the `spans` of [`block_spans`].
+fn in_spans(spans: &[(u64, u64)], b: u64) -> bool {
+    spans[..spans.partition_point(|s| s.0 <= b)].last().is_some_and(|s| b <= s.1)
+}
+
 impl Shared {
     /// The blocks this reader's cache holds at most: its size, or under a memory limit its share
     /// of the open files' budget when that is less (never under 16 blocks). A file open alone has
@@ -4412,8 +4434,8 @@ impl Shared {
     /// budget counts them the same way, so the plan made room for is fetched in one batch.
     /// Returns whether the plan fits.
     fn make_room(&mut self, plan: &[u64], ranges: &[(u64, u64)]) -> bool {
-        let bs = self.block_size;
-        let covered = |b: u64| ranges.iter().any(|&(off, len)| len > 0 && b >= off / bs && b <= (off.saturating_add(len) - 1) / bs);
+        let spans = block_spans(ranges, self.block_size);
+        let covered = |b: u64| in_spans(&spans, b);
         let need = Self::fetched_blocks(plan) as usize;
         if need + self.blocks.keys().filter(|&&b| covered(b)).count() > self.cache_blocks() {
             return false;
@@ -5136,6 +5158,31 @@ pub(crate) fn test_routes_with(make_routes: impl FnOnce(&str) -> Vec<TestRoute>)
 pub(crate) mod tests {
     use super::*;
     use crate::vsi::listing::{xml_elements, xml_unescape};
+
+    /// The spans of a prefetch's ranges hold the blocks the ranges cover and no other, whatever
+    /// the ranges' order, overlaps and lengths.
+    #[test]
+    fn block_spans_hold_the_blocks_of_the_ranges() {
+        let cases: [&[(u64, u64)]; 7] = [
+            &[],
+            &[(40, 0)],
+            &[(0, 1), (15, 2)],
+            &[(90, 5), (3, 30), (10, 4), (90, 5)],
+            &[(0, 100), (20, 3), (50, 60)],
+            &[(16, 16), (32, 16), (64, 16)],
+            &[(70, u64::MAX), (8, 8)],
+        ];
+        for ranges in cases {
+            for bs in [1, 16, 4096] {
+                let spans = block_spans(ranges, bs);
+                assert!(spans.windows(2).all(|w| w[0].1 < w[1].0), "{ranges:?}: {spans:?} are sorted and separate");
+                for b in 0..130 {
+                    let covered = ranges.iter().any(|&(off, len)| len > 0 && b >= off / bs && b <= (off.saturating_add(len) - 1) / bs);
+                    assert_eq!(in_spans(&spans, b), covered, "block {b} of {bs} bytes, {ranges:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_status_of_a_failed_request_is_read_from_its_error() {
