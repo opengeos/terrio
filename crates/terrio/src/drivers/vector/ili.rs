@@ -377,7 +377,7 @@ fn lex(text: &str) -> Res<Lexed> {
             }
         }
     }
-    // The `!!@` lines before one token are one annotation, joined with `;` (`getMetaValues` of ili2c).
+    // The `!!@` lines before one token are one annotation, joined with `;`, as ili2c 5.6.3 reads them.
     let mut malformed = Vec::new();
     for group in annotations.chunk_by(|x, y| x.0 == y.0) {
         let at = group[0].0;
@@ -392,13 +392,13 @@ fn lex(text: &str) -> Res<Lexed> {
     Ok(Lexed { tokens, end: line, notes, malformed })
 }
 
-/// The white space of the annotations' grammar (`metavalue.g` of ili2c).
+/// The white space that ili2c 5.6.3 skips between the pairs of an annotation.
 fn blank(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\x0c' | '\r' | '\n')
 }
 
 /// The `ili2db.dispName` of the `key=value; ...` pairs of a `!!@` annotation, as `ili2gpkg` reads
-/// it (the grammar `metavalue.g` of ili2c 5.6.3): the last of two wins, a quoted value keeps its
+/// it (observed with ili2gpkg 5.3.1 and ili2c 5.6.3): the last of two wins, a quoted value keeps its
 /// backslashes and loses the white space at its ends, and an empty one clears the name. `Err` when
 /// the text is not such pairs: a key that is not made of plain characters, an empty or a plain value
 /// with `=`, `,`, `"` or white space, a quote that does not close, or a `\` that is not `\"`, `\\` or
@@ -2640,6 +2640,7 @@ mod tests {
         for (what, body) in [
             ("palabra_reservada_nombre", "TOPIC T = CLASS UNIQUE = END UNIQUE; END T;"),
             ("xml_nombre", "TOPIC T = CLASS XML = END XML; END T;"),
+            ("data_nombre", "TOPIC T = CLASS C = DATA : TEXT*5; END C; END T;"),
             ("dominio_alias", "DOMAIN A = TEXT; DOMAIN B = A;"),
             ("join_uno", "TOPIC T = CLASS A = END A; VIEW V JOIN OF A; = END V; END T;"),
             ("union_uno", "TOPIC T = CLASS A = END A; VIEW V UNION OF A; = END V; END T;"),
@@ -2680,6 +2681,18 @@ mod tests {
                 "TOPIC T = CLASS A = END A; CLASS B = END B; VIEW V JOIN OF a ~ A, b ~ B; BASE c EXTENDED BY x ~ A = END V; END T;",
             ),
             ("atributo_restriccion", "TOPIC T = CLASS C = x : ATTRIBUTE RESTRICTION (TEXT*5; 0 .. 9); END C; END T;"),
+            // Reserved words that name a definition of the predefined model, as in most published models.
+            (
+                "interlis_predefinidos",
+                "TOPIC T = CLASS C = u : INTERLIS.URI; n : INTERLIS.NAME; b : INTERLIS.BOOLEAN; h : INTERLIS.HALIGNMENT; \
+                 v : INTERLIS.VALIGNMENT; END C; CLASS S EXTENDS INTERLIS.SIGN = END S; END T;",
+            ),
+            // The range of a formatted domain alone, as in the `CoordSys` and `Time` models of the manual.
+            (
+                "rango_formateado",
+                "STRUCTURE S = a : 0 .. 99; b : 0 .. 59; END S; DOMAIN F = FORMAT BASED ON S (a \":\" b); \
+                 G EXTENDS F = \"1:00\" .. \"2:00\"; H EXTENDS F = MANDATORY \"1:00\" .. \"2:00\";",
+            ),
         ] {
             assert!(parse(text(body).as_bytes()).is_ok(), "{what} is read");
         }

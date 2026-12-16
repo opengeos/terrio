@@ -19,6 +19,10 @@ pub(super) fn check(tokens: &[(Tok, u32)], end: u32) -> Res<()> {
     s.description()
 }
 
+/// The reserved words that ili2c 5.6.3 reads as names after `INTERLIS.`: the definitions of the
+/// predefined model that are spelled as a reserved word.
+const PREDEFINED: [&str; 8] = ["BOOLEAN", "HALIGNMENT", "METAOBJECT", "NAME", "REFSYSTEM", "SIGN", "URI", "VALIGNMENT"];
+
 /// The deepest expression, enumeration or type read; deeper is an error and not a stack overflow.
 const MAX_DEPTH: usize = 64;
 
@@ -119,14 +123,18 @@ impl Syntax<'_> {
         }
     }
 
-    /// `[Model.[Topic.]]Name`: the first part may be `INTERLIS`, the rest are names.
+    /// `[Model.[Topic.]]Name`: the first part may be `INTERLIS`, the rest are names. After `INTERLIS.`
+    /// the reserved words that name a definition of the predefined model are names too
+    /// (`INTERLIS.URI`, `INTERLIS.BOOLEAN`, ...), as ili2c 5.6.3 reads them.
     fn reference(&mut self) -> Res<()> {
         if self.is("INTERLIS") {
             // The name of the model alone is not a reference to anything in it.
             self.i += 1;
-            if !(self.sym(".") && self.is_name_at(1)) {
+            let predefined = matches!(self.at(1), Some(Tok::Id(k)) if PREDEFINED.contains(&k.as_str()));
+            if !(self.sym(".") && (self.is_name_at(1) || predefined)) {
                 return self.fail("`INTERLIS` is followed by `.` and a name");
             }
+            self.i += 2;
         } else {
             self.name()?;
         }
@@ -516,7 +524,7 @@ impl Syntax<'_> {
                     | "SURFACE"
                     | "AREA"
             ),
-            Some(Tok::Sym("(")) => true,
+            Some(Tok::Sym("(") | Tok::Str(_)) => true,
             _ => self.is_number(),
         }
     }
@@ -536,6 +544,13 @@ impl Syntax<'_> {
         }
         if self.is_number() || self.is("NUMERIC") {
             return self.numeric();
+        }
+        if matches!(self.peek(), Some(Tok::Str(_))) {
+            // The range of a formatted type alone, as in `Angle_DMS_90 EXTENDS Angle_DMS = "-90:00:00.000" ..
+            // "90:00:00.000";` of the reference manual's `CoordSys` model; ili2c 5.6.3 reads it as a type.
+            self.string()?;
+            self.want_sym("..")?;
+            return self.string();
         }
         let Some(Tok::Id(k)) = self.peek() else {
             return self.fail("a type is expected");

@@ -331,6 +331,10 @@ mod tests {
         assert_eq!(rows(&bytes, "gpkg_contents")[0][..4], texts(&["t_c", "attributes", "t_c", "Primera\nsegunda"]));
         assert_eq!(rows(&bytes, "gpkg_contents").len(), 12);
         assert_eq!(rows(&bytes, "gpkg_spatial_ref_sys").len(), 9);
+        // The empty text, not NULL, in `column_name`, as `ili2gpkg` 5.3.1 writes it.
+        let extensions = rows(&bytes, "gpkg_extensions");
+        assert_eq!(extensions.len(), 2);
+        assert!(extensions.iter().all(|row| row[1] == Value::Text("".into())), "{extensions:?}");
     }
 
     #[test]

@@ -88,6 +88,8 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
     let extensions = ["gpkg_data_columns", "gpkg_data_column_constraints"]
         .map(|table| {
             let definition = "http://www.geopackage.org/spec120/#extension_schema";
+            // `ili2gpkg` 5.3.1 writes the empty text in `column_name` of these table-scoped rows, where
+            // the plain GeoPackage writer (and the specification) has NULL; this layout follows `ili2gpkg`.
             vec![text(table), text(""), text("gpkg_schema"), text(definition), text("read-write")]
         })
         .to_vec();
