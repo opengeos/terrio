@@ -454,7 +454,7 @@ fn translate_owned(mut ds: RasterDataset, o: &TranslateOptions) -> Result<Raster
 }
 
 /// Where the pixels of a dataset translated lie in a larger raster, of which they are a
-/// rectangle: the larger raster's header (its size, geotransform, GCPs and CRS) and the
+/// rectangle: the larger raster's header (its size, geotransform and GCPs) and the
 /// rectangle's first column and row in it.
 #[derive(Clone, Copy)]
 struct Placement<'a> {
@@ -1355,13 +1355,25 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // ground coordinates for a level placed apart), the output's geotransform from its own, and,
     // without an output size, explicit level numbers use its resolution.
     // AUTO-n keeps the full-resolution output size, as GDAL 3.13.3 does.
-    let (level_header, level_options, own_grid) = match level {
+    // `level_gcps`: the source's GCPs on the level's grid, as its window reads (`read_window`) give
+    // them, which `set_geo_transform` clears from `level_header`; a part of the level translated
+    // alone takes them from there, as the level read whole does.
+    let (level_header, level_options, own_grid, level_gcps) = match level {
         Some(i) => {
             let (lw, lh) = overviews[i];
             let (w, h) = (header.raster.cols as f64, header.raster.rows as f64);
             let (rx, ry) = (w / lw as f64, h / lh as f64);
             let mut lh_ds = header.clone();
             (lh_ds.raster.cols, lh_ds.raster.rows) = (lw, lh);
+            let level_gcps: Vec<_> = header
+                .gcps
+                .iter()
+                .cloned()
+                .map(|mut g| {
+                    (g.pixel, g.line) = (g.pixel * lw as f64 / w, g.line * lh as f64 / h);
+                    g
+                })
+                .collect();
             lh_ds.set_geo_transform(src.level_geo_transform(Some(i))?);
             for g in &mut lh_ds.gcps {
                 (g.pixel, g.line) = (g.pixel * lw as f64 / w, g.line * lh as f64 / h);
@@ -1403,9 +1415,9 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 out_size: Some((Size::Pixels(ow), Size::Pixels(oh))),
                 ..o.clone()
             };
-            (lh_ds, lo, own_grid)
+            (lh_ds, lo, own_grid, level_gcps)
         }
-        None => (header, o.clone(), false),
+        None => (header, o.clone(), false, Vec::new()),
     };
     let resampling = o.resampling.unwrap_or_default();
     let nearest = resampling == Resampling::Nearest;
@@ -1482,17 +1494,18 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // kernels reach (`crop`), not from the raster or level read whole. Rows and columns of margin
     // cover the taps of any kernel and the chunks GDAL's average reads; the pixels translated
     // keep their place, so the output is the one translated from the whole.
-    // Only a source whose windows read the parts they cover (a GeoTIFF, a COG, a VRT of such
-    // sources copied or resampled by window) or a Zarr store (whose chunks a window reads, even a
+    // Only a source whose windows read the parts they cover (`reads_by_window`: a GeoTIFF, a COG,
+    // PNG, JPEG, GeoPackage, HFA, a VRT of such sources copied or resampled by window) or a Zarr store (whose chunks a window reads, even a
     // group that lists its arrays and so is written whole) is cut. A source read whole for any
     // window, a VRT of warped or pansharpened sources (a warp of part of it need not be the part
     // of its warp) included, is still read whole, at a level too, and a raster held in memory is
     // translated as it is.
     let windows_read_parts = src.reads_by_window() || src.driver() == crate::formats::RasterDriver::Zarr;
     let held_in_memory = level.is_none() && src.dataset().is_some();
-    // The part is cut for the windows `translate_pixels` maps (its own geometry of the level and its
-    // options, which `-tr` does not rewrite as it rewrites `geom`'s destination), so that its
-    // kernels' taps stay in the part.
+    // The part is cut for the source and destination windows `translate_pixels` will map, which it
+    // computes from `level_header` and `level_options`. `geom` can differ: with `-tr` and
+    // resampling it maps the window at the resolution, a different destination and so a different
+    // downsampling ratio. Cut from `translate_pixels`' own windows, every kernel tap is in the part.
     let crop = match geom.rects {
         Some(_) if reads_lazily && !lazy && !palette_read && windows_read_parts && !held_in_memory => {
             geometry(&level_header, &level_options)?.rects.and_then(|(s, d)| window_part(s, d, level_size))
@@ -1513,7 +1526,14 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         let mut out = match (crop, level) {
             (Some(c), _) => {
                 let part = src.read_window(c, &crate::WindowOptions { bands: Vec::new(), overview: level })?;
-                let placement = Placement { whole: &level_header, col0: c.x, row0: c.y };
+                let placed;
+                let whole = if level.is_some() && !level_gcps.is_empty() {
+                    placed = RasterDataset { gcps: level_gcps, ..level_header.clone() };
+                    &placed
+                } else {
+                    &level_header
+                };
+                let placement = Placement { whole, col0: c.x, row0: c.y };
                 translate_pixels(&part, &level_options, None, OverviewSelection::Auto, Some(placement))?
             }
             (None, Some(i)) => {
@@ -1660,8 +1680,9 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
 /// `None` when that is the whole raster (or nothing).
 fn window_part(s: [f64; 4], d: [f64; 4], (w, h): (usize, usize)) -> Option<crate::Window> {
     let span = |off: f64, len: f64, dst: f64, n: usize| {
-        // A margin past the size clamps as the size does: capped so it cannot overflow.
-        let margin = 3 * ((len / dst).max(1.0).ceil().min(n as f64) as usize) + 3;
+        // A margin past the size is clamped to it anyway: capped there, and saturating, so it
+        // cannot overflow (on 32-bit targets too).
+        let margin = ((len / dst).max(1.0).ceil().min(n as f64) as usize).saturating_mul(3).saturating_add(3);
         let start = (off.floor().max(0.0) as usize).saturating_sub(margin).min(n);
         let end = ((off + len).ceil().max(0.0) as usize).saturating_add(margin).min(n);
         (start, end.max(start))
@@ -1997,6 +2018,47 @@ mod tests {
             let expected = translate_owned(level.clone(), &level_options).unwrap();
             let out = translate_lazy(&mut src, &o, OverviewSelection::Level(0)).unwrap();
             assert_eq!(out.geo_transform(), expected.geo_transform(), "{case}");
+            assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{case}");
+        }
+    }
+
+    /// A part of a level translated alone keeps the source's GCPs, on the level's grid, as the
+    /// level read whole does.
+    #[test]
+    fn level_windows_past_the_edge_keep_the_gcps() {
+        use crate::ops::overview::{OverviewOptions, add_overviews};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gcps.tif");
+        let path = path.to_str().unwrap();
+        let mut source = ds(256, 200);
+        source.gcps = [(0.5, 0.5, 100.0, 200.0), (255.5, 0.5, 2650.0, 210.0), (0.5, 199.5, 90.0, -1800.0), (255.5, 199.5, 2640.0, -1790.0)]
+            .iter()
+            .enumerate()
+            .map(|(k, &(pixel, line, x, y))| crate::Gcp { id: k.to_string(), pixel, line, x, y, ..Default::default() })
+            .collect();
+        crate::write_raster_dataset(&source, path, &crate::RasterWriteOptions { tile_size: Some(32), ..Default::default() }).unwrap();
+        add_overviews(path, &OverviewOptions { levels: vec![2], ..Default::default() }).unwrap();
+        let mut src = crate::open_raster_lazy(path).unwrap();
+        assert_eq!(src.header().gcps.len(), 4);
+        let (lw, lh) = src.overviews()[0];
+        let level = src.read_window(crate::Window::full(lw, lh), &crate::WindowOptions { bands: Vec::new(), overview: Some(0) }).unwrap();
+        for (window, method) in [(-16.0, 20.0, 64.0, 40.0), (200.0, 150.0, 120.0, 90.0)]
+            .into_iter()
+            .flat_map(|w| [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic].map(|m| (w, m)))
+        {
+            let case = format!("{window:?} {method:?}");
+            let o = TranslateOptions { src_win: Some(window), resampling: Some(method), ..Default::default() };
+            let (x, y, xs, ys) = window;
+            let level_size = |n: f64| Size::Pixels(((n / 2.0 - 0.001).ceil() as usize).max(1));
+            let level_options = TranslateOptions {
+                src_win: Some((x / 2.0, y / 2.0, xs / 2.0, ys / 2.0)),
+                out_size: Some((level_size(xs), level_size(ys))),
+                ..o.clone()
+            };
+            let expected = translate_owned(level.clone(), &level_options).unwrap();
+            let out = translate_lazy(&mut src, &o, OverviewSelection::Level(0)).unwrap();
+            assert_eq!(out.gcps.len(), 4, "{case}");
+            assert_eq!(out.gcps, expected.gcps, "{case}");
             assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{case}");
         }
     }
