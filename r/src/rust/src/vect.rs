@@ -69,6 +69,97 @@ fn parse_bbox_opt(bbox: RealSexp) -> savvy::Result<Option<(f64, f64, f64, f64)>>
     Ok(Some((s[0], s[1], s[2], s[3])))
 }
 
+enum DecodedCol {
+    Int(IntegerSexp),
+    Real(RealSexp),
+    Logical(LogicalSexp),
+    Text(Vec<Option<String>>),
+    Date(Vec<Option<String>>),
+}
+
+// Validate R attribute inputs, add typed fields to `layer`, and decode the columns.
+fn decode_attribute_columns(
+    layer: &mut Layer,
+    col_names: StringSexp,
+    col_types: StringSexp,
+    cols_list: ListSexp,
+    n_feat: usize,
+) -> savvy::Result<Vec<DecodedCol>> {
+    let n_cols = col_names.len();
+    if col_types.len() != n_cols || cols_list.len() != n_cols {
+        return Err(savvy::Error::new("Attribute column names, types, and values lists must have identical lengths"));
+    }
+
+    for (nm, ty) in col_names.iter().zip(col_types.iter()) {
+        let ftype = match ty {
+            "integer" => FieldType::Integer,
+            "double" => FieldType::Float,
+            "logical" => FieldType::Boolean,
+            "date" => FieldType::Date,
+            _ => FieldType::Text,
+        };
+        layer.add_field(FieldDef::new(nm, ftype));
+    }
+
+    let cols_vec: Vec<Sexp> = cols_list.values_iter().collect();
+    let mut decoded_cols = Vec::with_capacity(n_cols);
+    for (col_idx, ty) in col_types.iter().enumerate() {
+        let col_sexp_ref = cols_vec.get(col_idx).ok_or_else(|| savvy::Error::new("Missing attribute column"))?;
+        let col_sexp = Sexp(col_sexp_ref.0);
+        let dc = match ty {
+            "integer" => DecodedCol::Int(IntegerSexp::try_from(col_sexp)?),
+            "double" => DecodedCol::Real(RealSexp::try_from(col_sexp)?),
+            "logical" => DecodedCol::Logical(LogicalSexp::try_from(col_sexp)?),
+            _ => {
+                let v = StringSexp::try_from(col_sexp)?;
+                let vals = v.iter().map(|s| if s.is_na() { None } else { Some(s.to_string()) }).collect();
+                if ty == "date" { DecodedCol::Date(vals) } else { DecodedCol::Text(vals) }
+            }
+        };
+        let dc_len = match &dc {
+            DecodedCol::Int(sxp) => sxp.len(),
+            DecodedCol::Real(sxp) => sxp.len(),
+            DecodedCol::Logical(sxp) => sxp.len(),
+            DecodedCol::Text(vals) | DecodedCol::Date(vals) => vals.len(),
+        };
+        if dc_len != n_feat {
+            return Err(savvy::Error::new(format!("Attribute column length ({dc_len}) does not match geometry count ({n_feat})")));
+        }
+        decoded_cols.push(dc);
+    }
+    Ok(decoded_cols)
+}
+
+fn attributes_for_row(decoded_cols: &[DecodedCol], row_idx: usize) -> savvy::Result<Vec<FieldValue>> {
+    let mut attrs = Vec::with_capacity(decoded_cols.len());
+    for dc in decoded_cols {
+        let val = match dc {
+            DecodedCol::Int(sxp) => {
+                let elt = *sxp.as_slice().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
+                if elt.is_na() { FieldValue::Null } else { FieldValue::Integer(i64::from(elt)) }
+            }
+            DecodedCol::Real(sxp) => {
+                let elt = *sxp.as_slice().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
+                if elt.is_na() || elt.is_nan() { FieldValue::Null } else { FieldValue::Float(elt) }
+            }
+            DecodedCol::Logical(sxp) => {
+                let raw_i = *sxp.as_slice_raw().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
+                if raw_i.is_na() { FieldValue::Null } else { FieldValue::Boolean(raw_i != 0) }
+            }
+            DecodedCol::Text(vals) => match vals.get(row_idx).and_then(Option::as_ref) {
+                Some(s) => FieldValue::Text(s.clone()),
+                None => FieldValue::Null,
+            },
+            DecodedCol::Date(vals) => match vals.get(row_idx).and_then(Option::as_ref) {
+                Some(s) => FieldValue::Date(s.clone()),
+                None => FieldValue::Null,
+            },
+        };
+        attrs.push(val);
+    }
+    Ok(attrs)
+}
+
 pub(crate) fn field_value_to_text(fv: Option<&FieldValue>) -> Option<String> {
     match fv {
         Some(FieldValue::Text(s) | FieldValue::Date(s) | FieldValue::DateTime(s)) => Some(s.clone()),
@@ -113,64 +204,14 @@ impl TrVect {
         layer_name: &str,
     ) -> savvy::Result<Self> {
         let n_feat = wkb_list.len();
-        let n_cols = col_names.len();
-        if col_types.len() != n_cols || cols_list.len() != n_cols {
-            return Err(savvy::Error::new("Attribute column names, types, and values lists must have identical lengths"));
-        }
-
         let lname = if layer_name.trim().is_empty() { "layer" } else { layer_name };
         let mut layer = Layer::new(lname);
         if let Some(srs) = parse_srs_opt(crs)? {
             srs.apply_to_layer(&mut layer);
         }
-
-        for (nm, ty) in col_names.iter().zip(col_types.iter()) {
-            let ftype = match ty {
-                "integer" => FieldType::Integer,
-                "double" => FieldType::Float,
-                "logical" => FieldType::Boolean,
-                "date" => FieldType::Date,
-                _ => FieldType::Text,
-            };
-            layer.add_field(FieldDef::new(nm, ftype));
-        }
-
-        enum DecodedCol {
-            Int(IntegerSexp),
-            Real(RealSexp),
-            Logical(LogicalSexp),
-            Text(Vec<Option<String>>),
-            Date(Vec<Option<String>>),
-        }
+        let decoded_cols = decode_attribute_columns(&mut layer, col_names, col_types, cols_list, n_feat)?;
 
         let wkb_vec: Vec<Sexp> = wkb_list.values_iter().collect();
-        let cols_vec: Vec<Sexp> = cols_list.values_iter().collect();
-        let mut decoded_cols = Vec::with_capacity(n_cols);
-        for (col_idx, ty) in col_types.iter().enumerate() {
-            let col_sexp_ref = cols_vec.get(col_idx).ok_or_else(|| savvy::Error::new("Missing attribute column"))?;
-            let col_sexp = Sexp(col_sexp_ref.0);
-            let dc = match ty {
-                "integer" => DecodedCol::Int(IntegerSexp::try_from(col_sexp)?),
-                "double" => DecodedCol::Real(RealSexp::try_from(col_sexp)?),
-                "logical" => DecodedCol::Logical(LogicalSexp::try_from(col_sexp)?),
-                _ => {
-                    let v = StringSexp::try_from(col_sexp)?;
-                    let vals = v.iter().map(|s| if s.is_na() { None } else { Some(s.to_string()) }).collect();
-                    if ty == "date" { DecodedCol::Date(vals) } else { DecodedCol::Text(vals) }
-                }
-            };
-            let dc_len = match &dc {
-                DecodedCol::Int(sxp) => sxp.len(),
-                DecodedCol::Real(sxp) => sxp.len(),
-                DecodedCol::Logical(sxp) => sxp.len(),
-                DecodedCol::Text(vals) | DecodedCol::Date(vals) => vals.len(),
-            };
-            if dc_len != n_feat {
-                return Err(savvy::Error::new(format!("Attribute column length ({dc_len}) does not match geometry count ({n_feat})")));
-            }
-            decoded_cols.push(dc);
-        }
-
         for row_idx in 0..n_feat {
             let geom_opt = match wkb_vec.get(row_idx) {
                 Some(sexp) if !sexp.is_null() => {
@@ -179,38 +220,77 @@ impl TrVect {
                 }
                 _ => None,
             };
-
-            let mut attrs = Vec::with_capacity(n_cols);
-            for dc in &decoded_cols {
-                let val = match dc {
-                    DecodedCol::Int(sxp) => {
-                        let elt = *sxp.as_slice().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
-                        if elt.is_na() { FieldValue::Null } else { FieldValue::Integer(i64::from(elt)) }
-                    }
-                    DecodedCol::Real(sxp) => {
-                        let elt = *sxp.as_slice().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
-                        if elt.is_na() || elt.is_nan() { FieldValue::Null } else { FieldValue::Float(elt) }
-                    }
-                    DecodedCol::Logical(sxp) => {
-                        let raw_i = *sxp.as_slice_raw().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
-                        if raw_i.is_na() { FieldValue::Null } else { FieldValue::Boolean(raw_i != 0) }
-                    }
-                    DecodedCol::Text(vals) => match vals.get(row_idx).and_then(Option::as_ref) {
-                        Some(s) => FieldValue::Text(s.clone()),
-                        None => FieldValue::Null,
-                    },
-                    DecodedCol::Date(vals) => match vals.get(row_idx).and_then(Option::as_ref) {
-                        Some(s) => FieldValue::Date(s.clone()),
-                        None => FieldValue::Null,
-                    },
-                };
-                attrs.push(val);
-            }
-
+            let attrs = attributes_for_row(&decoded_cols, row_idx)?;
             layer.push(Feature { fid: (row_idx + 1) as u64, geometry: geom_opt, attributes: attrs });
         }
 
         Ok(Self::from_layer(layer, VectorDriver::GeoJSON))
+    }
+
+    // Construct a `TrVect` of points from R coordinate vectors and typed attribute vectors.
+    pub fn from_points(
+        xs: RealSexp,
+        ys: RealSexp,
+        col_names: StringSexp,
+        col_types: StringSexp,
+        cols_list: ListSexp,
+        crs: &str,
+        layer_name: &str,
+    ) -> savvy::Result<Self> {
+        let n_feat = xs.len();
+        if ys.len() != n_feat {
+            return Err(savvy::Error::new(format!("Coordinate vectors must have equal length ({} vs {})", n_feat, ys.len())));
+        }
+        let lname = if layer_name.trim().is_empty() { "layer" } else { layer_name };
+        let mut layer = Layer::new(lname);
+        if let Some(srs) = parse_srs_opt(crs)? {
+            srs.apply_to_layer(&mut layer);
+        }
+        let decoded_cols = decode_attribute_columns(&mut layer, col_names, col_types, cols_list, n_feat)?;
+
+        for row_idx in 0..n_feat {
+            let x = xs.as_slice()[row_idx];
+            let y = ys.as_slice()[row_idx];
+            let geom_opt = if x.is_na() || y.is_na() { None } else { Some(Geometry::point(x, y)) };
+            let attrs = attributes_for_row(&decoded_cols, row_idx)?;
+            layer.push(Feature { fid: (row_idx + 1) as u64, geometry: geom_opt, attributes: attrs });
+        }
+
+        Ok(Self::from_layer(layer, VectorDriver::GeoJSON))
+    }
+
+    // Project a layer's attribute columns by 1-based position, preserving feature ids and geometries.
+    pub fn subset_cols(&self, indices: IntegerSexp) -> savvy::Result<Self> {
+        let l = self.active_layer()?;
+        let fields = l.schema.fields();
+        let n_fields = fields.len();
+        let mut selected = Vec::with_capacity(indices.len());
+        let mut seen = std::collections::HashSet::with_capacity(indices.len());
+        for &idx1 in indices.iter() {
+            if idx1 <= 0 || (idx1 as usize) > n_fields {
+                return Err(savvy::Error::new(format!("Feature column index {idx1} out of bounds (1..={n_fields})")));
+            }
+            let idx = (idx1 as usize) - 1;
+            if !seen.insert(idx) {
+                return Err(savvy::Error::new(format!("Duplicate column index {idx1} in subset_cols()")));
+            }
+            selected.push(idx);
+        }
+
+        let mut sub = Layer::new(l.name.clone());
+        sub.geom_type = l.geom_type;
+        sub.crs.clone_from(&l.crs);
+        for &idx in &selected {
+            sub.add_field(fields[idx].clone());
+        }
+        for feat in &l.features {
+            let mut attrs = Vec::with_capacity(selected.len());
+            for &idx in &selected {
+                attrs.push(feat.attributes.get(idx).cloned().unwrap_or(FieldValue::Null));
+            }
+            sub.push(Feature { fid: feat.fid, geometry: feat.geometry.clone(), attributes: attrs });
+        }
+        Ok(Self::from_layer(sub, self.ds.driver))
     }
 
     pub fn layer_names(&self) -> savvy::Result<Sexp> {

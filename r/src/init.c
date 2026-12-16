@@ -244,6 +244,11 @@ SEXP savvy_TrVect_field_names__impl(SEXP self__) {
     return handle_result(res);
 }
 
+SEXP savvy_TrVect_from_points__impl(SEXP c_arg__xs, SEXP c_arg__ys, SEXP c_arg__col_names, SEXP c_arg__col_types, SEXP c_arg__cols_list, SEXP c_arg__crs, SEXP c_arg__layer_name) {
+    SEXP res = savvy_TrVect_from_points__ffi(c_arg__xs, c_arg__ys, c_arg__col_names, c_arg__col_types, c_arg__cols_list, c_arg__crs, c_arg__layer_name);
+    return handle_result(res);
+}
+
 SEXP savvy_TrVect_from_text__impl(SEXP c_arg__text, SEXP c_arg__name, SEXP c_arg__crs) {
     SEXP res = savvy_TrVect_from_text__ffi(c_arg__text, c_arg__name, c_arg__crs);
     return handle_result(res);
@@ -276,6 +281,11 @@ SEXP savvy_TrVect_open_bytes__impl(SEXP c_arg__raw, SEXP c_arg__name, SEXP c_arg
 
 SEXP savvy_TrVect_open_path__impl(SEXP c_arg__path, SEXP c_arg__layer, SEXP c_arg__bbox, SEXP c_arg__skip, SEXP c_arg__max_features) {
     SEXP res = savvy_TrVect_open_path__ffi(c_arg__path, c_arg__layer, c_arg__bbox, c_arg__skip, c_arg__max_features);
+    return handle_result(res);
+}
+
+SEXP savvy_TrVect_subset_cols__impl(SEXP self__, SEXP c_arg__indices) {
+    SEXP res = savvy_TrVect_subset_cols__ffi(self__, c_arg__indices);
     return handle_result(res);
 }
 
@@ -351,6 +361,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrVect_driver_name__impl", (DL_FUNC) &savvy_TrVect_driver_name__impl, 1},
     {"savvy_TrVect_extent__impl", (DL_FUNC) &savvy_TrVect_extent__impl, 1},
     {"savvy_TrVect_field_names__impl", (DL_FUNC) &savvy_TrVect_field_names__impl, 1},
+    {"savvy_TrVect_from_points__impl", (DL_FUNC) &savvy_TrVect_from_points__impl, 7},
     {"savvy_TrVect_from_text__impl", (DL_FUNC) &savvy_TrVect_from_text__impl, 3},
     {"savvy_TrVect_from_wkb__impl", (DL_FUNC) &savvy_TrVect_from_wkb__impl, 6},
     {"savvy_TrVect_geom_type__impl", (DL_FUNC) &savvy_TrVect_geom_type__impl, 1},
@@ -358,6 +369,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_TrVect_layer_names__impl", (DL_FUNC) &savvy_TrVect_layer_names__impl, 1},
     {"savvy_TrVect_open_bytes__impl", (DL_FUNC) &savvy_TrVect_open_bytes__impl, 6},
     {"savvy_TrVect_open_path__impl", (DL_FUNC) &savvy_TrVect_open_path__impl, 5},
+    {"savvy_TrVect_subset_cols__impl", (DL_FUNC) &savvy_TrVect_subset_cols__impl, 2},
     {"savvy_TrVect_subset_rows__impl", (DL_FUNC) &savvy_TrVect_subset_rows__impl, 2},
     {"savvy_TrVect_with_active_layer__impl", (DL_FUNC) &savvy_TrVect_with_active_layer__impl, 2},
     {"savvy_TrVect_with_crs__impl", (DL_FUNC) &savvy_TrVect_with_crs__impl, 2},
