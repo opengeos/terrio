@@ -42,7 +42,7 @@
 //! value, and not writing a shard none of whose chunks remain.
 
 use super::common;
-use super::zarr_store::{Node, Range};
+use super::zarr_store::{ICECHUNK_FILES, Node, Range};
 
 mod cube;
 mod destination;
@@ -3312,7 +3312,7 @@ impl Level {
 /// A Zarr raster read by window: its full-resolution array and the lower-resolution levels of
 /// its multiscales layout.
 struct ZarrSource {
-    levels: Vec<Level>,
+    levels: std::sync::Arc<Vec<Level>>,
     /// Whether its header lists the arrays of the group it was opened by (`SUBDATASET_*` items),
     /// which the whole read ([`read_node`]) does not give.
     lists_subdatasets: bool,
@@ -3330,6 +3330,19 @@ impl ZarrSource {
 }
 
 impl crate::cog::WindowSource for ZarrSource {
+    /// A store's reader is opened again by its name, but for an Icechunk repository, whose branch may
+    /// have moved to another commit: its clones read the commit it was opened at.
+    fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
+        self.clones_pin_open_file().then(|| {
+            Box::new(Self { levels: self.levels.clone(), lists_subdatasets: self.lists_subdatasets, redaction: self.redaction.clone() })
+                as _
+        })
+    }
+
+    fn clones_pin_open_file(&self) -> bool {
+        self.levels[0].array.node.in_repository()
+    }
+
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.levels[1..].iter().map(Level::size).collect()
     }
@@ -3612,7 +3625,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
     levels.insert(0, Level { array, xd, yd, bds, south_up, gt: None });
-    Ok((header, ZarrSource { levels, lists_subdatasets, redaction: None }))
+    Ok((header, ZarrSource { levels: levels.into(), lists_subdatasets, redaction: None }))
 }
 
 /// The north-up geotransform a multiscales level gives itself: the `spatial:transform` (or
@@ -3939,10 +3952,14 @@ fn read_node(node: &Node) -> Result<RasterDataset> {
 /// The store and node a dataset name designates: GDAL's `ZARR:"store"` and
 /// `ZARR:"store":/path/to/array` names, a local directory, or a remote location (HTTP(S),
 /// `s3://`, `gs://`, `az://` or GDAL's `/vsi` names) with a path component ending in `.zarr`
-/// or `.icechunk`.
+/// or `.icechunk`; or a branch, a tag or a commit of an Icechunk repository, as GDAL 3.14 names them:
+/// `ICECHUNK:repository?tag=name`, whose arrays are `ZARR:"/vsiicechunk/{repository?tag=name}":/path`.
 /// `None` when the name is none of these.
 pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     let t = name.trim();
+    if super::has_prefix(t, "ICECHUNK:") {
+        return Some((format!("{ICECHUNK_FILES}{}}}", &t[9..]), None));
+    }
     if t.len() > 5 && t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ZARR:")) {
         let rest = &t[5..];
         if let Some(q) = rest.strip_prefix('"') {
@@ -3969,6 +3986,10 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
 fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::sync::Arc<LocalRedaction>>)> {
     let loc = crate::vfs::Location::parse(store);
     let (base, local_path) = match &loc {
+        _ if store.starts_with(ICECHUNK_FILES) => {
+            let repository = store[ICECHUNK_FILES.len()..].strip_suffix('}');
+            (Node::repository(repository.ok_or_else(|| bad("no '}' ends the name of the Icechunk repository"))?)?, None)
+        }
         crate::vfs::Location::Local(p) => {
             if !is_zarr(p) {
                 return Err(bad(format!("{} is not a Zarr store", crate::vfs::shown_path(p))));

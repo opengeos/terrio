@@ -337,7 +337,7 @@ pub(crate) fn open_in_place(path: &str) -> Option<Result<RasterDataset>> {
     #[cfg(feature = "zarr")]
     return zarr::open_named(path);
     #[cfg(not(feature = "zarr"))]
-    has_prefix(path, "ZARR:").then(|| Err(crate::Error::disabled("zarr")))
+    (has_prefix(path, "ZARR:") || has_prefix(path, "ICECHUNK:")).then(|| Err(crate::Error::disabled("zarr")))
 }
 
 /// Opens a subdataset named as GDAL names them (`NETCDF:"file.nc":variable`,
