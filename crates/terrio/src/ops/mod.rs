@@ -1002,6 +1002,7 @@ mod tests {
         let index = tile_index::raster_index(&[tile_index::RasterIndexSource::open_path(tif, tif).unwrap()], &Default::default()).unwrap();
         let geojson = crate::VectorWriteOptions { driver: Some(crate::formats::VectorDriver::GeoJSON), ..Default::default() };
         let parts = partition::PartitionOptions { feature_limit: Some(10), ..Default::default() };
+        let zarr = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
         // The snapshot and index names end with their extension, which a query would hide, so that
         // the writers reach their Zarr, netCDF and GeoPackage branches.
         let https_zarr = "https://user:FAKE-TOKEN@example.com/dir/out.zarr";
@@ -1079,6 +1080,20 @@ mod tests {
                 "s3://bucket/dir/out.tif",
                 crate::write_raster(&raster, s3_userinfo_tif, &Default::default()).err(),
             ),
+            // Zarr stores are written to S3 and Azure, not to a location terrio only reads nor under a signed name.
+            ("write_raster(gs .zarr)", "gs://bucket/dir/out.zarr", crate::write_raster(&raster, "gs://bucket/dir/out.zarr", &zarr).err()),
+            ("write_raster(https .zarr)", "https://example.com/dir/out.zarr", crate::write_raster(&raster, https_zarr, &zarr).err()),
+            (
+                "ZarrWriter::create(signed s3)",
+                "s3://bucket/dir/parts?<redacted>",
+                crate::ZarrWriter::create(s3_parts, &crate::RasterDataset::new(raster.clone(), false), &zarr).err(),
+            ),
+            (
+                "write_raster(s3 .zip .zarr)",
+                "s3://bucket/a.zip!out.zarr",
+                crate::write_raster(&raster, "s3://bucket/a.zip!out.zarr", &zarr).err(),
+            ),
+            ("Dataset::write(s3 .zarr)", "s3://bucket/out.zarr", cube.write("s3://bucket/out.zarr").err()),
             ("Dataset::write(az userinfo)", "az://account/container/out.zarr", cube.write(az_userinfo_zarr).err()),
             (
                 "partition_to_dir(/vsizip/ archive)",
