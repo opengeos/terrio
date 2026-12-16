@@ -3861,9 +3861,9 @@ row, reals by their bits. The reference is Python's sqlite3 (`SELECT rowid, *`) 
 GDAL opens as GeoPackages, the same `typeof()` query run through GDAL 3.13.3's `ExecuteSQL`, its
 reals printed with 17 significant digits. Every compared row is identical; the fixture's
 `added_unread` table, a real default of a TEXT column added by `ALTER TABLE`, is refused by
-design. The Rust, Python and JavaScript tests compare the fixtures with `expected.json`, which
-`generate.py` recorded from sqlite3, and cover the limits, the refusals, the write-ahead log and
-a file changed while it is read.
+design. No expected values are checked in: the Python tests compare the fixtures with sqlite3 at test
+time, the Rust tests state what SQLite reads from the rows `generate.py` inserts, and both cover
+the limits, the refusals, the write-ahead log and a file changed while it is read.
 
 ```sh
 cargo test -p terrio --test merged gpkg_tables::

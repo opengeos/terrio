@@ -2,15 +2,14 @@
 // SPDX-License-Identifier: MIT
 
 //! The stored tables of SQLite databases written by Python's sqlite3 (`data/gpkg_tables`), read
-//! with their storage classes and compared with what SQLite's `SELECT rowid, *` gives
-//! (`expected.json`, recorded when the fixtures were generated): from a file, from bytes, from
-//! `/vsimem/` and over HTTP. Also the limits, the refusals and the snapshot policy.
+//! with their storage classes and compared with what SQLite's `SELECT rowid, *` gives for the rows
+//! `generate.py` inserts: from a file, from bytes, from `/vsimem/` and over HTTP. Also the limits, the refusals and the snapshot policy.
 
 #![cfg(feature = "sqlite")]
 
-use serde_json::Value as Json;
+use StoredValue::{Blob, Integer as I, Null, Real as R};
 use terrio::Error;
-use terrio::gpkg_tables::{GpkgTables, StoredRow, StoredTableKind, StoredTableLimits, StoredValue, TextEncoding};
+use terrio::gpkg_tables::{GpkgTables, StoredRow, StoredTableLimits, StoredValue, TextEncoding};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/gpkg_tables");
 
@@ -18,91 +17,122 @@ fn fixture(name: &str) -> String {
     format!("{DIR}/{name}")
 }
 
-fn expected() -> Json {
-    serde_json::from_str(&std::fs::read_to_string(fixture("expected.json")).unwrap()).unwrap()
-}
-
-/// A value as `expected.json` records it.
-fn expected_value(cell: &Json) -> StoredValue {
-    let Some((kind, value)) = cell.as_object().and_then(|o| o.iter().next()) else { return StoredValue::Null };
-    let value = value.as_str().unwrap();
-    match kind.as_str() {
-        "integer" => StoredValue::Integer(value.parse().unwrap()),
-        "real" => StoredValue::Real(match value {
-            "inf" => f64::INFINITY,
-            "-inf" => f64::NEG_INFINITY,
-            v => v.parse().unwrap(),
-        }),
-        "text" => StoredValue::Text(value.into()),
-        "blob" => StoredValue::Blob((0..value.len()).step_by(2).map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap()).collect()),
-        other => panic!("{other}"),
-    }
+fn t(text: &str) -> StoredValue {
+    StoredValue::Text(text.into())
 }
 
 /// Values equal as SQLite stores them: reals by their bits, so that 0.0 and -0.0 differ.
 fn same(a: &StoredValue, b: &StoredValue) -> bool {
     match (a, b) {
-        (StoredValue::Real(x), StoredValue::Real(y)) => x.to_bits() == y.to_bits(),
+        (R(x), R(y)) => x.to_bits() == y.to_bits(),
         (a, b) => a == b,
     }
 }
 
-/// Checks a database's tables and rows against what SQLite read from the same file.
-fn check(db: &GpkgTables, expected: &Json, what: &str) {
-    assert_eq!(db.encoding().name(), expected["encoding"].as_str().unwrap(), "{what}");
-    let tables = expected["tables"].as_array().unwrap();
-    assert_eq!(
-        db.tables().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-        tables.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(),
-        "{what}"
-    );
-    for (table, want) in db.tables().iter().zip(tables) {
-        let name = &table.name;
-        assert_eq!(table.kind.name(), want["kind"].as_str().unwrap(), "{what}: {name}");
-        if table.kind == StoredTableKind::Virtual {
-            assert!(matches!(db.rows(name), Err(Error::Unsupported(_))), "{what}: {name}");
-            continue;
-        }
-        let columns: Vec<(String, String)> = table.columns.iter().map(|c| (c.name.clone(), c.declared_type.clone())).collect();
-        let want_columns: Vec<(String, String)> =
-            want["columns"].as_array().unwrap().iter().map(|c| (c[0].as_str().unwrap().into(), c[1].as_str().unwrap().into())).collect();
-        assert_eq!(columns, want_columns, "{what}: {name}");
-        if table.kind == StoredTableKind::WithoutRowid || want.get("refused").is_some() {
-            assert!(matches!(db.rows(name), Err(Error::Unsupported(_))), "{what}: {name}");
-            continue;
-        }
-        assert_eq!(table.rowid_column, want["rowid_column"].as_u64().map(|c| c as usize), "{what}: {name}");
-        let rows = want["rows"].as_array().unwrap();
-        if name == "added_unread" {
-            // SQLite formats a real default of a TEXT column as text; this reader refuses it.
-            let error = db.rows(name).unwrap().collect::<terrio::Result<Vec<_>>>().unwrap_err();
-            assert!(matches!(&error, Error::Unsupported(m) if m.contains("default (1.5)")), "{error}");
-            continue;
-        }
-        let got: Vec<StoredRow> = db.rows(name).unwrap().collect::<terrio::Result<_>>().unwrap();
-        assert_eq!(got.len(), rows.len(), "{what}: {name}");
-        for (row, want) in got.iter().zip(rows) {
-            assert_eq!(row.rowid, want[0].as_i64().unwrap(), "{what}: {name}");
-            let values: Vec<StoredValue> = want[1].as_array().unwrap().iter().map(expected_value).collect();
-            assert_eq!(row.values.len(), values.len(), "{what}: {name} row {}", row.rowid);
-            for (a, b) in row.values.iter().zip(&values) {
-                assert!(same(a, b), "{what}: {name} row {}: {a:?} != {b:?}", row.rowid);
-            }
+fn read(db: &GpkgTables, table: &str) -> Vec<StoredRow> {
+    db.rows(table).unwrap().collect::<terrio::Result<_>>().unwrap()
+}
+
+fn assert_rows(db: &GpkgTables, table: &str, want: &[(i64, Vec<StoredValue>)], what: &str) {
+    let got = read(db, table);
+    assert_eq!(got.len(), want.len(), "{what}: {table}");
+    for (row, (rowid, values)) in got.iter().zip(want) {
+        assert_eq!(row.rowid, *rowid, "{what}: {table}");
+        assert_eq!(row.values.len(), values.len(), "{what}: {table} row {rowid}");
+        for (a, b) in row.values.iter().zip(values) {
+            assert!(same(a, b), "{what}: {table} row {rowid}: {a:?} != {b:?}");
         }
     }
 }
 
+/// What SQLite 3.54's `SELECT rowid, *` and `typeof()` give for `storage.gpkg`, from the rows
+/// `generate.py` inserts and SQLite's affinity rules; `scripts/compare_gpkg_tables.py` and the
+/// Python tests compare the same file with sqlite3 itself.
+fn check_storage(db: &GpkgTables, what: &str) {
+    let kinds: Vec<(&str, &str)> = db.tables().iter().map(|t| (t.name.as_str(), t.kind.name())).collect();
+    #[rustfmt::skip]
+    assert_eq!(kinds, [
+        ("mixed values", "rowid"), ("implicit", "rowid"), ("negative", "rowid"), ("sqlite_sequence", "rowid"),
+        ("added", "rowid"), ("added_unread", "rowid"), ("wr", "without rowid"), ("rt", "virtual"),
+        ("rt_rowid", "rowid"), ("rt_node", "rowid"), ("rt_parent", "rowid"), ("gen", "rowid"), ("st", "rowid"),
+    ], "{what}");
+    let columns = |name: &str| -> Vec<(String, String)> {
+        db.table(name).unwrap().columns.iter().map(|c| (c.name.clone(), c.declared_type.clone())).collect()
+    };
+    let pairs = |p: &[(&str, &str)]| -> Vec<(String, String)> { p.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
+    assert_eq!(
+        columns("mixed values"),
+        pairs(&[("id", "INTEGER"), ("a", ""), ("r", "REAL"), ("n", "NUMERIC"), ("t", "TEXT"), ("b", "BLOB")]),
+        "{what}"
+    );
+    assert_eq!(db.table("mixed values").unwrap().rowid_column, Some(0));
+    assert_eq!(db.table("implicit").unwrap().rowid_column, None);
+    assert_eq!(columns("st"), pairs(&[("id", "INTEGER"), ("x", "REAL"), ("y", "ANY")]), "{what}");
+    for refused in ["wr", "rt", "gen"] {
+        assert!(matches!(db.rows(refused), Err(Error::Unsupported(_))), "{what}: {refused}");
+    }
+
+    let blob: Vec<u8> = (0..12).flat_map(|_| 0..=255u8).collect();
+    #[rustfmt::skip]
+    let mixed = [
+        (-5, vec![I(-5), Null, R(1.0), I(12), t("123"), Blob(vec![])]),
+        (1, vec![I(1), I(0), R(3.0), R(1.5), t("it's é水😀"), Blob(vec![0, 0xff])]),
+        // -0.0 in a REAL column is stored as the integer 0 and reads back as 0.0.
+        (2, vec![I(2), I(1), R(0.0), t("x"), t(""), Blob(blob)]),
+        (3, vec![I(3), I(255), R(1e300), I(7), t(&"long ".repeat(1000)), Null]),
+        (4, vec![I(4), I(65535), R(f64::INFINITY), R(2f64.powi(70)), Null, Blob(b"blob".to_vec())]),
+        (5, vec![I(5), I(1 << 31), R(f64::NEG_INFINITY), Null, t("end"), Blob(vec![1])]),
+        (6, vec![I(6), I(1 << 47), R(5e-324), t("0x10"), t("a\0b"), Null]),
+        (7, vec![I(7), I(1 << 48), R(1.5), I(4), t("t"), Null]),
+        (8, vec![I(8), I(i64::MAX), R(2f64.powi(53)), I(0), t("t"), Null]),
+        (9, vec![I(9), I(i64::MIN), Null, R(9223372036854775808.0), t("t"), Null]),
+        (10, vec![I(10), R(1.5), Null, Null, Null, Null]),
+        (11, vec![I(11), t("text"), Null, Null, Null, Null]),
+        (12, vec![I(12), Blob(b"bytes".to_vec()), Null, Null, Null, Null]),
+    ];
+    assert_rows(db, "mixed values", &mixed, what);
+    // 600 rows inserted, every 7th rowid deleted: the table spans interior pages.
+    let implicit: Vec<_> = (1..=600).filter(|r| r % 7 != 0).map(|r| (r, vec![t(&format!("row {:04}", r - 1))])).collect();
+    assert_rows(db, "implicit", &implicit, what);
+    assert_rows(db, "negative", &[(-10, vec![I(-10), I(1)]), (-1, vec![I(-1), I(2)]), (0, vec![I(0), I(3)]), (5, vec![I(5), I(4)])], what);
+    assert_rows(db, "sqlite_sequence", &[(1, vec![t("negative"), I(5)])], what);
+    // Rows stored before ALTER TABLE ADD COLUMN take each default converted to the column's affinity.
+    let defaults = || vec![I(5), R(5.0), t("x'y"), Blob(vec![1, 0xff]), t("7"), I(1), I(-3), I(2), I(12), R(12.0), t("abc"), Null];
+    let added = [
+        (1, [vec![I(1), t("old")], defaults()].concat()),
+        (2, [vec![I(2), Null], defaults()].concat()),
+        (3, vec![I(3), t("new"), I(1), R(2.0), t("z"), Blob(vec![0]), t("w"), I(0), I(9), R(1.5), I(4), R(5.0), I(6), t("set")]),
+    ];
+    assert_rows(db, "added", &added, what);
+    // SQLite formats a real default of a TEXT column as text; this reader refuses it.
+    let error = db.rows("added_unread").unwrap().collect::<terrio::Result<Vec<_>>>().unwrap_err();
+    assert!(matches!(&error, Error::Unsupported(m) if m.contains("default (1.5)")), "{error}");
+    assert_rows(db, "st", &[(1, vec![I(1), R(2.0), I(2)]), (2, vec![I(2), R(2.5), t("2")]), (3, vec![I(3), Null, Blob(vec![2])])], what);
+    assert_rows(db, "rt_rowid", &[(1, vec![I(1), I(1)])], what);
+    let node = read(db, "rt_node");
+    assert!(matches!(&node[..], [StoredRow { rowid: 1, values }] if matches!(&values[..], [I(1), Blob(_)])), "{what}: {node:?}");
+}
+
+/// The issue's reproduction, as SQLite reads it.
+fn check_tables(db: &GpkgTables, what: &str) {
+    let names: Vec<&str> = db.tables().iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["gpkg_contents", "gpkg_geometry_columns", "gpkg_spatial_ref_sys", "features", "extension_metadata"], "{what}");
+    assert_rows(db, "gpkg_contents", &[(1, vec![t("features"), t("attributes"), t("")])], what);
+    assert_rows(db, "gpkg_geometry_columns", &[], what);
+    assert_rows(db, "features", &[(1, vec![I(1), t("example")])], what);
+    assert_rows(db, "extension_metadata", &[(1, vec![Blob(vec![0x00, 0xff])])], what);
+}
+
 #[test]
 fn stored_tables_read_as_sqlite_reads_them() {
-    let expected = expected();
-    for name in ["tables.gpkg", "storage.gpkg"] {
+    for (name, check) in [("tables.gpkg", check_tables as fn(&GpkgTables, &str)), ("storage.gpkg", check_storage)] {
         let path = fixture(name);
-        check(&GpkgTables::open(&path, StoredTableLimits::default()).unwrap(), &expected[name], &format!("{name} (file)"));
+        check(&GpkgTables::open(&path, StoredTableLimits::default()).unwrap(), &format!("{name} (file)"));
         let bytes = std::fs::read(&path).unwrap();
-        check(&GpkgTables::from_bytes(bytes.clone(), StoredTableLimits::default()).unwrap(), &expected[name], &format!("{name} (bytes)"));
+        check(&GpkgTables::from_bytes(bytes.clone(), StoredTableLimits::default()).unwrap(), &format!("{name} (bytes)"));
         let memory = format!("/vsimem/gpkg_tables/{name}");
         terrio::vsi::write(&memory, &bytes).unwrap();
-        check(&GpkgTables::open(&memory, StoredTableLimits::default()).unwrap(), &expected[name], &format!("{name} (vsimem)"));
+        check(&GpkgTables::open(&memory, StoredTableLimits::default()).unwrap(), &format!("{name} (vsimem)"));
         terrio::vsi::delete(&memory, false).unwrap();
     }
 }
@@ -208,9 +238,8 @@ mod serve;
 #[test]
 fn a_remote_file_is_read_in_place() {
     let (url, _, sent) = serve::serve(DIR.into());
-    let expected = expected();
     let db = GpkgTables::open(&format!("{url}/storage.gpkg"), StoredTableLimits::default()).unwrap();
-    check(&db, &expected["storage.gpkg"], "storage.gpkg (http)");
+    check_storage(&db, "storage.gpkg (http)");
     // The schema and one small table's pages, not the file.
     let before = sent.load(std::sync::atomic::Ordering::Relaxed);
     let db = GpkgTables::open(&format!("{url}/storage.gpkg"), StoredTableLimits::default()).unwrap();

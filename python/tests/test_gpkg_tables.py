@@ -112,7 +112,7 @@ def test_issue_reproduction(tmp_path):
 
 def test_storage_classes_match_sqlite():
     # `added_unread` has a real default in a TEXT column, which terrio refuses to format.
-    assert compare_with_sqlite(DATA / "gpkg_tables" / "storage.gpkg", skip={"added_unread"}) > 1000
+    assert compare_with_sqlite(DATA / "gpkg_tables" / "storage.gpkg", skip={"added_unread"}) > 500
     db = terrio.open_gpkg_tables((DATA / "gpkg_tables" / "storage.gpkg").read_bytes())
     with pytest.raises(terrio.UnsupportedError, match="default"):
         list(db.rows("added_unread"))

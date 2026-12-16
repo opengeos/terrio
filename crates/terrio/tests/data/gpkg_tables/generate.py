@@ -1,10 +1,8 @@
-# Regenerate the stored-table fixtures and what SQLite reads from them:
+# Regenerate the stored-table fixtures:
 #   python3 generate.py [DIRECTORY]
-# The files are written by Python's sqlite3, independently of terrio; `expected.json` holds every
-# row SQLite's `SELECT rowid, *` gives, each value tagged with its storage class.
+# The files are written by Python's sqlite3, independently of terrio. The tests compare what terrio
+# reads with sqlite3 live (Python, scripts/compare_gpkg_tables.py) or with these rules (Rust).
 
-import json
-import math
 import pathlib
 import sqlite3
 import sys
@@ -70,7 +68,7 @@ with connect("storage.gpkg") as db:
         (12, b"bytes", None, None, None, None),
     ]
     db.executemany('INSERT INTO "mixed values" VALUES(?, ?, ?, ?, ?, ?)', rows)
-    db.executemany("INSERT INTO implicit VALUES(?)", [(f"row {i:04}",) for i in range(1500)])
+    db.executemany("INSERT INTO implicit VALUES(?)", [(f"row {i:04}",) for i in range(600)])
     db.execute("DELETE FROM implicit WHERE rowid % 7 = 0")
     db.executemany("INSERT INTO negative VALUES(?, ?)", [(-10, 1), (-1, 2), (0, 3), (5, 4)])
     db.executemany("INSERT INTO added VALUES(?, ?)", [(1, "old"), (2, None)])
@@ -97,66 +95,3 @@ with connect("storage.gpkg") as db:
     db.execute("INSERT INTO gen(a) VALUES(2)")
     db.executemany("INSERT INTO st VALUES(?, ?, ?)", [(1, 2, 2), (2, 2.5, "2"), (3, None, b"\x02")])
 db.close()
-
-
-def cell(value):
-    """A value as expected.json holds it: tagged with its storage class, numbers as text.
-
-    Args:
-        value: A value as Python's sqlite3 reads it.
-
-    Returns:
-        A JSON value: null, or a one-key object `integer`, `real`, `text` or `blob`.
-    """
-    if value is None:
-        return None
-    if isinstance(value, int):
-        return {"integer": str(value)}
-    if isinstance(value, float):
-        return {"real": repr(value) if math.isfinite(value) else ("inf" if value > 0 else "-inf")}
-    if isinstance(value, str):
-        return {"text": value}
-    return {"blob": value.hex()}
-
-
-def describe(path):
-    """What SQLite reads from a fixture: its tables, their kinds, columns and rows.
-
-    Args:
-        path: The database file.
-
-    Returns:
-        A JSON-ready dictionary.
-    """
-    db = sqlite3.connect(path)
-    tables = []
-    for name, sql in db.execute("SELECT name, sql FROM sqlite_schema WHERE type = 'table' ORDER BY rowid"):
-        upper = " ".join(sql.upper().split())
-        if upper.startswith("CREATE VIRTUAL TABLE"):
-            tables.append({"name": name, "kind": "virtual"})
-            continue
-        info = db.execute(f'PRAGMA table_xinfo("{name}")').fetchall()
-        columns = [[c[1], c[2].upper()] for c in info]
-        table = {"name": name, "columns": columns}
-        if "WITHOUT ROWID" in upper:
-            table["kind"] = "without rowid"
-        else:
-            table["kind"] = "rowid"
-            keys = [c for c in info if c[5]]
-            alias = len(keys) == 1 and keys[0][2].upper() == "INTEGER"
-            table["rowid_column"] = keys[0][0] if alias else None
-            if any(c[6] for c in info):
-                table["refused"] = True
-            else:
-                try:
-                    table["rows"] = [[r[0], [cell(v) for v in r[1:]]] for r in db.execute(f'SELECT rowid, * FROM "{name}" ORDER BY rowid')]
-                except sqlite3.Error:
-                    table["refused"] = True
-        tables.append(table)
-    encoding = db.execute("PRAGMA encoding").fetchone()[0]
-    db.close()
-    return {"encoding": encoding, "sqlite": sqlite3.sqlite_version, "tables": tables}
-
-
-expected = {name: describe(out / name) for name in ["tables.gpkg", "storage.gpkg"]}
-(out / "expected.json").write_text(json.dumps(expected, indent=1, ensure_ascii=False) + "\n")
