@@ -160,7 +160,7 @@ cube.red.mean("time").compute()
   file), item by item: Sentinel-2's offset changed in 2022.
 - `dst_crs` is for an area whose items are in several CRSs, such as Sentinel-2 tiles on both sides
   of a UTM zone boundary: `open_stac(items, ["red"], geometry=area, dst_crs="EPSG:32631")`. It must
-  be the CRS of one item at least. The items in it are read as they are (without a coarser
+  be the CRS of one item at least. The items in it are read as they are (without another
   `resolution`); the others are reprojected
   when computed, each chunk from the window it needs, with `resampling` (default `"nearest"`) and
   the pixels `terrio.rio.warp.reproject` gives for the whole file. Without `geometry`, the cube
@@ -171,14 +171,19 @@ cube.red.mean("time").compute()
   order: each item is read only around the pixels that the ones before left out. A pixel valid in
   none of them is as one no item covers. Without `mask_and_scale`, valid pixels keep their stored
   values, so items of one day should share a scale and offset.
+- Bands of several pixel sizes share a cube of the finest ones:
+  `open_stac(items, ["red", "swir16", "scl"])` has 10 m pixels, with the 20 m bands enlarged by
+  `resampling`. It is one method for every band: `"nearest"` (the default) keeps the classes of
+  `scl`; for `"bilinear"` bands, open `scl` in a second call with the same `geometry`, and
+  `resolution=10` in both.
 - `resolution` coarser than the items' pixels, such as `resolution=60` for Sentinel-2, reads much
   less: each file is resampled with `resampling` from its coarsest overview whose pixels are not
-  larger than that (its full resolution when it has none, or for `"sum"`). Bands of several pixel
-  sizes can then share a cube: `open_stac(items, ["red", "swir16"], resolution=20)`. The cube's
-  pixel edges are at whole multiples of the resolution, so cubes of different searches line up.
-- Without `dst_crs`, an item in another CRS raises an error naming it, and so does, without a
-  coarser `resolution`, an item of the cube's CRS that is off the lattice. A `resolution` finer than
-  the pixels of the items in the cube's CRS is not supported, nor search URLs. An item whose
+  larger than that (its full resolution when it has none, or for `"sum"`). A finer one
+  upsamples each file. The cube's pixel edges are at whole multiples of the resolution, so cubes of
+  different searches line up.
+- Without `dst_crs`, an item in another CRS raises an error naming it, and so does, without
+  another `resolution`, an item of the cube's CRS that is off the lattice. Items of one band with
+  several pixel sizes need a `resolution`. Search URLs are not supported. An item whose
   footprint touches the geometry is checked against the grid even when none of its pixels is in the
   cube. Remote files are read in dask's threads, so their credentials come from the environment
   variables of the process.
