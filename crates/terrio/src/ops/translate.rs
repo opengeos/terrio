@@ -1482,18 +1482,13 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // kernels reach (`crop`), not from the raster or level read whole. Rows and columns of margin
     // cover the taps of any kernel and the chunks GDAL's average reads; the pixels translated
     // keep their place, so the output is the one translated from the whole.
+    // A level read alone was read by window already. Otherwise, a VRT whose windows are not read
+    // from its sources by window (warped or pansharpened) is still read whole, and a raster held
+    // in memory is translated as it is.
+    let part_read_alike = level.is_some() || src.reads_by_window() || src.driver() != crate::formats::RasterDriver::VRT;
+    let held_in_memory = level.is_none() && src.dataset().is_some();
     let crop = match geom.rects {
-        // A level read alone was read by window already. Otherwise, a VRT whose windows are not
-        // read from its sources by window (warped or pansharpened) is still read whole.
-        Some((s, d))
-            if reads_lazily
-                && !lazy
-                && !palette_read
-                && (level.is_some() || src.reads_by_window() || src.driver() != crate::formats::RasterDriver::VRT)
-                && !(level.is_none() && src.dataset().is_some()) =>
-        {
-            window_part(s, d, level_size)
-        }
+        Some((s, d)) if reads_lazily && !lazy && !palette_read && part_read_alike && !held_in_memory => window_part(s, d, level_size),
         _ => None,
     };
     let level_has_mask = level.map_or_else(|| src.has_mask(), |i| src.level_has_own_mask(i));
