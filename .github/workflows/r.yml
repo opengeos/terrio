@@ -3,9 +3,9 @@ name: R
 on:
   push:
     branches: [main]
-    paths: ["r/**", "crates/**", "Cargo.toml", "Cargo.lock", ".github/workflows/r.yml"]
+    paths: ["r/**", "crates/terrio/**", "crates/terrio-crs/**", "Cargo.toml", "Cargo.lock", ".github/workflows/r.yml"]
   pull_request:
-    paths: ["r/**", "crates/**", "Cargo.toml", "Cargo.lock", ".github/workflows/r.yml"]
+    paths: ["r/**", "crates/terrio/**", "crates/terrio-crs/**", "Cargo.toml", "Cargo.lock", ".github/workflows/r.yml"]
   workflow_dispatch:
 
 permissions:
@@ -31,6 +31,7 @@ jobs:
           workspaces: r/src/rust
       - name: Check Rust formatting, Clippy and unit tests (--locked)
         run: |
+          sh r/tools/sync-lock.sh r/src/rust
           cargo fmt --manifest-path r/src/rust/Cargo.toml --all -- --check
           cargo clippy --manifest-path r/src/rust/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path r/src/rust/Cargo.toml --locked --lib
@@ -43,7 +44,7 @@ jobs:
       - name: Install terrio R package and verify zero lockfile mutation
         run: |
           CARGO_JOBS=2 R CMD INSTALL --no-multiarch r
-          git diff --exit-code Cargo.lock r/src/rust/Cargo.lock
+          git diff --exit-code Cargo.lock
       - name: Run testthat suite
         run: |
           Rscript -e 'testthat::test_local("r", stop_on_failure = TRUE)'

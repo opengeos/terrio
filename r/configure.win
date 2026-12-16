@@ -62,6 +62,8 @@ if [ -f "src/rust/vendor.tar.xz" ]; then
 else
   VENDORING="no"
   OFFLINE_OPTION="--locked"
+  # In a checkout, the lockfile comes from the root one (see tools/sync-lock.sh).
+  if [ -f tools/sync-lock.sh ]; then sh tools/sync-lock.sh src/rust || exit 1; fi
 fi
 
 CC="$("${R_HOME}/bin/R" CMD config CC)"
@@ -73,6 +75,9 @@ case "$($CC -dumpmachine)" in
     ;;
   *)
     TARGET="x86_64-pc-windows-gnu"
+    # Rust's x86_64-pc-windows-gnu std links -lgcc_eh, which Rtools does not ship; an empty
+    # libgcc_eh.a, appended to LIBRARY_PATH (so it never shadows a real one), satisfies the
+    # linker. This is the workaround savvy's and extendr's templates use.
     USE_LIBGCC_MOCK="yes"
     CARGO_LINKER_ENV='export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="x86_64-w64-mingw32.static.posix-gcc.exe" \&\& export LIBRARY_PATH="$${LIBRARY_PATH};$${LIBGCC_MOCK_DIR}" \&\&'
     ;;

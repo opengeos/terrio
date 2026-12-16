@@ -71,6 +71,8 @@ if [ -f "src/rust/vendor.tar.xz" ]; then
 else
   VENDORING="no"
   OFFLINE_OPTION="--locked"
+  # In a checkout, the lockfile comes from the root one (see tools/sync-lock.sh).
+  if [ -f tools/sync-lock.sh ]; then sh tools/sync-lock.sh src/rust || exit 1; fi
 fi
 
 if [ "$(uname)" = "Darwin" ]; then

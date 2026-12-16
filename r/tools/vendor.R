@@ -126,6 +126,8 @@ r_toml_lines <- readLines(r_toml, warn = FALSE, encoding = "UTF-8")
 r_toml_lines <- sub('path\\s*=\\s*"\\.\\./\\.\\./\\.\\./crates/terrio"', 'path = "engine/terrio"', r_toml_lines)
 writeLines(r_toml_lines, r_toml, useBytes = TRUE)
 
+# The staged lockfile starts from the root one, so the tarball ships the versions core uses
+file.copy(file.path(repo_root, "Cargo.lock"), file.path(stage_rust, "Cargo.lock"), overwrite = TRUE)
 # Refresh ONLY the staged lockfile offline after stripping engine `[dev-dependencies]`
 lock_status <- system2("cargo", c("update", "--offline", "-w", "--manifest-path", shQuote(r_toml)), stdout = FALSE)
 if (lock_status != 0L) {
@@ -276,7 +278,7 @@ if (tar_status != 0L || !file.exists(archive_path)) {
 
 r_bin <- file.path(R.home("bin"), "R")
 old_wd2 <- setwd(out_dir)
-build_status <- system2(shQuote(r_bin), c("CMD", "build", "--no-manual", shQuote(stage_pkg)))
+build_status <- system2(r_bin, c("CMD", "build", "--no-manual", shQuote(stage_pkg)))
 setwd(old_wd2)
 if (build_status != 0L) {
   stop("R CMD build failed for staged standalone package.", call. = FALSE)
