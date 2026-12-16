@@ -332,6 +332,13 @@ fn fraction(line: geo::Line<f64>, c: geo::Coord<f64>) -> f64 {
     (if dx.abs() >= dy.abs() { (c.x - line.start.x) / dx } else { (c.y - line.start.y) / dy }).clamp(0.0, 1.0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointLocation {
+    Outside,
+    Boundary,
+    Interior,
+}
+
 impl Mask {
     pub(super) fn new(area: geo::MultiPolygon<f64>) -> Self {
         let edges: Vec<_> = area.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors())).flat_map(|r| r.lines()).collect();
@@ -347,12 +354,12 @@ impl Mask {
         self.node_lines = true;
         self
     }
-    pub(super) fn covers(&self, p: geo::Coord<f64>) -> bool {
+    fn locate(&self, p: geo::Coord<f64>) -> PointLocation {
         let Some(bounds) = self.bounds else {
-            return false;
+            return PointLocation::Outside;
         };
         if p.x < bounds.min().x || p.x > bounds.max().x || p.y < bounds.min().y || p.y > bounds.max().y {
-            return false;
+            return PointLocation::Outside;
         }
         let ray = AABB::from_corners([p.x, p.y], [bounds.max().x, p.y]);
         let mut inside = false;
@@ -365,7 +372,7 @@ impl Mask {
                 && p.y >= edge.start.y.min(edge.end.y)
                 && p.y <= edge.start.y.max(edge.end.y)
             {
-                return true;
+                return PointLocation::Boundary;
             }
             // Half-open vertical intervals count shared vertices only once.
             if (edge.start.y > p.y) != (edge.end.y > p.y)
@@ -375,7 +382,13 @@ impl Mask {
                 inside = !inside;
             }
         }
-        inside
+        if inside { PointLocation::Interior } else { PointLocation::Outside }
+    }
+    pub(super) fn covers(&self, p: geo::Coord<f64>) -> bool {
+        self.locate(p) != PointLocation::Outside
+    }
+    fn contains_strictly(&self, p: geo::Coord<f64>) -> bool {
+        self.locate(p) == PointLocation::Interior
     }
     fn edges_at(&self, line: geo::Line<f64>) -> impl Iterator<Item = geo::Line<f64>> + '_ {
         self.index.locate_in_envelope_intersecting(envelope(line)).map(|e| self.edges[e.data])
@@ -673,6 +686,63 @@ impl Mask {
         }
         let result = shape.intersection(&self.area);
         restore_polygon_vertices(result, exact)
+    }
+
+    /// Subtracts `self.area` from `shape`, restoring output vertices to the exact floating-point
+    /// input vertices and segment intersections rather than keeping `geo`'s integer-grid rounding.
+    pub(super) fn polygon_difference(&self, shape: &geo::MultiPolygon<f64>) -> Result<geo::MultiPolygon<f64>> {
+        let Some(mask_bounds) = self.bounds else {
+            return Ok(shape.clone());
+        };
+        if !shape.bounding_rect().is_some_and(|b| b.intersects(&mask_bounds)) {
+            return Ok(shape.clone());
+        }
+        let mut untouched = Vec::new();
+        let mut affected = Vec::new();
+        for poly in &shape.0 {
+            if poly.bounding_rect().is_some_and(|b| b.intersects(&mask_bounds)) {
+                affected.push(poly.clone());
+            } else {
+                untouched.push(poly.clone());
+            }
+        }
+        if affected.is_empty() {
+            return Ok(shape.clone());
+        }
+        let affected = geo::MultiPolygon(affected);
+        if affected.intersection(&self.area).0.is_empty() {
+            return Ok(shape.clone());
+        }
+        let result = affected.difference(&self.area);
+        if result.0.is_empty() {
+            return Ok(geo::MultiPolygon(untouched));
+        }
+        let source_index = Mask::new(affected.clone());
+        let mut exact: Vec<[f64; 2]> = affected.coords_iter().filter(|c| !self.contains_strictly(*c)).map(|c| [c.x, c.y]).collect();
+        if let Some(bounds) = source_index.bounds {
+            exact.extend(
+                self.vertices
+                    .locate_in_envelope_intersecting(AABB::from_corners([bounds.min().x, bounds.min().y], [bounds.max().x, bounds.max().y]))
+                    .filter(|c| source_index.covers(geo::coord! {x:c[0],y:c[1]}))
+                    .copied(),
+            );
+        }
+        for ring in affected.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors())) {
+            for line in ring.lines() {
+                for edge in self.edges_at(line) {
+                    match line_intersection(line, edge) {
+                        Some(LineIntersection::SinglePoint { intersection: c, is_proper: true }) => exact.push([c.x, c.y]),
+                        // Improper intersections and collinear overlaps meet at an existing
+                        // endpoint of `line` or `edge`, already added verbatim above; avoid
+                        // introducing a 1-ULP-shifted copy beside an exact input vertex.
+                        Some(LineIntersection::SinglePoint { .. } | LineIntersection::Collinear { .. }) | None => {}
+                    }
+                }
+            }
+        }
+        let restored = restore_polygon_vertices(result, exact)?;
+        untouched.extend(restored.0);
+        Ok(geo::MultiPolygon(untouched))
     }
 
     fn polygon_contacts(&self, shape: &geo::MultiPolygon<f64>, area: &geo::MultiPolygon<f64>, out: &mut Vec<Geometry>) {
