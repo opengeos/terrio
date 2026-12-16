@@ -13,6 +13,25 @@ pub struct PyLayer {
     pub(crate) inner: Layer,
     /// The KML style table of the dataset the layer came from, for its `@id` style references.
     pub(crate) style_table: StyleTable,
+    /// The OGR types of the fields that hold lists, by name, as the dataset the layer came from
+    /// records them (`terrio::VectorDataset::list_types`).
+    pub(crate) list_types: ListTypes,
+}
+
+/// The OGR types of a layer's list fields, by field name.
+pub(crate) type ListTypes = std::sync::Arc<std::collections::BTreeMap<String, terrio::ops::vector_schema::OgrType>>;
+
+/// The list fields of a layer that still hold JSON text, with their OGR type names
+/// (`IntegerList`, `Integer64List`, `RealList`, `StringList`, with a subtype in parentheses:
+/// `IntegerList(Boolean)`, `RealList(Float32)`).
+fn list_type_names(layer: &Layer, types: &ListTypes) -> Vec<(String, String)> {
+    layer
+        .schema
+        .fields()
+        .iter()
+        .filter(|f| f.field_type == terrio::FieldType::Json)
+        .filter_map(|f| Some((f.name.clone(), types.get(&f.name)?.to_string())))
+        .collect()
 }
 
 /// A dataset's shared styles: each id with its OGR style string.
@@ -37,7 +56,7 @@ pub(crate) fn geojson_crs_name(crs: &str) -> PyResult<Option<String>> {
 
 impl From<Layer> for PyLayer {
     fn from(inner: Layer) -> Self {
-        Self { inner, style_table: StyleTable::default() }
+        Self { inner, style_table: StyleTable::default(), list_types: ListTypes::default() }
     }
 }
 
@@ -108,8 +127,15 @@ impl PyVectorDataset {
     /// Wraps a vector dataset read by terrio.
     pub(crate) fn new(py: Python<'_>, ds: VectorDataset) -> PyResult<Self> {
         let table: StyleTable = std::sync::Arc::new(ds.style_table);
-        let layers =
-            ds.layers.into_iter().map(|l| Py::new(py, PyLayer { inner: l, style_table: table.clone() })).collect::<PyResult<_>>()?;
+        let mut lists = ds.list_types;
+        let layers = ds
+            .layers
+            .into_iter()
+            .map(|l| {
+                let list_types = ListTypes::new(lists.remove(&l.name).unwrap_or_default());
+                Py::new(py, PyLayer { inner: l, style_table: table.clone(), list_types })
+            })
+            .collect::<PyResult<_>>()?;
         Ok(Self { layers, driver: ds.driver.name().to_string(), style_table: table })
     }
 
@@ -320,6 +346,21 @@ impl PyLayer {
         terrio::vector::geometry_type_name(&self.inner)
     }
 
+    /// The fields that hold lists, as a dict of field name to OGR list type: `"IntegerList"`,
+    /// `"Integer64List"`, `"RealList"` or `"StringList"`, with a subtype in parentheses
+    /// (`"IntegerList(Boolean)"`, `"RealList(Float32)"`). Their values are JSON arrays of that
+    /// type (`"Json"` fields). Lists are typed as GDAL types them when the layer is read from
+    /// GeoJSON, GeoJSON text sequences, TopoJSON, GML, GeoParquet, OGC API Features or through
+    /// GDAL; other `"Json"` fields are not listed.
+    #[getter]
+    fn list_types<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, t) in list_type_names(&self.inner, &self.list_types) {
+            d.set_item(name, t)?;
+        }
+        Ok(d)
+    }
+
     /// The attribute fields, as a dict of field name to type name (`"Integer"`, `"Float"`,
     /// `"Text"`, `"Boolean"`, `"Date"`, `"DateTime"`, `"Blob"`, `"Json"`).
     #[getter]
@@ -506,7 +547,11 @@ impl PyLayer {
     fn to_crs(&self, py: Python<'_>, crs: &str) -> PyResult<Self> {
         let dst = SpatialRef::parse_literal(crs).py()?;
         let inner = &self.inner;
-        Ok(Self { inner: py.detach_result(|| terrio::vector::reproject_layer(inner, &dst)).py()?, style_table: self.style_table.clone() })
+        Ok(Self {
+            inner: py.detach_result(|| terrio::vector::reproject_layer(inner, &dst)).py()?,
+            style_table: self.style_table.clone(),
+            list_types: self.list_types.clone(),
+        })
     }
 
     /// Creates a layer from GeoJSON.
@@ -666,6 +711,21 @@ impl PyVectorDataset {
     #[getter]
     fn style_table(&self) -> Vec<(String, String)> {
         self.style_table.as_ref().clone()
+    }
+
+    /// The fields that hold lists, by layer name, then field name, as each layer's `list_types`
+    /// gives them: `{"roads": {"lanes": "IntegerList"}}`. Layers without one are left out.
+    #[getter]
+    fn list_types<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for layer in &self.layers {
+            let layer = layer.borrow(py);
+            let names = list_type_names(&layer.inner, &layer.list_types);
+            if !names.is_empty() {
+                d.set_item(&layer.inner.name, PyDict::from_sequence(&PyList::new(py, names)?.into_any())?)?;
+            }
+        }
+        Ok(d)
     }
 
     fn __len__(&self) -> usize {

@@ -709,3 +709,100 @@ fn date_time_fields_keep_milliseconds_and_explicit_utc() {
         assert_eq!(layer.features[1].attributes, vec![FieldValue::Null; 6]);
     }
 }
+
+/// The OGR-typed equivalent of #614's GeoJSON (`{"ints":[1,2],"reals":[1.25],"texts":["a"],
+/// "empty":[]}`), written as OGR list fields to SQLite, which keeps their types (GDAL 3.13.3), and
+/// read through GDAL: the list types are recorded, and the values are JSON arrays of that type,
+/// with empty and null lists and integers beyond 2^53. GDAL reads an empty string list back from
+/// SQLite as empty, and an empty integer list (stored as `[ ]`) as unset.
+#[test]
+fn ogr_list_fields_keep_their_types_through_gdal() {
+    use terrio::ops::vector_schema::{OgrFieldType, OgrType};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lists.sqlite").to_string_lossy().into_owned();
+    let big = (1i64 << 53) + 1;
+    {
+        let driver = gdal::DriverManager::get_driver_by_name("SQLite").unwrap();
+        let mut ds = driver.create_vector_only(&path).unwrap();
+        let layer = ds.create_layer(LayerOptions { name: "lists", ty: OGRwkbGeometryType::wkbPoint, ..Default::default() }).unwrap();
+        layer
+            .create_defn_fields(&[
+                ("ints", OGRFieldType::OFTIntegerList),
+                ("reals", OGRFieldType::OFTRealList),
+                ("texts", OGRFieldType::OFTStringList),
+                ("empty", OGRFieldType::OFTIntegerList),
+                ("int64s", OGRFieldType::OFTInteger64List),
+                ("empty_texts", OGRFieldType::OFTStringList),
+            ])
+            .unwrap();
+        let mut f = gdal::vector::Feature::new(layer.defn()).unwrap();
+        f.set_field_integer_list(0, &[1, 2]).unwrap();
+        f.set_field_double_list(1, &[1.25]).unwrap();
+        f.set_field_string_list(2, &["a"]).unwrap();
+        f.set_field_integer_list(3, &[]).unwrap();
+        f.set_field_integer64_list(4, &[big, -big]).unwrap();
+        f.set_field_string_list(5, &[]).unwrap();
+        f.set_geometry(gdal::vector::Geometry::from_wkt("POINT (1 2)").unwrap()).unwrap();
+        f.create(&layer).unwrap();
+        // Null lists.
+        let mut f = gdal::vector::Feature::new(layer.defn()).unwrap();
+        for i in 0..6 {
+            f.set_field_null(i).unwrap();
+        }
+        f.create(&layer).unwrap();
+    }
+    let want = [
+        ("ints", OgrFieldType::IntegerList, Some("[1,2]")),
+        ("reals", OgrFieldType::RealList, Some("[1.25]")),
+        ("texts", OgrFieldType::StringList, Some(r#"["a"]"#)),
+        ("empty", OgrFieldType::IntegerList, None),
+        ("int64s", OgrFieldType::Integer64List, Some("[9007199254740993,-9007199254740993]")),
+        ("empty_texts", OgrFieldType::StringList, Some("[]")),
+    ];
+    let check = |what: &str, ds: &terrio::VectorDataset| {
+        assert_eq!(ds.driver, VectorDriver::Gdal, "{what}");
+        let layer = &ds.layers[0];
+        for (i, (name, t, values)) in want.iter().enumerate() {
+            assert_eq!(layer.schema.fields()[i].name, *name, "{what}");
+            assert_eq!(layer.schema.fields()[i].field_type, terrio::FieldType::Json, "{what}: {name}");
+            assert_eq!(ds.ogr_type(layer, i), OgrType::new(*t), "{what}: type of {name}");
+            assert_eq!(ds.list_types[&layer.name][*name], OgrType::new(*t), "{what}: {name}");
+            let value = values.map_or(FieldValue::Null, |v| FieldValue::Text(v.to_string()));
+            assert_eq!(layer.features[0].attributes[i], value, "{what}: {name}");
+            assert_eq!(layer.features[1].attributes[i], FieldValue::Null, "{what}: null {name}");
+        }
+    };
+    check("file", &terrio::open_vector(&path, &Default::default()).unwrap());
+    let schema = terrio::ops::vector_schema::export_schema_path(&format!("GDAL:{path}"), &[]).unwrap();
+    let types: Vec<_> = schema.layers[0].fields.iter().map(|f| f.field_type.clone().unwrap()).collect();
+    assert_eq!(types, ["IntegerList", "RealList", "StringList", "IntegerList", "Integer64List", "StringList"]);
+    // In memory, the layer is named after the file, with its list types.
+    let bytes = std::fs::read(&path).unwrap();
+    let ds = terrio::gdal_backend::open_vector_bytes(bytes, "named.sqlite", &Default::default()).unwrap();
+    assert_eq!(ds.layers[0].name, "lists");
+    check("bytes", &ds);
+}
+
+/// GeoJSON list properties read through GDAL's GeoJSON reader (`GDAL:`) are typed as terrio's
+/// own reader types them (`tests/data/geojson_lists`, checked against GDAL 3.13.2): every field's
+/// OGR type, and the values of the list fields, booleans in boolean lists.
+#[test]
+fn geojson_lists_through_gdal_match_the_native_reader() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/geojson_lists/cases.geojson");
+    let native = terrio::open_vector(path, &Default::default()).unwrap();
+    let through = terrio::open_vector(&format!("GDAL:{path}"), &Default::default()).unwrap();
+    assert_eq!(through.driver, VectorDriver::Gdal);
+    let (a, b) = (&native.layers[0], &through.layers[0]);
+    let names = |l: &terrio::Layer| l.schema.fields().iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(a), names(b));
+    assert_eq!(native.list_types[&a.name], through.list_types[&b.name]);
+    for i in 0..a.schema.len() {
+        let name = &a.schema.fields()[i].name;
+        let t = native.ogr_type(a, i);
+        assert_eq!(through.ogr_type(b, i), t, "type of {name}");
+        if t.field_type.is_list() {
+            let values = |l: &terrio::Layer| l.features.iter().map(|f| f.attributes[i].clone()).collect::<Vec<_>>();
+            assert_eq!(values(b), values(a), "values of {name}");
+        }
+    }
+}

@@ -22,7 +22,10 @@ Commands compared (the complete suite requires GDAL 3.13 or newer):
   types and values after ``terrio convert``, read back by GDAL. So are the properties GDAL
   types as lists in GML (``tests/data/gml_lists``, read with and without their ``.xsd``):
   their types, subtypes and values after ``terrio convert`` to GeoJSON, read back by GDAL,
-  against GDAL's reading of the GML.
+  against GDAL's reading of the GML. The list columns of a Parquet file
+  (``tests/data/parquet_lists``: lists of booleans, integers, reals, decimals and strings,
+  fixed-size and large lists, and the nested lists, structs and maps GDAL makes JSON) are
+  compared by their exported types and subtypes.
 - create: datasets created from a template (``--like``), an exported schema and explicit
   fields, read back by GDAL, against ``ogr2ogr -limit 0`` and GDAL's API.
 - set-field-type: conversions of real fields and of a matrix of edge values between every
@@ -737,6 +740,10 @@ def main():
         out.unlink(missing_ok=True)
         run([t, "convert", path, out])
         case(compare_features(f"convert-lists-{path.name}", read_fields(out), read_fields(path)))
+    # Parquet list columns GDAL types as lists (and the JSON of nested ones), from the
+    # repository's fixture.
+    parquet_lists = LISTS.parent / "parquet_lists" / "lists.parquet"
+    case(compare_schemas(f"export-schema-lists-{parquet_lists.name}", terrio_schema(t, parquet_lists), gdal_schema(parquet_lists)))
     # GML properties GDAL types as lists, with the schema next to the file and alone: their
     # types and values after a conversion by terrio to GeoJSON, read back by GDAL.
     for path in sorted(GML_LISTS.glob("*.gml")):

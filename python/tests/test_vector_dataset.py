@@ -273,6 +273,60 @@ def ogr_style(dataset):
     return dataset[0].to_geojson()["features"][0]["properties"]["OGR_STYLE"]
 
 
+LISTS_GEOJSON = {
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [0, 0]},
+            "properties": {
+                "ints": [1, 2],
+                "reals": [1.25],
+                "texts": ["a"],
+                "empty": [],
+                "big": [2**53 + 1],
+                "flags": [True, False],
+                "obj": {"a": 1},
+            },
+        },
+        {"type": "Feature", "geometry": None, "properties": {"ints": None, "big": [-(2**53) - 1]}},
+    ],
+}
+
+
+def test_list_types_of_layers_and_datasets(tmp_path):
+    """Read list fields keep their OGR list types; other JSON fields are not listed."""
+    source = tmp_path / "lists.geojson"
+    source.write_text(json.dumps(LISTS_GEOJSON))
+    want = {
+        "ints": "IntegerList",
+        "reals": "RealList",
+        "texts": "StringList",
+        "big": "Integer64List",
+        "flags": "IntegerList(Boolean)",
+    }
+    for dataset in (
+        terrio.open_vector(str(source)),
+        terrio.open_bytes(source.read_bytes(), "lists.geojson"),
+    ):
+        layer = dataset[0]
+        assert layer.list_types == want
+        assert dataset.list_types == {layer.name: want}
+        assert layer.fields["ints"] == "Json"
+        columns = layer.columns()
+        assert json.loads(columns["big"][0]) == [2**53 + 1]
+        assert json.loads(columns["big"][1]) == [-(2**53) - 1]
+        assert columns["ints"][1] is None
+        assert json.loads(columns["flags"][0]) == [True, False]
+        # A reprojected layer keeps them.
+        assert layer.to_crs("EPSG:3857").list_types == want
+    # Layers made in memory have none, and a dataset without lists lists no layer.
+    assert terrio.Layer.from_geojson(json.dumps(LISTS_GEOJSON)).list_types == {}
+    plain = tmp_path / "plain.geojson"
+    plain.write_text(json.dumps({"type": "Feature", "geometry": None, "properties": {"n": 1}}))
+    assert terrio.open_vector(str(plain)).list_types == {}
+
+
 def test_kml_style_table_is_read_and_written(tmp_path):
     source = tmp_path / "a.kml"
     source.write_bytes(STYLED_KML)

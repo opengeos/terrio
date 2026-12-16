@@ -171,6 +171,8 @@ pub struct Reader {
     fields: Vec<FieldDef>,
     string_fields: HashSet<String>,
     layers: Vec<Layer>,
+    /// The OGR types of the list fields of the layers read, by layer name.
+    list_types: super::geojson::ListTypes,
 }
 impl Reader {
     /// Opens a landing page, collection listing, individual collection, or items URL.
@@ -237,6 +239,7 @@ impl Reader {
             fields: Vec::new(),
             string_fields: HashSet::new(),
             layers: Vec::new(),
+            list_types: Vec::new(),
         };
         let (path, query) = split_url(url);
         let first = if path.trim_end_matches('/').ends_with("/items") {
@@ -308,7 +311,7 @@ impl Reader {
         if self.phase != Phase::Done || self.request.is_some() {
             return Err(invalid("service reader has pending requests"));
         }
-        Ok(VectorDataset::new(self.layers, VectorDriver::OAPIF))
+        Ok(VectorDataset::new(self.layers, VectorDriver::OAPIF).with_list_types(self.list_types))
     }
     /// Rejects a follow-up items URL whose CRS or query filters differ from `source`.
     fn check_filters(&self, source: &str, target: &str, what: &str) -> Result<()> {
@@ -632,11 +635,21 @@ impl Reader {
             }
         }
         // GeoJSON's shared decoder flattens nested properties. Preserve their complete
-        // JSON value as text here, so the advertised top-level schema remains meaningful.
+        // JSON value as text here, so the advertised top-level schema remains meaningful. A
+        // property whose arrays and objects are all arrays of scalars stays as it is: the decoder
+        // types it as GDAL's OAPIF driver (its GeoJSON reader) does, as a list of integers, 64-bit
+        // integers, reals, strings or booleans (`VectorDataset::list_types`), or JSON.
+        let flat = |v: &Value| v.as_array().is_some_and(|a| a.iter().all(|e| !e.is_array() && !e.is_object()));
+        let mut nested: HashSet<String> = HashSet::new();
+        for feature in &self.features {
+            if let Some(properties) = feature.get("properties").and_then(Value::as_object) {
+                nested.extend(properties.iter().filter(|(_, v)| (v.is_array() || v.is_object()) && !flat(v)).map(|(k, _)| k.clone()));
+            }
+        }
         for feature in &mut self.features {
             if let Some(properties) = feature.get_mut("properties").and_then(Value::as_object_mut) {
-                for value in properties.values_mut() {
-                    if value.is_array() || value.is_object() {
+                for (name, value) in properties.iter_mut() {
+                    if (value.is_array() || value.is_object()) && nested.contains(name) {
                         *value = Value::String(value.to_string());
                     }
                 }
@@ -669,7 +682,9 @@ impl Reader {
         }
         let doc = json!({"type":"FeatureCollection", "name":c.id, "features":std::mem::take(&mut self.features)});
         let bytes = serde_json::to_vec(&doc).map_err(|_| limited("cannot assemble feature pages"))?;
-        let mut layer = super::geojson::parse(&bytes, &c.id)?;
+        let (layer, lists) = super::geojson::with_list_types(|| super::geojson::parse(&bytes, &c.id));
+        let mut layer = layer?;
+        self.list_types.extend(lists.into_iter().map(|(_, fields)| (layer.name.clone(), fields)));
         apply_schema(&mut layer, &self.fields, doc["features"].as_array().unwrap())?;
         c.crs.apply_to_layer(&mut layer);
         if c.swap {
@@ -923,7 +938,10 @@ fn schema_fields_with_strings(root: &Value, string_fields: &mut HashSet<String>)
                 (Some("boolean"), _) => FieldType::Boolean,
                 (Some("string"), Some("date")) => FieldType::Date,
                 (Some("string"), Some("date-time")) => FieldType::DateTime,
-                (Some("string" | "object" | "array"), _) => FieldType::Text,
+                (Some("string" | "object"), _) => FieldType::Text,
+                // JSON text: the list the decoder types it as (see `end_collection`), or the
+                // text of an array of arrays or objects.
+                (Some("array"), _) => FieldType::Json,
                 _ => return Ok(None),
             };
             if kind == Some("string") {
@@ -964,6 +982,8 @@ fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value]) -> Resu
                     match (&*value, field.field_type) {
                         (FieldValue::Null, _) => {}
                         (FieldValue::Text(_), FieldType::Text) => {}
+                        // The text of an array of arrays or objects (see `end_collection`).
+                        (FieldValue::Text(t), FieldType::Json) if serde_json::from_str::<Value>(t).is_ok_and(|v| v.is_array()) => {}
                         (FieldValue::Integer(v), FieldType::Float) => *value = FieldValue::Float(*v as f64),
                         (FieldValue::Float(v), FieldType::Integer)
                             if v.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(v) =>
@@ -1060,6 +1080,49 @@ mod tests {
         accept(&mut r, c);
         accept(&mut r, schema);
         r
+    }
+    /// Array properties are typed as GDAL 3.13.3's OAPIF driver types them (its GeoJSON reader),
+    /// with or without a schema declaring them arrays: lists of integers, 64-bit integers beyond
+    /// 2^53, reals, strings and booleans, null lists, and JSON for an array that is empty first
+    /// or mixes types, an object, and an array of objects.
+    #[test]
+    fn array_properties_keep_their_list_types() {
+        use crate::ops::vector_schema::{OgrFieldSubType as S, OgrFieldType as T, OgrType};
+        let big = (1i64 << 53) + 1;
+        let rows = [
+            json!({"ints":[1,2],"reals":[1.25],"texts":["a"],"empty":[],"big":[big],"bools":[true,false],"mixed":[1,"a"],"links":[{"a":1}]}),
+            json!({"ints":null,"reals":null,"texts":null,"empty":null,"big":null,"bools":null,"mixed":null,"links":null}),
+            json!({"ints":[3],"reals":[2],"texts":[],"empty":[],"big":[-big,1],"bools":[false],"mixed":[],"links":[]}),
+        ];
+        let array = json!({"type":"array"});
+        let schema = json!({"properties":{"ints":array,"reals":array,"texts":array,"empty":array,"big":array,"bools":array,"mixed":array,"links":array}});
+        for mut r in [at_items(&Default::default()), at_schema(schema)] {
+            accept(&mut r, page(rows.iter().enumerate().map(|(i, p)| feature(json!(i + 1), p.clone())).collect(), None));
+            let ds = r.finish().unwrap();
+            let l = &ds.layers[0];
+            let typed = |name: &str| ds.ogr_type(l, l.schema.field_index(name).unwrap());
+            let text = |name: &str, row: usize| match &l.features[row].attributes[l.schema.field_index(name).unwrap()] {
+                FieldValue::Text(t) => Some(serde_json::from_str::<Value>(t).unwrap()),
+                FieldValue::Null => None,
+                v => panic!("{name}: {v:?}"),
+            };
+            assert_eq!(typed("ints"), OgrType::new(T::IntegerList));
+            assert_eq!(typed("reals"), OgrType::new(T::RealList));
+            assert_eq!(typed("texts"), OgrType::new(T::StringList));
+            assert_eq!(typed("big"), OgrType::new(T::Integer64List));
+            assert_eq!(typed("bools"), OgrType { field_type: T::IntegerList, subtype: S::Boolean });
+            for json_field in ["empty", "mixed"] {
+                assert_eq!(typed(json_field), OgrType { field_type: T::String, subtype: S::Json }, "{json_field}");
+            }
+            assert_eq!(ds.list_types[&l.name].len(), 5);
+            assert_eq!((text("ints", 0), text("ints", 1), text("ints", 2)), (Some(json!([1, 2])), None, Some(json!([3]))));
+            assert_eq!(text("reals", 2), Some(json!([2.0])));
+            assert_eq!(text("texts", 2), Some(json!([])));
+            assert_eq!(text("big", 2), Some(json!([-big, 1])));
+            assert_eq!(text("bools", 0), Some(json!([true, false])));
+            assert_eq!(text("mixed", 0), Some(json!([1, "a"])));
+            assert_eq!(text("links", 0), Some(json!([{"a":1}])));
+        }
     }
     #[test]
     fn schema_strings_preserve_mixed_text_dates_and_times_without_stringifying_numbers() {

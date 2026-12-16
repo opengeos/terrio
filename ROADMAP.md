@@ -461,6 +461,12 @@ Command-group progress:
       metadata through file, memory, streaming and schema reads
       ([#1388](https://github.com/opengeos/terrio/pull/1388)); part of
       [#614](https://github.com/opengeos/terrio/issues/614).
+- [x] Typed list attributes
+      ([#614](https://github.com/opengeos/terrio/issues/614)): GeoJSON, GeoJSON text
+      sequences, TopoJSON, GML, GeoParquet/Parquet list columns, OGC API Features and the GDAL
+      fallback record the OGR list type of each list field (`IntegerList`, `Integer64List`,
+      `RealList`, `StringList`, `IntegerList(Boolean)`) as GDAL types it, with values as typed
+      JSON arrays; Python (`list_types`) and JavaScript (`listTypes`) datasets expose them.
 - [x] PMTiles and MBTiles archives. Done: raster tiles (PNG, JPEG, WebP) read as rasters with their
       zoom levels as overviews, and vector tiles (MVT) as layers, as GDAL's MBTiles, PMTiles and MVT
       drivers read them; PMTiles read in place over HTTP; rasters written as tile pyramids and vector

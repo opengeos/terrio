@@ -1,0 +1,395 @@
+{
+ "gdal_version": "3.13.3",
+ "fields": {
+  "booleans": {
+   "type": "IntegerList",
+   "subtype": "Boolean",
+   "values": [
+    [
+     1,
+     0
+    ],
+    null,
+    [],
+    [
+     1
+    ]
+   ]
+  },
+  "int8s": {
+   "type": "IntegerList",
+   "subtype": "None",
+   "values": [
+    [
+     1,
+     -128
+    ],
+    null,
+    [],
+    [
+     0,
+     127
+    ]
+   ]
+  },
+  "uint8s": {
+   "type": "IntegerList",
+   "subtype": "None",
+   "values": [
+    [
+     1,
+     255
+    ],
+    null,
+    [],
+    [
+     0,
+     3
+    ]
+   ]
+  },
+  "int16s": {
+   "type": "IntegerList",
+   "subtype": "None",
+   "values": [
+    [
+     1,
+     -32768
+    ],
+    null,
+    [],
+    [
+     0,
+     32767
+    ]
+   ]
+  },
+  "uint16s": {
+   "type": "IntegerList",
+   "subtype": "None",
+   "values": [
+    [
+     1,
+     65535
+    ],
+    null,
+    [],
+    [
+     0,
+     3
+    ]
+   ]
+  },
+  "int32s": {
+   "type": "IntegerList",
+   "subtype": "None",
+   "values": [
+    [
+     1,
+     -2147483648
+    ],
+    null,
+    [],
+    [
+     0,
+     2147483647
+    ]
+   ]
+  },
+  "uint32s": {
+   "type": "Integer64List",
+   "subtype": "None",
+   "values": [
+    [
+     1,
+     4294967295
+    ],
+    null,
+    [],
+    [
+     0,
+     3
+    ]
+   ]
+  },
+  "int64s": {
+   "type": "Integer64List",
+   "subtype": "None",
+   "values": [
+    [
+     9007199254740993,
+     -9223372036854775808
+    ],
+    null,
+    [],
+    [
+     0,
+     9223372036854775807
+    ]
+   ]
+  },
+  "uint64s": {
+   "type": "RealList",
+   "subtype": "None",
+   "values": [
+    [
+     1.0,
+     1.8446744073709552e+19
+    ],
+    null,
+    [],
+    [
+     0.0,
+     3.0
+    ]
+   ]
+  },
+  "halves": {
+   "type": "RealList",
+   "subtype": "Float32",
+   "values": [
+    [
+     1.5,
+     -2.25
+    ],
+    null,
+    [],
+    [
+     3.0
+    ]
+   ]
+  },
+  "floats": {
+   "type": "RealList",
+   "subtype": "Float32",
+   "values": [
+    [
+     1.25,
+     -0.10000000149011612
+    ],
+    null,
+    [],
+    [
+     null,
+     3.0
+    ]
+   ]
+  },
+  "doubles": {
+   "type": "RealList",
+   "subtype": "None",
+   "values": [
+    [
+     1.25,
+     null
+    ],
+    null,
+    [],
+    [
+     null,
+     null
+    ]
+   ]
+  },
+  "decimals": {
+   "type": "RealList",
+   "subtype": "None",
+   "values": [
+    [
+     1.0,
+     2.0
+    ],
+    null,
+    [],
+    [
+     null,
+     3.0
+    ]
+   ]
+  },
+  "strings": {
+   "type": "StringList",
+   "subtype": "None",
+   "values": [
+    [
+     "a",
+     "\u00e9"
+    ],
+    null,
+    [],
+    [
+     "",
+     "c"
+    ]
+   ]
+  },
+  "large_strings": {
+   "type": "StringList",
+   "subtype": "None",
+   "values": [
+    [
+     "a",
+     "b"
+    ],
+    null,
+    [],
+    [
+     "",
+     "c"
+    ]
+   ]
+  },
+  "large_ints": {
+   "type": "IntegerList",
+   "subtype": "None",
+   "values": [
+    [
+     1,
+     2
+    ],
+    null,
+    [],
+    [
+     0,
+     3
+    ]
+   ]
+  },
+  "fixed_doubles": {
+   "type": "RealList",
+   "subtype": "None",
+   "values": [
+    [
+     1.0,
+     2.0
+    ],
+    null,
+    [
+     5.0,
+     6.0
+    ],
+    [
+     null,
+     3.0
+    ]
+   ]
+  },
+  "fixed_strings": {
+   "type": "StringList",
+   "subtype": "None",
+   "values": [
+    [
+     "a",
+     "b"
+    ],
+    null,
+    [
+     "x",
+     "y"
+    ],
+    [
+     "",
+     "c"
+    ]
+   ]
+  },
+  "ints": {
+   "type": "IntegerList",
+   "subtype": "None",
+   "values": [
+    [
+     1,
+     2
+    ],
+    null,
+    [],
+    [
+     3
+    ]
+   ]
+  },
+  "reals": {
+   "type": "RealList",
+   "subtype": "None",
+   "values": [
+    [
+     1.25
+    ],
+    null,
+    [],
+    [
+     2.5
+    ]
+   ]
+  },
+  "texts": {
+   "type": "StringList",
+   "subtype": "None",
+   "values": [
+    [
+     "a"
+    ],
+    null,
+    [],
+    [
+     "b"
+    ]
+   ]
+  },
+  "empty": {
+   "type": "IntegerList",
+   "subtype": "None",
+   "values": [
+    [],
+    null,
+    [],
+    []
+   ]
+  },
+  "beyond_2_53": {
+   "type": "Integer64List",
+   "subtype": "None",
+   "values": [
+    [
+     9007199254740993,
+     -9007199254740993
+    ],
+    null,
+    [],
+    [
+     9007199254740992
+    ]
+   ]
+  },
+  "nested": {
+   "type": "String",
+   "subtype": "JSON",
+   "values": [
+    "[[1],[2,3]]",
+    null,
+    "[]",
+    "[null]"
+   ]
+  },
+  "structs": {
+   "type": "String",
+   "subtype": "JSON",
+   "values": [
+    "[{\"a\":1}]",
+    null,
+    "[]",
+    "[null]"
+   ]
+  },
+  "map": {
+   "type": "String",
+   "subtype": "JSON",
+   "values": [
+    "{\"k\":1}",
+    null,
+    "{}",
+    "{}"
+   ]
+  }
+ }
+}
