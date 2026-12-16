@@ -2063,6 +2063,50 @@ mod tests {
         }
     }
 
+    /// A window past the edges of a PNG, a JPEG, a GeoPackage or a Zarr group that lists its arrays
+    /// (a multiscales store, read by window though written whole) translated from the part of it
+    /// the window covers is the one translated from the source read whole.
+    #[test]
+    fn windows_past_the_edge_of_other_sources_are_those_of_the_whole_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (200, 150);
+        let config = RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let values = (0..cols * rows).map(|i| ((i % cols) * 3 + (i / cols) * 5 + (i % 7) * 11) as u8).collect();
+        let mut source = RasterDataset::new(Raster::from_data_native(config, RasterData::U8(values)).unwrap(), false);
+        source.set_geo_transform([500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0]);
+        source.raster.crs = crate::raster::CrsInfo::from_epsg(32632);
+        let zarr = [("FORMAT", "ZARR_V3"), ("GEOREFERENCING_CONVENTION", "SPATIAL_PROJ"), ("OVERVIEW_LEVELS", "2")];
+        let files: [(&str, &[(&str, &str)]); 4] = [("a.png", &[]), ("a.jpg", &[]), ("a.gpkg", &[]), ("a.zarr", &zarr)];
+        let windows = [(-30.0, -20.0, 100.0, 80.0), (150.0, 100.0, 90.0, 90.0), (-12.5, 40.25, 260.0, 60.0)];
+        let methods = [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::Average];
+        for (name, co) in files {
+            let path = dir.path().join(name);
+            let path = path.to_str().unwrap();
+            let creation_options = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            crate::write_raster_dataset(&source, path, &crate::RasterWriteOptions { creation_options, ..Default::default() }).unwrap();
+            let mut src = crate::open_raster_lazy(path).unwrap();
+            // The Zarr store opens as its group, which lists its arrays and so is written whole.
+            assert_eq!(src.reads_by_window(), !name.ends_with(".zarr"), "{name}");
+            let read = src.read().unwrap();
+            for (window, method, selection) in windows
+                .iter()
+                .flat_map(|&w| methods.iter().flat_map(move |&m| [OverviewSelection::Auto, OverviewSelection::None].map(|s| (w, m, s))))
+            {
+                let case = format!("{name} {window:?} {method:?} {selection:?}");
+                let o = TranslateOptions {
+                    src_win: Some(window),
+                    out_size: Some((Size::Pixels(41), Size::Pixels(33))),
+                    resampling: Some(method),
+                    ..Default::default()
+                };
+                let expected = translate(&read, &o).unwrap();
+                let out = translate_lazy(&mut src, &o, selection).unwrap();
+                assert_eq!(out.geo_transform(), expected.geo_transform(), "{case}");
+                assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{case}");
+            }
+        }
+    }
+
     /// A downsampling ratio too large to count in pixels (a destination window of almost no
     /// pixels) gives a margin of the whole axis rather than overflowing: the window is read whole,
     /// or whole along that axis alone.
