@@ -579,8 +579,8 @@ impl Parser {
     /// Records that `ili2c` reads the annotation before the current token, which it refuses when it is
     /// not `key=value` pairs; the line is the one of the token that reads it, as `ili2c` reports. It reads
     /// them at the first token of a model, of a topic, class, structure, association, view, graphic or
-    /// function, of a constraint, of an attribute (`CONTINUOUS` or its name), and at the name of a unit,
-    /// a parameter, a domain, a role or an enumeration element; at no other token.
+    /// function, of a constraint, of an attribute, and at the name of a unit, a parameter, a domain, a
+    /// role or an enumeration element; at no other token.
     fn reads(&mut self) {
         if self.refused.is_none() && self.malformed.binary_search(&self.i).is_ok() {
             // Without the text: a file that is not a model must not give its content back.
@@ -1069,18 +1069,15 @@ impl Parser {
     }
 
     fn attribute(&mut self) -> Res<Attribute> {
-        // The annotation is read before `CONTINUOUS`, if there is one, and otherwise before the name; not
-        // before `SUBDIVISION` or before the name that follows `CONTINUOUS SUBDIVISION`.
-        let continuous = self.is_kw("CONTINUOUS");
-        if !continuous {
-            self.eat_kw("SUBDIVISION");
-        }
+        // The annotation is read before the first token of the attribute: `CONTINUOUS`, `SUBDIVISION` or the
+        // name; not between them.
         self.reads();
         let display_name = self.display_name_here();
-        // The grammar is `[CONTINUOUS] SUBDIVISION`: `CONTINUOUS` alone, or twice, is an error.
-        if continuous {
-            self.i += 1;
+        // `CONTINUOUS` alone, or twice, is an error.
+        if self.eat_kw("CONTINUOUS") {
             self.expect_kw("SUBDIVISION")?;
+        } else {
+            self.eat_kw("SUBDIVISION");
         }
         let name = self.name()?;
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
@@ -2913,6 +2910,8 @@ mod tests {
             parse(ili.as_bytes()).unwrap()[0].topics[0].classes[0].attributes[0].display_name.clone()
         };
         assert_eq!(named("!!@ ili2db.dispName=Caja\n   CONTINUOUS SUBDIVISION\n").as_deref(), Some("Caja"));
+        assert_eq!(named("!!@ ili2db.dispName=Caja\n   SUBDIVISION\n").as_deref(), Some("Caja"));
+        assert_eq!(named("   SUBDIVISION\n!!@ ili2db.dispName=Caja\n"), None, "ili2c does not read it there");
         assert_eq!(named("   CONTINUOUS\n!!@ ili2db.dispName=Caja\n   SUBDIVISION\n"), None, "ili2c does not read it there");
         let after_continuous = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  CLASS C =\n   CONTINUOUS\n!!@ flag\n   SUBDIVISION x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
         assert_eq!(parse(after_continuous.as_bytes()).unwrap()[0].malformed, None);
@@ -2936,7 +2935,7 @@ mod tests {
             " TOPIC T =\n  CLASS C =\n@@   x : TEXT*5;\n  END C;\n END T;\nEND M.\n",
             " TOPIC T =\n  CLASS C =\n   ATTRIBUTE\n@@   x : TEXT*5;\n  END C;\n END T;\nEND M.\n",
             " TOPIC T =\n  CLASS C =\n@@   CONTINUOUS SUBDIVISION x : TEXT*5;\n  END C;\n END T;\nEND M.\n",
-            " TOPIC T =\n  CLASS C =\n   SUBDIVISION\n@@   x : TEXT*5;\n  END C;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n@@   SUBDIVISION x : TEXT*5;\n  END C;\n END T;\nEND M.\n",
             " TOPIC T =\n  CLASS C =\n   PARAMETER\n@@   pr : TEXT*5;\n   pm : TEXT*5;\n  END C;\n END T;\nEND M.\n",
             " TOPIC T =\n  CLASS C =\n   PARAMETER\n   pr : TEXT*5;\n@@   pm : TEXT*5;\n  END C;\n END T;\nEND M.\n",
             " TOPIC T =\n  CLASS C =\n   x : TEXT*5;\n@@   MANDATORY CONSTRAINT x == \"a\";\n  END C;\n END T;\nEND M.\n",
@@ -2962,7 +2961,7 @@ mod tests {
             " TOPIC T =\n  CLASS C =\n   x : TEXT*5;\n@@  END C;\n END T;\n".to_string(),
             " TOPIC T =\n  CLASS C =\n   CONTINUOUS\n@@   SUBDIVISION x : TEXT*5;\n  END C;\n END T;\n".to_string(),
             " TOPIC T =\n  CLASS C =\n   CONTINUOUS SUBDIVISION\n@@   x : TEXT*5;\n  END C;\n END T;\n".to_string(),
-            " TOPIC T =\n  CLASS C =\n@@   SUBDIVISION x : TEXT*5;\n  END C;\n END T;\n".to_string(),
+            " TOPIC T =\n  CLASS C =\n   SUBDIVISION\n@@   x : TEXT*5;\n  END C;\n END T;\n".to_string(),
             format!(" TOPIC T =\n{class} CONSTRAINTS\n@@ OF C =\n  MANDATORY CONSTRAINT x == \"a\";\n END;\n END T;\n"),
         ];
         for text in ignored {
