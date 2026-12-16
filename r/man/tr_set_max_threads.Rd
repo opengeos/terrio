@@ -19,9 +19,11 @@ tr_max_threads()
 \description{
 \code{tr_set_max_threads()} caps the worker threads \code{terrio} uses, and
 \code{tr_max_threads()} returns the cap, as Python's \code{terrio.set_max_threads()}
-and \code{terrio.max_threads()} do. When \verb{_R_CHECK_LIMIT_CORES_} is set, the
-package caps threads at 2 when it loads; a positive \code{OMP_THREAD_LIMIT} also
-caps them.
+and \code{terrio.max_threads()} do. \code{tr_set_max_threads()} must be called before
+the first threaded operation in the session (otherwise the native thread pool
+is already initialized and the call errors). When \verb{_R_CHECK_LIMIT_CORES_} is
+set, the package caps threads at 2 when it loads; a positive
+\code{OMP_THREAD_LIMIT} also caps them.
 }
 \examples{
 tr_max_threads()

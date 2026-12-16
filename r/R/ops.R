@@ -100,10 +100,19 @@ tr_warp <- function(
       size <- c(width = d[2L], height = d[1L])
     }
   }
+  if (!is.null(res) && !is.null(size)) {
+    stop("Specify either `res` or `size`, not both.", call. = FALSE)
+  }
   dst_str <- if (is.null(dst_crs)) "" else as.character(dst_crs)[1L]
   src_str <- if (is.null(src_crs)) "" else as.character(src_crs)[1L]
   res_vec <- if (is.null(res) || length(res) == 1L) as.double(res) else .named_pair(res, c("x", "y"), "res")
+  if (length(res_vec) && (!all(is.finite(res_vec)) || any(res_vec <= 0))) {
+    stop("`res` must be finite and strictly positive.", call. = FALSE)
+  }
   ext_vec <- if (is.null(ext)) numeric() else (.ext_terra_order(ext) %||% .ext_internal(ext))
+  if (length(ext_vec) == 4L && (ext_vec[2L] <= ext_vec[1L] || ext_vec[4L] <= ext_vec[3L])) {
+    stop("`ext` must have positive width (`xmax > xmin`) and height (`ymax > ymin`).", call. = FALSE)
+  }
   sz_vec <- if (is.null(size)) integer() else as.integer(.named_pair(size, c("width", "height"), "size"))
 
   h <- .with_rast_io(x, function(rh) {
@@ -165,6 +174,12 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
     res_df[[xy_cols[1L]]] <- out$x
     res_df[[xy_cols[2L]]] <- out$y
     return(res_df)
+  }
+  if (!is.null(nms) && ncol(xy) > 2L) {
+    res_mat <- xy
+    res_mat[, xy_cols[1L]] <- out$x
+    res_mat[, xy_cols[2L]] <- out$y
+    return(res_mat)
   }
   cbind(x = out$x, y = out$y)
 }

@@ -114,6 +114,9 @@ tr_rast <- function(
     return(as_terrio(x))
   }
   if (is.null(crs)) crs <- ""
+  if (!is.logical(lazy) || length(lazy) != 1L || is.na(lazy)) {
+    stop("`lazy` must be `TRUE` or `FALSE`.", call. = FALSE)
+  }
   # A file, URL or bytes carry their own; refuse these rather than drop them.
   if ((is.raw(x) || (is.character(x) && is.null(dim(x)))) &&
     (nzchar(crs) || !is.null(ext) || !is.na(nodata) || !is.null(names) || !identical(datatype, "float64"))) {
@@ -756,7 +759,14 @@ tr_write <- function(
 
   if (inherits(x, "terrio_rast")) {
     comp <- if (!is.null(compress)) as.character(compress)[1L] else if (isTRUE(cog)) "DEFLATE" else ""
-    ts <- if (is.null(tile_size)) 0L else as.integer(tile_size)[1L]
+    ts <- if (is.null(tile_size)) {
+      0L
+    } else {
+      if (!is.numeric(tile_size) || length(tile_size) != 1L || !is.finite(tile_size) || tile_size < 1 || tile_size != floor(tile_size)) {
+        stop("`tile_size` must be a single positive integer.", call. = FALSE)
+      }
+      as.integer(tile_size)
+    }
     .with_rast_io(x, function(h) {
       h$write_path(
         write_target,

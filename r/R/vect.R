@@ -137,6 +137,12 @@ tr_vect <- function(
     return(x)
   }
   if (is.null(crs)) crs <- ""
+  if (!is.numeric(skip) || length(skip) != 1L || is.na(skip) || skip < 0 || skip != floor(skip)) {
+    stop("`skip` must be a non-negative integer.", call. = FALSE)
+  }
+  if (!is.numeric(max_features) || length(max_features) != 1L || is.na(max_features) || max_features < -1 || max_features != floor(max_features)) {
+    stop("`max_features` must be `-1L` (all) or a non-negative integer.", call. = FALSE)
+  }
   # Only file paths and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
   from_memory <- !is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L]))
   if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
@@ -242,14 +248,18 @@ tr_vect <- function(
 .vect_from_point_df <- function(df, geom_cols = NULL, crs = "") {
   cn <- colnames(df)
   if (is.null(geom_cols)) {
-    x_hit <- match(tolower(cn), c("x", "lon", "lng", "longitude", "easting"))
-    y_hit <- match(tolower(cn), c("y", "lat", "latitude", "northing"))
-    xi <- which(!is.na(x_hit))[1L]
-    yi <- which(!is.na(y_hit))[1L]
-    if (is.na(xi) || is.na(yi)) {
+    x_hits <- which(!is.na(match(tolower(cn), c("x", "lon", "lng", "longitude", "easting"))))
+    y_hits <- which(!is.na(match(tolower(cn), c("y", "lat", "latitude", "northing"))))
+    if (length(x_hits) > 1L) {
+      stop(sprintf("Ambiguous x-coordinate columns (%s); specify `geom_cols = c(...)`.", paste(cn[x_hits], collapse = ", ")), call. = FALSE)
+    }
+    if (length(y_hits) > 1L) {
+      stop(sprintf("Ambiguous y-coordinate columns (%s); specify `geom_cols = c(...)`.", paste(cn[y_hits], collapse = ", ")), call. = FALSE)
+    }
+    if (length(x_hits) == 0L || length(y_hits) == 0L) {
       stop("Could not infer coordinate columns in `data.frame`; specify `geom_cols = c('x', 'y')`.", call. = FALSE)
     }
-    geom_cols <- cn[c(xi, yi)]
+    geom_cols <- cn[c(x_hits[1L], y_hits[1L])]
   }
   if (length(geom_cols) != 2L || !all(geom_cols %in% cn)) {
     stop(sprintf("`geom_cols` must name two columns of `x`; it has %s.", paste(cn, collapse = ", ")), call. = FALSE)
@@ -288,6 +298,9 @@ tr_vect <- function(
 
   for (j in seq_len(n_cols)) {
     col <- attr_df[[j]]
+    if (is.list(col)) {
+      stop(sprintf("Unsupported list attribute column '%s' (class '%s'); convert it to an atomic vector first.", col_names[j], class(col)[1L]), call. = FALSE)
+    }
     if (is.factor(col)) col <- as.character(col)
     if (inherits(col, "POSIXt")) col <- format(col)
     if (inherits(col, "Date")) {
@@ -435,6 +448,22 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   sub_v
 }
 
-# Coordinates as doubles: a factor column gives its labels, not its level codes; numbers stay
-# as they are.
-.coord_double <- function(v) as.double(if (is.factor(v)) as.character(v) else v)
+# Coordinates as doubles: a factor column gives its labels, not its level codes; reject
+# non-numeric columns and non-finite (Inf/-Inf) coordinates while allowing NA.
+.coord_double <- function(v) {
+  if (is.factor(v)) {
+    raw_chr <- as.character(v)
+    out <- suppressWarnings(as.double(raw_chr))
+    if (any(!is.na(raw_chr) & is.na(out))) {
+      stop("Coordinate column contains non-numeric values.", call. = FALSE)
+    }
+  } else if (is.numeric(v)) {
+    out <- as.double(v)
+  } else {
+    stop(sprintf("Coordinate column must be numeric, not '%s'.", class(v)[1L]), call. = FALSE)
+  }
+  if (any(is.infinite(out))) {
+    stop("Coordinate column contains non-finite (`Inf`/`-Inf`) values.", call. = FALSE)
+  }
+  out
+}

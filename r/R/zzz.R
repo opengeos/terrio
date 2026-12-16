@@ -20,9 +20,11 @@ tr_version <- function() {
 #'
 #' `tr_set_max_threads()` caps the worker threads `terrio` uses, and
 #' `tr_max_threads()` returns the cap, as Python's `terrio.set_max_threads()`
-#' and `terrio.max_threads()` do. When `_R_CHECK_LIMIT_CORES_` is set, the
-#' package caps threads at 2 when it loads; a positive `OMP_THREAD_LIMIT` also
-#' caps them.
+#' and `terrio.max_threads()` do. `tr_set_max_threads()` must be called before
+#' the first threaded operation in the session (otherwise the native thread pool
+#' is already initialized and the call errors). When `_R_CHECK_LIMIT_CORES_` is
+#' set, the package caps threads at 2 when it loads; a positive
+#' `OMP_THREAD_LIMIT` also caps them.
 #'
 #' @param threads Positive integer thread limit.
 #' @return `tr_max_threads()`: the limit, or `0L` when none is set.
@@ -31,11 +33,11 @@ tr_version <- function() {
 #' @examples
 #' tr_max_threads()
 tr_set_max_threads <- function(threads) {
-  n <- as.integer(threads)[1L]
-  if (is.na(n) || n < 1L) {
-    stop("`threads` must be a positive integer.", call. = FALSE)
+  if (!is.numeric(threads) || is.logical(threads) || length(threads) != 1L ||
+      !is.finite(threads) || threads < 1 || threads != floor(threads)) {
+    stop("`threads` must be a single positive integer.", call. = FALSE)
   }
-  invisible(tr_threads_impl(n))
+  invisible(tr_threads_impl(as.integer(threads)))
 }
 
 #' @rdname tr_set_max_threads
