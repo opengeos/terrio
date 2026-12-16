@@ -2061,6 +2061,7 @@ impl<'a> Plan<'a> {
             poles: std::sync::OnceLock::new(),
             sum_scale: s.sum_scale,
             seq_accum: false,
+            whole_window_valid: std::sync::OnceLock::new(),
         };
         ctx.guessed = !ctx.resident
             && ctx.grid_invariant
@@ -2073,6 +2074,11 @@ impl<'a> Plan<'a> {
             ctx.collect_chunks(x, y, w, h, &mut chunks);
         }
         chunks.sort_by_key(|c| (c.dy, c.dx));
+        // A chunk given the whole of a source in memory looks at all of it for invalid pixels (see
+        // `warp_chunk`): for an output of few pixels, that costs more than the validity planes do.
+        if ctx.resident && ctx.src_w * ctx.src_h / SCANNED_PER_OUTPUT_PIXEL > chunks.iter().map(|c| c.dw * c.dh).sum() {
+            ctx.whole_window_valid = false.into();
+        }
         // As GDAL's warp kernels: warped values equal to the output nodata are moved off it, by
         // the kernels GDAL picks for each chunk (see `Storage::sink`). Pixels are masked by nodata
         // values, alpha bands and cutlines (see `validity`).
@@ -3665,6 +3671,22 @@ fn short_arc(columns: &[f64], turn: f64) -> Option<(f64, f64)> {
     (high - low < turn / 2.0 - 1e-7).then_some((low, high))
 }
 
+/// The source pixels that may be looked at for each output pixel to find that none is invalid:
+/// about where one thread looking at them costs what four threads save in a nearest warp.
+const SCANNED_PER_OUTPUT_PIXEL: usize = 8;
+
+/// In tests, keeps the validity planes of windows without invalid pixels (see
+/// `WarpContext::warp_chunk`), to compare the masked kernels with the unmasked ones.
+#[cfg(test)]
+static KEEP_VALID_PLANES: AtomicBool = AtomicBool::new(false);
+
+// In tests, the chunks of masked sources that this thread warped without their validity planes,
+// and with them (see `WarpContext::warp_chunk`).
+#[cfg(test)]
+thread_local! {
+    static CHUNKS_WITHOUT_AND_WITH_PLANES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// In tests, sends every pixel through `warp_row_with`'s general loop, to compare it with the
 /// lean one.
 #[cfg(test)]
@@ -3754,6 +3776,10 @@ struct WarpContext<'a> {
     sum_scale: f64,
     /// Keep sequential tap accumulation even when writing directly to non-`f64` output types.
     seq_accum: bool,
+    /// Whether a window of the whole source holds no invalid pixel (see `WarpContext::warp_chunk`),
+    /// found once per context, which warps one source: a source in memory on a grid-invariant grid
+    /// gives every chunk all of it.
+    whole_window_valid: std::sync::OnceLock<bool>,
 }
 
 /// A source's pixels, or a window of them: `width` columns from the source's pixel `origin`.
@@ -5619,8 +5645,47 @@ impl WarpContext<'_> {
         if let Some(cancel) = cancel {
             cancel.check()?;
         }
+        // A window without invalid pixels is warped as one without masks, by the unmasked kernels
+        // (which add the taps of a cubic in `seq_accum`'s order, as the masked ones do). The kernels
+        // read only the chunk's window, `Chunk::sw` columns of `Chunk::sh` rows of the source's
+        // pixels, which is all that is looked at. A window of the whole source is looked at once. Each
+        // row is folded whole, without an early exit, so that the loop vectorizes.
+        let window_rows = || (0..c.sh).map(|y| (c.sy + y - src.origin.1) * src.width + c.sx - src.origin.0).map(|at| at..at + c.sw);
+        let scan = || {
+            src.valid.iter().flatten().all(|m| window_rows().all(|r| m[r].iter().fold(true, |all, &v| all & v)))
+                // Taps that are all negative zeros sum to a negative zero in the unmasked kernels,
+                // not in the masked ones, which start from 0.0. A negative value so small that its
+                // product with a weight underflows is such a tap too (in Float32, only -0.0 is).
+                && (T::ALWAYS_FINITE
+                    || !src.bands.iter().any(|b| {
+                        window_rows().any(|r| {
+                            b[r].iter().fold(false, |any, v| any | (v.to_f64().is_sign_negative() & (v.to_f64() > -1e-200)))
+                        })
+                    }))
+        };
+        let whole = (c.sx, c.sy, c.sw, c.sh) == (0, 0, self.src_w, self.src_h) && src.origin == (0, 0) && src.width == self.src_w;
+        // The other kernels read every pixel of a window they shrink, nearest one for each output
+        // pixel: looking at a window of many more costs more than the planes do. `Plan::context`
+        // decides for a source in memory, whose chunks share one answer.
+        let few_read =
+            self.resampling == Resampling::Nearest && !(whole && self.resident) && c.sw * c.sh / SCANNED_PER_OUTPUT_PIXEL > c.dw * c.dh;
+        let all_valid = !self.resampling.is_area_based()
+            && !few_read
+            && src.valid.iter().any(Option::is_some)
+            && if whole { *self.whole_window_valid.get_or_init(scan) } else { scan() };
+        #[cfg(test)]
+        let all_valid = all_valid && !KEEP_VALID_PLANES.load(Ordering::Relaxed);
+        #[cfg(test)]
+        if all_valid {
+            CHUNKS_WITHOUT_AND_WITH_PLANES.with(|n| n.set((n.get().0 + 1, n.get().1)));
+        } else if src.valid.iter().any(Option::is_some) {
+            CHUNKS_WITHOUT_AND_WITH_PLANES.with(|n| n.set((n.get().0, n.get().1 + 1)));
+        }
+        let no_planes: Vec<Option<Vec<bool>>> = if all_valid { vec![None; src.valid.len()] } else { Vec::new() };
+        let bare = SrcData { valid: &no_planes, ..*src };
+        let (src, seq_accum) = if all_valid { (&bare, true) } else { (src, self.seq_accum) };
         let Some(cp) = progress else {
-            self.warp_chunk_rows(c, src, sink, 0, rows, cancel);
+            self.warp_chunk_rows(c, src, sink, 0, rows, cancel, seq_accum);
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
@@ -5636,7 +5701,7 @@ impl WarpContext<'_> {
             }
             let batch: Vec<RowOut<O>> = iter.by_ref().take(step).collect();
             let count = batch.len();
-            self.warp_chunk_rows(c, src, sink, done, batch, cancel);
+            self.warp_chunk_rows(c, src, sink, done, batch, cancel, seq_accum);
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
@@ -5647,6 +5712,7 @@ impl WarpContext<'_> {
     }
 
     /// Warps a contiguous slice of chunk output rows starting at `row_offset` in parallel.
+    #[allow(clippy::too_many_arguments)]
     fn warp_chunk_rows<T: crate::pixel::Pixel, O: WarpOut>(
         &self,
         c: &Chunk,
@@ -5655,13 +5721,14 @@ impl WarpContext<'_> {
         row_offset: usize,
         rows: Vec<RowOut<O>>,
         cancel: Option<&Cancellation>,
+        seq_accum: bool,
     ) {
         let (xscale, yscale) = self.scales(c);
         let mut k = Kernel::new(src, *c, xscale, yscale, self.resampling);
         k.periodic_x = self.global_longitude_turn().is_some() && c.sx == 0 && c.sw == self.src_w;
         // GDAL 3.13.3 omits the Lanczos half-valid rejection when alpha is active; GDAL 3.12 keeps it.
         k.has_alpha = (self.src_has_alpha || self.dst_has_alpha) && self.kernel_version == KernelVersion::Gdal313;
-        k.seq_accum = self.seq_accum;
+        k.seq_accum = seq_accum;
         let nrows = rows.len();
         if self.resampling == Resampling::Sum && !self.copies_pixels() {
             // The rows in groups, a few for each thread: a row of corners between two rows of a
@@ -5911,9 +5978,12 @@ impl WarpContext<'_> {
             // bands, a point inside the window on the first try needs none of the general loop's
             // checks: `source_point` would return it unchanged (no retry, no longitude shift) and
             // no validity test applies, so it is sampled here as the general loop samples it.
+            // `warp_chunk` takes the validity planes from most windows without invalid pixels (not
+            // from those of area-based methods, nor those with a negative zero): without planes,
+            // `unified_center` tests nothing.
             let lean = scales.is_none()
                 && !all_bands
-                && !self.unified_center
+                && (!self.unified_center || k.src.valid.iter().all(Option::is_none))
                 && k.src.shared_valid.is_none()
                 && k.src.alpha_valid.is_none()
                 && out.written.is_none()
@@ -9217,6 +9287,7 @@ impl RegionWarp {
             poles: std::sync::OnceLock::new(),
             sum_scale: self.sum_scale,
             seq_accum: self.resolve_working_type,
+            whole_window_valid: std::sync::OnceLock::new(),
         }
     }
 
@@ -9619,6 +9690,9 @@ impl RegionWarp {
 mod tests {
     use super::*;
     use crate::raster::{Raster, RasterConfig};
+
+    /// Held by the tests that switch `KEEP_VALID_PLANES`, so that none clears it for another.
+    static KEEP_PLANES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// RPCs of a 120 x 100 image near (10.0 E, 45.0 N), whose columns move with the height.
     fn test_rpc() -> super::super::rpc::Rpc {
@@ -14311,6 +14385,7 @@ mod tests {
     /// every source pixel is valid.
     #[test]
     fn unmasked_multiband_kernels_match_per_band_kernels() {
+        let _planes = KEEP_PLANES_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let srs = SpatialRef::from_epsg(32611).unwrap();
         let (sw, sh, bands) = (48, 48, 4);
         let src_gt = [380_000.0, 1.0, 0.0, 3_770_000.0, 0.0, -1.0];
@@ -14372,6 +14447,13 @@ mod tests {
                     let (unmasked, w_unmasked) = rw.warp(region, win, &data, None, 0.0, false).unwrap();
                     let (masked, w_masked) = rw.warp(region, win, &data, Some(&all_valid), 0.0, false).unwrap();
                     assert_eq!(w_unmasked, w_masked, "{method:?} {dt:?} scale={px}");
+                    // Without its validity planes, a window valid everywhere is warped as the
+                    // masked kernels warp it.
+                    KEEP_VALID_PLANES.store(true, Ordering::Relaxed);
+                    let (kept, _) = rw.warp(region, win, &data, Some(&all_valid), 0.0, false).unwrap();
+                    KEEP_VALID_PLANES.store(false, Ordering::Relaxed);
+                    let bits = |v: &RasterData| v.to_f64_vec().into_iter().map(f64::to_bits).collect::<Vec<_>>();
+                    assert_eq!(bits(&masked), bits(&kept), "{method:?} {dt:?} scale={px}: planes kept or dropped");
                     let a = unmasked.to_f64_vec();
                     let b = masked.to_f64_vec();
                     assert_eq!(a.len(), b.len());
@@ -14435,6 +14517,200 @@ mod tests {
             }
         }
         assert!(LEAN_PIXELS.load(Ordering::Relaxed) > lean_before, "the lean loop sampled pixels");
+    }
+
+    /// A chunk whose source window holds no invalid pixel is warped by the unmasked kernels, which
+    /// give the masked kernels' values: bit for bit, but for the payload of a NaN. Sources with
+    /// nodata declared and none present (also NaN), with holes (so that some chunks are valid
+    /// everywhere and others are not), with holes in one of two bands, unified or not, with a
+    /// cutline that covers some chunks' windows, and with negative zeros, infinities and NaNs that
+    /// are not the nodata value, in Float32 and Float64. Every source is warped with every point
+    /// kernel; the cases of GDAL's chunk-dependent and of the grid-invariant sampling, of both
+    /// kernel rules, of chunks small enough that many pixels lie near a window's edge and of one
+    /// chunk, and of the source's resolution and a coarser and a finer one are spread over them.
+    #[test]
+    fn windows_without_invalid_pixels_sample_as_masked_ones() {
+        let _planes = KEEP_PLANES_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (w, h) = (61, 53);
+        let gt = [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0];
+        let grid = Grid { width: w, height: h, geo_transform: gt };
+        let srs = SpatialRef::from_epsg(32631).unwrap();
+        let plain = |c: usize, r: usize| ((c * 37 + r * 91) % 251) as f64 * 1.25 - 40.0 + (c as f64 * 0.13).sin();
+        let patch = |c: usize, r: usize, (c0, r0): (usize, usize)| (c0..c0 + 4).contains(&c) && (r0..r0 + 4).contains(&r);
+        // Negative zeros, infinities and NaNs, where the nodata value is another one.
+        let special = |c: usize, r: usize| {
+            if patch(c, r, (40, 3)) {
+                -0.0
+            } else if patch(c, r, (20, 10)) {
+                f64::INFINITY
+            } else if patch(c, r, (30, 30)) {
+                f64::NEG_INFINITY
+            } else if patch(c, r, (10, 40)) {
+                f64::NAN
+            } else if patch(c, r, (50, 30)) {
+                // The smallest negative Float64: its product with a weight under a half is -0.0.
+                -5e-324
+            } else {
+                plain(c, r)
+            }
+        };
+        let f32_of = |f: &dyn Fn(usize, usize) -> f64| raster(w, h, gt, 32631, f);
+        let clean = f32_of(&|c, r| if patch(c, r, (40, 3)) { -0.0 } else { plain(c, r) });
+        // Holes in the lower left only: the chunks over the top and the right are valid everywhere.
+        let holes = f32_of(&|c, r| if c < 25 && r > 30 && (c + r) % 3 == 0 { -9999.0 } else { plain(c, r) });
+        let specials = f32_of(&special);
+        let nan_absent = f32_of(&plain);
+        let nan_holes = f32_of(&|c, r| if c < 25 && r > 30 && (c + r) % 3 == 0 { f64::NAN } else { plain(c, r) });
+        let f64_specials = typed_raster(DataType::F64, w, h, gt, 32631, special);
+        // Holes in the lower left: in the second band, and in the first where the index is a
+        // multiple of 8 (a pixel invalid in every band, which a unified mask rejects).
+        let band_pair = |holes: bool| {
+            let n = w * h;
+            let hole = |i: usize| holes && i % w < 20 && i > n / 2 && i.is_multiple_of(4);
+            let mut pixels: Vec<u8> = (0..n).map(|i| if hole(i) && i.is_multiple_of(8) { 0 } else { ((i * 37) % 251 + 1) as u8 }).collect();
+            pixels.extend((0..n).map(|i| if hole(i) { 0 } else { ((i * 91) % 251 + 1) as u8 }));
+            output_dataset(grid, RasterData::U8(pixels), 2, None, &srs).unwrap()
+        };
+        let (pair_clean, pair_hole) = (band_pair(false), band_pair(true));
+        let cutline = Cutline {
+            polygons: vec![vec![vec![
+                (500_200.0, 4_648_700.0),
+                (501_500.0, 4_648_700.0),
+                (501_500.0, 4_649_700.0),
+                (500_200.0, 4_649_700.0),
+                (500_200.0, 4_648_700.0),
+            ]]],
+            srs: None,
+        };
+        let (one, two, nan) = (|| Nodata::Values(vec![-9999.0]), || Nodata::Values(vec![0.0, 0.0]), || Nodata::Values(vec![f64::NAN]));
+        let cases: Vec<(&str, Vec<&RasterDataset>, WarpOptions)> = vec![
+            ("none present", vec![&clean], WarpOptions { src_nodata: one(), ..Default::default() }),
+            ("holes", vec![&holes], WarpOptions { src_nodata: one(), ..Default::default() }),
+            ("two bands, none present", vec![&pair_clean], WarpOptions { src_nodata: two(), ..Default::default() }),
+            ("two bands, hole in one", vec![&pair_hole], WarpOptions { src_nodata: two(), ..Default::default() }),
+            (
+                "two bands, unified",
+                vec![&pair_hole],
+                WarpOptions { src_nodata: two(), unified_src_nodata: Some(true), ..Default::default() },
+            ),
+            (
+                "two bands, not unified",
+                vec![&pair_hole],
+                WarpOptions { src_nodata: two(), unified_src_nodata: Some(false), ..Default::default() },
+            ),
+            ("cutline", vec![&clean], WarpOptions { cutline: Some(cutline), ..Default::default() }),
+            ("zeros, infinities, NaNs", vec![&specials], WarpOptions { src_nodata: one(), ..Default::default() }),
+            ("NaN nodata, none present", vec![&nan_absent], WarpOptions { src_nodata: nan(), ..Default::default() }),
+            ("NaN nodata, holes", vec![&nan_holes], WarpOptions { src_nodata: nan(), ..Default::default() }),
+            ("Float64", vec![&f64_specials], WarpOptions { src_nodata: one(), ..Default::default() }),
+            // The second source is warped over the first one's output.
+            ("a source over another", vec![&holes, &clean], WarpOptions { src_nodata: one(), ..Default::default() }),
+        ];
+        // Sources whose chunks are of both kinds: some warped without validity planes, some with
+        // (those over a patch of negative zeros or of denormals keep them).
+        let mixed = [
+            "none present",
+            "zeros, infinities, NaNs",
+            "Float64",
+            "holes",
+            "two bands, hole in one",
+            "two bands, unified",
+            "two bands, not unified",
+            "cutline",
+            "NaN nodata, holes",
+            "a source over another",
+        ];
+        // Every kernel is warped in GDAL's chunk-dependent sampling, in small chunks (a grid-invariant one
+        // in memory reads the whole source as a window), and in the grid-invariant one; the kernel rule,
+        // the output size and the chunk size rotate.
+        let samplings = [
+            (false, KernelVersion::Gdal312),
+            (false, KernelVersion::Gdal313),
+            (true, KernelVersion::Gdal312),
+            (true, KernelVersion::Gdal313),
+        ];
+        let sizes = [(None, 4096.0), (Some((25, 22)), 4096.0), (Some((120, 100)), 4096.0), (None, 64.0 * 1024.0 * 1024.0)];
+        // NaNs are equal whatever their payload, everything else by bits.
+        let bits = |v: Vec<f64>| v.into_iter().map(|x| if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() }).collect::<Vec<_>>();
+        for (i, (name, sources, base)) in cases.iter().enumerate() {
+            let (mut without, mut with) = (0, 0);
+            for (j, resampling) in
+                [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::CubicSpline, Resampling::Lanczos]
+                    .into_iter()
+                    .enumerate()
+            {
+                for turn in [(i + j) % 2, 2 + (i + j) % 2] {
+                    let (grid_invariant, kernel_version) = samplings[turn];
+                    let (size, memory_limit) = sizes[(i + j) % if turn < 2 { 3 } else { 4 }];
+                    let output_type = if *name == "Float64" {
+                        [DataType::F64, DataType::F32][(i + j + turn / 2) % 2]
+                    } else {
+                        [DataType::F32, DataType::U8][(i + j + turn / 2) % 2]
+                    };
+                    let options = WarpOptions {
+                        dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+                        resampling,
+                        output_type: Some(output_type),
+                        grid_invariant,
+                        kernel_version,
+                        size,
+                        memory_limit,
+                        ..base.clone()
+                    };
+                    KEEP_VALID_PLANES.store(true, Ordering::Relaxed);
+                    let masked = warp(sources, &options).unwrap().raster.data.to_f64_vec();
+                    KEEP_VALID_PLANES.store(false, Ordering::Relaxed);
+                    let before = CHUNKS_WITHOUT_AND_WITH_PLANES.with(std::cell::Cell::get);
+                    let bare = warp(sources, &options).unwrap().raster.data.to_f64_vec();
+                    let after = CHUNKS_WITHOUT_AND_WITH_PLANES.with(std::cell::Cell::get);
+                    (without, with) = (without + after.0 - before.0, with + after.1 - before.1);
+                    let case = format!(
+                        "{name} {resampling:?} {output_type:?} {kernel_version:?} grid_invariant={grid_invariant} {size:?} {memory_limit}"
+                    );
+                    assert_eq!(bits(bare), bits(masked), "{case}");
+                }
+            }
+            assert!(without > 0, "{name}: no chunk was warped without its validity planes");
+            assert!(with > 0 || !mixed.contains(name), "{name}: no chunk was warped with its validity planes");
+        }
+    }
+
+    /// A warp to a much smaller output keeps the validity planes of a source in memory, and those of
+    /// a source it reads if it is nearest: looking for an invalid pixel would go through many
+    /// source pixels that no kernel reads.
+    #[test]
+    fn small_outputs_do_not_scan_unread_pixels() {
+        let _planes = KEEP_PLANES_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let source = raster(64, 64, [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0], 32631, |c, r| (c + r) as f64);
+        let mut lazy = crate::LazyRaster::from(source.clone());
+        // Whether the warp, of one chunk, dropped the planes.
+        let mut dropped = |in_memory: bool, resampling, size, grid_invariant| {
+            let options = WarpOptions {
+                dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+                src_nodata: Nodata::Values(vec![-9999.0]),
+                resampling,
+                size: Some((size, size)),
+                grid_invariant,
+                ..Default::default()
+            };
+            let before = CHUNKS_WITHOUT_AND_WITH_PLANES.with(std::cell::Cell::get);
+            if in_memory {
+                warp(&[&source], &options).unwrap();
+            } else {
+                warp_lazy_bands_working(&mut lazy, &[1], &options, None, false, None, None).unwrap();
+            }
+            let after = CHUNKS_WITHOUT_AND_WITH_PLANES.with(std::cell::Cell::get);
+            assert_eq!(after.0 - before.0 + after.1 - before.1, 1);
+            after.0 > before.0
+        };
+        for grid_invariant in [false, true] {
+            for in_memory in [false, true] {
+                assert!(!dropped(in_memory, Resampling::Nearest, 8, grid_invariant));
+                assert!(dropped(in_memory, Resampling::Nearest, 64, grid_invariant));
+                assert_eq!(dropped(in_memory, Resampling::Bilinear, 8, grid_invariant), !in_memory);
+                assert!(dropped(in_memory, Resampling::Bilinear, 64, grid_invariant));
+            }
+        }
     }
 
     /// [`short_edges`] holds only for footprints that [`square_scales_above_half`] passes: random
