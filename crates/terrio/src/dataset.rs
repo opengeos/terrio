@@ -2147,11 +2147,11 @@ fn read_gml_stream(path: &str, options: &VectorOpenOptions) -> Result<Option<Vec
             }
             layer.features.extend(features);
         }
-        layers.push(layer);
-    }
-    let mut layers = crate::drivers::vector::keep_in_filter(layers, VectorDriver::GML, options);
-    for layer in &mut layers {
-        options.keep_range(layer);
+        // Filter, then keep the range, before the next layer is read, so a layer's discarded
+        // features are released before the next one is held.
+        let mut kept = crate::drivers::vector::keep_in_filter(vec![layer], VectorDriver::GML, options);
+        kept.iter_mut().for_each(|l| options.keep_range(l));
+        layers.extend(kept);
     }
     Ok(Some(layers))
 }
