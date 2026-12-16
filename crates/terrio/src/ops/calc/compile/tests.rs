@@ -823,3 +823,59 @@ fn float_operations_of_booleans_match_the_interpreter() {
         assert!(check(&[input("A", &a), input("B", &b)], &o), "{calc} did not compile");
     }
 }
+
+/// Float results written to every integer type round half away from zero (half up to an
+/// unsigned type) in the result's float type, saturate at the type's range and give 0 for NaN,
+/// as the interpreter converts them: halves, values just under and over a half, each type's
+/// limits and the next values past them, infinities, NaN and signed zeros, in Float32 and Float64.
+#[test]
+fn float_results_round_and_saturate_to_integer_outputs_as_the_interpreter() {
+    let mut values = vec![
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        0.49999997,
+        -0.49999997,
+        0.5000001,
+        1e30,
+        -1e30,
+        f32::MAX as f64,
+        1e300,
+        -1e300,
+        f64::MIN_POSITIVE,
+    ];
+    for dt in [DataType::U8, DataType::I8, DataType::U16, DataType::I16, DataType::U32, DataType::I32, DataType::U64, DataType::I64] {
+        let (lo, hi) = crate::ops::type_range(dt);
+        for limit in [lo, hi] {
+            values.extend([limit, limit - 0.5, limit + 0.5, limit - 0.4999, limit + 0.4999, limit - 1.0, limit + 1.0]);
+        }
+    }
+    let (w, h) = (values.len(), 1);
+    let grid = Grid { width: w, height: h, geo_transform: [0.0, 1.0, 0.0, 1.0, 0.0, -1.0] };
+    for source in [DataType::F32, DataType::F64] {
+        let data = match source {
+            DataType::F32 => RasterData::F32(values.iter().map(|v| *v as f32).collect()),
+            _ => RasterData::F64(values.clone()),
+        };
+        let ds = build_raster_data(grid, data, 1, None, &crate::crs::SpatialRef::default()).unwrap();
+        for output_type in
+            [DataType::U8, DataType::I8, DataType::U16, DataType::I16, DataType::U32, DataType::I32, DataType::U64, DataType::I64]
+        {
+            let o = CalcOptions {
+                calc: vec!["A * 1.0".into()],
+                output_type: Some(output_type),
+                nodata: CalcNodata::None,
+                ..Default::default()
+            };
+            assert!(check(&[input("A", &ds)], &o), "{source:?} to {output_type:?} compiled");
+        }
+    }
+}
