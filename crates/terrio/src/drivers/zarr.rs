@@ -4456,7 +4456,7 @@ fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, versio
         Ok(chunk)
     };
     // The file of the chunk of the grid index `idx`, in the grid of the array the block belongs to.
-    let chunk_file = |idx: &[usize]| -> Destination {
+    let chunk_file = |idx: &[usize]| -> Result<Destination> {
         let names: Vec<String> = idx.iter().zip(origin).map(|(i, o)| (i + o).to_string()).collect();
         dir.join(&match version {
             // A scalar's one chunk is `0` (v2) or `c` (v3).
@@ -4489,7 +4489,7 @@ fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, versio
             // The block's shards, whole shards of the array (see [`ZarrWriter::write_block`]): the grid
             // index of its first in the array's grid of shards.
             let shard_origin: Vec<usize> = (0..nd).map(|d| origin[d] * a.chunks[d] / shard[d]).collect();
-            let shard_path = |idx: &[usize]| -> Destination {
+            let shard_path = |idx: &[usize]| -> Result<Destination> {
                 let names: Vec<String> = idx.iter().zip(&shard_origin).map(|(i, o)| (i + o).to_string()).collect();
                 dir.join(&format!("c/{}", names.join("/")))
             };
@@ -4498,7 +4498,7 @@ fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, versio
         None => {
             let write_chunk = |k: usize| -> Result<()> {
                 let idx = grid_index(k, &grid);
-                let (chunk, file) = (build_chunk(&idx)?, chunk_file(&idx));
+                let (chunk, file) = (build_chunk(&idx)?, chunk_file(&idx)?);
                 if skips_fill && chunk.chunks_exact(size).all(|v| v == fill.as_slice()) {
                     // A block written again ([`ZarrWriter::write_block`]) may have written the chunk before.
                     return file.remove_file();
@@ -4508,6 +4508,10 @@ fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, versio
                 }
                 file.write(compress(codec, blosc, chunk, size)?)
             };
+            // Uploads wait on the server, not on the cores.
+            if dir.is_remote() {
+                return each(true, total, batch.min(REMOTE_AT_ONCE), write_chunk);
+            }
             for start in (0..total).step_by(batch) {
                 let results = crate::par::map_range_coarse(batch.min(total - start), |i| write_chunk(start + i));
                 results.into_iter().collect::<Result<Vec<()>>>()?;
@@ -4611,7 +4615,7 @@ fn write_array(dir: &Destination, a: &NewArray, compressor: &Compressor, version
         }
     };
     for (name, doc) in &docs {
-        dir.join(name).write_document(doc)?;
+        dir.join(name)?.write_document(doc)?;
     }
     Ok(docs)
 }
@@ -4637,11 +4641,11 @@ fn grid_index(k: usize, grid: &[usize]) -> Vec<usize> {
 /// 4096 x 4096 shard: 16.7 million) cost their entries as well as their bytes. `grid` is the chunk
 /// grid of what is written (a whole array, or a block of whole shards), and `path` gives the file
 /// of each of its shards from the shard's index within it (the block's shard origin added by the
-/// caller).
+/// caller). In an object store, shards are encoded and sent several at once, as many as a batch holds.
 fn write_shards<E, F>(chunks: &[usize], shard: &[usize], grid: &[usize], batch: usize, encode_chunk: E, path: F) -> Result<()>
 where
     E: Fn(&[usize]) -> Result<Option<Vec<u8>>> + Sync,
-    F: Fn(&[usize]) -> Destination,
+    F: Fn(&[usize]) -> Result<Destination> + Sync,
 {
     let per: Vec<usize> = shard.iter().zip(chunks).map(|(s, c)| s / c).collect();
     let shards: Vec<usize> = grid.iter().zip(&per).map(|(g, p)| g.div_ceil(*p)).collect();
@@ -4650,27 +4654,39 @@ where
         let (s, i) = (grid_index(k / inner, &shards), grid_index(k % inner, &per));
         (0..grid.len()).map(|d| s[d] * per[d] + i[d]).collect()
     };
+    let encode_at = |k: usize| -> Result<Option<Vec<u8>>> {
+        let idx = chunk_of(k);
+        if idx.iter().zip(grid).any(|(i, g)| i >= g) { Ok(None) } else { encode_chunk(&idx) }
+    };
+    // `held` is left empty: its chunks are not held beside their shard while that is sent.
+    let write_shard = |s: usize, held: &mut Vec<Option<Vec<u8>>>| -> Result<()> {
+        let file = path(&grid_index(s, &shards))?;
+        if held.iter().all(Option::is_none) {
+            held.clear();
+            // A block written again ([`ZarrWriter::write_block`]) may have written the shard before.
+            return file.remove_file();
+        }
+        let bytes = encode::shard(held);
+        held.clear();
+        file.create_parent()?;
+        file.write(bytes)
+    };
+    let at_once = (batch / inner.max(1)).min(total).min(REMOTE_AT_ONCE);
+    if at_once > 1 && path(&grid_index(0, &shards))?.is_remote() {
+        return each(true, total, at_once, |s| {
+            let mut held = crate::par::map_range_coarse(inner, |i| encode_at(s * inner + i)).into_iter().collect::<Result<Vec<_>>>()?;
+            write_shard(s, &mut held)
+        });
+    }
     let mut held: Vec<Option<Vec<u8>>> = Vec::with_capacity(inner);
     let count = total * inner;
     for start in (0..count).step_by(batch) {
-        let results = crate::par::map_range_coarse(batch.min(count - start), |i| {
-            let idx = chunk_of(start + i);
-            if idx.iter().zip(grid).any(|(i, g)| i >= g) { Ok(None) } else { encode_chunk(&idx) }
-        });
+        let results = crate::par::map_range_coarse(batch.min(count - start), |i| encode_at(start + i));
         for (i, r) in results.into_iter().enumerate() {
             held.push(r?);
-            if held.len() < inner {
-                continue;
+            if held.len() == inner {
+                write_shard((start + i) / inner, &mut held)?;
             }
-            let file = path(&grid_index((start + i) / inner, &shards));
-            if held.iter().any(Option::is_some) {
-                file.create_parent()?;
-                file.write(encode::shard(&held))?;
-            } else {
-                // A block written again ([`ZarrWriter::write_block`]) may have written the shard before.
-                file.remove_file()?;
-            }
-            held.clear();
         }
     }
     Ok(())
@@ -4725,21 +4741,23 @@ fn spatial_attrs(r: &Raster, dims: [&str; 2], attrs: &mut Value) {
     attrs["spatial:bbox"] = json!([x0, y1 - r.rows as f64 * r.cell_size_y, x0 + r.cols as f64 * r.cell_size_x, y1]);
 }
 
+/// A group's metadata documents by file name, added to `meta` (v2) under `prefix`.
+fn group_docs(attrs: &Value, version: Version, meta: &mut serde_json::Map<String, Value>, prefix: &str) -> Vec<(&'static str, Value)> {
+    match version {
+        Version::V2 => {
+            let docs = vec![(".zgroup", json!({"zarr_format": 2})), (".zattrs", attrs.clone())];
+            meta.extend(docs.iter().map(|(name, doc)| (format!("{prefix}{name}"), doc.clone())));
+            docs
+        }
+        Version::V3 => vec![("zarr.json", json!({"zarr_format": 3, "node_type": "group", "attributes": attrs}))],
+    }
+}
+
 /// Writes a group's metadata documents.
 fn write_group(dir: &Destination, attrs: &Value, version: Version, meta: &mut serde_json::Map<String, Value>, prefix: &str) -> Result<()> {
     dir.create_dir()?;
-    match version {
-        Version::V2 => {
-            let zgroup = json!({"zarr_format": 2});
-            dir.join(".zgroup").write_document(&zgroup)?;
-            dir.join(".zattrs").write_document(attrs)?;
-            meta.insert(format!("{prefix}.zgroup"), zgroup);
-            meta.insert(format!("{prefix}.zattrs"), attrs.clone());
-        }
-        Version::V3 => {
-            let group = json!({"zarr_format": 3, "node_type": "group", "attributes": attrs});
-            dir.join("zarr.json").write_document(&group)?;
-        }
+    for (name, doc) in group_docs(attrs, version, meta, prefix) {
+        dir.join(name)?.write_document(&doc)?;
     }
     Ok(())
 }
@@ -4821,7 +4839,7 @@ fn write_level(
     let data = if stream { Samples::Absent } else { Samples::Typed(&r.data) };
     let array =
         NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, data, fill: nodata, dims, attrs, shard: shard.as_deref() };
-    for (file, doc) in write_array(&dir.join(name), &array, compressor, version)? {
+    for (file, doc) in write_array(&dir.join(name)?, &array, compressor, version)? {
         meta.insert(format!("{prefix}{name}/{file}"), doc);
     }
 
@@ -4864,7 +4882,7 @@ fn write_level(
             attrs,
             shard: None,
         };
-        for (file, doc) in write_array(&dir.join(dim), &coord, &(None, Value::Null, None), version)? {
+        for (file, doc) in write_array(&dir.join(dim)?, &coord, &(None, Value::Null, None), version)? {
             meta.insert(format!("{prefix}{dim}/{file}"), doc);
         }
     }
@@ -4888,7 +4906,7 @@ fn write_level(
             attrs: gm,
             shard: None,
         };
-        for (file, doc) in write_array(&dir.join("spatial_ref"), &var, &(None, Value::Null, None), version)? {
+        for (file, doc) in write_array(&dir.join("spatial_ref")?, &var, &(None, Value::Null, None), version)? {
             meta.insert(format!("{prefix}spatial_ref/{file}"), doc);
         }
     }
@@ -5106,7 +5124,23 @@ pub(crate) fn write_with(
     co: &[(String, String)],
     band_metadata: &[crate::BandMetadata],
 ) -> Result<()> {
-    let path = &Destination::new(path);
+    let place = Destination::new(path);
+    write_store(r, nodata, &place, compression, co, band_metadata).inspect_err(|_| {
+        if place.sent_any() {
+            place.warn_of_objects_left();
+        }
+    })
+}
+
+/// [`write_with`] at `path`.
+fn write_store(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Destination,
+    compression: Option<&str>,
+    co: &[(String, String)],
+    band_metadata: &[crate::BandMetadata],
+) -> Result<()> {
     // The last of a repeated option wins, as in the GeoTIFF writer.
     let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
     let version = format_version(co)?;
@@ -5121,6 +5155,12 @@ pub(crate) fn write_with(
         }
     };
     let factors = overview_factors(opt("OVERVIEW_LEVELS").unwrap_or("NONE"), r.cols, r.rows)?;
+    if path.is_remote() && !factors.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "cannot write overviews (OVERVIEW_LEVELS) to '{}': they are written to local Zarr stores only",
+            path.shown()
+        )));
+    }
     let level_names = level_groups(co, r.cols, r.rows)?;
     let per_level = level_names.is_some();
     let resampling = overview_resampling(co)?;
@@ -5130,7 +5170,7 @@ pub(crate) fn write_with(
     let block = block.as_deref();
     let shard = shard_option(r, co, version, block)?;
     let shard = shard.as_deref();
-    if path.exists() {
+    if path.exists()? {
         return Err(Error::InvalidArgument(format!("{} already exists", path.shown())));
     }
     let name = path.array_name();
@@ -5208,10 +5248,11 @@ pub(crate) fn write_with(
         root["zarr_conventions"] = json!(conventions);
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
     }
-    write_group(path, &root, version, &mut meta, "")?;
+    path.create_dir()?;
+    let mut root_docs = group_docs(&root, version, &mut meta, "");
     match &base {
         Some(group) => {
-            let dir = path.join(group);
+            let dir = path.join(group)?;
             write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
             write_level(
                 &dir,
@@ -5232,7 +5273,7 @@ pub(crate) fn write_with(
         None => write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, stream, &mut meta, "")?,
     }
     for ((_, l, _), group) in levels.iter().zip(overviews) {
-        let dir = path.join(group);
+        let dir = path.join(group)?;
         write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
         write_level(
             &dir,
@@ -5252,9 +5293,21 @@ pub(crate) fn write_with(
     }
     if version == Version::V2 {
         let consolidated = json!({"metadata": meta, "zarr_consolidated_format": 1});
-        path.join(".zmetadata").write_document(&consolidated)?;
+        root_docs.reverse();
+        root_docs.push((".zmetadata", consolidated));
     }
-    Ok(())
+    // Last: readers open the store by these (`.zattrs`, then `.zgroup`, then the `.zmetadata` that holds
+    // both), so a store whose write stopped is not read as a whole one.
+    for (name, doc) in &root_docs {
+        path.join(name)?.write_document(doc)?;
+    }
+    let documents = path.take_documents();
+    if stream {
+        // After the chunks: [`ZarrWriter::finish`] sends them.
+        DOCUMENTS.set(documents);
+        return Ok(());
+    }
+    documents.into_iter().try_for_each(|(file, bytes)| file.write(bytes))
 }
 
 /// The samples of overview level `k` of `levels` ([`overview_levels`]) of the raster `r`, from the
@@ -5277,6 +5330,8 @@ thread_local! {
     /// [`ZarrWriter::write_block`]. A flag of the thread rather than a creation option, so that no caller's options
     /// can give a store without its pixels.
     static HEADER_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The metadata documents that [`write_with`] then leaves to [`ZarrWriter::finish`], in an object store.
+    static DOCUMENTS: std::cell::Cell<Vec<(Destination, Vec<u8>)>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// A new Zarr store whose array is written one block at a time, in any order, from several threads,
@@ -5293,12 +5348,18 @@ thread_local! {
 /// The overviews' metadata is written by `create`, so a store whose writer is dropped before `finish` (or
 /// [`remove`](ZarrWriter::remove)) reads its overviews as the fill value, and one with a block written after
 /// `finish` holds stale overviews: the drop warns of either.
+///
+/// In an object store (`s3://`, `az://`), where overviews are refused, the store is not complete when it is created:
+/// `create` writes no metadata document, and `finish` writes them all, by which readers open the store. The objects of
+/// one whose writer is dropped before are left.
 #[derive(Debug)]
 pub struct ZarrWriter {
     /// The store.
     dir: Destination,
     /// The array, in the store.
     array_dir: Destination,
+    /// The metadata documents that [`ZarrWriter::finish`] writes, in an object store.
+    documents: Vec<(Destination, Vec<u8>)>,
     version: Version,
     compressor: Compressor,
     /// The array's shape and chunk shape: `[Y, X]`, or `[Band, Y, X]` with several bands.
@@ -5313,14 +5374,22 @@ pub struct ZarrWriter {
     /// Whether the store was removed: blocks being written (which hold a shared guard) end before it is, and
     /// none is written after, which would bring part of it back.
     removed: std::sync::RwLock<bool>,
-    /// Whether [`ZarrWriter::finish`] wrote the overviews.
+    /// Whether [`ZarrWriter::finish`] wrote the overviews, and the metadata documents of an object store.
     finished: std::sync::atomic::AtomicBool,
+    /// Whether [`ZarrWriter::finish`] was called on a store in an object store, which then takes no more blocks.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for ZarrWriter {
     fn drop(&mut self) {
         let removed = *self.removed.read().unwrap_or_else(|e| e.into_inner());
-        if !self.levels.is_empty() && !removed && !self.finished.load(std::sync::atomic::Ordering::Acquire) {
+        if removed || self.finished.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if self.dir.is_remote() {
+            // Never empty: `create` sent the coordinates.
+            self.dir.warn_of_objects_left();
+        } else if !self.levels.is_empty() {
             crate::warnings::warn(format!(
                 "the Zarr store {} was left without its overviews (ZarrWriter::finish was not called after its last block): they read as the fill value, or are stale",
                 self.dir.shown()
@@ -5372,10 +5441,11 @@ impl ZarrWriter {
     ///
     /// # Errors
     /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster),
-    /// or the store cannot be written (what was created is removed).
+    /// or the store cannot be written (what was created is removed, but in an object store, which a warning says).
     pub fn create(path: &str, header: &RasterDataset, options: &crate::RasterWriteOptions) -> Result<Self> {
         let dir = Destination::new(Path::new(path));
-        let existed = dir.exists();
+        // An object store's prefix is checked by the write, which deletes nothing there.
+        let existed = dir.is_remote() || dir.exists()?;
         let mut o = options.clone();
         o.driver = Some(RasterDriver::Zarr);
         // Refused before anything is created.
@@ -5399,8 +5469,8 @@ impl ZarrWriter {
         let shard = shards(&shape, &chunks)?;
         let name = dir.array_name();
         let array_dir = match &group {
-            Some(group) => dir.join(group).join(&name),
-            None => dir.join(&name),
+            Some(group) => dir.join(group)?.join(&name)?,
+            None => dir.join(&name)?,
         };
         // The overviews, as the write gives them (it refused their options otherwise), in their groups.
         let opt = |key: &str| o.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
@@ -5412,7 +5482,7 @@ impl ZarrWriter {
                 let (shape, chunks) = array_extent(&level, block.as_deref());
                 let shard = shards(&shape, &chunks)?;
                 let group = names.as_ref().map_or_else(|| format!("ovr_{f}x"), |names| names[k + 1].clone());
-                Ok(WriterLevel { array_dir: dir.join(&group).join(&name), shape, chunks, shard, step })
+                Ok(WriterLevel { array_dir: dir.join(&group)?.join(&name)?, shape, chunks, shard, step })
             })
             .collect::<Result<_>>()?;
         // Cleared on the way out, a panic included, so that the thread's later writes have their chunks.
@@ -5431,7 +5501,7 @@ impl ZarrWriter {
             // A store the write never made (its parent is not a directory, say) is no warning.
             if !existed
                 && let Err(cleanup) = dir.remove_all()
-                && dir.exists()
+                && dir.exists().unwrap_or(true)
             {
                 crate::warnings::warn(format!("the incomplete Zarr store {path} was not removed: {cleanup}"));
             }
@@ -5440,6 +5510,7 @@ impl ZarrWriter {
         Ok(Self {
             dir,
             array_dir,
+            documents: DOCUMENTS.take(),
             version,
             compressor,
             shape,
@@ -5450,6 +5521,7 @@ impl ZarrWriter {
             levels,
             removed: std::sync::RwLock::new(false),
             finished: std::sync::atomic::AtomicBool::new(false),
+            closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -5473,8 +5545,8 @@ impl ZarrWriter {
     /// # Errors
     /// When the block is not made of whole units of [`block_shape`](ZarrWriter::block_shape), chunks or shards (it
     /// starts on such a boundary, and ends on one or at the array's edge), lies beyond the array, or does not match
-    /// the data type or the number of samples. A failed write may leave some of the block's chunks (or shards)
-    /// written.
+    /// the data type or the number of samples; in an object store, after [`ZarrWriter::finish`]. A failed write may
+    /// leave some of the block's chunks (or shards) written.
     pub fn write_block(&self, offset: [usize; 3], shape: [usize; 3], data: &RasterData) -> Result<()> {
         let skip = 3 - self.shape.len();
         if offset[..skip].iter().any(|o| *o != 0) || shape[..skip].iter().any(|n| *n != 1) {
@@ -5507,8 +5579,14 @@ impl ZarrWriter {
         if *removed {
             return Err(Error::InvalidArgument("the store was removed".into()));
         }
+        // Readers may already open the store, and would read the fill value for a chunk whose upload fails.
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::InvalidArgument("no block is written to an object store once `finish` was called".into()));
+        }
         // Overviews written before this block are stale until `finish` writes them again.
-        self.finished.store(false, std::sync::atomic::Ordering::Release);
+        if !self.levels.is_empty() {
+            self.finished.store(false, std::sync::atomic::Ordering::Release);
+        }
         let origin: Vec<usize> = offset.iter().zip(&self.chunks).map(|(o, c)| o / c).collect();
         let block = NewArray {
             shape,
@@ -5525,7 +5603,7 @@ impl ZarrWriter {
 
     /// Writes the overviews of `OVERVIEW_LEVELS`, once every block is written: each from the level above it, read
     /// back from the store a strip of rows at a time, so that no level is held whole. Without overviews, there is
-    /// nothing to write.
+    /// nothing to write. In an object store, this writes the metadata documents, which make the objects a store.
     ///
     /// # Errors
     /// When the store was removed, or a level cannot be read or written (some of its chunks may be written).
@@ -5537,12 +5615,17 @@ impl ZarrWriter {
     /// default, as many as about 64 MB of it holds), and writing each level in strips of `strip` rows rounded up to
     /// whole chunk or shard rows (by default, about 64 MB, or one chunk or shard row when that is larger).
     fn finish_reading(&self, per_read: Option<usize>, strip: Option<usize>) -> Result<()> {
+        if self.dir.is_remote() {
+            // The blocks being written (which hold a shared guard) end before the documents are sent.
+            let _none = self.removed.write().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, std::sync::atomic::Ordering::Release);
+        }
         let removed = self.removed.read().unwrap_or_else(|e| e.into_inner());
         if *removed {
             return Err(Error::InvalidArgument("the store was removed".into()));
         }
         for (k, level) in self.levels.iter().enumerate() {
-            let above = read_array(&if k == 0 { &self.array_dir } else { &self.levels[k - 1].array_dir }.reader())?;
+            let above = read_array(&if k == 0 { &self.array_dir } else { &self.levels[k - 1].array_dir }.reader()?)?;
             let step = &level.step;
             let ((w, h), (aw, ah)) = (step.size, step.above);
             let nd = level.shape.len();
@@ -5595,6 +5678,7 @@ impl ZarrWriter {
                 write_chunks(&level.array_dir, &array, &self.compressor, self.version, &origin)?;
             }
         }
+        self.documents.iter().try_for_each(|(file, bytes)| file.write(bytes.clone()))?;
         self.finished.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -5604,7 +5688,8 @@ impl ZarrWriter {
     ///
     /// # Errors
     /// When part of the store could not be removed (it is left; no block is written to it after this call), or
-    /// it was removed before: a second call removes nothing, not even a store made at the path since.
+    /// it was removed before: a second call removes nothing, not even a store made at the path since. The objects
+    /// sent to an object store are always left.
     pub fn remove(&self) -> Result<()> {
         let mut removed = self.removed.write().unwrap_or_else(|e| e.into_inner());
         if *removed {
