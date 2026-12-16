@@ -107,7 +107,7 @@ def in_dtype_range(value: float, dtype: DTypeLike) -> bool:
     Returns:
         bool: True when the value is in the type's range.
     """
-    dt = np.dtype(dtype)
+    dt: np.dtype[Any] = np.dtype(dtype)
     if dt.kind in "fc":
         if np.isnan(value) or np.isinf(value):
             return True

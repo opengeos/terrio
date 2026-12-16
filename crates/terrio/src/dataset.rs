@@ -2620,8 +2620,12 @@ fn write_raster_with_nodata(
     options: &RasterWriteOptions,
     sidecar: Option<&[Option<f64>]>,
 ) -> Result<()> {
-    ensure_writable_location(path)?;
-    let driver = match options.driver.or_else(|| RasterDriver::for_extension(path)) {
+    let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
+    // Only the Zarr writer writes to object stores: a store is many objects, each sent whole.
+    if driver != Some(RasterDriver::Zarr) || crate::vsi::Node::writable_prefix(path).is_none() {
+        ensure_writable_location(path)?;
+    }
+    let driver = match driver {
         Some(d) => d,
         None => {
             // With the GDAL backend, the GDAL driver of the extension (`.ntf`: NITF).

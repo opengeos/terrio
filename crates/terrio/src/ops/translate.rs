@@ -996,7 +996,8 @@ fn write_zarr_by_strips(
     .and_then(|()| out.finish());
     if let Err(e) = written {
         if let Err(cleanup) = out.remove() {
-            crate::warnings::warn(format!("the incomplete Zarr store {path} was not removed: {cleanup}"));
+            let shown = crate::vfs::shown_local_path(path);
+            crate::warnings::warn(format!("the incomplete Zarr store {shown} was not removed: {cleanup}"));
         }
         return Err(e);
     }

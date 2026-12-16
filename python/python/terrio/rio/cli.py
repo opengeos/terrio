@@ -3428,6 +3428,15 @@ def cmd_calc(args: argparse.Namespace, env: Any) -> None:
             src = sources[idx]
             return rasterio.band(src, i) if i else [rasterio.band(src, j) for j in src.indexes]
 
+        def band(d: Any, i: Any) -> Any:
+            return get_bands(d, i)
+
+        def bands(d: Any) -> Any:
+            return get_bands(d)
+
+        def take(a: Any, idx: Any) -> Any:
+            return numpy.take(a, idx - 1, axis=0)
+
         def asarray(*a: Any) -> Any:
             if len(a) == 1 and hasattr(a[0], "__iter__"):
                 return numpy.asanyarray(list(a[0]))
@@ -3480,10 +3489,10 @@ def cmd_calc(args: argparse.Namespace, env: Any) -> None:
 
         funcs: dict[str, Callable[..., Any]] = {
             "asarray": asarray,
-            "take": lambda a, idx: numpy.take(a, idx - 1, axis=0),
+            "take": take,
             "read": read_array,
-            "band": lambda d, i: get_bands(d, i),
-            "bands": lambda d: get_bands(d),
+            "band": band,
+            "bands": bands,
             "fillnodata": fillnodata,
             "sieve": calc_sieve,
         }
