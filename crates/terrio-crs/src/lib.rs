@@ -3610,6 +3610,8 @@ impl Transformer {
                     self.check_vertical_policy(!v.models.is_empty())?;
                 }
             }
+            // PROJ names the ballpark vertical step before the horizontal one: record it first.
+            route::note(None, false, route::OpKind::Vertical);
             // The height runs through the horizontal transformation, which keeps it unless PROJ
             // runs it between geographic 3D CRSs, in the vertical CRS's unit, where PROJ's
             // pipeline converts it: to and from NAD27 / Texas North + NGVD29 height (ftUS)
@@ -3620,7 +3622,6 @@ impl Transformer {
             };
             let (tx, ty, h) = self.transform_2d(x, y, h, t)?;
             self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
-            route::note(None, false, route::OpKind::Vertical);
             if let Some((lon, lat)) = self.dst.unproject(tx, ty) {
                 self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), datum::Point { lon, lat, h, t });
             }
