@@ -317,6 +317,36 @@ pub fn encode_wkb_optional_srid(geometry: &Geometry, srid: Option<i32>) -> Vec<u
     }
 }
 
+/// Returns whether reprojection from `src` to `dst` with `options` is an exact identity transform
+/// (same known CRS and no differing or one-sided coordinate epochs).
+pub fn is_identity_reprojection(
+    src: &crate::crs::SpatialRef,
+    dst: &crate::crs::SpatialRef,
+    options: &crate::crs::TransformOptions,
+) -> bool {
+    crate::vector::geometry::is_identity_transform(src, dst, options)
+}
+
+/// Reprojects WKB/EWKB geometries in parallel using a caller-supplied [`crate::crs::Transformer`],
+/// preserving circular-arc control points and Z/M dimensions.
+///
+/// Writes ISO WKB when `srid` is `None`, or PostGIS EWKB with `srid` when `Some`.
+pub fn reproject_wkb_many_with_transformer<B: AsRef<[u8]> + Sync>(
+    items: &[Option<B>],
+    transformer: &crate::crs::Transformer,
+    srid: Option<i32>,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let out = map_opt_many(items, |bytes| {
+        let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
+        let projected = transformer.transform_geometry_unchecked(&geom)?;
+        Ok(encode_wkb_optional_srid(&projected, srid))
+    });
+    let out = out?;
+    transformer.check_policy()?;
+    transformer.flush_warnings();
+    Ok(out)
+}
+
 /// Reprojects WKB/EWKB geometries in parallel using a single [`crate::crs::Transformer`],
 /// preserving circular-arc control points and Z/M dimensions.
 ///
@@ -328,20 +358,12 @@ pub fn reproject_wkb_many<B: AsRef<[u8]> + Sync>(
     options: &crate::crs::TransformOptions,
     srid: Option<i32>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
-    if crate::vector::geometry::is_identity_transform(src, dst, options) {
+    if is_identity_reprojection(src, dst, options) {
         return map_opt_many(items, |bytes| {
             let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
             Ok(encode_wkb_optional_srid(&geom, srid))
         });
     }
     let t = crate::crs::Transformer::with_options(src, dst, options)?;
-    let out = map_opt_many(items, |bytes| {
-        let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
-        let projected = t.transform_geometry_unchecked(&geom)?;
-        Ok(encode_wkb_optional_srid(&projected, srid))
-    });
-    t.flush_warnings();
-    let out = out?;
-    t.check_policy()?;
-    Ok(out)
+    reproject_wkb_many_with_transformer(items, &t, srid)
 }

@@ -847,7 +847,7 @@ pub(crate) fn is_identity_transform(
     options: &crate::crs::TransformOptions,
 ) -> bool {
     let same_epoch = match (options.source_coordinate_epoch, options.target_coordinate_epoch) {
-        (Some(from), Some(to)) => from == to,
+        (Some(from), Some(to)) => from.is_finite() && from == to,
         (None, None) => true,
         _ => false,
     };

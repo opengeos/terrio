@@ -150,6 +150,7 @@ __all__ = [
     "gcp_transform",
     "write_copy_vrt",
     "RpcTransformer",
+    "Transformer",
     "FeatureStream",
     "open_stream",
     "check_coverage",
@@ -2265,6 +2266,34 @@ def wkb_to_geojson(
     rfc7946: bool = False,
     max_angle_step_deg: float | None = None,
 ) -> list[str | None]: ...
+@final
+class Transformer:
+    def __new__(
+        cls,
+        src_crs: str,
+        dst_crs: str,
+        *,
+        s_coord_epoch: float | None = None,
+        t_coord_epoch: float | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool = False,
+        promote_to_3d: bool = False,
+    ) -> Transformer: ...
+    @property
+    def src_crs(self) -> str: ...
+    @property
+    def dst_crs(self) -> str: ...
+    @property
+    def is_identity(self) -> bool: ...
+    def inverse(self) -> Transformer: ...
+    def transform_geometry(self, geometry: Geometry) -> Geometry: ...
+    @overload
+    def transform_wkb(
+        self, wkb: bytes | bytearray | memoryview, *, srid: int | None = None
+    ) -> bytes: ...
+    @overload
+    def transform_wkb(self, wkb: Any, *, srid: int | None = None) -> Any: ...
+
 @overload
 def reproject_wkb(
     wkb: bytes | bytearray | memoryview,

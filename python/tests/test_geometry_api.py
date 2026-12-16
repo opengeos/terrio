@@ -530,3 +530,75 @@ def test_is_curved_arcs_only_and_has_arcs() -> None:
             wkt
         )
         assert terrio.is_curved_wkb(wkb, arcs_only=True) is bool(g_gdal.HasCurveGeometry(True)), wkt
+
+
+def test_reusable_transformer_matches_reproject_wkb_and_handles_all_inputs():
+    square = "POLYGON (({0} {1}, {2} {1}, {2} {3}, {0} {3}, {0} {1}))"
+    geoms = [
+        terrio.Geometry.from_wkt(square.format(565000 + i * 10, 5935000, 565010 + i * 10, 5935010))
+        for i in range(5)
+    ]
+    wkbs = [g.to_wkb() for g in geoms]
+
+    tx = terrio.Transformer("EPSG:25832", "EPSG:4326")
+    assert tx.src_crs == "EPSG:25832"
+    assert tx.dst_crs == "EPSG:4326"
+    assert not tx.is_identity
+    assert "EPSG:25832" in repr(tx) and "EPSG:4326" in repr(tx)
+
+    # Single WKB bytes match reproject_wkb identically.
+    single_out = [tx.transform_wkb(w) for w in wkbs]
+    ref_out = [terrio.reproject_wkb(w, "EPSG:25832", "EPSG:4326") for w in wkbs]
+    assert single_out == ref_out
+
+    # Sequence with None and optional srid match reproject_wkb.
+    seq_in = [wkbs[0], None, wkbs[1]]
+    assert tx.transform_wkb(seq_in, srid=4326) == terrio.reproject_wkb(
+        seq_in, "EPSG:25832", "EPSG:4326", srid=4326
+    )
+
+    # transform_geometry matches Geometry.reproject.
+    assert (
+        tx.transform_geometry(geoms[0]).to_wkb()
+        == geoms[0].reproject("EPSG:25832", "EPSG:4326").to_wkb()
+    )
+
+    # inverse() round-trips coordinates back to EPSG:25832.
+    inv = tx.inverse()
+    assert (inv.src_crs, inv.dst_crs) == ("EPSG:4326", "EPSG:25832")
+    roundtrip = terrio.Geometry.from_wkb(inv.transform_wkb(single_out[0]))
+    orig_b = geoms[0].bounds
+    rt_b = roundtrip.bounds
+    assert orig_b is not None and rt_b is not None
+    assert all(abs(a - b) < 1e-4 for a, b in zip(orig_b, rt_b, strict=True))
+
+    # Identity transformer fast path preserves WKB and handles srid.
+    ident = terrio.Transformer("EPSG:25832", "EPSG:25832")
+    assert ident.is_identity
+    assert ident.transform_wkb(wkbs[0]) == wkbs[0]
+    assert ident.transform_wkb([wkbs[0], None]) == [wkbs[0], None]
+    assert ident.transform_geometry(geoms[0]).to_wkb() == wkbs[0]
+    ewkb = ident.transform_wkb(wkbs[0], srid=25832)
+    _, srid = terrio.Geometry.from_ewkb(ewkb)
+    assert srid == 25832
+
+    # Invalid CRS is refused at construction.
+    with pytest.raises(terrio.CRSError):
+        terrio.Transformer("NOT_A_CRS", "EPSG:4326")
+
+    # GeoArrow binary array updates CRS metadata.
+    pa = pytest.importorskip("pyarrow")
+    import json
+
+    arr = pa.array([wkbs[0], None, wkbs[1]], type=pa.binary())
+    field = pa.field(
+        "geometry",
+        pa.binary(),
+        metadata={
+            b"ARROW:extension:name": b"geoarrow.wkb",
+            b"ARROW:extension:metadata": json.dumps({"crs": "EPSG:25832"}).encode(),
+        },
+    )
+    table = pa.table([arr], schema=pa.schema([field]))
+    out_arr = pa.array(tx.transform_wkb(table.column(0).combine_chunks()))
+    assert out_arr.to_pylist() == [single_out[0], None, single_out[1]]
