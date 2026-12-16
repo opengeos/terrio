@@ -1139,7 +1139,7 @@ def open_stac(
             raise NoDataInBounds("no item's footprint touches the geometry")
     # Of the items kept: a dropped item needs no asset.
     names = _asset_names(dicts, assets)
-    if unknown := sorted(by_key.keys() - {*names, "*"}):
+    if unknown := sorted(by_key.keys() - {*names, "*"}, key=str):
         raise ValueError(f"resampling is given for assets that are not read: {unknown}")
     rest = by_key.get("*", Resampling.nearest)
     methods = {name: by_key.get(name, rest) for name in names}
