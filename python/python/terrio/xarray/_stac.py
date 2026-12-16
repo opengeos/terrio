@@ -29,7 +29,7 @@ from terrio.rio.dtypes import _gdal_typename
 from terrio.rio.enums import Resampling
 from terrio.rio.env import Env
 from terrio.rio.env import _stack as _env_stack
-from terrio.rio.errors import TransformError
+from terrio.rio.errors import CRSError, TransformError
 from terrio.rio.io import _terrio_path
 from terrio.rio.warp import _WARP_NAMES, _WINDOW_TYPES, _crs_text
 from terrio.xarray._crs import crs_from_user_input
@@ -42,6 +42,14 @@ from terrio.xarray.exceptions import NoDataInBounds
 _SIZE_TOLERANCE = 1e-9
 _ORIGIN_TOLERANCE = 1e-3
 _OPEN_THREADS = 16
+# The methods that interpolate at a pixel's centre, which is then in the source.
+_POINT_METHODS = (
+    Resampling.nearest,
+    Resampling.bilinear,
+    Resampling.cubic,
+    Resampling.cubic_spline,
+    Resampling.lanczos,
+)
 # A variable of more chunks warns: dask needs over 1 kB for each before anything is read.
 _MANY_CHUNKS = 500_000
 
@@ -447,14 +455,17 @@ def _region(geometry: Any, crs: Any) -> Any:
 def _footprint_hits(bbox: Sequence[float] | None, area: tuple[float, float, float, float]) -> bool:
     """Whether an item's footprint (`bbox`, EPSG:4326) can touch an area (EPSG:4326).
 
-    Footprints without a usable bbox, or across the antimeridian, are kept.
+    Footprints without a usable bbox, or across the antimeridian, are kept. Longitudes a full turn
+    apart are the same place: an area at 181 degrees touches a footprint at -179.
     """
     if bbox is None or len(bbox) not in (4, 6):
         return True
     west, south, east, north = (bbox[0], bbox[1], bbox[-3], bbox[-2]) if len(bbox) == 6 else bbox
     if west > east or area[0] > area[2]:
         return True
-    return not (east < area[0] or west > area[2] or north < area[1] or south > area[3])
+    if north < area[1] or south > area[3]:
+        return False
+    return any(east >= area[0] + turn and west <= area[2] + turn for turn in (-360, 0, 360))
 
 
 def _open_all(entries: list[_Entry]) -> None:
@@ -552,14 +563,39 @@ def _lattice(ref: _Entry, entry: _Entry) -> tuple[int, int]:
     return round(row), round(col)
 
 
-def _extent(entry: _Entry) -> tuple[float, float, float, float]:
-    """The (left, bottom, right, top) of an entry, in its CRS."""
+def _extent(entry: _Entry, reach: float = 0.0) -> tuple[float, float, float, float]:
+    """The (left, bottom, right, top) of an entry, in its CRS, `reach` larger on each side."""
     assert entry.transform is not None and entry.shape is not None
     t = entry.transform
     corners = [(c, w) for c in (0, entry.shape[1]) for w in (0, entry.shape[0])]
     xs = [t.a * c + t.b * w + t.c for c, w in corners]
     ys = [t.d * c + t.e * w + t.f for c, w in corners]
-    return min(xs), min(ys), max(xs), max(ys)
+    return min(xs) - reach, min(ys) - reach, max(xs) + reach, max(ys) + reach
+
+
+def _reach(ref: _Entry, entry: _Entry) -> float:
+    """How far from an entry, in its CRS, a pixel of the reference's lattice can still take from it.
+
+    The methods that gather the source pixels under a pixel (average, mode, max...) take those of
+    the box around its footprint on the entry's grid: two footprints hold it, however turned.
+    """
+    assert ref.transform is not None
+    left, bottom, right, top = _extent(entry)
+    xs, ys = (
+        a.ravel() for a in np.meshgrid(np.linspace(left, right, 5), np.linspace(bottom, top, 5))
+    )
+    dx, dy = ref.transform.a, ref.transform.e
+    try:
+        px, py = (np.asarray(v) for v in warp.transform(entry.crs, ref.crs, xs, ys))
+        (x0, y0), *moved = [
+            tuple(np.asarray(v) for v in warp.transform(ref.crs, entry.crs, px + sx, py + sy))
+            for sx, sy in ((0.0, 0.0), (dx, 0.0), (-dx, 0.0), (0.0, dy), (0.0, -dy))
+        ]
+    except (TransformError, CRSError):
+        return 0.0  # it has no box in the other CRS either
+    east, west, down, up = (np.hypot(x - x0, y - y0) for x, y in moved)
+    # The shorter of two opposite steps: at the antimeridian one comes back a world away.
+    return 2 * float(np.minimum(east, west).max() + np.minimum(down, up).max())
 
 
 def _bounds_in(
@@ -568,33 +604,57 @@ def _bounds_in(
     """Bounds in another CRS, or None when their edges do not bound them there.
 
     The edges of a world image, or of one around a pole, can be inside it in another CRS, or
-    partly outside of the CRS's domain. Its inner points tell.
+    partly outside of the CRS's domain. An image across the antimeridian is on both sides of a
+    world CRS, up to edges that no point need be near. Its inner points tell.
     """
     xs, ys = np.meshgrid(np.linspace(*bounds[::2], 21), np.linspace(*bounds[1::2], 21))
     try:
         px, py = warp.transform(src_crs, dst_crs, xs.ravel(), ys.ravel())
         box = warp.transform_bounds(src_crs, dst_crs, *bounds, densify_pts=101)
-    except TransformError:  # a point outside of the domain
+    except (TransformError, CRSError):  # a point outside of the domain
         return None
-    slack = 1e-6 * max(box[2] - box[0], box[3] - box[1])
+    width, height = box[2] - box[0], box[3] - box[1]
+    slack = 1e-6 * max(width, height)
     inside = (
         box[0] - slack <= min(px)
         and max(px) <= box[2] + slack
         and box[1] - slack <= min(py)
         and max(py) <= box[3] + slack
     )
+    # A step of the 20 across over half of the box, and back from the others, is a jump to the
+    # other side (one that goes on the same way is stretched, as near the poles in Mercator).
+    for points, size in ((px, width), (py, height)):
+        for axis in (0, 1):
+            steps = np.diff(np.asarray(points).reshape(21, 21), axis=axis)
+            turns = (steps.min(axis=axis) < 0) & (steps.max(axis=axis) > 0)
+            inside = inside and not np.any(turns & (np.abs(steps).max(axis=axis) > size / 2))
     return box if inside else None
 
 
-def _warped_box(ref: _Entry, entry: _Entry) -> tuple[int, int, int, int] | None:
+def _past_edge(crs: Any, bounds: tuple[float, float, float, float]) -> bool:
+    """Whether bounds go over the antimeridian in a world CRS, as a grid from 0 to 360 degrees.
+
+    What is there also has other coordinates, those that a transform gives: boxes cannot tell.
+    """
+    if crs.is_geographic:
+        return bounds[0] < -180 or bounds[2] > 180
+    xs, ys = (a.ravel() for a in np.meshgrid(bounds[::2], bounds[1::2]))
+    try:
+        back, _ = warp.transform("EPSG:4326", crs, *warp.transform(crs, "EPSG:4326", xs, ys))
+    except (TransformError, CRSError):  # a corner outside of the domain: it may
+        return True
+    return not np.abs(np.asarray(back) - xs).max() <= 0.01 * (bounds[2] - bounds[0])
+
+
+def _warped_box(ref: _Entry, entry: _Entry, reach: float = 0.0) -> tuple[int, int, int, int] | None:
     """The (row0, row1, col0, col1) an entry in another CRS covers on the reference's lattice.
 
-    A pixel larger on each side: its edges curve in the reference's CRS. None when it has no
-    such box (`_bounds_in`).
+    `reach` (`_reach`) and a pixel larger on each side: its edges curve in the reference's CRS.
+    None when it has no such box (`_bounds_in`).
     """
     assert ref.transform is not None
     r = ref.transform
-    box = _bounds_in(entry.crs, ref.crs, _extent(entry))
+    box = _bounds_in(entry.crs, ref.crs, _extent(entry, reach))
     if box is None:
         return None
     cols = sorted((x - r.c) / r.a for x in (box[0], box[2]))
@@ -607,13 +667,15 @@ def _warped_box(ref: _Entry, entry: _Entry) -> tuple[int, int, int, int] | None:
     )
 
 
-def _meets(entry: _Entry, crs: CRS, bounds: tuple[float, float, float, float]) -> bool:
+def _meets(
+    entry: _Entry, crs: CRS, bounds: tuple[float, float, float, float], reach: float
+) -> bool:
     """Whether an entry's extent can meet bounds in another CRS, seen from the entry's CRS.
 
     With the same test in the other CRS, it leaves out the bounds in an empty corner of the box
     of an entry whose grid is turned there.
     """
-    left, bottom, right, top = _extent(entry)
+    left, bottom, right, top = _extent(entry, reach)
     b = _bounds_in(crs, entry.crs, bounds)
     return b is None or (b[0] < right and b[2] > left and b[1] < top and b[3] > bottom)
 
@@ -733,7 +795,8 @@ def open_stac(
     tiles it needs only, from local files or remote COGs.
 
     The earliest item kept (the first item, below; with `dst_crs`, the earliest one in it, if
-    any) sets each asset's data type, nodata value and chunk alignment. The data type is that of
+    any) sets each asset's data type, nodata value and chunk alignment (when every item kept is
+    reprojected, the chunks start at the cube's first pixel). The data type is that of
     its file (an item with another data type raises an error when read); the nodata value
     (`_FillValue`) is its `raster:bands` nodata, else its file's (another value in a later item is
     not detected); pixels no item covers are filled with it (0 without nodata). Only the first
@@ -834,7 +897,7 @@ def open_stac(
             ]
             same = next((e for e in others if e.known and e.crs == dst_crs), None)
             if same is None:
-                _open_all([e for e in others if not e.known])
+                _open_all([e for e in others if not e.known and e.crs in (None, dst_crs)])
                 same = next((e for e in others if e.crs == dst_crs), None)
             entries += others
         if same is None:
@@ -859,14 +922,27 @@ def open_stac(
     grid_crs, ref_wkt = ref.crs, ref.crs.to_wkt()
     t0 = ref.transform
 
+    # How far around each reprojected entry the method takes pixels from it.
+    reach = {
+        (i, name): _reach(ref, entry) if method not in _POINT_METHODS else 0.0
+        for i, rec in enumerate(records)
+        for name, entry in rec.entries.items()
+        if (i, name) not in lattice
+    }
+
     def pixel_box(i: int, name: str) -> tuple[int, int, int, int] | None:
         """(row0, row1, col0, col1) of an item's asset on the lattice, None when unknown."""
         if (i, name) not in lattice:
-            return _warped_box(ref, records[i].entries[name])
+            return _warped_box(ref, records[i].entries[name], reach[i, name])
         row, col = lattice[i, name]
         shape = records[i].entries[name].shape
         assert shape is not None
         return row, row + shape[0], col, col + shape[1]
+
+    def cube_bounds() -> tuple[float, float, float, float]:
+        xs = sorted(t0.c + c * t0.a for c in (col0, col1))
+        ys = sorted(t0.f + r * t0.e for r in (row0, row1))
+        return xs[0], ys[0], xs[1], ys[1]
 
     if area is not None:
         xmin, ymin, xmax, ymax = warp.transform_bounds(area.crs_wkt, ref_wkt, *area.bounds)
@@ -876,15 +952,17 @@ def open_stac(
         row0, row1 = math.floor(round(rows[0], 6)), math.ceil(round(rows[1], 6))
         col0, col1 = math.floor(round(cols[0], 6)), math.ceil(round(cols[1], 6))
         row1, col1 = max(row1, row0 + 1), max(col1, col0 + 1)
-        xs = sorted(t0.c + c * t0.a for c in (col0, col1))
-        ys = sorted(t0.f + r * t0.e for r in (row0, row1))
-        bounds = (xs[0], ys[0], xs[1], ys[1])
+        bounds = cube_bounds()
+        past = _past_edge(grid_crs, bounds)
 
         def in_area(i: int, name: str) -> bool:
+            entry = records[i].entries[name]
+            if (i, name) not in lattice and (past or _past_edge(entry.crs, _extent(entry))):
+                return True
             b = pixel_box(i, name)
             if b is not None and not (b[0] < row1 and b[1] > row0 and b[2] < col1 and b[3] > col0):
                 return False
-            return (i, name) in lattice or _meets(records[i].entries[name], grid_crs, bounds)
+            return (i, name) in lattice or _meets(entry, grid_crs, bounds, reach[i, name])
 
         keep = [i for i in range(len(records)) if any(in_area(i, n) for n in names)]
         if not keep:
@@ -897,11 +975,12 @@ def open_stac(
             if box is None:
                 raise ValueError(
                     f"item {records[i].id!r} has no bounds in {grid_crs.to_string()} (it is too "
-                    "large for it): pass geometry, the area the cube covers"
+                    "large for it, or across its edge): pass geometry, the area the cube covers"
                 )
             boxes.append(box)
         row0, row1 = min(b[0] for b in boxes), max(b[1] for b in boxes)
         col0, col1 = min(b[2] for b in boxes), max(b[3] for b in boxes)
+        past = len(lattice) < len(boxes) and _past_edge(grid_crs, cube_bounds())
     keep.sort(key=lambda i: (records[i].time, records[i].id))
     shape = (len(keep), row1 - row0, col1 - col0)
     transform = Affine(t0.a, 0.0, t0.c + col0 * t0.a, 0.0, t0.e, t0.f + row0 * t0.e)
@@ -948,7 +1027,8 @@ def open_stac(
             )
             pools.append(pool)
             # An item without a known box may be anywhere: each chunk's source window tells.
-            top, bottom, left, right = pixel_box(i, name) or (row0, row1, col0, col1)
+            box = None if past and (i, name) not in lattice else pixel_box(i, name)
+            top, bottom, left, right = box or (row0, row1, col0, col1)
             parts.append((pool, top - row0, left - col0, bottom - top, right - left))
             if (i, name) in lattice:
                 warps.append(None)

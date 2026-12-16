@@ -1085,3 +1085,99 @@ def test_an_item_in_dst_crs_the_area_misses_sets_the_grid(items, next_zone, cog_
     assert ds.red.values.any()
     with pytest.raises(ValueError, match=r"no item is in dst_crs.*EPSG:32631, EPSG:32632"):
         txr.open_stac([home, other], ["red"], **{**kw, "dst_crs": "EPSG:3857"})
+
+
+@pytest.mark.parametrize("framed", [False, True])
+@pytest.mark.parametrize("resampling", ["nearest", "average", "max", "mode"])
+def test_the_edge_pixels_of_a_turned_item_are_read(tmp_path, framed, resampling):
+    from terrio.rio.warp import transform
+
+    # Near the pole a pixel of the cube is long and flat on the item's turned grid: the methods
+    # that gather the pixels under it reach further than the item's own box.
+    (x,), (y,) = transform("EPSG:4326", "EPSG:32634", [22.0], [83.9])
+    home = Affine(20.0, 0.0, round(x, -1), 0.0, -20.0, round(y, -1))
+    turned = Affine.translation(22.0, 83.9) * Affine.rotation(20) * Affine.scale(2e-4, -2e-4)
+    cube = []
+    for name, crs, grid in (("home", "EPSG:32634", home), ("turned", "EPSG:4326", turned)):
+        _write(tmp_path / f"{name}.tif", 1, grid, crs=crs, size=60)
+        href = str(tmp_path / f"{name}.tif")
+        kw = dict(crs=crs, size=60, bbox=[20, 83, 24, 85])
+        cube.append(_item(name, "2023-07-05T00:00:00Z", lambda n, b, h=href: h, grid, **kw))
+    frame = (home.c - 2000, home.f - 4000, home.c + 4000, home.f + 4000)
+    kw = dict(dst_crs="EPSG:32634", resampling=resampling, chunks=(1, 50, 50))
+    ds = txr.open_stac(cube, ["red"], geometry=frame if framed else None, crs="EPSG:32634", **kw)
+    expected = _reprojected(ds, tmp_path / "turned.tif", resampling)
+    assert (expected != 0).sum() > 300
+    np.testing.assert_array_equal(ds.red[1], expected)
+
+
+@pytest.mark.parametrize("cube_crs", ["EPSG:32760", "EPSG:4326", "EPSG:3857"])
+def test_items_and_areas_past_the_antimeridian(tmp_path, cube_crs):
+    from terrio.rio.warp import transform
+
+    # One place, at 179.99 degrees west: in UTM, and past the edge of two world CRSs.
+    (x,), (y,) = transform("EPSG:4326", "EPSG:32760", [-179.99], [-17.0])
+    grids = {
+        "EPSG:32760": Affine(10.0, 0.0, round(x, -1), 0.0, -10.0, round(y, -1)),
+        "EPSG:4326": Affine(1e-4, 0.0, 180.01, 0.0, -1e-4, -17.0),
+    }
+    grids.setdefault(cube_crs, Affine(10.0, 0.0, 20_038_620.0, 0.0, -10.0, -1_920_830.0))
+    cube = []
+    for crs, grid in grids.items():
+        href = str(tmp_path / f"{crs[5:]}.tif")
+        _write(tmp_path / f"{crs[5:]}.tif", 1, grid, crs=crs, size=60)
+        kw = dict(crs=crs, size=60, bbox=[-180, -18, -179, -16])
+        cube.append(_item(crs[5:], "2023-07-05T00:00:00Z", lambda n, b, h=href: h, grid, **kw))
+    # And one far away, left out from its footprint alone: its file does not exist.
+    kw = dict(crs="EPSG:32633", size=60, bbox=[14, 46, 15, 47])
+    far = Affine(10.0, 0.0, 500_000, 0.0, -10.0, 5_200_000)
+    cube.append(_item("far", "2023-07-05T00:00:00Z", lambda n, b: "missing.tif", far, **kw))
+    t = grids[cube_crs]
+    frame = (t.c, t.f + 60 * t.e, t.c + 60 * t.a, t.f)
+    ds = txr.open_stac(cube, ["red"], geometry=frame, crs=cube_crs, dst_crs=cube_crs)
+    assert sorted(ds.id.values) == sorted(c[5:] for c in grids)
+    for other in (c[5:] for c in grids if c != cube_crs):
+        expected = _reprojected(ds, tmp_path / f"{other}.tif", "nearest")
+        assert (expected != 0).sum() > 1000
+        np.testing.assert_array_equal(ds.red[list(ds.id.values).index(other)], expected)
+
+
+@pytest.mark.parametrize("resampling", ["nearest", "average"])
+@pytest.mark.parametrize(
+    "crs, grid",
+    [
+        # Near the antimeridian, where a step of one pixel comes back from the other side.
+        ("EPSG:4326", (1e-4, 179.9975, -17.0)),
+        ("EPSG:4326", (1e-4, 179.994, -17.0)),
+        ("EPSG:3857", (10.0, 20_036_908.0, -1_920_830.0)),
+    ],
+)
+def test_an_item_at_the_antimeridian_needs_no_area(tmp_path, crs, grid, resampling):
+    from terrio.rio.warp import transform
+
+    (x,), (y,) = transform("EPSG:4326", "EPSG:32760", [179.99], [-17.0])
+    home = Affine(20.0, 0.0, round(x, -1), 0.0, -20.0, round(y, -1))
+    step, left, top = grid
+    cube = []
+    for name, code, t in (
+        ("home", "EPSG:32760", home),
+        ("edge", crs, Affine(step, 0.0, left, 0.0, -step, top)),
+    ):
+        href = str(tmp_path / f"{name}.tif")
+        _write(tmp_path / f"{name}.tif", 1, t, crs=code, size=60)
+        kw = dict(crs=code, size=60, bbox=[-180, -18, 180, -16])
+        cube.append(_item(name, "2023-07-05T00:00:00Z", lambda n, b, h=href: h, t, **kw))
+    ds = txr.open_stac(cube, ["red"], dst_crs="EPSG:32760", resampling=resampling)
+    assert ds.sizes["x"] < 200 and ds.sizes["y"] < 200
+    expected = _reprojected(ds, tmp_path / "edge.tif", resampling)
+    assert (expected != 0).sum() > 500
+    np.testing.assert_array_equal(ds.red[list(ds.id.values).index("edge")], expected)
+
+
+def test_bounds_stretched_by_a_projection_are_bounds():
+    from terrio.xarray import _stac
+
+    # The last of the 20 steps up to the pole makes most of the height, without a jump.
+    box = _stac._bounds_in("EPSG:4326", "EPSG:3857", (0.0, 0.0, 1.0, 89.999999))
+    assert box is not None and box[0] < 1 and box[1] < 1 and box[3] > 1e8
+    assert _stac._bounds_in("EPSG:4326", "EPSG:3857", (179.0, 0.0, 181.0, 1.0)) is None
