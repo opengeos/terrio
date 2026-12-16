@@ -61,10 +61,12 @@ fn windows_past_the_edge_of_a_level_read_alone_read_only_what_they_cover() {
     for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::Average] {
         for win in windows {
             let options = TranslateOptions { src_win: Some(win), resampling: Some(resampling), ..Default::default() };
-            // A link of its own, so that no tile an earlier case read is cached.
+            // A link (or, where links are refused, a copy) of its own, so that no tile an earlier
+            // case read is cached.
             links += 1;
             let name = format!("case{links}.tif");
-            std::fs::hard_link(&local, dir.path().join(&name)).unwrap();
+            let path = dir.path().join(&name);
+            std::fs::hard_link(&local, &path).or_else(|_| std::fs::copy(&local, &path).map(drop)).unwrap();
             let mut remote = terrio::open_raster_lazy(&format!("{base}/{name}")).unwrap();
             requests.store(0, Ordering::SeqCst);
             sent.store(0, Ordering::SeqCst);

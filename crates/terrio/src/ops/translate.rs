@@ -491,8 +491,11 @@ fn translate_pixels(
     let Some((s, d)) = rects else {
         return Err(Error::InvalidArgument("the source window does not intersect the raster".into()));
     };
-    // The pixels of a part must hold every pixel the windows mapped read (`window_part` of them):
-    // checked once here, so that a read past the part fails rather than taking a neighbour's pixel.
+    // A part must hold the pixels the windows mapped read: `window_part` of them, the clamped
+    // window and the margin its kernels reach. This checks that rectangle against the part once,
+    // not each read; within it no tap leaves the part. A tap past the rectangle (a kernel wider
+    // than the margin) is caught only by `SourceRead::at`'s debug assertion, so the margin must
+    // cover every kernel.
     if let Some(p) = placement {
         let needed = window_part(s, d, (full_cols, full_rows)).unwrap_or(crate::Window::full(full_cols, full_rows));
         let holds = |start: usize, len: usize, from: usize, n: usize| start >= from && start + len <= from + n;
@@ -1506,12 +1509,13 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // kernels reach (`crop`), not from the raster or level read whole. Rows and columns of margin
     // cover the taps of any kernel and the chunks GDAL's average reads; the pixels translated
     // keep their place, so the output is the one translated from the whole.
-    // Only a source whose windows read the parts they cover (`reads_by_window`: a GeoTIFF, a COG,
-    // PNG, JPEG, GeoPackage, HFA, a VRT of such sources copied or resampled by window) or a Zarr store (whose chunks a window reads, even a
-    // group that lists its arrays and so is written whole) is cut. A source read whole for any
-    // window, a VRT of warped or pansharpened sources (a warp of part of it need not be the part
-    // of its warp) included, is still read whole, at a level too, and a raster held in memory is
-    // translated as it is.
+    // Only two kinds of source are cut. One is a source whose windows read the parts they cover
+    // (`reads_by_window`): a GeoTIFF, a COG, PNG, JPEG, GeoPackage, HFA, or a VRT of such sources
+    // copied or resampled by window. The other is a Zarr store: a window reads only the chunks it
+    // covers, even in a group that lists its arrays (which reports `false` because it is written
+    // from the whole read). Any other source is still read whole, at a level too. That includes
+    // a VRT of warped or pansharpened sources, since a warp of part of it need not be the part of
+    // its warp. A raster held in memory is translated as it is.
     let windows_read_parts = src.reads_by_window() || src.driver() == crate::formats::RasterDriver::Zarr;
     let held_in_memory = level.is_none() && src.dataset().is_some();
     // The part is cut for the source and destination windows `translate_pixels` will map, which it
