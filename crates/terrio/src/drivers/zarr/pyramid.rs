@@ -3,8 +3,10 @@
 //! a write in bounded memory ([`super::ZarrWriter::finish`]). Both compute every row the same
 //! way, so that they write the same chunks.
 //!
-//! Nearest neighbour samples source pixel `floor(0.5 + i * ratio)`, as GDAL's overview builder
-//! (`GDALRegenerateOverviews()`) does. Every other `OVERVIEW_RESAMPLING` method resamples as
+//! Nearest neighbour samples pixel `floor(0.5 + i * ratio)` of the level above, the formula of
+//! GDAL's overview builder (`GDALRegenerateOverviews()`). As each level after the first is sampled
+//! from the level above, it picks the pixels a sample of the full resolution picks only when the
+//! sizes divide evenly (see `OVERVIEW_RESAMPLING` in `docs/formats.md`). Every other `OVERVIEW_RESAMPLING` method resamples as
 //! `gdal_translate -outsize` of the level above does ([`crate::ops::translate::translate`]): its
 //! rows are computed as its whole read computes them ([`SourceRead::read_rows`]), whatever the
 //! strips.

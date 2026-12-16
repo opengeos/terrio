@@ -112,10 +112,18 @@ impl PyZarrWriter {
         Ok(Self { inner, data_type })
     }
 
-    /// The chunk shape `(bands, rows, columns)`: a block is made of whole chunks.
+    /// The chunk shape `(bands, rows, columns)`.
     #[getter]
     fn chunk_shape(&self) -> (usize, usize, usize) {
         let [b, y, x] = self.inner.chunk_shape();
+        (b, y, x)
+    }
+
+    /// The shape `(bands, rows, columns)` a block is made of whole units of: the shard shape of a
+    /// sharded store (``SHARD_SIZE``), or else the chunk shape.
+    #[getter]
+    fn block_shape(&self) -> (usize, usize, usize) {
+        let [b, y, x] = self.inner.block_shape();
         (b, y, x)
     }
 
@@ -128,9 +136,9 @@ impl PyZarrWriter {
     ///     column: Its first column.
     ///
     /// Raises:
-    ///     InvalidArgumentError: If the block is not made of whole chunks (it starts on a chunk
-    ///         boundary and ends on one or at the array's edge), lies outside the array, or is not
-    ///         of the writer's dtype.
+    ///     InvalidArgumentError: If the block is not made of whole units of `block_shape`, chunks
+    ///         or shards (it starts on such a boundary and ends on one or at the array's edge), lies
+    ///         outside the array, or is not of the writer's dtype.
     fn write_block(&self, py: Python<'_>, array: &Bound<'_, PyUntypedArray>, band: usize, row: usize, column: usize) -> PyResult<()> {
         let [bands, rows, cols] = array.shape()[..] else { return Err(invalid("expected a 3-D array (bands, rows, columns)")) };
         let (data, complex) = raster_array_data(array, None)?;

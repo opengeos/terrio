@@ -2489,12 +2489,10 @@ impl LazyRaster {
         // each of its `OVERVIEW_LEVELS` from the level above, when the source is read by window
         // (else, and for a masked source, the copy is written whole, as here). A 64-bit integer source is
         // written whole too: its samples are stored as they are, where `translate` passes them through f64.
-        // So is a sharded store, whose shards are built from the whole raster.
         #[cfg(feature = "zarr")]
         if driver == Some(RasterDriver::Zarr)
             && self.reads_by_window()
             && options.mask.is_none()
-            && !crate::drivers::zarr::asks_for_shards(&options.creation_options)
             && !self.has_mask()
             && !matches!(self.data_type(), crate::raster::DataType::U64 | crate::raster::DataType::I64)
         {
