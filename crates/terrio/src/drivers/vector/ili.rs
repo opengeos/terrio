@@ -155,7 +155,10 @@ pub(crate) enum Type {
     /// types and text alignments: values written as text.
     Text,
     /// `TEXT` and `MTEXT` (the flag is `MTEXT`), with the length of `*n`; values written as text.
-    String(Option<u32>, bool),
+    String {
+        max: Option<u32>,
+        multiline: bool,
+    },
     Boolean,
     /// `integer`: the bounds are whole numbers, written without scaling.
     Numeric {
@@ -501,8 +504,9 @@ struct Parser {
 
 impl Parser {
     /// Records that `ili2c` reads the annotation before the current token, which it refuses when it is
-    /// not `key=value` pairs; the line is the one of the token that reads it, as `ili2c` reports. It reads them where a model, topic, class, structure, association, view,
-    /// function, constraint, attribute, role, domain or enumeration element begins, and nowhere else.
+    /// not `key=value` pairs; the line is the one of the token that reads it, as `ili2c` reports. It reads
+    /// them where a model, topic, class, structure, association, view, function, constraint, attribute,
+    /// role, domain or enumeration element begins, and nowhere else.
     fn reads(&mut self) {
         if self.refused.is_none() && self.malformed.binary_search(&self.i).is_ok() {
             // Without the text: a file that is not a model must not give its content back.
@@ -1160,7 +1164,7 @@ impl Parser {
                 "TEXT" | "MTEXT" => {
                     self.i += 1;
                     let max = if self.eat_sym("*") { Some(self.count()?) } else { None };
-                    Ok(Type::String(max, k == "MTEXT"))
+                    Ok(Type::String { max, multiline: k == "MTEXT" })
                 }
                 "NAME" | "URI" | "HALIGNMENT" | "VALIGNMENT" => {
                     self.i += 1;
@@ -2150,7 +2154,7 @@ impl Catalog {
             Type::Numeric { integer: false } => Kind::Float,
             Type::Geometry => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
-            Type::Text | Type::String(..) | Type::Enumeration => Kind::Text,
+            Type::Text | Type::String { .. } | Type::Enumeration => Kind::Text,
             Type::Named(name) => match self.named(scope, name)? {
                 Named::Domain(scope, ty) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,
@@ -2803,7 +2807,7 @@ mod tests {
     #[test]
     fn ili_a_mandatory_text_domain_is_text() {
         let m = one("DOMAIN X = MANDATORY TEXT*10; DOMAIN Y EXTENDS X = MANDATORY;");
-        assert_eq!(m.domains[0].ty, Some(Type::String(Some(10), false)));
+        assert_eq!(m.domains[0].ty, Some(Type::String { max: Some(10), multiline: false }));
         assert_eq!(m.domains[1].ty, None, "the type of its base");
         assert_eq!(domain_kind("DOMAIN D = MANDATORY TEXT*10;"), Kind::Text);
         assert_eq!(domain_kind("DOMAIN B = 1 .. 9; DOMAIN D EXTENDS B = MANDATORY;"), Kind::Integer);

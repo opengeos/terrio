@@ -159,7 +159,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
         for class in &topic.classes {
             let table = class_table(topic, class, &model.name)?;
             // SQLite keeps tables and indexes in one namespace.
-            for name in [table.name.clone(), format!("{}_t_basket_idx", table.name)] {
+            for name in [table.name.clone(), tables::class_basket_index(&table.name)] {
                 if !names.insert(name.clone()) {
                     return Err(Error::InvalidArgument(format!("the table or index '{name}' collides with another schema name")));
                 }
@@ -224,7 +224,7 @@ fn class_table(topic: &Topic, class: &Class, model: &str) -> Result<ClassTable> 
             _ if attribute.extended || attribute.only_mandatory => {
                 return Err(unsupported(format_args!("an attribute that extends another ({path})")));
             }
-            Type::String(length, multiline) => (length.map(|n| format!("({n})")), multiline),
+            Type::String { max, multiline } => (max.map(|n| format!("({n})")), multiline),
             Type::Named(_) => return Err(unsupported(format_args!("an attribute typed by a domain or a structure ({path})"))),
             _ => return Err(unsupported(format_args!("an attribute that is not TEXT or MTEXT ({path})"))),
         };

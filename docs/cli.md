@@ -4108,7 +4108,9 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   `fid` fails the import even when the file has no object of it, and so do two classes of one model whose
   tables would differ only in case (`Parcel` and `parcel`), which a GeoPackage does not tell apart.
 - The syntax of a model is checked whole, constraints, units, views and graphics included, and a model that `ili2c`
-  refuses for its syntax is refused with the line. Its meaning is read only for what the columns need (use `ili2c` to
+  refuses for its syntax is refused with the line. This holds for every use of `--models`, with or without `--ili2db`:
+  a model that earlier versions read although `ili2c` refuses it (a domain defined as another domain, `CONTINUOUS`
+  without `SUBDIVISION`, `NO` without `OID`, a reserved word as a name) is now an error. Its meaning is read only for what the columns need (use `ili2c` to
   validate it). A syntax error,
   nesting deeper than 32 or a name over 256 characters is an error naming the file and line, and so is what would
   otherwise leave a column typed by a guess, each with its clause of the manual (2.2.5, 2.5.3, 2.5.4, 2.6.1, 2.8):

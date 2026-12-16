@@ -8,7 +8,7 @@
 
 use super::super::geopackage::{now, now_ms};
 use super::super::sqlite::{Index, Table, Value, write_database_parts};
-use super::tables::{BASKET_INDEX, Declared, GEOPACKAGE, SENDER, SETTINGS, SYSTEM};
+use super::tables::{BASKET_INDEX, BASKET_INDEX_NAME, Declared, GEOPACKAGE, SENDER, SETTINGS, SYSTEM};
 use crate::Result;
 
 /// The names and the authority codes of the reference systems `ili2gpkg` puts in every file, with
@@ -45,7 +45,7 @@ pub(super) struct Source<'a> {
 
 /// The names that the schema takes besides those of the classes.
 pub(super) fn taken_names() -> impl Iterator<Item = String> {
-    GEOPACKAGE.iter().chain(SYSTEM).map(|t| t.0.to_ascii_lowercase()).chain(["t_ili2db_basket_dataset_idx".into()])
+    GEOPACKAGE.iter().chain(SYSTEM).map(|t| t.0.to_ascii_lowercase()).chain([BASKET_INDEX_NAME.to_ascii_lowercase()])
 }
 
 fn text(s: impl Into<String>) -> Value {
@@ -135,17 +135,12 @@ pub(super) fn database(source: &Source, classes: Vec<ClassTable>) -> Result<Vec<
     let mut tables: Vec<Table> = GEOPACKAGE.iter().zip(gpkg_rows).map(|(t, rows)| declared(t, rows)).collect();
     let mut indexes = Vec::new();
     for class in classes {
-        let index = format!("{}_t_basket_idx", class.name);
+        let index = super::tables::class_basket_index(&class.name);
         let sql = format!("CREATE INDEX {index} ON {} ( t_basket )", class.name);
         indexes.push(Index { name: index, table: class.name.clone(), sql, columns: vec![1] });
         tables.push(Table { name: class.name, sql: class.sql, rows: Vec::new(), autoindexes: Vec::new() });
     }
-    indexes.push(Index {
-        name: "T_ILI2DB_BASKET_dataset_idx".into(),
-        table: "T_ILI2DB_BASKET".into(),
-        sql: BASKET_INDEX.into(),
-        columns: vec![1],
-    });
+    indexes.push(Index { name: BASKET_INDEX_NAME.into(), table: "T_ILI2DB_BASKET".into(), sql: BASKET_INDEX.into(), columns: vec![1] });
     tables.extend(SYSTEM.iter().zip(system_rows).map(|(t, rows)| declared(t, numbered(rows))));
     // As `ili2gpkg`: the application id `GP10` and no user version.
     let (first, rest) = write_database_parts(&tables, &[], &indexes, &[], 0, 0x4750_3130, 2)?;
