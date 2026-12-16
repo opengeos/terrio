@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Serves the files of `root` on a local port, with range requests. Returns the base URL, the
-/// requests answered and the body bytes sent.
+/// requests answered and the body bytes sent. A file's `ETag` is its length, and its date its year.
 pub fn serve(root: PathBuf) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -26,7 +26,7 @@ pub fn serve(root: PathBuf) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
                     if reader.read_line(&mut first).unwrap_or(0) == 0 {
                         return;
                     }
-                    let mut range = None;
+                    let (mut range, mut etag, mut year) = (None, None, None);
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
@@ -35,14 +35,25 @@ pub fn serve(root: PathBuf) -> (String, Arc<AtomicU64>, Arc<AtomicU64>) {
                         if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
                             let (a, b) = v.trim().split_once('-').unwrap();
                             range = Some((a.parse::<u64>().unwrap(), b.parse::<u64>().ok()));
+                        } else if let Some(v) = line.to_ascii_lowercase().strip_prefix("if-match: ") {
+                            etag = Some(v.trim().to_string());
+                        } else if let Some(v) = line.to_ascii_lowercase().strip_prefix("if-unmodified-since: ") {
+                            year = v.split(' ').nth(3).and_then(|y| y.parse::<u64>().ok());
                         }
                     }
                     let name = first.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
-                    let Ok(data) = std::fs::read(root.join(name)) else {
+                    let path = root.join(name);
+                    let Ok(data) = std::fs::read(&path) else {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                         continue;
                     };
                     let len = data.len() as u64;
+                    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let modified = 1970 + modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 31_556_952;
+                    if etag.is_some_and(|e| e != format!("\"{len}\"")) || year.is_some_and(|y| modified > y) {
+                        let _ = stream.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n");
+                        continue;
+                    }
                     let (status, a, b) = match range {
                         Some((a, b)) => ("206 Partial Content", a, b.unwrap_or(len - 1).min(len - 1)),
                         None => ("200 OK", 0, len - 1),

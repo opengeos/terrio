@@ -20,8 +20,8 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-fn fixture(version: u8) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/icechunk/v{version}"))
+fn fixture(name: impl std::fmt::Display) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/icechunk/{name}"))
 }
 
 fn pixels(name: &str) -> terrio::Result<Vec<f64>> {
@@ -32,10 +32,10 @@ fn pixels(name: &str) -> terrio::Result<Vec<f64>> {
 fn a_repository_is_read_as_the_local_one() {
     for version in [1, 2] {
         let dir = tempfile::tempdir().unwrap();
-        copy(&fixture(version), &dir.path().join("a.icechunk"));
-        copy(&fixture(version), &dir.path().join("plain/name"));
+        copy(&fixture(format!("v{version}")), &dir.path().join("a.icechunk"));
+        copy(&fixture(format!("v{version}")), &dir.path().join("plain/name"));
         let (url, ..) = serve(dir.path().to_path_buf());
-        let local = fixture(version).display().to_string();
+        let local = fixture(format!("v{version}")).display().to_string();
         let expected = pixels(&local).unwrap();
         let sharded = pixels(&format!("ZARR:\"{local}\":/more/sharded")).unwrap();
         for store in [format!("{url}/a.icechunk"), format!("{url}/plain/name")] {
@@ -52,7 +52,7 @@ fn a_repository_is_read_as_the_local_one() {
 fn a_window_requests_its_chunks_and_a_commit_is_seen_by_the_next_open() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("a.icechunk");
-    copy(&fixture(1), &repo);
+    copy(&fixture("v1"), &repo);
     let (url, requests, _) = serve(dir.path().to_path_buf());
     let name = format!("{url}/a.icechunk");
     let mut raster = LazyRaster::open(&name).unwrap();
@@ -72,7 +72,7 @@ fn a_page_sent_in_place_of_a_file_is_not_kept() {
     for (folder, opens) in [("snapshots", false), ("manifests", true)] {
         let dir = tempfile::tempdir().unwrap();
         let (repo, aside) = (dir.path().join("a.icechunk"), dir.path().join("aside"));
-        copy(&fixture(2), &repo);
+        copy(&fixture("v2"), &repo);
         copy(&repo.join(folder), &aside);
         for e in std::fs::read_dir(repo.join(folder)).unwrap().flatten() {
             std::fs::write(e.path(), "<html>busy</html>").unwrap();
@@ -82,14 +82,14 @@ fn a_page_sent_in_place_of_a_file_is_not_kept() {
         assert_eq!(LazyRaster::open(&name).is_ok(), opens);
         assert!(pixels(&name).is_err());
         copy(&aside, &repo.join(folder));
-        assert_eq!(pixels(&name).unwrap(), pixels(&fixture(2).display().to_string()).unwrap(), "{folder}");
+        assert_eq!(pixels(&name).unwrap(), pixels(&fixture("v2").display().to_string()).unwrap(), "{folder}");
     }
 }
 
 #[test]
 fn what_cannot_be_read_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    copy(&fixture(2), &dir.path().join("a.icechunk"));
+    copy(&fixture("v2"), &dir.path().join("a.icechunk"));
     std::fs::remove_dir_all(dir.path().join("a.icechunk/chunks")).unwrap();
     let (url, ..) = serve(dir.path().to_path_buf());
     assert!(pixels(&format!("{url}/a.icechunk")).unwrap_err().to_string().contains("is missing"));
@@ -97,4 +97,120 @@ fn what_cannot_be_read_is_an_error() {
         let error = LazyRaster::open(&format!("ZARR:\"{url}/{name}\"")).map(drop).unwrap_err().to_string();
         assert!(error.contains("no Zarr metadata"), "{error}");
     }
+}
+
+/// Serves `virtual`, a repository whose arrays are parts of files outside it, and the files: `cloud`'s
+/// in a bucket of the server's, their names compressed in the manifest, and `web`'s at `web`, or at the
+/// server itself. Of three chunks, one has the `ETag` of its file, one a date and one nothing; the last of
+/// `web` has a weak `ETag`, which no server matches.
+fn serve_virtual(dir: &Path, web: Option<&str>) -> String {
+    copy(&fixture("virtual"), &dir.join("a.icechunk"));
+    for (file, height, width) in [("bucket/files/cloud.bin", 16, 14), ("files/web.bin", 40, 35)] {
+        let mut bytes = b"HDR".to_vec();
+        for (row, column) in (0..80 / height).flat_map(|r| (0..70 / width).map(move |c| (r, c))) {
+            for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+                bytes.extend(value(row * height + y, column * width + x).to_le_bytes());
+            }
+        }
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), bytes).unwrap();
+    }
+    let (url, ..) = serve(dir.to_path_buf());
+    let host = web.unwrap_or(&url).trim_start_matches("http://").as_bytes().to_vec();
+    for e in std::fs::read_dir(dir.join("a.icechunk/manifests")).unwrap().flatten() {
+        let file = std::fs::read(e.path()).unwrap();
+        let (header, body) = file.split_at(39);
+        let mut manifest = zrip::decompress(body).unwrap();
+        while let Some(at) = manifest.windows(15).position(|w| w == b"127.0.0.1:00000") {
+            manifest[at..at + 15].copy_from_slice(&host);
+        }
+        std::fs::write(e.path(), [header, &zrip::compress(&manifest, 3).unwrap()].concat()).unwrap();
+    }
+    url
+}
+
+fn value(y: usize, x: usize) -> u16 {
+    ((y * 7919 + x * x * 31) % 65521) as u16
+}
+
+/// The options of this test's thread: the server as the object store, and `more`.
+fn options(url: &str, more: &[(&str, &str)]) {
+    let store = [("AWS_S3_ENDPOINT", url), ("AWS_VIRTUAL_HOSTING", "NO"), ("AWS_REGION", "us-east-1"), ("AWS_NO_SIGN_REQUEST", "YES")];
+    terrio::config::push_scope(store.iter().chain(more).map(|(k, v)| (k.to_string(), Some(v.to_string()))).collect());
+}
+
+/// The pixels of chunk `column` of the first row of `cloud`'s chunks.
+fn cloud_chunk(store: &str, column: usize) -> terrio::Result<Vec<f64>> {
+    let window = Window { x: 14 * column, y: 0, width: 14, height: 16 };
+    let mut raster = LazyRaster::open(&format!("ZARR:\"{store}\":/cloud"))?;
+    Ok(raster.read_window(window, &Default::default())?.raster.data.to_f64_vec())
+}
+
+#[test]
+fn chunks_in_files_outside_the_repository_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_virtual(dir.path(), None);
+    options(&url, &[]);
+    let expected: Vec<f64> = (0..80).flat_map(|y| (0..70).map(move |x| value(y, x).into())).collect();
+    for store in [dir.path().join("a.icechunk").display().to_string(), format!("{url}/a.icechunk")] {
+        for array in ["cloud", "web"] {
+            let name = format!("ZARR:\"{store}\":/{array}");
+            assert_eq!(pixels(&name).unwrap(), expected, "{name}");
+            let window = Window { x: 30, y: 37, width: 9, height: 12 };
+            let read = LazyRaster::open(&name).unwrap().read_window(window, &Default::default()).unwrap().raster.data.to_f64_vec();
+            let part: Vec<f64> = (37..49).flat_map(|y| (30..39).map(move |x| value(y, x).into())).collect();
+            assert_eq!(read, part, "{name}");
+        }
+        for array in ["refused0", "refused1"] {
+            let error = pixels(&format!("ZARR:\"{store}\":/{array}")).unwrap_err().to_string();
+            assert!(error.contains("outside the repository: only s3://"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_changed_since_the_commit_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_virtual(dir.path(), None);
+    options(&url, &[]);
+    let (store, file) = (format!("{url}/a.icechunk"), dir.path().join("bucket/files/cloud.bin"));
+    let changed = |column| match cloud_chunk(&store, column) {
+        Ok(_) => false,
+        Err(e) => e.to_string().contains("changed since") || panic!("{e}"),
+    };
+    assert_eq!([0, 1, 2].map(changed), [false; 3]);
+    let year_2105 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(135 * 31_556_952 + 86_400);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(year_2105).unwrap();
+    assert_eq!([0, 1, 2].map(changed), [false, true, false]);
+    std::fs::write(&file, [std::fs::read(&file).unwrap(), vec![0]].concat()).unwrap();
+    assert_eq!([0, 1, 2].map(changed), [true, false, false]);
+    std::fs::write(&file, [0; 1000]).unwrap();
+    assert!(cloud_chunk(&store, 2).unwrap_err().to_string().contains("cut short"));
+    std::fs::remove_file(&file).unwrap();
+    assert!(cloud_chunk(&store, 2).unwrap_err().to_string().contains("is missing"));
+}
+
+/// Who wrote a repository on a server does not choose where the user's credentials go.
+#[test]
+fn credentials_are_sent_outside_a_repository_on_a_server_only_with_consent() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let elsewhere = serve_virtual(other.path(), None);
+    let url = serve_virtual(dir.path(), Some(&elsewhere));
+    let keys = [("AWS_NO_SIGN_REQUEST", "NO"), ("AWS_ACCESS_KEY_ID", "KEY"), ("AWS_SECRET_ACCESS_KEY", "SECRET")];
+    let header = [("GDAL_HTTP_HEADERS", "Authorization: Bearer SECRET")];
+    let consent = ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES");
+    let (local, served) = (dir.path().join("a.icechunk").display().to_string(), format!("{url}/a.icechunk"));
+    for (credentials, array) in [(&keys[..], "cloud"), (&header[..], "web")] {
+        options(&url, credentials);
+        assert!(pixels(&format!("ZARR:\"{local}\":/{array}")).is_ok(), "{array}: a local repository is the user's");
+        let error = pixels(&format!("ZARR:\"{served}\":/{array}")).unwrap_err().to_string();
+        assert!(error.contains("Icechunk: ") && error.contains(consent.0) && !error.contains("SECRET"), "{error}");
+        options(&url, &[credentials, &[consent]].concat());
+        assert!(pixels(&format!("ZARR:\"{served}\":/{array}")).is_ok(), "{array}: with consent");
+        terrio::config::pop_scope();
+        terrio::config::pop_scope();
+    }
+    // The files of the repository's own server get the header that the repository's do.
+    options(&elsewhere, &header);
+    assert!(pixels(&format!("ZARR:\"{elsewhere}/a.icechunk\":/web")).is_ok());
 }

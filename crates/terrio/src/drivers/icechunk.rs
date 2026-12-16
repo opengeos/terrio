@@ -14,8 +14,12 @@
 //! in the schemas' tables; a slot never changes within a format version. For a new version, compare
 //! its schemas with those, then add its number to [`VERSIONS`].
 //!
-//! Not read: chunks in files outside the repository (virtual chunks), other branches, tags and
-//! earlier snapshots. Version 3 is not final and is refused by its number.
+//! A chunk may be a part of a file outside the repository (a virtual chunk). The file is read from an
+//! object store or a server only, never from the local disk, and under the rule of a STAC item's
+//! assets: a repository on a server does not choose where the user's credentials are sent.
+//!
+//! Not read: other branches, tags and earlier snapshots. Version 3 is not final and is refused by its
+//! number.
 
 use super::zarr_store::{Range, Store};
 use crate::{Error, Result};
@@ -38,6 +42,9 @@ const MAX_METADATA: usize = 1 << 30;
 
 /// The most bytes of manifests kept decompressed; the last one read is kept whatever its size.
 const MAX_MANIFESTS: usize = 256 << 20;
+
+/// The most bytes of the name of a file outside the repository.
+const MAX_LOCATION: usize = 64 << 10;
 
 /// What a metadata file holds, by the number in its header.
 #[derive(Clone, Copy)]
@@ -66,6 +73,7 @@ mod slot {
     pub const MANIFEST_REF_ID: usize = 0;
     pub const MANIFEST_REF_EXTENTS: usize = 1;
     pub const MANIFEST_ARRAYS: usize = 1;
+    pub const MANIFEST_LOCATION_DICTIONARY: usize = 2;
     pub const ARRAY_MANIFEST_NODE: usize = 0;
     pub const ARRAY_MANIFEST_REFS: usize = 1;
     pub const CHUNK_INDEX: usize = 0;
@@ -74,6 +82,8 @@ mod slot {
     pub const CHUNK_LENGTH: usize = 3;
     pub const CHUNK_ID: usize = 4;
     pub const CHUNK_LOCATION: usize = 5;
+    pub const CHUNK_ETAG: usize = 6;
+    pub const CHUNK_LAST_MODIFIED: usize = 7;
     pub const CHUNK_COMPRESSED_LOCATION: usize = 8;
 }
 
@@ -242,6 +252,13 @@ pub(super) struct Repository {
     arrays: HashMap<String, ArrayChunks>,
     /// The manifests kept, the last one used at the end, and their sizes.
     manifests: Mutex<Vec<(FileId, Slot, usize)>>,
+    /// The options and the consent the repository was opened with: the files outside it are read by any
+    /// thread.
+    #[cfg(remote)]
+    context: crate::stac::AssetReadContext,
+    /// What requests those files, by bucket or server.
+    #[cfg(remote)]
+    fetchers: Mutex<HashMap<String, Arc<crate::http::ObjectFetcher>>>,
 }
 
 /// Reads a snapshot or a manifest, which must be there.
@@ -342,6 +359,26 @@ fn find_chunk<'a>(name: &str, manifest: &'a [u8], array: &NodeId, index: &[u32])
     find().ok_or_else(|| damaged(name))
 }
 
+/// Where the file of a virtual chunk is, named as terrio names files: `None` when the manifest is
+/// damaged. Version 2 compresses the names of a large manifest, with a dictionary it holds.
+fn location(chunk: &Table) -> Option<String> {
+    let location = match chunk.bytes(slot::CHUNK_LOCATION) {
+        Some(location) => location.to_vec(),
+        None => {
+            let compressed = chunk.bytes(slot::CHUNK_COMPRESSED_LOCATION)?;
+            match Table::root(chunk.buf)?.bytes(slot::MANIFEST_LOCATION_DICTIONARY).filter(|d| !d.is_empty()) {
+                Some(d) => zrip::decompress_with_dict_and_limit(compressed, &zrip::Dictionary::from_bytes(d).ok()?, MAX_LOCATION),
+                None => zrip::decompress_with_limit(compressed, MAX_LOCATION),
+            }
+            .ok()?
+        }
+    };
+    let location = String::from_utf8(location).ok()?;
+    let alias =
+        [("gcs://", "gs://"), ("azure://", "az://")].into_iter().find_map(|(a, b)| Some(format!("{b}{}", location.strip_prefix(a)?)));
+    Some(alias.unwrap_or(location))
+}
+
 /// The bytes `range` takes of an object of `len` bytes: from, to.
 fn within(range: Range, len: u64) -> (u64, u64) {
     match range {
@@ -370,7 +407,18 @@ impl Repository {
         };
         let name = format!("snapshots/{snapshot}");
         let (documents, arrays) = nodes(&name, &metadata(&files, &name, Kind::Snapshot)?)?;
-        Ok(Some((Self { files: Box::new(files), arrays, manifests: Mutex::default() }, documents)))
+        Ok(Some((
+            Self {
+                files: Box::new(files),
+                arrays,
+                manifests: Mutex::default(),
+                #[cfg(remote)]
+                context: crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current()),
+                #[cfg(remote)]
+                fetchers: Mutex::default(),
+            },
+            documents,
+        )))
     }
 
     /// The directory the repository is in.
@@ -418,12 +466,56 @@ impl Repository {
             }
             return Ok(bytes);
         }
-        if chunk.field(slot::CHUNK_LOCATION).or(chunk.field(slot::CHUNK_COMPRESSED_LOCATION)).is_some() {
-            return Err(Error::Unsupported(
-                "Icechunk: the chunk is in a file outside the repository (a virtual chunk), not read yet".into(),
-            ));
+        let location = location(chunk).ok_or_else(|| damaged(manifest))?;
+        let shown = crate::vsi::redact_diagnostic_location(&location);
+        if !["s3://", "gs://", "az://", "http://", "https://"].iter().any(|scheme| location.starts_with(scheme)) {
+            return Err(Error::Unsupported(format!(
+                "Icechunk: a chunk is in '{shown}', outside the repository: only s3://, gs://, az:// and http(s):// files are read"
+            )));
         }
-        Err(damaged(manifest))
+        let (from, to) = within(range, chunk.u64(slot::CHUNK_LENGTH));
+        let offset = chunk.u64(slot::CHUNK_OFFSET).saturating_add(from);
+        let bytes = self.outside(chunk, &location, offset, to - from)?.ok_or_else(|| bad(format!("{shown} is missing")))?;
+        if bytes.len() as u64 != to - from {
+            return Err(bad(format!("{shown} is cut short")));
+        }
+        Ok(bytes)
+    }
+
+    /// `len` bytes at `offset` of the file at `location`, outside the repository: an error when it
+    /// changed since the chunk was listed, if the manifest has what tells.
+    #[cfg(remote)]
+    fn outside(&self, chunk: &Table, location: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+        // A weak `ETag` never matches in `If-Match`.
+        let etag = chunk.bytes(slot::CHUNK_ETAG).filter(|etag| !etag.is_empty() && !etag.starts_with(b"W/"));
+        let unchanged = if let Some(etag) = etag {
+            let etag = String::from_utf8_lossy(etag);
+            Some(("If-Match", if etag.ends_with('"') { etag.into_owned() } else { format!("\"{etag}\"") }))
+        } else {
+            let modified = chunk.fixed(slot::CHUNK_LAST_MODIFIED).map(u32::from_le_bytes).filter(|&time| time > 0);
+            modified.map(|time| ("If-Unmodified-Since", crate::s3::http_date(time)))
+        };
+        // One per bucket or server: each learns the region of its bucket.
+        let host = location.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+        let read = || {
+            let Some(file) = crate::vfs::Location::parse(location).remote() else { return Ok(None) };
+            let fetcher = {
+                let mut fetchers = self.fetchers.lock().unwrap_or_else(PoisonError::into_inner);
+                fetchers.entry(host).or_insert_with(|| Arc::new(crate::http::ObjectFetcher::new())).clone()
+            };
+            fetcher.get_unchanged(&file, crate::http::ByteRange::At(offset, len), unchanged)
+        };
+        let _scope = self.context.enter()?;
+        crate::stac::with_asset_read(&self.files.location(), location, read).map_err(|e| match e {
+            Error::InvalidArgument(m) => Error::InvalidArgument(m.replacen("STAC: ", "Icechunk: ", 1)),
+            e => e,
+        })
+    }
+
+    #[cfg(not(remote))]
+    fn outside(&self, _: &Table, location: &str, _: u64, _: u64) -> Result<Option<Vec<u8>>> {
+        let shown = crate::vsi::redact_diagnostic_location(location);
+        Err(Error::Unsupported(format!("Icechunk: a chunk is in '{shown}', outside the repository, which this build does not read")))
     }
 
     /// A manifest, read once by the threads that need it at the same time.
@@ -615,9 +707,6 @@ mod tests {
         }
         assert!(get(&native(80, 50), Range::Whole).unwrap_err().to_string().contains("cut short"));
         assert!(get(&native(u64::MAX, 50), Range::Suffix(1)).is_err());
-        for field in [slot::CHUNK_LOCATION, slot::CHUNK_COMPRESSED_LOCATION] {
-            assert!(matches!(get(&table(&[(field, &[0; 4])]), Range::Whole), Err(Error::Unsupported(_))));
-        }
         assert!(matches!(get(&table(&[(slot::CHUNK_LENGTH, &[0; 8])]), Range::Whole), Err(Error::InvalidData(_))), "nowhere: not missing");
     }
 
@@ -625,8 +714,7 @@ mod tests {
     /// is read or not, without a panic.
     #[test]
     fn damaged_files_are_errors() {
-        for version in [1, 2] {
-            let dir = fixture(version);
+        for dir in [fixture(1), fixture(2), fixture(2).with_file_name("virtual")] {
             for (folder, kind) in [("snapshots", Kind::Snapshot), ("manifests", Kind::Manifest), ("", Kind::Repository)] {
                 let files = std::fs::read_dir(dir.join(folder)).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file());
                 for path in files {
@@ -651,11 +739,12 @@ mod tests {
                             }
                             Kind::Manifest => {
                                 let found = [&[0, 0][..], &[2, 2], &[9, 9], &[0]].map(|i| find_chunk(name, buf, &node, i));
-                                found
-                                    .into_iter()
-                                    .map(|f| Ok(format!("{:?}", f?.map(|t| t.pos))))
-                                    .collect::<crate::Result<Vec<_>>>()?
-                                    .concat()
+                                let place = |t: Table| {
+                                    let inside = t.bytes(slot::CHUNK_INLINE).is_some() || t.fixed::<12>(slot::CHUNK_ID).is_some();
+                                    let outside = if inside { String::new() } else { location(&t).ok_or_else(|| damaged(name))? };
+                                    Ok(format!("{}{outside}", t.pos))
+                                };
+                                found.into_iter().map(|f| f?.map_or(Ok(String::new()), place)).collect::<crate::Result<Vec<_>>>()?.concat()
                             }
                         })
                     };

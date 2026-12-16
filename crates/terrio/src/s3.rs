@@ -271,6 +271,16 @@ fn amz_date(secs: u64) -> String {
     format!("{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// Formats seconds since the Unix epoch as an HTTP date (`Fri, 02 Jan 2026 03:04:05 GMT`).
+pub(crate) fn http_date(secs: u32) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let d = amz_date(secs.into());
+    let month = MONTHS[d[4..6].parse::<usize>().map_or(0, |m| m - 1)];
+    let day = DAYS[(secs / 86400 % 7) as usize];
+    format!("{day}, {} {month} {} {}:{}:{} GMT", &d[6..8], &d[..4], &d[9..11], &d[11..13], &d[13..15])
+}
+
 fn env(name: &str) -> Option<String> {
     crate::config::get(name)
 }
@@ -339,6 +349,12 @@ mod tests {
 
     fn headers(h: &[(&str, &str)]) -> Vec<(String, String)> {
         h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn an_http_date_is_written() {
+        assert_eq!(http_date(1_767_323_045), "Fri, 02 Jan 2026 03:04:05 GMT");
+        assert_eq!(http_date(u32::MAX), "Sun, 07 Feb 2106 06:28:15 GMT");
     }
 
     #[test]

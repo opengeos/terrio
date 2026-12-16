@@ -367,6 +367,16 @@ impl Store {
         Ok(v)
     }
 
+    /// Where the store is: its address, whatever name it was opened by.
+    #[cfg(remote)]
+    pub(super) fn location(&self) -> std::borrow::Cow<'_, str> {
+        match &self.backend {
+            Backend::Remote { base: RemoteBase::Url { prefix, query }, .. } => format!("{prefix}{query}").into(),
+            Backend::Remote { base: RemoteBase::S3 { bucket, prefix }, .. } => format!("s3://{bucket}/{prefix}").into(),
+            _ => self.name.as_str().into(),
+        }
+    }
+
     /// Drops what the process-wide cache keeps of a remote store's document, found or missing.
     pub(super) fn forget(&self, key: &str) {
         #[cfg(remote)]
