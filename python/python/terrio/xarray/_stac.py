@@ -131,6 +131,7 @@ class _AssetReader:
     def __init__(
         self,
         steps: list[list[int]],
+        merged: bool,
         parts: list[tuple[_RasterPool, int, int, int, int]],
         dtype: np.dtype[Any],
         fill: Any,
@@ -142,8 +143,9 @@ class _AssetReader:
         """Creates the reader.
 
         Args:
-            steps: Per time step: its items, as indices of the lists below. Where several have a
-                valid pixel, the first one's is taken.
+            steps: Per time step: its items, as indices of the lists below.
+            merged: Whether a time step takes the first valid pixel of its items, and `fill` where
+                there is none. Else it has one item, whose pixels are kept.
             parts: Per item: the raster's pool, the (row, col) of its first pixel in the cube,
                 and its (rows, cols).
             dtype: The data type of the variable.
@@ -156,6 +158,7 @@ class _AssetReader:
                 in another CRS (whose part is then the box it covers), else None.
         """
         self.steps = steps
+        self.merged = merged
         self.parts = parts
         self.dtype = dtype
         self.fill = fill
@@ -213,7 +216,7 @@ class _AssetReader:
                     boxes.append((item, (top, bottom, left, right)))
             if boxes:
                 covering.append((step, boxes))
-        if shape[0] == 1 and len(self.steps[t0]) == 1 and covering:
+        if shape[0] == 1 and not self.merged and covering:
             item, box = covering[0][1][0]
             if box == (r0, r1, c0, c1):  # the item's window is the block: no other to fill
                 whole = self._read(item, box)
@@ -224,7 +227,7 @@ class _AssetReader:
         stop = threading.Event()  # set by the first error: no other read starts
 
         def place(step: int, boxes: list[tuple[int, _Box]]) -> None:
-            if len(self.steps[step]) > 1:
+            if self.merged:
                 self._merge(out[step - t0], boxes, (r0, c0), stop)
                 return
             ((item, box),) = boxes
@@ -1141,7 +1144,7 @@ def open_stac(
     if merge_days:
         x, y = t0.c + (col0 + col1) / 2 * t0.a, t0.f + (row0 + row1) / 2 * t0.e
         (lon,), _ = warp.transform(ref_wkt, "EPSG:4326", [x], [y])
-        ahead = np.timedelta64(round(lon / 15 * 3600), "s")  # of UTC: the solar time there
+        ahead = np.timedelta64(round(lon / 15 * 3600e9), "ns")  # the solar time there, from UTC
         days: dict[Any, list[int]] = {}
         for k, i in enumerate(keep):
             days.setdefault((records[i].time + ahead).astype("datetime64[D]"), []).append(k)
@@ -1244,6 +1247,7 @@ def open_stac(
         order = [sorted(step, key=warped.__getitem__) for step in steps]
         token = tokenize(
             order,
+            merge_days,
             [p[0].path for p in parts],
             [p[1:] for p in parts],
             norm,
@@ -1255,7 +1259,7 @@ def open_stac(
             warps,
         )
         array = dask.array.map_blocks(  # type: ignore[no-untyped-call]
-            _AssetReader(order, parts, out_dtype, fill, dtype, masked, decode, warps),
+            _AssetReader(order, merge_days, parts, out_dtype, fill, dtype, masked, decode, warps),
             chunks=norm,
             dtype=out_dtype,
             meta=np.empty((0, 0, 0), out_dtype),

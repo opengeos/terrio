@@ -1459,6 +1459,36 @@ def test_each_asset_of_a_day_starts_with_its_items_in_the_cubes_crs(items, next_
         assert (day[name].values[0][valid] == whole[name].values[0][valid]).all()
 
 
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("chunks", [-1, (1, 64, 64)])
+def test_a_day_of_one_item_has_the_cubes_nodata_too(tmp_path, chunks, masked):
+    pixels = [np.full((SIZE, SIZE), k + 1, "uint16") for k in range(2)]
+    pixels[1][:5] = 9999
+    first, other = _one_day(tmp_path, pixels, 0)
+    other["assets"]["red"]["raster:bands"] = [{"nodata": 9999}]
+    other["properties"]["datetime"] = "2023-07-06T10:30:00Z"
+    kw = dict(chunks=chunks, masked=masked)
+    each = txr.open_stac([first, other], ["red"], **kw).red
+    days = txr.open_stac([first, other], ["red"], merge_days=True, **kw).red
+    assert each.data.name != days.data.name  # not the same pixels, so not the same dask keys
+    none = np.nan if masked else 0
+    np.testing.assert_array_equal(days[1, :5], np.full((5, SIZE), none))
+    np.testing.assert_array_equal(each[1, :5], np.full((5, SIZE), none if masked else 9999))
+    np.testing.assert_array_equal(days[:, 5:], each[:, 5:])
+
+
+def test_the_solar_day_counts_fractions_of_a_second(tmp_path):
+    # At 0.001 degrees east, solar time is 0.24 s ahead of UTC: both are on 6 July.
+    grid, path = Affine(1e-5, 0.0, 0.0, 0.0, -1e-5, 1e-3), str(tmp_path / "a.tif")
+    _write(path, 0, grid, crs="EPSG:4326")
+    whens = ("2023-07-05T23:59:59.900Z", "2023-07-06T00:00:00.100Z")
+    cube = [
+        _item(str(k), when, lambda n, b: path, grid, crs="EPSG:4326")
+        for k, when in enumerate(whens)
+    ]
+    assert list(txr.open_stac(cube, ["red"], merge_days=True).id.values) == ["0,1"]
+
+
 def test_days_are_solar_days_at_the_cube(tmp_path):
     # 23:50 and 00:10 UTC at 177 degrees east: one pass, around noon there.
     cube = []
