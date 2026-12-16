@@ -561,8 +561,11 @@ print.terrio_crs <- function(x, ...) {
     ))
   }
   if (inherits(x, "terrio_vect")) {
-    h_new <- .vect_handle(x)$with_crs(crs_str)
-    return(.clone_terrio_vect_meta(x, h_new, crs_override = crs_str))
+    h <- .vect_handle(x)
+    h_new <- h$with_crs(crs_str)
+    ov <- x$crs_overrides %||% list()
+    ov[[h$active_layer_name()]] <- crs_str
+    return(.clone_terrio_vect_meta(x, h_new, crs_overrides = ov))
   }
   stop("`tr_crs<-` supports `terrio_rast` and `terrio_vect`.", call. = FALSE)
 }
