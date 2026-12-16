@@ -71,6 +71,8 @@ use serde::Serialize;
 #[cfg(feature = "wbprojection-fallback")]
 use wbprojection as wbp;
 
+mod axes;
+pub use axes::AxisInfo;
 mod bodies;
 mod catalog;
 mod datum;
@@ -702,7 +704,9 @@ impl SpatialRef {
     /// The CRS as PROJJSON v0.7: geographic 2D and 3D, geocentric, projected, vertical, compound
     /// and bound (`+towgs84`) CRSs, as PROJ writes them, with the differences listed in the CRS
     /// documentation. Fails for CRSs it cannot write (dynamic CRSs, projections without an EPSG
-    /// method).
+    /// method). Among those differences, a polar CS whose axes run along meridians (EPSG:32661,
+    /// both `south`) is written with `east` and `north` axes, in the CRS's order and without
+    /// meridians, so its directions differ from [`SpatialRef::axes`], which gives PROJ's.
     pub fn to_projjson(&self) -> Result<String> {
         projjson_write::write(self)
     }
@@ -1290,6 +1294,34 @@ impl SpatialRef {
                 None => AxisOrder::EastNorth,
             },
         }
+    }
+
+    /// The axes of this CRS's coordinate system, in authority or definition order (matching
+    /// PROJ 9.9.0 / pyproj `CRS.axis_info` and OSR axis order and axis count).
+    ///
+    /// For compound CRSs, returns the horizontal axes followed by the vertical axis. Returns an
+    /// empty vector for an unknown CRS or one whose WKT terrio cannot parse. A polar CS keeps
+    /// its axes along meridians (EPSG:32661's both point `south`), where
+    /// [`SpatialRef::to_projjson`] writes `east` and `north`. `SpatialRef::parse` reads
+    /// `OGC:CRS84` as EPSG:4326, so its axes here are latitude first; use
+    /// [`SpatialRef::axes_for_definition`] with the definition for PROJ's longitude-first order.
+    ///
+    /// ```
+    /// use terrio_crs::SpatialRef;
+    /// let axes = SpatialRef::from_epsg(4326)?.axes();
+    /// assert_eq!(axes.len(), 2);
+    /// assert_eq!((axes[0].abbrev.as_str(), axes[0].direction.as_str()), ("Lat", "north"));
+    /// assert_eq!((axes[1].abbrev.as_str(), axes[1].direction.as_str()), ("Lon", "east"));
+    /// # Ok::<(), terrio_crs::Error>(())
+    /// ```
+    pub fn axes(&self) -> Vec<AxisInfo> {
+        axes::axes(self)
+    }
+
+    /// The coordinate-system axes for a parsed CRS together with its original `definition` string,
+    /// preserving longitude-first axis order for `OGC:CRS84` aliases.
+    pub fn axes_for_definition(&self, definition: &str) -> Vec<AxisInfo> {
+        axes::axes_for_definition(definition, self)
     }
 
     /// The parameters of the CRS's conversion, as its PROJ string (from the registry, as given,
@@ -2374,6 +2406,17 @@ pub struct TransformOptions {
 }
 
 impl TransformOptions {
+    /// Validates option values, rejecting non-finite coordinate epochs.
+    pub fn validate(&self) -> Result<()> {
+        if self.source_coordinate_epoch.is_some_and(|e| !e.is_finite()) {
+            return Err(Error::InvalidArgument("source coordinate epoch must be finite".into()));
+        }
+        if self.target_coordinate_epoch.is_some_and(|e| !e.is_finite()) {
+            return Err(Error::InvalidArgument("target coordinate epoch must be finite".into()));
+        }
+        Ok(())
+    }
+
     /// Parse a dedicated coordinate-operation option list, rejecting unknown keys.
     pub fn from_strict_options<K: AsRef<str>, V: AsRef<str>>(items: &[(K, V)]) -> Result<Self> {
         for (key, _) in items {
@@ -2753,6 +2796,7 @@ impl Transformer {
     /// static, the target epoch when the target is dynamic and the source static, and the source
     /// epoch when both are dynamic and both epochs are given.
     pub fn with_options(src: &SpatialRef, dst: &SpatialRef, opts: &TransformOptions) -> Result<Self> {
+        opts.validate()?;
         let (mut s, mut d) = (Def::new(src)?, Def::new(dst)?);
         if let Some(why) = s.no_pipeline.as_ref().or(d.no_pipeline.as_ref()) {
             return Err(Error::Crs(why.to_string()));

@@ -358,6 +358,26 @@ impl SpatialRef {
     pub fn axis_order(&self) -> AxisOrder {
         self.as_core().axis_order()
     }
+    /// The axes of this CRS's coordinate system, in authority or definition order (see the
+    /// standalone engine's `SpatialRef::axes`).
+    ///
+    /// ```
+    /// use terrio::crs::SpatialRef;
+    ///
+    /// let axes = SpatialRef::from_epsg(4326)?.axes();
+    /// assert_eq!(axes.len(), 2);
+    /// assert_eq!(axes[0].abbrev, "Lat");
+    /// assert_eq!(axes[1].abbrev, "Lon");
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn axes(&self) -> Vec<AxisInfo> {
+        self.as_core().axes()
+    }
+    /// The coordinate-system axes for a parsed CRS together with its original `definition` string,
+    /// preserving longitude-first axis order for `OGC:CRS84` aliases.
+    pub fn axes_for_definition(&self, definition: &str) -> Vec<AxisInfo> {
+        self.as_core().axes_for_definition(definition)
+    }
     /// The parameters of the CRS's conversion, as its PROJ string has them, with PROJ's defaults
     /// (see the standalone engine's `SpatialRef::projection_params`). `None` for a CRS terrio
     /// can't read, or reads only through wbprojection's WKT parser.
@@ -603,6 +623,10 @@ impl From<terrio_crs::TransformOptions> for TransformOptions {
     }
 }
 impl TransformOptions {
+    /// Validates option values, rejecting non-finite coordinate epochs.
+    pub fn validate(&self) -> Result<()> {
+        terrio_crs::TransformOptions::from(self).validate().map_err(Into::into)
+    }
     /// Parse dedicated coordinate-operation options, rejecting unknown keys.
     pub fn from_strict_options<K: AsRef<str>, V: AsRef<str>>(items: &[(K, V)]) -> Result<Self> {
         terrio_crs::TransformOptions::from_strict_options(items).map(Into::into).map_err(Into::into)
@@ -620,7 +644,7 @@ pub use terrio_crs::geokeys;
 pub use terrio_crs::{AUTHORITIES, CrsEntry, CrsKind, CrsQuery, EPSG_VERSION, check_authorities};
 /// The order of a CRS's first two axes and the parameters of its conversion: see
 /// [`SpatialRef::axis_order`] and [`SpatialRef::projection_params`].
-pub use terrio_crs::{AxisOrder, ProjParams};
+pub use terrio_crs::{AxisInfo, AxisOrder, ProjParams};
 
 /// Recognized boolean PROJ parameters, normalized by the shared CRS parser.
 pub fn proj_boolean_parameters(definition: &str) -> Result<Vec<(String, bool)>> {

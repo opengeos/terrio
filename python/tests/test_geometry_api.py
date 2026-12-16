@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 
 import pytest
@@ -660,6 +661,74 @@ def test_reused_only_best_transformer_is_not_poisoned_by_missing_grid_refusal() 
     finally:
         terrio.set_grid_search_paths(None)
         terrio.set_network_enabled(None)
+
+
+def test_non_finite_coordinate_epochs_raise_value_error() -> None:
+    geom = terrio.Geometry.from_wkt("POINT (565000 5935000)")
+    wkb = geom.to_wkb()
+    bad_epochs = [float("inf"), float("-inf"), float("nan")]
+
+    for bad in bad_epochs:
+        for src, dst in [("EPSG:25832", "EPSG:25832"), ("EPSG:25832", "EPSG:4326")]:
+            for kwargs in (
+                {"s_coord_epoch": bad},
+                {"t_coord_epoch": bad},
+                {"s_coord_epoch": bad, "t_coord_epoch": bad},
+            ):
+                with pytest.raises(ValueError, match="epoch must be finite"):
+                    terrio.Transformer(src, dst, **kwargs)
+                with pytest.raises(ValueError, match="epoch must be finite"):
+                    terrio.reproject_wkb(wkb, src, dst, **kwargs)
+                with pytest.raises(ValueError, match="epoch must be finite"):
+                    terrio.reproject_wkb([wkb], src, dst, **kwargs)
+                with pytest.raises(ValueError, match="epoch must be finite"):
+                    geom.reproject(src, dst, **kwargs)
+
+
+def test_shared_transformer_concurrent_threads() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    tx = terrio.Transformer("EPSG:25832", "EPSG:4326")
+    wkbs = [
+        terrio.Geometry.from_wkt(f"POINT ({565000 + i * 10} {5935000 + i * 10})").to_wkb()
+        for i in range(64)
+    ]
+    expected = [tx.transform_wkb(w) for w in wkbs]
+
+    def run_chunk(chunk: list[bytes]) -> list[bytes]:
+        return [tx.transform_wkb(w) for w in chunk]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        chunks = [wkbs[i::4] for i in range(4)]
+        futures = [pool.submit(run_chunk, c) for c in chunks]
+        results = [f.result() for f in futures]
+
+    for offset, res in enumerate(results):
+        assert res == expected[offset::4]
+
+
+def test_unsupported_iso_wkb_types_raise_unsupported_error() -> None:
+    ring = struct.pack("<I", 4) + b"".join(
+        struct.pack("<dd", *p) for p in [(0, 0), (1, 0), (1, 1), (0, 0)]
+    )
+    triangle = struct.pack("<BII", 1, 17, 1) + ring
+    tin = struct.pack("<BII", 1, 16, 1) + triangle
+    polyhedral = struct.pack("<BII", 1, 15, 1) + struct.pack("<BII", 1, 3, 1) + ring
+
+    for expected, wkb in [
+        ("unsupported WKB geometry type 17 (Triangle)", triangle),
+        ("unsupported WKB geometry type 16 (TIN)", tin),
+        ("unsupported WKB geometry type 15 (PolyhedralSurface)", polyhedral),
+    ]:
+        with pytest.raises(terrio.UnsupportedError, match=re.escape(expected)):
+            terrio.Geometry.from_wkb(wkb)
+        with pytest.raises(terrio.UnsupportedError, match=re.escape(expected)):
+            terrio.Geometry.from_ewkb(wkb)
+        with pytest.raises(terrio.UnsupportedError, match=re.escape(expected)):
+            terrio.wkb_bounds(wkb)
+
+    with pytest.raises(terrio.InvalidDataError):
+        terrio.Geometry.from_wkb(struct.pack("<BI", 1, 999))
 
 
 def test_wkb_warn_unclosed_ring_false_silences_warnings() -> None:

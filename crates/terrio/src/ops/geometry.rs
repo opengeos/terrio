@@ -351,6 +351,7 @@ pub fn reproject_wkb_many_with_options<B: AsRef<[u8]> + Sync>(
     srid: Option<i32>,
     wkb_options: &crate::vector::WkbReadOptions,
 ) -> Result<Vec<Option<Vec<u8>>>> {
+    options.validate()?;
     if is_identity_reprojection(src, dst, options) {
         return map_opt_many(items, |bytes| {
             let geom = Geometry::from_wkb_with_options(bytes.as_ref(), wkb_options).map_err(Error::from)?;

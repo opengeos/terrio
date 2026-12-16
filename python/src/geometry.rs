@@ -677,6 +677,12 @@ fn wkb_to_geojson<'py>(
 
 /// A reusable coordinate operation between two CRSs, built once and applied to many geometries
 /// (`Geometry`, single WKB/EWKB bytes, sequences of WKB, or GeoArrow binary arrays).
+///
+/// Instances are immutable and safe to share across threads for coordinate transformations.
+/// Once-per-transformer advisory diagnostics (such as ballpark or outside-area warnings) share
+/// state on the instance, so warning attribution across simultaneous calls from multiple threads
+/// is best-effort; create one `Transformer` per thread if strict per-thread warning attribution
+/// is required.
 #[pyclass(module = "terrio", name = "Transformer", frozen)]
 pub struct PyTransformer {
     /// `None` when the transform is an exact identity operation.
@@ -713,6 +719,7 @@ impl PyTransformer {
             only_best,
             promote_to_3d,
         };
+        opts.validate().py()?;
         let inner = if is_identity_reprojection(&src, &dst, &opts) {
             None
         } else {
