@@ -36,6 +36,8 @@ pub(crate) mod hdfeos;
 pub mod hecras;
 pub(crate) mod hfa;
 pub(crate) mod hgt;
+#[cfg(feature = "zarr")]
+mod icechunk;
 #[cfg(feature = "jp2")]
 pub(crate) mod jp2;
 pub(crate) mod jpeg;

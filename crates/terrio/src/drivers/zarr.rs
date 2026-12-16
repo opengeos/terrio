@@ -74,9 +74,14 @@ fn limited(message: impl std::fmt::Display) -> Error {
 /// The metadata files at the root of a Zarr store (or array), one of which [`is_zarr`] requires.
 pub(crate) const ROOT_FILES: [&str; 3] = [".zgroup", ".zarray", "zarr.json"];
 
-/// Whether a directory is a Zarr store (or array).
+/// Whether a directory has a Zarr metadata file at its root.
+pub(super) fn has_root_file(path: &Path) -> bool {
+    ROOT_FILES.iter().any(|f| memfs::is_file(&path.join(f)))
+}
+
+/// Whether a directory is a Zarr store (or array), or an Icechunk repository of one.
 pub(crate) fn is_zarr(path: &Path) -> bool {
-    memfs::is_dir(path) && ROOT_FILES.iter().any(|f| memfs::is_file(&path.join(f)))
+    memfs::is_dir(path) && (has_root_file(path) || super::zarr_store::is_icechunk(path))
 }
 
 /// A decompression step.
@@ -3361,7 +3366,7 @@ impl crate::cog::WindowSource for ZarrSource {
     /// The directory of a local store, which an output inside it would replace; remote stores
     /// have none.
     fn input_paths(&self) -> Result<Vec<String>> {
-        Ok(self.levels[0].array.node.local_root().map(|p| p.to_string_lossy().into_owned()).into_iter().collect())
+        Ok(self.levels[0].array.node.source_directory().map(|p| p.to_string_lossy().into_owned()).into_iter().collect())
     }
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
@@ -3910,7 +3915,7 @@ fn redacting_warnings<T>(redaction: &Option<std::sync::Arc<LocalRedaction>>, f: 
 
 /// Reads a local Zarr store or array as a raster.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
-    let node = Node::local(path);
+    let node = Node::directory(path)?;
     let redaction = LocalRedaction::new(&node, None, path).map(std::sync::Arc::new);
     redacting_warnings(&redaction, || read_node(&node)).map_err(|e| redact_local_error(&redaction, e))
 }
@@ -3927,7 +3932,8 @@ fn read_node(node: &Node) -> Result<RasterDataset> {
 
 /// The store and node a dataset name designates: GDAL's `ZARR:"store"` and
 /// `ZARR:"store":/path/to/array` names, a local directory, or a remote location (HTTP(S),
-/// `s3://`, `gs://`, `az://` or GDAL's `/vsi` names) with a path component ending in `.zarr`.
+/// `s3://`, `gs://`, `az://` or GDAL's `/vsi` names) with a path component ending in `.zarr`
+/// or `.icechunk`.
 /// `None` when the name is none of these.
 pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     let t = name.trim();
@@ -3945,11 +3951,9 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
         crate::vfs::Location::Local(p) => is_zarr(p).then(|| (t.to_string(), None)),
         crate::vfs::Location::Url(u) => {
             let path = u.split(['?', '#']).next().unwrap_or(u);
-            path.split('/').any(|s| s.to_ascii_lowercase().ends_with(".zarr")).then(|| (t.to_string(), None))
+            crate::formats::names_zarr_store(path).then(|| (t.to_string(), None))
         }
-        crate::vfs::Location::S3 { key, .. } => {
-            key.split('/').any(|s| s.to_ascii_lowercase().ends_with(".zarr")).then(|| (t.to_string(), None))
-        }
+        crate::vfs::Location::S3 { key, .. } => crate::formats::names_zarr_store(key).then(|| (t.to_string(), None)),
         crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. } => None,
     }
 }
@@ -3963,7 +3967,7 @@ fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::sync
             if !is_zarr(p) {
                 return Err(bad(format!("{} is not a Zarr store", crate::vfs::shown_path(p))));
             }
-            (Node::local(p), Some(p.as_path()))
+            (Node::directory(p)?, Some(p.as_path()))
         }
         // Named as given (`az://`, `s3://`...), so that its subdatasets' names open the same way.
         #[cfg(remote)]
