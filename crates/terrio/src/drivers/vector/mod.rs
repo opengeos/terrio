@@ -187,15 +187,17 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
 
 /// The layers with only the features whose geometry envelope intersects `options`' spatial filter
 /// (all of them without one). Filtering twice changes nothing, so a driver's own filter is no
-/// reason to skip it. A CSV or XLSX layer read without coordinates has no geometry field and keeps
-/// every feature: GDAL 3.13.3 refuses a spatial filter on a layer with no geometry field, so it
-/// reads all of them. Elsewhere a feature without a geometry is dropped, even when no feature in the
-/// layer has one: layers do not yet record whether they have a geometry field, so an attribute-only
-/// GeoParquet, FlatGeobuf or Shapefile layer comes back empty where GDAL keeps its rows. (The
-/// GeoPackage reader filters itself and keeps a table without a geometry column whole, as GDAL
-/// does.)
+/// reason to skip it. A CSV or XLSX layer read without coordinates, or a GeoPackage table without a
+/// geometry column, has no geometry field and keeps every feature: GDAL 3.13.3 refuses a spatial
+/// filter on a layer with no geometry field, so it reads all of them. (A local GeoPackage file is
+/// filtered by its reader, which keeps such a table whole too; GeoPackage bytes, such as a URL's,
+/// are filtered here.) A GeoPackage table with a geometry column of a generic type whose
+/// geometries are all null also keeps its rows here, where GDAL empties it. Elsewhere a feature
+/// without a geometry is dropped, even when no feature in the layer has one: layers do not yet
+/// record whether they have a geometry field, so an attribute-only GeoParquet, FlatGeobuf or
+/// Shapefile layer comes back empty where GDAL keeps its rows.
 pub(crate) fn keep_in_filter(mut layers: Vec<Layer>, driver: VectorDriver, options: &VectorOpenOptions) -> Vec<Layer> {
-    let may_lack_geometry_field = matches!(driver, VectorDriver::CSV | VectorDriver::XLSX);
+    let may_lack_geometry_field = matches!(driver, VectorDriver::CSV | VectorDriver::XLSX | VectorDriver::GPKG);
     if let Some(rect) = options.spatial_filter {
         for layer in &mut layers {
             if may_lack_geometry_field && layer.geom_type.is_none() && layer.features.iter().all(|f| f.geometry.is_none()) {

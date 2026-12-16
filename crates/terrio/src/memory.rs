@@ -2007,7 +2007,8 @@ mod tests {
     }
 
     /// A GeoPackage attribute table read from memory keeps its rows under a spatial filter, as a
-    /// local file does and as GDAL does for a layer without a geometry field.
+    /// local file does and as GDAL does for a layer without a geometry field: through the
+    /// GeoPackage reader's own filter and through the shared one a URL's bytes take.
     #[cfg(feature = "sqlite")]
     #[test]
     fn geopackage_attribute_table_in_memory_ignores_the_spatial_filter() {
@@ -2020,9 +2021,12 @@ mod tests {
             layer.features.push(f);
         }
         let bytes = codec::write_vector(&[layer], VectorDriver::GPKG, &Default::default()).unwrap();
+        let bytes_again = bytes.clone();
         let options = crate::VectorOpenOptions { spatial_filter: Some((0.0, 0.0, 1.0, 1.0)), ..Default::default() };
         let Dataset::Vector(v) = codec::open(bytes, "rows.gpkg", &options).unwrap() else { panic!() };
         assert_eq!(v.layers[0].features.len(), 3);
+        let layers = crate::drivers::vector::read_bytes(bytes_again, "rows.gpkg", VectorDriver::GPKG, &options).unwrap().unwrap();
+        assert_eq!(layers[0].features.len(), 3);
     }
 
     #[test]
