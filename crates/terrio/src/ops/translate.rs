@@ -1487,8 +1487,13 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // and a raster held in memory is translated as it is.
     let part_read_alike = src.reads_by_window() || src.driver() != crate::formats::RasterDriver::VRT;
     let held_in_memory = level.is_none() && src.dataset().is_some();
+    // The part is cut for the windows `translate_pixels` maps (its own geometry of the level and its
+    // options, which `-tr` does not rewrite as it rewrites `geom`'s destination), so that its
+    // kernels' taps stay in the part.
     let crop = match geom.rects {
-        Some((s, d)) if reads_lazily && !lazy && !palette_read && part_read_alike && !held_in_memory => window_part(s, d, level_size),
+        Some(_) if reads_lazily && !lazy && !palette_read && part_read_alike && !held_in_memory => {
+            geometry(&level_header, &level_options)?.rects.and_then(|(s, d)| window_part(s, d, level_size))
+        }
         _ => None,
     };
     let level_has_mask = level.map_or_else(|| src.has_mask(), |i| src.level_has_own_mask(i));
@@ -1944,6 +1949,44 @@ mod tests {
         }
         // Every window but the one past every edge reads a part.
         assert_eq!(parts, (windows.len() - 1) * methods.len() * sizes.len());
+    }
+
+    /// A window past the edge of a level read alone with `-tr` (which maps the window at the
+    /// resolution) is the one translated from the level read whole: the part read reaches as far
+    /// as the kernels the translation itself maps, not the destination `-tr` sets.
+    #[test]
+    fn level_windows_past_the_edge_at_a_resolution_are_those_of_the_whole_level() {
+        use crate::ops::overview::{OverviewOptions, add_overviews};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("levels.tif");
+        let path = path.to_str().unwrap();
+        crate::write_raster_dataset(&ds(256, 200), path, &crate::RasterWriteOptions { tile_size: Some(32), ..Default::default() }).unwrap();
+        add_overviews(path, &OverviewOptions { levels: vec![2], ..Default::default() }).unwrap();
+        let mut src = crate::open_raster_lazy(path).unwrap();
+        let header = src.header();
+        let (lw, lh) = src.overviews()[0];
+        let level = src.read_window(crate::Window::full(lw, lh), &crate::WindowOptions { bands: Vec::new(), overview: Some(0) }).unwrap();
+        let windows =
+            [(-160.0, 0.0, 320.0, 80.0), (0.0, -120.0, 160.0, 240.0), (200.0, 150.0, 160.0, 160.0), (-37.5, -12.25, 120.0, 100.0)];
+        let methods = [Resampling::Bilinear, Resampling::Cubic, Resampling::Lanczos, Resampling::Average];
+        for (window, method, tr) in
+            windows.iter().flat_map(|&w| methods.iter().flat_map(move |&m| [40.0, 80.0, 160.0, 13.7].map(|tr| (w, m, tr))))
+        {
+            let case = format!("{window:?} {method:?} {tr}");
+            let o = TranslateOptions { src_win: Some(window), resolution: Some((tr, tr)), resampling: Some(method), ..Default::default() };
+            // The level's options as `plan_lazy` sets them: the window scaled to the level, the
+            // output size the full resolution's at `-tr`.
+            let (x, y, xs, ys) = window;
+            let level_options = TranslateOptions {
+                src_win: Some((x / 2.0, y / 2.0, xs / 2.0, ys / 2.0)),
+                out_size: Some(geometry(&header, &o).unwrap().size).map(|(w, h)| (Size::Pixels(w), Size::Pixels(h))),
+                ..o.clone()
+            };
+            let expected = translate_owned(level.clone(), &level_options).unwrap();
+            let out = translate_lazy(&mut src, &o, OverviewSelection::Level(0)).unwrap();
+            assert_eq!(out.geo_transform(), expected.geo_transform(), "{case}");
+            assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{case}");
+        }
     }
 
     /// A downsampling ratio too large to count in pixels (a destination window of almost no
