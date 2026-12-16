@@ -408,6 +408,9 @@ fn geotiff_compressions_match_gdal() {
         ("f32_lzma.tif", F32, &[27721949.789093018], 247638, 0.0),
     ];
     for (name, dtype, sums, nans, tolerance) in cases {
+        if name.contains("webp") && !cfg!(feature = "webp") {
+            continue;
+        }
         let Some(p) = data(&format!("gtiff_codecs/{name}")) else { return };
         let file = terrio::open_raster(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
         // In memory too, read by window as in WebAssembly.
