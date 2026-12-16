@@ -298,3 +298,14 @@ fn make_valid_repairs_invalid_curved_geometries_and_keeps_valid_curves() {
     assert_eq!(parts[0], valid_cp);
     assert_eq!(Some(&parts[1]), stroked_fixed.features[0].geometry.as_ref());
 }
+
+#[test]
+fn make_valid_repairs_curves_with_a_degenerate_member() {
+    let multicurve = Geometry::from_wkt("MULTICURVE (CIRCULARSTRING (1 1, 1 1, 1 1), LINESTRING (0 0, 1 1))").unwrap();
+    let compound = Geometry::from_wkt("COMPOUNDCURVE (CIRCULARSTRING (1 1, 1 1, 1 1))").unwrap();
+    let input = layer(vec![Some(multicurve), Some(compound)]);
+    let fixed = topology::make_valid(&input).unwrap();
+    for (i, f) in topology::validity(&fixed).features.iter().enumerate() {
+        assert_eq!(f.attributes[1], V::Boolean(true), "feature {i} remained invalid: {:?}", f.attributes[2]);
+    }
+}
