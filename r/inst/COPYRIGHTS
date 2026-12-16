@@ -17,7 +17,7 @@ Copyright and license summary for R package 'terrio':
      (bundled as 'inst/NOTICE.terrio' in standalone source tarballs built with
      'tools/vendor.R').
    - Pure-Rust ports and adaptations from GDAL, PROJ, and c-blosc/FastLZ
-     (MIT / BSD-3-Clause); see repository 'crates/terrio/NOTICE' and
+     (Apache-2.0 / BSD-3-Clause / MIT); see repository 'crates/terrio/NOTICE' and
      'crates/terrio-crs/NOTICE' (bundled as 'inst/NOTICE.terrio' and
      'inst/NOTICE.terrio-crs' in standalone source tarballs built with
      'tools/vendor.R').

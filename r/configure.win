@@ -43,11 +43,11 @@ else
   PROFILE="release"
 fi
 
-if [ "${PROFILE}" = "dev" ]; then
-  LIBDIR_PROFILE="debug"
-else
-  LIBDIR_PROFILE="${PROFILE}"
-fi
+case "${PROFILE}" in
+  dev|test) LIBDIR_PROFILE="debug" ;;
+  release|bench) LIBDIR_PROFILE="release" ;;
+  *) LIBDIR_PROFILE="${PROFILE}" ;;
+esac
 
 CARGO_JOBS_VAL="${CARGO_JOBS:-2}"
 

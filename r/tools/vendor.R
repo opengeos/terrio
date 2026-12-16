@@ -9,7 +9,7 @@
 
 args <- commandArgs(trailingOnly = TRUE)
 out_arg <- grep("^--out-dir=", args, value = TRUE)
-out_dir <- if (length(out_arg)) sub("^--out-dir=", "", out_arg[1L]) else tempdir()
+out_dir <- if (length(out_arg)) sub("^--out-dir=", "", out_arg[1L]) else "."
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 out_dir <- normalizePath(out_dir, mustWork = TRUE)
 
@@ -89,8 +89,12 @@ for (arch in crate_archives) {
 }
 terrio_unpacked <- Sys.glob(file.path(stage_engine, "terrio-[0-9]*"))[1L]
 crs_unpacked <- Sys.glob(file.path(stage_engine, "terrio-crs-[0-9]*"))[1L]
-invisible(file.rename(terrio_unpacked, file.path(stage_engine, "terrio")))
-invisible(file.rename(crs_unpacked, file.path(stage_engine, "terrio-crs")))
+if (is.na(terrio_unpacked) || !file.rename(terrio_unpacked, file.path(stage_engine, "terrio"))) {
+  stop("Failed to stage the terrio crate from its cargo package archive.", call. = FALSE)
+}
+if (is.na(crs_unpacked) || !file.rename(crs_unpacked, file.path(stage_engine, "terrio-crs"))) {
+  stop("Failed to stage the terrio-crs crate from its cargo package archive.", call. = FALSE)
+}
 
 for (cname in c("terrio", "terrio-crs")) {
   cpath <- file.path(stage_engine, cname)
