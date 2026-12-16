@@ -646,11 +646,20 @@ impl Reader {
                 nested.extend(properties.iter().filter(|(_, v)| (v.is_array() || v.is_object()) && !flat(v)).map(|(k, _)| k.clone()));
             }
         }
+        // A string of a property declared an array, among that JSON text, as its JSON when it
+        // reads as JSON, so writers that parse the field's JSON give the string back.
+        let json: HashSet<&str> = self.fields.iter().filter(|f| f.field_type == FieldType::Json).map(|f| f.name.as_str()).collect();
         for feature in &mut self.features {
             if let Some(properties) = feature.get_mut("properties").and_then(Value::as_object_mut) {
                 for (name, value) in properties.iter_mut() {
                     if (value.is_array() || value.is_object()) && nested.contains(name) {
                         *value = Value::String(value.to_string());
+                    } else if let Some(text) = value.as_str()
+                        && nested.contains(name)
+                        && json.contains(name.as_str())
+                        && serde_json::from_str::<Value>(text).is_ok()
+                    {
+                        *value = Value::String(Value::from(text).to_string());
                     }
                 }
             }
@@ -685,7 +694,7 @@ impl Reader {
         let (layer, lists) = super::geojson::with_list_types(|| super::geojson::parse(&bytes, &c.id));
         let mut layer = layer?;
         self.list_types.extend(lists.into_iter().map(|(_, fields)| (layer.name.clone(), fields)));
-        apply_schema(&mut layer, &self.fields, doc["features"].as_array().unwrap())?;
+        apply_schema(&mut layer, &self.fields, doc["features"].as_array().unwrap(), &nested)?;
         c.crs.apply_to_layer(&mut layer);
         if c.swap {
             for feature in &mut layer.features {
@@ -965,7 +974,7 @@ fn resolve_ref<'a>(root: &'a Value, value: &'a Value, depth: usize) -> Result<&'
     let path = crate::vfs::decode_query_component(&path);
     resolve_ref(root, root.pointer(&path).ok_or_else(|| invalid("JSON schema reference does not exist"))?, depth + 1)
 }
-fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value]) -> Result<()> {
+fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value], nested: &HashSet<String>) -> Result<()> {
     for field in declared {
         if let Some(index) = layer.schema.fields().iter().position(|f| f.name == field.name) {
             let old_type = layer.schema.fields()[index].field_type;
@@ -982,9 +991,6 @@ fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value]) -> Resu
                     match (&*value, field.field_type) {
                         (FieldValue::Null, _) => {}
                         (FieldValue::Text(_), FieldType::Text) => {}
-                        // The text of an array or object (see `end_collection`), or a string,
-                        // as a JSON field of GDAL's holds it.
-                        (FieldValue::Text(_), FieldType::Json) => {}
                         (FieldValue::Integer(v), FieldType::Float) => *value = FieldValue::Float(*v as f64),
                         (FieldValue::Float(v), FieldType::Integer)
                             if v.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(v) =>
@@ -992,12 +998,24 @@ fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value]) -> Resu
                             *value = FieldValue::Integer(*v as i64);
                         }
                         (FieldValue::Date(v) | FieldValue::DateTime(v), FieldType::Text) => *value = FieldValue::Text(v.clone()),
-                        // Another scalar (a date-shaped string, a number or a boolean) as its
-                        // text, the string's own.
+                        // A string as its own text, unless that reads as JSON: then as its JSON,
+                        // so writers that parse the field's JSON give the string back. The
+                        // strings of a property with nested arrays or objects are already that
+                        // (see `end_collection`).
+                        (_, FieldType::Json)
+                            if let Some(s) =
+                                raw[row].get("properties").and_then(|properties| properties.get(&field.name)).and_then(Value::as_str) =>
+                        {
+                            let json = !nested.contains(&field.name) && serde_json::from_str::<Value>(s).is_ok();
+                            *value = FieldValue::Text(if json { Value::from(s).to_string() } else { s.to_string() });
+                        }
+                        // The text of an array or object (see `end_collection`).
+                        (FieldValue::Text(_), FieldType::Json) => {}
+                        // A number or a boolean as its JSON text.
                         (_, FieldType::Json)
                             if let Some(raw) = raw[row].get("properties").and_then(|properties| properties.get(&field.name)) =>
                         {
-                            *value = FieldValue::Text(raw.as_str().map_or_else(|| raw.to_string(), str::to_string));
+                            *value = FieldValue::Text(raw.to_string());
                         }
                         _ => return Err(invalid("feature property disagrees with its advertised JSON schema")),
                     }
@@ -1132,15 +1150,25 @@ mod tests {
             assert_eq!(text("links", 0), Some(json!([{"a":1}])));
         }
         // A property declared an array holding an object or a scalar keeps its text: a string's
-        // own, a date-shaped one's too, and that of a number.
+        // own (its JSON when it reads as JSON), a date-shaped one's too, and that of a number.
         let mut r = at_schema(json!({"properties":{"tags":{"type":["array","string","null"]}}}));
-        let values = [json!({"a":1}), json!("x"), json!("2020-01-01"), json!("2020-01-01T10:00:00Z"), json!(3), json!([1, 2])];
+        let values = [
+            json!({"a":1}),
+            json!("x"),
+            json!("2020-01-01"),
+            json!("2020-01-01T10:00:00Z"),
+            json!(3),
+            json!([1, 2]),
+            json!("123"),
+            json!("null"),
+        ];
         accept(&mut r, page(values.iter().enumerate().map(|(i, v)| feature(json!(i), json!({"tags":v}))).collect(), None));
         let l = r.finish().unwrap().layers.remove(0);
         let i = l.schema.field_index("tags").unwrap();
         assert_eq!(l.schema.fields()[i].field_type, FieldType::Json);
         let texts: Vec<_> = l.features.iter().map(|f| f.attributes[i].clone()).collect();
-        let want = [r#"{"a":1}"#, "x", "2020-01-01", "2020-01-01T10:00:00Z", "3", "[1,2]"];
+        // A string that reads as JSON is kept as its JSON, so it is written back as a string.
+        let want = [r#"{"a":1}"#, "x", "2020-01-01", "2020-01-01T10:00:00Z", "3", "[1,2]", r#""123""#, r#""null""#];
         assert_eq!(texts, want.map(|t| FieldValue::Text(t.into())));
     }
     #[test]
