@@ -27,7 +27,14 @@
   env
 }
 
-.clone_terrio_vect_meta <- function(x, handle, active_layer = x$active_layer %||% "", crs_overrides = x$crs_overrides %||% list()) {
+# The per-layer CRS overrides of `x`. Reading the handle first migrates the scalar
+# `crs_override` of an object saved before overrides were kept per layer.
+.vect_crs_overrides <- function(x) {
+  .vect_handle(x)
+  x$crs_overrides %||% list()
+}
+
+.clone_terrio_vect_meta <- function(x, handle, active_layer = x$active_layer %||% "", crs_overrides = .vect_crs_overrides(x)) {
   .new_terrio_vect(
     handle,
     path = x$path,
@@ -78,9 +85,17 @@
       }
     # Replay by position: `[[` does not find an empty name, and a layer may be named "".
     lyrs <- names(crs_overrides)
+    known <- h$layer_names()
     for (k in seq_along(crs_overrides)) {
+      if (!lyrs[[k]] %in% known) {
+        # The source changed since the object was saved: keep the other layers usable.
+        warning(sprintf("Layer '%s' is no longer in this vector's source; its CRS override is dropped.", lyrs[[k]]), call. = FALSE)
+        next
+      }
       h <- h$with_active_layer(lyrs[[k]])$with_crs(as.character(crs_overrides[[k]])[1L])
     }
+    x$crs_overrides <- crs_overrides[lyrs %in% known]
+    x$crs_override <- NULL
     if (!identical(target_lyr, h$active_layer_name())) {
       h <- h$with_active_layer(target_lyr)
     }

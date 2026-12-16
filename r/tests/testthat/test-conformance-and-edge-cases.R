@@ -241,6 +241,25 @@ test_that("per-layer vector CRS overrides survive layer switching and readRDS()"
   expect_identical(tr_crs(v_default_back)$epsg, 4326L)
   expect_identical(as.data.frame(v_default_back)$id, 1L)
   expect_identical(tr_crs(tr_vect(v_default_back, layer = "layer_b"))$epsg, 32615L)
+
+  # A legacy scalar override survives a layer switch and another round trip.
+  v_legacy <- tr_vect(tf)
+  v_legacy$crs_overrides <- NULL
+  v_legacy$crs_override <- "EPSG:32615"
+  saveRDS(v_legacy, tf_rds)
+  vb_legacy <- tr_vect(readRDS(tf_rds), layer = "layer_b")
+  saveRDS(vb_legacy, tf_rds)
+  va_legacy <- tr_vect(readRDS(tf_rds), layer = "layer_a")
+  expect_identical(tr_crs(va_legacy)$epsg, 32615L)
+
+  # An override for a layer no longer in the source is dropped with a warning.
+  v_stale <- tr_vect(tf)
+  v_stale$crs_overrides <- list(gone = "EPSG:32615", layer_b = "EPSG:32616")
+  saveRDS(v_stale, tf_rds)
+  v_stale_back <- readRDS(tf_rds)
+  expect_warning(dim(v_stale_back), "Layer 'gone' is no longer")
+  expect_identical(tr_crs(v_stale_back)$epsg, 4326L)
+  expect_identical(tr_crs(tr_vect(v_stale_back, layer = "layer_b"))$epsg, 32616L)
 })
 
 test_that("CRS overrides survive readRDS() for layers named with spaces or empty, and legacy objects", {
