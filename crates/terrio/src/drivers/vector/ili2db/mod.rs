@@ -7,7 +7,7 @@
 //! --createFk --createFkIdx --createEnumTabs --schemaimport`, without translating its code. So far
 //! it writes the system tables and the tables of classes with text attributes, empty; other
 //! classes, types and topics are errors. Constraints, and the definitions the model reader takes
-//! as not describing data, are skipped without being checked.
+//! as not describing data, have their syntax checked, but their meaning is not.
 
 mod system;
 mod tables;
