@@ -255,6 +255,11 @@ name = "merged"
 path = "tests/merged/main.rs"
 
 [[test]]
+name = "vector_open_filters"
+path = "tests/vector_open_filters.rs"
+required-features = ["flatgeobuf", "sqlite"]
+
+[[test]]
 name = "flatgeobuf_remote_open_vector"
 path = "tests/flatgeobuf_remote_open_vector.rs"
 required-features = ["flatgeobuf"]

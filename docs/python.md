@@ -451,9 +451,11 @@ For per-geometry codecs (such as GML and JSON-FG) without layer wrappers, `terri
 geometries or WKB payloads), and the WKB-in/WKB-out functions (`gml_to_wkb`, `wkb_to_gml`,
 `geojson_to_wkb`, `wkb_to_geojson`, `reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`,
 `is_curved_wkb`, `wkb_bounds`, `to_multi_wkb`, `to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`)
-preserve circular-arc curves and Z/M dimensions. The WKB functions (and `Transformer.transform_wkb`)
-accept either a single `bytes` (or `str`) payload or a sequence / Arrow binary array (processed in
-parallel with the GIL released).
+preserve circular-arc curves and Z/M dimensions. The WKB-input functions and
+`Transformer.transform_wkb` accept a single bytes-like payload (`bytes`, `bytearray`, or
+`memoryview`), a sequence of `bytes | None`, or an Arrow binary array (processed in parallel with
+the GIL released); text-input functions (`gml_to_wkb`, `geojson_to_wkb`) accept `str` or a sequence
+of `str | None`.
 
 ```python
 wkb = terrio.gml_to_wkb(gml_fragment)

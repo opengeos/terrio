@@ -327,26 +327,6 @@ pub fn is_identity_reprojection(
     crate::vector::geometry::is_identity_transform(src, dst, options)
 }
 
-/// Reprojects WKB/EWKB geometries in parallel using a caller-supplied [`crate::crs::Transformer`],
-/// preserving circular-arc control points and Z/M dimensions.
-///
-/// Writes ISO WKB when `srid` is `None`, or PostGIS EWKB with `srid` when `Some`.
-pub fn reproject_wkb_many_with_transformer<B: AsRef<[u8]> + Sync>(
-    items: &[Option<B>],
-    transformer: &crate::crs::Transformer,
-    srid: Option<i32>,
-) -> Result<Vec<Option<Vec<u8>>>> {
-    let out = map_opt_many(items, |bytes| {
-        let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
-        let projected = transformer.transform_geometry_unchecked(&geom)?;
-        Ok(encode_wkb_optional_srid(&projected, srid))
-    });
-    let out = out?;
-    transformer.check_policy()?;
-    transformer.flush_warnings();
-    Ok(out)
-}
-
 /// Reprojects WKB/EWKB geometries in parallel using a single [`crate::crs::Transformer`],
 /// preserving circular-arc control points and Z/M dimensions.
 ///
@@ -358,12 +338,56 @@ pub fn reproject_wkb_many<B: AsRef<[u8]> + Sync>(
     options: &crate::crs::TransformOptions,
     srid: Option<i32>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
+    reproject_wkb_many_with_options(items, src, dst, options, srid, &crate::vector::WkbReadOptions::default())
+}
+
+/// Reprojects WKB/EWKB geometries in parallel using a single [`crate::crs::Transformer`] and
+/// WKB read options (such as `warn_unclosed_ring: false`).
+pub fn reproject_wkb_many_with_options<B: AsRef<[u8]> + Sync>(
+    items: &[Option<B>],
+    src: &crate::crs::SpatialRef,
+    dst: &crate::crs::SpatialRef,
+    options: &crate::crs::TransformOptions,
+    srid: Option<i32>,
+    wkb_options: &crate::vector::WkbReadOptions,
+) -> Result<Vec<Option<Vec<u8>>>> {
     if is_identity_reprojection(src, dst, options) {
         return map_opt_many(items, |bytes| {
-            let geom = Geometry::from_wkb(bytes.as_ref()).map_err(Error::from)?;
+            let geom = Geometry::from_wkb_with_options(bytes.as_ref(), wkb_options).map_err(Error::from)?;
             Ok(encode_wkb_optional_srid(&geom, srid))
         });
     }
     let t = crate::crs::Transformer::with_options(src, dst, options)?;
-    reproject_wkb_many_with_transformer(items, &t, srid)
+    let res = reproject_wkb_many_with_transformer(items, &t, srid, wkb_options);
+    if res.is_err() {
+        t.suppress_warnings_on_drop();
+    }
+    res
+}
+
+/// Reprojects WKB/EWKB geometries in parallel using an existing [`crate::crs::Transformer`].
+pub fn reproject_wkb_many_with_transformer<B: AsRef<[u8]> + Sync>(
+    items: &[Option<B>],
+    t: &crate::crs::Transformer,
+    srid: Option<i32>,
+    wkb_options: &crate::vector::WkbReadOptions,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let before = t.diagnostic_snapshot();
+    let out = match map_opt_many(items, |bytes| {
+        let geom = Geometry::from_wkb_with_options(bytes.as_ref(), wkb_options).map_err(Error::from)?;
+        let projected = t.transform_geometry_unchecked(&geom)?;
+        Ok(encode_wkb_optional_srid(&projected, srid))
+    }) {
+        Ok(out) => out,
+        Err(err) => {
+            t.restore_diagnostics_on_error(before);
+            return Err(err);
+        }
+    };
+    if let Err(err) = t.check_policy() {
+        t.restore_diagnostics_on_error(before);
+        return Err(err);
+    }
+    t.flush_warnings();
+    Ok(out)
 }

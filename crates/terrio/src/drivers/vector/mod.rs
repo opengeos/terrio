@@ -178,7 +178,42 @@ pub(crate) fn spill() -> Result<Box<dyn Spill>> {
 }
 
 /// Reads a dataset with terrio's own driver for the format. `None` when the format library reads it.
+/// With a spatial filter, the layers keep only the features whose geometry envelope intersects it
+/// (`OGRLayer::SetSpatialFilterRect`), whether or not the driver filtered: the caller's skip and
+/// max then count the features kept.
 pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
+    Ok(read_unfiltered(path, driver, options)?.map(|layers| keep_in_filter(layers, driver, options)))
+}
+
+/// The layers with only the features whose geometry envelope intersects `options`' spatial filter
+/// (all of them without one). Filtering twice changes nothing, so a driver's own filter is no
+/// reason to skip it. A CSV or XLSX layer read without coordinates, or a GeoPackage table without a
+/// geometry column, has no geometry field and keeps every feature: GDAL 3.13.3 refuses a spatial
+/// filter on a layer with no geometry field, so it reads all of them. (A local GeoPackage file is
+/// filtered by its reader, which keeps such a table whole too; GeoPackage bytes, such as a URL's,
+/// are filtered here.) A GeoPackage table with a geometry column of a generic type whose
+/// geometries are all null also keeps its rows here, where GDAL empties it. Elsewhere a feature
+/// without a geometry is dropped, even when no feature in the layer has one: layers do not yet
+/// record whether they have a geometry field, so an attribute-only GeoParquet, FlatGeobuf or
+/// Shapefile layer comes back empty where GDAL keeps its rows.
+pub(crate) fn keep_in_filter(mut layers: Vec<Layer>, driver: VectorDriver, options: &VectorOpenOptions) -> Vec<Layer> {
+    let may_lack_geometry_field = matches!(driver, VectorDriver::CSV | VectorDriver::XLSX | VectorDriver::GPKG);
+    if let Some(rect) = options.spatial_filter {
+        for layer in &mut layers {
+            if may_lack_geometry_field && layer.geom_type.is_none() && layer.features.iter().all(|f| f.geometry.is_none()) {
+                continue;
+            }
+            layer.features.retain(|f| f.geometry.as_ref().is_some_and(|g| crate::ops::vector_filter::bbox_intersects(g, rect)));
+            layer.extent = None;
+        }
+    }
+    layers
+}
+
+/// Reads with the format's own driver, before [`keep_in_filter`]. A driver must not apply the
+/// caller's skip or max here unless it applies the spatial filter first, or the features it
+/// drops would be counted before filtering.
+fn read_unfiltered(path: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
     driver.ensure_built()?;
     Ok(Some(match driver {
         #[cfg(feature = "flatgeobuf")]
@@ -273,6 +308,10 @@ pub(crate) fn read_kml_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver) -
 /// from memory itself. Formats made of several files are read from their main file alone (a
 /// shapefile without attributes or CRS): see [`read_parts`].
 pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
+    Ok(read_bytes_unfiltered(bytes, name, driver, options)?.map(|layers| keep_in_filter(layers, driver, options)))
+}
+
+fn read_bytes_unfiltered(bytes: Vec<u8>, name: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
     options.oapif.validate_source(name)?;
     crate::formats::check_driver_allowed(driver.name(), name, crate::formats::Kind::Vector)?;
     driver.ensure_built()?;

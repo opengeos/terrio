@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use super::{geopackage::JSON_MIME_TYPE, wkb::from_wkb};
 use crate::drivers::sqlite::{self, Db, Value};
 use crate::ops::sql::BoundExpression;
+use crate::ops::vector_filter::bbox_intersects;
 use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result};
 
@@ -446,12 +447,6 @@ pub(crate) fn rtree_candidates(db: &impl Tables, rtree: &str, bbox: Rect) -> Res
     out.sort_unstable();
     out.dedup();
     Ok(Some(out))
-}
-
-/// Whether a geometry's bounding box intersects a rectangle.
-pub(crate) fn bbox_intersects(g: &Geometry, rect: Rect) -> bool {
-    let (x0, y0, x1, y1) = super::corners_extent(rect);
-    g.bbox().is_some_and(|b| b.min_x <= x1 && b.max_x >= x0 && b.min_y <= y1 && b.max_y >= y0)
 }
 
 /// How the rows of a table make the features of a layer.

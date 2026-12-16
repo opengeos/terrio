@@ -8,11 +8,12 @@ use pyo3::types::{PyByteArray, PyBytes, PyList, PyString, PyTuple};
 use terrio::arrow::arrow_schema::Field;
 use terrio::crs::{SpatialRef, TransformOptions};
 use terrio::ops::geometry::{
-    encode_wkb_optional_srid, is_identity_reprojection, map_opt_many, reproject_wkb_many, reproject_wkb_many_with_transformer,
+    encode_wkb_optional_srid, is_identity_reprojection, map_opt_many, reproject_wkb_many_with_options, reproject_wkb_many_with_transformer,
 };
 use terrio::ops::vector_geom::GeometryTypeSpec;
 use terrio::{
     GeoJsonGeometryOptions, Geometry, GmlCompoundCurve, GmlGeometryOptions, GmlGeometryReadOptions, GmlSrsNameFormat, GmlSwapCoordinates,
+    WkbReadOptions,
 };
 
 /// Registers `Geometry`, `Transformer`, and the WKB-in/WKB-out geometry functions on the module.
@@ -255,9 +256,11 @@ impl PyGeometry {
     /// Returns:
     ///     Geometry: The decoded geometry.
     #[staticmethod]
-    fn from_wkb(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (data, *, warn_unclosed_ring=true))]
+    fn from_wkb(py: Python<'_>, data: &Bound<'_, PyAny>, warn_unclosed_ring: bool) -> PyResult<Self> {
         let bytes = extract_bytes_like(py, data)?;
-        let inner = with_warnings(py, move || Geometry::from_wkb(&bytes).map_err(terrio::Error::from))?;
+        let opts = WkbReadOptions { warn_unclosed_ring };
+        let inner = with_warnings(py, move || Geometry::from_wkb_with_options(&bytes, &opts).map_err(terrio::Error::from))?;
         Ok(Self { inner })
     }
 
@@ -265,13 +268,17 @@ impl PyGeometry {
     ///
     /// Args:
     ///     data: The WKB or EWKB bytes-like payload.
+    ///     warn_unclosed_ring: Whether to warn when a ring does not close on its opening vertex
+    ///         (default `True`).
     ///
     /// Returns:
     ///     tuple[Geometry, int | None]: The decoded geometry and embedded SRID (or `None`).
     #[staticmethod]
-    fn from_ewkb(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<(Self, Option<i32>)> {
+    #[pyo3(signature = (data, *, warn_unclosed_ring=true))]
+    fn from_ewkb(py: Python<'_>, data: &Bound<'_, PyAny>, warn_unclosed_ring: bool) -> PyResult<(Self, Option<i32>)> {
         let bytes = extract_bytes_like(py, data)?;
-        let (inner, srid) = with_warnings(py, move || Geometry::from_ewkb(&bytes).map_err(terrio::Error::from))?;
+        let opts = WkbReadOptions { warn_unclosed_ring };
+        let (inner, srid) = with_warnings(py, move || Geometry::from_ewkb_with_options(&bytes, &opts).map_err(terrio::Error::from))?;
         Ok((Self { inner }, srid))
     }
 
@@ -575,7 +582,8 @@ fn gml_to_wkb<'py>(
 /// Formats one WKB/EWKB geometry (`bytes`), a sequence of `bytes | None`, or an Arrow binary
 /// array into GML 3.2 geometry element(s).
 #[pyfunction]
-#[pyo3(signature = (wkb, *, crs=None, srs_name_format="ogc_urn", gml_id=None, namespace_decl=false, compound_curve="composite_curve"))]
+#[pyo3(signature = (wkb, *, crs=None, srs_name_format="ogc_urn", gml_id=None, namespace_decl=false, compound_curve="composite_curve", warn_unclosed_ring=true))]
+#[allow(clippy::too_many_arguments)]
 fn wkb_to_gml<'py>(
     py: Python<'py>,
     wkb: &Bound<'py, PyAny>,
@@ -584,12 +592,14 @@ fn wkb_to_gml<'py>(
     gml_id: Option<String>,
     namespace_decl: bool,
     compound_curve: &str,
+    warn_unclosed_ring: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let options = parse_gml_write_options(crs, srs_name_format, gml_id, namespace_decl, compound_curve)?;
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let out = with_warnings(py, move || {
-                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                let geom = Geometry::from_wkb_with_options(&bytes, &wkb_opts).map_err(terrio::Error::from)?;
                 geom.to_gml(&options)
             })?;
             Ok(PyString::new(py, &out).into_any())
@@ -597,7 +607,7 @@ fn wkb_to_gml<'py>(
         WkbInput::Arrow(_, items) | WkbInput::Seq(items) => {
             let out = with_warnings(py, move || {
                 map_opt_many(&items, |b| {
-                    let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+                    let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
                     geom.to_gml(&options)
                 })
             })?;
@@ -634,19 +644,21 @@ fn geojson_to_wkb<'py>(py: Python<'py>, geojson: &Bound<'py, PyAny>, srid: Optio
 /// Formats one WKB/EWKB geometry (`bytes`), a sequence of `bytes | None`, or an Arrow binary
 /// array into GeoJSON or JSON-FG (`allow_curve=True`) JSON string(s).
 #[pyfunction]
-#[pyo3(signature = (wkb, *, allow_curve=false, rfc7946=false, max_angle_step_deg=None))]
+#[pyo3(signature = (wkb, *, allow_curve=false, rfc7946=false, max_angle_step_deg=None, warn_unclosed_ring=true))]
 fn wkb_to_geojson<'py>(
     py: Python<'py>,
     wkb: &Bound<'py, PyAny>,
     allow_curve: bool,
     rfc7946: bool,
     max_angle_step_deg: Option<f64>,
+    warn_unclosed_ring: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let options = parse_geojson_options(allow_curve, rfc7946, max_angle_step_deg)?;
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let out = with_warnings(py, move || {
-                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                let geom = Geometry::from_wkb_with_options(&bytes, &wkb_opts).map_err(terrio::Error::from)?;
                 geom.to_geojson(&options)
             })?;
             Ok(PyString::new(py, &out).into_any())
@@ -654,7 +666,7 @@ fn wkb_to_geojson<'py>(
         WkbInput::Arrow(_, items) | WkbInput::Seq(items) => {
             let out = with_warnings(py, move || {
                 map_opt_many(&items, |b| {
-                    let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+                    let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
                     geom.to_geojson(&options)
                 })
             })?;
@@ -751,13 +763,20 @@ impl PyTransformer {
 
     /// Reprojects one WKB/EWKB geometry (`bytes`), a sequence of `bytes | None`, or an Arrow
     /// binary array using this transformer, preserving circular-arc control points and Z/M.
-    #[pyo3(signature = (wkb, *, srid=None))]
-    fn transform_wkb<'py>(&self, py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (wkb, *, srid=None, warn_unclosed_ring=true))]
+    fn transform_wkb<'py>(
+        &self,
+        py: Python<'py>,
+        wkb: &Bound<'py, PyAny>,
+        srid: Option<i32>,
+        warn_unclosed_ring: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = &self.inner;
+        let wkb_opts = WkbReadOptions { warn_unclosed_ring };
         match read_wkb_input(py, wkb)? {
             WkbInput::Single(bytes) => {
                 let out = with_warnings(py, || {
-                    let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                    let geom = Geometry::from_wkb_with_options(&bytes, &wkb_opts).map_err(terrio::Error::from)?;
                     let projected = match inner {
                         Some(t) => t.transform_geometry(&geom)?,
                         None => geom,
@@ -769,9 +788,9 @@ impl PyTransformer {
             WkbInput::Arrow(field, items) => {
                 let updated_field = update_geoarrow_crs_metadata(field, &self.dst);
                 let out = with_warnings(py, || match inner {
-                    Some(t) => reproject_wkb_many_with_transformer(&items, t, srid),
+                    Some(t) => reproject_wkb_many_with_transformer(&items, t, srid, &wkb_opts),
                     None => map_opt_many(&items, |bytes| {
-                        let geom = Geometry::from_wkb(bytes.as_ref()).map_err(terrio::Error::from)?;
+                        let geom = Geometry::from_wkb_with_options(bytes.as_ref(), &wkb_opts).map_err(terrio::Error::from)?;
                         Ok(encode_wkb_optional_srid(&geom, srid))
                     }),
                 })?;
@@ -779,9 +798,9 @@ impl PyTransformer {
             }
             WkbInput::Seq(items) => {
                 let out = with_warnings(py, || match inner {
-                    Some(t) => reproject_wkb_many_with_transformer(&items, t, srid),
+                    Some(t) => reproject_wkb_many_with_transformer(&items, t, srid, &wkb_opts),
                     None => map_opt_many(&items, |bytes| {
-                        let geom = Geometry::from_wkb(bytes.as_ref()).map_err(terrio::Error::from)?;
+                        let geom = Geometry::from_wkb_with_options(bytes.as_ref(), &wkb_opts).map_err(terrio::Error::from)?;
                         Ok(encode_wkb_optional_srid(&geom, srid))
                     }),
                 })?;
@@ -798,7 +817,7 @@ impl PyTransformer {
 /// Reprojects one WKB/EWKB geometry (`bytes`), a sequence of `bytes | None`, or an Arrow binary
 /// array from `src_crs` to `dst_crs` in parallel, preserving circular-arc control points and Z/M.
 #[pyfunction]
-#[pyo3(signature = (wkb, src_crs, dst_crs, *, s_coord_epoch=None, t_coord_epoch=None, allow_ballpark=None, only_best=false, promote_to_3d=false, srid=None))]
+#[pyo3(signature = (wkb, src_crs, dst_crs, *, s_coord_epoch=None, t_coord_epoch=None, allow_ballpark=None, only_best=false, promote_to_3d=false, srid=None, warn_unclosed_ring=true))]
 #[allow(clippy::too_many_arguments)]
 fn reproject_wkb<'py>(
     py: Python<'py>,
@@ -811,6 +830,7 @@ fn reproject_wkb<'py>(
     only_best: bool,
     promote_to_3d: bool,
     srid: Option<i32>,
+    warn_unclosed_ring: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let src = SpatialRef::parse_literal(src_crs).py()?;
     let dst = SpatialRef::parse_literal(dst_crs).py()?;
@@ -821,10 +841,11 @@ fn reproject_wkb<'py>(
         only_best,
         promote_to_3d,
     };
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let out = with_warnings(py, move || {
-                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                let geom = Geometry::from_wkb_with_options(&bytes, &wkb_opts).map_err(terrio::Error::from)?;
                 let projected = geom.reproject(&src, &dst, &opts)?;
                 Ok(encode_wkb_optional_srid(&projected, srid))
             })?;
@@ -832,11 +853,11 @@ fn reproject_wkb<'py>(
         }
         WkbInput::Arrow(field, items) => {
             let updated_field = update_geoarrow_crs_metadata(field, &dst);
-            let out = with_warnings(py, move || reproject_wkb_many(&items, &src, &dst, &opts, srid))?;
+            let out = with_warnings(py, move || reproject_wkb_many_with_options(&items, &src, &dst, &opts, srid, &wkb_opts))?;
             export_binary_arrow(py, updated_field, out)
         }
         WkbInput::Seq(items) => {
-            let out = with_warnings(py, move || reproject_wkb_many(&items, &src, &dst, &opts, srid))?;
+            let out = with_warnings(py, move || reproject_wkb_many_with_options(&items, &src, &dst, &opts, srid, &wkb_opts))?;
             bytes_list(py, out)
         }
     }
@@ -845,16 +866,18 @@ fn reproject_wkb<'py>(
 /// Linearizes circular arcs in one WKB/EWKB geometry (`bytes`), a sequence, or an Arrow binary
 /// array, returning ISO WKB (or EWKB when `srid` is set).
 #[pyfunction]
-#[pyo3(signature = (wkb, max_angle_step_deg=None, *, srid=None))]
+#[pyo3(signature = (wkb, max_angle_step_deg=None, *, srid=None, warn_unclosed_ring=true))]
 fn to_linear_wkb<'py>(
     py: Python<'py>,
     wkb: &Bound<'py, PyAny>,
     max_angle_step_deg: Option<f64>,
     srid: Option<i32>,
+    warn_unclosed_ring: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let step = validate_step(max_angle_step_deg)?;
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     run_wkb_to_wkb(py, wkb, move |b| {
-        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
         let lin = match step {
             Some(s) => geom.to_linear_with_step(s),
             None => geom.to_linear(),
@@ -865,10 +888,11 @@ fn to_linear_wkb<'py>(
 
 /// Promotes linear WKB/EWKB geometry/geometries to their curved counterparts.
 #[pyfunction]
-#[pyo3(signature = (wkb, *, srid=None))]
-fn to_curve_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+#[pyo3(signature = (wkb, *, srid=None, warn_unclosed_ring=true))]
+fn to_curve_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>, warn_unclosed_ring: bool) -> PyResult<Bound<'py, PyAny>> {
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     run_wkb_to_wkb(py, wkb, move |b| {
-        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
         Ok(encode_wkb_optional_srid(&geom.to_curve(), srid))
     })
 }
@@ -883,14 +907,17 @@ fn to_curve_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>
 ///         `MultiCurve`, `MultiSurface`). When `True` (matching GDAL 3.13.3's
 ///         `HasCurveGeometry(True)`), returns `True` only when the geometry is or contains a
 ///         `CircularString` arc.
+///     warn_unclosed_ring: Whether to warn when a ring does not close on its opening vertex
+///         (default `True`).
 #[pyfunction]
-#[pyo3(signature = (wkb, *, arcs_only=false))]
-fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, arcs_only: bool) -> PyResult<Bound<'py, PyAny>> {
+#[pyo3(signature = (wkb, *, arcs_only=false, warn_unclosed_ring=true))]
+fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, arcs_only: bool, warn_unclosed_ring: bool) -> PyResult<Bound<'py, PyAny>> {
     let check = move |g: &Geometry| if arcs_only { g.has_arcs() } else { g.is_curved() };
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let curved = with_warnings(py, move || {
-                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                let geom = Geometry::from_wkb_with_options(&bytes, &wkb_opts).map_err(terrio::Error::from)?;
                 Ok(check(&geom))
             })?;
             Ok(curved.into_pyobject(py)?.to_owned().into_any())
@@ -898,7 +925,7 @@ fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, arcs_only: bool)
         WkbInput::Arrow(_, items) | WkbInput::Seq(items) => {
             let out = with_warnings(py, move || {
                 map_opt_many(&items, |b| {
-                    let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+                    let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
                     Ok(check(&geom))
                 })
             })?;
@@ -918,11 +945,13 @@ fn is_curved_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, arcs_only: bool)
 /// circular-arc cardinal extrema) of one WKB/EWKB geometry (`bytes`), or a list of bounds for a
 /// sequence or Arrow binary array. Empty or `None` geometries produce `None`.
 #[pyfunction]
-fn wkb_bounds<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+#[pyo3(signature = (wkb, *, warn_unclosed_ring=true))]
+fn wkb_bounds<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, warn_unclosed_ring: bool) -> PyResult<Bound<'py, PyAny>> {
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     match read_wkb_input(py, wkb)? {
         WkbInput::Single(bytes) => {
             let bounds = with_warnings(py, move || {
-                let geom = Geometry::from_wkb(&bytes).map_err(terrio::Error::from)?;
+                let geom = Geometry::from_wkb_with_options(&bytes, &wkb_opts).map_err(terrio::Error::from)?;
                 Ok(geom.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y)))
             })?;
             match bounds {
@@ -933,7 +962,7 @@ fn wkb_bounds<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Bound<'
         WkbInput::Arrow(_, items) | WkbInput::Seq(items) => {
             let out = with_warnings(py, move || {
                 map_opt_many(&items, |b| {
-                    let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+                    let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
                     Ok(geom.bbox().map(|bb| (bb.min_x, bb.min_y, bb.max_x, bb.max_y)))
                 })
             })?;
@@ -952,10 +981,11 @@ fn wkb_bounds<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>) -> PyResult<Bound<'
 /// Promotes single-part WKB/EWKB geometry/geometries to their multi-part counterparts, preserving
 /// circular arcs and Z/M dimensions.
 #[pyfunction]
-#[pyo3(signature = (wkb, *, srid=None))]
-fn to_multi_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+#[pyo3(signature = (wkb, *, srid=None, warn_unclosed_ring=true))]
+fn to_multi_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>, warn_unclosed_ring: bool) -> PyResult<Bound<'py, PyAny>> {
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     run_wkb_to_wkb(py, wkb, move |b| {
-        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
         Ok(encode_wkb_optional_srid(&geom.to_multi(), srid))
     })
 }
@@ -963,10 +993,16 @@ fn to_multi_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>
 /// Unwraps single-member multi-part WKB/EWKB geometry/geometries to their single-part member,
 /// preserving circular arcs and Z/M dimensions.
 #[pyfunction]
-#[pyo3(signature = (wkb, *, srid=None))]
-fn to_single_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+#[pyo3(signature = (wkb, *, srid=None, warn_unclosed_ring=true))]
+fn to_single_wkb<'py>(
+    py: Python<'py>,
+    wkb: &Bound<'py, PyAny>,
+    srid: Option<i32>,
+    warn_unclosed_ring: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     run_wkb_to_wkb(py, wkb, move |b| {
-        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
         Ok(encode_wkb_optional_srid(&geom.to_single(), srid))
     })
 }
@@ -974,11 +1010,18 @@ fn to_single_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32
 /// Converts WKB/EWKB geometry/geometries toward `geometry_type` (such as `"MultiCurve"`,
 /// `"CurvePolygon"`, `"MultiPolygon"`), matching GDAL's `OGRGeometryFactory::forceTo`.
 #[pyfunction]
-#[pyo3(signature = (wkb, geometry_type, *, srid=None))]
-fn force_to_wkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, geometry_type: &str, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+#[pyo3(signature = (wkb, geometry_type, *, srid=None, warn_unclosed_ring=true))]
+fn force_to_wkb<'py>(
+    py: Python<'py>,
+    wkb: &Bound<'py, PyAny>,
+    geometry_type: &str,
+    srid: Option<i32>,
+    warn_unclosed_ring: bool,
+) -> PyResult<Bound<'py, PyAny>> {
     let spec = GeometryTypeSpec::parse(geometry_type).py()?;
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     run_wkb_to_wkb(py, wkb, move |b| {
-        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
         Ok(encode_wkb_optional_srid(&geom.force_to_spec(spec), srid))
     })
 }
@@ -1023,10 +1066,11 @@ fn update_geoarrow_crs_metadata(field: Field, dst: &SpatialRef) -> Field {
 /// Re-encodes ISO WKB or EWKB geometry/geometries as little-endian PostGIS EWKB with an optional
 /// SRID on the outermost header.
 #[pyfunction]
-#[pyo3(signature = (wkb, srid=None))]
-fn wkb_to_ewkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>) -> PyResult<Bound<'py, PyAny>> {
+#[pyo3(signature = (wkb, srid=None, *, warn_unclosed_ring=true))]
+fn wkb_to_ewkb<'py>(py: Python<'py>, wkb: &Bound<'py, PyAny>, srid: Option<i32>, warn_unclosed_ring: bool) -> PyResult<Bound<'py, PyAny>> {
+    let wkb_opts = WkbReadOptions { warn_unclosed_ring };
     run_wkb_to_wkb(py, wkb, move |b| {
-        let geom = Geometry::from_wkb(b).map_err(terrio::Error::from)?;
+        let geom = Geometry::from_wkb_with_options(b, &wkb_opts).map_err(terrio::Error::from)?;
         Ok(geom.to_ewkb(srid))
     })
 }

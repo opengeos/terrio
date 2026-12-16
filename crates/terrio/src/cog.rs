@@ -2282,6 +2282,17 @@ impl LazyRaster {
         }
     }
 
+    /// The geotransform of a window's top-left pixel at an overview (or at full resolution for
+    /// `None`): the level's geotransform with its origin moved to the window's `(x, y)`, which is
+    /// in that level's pixels. Errors when the window is empty or outside the level.
+    pub fn window_geo_transform(&self, window: Window, overview: Option<usize>) -> Result<[f64; 6]> {
+        let gt = self.level_geo_transform(overview)?;
+        let (lw, lh) = self.level_size(overview)?;
+        window.check(lw, lh)?;
+        let (x, y) = (window.x as f64, window.y as f64);
+        Ok([gt[0] + x * gt[1] + y * gt[2], gt[1], gt[2], gt[3] + x * gt[4] + y * gt[5], gt[4], gt[5]])
+    }
+
     /// Where overview `to` is, in its pixels, of a pixel position of level `from` (`None` for full
     /// resolution), when the source places `to` or `from` apart from the full resolution's
     /// transform scaled to its size (a GeoZarr multiscales level's own `spatial:transform`, see
@@ -7016,6 +7027,38 @@ mod tests {
         let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
         assert_eq!(r.overviews(), vec![(128, 128)]);
         assert_eq!(r.approx_min_max(1).unwrap(), Some((30.0, 90.0)));
+    }
+
+    #[test]
+    fn window_geo_transform_offsets_origin_at_full_resolution() {
+        let cfg = crate::raster::RasterConfig { cols: 8, rows: 6, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let mut ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![0; 48])).unwrap(), false);
+        ds.set_geo_transform([100.0, 2.0, 0.5, 200.0, 0.25, -3.0]);
+        let lazy = LazyRaster::from(ds);
+        let gt = lazy.window_geo_transform(Window::new(3, 2, 2, 2), None).unwrap();
+        assert_eq!(gt, [100.0 + 6.0 + 1.0, 2.0, 0.5, 200.0 + 0.75 - 6.0, 0.25, -3.0]);
+        assert_eq!(lazy.window_geo_transform(Window::full(8, 6), None).unwrap(), lazy.level_geo_transform(None).unwrap());
+    }
+
+    /// Fixture `approx_min_max_mask_overview.tif`: 256 x 256 with one 128 x 128 overview.
+    #[test]
+    fn window_geo_transform_scales_with_overview() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/approx_min_max_mask_overview.tif");
+        let lazy = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let lvl = lazy.level_geo_transform(Some(0)).unwrap();
+        let gt = lazy.window_geo_transform(Window::new(10, 20, 4, 4), Some(0)).unwrap();
+        assert_eq!(gt, [lvl[0] + 10.0 * lvl[1] + 20.0 * lvl[2], lvl[1], lvl[2], lvl[3] + 10.0 * lvl[4] + 20.0 * lvl[5], lvl[4], lvl[5]]);
+        assert_eq!(lvl[1], lazy.geo_transform()[1] * 2.0);
+    }
+
+    #[test]
+    fn window_geo_transform_rejects_window_outside_level() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/approx_min_max_mask_overview.tif");
+        let lazy = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert!(matches!(lazy.window_geo_transform(Window::new(126, 0, 4, 4), Some(0)), Err(Error::InvalidArgument(_))));
+        assert!(matches!(lazy.window_geo_transform(Window::new(0, 0, 0, 4), None), Err(Error::InvalidArgument(_))));
+        assert!(matches!(lazy.window_geo_transform(Window::new(0, 0, 4, 4), Some(5)), Err(Error::InvalidArgument(_))));
+        assert!(lazy.window_geo_transform(Window::new(124, 124, 4, 4), Some(0)).is_ok());
     }
 
     /// The `approx_min_max_mask_blocks` layout with an unmasked -5 at (1,1) and nodata -5: a

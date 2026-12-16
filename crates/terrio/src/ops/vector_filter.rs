@@ -21,6 +21,13 @@ pub fn select_layers(layers: Vec<Layer>, names: &[String]) -> Result<Vec<Layer>>
     Ok(layers.into_iter().zip(selected).filter_map(|(layer, keep)| keep.then_some(layer)).collect())
 }
 
+/// Whether a geometry's bounding box intersects a rectangle `(min_x, min_y, max_x, max_y)`, boundary
+/// included. The corners may be in any order.
+pub(crate) fn bbox_intersects(g: &Geometry, rect: (f64, f64, f64, f64)) -> bool {
+    let (x0, y0, x1, y1) = crate::drivers::vector::corners_extent(rect);
+    g.bbox().is_some_and(|b| b.min_x <= x1 && b.max_x >= x0 && b.min_y <= y1 && b.max_y >= y0)
+}
+
 /// Opens selected operation inputs and resolves their styles. Readers validate against the
 /// complete source inventory, including the file-stem alias for a single layer.
 pub fn open_layers(path: &str, options: &crate::VectorOpenOptions) -> Result<Vec<Layer>> {
