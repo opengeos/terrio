@@ -846,6 +846,12 @@ enum Named {
     Name(crate::vfs::Location, Vec<String>),
 }
 
+/// Whether a part of a path names a Zarr store or an Icechunk repository of one: it ends in `.zarr`
+/// or `.icechunk`.
+pub(crate) fn names_zarr_store(path: &str) -> bool {
+    path.split(['/', '\\']).map(str::to_ascii_lowercase).any(|c| c.ends_with(".zarr") || c.ends_with(".icechunk"))
+}
+
 /// The drivers a dataset's name points to (see [`Named`]).
 fn named_drivers(trimmed: &str) -> Named {
     if crate::drivers::vector::oapif::service_target(trimmed).is_some() {
@@ -878,7 +884,7 @@ fn named_drivers(trimmed: &str) -> Named {
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
     if name.ends_with(".city.json") {
         by_name.push("CITYJSON".to_string());
-    } else if without_query.split(['/', '\\']).any(|c| c.to_ascii_lowercase().ends_with(".zarr")) {
+    } else if names_zarr_store(without_query) {
         by_name.push("ZARR".to_string());
     } else {
         for d in all_drivers() {

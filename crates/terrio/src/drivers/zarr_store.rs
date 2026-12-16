@@ -17,6 +17,8 @@ enum Backend {
     Local(PathBuf),
     /// Objects fetched by the caller (terrio-js, with `fetch`): see [`crate::sparse::SparseObjects`].
     Sparse(Arc<crate::sparse::SparseObjects>),
+    /// The nodes and chunks of an Icechunk repository: see [`super::icechunk`].
+    Icechunk(super::icechunk::Repository),
     #[cfg(remote)]
     Remote {
         base: RemoteBase,
@@ -100,9 +102,27 @@ fn join_key(base: &str, rel: &str) -> String {
     parts.join("/")
 }
 
+/// A local path whatever the current directory is when its files are read. Paths in memory stay as
+/// they are: on Windows, `std::path::absolute` would prefix the drive.
+fn absolute(path: &Path) -> PathBuf {
+    if crate::memfs::is_virtual(path) {
+        return path.to_path_buf();
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Whether a local directory is a Zarr node.
 fn local_node(p: &Path) -> bool {
     crate::memfs::is_dir(p) && METADATA_FILES.iter().any(|f| crate::memfs::is_file(&p.join(f)))
+}
+
+/// Whether a local directory is an Icechunk repository: version 2's `repo` file, or version 1's
+/// `main` branch.
+pub(crate) fn is_icechunk(dir: &Path) -> bool {
+    use super::icechunk::{MAGIC, MAIN_REF};
+    let start = || Store::directory(dir).get("repo", Range::At(0, MAGIC.len() as u64));
+    (crate::memfs::is_file(&dir.join("repo")) && start().is_ok_and(|b| b.as_deref() == Some(MAGIC)))
+        || (crate::memfs::is_file(&dir.join(MAIN_REF)) && crate::memfs::is_dir(&dir.join("snapshots")))
 }
 
 fn safe_key(key: &str, local: bool, remote_url: bool) -> bool {
@@ -160,9 +180,23 @@ impl Store {
         }
     }
 
+    /// The files of a local directory, by their paths in it.
+    pub(super) fn directory(path: &Path) -> Self {
+        Self::new(Backend::Local(path.to_path_buf()), path.display().to_string())
+    }
+
     /// Reads a key: `None` when there is no such object.
     pub(crate) fn get(&self, key: &str, range: Range) -> Result<Option<Vec<u8>>> {
         self.read(key, range, ReadKind::Data)
+    }
+
+    /// Reads a whole object that never changes once written, kept as a metadata document is.
+    pub(super) fn get_unchanging(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let object = self.read(key, Range::Whole, ReadKind::Document)?;
+        if object.is_none() {
+            self.forget(key);
+        }
+        Ok(object)
     }
 
     /// Reads a key as raw data or as a metadata document. On a remote store, a metadata document
@@ -226,6 +260,7 @@ impl Store {
                 Ok(Some(out))
             }
             Backend::Sparse(objects) => Ok(objects.get(key, range)?),
+            Backend::Icechunk(repository) => repository.read(key, range),
             #[cfg(remote)]
             Backend::Remote { base, fetcher } => {
                 use crate::http::ByteRange;
@@ -289,6 +324,9 @@ impl Store {
     /// Whether objects are requested from a server (not a local directory, nor objects the
     /// caller fetches into memory).
     fn is_served(&self) -> bool {
+        if let Backend::Icechunk(repository) = &self.backend {
+            return repository.files().is_served();
+        }
         #[cfg(remote)]
         let served = matches!(self.backend, Backend::Remote { .. });
         #[cfg(not(remote))]
@@ -330,7 +368,7 @@ impl Store {
     }
 
     /// Drops what the process-wide cache keeps of a remote store's document, found or missing.
-    fn forget(&self, key: &str) {
+    pub(super) fn forget(&self, key: &str) {
         #[cfg(remote)]
         if let Backend::Remote { base, fetcher } = &self.backend {
             fetcher.forget_document(&remote_object(base, key));
@@ -437,6 +475,28 @@ impl Store {
 }
 
 impl Node {
+    /// Opens a local directory: an Icechunk repository at the last commit of its `main` branch, or
+    /// a Zarr store ([`Node::local`]).
+    pub(crate) fn directory(path: &Path) -> Result<Node> {
+        if super::zarr::has_root_file(path) || !is_icechunk(path) {
+            return Ok(Self::local(path));
+        }
+        let path = absolute(path);
+        Self::icechunk(Store::directory(&path), String::new())?
+            .ok_or_else(|| crate::Error::InvalidData(format!("Icechunk: {} has no 'main' branch", path.display())))
+    }
+
+    /// The node at `key` of the Icechunk repository whose files `files` are: `None` when they are
+    /// not a repository's.
+    fn icechunk(files: Store, key: String) -> Result<Option<Node>> {
+        let name = files.name.clone();
+        let Some((repository, documents)) = super::icechunk::Repository::open(files)? else { return Ok(None) };
+        let mut store = Store::new(Backend::Icechunk(repository), name);
+        store.consolidated = Some(documents);
+        store.v3 = true;
+        Ok(Some(Node { store: Arc::new(store), key }))
+    }
+
     /// Opens a local directory: the store is rooted at its outermost ancestor that is a Zarr node,
     /// so that the groups above it are found.
     pub(crate) fn local(path: &Path) -> Node {
@@ -450,12 +510,7 @@ impl Node {
     }
 
     fn local_settling(path: &Path, settle: std::time::Duration) -> Node {
-        // Paths in memory stay as they are: on Windows, `absolute` would prefix the drive.
-        let path = if crate::memfs::is_virtual(path) {
-            path.to_path_buf()
-        } else {
-            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-        };
+        let path = absolute(path);
         let mut root = path.clone();
         while let Some(parent) = root.parent()
             && local_node(parent)
@@ -471,7 +526,8 @@ impl Node {
     }
 
     /// Opens a remote location. The store is rooted at the last path component ending in
-    /// `.zarr` (or at the location itself), and the node is the rest of the path.
+    /// `.zarr` or `.icechunk` (or at the location itself), and the node is the rest of the path. It is a
+    /// Zarr store, or else an Icechunk repository (looked for first when its name says so).
     /// The store is named `given` (the location as the user wrote it, such as
     /// `az://container/store.zarr`, when it is the store itself) in messages and subdataset names.
     #[cfg(remote)]
@@ -480,7 +536,7 @@ impl Node {
         let split = |path: &str| -> (String, String) {
             let path = path.trim_end_matches('/');
             let segs: Vec<&str> = path.split('/').collect();
-            match segs.iter().rposition(|s| s.to_ascii_lowercase().ends_with(".zarr")) {
+            match segs.iter().rposition(|s| crate::formats::names_zarr_store(s)) {
                 Some(i) => (segs[..=i].join("/"), segs[i + 1..].join("/")),
                 None => (path.to_string(), String::new()),
             }
@@ -501,7 +557,15 @@ impl Node {
         // The name as given, when it names the store itself (not a node below it).
         let given = given.trim_end_matches('/');
         let name = if key.is_empty() && !given.is_empty() && !given.contains('?') { given.to_string() } else { name };
-        let mut store = Store::new(Backend::Remote { base, fetcher: Box::new(crate::http::ObjectFetcher::new()) }, name);
+        let files =
+            || Store::new(Backend::Remote { base: base.clone(), fetcher: Box::new(crate::http::ObjectFetcher::new()) }, name.clone());
+        let named = match &base {
+            RemoteBase::Url { prefix, .. } | RemoteBase::S3 { prefix, .. } => prefix.to_ascii_lowercase().ends_with(".icechunk"),
+        };
+        if named && let Some(node) = Self::icechunk(files(), key.clone())? {
+            return Ok(node);
+        }
+        let mut store = files();
         store.load_consolidated("")?;
         let node = Node { store: Arc::new(store), key };
         let found = node.has_metadata();
@@ -518,6 +582,9 @@ impl Node {
                 node.store.forget(k);
             }
             found?;
+            if !named && let Some(node) = Self::icechunk(files(), node.key.clone())? {
+                return Ok(node);
+            }
             return Err(crate::Error::InvalidData(format!("Zarr: no Zarr metadata at {}", node.display())));
         }
         Ok(node)
@@ -591,6 +658,18 @@ impl Node {
     pub(crate) fn local_root(&self) -> Option<&Path> {
         match &self.store.backend {
             Backend::Local(root) => Some(root),
+            _ => None,
+        }
+    }
+
+    /// The local directory the store's files are in, which an output there would replace.
+    pub(crate) fn source_directory(&self) -> Option<&Path> {
+        match &self.store.backend {
+            Backend::Local(root) => Some(root),
+            Backend::Icechunk(repository) => match &repository.files().backend {
+                Backend::Local(root) => Some(root),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -717,9 +796,9 @@ impl Node {
         out
     }
 
-    /// Whether the store is remote.
+    /// Whether the store's files are not in a local directory.
     pub(crate) fn is_remote(&self) -> bool {
-        !self.store.is_local()
+        self.source_directory().is_none()
     }
 
     /// Whether the store's objects are requested from a server, each request waiting on it.
