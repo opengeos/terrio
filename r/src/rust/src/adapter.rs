@@ -249,6 +249,9 @@ pub fn dataset_from_values(
             }
             clean_vals.push(rv);
         } else {
+            if dt == DataType::F32 && v.is_finite() && !(v as f32).is_finite() {
+                return Err(savvy::Error::new(format!("Pixel value {v} is outside the finite range of 'float32'")));
+            }
             clean_vals.push(v);
         }
     }

@@ -164,6 +164,7 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expect_error(tr_rast(matrix(c(NA_real_, 1), 1, 2), datatype = "uint8", nodata = 1e-10), "integral")
   expect_error(tr_rast(matrix(c(NA_real_, 1), 1, 2), datatype = "float32", nodata = 1e40), "Float32")
   expect_error(tr_rast(matrix(c(2^64, 1), 1, 2), datatype = "uint64"), "outside the representable range")
+  expect_error(tr_rast(matrix(c(1e300, 1), 1, 2), datatype = "float32"), "finite range of 'float32'")
 
   # 9. Overwriting a raster removes stale .aux.xml sidecar
   tf_pam <- tempfile(fileext = ".tif")
