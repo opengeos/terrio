@@ -798,8 +798,7 @@ impl Geometry {
     /// Decode from ISO WKB or EWKB using `options` (for example `warn_unclosed_ring: false` to
     /// skip the non-closed ring warning once the caller has already validated the geometry).
     pub fn from_wkb_with_options(data: &[u8], options: &WkbReadOptions) -> Result<Self> {
-        crate::drivers::vector::wkb::from_wkb_with_warnings(data, options.warn_unclosed_ring)
-            .ok_or_else(|| GeoError::InvalidWkb { offset: 0, msg: "invalid or unsupported WKB geometry".into() })
+        crate::drivers::vector::wkb::from_wkb_result(data, options.warn_unclosed_ring)
     }
 
     /// Encode to little-endian PostGIS EWKB, preserving circular-arc curves, Z/M dimensions, and
@@ -820,8 +819,7 @@ impl Geometry {
 
     /// Decode from ISO WKB or PostGIS EWKB using `options`.
     pub fn from_ewkb_with_options(data: &[u8], options: &WkbReadOptions) -> Result<(Self, Option<i32>)> {
-        crate::drivers::vector::wkb::from_ewkb_with_warnings(data, options.warn_unclosed_ring)
-            .ok_or_else(|| GeoError::InvalidWkb { offset: 0, msg: "invalid or unsupported EWKB geometry".into() })
+        crate::drivers::vector::wkb::from_ewkb_result(data, options.warn_unclosed_ring)
     }
 
     // ── GeoPackage WKB (GP header + ISO WKB) ─────────────────────────────────
