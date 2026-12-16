@@ -78,7 +78,10 @@ fn image_dimensions(blob: &[u8], encoding: &Encoding) -> std::result::Result<(u3
             let info = reader.info().ok_or_else(|| "missing JPEG frame information".to_string())?;
             Ok((u32::from(info.width), u32::from(info.height)))
         }
+        #[cfg(feature = "webp")]
         Encoding::Webp => Ok(image_webp::WebPDecoder::new(input).map_err(|e| e.to_string())?.dimensions()),
+        #[cfg(not(feature = "webp"))]
+        Encoding::Webp => Err(crate::Error::disabled("webp").to_string()),
         Encoding::Tiff => tiff::decoder::Decoder::new(input)
             .map_err(|e| e.to_string())?
             .with_limits(crate::cog::TiffReadLimits::default().tiff())
@@ -387,9 +390,12 @@ mod tests {
         let mut jpeg = Vec::new();
         jpeg_encoder::Encoder::new(&mut jpeg, 75).encode(&[255, 0, 0], 1, 1, jpeg_encoder::ColorType::Rgb).unwrap();
         assert_eq!(image_dimensions(&jpeg, &Encoding::Jpeg).unwrap(), (1, 1));
-        let mut webp = Vec::new();
-        image_webp::WebPEncoder::new(&mut webp).encode(&[255, 0, 0], 1, 1, image_webp::ColorType::Rgb8).unwrap();
-        assert_eq!(image_dimensions(&webp, &Encoding::Webp).unwrap(), (1, 1));
+        #[cfg(feature = "webp")]
+        {
+            let mut webp = Vec::new();
+            image_webp::WebPEncoder::new(&mut webp).encode(&[255, 0, 0], 1, 1, image_webp::ColorType::Rgb8).unwrap();
+            assert_eq!(image_dimensions(&webp, &Encoding::Webp).unwrap(), (1, 1));
+        }
     }
     use super::*;
 

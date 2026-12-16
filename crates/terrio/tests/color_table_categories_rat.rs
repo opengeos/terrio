@@ -965,12 +965,15 @@ fn copies_preserve_or_strip_per_band_color_tables_by_format() {
     assert!(jpg_reopened.color_table().is_empty());
     assert!(jpg_reopened.band_color_table(1).is_empty());
 
-    let webp_copy = dir.path().join("rgb.webp");
-    write_raster_dataset(&three_ct_ds, webp_copy.to_str().unwrap(), &Default::default()).unwrap();
-    let webp_reopened = open_raster_lazy(webp_copy.to_str().unwrap()).unwrap();
-    assert!(webp_reopened.color_table().is_empty());
-    assert!(webp_reopened.band_color_table(1).is_empty());
-    assert!(webp_reopened.band_color_table(2).is_empty());
+    #[cfg(feature = "webp")]
+    {
+        let webp_copy = dir.path().join("rgb.webp");
+        write_raster_dataset(&three_ct_ds, webp_copy.to_str().unwrap(), &Default::default()).unwrap();
+        let webp_reopened = open_raster_lazy(webp_copy.to_str().unwrap()).unwrap();
+        assert!(webp_reopened.color_table().is_empty());
+        assert!(webp_reopened.band_color_table(1).is_empty());
+        assert!(webp_reopened.band_color_table(2).is_empty());
+    }
 }
 
 #[test]

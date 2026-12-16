@@ -21,13 +21,15 @@ crate-type = ["staticlib", "lib"]
 doctest = false
 
 [features]
-default = ["zarr", "flatgeobuf", "tiles"]
+default = ["zarr", "flatgeobuf", "tiles", "webp"]
 # Pure-Rust Zarr v2/v3 and GeoZarr (adds only lz4_flex, WASM-safe).
 zarr = ["terrio/zarr"]
 # Hilbert spatial-indexed streaming vectors (pure Rust, WASM-safe).
 flatgeobuf = ["terrio/flatgeobuf"]
 # Pure-Rust PMTiles v3, MBTiles, MVT, and GeoPackage/SQLite reader & writer.
 tiles = ["terrio/tiles"]
+# WebP rasters, WebP tiles and WebP-compressed GeoTIFFs (pure Rust, WASM-safe).
+webp = ["terrio/webp"]
 
 [dependencies]
 savvy = "0.11.0"

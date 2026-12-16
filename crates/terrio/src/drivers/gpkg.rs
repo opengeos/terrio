@@ -206,6 +206,11 @@ fn decode_tile(b: &[u8], mut check: impl FnMut(TileLayout) -> Result<()>) -> Res
         let bands = values.len() / (w as usize * h as usize).max(1);
         return Ok((w as usize, h as usize, bands, values));
     }
+    #[cfg(not(feature = "webp"))]
+    if b.len() > 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        return Err(Error::disabled("webp"));
+    }
+    #[cfg(feature = "webp")]
     if b.len() > 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
         let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(b)).map_err(|e| err(&e))?;
         let (w, h) = d.dimensions();
@@ -1416,6 +1421,7 @@ mod tests {
         builder.finish().unwrap()
     }
 
+    #[cfg(feature = "webp")]
     fn webp(rgb: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         image_webp::WebPEncoder::new(&mut out).encode(rgb, 8, 8, image_webp::ColorType::Rgb8).unwrap();
@@ -1434,8 +1440,17 @@ mod tests {
         out
     }
 
+    /// A build without the `webp` feature names it when it meets a WebP tile.
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn webp_tiles_are_refused_by_a_build_without_webp() {
+        let Err(err) = decode_tile(b"RIFF\x1a\0\0\0WEBPVP8L", |_| Ok(())) else { panic!("a WebP tile was decoded") };
+        assert!(err.to_string().contains("built without the `webp` feature"), "{err}");
+    }
+
     /// WebP tiles (as GDAL's `TILE_FORMAT=WEBP` writes them; the `gpkg-tiles` conformance suite
     /// compares GDAL's own files) are read, whole and by window alike.
+    #[cfg(feature = "webp")]
     #[test]
     fn webp_tiles_are_read() {
         let dir = tempfile::tempdir().unwrap();

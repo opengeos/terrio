@@ -61,6 +61,7 @@ pub(crate) mod sqlite_repack;
 pub(crate) mod surfer_legacy;
 mod tiff_lzw;
 pub(crate) mod vector;
+#[cfg(feature = "webp")]
 pub(crate) mod webp;
 pub(crate) mod wkt;
 pub(crate) mod world_file;
@@ -131,6 +132,7 @@ fn read_own(path: &str) -> Option<Result<RasterDataset>> {
         RasterDriver::PNG => png::read(p),
         RasterDriver::JPEG => jpeg::read(p),
         RasterDriver::GTiff if by_extension.is_none() => crate::geotiff::read_geotiff(p),
+        #[cfg(feature = "webp")]
         RasterDriver::WEBP => webp::read(p),
         #[cfg(feature = "jp2")]
         RasterDriver::JP2 => jp2::read(p),
@@ -614,6 +616,7 @@ pub(crate) fn write(
             co.warn_unknown(driver.name());
             jpeg::write(r, p, quality, georeferenced, &options.band_metadata)
         }
+        #[cfg(feature = "webp")]
         RasterDriver::WEBP => {
             co.allow(&["QUALITY", "LOSSLESS", "EXACT"]);
             co.warn_unknown(driver.name());

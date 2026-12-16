@@ -282,6 +282,12 @@ fn strip_rows(asked: Option<u32>, rows: usize, row_bytes: usize, compression: Co
     if compression == Compression::Jpeg && per < rows { (per / 16 * 16).max(16).min(rows) } else { per }
 }
 
+#[cfg(not(feature = "webp"))]
+fn webp_encode(_data: Vec<u8>, _chunk: &ChunkInfo, _options: &CodecParams) -> Result<Vec<u8>> {
+    Err(Error::disabled("webp"))
+}
+
+#[cfg(feature = "webp")]
 fn webp_encode(data: Vec<u8>, chunk: &ChunkInfo, options: &CodecParams) -> Result<Vec<u8>> {
     let maximum = if options.webp_lossless { 16384 } else { 16383 };
     if chunk.w == 0 || chunk.h == 0 || chunk.w > maximum || chunk.h > maximum {
@@ -1030,6 +1036,10 @@ impl TiffOptions {
         #[cfg(not(feature = "lerc"))]
         if matches!(compression, Compression::Lerc | Compression::LercDeflate | Compression::LercZstd) {
             return Err(Error::disabled("lerc"));
+        }
+        #[cfg(not(feature = "webp"))]
+        if compression == Compression::WebP {
+            return Err(Error::disabled("webp"));
         }
         let size = |key: &str| -> Result<Option<u32>> {
             co(key).map(|v| v.trim().parse::<u32>().map_err(|_| Error::InvalidArgument(format!("invalid {key} '{v}'")))).transpose()
@@ -6368,17 +6378,21 @@ mod tests {
             (Compression::Jpeg, 3, DataType::U8, ycbcr, small),
             (Compression::Jpeg, 1, DataType::U8, finest, small),
             (Compression::Jpeg, 3, DataType::U8, finest, small),
-            (Compression::WebP, 3, DataType::U8, plain, small),
-            (Compression::WebP, 4, DataType::U8, plain, small),
-            (Compression::WebP, 4, DataType::U8, finest, small),
-            (Compression::WebP, 3, DataType::U8, lossless_webp, small),
-            (Compression::WebP, 4, DataType::U8, lossless_webp, small),
             (Compression::Jxl, 1, DataType::U8, plain, small),
             (Compression::Jxl, 3, DataType::U8, plain, small),
             (Compression::Jxl, 1, DataType::U16, plain, small),
         ];
         if cfg!(feature = "lerc") {
             cases.extend([(Compression::Lerc, 1, DataType::U8, plain, small), (Compression::Lerc, 1, DataType::U16, plain, small)]);
+        }
+        if cfg!(feature = "webp") {
+            cases.extend([
+                (Compression::WebP, 3, DataType::U8, plain, small),
+                (Compression::WebP, 4, DataType::U8, plain, small),
+                (Compression::WebP, 4, DataType::U8, finest, small),
+                (Compression::WebP, 3, DataType::U8, lossless_webp, small),
+                (Compression::WebP, 4, DataType::U8, lossless_webp, small),
+            ]);
         }
         for (compression, spp, t, params, heights) in cases {
             for &h in heights {
@@ -8776,6 +8790,16 @@ following conditions:
         }
     }
 
+    /// A build without the `webp` feature refuses WebP before writing anything.
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn webp_is_refused_by_a_build_without_webp() {
+        let options = crate::RasterWriteOptions { compression: Some("WEBP".into()), ..Default::default() };
+        let error = TiffOptions::from_write_options(&options, false, None).unwrap_err();
+        assert!(error.to_string().contains("built without the `webp` feature"), "{error}");
+    }
+
+    #[cfg(feature = "webp")]
     #[test]
     fn quality_validation_and_webp_limits_fail_before_encoding() {
         for (compression, key, value, valid) in [
@@ -8812,6 +8836,7 @@ following conditions:
         }
     }
 
+    #[cfg(feature = "webp")]
     #[test]
     fn webp_lossless_preserves_rgb_and_alpha_and_quality_changes_output() {
         for bands in [3, 4] {
@@ -10951,8 +10976,10 @@ following conditions:
             creation_options: [("SPARSE_OK", "YES")].iter().chain(extra).map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             ..Default::default()
         };
-        let mut cases = vec![(vec![("COMPRESS", "JPEG")], true), (vec![("COMPRESS", "WEBP")], true)];
-        cases.push((vec![("COMPRESS", "WEBP"), ("WEBP_LOSSLESS", "YES")], false));
+        let mut cases = vec![(vec![("COMPRESS", "JPEG")], true)];
+        if cfg!(feature = "webp") {
+            cases.extend([(vec![("COMPRESS", "WEBP")], true), (vec![("COMPRESS", "WEBP"), ("WEBP_LOSSLESS", "YES")], false)]);
+        }
         if cfg!(feature = "lerc") {
             cases.extend([(vec![("COMPRESS", "LERC"), ("MAX_Z_ERROR", "0.5")], true), (vec![("COMPRESS", "LERC")], false)]);
         }

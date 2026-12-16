@@ -175,6 +175,8 @@ mod topology;
 mod transformer_thread_exit;
 #[path = "../translate_overview_window_remote.rs"]
 mod translate_overview_window_remote;
+// Writes JPEG 2000 and WebP images.
+#[cfg(all(feature = "jp2", feature = "webp"))]
 #[path = "../unreferenced_writes.rs"]
 mod unreferenced_writes;
 #[path = "../user_crs.rs"]

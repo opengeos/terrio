@@ -66,6 +66,11 @@ pub(crate) fn decode_image(b: &[u8]) -> Result<Image> {
             .map_err(|e| if crate::jpeg::is_resource_refusal(&e) { Error::ResourceLimit(e.to_string()) } else { err(&e) })?;
         return Ok(Image { w: img.width, h: img.height, channels: img.components, data: img.data, palette: false });
     }
+    #[cfg(not(feature = "webp"))]
+    if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        return Err(Error::disabled("webp"));
+    }
+    #[cfg(feature = "webp")]
     if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
         let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(b)).map_err(|e| err(&e))?;
         let (w, h) = d.dimensions();
@@ -129,6 +134,12 @@ fn encode_jpeg(w: usize, h: usize, channels: usize, data: &[u8], quality: u8) ->
     crate::jpeg::encode::encode(input, w as u16, h as u16, options).map_err(|e| e.into_error("JPEG tile"))
 }
 
+#[cfg(not(feature = "webp"))]
+fn encode_webp(_w: usize, _h: usize, _channels: usize, _data: &[u8]) -> Result<Vec<u8>> {
+    Err(Error::disabled("webp"))
+}
+
+#[cfg(feature = "webp")]
 fn encode_webp(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Vec<u8>> {
     // The lossless encoder takes RGB(A): gray tiles are expanded.
     let (rgb, color): (std::borrow::Cow<[u8]>, _) = match channels {
@@ -616,7 +627,8 @@ fn tile_format(o: &TileWriteOptions) -> Result<TileFormat> {
     Ok(match o.tile_format.as_deref().map(str::to_ascii_uppercase).as_deref() {
         None | Some("PNG") | Some("PNG8") => TileFormat::Png,
         Some("JPEG") | Some("JPG") => TileFormat::Jpeg,
-        Some("WEBP") => TileFormat::Webp,
+        // Fails in a build without the `webp` feature, before any tile is written.
+        Some("WEBP") => crate::formats::RasterDriver::WEBP.ensure_built().map(|()| TileFormat::Webp)?,
         #[cfg(test)]
         Some("RAW") => TileFormat::Unknown,
         Some(f) => return Err(Error::InvalidArgument(format!("unknown tile format '{f}' (PNG, JPEG, WEBP)"))),
@@ -1441,6 +1453,9 @@ mod tests {
                         (TileFormat::Webp, Some(zoom.saturating_sub(1))),
                     ];
                     for (f, (format, min_zoom)) in formats.into_iter().enumerate() {
+                        if format == TileFormat::Webp && !cfg!(feature = "webp") {
+                            continue;
+                        }
                         // Encoding is slow: the smaller levels only, with one method, in turn.
                         if format != TileFormat::Unknown && (w * h > 400_000 || m != (k + bands + f) % 4) {
                             continue;
@@ -1462,8 +1477,9 @@ mod tests {
                 }
             }
         }
-        // 5 levels, 2 band counts and 4 methods as pixels; 3 levels, 2 band counts and 3 formats encoded.
-        assert_eq!(checked, 5 * 2 * 4 + 3 * 2 * 3);
+        // 5 levels, 2 band counts and 4 methods as pixels; 3 levels, 2 band counts and 3 formats
+        // (2 without the `webp` feature) encoded.
+        assert_eq!(checked, 5 * 2 * 4 + 3 * 2 * (2 + usize::from(cfg!(feature = "webp"))));
     }
 
     /// A raster of `w` by 520 pixels in EPSG:3857 on its zoom level's grid, written as a GeoTIFF.
@@ -1600,6 +1616,7 @@ mod tests {
         assert!(sorted(tiles) == sorted(reference.tiles));
     }
 
+    #[cfg(feature = "webp")]
     #[test]
     fn webp_embedded_frame_exceeding_vp8x_canvas_is_rejected() {
         // Minimal RIFF WEBP with a 1x1 VP8X canvas and an embedded 16383x16383 VP8 keyframe header.
