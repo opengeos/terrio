@@ -5466,7 +5466,7 @@ impl ZarrWriter {
 
     /// [`ZarrWriter::finish`], computing `per_read` rows of a level from each read of the level above (by
     /// default, as many as about 64 MB of it holds), and writing each level in strips of `strip` rows rounded up to
-    /// whole chunk or shard rows (by default, about 64 MB).
+    /// whole chunk or shard rows (by default, about 64 MB, or one chunk or shard row when that is larger).
     fn finish_reading(&self, per_read: Option<usize>, strip: Option<usize>) -> Result<()> {
         let removed = self.removed.read().unwrap_or_else(|e| e.into_inner());
         if *removed {

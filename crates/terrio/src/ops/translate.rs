@@ -931,8 +931,9 @@ fn write_lazy(
 
 /// [`write_lazy`] of a Zarr store, a strip of rows at a time: the store's metadata is written first
 /// ([`crate::ZarrWriter`]), then each strip's chunks as it is read (in strips of `rows_per_strip`
-/// rows rounded up to whole chunk rows, or shard rows in a sharded store, by default about 64 MB), then the overviews, each from the
-/// level above it. A failed write removes the store.
+/// rows rounded up to whole chunk rows, or shard rows in a sharded store: by default about 64 MB, or
+/// one chunk or shard row when that is larger), then the overviews, each from the level above it.
+/// A failed write removes the store.
 #[cfg(feature = "zarr")]
 fn write_zarr_by_strips(
     src: &mut LazyRaster,
