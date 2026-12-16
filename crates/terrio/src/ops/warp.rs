@@ -5762,6 +5762,7 @@ impl WarpContext<'_> {
         // GDAL 3.13.3 omits the Lanczos half-valid rejection when alpha is active; GDAL 3.12 keeps it.
         k.has_alpha = (self.src_has_alpha || self.dst_has_alpha) && self.kernel_version == KernelVersion::Gdal313;
         k.seq_accum = seq_accum;
+        k.gdal_lanczos = !self.grid_invariant;
         let nrows = rows.len();
         if self.resampling == Resampling::Sum && !self.copies_pixels() {
             // The rows in groups, a few for each thread: a row of corners between two rows of a
@@ -7764,6 +7765,11 @@ struct Kernel<'a, T> {
     /// The scales [`WarpContext::check_taps`] takes for a pixel without scales of its own: those
     /// of a grid-invariant row whose pixels share one kernel at scales (1, 1).
     tap_scales: Option<(f64, f64)>,
+    /// Lanczos weights as GDAL's optimised kernel computes them ([`LanczosTaps`]): in GDAL's
+    /// sampling. Stable sampling, whose pixels each have scales of their own, keeps the windowed
+    /// sinc's weights, which have no jump at a scale of 1 and no loss of precision at an offset
+    /// near 1 (where GDAL's `sin(pi * d)`, from that of `pi * d / 3`, cancels).
+    gdal_lanczos: bool,
 }
 
 /// The Lanczos weights of the taps along one axis, one after another from the first, as GDAL
@@ -7771,7 +7777,8 @@ struct Kernel<'a, T> {
 /// `sin` per tap: at a scale of 1 or more, from three constants of the offset, as
 /// `sin(pi * (k - d)) = ±sin(pi * d)`; below 1, by rotating the sines and cosines of the first tap
 /// by the scale's. Below 1 the weights carry GDAL's constant factor of `pi^4`, which their sum
-/// divides out. The same arithmetic in the same order, so the same weights.
+/// divides out. The same arithmetic in the same order, so the same weights. In GDAL's sampling
+/// only ([`Kernel::gdal_lanczos`]).
 #[derive(Clone, Copy)]
 enum LanczosTaps {
     /// Scale 1 or more: the weight of tap `i` is `cst[(i + 3) % 3] / (i - delta)^2`.
@@ -7884,6 +7891,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             has_alpha: false,
             seq_accum: false,
             tap_scales: None,
+            gdal_lanczos: false,
         }
     }
 
@@ -8093,7 +8101,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             }
         }
         let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
-        let lanczos = self.method == Resampling::Lanczos;
+        let lanczos = self.method == Resampling::Lanczos && self.gdal_lanczos;
         // The column weights are the same on every row: computed once (the same values, summed
         // in the same order, so the same result).
         let mut wxs = [0.0f64; 64];
@@ -8357,7 +8365,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             // Keep the common small footprint in 64-byte arrays (no 1 KB stack zeroing per pixel).
             let mut wxs = [0.0f64; 8];
             let mut wys = [0.0f64; 8];
-            if self.method == Resampling::Lanczos {
+            if self.method == Resampling::Lanczos && self.gdal_lanczos {
                 LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
                 LanczosTaps::fill(j0, dy, self.yscale, &mut wys[..ny]);
             } else {
@@ -8373,7 +8381,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         if !self.periodic_x && nx <= 64 && ny <= 64 {
             let mut wxs = [0.0f64; 64];
             let mut wys = [0.0f64; 64];
-            if self.method == Resampling::Lanczos {
+            if self.method == Resampling::Lanczos && self.gdal_lanczos {
                 LanczosTaps::fill(i0, dx, self.xscale, &mut wxs[..nx]);
                 LanczosTaps::fill(j0, dy, self.yscale, &mut wys[..ny]);
             } else {
@@ -8659,7 +8667,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             }
         }
         let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
-        let lanczos = self.method == Resampling::Lanczos;
+        let lanczos = self.method == Resampling::Lanczos && self.gdal_lanczos;
         let mut wxs = [0.0f64; 64];
         let nx = (i1 - i0 + 1).max(0) as usize;
         let hoisted = nx <= wxs.len();
@@ -14909,6 +14917,43 @@ mod tests {
             let bits: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
             assert_eq!(bits, GDAL_LANCZOS_10, "{kernel_version:?}");
         }
+    }
+
+    /// Stable sampling keeps the windowed sinc's Lanczos weights: the same world field stored from
+    /// 0 and from -180 degrees, warped to Web Mercator, gives the same values. With GDAL's weights,
+    /// a sample within rounding of a pixel's centre in one layout (an offset of 1 - 3e-14) and on
+    /// it in the other weighed its centre tap 1.0059: the sum left the band where it is not
+    /// normalised, and 368 of the 7,200 pixels differed by 4e-6.
+    #[test]
+    fn stable_lanczos_values_do_not_follow_the_storage_of_a_world() {
+        let radius = 6378137.0f64;
+        let height = radius * 50f64.to_radians().tan().ln();
+        let outputs: Vec<Vec<f64>> = [0.0f64, -180.0]
+            .iter()
+            .map(|&west| {
+                let source = typed_raster(DataType::F64, 360, 20, [west, 1.0, 0.0, 10.0, 0.0, -1.0], 4326, |c, _| {
+                    match (west as i64 + c as i64).rem_euclid(360) {
+                        359 => 2.0,
+                        0 => 4.0,
+                        _ => 1.0,
+                    }
+                });
+                let options = WarpOptions {
+                    dst_srs: Some(SpatialRef::from_epsg(3857).unwrap()),
+                    extent: Some((-std::f64::consts::PI * radius, -height, std::f64::consts::PI * radius, height)),
+                    size: Some((360, 20)),
+                    resampling: Resampling::Lanczos,
+                    output_type: Some(DataType::F64),
+                    dst_nodata: Nodata::Values(vec![-999.0]),
+                    grid_invariant: true,
+                    ..Default::default()
+                };
+                warp(&[&source], &options).unwrap().raster.data.to_f64_vec()
+            })
+            .collect();
+        assert!(outputs[0].iter().all(|&v| v != -999.0));
+        let differ = outputs[0].iter().zip(&outputs[1]).filter(|(a, b)| (*a - *b).abs() > 1e-8).count();
+        assert_eq!(differ, 0, "of {} pixels", outputs[0].len());
     }
 
     /// `warp_row_with`'s lean loop, which samples a point inside its chunk's window on the first
