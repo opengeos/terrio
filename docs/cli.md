@@ -638,7 +638,7 @@ writes none, with a warning).
 | `--append`, `--overwrite` | vectors, rasters (`--append`) | Add to or replace layers of an existing GeoPackage or vector tile archive; add a raster to a PMTiles or MBTiles archive of image tiles |
 | `--preserve-fid` | GeoPackage vectors | Use parsed feature IDs, including reader-generated IDs, as primary keys |
 | `--oo KEY=VALUE` | vectors | Open options (`X_POSSIBLE_NAMES=...` for CSV/XLSX; `HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW`, `RANGE` for XLSX; `ZOOM_LEVEL`, `CLIP` for tiles; `WFS_*`; `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD` for GML; `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF...) |
-| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage; `SRSNAME_FORMAT=SHORT\|OGC_URN\|OGC_URL` and `COMPOUND_CURVE=COMPOSITE_CURVE\|CURVE` for GML; `COMPRESSION=NONE\|SNAPPY\|GZIP\|BROTLI\|ZSTD\|LZ4_RAW\|LZ4_HADOOP` (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them without the `libzstd` feature), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING=WKB\|GEOARROW\|GEOARROW_INTERLEAVED`, `SORT_BY_BBOX=YES` (Hilbert order, whole layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX=NO` and `COVERING_BBOX_NAME` for GeoParquet; `SPATIAL_INDEX=NO`, `TITLE` and `DESCRIPTION` for FlatGeobuf...) |
+| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage; `SRSNAME_FORMAT=SHORT\|OGC_URN\|OGC_URL` and `COMPOUND_CURVE=COMPOSITE_CURVE\|CURVE` for GML; `COMPRESSION=NONE\|SNAPPY\|GZIP\|BROTLI\|ZSTD\|LZ4_RAW\|LZ4_HADOOP` (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them without the `libzstd` feature), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING=WKB\|GEOARROW\|GEOARROW_INTERLEAVED`, `SORT_BY_BBOX=YES` (Hilbert order, whole layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX=YES\|NO\|AUTO`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES=NO\|YES\|ONLY` for GeoParquet; `SPATIAL_INDEX=NO`, `TITLE` and `DESCRIPTION` for FlatGeobuf...) |
 | `--co KEY=VALUE` | rasters | Creation options (GeoTIFF and COG: `ZLEVEL`, `ZSTD_LEVEL`...; COG: `LEVEL`; PNG: `ZLEVEL`; Zarr; netCDF: `FORMAT=NC4`, `COMPRESS=DEFLATE`, `ZLEVEL`, `CHUNKING`; PMTiles and MBTiles: `TILE_FORMAT=WEBP`...) |
 | `--minzoom N`, `--maxzoom N` | both | Zoom levels of PMTiles, MBTiles and MVT outputs |
 | `--kmz-resource PATH[=FILE]` | vectors | Pack an icon or companion file into a KMZ archive |
@@ -3574,7 +3574,12 @@ bounds, including rotated-grid bounds; lazy raster pixels are not decoded.
 Polygon holes and boundary points/lines are included. Null/empty intersections
 are omitted. Single geometry layers split multipart results and discard
 lower-dimensional contacts, as GDAL does. Multi geometry layers retain their
-declared type; unspecified/collection layers retain boundary-only intersections.
+declared type, except curve types (below); unspecified/collection layers retain
+boundary-only intersections. Curves are clipped as straight segments, so a layer
+declared with a curve type (`CircularString`, `CompoundCurve`, `CurvePolygon`,
+`MultiCurve`, `MultiSurface`) is declared with its straight counterpart
+(`LineString`, `Polygon`, `MultiLineString`, `MultiPolygon`), as `simplify` and
+`segmentize` declare it. GDAL's `-clipsrc` keeps the declared curve type.
 Attributes, schema, layer name and CRS are retained, with output IDs sequential
 from 1. Points retain Z/M; line cuts interpolate source Z/M, while constructed
 polygon topology is XY.

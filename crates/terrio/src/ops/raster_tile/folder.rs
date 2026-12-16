@@ -587,6 +587,9 @@ impl WarpSource for MosaicSource {
     fn info(&mut self) -> Result<WarpSourceInfo> {
         WarpSource::info(&mut self.raster)
     }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        WarpSource::overview_geo_transform(&mut self.raster, overview)
+    }
     fn has_mask(&mut self) -> Result<bool> {
         Ok(self.mask.is_some())
     }
@@ -721,6 +724,9 @@ impl WarpSource for ColorSource<'_> {
         ds.band_metadata.clear();
         ds.color_table.clear();
         Ok(info)
+    }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        self.source.overview_geo_transform(overview)
     }
     fn read_window(&mut self, window: Window, options: &WindowOptions) -> Result<RasterDataset> {
         if !options.bands.is_empty() {

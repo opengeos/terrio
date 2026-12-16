@@ -356,6 +356,9 @@ pub fn render_cell(
         fn info(&mut self) -> Result<WarpSourceInfo> {
             self.inner.info()
         }
+        fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+            self.inner.overview_geo_transform(overview)
+        }
         fn read_mask(&mut self, window: crate::Window, overview: Option<usize>) -> Result<Option<Vec<u8>>> {
             if window.width.checked_mul(window.height).is_none_or(|n| n > self.limit) {
                 return Err(Error::ResourceLimit("the source mask window exceeds the pixel-buffer budget".into()));

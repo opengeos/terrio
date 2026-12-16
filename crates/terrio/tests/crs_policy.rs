@@ -272,3 +272,33 @@ fn promoted_vector_heights_match_gdal_and_keep_geometry_dimensions() {
         }
     }
 }
+
+#[test]
+fn reused_transformer_stays_quiet_on_error_and_warns_on_later_success() {
+    terrio::crs::set_grid_search_paths(Some(vec![]));
+    terrio::crs::set_network_enabled(Some(false));
+    let _ = terrio::warnings::take();
+
+    let src = SpatialRef::parse("EPSG:25832").unwrap();
+    let dst = SpatialRef::parse("EPSG:31467").unwrap();
+    let t = Transformer::new(&src, &dst).unwrap();
+
+    // First vertex triggers a missing-grid fallback; second vertex fails (NaN).
+    let failing = terrio::Geometry::from_wkt("LINESTRING (565000 5935000, 0 0)").unwrap();
+    let mut failing_nan = failing.clone();
+    if let terrio::Geometry::LineString(ref mut cs) = failing_nan {
+        cs[1].x = f64::NAN;
+    }
+    assert!(t.transform_geometry(&failing_nan).is_err());
+    assert!(terrio::warnings::take().is_empty(), "failed call must not emit missing-grid warning");
+
+    // A later valid geometry on the same transformer still emits the missing-grid warning once.
+    let valid = terrio::Geometry::from_wkt("POINT (565000 5935000)").unwrap();
+    assert!(t.transform_geometry(&valid).is_ok());
+    let warns = terrio::warnings::take();
+    assert!(warns.iter().any(|w| w.contains("missing grid")), "expected missing-grid warning on later success: {warns:?}");
+
+    // Subsequent valid calls do not repeat the already-emitted warning.
+    assert!(t.transform_geometry(&valid).is_ok());
+    assert!(terrio::warnings::take().is_empty());
+}

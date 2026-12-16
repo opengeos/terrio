@@ -150,7 +150,7 @@ pub enum GeoError {
     },
 
     /// Encountered an unsupported WKB geometry type code.
-    #[error("Unsupported WKB geometry type {0}")]
+    #[error("{}", format_unsupported_wkb_type(*.0))]
     UnsupportedWkbType(u32),
 
     /// Requested field name does not exist in schema.
@@ -182,4 +182,11 @@ pub enum GeoError {
     /// The encoded output would exceed the maximum size supported by the target format.
     #[error("Output file too large for format: {0}")]
     FileTooLarge(String),
+}
+
+fn format_unsupported_wkb_type(code: u32) -> String {
+    match crate::drivers::vector::wkb::unsupported_wkb_type_name(code) {
+        Some(name) => format!("unsupported WKB geometry type {code} ({name})"),
+        None => format!("unsupported WKB geometry type {code}"),
+    }
 }

@@ -8,6 +8,7 @@ installed.
 
 import json
 import math
+import warnings
 
 import numpy as np
 import pytest
@@ -219,11 +220,15 @@ def test_coordinate_operation_policy_and_warnings():
     try:
         with pytest.warns(UserWarning, match="missing grid"):
             terrio.transform_points([600000], [200000], "EPSG:21781", "EPSG:2056")
-        with (
-            pytest.warns(UserWarning, match="missing grid"),
-            pytest.raises(terrio.CRSError, match="ONLY_BEST"),
-        ):
-            terrio.transform_points([600000], [200000], "EPSG:21781", "EPSG:2056", only_best=True)
+        # A refused transformation raises; the error carries the message, so it does not warn too.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.CRSError, match="ONLY_BEST"):
+                terrio.transform_points(
+                    [600000], [200000], "EPSG:21781", "EPSG:2056", only_best=True
+                )
+        messages = [str(w.message) for w in caught]
+        assert not [m for m in messages if "missing grid" in m], messages
     finally:
         terrio.set_grid_search_paths(None)
         terrio.set_network_enabled(None)

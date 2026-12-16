@@ -358,6 +358,26 @@ impl SpatialRef {
     pub fn axis_order(&self) -> AxisOrder {
         self.as_core().axis_order()
     }
+    /// The axes of this CRS's coordinate system, in authority or definition order (see the
+    /// standalone engine's `SpatialRef::axes`).
+    ///
+    /// ```
+    /// use terrio::crs::SpatialRef;
+    ///
+    /// let axes = SpatialRef::from_epsg(4326)?.axes();
+    /// assert_eq!(axes.len(), 2);
+    /// assert_eq!(axes[0].abbrev, "Lat");
+    /// assert_eq!(axes[1].abbrev, "Lon");
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn axes(&self) -> Vec<AxisInfo> {
+        self.as_core().axes()
+    }
+    /// The coordinate-system axes for a parsed CRS together with its original `definition` string,
+    /// preserving longitude-first axis order for `OGC:CRS84` aliases.
+    pub fn axes_for_definition(&self, definition: &str) -> Vec<AxisInfo> {
+        self.as_core().axes_for_definition(definition)
+    }
     /// The parameters of the CRS's conversion, as its PROJ string has them, with PROJ's defaults
     /// (see the standalone engine's `SpatialRef::projection_params`). `None` for a CRS terrio
     /// can't read, or reads only through wbprojection's WKT parser.
@@ -620,7 +640,7 @@ pub use terrio_crs::geokeys;
 pub use terrio_crs::{AUTHORITIES, CrsEntry, CrsKind, CrsQuery, EPSG_VERSION, check_authorities};
 /// The order of a CRS's first two axes and the parameters of its conversion: see
 /// [`SpatialRef::axis_order`] and [`SpatialRef::projection_params`].
-pub use terrio_crs::{AxisOrder, ProjParams};
+pub use terrio_crs::{AxisInfo, AxisOrder, ProjParams};
 
 /// Recognized boolean PROJ parameters, normalized by the shared CRS parser.
 pub fn proj_boolean_parameters(definition: &str) -> Result<Vec<(String, bool)>> {
@@ -736,10 +756,18 @@ impl Transformer {
     /// output Z; `promote_to_3d` transforms heights while keeping 2D geometries 2D). Emits any
     /// new transformation warnings and enforces strict coordinate-operation policy.
     pub fn transform_geometry(&self, geometry: &crate::Geometry) -> Result<crate::Geometry> {
-        let res = self.transform_geometry_unchecked(geometry);
-        self.flush_warnings();
-        let out = res?;
-        self.check_policy()?;
+        let before = self.inner.diagnostic_snapshot();
+        let out = match self.transform_geometry_unchecked(geometry) {
+            Ok(out) => out,
+            Err(err) => {
+                self.inner.restore_diagnostics_on_error(before);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.check_policy() {
+            self.inner.restore_diagnostics_on_error(before);
+            return Err(err);
+        }
         Ok(out)
     }
     /// The coordinate operation [`Transformer::transform_3d`] uses for a point (see the
@@ -758,6 +786,18 @@ impl Transformer {
     /// Emit new diagnostics on this thread through Terrio's warning sink.
     pub fn flush_warnings(&self) {
         self.inner.flush_warnings();
+    }
+    /// Snapshot currently recorded diagnostic bits before a compound operation.
+    pub(crate) fn diagnostic_snapshot(&self) -> u8 {
+        self.inner.diagnostic_snapshot()
+    }
+    /// Restore diagnostic bits to `before` when a compound operation aborts with an error.
+    pub(crate) fn restore_diagnostics_on_error(&self, before: u8) {
+        self.inner.restore_diagnostics_on_error(before);
+    }
+    /// Suppress warnings on a one-shot transformer that is being dropped after an error.
+    pub(crate) fn suppress_warnings_on_drop(&self) {
+        self.inner.suppress_warnings_on_drop();
     }
     /// Check strict coordinate-operation failures recorded by workers.
     pub fn check_policy(&self) -> Result<()> {

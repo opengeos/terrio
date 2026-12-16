@@ -48,7 +48,7 @@ fn same_ellipsoid_sym(a: &crate::math::Ell, b: &crate::math::Ell) -> bool {
 
 /// Whether raw input text is an OGC CRS84 alias (WGS 84 in longitude/latitude, east-north order),
 /// distinct from `EPSG:4326` and `WGS84` (latitude/longitude, north-east order).
-fn is_crs84_reference(raw: Option<&str>) -> bool {
+pub(crate) fn is_crs84_reference(raw: Option<&str>) -> bool {
     let Some(raw) = raw else { return false };
     let upper = crate::until_nul(raw).trim().to_ascii_uppercase();
     matches!(upper.as_str(), "OGC:CRS84" | "CRS84" | "URN:OGC:DEF:CRS:OGC:1.3:CRS84" | "URN:OGC:DEF:CRS:OGC::CRS84")

@@ -71,6 +71,8 @@ use serde::Serialize;
 #[cfg(feature = "wbprojection-fallback")]
 use wbprojection as wbp;
 
+mod axes;
+pub use axes::AxisInfo;
 mod bodies;
 mod catalog;
 mod datum;
@@ -702,7 +704,9 @@ impl SpatialRef {
     /// The CRS as PROJJSON v0.7: geographic 2D and 3D, geocentric, projected, vertical, compound
     /// and bound (`+towgs84`) CRSs, as PROJ writes them, with the differences listed in the CRS
     /// documentation. Fails for CRSs it cannot write (dynamic CRSs, projections without an EPSG
-    /// method).
+    /// method). Among those differences, a polar CS whose axes run along meridians (EPSG:32661,
+    /// both `south`) is written with `east` and `north` axes, in the CRS's order and without
+    /// meridians, so its directions differ from [`SpatialRef::axes`], which gives PROJ's.
     pub fn to_projjson(&self) -> Result<String> {
         projjson_write::write(self)
     }
@@ -1290,6 +1294,34 @@ impl SpatialRef {
                 None => AxisOrder::EastNorth,
             },
         }
+    }
+
+    /// The axes of this CRS's coordinate system, in authority or definition order (matching
+    /// PROJ 9.9.0 / pyproj `CRS.axis_info` and OSR axis order and axis count).
+    ///
+    /// For compound CRSs, returns the horizontal axes followed by the vertical axis. Returns an
+    /// empty vector for an unknown CRS or one whose WKT terrio cannot parse. A polar CS keeps
+    /// its axes along meridians (EPSG:32661's both point `south`), where
+    /// [`SpatialRef::to_projjson`] writes `east` and `north`. `SpatialRef::parse` reads
+    /// `OGC:CRS84` as EPSG:4326, so its axes here are latitude first; use
+    /// [`SpatialRef::axes_for_definition`] with the definition for PROJ's longitude-first order.
+    ///
+    /// ```
+    /// use terrio_crs::SpatialRef;
+    /// let axes = SpatialRef::from_epsg(4326)?.axes();
+    /// assert_eq!(axes.len(), 2);
+    /// assert_eq!((axes[0].abbrev.as_str(), axes[0].direction.as_str()), ("Lat", "north"));
+    /// assert_eq!((axes[1].abbrev.as_str(), axes[1].direction.as_str()), ("Lon", "east"));
+    /// # Ok::<(), terrio_crs::Error>(())
+    /// ```
+    pub fn axes(&self) -> Vec<AxisInfo> {
+        axes::axes(self)
+    }
+
+    /// The coordinate-system axes for a parsed CRS together with its original `definition` string,
+    /// preserving longitude-first axis order for `OGC:CRS84` aliases.
+    pub fn axes_for_definition(&self, definition: &str) -> Vec<AxisInfo> {
+        axes::axes_for_definition(definition, self)
     }
 
     /// The parameters of the CRS's conversion, as its PROJ string (from the registry, as given,
@@ -2431,7 +2463,7 @@ pub struct Transformer {
     best_route: std::sync::OnceLock<route::Route>,
     bounds_reverse_route: std::sync::OnceLock<route::Route>,
     policy: TransformOptions,
-    missing_grid_checked: std::sync::OnceLock<()>,
+    missing_grid_checked: std::sync::atomic::AtomicBool,
     /// The missing grids of the best operation, for the warning: those of the first point it
     /// was found missing for.
     missing_grids: std::sync::OnceLock<String>,
@@ -2876,7 +2908,7 @@ impl Transformer {
             best_route: std::sync::OnceLock::new(),
             bounds_reverse_route: std::sync::OnceLock::new(),
             policy: opts.clone(),
-            missing_grid_checked: std::sync::OnceLock::new(),
+            missing_grid_checked: std::sync::atomic::AtomicBool::new(false),
             missing_grids: std::sync::OnceLock::new(),
             src_geoid_grids: std::sync::OnceLock::new(),
             dst_geoid_grids: std::sync::OnceLock::new(),
@@ -3046,7 +3078,12 @@ impl Transformer {
     /// Emit recorded diagnostics on the caller's thread. Repeated calls emit only new warnings.
     /// Operations should call this before draining their warning sink; Drop is a fallback.
     pub fn flush_warnings(&self) {
-        let flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
+        let mut flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
+        // Under ONLY_BEST=YES, a missing grid is a refusal (returned as an error from
+        // `transform` and `check_policy`), not a fallback warning.
+        if self.policy.only_best {
+            flags &= !2;
+        }
         let previous = self.emitted_diagnostics.fetch_or(flags, std::sync::atomic::Ordering::Relaxed);
         let flags = flags & !previous;
         let missing =
@@ -3071,10 +3108,36 @@ impl Transformer {
         }
     }
 
+    /// Snapshot of currently recorded diagnostic bits before a compound operation.
+    pub fn diagnostic_snapshot(&self) -> u8 {
+        self.diagnostics.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Restores recorded diagnostic bits to `before` after a failed compound operation (such as
+    /// `transform_geometry` or `reproject_wkb_many_with_transformer`), so warnings triggered only
+    /// by the failed call are not emitted alongside the error while preserving constructor-time
+    /// diagnostics (bit 16) and any previously recorded unflushed warnings for later successful
+    /// calls on the same transformer. Retains strict `only_best` failure state (bit 2) for
+    /// [`Self::check_policy`], and re-arms the advisory missing-grid check when bit 2 was newly
+    /// recorded and rolled back.
+    pub fn restore_diagnostics_on_error(&self, before: u8) {
+        let emitted = self.emitted_diagnostics.load(std::sync::atomic::Ordering::Relaxed);
+        let keep = before | emitted | if self.policy.only_best { 2 } else { 0 };
+        let prev = self.diagnostics.fetch_and(keep, std::sync::atomic::Ordering::Relaxed);
+        if !self.policy.only_best && (prev & 2) != 0 && (keep & 2) == 0 {
+            self.missing_grid_checked.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Suppresses all pending warnings on a one-shot transformer that is about to be dropped
+    /// after returning an error, so `Drop` does not emit warnings alongside the error.
+    pub fn suppress_warnings_on_drop(&self) {
+        self.emitted_diagnostics.store(u8::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Return any strict coordinate-operation failure observed by this transformer, including
     /// those encountered by raster workers which represent failed points as invalid pixels.
     pub fn check_policy(&self) -> Result<()> {
-        self.flush_warnings();
         let flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
         if self.policy.only_best && flags & 2 != 0 {
             return Err(Error::MissingGrid(format!(
@@ -3082,6 +3145,7 @@ impl Transformer {
                 missing_grid_message(self.missing_grids.get().map_or("", String::as_str))
             )));
         }
+        self.flush_warnings();
         Ok(())
     }
 
@@ -3100,9 +3164,16 @@ impl Transformer {
         names
     }
 
-    fn record_operation(&self, op: Option<&datum::Op>, outside: bool) {
+    fn operation_flags(&self, op: Option<&datum::Op>, outside: bool) -> u8 {
         let ballpark = op.is_none_or(|op| op.ballpark) && (self.src.ell.a != self.dst.ell.a || self.src.ell.es != self.dst.ell.es);
-        let flags = u8::from(ballpark) | if outside { 4 } else { 0 };
+        u8::from(ballpark) | if outside { 4 } else { 0 }
+    }
+
+    fn record_operation(&self, op: Option<&datum::Op>, outside: bool) {
+        self.record_flags(self.operation_flags(op, outside));
+    }
+
+    fn record_flags(&self, flags: u8) {
         if flags != 0 && self.diagnostics.load(std::sync::atomic::Ordering::Relaxed) & flags != flags {
             self.diagnostics.fetch_or(flags, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3112,36 +3183,34 @@ impl Transformer {
         if self.route.same_datum() {
             return;
         }
-        // Advisory availability diagnostics use the first point; strict selection checks
-        // every point. Ordinary transforms select their actual operation only once.
-        self.missing_grid_checked.get_or_init(|| {
+        // Advisory availability diagnostics use the first successful point; strict selection
+        // checks every point. Ordinary transforms select their actual operation only once.
+        if !self.missing_grid_checked.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let (ideal, _) = self.best_route().selected(&self.src, x, y, p);
             if let Some(op) = ideal.filter(|op| !op.available()) {
                 self.record_missing_grid(op);
             }
-        });
+        }
     }
 
-    fn check_point_policy(&self, x: f64, y: f64, p: datum::Point) -> Result<Option<&datum::Op>> {
+    fn check_point_policy(&self, x: f64, y: f64, p: datum::Point) -> Result<(Option<&datum::Op>, bool)> {
         if self.route.same_datum() {
-            return Ok(None);
+            return Ok((None, false));
         }
-        let selected = if self.policy.only_best {
+        let (selected, outside) = if self.policy.only_best {
             let (ideal, outside) = self.best_route().selected(&self.src, x, y, p);
-            self.record_operation(ideal, outside);
             if let Some(op) = ideal.filter(|op| !op.available()) {
                 let names = self.record_missing_grid(op);
                 return Err(Error::MissingGrid(format!("ONLY_BEST=YES: {}", missing_grid_message(&names))));
             }
-            ideal
+            (ideal, outside)
         } else {
-            self.note_missing_grid(x, y, p);
-            if self.policy.allow_ballpark == Some(false) { self.route.selected(&self.src, x, y, p).0 } else { None }
+            if self.policy.allow_ballpark == Some(false) { self.route.selected(&self.src, x, y, p) } else { (None, false) }
         };
         if self.policy.allow_ballpark == Some(false) && selected.is_none_or(|op| op.has_ballpark()) {
             return Err(Error::NoOperation("ALLOW_BALLPARK=NO: no non-ballpark coordinate operation for this point".into()));
         }
-        Ok(selected)
+        Ok((selected, outside))
     }
 
     /// Refuses keeping the heights of a vertical CRS as they are (PROJ's ballpark vertical
@@ -3220,19 +3289,11 @@ impl Transformer {
             return Ok((tx, ty, z));
         }
         let (lon, lat) = self.src.unproject(x, y).ok_or_else(fail)?;
-        let p = datum::Point { lon, lat, h: z, t };
-        let selected = if record_diagnostics {
-            if self.policy.only_best {
-                self.check_point_policy(x, y, p)?
-            } else {
-                self.note_missing_grid(x, y, p);
-                None
-            }
-        } else {
-            None
-        };
+        let input = datum::Point { lon, lat, h: z, t };
+        let (selected, selected_outside) =
+            if record_diagnostics && self.policy.only_best { self.check_point_policy(x, y, input)? } else { (None, false) };
         let p = match &self.motion {
-            Some(steps) => datum::run(steps, p, false, true).ok_or_else(|| {
+            Some(steps) => datum::run(steps, input, false, true).ok_or_else(|| {
                 let names = steps.iter().flat_map(|s| s.grid_names()).map(|(g, _)| g).collect::<Vec<_>>().join(", ");
                 // A velocity grid that is not there, or whose download failed (with the network
                 // on, a grid counts as available until it is fetched), is a missing grid, not a
@@ -3244,12 +3305,14 @@ impl Transformer {
                 }
                 Error::Crs(format!("cannot move ({x}, {y}) between coordinate epochs: outside the velocity grid ({names})"))
             })?,
-            None => p,
+            None => input,
         };
+        let mut reported_flags = 0u8;
         let q = if !record_diagnostics {
             self.bounds_probe_forward(x, y, p).ok_or_else(fail)?
         } else {
             let refused_ballpark = std::cell::Cell::new(false);
+            let reported = std::cell::Cell::new(0u8);
             let q = if self.policy.only_best {
                 self.best_route().apply_selected(&self.src, x, y, p, false, selected)
             } else {
@@ -3257,7 +3320,7 @@ impl Transformer {
                     if self.policy.allow_ballpark == Some(false) && op.is_none_or(|op| op.has_ballpark()) {
                         refused_ballpark.set(true);
                     } else {
-                        self.record_operation(op, outside);
+                        reported.set(reported.get() | self.operation_flags(op, outside));
                     }
                 })
             }
@@ -3265,9 +3328,22 @@ impl Transformer {
             if refused_ballpark.get() {
                 return Err(Error::NoOperation("ALLOW_BALLPARK=NO: no non-ballpark coordinate operation for this point".into()));
             }
+            reported_flags = reported.get();
             q
         };
         let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
+        // Record advisory diagnostics only after the point succeeded, so a refused or failed
+        // transformation does not also emit a warning.
+        if record_diagnostics {
+            if self.policy.only_best {
+                if !self.route.same_datum() {
+                    self.record_operation(selected, selected_outside);
+                }
+            } else {
+                self.note_missing_grid(x, y, input);
+                self.record_flags(reported_flags);
+            }
+        }
         Ok((tx, ty, q.h))
     }
 
@@ -3572,7 +3648,8 @@ impl Transformer {
         }
         let fail = || Error::Crs(format!("cannot transform ({x}, {y}, {z})"));
         let (lon, lat) = self.src.unproject(x, y).ok_or_else(fail)?;
-        let _ = self.check_point_policy(x, y, datum::Point { lon, lat, h: z, t })?;
+        let raw_point = datum::Point { lon, lat, h: z, t };
+        let (selected, selected_outside) = self.check_point_policy(x, y, raw_point)?;
         let p0 = datum::Point { lon, lat, h: self.src.vertical().map_or(z, |v| v.to_metres(z)), t };
         // Through PROJ's ballpark vertical transformation: the horizontal transformation PROJ
         // picks among those of unknown accuracy, and the height kept.
@@ -3582,7 +3659,7 @@ impl Transformer {
                     self.check_vertical_policy(!v.models.is_empty())?;
                 }
             }
-            self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
+            // PROJ names the ballpark vertical step before the horizontal one: record it first.
             route::note(None, false, route::OpKind::Vertical);
             // The height runs through the horizontal transformation, which keeps it unless PROJ
             // runs it between geographic 3D CRSs, in the vertical CRS's unit, where PROJ's
@@ -3593,11 +3670,21 @@ impl Transformer {
                 _ => z,
             };
             let (tx, ty, h) = self.transform_2d(x, y, h, t)?;
+            self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
             if let Some((lon, lat)) = self.dst.unproject(tx, ty) {
                 self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), datum::Point { lon, lat, h, t });
             }
             return Ok((tx, ty, if self.dst.vertical().is_some() { h } else { self.src.vertical().map_or(h, |v| v.to_metres(h)) }));
         }
+        let record_horizontal = || {
+            if self.policy.only_best {
+                if !self.route.same_datum() {
+                    self.record_operation(selected, selected_outside);
+                }
+            } else {
+                self.note_missing_grid(x, y, raw_point);
+            }
+        };
         // To ellipsoidal heights, on the source CRS or a geoid model's CRS.
         let (mut start, mut geoid) = (None, false);
         for (i, ops) in &h.src.models {
@@ -3617,9 +3704,9 @@ impl Transformer {
         if start.is_none() && self.src.vertical().is_some_and(|v| !v.ballpark) {
             return Err(fail());
         }
-        if self.src.vertical().is_some() && !geoid {
+        let missing_src_geoid = self.src.vertical().is_some() && !geoid;
+        if missing_src_geoid {
             self.check_vertical_policy(!h.src.models.is_empty())?;
-            self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
         }
         if start.is_none() && self.src.vertical().is_some() {
             route::note(None, false, route::OpKind::Vertical);
@@ -3635,13 +3722,19 @@ impl Transformer {
             let Some((r, applied)) = run_model(ops, q, false) else { continue };
             if !applied {
                 self.check_vertical_policy(true)?;
-                self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), q);
             }
             let r = match &h.dst.routes[*j] {
                 Some(route) => route.apply(&h.dst.defs[*j], r.lon.to_degrees(), r.lat.to_degrees(), r, false).ok_or_else(fail)?,
                 None => r,
             };
             let (tx, ty) = self.project_after_operation((x, y), (lon, lat), r).ok_or_else(fail)?;
+            record_horizontal();
+            if missing_src_geoid {
+                self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
+            }
+            if !applied {
+                self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), q);
+            }
             return Ok((tx, ty, self.dst.vertical().map_or(r.h, |v| v.height_of(r.h))));
         }
         if self.dst.vertical().is_some_and(|v| !v.ballpark) {
@@ -3649,11 +3742,17 @@ impl Transformer {
         }
         if self.dst.vertical().is_some() {
             self.check_vertical_policy(!h.dst.models.is_empty())?;
-            self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), p);
             route::note(None, false, route::OpKind::Vertical);
         }
         let q = h.middle(i, 0).apply(&h.src.defs[i], sx, sy, p, true).ok_or_else(fail)?;
         let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
+        record_horizontal();
+        if missing_src_geoid {
+            self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
+        }
+        if self.dst.vertical().is_some() {
+            self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), p);
+        }
         // From or into a vertical CRS without a transformation: PROJ's ballpark vertical
         // transformation, which keeps the height, not the ellipsoidal height the horizontal datum
         // shift changes.

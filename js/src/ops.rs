@@ -245,6 +245,17 @@ impl terrio::ops::warp::WarpSource for WarpInput {
             }
         }
     }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        match self {
+            Self::File(r) => terrio::ops::warp::WarpSource::overview_geo_transform(r.as_mut(), overview),
+            // A raster in use here is in use for the window reads that follow, which refuse it:
+            // the warp fails rather than read the scaled level.
+            Self::Shared(inner) => match &mut *inner.try_borrow_mut().ok()? {
+                Inner::Raster(r) => terrio::ops::warp::WarpSource::overview_geo_transform(r, overview),
+                _ => None,
+            },
+        }
+    }
     fn read_window(&mut self, window: terrio::Window, options: &terrio::WindowOptions) -> terrio::Result<RasterDataset> {
         match self {
             Self::File(r) => r.read_window(window, options),

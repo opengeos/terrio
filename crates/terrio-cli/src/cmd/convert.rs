@@ -76,7 +76,8 @@ pub struct Args {
     /// COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536),
     /// GEOMETRY_ENCODING=WKB|GEOARROW|GEOARROW_INTERLEAVED (a native GeoArrow column of the features' one geometry type, with the coordinates in a struct or in fixed-size lists),
     /// SORT_BY_BBOX=YES (rows in Hilbert order of their bounding boxes; the layer is held in memory, and refused beyond what the process can use when a memory limit is known),
-    /// GEOMETRY_NAME (default geometry), WRITE_COVERING_BBOX=NO, COVERING_BBOX_NAME (default <geometry>_bbox);
+    /// GEOMETRY_NAME (default geometry), WRITE_COVERING_BBOX=YES|NO|AUTO (default AUTO: omits the covering column when USE_PARQUET_GEO_TYPES=ONLY),
+    /// COVERING_BBOX_NAME (default <geometry>_bbox), USE_PARQUET_GEO_TYPES=NO|YES|ONLY (Parquet Geometry logical type and per-row-group geospatial statistics; ONLY omits GeoParquet geo metadata);
     /// FlatGeobuf: SPATIAL_INDEX=NO (no index, features in input order), TITLE, DESCRIPTION; vector tiles:
     /// MINZOOM, MAXZOOM, EXTENT, BUFFER, SIMPLIFICATION,
     /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE).

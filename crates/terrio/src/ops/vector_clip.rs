@@ -182,7 +182,8 @@ impl ClipRegion {
 
 /// Clips features to a region, preserving attributes, schema, layer name and CRS.
 /// Null/empty results are omitted. Single-type layers split multipart results and
-/// omit lower-dimensional contacts; multi-type layers retain their declared type.
+/// omit lower-dimensional contacts; multi-type layers keep their declared type, or its straight
+/// counterpart for curves: curves become straight segments.
 /// Unspecified/collection layers retain boundary-only line/point intersections.
 /// Output feature IDs are sequential from 1, including after multipart splitting.
 /// Invalid geometries and explicit known/unknown CRS mismatches are errors.
@@ -214,7 +215,8 @@ pub fn clip(layer: &Layer, region: &ClipRegion) -> Result<Layer> {
     }
     let mask = Mask::new(polygons(geometry, 0)?).with_noded_lines();
     let keep_lower = matches!(layer.geom_type, None | Some(GeometryType::GeometryCollection));
-    let mut out = super::geometry::header(layer, layer.geom_type);
+    // The mask strokes curves, so the parts are straight.
+    let mut out = super::geometry::header(layer, layer.geom_type.map(GeometryType::to_linear));
     // The pool pays off only for many features.
     let chunked = crate::par::threads() > 1 && layer.features.len() >= 512;
     out.features = clip_features(layer, &mask, keep_lower, chunked)?;
@@ -330,6 +332,13 @@ fn fraction(line: geo::Line<f64>, c: geo::Coord<f64>) -> f64 {
     (if dx.abs() >= dy.abs() { (c.x - line.start.x) / dx } else { (c.y - line.start.y) / dy }).clamp(0.0, 1.0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointLocation {
+    Outside,
+    Boundary,
+    Interior,
+}
+
 impl Mask {
     pub(super) fn new(area: geo::MultiPolygon<f64>) -> Self {
         let edges: Vec<_> = area.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors())).flat_map(|r| r.lines()).collect();
@@ -345,12 +354,12 @@ impl Mask {
         self.node_lines = true;
         self
     }
-    pub(super) fn covers(&self, p: geo::Coord<f64>) -> bool {
+    fn locate(&self, p: geo::Coord<f64>) -> PointLocation {
         let Some(bounds) = self.bounds else {
-            return false;
+            return PointLocation::Outside;
         };
         if p.x < bounds.min().x || p.x > bounds.max().x || p.y < bounds.min().y || p.y > bounds.max().y {
-            return false;
+            return PointLocation::Outside;
         }
         let ray = AABB::from_corners([p.x, p.y], [bounds.max().x, p.y]);
         let mut inside = false;
@@ -363,7 +372,7 @@ impl Mask {
                 && p.y >= edge.start.y.min(edge.end.y)
                 && p.y <= edge.start.y.max(edge.end.y)
             {
-                return true;
+                return PointLocation::Boundary;
             }
             // Half-open vertical intervals count shared vertices only once.
             if (edge.start.y > p.y) != (edge.end.y > p.y)
@@ -373,7 +382,13 @@ impl Mask {
                 inside = !inside;
             }
         }
-        inside
+        if inside { PointLocation::Interior } else { PointLocation::Outside }
+    }
+    pub(super) fn covers(&self, p: geo::Coord<f64>) -> bool {
+        self.locate(p) != PointLocation::Outside
+    }
+    fn contains_strictly(&self, p: geo::Coord<f64>) -> bool {
+        self.locate(p) == PointLocation::Interior
     }
     fn edges_at(&self, line: geo::Line<f64>) -> impl Iterator<Item = geo::Line<f64>> + '_ {
         self.index.locate_in_envelope_intersecting(envelope(line)).map(|e| self.edges[e.data])
@@ -673,6 +688,63 @@ impl Mask {
         restore_polygon_vertices(result, exact)
     }
 
+    /// Subtracts `self.area` from `shape`, restoring output vertices to the exact floating-point
+    /// input vertices and segment intersections rather than keeping `geo`'s integer-grid rounding.
+    pub(super) fn polygon_difference(&self, shape: &geo::MultiPolygon<f64>) -> Result<geo::MultiPolygon<f64>> {
+        let Some(mask_bounds) = self.bounds else {
+            return Ok(shape.clone());
+        };
+        if !shape.bounding_rect().is_some_and(|b| b.intersects(&mask_bounds)) {
+            return Ok(shape.clone());
+        }
+        let mut untouched = Vec::new();
+        let mut affected = Vec::new();
+        for poly in &shape.0 {
+            if poly.bounding_rect().is_some_and(|b| b.intersects(&mask_bounds)) {
+                affected.push(poly.clone());
+            } else {
+                untouched.push(poly.clone());
+            }
+        }
+        if affected.is_empty() {
+            return Ok(shape.clone());
+        }
+        let affected = geo::MultiPolygon(affected);
+        if affected.intersection(&self.area).0.is_empty() {
+            return Ok(shape.clone());
+        }
+        let result = affected.difference(&self.area);
+        if result.0.is_empty() {
+            return Ok(geo::MultiPolygon(untouched));
+        }
+        let source_index = Mask::new(affected.clone());
+        let mut exact: Vec<[f64; 2]> = affected.coords_iter().filter(|c| !self.contains_strictly(*c)).map(|c| [c.x, c.y]).collect();
+        if let Some(bounds) = source_index.bounds {
+            exact.extend(
+                self.vertices
+                    .locate_in_envelope_intersecting(AABB::from_corners([bounds.min().x, bounds.min().y], [bounds.max().x, bounds.max().y]))
+                    .filter(|c| source_index.covers(geo::coord! {x:c[0],y:c[1]}))
+                    .copied(),
+            );
+        }
+        for ring in affected.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors())) {
+            for line in ring.lines() {
+                for edge in self.edges_at(line) {
+                    match line_intersection(line, edge) {
+                        Some(LineIntersection::SinglePoint { intersection: c, is_proper: true }) => exact.push([c.x, c.y]),
+                        // Improper intersections and collinear overlaps meet at an existing
+                        // endpoint of `line` or `edge`, already added verbatim above; avoid
+                        // introducing a 1-ULP-shifted copy beside an exact input vertex.
+                        Some(LineIntersection::SinglePoint { .. } | LineIntersection::Collinear { .. }) | None => {}
+                    }
+                }
+            }
+        }
+        let restored = restore_polygon_vertices(result, exact)?;
+        untouched.extend(restored.0);
+        Ok(geo::MultiPolygon(untouched))
+    }
+
     fn polygon_contacts(&self, shape: &geo::MultiPolygon<f64>, area: &geo::MultiPolygon<f64>, out: &mut Vec<Geometry>) {
         let result_index = Mask::new(area.clone());
         let mut contacts = Vec::new();
@@ -787,7 +859,9 @@ fn fit_type(parts: Vec<Geometry>, ty: Option<GeometryType>) -> Vec<Geometry> {
     if parts.is_empty() {
         return vec![];
     }
-    match ty.map(GeometryType::to_linear) {
+    // Clipped curves are straight segments.
+    let ty = ty.map(GeometryType::to_linear);
+    match ty {
         Some(T::Point | T::LineString | T::Polygon) => parts.into_iter().filter(|g| Some(g.geom_type()) == ty).collect(),
         Some(T::MultiPoint) => {
             let cs = parts.into_iter().filter_map(|g| if let Geometry::Point(c) = g { Some(c) } else { None }).collect::<Vec<_>>();
@@ -845,6 +919,42 @@ mod tests {
     }
     fn bbox() -> ClipRegion {
         ClipRegion::bbox([0., 0., 2., 2.], None).unwrap()
+    }
+    /// A layer declared with any type keeps its clipped features. Curves become straight segments, and
+    /// the declared type the straight one, which a GeoPackage can keep.
+    #[test]
+    fn layers_of_every_type_keep_their_clipped_features() {
+        use GeometryType as T;
+        let arc = "CIRCULARSTRING (-1 1,1 1.5,3 1)";
+        let line = "COMPOUNDCURVE ((-1 0.5,1 0.5),CIRCULARSTRING (1 0.5,2 1,3 0.5))";
+        let area = "CURVEPOLYGON (COMPOUNDCURVE ((-1 0.5,1 0.5),CIRCULARSTRING (1 0.5,1.5 1,1 1.5),(1 1.5,-1 1.5,-1 0.5)))";
+        for (wkt, declared, clipped) in [
+            ("POINT (1 1)", T::Point, T::Point),
+            ("LINESTRING (-1 1,3 1)", T::LineString, T::LineString),
+            ("POLYGON ((-1 0.5,1 0.5,1 1.5,-1 1.5,-1 0.5))", T::Polygon, T::Polygon),
+            (arc, T::CircularString, T::LineString),
+            (line, T::CompoundCurve, T::LineString),
+            (area, T::CurvePolygon, T::Polygon),
+            (&format!("MULTICURVE ({arc})"), T::MultiCurve, T::MultiLineString),
+            (&format!("MULTISURFACE ({area})"), T::MultiSurface, T::MultiPolygon),
+        ] {
+            let untyped = clip(&layer(wkt, None), &bbox()).unwrap();
+            assert_eq!(untyped.features.len(), 1, "{wkt}");
+            let out = clip(&layer(wkt, Some(declared)), &bbox()).unwrap();
+            assert_eq!(out.geom_type, Some(clipped), "{wkt}");
+            assert_eq!(out.features.len(), 1, "{wkt}");
+            assert_eq!(out.features[0].geometry.as_ref().unwrap().geom_type(), clipped, "{wkt}");
+            assert_eq!(out.features[0].attributes, [FieldValue::Integer(5)], "{wkt}");
+            for preserve_declared_geometry_type in [false, true].into_iter().filter(|_| cfg!(feature = "sqlite")) {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("out.gpkg").to_str().unwrap().to_string();
+                let options = crate::VectorWriteOptions { preserve_declared_geometry_type, ..Default::default() };
+                crate::write_vector(std::slice::from_ref(&out), &path, &options).unwrap();
+                let back = crate::open_vector(&path, &Default::default()).unwrap().layers.remove(0);
+                assert_eq!((back.geom_type, back.features.len()), (Some(clipped), 1), "{wkt}");
+                assert_eq!(back.features[0].geometry.as_ref().unwrap().geom_type(), clipped, "{wkt}");
+            }
+        }
     }
     /// A polygon inside the region keeps all its vertices, and a clipped one those collinear with
     /// their neighbours on the result's boundary, as `gdal vector clip` (GDAL 3.13.3, GEOS) keeps

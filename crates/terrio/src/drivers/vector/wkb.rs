@@ -2,11 +2,31 @@
 
 #[cfg(feature = "sqlite")]
 use crate::vector::cursor::DecodeBudget;
-use crate::vector::{Coord, Curve, CurveSegment, Geometry, Ring, Surface};
+use crate::vector::{Coord, Curve, CurveSegment, GeoError, Geometry, Ring, Surface, VectorResult};
+
+/// Returns the OGC/ISO SQL/MM name for known WKB base geometry type codes (13..=17) that terrio
+/// recognizes as valid ISO WKB types but does not represent in [`Geometry`].
+pub(crate) fn unsupported_wkb_type_name(base: u32) -> Option<&'static str> {
+    match base {
+        13 => Some("Curve"),
+        14 => Some("Surface"),
+        15 => Some("PolyhedralSurface"),
+        16 => Some("TIN"),
+        17 => Some("Triangle"),
+        _ => None,
+    }
+}
 
 /// Decodes supported WKB and EWKB directly, allocating coordinate vectors at their final size.
 /// Unlike `Geometry::from_wkb`, this skips EWKB SRIDs and rejects reserved type bits explicitly.
 pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
+    from_wkb_result(b, true).ok()
+}
+
+/// Decodes supported WKB and EWKB, distinguishing known unsupported ISO WKB geometry types
+/// (such as `PolyhedralSurface`, `TIN`, and `Triangle`) from malformed bytes, and optionally
+/// suppressing the non-closed ring warning.
+pub(crate) fn from_wkb_result(b: &[u8], warn_unclosed_ring: bool) -> VectorResult<Geometry> {
     let mut reader = Wkb {
         b,
         pos: 0,
@@ -16,24 +36,31 @@ pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
         unclosed_ring: false,
         dimensions: (false, false),
         srid: None,
+        unsupported_type: None,
         #[cfg(feature = "sqlite")]
         budget: None,
         #[cfg(feature = "sqlite")]
         budget_error: None,
     };
-    let geom = reader.geometry()?;
-    if reader.unclosed_ring {
+    let Some(geom) = reader.geometry() else {
+        if let Some(code) = reader.unsupported_type {
+            return Err(GeoError::UnsupportedWkbType(code));
+        }
+        return Err(GeoError::InvalidWkb { offset: 0, msg: "invalid or unsupported WKB geometry".into() });
+    };
+    if warn_unclosed_ring && reader.unclosed_ring {
         crate::warnings::warn("WKB: non-closed ring detected".into());
     }
-    Some(geom)
+    Ok(geom)
 }
 
-/// Decodes little-endian or big-endian ISO WKB or PostGIS EWKB, returning `(geometry, srid)`.
+/// Decodes little-endian or big-endian ISO WKB or PostGIS EWKB, returning `(geometry, srid)`,
+/// optionally suppressing the non-closed ring warning.
 ///
 /// Rejects invalid byte-order markers and trailing bytes. `srid` is `Some(srid)` when the
 /// outermost EWKB header sets the SRID flag (`0x2000_0000`), and `None` for ISO WKB or EWKB
 /// without an embedded SRID.
-pub(crate) fn from_ewkb(b: &[u8]) -> Option<(Geometry, Option<i32>)> {
+pub(crate) fn from_ewkb_result(b: &[u8], warn_unclosed_ring: bool) -> VectorResult<(Geometry, Option<i32>)> {
     let mut reader = Wkb {
         b,
         pos: 0,
@@ -43,19 +70,25 @@ pub(crate) fn from_ewkb(b: &[u8]) -> Option<(Geometry, Option<i32>)> {
         unclosed_ring: false,
         dimensions: (false, false),
         srid: None,
+        unsupported_type: None,
         #[cfg(feature = "sqlite")]
         budget: None,
         #[cfg(feature = "sqlite")]
         budget_error: None,
     };
-    let geom = reader.geometry()?;
+    let Some(geom) = reader.geometry() else {
+        if let Some(code) = reader.unsupported_type {
+            return Err(GeoError::UnsupportedWkbType(code));
+        }
+        return Err(GeoError::InvalidWkb { offset: 0, msg: "invalid or unsupported EWKB geometry".into() });
+    };
     if reader.pos != b.len() {
-        return None;
+        return Err(GeoError::InvalidWkb { offset: reader.pos, msg: "invalid or unsupported EWKB geometry".into() });
     }
-    if reader.unclosed_ring {
+    if warn_unclosed_ring && reader.unclosed_ring {
         crate::warnings::warn("WKB: non-closed ring detected".into());
     }
-    Some((geom, reader.srid))
+    Ok((geom, reader.srid))
 }
 
 /// Appends a geometry as little-endian ISO WKB (OGC 06-103r4): type codes 1..=7 (and 8..=12 for
@@ -250,6 +283,7 @@ pub(super) fn from_wkb_exact(b: &[u8], budget: &mut DecodeBudget) -> crate::Resu
         unclosed_ring: false,
         dimensions: (false, false),
         srid: None,
+        unsupported_type: None,
         budget: Some(budget),
         budget_error: None,
     };
@@ -275,6 +309,7 @@ struct Wkb<'a> {
     unclosed_ring: bool,
     dimensions: (bool, bool),
     srid: Option<i32>,
+    unsupported_type: Option<u32>,
     #[cfg(feature = "sqlite")]
     budget: Option<&'a mut DecodeBudget>,
     #[cfg(feature = "sqlite")]
@@ -478,6 +513,10 @@ impl Wkb<'_> {
                 Geometry::CurvePolygon { exterior, interiors } => Some(Surface::CurvePolygon { exterior, interiors }),
                 _ => None,
             })?),
+            base if unsupported_wkb_type_name(base).is_some() => {
+                self.unsupported_type = Some(base);
+                return None;
+            }
             _ => return None,
         })
     }
@@ -738,5 +777,71 @@ mod tests {
         let (decoded_cp, _) = from_wkb_exact(&cp_wkb, &mut budget).unwrap().unwrap();
         assert!(crate::warnings::take().is_empty());
         assert!(matches!(decoded_cp, Geometry::CurvePolygon { .. }));
+    }
+
+    #[test]
+    fn unsupported_iso_wkb_types_report_type_code_and_name() {
+        let mut ring = Vec::new();
+        ring.extend_from_slice(&4u32.to_le_bytes());
+        for (x, y) in [(0.0f64, 0.0f64), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)] {
+            ring.extend_from_slice(&x.to_le_bytes());
+            ring.extend_from_slice(&y.to_le_bytes());
+        }
+        let mut triangle = vec![1u8];
+        triangle.extend_from_slice(&17u32.to_le_bytes());
+        triangle.extend_from_slice(&1u32.to_le_bytes());
+        triangle.extend_from_slice(&ring);
+
+        let mut tin = vec![1u8];
+        tin.extend_from_slice(&16u32.to_le_bytes());
+        tin.extend_from_slice(&1u32.to_le_bytes());
+        tin.extend_from_slice(&triangle);
+
+        let mut polyhedral = vec![1u8];
+        polyhedral.extend_from_slice(&15u32.to_le_bytes());
+        polyhedral.extend_from_slice(&1u32.to_le_bytes());
+        polyhedral.push(1);
+        polyhedral.extend_from_slice(&3u32.to_le_bytes());
+        polyhedral.extend_from_slice(&1u32.to_le_bytes());
+        polyhedral.extend_from_slice(&ring);
+
+        for (wkb, expected_code, expected_msg) in [
+            (&triangle, 17u32, "unsupported WKB geometry type 17 (Triangle)"),
+            (&tin, 16, "unsupported WKB geometry type 16 (TIN)"),
+            (&polyhedral, 15, "unsupported WKB geometry type 15 (PolyhedralSurface)"),
+        ] {
+            let err = Geometry::from_wkb(wkb).unwrap_err();
+            assert!(matches!(err, GeoError::UnsupportedWkbType(c) if c == expected_code), "{err}");
+            assert_eq!(err.to_string(), expected_msg);
+
+            let ewkb_err = Geometry::from_ewkb(wkb).unwrap_err();
+            assert!(matches!(ewkb_err, GeoError::UnsupportedWkbType(c) if c == expected_code), "{ewkb_err}");
+            assert_eq!(ewkb_err.to_string(), expected_msg);
+        }
+
+        // Z/M/ZM ISO codes, EWKB SRID flag, and nested GeometryCollection members report the base type.
+        let mut triangle_z = vec![1u8];
+        triangle_z.extend_from_slice(&1017u32.to_le_bytes());
+        let err_z = Geometry::from_wkb(&triangle_z).unwrap_err();
+        assert!(matches!(err_z, GeoError::UnsupportedWkbType(17)), "{err_z}");
+
+        let mut ewkb_tri = vec![1u8];
+        ewkb_tri.extend_from_slice(&(0x2000_0000u32 | 17).to_le_bytes());
+        ewkb_tri.extend_from_slice(&4326u32.to_le_bytes());
+        let err_ewkb = Geometry::from_ewkb(&ewkb_tri).unwrap_err();
+        assert!(matches!(err_ewkb, GeoError::UnsupportedWkbType(17)), "{err_ewkb}");
+
+        let mut gc = vec![1u8];
+        gc.extend_from_slice(&7u32.to_le_bytes());
+        gc.extend_from_slice(&1u32.to_le_bytes());
+        gc.extend_from_slice(&triangle);
+        let err_gc = Geometry::from_wkb(&gc).unwrap_err();
+        assert!(matches!(err_gc, GeoError::UnsupportedWkbType(17)), "{err_gc}");
+        assert_eq!(err_gc.to_string(), "unsupported WKB geometry type 17 (Triangle)");
+
+        // Malformed or unknown type codes still fail as InvalidWkb, not UnsupportedWkbType.
+        let mut corrupt = vec![1u8];
+        corrupt.extend_from_slice(&999u32.to_le_bytes());
+        assert!(matches!(Geometry::from_wkb(&corrupt), Err(GeoError::InvalidWkb { .. })));
     }
 }

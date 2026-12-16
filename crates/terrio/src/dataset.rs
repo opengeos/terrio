@@ -608,11 +608,17 @@ pub struct VectorOpenOptions {
     pub csv: crate::drivers::vector::csv::CsvOptions,
     /// How to read shapefiles: how the rings of a polygon record make polygons.
     pub shapefile: crate::drivers::vector::shapefile::ShapefileOptions,
-    /// A rectangle `(min_x, min_y, max_x, max_y)` in the layer's CRS: drivers that index their
-    /// features (GeoParquet's bounding-box covering column and row group statistics, GeoPackage's
-    /// R-tree, FlatGeobuf's R-tree, Shapefile's `.qix` quadtree and record bounding boxes) skip
-    /// those whose bounding box is outside it. Callers still filter the features they get by their
-    /// geometries.
+    /// A rectangle `(min_x, min_y, max_x, max_y)` in the layer's CRS: keeps only features whose
+    /// geometry envelope intersects it, boundary included, dropping features without a geometry
+    /// (`OGRLayer::SetSpatialFilterRect` of GDAL 3.13.3). Drivers with spatial indexes
+    /// (GeoParquet's bounding-box covering column and row group statistics, GeoPackage's R-tree,
+    /// FlatGeobuf's R-tree, Shapefile's `.qix` quadtree and record bounding boxes) also skip
+    /// non-matching records before reading. A CSV or XLSX layer without coordinates, or a
+    /// GeoPackage table without a geometry column, has no geometry field and keeps every feature, as GDAL refuses the filter there; an attribute-only
+    /// GeoParquet, FlatGeobuf or Shapefile layer comes back empty, where GDAL keeps its rows. The remote
+    /// GeoParquet, FlatGeobuf and Shapefile reads, KML/KMZ, remote GML, MVT and tile archives rely
+    /// on their own filtering, if any. Callers that need exact geometry intersection rather than envelope
+    /// intersection still filter the returned features.
     pub spatial_filter: Option<(f64, f64, f64, f64)>,
     /// How to read tile archives (PMTiles, MBTiles, MVT): the zoom level, clipping.
     pub tiles: crate::tiles::TileOpenOptions,
@@ -2107,10 +2113,11 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
         return Ok(VectorDataset { style_table, ..finish_vector(layers, path, driver) });
     }
     let native = match preloaded {
-        Some(bytes) if driver == VectorDriver::GML => Some(
-            crate::drivers::vector::gml::parse_path_bytes(&bytes, path, &options.gml)
-                .map_err(|e| crate::drivers::vector::gml::keep_native(e, &options.gml))?,
-        ),
+        Some(bytes) if driver == VectorDriver::GML => {
+            let layers = crate::drivers::vector::gml::parse_path_bytes(&bytes, path, &options.gml)
+                .map_err(|e| crate::drivers::vector::gml::keep_native(e, &options.gml))?;
+            Some(crate::drivers::vector::keep_in_filter(layers, driver, options))
+        }
         Some(bytes) => crate::drivers::vector::read_bytes(bytes, path, driver, options)?,
         None => crate::drivers::vector::read(path, driver, options)?,
     };
@@ -2140,8 +2147,11 @@ fn read_gml_stream(path: &str, options: &VectorOpenOptions) -> Result<Option<Vec
             }
             layer.features.extend(features);
         }
-        options.keep_range(&mut layer);
-        layers.push(layer);
+        // Filter, then keep the range, before the next layer is read, so a layer's discarded
+        // features are released before the next one is held.
+        let mut kept = crate::drivers::vector::keep_in_filter(vec![layer], VectorDriver::GML, options);
+        kept.iter_mut().for_each(|l| options.keep_range(l));
+        layers.extend(kept);
     }
     Ok(Some(layers))
 }
@@ -2819,8 +2829,9 @@ impl VectorWriteOptions {
     /// -7 to 4 are written at the nearest), `COMPRESSION_LEVEL`,
     /// `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` or `GEOARROW_INTERLEAVED` for a native GeoArrow column of
     /// the type of the features) and `SORT_BY_BBOX` (`YES` writes the rows in the Hilbert order of
-    /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`NO` leaves out
-    /// the covering column) and `COVERING_BBOX_NAME` (`ParquetOptions`), and, like other formats, accepts and ignores
+    /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`YES`, `NO` or
+    /// `AUTO`; `AUTO` omits the covering column when `USE_PARQUET_GEO_TYPES=ONLY`), `COVERING_BBOX_NAME` and
+    /// `USE_PARQUET_GEO_TYPES` (`NO`, `YES` or `ONLY`) (`ParquetOptions`), and, like other formats, accepts and ignores
     /// CSV's and GeoJSON's names. FlatGeobuf takes `SPATIAL_INDEX` (`NO` leaves out the index and
     /// keeps the input order), `TITLE` and `DESCRIPTION` (`FlatGeobufOptions`), and accepts and ignores CSV's and
     /// GeoJSON's names. Returns `false` for other names.
@@ -3546,8 +3557,15 @@ mod tests {
         assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_ENCODING", "WKT")]).is_err());
         assert!(csv.set_creation_options("points.csv", [("GEOMETRY_ENCODING", "GEOARROW")]).is_err());
         parquet.set_creation_options("out.parquet", [("GEOMETRY_NAME", "geom"), ("WRITE_COVERING_BBOX", "NO")]).unwrap();
-        assert_eq!((parquet.parquet.geometry_name.as_str(), parquet.parquet.write_covering_bbox), ("geom", false));
+        assert_eq!((parquet.parquet.geometry_name.as_str(), parquet.parquet.write_covering_bbox), ("geom", Some(false)));
         assert!(parquet.set_creation_options("out.parquet", [("WRITE_COVERING_BBOX", "MAYBE")]).is_err());
+        let mut parquet_geo = VectorWriteOptions::default();
+        parquet_geo.set_creation_options("out.parquet", [("USE_PARQUET_GEO_TYPES", "ONLY"), ("WRITE_COVERING_BBOX", "AUTO")]).unwrap();
+        assert_eq!(
+            (parquet_geo.parquet.use_parquet_geo_types, parquet_geo.parquet.writes_covering_bbox()),
+            (crate::drivers::vector::parquet_options::ParquetGeoTypes::Only, false)
+        );
+        assert!(parquet_geo.set_creation_options("out.parquet", [("USE_PARQUET_GEO_TYPES", "MAYBE")]).is_err());
         assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_NAME", "")]).is_err());
         assert!(csv.set_creation_options("points.csv", [("COVERING_BBOX_NAME", "bb")]).is_err());
         // Other formats' names are accepted and ignored on a GeoParquet output, as on any other.
