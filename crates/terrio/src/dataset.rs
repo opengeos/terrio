@@ -3549,12 +3549,13 @@ mod tests {
         parquet.set_creation_options("out.parquet", [("GEOMETRY_NAME", "geom"), ("WRITE_COVERING_BBOX", "NO")]).unwrap();
         assert_eq!((parquet.parquet.geometry_name.as_str(), parquet.parquet.write_covering_bbox), ("geom", Some(false)));
         assert!(parquet.set_creation_options("out.parquet", [("WRITE_COVERING_BBOX", "MAYBE")]).is_err());
-        parquet.set_creation_options("out.parquet", [("USE_PARQUET_GEO_TYPES", "ONLY"), ("WRITE_COVERING_BBOX", "AUTO")]).unwrap();
+        let mut parquet_geo = VectorWriteOptions::default();
+        parquet_geo.set_creation_options("out.parquet", [("USE_PARQUET_GEO_TYPES", "ONLY"), ("WRITE_COVERING_BBOX", "AUTO")]).unwrap();
         assert_eq!(
-            (parquet.parquet.use_parquet_geo_types, parquet.parquet.writes_covering_bbox()),
+            (parquet_geo.parquet.use_parquet_geo_types, parquet_geo.parquet.writes_covering_bbox()),
             (crate::drivers::vector::parquet_options::ParquetGeoTypes::Only, false)
         );
-        assert!(parquet.set_creation_options("out.parquet", [("USE_PARQUET_GEO_TYPES", "MAYBE")]).is_err());
+        assert!(parquet_geo.set_creation_options("out.parquet", [("USE_PARQUET_GEO_TYPES", "MAYBE")]).is_err());
         assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_NAME", "")]).is_err());
         assert!(csv.set_creation_options("points.csv", [("COVERING_BBOX_NAME", "bb")]).is_err());
         // Other formats' names are accepted and ignored on a GeoParquet output, as on any other.
