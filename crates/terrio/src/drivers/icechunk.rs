@@ -1,5 +1,5 @@
-//! Icechunk repositories (<https://icechunk.io>) read as Zarr stores: the `main` branch of a
-//! repository of format version 1 or 2 (2.1 included).
+//! Icechunk repositories (<https://icechunk.io>) read as Zarr stores: a branch, a tag or a commit of
+//! a repository of format version 1 or 2 (2.1 included).
 //!
 //! A commit of a repository is a snapshot: one file with the `zarr.json` of every node and, for
 //! each array, the manifests that list where its chunks are (a range of a chunk file, or the bytes
@@ -14,8 +14,8 @@
 //! in the schemas' tables; a slot never changes within a format version. For a new version, compare
 //! its schemas with those, then add its number to [`VERSIONS`].
 //!
-//! Not read: chunks in files outside the repository (virtual chunks), other branches, tags and
-//! earlier snapshots. Version 3 is not final and is refused by its number.
+//! Not read: chunks in files outside the repository (virtual chunks). Version 3 is not final and is
+//! refused by its number.
 
 use super::zarr_store::{Range, Store};
 use crate::{Error, Result};
@@ -49,6 +49,7 @@ enum Kind {
 
 /// The places of the fields read in the schemas' tables.
 mod slot {
+    pub const REPO_TAGS: usize = 1;
     pub const REPO_BRANCHES: usize = 2;
     pub const REPO_SNAPSHOTS: usize = 4;
     pub const REPO_STATUS: usize = 5;
@@ -167,17 +168,21 @@ impl<'a> Table<'a> {
         Some(Self { buf, pos: u32_at(buf, 0)? as usize })
     }
 
-    /// The position of a field's value (or of the offset to it).
-    fn field(&self, slot: usize) -> Option<usize> {
+    /// Where a field is in the table: 0 when the table does not have it, `None` when the file is cut
+    /// before what says so.
+    fn offset(&self, slot: usize) -> Option<u16> {
         let vtable = usize::try_from(self.pos as i64 - i64::from(i32::from_le_bytes(at(self.buf, self.pos)?))).ok()?;
         let entry = 4 + 2 * slot;
         if entry + 2 > usize::from(u16::from_le_bytes(at(self.buf, vtable)?)) {
-            return None;
+            return Some(0);
         }
-        match u16::from_le_bytes(at(self.buf, vtable.checked_add(entry)?)?) {
-            0 => None,
-            offset => self.pos.checked_add(usize::from(offset)),
-        }
+        at(self.buf, vtable.checked_add(entry)?).map(u16::from_le_bytes)
+    }
+
+    /// The position of a field's value (or of the offset to it).
+    fn field(&self, slot: usize) -> Option<usize> {
+        let offset = self.offset(slot).filter(|&offset| offset != 0)?;
+        self.pos.checked_add(usize::from(offset))
     }
 
     fn fixed<const N: usize>(&self, slot: usize) -> Option<[u8; N]> {
@@ -234,7 +239,48 @@ struct ArrayChunks {
 /// A manifest being read by one thread, which others wait for, or read.
 type Slot = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
 
-/// The last commit of a repository's `main` branch when it was opened.
+/// What a repository is read at.
+#[derive(Clone, Copy)]
+pub(super) enum Revision<'a> {
+    /// The last commit of a branch when the repository is opened.
+    Branch(&'a str),
+    Tag(&'a str),
+    /// A commit, by the id `icechunk` lists it with.
+    Snapshot(&'a str),
+}
+
+impl std::fmt::Display for Revision<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Branch(name) => write!(f, "branch '{name}'"),
+            Self::Tag(name) => write!(f, "tag '{name}'"),
+            Self::Snapshot(id) => write!(f, "snapshot '{id}'"),
+        }
+    }
+}
+
+/// What is read when a name does not say.
+pub(super) const MAIN: Revision = Revision::Branch("main");
+
+/// Splits `repository?branch=name`, `?tag=name` or `?snapshot=id`, as GDAL 3.14 does: at the last
+/// `?`, and what follows it must be one of these. A misspelt one sent to a server as a query would
+/// be ignored there, and `main` read.
+pub(super) fn split_revision(name: &str) -> Result<(&str, Revision<'_>)> {
+    let Some((repository, selector)) = name.rsplit_once('?') else { return Ok((name, MAIN)) };
+    let revision = match selector.split_once('=') {
+        Some((_, value)) if value.is_empty() || value.contains('&') => None,
+        Some(("branch", name)) => Some(Revision::Branch(name)),
+        Some(("tag", name)) => Some(Revision::Tag(name)),
+        Some(("snapshot", id)) => Some(Revision::Snapshot(id)),
+        _ => None,
+    };
+    let revision = revision.ok_or_else(|| {
+        Error::InvalidArgument("Icechunk: what follows the '?' of a repository is one of branch=name, tag=name and snapshot=id".into())
+    })?;
+    Ok((repository, revision))
+}
+
+/// A commit of a repository.
 pub(super) struct Repository {
     /// The directory the repository is in.
     files: Box<Store>,
@@ -255,28 +301,58 @@ fn metadata(files: &Store, name: &str, kind: Kind) -> Result<Vec<u8>> {
     payload
 }
 
-/// The name of the snapshot `main` is at in a version 2 repository, from its `repo` file.
-fn main_snapshot(repo: &[u8]) -> Result<String> {
+/// The name of the snapshot of `revision` in a version 2 repository, from its `repo` file.
+fn listed_snapshot(repo: &[u8], revision: Revision) -> Result<String> {
     let find = || {
         let repo = Table::root(repo)?;
         let offline = repo.table(slot::REPO_STATUS)?.fixed::<1>(slot::STATUS_AVAILABILITY) == Some([OFFLINE]);
-        let main = repo
-            .vector(slot::REPO_BRANCHES, 4)?
-            .tables()
-            .flatten()
-            .find(|b| b.bytes(slot::REF_NAME) == Some(b"main"))
-            .map(|b| b.fixed(slot::REF_SNAPSHOT).map_or(0, u32::from_le_bytes));
-        let id = match main {
-            Some(i) => Some(repo.vector(slot::REPO_SNAPSHOTS, 4)?.table(i as usize)?.fixed(slot::SNAPSHOT_INFO_ID)?),
-            None => None,
+        let snapshots = repo.vector(slot::REPO_SNAPSHOTS, 4)?;
+        let named = |refs: usize, name: &str| {
+            let found = repo.vector(refs, 4)?.tables().flatten().find(|r| r.bytes(slot::REF_NAME) == Some(name.as_bytes()));
+            let Some(found) = found else { return Some(None) };
+            // Left out when it is 0; one cut off is not 0.
+            let at = match found.offset(slot::REF_SNAPSHOT)? {
+                0 => 0,
+                _ => u32::from_le_bytes(found.fixed(slot::REF_SNAPSHOT)?),
+            };
+            Some(Some(file_name(&snapshots.table(at as usize)?.fixed(slot::SNAPSHOT_INFO_ID)?)))
         };
-        Some((offline, id))
+        let name = match revision {
+            Revision::Branch(name) => named(slot::REPO_BRANCHES, name)?,
+            Revision::Tag(name) => named(slot::REPO_TAGS, name)?,
+            Revision::Snapshot(id) => {
+                snapshots.tables().flatten().filter_map(|s| s.fixed(slot::SNAPSHOT_INFO_ID)).map(|s| file_name(&s)).find(|s| s == id)
+            }
+        };
+        Some((offline, name))
     };
     match find().ok_or_else(|| damaged("repo"))? {
         (true, _) => Err(Error::Unsupported("Icechunk: the repository is set offline".into())),
-        (_, None) => Err(bad("the repository has no 'main' branch")),
-        (_, Some(id)) => Ok(file_name(&id)),
+        (_, None) => Err(bad(format!("the repository has no {revision}"))),
+        (_, Some(name)) => Ok(name),
     }
+}
+
+/// The name of the snapshot of `revision` in a version 1 repository, which has a file per branch and
+/// tag. `None` when there is no such file, as when `files` are not a repository's.
+fn referenced_snapshot(files: &Store, revision: Revision) -> Result<Option<String>> {
+    let is_id = |s: &str| s.len() == 20 && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let (folder, name) = match revision {
+        Revision::Branch(name) => ("branch", name),
+        Revision::Tag(name) => ("tag", name),
+        Revision::Snapshot(id) => return Ok(is_id(id).then(|| id.to_string())),
+    };
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+        return Err(Error::Unsupported(format!(
+            "Icechunk: {revision} of a repository of format version 1: only names of letters, digits, '-', '_' and '.' are read"
+        )));
+    }
+    let file = format!("refs/{folder}.{name}/ref.json");
+    let reference = files.get(&file, Range::Whole)?.and_then(|r| serde_json::from_slice::<Value>(&r).ok());
+    let id = reference.as_ref().and_then(|r| r["snapshot"].as_str()).filter(|id| is_id(id)).map(str::to_string);
+    // The file of a deleted tag stays, beside another that says so.
+    let deleted = id.is_some() && folder == "tag" && files.get(&format!("{file}.deleted"), Range::Whole)?.is_some();
+    Ok(id.filter(|_| !deleted))
 }
 
 /// The `zarr.json` of every node of a snapshot by key, and its arrays by path.
@@ -355,18 +431,14 @@ impl Repository {
     /// Opens the repository in the directory `files`, and returns the `zarr.json` of its nodes by
     /// key. `None` when it has neither version's file naming the last commit (a server may answer
     /// other paths with a page).
-    pub(super) fn open(files: Store) -> Result<Option<(Self, HashMap<String, Value>)>> {
+    pub(super) fn open(files: Store, revision: Revision) -> Result<Option<(Self, HashMap<String, Value>)>> {
         // Read anew at every open: the file a commit changes.
         let snapshot = match files.get("repo", Range::Whole)?.filter(|repo| repo.starts_with(MAGIC)) {
-            Some(repo) => main_snapshot(&payload("repo", &repo, Kind::Repository)?)?,
-            None => {
-                let main = files.get(MAIN_REF, Range::Whole)?.and_then(|main| serde_json::from_slice::<Value>(&main).ok());
-                let name = main.as_ref().and_then(|m| m["snapshot"].as_str());
-                match name.filter(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_alphanumeric())) {
-                    Some(name) => name.to_string(),
-                    None => return Ok(None),
-                }
-            }
+            Some(repo) => listed_snapshot(&payload("repo", &repo, Kind::Repository)?, revision)?,
+            None => match referenced_snapshot(&files, revision)? {
+                Some(name) => name,
+                None => return Ok(None),
+            },
         };
         let name = format!("snapshots/{snapshot}");
         let (documents, arrays) = nodes(&name, &metadata(&files, &name, Kind::Snapshot)?)?;
@@ -464,6 +536,7 @@ mod tests {
 
     /// A repository written by Icechunk 2.4.2: two commits on `main` (the first of zeros), where
     /// `dem` has no chunk (1, 1), coordinates are kept in the manifests and `more/sharded` is sharded.
+    /// The branch `old` and the tag `v1` are at the first; the tag `gone` was deleted.
     fn fixture(version: u8) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/icechunk/v{version}"))
     }
@@ -472,7 +545,7 @@ mod tests {
         std::fs::create_dir_all(to).unwrap();
         for e in std::fs::read_dir(from).unwrap().flatten() {
             let to = to.join(e.file_name());
-            if e.path().is_dir() { copy(&e.path(), &to) } else { assert!(std::fs::copy(e.path(), to).unwrap() > 0) }
+            if e.path().is_dir() { copy(&e.path(), &to) } else { std::fs::write(to, std::fs::read(e.path()).unwrap()).unwrap() }
         }
     }
 
@@ -498,6 +571,96 @@ mod tests {
             assert_eq!(read(&format!("ZARR:\"{path}\":/more/sharded")).unwrap(), pixels(false), "version {version}, sharded");
             let x = crate::multidim::open(&path).unwrap().array("x").unwrap().read().unwrap().data().unwrap().to_f64_vec();
             assert_eq!(x, (0..70).map(|i| 500005.0 + 10.0 * i as f64).collect::<Vec<_>>(), "kept in the manifest");
+        }
+    }
+
+    /// The commits of the fixtures: the first and the last.
+    fn commits(version: u8) -> [&'static str; 2] {
+        if version == 1 { ["DZXFYB36D230DVQ5ZZKG", "4H797F2Z2KV91GVJ2CAG"] } else { ["K605T345WYHRPDVZS240", "73ZMY9XHH6J6YZPX9T20"] }
+    }
+
+    #[test]
+    fn a_branch_a_tag_or_a_commit_is_read() {
+        let zeros = || vec![0.0; 80 * 70];
+        for version in [1, 2] {
+            let path = fixture(version).display().to_string();
+            let [first, last] = commits(version);
+            for (revision, expected) in [
+                ("", pixels(true)),
+                ("?branch=main", pixels(true)),
+                ("?branch=old", zeros()),
+                ("?tag=v1", zeros()),
+                (&*format!("?snapshot={first}"), zeros()),
+                (&*format!("?snapshot={last}"), pixels(true)),
+            ] {
+                for name in [
+                    format!("ICECHUNK:{path}{revision}"),
+                    format!("icechunk:{path}/{revision}"),
+                    format!("ZARR:\"/vsiicechunk/{{{path}{revision}}}\""),
+                    format!("ZARR:\"/vsiicechunk/{{{path}{revision}}}\":/dem"),
+                    format!("ZARR:\"/vsiicechunk/{{ICECHUNK:{path}{revision}}}\":/dem"),
+                ] {
+                    assert_eq!(read(&name).unwrap(), expected, "version {version}, {name}");
+                    assert_eq!(crate::open_raster(&name).unwrap().raster.data.to_f64_vec(), expected, "whole, {name}");
+                }
+                let dem = crate::multidim::open(&format!("ICECHUNK:{path}{revision}")).unwrap().array("dem").unwrap();
+                assert_eq!(dem.read().unwrap().data().unwrap().to_f64_vec(), expected, "version {version}{revision}, multidimensional");
+            }
+        }
+    }
+
+    #[test]
+    fn the_names_of_the_arrays_of_a_revision_keep_it() {
+        let here = std::env::current_dir().unwrap();
+        for version in [1, 2] {
+            let relative = format!("tests/data/icechunk/v{version}");
+            let absolute = here.join(&relative).display().to_string();
+            let ds = crate::LazyRaster::open(&format!("ICECHUNK:{relative}?tag=v1")).unwrap();
+            let names: Vec<_> = ds.subdatasets().into_iter().map(|s| s.name).collect();
+            let array = |key: &str| format!("ZARR:\"/vsiicechunk/{{{absolute}?tag=v1}}\":/{key}");
+            assert!(names.contains(&array("dem")) && names.contains(&array("more/sharded")), "{names:?}");
+            for name in names {
+                let expected = if name.ends_with("/dem") { vec![0.0; 80 * 70] } else { pixels(false) };
+                assert_eq!(read(&name).unwrap(), expected, "{name}");
+            }
+            // What a binding reopens later, in another current directory perhaps.
+            let reopened = |name: &str| crate::vfs::absolutize_reader_path(name);
+            assert_eq!(reopened(&format!("ICECHUNK:{relative}?tag=v1")), (format!("ICECHUNK:{absolute}?tag=v1"), true));
+            for prefix in ["", "ICECHUNK:"] {
+                assert_eq!(reopened(&format!("ZARR:\"/vsiicechunk/{{{prefix}{relative}?tag=v1}}\":/dem")), (array("dem"), true));
+            }
+        }
+        for name in ["ICECHUNK:s3://b/r?tag=v1", "ZARR:\"/vsiicechunk/{s3://b/r?tag=v1}\":/dem"] {
+            assert_eq!(crate::vfs::absolutize_reader_path(name), (name.to_string(), true));
+        }
+        assert!(!crate::vfs::absolutize_reader_path("ICECHUNK:no/such?tag=v1").1);
+    }
+
+    #[test]
+    fn a_revision_that_is_not_there_is_an_error() {
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::write(plain.path().join("zarr.json"), r#"{"zarr_format":3,"node_type":"group"}"#).unwrap();
+        assert!(read(&format!("ICECHUNK:{}", plain.path().display())).unwrap_err().to_string().contains("is not a repository"));
+        for version in [1, 2] {
+            let path = fixture(version).display().to_string();
+            for (revision, message) in [
+                ("?branch=none", "branch 'none'"),
+                ("?tag=main", "tag 'main'"),
+                ("?tag=gone", "tag 'gone'"),
+                ("?snapshot=0000000000000000000G", "0000000000000000000G"),
+                ("?snapshot=../repo", "snapshot '../repo'"),
+                ("?tag=../branch.old", "tag '../branch.old'"),
+                ("?tag=", "one of branch=name"),
+                ("?tga=v1", "one of branch=name"),
+                ("?v1", "one of branch=name"),
+                ("?tag=v1&branch=old", "one of branch=name"),
+                ("?tag=v1?", "one of branch=name"),
+            ] {
+                let error = read(&format!("ICECHUNK:{path}{revision}")).unwrap_err().to_string();
+                assert!(error.contains(message), "version {version}, {revision}: {error}");
+            }
+            assert!(read(&format!("{path}?tag=v1")).is_err(), "without the prefix");
+            assert!(read(&format!("ZARR:\"/vsiicechunk/{{{path}?tag=v1\"")).unwrap_err().to_string().contains("no '}'"));
         }
     }
 
@@ -597,7 +760,7 @@ mod tests {
         copy(&fixture(1), dir.path());
         let id = [1u8; 12];
         std::fs::write(dir.path().join("chunks").join(file_name(&id)), (0..100).collect::<Vec<u8>>()).unwrap();
-        let (repository, _) = Repository::open(Store::directory(dir.path())).unwrap().unwrap();
+        let (repository, _) = Repository::open(Store::directory(dir.path()), MAIN).unwrap().unwrap();
         let native = |offset: u64, length: u64| {
             table(&[(slot::CHUNK_OFFSET, &offset.to_le_bytes()), (slot::CHUNK_LENGTH, &length.to_le_bytes()), (slot::CHUNK_ID, &id)])
         };
@@ -641,7 +804,7 @@ mod tests {
                         .unwrap_or_default();
                     let outcome = |buf: &[u8]| -> crate::Result<String> {
                         Ok(match kind {
-                            Kind::Repository => main_snapshot(buf)?,
+                            Kind::Repository => listed_snapshot(buf, MAIN)?,
                             Kind::Snapshot => {
                                 let (documents, arrays) = nodes(name, buf)?;
                                 let mut all: Vec<_> = documents.into_iter().map(|(k, v)| format!("{k}{v}")).collect();

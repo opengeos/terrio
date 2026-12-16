@@ -183,7 +183,7 @@ fn check_decoded(dataset: crate::Dataset, options: &CheckOptions) -> Result<Chec
 #[cfg(fs)]
 pub fn check_path(path: &str, options: &CheckOptions) -> Result<CheckSummary> {
     use crate::formats::Kind;
-    if ["NETCDF:", "HDF5:", "ZARR:", "GPKG:", "GDAL:"]
+    if ["NETCDF:", "HDF5:", "ZARR:", "ICECHUNK:", "GPKG:", "GDAL:"]
         .iter()
         .any(|prefix| path.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)))
     {

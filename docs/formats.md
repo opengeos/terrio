@@ -812,18 +812,30 @@ terrio convert dem.tif dem_sharded.zarr --co FORMAT=ZARR_V3 --co COMPRESS=ZSTD -
 ### Icechunk
 
 An [Icechunk](https://icechunk.io) repository (Zarr arrays with commits, branches and tags) is opened
-as a Zarr store is: `terrio info repo`, or `ZARR:"repo":/group/array` for one of its arrays. It is read
-only, at the last commit of `main` when it was opened. A window reads the chunks it covers, found
-through the repository's manifests.
+as a Zarr store is: `terrio info repo`, or `terrio info 'ZARR:"repo":/group/array'` for one of its
+arrays. It is read only, at the last commit of `main` when it was opened. A window reads the chunks it
+covers, found through the repository's manifests.
+
+Another branch, a tag or an earlier commit is chosen as in GDAL 3.14:
+
+```sh
+terrio info "ICECHUNK:s3://bucket/dem.icechunk?branch=dev"
+terrio info "ICECHUNK:dem.icechunk?tag=v1"
+terrio info "ICECHUNK:dem.icechunk?snapshot=K605T345WYHRPDVZS240"
+```
+
+`terrio info` lists the arrays of a group with the revision in their names
+(`ZARR:"/vsiicechunk/{dem.icechunk?tag=v1}":/group/array`). A revision that the repository does not have,
+or a misspelt one, is an error.
 
 A local repository is known by its files, whatever its name. One on a server or an object store is
 read in place, and known by a name ending in `.icechunk` (`s3://bucket/dem.icechunk`); name others
 `ZARR:"s3://bucket/path"`, where a Zarr store is looked for first (a few more requests).
 
 Format versions 1 and 2 (2.1 included) are read. The next version, whose format is not settled, is
-refused with an error naming its number. Not read yet: other branches, tags and earlier commits, and
-virtual chunks (parts of netCDF, HDF5 or TIFF files outside the repository), which are an error when
-a read needs one.
+refused with an error naming its number. Not read yet: virtual chunks (parts of netCDF, HDF5 or TIFF
+files outside the repository), which are an error when a read needs one. In version 1, where a branch
+or a tag is a file, only names of letters, digits, `-`, `_` and `.` are read.
 
 The reader is terrio's own, in pure Rust, from the format's
 [specification](https://icechunk.io/en/stable/reference/spec/) and the FlatBuffers schemas of Icechunk

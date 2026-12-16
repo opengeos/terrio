@@ -42,7 +42,7 @@
 //! value, and not writing a shard none of whose chunks remain.
 
 use super::common;
-use super::zarr_store::{Node, Range};
+use super::zarr_store::{ICECHUNK_FILES, Node, Range};
 
 mod cube;
 mod destination;
@@ -3933,10 +3933,14 @@ fn read_node(node: &Node) -> Result<RasterDataset> {
 /// The store and node a dataset name designates: GDAL's `ZARR:"store"` and
 /// `ZARR:"store":/path/to/array` names, a local directory, or a remote location (HTTP(S),
 /// `s3://`, `gs://`, `az://` or GDAL's `/vsi` names) with a path component ending in `.zarr`
-/// or `.icechunk`.
+/// or `.icechunk`; or a branch, a tag or a commit of an Icechunk repository, as GDAL 3.14 names them:
+/// `ICECHUNK:repository?tag=name`, whose arrays are `ZARR:"/vsiicechunk/{repository?tag=name}":/path`.
 /// `None` when the name is none of these.
 pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     let t = name.trim();
+    if super::has_prefix(t, "ICECHUNK:") {
+        return Some((format!("{ICECHUNK_FILES}{}}}", &t[9..]), None));
+    }
     if t.len() > 5 && t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ZARR:")) {
         let rest = &t[5..];
         if let Some(q) = rest.strip_prefix('"') {
@@ -3963,6 +3967,10 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
 fn open_name(store: &str, array: Option<&str>) -> Result<(Node, Option<std::sync::Arc<LocalRedaction>>)> {
     let loc = crate::vfs::Location::parse(store);
     let (base, local_path) = match &loc {
+        _ if store.starts_with(ICECHUNK_FILES) => {
+            let repository = store[ICECHUNK_FILES.len()..].strip_suffix('}');
+            (Node::repository(repository.ok_or_else(|| bad("no '}' ends the name of the Icechunk repository"))?)?, None)
+        }
         crate::vfs::Location::Local(p) => {
             if !is_zarr(p) {
                 return Err(bad(format!("{} is not a Zarr store", crate::vfs::shown_path(p))));

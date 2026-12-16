@@ -2109,6 +2109,20 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
             }
             return (path.to_owned(), !is_relative_local(file));
         }
+    } else if let Some(name) = trimmed.get(..9).filter(|p| p.eq_ignore_ascii_case("ICECHUNK:")).map(|_| &trimmed[9..]) {
+        let (repository, revision) = name.rfind('?').map_or((name, ""), |at| name.split_at(at));
+        return match absolutize_local(repository) {
+            Some(abs) => (format!("{}{abs}{revision}", &trimmed[..9]), true),
+            None => (path.to_owned(), !is_relative_local(repository)),
+        };
+    } else if let Some((repository, array)) = trimmed
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("ZARR:"))
+        .and_then(|_| trimmed[5..].strip_prefix("\"/vsiicechunk/{")?.split_once("}\""))
+    {
+        let repository = repository.strip_prefix("ICECHUNK:").unwrap_or(repository);
+        let (name, reopens) = absolutize_reader_path(&format!("ICECHUNK:{repository}"));
+        return (format!("{}\"/vsiicechunk/{{{}}}\"{array}", &trimmed[..5], &name[9..]), reopens);
     } else if let Some(rest) = trimmed.get(..5).filter(|p| p.eq_ignore_ascii_case("ZARR:")).map(|_| &trimmed[5..])
         && !rest.is_empty()
     {
