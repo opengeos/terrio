@@ -1118,7 +1118,8 @@ output type) read the window from the whole raster at full resolution (or the le
 A window past the raster's edges, or past the edges of the level read alone, is translated at full
 resolution (or from that level) from the part of it the window covers and the pixels around it
 that the resampling kernels reach (a few, more when downsampling), with the same pixels as from the
-whole raster; a VRT of warped or pansharpened sources is still read whole.
+whole raster. This applies to a GeoTIFF, a COG, a Zarr store and a VRT of sources read by window;
+other sources, including a VRT of warped or pansharpened sources, are still read whole.
 
 A COG output of a translation that changes nothing (no window, band selection, type, scaling, size,
 nodata, CRS or bounds) copies the overviews of a GeoTIFF source with no mask, as

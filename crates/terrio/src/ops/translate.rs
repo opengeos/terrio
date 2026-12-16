@@ -1482,10 +1482,13 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // kernels reach (`crop`), not from the raster or level read whole. Rows and columns of margin
     // cover the taps of any kernel and the chunks GDAL's average reads; the pixels translated
     // keep their place, so the output is the one translated from the whole.
-    // A VRT whose windows are not read from its sources by window (warped or pansharpened) is
-    // still read whole, a level of it too (a warp of part of it need not be the part of its warp),
-    // and a raster held in memory is translated as it is.
-    let part_read_alike = src.reads_by_window() || src.driver() != crate::formats::RasterDriver::VRT;
+    // Only a source whose windows read the parts they cover (a GeoTIFF, a COG, a VRT of such
+    // sources copied or resampled by window) or a Zarr store (whose chunks a window reads, even a
+    // group that lists its arrays and so is written whole) is cut. A source read whole for any
+    // window, a VRT of warped or pansharpened sources (a warp of part of it need not be the part
+    // of its warp) included, is still read whole, at a level too, and a raster held in memory is
+    // translated as it is.
+    let part_read_alike = src.reads_by_window() || src.driver() == crate::formats::RasterDriver::Zarr;
     let held_in_memory = level.is_none() && src.dataset().is_some();
     // The part is cut for the windows `translate_pixels` maps (its own geometry of the level and its
     // options, which `-tr` does not rewrite as it rewrites `geom`'s destination), so that its
