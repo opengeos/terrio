@@ -109,6 +109,7 @@ tr_rast <- function(
   if (inherits(x, "SpatRaster")) {
     return(as_terrio(x))
   }
+  if (is.null(crs)) crs <- ""
   # A file, URL or bytes carry their own; refuse these rather than drop them.
   if ((is.raw(x) || (is.character(x) && is.null(dim(x)))) &&
     (nzchar(crs) || !is.null(ext) || !is.na(nodata) || !is.null(names) || !identical(datatype, "float64"))) {
@@ -502,7 +503,11 @@ print.terrio_crs <- function(x, ...) {
 #' @param value Replacement CRS string (`"EPSG:XXXX"`, WKT, PROJ, or `""`).
 #' @export
 `tr_crs<-` <- function(x, value) {
-  crs_str <- if (is.null(value) || is.na(value)) "" else as.character(value)[1L]
+  crs_str <- if (is.null(value) || length(value) == 0L || (length(value) == 1L && is.na(value))) {
+    ""
+  } else {
+    as.character(value)[1L]
+  }
   if (inherits(x, "terrio_rast")) {
     h_new <- .rast_handle(x)$with_crs(crs_str)
     return(.new_terrio_rast(
@@ -626,7 +631,9 @@ tr_window <- function(
 #'   (e.g. `c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")`).
 #' @param overwrite Logical; replace an existing target. By default an
 #'   existing target is an error, as in GDAL. A `terrio_rast` already open on
-#'   the replaced file may read the new file afterwards; reopen it.
+#'   the replaced file should be reopened to see the new contents (on Unix an
+#'   open handle keeps reading the unlinked inode; on Windows or after lazy
+#'   reopen it may read the replacement).
 #' @param all_layers Logical; when `TRUE` and `x` is a multi-layer
 #'   `terrio_vect`, writes every layer in the dataset rather than only the
 #'   active layer (for multi-layer drivers such as `GPKG`).
@@ -672,7 +679,7 @@ tr_write <- function(
 
   # Staged writes go to a fresh sibling directory under the target's own name, so every file a
   # writer produces (a shapefile's .shx, .dbf, .prj and .cpg included) moves into place together.
-  parent_dir <- dirname(normalizePath(path, mustWork = FALSE))
+  parent_dir <- normalizePath(dirname(path), mustWork = FALSE)
   stage_dir <- if (use_staging) tempfile(pattern = paste0(".terrio_stage_", basename(path), "_"), tmpdir = parent_dir) else NULL
   if (use_staging && !dir.create(stage_dir)) {
     stop(sprintf("Failed to create a staging directory next to '%s'.", path), call. = FALSE)
@@ -683,11 +690,14 @@ tr_write <- function(
     on.exit(if (!keep_staged) unlink(stage_dir, recursive = TRUE), add = TRUE)
   }
 
-  # The existing files the new output replaces: the target, the files the writer produced, and,
-  # for a shapefile, its other sidecars, so no stale .shx or .dbf is left beside a new .shp.
+  # The existing files the new output replaces: the target, the files the writer produced,
+  # managed raster sidecars (.aux.xml, .msk, .ovr), and for a shapefile its other sidecars,
+  # so no stale sidecar is left beside the replacement.
   replaced_paths <- function(staged) {
     names <- c(basename(path), staged)
-    if (tolower(tools::file_ext(path)) == "shp") {
+    if (inherits(x, "terrio_rast")) {
+      names <- c(names, paste0(basename(path), c(".aux.xml", ".msk", ".ovr")))
+    } else if (tolower(tools::file_ext(path)) == "shp") {
       stem <- tools::file_path_sans_ext(basename(path))
       names <- c(names, paste0(stem, ".", c("shx", "dbf", "prj", "cpg", "qix", "sbn", "sbx", "qpj")))
     }

@@ -44,7 +44,9 @@ from \code{path} extension when \code{NULL}.}
 
 \item{overwrite}{Logical; replace an existing target. By default an
 existing target is an error, as in GDAL. A \code{terrio_rast} already open on
-the replaced file may read the new file afterwards; reopen it.}
+the replaced file should be reopened to see the new contents (on Unix an
+open handle keeps reading the unlinked inode; on Windows or after lazy
+reopen it may read the replacement).}
 
 \item{all_layers}{Logical; when \code{TRUE} and \code{x} is a multi-layer
 \code{terrio_vect}, writes every layer in the dataset rather than only the

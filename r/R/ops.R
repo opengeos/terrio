@@ -278,6 +278,9 @@ tr_dem <- function(
     compute_edges = FALSE) {
   processing <- match.arg(processing)
   shading <- match.arg(shading)
+  if (!is.null(scale) && length(scale) != 1L) {
+    stop("`scale` must be a single numeric value or `NULL`.", call. = FALSE)
+  }
   has_sc <- !is.null(scale) && !is.na(scale)
   sc_val <- if (has_sc) as.double(scale)[1L] else 1.0
   h <- .with_rast_io(x, function(rh) {
