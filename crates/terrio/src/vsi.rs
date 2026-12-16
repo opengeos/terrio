@@ -198,7 +198,7 @@ pub struct Report {
 
 /// The kind of an archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ArchiveKind {
+pub(crate) enum ArchiveKind {
     Zip,
     Tar,
     TarGz,
@@ -206,7 +206,7 @@ enum ArchiveKind {
 
 /// A location, parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Node {
+pub(crate) enum Node {
     Local(PathBuf),
     /// A `/vsimem/` path, without a trailing slash.
     Mem(String),
@@ -364,8 +364,78 @@ impl Node {
         })
     }
 
+    /// The "directory" `path` names in an object store terrio writes to (S3, Azure Blob Storage). `None`
+    /// for any other name: a local or archived path, a location terrio only reads, one whose bucket or
+    /// account is not valid, an S3 key with a query (a signed URL's), which would be part of the key, a URL with
+    /// a fragment or a user name, and any name with a `.` or `..` segment.
+    pub(crate) fn writable_prefix(path: &str) -> Option<Node> {
+        use crate::vfs::Location;
+        if !matches!(Location::parse(path), Location::S3 { .. } | Location::Url(_)) {
+            return None;
+        }
+        let node = Node::parse(path).ok()?;
+        let refused = match &node {
+            Node::S3 { key, .. } => key.contains(['?', '#']),
+            Node::Url { base, query } => {
+                base.contains('#') || query.contains('#') || base.split('/').nth(2).is_some_and(|host| host.contains('@'))
+            }
+            _ => false,
+        };
+        // HTTP clients can normalize dot segments: the objects would go to a prefix other than the one listed.
+        let name = match &node {
+            Node::S3 { key, .. } => key.clone(),
+            Node::Url { base, .. } => listing::uri_decode(base),
+            _ => String::new(),
+        };
+        let dots = name.split('/').any(|part| matches!(part, "." | ".."));
+        (node.is_remote() && !refused && !dots && node.read_only_reason().is_none()).then_some(node)
+    }
+
+    /// Whether the "directory" of an object store holds anything; `None` when the store does not list it.
+    pub(crate) fn has_entries(&self) -> Result<Option<bool>> {
+        #[cfg(remote)]
+        {
+            self.directory().map_or(Ok(None), |dir| crate::http::store::has_entries(&dir))
+        }
+        #[cfg(not(remote))]
+        {
+            Err(Error::Unsupported(remote_disabled_message()))
+        }
+    }
+
+    /// Writes an object, replacing it.
+    pub(crate) fn put(&self, bytes: Vec<u8>) -> Result<()> {
+        #[cfg(remote)]
+        {
+            let remote = self.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?;
+            crate::http::store::put(&remote, crate::http::store::Payload::Bytes(bytes))
+        }
+        #[cfg(not(remote))]
+        {
+            let _ = bytes;
+            Err(Error::Unsupported(remote_disabled_message()))
+        }
+    }
+
+    /// Deletes an object, if there is one.
+    pub(crate) fn delete(&self) -> Result<()> {
+        #[cfg(remote)]
+        {
+            crate::http::store::delete(&self.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?)
+        }
+        #[cfg(not(remote))]
+        {
+            Err(Error::Unsupported(remote_disabled_message()))
+        }
+    }
+
+    /// The name messages give it, without credentials.
+    pub(crate) fn shown(&self) -> String {
+        listing::redact_url(&display_node(self)).into_owned()
+    }
+
     /// The node of a child.
-    fn join(&self, name: &str) -> Result<Node> {
+    pub(crate) fn join(&self, name: &str) -> Result<Node> {
         match self {
             Node::Local(p) => Ok(Node::Local(name.split('/').fold(p.clone(), |p, c| p.join(c)))),
             Node::Mem(k) => Ok(Node::Mem(format!("{k}/{name}"))),
@@ -388,7 +458,7 @@ impl Node {
     }
 
     /// The last component of the path.
-    fn file_name(&self) -> String {
+    pub(crate) fn file_name(&self) -> String {
         let s = match self {
             Node::Local(p) => return p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string(),
             Node::Mem(k) => k.as_str(),
@@ -1582,13 +1652,7 @@ pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
             }
             Ok(crate::memfs::write(Path::new(k), bytes)?)
         }
-        #[cfg(remote)]
-        _ => crate::http::store::put(
-            &node.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?,
-            crate::http::store::Payload::Bytes(bytes.to_vec()),
-        ),
-        #[cfg(not(remote))]
-        _ => Err(Error::Unsupported(remote_disabled_message())),
+        _ => node.put(bytes.to_vec()),
     }
 }
 

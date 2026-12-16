@@ -77,7 +77,8 @@ terrio's commands map onto GDAL's utilities, with GDAL's option names in kebab c
 
 GDAL's virtual file system prefixes work as they are: `/vsicurl/`, `/vsis3/`, `/vsigs/`,
 `/vsiaz/` and `/vsizip/`, nested or not. `s3://`, `gs://` and `az://` URLs work too. Commands write
-their outputs locally; [`terrio vsi`](cli.md#vsi) copies files to S3 or Azure.
+their outputs locally, except [Zarr stores](remote-data.md#writing-zarr-stores), written to S3 and
+Azure too; [`terrio vsi`](cli.md#vsi) copies files to S3 or Azure.
 
 ## Differences to know
 

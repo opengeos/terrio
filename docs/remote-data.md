@@ -266,6 +266,27 @@ range requests is refused.
 A remote GRIB file whose name has no GRIB extension (NOAA's `gfs.t00z.pgrb2.0p25.f000`) is
 recognized by its first bytes and read by range in the same way.
 
+## Writing Zarr stores
+
+A raster is written as a Zarr store to S3 (`s3://`), to the S3-compatible service of
+`AWS_S3_ENDPOINT`, or to Azure Blob Storage, without a local copy:
+
+```sh
+terrio convert dem.tif s3://bucket/dem.zarr --co FORMAT=ZARR_V3 --co COMPRESS=ZSTD --co SHARD_SIZE=2048
+terrio convert dem.tif az://container/dem.zarr
+```
+
+The objects are the files of the store written to disk with the same options. Chunks, or shards,
+are sent as they are compressed, up to 32 at once, and the metadata documents last, once every
+chunk is there: a store that opens holds all its pixels (a Zarr v2 store may lack its `.zmetadata`
+if the write stopped just before it). The prefix must be empty, which one listing request checks,
+so the credentials must allow listing. A failed write leaves the objects it sent, with a warning:
+delete them (`terrio vsi delete -r`) before writing there again. Overviews (`OVERVIEW_LEVELS`) are
+refused, as are the other locations (`https://` names other than Azure Blob Storage's, and `gs://`:
+Google Cloud Storage is written as `s3://` with `AWS_S3_ENDPOINT=https://storage.googleapis.com`
+and HMAC keys) and the other formats, whose outputs are local
+([`terrio vsi copy`](cli.md#vsi) uploads them).
+
 ## STAC
 
 STAC items, item collections, collections and STAC API searches are read from their URLs (see

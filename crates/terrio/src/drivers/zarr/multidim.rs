@@ -319,7 +319,7 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
         }
         group_attributes["_terrio_attribute_types"] = crate::multidim::attribute_type_metadata(&g.attribute_types);
         group_attributes["_terrio_dimensions"] = serde_json::to_value(&g.dimensions).map_err(|e| bad(e.to_string()))?;
-        write_group(&Destination::new(&directory), &group_attributes, Version::V2, metadata, prefix)?;
+        write_group(&Destination::Local(directory), &group_attributes, Version::V2, metadata, prefix)?;
         for array in &g.arrays {
             let shape = array.shape();
             let chunks = array.info.chunks.clone().unwrap_or_else(|| crate::multidim::write::default_chunks(&shape, array.info.data_type));

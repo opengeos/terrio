@@ -2185,8 +2185,9 @@ class TerrioArray(XRasterBase):
         into the file's buffer, so they are never held twice in memory. A dask array written to
         a new Zarr store is not buffered: each dask block is written to the store's chunks (whole
         chunks, so the dask chunks are rounded to the store's) as it is computed, and a failed
-        computation removes the store. Overviews (`overview_levels`), ground control points, RPCs,
-        complex data and rotated transforms are written from the whole array.
+        computation removes the store (at an `s3://` or `az://` path, its objects are left, with a
+        warning). Overviews (`overview_levels`), ground control points, RPCs, complex data and
+        rotated transforms are written from the whole array.
 
         Args:
             raster_path: The output path.
