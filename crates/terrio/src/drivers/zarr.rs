@@ -5339,9 +5339,9 @@ thread_local! {
 /// [`remove`](ZarrWriter::remove)) reads its overviews as the fill value, and one with a block written after
 /// `finish` holds stale overviews: the drop warns of either.
 ///
-/// In an object store (`s3://`, `az://`), where overviews are refused, the store is not complete when it is created:
-/// `create` writes no metadata document, and `finish` writes them all, by which readers open the store. The objects of
-/// one whose writer is dropped before are left.
+/// In an object store (`s3://`, `az://`), the store is not complete when it is created: `create` writes no metadata
+/// document, and `finish` writes them all, after the overviews, by which readers open the store. The objects of one
+/// whose writer is dropped before are left.
 #[derive(Debug)]
 pub struct ZarrWriter {
     /// The store.
@@ -5427,7 +5427,7 @@ impl ZarrWriter {
     /// Creates the store at `path` for the raster described by `header` (its size, bands, data type, nodata, CRS and
     /// geotransform; it holds no pixels) with the creation options and compression of `options`. With
     /// `OVERVIEW_LEVELS`, call [`ZarrWriter::finish`] once every block is written: until then the overviews read as
-    /// the fill value.
+    /// the fill value. In an object store, always call it: the store does not open before.
     ///
     /// # Errors
     /// When `path` exists (it is left as it is), the raster is empty, the options are refused (as for a whole raster),
