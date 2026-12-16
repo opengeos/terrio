@@ -616,6 +616,17 @@ impl Node {
         self.store.forget(&join_key(&self.key, rel));
     }
 
+    /// The bytes the file at `rel` below the node holds: `None` when it is not a file on the disk (of
+    /// a store in memory or on a server), is missing, or cannot be asked.
+    pub(crate) fn file_len(&self, rel: &str) -> Option<u64> {
+        let Backend::Local(root) = &self.store.backend else { return None };
+        let key = join_key(&self.key, rel);
+        if crate::memfs::is_virtual(root) || !safe_key(&key, true, false) {
+            return None;
+        }
+        std::fs::metadata(root.join(key)).ok().filter(|m| m.is_file()).map(|m| m.len())
+    }
+
     /// What identifies the local file at `rel` below the node as it is now, for the chunks kept
     /// decoded from it: a number that changes when the file does (its identity, size and times,
     /// where the system tells them: its length and modification time elsewhere than on Unix), or
