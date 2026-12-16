@@ -34,6 +34,10 @@ fn select_layer_index(ds: &VectorDataset, requested_layer: &str, single_layer_fa
     if ds.layers.is_empty() {
         return Err(savvy::Error::new("Vector dataset contains zero layers"));
     }
+    // An exact name comes first: a layer may be named "" or have surrounding spaces.
+    if let Some(pos) = ds.layers.iter().position(|l| l.name == requested_layer) {
+        return Ok(pos);
+    }
     let trimmed = requested_layer.trim();
     if trimmed.is_empty() || (single_layer_fallback && ds.layers.len() == 1) {
         return Ok(0);

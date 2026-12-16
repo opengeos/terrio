@@ -242,3 +242,32 @@ test_that("per-layer vector CRS overrides survive layer switching and readRDS()"
   expect_identical(as.data.frame(v_default_back)$id, 1L)
   expect_identical(tr_crs(tr_vect(v_default_back, layer = "layer_b"))$epsg, 32615L)
 })
+
+test_that("CRS overrides survive readRDS() for layers named with spaces or empty, and legacy objects", {
+  tf_rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(tf_rds), add = TRUE)
+  for (lyr in c(" points ", "")) {
+    tf <- tempfile(fileext = ".geojson")
+    writeLines(sprintf(
+      '{"type":"FeatureCollection","name":"%s","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}',
+      lyr
+    ), tf)
+    v <- tr_vect(tf)
+    tr_crs(v) <- "EPSG:3857"
+    saveRDS(v, tf_rds)
+    v_back <- readRDS(tf_rds)
+    expect_identical(tr_crs(v_back)$epsg, 3857L)
+    expect_identical(as.data.frame(v_back)$id, 1L)
+    unlink(tf)
+  }
+
+  # An object saved before overrides were kept per layer holds a scalar `crs_override`.
+  tf <- tempfile(fileext = ".geojson")
+  on.exit(unlink(tf), add = TRUE)
+  writeLines('{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}', tf)
+  v_old <- tr_vect(tf)
+  v_old$crs_overrides <- NULL
+  v_old$crs_override <- "EPSG:3857"
+  saveRDS(v_old, tf_rds)
+  expect_identical(tr_crs(readRDS(tf_rds))$epsg, 3857L)
+})

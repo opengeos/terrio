@@ -194,7 +194,11 @@ test_that("[.terrio_vect subsets columns natively and preserves Date fields", {
   expect_error(v[, c("count", "count")], "Duplicate field name")
   expect_error(v[, c(1L, 1L)], "Duplicate column index 1 is not allowed")
   expect_error(v[, 5L], "out of bounds")
-  expect_error(v[, 0L], "out of bounds")
+  expect_identical(names(v[, 0L]), character())
+  expect_identical(names(v[, c(0L, 2L)]), "count")
+  expect_identical(names(v[, c(0L, -1L)]), c("count", "active", "label"))
+  expect_error(v[, 3e9], "within integer range")
+  expect_error(v[, -3e9], "within integer range")
   expect_error(v[, "missing"], "Unknown field name")
 })
 

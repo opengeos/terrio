@@ -69,9 +69,17 @@
       )
     }
     target_lyr <- if (nzchar(alyr)) alyr else h$active_layer_name()
-    crs_overrides <- x$crs_overrides %||% list()
-    for (lyr in names(crs_overrides)) {
-      h <- h$with_active_layer(lyr)$with_crs(as.character(crs_overrides[[lyr]])[1L])
+    crs_overrides <- x$crs_overrides %||%
+      if (!is.null(x$crs_override)) {
+        # Objects saved before overrides were kept per layer hold one, set on the active layer.
+        structure(list(as.character(x$crs_override)[1L]), names = target_lyr)
+      } else {
+        list()
+      }
+    # Replay by position: `[[` does not find an empty name, and a layer may be named "".
+    lyrs <- names(crs_overrides)
+    for (k in seq_along(crs_overrides)) {
+      h <- h$with_active_layer(lyrs[[k]])$with_crs(as.character(crs_overrides[[k]])[1L])
     }
     if (!identical(target_lyr, h$active_layer_name())) {
       h <- h$with_active_layer(target_lyr)
@@ -84,8 +92,10 @@
 .vect_with_crs <- function(x, crs_str) {
   h <- .vect_handle(x)
   h_new <- h$with_crs(crs_str)
+  lyr <- h$active_layer_name()
   ov <- x$crs_overrides %||% list()
-  ov[[h$active_layer_name()]] <- crs_str
+  # Replace by position, not `ov[[lyr]] <-`, which cannot address a layer named "".
+  ov <- c(ov[!(names(ov) %in% lyr)], structure(list(crs_str), names = lyr))
   .clone_terrio_vect_meta(x, h_new, crs_overrides = ov)
 }
 
@@ -481,15 +491,17 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
       if (anyNA(j)) {
         stop("Invalid column subscript: `NA` is not permitted.", call. = FALSE)
       }
-      if (any(!is.finite(j) | j != trunc(j))) {
-        stop("Numeric column subscripts must be finite whole numbers.", call. = FALSE)
+      if (any(!is.finite(j) | j != trunc(j) | abs(j) > .Machine$integer.max)) {
+        stop("Numeric column subscripts must be finite whole numbers within integer range.", call. = FALSE)
       }
+      # As in base R, a zero selects nothing.
       idx <- as.integer(j)
+      idx <- idx[idx != 0L]
       if (any(idx < 0L)) {
         if (any(idx > 0L)) {
           stop("Cannot mix positive and negative column subscripts.", call. = FALSE)
         }
-        if (any(idx == 0L) || any(abs(idx) > length(fnames))) {
+        if (any(abs(idx) > length(fnames))) {
           stop(sprintf("Column index out of range: the layer has %d fields.", length(fnames)), call. = FALSE)
         }
         seq_along(fnames)[idx]
