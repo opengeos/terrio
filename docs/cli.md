@@ -629,13 +629,15 @@ fails.
 
 `WITHOUT ROWID` tables, virtual tables (R-tree indexes among them) and tables with generated
 columns are listed, but their rows are refused: their records are not laid out as a rowid table's.
-A local file is read as one version of it: a pending write-ahead log or a hot rollback journal is
-refused, as terrio's other GeoPackage readers refuse it, and a change to the file while it is read
-(its length, modification or status-change time, or inode) fails the read. Remote files
-(`https://`, `s3://`, `gs://`, `az://`) are read in place by range requests, and a response
-showing another `ETag` or `Last-Modified` than the open's fails the read; a remote `-wal` is not
-looked for. `/vsimem/` files are read as they are. The MCP `gpkg-tables` tool is read-only; MCP
-clips a tool's output at 100 KB, so pass `--limit` to read a large table's rows through it as
+A local file is read as one version of it: a pending write-ahead log is refused, as terrio's other
+GeoPackage readers refuse it, and so is a rollback journal with a valid header, which the vector
+reader instead rolls back in memory (only the journal's header is read, so a leftover journal with
+no pages to roll back is refused too; open the file with SQLite to clear it), and a change to the
+file while it is read (its length, modification or status-change time, or inode) fails the read.
+Remote files (`https://`, `s3://`, `gs://`, `az://`) are read in place by range requests, and a
+response showing another `ETag` or `Last-Modified` than the open's fails the read; a remote `-wal`
+is not looked for. `/vsimem/` files are read as they are. The MCP `gpkg-tables` tool is read-only;
+MCP clips a tool's output at 100 KB, so pass `--limit` to read a large table's rows through it as
 whole JSON.
 
 ## convert

@@ -1339,7 +1339,9 @@ pub(crate) fn has_hot_journal(path: &Path) -> Result<bool> {
 
 /// Whether a rollback journal with a valid header goes with the database file (beside the file a
 /// symbolic link points to, where SQLite writes it): one an interrupted transaction may have left,
-/// which SQLite would roll back before reading. Reads at most the journal's 28-byte header.
+/// which SQLite would roll back before reading. Reads at most the journal's 28-byte header, so it
+/// is stricter than [`has_hot_journal`]: a journal with no checksum-valid pages, which SQLite
+/// deletes as cold, also counts. For readers that refuse rather than recover.
 #[cfg(feature = "sqlite")]
 pub(crate) fn has_journal_header(path: &Path) -> Result<bool> {
     use std::io::Read;

@@ -248,6 +248,14 @@ fn a_journal_beside_a_linked_file_and_a_fifo_are_refused() {
     std::fs::write(dir.path().join("real.gpkg-journal"), &journal).unwrap();
     let error = GpkgTables::open(alias.to_str().unwrap(), StoredTableLimits::default()).unwrap_err();
     assert!(error.to_string().contains("hot rollback journal"), "{error}");
+    // Only the header is read: a journal with no pages to roll back is refused as well.
+    let mut empty = journal[..8].to_vec();
+    empty.extend_from_slice(&[0; 16]);
+    empty.extend_from_slice(&512u32.to_be_bytes());
+    std::fs::write(dir.path().join("real.gpkg-journal"), &empty).unwrap();
+    assert!(GpkgTables::open(real.to_str().unwrap(), StoredTableLimits::default()).is_err());
+    std::fs::remove_file(dir.path().join("real.gpkg-journal")).unwrap();
+    assert!(GpkgTables::open(alias.to_str().unwrap(), StoredTableLimits::default()).is_ok());
     let fifo = dir.path().join("fifo.gpkg");
     assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
     let error = GpkgTables::open(fifo.to_str().unwrap(), StoredTableLimits::default()).unwrap_err();

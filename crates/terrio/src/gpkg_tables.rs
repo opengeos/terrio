@@ -35,13 +35,15 @@
 //! columns are listed, but reading their rows is refused ([`Error::Unsupported`]): their records
 //! are not laid out as a rowid table's.
 //!
-//! A local file is read as one version of it: one with a pending write-ahead log (`-wal`) or a hot
-//! rollback journal is refused, as terrio's other GeoPackage readers refuse it, and a change to
-//! the file while it is open (its length, modification or status-change time, or inode) fails the
-//! next page read. A remote file (HTTP(S), S3, Google Cloud Storage, Azure) is read in place by
-//! range requests, and a response showing another `ETag` or `Last-Modified` than the open's fails
-//! the read; its `-wal` is not looked for. A `/vsimem/`
-//! file or bytes ([`GpkgTables::from_bytes`]) are read as they are.
+//! A local file is read as one version of it: one with a pending write-ahead log (`-wal`) is
+//! refused, as terrio's other GeoPackage readers refuse it, and so is one with a rollback journal
+//! (`-journal`) whose header is valid, which the vector reader instead rolls back in memory; only
+//! the journal's 28-byte header is read, so a leftover journal with no pages to roll back is
+//! refused too. A change to the file while it is open (its length, modification or status-change
+//! time, or inode) fails the next page read. A remote file (HTTP(S), S3, Google Cloud Storage,
+//! Azure) is read in place by range requests, and a response showing another `ETag` or
+//! `Last-Modified` than the open's fails the read; its `-wal` is not looked for. A `/vsimem/` file
+//! or bytes ([`GpkgTables::from_bytes`]) are read as they are.
 //!
 //! ```no_run
 //! use terrio::gpkg_tables::{GpkgTables, StoredTableLimits, StoredValue};
