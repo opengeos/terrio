@@ -3719,6 +3719,10 @@ thread_local! {
 #[cfg(test)]
 static GENERAL_ROWS: AtomicBool = AtomicBool::new(false);
 
+/// Held by the tests that set [`GENERAL_ROWS`].
+#[cfg(test)]
+static GENERAL_ROWS_LOCK: Mutex<()> = Mutex::new(());
+
 /// In tests, the pixels `warp_row_with`'s lean loop sampled.
 #[cfg(test)]
 static LEAN_PIXELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -5891,19 +5895,7 @@ impl WarpContext<'_> {
             return;
         }
         if nearest {
-            let keep = sink.keeps_source_values;
-            let nodata: Vec<Option<f64>> = (0..self.bands).map(|b| sink.avoid_nodata.then(|| sink.nodata(b)).flatten()).collect();
-            self.warp_row_with(c, k, sink, row, None, out, |k, ix, iy, _, _, bands, i| {
-                let mut found = false;
-                for (b, o) in bands.iter_mut().enumerate() {
-                    if k.valid(b, ix, iy) {
-                        let v = k.value(b, ix, iy);
-                        o[i] = if keep && nodata[b] != Some(v) { O::from_sink(v) } else { sink.store(v, b) };
-                        found = true;
-                    }
-                }
-                found
-            });
+            self.warp_row_nearest(c, k, sink, row, out);
         } else if k.src.valid.iter().all(Option::is_none) {
             // Without per-band validity planes, tap ranges, weights and their sum depend only on
             // the pixel's coordinates and scales: compute them once and loop over bands inside.
@@ -5912,15 +5904,15 @@ impl WarpContext<'_> {
             match self.resampling {
                 Resampling::Bilinear => {
                     if scales.is_none() && self.is_four_tap(k.xscale, k.yscale) {
-                        self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with(c, k, sink, row, None, out, false, |k, _, _, fx, fy, bands, i| {
                             k.bilinear_unmasked(fx, fy, sink, bands, i)
                         });
                     } else if scales.is_none() {
-                        self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with(c, k, sink, row, None, out, false, |k, _, _, fx, fy, bands, i| {
                             k.general_unmasked_with(fx, fy, sink, bands, i, |x| Resampling::Bilinear.weight(x))
                         });
                     } else {
-                        self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
                             if self.is_four_tap(k.xscale, k.yscale) {
                                 k.bilinear_unmasked(fx, fy, sink, bands, i)
                             } else {
@@ -5930,7 +5922,7 @@ impl WarpContext<'_> {
                     }
                 }
                 Resampling::Cubic => {
-                    self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
+                    self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
                         if self.is_four_tap(k.xscale, k.yscale) {
                             k.cubic_unmasked(fx, fy, sink, bands, i)
                         } else {
@@ -5939,13 +5931,13 @@ impl WarpContext<'_> {
                     });
                 }
                 method => {
-                    self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
+                    self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
                         k.general_unmasked_with(fx, fy, sink, bands, i, move |x| method.weight(x))
                     });
                 }
             }
         } else {
-            self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
+            self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
                 let four = self.is_four_tap(k.xscale, k.yscale);
                 let mut found = false;
                 for (b, o) in bands.iter_mut().enumerate() {
@@ -5966,6 +5958,32 @@ impl WarpContext<'_> {
         }
     }
 
+    /// [`Self::warp_row`] for nearest, a function of its own: inlined there, its loop made the
+    /// masked kernels' slower.
+    #[inline(never)]
+    fn warp_row_nearest<T: crate::pixel::Pixel, O: WarpOut>(
+        &self,
+        c: &Chunk,
+        k: &Kernel<T>,
+        sink: &Sink,
+        row: usize,
+        out: &mut RowOut<'_, O>,
+    ) {
+        let keep = sink.keeps_source_values;
+        let nodata: Vec<Option<f64>> = (0..self.bands).map(|b| sink.avoid_nodata.then(|| sink.nodata(b)).flatten()).collect();
+        self.warp_row_with(c, k, sink, row, None, out, true, |k, ix, iy, _, _, bands, i| {
+            let mut found = false;
+            for (b, o) in bands.iter_mut().enumerate() {
+                if k.valid(b, ix, iy) {
+                    let v = k.value(b, ix, iy);
+                    o[i] = if keep && nodata[b] != Some(v) { O::from_sink(v) } else { sink.store(v, b) };
+                    found = true;
+                }
+            }
+            found
+        });
+    }
+
     /// [`Self::warp_row`] with `sample_pixel`, which samples all bands at source pixel `(ix, iy)`
     /// and window point `(fx, fy)`, writing column `i` of `out.bands` and returning whether any
     /// band was written.
@@ -5979,6 +5997,7 @@ impl WarpContext<'_> {
         row: usize,
         scales: Option<Vec<(f64, f64)>>,
         out: &mut RowOut<'_, O>,
+        nearest: bool,
         sample_pixel: impl Fn(&Kernel<T>, usize, usize, f64, f64, &mut [&mut [O]], usize) -> bool,
     ) {
         // Include stored masks/cutlines as well as nodata, but skip the all-band
@@ -6013,13 +6032,14 @@ impl WarpContext<'_> {
             // no validity test applies, so it is sampled here as the general loop samples it.
             // `warp_chunk` takes the validity planes from most windows without invalid pixels (not
             // from those of area-based methods, nor those with a negative zero): without planes,
-            // `unified_center` tests nothing.
+            // `unified_center` tests nothing. Nearest, whose loop is short, also tests the centre's
+            // validity and records the written pixels here.
             let lean = scales.is_none()
                 && !all_bands
-                && (!self.unified_center || k.src.valid.iter().all(Option::is_none))
+                && (nearest || !self.unified_center || k.src.valid.iter().all(Option::is_none))
                 && k.src.shared_valid.is_none()
                 && k.src.alpha_valid.is_none()
-                && out.written.is_none()
+                && (nearest || out.written.is_none())
                 && !sink.avoid_all_nodata
                 && out.dst_density.is_none()
                 && !wrap.global;
@@ -6043,7 +6063,16 @@ impl WarpContext<'_> {
                     {
                         let ix = ((px + 1e-10) as usize - c.sx).min(c.sw - 1);
                         let iy = ((py + 1e-10) as usize - c.sy).min(c.sh - 1);
-                        sample_pixel(k, ix, iy, px - sxo, py - syo, &mut out.bands, i);
+                        if nearest && self.unified_center && !k.valid(0, ix, iy) {
+                            continue;
+                        }
+                        let found = sample_pixel(k, ix, iy, px - sxo, py - syo, &mut out.bands, i);
+                        if nearest
+                            && found
+                            && let Some(w) = &mut out.written
+                        {
+                            w[i] = true;
+                        }
                         #[cfg(test)]
                         LEAN_PIXELS.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -14732,6 +14761,7 @@ mod tests {
     /// loop transforms them again exactly), for every point kernel and two output types.
     #[test]
     fn lean_rows_sample_as_the_general_loop() {
+        let _rows = GENERAL_ROWS_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let source = raster(97, 83, [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0], 32631, |c, r| {
             ((c * 37 + r * 91) % 251) as f64 * 1.25 - 40.0 + (c as f64 * 0.13).sin()
         });
@@ -14756,6 +14786,46 @@ mod tests {
             }
         }
         assert!(LEAN_PIXELS.load(Ordering::Relaxed) > lean_before, "the lean loop sampled pixels");
+    }
+
+    /// Nearest samples a region, which records the pixels it writes, in the lean loop: the same
+    /// values and written pixels as the general one, over the source's edge and its nodata pixels.
+    #[test]
+    fn nearest_region_rows_sample_as_the_general_loop() {
+        let _rows = GENERAL_ROWS_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (src, dst) = (SpatialRef::from_epsg(32630).unwrap(), SpatialRef::from_epsg(32631).unwrap());
+        let (src_gt, dst_gt) = ([699_960.0, 10.0, 0.0, 4_800_000.0, 0.0, -10.0], [212_800.0, 10.0, 0.0, 4_803_500.0, 0.0, -10.0]);
+        let region = (0, 0, 400, 300);
+        for (bands, holes, output_type, grid_invariant) in [1, 2].into_iter().flat_map(|bands| {
+            [false, true].into_iter().flat_map(move |holes| {
+                [DataType::U16, DataType::F32].into_iter().flat_map(move |t| [true, false].map(|g| (bands, holes, t, g)))
+            })
+        }) {
+            let case = format!("{bands} bands, holes {holes}, {output_type:?}, grid invariant {grid_invariant}");
+            let nodata = vec![Some(0.0); bands];
+            let rw = RegionWarp::new((300, 250), src_gt, &src, &dst, dst_gt, Resampling::Nearest, 0.125, output_type, nodata, Some(0.0))
+                .unwrap()
+                .with_grid_invariance(grid_invariant);
+            let window = rw.source_window(region).unwrap();
+            let n = window.2 * window.3;
+            let hole = |i: usize| holes && i % n % window.2 < 90 && !i.is_multiple_of(3);
+            let data = RasterData::U16((0..n * bands).map(|i| if hole(i) { 0 } else { (i * 37 % 5003 + 1) as u16 }).collect());
+            let run = |general| {
+                GENERAL_ROWS.store(general, Ordering::Relaxed);
+                let before = LEAN_PIXELS.load(Ordering::Relaxed);
+                let (out, written) = rw.warp(region, window, &data, None, 7.0, false).unwrap();
+                (out.to_f64_vec(), written, LEAN_PIXELS.load(Ordering::Relaxed) - before)
+            };
+            let (general, general_written, _) = run(true);
+            let (lean, lean_written, pixels) = run(false);
+            assert_eq!(lean, general, "{case}");
+            assert_eq!(lean_written, general_written, "{case}");
+            assert!(lean_written.contains(&true) && lean_written.contains(&false), "{case}: the region crosses the source's edge");
+            // Bands with a common mask are moved off the output nodata together, in the general loop.
+            if !(holes && bands == 2) {
+                assert!(pixels > 10_000, "{case}: {pixels} pixels went through the lean loop");
+            }
+        }
     }
 
     /// A chunk whose source window holds no invalid pixel is warped by the unmasked kernels, which
@@ -15111,6 +15181,7 @@ mod tests {
     /// rather than the lean loop's clamp to the last column.
     #[test]
     fn lean_rows_keep_the_regional_longitude_shift_at_the_east_edge() {
+        let _rows = GENERAL_ROWS_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let w = 1 << 20;
         let p = 360.0 / w as f64;
         let source = raster(w, 2, [-180.0, p, 0.0, 1.0, 0.0, -1.0], 4326, |c, _| c as f64);
