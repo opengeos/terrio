@@ -5102,9 +5102,18 @@ members of archives and byte ranges (`out.zip!store.zarr`, `/vsizip/`, `/vsisubf
 `s3://` and `az://` names whose bucket or account is not valid, which `Location::parse` reads as
 local paths: each writer refuses them as outputs that are not local before creating anything,
 naming them without their credentials, and no `s3:`, `gs:`, `az:` or `https:` directory appears
-in the working directory. `write_raster` refuses such an `s3://` name too, a scheme terrio does
+in the working directory. `write_raster` refuses such an `s3://` name too, a Zarr store at a `gs://`,
+`https://` or signed S3 name (those at S3 and Azure names are written, see below), a scheme terrio does
 not read (`ftp://`) still names a local path, and a local output named as an archive
 (`parts.zip`) is still written.
+
+`cargo test -p terrio --lib zarr::destination` writes Zarr stores to an S3 service in memory, over the
+formats, codecs, shards, bands, georeferencing conventions and layouts, whole and by blocks: the
+objects are the files of the local store, byte for byte, each sent once after one listing, the metadata
+documents last, and the store reads back with the same pixels. It also checks an upload answered 503
+(sent again) and 403 (the write fails, warns of the objects left, and the store does not open), a
+chunk written again with nodata (deleted), and the refusals: a prefix that is not empty or not
+listed, and overviews. No real S3 or Azure service is written to.
 
 Existing multidimensional snapshot and NetCDF reader tests remain required: they cover native
 numeric and compound attribute snapshots (the latter use the compatible buffered encoder),

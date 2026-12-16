@@ -15,7 +15,7 @@ import threading
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any
@@ -28,6 +28,7 @@ from terrio import _terrio, thread_limit
 from terrio._cancel import _check_cancelled
 from terrio._terrio import _redact_diagnostic_location as _redact
 from terrio.rio import warp
+from terrio.rio._resample import best_overview
 from terrio.rio.crs import CRS
 from terrio.rio.dtypes import _gdal_typename
 from terrio.rio.enums import Resampling
@@ -139,6 +140,7 @@ class _AssetReader:
         masked: bool,
         decode: list[tuple[Any, float, float]],
         warps: list[dict[str, Any] | None],
+        ratios: list[tuple[float, float] | None],
     ) -> None:
         """Creates the reader.
 
@@ -155,7 +157,9 @@ class _AssetReader:
             decode: Per item: its nodata value, and its scale and offset (1 and 0 when not
                 scaled).
             warps: Per item: the arguments of the `RegionWarp` into the cube's grid of an item
-                in another CRS (whose part is then the box it covers), else None.
+                on another grid (whose part is then the box it covers), else None.
+            ratios: Per item: how many of its pixels, in x and y, one of the cube's spans, to
+                choose the overview it is warped from, or None to warp its full resolution.
         """
         self.steps = steps
         self.merged = merged
@@ -166,6 +170,7 @@ class _AssetReader:
         self.masked = masked
         self.decode = decode
         self.warps = warps
+        self.ratios = ratios
 
     def _at_nodata(self, data: np.ndarray[Any, Any], item: int) -> np.ndarray[Any, Any] | None:
         """The pixels at an item's nodata value, None when there is none."""
@@ -346,7 +351,7 @@ class _AssetReader:
             window = warper.source_window(region) or (0, 0, 0, 0)
             if not (window[2] and window[3]):
                 return None
-        invalid = None
+        invalid, level = None, None
         with _read_options(), pool.acquire() as raster:
             if raster.count != 1:
                 raise ValueError(
@@ -361,14 +366,31 @@ class _AssetReader:
             if grid is None:
                 data = raster.read([1], window=window, overview=None)
             else:
+                ratio = self.ratios[item]
+                if ratio is not None:
+                    (w, h), sizes = grid["src_size"], raster.overviews
+                    # As `gdalwarp` does, whatever the method.
+                    level = best_overview(sizes, w, h, w, h, w / ratio[0], h / ratio[1], False)
+                if level is not None:
+                    warper = _terrio.RegionWarp(**_on_level(grid, sizes[level]))
+                    window = warper.source_window(region) or (0, 0, 0, 0)
+                    if not (window[2] and window[3]):
+                        return None
                 init = grid["dst_nodata"] or 0.0
-                data, valid = warper._warp_from(raster, None, region, window, [1], init)
+                data, valid = warper._warp_from(raster, level, region, window, [1], init)
                 invalid = ~valid[None]
         del raster  # its cached bytes go now, not after the next read
         data = np.asarray(data)
         if grid is None and (self.masked or merged):
             invalid = self._at_nodata(data, item)
         return (self._decoded(data, item, invalid) if self.masked else data), invalid
+
+
+def _on_level(grid: dict[str, Any], size: tuple[int, int]) -> dict[str, Any]:
+    """The arguments of a file's `RegionWarp` for one of its overviews, of `size` pixels."""
+    sx, sy = (full / level for full, level in zip(grid["src_size"], size, strict=True))
+    x, a, b, y, d, e = grid["src_transform"]
+    return {**grid, "src_size": size, "src_transform": (x, a * sx, b * sy, y, d * sx, e * sy)}
 
 
 def _slices(box: _Box, origin: tuple[int, int]) -> tuple[slice, slice]:
@@ -668,27 +690,33 @@ def _open_all_for_metadata(entries: Mapping[str, _Entry]) -> None:
             )
 
 
-def _lattice(ref: _Entry, entry: _Entry) -> tuple[int, int]:
-    """The (row, col) of an entry's first pixel on the reference entry's pixel lattice.
+def _check_crs(ref: _Entry, entry: _Entry) -> None:
+    """Raises a ValueError if an entry is in another CRS than the reference."""
+    assert ref.crs is not None and entry.crs is not None
+    if entry.crs != ref.crs:
+        raise ValueError(
+            f"item {entry.item!r}, asset {entry.asset!r} is in {entry.crs.to_string()}, but item "
+            f"{ref.item!r} is in {ref.crs.to_string()}: pass dst_crs, the one to reproject the "
+            "others to"
+        )
+
+
+def _lattice(ref: _Entry, entry: _Entry) -> _Box:
+    """The (row0, row1, col0, col1) of an entry on the reference entry's pixel lattice.
 
     Args:
         ref: The first entry, whose grid is the cube's.
         entry: The entry.
 
     Returns:
-        tuple[int, int]: The offsets, in pixels.
+        tuple: The box, in pixels.
 
     Raises:
         ValueError: If the entry is in another CRS, has another pixel size or is off the lattice.
     """
-    assert ref.crs is not None and ref.transform is not None and entry.crs is not None
-    assert entry.transform is not None
+    _check_crs(ref, entry)
+    assert ref.transform is not None and entry.transform is not None and entry.shape is not None
     where = f"item {entry.item!r}, asset {entry.asset!r}"
-    if entry.crs != ref.crs:
-        raise ValueError(
-            f"{where} is in {entry.crs.to_string()}, but item {ref.item!r} is in "
-            f"{ref.crs.to_string()}: pass dst_crs, the one to reproject the others to"
-        )
     r, t = ref.transform, entry.transform
     same_size = all(
         math.isclose(x, y, rel_tol=_SIZE_TOLERANCE, abs_tol=0.0)
@@ -698,8 +726,8 @@ def _lattice(ref: _Entry, entry: _Entry) -> tuple[int, int]:
         raise ValueError(
             f"{where} has pixels of {t.a} x {t.e} (rotation {t.b}, {t.d}), but {ref.asset!r} "
             f"of item {ref.item!r} has {r.a} x {r.e}: items on other pixel grids "
-            "(another resolution, a rotation or another orientation) need resampling, which is "
-            "not supported: open assets of one resolution together"
+            "(another resolution, a rotation or another orientation) need resampling: for items "
+            "of several pixel sizes, pass a resolution finer than none of them"
         )
     col, row = (t.c - r.c) / r.a, (t.f - r.f) / r.e
     if abs(col - round(col)) > _ORIGIN_TOLERANCE or abs(row - round(row)) > _ORIGIN_TOLERANCE:
@@ -708,7 +736,33 @@ def _lattice(ref: _Entry, entry: _Entry) -> tuple[int, int]:
             f"{col - round(col):.3f} x {row - round(row):.3f} pixels: items "
             "of one CRS must share one pixel lattice"
         )
-    return round(row), round(col)
+    return round(row), round(row) + entry.shape[0], round(col), round(col) + entry.shape[1]
+
+
+def _coarser_box(ref: _Entry, entry: _Entry) -> _Box:
+    """The (row0, row1, col0, col1) an entry in the reference's CRS covers on its coarser lattice.
+
+    Raises:
+        ValueError: If the entry is in another CRS or rotated, or its pixels are larger than the
+            lattice's.
+    """
+    _check_crs(ref, entry)
+    assert ref.transform is not None and entry.transform is not None
+    r, t = ref.transform, entry.transform
+    if t.b != 0 or t.d != 0:
+        raise ValueError(
+            f"item {entry.item!r}, asset {entry.asset!r} has a rotated grid, which is not supported"
+        )
+    width, height = abs(t.a), abs(t.e)
+    if width > abs(r.a) * (1 + _SIZE_TOLERANCE) or height > abs(r.e) * (1 + _SIZE_TOLERANCE):
+        raise ValueError(
+            f"resolution {abs(r.a)} x {abs(r.e)} is finer than the pixels of item "
+            f"{entry.item!r}, asset {entry.asset!r} ({width} x {height})"
+        )
+    box = _extent(entry)
+    rows = sorted(round((y - r.f) / r.e, 6) for y in (box[1], box[3]))
+    cols = sorted(round((x - r.c) / r.a, 6) for x in (box[0], box[2]))
+    return math.floor(rows[0]), math.ceil(rows[1]), math.floor(cols[0]), math.ceil(cols[1])
 
 
 def _extent(entry: _Entry, reach: float = 0.0) -> tuple[float, float, float, float]:
@@ -721,11 +775,10 @@ def _extent(entry: _Entry, reach: float = 0.0) -> tuple[float, float, float, flo
     return min(xs) - reach, min(ys) - reach, max(xs) + reach, max(ys) + reach
 
 
-def _reach(ref: _Entry, entry: _Entry) -> float:
-    """How far from an entry, in its CRS, a pixel of the reference's lattice can still take from it.
+def _steps(ref: _Entry, entry: _Entry) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]] | None:
+    """The width and height of the reference's pixels in an entry's CRS, at points all over it.
 
-    The methods that gather the source pixels under a pixel (average, mode, max...) take those of
-    the box around its footprint on the entry's grid: two footprints hold it, however turned.
+    None where the entry has no box in the reference's CRS.
     """
     assert ref.transform is not None
     left, bottom, right, top = _extent(entry)
@@ -740,10 +793,35 @@ def _reach(ref: _Entry, entry: _Entry) -> float:
             for sx, sy in ((0.0, 0.0), (dx, 0.0), (-dx, 0.0), (0.0, dy), (0.0, -dy))
         ]
     except (TransformError, CRSError):
-        return 0.0  # it has no box in the other CRS either
+        return None
     east, west, down, up = (np.hypot(x - x0, y - y0) for x, y in moved)
     # The shorter of two opposite steps: at the antimeridian one comes back a world away.
-    return 2 * float(np.minimum(east, west).max() + np.minimum(down, up).max())
+    return np.minimum(east, west), np.minimum(down, up)
+
+
+def _reach(ref: _Entry, entry: _Entry) -> float:
+    """How far from an entry, in its CRS, a pixel of the reference's lattice can still take from it.
+
+    The methods that gather the source pixels under a pixel (average, mode, max...) take those of
+    the box around its footprint on the entry's grid: two footprints hold it, however turned.
+    """
+    steps = _steps(ref, entry)
+    return 0.0 if steps is None else 2 * float(steps[0].max() + steps[1].max())
+
+
+def _ratios(ref: _Entry, entry: _Entry) -> tuple[float, float] | None:
+    """How many of an entry's pixels, in x and y, a pixel of the reference's lattice spans.
+
+    None when unknown: a point of it has no position in the other CRS.
+    """
+    assert entry.transform is not None
+    steps, t = _steps(ref, entry), entry.transform
+    if steps is None or not all(0 < v.min() < math.inf for v in steps):  # NaN too
+        return None
+    return (
+        float(steps[0].min()) / math.hypot(t.a, t.d),
+        float(steps[1].min()) / math.hypot(t.b, t.e),
+    )
 
 
 def _bounds_in(
@@ -897,27 +975,20 @@ def _normalized_chunks(
     return tuple(norm)
 
 
-def _check_resolution(resolution: Any, ref: Affine) -> None:
-    """Accepts a resolution equal to the items' pixel size.
+def _pixel_size(resolution: Any) -> tuple[float, float]:
+    """A resolution as a pixel's (width, height).
 
     Raises:
-        ValueError: For another resolution (overviews and resampling are not supported).
+        ValueError: If it is not a positive number, or two.
     """
     try:
         flat = np.atleast_1d(np.asarray(resolution, dtype=float))
     except (TypeError, ValueError):
         flat = np.array([np.nan])
-    values = tuple(flat) * 2 if flat.size == 1 else tuple(flat)
-    if flat.ndim != 1 or len(values) != 2 or not all(v > 0 for v in values):
+    values = tuple(float(v) for v in flat.ravel()) * (2 if flat.size == 1 else 1)
+    if flat.ndim != 1 or len(values) != 2 or not all(0 < v < math.inf for v in values):
         raise ValueError(f"resolution {resolution} is not a positive pixel size, or two")
-    if not all(
-        math.isclose(abs(v), abs(s), rel_tol=_SIZE_TOLERANCE)
-        for v, s in zip(values, (ref.a, ref.e), strict=True)
-    ):
-        raise ValueError(
-            f"resolution {resolution} is not the pixel size of the items ({abs(ref.a)} x "
-            f"{abs(ref.e)}): reading overviews or resampling is not supported"
-        )
+    return values[0], values[1]
 
 
 def open_stac(
@@ -938,7 +1009,8 @@ def open_stac(
 
     The items' assets must share one CRS and one pixel lattice (the same pixel size, origins a
     whole number of pixels apart), as the tiles of a Sentinel-2 UTM zone do; with `dst_crs`,
-    items in other CRSs (the tiles of the next zone) are reprojected onto it. Each item is one
+    items in other CRSs (the tiles of the next zone) are reprojected onto it, and with a coarser
+    `resolution` every file is read from its overviews. Each item is one
     time step, unless `merge_days` makes one of the tiles of a day. Pixels are read when
     computed: one dask task per variable and chunk reads the windows of the items covering the
     chunk, with the tiles it needs only, from local files or remote COGs.
@@ -967,14 +1039,19 @@ def open_stac(
             not masked: use `clip` for that.
         crs: The CRS of a geometry that has none (default: EPSG:4326).
         dst_crs: The cube's CRS, which must be that of one item at least: their pixel lattice is
-            the cube's, and their pixels are read as they are. The items in other CRSs are
+            the cube's, and their pixels are read as they are (but at a coarser `resolution`). The
+            items in other CRSs are
             reprojected when computed, each chunk from the window it needs, with the pixels
             `terrio.rio.warp.reproject` gives for the whole file (with its default sampling: they
             do not depend on the chunks, whatever `TERRIO_WARP_GRID`).
-        resolution: The pixel size, which must be that of the items in the cube's CRS (overviews
-            and other resolutions are not supported).
-        resampling: How items in other CRSs are resampled (a name or a
-            `terrio.rio.enums.Resampling`).
+        resolution: The pixel size in the cube's CRS, a number or `(x, y)`: by default that of
+            the items, and no finer. With a coarser one, the assets can have several pixel sizes
+            (the 10 m and 20 m bands of Sentinel-2), the cube's pixel edges are at whole multiples
+            of it, and each file is resampled from its coarsest overview whose pixels are not
+            larger (by over a tenth of a full-resolution pixel: `gdalwarp`'s rule), or from its
+            full resolution when it has none.
+        resampling: How items in other CRSs, and all at a coarser `resolution`, are resampled (a
+            name or a `terrio.rio.enums.Resampling`). `sum` reads no overview.
         merge_days: Make one time step of the items of each day, such as the tiles of one
             satellite pass: the solar day at the cube's centre, which a pass near midnight UTC
             does not split. Each pixel is the first valid one, from the items in the cube's CRS,
@@ -1000,7 +1077,8 @@ def open_stac(
 
     Raises:
         ValueError: If an item is in another CRS and `dst_crs` is not given, no item is in
-            `dst_crs`, an item is off the pixel lattice, an asset has several bands, an item
+            `dst_crs`, an item is off the pixel lattice, `resolution` is finer than an item's
+            pixels, an asset has several bands, an item
             lacks an asset or a datetime, `resampling` is not one `terrio.rio.warp` supports, or
             an asset to reproject is not of 8 to 64 bit integers, float32 or float64.
         NoDataInBounds: If no item touches `geometry`.
@@ -1063,17 +1141,31 @@ def open_stac(
                 f"takes: the items are in {', '.join(found)}"
             )
         ref = same
-    # (item index, asset) -> (row, col) of its first pixel on the reference's lattice, for the
-    # entries read as they are (the others, in another CRS than `dst_crs`, are reprojected).
-    lattice = {
-        (i, name): _lattice(ref, entry)
+    # Those in the cube's CRS (the others, when `dst_crs` is given, are reprojected).
+    aligned = {
+        (i, name): entry
         for i, rec in enumerate(records)
         for name, entry in rec.entries.items()
         if dst_crs is None or entry.crs == ref.crs
     }
     assert ref.transform is not None and ref.crs is not None
+    coarser = False
     if resolution is not None:
-        _check_resolution(resolution, ref.transform)
+        size = _pixel_size(resolution)
+        coarser = not all(
+            math.isclose(v, abs(s), rel_tol=_SIZE_TOLERANCE)
+            for e in (ref, *aligned.values())
+            if e.transform is not None
+            for v, s in zip(size, (e.transform.a, e.transform.e), strict=True)
+        )
+    if coarser:  # the lattice of that pixel size from the CRS's origin, whatever the items
+        step = math.copysign(size[0], ref.transform.a), math.copysign(size[1], ref.transform.e)
+        cube = replace(ref, transform=Affine(step[0], 0.0, 0.0, 0.0, step[1], 0.0))
+        _coarser_box(cube, ref)  # checked too when it is not among the items kept
+        ref = cube
+    # (item index, asset) -> its box on that lattice.
+    lattice = {k: (_coarser_box if coarser else _lattice)(ref, e) for k, e in aligned.items()}
+    assert ref.transform is not None and ref.crs is not None
 
     grid_crs, ref_wkt = ref.crs, ref.crs.to_wkt()
     t0 = ref.transform
@@ -1090,10 +1182,7 @@ def open_stac(
         """(row0, row1, col0, col1) of an item's asset on the lattice, None when unknown."""
         if (i, name) not in lattice:
             return _warped_box(ref, records[i].entries[name], reach[i, name])
-        row, col = lattice[i, name]
-        shape = records[i].entries[name].shape
-        assert shape is not None
-        return row, row + shape[0], col, col + shape[1]
+        return lattice[i, name]
 
     def cube_bounds() -> tuple[float, float, float, float]:
         xs = sorted(t0.c + c * t0.a for c in (col0, col1))
@@ -1184,6 +1273,7 @@ def open_stac(
         packed = masked and nodata0 is not None and len(set(decode)) == 1
         parts = []
         warps: list[dict[str, Any] | None] = []
+        ratios: list[tuple[float, float] | None] = []
         for i in keep:
             entry = records[i].entries[name]
             pool = (
@@ -1196,12 +1286,15 @@ def open_stac(
             box = None if past and (i, name) not in lattice else pixel_box(i, name)
             top, bottom, left, right = box or (row0, row1, col0, col1)
             parts.append((pool, top - row0, left - col0, bottom - top, right - left))
-            if (i, name) in lattice:
+            # A sum counts every pixel: it takes none from an overview.
+            choose = coarser and method != Resampling.sum
+            ratios.append(_ratios(ref, entry) if choose else None)
+            if (i, name) in lattice and not coarser:
                 warps.append(None)
                 continue
             if dtype.name not in _WINDOW_TYPES:
                 raise ValueError(
-                    f"item {entry.item!r}, asset {name!r}: {dtype} pixels are not reprojected"
+                    f"item {entry.item!r}, asset {name!r}: {dtype} pixels are not resampled"
                 )
             assert entry.transform is not None and entry.shape is not None
             grid: dict[str, Any] = dict(
@@ -1224,7 +1317,7 @@ def open_stac(
             warps.append(grid)
 
         # On the tiles of that first item, whose block size this is.
-        first_row, first_col = lattice.get((lead[name], name), (row0, col0))
+        first_row, _, first_col, _ = lattice.get((lead[name], name), (row0, row1, col0, col1))
         out_dtype = dtype
         if masked:
             out_dtype, fill = maybe_promote(dtype)
@@ -1242,9 +1335,9 @@ def open_stac(
                 encoding["scale_factor"] = scale
             if offset != 0:
                 encoding["add_offset"] = offset
-        # In a time step, the items read as they are come first.
-        warped = [w is not None for w in warps]
-        order = [sorted(step, key=warped.__getitem__) for step in steps]
+        # In a time step, the items in the cube's CRS come first.
+        other = [(i, name) not in lattice for i in keep]
+        order = [sorted(step, key=other.__getitem__) for step in steps]
         token = tokenize(
             order,
             merge_days,
@@ -1257,9 +1350,12 @@ def open_stac(
             fill,
             str(dtype),
             warps,
+            ratios,
         )
         array = dask.array.map_blocks(  # type: ignore[no-untyped-call]
-            _AssetReader(order, merge_days, parts, out_dtype, fill, dtype, masked, decode, warps),
+            _AssetReader(
+                order, merge_days, parts, out_dtype, fill, dtype, masked, decode, warps, ratios
+            ),
             chunks=norm,
             dtype=out_dtype,
             meta=np.empty((0, 0, 0), out_dtype),
