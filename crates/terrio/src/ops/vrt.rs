@@ -901,6 +901,7 @@ impl SourceRead<'_> {
     /// The source pixel `(x, y)`'s index in `values`.
     #[inline]
     fn at(&self, x: usize, y: usize) -> usize {
+        debug_assert!(x >= self.col0 && x - self.col0 < self.stride && y >= self.row0, "({x}, {y}) is outside the values read");
         (y - self.row0) * self.stride + x - self.col0
     }
 

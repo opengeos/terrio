@@ -1488,13 +1488,13 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // window, a VRT of warped or pansharpened sources (a warp of part of it need not be the part
     // of its warp) included, is still read whole, at a level too, and a raster held in memory is
     // translated as it is.
-    let part_read_alike = src.reads_by_window() || src.driver() == crate::formats::RasterDriver::Zarr;
+    let windows_read_parts = src.reads_by_window() || src.driver() == crate::formats::RasterDriver::Zarr;
     let held_in_memory = level.is_none() && src.dataset().is_some();
     // The part is cut for the windows `translate_pixels` maps (its own geometry of the level and its
     // options, which `-tr` does not rewrite as it rewrites `geom`'s destination), so that its
     // kernels' taps stay in the part.
     let crop = match geom.rects {
-        Some(_) if reads_lazily && !lazy && !palette_read && part_read_alike && !held_in_memory => {
+        Some(_) if reads_lazily && !lazy && !palette_read && windows_read_parts && !held_in_memory => {
             geometry(&level_header, &level_options)?.rects.and_then(|(s, d)| window_part(s, d, level_size))
         }
         _ => None,
@@ -1655,7 +1655,8 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
 /// The part of a raster of `size` pixels that translating its source window `s` (clamped to it)
 /// into the destination window `d` reads, with every resampling method: the window and, around
 /// it, as many pixels as the widest kernel (Lanczos, 3 pixels) stretched by the downsampling
-/// ratio reaches, plus 3 for the pixels GDAL's chunked average and area methods round out to.
+/// ratio reaches, plus 3 for the pixels the chunked average and area methods round out to (the
+/// chunks of `GDALRasterBand::RasterIOResampled()` in GDAL 3.13.3, as `ops::vrt` cuts them).
 /// `None` when that is the whole raster (or nothing).
 fn window_part(s: [f64; 4], d: [f64; 4], (w, h): (usize, usize)) -> Option<crate::Window> {
     let span = |off: f64, len: f64, dst: f64, n: usize| {
@@ -1971,7 +1972,15 @@ mod tests {
         let level = src.read_window(crate::Window::full(lw, lh), &crate::WindowOptions { bands: Vec::new(), overview: Some(0) }).unwrap();
         let windows =
             [(-160.0, 0.0, 320.0, 80.0), (0.0, -120.0, 160.0, 240.0), (200.0, 150.0, 160.0, 160.0), (-37.5, -12.25, 120.0, 100.0)];
-        let methods = [Resampling::Bilinear, Resampling::Cubic, Resampling::Lanczos, Resampling::Average];
+        let methods = [
+            Resampling::Bilinear,
+            Resampling::Cubic,
+            Resampling::CubicSpline,
+            Resampling::Lanczos,
+            Resampling::Average,
+            Resampling::Rms,
+            Resampling::Mode,
+        ];
         for (window, method, tr) in
             windows.iter().flat_map(|&w| methods.iter().flat_map(move |&m| [40.0, 80.0, 160.0, 13.7].map(|tr| (w, m, tr))))
         {
@@ -1993,9 +2002,10 @@ mod tests {
     }
 
     /// A downsampling ratio too large to count in pixels (a destination window of almost no
-    /// pixels) leaves the window read whole rather than overflowing its margin.
+    /// pixels) gives a margin of the whole axis rather than overflowing: the window is read whole,
+    /// or whole along that axis alone.
     #[test]
-    fn a_huge_downsampling_ratio_reads_the_whole_window() {
+    fn a_huge_downsampling_ratio_does_not_overflow_the_margin() {
         assert_eq!(window_part([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 1e-300, 1e-300], (100, 100)), None);
         assert_eq!(window_part([50.0, 50.0, 10.0, 10.0], [0.0, 0.0, 1e-300, 1.0], (100, 100)), Some(crate::Window::new(0, 17, 100, 76)));
     }
