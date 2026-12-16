@@ -14,7 +14,8 @@
 Metadata handling follows rioxarray's `raster_writer` (Apache-2.0, Copyright (c) 2019-2023
 rioxarray Contributors). terrio's writers hold the pixels in memory and write the file when it is
 closed: dask arrays are computed chunk by chunk into that buffer. A new Zarr store is the
-exception: each dask block is written to its chunks as it is computed.
+exception: each dask block, or each strip of rows of another array, is written to its chunks as it
+is computed.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import warnings
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from typing import Any
 
 import numpy as np
@@ -36,6 +37,9 @@ from terrio.rio.windows import Window
 from terrio.xarray._io import _get_unsigned_dtype
 from terrio.xarray._spatial import FILL_VALUE_NAMES, UNWANTED_RIO_ATTRS
 from terrio.xarray.exceptions import RioXarrayError
+
+# About how many bytes of an array that is not a dask one are written to a Zarr store at a time.
+_STRIP_BYTES = 64 << 20
 
 
 def is_dask_collection(x: Any) -> bool:
@@ -261,7 +265,7 @@ class _ZarrBlocksTarget:
 
 
 def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> bool:
-    """Whether a dask array is written to its Zarr store block by block.
+    """Whether an array is written to its Zarr store block by block.
 
     Not with GCPs, RPCs, complex samples or a rotated transform: the whole array is then
     written when it is complete, and refused as ever if the store cannot hold it. A sharded
@@ -286,31 +290,60 @@ def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> b
     )
 
 
-def _store_zarr_blocks(rds: Any, data: Any) -> None:
-    """Computes a dask array into the Zarr store of an open writer, block by block.
-
-    The store is created first, so that a path that exists is refused before anything is
-    computed, and removed if the computation fails. The blocks are made of whole chunks, or of
-    whole shards in a sharded store (`SHARD_SIZE`), the dask chunks rounded to them.
+def _store_dask_blocks(writer: Any, data: Any) -> None:
+    """Computes a dask array into a Zarr store, its chunks rounded to whole blocks of the store.
 
     Args:
-        rds: The writer, opened with `_zarr_blocks`.
+        writer: The `terrio._terrio.ZarrWriter` of the store.
         data: The dask array, in the order it is written.
     """
     import dask.array
 
+    block_shape = writer.block_shape[-data.ndim :]
+    # A flipped array's chunks start with the ragged one: they are cut again from the start.
+    data = data.rechunk(
+        tuple(
+            unit * max(1, round(max(dask_chunks) / unit))
+            for unit, dask_chunks in zip(block_shape, data.chunks, strict=True)
+        )
+    )
+    target: Any = _ZarrBlocksTarget(writer, data.ndim)
+    dask.array.store(data, target, lock=False)
+
+
+def _store_strips(writer: Any, shape: tuple[int, ...], row_bytes: int, read: Any) -> None:
+    """Writes an array that is not a dask one into a Zarr store, a strip of rows at a time.
+
+    Args:
+        writer: The `terrio._terrio.ZarrWriter` of the store.
+        shape: The array's shape, 2-D or 3-D.
+        row_bytes: The size of a row of every band.
+        read: Gives the pixels of a `Window`, in the order they are written.
+    """
+    height, width = shape[-2:]
+    unit = writer.block_shape[1]
+    rows = unit * max(1, _STRIP_BYTES // max(1, unit * row_bytes))
+    target = _ZarrBlocksTarget(writer, len(shape))
+    for y in range(0, height, rows):
+        n = min(rows, height - y)
+        key = (slice(0, None),) * (len(shape) - 2) + (slice(y, y + n), slice(0, width))
+        target[key] = read(Window(0, y, width, n))
+
+
+def _store_zarr_blocks(rds: Any, store: Callable[[Any], None]) -> None:
+    """Writes an array into the Zarr store of an open writer, block by block.
+
+    The store is created first, so that a path that exists is refused before anything is
+    computed, and removed if the computation fails. The blocks are made of whole chunks, or of
+    whole shards in a sharded store (`SHARD_SIZE`).
+
+    Args:
+        rds: The writer, opened with `_zarr_blocks`.
+        store: Writes every block with the `terrio._terrio.ZarrWriter` it is given.
+    """
     writer = rds._start_zarr_blocks()
     try:
-        block_shape = writer.block_shape[-data.ndim :]
-        # A flipped array's chunks start with the ragged one: they are cut again from the start.
-        data = data.rechunk(
-            tuple(
-                unit * max(1, round(max(dask_chunks) / unit))
-                for unit, dask_chunks in zip(block_shape, data.chunks, strict=True)
-            )
-        )
-        target: Any = _ZarrBlocksTarget(writer, data.ndim)
-        dask.array.store(data, target, lock=False)
+        store(writer)
         writer.finish()
     except BaseException:
         try:
@@ -378,7 +411,7 @@ def _write(
         kwargs["transform"] = type(transform)(a, b, c, d, e, f)
     yd, xd = da.terrio.y_dim, da.terrio.x_dim
     height, width = kwargs["height"], kwargs["width"]
-    zarr_blocks = is_dask_collection(da.data) and _writes_zarr_blocks(kwargs, numpy_dtype)
+    zarr_blocks = _writes_zarr_blocks(kwargs, numpy_dtype)
     open_options: dict[str, Any] = {**kwargs, "_zarr_blocks": True} if zarr_blocks else kwargs
     with rio_open(raster_path, "w", **open_options) as rds:
         _write_metadata(raster_handle=rds, xarray_dataset=da, tags=tags)
@@ -391,16 +424,14 @@ def _write(
             if flip_x:
                 data = data[..., :, ::-1]
             if zarr_blocks:
-                _store_zarr_blocks(rds, data)
+                _store_zarr_blocks(rds, lambda writer: _store_dask_blocks(writer, data))
                 return
             target: Any = _StoreTarget(rds, data.ndim)
             dask.array.store(data, target, lock=threading.Lock())
             return
-        if windowed:
-            blocks = [w for _, w in rds.block_windows(1)]
-        else:
-            blocks = [Window(0, 0, width, height)]
-        for win in blocks:
+
+        def read(win: Window) -> np.ndarray:
+            """The pixels of a window of the output, in its data type."""
             r0, c0 = int(win.row_off), int(win.col_off)
             r1, c1 = r0 + int(win.height), c0 + int(win.width)
             part = da.isel(
@@ -409,7 +440,19 @@ def _write(
                     xd: _flip_index(c0, c1, width, flip_x),
                 }
             )
-            values = np.asarray(encode_cf_variable(part.variable).values).astype(numpy_dtype)
+            values = np.asarray(encode_cf_variable(part.variable).values)
+            return values.astype(numpy_dtype, copy=False)
+
+        if zarr_blocks:
+            row_bytes = kwargs["count"] * width * numpy_dtype.itemsize
+            _store_zarr_blocks(rds, lambda writer: _store_strips(writer, da.shape, row_bytes, read))
+            return
+        if windowed:
+            blocks = [w for _, w in rds.block_windows(1)]
+        else:
+            blocks = [Window(0, 0, width, height)]
+        for win in blocks:
+            values = read(win)
             if values.ndim == 2:
                 rds.write(values, 1, window=win)
             else:
@@ -441,7 +484,8 @@ def write_raster(
     """
     acc = xarray_dataarray.terrio
     x_dim, y_dim = acc.x_dim, acc.y_dim
-    da = xarray_dataarray.copy()
+    # Shallow, as the pixels are only read: the caller's attributes and encoding stay as they are.
+    da = xarray_dataarray.copy(deep=False)
     da.terrio.set_spatial_dims(x_dim=x_dim, y_dim=y_dim, inplace=True)
     da, numpy_dtype, kwargs["dtype"] = _to_raster_dtypes(da, kwargs.get("dtype"))
     if kwargs.get("nodata") is not None:
