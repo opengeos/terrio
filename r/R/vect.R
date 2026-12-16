@@ -1,0 +1,473 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+.new_terrio_vect <- function(
+    handle,
+    path = NULL,
+    raw = NULL,
+    raw_name = "memory.fgb",
+    open_layer = "",
+    active_layer = "",
+    filter_bbox = numeric(),
+    skip = 0L,
+    max_features = -1L,
+    crs_override = NULL) {
+  env <- new.env(parent = emptyenv())
+  env$handle <- handle
+  env$path <- path
+  env$raw <- raw
+  env$raw_name <- raw_name
+  env$open_layer <- open_layer
+  env$active_layer <- active_layer
+  env$filter_bbox <- filter_bbox
+  env$skip <- as.integer(skip)[1L]
+  env$max_features <- as.integer(max_features)[1L]
+  env$crs_override <- crs_override
+  class(env) <- "terrio_vect"
+  env
+}
+
+.clone_terrio_vect_meta <- function(x, handle, active_layer = x$active_layer %||% "", crs_override = x$crs_override) {
+  .new_terrio_vect(
+    handle,
+    path = x$path,
+    raw = x$raw,
+    raw_name = x$raw_name %||% "memory.fgb",
+    open_layer = x$open_layer %||% "",
+    active_layer = active_layer,
+    filter_bbox = x$filter_bbox %||% numeric(),
+    skip = x$skip %||% 0L,
+    max_features = x$max_features %||% -1L,
+    crs_override = crs_override
+  )
+}
+
+.vect_handle <- function(x) {
+  if (!inherits(x, "terrio_vect")) {
+    stop("Expected a `terrio_vect` object.", call. = FALSE)
+  }
+  if (.tr_xptr_dead(x$handle)) {
+    olyr <- as.character(x$open_layer %||% "")[1L]
+    alyr <- as.character(x$active_layer %||% "")[1L]
+    bb <- as.double(x$filter_bbox %||% numeric())
+    sk <- as.integer(x$skip %||% 0L)[1L]
+    mf <- as.integer(x$max_features %||% -1L)[1L]
+    if (!is.null(x$raw) && is.raw(x$raw)) {
+      h <- TrVect$open_bytes(x$raw, x$raw_name %||% "rehydrated.fgb", olyr, bb, sk, mf)
+    } else if (!is.null(x$path) && nzchar(x$path) && file.exists(x$path)) {
+      h <- TrVect$open_path(x$path, olyr, bb, sk, mf)
+    } else if (!is.null(x$path) && nzchar(x$path)) {
+      # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
+      h <- tryCatch(TrVect$open_path(x$path, olyr, bb, sk, mf), error = function(e) {
+        stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", x$path, conditionMessage(e)), call. = FALSE)
+      })
+    } else {
+      stop(
+        "This vector was built in memory, or derived from another, and did not survive `saveRDS()`/`readRDS()`. ",
+        "Write it with `tr_write()` before saving, and save the file path.",
+        call. = FALSE
+      )
+    }
+    if (nzchar(alyr) && !identical(alyr, h$active_layer_name())) {
+      h <- h$with_active_layer(alyr)
+    }
+    if (!is.null(x$crs_override)) {
+      h <- h$with_crs(as.character(x$crs_override)[1L])
+    }
+    x$handle <- h
+  }
+  x$handle
+}
+
+`%||%` <- function(a, b) if (is.null(a)) b else a
+
+#' Open or Construct a 'terrio' Vector Layer (`terrio_vect`)
+#'
+#' Opens vector datasets (`FlatGeobuf`, `GeoPackage`, `GeoJSON`, `GeoJSONSeq`,
+#' `TopoJSON`, `Shapefile`, `KML`/`KMZ`, `GML`, `GPX`, `CSV`, `MapInfo`,
+#' `CityJSON`, `PMTiles`, `MBTiles`), parses WKT/GeoJSON strings, or converts `sf` and
+#' coordinate `data.frame` objects.
+#'
+#' @param x A file path, WKT/GeoJSON text string, `raw` byte
+#'   vector, `data.frame` / `matrix` of `(x, y)` coordinates, `sf`/`sfc`,
+#'   or `SpatVector`.
+#' @param layer Optional layer name for multi-layer containers (`GeoPackage`,
+#'   `KML`, `PMTiles`).
+#' @param ext Optional spatial filter extent: a named numeric
+#'   `c(xmin = , ymin = , xmax = , ymax = )` (in any order), `terra::ext()`,
+#'   `sf::st_bbox()` or `terrio_ext`, in the layer's CRS. Unnamed numerics are
+#'   an error.
+#' @param crs Coordinate reference system string when constructing from text,
+#'   WKB, or coordinates. For `sf`, `sfc` and `SpatVector` input it replaces
+#'   the object's own CRS. It is an error for a file or raw bytes.
+#' @param skip Number of initial features to skip (`0L` default).
+#' @param max_features Maximum number of features to read (`-1L` for all).
+#'   `ext`, `skip` and `max_features` apply when reading a file or raw bytes;
+#'   they are an error for other input.
+#' @param geom_cols Character vector of length 2 naming coordinate columns when
+#'   `x` is a point `data.frame` (defaults to auto-detecting `x`/`y` or
+#'   `lon`/`lat`).
+#' @param attrs Optional `data.frame` of feature attributes when `x` is a
+#'   character vector of WKT geometries.
+#' @param name Virtual filename hint when `x` is a `raw` vector.
+#' @return An object of class `"terrio_vect"`.
+#' @export
+#' @examples
+#' poly <- tr_vect("POLYGON ((-100 18, -98 18, -98 20, -100 20, -100 18))", crs = "EPSG:4326")
+#' poly
+#' tr_ext(poly)
+tr_vect <- function(
+    x,
+    layer = "",
+    ext = NULL,
+    crs = "",
+    skip = 0L,
+    max_features = -1L,
+    geom_cols = NULL,
+    attrs = NULL,
+    name = "memory.geojson") {
+  if (inherits(x, "terrio_vect")) {
+    if (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L)) {
+      stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
+    }
+    if (!is.null(crs) && !identical(crs, "")) {
+      stop("`crs` doesn't apply to a `terrio_vect`; set it with `tr_crs<-`.", call. = FALSE)
+    }
+    if (nzchar(layer)) {
+      lyr_nm <- as.character(layer)[1L]
+      return(.clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm))
+    }
+    return(x)
+  }
+  if (is.null(crs)) crs <- ""
+  if (!is.numeric(skip) || length(skip) != 1L || is.na(skip) || skip < 0 || skip != floor(skip)) {
+    stop("`skip` must be a non-negative integer.", call. = FALSE)
+  }
+  if (!is.numeric(max_features) || length(max_features) != 1L || is.na(max_features) || max_features < -1 || max_features != floor(max_features)) {
+    stop("`max_features` must be `-1L` (all) or a non-negative integer.", call. = FALSE)
+  }
+  # Only file paths and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
+  from_memory <- !is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L]))
+  if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
+    stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
+  }
+  if (!from_memory && nzchar(crs)) {
+    stop("`crs` doesn't apply to a file or raw bytes, which carry their own; set it after reading with `tr_crs<-`.", call. = FALSE)
+  }
+  if (inherits(x, c("sf", "sfc", "SpatVector"))) {
+    out <- as_terrio(x)
+    if (nzchar(crs)) tr_crs(out) <- crs
+    return(out)
+  }
+  bbox_vec <- .normalize_filter_ext(ext)
+
+  if (is.raw(x)) {
+    nm_str <- as.character(name)[1L]
+    lyr_str <- as.character(layer)[1L]
+    sk_int <- as.integer(skip)[1L]
+    mf_int <- as.integer(max_features)[1L]
+    h <- TrVect$open_bytes(x, nm_str, lyr_str, bbox_vec, sk_int, mf_int)
+    return(.new_terrio_vect(
+      h,
+      raw = x,
+      raw_name = nm_str,
+      open_layer = lyr_str,
+      active_layer = h$active_layer_name(),
+      filter_bbox = bbox_vec,
+      skip = sk_int,
+      max_features = mf_int
+    ))
+  }
+  if (is.matrix(x) && is.numeric(x) && ncol(x) >= 2L) {
+    df <- as.data.frame(x)
+    if (is.null(colnames(x))) colnames(df)[1:2] <- c("x", "y")
+    # An unnamed matrix takes its first two columns; a named one must name its coordinates.
+    return(.vect_from_point_df(df, geom_cols = geom_cols, crs = crs))
+  }
+  if (is.data.frame(x)) {
+    return(.vect_from_point_df(x, geom_cols = geom_cols, crs = crs))
+  }
+  if (is.character(x) && length(x) >= 1L) {
+    if (length(x) > 1L || !is.null(attrs)) {
+      attr_df <- if (is.null(attrs)) data.frame() else as.data.frame(attrs, stringsAsFactors = FALSE)
+      if (ncol(attr_df) > 0L && nrow(attr_df) != length(x)) {
+        stop("`nrow(attrs)` must match `length(x)` when constructing WKT features.", call. = FALSE)
+      }
+      wkb_list <- lapply(x, function(s) {
+        if (is.na(s) || !nzchar(trimws(s))) return(raw(0))
+        tmp <- TrVect$from_text(s, "wkt", "")
+        wk <- tmp$wkb_list()
+        if (length(wk) != 1L) {
+          stop(sprintf("Each element of `x` must be one geometry; one holds %d.", length(wk)), call. = FALSE)
+        }
+        wk[[1L]]
+      })
+      return(.vect_from_wkb_and_df(wkb_list, attr_df, crs = crs, layer_name = if (nzchar(layer)) layer else "layer"))
+    }
+    src <- x[1L]
+    trimmed <- trimws(src)
+    is_inline_geom <- !is.na(src) && isTRUE(tr_is_geometry_text_impl(src))
+    if (is_inline_geom) {
+      lname <- if (nzchar(layer)) layer else "geometry"
+      h <- TrVect$from_text(trimmed, lname, as.character(crs)[1L])
+      return(.new_terrio_vect(h))
+    }
+    norm_path <- normalizePath(src, mustWork = TRUE)
+    lyr_str <- as.character(layer)[1L]
+    sk_int <- as.integer(skip)[1L]
+    mf_int <- as.integer(max_features)[1L]
+    h <- TrVect$open_path(
+      norm_path,
+      lyr_str,
+      bbox_vec,
+      sk_int,
+      mf_int
+    )
+    return(.new_terrio_vect(
+      h,
+      path = norm_path,
+      open_layer = lyr_str,
+      active_layer = h$active_layer_name(),
+      filter_bbox = bbox_vec,
+      skip = sk_int,
+      max_features = mf_int
+    ))
+  }
+  stop(sprintf("Cannot construct `terrio_vect` from object of class '%s'.", class(x)[1L]), call. = FALSE)
+}
+
+# Normalize an extent (named numeric, `terrio_ext`, `SpatExtent`, or `sf` `bbox`)
+# into Rust `VectorOpenOptions::spatial_filter` order `(min_x, min_y, max_x, max_y)`.
+.normalize_filter_ext <- function(ext) {
+  if (is.null(ext)) {
+    return(numeric())
+  }
+  b <- .ext_terra_order(ext)
+  if (is.null(b)) {
+    stop("`ext` must be a named numeric vector `c(xmin = , ymin = , xmax = , ymax = )`, `sf::st_bbox()`, `terra::ext()`, or a `terrio_ext` object.", call. = FALSE)
+  }
+  c(b[1L], b[3L], b[2L], b[4L])
+}
+
+.vect_from_point_df <- function(df, geom_cols = NULL, crs = "") {
+  cn <- colnames(df)
+  if (is.null(geom_cols)) {
+    x_hits <- which(!is.na(match(tolower(cn), c("x", "lon", "lng", "longitude", "easting"))))
+    y_hits <- which(!is.na(match(tolower(cn), c("y", "lat", "latitude", "northing"))))
+    if (length(x_hits) > 1L) {
+      stop(sprintf("Ambiguous x-coordinate columns (%s); specify `geom_cols = c(...)`.", paste(cn[x_hits], collapse = ", ")), call. = FALSE)
+    }
+    if (length(y_hits) > 1L) {
+      stop(sprintf("Ambiguous y-coordinate columns (%s); specify `geom_cols = c(...)`.", paste(cn[y_hits], collapse = ", ")), call. = FALSE)
+    }
+    if (length(x_hits) == 0L || length(y_hits) == 0L) {
+      stop("Could not infer coordinate columns in `data.frame`; specify `geom_cols = c('x', 'y')`.", call. = FALSE)
+    }
+    geom_cols <- cn[c(x_hits[1L], y_hits[1L])]
+  }
+  if (length(geom_cols) != 2L || !all(geom_cols %in% cn)) {
+    stop(sprintf("`geom_cols` must name two columns of `x`; it has %s.", paste(cn, collapse = ", ")), call. = FALSE)
+  }
+  xs <- .coord_double(df[[geom_cols[1L]]])
+  ys <- .coord_double(df[[geom_cols[2L]]])
+  wkb_list <- Map(.encode_point_wkb_le, xs, ys)
+  attr_df <- df[, setdiff(cn, geom_cols), drop = FALSE]
+  .vect_from_wkb_and_df(wkb_list, attr_df, crs = crs, layer_name = "points")
+}
+
+# Fast pure-R IEEE-754 little-endian 2D Point WKB encoder (21 bytes: 0x01 + uint32(1) + f64(x) + f64(y))
+.encode_point_wkb_le <- function(x, y) {
+  if (is.na(x) || is.na(y)) {
+    return(raw(0))
+  }
+  con <- rawConnection(raw(0), "wb")
+  on.exit(close(con))
+  writeBin(as.raw(1L), con, endian = "little")
+  writeBin(1L, con, size = 4L, endian = "little")
+  writeBin(c(as.double(x), as.double(y)), con, size = 8L, endian = "little")
+  rawConnectionValue(con)
+}
+
+.vect_from_wkb_and_df <- function(wkb_list, attr_df, crs = "", layer_name = "layer") {
+  if (ncol(attr_df) > 0L && nrow(attr_df) != length(wkb_list)) {
+    stop(
+      sprintf("Attribute row count (%d) does not match geometry count (%d).", nrow(attr_df), length(wkb_list)),
+      call. = FALSE
+    )
+  }
+  n_cols <- ncol(attr_df)
+  col_names <- if (n_cols > 0L) as.character(colnames(attr_df)) else character()
+  col_types <- character(n_cols)
+  cols_list <- vector("list", n_cols)
+
+  for (j in seq_len(n_cols)) {
+    col <- attr_df[[j]]
+    if (inherits(col, "POSIXt")) col <- format(col)
+    if (is.list(col)) {
+      stop(sprintf("Unsupported list attribute column '%s' (class '%s'); convert it to an atomic vector first.", col_names[j], class(col)[1L]), call. = FALSE)
+    }
+    if (is.factor(col)) col <- as.character(col)
+    if (inherits(col, "Date")) {
+      col_types[j] <- "date"
+      cols_list[[j]] <- format(col, "%Y-%m-%d")
+    } else if (is.integer(col)) {
+      col_types[j] <- "integer"
+      cols_list[[j]] <- col
+    } else if (is.numeric(col)) {
+      col_types[j] <- "double"
+      cols_list[[j]] <- as.double(col)
+    } else if (is.logical(col)) {
+      col_types[j] <- "logical"
+      cols_list[[j]] <- col
+    } else {
+      col_types[j] <- "character"
+      cols_list[[j]] <- as.character(col)
+    }
+  }
+  wkb_clean <- lapply(wkb_list, function(el) if (is.null(el)) raw(0) else as.raw(el))
+  h <- TrVect$from_wkb(
+    wkb_clean,
+    col_names,
+    col_types,
+    cols_list,
+    as.character(crs)[1L],
+    as.character(layer_name)[1L]
+  )
+  .new_terrio_vect(h)
+}
+
+#' List Vector Layers
+#'
+#' Lists the layer names of a vector file or `terrio_vect`, as Python's
+#' `terrio.list_layers()` does.
+#'
+#' @param x A file path or `terrio_vect`.
+#' @return A character vector of layer names.
+#' @export
+#' @examples
+#' v <- tr_vect("POINT (-99.13 19.43)", crs = "EPSG:4326")
+#' tr_list_layers(v)
+tr_list_layers <- function(x) {
+  if (inherits(x, "terrio_vect")) {
+    return(.vect_handle(x)$layer_names())
+  }
+  if (is.character(x) && length(x) == 1L) {
+    src <- x[1L]
+    norm_path <- if (file.exists(src)) normalizePath(src, mustWork = TRUE) else src
+    return(tr_list_layers_impl(norm_path))
+  }
+  stop("`tr_list_layers()` expects a file path or `terrio_vect`.", call. = FALSE)
+}
+
+#' @export
+dim.terrio_vect <- function(x) {
+  .vect_handle(x)$dims()
+}
+
+#' @export
+names.terrio_vect <- function(x) {
+  .vect_handle(x)$field_names()
+}
+
+#' @export
+print.terrio_vect <- function(x, ...) {
+  h <- .vect_handle(x)
+  d <- h$dims()
+  gt <- h$geom_type()
+  ext <- h$extent()
+  crs <- h$crs_info()
+  drv <- h$driver_name()
+  lname <- h$active_layer_name()
+  fnames <- h$field_names()
+
+  cat(sprintf("<terrio_vect> [%s | layer: %s | %s]\n", drv, lname, gt))
+  cat(sprintf("  dimensions : %d feature(s), %d field(s)\n", d[1L], d[2L]))
+  if (!anyNA(ext)) {
+    cat(sprintf(
+      "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, ymin, xmax, ymax)\n",
+      ext[1L], ext[3L], ext[2L], ext[4L]
+    ))
+  }
+  crs_lbl <- if (nzchar(crs$input)) crs$input else if (!is.na(crs$epsg)) paste0("EPSG:", crs$epsg) else "(none)"
+  cat(sprintf("  coord. ref.: %s\n", crs_lbl))
+  if (length(fnames)) {
+    shown <- if (length(fnames) > 8L) c(fnames[1:8], "...") else fnames
+    cat(sprintf("  fields     : %s\n", paste(shown, collapse = ", ")))
+  }
+  invisible(x)
+}
+
+#' @export
+as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geom = c("none", "wkt", "wkb"), ...) {
+  geom <- match.arg(geom)
+  h <- .vect_handle(x)
+  n <- h$dims()[1L]
+  lst <- h$attributes_df()
+  df <- if (length(lst)) {
+    lst <- lapply(lst, function(col) if (is.list(col)) I(col) else col)
+    as.data.frame(lst, stringsAsFactors = FALSE, check.names = FALSE)
+  } else {
+    data.frame(row.names = seq_len(n))
+  }
+  if (!is.null(row.names)) {
+    rownames(df) <- row.names
+  }
+  if (geom != "none") {
+    gcol <- "geometry"
+    if (gcol %in% colnames(df)) {
+      gcol <- paste0(geom, "_geometry")
+      k <- 1L
+      while (gcol %in% colnames(df)) {
+        gcol <- sprintf("%s_geometry_%d", geom, k)
+        k <- k + 1L
+      }
+    }
+    if (geom == "wkt") {
+      df[[gcol]] <- h$wkt_vec()
+    } else {
+      df[[gcol]] <- I(h$wkb_list())
+    }
+  }
+  df
+}
+
+#' @export
+`[.terrio_vect` <- function(x, i, j, ..., drop = FALSE) {
+  h <- .vect_handle(x)
+  n <- h$dims()[1L]
+  sub_v <- if (missing(i)) {
+    x
+  } else {
+    idx <- seq_len(n)[i]
+    if (anyNA(idx)) {
+      stop(sprintf("Feature index out of range: the layer has %d features.", n), call. = FALSE)
+    }
+    .new_terrio_vect(h$subset_rows(as.integer(idx)))
+  }
+  if (!missing(j)) {
+    df <- as.data.frame(sub_v, geom = "none")[, j, drop = FALSE]
+    crs_wkt <- tr_crs(sub_v)$wkt
+    return(.vect_from_wkb_and_df(.vect_handle(sub_v)$wkb_list(), df, crs = crs_wkt, layer_name = h$active_layer_name()))
+  }
+  sub_v
+}
+
+# Coordinates as doubles: a factor column gives its labels, not its level codes; reject
+# non-numeric columns and non-finite (Inf/-Inf) coordinates while allowing NA.
+.coord_double <- function(v) {
+  if (is.factor(v)) {
+    raw_chr <- as.character(v)
+    out <- suppressWarnings(as.double(raw_chr))
+    if (any(!is.na(raw_chr) & is.na(out))) {
+      stop("Coordinate column contains non-numeric values.", call. = FALSE)
+    }
+  } else if (is.numeric(v)) {
+    out <- as.double(v)
+  } else {
+    stop(sprintf("Coordinate column must be numeric, not '%s'.", class(v)[1L]), call. = FALSE)
+  }
+  if (any(is.infinite(out))) {
+    stop("Coordinate column contains non-finite (`Inf`/`-Inf`) values.", call. = FALSE)
+  }
+  out
+}

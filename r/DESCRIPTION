@@ -1,0 +1,46 @@
+Package: terrio
+Type: Package
+Title: Geospatial Raster and Vector I/O and Operations in Pure 'Rust'
+Version: 0.14.2
+Authors@R: c(
+    person(given = "Angel Luis", family = "Robles Fernandez",
+           role = "aut",
+           email = "a.l.robles.fernandez@gmail.com",
+           comment = c(ORCID = "0000-0002-4674-4270")),
+    person(given = "Andrew", family = "Brown",
+           role = c("aut", "cre"),
+           email = "brown.andrewg@gmail.com",
+           comment = c(ORCID = "0000-0002-4565-533X")),
+    person(given = "Qiusheng", family = "Wu",
+           role = "cph",
+           comment = "Author and copyright holder of upstream 'terrio'"),
+    person(given = "Terrio contributors",
+           role = "cph"),
+    person(given = "The authors of the dependency Rust crates",
+           role = "cph",
+           comment = "see inst/AUTHORS for details"))
+Description: Reads and writes geospatial rasters and vectors, and reprojects,
+    crops, masks and summarises them, through the pure 'Rust' 'terrio' engine
+    via 'savvy'. Needs no 'GDAL', 'PROJ' or 'GEOS' system libraries; results
+    follow 'GDAL'. Supports lazy windowed and overview reads of Cloud Optimized
+    'GeoTIFF' ('COG'), 'GeoPackage', 'FlatGeobuf', 'GeoJSON' and 'Shapefile',
+    coordinate transformations, raster warping, polygon crops and masks, zonal
+    statistics and terrain products, and conversion to and from 'terra' and
+    'sf' objects.
+URL: https://terrio.dev, https://github.com/opengeos/terrio
+BugReports: https://github.com/opengeos/terrio/issues
+License: MIT + file LICENSE
+Copyright: file inst/COPYRIGHTS
+Depends: R (>= 4.2.0)
+Imports: tools
+Suggests:
+    jsonlite,
+    sf,
+    terra (>= 1.7-46),
+    testthat (>= 3.1.7)
+SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.90.0)
+Encoding: UTF-8
+Language: en-US
+Roxygen: list(markdown = TRUE)
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.0.0

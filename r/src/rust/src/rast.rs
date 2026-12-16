@@ -1,0 +1,378 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! Eager and lazy windowed raster bindings (`TrRast`).
+
+use std::sync::Mutex;
+
+use savvy::{
+    IntegerSexp, NotAvailableValue, OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedRealSexp, OwnedStringSexp, RawSexp, RealSexp,
+    Sexp, StringSexp, savvy,
+};
+use terrio::{
+    FloatReadOptions, LazyRaster, RasterDataset, RasterWriteOptions, Window, WindowOptions,
+    crs::SpatialRef,
+    formats::RasterDriver,
+    info::{InfoOptions, lazy_raster_info, raster_info},
+};
+
+use crate::adapter::{dataset_from_values, extent_to_r, nan_vec_to_real_sxp, parse_raster_driver, parse_srs_opt, srs_to_sexp, to_err};
+
+pub(crate) enum RastInner {
+    Lazy { lazy: Mutex<LazyRaster> },
+    Eager { ds: Box<RasterDataset> },
+}
+
+#[savvy]
+pub struct TrRast {
+    pub(crate) inner: RastInner,
+}
+
+impl TrRast {
+    pub(crate) fn from_dataset(ds: RasterDataset) -> Self {
+        Self { inner: RastInner::Eager { ds: Box::new(ds) } }
+    }
+
+    pub(crate) fn from_lazy(lazy: LazyRaster) -> Self {
+        Self { inner: RastInner::Lazy { lazy: Mutex::new(lazy) } }
+    }
+
+    fn dispatch<T>(
+        &self,
+        eager: impl FnOnce(&RasterDataset) -> savvy::Result<T>,
+        lazy: impl FnOnce(&mut LazyRaster) -> savvy::Result<T>,
+    ) -> savvy::Result<T> {
+        match &self.inner {
+            RastInner::Eager { ds } => eager(ds),
+            RastInner::Lazy { lazy: m } => {
+                let mut guard = m.lock().map_err(|_| savvy::Error::new("Poisoned LazyRaster lock"))?;
+                lazy(&mut guard)
+            }
+        }
+    }
+
+    fn dispatch_ok<T>(&self, eager: impl FnOnce(&RasterDataset) -> T, lazy: impl FnOnce(&mut LazyRaster) -> T) -> savvy::Result<T> {
+        self.dispatch(|ds| Ok(eager(ds)), |g| Ok(lazy(g)))
+    }
+
+    pub(crate) fn srs(&self) -> savvy::Result<SpatialRef> {
+        self.dispatch_ok(|ds| ds.crs(), |g| g.crs())
+    }
+
+    // Band descriptions as core reports them; empty when a band has none.
+    pub(crate) fn descriptions(&self) -> savvy::Result<Vec<String>> {
+        let from = |meta: &[terrio::BandMetadata], n: usize| -> Vec<String> {
+            (0..n).map(|i| meta.get(i).and_then(|m| m.description.clone()).unwrap_or_default()).collect()
+        };
+        self.dispatch_ok(|ds| from(&ds.band_metadata, ds.band_count()), |g| from(g.band_metadata(), g.band_count()))
+    }
+
+    // Names for R's `names()`: the band descriptions, or `lyr.N` where a band has none.
+    pub(crate) fn display_names(&self) -> savvy::Result<Vec<String>> {
+        Ok(self.descriptions()?.into_iter().enumerate().map(|(i, d)| if d.is_empty() { format!("lyr.{}", i + 1) } else { d }).collect())
+    }
+
+    pub(crate) fn materialize_dataset(&self) -> savvy::Result<RasterDataset> {
+        self.dispatch(|ds| Ok(ds.clone()), |g| g.read().map_err(to_err))
+    }
+
+    // A window-capable `LazyRaster` sharing this one's reader, without reading pixels.
+    pub(crate) fn to_lazy_handle(&self) -> savvy::Result<LazyRaster> {
+        self.dispatch_ok(|ds| LazyRaster::from(ds.clone()), |g| g.shared())
+    }
+
+    pub(crate) fn grid_metadata(&self) -> savvy::Result<([f64; 6], usize, usize, SpatialRef)> {
+        self.dispatch_ok(
+            |ds| (ds.geo_transform(), ds.raster.cols, ds.raster.rows, ds.crs()),
+            |g| (g.geo_transform(), g.width(), g.height(), g.crs()),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_write_options(
+    driver: &str,
+    compress: &str,
+    cog: bool,
+    tile_size: i32,
+    overviews: IntegerSexp,
+    co_keys: StringSexp,
+    co_vals: StringSexp,
+) -> savvy::Result<RasterWriteOptions> {
+    let drv = if cog { Some(RasterDriver::Cog) } else { parse_raster_driver(driver)? };
+    let compression = if compress.trim().is_empty() { None } else { Some(compress.trim().to_uppercase()) };
+    let ts = if tile_size > 0 { Some(tile_size as u32) } else { None };
+    let mut ovs = Vec::new();
+    for &v in overviews.iter() {
+        if v.is_na() || v < 2 {
+            return Err(savvy::Error::new("overview decimation factors must be integers >= 2"));
+        }
+        ovs.push(v as usize);
+    }
+    if co_keys.len() != co_vals.len() {
+        return Err(savvy::Error::new("creation_options keys and values must have equal length"));
+    }
+    let mut cos = Vec::with_capacity(co_keys.len());
+    for (k, v) in co_keys.iter().zip(co_vals.iter()) {
+        cos.push((k.to_string(), v.to_string()));
+    }
+    Ok(RasterWriteOptions { driver: drv, compression, tile_size: ts, overviews: ovs, creation_options: cos, ..Default::default() })
+}
+
+#[savvy]
+impl TrRast {
+    pub fn open_path(path: &str, lazy: bool) -> savvy::Result<Self> {
+        // Core reads formats without a windowed reader whole, so its errors are real ones.
+        if lazy {
+            Ok(Self::from_lazy(LazyRaster::open(path).map_err(to_err)?))
+        } else {
+            let ds = terrio::open_raster(path).map_err(to_err)?;
+            Ok(Self::from_dataset(ds))
+        }
+    }
+
+    pub fn open_bytes(raw: RawSexp, name: &str, lazy: bool) -> savvy::Result<Self> {
+        let bytes = raw.as_slice().to_vec();
+        if lazy {
+            Ok(Self::from_lazy(terrio::memory::open_raster_lazy_bytes(bytes, name).map_err(to_err)?))
+        } else {
+            let ds = terrio::memory::open_raster_bytes(bytes, name).map_err(to_err)?;
+            Ok(Self::from_dataset(ds))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_values(
+        values: RealSexp,
+        rows: i32,
+        cols: i32,
+        bands: i32,
+        gt: RealSexp,
+        crs: &str,
+        has_nodata: bool,
+        nodata: f64,
+        names: StringSexp,
+        data_type: &str,
+    ) -> savvy::Result<Self> {
+        if rows <= 0 || cols <= 0 || bands <= 0 {
+            return Err(savvy::Error::new("rows, cols, and bands must be positive"));
+        }
+        if gt.len() != 6 {
+            return Err(savvy::Error::new("GeoTransform `gt` must have length 6"));
+        }
+        let mut gt_arr = [0.0f64; 6];
+        gt_arr.copy_from_slice(gt.as_slice());
+
+        let mut vec_vals = Vec::with_capacity(values.len());
+        for v in values.iter() {
+            if v.is_na() || v.is_nan() {
+                vec_vals.push(f64::NAN);
+            } else {
+                vec_vals.push(*v);
+            }
+        }
+        let name_vec: Vec<String> = names.iter().map(std::string::ToString::to_string).collect();
+        let nd_opt = if has_nodata { Some(nodata) } else { None };
+        let ds = dataset_from_values(&vec_vals, rows as usize, cols as usize, bands as usize, gt_arr, crs, nd_opt, &name_vec, data_type)?;
+        Ok(Self::from_dataset(ds))
+    }
+
+    pub fn dims(&self) -> savvy::Result<Sexp> {
+        let (rows, cols, bands) =
+            self.dispatch_ok(|ds| (ds.raster.rows, ds.raster.cols, ds.band_count()), |g| (g.height(), g.width(), g.band_count()))?;
+        let mut out = OwnedIntegerSexp::new(3)?;
+        out.set_elt(0, rows as i32)?;
+        out.set_elt(1, cols as i32)?;
+        out.set_elt(2, bands as i32)?;
+        Ok(out.into())
+    }
+
+    pub fn extent(&self) -> savvy::Result<Sexp> {
+        let ext = self.dispatch_ok(
+            |ds| {
+                let e = ds.raster.extent();
+                extent_to_r(e.x_min, e.y_min, e.x_max, e.y_max)
+            },
+            |g| {
+                let (gt, w, h) = (g.geo_transform(), g.width() as f64, g.height() as f64);
+                let xs = [gt[0], gt[0] + w * gt[1], gt[0] + h * gt[2], gt[0] + w * gt[1] + h * gt[2]];
+                let ys = [gt[3], gt[3] + w * gt[4], gt[3] + h * gt[5], gt[3] + w * gt[4] + h * gt[5]];
+                let x_min = xs.into_iter().fold(f64::INFINITY, f64::min);
+                let x_max = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                let y_min = ys.into_iter().fold(f64::INFINITY, f64::min);
+                let y_max = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                extent_to_r(x_min, y_min, x_max, y_max)
+            },
+        )?;
+        let mut out = OwnedRealSexp::new(4)?;
+        out.as_mut_slice().copy_from_slice(&ext);
+        Ok(out.into())
+    }
+
+    pub fn res(&self) -> savvy::Result<Sexp> {
+        let (gt, _, _, _) = self.grid_metadata()?;
+        let r = [gt[1].hypot(gt[4]), gt[2].hypot(gt[5])];
+        let mut out = OwnedRealSexp::new(2)?;
+        out.as_mut_slice().copy_from_slice(&r);
+        Ok(out.into())
+    }
+
+    pub fn crs_info(&self) -> savvy::Result<Sexp> {
+        let srs = self.srs()?;
+        srs_to_sexp(&srs)
+    }
+
+    // Copy-on-modify CRS override without materializing lazy rasters.
+    // A new handle with `crs` assigned (core `LazyRaster::assign_crs`, as `gdal_translate -a_srs`).
+    pub fn with_crs(&self, crs: &str) -> savvy::Result<Self> {
+        let mut lazy = self.to_lazy_handle()?;
+        lazy.assign_crs(&parse_srs_opt(crs)?.unwrap_or_default());
+        Ok(Self::from_lazy(lazy))
+    }
+
+    pub fn band_names(&self) -> savvy::Result<Sexp> {
+        let names = self.display_names()?;
+        let mut out = OwnedStringSexp::new(names.len())?;
+        for (i, nm) in names.iter().enumerate() {
+            out.set_elt(i, nm)?;
+        }
+        Ok(out.into())
+    }
+
+    // A new handle with band descriptions assigned (core `LazyRaster::assign_band_descriptions`).
+    pub fn with_band_names(&self, names: StringSexp) -> savvy::Result<Self> {
+        let names: Vec<String> = names.iter().map(std::string::ToString::to_string).collect();
+        let mut lazy = self.to_lazy_handle()?;
+        lazy.assign_band_descriptions(&names).map_err(to_err)?;
+        Ok(Self::from_lazy(lazy))
+    }
+
+    pub fn driver_name(&self) -> savvy::Result<Sexp> {
+        let drv = self.dispatch_ok(|ds| ds.driver, |g| g.driver())?;
+        let mut out = OwnedStringSexp::new(1)?;
+        out.set_elt(0, drv.info().name)?;
+        Ok(out.into())
+    }
+
+    pub fn data_type(&self) -> savvy::Result<Sexp> {
+        let dt = self.dispatch_ok(|ds| ds.raster.data_type.as_str(), |g| g.data_type().as_str())?;
+        let mut out = OwnedStringSexp::new(1)?;
+        out.set_elt(0, dt)?;
+        Ok(out.into())
+    }
+
+    pub fn is_lazy(&self) -> savvy::Result<Sexp> {
+        let flag = self.dispatch_ok(|_| false, |g| g.is_lazy())?;
+        let mut out = OwnedLogicalSexp::new(1)?;
+        out.set_elt(0, flag)?;
+        Ok(out.into())
+    }
+
+    pub fn overviews(&self) -> savvy::Result<Sexp> {
+        let ovs = self.dispatch_ok(|_| Vec::new(), |g| g.overviews())?;
+        let mut widths = OwnedIntegerSexp::new(ovs.len())?;
+        let mut heights = OwnedIntegerSexp::new(ovs.len())?;
+        for (i, (w, h)) in ovs.into_iter().enumerate() {
+            widths.set_elt(i, w as i32)?;
+            heights.set_elt(i, h as i32)?;
+        }
+        let mut out = OwnedListSexp::new(2, true)?;
+        out.set_name_and_value(0, "width", widths)?;
+        out.set_name_and_value(1, "height", heights)?;
+        Ok(out.into())
+    }
+
+    pub fn info_json(&self, stats: bool) -> savvy::Result<Sexp> {
+        let opts = InfoOptions { statistics: stats, histogram: false };
+        let rinfo = self.dispatch(
+            |ds| Ok(raster_info(ds, &opts)),
+            |g| if stats { Ok(raster_info(&g.read().map_err(to_err)?, &opts)) } else { lazy_raster_info(g, &opts).map_err(to_err) },
+        )?;
+        let json = serde_json::to_string(&terrio::info::Info::Raster(Box::new(rinfo))).map_err(to_err)?;
+        let mut out = OwnedStringSexp::new(1)?;
+        out.set_elt(0, &json)?;
+        Ok(out.into())
+    }
+
+    // Read all pixel values as `f64` (band-major, row-major top-down; nodata & masks mapped to `NA_real_`).
+    pub fn values(&self, unscale: bool) -> savvy::Result<Sexp> {
+        let opts = FloatReadOptions { bands: Vec::new(), overview: None, unscale };
+        let vals = self.dispatch(
+            |ds| ds.read_window_f64(Window::full(ds.raster.cols, ds.raster.rows), &opts).map_err(to_err),
+            |g| g.read_window_f64(Window::full(g.width(), g.height()), &opts).map_err(to_err),
+        )?;
+        nan_vec_to_real_sxp(&vals)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_window(
+        &self,
+        col_off: i32,
+        row_off: i32,
+        width: i32,
+        height: i32,
+        bands: IntegerSexp,
+        overview: i32,
+        unscale: bool,
+    ) -> savvy::Result<Self> {
+        if col_off < 0 || row_off < 0 || width <= 0 || height <= 0 {
+            return Err(savvy::Error::new("Window offsets must be >= 0 and width/height must be >= 1"));
+        }
+        let win = Window::new(col_off as usize, row_off as usize, width as usize, height as usize);
+        let mut band_vec = Vec::new();
+        for &b in bands.iter() {
+            if b <= 0 {
+                return Err(savvy::Error::new("Band indices must be >= 1"));
+            }
+            band_vec.push(b as usize);
+        }
+        let ov = if overview >= 0 { Some(overview as usize) } else { None };
+
+        let all_names = self.descriptions()?;
+        let srs = self.srs()?;
+        let mut lazy = self.to_lazy_handle()?;
+        let total_bands = lazy.band_count();
+        let chosen_bands: Vec<usize> = if band_vec.is_empty() { (1..=total_bands).collect() } else { band_vec.clone() };
+        let chosen_names: Vec<String> = chosen_bands.iter().map(|&b1| all_names.get(b1 - 1).cloned().unwrap_or_default()).collect();
+
+        if !unscale {
+            let wopts = WindowOptions { bands: band_vec, overview: ov };
+            let ds = lazy.read_window(win, &wopts).map_err(to_err)?;
+            return Ok(Self::from_dataset(ds));
+        }
+
+        let fopts = FloatReadOptions { bands: chosen_bands.clone(), overview: ov, unscale: true };
+        let vals = lazy.read_window_f64(win, &fopts).map_err(to_err)?;
+        let new_gt = lazy.window_geo_transform(win, ov).map_err(to_err)?;
+        let crs_wkt = srs.to_wkt().unwrap_or_default();
+        // Unscaled physical values already encode invalid pixels as `NaN` (do not reapply raw stored sentinel).
+        let ds = dataset_from_values(&vals, win.height, win.width, chosen_bands.len(), new_gt, &crs_wkt, None, &chosen_names, "float64")?;
+        Ok(Self::from_dataset(ds))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_path(
+        &self,
+        path: &str,
+        driver: &str,
+        compress: &str,
+        cog: bool,
+        tile_size: i32,
+        overviews: IntegerSexp,
+        co_keys: StringSexp,
+        co_vals: StringSexp,
+    ) -> savvy::Result<()> {
+        let opts = build_write_options(driver, compress, cog, tile_size, overviews, co_keys, co_vals)?;
+        self.dispatch(|ds| terrio::write_raster_dataset(ds, path, &opts).map_err(to_err), |g| g.write(path, &opts).map_err(to_err))
+    }
+}
+
+// Parse and format any CRS input (`EPSG:XXXX`, WKT, PROJ, PROJJSON).
+#[savvy]
+pub fn tr_parse_crs_impl(crs: &str) -> savvy::Result<Sexp> {
+    if crs.trim().is_empty() {
+        return srs_to_sexp(&SpatialRef::default());
+    }
+    let srs = SpatialRef::parse(crs).map_err(to_err)?;
+    srs_to_sexp(&srs)
+}

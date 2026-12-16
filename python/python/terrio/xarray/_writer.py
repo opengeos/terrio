@@ -263,10 +263,10 @@ class _ZarrBlocksTarget:
 def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> bool:
     """Whether a dask array is written to its Zarr store block by block.
 
-    Not with shards (`SHARD_SIZE`, built from the whole array), GCPs, RPCs, complex samples or a
-    rotated transform: the whole array is then written when it is complete, and refused as ever
-    if the store cannot hold it. Overviews are written once the blocks are, each from the level
-    above it.
+    Not with GCPs, RPCs, complex samples or a rotated transform: the whole array is then
+    written when it is complete, and refused as ever if the store cannot hold it. A sharded
+    store (`SHARD_SIZE`) is written a block of whole shards at a time. Overviews are written
+    once the blocks are, each from the level above it.
 
     Args:
         kwargs: The `terrio.rio.open` options.
@@ -275,13 +275,11 @@ def _writes_zarr_blocks(kwargs: dict[str, Any], numpy_dtype: np.dtype[Any]) -> b
     Returns:
         bool: True for a new Zarr store of real samples.
     """
-    options = {str(k).upper(): v for k, v in kwargs.items()}
     transform = kwargs["transform"]
     return (
         _terrio.canonical_driver_name(kwargs["driver"]) == "ZARR"
         and not kwargs.get("gcps")
         and not kwargs.get("rpcs")
-        and str(options.get("SHARD_SIZE", "")).strip().upper() in ("", "NONE")
         and numpy_dtype.kind != "c"
         and transform.b == 0
         and transform.d == 0
@@ -292,8 +290,8 @@ def _store_zarr_blocks(rds: Any, data: Any) -> None:
     """Computes a dask array into the Zarr store of an open writer, block by block.
 
     The store is created first, so that a path that exists is refused before anything is
-    computed, and removed if the computation fails. The blocks are made of whole chunks, the
-    dask chunks rounded to the store's.
+    computed, and removed if the computation fails. The blocks are made of whole chunks, or of
+    whole shards in a sharded store (`SHARD_SIZE`), the dask chunks rounded to them.
 
     Args:
         rds: The writer, opened with `_zarr_blocks`.
@@ -303,12 +301,12 @@ def _store_zarr_blocks(rds: Any, data: Any) -> None:
 
     writer = rds._start_zarr_blocks()
     try:
-        chunk_shape = writer.chunk_shape[-data.ndim :]
+        block_shape = writer.block_shape[-data.ndim :]
         # A flipped array's chunks start with the ragged one: they are cut again from the start.
         data = data.rechunk(
             tuple(
-                zarr_chunk * max(1, round(max(dask_chunks) / zarr_chunk))
-                for zarr_chunk, dask_chunks in zip(chunk_shape, data.chunks, strict=True)
+                unit * max(1, round(max(dask_chunks) / unit))
+                for unit, dask_chunks in zip(block_shape, data.chunks, strict=True)
             )
         )
         target: Any = _ZarrBlocksTarget(writer, data.ndim)

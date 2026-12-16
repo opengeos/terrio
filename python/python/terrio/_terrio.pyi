@@ -150,6 +150,7 @@ __all__ = [
     "gcp_transform",
     "write_copy_vrt",
     "RpcTransformer",
+    "Transformer",
     "FeatureStream",
     "open_stream",
     "check_coverage",
@@ -363,6 +364,8 @@ class ZarrWriter:
     ) -> ZarrWriter: ...
     @property
     def chunk_shape(self) -> tuple[int, int, int]: ...
+    @property
+    def block_shape(self) -> tuple[int, int, int]: ...
     def write_block(self, array: NDArray[Any], band: int, row: int, column: int) -> None: ...
     def finish(self) -> None: ...
     def remove(self) -> None: ...
@@ -2277,6 +2280,40 @@ def wkb_to_geojson(
     max_angle_step_deg: float | None = None,
     warn_unclosed_ring: bool = True,
 ) -> list[str | None]: ...
+@final
+class Transformer:
+    def __new__(
+        cls,
+        src_crs: str,
+        dst_crs: str,
+        *,
+        s_coord_epoch: float | None = None,
+        t_coord_epoch: float | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool = False,
+        promote_to_3d: bool = False,
+    ) -> Transformer: ...
+    @property
+    def src_crs(self) -> str: ...
+    @property
+    def dst_crs(self) -> str: ...
+    @property
+    def is_identity(self) -> bool: ...
+    def inverse(self) -> Transformer: ...
+    def transform_geometry(self, geometry: Geometry) -> Geometry: ...
+    @overload
+    def transform_wkb(
+        self,
+        wkb: bytes | bytearray | memoryview,
+        *,
+        srid: int | None = None,
+        warn_unclosed_ring: bool = True,
+    ) -> bytes: ...
+    @overload
+    def transform_wkb(
+        self, wkb: Any, *, srid: int | None = None, warn_unclosed_ring: bool = True
+    ) -> Any: ...
+
 @overload
 def reproject_wkb(
     wkb: bytes | bytearray | memoryview,

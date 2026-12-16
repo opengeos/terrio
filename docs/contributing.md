@@ -140,6 +140,20 @@ wasm-pack build js --target nodejs --out-dir pkg-node --out-name terrio --no-opt
 node --test js/tests/node.test.mjs
 ```
 
+### R bindings
+
+The R package lives in `r/`; its Rust crate, `r/src/rust`, is a separate Cargo workspace.
+
+```sh
+R CMD INSTALL r
+Rscript -e 'testthat::test_local("r")'
+```
+
+The crate's `Cargo.lock` is generated from the root one by `r/tools/sync-lock.sh`, which
+`R CMD INSTALL` runs; it is not committed. `r/tools/vendor.R` builds the CRAN tarball, with
+the crate's dependencies vendored. The R workflow is not a required check: if a core change
+breaks it, mention it in the pull request and the R maintainers will follow up.
+
 ## Rust you will meet here
 
 You can get a long way with chapters 1 to 10 of [the Rust Book](https://doc.rust-lang.org/book/).

@@ -781,7 +781,6 @@ fn write_lazy(
     #[cfg(feature = "zarr")]
     if driver == Some(crate::formats::RasterDriver::Zarr)
         && options.mask.is_none()
-        && !crate::drivers::zarr::asks_for_shards(&options.creation_options)
         && ![src.data_type(), o.output_type.unwrap_or(src.data_type())].iter().any(|t| matches!(t, DataType::U64 | DataType::I64))
         && read.by_strips
         && !read.has_mask
@@ -932,8 +931,9 @@ fn write_lazy(
 
 /// [`write_lazy`] of a Zarr store, a strip of rows at a time: the store's metadata is written first
 /// ([`crate::ZarrWriter`]), then each strip's chunks as it is read (in strips of `rows_per_strip`
-/// rows rounded up to whole chunks, by default about 64 MB), then the overviews, each from the
-/// level above it. A failed write removes the store.
+/// rows rounded up to whole chunk rows, or shard rows in a sharded store: by default about 64 MB, or
+/// one chunk or shard row when that is larger), then the overviews, each from the level above it.
+/// A failed write removes the store.
 #[cfg(feature = "zarr")]
 fn write_zarr_by_strips(
     src: &mut LazyRaster,
@@ -948,8 +948,9 @@ fn write_zarr_by_strips(
     first.raster.data = RasterData::new_filled(first.raster.data_type, 0, 0.0);
     let header = read.header(src, first, oh);
     let out = crate::ZarrWriter::create(path, &header, options)?;
-    let chunk = out.chunk_shape()[1];
-    let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, bands, 8, Some(chunk))).clamp(1, oh).div_ceil(chunk) * chunk;
+    // Strips of whole chunk rows, or shard rows: a shard is written at once.
+    let unit = out.block_shape()[1];
+    let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, bands, 8, Some(unit))).clamp(1, oh).div_ceil(unit) * unit;
     let written = super::strips::pipelined(
         oh.div_ceil(rows),
         |i| {
@@ -2235,11 +2236,11 @@ mod tests {
     }
 
     /// A sharded Zarr store (with overviews) of a raster read by window, by `translate` or by
-    /// [`LazyRaster::write`], is the store written from the whole raster: shards are not written a
-    /// few rows at a time.
+    /// [`LazyRaster::write`], written a strip of shard rows at a time, is the store written from the
+    /// whole raster, byte for byte.
     #[test]
     #[cfg(feature = "zarr")]
-    fn sharded_zarr_stores_of_rasters_read_by_window_are_written_whole() {
+    fn sharded_zarr_stores_of_rasters_read_by_window_are_the_stores_written_whole() {
         fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
             fn walk(dir: &std::path::Path, prefix: &str, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
                 for e in std::fs::read_dir(dir).unwrap() {
@@ -2284,6 +2285,12 @@ mod tests {
         let mut src = crate::open_raster_by_window(&tif).unwrap();
         src.write(&written, &options).unwrap();
         assert_eq!(differ(&tree(std::path::Path::new(&written))), Vec::<String>::new());
+        // A strip of one row is rounded up to a row of shards: two strips, a shard row each.
+        std::fs::create_dir(at("strips")).unwrap();
+        let strips = at("strips/s.zarr");
+        let mut src = crate::open_raster_by_window(&tif).unwrap();
+        write_lazy(&mut src, &TranslateOptions::default(), OverviewSelection::None, &strips, &options, Some(1)).unwrap();
+        assert_eq!(differ(&tree(std::path::Path::new(&strips))), Vec::<String>::new());
     }
 
     /// A 64-bit integer raster read by window and written as a Zarr store keeps samples above 2^53
