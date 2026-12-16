@@ -54,9 +54,8 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
     if let Some(code) = s.epsg {
         let declared = s.wkt.as_deref().is_none_or(|w| crate::declared_epsg(w) == Some(code));
         if let Some(c) = epsg::compound(code).filter(|_| declared) {
-            let mut out = SpatialRef::from_epsg(c.horizontal).map(|h| axes(&h)).unwrap_or_default();
-            out.extend(vertical_code_axes(c.vertical));
-            return out;
+            let horizontal = SpatialRef::from_epsg(c.horizontal).map(|h| axes(&h)).unwrap_or_default();
+            return horizontal_then_vertical(horizontal, vertical_code_axes(c.vertical));
         }
         if epsg::vertical(code).is_some() && declared {
             return vertical_code_axes(code);
@@ -68,9 +67,7 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
     // 2. Compound WKT (WKT1 COMPD_CS, WKT2 COMPOUNDCRS, or ESRI horizontal+VERTCS).
     if let Some(w) = wkt.as_deref() {
         if let Some((h, v)) = crate::def::split_compound(w) {
-            let mut out = axes(&SpatialRef::from_wkt_text(&h));
-            out.extend(vertical_wkt_axes(&v));
-            return out;
+            return horizontal_then_vertical(axes(&SpatialRef::from_wkt_text(&h)), vertical_wkt_axes(&v));
         }
         if w.as_bytes().windows(6).any(|win| win.eq_ignore_ascii_case(b"VERTCS"))
             && let Some((h_node, v_node)) = wkt1::esri_compound(w)
@@ -84,7 +81,7 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
                     out.push(AxisInfo::new("Ellipsoidal height", "h", if down { "down" } else { "up" }, unit));
                 }
             } else {
-                out.extend(vertical_node_axes(&v_node));
+                out = horizontal_then_vertical(out, vertical_node_axes(&v_node));
             }
             return out;
         }
@@ -156,6 +153,16 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
     }
 
     Vec::new()
+}
+
+/// A compound CRS's axes: its horizontal ones, then its vertical one. Empty when either part
+/// has none, rather than a partial list.
+fn horizontal_then_vertical(mut horizontal: Vec<AxisInfo>, vertical: Vec<AxisInfo>) -> Vec<AxisInfo> {
+    if horizontal.is_empty() || vertical.is_empty() {
+        return Vec::new();
+    }
+    horizontal.extend(vertical);
+    horizontal
 }
 
 fn unwrap_bound(node: &Node) -> &Node {
@@ -799,5 +806,28 @@ mod tests {
         assert_eq!(axis.len(), 3);
         assert_eq!(axis[2]["unit"], axis[0]["unit"]);
         assert_ne!(axis[2]["unit"], serde_json::json!("metre"));
+    }
+
+    #[test]
+    fn compound_axes_are_empty_when_a_part_has_none() {
+        let h = vec![AxisInfo::new("Easting", "E", "east", ("metre".into(), 1.0))];
+        let v = vec![AxisInfo::new("Gravity-related height", "H", "up", ("metre".into(), 1.0))];
+        assert!(horizontal_then_vertical(Vec::new(), v.clone()).is_empty());
+        assert!(horizontal_then_vertical(h.clone(), Vec::new()).is_empty());
+        assert_eq!(horizontal_then_vertical(h, v).len(), 2);
+        // Registry compound CRSs give every horizontal axis and the vertical one.
+        for (code, n) in [(7405u32, 3), (5498, 3), (6649, 3), (9705, 3)] {
+            let axes = SpatialRef::from_epsg(code).unwrap().axes();
+            assert_eq!(axes.len(), n, "EPSG:{code}: {axes:?}");
+            assert!(matches!(axes[n - 1].direction.as_str(), "up" | "down"), "EPSG:{code}: {axes:?}");
+        }
+    }
+
+    #[test]
+    fn crs84_axes_are_longitude_first_only_with_its_definition() {
+        let s = SpatialRef::parse("OGC:CRS84").unwrap();
+        let abbrevs = |axes: Vec<AxisInfo>| axes.into_iter().map(|a| a.abbrev).collect::<Vec<_>>();
+        assert_eq!(abbrevs(s.axes_for_definition("OGC:CRS84")), ["Lon", "Lat"]);
+        assert_eq!(abbrevs(s.axes()), ["Lat", "Lon"]);
     }
 }

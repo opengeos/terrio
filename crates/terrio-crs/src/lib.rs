@@ -1302,7 +1302,9 @@ impl SpatialRef {
     /// For compound CRSs, returns the horizontal axes followed by the vertical axis. Returns an
     /// empty vector for an unknown CRS or one whose WKT terrio cannot parse. A polar CS keeps
     /// its axes along meridians (EPSG:32661's both point `south`), where
-    /// [`SpatialRef::to_projjson`] writes `east` and `north`.
+    /// [`SpatialRef::to_projjson`] writes `east` and `north`. `SpatialRef::parse` reads
+    /// `OGC:CRS84` as EPSG:4326, so its axes here are latitude first; use
+    /// [`SpatialRef::axes_for_definition`] with the definition for PROJ's longitude-first order.
     ///
     /// ```
     /// use terrio_crs::SpatialRef;
