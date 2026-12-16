@@ -981,21 +981,15 @@ impl SourceRead<'_> {
             .checked_add(output_bytes)
             .ok_or_else(|| Error::ResourceLimit("a resampling working set is too large to allocate".into()))?;
         let oh = w.out_size.1;
-        let res = if self.resampling == Resampling::Average {
-            gdal_average_with_origin(self, w.req_off, (fx, fy, fw, fh), (ow, oh), None, ra..rb, retained)
-        } else {
-            resample_window(self, (fx, fy, fw, fh), (ow, oh), ra..rb, retained)
-        }?;
         // A `sum` adds shares of source pixels, which neither the source type's precision nor its
         // range holds: it is passed on as it is, for `f` to store in the output's type.
         let keep = self.working_float || self.resampling == Resampling::Sum;
-        crate::par::chunks_mut(lines, dw, |k, line| {
-            let r = ra + k;
-            if !(r0..r1).contains(&r) {
+        let write = |k: usize, values: &[Option<f64>], line: &mut [T]| {
+            if !(r0..r1).contains(&(ra + k)) {
                 return;
             }
             for c in c0..c1 {
-                match res[k * ow + c] {
+                match values[c] {
                     Some(v) => line[x0 + c] = f(if keep { v } else { convert_value(v, self.src_type) }),
                     None => {
                         if let Some(v) = self.invalid_value {
@@ -1004,7 +998,14 @@ impl SourceRead<'_> {
                     }
                 }
             }
-        });
+        };
+        if self.resampling == Resampling::Average {
+            check_resampling_bytes(self, average_scratch_bytes(ow, rb - ra), retained)?;
+            gdal_average_rows_into(self, w.req_off, (fx, fy, fw, fh), (ow, oh), None, ra..rb, (lines, dw), write);
+            return Ok(());
+        }
+        let res = resample_window(self, (fx, fy, fw, fh), (ow, oh), ra..rb, retained)?;
+        crate::par::chunks_mut(lines, dw, |k, line| write(k, &res[k * ow..(k + 1) * ow], line));
         Ok(())
     }
 
@@ -1465,6 +1466,19 @@ fn gdal_chunks(
     chunks
 }
 
+/// Refuses a source resampling that allocates `bytes` when they do not fit in memory with what its caller
+/// holds (`retained`: the destination, other bands) and the borrowed source and mask buffers.
+fn check_resampling_bytes(s: &SourceRead, bytes: Option<usize>, retained: usize) -> Result<()> {
+    let bytes = bytes
+        .filter(|&n| n <= isize::MAX as usize)
+        .and_then(|n| n.checked_add(retained))
+        .and_then(|n| n.checked_add(s.values.byte_len()))
+        .and_then(|n| n.checked_add(s.valid.map_or(0, |v| v.len())));
+    crate::dataset::fallible::check_usable(bytes, || "a source resampling working set is too large to allocate".into())
+        .map(|_| ())
+        .map_err(Error::ResourceLimit)
+}
+
 /// Reserve optional Float64 source-resampling samples (reference: GDAL 3.13.3).
 /// They coexist with the destination and borrowed source/mask buffers.
 fn resampling_values(s: &SourceRead, width: usize, height: usize, retained: usize) -> Result<Vec<Option<f64>>> {
@@ -1473,13 +1487,7 @@ fn resampling_values(s: &SourceRead, width: usize, height: usize, retained: usiz
     if n == 0 {
         return Ok(Vec::new());
     }
-    let bytes = n
-        .checked_mul(std::mem::size_of::<Option<f64>>())
-        .filter(|&n| n <= isize::MAX as usize)
-        .and_then(|n| n.checked_add(retained))
-        .and_then(|n| n.checked_add(s.values.byte_len()))
-        .and_then(|n| n.checked_add(s.valid.map_or(0, |v| v.len())));
-    crate::dataset::fallible::check_usable(bytes, || format!("{what} is too large to allocate")).map_err(Error::ResourceLimit)?;
+    check_resampling_bytes(s, n.checked_mul(std::mem::size_of::<Option<f64>>()), retained)?;
     Ok(crate::dataset::fallible::filled(n, None, what)?)
 }
 
@@ -1519,11 +1527,57 @@ pub(crate) fn gdal_average_with_origin(
     rows: std::ops::Range<usize>,
     retained: usize,
 ) -> Result<Vec<Option<f64>>> {
+    let scratch = average_scratch_bytes(out.0, rows.len()).unwrap_or(usize::MAX);
+    let mut res = resampling_values(s, out.0, rows.len(), retained.saturating_add(scratch))?;
+    gdal_average_rows_into(s, req_off, win, out, origin, rows, (&mut res, out.0), |_, values, line| line.copy_from_slice(values));
+    Ok(res)
+}
+
+/// The source columns averaged for a column of the output, with the weights of the outer two
+/// ([`gdal_average_rows_into`]).
+struct SrcX {
+    x0: i64,
+    x1: i64,
+    left: f64,
+    right: f64,
+    full: f64,
+    empty: bool,
+}
+
+/// The bytes an average of `rows` rows of `width` pixels holds besides its output: the source columns
+/// of each pixel of a row, and a row of averages per thread.
+fn average_scratch_bytes(width: usize, rows: usize) -> Option<usize> {
+    // One row does not start the thread pool.
+    let workers = if rows <= 1 { rows } else { rows.min(crate::par::threads()) };
+    workers.checked_mul(std::mem::size_of::<Option<f64>>())?.checked_add(std::mem::size_of::<SrcX>())?.checked_mul(width)
+}
+
+thread_local! {
+    /// This thread's row of averages, reused from row to row ([`gdal_average_rows_into`]).
+    static AVERAGES: std::cell::Cell<Vec<Option<f64>>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The longest row of averages a thread keeps for its next row: 1 MiB.
+const AVERAGES_KEPT: usize = (1 << 20) / std::mem::size_of::<Option<f64>>();
+
+/// [`gdal_average_with_origin`], each row handed to `write(k, averages, line)` as soon as it is
+/// computed, `k` being its place among `rows` and `line` the `k`-th line of `width` values of
+/// `lines`: the averages of one row per thread are held, not those of every row.
+#[allow(clippy::too_many_arguments)]
+fn gdal_average_rows_into<T: Send>(
+    s: &SourceRead,
+    req_off: (usize, usize),
+    win: (f64, f64, f64, f64),
+    out: (usize, usize),
+    origin: Option<[f64; 8]>,
+    rows: std::ops::Range<usize>,
+    (lines, width): (&mut [T], usize),
+    write: impl Fn(usize, &[Option<f64>], &mut [T]) + Sync + Send,
+) {
     let (fx, fy, fw, fh) = win;
     let (ow, oh) = out;
-    let mut res = resampling_values(s, ow, rows.len(), retained)?;
     if ow == 0 || oh == 0 {
-        return Ok(res);
+        return;
     }
     let ratio = (fw / ow as f64, fh / oh as f64);
     // Offsets are relative to the request's integer origin, as in GDAL.
@@ -1558,14 +1612,6 @@ pub(crate) fn gdal_average_with_origin(
         [x0 - ox, y0 - oy, x1 - ox, y1 - oy]
     });
     let cover = s.cover();
-    struct SrcX {
-        x0: i64,
-        x1: i64,
-        left: f64,
-        right: f64,
-        full: f64,
-        empty: bool,
-    }
     /// The source columns of a column of chunks, the same for each of its chunks.
     struct Columns {
         spacing_two: bool,
@@ -1657,8 +1703,12 @@ pub(crate) fn gdal_average_with_origin(
     // Absolute source coordinates of request-relative ones.
     let ax = |x: i64| (x - source_origin.0) as usize;
     let ay = |y: i64| (y - source_origin.1) as usize;
-    crate::par::chunks_mut(&mut res, ow, |k, line| {
+    crate::par::chunks_mut(lines, width, |k, to| {
         let j = rows.start + k;
+        let mut averages = AVERAGES.take();
+        averages.clear();
+        averages.resize(ow, None);
+        let line = &mut averages[..];
         for &Chunk { dst: [dx0, dy0, nx, ny], masked, ry: (ry0, ry1), column } in chunks.iter().flatten() {
             if !(dy0..dy0 + ny).contains(&j) {
                 continue;
@@ -1807,8 +1857,11 @@ pub(crate) fn gdal_average_with_origin(
                 line[dx0 + c] = Some(replace(v));
             }
         }
+        write(k, &averages, to);
+        if averages.capacity() <= AVERAGES_KEPT {
+            AVERAGES.set(averages);
+        }
     });
-    Ok(res)
 }
 
 /// Peak area/convolution scratch, including concurrent rows and vector growth.

@@ -1933,7 +1933,7 @@ fn check_working_set_or_clear_batch(base_bytes: Option<usize>, batch: &mut Batch
 
 /// Bytes retained outside `SourceRead::values` while `SourceRead::read_with_retained` runs.
 ///
-/// `resampling_values` adds `s.values.byte_len()` itself, so:
+/// `check_resampling_bytes` adds `s.values.byte_len()` itself, so:
 /// - Single-band reads (`owned_ds_bytes = Some(ds_bytes)`) charge `retained + cached_batch_bytes`
 ///   when borrowing directly from `ds`, or add `ds_bytes` when `data` holds an owned transformed
 ///   plane.
