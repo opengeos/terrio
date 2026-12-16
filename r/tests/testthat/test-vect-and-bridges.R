@@ -130,6 +130,67 @@ test_that("Date attributes round-trip across GeoPackage, GeoJSON, and Shapefile"
   }
 })
 
+test_that("tr_vect point data.frames build points in core and preserve null geometries", {
+  pts <- data.frame(
+    x = c(1, NA_real_, 3),
+    y = c(2, 4, NA_real_),
+    label = c("a", "b", "c"),
+    stringsAsFactors = FALSE
+  )
+  v <- tr_vect(pts, crs = "EPSG:4326")
+  expect_s3_class(v, "terrio_vect")
+  expect_identical(dim(v), c(3L, 1L))
+  wkt <- as.data.frame(v, geom = "wkt")$geometry
+  expect_identical(is.na(wkt), c(FALSE, TRUE, TRUE))
+  expect_identical(wkt[1L], "POINT (1 2)")
+  expect_identical(as.data.frame(v)$label, c("a", "b", "c"))
+  if (requireNamespace("sf", quietly = TRUE)) {
+    s <- as_sf(v)
+    expect_identical(nrow(s), 3L)
+    expect_identical(as.logical(sf::st_is_empty(s)), c(FALSE, TRUE, TRUE))
+  }
+  expect_false(exists(".encode_point_wkb_le", envir = asNamespace("terrio"), inherits = FALSE))
+})
+
+test_that("[.terrio_vect subsets columns natively and preserves Date fields", {
+  d_vals <- as.Date(c("2024-01-15", "2025-06-30", NA))
+  v <- tr_vect(
+    data.frame(
+      x = c(-99, -98, -97),
+      y = c(19, 20, 21),
+      recorded = d_vals,
+      count = c(1L, 2L, NA_integer_),
+      active = c(TRUE, FALSE, NA),
+      label = c("a", "b", "c"),
+      stringsAsFactors = FALSE
+    ),
+    crs = "EPSG:4326"
+  )
+
+  rec <- v[, "recorded"]
+  expect_identical(names(rec), "recorded")
+  expect_identical(dim(rec), c(3L, 1L))
+  df_rec <- as.data.frame(rec)
+  expect_s3_class(df_rec$recorded, "Date")
+  expect_equal(df_rec$recorded, d_vals)
+  expect_identical(tr_crs(rec)$epsg, 4326L)
+
+  count <- v[, 2L]
+  expect_identical(names(count), "count")
+  expect_identical(as.data.frame(count)$count, c(1L, 2L, NA_integer_))
+
+  sub_lgl <- v[, c(TRUE, FALSE, FALSE, TRUE)]
+  expect_identical(names(sub_lgl), c("recorded", "label"))
+  expect_s3_class(as.data.frame(sub_lgl)$recorded, "Date")
+
+  expect_error(v[, 5L], "out of bounds")
+  expect_error(v[, 0L], "out of bounds")
+  expect_error(v[, "missing"], "Unknown field name")
+
+  # No available `sf`/GDAL fixture here produces a GeoPackage BLOB field; the
+  # Date class-preservation assertions above cover the native typed-column path.
+})
+
 test_that("inline WKT is recognised as core recognises it", {
   v <- tr_vect("POINTZ (1 2 3)", crs = "EPSG:4326")
   expect_identical(dim(v)[1L], 1L)

@@ -204,3 +204,32 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expect_match(paste(capture.output(print(r_named_back)), collapse = "\n"), "in-memory")
   expect_identical(names(r_named_back), names(r_eager_named))
 })
+
+test_that("per-layer vector CRS overrides survive layer switching and readRDS()", {
+  skip_if_not_installed("sf")
+
+  tf <- tempfile(fileext = ".gpkg")
+  on.exit(unlink(tf), add = TRUE)
+  layer_a <- sf::st_sf(id = 1L, geometry = sf::st_sfc(sf::st_point(c(0, 0)), crs = 4326))
+  layer_b <- sf::st_sf(id = 2L, geometry = sf::st_sfc(sf::st_point(c(1, 1)), crs = 3857))
+  sf::st_write(layer_a, tf, layer = "layer_a", quiet = TRUE)
+  sf::st_write(layer_b, tf, layer = "layer_b", quiet = TRUE)
+
+  v <- tr_vect(tf)
+  expect_identical(tr_list_layers(v), c("layer_a", "layer_b"))
+  expect_identical(tr_crs(v)$epsg, 4326L)
+  tr_crs(v) <- "EPSG:32615"
+  expect_identical(tr_crs(v)$epsg, 32615L)
+
+  vb <- tr_vect(v, layer = "layer_b")
+  expect_identical(tr_crs(vb)$epsg, 3857L)
+
+  tf_rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(tf_rds), add = TRUE)
+  saveRDS(vb, tf_rds)
+  vb_back <- readRDS(tf_rds)
+  expect_identical(tr_crs(vb_back)$epsg, 3857L)
+
+  va_back <- tr_vect(vb_back, layer = "layer_a")
+  expect_identical(tr_crs(va_back)$epsg, 32615L)
+})
