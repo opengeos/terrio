@@ -860,7 +860,8 @@ pub(crate) fn insert_within(handle: u64, ifd: usize, chunk: u32, samples: Decodi
 
 /// [`insert_within`] for a Zarr chunk decoded from a file with `stamp` by the array `owner`. The byte
 /// buffers of the chunks it evicts that no reader holds any longer are handed to `reuse` (after the
-/// lock is released) rather than freed, so that the caller's next chunk fills pages already mapped.
+/// lock is released) rather than freed, so that the caller's next chunk fills pages already mapped;
+/// evicted chunks of other sample types are dropped, as before.
 pub(crate) fn insert_stamped(
     handle: u64,
     ifd: usize,
