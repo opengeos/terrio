@@ -2301,7 +2301,7 @@ Used by:
 
 Used by:
 
-- [lzma-rust2 0.26.0](https://github.com/hasenbanck/lzma-rust2/)
+- [lzma-rust2 0.26.1](https://github.com/hasenbanck/lzma-rust2/)
 
 ```text
                                  Apache License
@@ -4907,7 +4907,7 @@ Used by:
 - [robust 1.2.0](https://github.com/georust/robust)
 - [roxmltree 0.21.1](https://github.com/RazrFalcon/roxmltree)
 - [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
-- [rustls 0.23.48](https://github.com/rustls/rustls)
+- [rustls 0.23.49](https://github.com/rustls/rustls)
 - [scopeguard 1.2.0](https://github.com/bluss/scopeguard)
 - [smallvec 1.16.3](https://github.com/servo/rust-smallvec)
 - [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait)
@@ -5973,7 +5973,7 @@ Used by:
 
 - [getrandom 0.2.17](https://github.com/rust-random/getrandom)
 - [getrandom 0.3.4](https://github.com/rust-random/getrandom)
-- [getrandom 0.4.3](https://github.com/rust-random/getrandom)
+- [getrandom 0.4.4](https://github.com/rust-random/getrandom)
 
 ```text
                               Apache License
@@ -6312,16 +6312,16 @@ Used by:
 - [pyo3 0.29.3](https://github.com/pyo3/pyo3)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [r-efi 5.3.0](https://github.com/r-efi/r-efi)
-- [r-efi 6.0.0](https://github.com/r-efi/r-efi)
+- [r-efi 7.2.0](https://github.com/r-efi/r-efi)
 - [rand 0.10.3](https://github.com/rust-random/rand)
 - [rstar 0.14.0](https://github.com/georust/rstar)
 - [rustc-hash 2.1.3](https://github.com/rust-lang/rustc-hash)
 - [rustls-graviola 0.4.6](https://github.com/ctz/graviola/)
 - [ryu 1.0.23](https://github.com/dtolnay/ryu)
 - [seq-macro 0.3.6](https://github.com/dtolnay/seq-macro)
-- [serde 1.0.229](https://github.com/serde-rs/serde)
-- [serde_core 1.0.229](https://github.com/serde-rs/serde)
-- [serde_derive 1.0.229](https://github.com/serde-rs/serde)
+- [serde 1.0.230](https://github.com/serde-rs/serde)
+- [serde_core 1.0.230](https://github.com/serde-rs/serde)
+- [serde_derive 1.0.230](https://github.com/serde-rs/serde)
 - [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [shlex 2.0.1](https://github.com/comex/rust-shlex)
 - [sif-itree 0.4.1](https://codeberg.org/adamreichold/sif-itree)
@@ -6423,7 +6423,7 @@ limitations under the License.
 
 Used by:
 
-- [chrono 0.4.45](https://github.com/chronotope/chrono)
+- [chrono 0.4.46](https://github.com/chronotope/chrono)
 
 ```text
 Rust-chrono is dual-licensed under The MIT License [1] and
@@ -8208,7 +8208,7 @@ THIS SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 Supercluster 8.0.1: ISC License
@@ -8237,7 +8237,7 @@ THIS SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 # MIT License
@@ -8938,7 +8938,7 @@ SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 MIT License
@@ -9242,7 +9242,7 @@ SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 MIT License
@@ -9402,7 +9402,7 @@ Used by:
 
 - [byteorder-lite 0.1.0](https://github.com/image-rs/byteorder-lite)
 - [byteorder 1.5.0](https://github.com/BurntSushi/byteorder)
-- [memchr 2.8.3](https://github.com/BurntSushi/memchr)
+- [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 
 ```text
 The MIT License (MIT)
