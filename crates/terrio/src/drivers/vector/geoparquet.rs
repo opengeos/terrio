@@ -1544,15 +1544,22 @@ impl GroupGeoStats {
     }
 }
 
-/// Finite Z and M ordinate ranges of `g`.
-fn geometry_zm_bounds(g: &Geometry) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
-    fn visit(g: &Geometry, z: &mut Option<[f64; 2]>, m: &mut Option<[f64; 2]>) {
+/// Finite Z and M ordinate ranges of `g`, matching the coordinates written by `write_iso_wkb`
+/// (which fills missing Z or M ordinates with `0.0` in mixed-dimension geometries).
+fn geometry_zm_bounds(g: &Geometry, has_z: bool, has_m: bool) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
+    fn visit(g: &Geometry, has_z: bool, has_m: bool, z: &mut Option<[f64; 2]>, m: &mut Option<[f64; 2]>) {
         let mut add = |c: &Coord| {
-            if let Some(zv) = c.z.filter(|v| v.is_finite()) {
-                GroupGeoStats::extend_range(z, [zv, zv]);
+            if has_z {
+                let zv = c.z.unwrap_or(0.0);
+                if zv.is_finite() {
+                    GroupGeoStats::extend_range(z, [zv, zv]);
+                }
             }
-            if let Some(mv) = c.m.filter(|v| v.is_finite()) {
-                GroupGeoStats::extend_range(m, [mv, mv]);
+            if has_m {
+                let mv = c.m.unwrap_or(0.0);
+                if mv.is_finite() {
+                    GroupGeoStats::extend_range(m, [mv, mv]);
+                }
             }
         };
         match g {
@@ -1573,13 +1580,13 @@ fn geometry_zm_bounds(g: &Geometry) -> (Option<[f64; 2]>, Option<[f64; 2]>) {
             Geometry::MultiSurface(ss) => ss.iter().flat_map(Surface::all_coords).for_each(&mut add),
             Geometry::GeometryCollection(gs) => {
                 for child in gs {
-                    visit(child, z, m);
+                    visit(child, has_z, has_m, z, m);
                 }
             }
         }
     }
     let (mut z, mut m) = (None, None);
-    visit(g, &mut z, &mut m);
+    visit(g, has_z, has_m, &mut z, &mut m);
     (z, m)
 }
 
@@ -1835,7 +1842,8 @@ impl ParquetEncoder {
                 match (&bb, wkb_bytes.as_deref(), t) {
                     (Some(b), Some(w), Some((_, z, m))) if w.len() >= 5 => {
                         let wkb_type = u32::from_le_bytes([w[1], w[2], w[3], w[4]]) as i32;
-                        let (z_bounds, m_bounds) = if z || m { g.map(geometry_zm_bounds).unwrap_or((None, None)) } else { (None, None) };
+                        let (z_bounds, m_bounds) =
+                            if z || m { g.map(|geom| geometry_zm_bounds(geom, z, m)).unwrap_or((None, None)) } else { (None, None) };
                         Some(RowGeoStat { x: [b.min_x, b.max_x], y: [b.min_y, b.max_y], z: z_bounds, m: m_bounds, wkb_type })
                     }
                     _ => None,
@@ -4298,6 +4306,18 @@ mod tests {
         let wgs_back = parse(wgs_bytes.to_vec(), "wgs").unwrap();
         assert_eq!(wgs_back.crs_epsg(), Some(4326));
         assert_eq!(wgs_back.geom_type, Some(GeometryType::Point));
+
+        // Mixed-dimension geometry: write_iso_wkb fills missing Z with 0.0, so zmin includes 0.0.
+        let mut mixed_z = Layer::new("mixed_z").with_epsg(4326);
+        mixed_z.push(Feature {
+            fid: 0,
+            geometry: Some(Geometry::LineString(vec![Coord::xyz(1.0, 2.0, 5.0), Coord::xy(3.0, 4.0)])),
+            attributes: vec![],
+        });
+        let mixed_bytes = bytes::Bytes::from(to_bytes_with(&mixed_z, &o).unwrap());
+        let mixed_meta = ParquetRecordBatchReaderBuilder::try_new(mixed_bytes).unwrap().metadata().clone();
+        let mixed_bb = mixed_meta.row_group(0).column(0).geo_statistics().unwrap().bounding_box().unwrap();
+        assert_eq!((mixed_bb.get_zmin(), mixed_bb.get_zmax()), (Some(0.0), Some(5.0)));
 
         // ONLY with explicit WRITE_COVERING_BBOX=YES keeps the covering column while omitting geo metadata.
         let only_bbox = write_opts(&[("USE_PARQUET_GEO_TYPES", "ONLY"), ("WRITE_COVERING_BBOX", "YES")]);
