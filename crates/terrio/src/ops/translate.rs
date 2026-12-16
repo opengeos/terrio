@@ -1511,7 +1511,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // keep their place, so the output is the one translated from the whole.
     // Only two kinds of source are cut. One is a source whose windows read the parts they cover
     // (`reads_by_window`): a GeoTIFF, a COG, PNG, JPEG, GeoPackage, HFA, or a VRT of such sources
-    // copied or resampled by window. The other is a Zarr store: a window reads only the chunks it
+    // copied or read by nearest neighbour. The other is a Zarr store: a window reads only the chunks it
     // covers, even in a group that lists its arrays (which reports `false` because it is written
     // from the whole read). Any other source is still read whole, at a level too. That includes
     // a VRT of warped or pansharpened sources, since a warp of part of it need not be the part of

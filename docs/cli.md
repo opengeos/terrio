@@ -1119,8 +1119,9 @@ A window past the raster's edges, or past the edges of the level read alone, is 
 resolution (or from that level) from the part of it the window covers and the pixels around it
 that the resampling kernels reach (a few, more when downsampling), with the same pixels as from the
 whole raster. This applies to sources read by window (GeoTIFF, COG, PNG, JPEG, GeoPackage, HFA
-and a VRT of such sources) and to Zarr stores; other sources, including a VRT of warped or
-pansharpened sources, are still read whole.
+and a VRT of such sources, each copied or read by nearest neighbour) and to Zarr stores; other
+sources, including a VRT of warped, pansharpened or otherwise resampled sources, are still read
+whole.
 
 A COG output of a translation that changes nothing (no window, band selection, type, scaling, size,
 nodata, CRS or bounds) copies the overviews of a GeoTIFF source with no mask, as
