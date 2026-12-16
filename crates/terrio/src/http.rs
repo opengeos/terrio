@@ -4434,9 +4434,13 @@ impl Shared {
     /// budget counts them the same way, so the plan made room for is fetched in one batch.
     /// Returns whether the plan fits.
     fn make_room(&mut self, plan: &[u64], ranges: &[(u64, u64)]) -> bool {
+        let need = Self::fetched_blocks(plan) as usize;
+        // Before the spans, which take as much memory as the ranges.
+        if need > self.cache_blocks() {
+            return false;
+        }
         let spans = block_spans(ranges, self.block_size);
         let covered = |b: u64| in_spans(&spans, b);
-        let need = Self::fetched_blocks(plan) as usize;
         if need + self.blocks.keys().filter(|&&b| covered(b)).count() > self.cache_blocks() {
             return false;
         }
