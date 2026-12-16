@@ -117,6 +117,28 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   from the level above it a strip at a time. Ground control points, RPCs, complex data and
   rotated transforms are written from the whole array. `to_raster` writes a new store only: to write a region of an existing store or append
   to one, use xarray's `to_zarr` with `region=` or `append_dim=`.
+- **Icechunk.** The arrays of an [Icechunk](https://icechunk.io/) repository (Zarr with commits, branches
+  and tags) are opened by xarray through the `icechunk` package, and `.terrio` then works on them; they
+  are written the same way. `terrio.open_raster` and the CLI read a repository too, at the last
+  commit of `main` (see [Icechunk](formats.md#icechunk)); xarray also opens other branches, tags and
+  commits. The example needs the `icechunk` package, which `terrio[xarray]` does not install:
+  `pip install icechunk`.
+
+  ```python
+  import icechunk
+  import xarray as xr
+  import terrio.xarray
+
+  repo = icechunk.Repository.create(icechunk.local_filesystem_storage("dem.icechunk"))
+  session = repo.writable_session("main")
+  dem = terrio.xarray.open_rasterio("dem.tif").to_dataset(name="dem")
+  dem.to_zarr(session.store, consolidated=False)
+  session.commit("First version")
+
+  store = repo.readonly_session("main").store  # or tag="v1", or snapshot_id="..."
+  dem = xr.open_zarr(store, consolidated=False, decode_coords="all")["dem"]
+  dem.terrio.reproject("EPSG:4326").terrio.to_raster("dem_4326.tif")
+  ```
 
 ## STAC items as a cube
 
