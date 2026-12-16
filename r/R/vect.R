@@ -250,10 +250,8 @@ tr_vect <- function(
   if (length(geom_cols) != 2L || !all(geom_cols %in% cn)) {
     stop(sprintf("`geom_cols` must name two columns of `x`; it has %s.", paste(cn, collapse = ", ")), call. = FALSE)
   }
-  # A factor column gives its labels, not its level codes; numbers stay as they are.
-  coord <- function(v) as.double(if (is.factor(v)) as.character(v) else v)
-  xs <- coord(df[[geom_cols[1L]]])
-  ys <- coord(df[[geom_cols[2L]]])
+  xs <- .coord_double(df[[geom_cols[1L]]])
+  ys <- .coord_double(df[[geom_cols[2L]]])
   wkb_list <- Map(.encode_point_wkb_le, xs, ys)
   attr_df <- df[, setdiff(cn, geom_cols), drop = FALSE]
   .vect_from_wkb_and_df(wkb_list, attr_df, crs = crs, layer_name = "points")
@@ -423,3 +421,7 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   }
   sub_v
 }
+
+# Coordinates as doubles: a factor column gives its labels, not its level codes; numbers stay
+# as they are.
+.coord_double <- function(v) as.double(if (is.factor(v)) as.character(v) else v)

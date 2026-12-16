@@ -14,5 +14,7 @@ rust_dir="$1"
 root_lock="${rust_dir}/../../../Cargo.lock"
 [ -f "${root_lock}" ] || exit 0
 cp "${root_lock}" "${rust_dir}/Cargo.lock"
-cargo update --quiet --offline --workspace --manifest-path "${rust_dir}/Cargo.toml" 2>/dev/null ||
+if ! cargo update --quiet --offline --workspace --manifest-path "${rust_dir}/Cargo.toml" 2>/dev/null; then
+  echo "sync-lock.sh: resolving the R crate's own dependencies online"
   cargo update --quiet --workspace --manifest-path "${rust_dir}/Cargo.toml"
+fi

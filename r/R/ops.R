@@ -156,8 +156,8 @@ tr_transform_points <- function(x, src_crs, dst_crs) {
       call. = FALSE
     )
   }
-  xs <- as.double(xy[, xy_cols[1L], drop = TRUE])
-  ys <- as.double(xy[, xy_cols[2L], drop = TRUE])
+  xs <- .coord_double(xy[, xy_cols[1L], drop = TRUE])
+  ys <- .coord_double(xy[, xy_cols[2L], drop = TRUE])
   out <- tr_project_xy_impl(xs, ys, as.character(src_crs)[1L], as.character(dst_crs)[1L])
   if (is_df) {
     res_df <- xy

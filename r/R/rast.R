@@ -36,7 +36,8 @@
       })
     } else {
       stop(
-        "This raster was built in memory and did not survive `saveRDS()`/`readRDS()`. ",
+        "This raster was built in memory, or derived from another (a crop, warp, window or DEM ",
+        "result), and did not survive `saveRDS()`/`readRDS()`. ",
         "Write it with `tr_write()` before saving, and save the file path.",
         call. = FALSE
       )
@@ -371,7 +372,8 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 #' - `tr_res()`: Named numeric vector `c(xres, yres)`.
 #' - `tr_crs()`: Named list of class `"terrio_crs"` containing `input`, `wkt`,
 #'   `proj4`, `projjson`, `epsg`, `is_geographic`, and `is_empty`.
-#' - `tr_overviews()`: `data.frame` of overview `(width, height)` levels.
+#' - `tr_overviews()`: `data.frame` of overview `(width, height)` levels. A raster
+#'   read with `lazy = FALSE`, or derived from another, reports none.
 #' - `tr_info()`: Parsed metadata list (or raw JSON list if `jsonlite` is not
 #'   installed).
 #' @export

@@ -159,7 +159,7 @@ test_that("coordinates and grid sizes are read by name, never by guessed positio
   expect_identical(dim(tr_warp(r, res = c(y = 2, x = 1))), c(2L, 4L, 1L))
 })
 
-test_that("review fixes: named points, mask needs polygons, bad indices, lat/lon matrices, safe overwrite", {
+test_that("points keep names, mask needs polygons, bad indices error, lat/lon matrices, overwrite is staged", {
   p <- tr_transform_points(c(y = 0, x = 10), src_crs = "EPSG:4326", dst_crs = "EPSG:4326")
   expect_equal(unname(p[1, ]), c(10, 0))
 
@@ -180,7 +180,7 @@ test_that("review fixes: named points, mask needs polygons, bad indices, lat/lon
   expect_identical(readBin(tf, "raw", file.size(tf)), before)
 })
 
-test_that("review fixes: shapefile overwrite keeps sidecars in step, crs applies to sf input", {
+test_that("shapefile overwrite keeps sidecars in step and crs applies to sf input", {
   d <- tempfile("shp")
   dir.create(d)
   on.exit(unlink(d, recursive = TRUE), add = TRUE)
@@ -212,7 +212,7 @@ test_that("a bbox in another CRS than the raster is an error in tr_crop", {
   expect_equal(dim(tr_crop(r, b3857))[1:2], c(4L, 4L))
 })
 
-test_that("review fixes: raster y in another CRS, factor coordinates, refused read filters", {
+test_that("crop refuses a raster y in another CRS, factor coordinates read by label, unused read filters refused", {
   r <- tr_rast(matrix(1:100, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:3857")
   y4326 <- tr_rast(matrix(1:4, 2, 2), ext = c(xmin = 1, ymin = 1, xmax = 2, ymax = 2), crs = "EPSG:4326")
   expect_error(tr_crop(r, y4326), "CRS differs")
@@ -227,7 +227,7 @@ test_that("review fixes: raster y in another CRS, factor coordinates, refused re
   expect_error(tr_vect(cbind(x = 1:3, y = 1:3), max_features = 1L), "apply only")
 })
 
-test_that("review fixes: geom_cols checked, numeric coordinates exact, cog with another driver refused", {
+test_that("geom_cols must name columns, numeric coordinates stay exact, cog with another driver refused", {
   df <- data.frame(lon = 0.1 + 0.2, lat = 1)
   expect_error(tr_vect(df, geom_cols = c("lng", "lat")), "geom_cols")
   v <- tr_vect(df, crs = "EPSG:4326")
@@ -236,7 +236,7 @@ test_that("review fixes: geom_cols checked, numeric coordinates exact, cog with 
   expect_error(tr_write(r, tempfile(fileext = ".png"), driver = "PNG", cog = TRUE), "conflicts")
 })
 
-test_that("review fixes: multi-band weights and file-read arguments are refused", {
+test_that("multi-band weights and arguments a file read would drop are refused", {
   r <- tr_rast(matrix(1:100, 10, 10), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
   w2 <- tr_rast(array(1, c(10, 10, 2)), ext = c(xmin = 0, ymin = 0, xmax = 10, ymax = 10), crs = "EPSG:4326")
   zones <- tr_vect("POLYGON ((1 1, 9 1, 9 9, 1 9, 1 1))", crs = "EPSG:4326")
@@ -252,7 +252,7 @@ test_that("review fixes: multi-band weights and file-read arguments are refused"
   expect_error(tr_vect(g, crs = "EPSG:3857"), "carry their own")
 })
 
-test_that("review fixes: bad overview factors, a saved raster whose file is gone", {
+test_that("bad overview factors are refused and a saved raster whose file is gone names it", {
   r <- tr_rast(matrix(1:64, 8, 8), ext = c(xmin = 0, ymin = 0, xmax = 8, ymax = 8), crs = "EPSG:4326")
   expect_error(tr_write(r, tempfile(fileext = ".tif"), overviews = -2L), ">= 2")
   expect_error(tr_write(r, tempfile(fileext = ".tif"), overviews = 1L), ">= 2")
@@ -265,7 +265,7 @@ test_that("review fixes: bad overview factors, a saved raster whose file is gone
   expect_error(dim(readRDS(rds)), "Can't reopen")
 })
 
-test_that("review fixes: band names count, named matrix columns, vector paths without jsonlite", {
+test_that("band names match the band count, named matrices name coordinates, vector paths found without jsonlite", {
   expect_error(tr_rast(array(1, c(2, 2, 3)), names = "a"), "1 value\\(s\\) for 3 band")
   expect_error(tr_vect(cbind(id = 1:3, value = 4:6)), "coordinate columns")
   expect_equal(unname(tr_ext(tr_vect(cbind(1:3, 4:6))))[c(1, 3)], c(1, 3))
@@ -282,4 +282,11 @@ test_that("review fixes: band names count, named matrix columns, vector paths wi
   local_mocked_bindings(tr_info = unparsed)
   expect_s3_class(as_terrio(g), "terrio_vect")
   expect_s3_class(as_terrio(f), "terrio_rast")
+})
+
+test_that("tr_transform_points() reads factor coordinates by label", {
+  df <- data.frame(x = factor(c("10", "20")), y = factor(c("5", "6")))
+  out <- tr_transform_points(df, "EPSG:4326", "EPSG:4326")
+  expect_equal(out$x, c(10, 20))
+  expect_equal(out$y, c(5, 6))
 })
