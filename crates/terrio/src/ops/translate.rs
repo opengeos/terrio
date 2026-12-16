@@ -1370,10 +1370,10 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // ground coordinates for a level placed apart), the output's geotransform from its own, and,
     // without an output size, explicit level numbers use its resolution.
     // AUTO-n keeps the full-resolution output size, as GDAL 3.13.3 does.
-    // `level_gcps`: the source's GCPs on the level's grid, as its window reads (`read_window`) give
-    // them, which `set_geo_transform` clears from `level_header`; a part of the level translated
-    // alone takes them from there, as the level read whole does.
-    let (level_header, level_options, own_grid, level_gcps) = match level {
+    // The level's header keeps the source's GCPs on the level's grid, as its window reads
+    // (`read_window`) and GDAL's overview datasets give them. `set_geo_transform` clears them, so
+    // they are scaled before and set back after.
+    let (level_header, level_options, own_grid) = match level {
         Some(i) => {
             let (lw, lh) = overviews[i];
             let (w, h) = (header.raster.cols as f64, header.raster.rows as f64);
@@ -1390,9 +1390,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 })
                 .collect();
             lh_ds.set_geo_transform(src.level_geo_transform(Some(i))?);
-            for g in &mut lh_ds.gcps {
-                (g.pixel, g.line) = (g.pixel * lw as f64 / w, g.line * lh as f64 / h);
-            }
+            lh_ds.gcps = level_gcps;
             let (x, y, xs, ys) = full.win;
             // The window on the level's own grid: scaled, or, for an explicit window of a level
             // placed apart from the scaled full resolution (a GeoZarr multiscales level's own
@@ -1430,9 +1428,9 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 out_size: Some((Size::Pixels(ow), Size::Pixels(oh))),
                 ..o.clone()
             };
-            (lh_ds, lo, own_grid, level_gcps)
+            (lh_ds, lo, own_grid)
         }
-        None => (header, o.clone(), false, Vec::new()),
+        None => (header, o.clone(), false),
     };
     let resampling = o.resampling.unwrap_or_default();
     let nearest = resampling == Resampling::Nearest;
@@ -1457,7 +1455,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     let (ow, oh) = geom.size;
     let (x, y, xs, ys) = geom.win;
     // The dataset items of the source, which a window read may not carry: an explicit level
-    // (`-ovr`) keeps them too, `level_header` taking only the level's size and geotransform. The
+    // (`-ovr`) keeps them too, `level_header` taking only the level's size, geotransform and GCPs. The
     // window is compared with the level's size exactly, as `GDALTranslate` compares its window
     // scaled to the level (by the same divisions) with it.
     let level_size = (level_header.raster.cols, level_header.raster.rows);
@@ -1542,14 +1540,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         let mut out = match (crop, level) {
             (Some(c), _) => {
                 let part = src.read_window(c, &crate::WindowOptions { bands: Vec::new(), overview: level })?;
-                let placed;
-                let whole = if level.is_some() && !level_gcps.is_empty() {
-                    placed = RasterDataset { gcps: level_gcps, ..level_header.clone() };
-                    &placed
-                } else {
-                    &level_header
-                };
-                let placement = Placement { whole, col0: c.x, row0: c.y };
+                let placement = Placement { whole: &level_header, col0: c.x, row0: c.y };
                 translate_pixels(&part, &level_options, None, OverviewSelection::Auto, Some(placement))?
             }
             (None, Some(i)) => {
@@ -2038,10 +2029,10 @@ mod tests {
         }
     }
 
-    /// A part of a level translated alone keeps the source's GCPs, on the level's grid, as the
-    /// level read whole does.
+    /// A window of a level translated alone, past its edge or inside it, keeps the source's GCPs
+    /// on the level's grid, as the level read whole does.
     #[test]
-    fn level_windows_past_the_edge_keep_the_gcps() {
+    fn level_windows_keep_the_gcps() {
         use crate::ops::overview::{OverviewOptions, add_overviews};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gcps.tif");
@@ -2058,7 +2049,7 @@ mod tests {
         assert_eq!(src.header().gcps.len(), 4);
         let (lw, lh) = src.overviews()[0];
         let level = src.read_window(crate::Window::full(lw, lh), &crate::WindowOptions { bands: Vec::new(), overview: Some(0) }).unwrap();
-        for (window, method) in [(-16.0, 20.0, 64.0, 40.0), (200.0, 150.0, 120.0, 90.0)]
+        for (window, method) in [(-16.0, 20.0, 64.0, 40.0), (200.0, 150.0, 120.0, 90.0), (40.0, 30.0, 128.0, 100.0)]
             .into_iter()
             .flat_map(|w| [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic].map(|m| (w, m)))
         {
@@ -2177,6 +2168,7 @@ mod tests {
             ..Default::default()
         }];
         source.metadata_domains = vec![(Some(0), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "4".into())])];
+        source.raster.metadata = vec![("SITE".into(), "north".into())];
         let options = crate::RasterWriteOptions { tile_size: Some(16), ..Default::default() };
         crate::write_raster_dataset(&source, tif.to_str().unwrap(), &options).unwrap();
         let entries: String = (0..16u8).map(|i| format!(r#"<Entry c1="{}" c2="{}" c3="{i}" c4="255"/>"#, i * 16, 255 - i * 16)).collect();
@@ -2186,6 +2178,7 @@ mod tests {
             format!(
                 r#"<VRTDataset rasterXSize="{cols}" rasterYSize="{rows}">
   <GeoTransform>100, 10, 0, 200, 0, -10</GeoTransform>
+  <Metadata><MDI key="SITE">north</MDI></Metadata>
   <Metadata domain="CUSTOM"><MDI key="A">1</MDI></Metadata>
   <VRTRasterBand dataType="Byte" band="1">
     <Description>classes</Description>
@@ -2205,7 +2198,11 @@ mod tests {
         for path in [&tif, &vrt] {
             let mut src = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
             assert_eq!(src.header().color_table.len(), 16, "{path:?}");
-            let read = src.read().unwrap();
+            // The whole read, with the dataset items a read does not carry (as `plan_lazy` takes
+            // them from the header).
+            let mut read = src.read().unwrap();
+            read.raster.metadata = src.header().raster.metadata.clone();
+            assert_eq!(read.raster.metadata, [("SITE".to_string(), "north".to_string())], "{path:?}");
             let cases = windows.iter().flat_map(|&w| sizes.iter().map(move |&size| (w, size)));
             for ((window, size), selection) in cases.flat_map(|c| [(c, OverviewSelection::Auto), (c, OverviewSelection::None)]) {
                 let case = format!("{path:?} {window:?} {size:?} {selection:?}");
@@ -2219,6 +2216,7 @@ mod tests {
                 assert_eq!(out.band_metadata, expected.band_metadata, "{case}");
                 assert_eq!(out.band_nodata, expected.band_nodata, "{case}");
                 assert_eq!(out.metadata_domains, expected.metadata_domains, "{case}");
+                assert_eq!(out.raster.metadata, expected.raster.metadata, "{case}");
                 assert_eq!(out.gcps, expected.gcps, "{case}");
                 assert_eq!(out.raster.crs, expected.raster.crs, "{case}");
             }
