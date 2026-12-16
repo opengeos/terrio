@@ -132,22 +132,23 @@ test_that("Date attributes round-trip across GeoPackage, GeoJSON, and Shapefile"
 
 test_that("tr_vect point data.frames build points in core and preserve null geometries", {
   pts <- data.frame(
-    x = c(1, NA_real_, 3),
-    y = c(2, 4, NA_real_),
-    label = c("a", "b", "c"),
+    x = c(1, NA_real_, NaN, 3),
+    y = c(2, 4, 5, NA_real_),
+    label = c("a", "b", "c", "d"),
     stringsAsFactors = FALSE
   )
   v <- tr_vect(pts, crs = "EPSG:4326")
   expect_s3_class(v, "terrio_vect")
-  expect_identical(dim(v), c(3L, 1L))
+  expect_identical(dim(v), c(4L, 1L))
   wkt <- as.data.frame(v, geom = "wkt")$geometry
-  expect_identical(is.na(wkt), c(FALSE, TRUE, TRUE))
+  expect_identical(is.na(wkt), c(FALSE, TRUE, TRUE, TRUE))
   expect_identical(wkt[1L], "POINT (1 2)")
-  expect_identical(as.data.frame(v)$label, c("a", "b", "c"))
+  expect_true(all(is.finite(as.numeric(tr_ext(v)))))
+  expect_identical(as.data.frame(v)$label, c("a", "b", "c", "d"))
   if (requireNamespace("sf", quietly = TRUE)) {
     s <- as_sf(v)
-    expect_identical(nrow(s), 3L)
-    expect_identical(as.logical(sf::st_is_empty(s)), c(FALSE, TRUE, TRUE))
+    expect_identical(nrow(s), 4L)
+    expect_identical(as.logical(sf::st_is_empty(s)), c(FALSE, TRUE, TRUE, TRUE))
   }
   expect_false(exists(".encode_point_wkb_le", envir = asNamespace("terrio"), inherits = FALSE))
 })
@@ -183,12 +184,13 @@ test_that("[.terrio_vect subsets columns natively and preserves Date fields", {
   expect_identical(names(sub_lgl), c("recorded", "label"))
   expect_s3_class(as.data.frame(sub_lgl)$recorded, "Date")
 
+  expect_identical(names(v[, -1L]), c("count", "active", "label"))
+  expect_identical(names(v[, -c(1L, 3L)]), c("count", "label"))
+  expect_error(v[, c(1L, -2L)], "mix positive and negative")
+  expect_error(v[, -5L], "out of range")
   expect_error(v[, 5L], "out of bounds")
   expect_error(v[, 0L], "out of bounds")
   expect_error(v[, "missing"], "Unknown field name")
-
-  # No available `sf`/GDAL fixture here produces a GeoPackage BLOB field; the
-  # Date class-preservation assertions above cover the native typed-column path.
 })
 
 test_that("inline WKT is recognised as core recognises it", {

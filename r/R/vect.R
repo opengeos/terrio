@@ -68,16 +68,25 @@
         call. = FALSE
       )
     }
+    target_lyr <- if (nzchar(alyr)) alyr else h$active_layer_name()
     crs_overrides <- x$crs_overrides %||% list()
     for (lyr in names(crs_overrides)) {
       h <- h$with_active_layer(lyr)$with_crs(as.character(crs_overrides[[lyr]])[1L])
     }
-    if (nzchar(alyr) && !identical(alyr, h$active_layer_name())) {
-      h <- h$with_active_layer(alyr)
+    if (!identical(target_lyr, h$active_layer_name())) {
+      h <- h$with_active_layer(target_lyr)
     }
     x$handle <- h
   }
   x$handle
+}
+
+.vect_with_crs <- function(x, crs_str) {
+  h <- .vect_handle(x)
+  h_new <- h$with_crs(crs_str)
+  ov <- x$crs_overrides %||% list()
+  ov[[h$active_layer_name()]] <- crs_str
+  .clone_terrio_vect_meta(x, h_new, crs_overrides = ov)
 }
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
@@ -465,11 +474,21 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
       if (anyNA(idx)) {
         stop("Invalid column subscript: `NA` is not permitted.", call. = FALSE)
       }
-      idx
+      if (any(idx < 0L)) {
+        if (any(idx > 0L)) {
+          stop("Cannot mix positive and negative column subscripts.", call. = FALSE)
+        }
+        if (any(idx == 0L) || any(abs(idx) > length(fnames))) {
+          stop(sprintf("Column index out of range: the layer has %d fields.", length(fnames)), call. = FALSE)
+        }
+        seq_along(fnames)[idx]
+      } else {
+        idx
+      }
     } else {
       stop("Invalid column subscript type.", call. = FALSE)
     }
-    return(.new_terrio_vect(.vect_handle(sub_v)$subset_cols(as.integer(col_idx))))
+    return(.new_terrio_vect(.vect_handle(sub_v)$subset_cols(col_idx)))
   }
   sub_v
 }

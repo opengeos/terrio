@@ -232,4 +232,13 @@ test_that("per-layer vector CRS overrides survive layer switching and readRDS()"
 
   va_back <- tr_vect(vb_back, layer = "layer_a")
   expect_identical(tr_crs(va_back)$epsg, 32615L)
+
+  # Default active_layer ("") must still be restored after replaying overrides on another layer.
+  v_default <- tr_vect(tf)
+  v_default$crs_overrides <- list(layer_b = "EPSG:32615")
+  saveRDS(v_default, tf_rds)
+  v_default_back <- readRDS(tf_rds)
+  expect_identical(tr_crs(v_default_back)$epsg, 4326L)
+  expect_identical(as.data.frame(v_default_back)$id, 1L)
+  expect_identical(tr_crs(tr_vect(v_default_back, layer = "layer_b"))$epsg, 32615L)
 })

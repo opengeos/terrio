@@ -90,30 +90,24 @@ fn decode_attribute_columns(
         return Err(savvy::Error::new("Attribute column names, types, and values lists must have identical lengths"));
     }
 
-    for (nm, ty) in col_names.iter().zip(col_types.iter()) {
-        let ftype = match ty {
-            "integer" => FieldType::Integer,
-            "double" => FieldType::Float,
-            "logical" => FieldType::Boolean,
-            "date" => FieldType::Date,
-            _ => FieldType::Text,
-        };
-        layer.add_field(FieldDef::new(nm, ftype));
-    }
-
     let cols_vec: Vec<Sexp> = cols_list.values_iter().collect();
     let mut decoded_cols = Vec::with_capacity(n_cols);
-    for (col_idx, ty) in col_types.iter().enumerate() {
+    for (col_idx, (nm, ty)) in col_names.iter().zip(col_types.iter()).enumerate() {
         let col_sexp_ref = cols_vec.get(col_idx).ok_or_else(|| savvy::Error::new("Missing attribute column"))?;
         let col_sexp = Sexp(col_sexp_ref.0);
-        let dc = match ty {
-            "integer" => DecodedCol::Int(IntegerSexp::try_from(col_sexp)?),
-            "double" => DecodedCol::Real(RealSexp::try_from(col_sexp)?),
-            "logical" => DecodedCol::Logical(LogicalSexp::try_from(col_sexp)?),
+        let (ftype, dc) = match ty {
+            "integer" => (FieldType::Integer, DecodedCol::Int(IntegerSexp::try_from(col_sexp)?)),
+            "double" => (FieldType::Float, DecodedCol::Real(RealSexp::try_from(col_sexp)?)),
+            "logical" => (FieldType::Boolean, DecodedCol::Logical(LogicalSexp::try_from(col_sexp)?)),
+            "date" => {
+                let v = StringSexp::try_from(col_sexp)?;
+                let vals = v.iter().map(|s| if s.is_na() { None } else { Some(s.to_string()) }).collect();
+                (FieldType::Date, DecodedCol::Date(vals))
+            }
             _ => {
                 let v = StringSexp::try_from(col_sexp)?;
                 let vals = v.iter().map(|s| if s.is_na() { None } else { Some(s.to_string()) }).collect();
-                if ty == "date" { DecodedCol::Date(vals) } else { DecodedCol::Text(vals) }
+                (FieldType::Text, DecodedCol::Text(vals))
             }
         };
         let dc_len = match &dc {
@@ -125,9 +119,27 @@ fn decode_attribute_columns(
         if dc_len != n_feat {
             return Err(savvy::Error::new(format!("Attribute column length ({dc_len}) does not match geometry count ({n_feat})")));
         }
+        layer.add_field(FieldDef::new(nm, ftype));
         decoded_cols.push(dc);
     }
     Ok(decoded_cols)
+}
+
+fn init_layer_with_attrs(
+    layer_name: &str,
+    crs: &str,
+    col_names: StringSexp,
+    col_types: StringSexp,
+    cols_list: ListSexp,
+    n_feat: usize,
+) -> savvy::Result<(Layer, Vec<DecodedCol>)> {
+    let lname = if layer_name.trim().is_empty() { "layer" } else { layer_name };
+    let mut layer = Layer::new(lname);
+    if let Some(srs) = parse_srs_opt(crs)? {
+        srs.apply_to_layer(&mut layer);
+    }
+    let decoded_cols = decode_attribute_columns(&mut layer, col_names, col_types, cols_list, n_feat)?;
+    Ok((layer, decoded_cols))
 }
 
 fn attributes_for_row(decoded_cols: &[DecodedCol], row_idx: usize) -> savvy::Result<Vec<FieldValue>> {
@@ -204,12 +216,7 @@ impl TrVect {
         layer_name: &str,
     ) -> savvy::Result<Self> {
         let n_feat = wkb_list.len();
-        let lname = if layer_name.trim().is_empty() { "layer" } else { layer_name };
-        let mut layer = Layer::new(lname);
-        if let Some(srs) = parse_srs_opt(crs)? {
-            srs.apply_to_layer(&mut layer);
-        }
-        let decoded_cols = decode_attribute_columns(&mut layer, col_names, col_types, cols_list, n_feat)?;
+        let (mut layer, decoded_cols) = init_layer_with_attrs(layer_name, crs, col_names, col_types, cols_list, n_feat)?;
 
         let wkb_vec: Vec<Sexp> = wkb_list.values_iter().collect();
         for row_idx in 0..n_feat {
@@ -241,17 +248,12 @@ impl TrVect {
         if ys.len() != n_feat {
             return Err(savvy::Error::new(format!("Coordinate vectors must have equal length ({} vs {})", n_feat, ys.len())));
         }
-        let lname = if layer_name.trim().is_empty() { "layer" } else { layer_name };
-        let mut layer = Layer::new(lname);
-        if let Some(srs) = parse_srs_opt(crs)? {
-            srs.apply_to_layer(&mut layer);
-        }
-        let decoded_cols = decode_attribute_columns(&mut layer, col_names, col_types, cols_list, n_feat)?;
+        let (mut layer, decoded_cols) = init_layer_with_attrs(layer_name, crs, col_names, col_types, cols_list, n_feat)?;
 
         for row_idx in 0..n_feat {
             let x = xs.as_slice()[row_idx];
             let y = ys.as_slice()[row_idx];
-            let geom_opt = if x.is_na() || y.is_na() { None } else { Some(Geometry::point(x, y)) };
+            let geom_opt = if x.is_na() || x.is_nan() || y.is_na() || y.is_nan() { None } else { Some(Geometry::point(x, y)) };
             let attrs = attributes_for_row(&decoded_cols, row_idx)?;
             layer.push(Feature { fid: (row_idx + 1) as u64, geometry: geom_opt, attributes: attrs });
         }
