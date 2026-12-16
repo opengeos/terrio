@@ -796,7 +796,7 @@ let db = GpkgTables::open("data.gpkg", StoredTableLimits { max_rows: 1_000_000, 
 for table in db.tables() {
     println!("{} ({}): {} columns", table.name, table.kind.name(), table.columns.len());
 }
-let srs = db.table("gpkg_spatial_ref_sys").ok_or_else(|| terrio::Error::NotFound("no SRS table".into()))?;
+let srs = db.table("gpkg_spatial_ref_sys").ok_or_else(|| terrio::Error::InvalidArgument("no SRS table".into()))?;
 let column = srs.columns.iter().position(|c| c.name.eq_ignore_ascii_case("srs_id")).unwrap_or(0);
 for row in db.rows(&srs.name)? {
     let row = row?;

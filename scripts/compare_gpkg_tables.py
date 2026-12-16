@@ -213,8 +213,6 @@ def main():
     for name, path, with_gdal in cases:
         try:
             compared, differences = compare(path, args.terrio, with_gdal)
-            # The fixture's ALTER TABLE ADD COLUMN with a real default of a TEXT column is refused.
-            differences = [d for d in differences if not d.startswith("added_unread:")]
             status = "differs" if differences else "identical"
             detail = "; ".join(differences) or f"{compared} rows" + (", sqlite3 and GDAL" if with_gdal else ", sqlite3")
         except Exception:  # noqa: BLE001 - reported as a difference
