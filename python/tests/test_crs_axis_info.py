@@ -142,3 +142,15 @@ def test_axis_info_of_crs_unpickled_from_state_without_axes() -> None:
         assert restored.axis_info, code
         again = pickle.loads(pickle.dumps(restored))
         assert again.axis_info == crs.axis_info, code
+
+
+def test_axis_info_does_not_cache_a_failed_recomputation() -> None:
+    """An unreadable state without `axes` gives no axes now but is not cached as empty."""
+    restored = CRS.__new__(CRS)
+    restored.__setstate__({"info": {"wkt": "NOT A CRS"}, "input": "NOT A CRS"})
+    assert restored.axis_info == []
+    assert "axes" not in restored._info
+    # Once the state can be read, the axes come back.
+    restored._input = "EPSG:4326"
+    assert [a.abbrev for a in restored.axis_info] == ["Lat", "Lon"]
+    assert "axes" in restored._info

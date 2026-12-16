@@ -252,17 +252,25 @@ fn axes_from_node(root: &Node, def: Option<&Def>) -> Vec<AxisInfo> {
             ]
         };
         if def.is_some_and(Def::has_height) {
-            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", height_unit));
+            out.push(implied_ellipsoidal_height());
         }
         out
     } else {
         let mut out =
             vec![AxisInfo::new("Easting", "E", "east", default_unit.clone()), AxisInfo::new("Northing", "N", "north", default_unit)];
         if def.is_some_and(Def::has_height) {
-            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", height_unit));
+            out.push(implied_ellipsoidal_height());
         }
         out
     }
+}
+
+/// The ellipsoidal height of a 3D CRS whose WKT declares no axes: in metres whatever the
+/// horizontal unit, as GDAL 3.12.1's `PromoteTo3D` and PROJ 9.7.1's `CRS.to_3d()` give it (EPSG:2227,
+/// in US survey feet, gets a height in metres). A declared CS's height axis without its own unit
+/// takes the CS's length unit instead (see `height_unit` in [`axes_from_node`]).
+fn implied_ellipsoidal_height() -> AxisInfo {
+    AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0))
 }
 
 fn vertical_code_axes(code: u32) -> Vec<AxisInfo> {
@@ -834,10 +842,23 @@ mod tests {
 
     #[test]
     fn wkt_axis_nodes_take_precedence_over_proj4_extension() {
-        // Matches GDAL 3.13.3 / PROJ 9.9.0: explicit WKT AXIS nodes keep north-first order even
+        // Matches GDAL 3.13.3 / PROJ 9.9.0 (and GDAL 3.12.1 / PROJ 9.7.1): explicit WKT AXIS nodes
+        // keep north-first order even
         // when the WKT also carries EXTENSION["PROJ4", ...] without +axis=.
         let wkt = r#"PROJCS["Custom North-First",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],AXIS["Northing",NORTH],AXIS["Easting",EAST],EXTENSION["PROJ4","+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs"]]"#;
         let dirs: Vec<String> = SpatialRef::from_wkt(wkt).axes().into_iter().map(|a| a.direction).collect();
         assert_eq!(dirs, ["north", "east"]);
+    }
+
+    #[test]
+    fn implied_height_of_a_3d_crs_without_axes_is_in_metres() {
+        // GDAL 3.12.1 PromoteTo3D and PROJ 9.7.1 to_3d of a CRS in feet: horizontal axes in
+        // feet, ellipsoidal height in metres.
+        let wkt = r#"PROJCS["p",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["foot",0.3048]]"#;
+        let mut def = Def::from_wkt(wkt).unwrap();
+        def.promote_to_3d();
+        let root = wkt1::parse(wkt).unwrap();
+        let units: Vec<(String, String)> = axes_from_node(&root, Some(&def)).into_iter().map(|a| (a.abbrev, a.unit_name)).collect();
+        assert_eq!(units, [("E".to_string(), "foot".to_string()), ("N".into(), "foot".into()), ("h".into(), "metre".into())]);
     }
 }
