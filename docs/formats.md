@@ -1845,8 +1845,10 @@ geometry-column options to distinguish it from coordinate-like attributes.
   that another column has (a field, or the geometry or covering column) is refused before the
   output is created, where GDAL writes two columns of one name. Without a source option GDAL keeps
   the geometry column name of a GeoParquet source (`geom` stays `geom`); terrio
-  writes `geometry` unless `GEOMETRY_NAME` is given. A reader finds both columns through the `geo`
-  metadata or the Parquet `Geometry` logical type; a file with neither covering column nor native
+  writes `geometry` unless `GEOMETRY_NAME` is given. A reader finds the geometry column through
+  the `geo` metadata or the Parquet `Geometry` logical type. It finds the covering column only
+  through the `geo` metadata. A file with a covering column but no `geo` metadata is read with
+  that column's members as attributes. A file with neither covering column nor native
   geospatial statistics is read with a bounding box by testing each geometry, and no row group is
   skipped.
   `USE_PARQUET_GEO_TYPES=NO|YES|ONLY` (`NO` by default, as GDAL 3.13.3) controls whether WKB

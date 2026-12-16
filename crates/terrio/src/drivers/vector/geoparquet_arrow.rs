@@ -525,11 +525,17 @@ impl GeoParquetBatches {
             })
             .collect();
         let geom_index = index(&primary).filter(|_| !geo.is_null());
-        let filter = bbox.map(|rect| match covering.clone().filter(|(c, _)| index(c).is_some()) {
-            Some((c, members)) => (rect, Filter::Covering(c, members)),
-            None => (rect, geom_index.map_or(Filter::None, |g| Filter::Geometry(file_schema.field(g).name().clone()))),
+        let is_non_planar = primary_col["edges"].as_str().is_some_and(|e| !e.eq_ignore_ascii_case("planar"));
+        let filter = bbox.map(|rect| {
+            if is_non_planar {
+                return (rect, Filter::None);
+            }
+            match covering.clone().filter(|(c, _)| index(c).is_some()) {
+                Some((c, members)) => (rect, Filter::Covering(c, members)),
+                None => (rect, geom_index.map_or(Filter::None, |g| Filter::Geometry(file_schema.field(g).name().clone()))),
+            }
         });
-        let geometry_filter = geom_index.map(|g| Filter::Geometry(file_schema.field(g).name().clone()));
+        let geometry_filter = (!is_non_planar).then(|| geom_index.map(|g| Filter::Geometry(file_schema.field(g).name().clone()))).flatten();
         let mut read: Vec<usize> = wanted.clone();
         if let Some((_, Filter::Covering(c, _) | Filter::Geometry(c))) = &filter {
             read.extend(index(c));
@@ -820,7 +826,8 @@ fn geoarrow_field(f: &Field, col: &Value) -> Field {
             ext.insert("crs".into(), crs.clone());
         }
     }
-    if let Some(edges) = col.get("edges").filter(|e| e.as_str() == Some("spherical")) {
+    if let Some(edges) = col.get("edges").filter(|e| matches!(e.as_str(), Some("spherical" | "vincenty" | "thomas" | "andoyer" | "karney")))
+    {
         ext.insert("edges".into(), edges.clone());
     }
     let mut metadata = f.metadata().clone();
