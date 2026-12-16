@@ -180,7 +180,7 @@ pub fn tables(args: TablesArgs) -> terrio::Result<()> {
             let row = serde_json::json!({"rowid": row.rowid, "values": values});
             write!(out, "{}\n  {}", if i == 0 { "" } else { "," }, serde_json::to_string(&row).map_err(json_error)?)?;
         } else {
-            let values: Vec<String> = row.values.iter().map(ToString::to_string).collect();
+            let values: Vec<String> = row.values.iter().map(text_cell).collect();
             writeln!(out, "{}\t{}", row.rowid, values.join("\t"))?;
         }
     }
@@ -189,6 +189,32 @@ pub fn tables(args: TablesArgs) -> terrio::Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+/// A stored value as `gpkg-tables` prints it in text: its SQL literal, with each control character
+/// of a text value written as `char(N)` concatenated to the rest (`'a'||char(10)||'b'`), so that
+/// a row stays on one line and database content sends no terminal escapes.
+fn text_cell(value: &terrio::gpkg_tables::StoredValue) -> String {
+    let terrio::gpkg_tables::StoredValue::Text(text) = value else { return value.to_string() };
+    if !text.chars().any(char::is_control) {
+        return value.to_string();
+    }
+    let mut parts = Vec::new();
+    let mut run = String::new();
+    for c in text.chars() {
+        if c.is_control() {
+            if !run.is_empty() {
+                parts.push(format!("'{}'", std::mem::take(&mut run).replace('\'', "''")));
+            }
+            parts.push(format!("char({})", u32::from(c)));
+        } else {
+            run.push(c);
+        }
+    }
+    if !run.is_empty() {
+        parts.push(format!("'{}'", run.replace('\'', "''")));
+    }
+    parts.join("||")
 }
 
 /// A stored value as `gpkg-tables --json` prints it.

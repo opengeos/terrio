@@ -606,7 +606,8 @@ time as they are read: the rowid, then a value for each column.
 Values keep their SQLite storage class, as SQLite's `SELECT *` gives them and `typeof()` reports
 them: NULL, 64-bit signed integers, reals, text and blobs, not converted to vector field types.
 Text output writes them as SQL literals (`NULL`, `42`, `1.0`, `'it''s'`, `X'00FF'`, an
-infinity as `9.0e+999`). JSON output writes integers as JSON integers, reals as JSON numbers
+infinity as `9.0e+999`), a control character in text as `char(N)` (`'a'||char(10)||'b'`), so that
+each row is one line. JSON output writes integers as JSON integers, reals as JSON numbers
 with a fraction or an exponent (an infinity as `{"real": "inf"}`), text as strings and blobs as
 `{"blob": "<hex>"}`. As SQLite reads them:
 

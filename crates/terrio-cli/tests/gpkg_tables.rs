@@ -37,6 +37,11 @@ fn tables_and_rows_keep_their_storage_classes() {
 
     let output = run(&[&storage, "--table", "implicit", "--limit", "2"]);
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "rowid\tx\n1\t'row 0000'\n2\t'row 0001'\n");
+    // A control character in text is written as char(N): each row stays on one line.
+    let output = run(&[&storage, "--table", "mixed values"]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 14, "header and 13 rows");
+    assert!(text.contains("6\t6\t140737488355328\t5e-324\t'0x10'\t'a'||char(0)||'b'\tNULL\n"));
     let output = run(&[&storage, "--table", "implicit", "--max-rows", "2"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("max_rows (2)"));
