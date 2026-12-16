@@ -185,7 +185,7 @@ type Res<T> = std::result::Result<T, String>;
 enum Note {
     /// The text of a `/** */` comment.
     Documentation(String),
-    /// The value of `!!@ ili2db.dispName`.
+    /// The value of `!!@ ili2db.dispName`: never empty.
     DisplayName(String),
 }
 
@@ -228,8 +228,8 @@ fn lex(text: &str) -> Res<Lexed> {
     let (mut i, mut line) = (0usize, 1u32);
     let mut tokens: Vec<(Tok, u32)> = Vec::new();
     let mut notes: Vec<(usize, Note)> = Vec::new();
-    // The text of each `!!@` line, trimmed, with the index of the token that follows it.
-    let mut annotations: Vec<(usize, String)> = Vec::new();
+    // The text of each `!!@` line, with the index of the token that follows it.
+    let mut annotations: Vec<(usize, &[char])> = Vec::new();
     while i < c.len() {
         let ch = c[i];
         let next = c.get(i + 1).copied();
@@ -263,12 +263,13 @@ fn lex(text: &str) -> Res<Lexed> {
             // a database.
             '!' if next == Some('!') => {
                 let start = i;
-                while i < c.len() && c[i] != '\n' {
+                let annotation = c.get(start + 2) == Some(&'@');
+                // The text of an annotation is the rest of the line, up to a CR (alone or before the LF).
+                while i < c.len() && c[i] != '\n' && !(annotation && c[i] == '\r') {
                     i += 1;
                 }
-                if c.get(start + 2) == Some(&'@') {
-                    let text: String = c[start + 3..i].iter().collect();
-                    annotations.push((tokens.len(), text.trim_matches(|x| x <= ' ').to_string()));
+                if annotation {
+                    annotations.push((tokens.len(), &c[start + 3..i]));
                 }
             }
             // An explanation, `// ... //` (manual 2.2.6), is a comment too.
@@ -381,8 +382,8 @@ fn lex(text: &str) -> Res<Lexed> {
     let mut malformed = Vec::new();
     for group in annotations.chunk_by(|x, y| x.0 == y.0) {
         let at = group[0].0;
-        let joined: Vec<char> = group.iter().map(|g| g.1.as_str()).collect::<Vec<_>>().join(";").chars().collect();
-        match metavalue(&joined) {
+        let lines: Vec<&[char]> = group.iter().map(|g| g.1).collect();
+        match metavalue(&join_lines(&lines)) {
             Ok(Some(name)) => notes.push((at, Note::DisplayName(name))),
             Ok(None) => {}
             Err(()) => malformed.push(at),
@@ -392,36 +393,69 @@ fn lex(text: &str) -> Res<Lexed> {
     Ok(Lexed { tokens, end: line, notes, malformed })
 }
 
-/// The white space that ili2c 5.6.3 skips between the pairs of an annotation.
-fn blank(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\x0c' | '\r' | '\n')
+/// Every character up to U+0020 is dropped at both ends: of a whole annotation, of each of its lines
+/// and of a stored display name.
+fn trim(s: &[char]) -> &[char] {
+    let a = s.iter().position(|&x| x > ' ').unwrap_or(s.len());
+    let b = s.iter().rposition(|&x| x > ' ').map_or(a, |p| p + 1);
+    &s[a..b]
 }
 
-/// The `ili2db.dispName` of the `key=value; ...` pairs of a `!!@` annotation, as `ili2gpkg` reads
-/// it (observed with ili2gpkg 5.3.1 and ili2c 5.6.3): the last of two wins, a quoted value keeps its
-/// backslashes and loses the white space at its ends, and an empty one clears the name. `Err` when
-/// the text is not such pairs: a key that is not made of plain characters, an empty or a plain value
-/// with `=`, `,`, `"` or white space, a quote that does not close, or a `\` that is not `\"`, `\\` or
-/// `\uXXXX`.
+/// The `!!@` lines before one token: each one trimmed, then all joined with `;`, empty ones included.
+fn join_lines(lines: &[&[char]]) -> Vec<char> {
+    lines.iter().map(|l| trim(l)).collect::<Vec<_>>().join(&';')
+}
+
+/// What separates the parts of an annotation: a space, a tab or a form feed, and no other character.
+fn is_sep(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\x0c')
+}
+
+/// A character of an unquoted key or value: any but a separator, `"`, `,`, `;` and `=`.
+fn is_tok(c: char) -> bool {
+    !is_sep(c) && !matches!(c, '"' | ',' | ';' | '=')
+}
+
+/// The `ili2db.dispName` of the `key=value; ...` pairs of an annotation (the joined and trimmed text of
+/// its lines), as `ili2gpkg` 5.3.1 and `ili2c` 5.6.3 read it. `Ok(None)` when the pairs are well formed
+/// and give no name, `Err` when the tools refuse them. The key is case sensitive and the last of two
+/// wins; the value is stored as written between its quotes, escapes not decoded, without the characters
+/// up to U+0020 at its ends, and an empty one clears the name. A key or an unquoted value is made of
+/// token characters; a quoted one may hold anything but `"` and `\`, which only opens `\"`, `\\` or `\u`
+/// and four hexadecimal digits. The pairs are separated by `;`, which may repeat and may end the text but
+/// not start it.
 fn metavalue(c: &[char]) -> std::result::Result<Option<String>, ()> {
+    let c = trim(c);
     let skip = |mut i: usize| {
-        while c.get(i).copied().is_some_and(blank) {
+        while c.get(i).copied().is_some_and(is_sep) {
             i += 1;
         }
         i
     };
-    let plain = |i: usize| c[i..].iter().take_while(|&&x| !blank(x) && !"=;,\"".contains(x)).count();
+    let token = |i: usize| c[i..].iter().take_while(|&&x| is_tok(x)).count();
     let mut name = None;
-    let mut i = skip(0);
-    while i < c.len() {
-        let n = plain(i);
-        let key: String = c[i..i + n].iter().collect();
+    let mut i = 0;
+    let mut first = true;
+    loop {
+        i = skip(i);
+        if i >= c.len() {
+            break;
+        }
+        if c[i] == ';' {
+            if first {
+                return Err(());
+            }
+            i += 1;
+            continue;
+        }
+        let n = token(i);
+        let key = &c[i..i + n];
         i = skip(i + n);
         if n == 0 || c.get(i) != Some(&'=') {
             return Err(());
         }
         i = skip(i + 1);
-        let value: String = if c.get(i) == Some(&'"') {
+        let value = if c.get(i) == Some(&'"') {
             let start = i + 1;
             i = start;
             loop {
@@ -440,26 +474,25 @@ fn metavalue(c: &[char]) -> std::result::Result<Option<String>, ()> {
                 }
             }
             i += 1;
-            c[start..i - 1].iter().collect()
+            &c[start..i - 1]
         } else {
-            let n = plain(i);
+            let n = token(i);
             if n == 0 {
                 return Err(());
             }
             i += n;
-            c[i - n..i].iter().collect()
+            &c[i - n..i]
         };
-        if key == "ili2db.dispName" {
-            name = Some(value.trim_matches(|x| x <= ' ').to_string());
+        if key.iter().copied().eq("ili2db.dispName".chars()) {
+            let value: String = trim(value).iter().collect();
+            name = Some(value).filter(|v| !v.is_empty());
         }
         i = skip(i);
+        first = false;
         match c.get(i) {
             None => break,
-            Some(';') => {}
+            Some(';') => i += 1,
             Some(_) => return Err(()),
-        }
-        while c.get(i) == Some(&';') {
-            i = skip(i + 1);
         }
     }
     Ok(name)
@@ -505,8 +538,9 @@ struct Parser {
 impl Parser {
     /// Records that `ili2c` reads the annotation before the current token, which it refuses when it is
     /// not `key=value` pairs; the line is the one of the token that reads it, as `ili2c` reports. It reads
-    /// them where a model, topic, class, structure, association, view, function, constraint, attribute,
-    /// role, domain or enumeration element begins, and nowhere else.
+    /// them at the first token of a model, of a topic, class, structure, association, view, graphic or
+    /// function, of a constraint, of an attribute (`CONTINUOUS` or its name), and at the name of a unit,
+    /// a parameter, a domain, a role or an enumeration element; at no other token.
     fn reads(&mut self) {
         if self.refused.is_none() && self.malformed.binary_search(&self.i).is_ok() {
             // Without the text: a file that is not a model must not give its content back.
@@ -761,8 +795,8 @@ impl Parser {
                 self.i += 1;
                 self.domains(domains)
             }
-            "UNIT" | "PARAMETER" => self.section(),
-            "LINE" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "FORM") => self.section(),
+            "UNIT" | "PARAMETER" => self.section(true),
+            "LINE" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "FORM") => self.section(false),
             "FUNCTION" => {
                 self.reads();
                 self.skip_statement()
@@ -781,9 +815,19 @@ impl Parser {
             }
             "CONSTRAINTS" => {
                 let start = self.line();
+                // `CONSTRAINTS OF name = constraint; ...`: each constraint starts after the `=` or a `;`.
+                let (mut body, mut starts) = (false, false);
                 while !(self.is_kw("END") && matches!(self.peek_at(1), Some(Tok::Sym(";")))) {
                     if self.peek().is_none() {
                         return Err(format!("line {start}: CONSTRAINTS OF does not end with `END;`"));
+                    }
+                    if starts {
+                        self.reads();
+                        starts = false;
+                    }
+                    if (!body && self.is_sym("=")) || (body && self.is_sym(";")) {
+                        body = true;
+                        starts = true;
                     }
                     self.i += 1;
                 }
@@ -796,7 +840,8 @@ impl Parser {
 
     /// A section of statements that do not describe data (units, line forms, run time
     /// parameters): each ends with `;`, and the section with the keyword of the next definition.
-    fn section(&mut self) -> Res<()> {
+    /// `reads`: the annotation before the name that starts each statement is read (units and parameters).
+    fn section(&mut self, reads: bool) -> Res<()> {
         self.i += 1;
         while let Some(Tok::Id(k)) = self.peek() {
             if matches!(
@@ -823,6 +868,9 @@ impl Parser {
                     | "SYMBOLOGY"
             ) {
                 break;
+            }
+            if reads {
+                self.reads();
             }
             self.skip_statement()?;
         }
@@ -953,6 +1001,7 @@ impl Parser {
                             if self.peek().is_none() {
                                 return self.fail("PARAMETER does not end");
                             }
+                            self.reads();
                             self.skip_statement()?;
                         }
                     }
@@ -976,18 +1025,22 @@ impl Parser {
             Note::DisplayName(name) => Some(name.clone()),
             Note::Documentation(_) => None,
         });
-        names.last().filter(|n| !n.is_empty())
+        names.last()
     }
 
     fn attribute(&mut self) -> Res<Attribute> {
-        // `ili2c` reads the annotation once, before `CONTINUOUS SUBDIVISION` and not before the name.
+        // The annotation is read before `CONTINUOUS`, if there is one, and otherwise before the name; not
+        // before `SUBDIVISION` or before the name that follows `CONTINUOUS SUBDIVISION`.
+        let continuous = self.is_kw("CONTINUOUS");
+        if !continuous {
+            self.eat_kw("SUBDIVISION");
+        }
         self.reads();
         let display_name = self.display_name_here();
         // The grammar is `[CONTINUOUS] SUBDIVISION`: `CONTINUOUS` alone, or twice, is an error.
-        if self.eat_kw("CONTINUOUS") {
+        if continuous {
+            self.i += 1;
             self.expect_kw("SUBDIVISION")?;
-        } else {
-            self.eat_kw("SUBDIVISION");
         }
         let name = self.name()?;
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
@@ -2805,6 +2858,59 @@ mod tests {
     }
 
     #[test]
+    fn ili_an_annotation_is_read_at_the_first_token_of_each_definition() {
+        let head = "INTERLIS 2.3;\n";
+        let model = "MODEL M (en) AT \"u\" VERSION \"1\" =\n";
+        let class = "  CLASS C =\n   x : TEXT*5;\n  END C;\n";
+        // `@@` is where `!!@ nonsense` goes; the token after it is on the next line.
+        let read = [
+            "@@MODEL",
+            " UNIT\n@@ Cm [cm] = 0.01 [INTERLIS.m];\nEND M.\n",
+            " UNIT\n Cm [cm] = 0.01 [INTERLIS.m];\n@@ Dm [dm] = 0.1 [INTERLIS.m];\nEND M.\n",
+            " PARAMETER\n@@ pp : TEXT*3;\nEND M.\n",
+            " DOMAIN\n@@ D = TEXT*3;\nEND M.\n",
+            " DOMAIN\n D = (a,\n@@ b);\nEND M.\n",
+            "@@ FUNCTION Foo (a: TEXT) : TEXT;\nEND M.\n",
+            "@@ STRUCTURE S =\n y : TEXT*5;\n END S;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n@@   x : TEXT*5;\n  END C;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n   ATTRIBUTE\n@@   x : TEXT*5;\n  END C;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n@@   CONTINUOUS SUBDIVISION x : TEXT*5;\n  END C;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n   SUBDIVISION\n@@   x : TEXT*5;\n  END C;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n   PARAMETER\n@@   pr : TEXT*5;\n   pm : TEXT*5;\n  END C;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n   PARAMETER\n   pr : TEXT*5;\n@@   pm : TEXT*5;\n  END C;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n   x : TEXT*5;\n@@   MANDATORY CONSTRAINT x == \"a\";\n  END C;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n   x : TEXT*5;\n  END C;\n CONSTRAINTS OF C =\n@@  MANDATORY CONSTRAINT x == \"a\";\n END;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n   x : TEXT*5;\n  END C;\n CONSTRAINTS OF C =\n  MANDATORY CONSTRAINT x == \"a\";\n@@  MANDATORY CONSTRAINT x == \"b\";\n END;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n   x : TEXT*5;\n  END C;\n  CLASS D =\n  END D;\n@@  ASSOCIATION =\n   r1 -- C;\n   r2 -- D;\n  END;\n END T;\nEND M.\n",
+            " TOPIC T =\n  CLASS C =\n  END C;\n  CLASS D =\n  END D;\n  ASSOCIATION =\n@@   r1 -- C;\n   r2 -- D;\n  END;\n END T;\nEND M.\n",
+        ];
+        for body in read {
+            let text = if body == "@@MODEL" { format!("{head}@@{model}END M.\n") } else { format!("{head}{model}{body}") };
+            let line = text[..text.find("@@").unwrap()].matches('\n').count() + 2;
+            let models = parse(text.replace("@@", "!!@ nonsense\n").as_bytes()).unwrap();
+            assert_eq!(models[0].malformed, Some(format!("line {line}: failed to parse Metavalue")), "{body}");
+            assert_eq!(parse(text.replace("@@", "").as_bytes()).unwrap()[0].malformed, None, "{body}");
+        }
+        // Not at these tokens, where the annotation is dropped without an error.
+        let ignored = [
+            "@@ UNIT\n Cm [cm] = 0.01 [INTERLIS.m];\n".to_string(),
+            " DOMAIN D = TEXT*3;\n@@ PARAMETER\n pp : TEXT*3;\n".to_string(),
+            format!(" TOPIC\n@@ T =\n{class} END T;\n"),
+            format!(" TOPIC T =\n@@ OID AS INTERLIS.UUIDOID;\n{class} END T;\n"),
+            " TOPIC T =\n  CLASS\n@@ C =\n   x : TEXT*5;\n  END C;\n END T;\n".to_string(),
+            " TOPIC T =\n  CLASS C =\n   x : TEXT*5;\n@@  END C;\n END T;\n".to_string(),
+            " TOPIC T =\n  CLASS C =\n   CONTINUOUS\n@@   SUBDIVISION x : TEXT*5;\n  END C;\n END T;\n".to_string(),
+            " TOPIC T =\n  CLASS C =\n   CONTINUOUS SUBDIVISION\n@@   x : TEXT*5;\n  END C;\n END T;\n".to_string(),
+            " TOPIC T =\n  CLASS C =\n@@   SUBDIVISION x : TEXT*5;\n  END C;\n END T;\n".to_string(),
+            format!(" TOPIC T =\n{class} CONSTRAINTS\n@@ OF C =\n  MANDATORY CONSTRAINT x == \"a\";\n END;\n END T;\n"),
+        ];
+        for text in ignored {
+            let marked = format!("{head}{model}{}END M.\n", text.replace("@@", "!!@ nonsense\n"));
+            assert_eq!(parse(marked.as_bytes()).unwrap()[0].malformed, None, "{text}");
+        }
+    }
+
+    #[test]
     fn ili_the_annotations_before_a_token_are_one_joined_with_a_semicolon() {
         let model = |lines: &str| {
             format!(
@@ -2820,7 +2926,12 @@ mod tests {
         assert_eq!(name("!!@ a=1\n!!@ ili2db.dispName=A\n").as_deref(), Some("A"));
         assert_eq!(name("!!@ ili2db.dispName=\"A \n!!@  B\"\n").as_deref(), Some("A;B"));
         assert_eq!(name("!!@ a=1;\n!!@ ;ili2db.dispName=A\n").as_deref(), Some("A"));
-        assert_eq!(name("!!@ ili2db.dispName=A\n/** d */\n\n!!@ ili2db.dispName=\"\"\n"), Some(String::new()));
+        // A later empty name clears the earlier one: there is none.
+        assert_eq!(name("!!@ ili2db.dispName=A\n/** d */\n\n!!@ ili2db.dispName=\"\"\n"), None);
+        // Each line is trimmed of the characters up to U+0020 and ends at a CR, alone or before the LF.
+        assert_eq!(name("!!@ \x01ili2db.dispName=A\x1f\n").as_deref(), Some("A"));
+        assert_eq!(name("!!@ ili2db.dispName=A\r!!@ b=1\r\n").as_deref(), Some("A"));
+        assert!(lex(&model("!!@ a=b\r!!@ nonsense\n")).unwrap().malformed.len() == 1, "a lone CR ends the line");
         // Joined they are not pairs: `a=;1`, `;ili2db.dispName=A` and `ili2db.dispName=A;flag`.
         for lines in ["!!@ a=\n!!@ 1\n", "!!@\n!!@ ili2db.dispName=A\n", "!!@ ili2db.dispName=A\n!!@ flag\n"] {
             assert!(parse(model(lines).as_bytes()).unwrap()[0].malformed.is_some(), "{lines}");
