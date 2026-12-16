@@ -533,7 +533,7 @@ def test_is_curved_arcs_only_and_has_arcs() -> None:
         assert terrio.is_curved_wkb(wkb, arcs_only=True) is bool(g_gdal.HasCurveGeometry(True)), wkt
 
 
-def test_reusable_transformer_matches_reproject_wkb_and_handles_all_inputs():
+def test_reusable_transformer_matches_reproject_wkb_and_handles_all_inputs() -> None:
     square = "POLYGON (({0} {1}, {2} {1}, {2} {3}, {0} {3}, {0} {1}))"
     geoms = [
         terrio.Geometry.from_wkt(square.format(565000 + i * 10, 5935000, 565010 + i * 10, 5935010))

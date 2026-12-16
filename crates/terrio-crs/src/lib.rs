@@ -3148,10 +3148,14 @@ impl Transformer {
         let before_checked = (before & Self::MISSING_GRID_CHECKED_BIT) != 0;
         let emitted = self.emitted_diagnostics.load(std::sync::atomic::Ordering::Relaxed) & Self::DIAGNOSTIC_BITS_MASK;
         let keep = before_flags | emitted;
+        // Hold the names lock across the bit rollback so it pairs with `record_missing_grid`,
+        // which stores the names and sets bit 2 under the same lock: bit 2 is never left set
+        // without names, and names another thread just recorded are not cleared under its bit.
+        let mut names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = self.diagnostics.fetch_and(keep, std::sync::atomic::Ordering::Relaxed);
         if (keep & 2) == 0 {
             if (prev & 2) != 0 {
-                *self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *names = None;
             }
             if !before_checked {
                 self.missing_grid_checked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3191,8 +3195,9 @@ impl Transformer {
         if stored.is_none() {
             *stored = Some(names.clone());
         }
-        drop(stored);
+        // Set bit 2 while still holding the lock (see `restore_diagnostics_on_error`).
         self.diagnostics.fetch_or(2, std::sync::atomic::Ordering::Relaxed);
+        drop(stored);
         names
     }
 
