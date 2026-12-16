@@ -11,6 +11,14 @@ out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__)
 
 
 def connect(name):
+    """Creates an empty database with 512-byte pages.
+
+    Args:
+        name: The file name in the output directory.
+
+    Returns:
+        sqlite3.Connection: The connection.
+    """
     path = out / name
     path.unlink(missing_ok=True)
     db = sqlite3.connect(path)
