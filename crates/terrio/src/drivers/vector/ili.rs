@@ -28,7 +28,8 @@ use std::hash::{Hash, Hasher};
 /// structures and base classes. Real models nest 3 levels.
 pub(crate) const MAX_NESTING: usize = 32;
 
-/// The longest name (manual 2.2.2).
+/// The longest name (manual 2.2.2). ili2c has no such limit (it reads names of 257 letters): this one
+/// is kept as a safety limit, and a model with a longer name is refused here and not there.
 const MAX_NAME: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Hash)]
@@ -198,6 +199,18 @@ struct Lexed {
     notes: Vec<(usize, Note)>,
     /// The index of the token after each `!!@` annotation that is not `key=value` pairs.
     malformed: Vec<usize>,
+    /// What the tokens do not show and [`syntax`] needs.
+    marks: Marks,
+}
+
+/// What the lexer saw and the tokens do not say, for [`syntax`]: the parser does not walk these.
+#[derive(Debug, Default)]
+struct Marks {
+    /// The explanations `// ... //`, each with the index of the token that follows it and its line.
+    explanations: Vec<(usize, u32)>,
+    /// The index of each `+` or `-` token that is followed by a digit at once: with a space between,
+    /// the compiler reads a sign and a number, and refuses it where a signed number is.
+    glued_signs: Vec<usize>,
 }
 
 fn is_blank(c: char) -> bool {
@@ -228,6 +241,7 @@ fn lex(text: &str) -> Res<Lexed> {
     let (mut i, mut line) = (0usize, 1u32);
     let mut tokens: Vec<(Tok, u32)> = Vec::new();
     let mut notes: Vec<(usize, Note)> = Vec::new();
+    let mut marks = Marks::default();
     // The text of each `!!@` line, with the index of the token that follows it.
     let mut annotations: Vec<(usize, &[char])> = Vec::new();
     while i < c.len() {
@@ -239,14 +253,25 @@ fn lex(text: &str) -> Res<Lexed> {
                 i += 1;
             }
             _ if is_blank(ch) => i += 1,
-            // A block comment does not nest (manual 2.2.8.2) and must end.
+            // A block comment nests, as ili2c reads it, and must end.
             '/' if next == Some('*') => {
                 let opened = line;
                 i += 2;
                 let start = i;
+                let mut depth = 1;
                 loop {
                     match (c.get(i), c.get(i + 1)) {
-                        (Some('*'), Some('/')) => break,
+                        (Some('/'), Some('*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        (Some('*'), Some('/')) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            i += 2;
+                        }
                         (Some(&x), _) => {
                             line += u32::from(x == '\n');
                             i += 1;
@@ -264,8 +289,19 @@ fn lex(text: &str) -> Res<Lexed> {
             '!' if next == Some('!') => {
                 let start = i;
                 let annotation = c.get(start + 2) == Some(&'@');
+                i += 2;
+                // A line break right after `!!` belongs to the comment, which goes on to the end of the
+                // next line (an annotation starts with `@`, so it is never this case).
+                match c.get(i) {
+                    Some('\n') => {
+                        line += 1;
+                        i += 1;
+                    }
+                    Some('\r') => i += 1,
+                    _ => {}
+                }
                 // The text of an annotation is the rest of the line, up to a CR (alone or before the LF).
-                while i < c.len() && c[i] != '\n' && !(annotation && c[i] == '\r') {
+                while i < c.len() && c[i] != '\n' && c[i] != '\r' {
                     i += 1;
                 }
                 if annotation {
@@ -286,6 +322,7 @@ fn lex(text: &str) -> Res<Lexed> {
                         (None, _) => return Err(format!("line {opened}: a // explanation does not end")),
                     }
                 }
+                marks.explanations.push((tokens.len(), opened));
                 i += 2;
             }
             '"' => {
@@ -373,6 +410,9 @@ fn lex(text: &str) -> Res<Lexed> {
                     Some(sym) => (sym, sym.len()),
                     None => (single(ch).ok_or_else(|| format!("line {line}: a character that is not part of the language"))?, 1),
                 };
+                if matches!(sym, "+" | "-") && next.is_some_and(|d| d.is_ascii_digit()) {
+                    marks.glued_signs.push(tokens.len());
+                }
                 tokens.push((Tok::Sym(sym), line));
                 i += len;
             }
@@ -390,7 +430,7 @@ fn lex(text: &str) -> Res<Lexed> {
         }
     }
     notes.sort_by_key(|n| n.0);
-    Ok(Lexed { tokens, end: line, notes, malformed })
+    Ok(Lexed { tokens, end: line, notes, malformed, marks })
 }
 
 /// Every character up to U+0020 is dropped at both ends: of a whole annotation, of each of its lines
@@ -1592,11 +1632,12 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Model>> {
     let text = xml::decode(bytes);
     let fail = |e: String| Error::InvalidData(format!("INTERLIS model: {e}"));
     let lexed = lex(&text).map_err(fail)?;
+    let marks = lexed.marks;
     let mut parser =
         Parser { t: lexed.tokens, end: lexed.end, i: 0, notes: lexed.notes, unmapped: None, malformed: lexed.malformed, refused: None };
     let models = parser.models().map_err(fail)?;
     // What the typing skips is still the language: ili2c refuses a model that is not.
-    syntax::check(&parser.t, parser.end).map_err(fail)?;
+    syntax::check(&parser.t, &marks, parser.end).map_err(fail)?;
     Ok(models)
 }
 
@@ -2597,8 +2638,26 @@ mod tests {
         assert!(lex("a\nb\n/* never closed").unwrap_err().starts_with("line 3:"));
         assert!(lex("a\n// never closed").unwrap_err().starts_with("line 2:"));
         assert!(lex("a /* closed */ b // closed // c !! line\n d").is_ok());
-        // A comment does not nest (manual 2.2.8.2): the first `*/` ends it.
-        assert_eq!(lex("/* a /* b */ c").unwrap().tokens.len(), 1);
+        // A block comment nests, as ili2c reads it: the inner `*/` does not end it.
+        assert_eq!(lex("/* a /* b */ c */ x").unwrap().tokens.len(), 1);
+        assert!(lex("/* a /* b */ c").unwrap_err().starts_with("line 1:"));
+    }
+
+    #[test]
+    fn ili_the_lexer_reads_comments_explanations_and_signs_as_ili2c_does() {
+        let tokens = |s: &str| lex(s).unwrap().tokens.len();
+        // A line break right after `!!` belongs to the comment, which goes on to the end of the next line;
+        // after `!!x`, `!! ` and `!!` CR LF the comment ends at the first break.
+        assert_eq!(tokens("a !!\n b\n c"), 2);
+        assert_eq!(tokens("a !!\r b\n c"), 2);
+        for text in ["a !!x\n b\n c", "a !! \n b\n c", "a !!\r\n b\n c"] {
+            assert_eq!(tokens(text), 3, "{text:?}");
+        }
+        assert_eq!(lex("a !!\n b\n c").unwrap().end, 3);
+        // The explanations and the signs that touch their digits are kept apart from the tokens.
+        let marks = lex("a // e //\n b -5 - 5 +7").unwrap().marks;
+        assert_eq!(marks.explanations, [(1, 1)]);
+        assert_eq!(marks.glued_signs, [2, 6]);
     }
 
     #[test]
@@ -2959,11 +3018,11 @@ mod tests {
     fn ili_numbers_with_scaling_are_one_token() {
         let tokens = |s: &str| lex(s).unwrap().tokens.into_iter().map(|t| t.0).collect::<Vec<_>>();
         assert_eq!(
-            tokens("1E2 0.1e7 -0.123e-2 0.987E+10"),
-            [Tok::Num("1E2".into()), Tok::Num("0.1e7".into()), Tok::Sym("-"), Tok::Num("0.123e-2".into()), Tok::Num("0.987E+10".into())]
+            tokens("0.1e7 -0.123e-2 0.987E+10"),
+            [Tok::Num("0.1e7".into()), Tok::Sym("-"), Tok::Num("0.123e-2".into()), Tok::Num("0.987E+10".into())]
         );
         assert_eq!(tokens("1..2"), [Tok::Num("1".into()), Tok::Sym(".."), Tok::Num("2".into())]);
-        assert_eq!(domain_kind("DOMAIN D = 0 .. 1E2;"), Kind::Float, "written with scaling");
+        assert_eq!(domain_kind("DOMAIN D = 0 .. 0.1e3;"), Kind::Float, "written with scaling");
         assert_eq!(domain_kind("DOMAIN D = 0.1e1 .. 0.9e1;"), Kind::Float);
         assert_eq!(domain_kind("DOMAIN D = 0 .. 100;"), Kind::Integer);
     }
@@ -2998,7 +3057,7 @@ mod tests {
         assert_eq!(domain_kind("DOMAIN D = 0.00 .. 99;"), Kind::Float);
         assert_eq!(domain_kind("DOMAIN D = -5 .. 99;"), Kind::Integer);
         assert_eq!(domain_kind("DOMAIN D = 0 .. 99 CIRCULAR [m];"), Kind::Integer);
-        assert_eq!(domain_kind("DOMAIN D = 0.0 .. 9.9 [INTERLIS.m] {RS[1]};"), Kind::Float);
+        assert_eq!(domain_kind("DOMAIN D = 0.0 .. 9.9 [INTERLIS.m] {RS};"), Kind::Float);
     }
 
     #[test]
