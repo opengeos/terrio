@@ -798,8 +798,9 @@ impl Dataset {
     /// API Features; other JSON fields, and layers without lists, are left out.
     #[wasm_bindgen(getter, js_name = listTypes)]
     pub fn list_types(&self) -> js_sys::Object {
-        let out = js_sys::Object::new();
-        let Inner::Vector(layers, _) = &*self.inner.borrow() else { return out };
+        let Inner::Vector(layers, _) = &*self.inner.borrow() else { return js_sys::Object::new() };
+        // `fromEntries` makes own properties, whatever the layer name (`__proto__` included).
+        let out = js_sys::Array::new();
         for layer in layers {
             let Some(types) = self.list_types.get(&layer.name) else { continue };
             let entries = js_sys::Array::new();
@@ -811,10 +812,10 @@ impl Dataset {
             if entries.length() > 0
                 && let Ok(fields) = js_sys::Object::from_entries(&entries)
             {
-                let _ = js_sys::Reflect::set(&out, &JsValue::from_str(&layer.name), &fields);
+                out.push(&js_sys::Array::of2(&JsValue::from_str(&layer.name), &fields));
             }
         }
-        out
+        js_sys::Object::from_entries(&out).unwrap_or_else(|_| js_sys::Object::new())
     }
 
     /// `"raster"` or `"vector"`.

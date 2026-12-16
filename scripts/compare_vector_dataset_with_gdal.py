@@ -741,9 +741,10 @@ def main():
         run([t, "convert", path, out])
         case(compare_features(f"convert-lists-{path.name}", read_fields(out), read_fields(path)))
     # Parquet list columns GDAL types as lists (and the JSON of nested ones), from the
-    # repository's fixture.
+    # repository's fixture, when this GDAL was built with Parquet.
     parquet_lists = LISTS.parent / "parquet_lists" / "lists.parquet"
-    case(compare_schemas(f"export-schema-lists-{parquet_lists.name}", terrio_schema(t, parquet_lists), gdal_schema(parquet_lists)))
+    if gdal_can_open(parquet_lists):
+        case(compare_schemas(f"export-schema-lists-{parquet_lists.name}", terrio_schema(t, parquet_lists), gdal_schema(parquet_lists)))
     # GML properties GDAL types as lists, with the schema next to the file and alone: their
     # types and values after a conversion by terrio to GeoJSON, read back by GDAL.
     for path in sorted(GML_LISTS.glob("*.gml")):

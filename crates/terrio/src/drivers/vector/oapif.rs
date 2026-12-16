@@ -992,6 +992,13 @@ fn apply_schema(layer: &mut Layer, declared: &[FieldDef], raw: &[Value]) -> Resu
                             *value = FieldValue::Integer(*v as i64);
                         }
                         (FieldValue::Date(v) | FieldValue::DateTime(v), FieldType::Text) => *value = FieldValue::Text(v.clone()),
+                        // Another scalar (a date-shaped string, a number or a boolean) as its
+                        // text, the string's own.
+                        (_, FieldType::Json)
+                            if let Some(raw) = raw[row].get("properties").and_then(|properties| properties.get(&field.name)) =>
+                        {
+                            *value = FieldValue::Text(raw.as_str().map_or_else(|| raw.to_string(), str::to_string));
+                        }
                         _ => return Err(invalid("feature property disagrees with its advertised JSON schema")),
                     }
                 }
@@ -1124,15 +1131,17 @@ mod tests {
             assert_eq!(text("mixed", 0), Some(json!([1, "a"])));
             assert_eq!(text("links", 0), Some(json!([{"a":1}])));
         }
-        // A property declared an array holding an object or a string keeps its text.
-        let mut r = at_schema(json!({"properties":{"tags":{"type":"array"}}}));
-        let rows = vec![feature(json!(1), json!({"tags":{"a":1}})), feature(json!(2), json!({"tags":"x"}))];
-        accept(&mut r, page(rows, None));
+        // A property declared an array holding an object or a scalar keeps its text: a string's
+        // own, a date-shaped one's too, and that of a number.
+        let mut r = at_schema(json!({"properties":{"tags":{"type":["array","string","null"]}}}));
+        let values = [json!({"a":1}), json!("x"), json!("2020-01-01"), json!("2020-01-01T10:00:00Z"), json!(3), json!([1, 2])];
+        accept(&mut r, page(values.iter().enumerate().map(|(i, v)| feature(json!(i), json!({"tags":v}))).collect(), None));
         let l = r.finish().unwrap().layers.remove(0);
         let i = l.schema.field_index("tags").unwrap();
         assert_eq!(l.schema.fields()[i].field_type, FieldType::Json);
-        assert_eq!(l.features[0].attributes[i], FieldValue::Text(r#"{"a":1}"#.into()));
-        assert_eq!(l.features[1].attributes[i], FieldValue::Text("x".into()));
+        let texts: Vec<_> = l.features.iter().map(|f| f.attributes[i].clone()).collect();
+        let want = [r#"{"a":1}"#, "x", "2020-01-01", "2020-01-01T10:00:00Z", "3", "[1,2]"];
+        assert_eq!(texts, want.map(|t| FieldValue::Text(t.into())));
     }
     #[test]
     fn schema_strings_preserve_mixed_text_dates_and_times_without_stringifying_numbers() {
