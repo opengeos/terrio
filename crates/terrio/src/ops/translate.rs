@@ -491,6 +491,18 @@ fn translate_pixels(
     let Some((s, d)) = rects else {
         return Err(Error::InvalidArgument("the source window does not intersect the raster".into()));
     };
+    // The pixels of a part must hold every pixel the windows mapped read (`window_part` of them):
+    // checked once here, so that a read past the part fails rather than taking a neighbour's pixel.
+    if let Some(p) = placement {
+        let needed = window_part(s, d, (full_cols, full_rows)).unwrap_or(crate::Window::full(full_cols, full_rows));
+        let holds = |start: usize, len: usize, from: usize, n: usize| start >= from && start + len <= from + n;
+        if !holds(needed.x, needed.width, p.col0, r.cols) || !holds(needed.y, needed.height, p.row0, r.rows) {
+            return Err(Error::InvalidData(format!(
+                "the part read ({} x {} pixels at {}, {}) does not hold the {} x {} pixels at {}, {} that the window reads",
+                r.cols, r.rows, p.col0, p.row0, needed.width, needed.height, needed.x, needed.y
+            )));
+        }
+    }
 
     let complex = o.scale.is_some() || o.exponent.is_some();
     let convolution = matches!(o.resampling, Some(Resampling::Cubic | Resampling::CubicSpline | Resampling::Lanczos));
@@ -2104,6 +2116,28 @@ mod tests {
                 assert_eq!(out.geo_transform(), expected.geo_transform(), "{case}");
                 assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{case}");
             }
+        }
+    }
+
+    /// A part that does not hold every pixel its window reads is refused, not read past.
+    #[test]
+    fn a_part_short_of_its_window_is_refused() {
+        let whole = ds(90, 70);
+        let o = TranslateOptions {
+            src_win: Some((-10.0, -5.0, 40.0, 30.0)),
+            out_size: Some((Size::Pixels(13), Size::Pixels(9))),
+            resampling: Some(Resampling::Lanczos),
+            ..Default::default()
+        };
+        let (s, d) = geometry(&whole, &o).unwrap().rects.unwrap();
+        let w = window_part(s, d, (90, 70)).unwrap();
+        for short in [crate::Window::new(w.x, w.y, w.width - 1, w.height), crate::Window::new(w.x, w.y, w.width, w.height - 1)] {
+            let mut part = whole.clone();
+            part.raster.data = crate::cog::cut(&whole.raster, short, &[1, 2]);
+            (part.raster.cols, part.raster.rows) = (short.width, short.height);
+            let placement = Placement { whole: &whole, col0: short.x, row0: short.y };
+            let error = translate_pixels(&part, &o, None, OverviewSelection::Auto, Some(placement)).unwrap_err().to_string();
+            assert!(error.contains("does not hold"), "{error}");
         }
     }
 
