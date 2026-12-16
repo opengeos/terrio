@@ -3082,17 +3082,16 @@ impl Transformer {
     }
 
     /// Restores recorded diagnostic bits to `before` after a failed compound operation (such as
-    /// `transform_geometry` or `reproject_wkb_many_with_transformer`), so warnings triggered only
-    /// by the failed call are not emitted alongside the error while preserving constructor-time
-    /// diagnostics (bit 16) and any previously recorded unflushed warnings for later successful
-    /// calls on the same transformer. Retains strict `only_best` failure state (bit 2) for
-    /// [`Self::check_policy`], and re-arms the advisory missing-grid check when bit 2 was newly
-    /// recorded and rolled back.
+    /// `transform_geometry` or `reproject_wkb_many_with_transformer`), so warnings and strict
+    /// `only_best` failure state triggered only by the failed call are not emitted alongside the
+    /// error or left behind to poison later calls on a reused transformer, while preserving
+    /// constructor-time diagnostics (bit 16) and any previously recorded unflushed warnings.
+    /// Re-arms the advisory missing-grid check when bit 2 was newly recorded and rolled back.
     pub fn restore_diagnostics_on_error(&self, before: u8) {
         let emitted = self.emitted_diagnostics.load(std::sync::atomic::Ordering::Relaxed);
-        let keep = before | emitted | if self.policy.only_best { 2 } else { 0 };
+        let keep = before | emitted;
         let prev = self.diagnostics.fetch_and(keep, std::sync::atomic::Ordering::Relaxed);
-        if !self.policy.only_best && (prev & 2) != 0 && (keep & 2) == 0 {
+        if (prev & 2) != 0 && (keep & 2) == 0 {
             self.missing_grid_checked.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }

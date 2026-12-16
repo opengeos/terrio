@@ -631,6 +631,37 @@ def test_reusable_transformer_matches_reproject_wkb_and_handles_all_inputs():
     assert not [w for w in caught if issubclass(w.category, UserWarning)], caught
 
 
+def test_reused_only_best_transformer_is_not_poisoned_by_missing_grid_refusal() -> None:
+    import warnings
+
+    terrio.set_network_enabled(False)
+    terrio.set_grid_search_paths([])
+    try:
+        tx = terrio.Transformer("EPSG:25832", "EPSG:31467", only_best=True)
+        in_grid = terrio.Geometry.from_wkt("POINT (565000 5935000)")
+        outside_grid = terrio.Geometry.from_wkt("POINT (0 0)")
+
+        # First call inside BETA2007 coverage refuses with CRSError and emits no warning.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*de_adv_BETA2007"):
+                tx.transform_wkb(in_grid.to_wkb())
+        assert not [w for w in caught if issubclass(w.category, UserWarning)], caught
+
+        # Subsequent call outside grid coverage must still succeed (transformer not poisoned).
+        out_wkb = tx.transform_wkb(outside_grid.to_wkb())
+        assert terrio.Geometry.from_wkb(out_wkb).geometry_type == "Point"
+        out_geom = tx.transform_geometry(outside_grid)
+        assert out_geom.geometry_type == "Point"
+
+        # Another call inside grid coverage still refuses with ONLY_BEST=YES.
+        with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*de_adv_BETA2007"):
+            tx.transform_geometry(in_grid)
+    finally:
+        terrio.set_grid_search_paths(None)
+        terrio.set_network_enabled(None)
+
+
 def test_wkb_warn_unclosed_ring_false_silences_warnings() -> None:
     import warnings
 
