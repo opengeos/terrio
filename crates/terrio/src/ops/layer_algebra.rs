@@ -18,7 +18,7 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::sync::{Arc, OnceLock};
 
-use super::topology::{from_polygons, require_valid, to_geo};
+use super::topology::{from_polygons, require_valid, to_geo, union};
 use super::vector_clip::Mask;
 
 type C = geo::Coord<f64>;
@@ -402,8 +402,13 @@ impl Set {
             if area.0.is_empty() {
                 break;
             }
-            let mask = Mask::new(geo::MultiPolygon(vec![p.clone()]));
-            area = mask.polygon_difference(&area)?;
+            let mask = geo::MultiPolygon(vec![p.clone()]);
+            // When the exact vertices cannot be restored, keep `geo`'s result, as before.
+            area = match Mask::new(mask.clone()).polygon_difference(&area) {
+                Ok(restored) => restored,
+                Err(_) if area.intersection(&mask).0.is_empty() => area,
+                Err(_) => area.difference(&mask),
+            };
         }
         let mut out = Self { area, ..Self::default() };
         if !self.lines.is_empty() || !self.points.is_empty() {
@@ -424,7 +429,8 @@ impl Set {
     }
     fn normalized(&self) -> Result<Self> {
         let area = if self.area.0.len() > 1 && polygon_bounds_meet(&self.area) {
-            super::vector_clip::union_regions(std::slice::from_ref(&self.area))?
+            // When the exact vertices cannot be restored, keep `geo`'s union, as before.
+            super::vector_clip::union_regions(std::slice::from_ref(&self.area)).unwrap_or_else(|_| union(std::iter::once(&self.area)))
         } else {
             self.area.clone()
         };
