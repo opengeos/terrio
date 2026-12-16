@@ -1,4 +1,4 @@
-"""`to_raster` of a dask array to a new Zarr store, written block by block as dask computes it.
+"""`to_raster` to a new Zarr store, block by block: a dask array's blocks, or strips of rows.
 
 The store must be the one the array written whole gives, byte for byte.
 """
@@ -21,6 +21,8 @@ import terrio.xarray as txr  # noqa: E402,F401
 from terrio import _terrio  # noqa: E402
 from terrio.rio.errors import RasterioIOError  # noqa: E402
 from terrio.rio.io import DatasetWriter  # noqa: E402
+from terrio.xarray import _writer  # noqa: E402
+from terrio.xarray._io import TerrioArrayWrapper  # noqa: E402
 
 
 def _array(bands, height, width, *, dtype="float32", flip_y=False, flip_x=False, nodata=None):
@@ -59,7 +61,14 @@ def _tree(path):
 def _written(tmp_path, name, da, **kw):
     path = str(tmp_path / name / "out.zarr")
     os.mkdir(tmp_path / name)
-    da.terrio.to_raster(path, **kw)
+    if name != "whole":
+        da.terrio.to_raster(path, **kw)
+        return path
+    # The reference: the array buffered, then written at once.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_writer, "_writes_zarr_blocks", lambda *_: False)
+        patch.setattr(_terrio, "ZarrWriter", None)
+        da.terrio.to_raster(path, **kw)
     return path
 
 
@@ -147,6 +156,42 @@ def test_blocks_give_the_store_of_the_whole_array(
     assert _tree(blocks) == _tree(whole)
 
 
+@pytest.mark.parametrize("bands,size,chunks,flips,dtype,nodata,options", MATRIX)
+def test_strips_of_an_array_in_memory_give_the_store_of_the_whole_array(
+    tmp_path, monkeypatch, bands, size, chunks, flips, dtype, nodata, options
+):
+    da = _array(bands, *size, dtype=dtype, flip_y=flips[0], flip_x=flips[1], nodata=nodata)
+    whole = _written(tmp_path, "whole", da, **options)
+    before = da.copy(deep=True)
+    monkeypatch.setattr(_writer, "_STRIP_BYTES", 1)  # one row of chunks at a time
+    monkeypatch.setattr(DatasetWriter, "write", None)  # nothing is buffered
+    assert _tree(_written(tmp_path, "strips", da, **options)) == _tree(whole)
+    xr.testing.assert_identical(da, before)
+    assert da.encoding == before.encoding
+
+
+def test_a_file_read_as_it_is_written_gives_its_pixels(tmp_path, monkeypatch):
+    source = _array(3, 300, 260, dtype="uint16", nodata=7)
+    source.terrio.to_raster(str(tmp_path / "source.tif"))
+    monkeypatch.setattr(_writer, "_STRIP_BYTES", 1)
+    rows = []
+    read = TerrioArrayWrapper._getitem
+
+    def counted(self, key):
+        out = read(self, key)
+        rows.append(out.shape[-2])
+        return out
+
+    for name, options in {"raw": {}, "masked": {"masked": True}}.items():
+        lazy = txr.open_rasterio(str(tmp_path / "source.tif"), **options)
+        with monkeypatch.context() as patch:
+            patch.setattr(TerrioArrayWrapper, "_getitem", counted)
+            path = _written(tmp_path, name, lazy, blocksize="1,64,64")
+        assert rows == [64, 64, 64, 64, 44], "a strip at a time, each once"
+        rows.clear()
+        np.testing.assert_array_equal(txr.open_rasterio(path).values, source.values)
+
+
 def test_a_dataset_is_written_block_by_block_like_the_array_of_its_variables(tmp_path):
     a, b = _array(None, 70, 90), _array(None, 70, 90) * 2
     ds = xr.Dataset({"a": a, "b": b.assign_attrs(long_name="b")})
@@ -201,8 +246,6 @@ def test_a_failed_computation_removes_the_store_it_created(tmp_path):
 def test_blocks_still_being_written_when_a_computation_fails_do_not_bring_the_store_back(
     tmp_path, monkeypatch
 ):
-    from terrio.xarray import _writer
-
     da = _array(None, 128, 128).chunk({"y": 64, "x": 64})
     entered = threading.Event()  # a block is in the writer
     release = threading.Event()  # the store is removed: let the blocks in the writer go on
