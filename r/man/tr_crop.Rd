@@ -30,7 +30,8 @@ Crops a \code{terrio_rast} to an extent, snapped outward to the source grid as
 extent must lie within the raster), or a
 vector cutline (\code{terrio_vect}, \code{sf}, \code{SpatVector}, WKT/GeoJSON string) using
 lazy window reads. When \code{mask = TRUE} and \code{y} is a polygon vector, pixels
-outside the polygon(s) are set to nodata (\code{NA}).
+outside the polygon(s) are set to nodata (\code{NA}). A raster with no nodata
+value keeps \code{0} there, as \verb{gdalwarp -cutline} does.
 }
 \examples{
 r <- tr_rast(matrix(seq_len(100), 10, 10, byrow = TRUE),

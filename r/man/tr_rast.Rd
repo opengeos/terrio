@@ -40,7 +40,8 @@ PROJJSON) when constructing from a \code{matrix} or \code{array}. \code{ext}, \c
 \item{names}{Optional character vector of band names.}
 
 \item{datatype}{Storage pixel type for matrix/array inputs (default
-\code{"float64"}, or \code{"float32"}, \code{"int16"}, \code{"uint8"}, etc.).}
+\code{"float64"}, or \code{"float32"}, \code{"int16"}, \code{"uint8"}, etc.). Non-integral
+numeric values are rounded when converted to an integer \code{datatype}.}
 
 \item{name}{Virtual filename hint (e.g. \code{"memory.tif"}) when \code{x} is a \code{raw}
 vector.}

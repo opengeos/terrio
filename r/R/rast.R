@@ -84,7 +84,8 @@
 #' @param nodata Optional numeric nodata sentinel value.
 #' @param names Optional character vector of band names.
 #' @param datatype Storage pixel type for matrix/array inputs (default
-#'   `"float64"`, or `"float32"`, `"int16"`, `"uint8"`, etc.).
+#'   `"float64"`, or `"float32"`, `"int16"`, `"uint8"`, etc.). Non-integral
+#'   numeric values are rounded when converted to an integer `datatype`.
 #' @param name Virtual filename hint (e.g. `"memory.tif"`) when `x` is a `raw`
 #'   vector.
 #' @return An object of class `"terrio_rast"`.
@@ -577,8 +578,8 @@ tr_info <- function(x, stats = FALSE) {
 #' @param bands Optional 1-based integer band indices (or band names).
 #' @param overview Optional overview level, counted from 0 as in GDAL and
 #'   [tr_overviews()] (`NULL` for full resolution).
-#' @param unscale Logical; apply band scale/offset metadata when `TRUE` (which
-#'   promotes scaled output pixels to `float64`).
+#' @param unscale Logical; apply band scale/offset metadata when `TRUE` (returns
+#'   `float64` bands).
 #' @return A `terrio_rast` covering the requested window.
 #' @export
 #' @examples

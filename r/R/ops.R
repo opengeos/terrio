@@ -8,7 +8,8 @@
 #' extent must lie within the raster), or a
 #' vector cutline (`terrio_vect`, `sf`, `SpatVector`, WKT/GeoJSON string) using
 #' lazy window reads. When `mask = TRUE` and `y` is a polygon vector, pixels
-#' outside the polygon(s) are set to nodata (`NA`).
+#' outside the polygon(s) are set to nodata (`NA`). A raster with no nodata
+#' value keeps `0` there, as `gdalwarp -cutline` does.
 #'
 #' @param x A `terrio_rast`.
 #' @param y A named numeric extent `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`,

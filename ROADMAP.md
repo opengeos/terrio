@@ -25,7 +25,7 @@ of GDAL: the long tail of formats stays reachable through an optional GDAL backe
 
 ## R bindings
 
-Thin, pure-Rust R bindings under `r/` built with `savvy` (zero mandatory R `Imports:` and
+Thin, pure-Rust R bindings under `r/` built with `savvy` (base R only `Imports:` and
 no external `libgdal`/`libproj`/`libgeos`/`libhdf5`/`libsqlite3` dependencies), delegating
 all geospatial algorithms to `crates/terrio` and targeting both native R and WebR/WASM.
 The package focuses on what calling the CLI cannot do: reading lazy windows and overviews
