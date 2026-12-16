@@ -190,6 +190,15 @@ impl Store {
         self.read(key, range, ReadKind::Data)
     }
 
+    /// Reads a whole object that never changes once written, kept as a metadata document is.
+    pub(super) fn get_unchanging(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let object = self.read(key, Range::Whole, ReadKind::Document)?;
+        if object.is_none() {
+            self.forget(key);
+        }
+        Ok(object)
+    }
+
     /// Reads a key as raw data or as a metadata document. On a remote store, a metadata document
     /// kept from an earlier open is returned from the process-wide cache without a request (see
     /// `ObjectFetcher::get_document`).
@@ -315,6 +324,9 @@ impl Store {
     /// Whether objects are requested from a server (not a local directory, nor objects the
     /// caller fetches into memory).
     fn is_served(&self) -> bool {
+        if let Backend::Icechunk(repository) = &self.backend {
+            return repository.files().is_served();
+        }
         #[cfg(remote)]
         let served = matches!(self.backend, Backend::Remote { .. });
         #[cfg(not(remote))]
@@ -470,11 +482,19 @@ impl Node {
             return Ok(Self::local(path));
         }
         let path = absolute(path);
-        let (repository, documents) = super::icechunk::Repository::open(Store::directory(&path))?;
-        let mut store = Store::new(Backend::Icechunk(repository), path.display().to_string());
+        Self::icechunk(Store::directory(&path), String::new())?
+            .ok_or_else(|| crate::Error::InvalidData(format!("Icechunk: {} has no 'main' branch", path.display())))
+    }
+
+    /// The node at `key` of the Icechunk repository whose files `files` are: `None` when they are
+    /// not a repository's.
+    fn icechunk(files: Store, key: String) -> Result<Option<Node>> {
+        let name = files.name.clone();
+        let Some((repository, documents)) = super::icechunk::Repository::open(files)? else { return Ok(None) };
+        let mut store = Store::new(Backend::Icechunk(repository), name);
         store.consolidated = Some(documents);
         store.v3 = true;
-        Ok(Node { store: Arc::new(store), key: String::new() })
+        Ok(Some(Node { store: Arc::new(store), key }))
     }
 
     /// Opens a local directory: the store is rooted at its outermost ancestor that is a Zarr node,
@@ -506,7 +526,8 @@ impl Node {
     }
 
     /// Opens a remote location. The store is rooted at the last path component ending in
-    /// `.zarr` (or at the location itself), and the node is the rest of the path.
+    /// `.zarr` or `.icechunk` (or at the location itself), and the node is the rest of the path. It is a
+    /// Zarr store, or else an Icechunk repository (looked for first when its name says so).
     /// The store is named `given` (the location as the user wrote it, such as
     /// `az://container/store.zarr`, when it is the store itself) in messages and subdataset names.
     #[cfg(remote)]
@@ -515,7 +536,7 @@ impl Node {
         let split = |path: &str| -> (String, String) {
             let path = path.trim_end_matches('/');
             let segs: Vec<&str> = path.split('/').collect();
-            match segs.iter().rposition(|s| s.to_ascii_lowercase().ends_with(".zarr")) {
+            match segs.iter().rposition(|s| crate::formats::names_zarr_store(s)) {
                 Some(i) => (segs[..=i].join("/"), segs[i + 1..].join("/")),
                 None => (path.to_string(), String::new()),
             }
@@ -536,7 +557,15 @@ impl Node {
         // The name as given, when it names the store itself (not a node below it).
         let given = given.trim_end_matches('/');
         let name = if key.is_empty() && !given.is_empty() && !given.contains('?') { given.to_string() } else { name };
-        let mut store = Store::new(Backend::Remote { base, fetcher: Box::new(crate::http::ObjectFetcher::new()) }, name);
+        let files =
+            || Store::new(Backend::Remote { base: base.clone(), fetcher: Box::new(crate::http::ObjectFetcher::new()) }, name.clone());
+        let named = match &base {
+            RemoteBase::Url { prefix, .. } | RemoteBase::S3 { prefix, .. } => prefix.to_ascii_lowercase().ends_with(".icechunk"),
+        };
+        if named && let Some(node) = Self::icechunk(files(), key.clone())? {
+            return Ok(node);
+        }
+        let mut store = files();
         store.load_consolidated("")?;
         let node = Node { store: Arc::new(store), key };
         let found = node.has_metadata();
@@ -553,6 +582,9 @@ impl Node {
                 node.store.forget(k);
             }
             found?;
+            if !named && let Some(node) = Self::icechunk(files(), node.key.clone())? {
+                return Ok(node);
+            }
             return Err(crate::Error::InvalidData(format!("Zarr: no Zarr metadata at {}", node.display())));
         }
         Ok(node)

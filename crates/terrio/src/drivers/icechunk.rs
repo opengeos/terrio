@@ -244,9 +244,9 @@ pub(super) struct Repository {
     manifests: Mutex<Vec<(FileId, Slot, usize)>>,
 }
 
-/// Reads a metadata file, which must be there.
+/// Reads a snapshot or a manifest, which must be there.
 fn metadata(files: &Store, name: &str, kind: Kind) -> Result<Vec<u8>> {
-    let file = files.get(name, Range::Whole)?.ok_or_else(|| bad(format!("{name} is missing")))?;
+    let file = files.get_unchanging(name)?.ok_or_else(|| bad(format!("{name} is missing")))?;
     payload(name, &file, kind)
 }
 
@@ -347,20 +347,25 @@ fn within(range: Range, len: u64) -> (u64, u64) {
 }
 
 impl Repository {
-    /// Opens the repository in the directory `files`, and returns the `zarr.json` of its nodes by key.
-    pub(super) fn open(files: Store) -> Result<(Self, HashMap<String, Value>)> {
-        let snapshot = match files.get("repo", Range::Whole)? {
+    /// Opens the repository in the directory `files`, and returns the `zarr.json` of its nodes by
+    /// key. `None` when it has neither version's file naming the last commit (a server may answer
+    /// other paths with a page).
+    pub(super) fn open(files: Store) -> Result<Option<(Self, HashMap<String, Value>)>> {
+        // Read anew at every open: the file a commit changes.
+        let snapshot = match files.get("repo", Range::Whole)?.filter(|repo| repo.starts_with(MAGIC)) {
             Some(repo) => main_snapshot(&payload("repo", &repo, Kind::Repository)?)?,
             None => {
-                let main = files.get(MAIN_REF, Range::Whole)?.ok_or_else(|| bad("the repository has no 'main' branch"))?;
-                let main: Value = serde_json::from_slice(&main).map_err(|e| bad(format!("{MAIN_REF}: {e}")))?;
-                let name = main["snapshot"].as_str().filter(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_alphanumeric()));
-                name.ok_or_else(|| damaged(MAIN_REF))?.to_string()
+                let main = files.get(MAIN_REF, Range::Whole)?.and_then(|main| serde_json::from_slice::<Value>(&main).ok());
+                let name = main.as_ref().and_then(|m| m["snapshot"].as_str());
+                match name.filter(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_alphanumeric())) {
+                    Some(name) => name.to_string(),
+                    None => return Ok(None),
+                }
             }
         };
         let name = format!("snapshots/{snapshot}");
         let (documents, arrays) = nodes(&name, &metadata(&files, &name, Kind::Snapshot)?)?;
-        Ok((Self { files: Box::new(files), arrays, manifests: Mutex::default() }, documents))
+        Ok(Some((Self { files: Box::new(files), arrays, manifests: Mutex::default() }, documents)))
     }
 
     /// The directory the repository is in.
@@ -587,7 +592,7 @@ mod tests {
         copy(&fixture(1), dir.path());
         let id = [1u8; 12];
         std::fs::write(dir.path().join("chunks").join(file_name(&id)), (0..100).collect::<Vec<u8>>()).unwrap();
-        let (repository, _) = Repository::open(Store::directory(dir.path())).unwrap();
+        let (repository, _) = Repository::open(Store::directory(dir.path())).unwrap().unwrap();
         let native = |offset: u64, length: u64| {
             table(&[(slot::CHUNK_OFFSET, &offset.to_le_bytes()), (slot::CHUNK_LENGTH, &length.to_le_bytes()), (slot::CHUNK_ID, &id)])
         };

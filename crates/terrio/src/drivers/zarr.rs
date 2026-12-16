@@ -3932,7 +3932,8 @@ fn read_node(node: &Node) -> Result<RasterDataset> {
 
 /// The store and node a dataset name designates: GDAL's `ZARR:"store"` and
 /// `ZARR:"store":/path/to/array` names, a local directory, or a remote location (HTTP(S),
-/// `s3://`, `gs://`, `az://` or GDAL's `/vsi` names) with a path component ending in `.zarr`.
+/// `s3://`, `gs://`, `az://` or GDAL's `/vsi` names) with a path component ending in `.zarr`
+/// or `.icechunk`.
 /// `None` when the name is none of these.
 pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
     let t = name.trim();
@@ -3950,11 +3951,9 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
         crate::vfs::Location::Local(p) => is_zarr(p).then(|| (t.to_string(), None)),
         crate::vfs::Location::Url(u) => {
             let path = u.split(['?', '#']).next().unwrap_or(u);
-            path.split('/').any(|s| s.to_ascii_lowercase().ends_with(".zarr")).then(|| (t.to_string(), None))
+            crate::formats::names_zarr_store(path).then(|| (t.to_string(), None))
         }
-        crate::vfs::Location::S3 { key, .. } => {
-            key.split('/').any(|s| s.to_ascii_lowercase().ends_with(".zarr")).then(|| (t.to_string(), None))
-        }
+        crate::vfs::Location::S3 { key, .. } => crate::formats::names_zarr_store(key).then(|| (t.to_string(), None)),
         crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. } => None,
     }
 }
