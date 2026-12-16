@@ -19,6 +19,13 @@ use super::{Marks, Res, Tok, reserved};
 /// The deepest nesting of expressions, enumerations and types read: a file must not exhaust the stack.
 const MAX_DEPTH: usize = 100;
 
+/// The properties of a topic, a domain and a graphic.
+const ABSTRACT_FINAL: &[&str] = &["ABSTRACT", "FINAL"];
+/// The properties of a class, a structure, a parameter and a drawing rule.
+const INHERITANCE: &[&str] = &["ABSTRACT", "EXTENDED", "FINAL"];
+/// The properties of an attribute and a view.
+const COMPUTED: &[&str] = &["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"];
+
 /// What the checker reads: a token of the lexer, an explanation, or a number with its sign.
 #[derive(Clone, Copy)]
 enum T<'a> {
@@ -251,18 +258,17 @@ impl<'a> Checker<'a> {
         self.is_name() || self.kw("INTERLIS") || self.kw("METAOBJECT") || self.kw("REFSYSTEM") || self.kw("SIGN")
     }
 
-    /// `( word { , word } )`: the compiler takes the same eight words in every list, and says in a later
-    /// check, not in the syntax, that a construct cannot carry one of them.
-    fn props(&mut self) -> Res<()> {
-        const WORDS: [&str; 8] = ["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL", "TRANSIENT", "OID"];
+    /// `( word { , word } )`, of the words the construct admits: `ili2c` refuses any other ("This construct
+    /// can't be declared as X"), which was observed for each construct with each of the eight words.
+    fn props(&mut self, admitted: &[&str]) -> Res<()> {
         if !self.eat_sym("(") {
             return Ok(());
         }
         loop {
-            if self.id_at(0).is_some_and(|s| WORDS.contains(&s)) {
+            if self.id_at(0).is_some_and(|s| admitted.contains(&s)) {
                 self.bump();
             } else {
-                return self.err(&format!("one of {}", WORDS.join(", ")));
+                return self.err(&format!("one of {}", admitted.join(", ")));
             }
             if !self.eat_sym(",") {
                 break;
@@ -375,7 +381,7 @@ impl<'a> Checker<'a> {
         self.want_kw("TOPIC")?;
         let name = self.id_at(0).unwrap_or("");
         self.name()?;
-        self.props()?;
+        self.props(ABSTRACT_FINAL)?;
         if self.eat_kw("EXTENDS") {
             self.reference()?;
         }
@@ -434,7 +440,7 @@ impl<'a> Checker<'a> {
         self.bump(); // SIGN | REFSYSTEM
         self.want_kw("BASKET")?;
         self.name()?;
-        self.props()?;
+        self.props(&["FINAL"])?;
         if self.eat_kw("EXTENDS") {
             self.reference()?;
         }
@@ -569,7 +575,7 @@ impl<'a> Checker<'a> {
         self.bump(); // DOMAIN
         while self.is_name() {
             self.bump();
-            self.props()?;
+            self.props(ABSTRACT_FINAL)?;
             if self.eat_kw("EXTENDS") {
                 self.reference()?;
             }
@@ -861,7 +867,7 @@ impl<'a> Checker<'a> {
         self.bump();
         let name = self.id_at(0).unwrap_or("");
         self.name()?;
-        self.props()?;
+        self.props(INHERITANCE)?;
         if self.eat_kw("EXTENDS") {
             self.reference()?;
         }
@@ -903,7 +909,7 @@ impl<'a> Checker<'a> {
             self.eat_kw("SUBDIVISION");
         }
         self.name()?;
-        self.props()?;
+        self.props(COMPUTED)?;
         self.want_sym(":")?;
         self.attr_type_def()?;
         if self.eat_sym(":=") {
@@ -919,7 +925,7 @@ impl<'a> Checker<'a> {
 
     fn parameter_def(&mut self) -> Res<()> {
         self.name()?;
-        self.props()?;
+        self.props(INHERITANCE)?;
         self.want_sym(":")?;
         if self.eat_kw("METAOBJECT") {
             if self.eat_kw("OF") {
@@ -966,7 +972,7 @@ impl<'a> Checker<'a> {
     fn attr_type(&mut self) -> Res<()> {
         if self.eat_kw("REFERENCE") {
             self.want_kw("TO")?;
-            self.props()?;
+            self.props(&["EXTERNAL"])?;
             return self.restricted_class_or_ass();
         }
         if self.kw("ANYSTRUCTURE") || self.ref_start() {
@@ -1009,7 +1015,7 @@ impl<'a> Checker<'a> {
         if name.is_some() {
             self.bump();
         }
-        self.props()?;
+        self.props(&["ABSTRACT", "EXTENDED", "FINAL", "OID"])?;
         if self.eat_kw("EXTENDS") {
             self.reference()?;
         }
@@ -1060,7 +1066,7 @@ impl<'a> Checker<'a> {
     }
     fn role_def(&mut self) -> Res<()> {
         self.name()?;
-        self.props()?;
+        self.props(&["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL"])?;
         if !(self.eat_sym("--") || self.eat_sym("-<>") || self.eat_sym("-<#>")) {
             return self.err("`--`, `-<>` or `-<#>`");
         }
@@ -1433,7 +1439,7 @@ impl<'a> Checker<'a> {
     fn view_body(&mut self) -> Res<()> {
         let name = self.id_at(0).unwrap_or("");
         self.name()?;
-        self.props()?;
+        self.props(COMPUTED)?;
         if self.eat_kw("PROJECTION") {
             self.want_kw("OF")?;
             self.renamed_viewable_ref()?;
@@ -1533,7 +1539,7 @@ impl<'a> Checker<'a> {
         if self.is_name() {
             let start = self.i;
             self.bump();
-            self.props()?;
+            self.props(COMPUTED)?;
             if self.eat_sym(":=") {
                 self.factor()?;
                 return self.want_sym(";");
@@ -1548,7 +1554,7 @@ impl<'a> Checker<'a> {
         self.bump(); // GRAPHIC
         let name = self.id_at(0).unwrap_or("");
         self.name()?;
-        self.props()?;
+        self.props(ABSTRACT_FINAL)?;
         if self.eat_kw("EXTENDS") {
             self.reference()?;
         }
@@ -1570,7 +1576,7 @@ impl<'a> Checker<'a> {
     }
     fn drawing_rule(&mut self) -> Res<()> {
         self.name()?;
-        self.props()?;
+        self.props(INHERITANCE)?;
         if self.eat_kw("OF") {
             self.reference()?;
         }
@@ -1814,6 +1820,76 @@ mod tests {
         };
         assert_eq!(coord("[1]", "[2]"), Ok(()));
         assert!(coord("", "").is_err());
+    }
+
+    // Each construct was given to ili2c 5.6.3 with each word, in a context where an admitted one is accepted.
+    #[test]
+    fn syntax_admits_in_each_construct_the_properties_the_compiler_admits() {
+        const WORDS: [&str; 8] = ["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT", "OID", "EXTERNAL", "ORDERED", "HIDING"];
+        let association = |name: &str, role: &str| format!("TOPIC T = ASSOCIATION A {name} = a {role} -- C; b -- D; END A; END T;");
+        let view = |name: &str, attribute: &str| format!("TOPIC T = VIEW V {name} PROJECTION OF C; = {attribute} END V; END T;");
+        let graphic = |name: &str, rule: &str| format!("TOPIC T = GRAPHIC G {name} BASED ON V = r {rule} : (p := 1); END G; END T;");
+        type Body<'a> = &'a dyn Fn(&str) -> String;
+        let constructs: [(Body, &[&str]); 17] = [
+            (&|p| format!("TOPIC T {p} = END T;"), &["ABSTRACT", "FINAL"]),
+            (&|p| format!("TOPIC T = CLASS C {p} = END C; END T;"), &["ABSTRACT", "EXTENDED", "FINAL"]),
+            (&|p| format!("STRUCTURE S {p} = END S;"), &["ABSTRACT", "EXTENDED", "FINAL"]),
+            (&|p| association(p, ""), &["ABSTRACT", "EXTENDED", "FINAL", "OID"]),
+            (&|p| association("", p), &["ABSTRACT", "EXTENDED", "FINAL", "EXTERNAL", "ORDERED", "HIDING"]),
+            (&|p| format!("STRUCTURE S = x {p} : TEXT*5; END S;"), &["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"]),
+            (&|p| format!("STRUCTURE S = r : REFERENCE TO {p} C; END S;"), &["EXTERNAL"]),
+            (&|p| format!("DOMAIN D {p} = TEXT*5;"), &["ABSTRACT", "FINAL"]),
+            (&|p| format!("UNIT u {p};"), &["ABSTRACT"]),
+            (&|p| format!("SIGN BASKET B {p} ~ M.T OBJECTS OF S: o;"), &["FINAL"]),
+            (&|p| format!("REFSYSTEM BASKET B {p} ~ M.T OBJECTS OF S: o;"), &["FINAL"]),
+            (&|p| format!("STRUCTURE S = PARAMETER q {p} : TEXT*5; END S;"), &["ABSTRACT", "EXTENDED", "FINAL"]),
+            (&|p| view(p, ""), &["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"]),
+            (&|p| view("", &format!("y {p} := C->x;")), &["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"]),
+            (&|p| view("", &format!("y {p} : TEXT*5 := C->x;")), &["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"]),
+            (&|p| graphic(p, ""), &["ABSTRACT", "FINAL"]),
+            (&|p| graphic("", p), &["ABSTRACT", "EXTENDED", "FINAL"]),
+        ];
+        for (body, admitted) in constructs {
+            assert_eq!(model(&body("")), Ok(()), "{}", body(""));
+            for word in WORDS {
+                let text = body(&format!("({word})"));
+                assert_eq!(model(&text).is_ok(), admitted.contains(&word), "{text}");
+            }
+        }
+        // A run time parameter has no properties.
+        assert!(model("PARAMETER q (FINAL) : TEXT*5;").is_err());
+    }
+
+    #[test]
+    fn syntax_reads_oid_clauses_paths_and_line_forms_as_the_compiler_does() {
+        assert_eq!(model("STRUCTURE S = OID AS INTERLIS.UUIDOID; END S; STRUCTURE R = NO OID; END R;"), Ok(()));
+        let constraint = |text: &str| class(&format!("MANDATORY CONSTRAINT {text};"));
+        for text in ["l->n == \"a\"", "l[1]->n == \"a\"", "l[FIRST]->n == \"a\"", "DEFINED (\\n)", "DEFINED (l->\\n)"] {
+            assert_eq!(constraint(text), Ok(()), "{text}");
+        }
+        // An index is a number, `FIRST` or `LAST`, and a step `\name` takes none.
+        for text in ["l[n]->n == \"a\"", "DEFINED (\\n[1])", "DEFINED (\\n[FIRST])", "DEFINED (l->\\n[1])"] {
+            assert!(constraint(text).is_err(), "{text}");
+        }
+        assert_eq!(model("LINE FORM ARC2 : S;"), Ok(()));
+        assert!(model("LINE FORM ARC2 : M.S;").is_err());
+    }
+
+    #[test]
+    fn syntax_names_an_association_without_a_name_by_its_own_roles() {
+        let topic = |text: &str| model(&format!("TOPIC T = {text} END T;"));
+        for text in [
+            "ASSOCIATION = z -- C; bee -- D; c -- E; END zbeec;",
+            "ASSOCIATION = a -- C; bee -- D; END;",
+            "ASSOCIATION EXTENDS A = a (EXTENDED) -- C; END a;",
+            "ASSOCIATION EXTENDS A = bee (EXTENDED) -- D; a (EXTENDED) -- C; END beea;",
+            "ASSOCIATION EXTENDS A = END;",
+        ] {
+            assert_eq!(topic(text), Ok(()), "{text}");
+        }
+        for text in ["ASSOCIATION = a -- C; bee -- D; END beea;", "ASSOCIATION EXTENDS A = END A;"] {
+            assert!(topic(text).is_err(), "{text}");
+        }
     }
 
     #[test]

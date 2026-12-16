@@ -1134,14 +1134,16 @@ impl Parser {
                 Some(Tok::Id(k)) => match k.as_str() {
                     "END" => {
                         self.i += 1;
+                        // Without a name it is named by the roles it declares, one after another (manual 2.7.1),
+                        // and `ili2c` takes that name after `END` too.
+                        association.name = named.unwrap_or_else(|| association.roles.iter().map(|r| r.name.as_str()).collect());
                         if let Some(Tok::Id(_)) = self.peek()
-                            && Some(self.ident()?) != named
+                            && self.ident()? != association.name
                         {
                             self.i -= 1;
                             return self.fail("`END` names another association");
                         }
                         self.expect_sym(";")?;
-                        association.name = named.unwrap_or_else(|| association.roles.iter().map(|r| r.name.as_str()).collect());
                         return Ok(association);
                     }
                     "OID" => {
@@ -3025,6 +3027,16 @@ mod tests {
         assert_eq!(domain_kind("DOMAIN D = 0 .. 0.1e3;"), Kind::Float, "written with scaling");
         assert_eq!(domain_kind("DOMAIN D = 0.1e1 .. 0.9e1;"), Kind::Float);
         assert_eq!(domain_kind("DOMAIN D = 0 .. 100;"), Kind::Integer);
+    }
+
+    // ili2c 5.6.3 takes `END ab;` and `END;` after an association without a name, and no other name.
+    #[test]
+    fn ili_an_association_without_a_name_is_closed_by_the_names_of_its_roles() {
+        let text = |end: &str| format!("TOPIC T = CLASS C = END C; CLASS D = END D; ASSOCIATION = a -- C; b -- D; END{end}; END T;");
+        for end in [" ab", ""] {
+            assert_eq!(one(&text(end)).topics[0].associations[0].name, "ab");
+        }
+        assert!(parse(model(&text(" ba")).as_bytes()).is_err());
     }
 
     #[test]
