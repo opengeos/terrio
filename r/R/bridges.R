@@ -35,8 +35,19 @@ as_terra.terrio_rast <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
     stop("Package 'terra' is required for `as_terra()`.", call. = FALSE)
   }
-  # Fast zero-copy file handoff when lazily backed by an existing local raster file
-  if (isTRUE(.rast_handle(x)$is_lazy()) && !is.null(x$path) && is.null(x$raw) && file.exists(x$path)) {
+  # terra grids are axis-aligned: refuse a rotated or sheared one rather than move its pixels.
+  info <- .rast_handle(x)$info_json(FALSE)
+  gt_txt <- regmatches(info, regexec('"geo_transform":\\[([^]]*)\\]', info))[[1L]]
+  if (length(gt_txt) == 2L) {
+    gt <- as.numeric(strsplit(gt_txt[2L], ",", fixed = TRUE)[[1L]])
+    if (length(gt) == 6L && (gt[3L] != 0 || gt[5L] != 0)) {
+      stop("`as_terra()` cannot convert a rotated or sheared raster: terra grids are axis-aligned. Warp it first with `tr_warp()`.", call. = FALSE)
+    }
+  }
+  # Fast zero-copy file handoff when lazily backed by a local raster file that is still the
+  # one the handle opened (a replaced file would give terra other values than the handle).
+  if (isTRUE(.rast_handle(x)$is_lazy()) && !is.null(x$path) && is.null(x$raw) &&
+      !is.null(x$file_stamp) && identical(x$file_stamp, .file_stamp(x$path))) {
     sr_try <- tryCatch(terra::rast(x$path), error = function(e) NULL)
     if (!is.null(sr_try)) {
       if (!is.null(x$crs_override)) {
@@ -46,15 +57,6 @@ as_terra.terrio_rast <- function(x, ...) {
         names(sr_try) <- names(x)
       }
       return(sr_try)
-    }
-  }
-  # terra grids are axis-aligned: refuse a rotated or sheared one rather than move its pixels.
-  info <- .rast_handle(x)$info_json(FALSE)
-  gt_txt <- regmatches(info, regexec('"geo_transform":\\[([^]]*)\\]', info))[[1L]]
-  if (length(gt_txt) == 2L) {
-    gt <- as.numeric(strsplit(gt_txt[2L], ",", fixed = TRUE)[[1L]])
-    if (length(gt) == 6L && (gt[3L] != 0 || gt[5L] != 0)) {
-      stop("`as_terra()` cannot convert a rotated or sheared raster: terra grids are axis-aligned. Warp it first with `tr_warp()`.", call. = FALSE)
     }
   }
   d <- dim(x)

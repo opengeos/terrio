@@ -313,3 +313,23 @@ test_that("tr_transform_points() reads factor coordinates by label", {
   expect_equal(out$x, c(10, 20))
   expect_equal(out$y, c(5, 6))
 })
+
+test_that("tr_rast() refuses read arguments for an existing raster and tracks its file", {
+  r <- tr_rast(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  expect_identical(tr_rast(r), r)
+  expect_error(tr_rast(r, crs = "EPSG:3857"), "tr_crs<-")
+  expect_error(tr_rast(r, names = "a"), "names<-")
+  expect_error(tr_rast(r, lazy = FALSE), "apply only")
+
+  tf <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf), add = TRUE)
+  tr_write(r, tf)
+  r_lazy <- tr_rast(tf)
+  expect_identical(r_lazy$file_stamp, terrio:::.file_stamp(tf))
+  names(r_lazy) <- "renamed"
+  expect_identical(r_lazy$file_stamp, terrio:::.file_stamp(tf))
+  Sys.sleep(1.1)
+  tr_write(tr_rast(matrix(5:8, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326"), tf, overwrite = TRUE)
+  # The file was replaced: as_terra() must not hand terra the new file for this handle.
+  expect_false(identical(r_lazy$file_stamp, terrio:::.file_stamp(tf)))
+})
