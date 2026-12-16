@@ -392,8 +392,9 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 #' (`c(xres, yres)`), coordinate reference system metadata, overview pyramid
 #' levels, or structured dataset metadata (`terrio::info`).
 #'
-#' @param x A `terrio_rast`, `terrio_vect`, or
-#'   file path.
+#' @param x A `terrio_rast` or `terrio_vect` (`tr_res()` and `tr_overviews()`:
+#'   a `terrio_rast`). `tr_info()` also takes a file path, and `tr_crs()` a CRS
+#'   string.
 #' @param stats Logical; compute band min/max/mean/sd statistics in `tr_info()`.
 #' @return
 #' - `tr_ext()`: Named numeric vector `c(xmin, ymin, xmax, ymax)` of class

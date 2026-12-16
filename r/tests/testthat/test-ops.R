@@ -340,3 +340,7 @@ test_that("tr_transform_points() keeps a named 2-column matrix's column order", 
   expect_identical(colnames(out), c("y", "x"))
   expect_lt(abs(out[1L, "x"] - 6378137 * -99.1332 * pi / 180), 1e-3)
 })
+
+test_that("tr_set_max_threads() refuses a count beyond the integer range", {
+  expect_error(tr_set_max_threads(3e9), "single positive integer")
+})

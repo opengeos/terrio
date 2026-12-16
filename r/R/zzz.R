@@ -36,7 +36,8 @@ tr_version <- function() {
 #' tr_max_threads()
 tr_set_max_threads <- function(threads) {
   if (!is.numeric(threads) || is.logical(threads) || length(threads) != 1L ||
-      !is.finite(threads) || threads < 1 || threads != floor(threads)) {
+      !is.finite(threads) || threads < 1 || threads != floor(threads) ||
+      threads > .Machine$integer.max) {
     stop("`threads` must be a single positive integer.", call. = FALSE)
   }
   invisible(tr_threads_impl(as.integer(threads)))
