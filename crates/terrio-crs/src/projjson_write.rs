@@ -536,9 +536,14 @@ fn projected_cs(root: &Node, to_meter: f64, axis: Option<&str>, three_d: bool) -
             .map(String::from)
             .collect();
     }
-    // Polar CSs give both axes along meridians ("north" along 90°E or "south" along 180°):
-    // preserve northing-first vs easting-first order from the axis names (e.g. EPSG:5482,
-    // EPSG:32661, EPSG:32761 are Northing, Easting; EPSG:3031, EPSG:3413 are Easting, Northing).
+    // Polar CSs give both axes along meridians ("north" along 90°E or "south" along 180°).
+    // terrio writes no axis meridians, so it writes such a CS as east and north axes, a listed
+    // difference from PROJ (docs/crs.md, "Writing PROJJSON"); `SpatialRef::axes` keeps the
+    // WKT's directions. Since the directions cannot tell the axes apart, the first axis's name
+    // gives northing-first vs easting-first order (EPSG:5482, EPSG:32661, EPSG:32761 are
+    // Northing, Easting; EPSG:3031, EPSG:3413 are Easting, Northing). The spellings matched are
+    // GDAL's WKT 1 (`"Northing"`), PROJ's WKT 2 (`"northing (N)"`, `"(N)"`) and the bare
+    // abbreviations of user WKT 1 (`"N"`, or `"Y"` for a northing written as Y).
     if directions.len() != 2 {
         directions = vec!["east".into(), "north".into()];
     } else if directions[0] == directions[1] {
@@ -569,7 +574,9 @@ fn projected_cs(root: &Node, to_meter: f64, axis: Option<&str>, three_d: bool) -
             .and_then(|a| a.child("LENGTHUNIT").or_else(|| a.child("UNIT")))
             .and_then(|u| Some((u.num(1)?, u.name())))
             .map(|(f, name)| length_unit(f, name.filter(|n| *n != "metre" && *n != "meter")))
-            .unwrap_or_else(|| "metre".into());
+            // A height axis without its own unit has the CS's (the root `LENGTHUNIT` of a 3D
+            // projected CRS), as PROJ 9.7.1 writes it.
+            .unwrap_or_else(|| unit.clone());
         axis.push(json!({"name": "Ellipsoidal height", "abbreviation": "h", "direction": dir, "unit": z_unit}));
     }
     json!({"subtype": "Cartesian", "axis": axis})

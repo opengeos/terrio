@@ -704,7 +704,9 @@ impl SpatialRef {
     /// The CRS as PROJJSON v0.7: geographic 2D and 3D, geocentric, projected, vertical, compound
     /// and bound (`+towgs84`) CRSs, as PROJ writes them, with the differences listed in the CRS
     /// documentation. Fails for CRSs it cannot write (dynamic CRSs, projections without an EPSG
-    /// method).
+    /// method). Among those differences, a polar CS whose axes run along meridians (EPSG:32661,
+    /// both `south`) is written with `east` and `north` axes, in the CRS's order and without
+    /// meridians, so its directions differ from [`SpatialRef::axes`], which gives PROJ's.
     pub fn to_projjson(&self) -> Result<String> {
         projjson_write::write(self)
     }
@@ -1298,7 +1300,9 @@ impl SpatialRef {
     /// PROJ 9.9.0 / pyproj `CRS.axis_info` and OSR axis order and axis count).
     ///
     /// For compound CRSs, returns the horizontal axes followed by the vertical axis. Returns an
-    /// empty vector only for an unknown CRS.
+    /// empty vector for an unknown CRS or one whose WKT terrio cannot parse. A polar CS keeps
+    /// its axes along meridians (EPSG:32661's both point `south`), where
+    /// [`SpatialRef::to_projjson`] writes `east` and `north`.
     ///
     /// ```
     /// use terrio_crs::SpatialRef;

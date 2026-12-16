@@ -469,7 +469,27 @@ class CRS(Mapping[str, Any]):
             list[Axis]: Each axis with ``name``, ``abbrev``, ``direction``, ``unit_name``, and
             ``unit_conversion_factor``. Empty for an empty CRS.
         """
-        return [Axis(*a) for a in self._info.get("axes", ())]
+        axes = self._info.get("axes")
+        if axes is None:
+            # A CRS pickled before `axes` joined its state: compute them from its definition.
+            axes = self._recomputed_axes()
+            self._info["axes"] = axes
+        return [Axis(*a) for a in axes]
+
+    def _recomputed_axes(self) -> list[tuple[str, str, str, str, float]]:
+        """The axes of a CRS whose state has none, from its input or its WKT.
+
+        Returns:
+            list: Each axis as a ``(name, abbrev, direction, unit_name,
+            unit_conversion_factor)`` tuple; empty for an empty CRS or one terrio cannot read.
+        """
+        for definition in (self._input, self._info.get("wkt")):
+            if isinstance(definition, str) and definition.strip():
+                try:
+                    return list(_terrio.crs_info(definition).get("axes", ()))
+                except Exception:
+                    continue
+        return []
 
     def _unit(self) -> tuple[str, float] | None:
         """The unit node directly under the root.

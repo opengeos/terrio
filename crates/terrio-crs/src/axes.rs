@@ -124,22 +124,26 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
         && let Some(proj_str) = s.proj4.as_deref().or(extension.as_deref())
     {
         let p = Params::parse(proj_str);
-        let is_geog = def.as_ref().is_some_and(|d| d.is_geographic()) || p.str("proj") == Some("longlat");
+        // A rotated-pole grid (`+proj=ob_tran +o_proj=longlat`) is not a geographic CRS to
+        // `Def::is_geographic`, but its coordinates are rotated longitudes and latitudes in
+        // degrees, as PROJ 9.7.1 gives them (a derived geographic CRS).
+        let rotated_pole = def.as_ref().is_some_and(|d| d.is_rotated_pole());
+        let is_geog = def.as_ref().is_some_and(|d| d.is_geographic()) || rotated_pole || p.str("proj") == Some("longlat");
         let planetocentric = p.has("geoc");
         let dirs = proj_axis_directions(p.str("axis"));
+        let height = def.as_ref().and_then(|d| proj_height_axis(s, d));
         if is_geog {
             let unit = ("degree".to_string(), DEGREE);
             let mut out: Vec<AxisInfo> = dirs.iter().map(|d| geographic_axis_from_dir(d, planetocentric, unit.clone())).collect();
-            if def.as_ref().is_some_and(|d| d.has_height()) {
-                out.push(AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0)));
-            }
+            out.extend(height);
             return out;
         }
         let unit = length_unit_from_factor(def.as_ref().map_or(1.0, |d| d.to_meter()));
-        let mut out: Vec<AxisInfo> = dirs.iter().map(|d| projected_axis_from_dir(d, unit.clone())).collect();
-        if def.as_ref().is_some_and(|d| d.has_height()) {
-            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0)));
-        }
+        let mut out: Vec<AxisInfo> = match def.as_ref().and_then(|d| polar_direction(d, p.str("axis"))) {
+            Some(dir) => vec![AxisInfo::new("Easting", "E", dir, unit.clone()), AxisInfo::new("Northing", "N", dir, unit)],
+            None => dirs.iter().map(|d| projected_axis_from_dir(d, unit.clone())).collect(),
+        };
+        out.extend(height);
         return out;
     }
 
@@ -184,6 +188,17 @@ fn axes_from_node(root: &Node, def: Option<&Def>) -> Vec<AxisInfo> {
     let planetocentric = spherical_cs(root);
 
     let default_unit = if is_geog { angular_unit_from_node(root) } else { length_unit_from_node(root, def.map_or(1.0, Def::to_meter)) };
+    // A height axis without its own unit takes the CS's length unit (WKT 2's root `LENGTHUNIT`,
+    // as PROJ 9.7.1 gives it for an engineering or 3D projected CRS); a geographic CRS's root unit
+    // is angular, so its height is in metres unless a root `LENGTHUNIT` says otherwise.
+    let height_unit = if is_geog {
+        root.child("LENGTHUNIT")
+            .and_then(|u| Some((u.name()?, u.num(1)?)))
+            .filter(|(_, f)| f.is_finite() && *f > 0.0)
+            .map_or_else(|| ("metre".to_string(), 1.0), |(name, f)| (normalize_unit_name(name, f), exact_unit_factor(name, f)))
+    } else {
+        default_unit.clone()
+    };
 
     let mut raw_axes: Vec<(usize, &Node)> = root.children("AXIS").enumerate().collect();
     // Respect WKT2 ORDER[n] when present on every axis.
@@ -197,8 +212,8 @@ fn axes_from_node(root: &Node, def: Option<&Def>) -> Vec<AxisInfo> {
             let raw_name = axis_node.name().unwrap_or("");
             let direction = axis_direction_str(axis_node);
             let is_vertical = matches!(direction.as_str(), "up" | "down");
-            let unit = axis_unit_from_node(axis_node)
-                .unwrap_or_else(|| if is_vertical { ("metre".to_string(), 1.0) } else { default_unit.clone() });
+            let unit =
+                axis_unit_from_node(axis_node).unwrap_or_else(|| if is_vertical { height_unit.clone() } else { default_unit.clone() });
             let (name, abbrev) = parse_axis_name_and_abbrev(raw_name, &direction, is_geog, planetocentric);
             out.push(AxisInfo::new(name, abbrev, direction, unit));
         }
@@ -308,6 +323,35 @@ fn proj_axis_directions(axis: Option<&str>) -> [&'static str; 2] {
         _ => "east",
     };
     [map(a.as_bytes()[0]), map(a.as_bytes()[1])]
+}
+
+/// The direction of both axes of a PROJ string's polar CRS: PROJ's Polar Stereographic and polar
+/// Lambert azimuthal equal-area (`+proj=stere` or `+proj=laea`, `+lat_0` within 1e-10 of a pole)
+/// have both axes along meridians, pointing `south` at the north pole and `north` at the south
+/// pole, as `SpatialRef::axis_order` reads them (PROJ 9.7.1 `CRS.axis_info`). `None` for any
+/// other CRS, or for a `+axis` other than the default `enu`.
+fn polar_direction(def: &Def, axis: Option<&str>) -> Option<&'static str> {
+    let p = def.params()?;
+    let polar = matches!(p.method.as_str(), "stere" | "laea") && (p.lat_0.abs() - 90.0).abs() < 1e-10;
+    let default_axes = axis.is_none_or(|a| a.to_ascii_lowercase().starts_with("en"));
+    (polar && default_axes).then_some(if p.lat_0 > 0.0 { "south" } else { "north" })
+}
+
+/// The third axis of a PROJ string's CRS: the gravity-related height (or depth) of a
+/// `+geoidgrids` vertical CRS in its `+vunits`, else the ellipsoidal height of a 3D CRS in metres,
+/// as PROJ 9.7.1 gives them. `None` without one.
+fn proj_height_axis(s: &SpatialRef, def: &Def) -> Option<AxisInfo> {
+    if def.vertical().is_some()
+        && let Some(v) = s.vertical_axis()
+    {
+        let unit = length_unit_from_factor(v.to_meter);
+        return Some(if v.down {
+            AxisInfo::new("Gravity-related depth", "D", "down", unit)
+        } else {
+            AxisInfo::new("Gravity-related height", "H", "up", unit)
+        });
+    }
+    def.has_height().then(|| AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0)))
 }
 
 fn geographic_axis_from_dir(direction: &str, planetocentric: bool, unit: (String, f64)) -> AxisInfo {
@@ -654,5 +698,106 @@ mod tests {
                 pj["coordinate_system"]["axis"].as_array().unwrap().iter().map(|a| a["abbreviation"].as_str().unwrap()).collect();
             assert_eq!(abbrs, expected, "EPSG:{code}");
         }
+    }
+
+    /// `(name, abbrev, direction, unit_name, unit_conversion_factor)` of each axis of `def`.
+    fn axis_rows(def: &str) -> Vec<(String, String, String, String, f64)> {
+        let s = SpatialRef::parse(def).unwrap_or_else(|e| panic!("{def}: {e}"));
+        s.axes_for_definition(def).into_iter().map(|a| (a.name, a.abbrev, a.direction, a.unit_name, a.unit_conversion_factor)).collect()
+    }
+
+    /// The directions of each axis of `def`.
+    fn directions(def: &str) -> Vec<String> {
+        axis_rows(def).into_iter().map(|a| a.2).collect()
+    }
+
+    #[test]
+    fn polar_axes_keep_meridian_directions_where_projjson_writes_east_north() {
+        // PROJ 9.7.1: `CRS.axis_info` gives both axes along meridians; terrio's PROJJSON writes
+        // east and north in the CRS's order (a documented difference from PROJ).
+        for (code, axes_dirs, projjson_dirs) in [
+            (5482u32, ["north", "north"], ["north", "east"]),
+            (32661, ["south", "south"], ["north", "east"]),
+            (32761, ["north", "north"], ["north", "east"]),
+        ] {
+            let s = SpatialRef::from_epsg(code).unwrap();
+            let dirs: Vec<String> = s.axes().into_iter().map(|a| a.direction).collect();
+            assert_eq!(dirs, axes_dirs, "EPSG:{code} axes");
+            let pj: serde_json::Value = serde_json::from_str(&s.to_projjson().unwrap()).unwrap();
+            let pj_dirs: Vec<&str> =
+                pj["coordinate_system"]["axis"].as_array().unwrap().iter().map(|a| a["direction"].as_str().unwrap()).collect();
+            assert_eq!(pj_dirs, projjson_dirs, "EPSG:{code} PROJJSON");
+        }
+    }
+
+    #[test]
+    fn rotated_pole_proj_string_axes_are_angular_degrees() {
+        // PROJ 9.7.1 gives a rotated-pole grid longitude east, latitude north, in degrees.
+        let rows = axis_rows("+proj=ob_tran +o_proj=longlat +o_lat_p=45 +o_lon_p=0 +lon_0=0 +datum=WGS84");
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].1.as_str(), rows[0].2.as_str()), ("Lon", "east"));
+        assert_eq!((rows[1].1.as_str(), rows[1].2.as_str()), ("Lat", "north"));
+        for row in &rows {
+            assert_eq!(row.3, "degree");
+            assert!((row.4 - DEGREE).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn polar_proj_strings_give_axes_along_meridians() {
+        // PROJ 9.7.1 `CRS.axis_info`: Easting, Northing, both south at the north pole and both
+        // north at the south pole, within 1e-10 of a pole only.
+        for (def, want) in [
+            ("+proj=stere +lat_0=90 +lat_ts=70 +lon_0=0 +datum=WGS84", ["south", "south"]),
+            ("+proj=stere +lat_0=-90 +lat_ts=-71 +lon_0=0 +datum=WGS84", ["north", "north"]),
+            ("+proj=laea +lat_0=90 +lon_0=0 +datum=WGS84", ["south", "south"]),
+            ("+proj=laea +lat_0=-90 +datum=WGS84", ["north", "north"]),
+            ("+proj=stere +lat_0=90 +lat_ts=70 +datum=WGS84 +axis=enu", ["south", "south"]),
+            ("+proj=stere +lat_0=89.99 +lat_ts=70 +datum=WGS84", ["east", "north"]),
+            ("+proj=utm +zone=32 +datum=WGS84", ["east", "north"]),
+        ] {
+            assert_eq!(directions(def), want, "{def}");
+            let abbrevs: Vec<String> = axis_rows(def).into_iter().map(|a| a.1).collect();
+            assert_eq!(abbrevs, ["E", "N"], "{def}");
+        }
+        let feet = axis_rows("+proj=stere +lat_0=90 +lat_ts=70 +datum=WGS84 +units=ft");
+        assert!(feet.iter().all(|a| a.3 == "foot" && a.2 == "south"), "{feet:?}");
+    }
+
+    #[test]
+    fn geoid_grid_proj_strings_give_gravity_related_height_in_vunits() {
+        // PROJ 9.7.1 reads `+geoidgrids` as a compound CRS whose vertical axis is a
+        // gravity-related height in `+vunits` (metres without it).
+        let us_ft = 1200.0 / 3937.0;
+        for (def, unit, factor, len) in [
+            ("+proj=longlat +datum=WGS84 +geoidgrids=egm96_15.gtx +vunits=us-ft", "US survey foot", us_ft, 3),
+            ("+proj=utm +zone=32 +datum=WGS84 +geoidgrids=egm96_15.gtx +vunits=us-ft", "US survey foot", us_ft, 3),
+            ("+proj=longlat +datum=WGS84 +geoidgrids=egm96_15.gtx +vunits=ft", "foot", 0.3048, 3),
+            ("+proj=utm +zone=32 +datum=WGS84 +geoidgrids=egm96_15.gtx", "metre", 1.0, 3),
+        ] {
+            let rows = axis_rows(def);
+            assert_eq!(rows.len(), len, "{def}");
+            let h = &rows[2];
+            assert_eq!((h.0.as_str(), h.1.as_str(), h.2.as_str(), h.3.as_str()), ("Gravity-related height", "H", "up", unit), "{def}");
+            assert!((h.4 - factor).abs() < 1e-15, "{def}: {}", h.4);
+        }
+    }
+
+    #[test]
+    fn height_axis_without_unit_inherits_root_length_unit() {
+        // PROJ 9.7.1 gives all three axes the root LENGTHUNIT.
+        let eng = r#"ENGCRS["s",EDATUM["d"],CS[Cartesian,3],AXIS["x",east],AXIS["y",north],AXIS["z",up],LENGTHUNIT["foot",0.3048]]"#;
+        let projected = r#"PROJCRS["p",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],ANGLEUNIT["degree",0.0174532925199433]],CONVERSION["UTM zone 32N",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0],PARAMETER["Longitude of natural origin",9],PARAMETER["Scale factor at natural origin",0.9996],PARAMETER["False easting",500000],PARAMETER["False northing",0]],CS[Cartesian,3],AXIS["easting",east],AXIS["northing",north],AXIS["ellipsoidal height",up],LENGTHUNIT["foot",0.3048]]"#;
+        for wkt in [eng, projected] {
+            let rows: Vec<(String, f64)> =
+                SpatialRef::from_wkt(wkt).axes().into_iter().map(|a| (a.unit_name, a.unit_conversion_factor)).collect();
+            assert_eq!(rows, vec![("foot".to_string(), 0.3048); 3], "{wkt}");
+        }
+        // The PROJJSON of the 3D projected CRS gives its height the same unit.
+        let pj: serde_json::Value = serde_json::from_str(&SpatialRef::from_wkt(projected).to_projjson().unwrap()).unwrap();
+        let axis = pj["coordinate_system"]["axis"].as_array().unwrap();
+        assert_eq!(axis.len(), 3);
+        assert_eq!(axis[2]["unit"], axis[0]["unit"]);
+        assert_ne!(axis[2]["unit"], serde_json::json!("metre"));
     }
 }

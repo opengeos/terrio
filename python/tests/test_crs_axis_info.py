@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 
 import terrio
 from terrio.rio.crs import CRS, Axis
@@ -127,3 +128,17 @@ def test_every_epsg_crs_has_axis_info_and_matches_osr_when_available() -> None:
                     1
                 ].name.lower().startswith("east")
                 assert is_ne == bool(srs.EPSGTreatsAsNorthingEasting()), f"EPSG:{code}"
+
+
+def test_axis_info_of_crs_unpickled_from_state_without_axes() -> None:
+    """A CRS pickled before `axes` joined its state recomputes them."""
+    for code in (4326, 32661, 7405):
+        crs = CRS.from_epsg(code)
+        state = crs.__getstate__()
+        old = {**state, "info": {k: v for k, v in state["info"].items() if k != "axes"}}
+        restored = CRS.__new__(CRS)
+        restored.__setstate__(old)
+        assert restored.axis_info == crs.axis_info, code
+        assert restored.axis_info, code
+        again = pickle.loads(pickle.dumps(restored))
+        assert again.axis_info == crs.axis_info, code
