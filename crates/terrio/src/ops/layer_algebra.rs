@@ -13,6 +13,7 @@
 use crate::vector::Coord;
 use crate::{Error, Feature, FieldValue, Geometry, Layer, Result};
 use geo::algorithm::line_intersection::{LineIntersection, line_intersection};
+use geo::orient::{Direction, Orient};
 use geo::{Area, BooleanOps, BoundingRect, Intersects};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
@@ -431,6 +432,9 @@ impl Set {
         let area = if self.area.0.len() > 1 && polygon_bounds_meet(&self.area) {
             // When the exact vertices cannot be restored, keep `geo`'s union, as before.
             super::vector_clip::union_regions(std::slice::from_ref(&self.area)).unwrap_or_else(|_| union(std::iter::once(&self.area)))
+        } else if self.area.0.len() > 1 {
+            // Keep the default exterior-CCW ring orientation that `union` previously produced.
+            self.area.orient(Direction::Default)
         } else {
             self.area.clone()
         };
@@ -933,6 +937,35 @@ mod tests {
                     "size {size}: hole erase corner {corner:?} drifted"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn normalized_orients_disjoint_parts_and_keeps_shared_vertices_on_adjacent_union() {
+        // Two clockwise disjoint squares: `normalized` orients their exteriors CCW as `union` did.
+        let cw = |x0: f64, y0: f64| {
+            geo::Polygon::new(geo::LineString::from(vec![(x0, y0), (x0, y0 + 1.0), (x0 + 1.0, y0 + 1.0), (x0 + 1.0, y0), (x0, y0)]), vec![])
+        };
+        let disjoint = Set { area: geo::MultiPolygon(vec![cw(0.0, 0.0), cw(10.0, 0.0)]), ..Set::default() };
+        let norm_disjoint = disjoint.normalized().unwrap();
+        assert_eq!(norm_disjoint.area.0.len(), 2);
+        for p in &norm_disjoint.area.0 {
+            assert!(p.signed_area() > 0.0, "disjoint exterior ring should be oriented CCW");
+        }
+
+        // Two adjacent squares sharing x=1: union merges them into one polygon of area 2 while
+        // preserving exact input vertices (including the shared nodes at (1,0) and (1,1), matching
+        // GEOS node-keeping).
+        let sq = |x0: f64| {
+            geo::Polygon::new(geo::LineString::from(vec![(x0, 0.0), (x0 + 1.0, 0.0), (x0 + 1.0, 1.0), (x0, 1.0), (x0, 0.0)]), vec![])
+        };
+        let adj = Set { area: geo::MultiPolygon(vec![sq(0.0), sq(1.0)]), ..Set::default() };
+        let norm_adj = adj.normalized().unwrap();
+        assert_eq!(norm_adj.area.0.len(), 1);
+        assert!((norm_adj.area.unsigned_area() - 2.0).abs() < 1e-12);
+        let ring = &norm_adj.area.0[0].exterior().0;
+        for pt in [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (0.0, 1.0)] {
+            assert!(ring.iter().any(|c| c.x == pt.0 && c.y == pt.1), "missing exact vertex {pt:?} in {ring:?}");
         }
     }
 }
