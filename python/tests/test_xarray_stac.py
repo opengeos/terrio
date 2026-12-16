@@ -7,7 +7,10 @@ the cube's grid.
 
 import contextlib
 import copy
+import os
 import re
+import signal
+import sys
 import threading
 import time
 import warnings
@@ -1264,4 +1267,64 @@ def test_no_read_starts_after_an_error(items, monkeypatch):
     monkeypatch.setattr(_stac._AssetReader, "_read", read)
     with pytest.raises(ValueError, match="step 1"):
         red.compute(scheduler="synchronous")
-    assert len(started) < 12
+    assert sorted(started) == [0, 1]
+
+
+@pytest.fixture
+def one_read_left(monkeypatch):
+    """The other blocks of the process hold all the reads but one."""
+    left = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(_stac, "_BLOCK_READS", left)
+    return left
+
+
+def test_a_read_waiting_for_its_turn_does_not_start_after_an_error(
+    items, monkeypatch, one_read_left
+):
+    started = []
+
+    def read(self, step, box):
+        started.append(step)
+        time.sleep(0.3)  # the other reads are waiting by then
+        raise ValueError("bad file")
+
+    red = txr.open_stac(items, ["red"], chunks=-1).red
+    monkeypatch.setattr(_stac._AssetReader, "_read", read)
+    with pytest.raises(ValueError, match="bad file"):
+        red.compute(scheduler="synchronous")
+    assert len(started) == 1
+    assert one_read_left.acquire(blocking=False)  # given back
+
+
+def test_a_read_waiting_for_its_turn_is_cancelled(items, one_read_left):
+    red = txr.open_stac(items, ["red"], chunks=-1).red
+    one_read_left.acquire()
+    late = threading.Timer(10, one_read_left.release)
+    late.start()
+    try:
+        with terrio.cancel_scope(timeout=0.2), pytest.raises(terrio.errors.CancelledError):
+            red.compute(scheduler="synchronous")
+        assert late.is_alive()  # it did not wait for the other blocks' read
+    finally:
+        late.cancel()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="forks with threads running")
+def test_a_forked_child_does_not_wait_for_its_parents_reads(items):
+    red = txr.open_stac(items, ["red"], chunks=-1).red
+    for _ in range(16):
+        _stac._BLOCK_READS.acquire()
+    try:
+        child = os.fork()
+        if not child:
+            signal.alarm(20)  # a child that waits forever is killed
+            status = 1
+            try:
+                red.compute(scheduler="synchronous")
+                status = 0
+            finally:
+                os._exit(status)
+        assert os.waitpid(child, 0)[1] == 0
+    finally:
+        for _ in range(16):
+            _stac._BLOCK_READS.release()

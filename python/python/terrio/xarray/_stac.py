@@ -25,6 +25,7 @@ import xarray
 from affine import Affine
 
 from terrio import _terrio, thread_limit
+from terrio._cancel import _check_cancelled
 from terrio._terrio import _redact_diagnostic_location as _redact
 from terrio.rio import warp
 from terrio.rio.crs import CRS
@@ -59,6 +60,16 @@ _MANY_CHUNKS = 500_000
 # read holds its source pixels, and dask computes several blocks at once.
 _BLOCK_THREADS = 8
 _BLOCK_READS = threading.BoundedSemaphore(16)
+
+
+def _renew_block_reads() -> None:
+    """Frees all the reads in a forked child, which has none of the threads that hold them."""
+    global _BLOCK_READS
+    _BLOCK_READS = threading.BoundedSemaphore(16)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_block_reads)
 
 
 @dataclass
@@ -214,15 +225,27 @@ class _AssetReader:
                 place(step, box)
             return out
         callers = [dict(env.options) for env in _env_stack()]
+        stop = threading.Event()  # set by the first error: no other read starts
 
         def one(step: int, box: tuple[int, int, int, int]) -> None:
-            with contextlib.ExitStack() as scope:
-                for options in callers:  # this thread's Envs and limit, in the pool's threads too
-                    scope.enter_context(Env(**options))
-                if limit is not None:
-                    scope.enter_context(thread_limit(limit // workers))
-                scope.enter_context(_BLOCK_READS)
-                place(step, box)
+            while not _BLOCK_READS.acquire(timeout=0.1):
+                _check_cancelled()
+                if stop.is_set():
+                    return
+            try:
+                if stop.is_set():
+                    return
+                with contextlib.ExitStack() as scope:
+                    for options in callers:  # this thread's Envs and limit, in the pool's too
+                        scope.enter_context(Env(**options))
+                    if limit is not None:
+                        scope.enter_context(thread_limit(limit // workers))
+                    place(step, box)
+            except BaseException:
+                stop.set()
+                raise
+            finally:
+                _BLOCK_READS.release()
 
         pool = ThreadPoolExecutor(workers)
         try:
@@ -234,7 +257,7 @@ class _AssetReader:
             for read in as_completed(reads):
                 read.result()
         finally:
-            # After an error or an interrupt, the reads not started yet are dropped.
+            stop.set()  # an interrupt too drops the reads not started yet
             pool.shutdown(cancel_futures=True)
         return out
 
