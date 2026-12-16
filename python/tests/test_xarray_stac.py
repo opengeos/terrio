@@ -281,12 +281,12 @@ def test_items_off_the_lattice_are_an_error_naming_the_item(items, tmp_path):
         txr.open_stac([*items, other], ["red"])
 
 
-def test_resolution_must_be_the_pixel_size(items):
+def test_resolution_is_the_pixel_size_or_coarser(items):
     assert txr.open_stac(items, ["red"], resolution=10).sizes["x"] == 350
     assert txr.open_stac(items, ["red"], resolution=(10, 10)).sizes["x"] == 350
-    with pytest.raises(ValueError, match="overviews"):
-        txr.open_stac(items, ["red"], resolution=20)
-    for bad in ((10, 10, 10), -10, (10, -10)):
+    with pytest.raises(ValueError, match="5.0 is finer than the pixels of item"):
+        txr.open_stac(items, ["red"], resolution=5)
+    for bad in ((10, 10, 10), -10, (10, -10), np.inf, "fine"):
         with pytest.raises(ValueError, match="not a positive pixel size"):
             txr.open_stac(items, ["red"], resolution=bad)
 
@@ -1501,3 +1501,146 @@ def test_days_are_solar_days_at_the_cube(tmp_path):
     ds = txr.open_stac(cube, ["red"], merge_days=True)
     assert list(ds.id.values) == ["0,1", "2"]
     assert [str(t)[:16] for t in ds.time.values] == ["2023-07-05T23:50", "2023-07-06T23:50"]
+
+
+@pytest.fixture(scope="module")
+def pyramids(tmp_path_factory):
+    """Items with overviews, or none, whose sizes give overviews of uneven pixels.
+
+    `red` has pixels of 10 m and `nir` of 20 m. `z` is in the next UTM zone.
+    """
+    from terrio.rio.warp import transform
+
+    d = tmp_path_factory.mktemp("pyramids")
+    (x,), (y,) = transform("EPSG:32631", "EPSG:32632", [X0 + 600.0], [Y0 - 300.0])
+    zone = round(x, -1), round(y, -1)
+    out = []
+    for k, (name, corner, size, factors) in enumerate(
+        [
+            ("a", (X0, Y0), 204, [2, 4]),
+            ("b", (X0 + 1530, Y0 + 70), 202, [2, 4, 8]),  # 51 pixels for 202
+            ("c", (X0 + 500, Y0 - 1000), 200, []),
+            ("z", zone, 206, [2, 4]),
+        ]
+    ):
+        crs = "EPSG:32632" if name == "z" else "EPSG:32631"
+        item = _item(
+            name,
+            f"2023-07-0{k + 1}T10:30:00Z",
+            lambda n, b: str(d / f"{n}_{b}.tif"),
+            Affine(10.0, 0.0, corner[0], 0.0, -10.0, corner[1]),
+            crs=crs,
+            size=size,
+        )
+        for j, (band, res) in enumerate((("red", 10), ("nir", 20))):
+            grid = Affine(float(res), 0.0, corner[0], 0.0, -float(res), corner[1])
+            n = size * 10 // res
+            _write(d / f"{name}_{band}.tif", 70 + 10 * k + j, grid, crs=crs, size=n)
+            item["assets"][band].update({"proj:transform": list(grid)[:6], "proj:shape": [n, n]})
+            if factors:
+                with rio.open(d / f"{name}_{band}.tif", "r+") as dst:
+                    dst.build_overviews(factors, rio.enums.Resampling.average)
+        out.append(item)
+    return out
+
+
+# Per resolution, the level each band is read from where it has overviews: the coarsest whose
+# pixels are not larger (None: the full resolution).
+LEVELS = {20: (0, None), 30: (0, None), 40: (1, 0), (50, 25): (0, None), 90: (1, 1)}
+
+
+@pytest.mark.parametrize("resolution", LEVELS)
+@pytest.mark.parametrize("resampling", ["nearest", "bilinear", "average", "max", "sum"])
+@pytest.mark.parametrize("area", [None, (X0 + 400, Y0 - 1900, X0 + 2600, Y0 - 250)])
+def test_a_coarser_resolution_is_warped_from_the_overview_next_to_it(
+    pyramids, resolution, resampling, area
+):
+    from terrio.rio.warp import Resampling, reproject
+
+    kw = dict(geometry=area, crs="EPSG:32631", dst_crs="EPSG:32631", resampling=resampling)
+    ds = txr.open_stac(pyramids, ["red", "nir"], resolution=resolution, chunks=-1, **kw)
+    sizes = resolution if isinstance(resolution, tuple) else (resolution, resolution)
+    grid = ds.terrio.transform()
+    assert (grid.a, -grid.e) == sizes
+    assert (grid.c / grid.a).is_integer() and (grid.f / grid.e).is_integer()
+    for j, band in enumerate(("red", "nir")):
+        for k, item in enumerate(pyramids):
+            path = item["assets"][band]["href"]
+            level = LEVELS[resolution][j]
+            if item["id"] == "c" or resampling == "sum":
+                level = None
+            elif (item["id"], band, resolution) == ("b", "red", 90):
+                level = 2  # it alone has one of 80 m
+            expected = np.zeros((ds.sizes["y"], ds.sizes["x"]), "uint16")
+            with rio.open(path, **({} if level is None else {"overview_level": level})) as src:
+                reproject(
+                    src.read(1),
+                    expected,
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    src_nodata=0,
+                    dst_transform=grid,
+                    dst_crs=ds.terrio.crs,
+                    dst_nodata=0,
+                    resampling=Resampling[resampling],
+                )
+            assert (expected != 0).sum() > 100
+            np.testing.assert_array_equal(ds[band][k], expected, f"{item['id']} {band}")
+    small = txr.open_stac(
+        pyramids, ["red", "nir"], resolution=resolution, chunks={"y": 64, "x": 64}, **kw
+    )
+    xr.testing.assert_identical(small.compute(), ds.compute())
+    masked = txr.open_stac(pyramids, ["red"], resolution=resolution, masked=True, **kw).red
+    np.testing.assert_array_equal(masked, ds.red.where(ds.red != 0).astype("float32"))
+
+
+def test_a_day_at_a_coarser_resolution_starts_with_its_items_in_the_cubes_crs(pyramids):
+    pyramids = copy.deepcopy(pyramids)
+    for k, item in enumerate(pyramids):  # z first in time
+        item["properties"]["datetime"] = f"2023-07-01T10:30:0{(k + 1) % 4}Z"
+    kw = dict(dst_crs="EPSG:32631", resolution=40)
+    items = txr.open_stac(pyramids, ["red"], **kw).red.compute()
+    assert list(items.id.values) == ["z", "a", "b", "c"]
+    # The grid does not depend on the items' order.
+    day = txr.open_stac(pyramids[::-1], ["red"], merge_days=True, **kw).red
+    expected = np.zeros(items.shape[1:], "uint16")
+    for k in (1, 2, 3, 0):  # z, in the other zone, last
+        expected = np.where(expected == 0, items[k], expected)
+    np.testing.assert_array_equal(day[0], expected)
+
+
+def test_without_an_area_a_coarser_cube_covers_the_items_to_whole_pixels(pyramids):
+    ds = txr.open_stac(pyramids[:1], ["red"], resolution=20)
+    assert (ds.sizes["x"], ds.sizes["y"]) == (102, 102)
+    # 500,000 to 502,040 m and 4,600,000 to 4,597,960 m: from pixel 5,555 and to row 51,112.
+    ds = txr.open_stac(pyramids[:1], ["red"], resolution=90)
+    assert (ds.sizes["x"], ds.sizes["y"]) == (24, 24)
+    assert ds.terrio.bounds() == (499950, 4597920, 502110, 4600080)
+
+
+def test_a_coarser_resolution_needs_dst_crs_for_several_crss(pyramids):
+    with pytest.raises(ValueError, match="pass dst_crs"):
+        txr.open_stac(pyramids, ["red"], resolution=20)
+
+
+def test_bands_of_two_pixel_sizes_need_a_resolution(pyramids):
+    with pytest.raises(ValueError, match="pass a resolution"):
+        txr.open_stac(pyramids[:3], ["red", "nir"])
+    with pytest.raises(ValueError, match=r"finer than the pixels of item 'a', asset 'nir'"):
+        txr.open_stac(pyramids[:3], ["red", "nir"], resolution=10)
+
+
+def test_a_finer_resolution_is_an_error_when_the_area_has_no_item_in_dst_crs(pyramids):
+    # Only `z`, in the other zone, is there: the cube takes the lattice of one the area misses.
+    cube = [{**item, "bbox": [20.0, 41.5, 20.4, 41.9]} for item in pyramids[:3]] + pyramids[3:]
+    kw = dict(geometry=(X0 + 900, Y0 - 1500, X0 + 1500, Y0 - 900), crs="EPSG:32631")
+    assert txr.open_stac(cube, ["red"], dst_crs="EPSG:32631", resolution=20, **kw).red.all()
+    with pytest.raises(ValueError, match="finer than the pixels of item"):
+        txr.open_stac(cube, ["red"], dst_crs="EPSG:32631", resolution=5, **kw)
+
+
+def test_a_rotated_item_is_an_error_at_a_coarser_resolution_too(items):
+    grid = Affine(10.0, 1.0, X0, 1.0, -10.0, Y0)
+    items[0]["properties"]["proj:transform"] = list(grid)[:6]
+    with pytest.raises(ValueError, match="item 'a', asset 'red' has a rotated grid"):
+        txr.open_stac(items, ["red"], resolution=30)
