@@ -667,6 +667,11 @@ impl Node {
         Node { store: self.store.clone(), key: join_key(&self.key, rel) }
     }
 
+    /// Whether the node is in an Icechunk repository.
+    pub(super) fn in_repository(&self) -> bool {
+        matches!(self.store.backend, Backend::Icechunk(_))
+    }
+
     /// The node above, when this is not the store's root.
     pub(crate) fn parent(&self) -> Option<Node> {
         if self.key.is_empty() {

@@ -636,6 +636,21 @@ mod tests {
         assert!(!crate::vfs::absolutize_reader_path("ICECHUNK:no/such?tag=v1").1);
     }
 
+    /// A language binding reads with clones when reads overlap: they stay at the commit the raster was
+    /// opened at, when the branch moves.
+    #[test]
+    fn overlapping_reads_are_of_one_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        copy(&fixture(1), dir.path());
+        let mut raster = crate::LazyRaster::open(&dir.path().display().to_string()).unwrap();
+        let mut overlapping = raster.try_clone_pinned().unwrap();
+        std::fs::copy(dir.path().join("refs/branch.old/ref.json"), dir.path().join("refs/branch.main/ref.json")).unwrap();
+        for reader in [&mut raster, &mut overlapping] {
+            assert_eq!(reader.read().unwrap().raster.data.to_f64_vec(), pixels(true));
+        }
+        assert_eq!(read(&dir.path().display().to_string()).unwrap(), vec![0.0; 80 * 70], "the branch moved");
+    }
+
     #[test]
     fn a_revision_that_is_not_there_is_an_error() {
         let plain = tempfile::tempdir().unwrap();

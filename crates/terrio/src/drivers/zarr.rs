@@ -3306,7 +3306,7 @@ impl Level {
 /// A Zarr raster read by window: its full-resolution array and the lower-resolution levels of
 /// its multiscales layout.
 struct ZarrSource {
-    levels: Vec<Level>,
+    levels: std::sync::Arc<Vec<Level>>,
     /// Whether its header lists the arrays of the group it was opened by (`SUBDATASET_*` items),
     /// which the whole read ([`read_node`]) does not give.
     lists_subdatasets: bool,
@@ -3324,6 +3324,19 @@ impl ZarrSource {
 }
 
 impl crate::cog::WindowSource for ZarrSource {
+    /// A store's reader is opened again by its name, but for an Icechunk repository, whose branch may
+    /// have moved to another commit: its clones read the commit it was opened at.
+    fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
+        self.clones_pin_open_file().then(|| {
+            Box::new(Self { levels: self.levels.clone(), lists_subdatasets: self.lists_subdatasets, redaction: self.redaction.clone() })
+                as _
+        })
+    }
+
+    fn clones_pin_open_file(&self) -> bool {
+        self.levels[0].array.node.in_repository()
+    }
+
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.levels[1..].iter().map(Level::size).collect()
     }
@@ -3606,7 +3619,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
     levels.insert(0, Level { array, xd, yd, bds, south_up, gt: None });
-    Ok((header, ZarrSource { levels, lists_subdatasets, redaction: None }))
+    Ok((header, ZarrSource { levels: levels.into(), lists_subdatasets, redaction: None }))
 }
 
 /// The north-up geotransform a multiscales level gives itself: the `spatial:transform` (or
