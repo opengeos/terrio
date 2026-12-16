@@ -187,4 +187,13 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   # 11. Scalar/NULL guards on crs and tr_dem scale
   expect_s3_class(tr_rast(matrix(1:4, 2, 2), crs = NULL), "terrio_rast")
   expect_error(tr_dem(r_1row, "slope", scale = c(1, 2)), "single numeric")
+
+  # 12. Zero-width matrix extent rejected; eager raster stays eager after readRDS()
+  expect_error(tr_rast(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 0, ymax = 2)), "positive width")
+  r_eager_rds <- tr_rast(tf_pam, lazy = FALSE)
+  tf_eager_rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(tf_eager_rds), add = TRUE)
+  saveRDS(r_eager_rds, tf_eager_rds)
+  r_eager_back <- readRDS(tf_eager_rds)
+  expect_match(paste(capture.output(print(r_eager_back)), collapse = "\n"), "in-memory")
 })

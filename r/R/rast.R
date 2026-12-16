@@ -7,7 +7,8 @@
     raw = NULL,
     raw_name = "packed.tif",
     names_override = NULL,
-    crs_override = NULL) {
+    crs_override = NULL,
+    lazy = TRUE) {
   env <- new.env(parent = emptyenv())
   env$handle <- handle
   env$path <- path
@@ -15,6 +16,7 @@
   env$raw_name <- raw_name
   env$names_override <- names_override
   env$crs_override <- crs_override
+  env$lazy <- isTRUE(lazy)
   class(env) <- "terrio_rast"
   env
 }
@@ -24,14 +26,15 @@
     stop("Expected a `terrio_rast` object.", call. = FALSE)
   }
   if (.tr_xptr_dead(x$handle)) {
+    reopen_lazy <- !isFALSE(x$lazy)
     if (!is.null(x$raw) && is.raw(x$raw)) {
       rnm <- if (!is.null(x$raw_name) && nzchar(x$raw_name)) x$raw_name else "packed.tif"
-      h <- TrRast$open_bytes(x$raw, rnm, TRUE)
+      h <- TrRast$open_bytes(x$raw, rnm, reopen_lazy)
     } else if (!is.null(x$path) && nzchar(x$path) && (file.exists(x$path) || dir.exists(x$path))) {
-      h <- TrRast$open_path(x$path, TRUE)
+      h <- TrRast$open_path(x$path, reopen_lazy)
     } else if (!is.null(x$path) && nzchar(x$path)) {
       # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
-      h <- tryCatch(TrRast$open_path(x$path, TRUE), error = function(e) {
+      h <- tryCatch(TrRast$open_path(x$path, reopen_lazy), error = function(e) {
         stop(sprintf("Can't reopen this raster's source '%s' after `readRDS()`: %s", x$path, conditionMessage(e)), call. = FALSE)
       })
     } else {
@@ -118,7 +121,7 @@ tr_rast <- function(
   if (is.raw(x)) {
     nm <- as.character(name)[1L]
     h <- TrRast$open_bytes(x, nm, isTRUE(lazy))
-    return(.new_terrio_rast(h, raw = x, raw_name = nm))
+    return(.new_terrio_rast(h, raw = x, raw_name = nm, lazy = isTRUE(lazy)))
   }
   if (is.matrix(x) || is.array(x)) {
     dims <- dim(x)
@@ -143,6 +146,9 @@ tr_rast <- function(
     }
     dx <- (ext_num[2L] - ext_num[1L]) / nc
     dy <- (ext_num[4L] - ext_num[3L]) / nr
+    if (dx <= 0 || dy <= 0) {
+      stop("`ext` for a matrix or array raster must have positive width (`xmax > xmin`) and height (`ymax > ymin`).", call. = FALSE)
+    }
     gt <- c(ext_num[1L], dx, 0.0, ext_num[4L], 0.0, -dy)
     bnames <- if (is.null(names)) {
       if (!is.null(dimnames(x)) && length(dims) == 3L && !is.null(dimnames(x)[[3L]])) {
@@ -180,7 +186,7 @@ tr_rast <- function(
     # Preserve GDAL-style subdataset syntax such as ZARR:"store.zarr":/arr
     norm_path <- if (file.exists(src)) normalizePath(src, mustWork = TRUE) else src
     h <- TrRast$open_path(norm_path, isTRUE(lazy))
-    return(.new_terrio_rast(h, path = norm_path))
+    return(.new_terrio_rast(h, path = norm_path, lazy = isTRUE(lazy)))
   }
   stop(sprintf("Cannot construct `terrio_rast` from object of class '%s'.", class(x)[1L]), call. = FALSE)
 }
@@ -516,7 +522,8 @@ print.terrio_crs <- function(x, ...) {
       raw = x$raw,
       raw_name = x$raw_name %||% "packed.tif",
       names_override = x$names_override,
-      crs_override = crs_str
+      crs_override = crs_str,
+      lazy = !isFALSE(x$lazy)
     ))
   }
   if (inherits(x, "terrio_vect")) {

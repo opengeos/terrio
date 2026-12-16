@@ -159,6 +159,15 @@ impl TrVect {
                     if ty == "date" { DecodedCol::Date(vals) } else { DecodedCol::Text(vals) }
                 }
             };
+            let dc_len = match &dc {
+                DecodedCol::Int(sxp) => sxp.len(),
+                DecodedCol::Real(sxp) => sxp.len(),
+                DecodedCol::Logical(sxp) => sxp.len(),
+                DecodedCol::Text(vals) | DecodedCol::Date(vals) => vals.len(),
+            };
+            if dc_len != n_feat {
+                return Err(savvy::Error::new(format!("Attribute column length ({dc_len}) does not match geometry count ({n_feat})")));
+            }
             decoded_cols.push(dc);
         }
 
@@ -175,15 +184,15 @@ impl TrVect {
             for dc in &decoded_cols {
                 let val = match dc {
                     DecodedCol::Int(sxp) => {
-                        let elt = sxp.as_slice()[row_idx];
+                        let elt = *sxp.as_slice().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
                         if elt.is_na() { FieldValue::Null } else { FieldValue::Integer(i64::from(elt)) }
                     }
                     DecodedCol::Real(sxp) => {
-                        let elt = sxp.as_slice()[row_idx];
+                        let elt = *sxp.as_slice().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
                         if elt.is_na() || elt.is_nan() { FieldValue::Null } else { FieldValue::Float(elt) }
                     }
                     DecodedCol::Logical(sxp) => {
-                        let raw_i = sxp.as_slice_raw()[row_idx];
+                        let raw_i = *sxp.as_slice_raw().get(row_idx).ok_or_else(|| savvy::Error::new("Attribute index out of bounds"))?;
                         if raw_i.is_na() { FieldValue::Null } else { FieldValue::Boolean(raw_i != 0) }
                     }
                     DecodedCol::Text(vals) => match vals.get(row_idx).and_then(Option::as_ref) {
