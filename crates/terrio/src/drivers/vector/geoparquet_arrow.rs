@@ -583,15 +583,20 @@ impl GeoParquetBatches {
         }
         let schema = Arc::new(Schema::new_with_metadata(fields, schema_meta));
 
-        // The row groups whose statistics may hold rows in the rectangle.
-        let leaves = covering_leaves(&pmeta, &geo);
-        let bboxes = group_bboxes(&pmeta, leaves);
-        let groups: Vec<usize> = (0..pmeta.num_row_groups())
-            .filter(|&g| match (bbox, bboxes[g]) {
-                (Some((x0, y0, x1, y1)), Some(b)) => b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0,
-                _ => true,
-            })
-            .collect();
+        // The row groups whose statistics may hold rows in the rectangle. Skip planar pruning for
+        // non-planar (spherical / Geography) edges, which can bow outside planar vertex bounds.
+        let groups: Vec<usize> = if is_non_planar {
+            (0..pmeta.num_row_groups()).collect()
+        } else {
+            let leaves = covering_leaves(&pmeta, &geo);
+            let bboxes = group_bboxes(&pmeta, leaves);
+            (0..pmeta.num_row_groups())
+                .filter(|&g| match (bbox, bboxes[g]) {
+                    (Some((x0, y0, x1, y1)), Some(b)) => b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0,
+                    _ => true,
+                })
+                .collect()
+        };
 
         let batch_size = options.batch_size.max(1);
         let out = schema.clone();
