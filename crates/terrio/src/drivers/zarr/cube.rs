@@ -101,7 +101,7 @@ pub(crate) fn write(cube: &ZonalCube, path: &Path) -> Result<()> {
         }
     }
     attrs["zarr_conventions"] = json!(conventions);
-    write_group(path, &attrs, Version::V3, &mut serde_json::Map::new(), "")?;
+    write_group(&Destination::new(path), &attrs, Version::V3, &mut serde_json::Map::new(), "")?;
 
     let geographic = !srs.is_unknown() && srs.is_geographic();
     let axis = |axis: &str, degrees: (&str, &str), projected: &str| {
@@ -309,7 +309,7 @@ fn write_array_v3(
 ) -> Result<()> {
     let chunks: Vec<usize> = shape.iter().map(|&s| s.max(1)).collect();
     let array = NewArray { shape, chunks: &chunks, data_type, data: Samples::Le(bytes), fill, dims: json!(dims), attrs, shard: None };
-    write_array(&path.join(name), &array, &compressor(Some("ZSTD"), &[], Version::V3)?, Version::V3)?;
+    write_array(&Destination::new(&path.join(name)), &array, &compressor(Some("ZSTD"), &[], Version::V3)?, Version::V3)?;
     Ok(())
 }
 
