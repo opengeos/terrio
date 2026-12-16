@@ -35,8 +35,8 @@ as_terra.terrio_rast <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
     stop("Package 'terra' is required for `as_terra()`.", call. = FALSE)
   }
-  # Fast zero-copy file handoff when backed by an existing local raster file
-  if (!is.null(x$path) && is.null(x$raw) && file.exists(x$path)) {
+  # Fast zero-copy file handoff when lazily backed by an existing local raster file
+  if (isTRUE(.rast_handle(x)$is_lazy()) && !is.null(x$path) && is.null(x$raw) && file.exists(x$path)) {
     sr_try <- tryCatch(terra::rast(x$path), error = function(e) NULL)
     if (!is.null(sr_try)) {
       if (!is.null(x$crs_override)) {
@@ -131,12 +131,13 @@ as_terrio.SpatRaster <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
     stop("Package 'terra' is required.", call. = FALSE)
   }
-  if (!terra::inMemory(x) && !any(terra::window(x))) {
+  if (!any(terra::inMemory(x)) && !any(terra::window(x)) && all(is.na(terra::NAflag(x)))) {
     src_df <- terra::sources(x, bands = TRUE)
     unique_files <- unique(src_df$source)
     if (length(unique_files) == 1L && nzchar(unique_files[1L]) && file.exists(unique_files[1L])) {
-      r_full <- tr_rast(unique_files[1L], ...)
-      if (identical(as.integer(src_df$bands), seq_len(dim(r_full)[3L])) &&
+      r_full <- tryCatch(tr_rast(unique_files[1L], ...), error = function(e) NULL)
+      if (!is.null(r_full) &&
+          identical(as.integer(src_df$bands), seq_len(dim(r_full)[3L])) &&
           identical(as.integer(c(terra::nrow(x), terra::ncol(x))), as.integer(dim(r_full)[1:2])) &&
           isTRUE(all.equal(.ext_internal(r_full), as.double(as.vector(terra::ext(x))), tolerance = 1e-9))) {
         in_crs <- terra::crs(x)

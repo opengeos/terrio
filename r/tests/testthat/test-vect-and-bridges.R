@@ -63,11 +63,30 @@ test_that("as_terra S3 generic round-trips rasters/vectors and preserves disk CR
   expect_match(terra::crs(sr_disk, describe = TRUE)$code, "3857")
   expect_equal(matrix(terra::values(sr_disk), nrow = 4, ncol = 4, byrow = TRUE), m)
 
+  # Eager raster must convert from in-memory handle, not reopen a replaced file
+  r_eager <- tr_rast(tf_tif, lazy = FALSE)
+  tr_write(tr_rast(m * 10, ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 22), crs = "EPSG:4326"), tf_tif, overwrite = TRUE)
+  expect_equal(matrix(terra::values(as_terra(r_eager)), nrow = 4, ncol = 4, byrow = TRUE), m)
+
+  # Multi-source SpatRaster and NAflag override fall back to values cleanly
+  tf_tif2 <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf_tif2), add = TRUE)
+  tr_write(r, tf_tif2)
+  sr_multi <- c(terra::rast(tf_tif), terra::rast(tf_tif2))
+  r_multi <- as_terrio(sr_multi)
+  expect_identical(dim(r_multi)[3L], 2L)
+  sr_na <- terra::rast(tf_tif2)
+  terra::NAflag(sr_na) <- 1
+  r_na <- as_terrio(sr_na)
+  expect_true(is.na(tr_values(r_na)[1L]))
+
   vp <- tr_vect(data.frame(x = c(-99, -98), y = c(19, 20), val = c(1.5, 2.5)), crs = "EPSG:4326")
   sv <- as_terra(vp)
   expect_s4_class(sv, "SpatVector")
+  expect_equal(unname(terra::crds(sv)), cbind(c(-99, -98), c(19, 20)))
   vp2 <- as_terrio(sv)
   expect_equal(as.data.frame(vp2)$val, c(1.5, 2.5))
+  expect_identical(as.data.frame(vp2, geom = "wkt")$geometry, c("POINT (-99 19)", "POINT (-98 20)"))
 
   expect_error(as_terra(structure(list(), class = "unknown_cls")), "not defined")
 })
@@ -79,8 +98,10 @@ test_that("as_sf S3 generic round-trips vector geometries, attributes, CRS, and 
   sfo <- as_sf(vp)
   expect_s3_class(sfo, "sf")
   expect_identical(sf::st_crs(sfo)$epsg, 4326L)
+  expect_equal(unname(sf::st_coordinates(sfo)[, c("X", "Y")]), cbind(c(-99, -98), c(19, 20)))
   vp_back <- as_terrio(sfo)
   expect_identical(as.data.frame(vp_back)$name, c("a", "b"))
+  expect_identical(as.data.frame(vp_back, geom = "wkt")$geometry, c("POINT (-99 19)", "POINT (-98 20)"))
 
   # `tr_vect(ext = ...)` also accepts an `sf::st_bbox` object directly
   tf_fgb <- tempfile(fileext = ".fgb")
@@ -91,4 +112,20 @@ test_that("as_sf S3 generic round-trips vector geometries, attributes, CRS, and 
   expect_identical(as.data.frame(v_filtered)$name, "a")
 
   expect_error(as_sf(structure(list(), class = "unknown_cls")), "not defined")
+})
+
+test_that("Date attributes round-trip across GeoPackage, GeoJSON, and Shapefile", {
+  d_vals <- as.Date(c("2024-01-15", "2025-06-30"))
+  v_date <- tr_vect(
+    data.frame(x = c(-99, -98), y = c(19, 20), recorded = d_vals),
+    crs = "EPSG:4326"
+  )
+  for (ext in c(".gpkg", ".geojson", ".shp")) {
+    tf <- tempfile(fileext = ext)
+    on.exit(unlink(c(tf, paste0(tools::file_path_sans_ext(tf), ".", c("shx", "dbf", "prj", "cpg")))), add = TRUE)
+    tr_write(v_date, tf)
+    v_back <- tr_vect(tf)
+    got <- as.data.frame(v_back)$recorded
+    expect_equal(as.Date(got), d_vals, info = ext)
+  }
 })
