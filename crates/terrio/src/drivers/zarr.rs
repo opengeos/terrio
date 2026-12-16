@@ -2233,24 +2233,28 @@ fn fill_region(
 ) -> Result<()> {
     let nd = a.shape.len();
     let size = a.data_type.size_bytes();
-    let out = std::sync::Mutex::new(out);
     let first: Vec<usize> = (0..nd).map(|d| start[d] / a.chunks[d]).collect();
     let counts: Vec<usize> = (0..nd).map(|d| (start[d] + shape[d] - 1) / a.chunks[d] - first[d] + 1).collect();
     // Fewer chunks than elements: the product of the counts does not overflow.
     let total: usize = counts.iter().product();
+    let (at_once, inner_at_once, waiting) = read_plan(a, total, requests);
+    // The chunks copied one by one, inner ones for a shard read by parts, and the most at once.
+    let (copied, copying) = match &a.pipeline.shard {
+        Some(shard) if a.pipeline.codecs.is_empty() => (&shard.chunks, at_once.min(total).saturating_mul(inner_at_once)),
+        _ => (&a.chunks, at_once.min(total)),
+    };
+    let slabs = Slabs::new(out, start, shape, copied, copying);
     let put = |bytes: &[u8], strides: &[usize], origin: &[usize], cshape: &[usize]| {
-        if let Ok(mut o) = out.lock() {
-            scatter_strided(bytes, strides, origin, cshape, &mut o, start, shape, size);
-        }
+        slabs
+            .copy_into(origin, cshape, None, &mut |o, start, shape| scatter_strided(bytes, strides, origin, cshape, o, start, shape, size));
     };
     let place = |origin: &[usize], cshape: &[usize], first: usize, count: usize, write: &mut dyn FnMut(usize, &mut [u8])| {
-        if let Ok(mut o) = out.lock() {
-            place_elements(origin, cshape, (first, count), &mut o, start, shape, size, write);
-        }
+        slabs.copy_into(origin, cshape, Some((first, count)), &mut |o, start, shape| {
+            place_elements(origin, cshape, (first, count), o, start, shape, size, write);
+        });
     };
     let wanted =
         |iorigin: &[usize], ishape: &[usize]| (0..nd).all(|d| iorigin[d] < start[d] + shape[d] && iorigin[d] + ishape[d] > start[d]);
-    let (at_once, inner_at_once, waiting) = read_plan(a, total, requests);
     let region = kept_region(a, start, shape);
     each(waiting, total, at_once, |i| {
         if let Some(c) = cancel {
@@ -2262,7 +2266,101 @@ fn fill_region(
     if let Some(c) = cancel {
         c.check()?;
     }
-    out.into_inner().map(|_| ()).map_err(|_| bad("a chunk decoder panicked"))
+    slabs.finish()
+}
+
+/// What copies a chunk into a slab: called with the slab's bytes, and the start and the shape of the
+/// region they hold.
+type CopySlab<'a> = dyn FnMut(&mut [u8], &[usize], &[usize]) + 'a;
+
+/// A region's output cut along one dimension into slabs, each behind a lock of its own: chunks
+/// decoded at once are copied into it at once, where one lock on the whole output made the threads
+/// copy (and, for Blosc, unshuffle) one after another. A thread holds one slab at a time, and
+/// waits for nothing while it does.
+struct Slabs<'a> {
+    parts: Vec<std::sync::Mutex<&'a mut [u8]>>,
+    start: &'a [usize],
+    shape: &'a [usize],
+    /// The dimension cut: the first along which the region holds more than one element, so that a
+    /// slab is contiguous.
+    dim: usize,
+    /// How many indices along `dim` a slab holds (the last one may hold fewer).
+    step: usize,
+}
+
+impl<'a> Slabs<'a> {
+    /// About how many slabs a chunk reaches: the threads copying chunks side by side follow one
+    /// another from slab to slab. Whole reads of 16384 x 16384 arrays in chunks of 512 and 1024 took
+    /// half the time on 4 threads (uncompressed, 0.62 to 0.31 s; Blosc LZ4, 0.55 to 0.27 s).
+    const PER_CHUNK: usize = 16;
+    /// The fewest bytes a slab holds (but for the last): a long array of small chunks, such as a
+    /// coordinate's, takes no lock per element.
+    const MIN_BYTES: usize = 16 << 10;
+
+    /// Cuts `out`, the region of shape `shape` at `start`, for chunks of shape `chunks` copied into it
+    /// by at most `copying` threads at once: not at all for one.
+    fn new(out: &'a mut [u8], start: &'a [usize], shape: &'a [usize], chunks: &[usize], copying: usize) -> Self {
+        if copying <= 1 {
+            return Self::cut(out, start, shape, |_, _| usize::MAX);
+        }
+        Self::cut(out, start, shape, |dim, index_bytes| {
+            let side = chunks.get(dim).copied().unwrap_or(1);
+            side.div_ceil(Self::PER_CHUNK).max(Self::MIN_BYTES.div_ceil(index_bytes))
+        })
+    }
+
+    /// Cuts `out` into slabs of as many indices as `step` gives for the dimension cut and the bytes
+    /// of one index along it.
+    fn cut(out: &'a mut [u8], start: &'a [usize], shape: &'a [usize], step: impl Fn(usize, usize) -> usize) -> Self {
+        let dim = shape.iter().position(|&n| n > 1).unwrap_or(0);
+        let whole = shape.get(dim).copied().unwrap_or(1).max(1);
+        let index_bytes = (out.len() / whole).max(1);
+        let step = step(dim, index_bytes).clamp(1, whole);
+        Self { parts: out.chunks_mut(index_bytes * step).map(std::sync::Mutex::new).collect(), start, shape, dim, step }
+    }
+
+    /// Calls `copy` on each slab that the chunk of shape `cshape` at `origin` reaches, or its
+    /// elements `(first, count)` only, one slab at a time.
+    fn copy_into(&self, origin: &[usize], cshape: &[usize], elements: Option<(usize, usize)>, copy: &mut CopySlab) {
+        let (mut start, mut shape) = (self.start.to_vec(), self.shape.to_vec());
+        let dim = self.dim;
+        let Some(&at) = self.start.get(dim) else {
+            // A scalar: one element, one slab.
+            if let Ok(mut o) = self.parts[0].lock() {
+                copy(&mut o, &start, &shape);
+            }
+            return;
+        };
+        let (from, to) = elements.map_or((0, cshape[dim]), |e| Self::indices(cshape, dim, e));
+        let lo = (origin[dim] + from).max(at) - at;
+        let hi = (origin[dim] + to).min(at + self.shape[dim]).saturating_sub(at);
+        if lo >= hi {
+            return;
+        }
+        for k in lo / self.step..hi.div_ceil(self.step) {
+            start[dim] = at + k * self.step;
+            shape[dim] = self.step.min(self.shape[dim] - k * self.step);
+            // A slab whose copy panicked is left: [`Slabs::finish`] reports it.
+            if let Ok(mut o) = self.parts[k].lock() {
+                copy(&mut o, &start, &shape);
+            }
+        }
+    }
+
+    /// The indices along `dim` that the elements `first..first + count` of a chunk of shape `cshape`
+    /// (C order) span, as `(from, to)`.
+    fn indices(cshape: &[usize], dim: usize, (first, count): (usize, usize)) -> (usize, usize) {
+        let inner = cshape[dim + 1..].iter().product::<usize>().max(1);
+        let (a, b) = (first / inner, (first + count.max(1) - 1) / inner);
+        let side = cshape[dim].max(1);
+        // Elements on both sides of an index of an outer dimension: any index.
+        if a / side == b / side { (a % side, b % side + 1) } else { (0, side) }
+    }
+
+    /// An error if a thread panicked while it copied into a slab.
+    fn finish(self) -> Result<()> {
+        if self.parts.iter().any(std::sync::Mutex::is_poisoned) { Err(bad("a chunk decoder panicked")) } else { Ok(()) }
+    }
 }
 
 /// Selected positions grouped by chunk: `(chunk, [(position, index)])`, chunks in increasing order.
@@ -6006,6 +6104,112 @@ mod tests {
             assert!(stored.iter().enumerate().all(|(i, x)| *x == i as f32 * 0.5), "{bands:?}: {v:?}");
             assert!(missing.iter().all(|x| x.is_nan()), "{bands:?}: {v:?}");
         }
+    }
+
+    /// Chunks copied into a region cut into slabs give the region copied as a whole, whatever the
+    /// slabs' height, the region's shape and the way the chunk is copied; and a chunk is copied
+    /// while a slab it does not reach is held.
+    #[test]
+    fn chunks_are_copied_into_slabs_as_into_the_whole_region() {
+        struct Case {
+            array: &'static [usize],
+            chunk: &'static [usize],
+            start: &'static [usize],
+            shape: &'static [usize],
+        }
+        let case = |array, chunk, start, shape| Case { array, chunk, start, shape };
+        // No dimension to three, whole regions and windows inside; one index along the first
+        // dimensions (the cut is then along the next); the bands last, and one of several in a chunk.
+        let cases = [
+            case(&[], &[], &[], &[]),
+            case(&[23], &[5], &[0], &[23]),
+            case(&[23], &[5], &[3], &[17]),
+            case(&[19, 17], &[4, 5], &[0, 0], &[19, 17]),
+            case(&[19, 17], &[4, 5], &[6, 2], &[9, 13]),
+            case(&[19, 17], &[4, 5], &[6, 2], &[1, 13]),
+            case(&[3, 19, 17], &[2, 4, 5], &[1, 3, 4], &[2, 11, 9]),
+            case(&[3, 19, 17], &[1, 4, 5], &[1, 3, 4], &[1, 11, 9]),
+            case(&[3, 19, 17], &[3, 4, 5], &[1, 3, 4], &[1, 11, 9]),
+            case(&[19, 17, 3], &[8, 5, 3], &[2, 1, 0], &[16, 15, 3]),
+        ];
+        let size = 2;
+        for Case { array, chunk: cshape, start, shape } in cases {
+            let counts: Vec<usize> = array.iter().zip(cshape).map(|(n, c)| n.div_ceil(*c)).collect();
+            let n = cshape.iter().product::<usize>();
+            let len = shape.iter().product::<usize>() * size;
+            // The chunks that reach the region, as a read decodes no other.
+            let reaches = |o: &[usize]| (0..o.len()).all(|d| o[d] < start[d] + shape[d] && o[d] + cshape[d] > start[d]);
+            let chunks: Vec<(Vec<usize>, Vec<u8>)> = (0..counts.iter().product())
+                .map(|k| {
+                    let origin: Vec<usize> = unravel(k, &counts).iter().zip(cshape).map(|(i, c)| i * c).collect();
+                    (origin, (0..n * size).map(|i| ((k * 89 + i) % 251) as u8).collect())
+                })
+                .filter(|(origin, _): &(Vec<usize>, Vec<u8>)| reaches(origin))
+                .collect();
+            let mut want = vec![0xEE; len];
+            for (origin, bytes) in &chunks {
+                scatter(bytes, origin, cshape, &mut want, start, shape, size);
+            }
+            for step in [1, 2, 3, 7, usize::MAX] {
+                // Copied whole, or placed by ranges of elements (a scalar has no last dimension to
+                // place them along).
+                for range in [None, Some(3), Some(16), Some(n)] {
+                    if range.is_some() && cshape.is_empty() {
+                        continue;
+                    }
+                    let mut got = vec![0xEE; len];
+                    let slabs = Slabs::cut(&mut got, start, shape, |_, _| step);
+                    for (origin, bytes) in &chunks {
+                        let Some(range) = range else {
+                            slabs.copy_into(origin, cshape, None, &mut |o, start, shape| {
+                                scatter(bytes, origin, cshape, o, start, shape, size)
+                            });
+                            continue;
+                        };
+                        for first in (0..n).step_by(range) {
+                            let elements = (first, range.min(n - first));
+                            slabs.copy_into(origin, cshape, Some(elements), &mut |o, start, shape| {
+                                place_elements(origin, cshape, elements, o, start, shape, size, &mut |from, dst| {
+                                    dst.copy_from_slice(&bytes[(first + from) * size..][..dst.len()]);
+                                });
+                            });
+                        }
+                    }
+                    slabs.finish().unwrap();
+                    assert_eq!(got, want, "chunks {cshape:?}, region {start:?} {shape:?}, slabs of {step}, ranges of {range:?}");
+                }
+            }
+        }
+        // Rows 0 to 3 held: rows 4 to 7 of a chunk of eight are placed all the same, without a call
+        // on the slab held, which this thread would wait for without end.
+        let mut out = vec![0u8; 8 * 4];
+        let slabs = Slabs::cut(&mut out, &[0, 0], &[8, 4], |_, _| 4);
+        let held = slabs.parts[0].lock().unwrap();
+        slabs.copy_into(&[0, 0], &[8, 4], Some((16, 16)), &mut |o, start, shape| {
+            assert_eq!((start, shape), (&[4, 0][..], &[4, 4][..]));
+            o.fill(7);
+        });
+        drop(held);
+        slabs.finish().unwrap();
+        assert_eq!(out, [[0u8; 16], [7; 16]].concat());
+    }
+
+    /// The output is cut for several threads, a sixteenth of a chunk at a time and no finer than
+    /// [`Slabs::MIN_BYTES`]; for one, it is not.
+    #[test]
+    fn the_output_is_cut_by_the_chunks_copied_into_it() {
+        let slabs = |shape: &[usize], chunks: &[usize], copying: usize| {
+            let start = vec![0; shape.len()];
+            let mut out = vec![0u8; shape.iter().product::<usize>() * 8];
+            let slabs = Slabs::new(&mut out, &start, shape, chunks, copying);
+            (slabs.dim, slabs.step, slabs.parts.len())
+        };
+        assert_eq!(slabs(&[1024, 512], &[256, 256], 4), (0, 16, 64));
+        assert_eq!(slabs(&[1, 1024, 512], &[4, 256, 256], 4), (1, 16, 64));
+        assert_eq!(slabs(&[1024, 512], &[256, 256], 1), (0, 1024, 1));
+        // A coordinate in chunks of 8: 800 kB in slabs of 16 KiB, not one an element.
+        assert_eq!(slabs(&[100_000], &[8], 4), (0, 2048, 49));
+        assert_eq!(slabs(&[], &[], 4), (0, 1, 1));
     }
 
     /// A window whose region holds more elements than the address space is refused as too large
