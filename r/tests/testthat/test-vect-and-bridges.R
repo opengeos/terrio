@@ -130,6 +130,78 @@ test_that("Date attributes round-trip across GeoPackage, GeoJSON, and Shapefile"
   }
 })
 
+test_that("tr_vect point data.frames build points in core and preserve null geometries", {
+  pts <- data.frame(
+    x = c(1, NA_real_, NaN, 3),
+    y = c(2, 4, 5, NA_real_),
+    label = c("a", "b", "c", "d"),
+    stringsAsFactors = FALSE
+  )
+  v <- tr_vect(pts, crs = "EPSG:4326")
+  expect_s3_class(v, "terrio_vect")
+  expect_identical(dim(v), c(4L, 1L))
+  wkt <- as.data.frame(v, geom = "wkt")$geometry
+  expect_identical(is.na(wkt), c(FALSE, TRUE, TRUE, TRUE))
+  expect_identical(wkt[1L], "POINT (1 2)")
+  expect_true(all(is.finite(as.numeric(tr_ext(v)))))
+  expect_identical(as.data.frame(v)$label, c("a", "b", "c", "d"))
+  if (requireNamespace("sf", quietly = TRUE)) {
+    s <- as_sf(v)
+    expect_identical(nrow(s), 4L)
+    expect_identical(as.logical(sf::st_is_empty(s)), c(FALSE, TRUE, TRUE, TRUE))
+  }
+  expect_false(exists(".encode_point_wkb_le", envir = asNamespace("terrio"), inherits = FALSE))
+})
+
+test_that("[.terrio_vect subsets columns natively and preserves Date fields", {
+  d_vals <- as.Date(c("2024-01-15", "2025-06-30", NA))
+  v <- tr_vect(
+    data.frame(
+      x = c(-99, -98, -97),
+      y = c(19, 20, 21),
+      recorded = d_vals,
+      count = c(1L, 2L, NA_integer_),
+      active = c(TRUE, FALSE, NA),
+      label = c("a", "b", "c"),
+      stringsAsFactors = FALSE
+    ),
+    crs = "EPSG:4326"
+  )
+
+  rec <- v[, "recorded"]
+  expect_identical(names(rec), "recorded")
+  expect_identical(dim(rec), c(3L, 1L))
+  df_rec <- as.data.frame(rec)
+  expect_s3_class(df_rec$recorded, "Date")
+  expect_equal(df_rec$recorded, d_vals)
+  expect_identical(tr_crs(rec)$epsg, 4326L)
+
+  count <- v[, 2L]
+  expect_identical(names(count), "count")
+  expect_identical(as.data.frame(count)$count, c(1L, 2L, NA_integer_))
+
+  sub_lgl <- v[, c(TRUE, FALSE, FALSE, TRUE)]
+  expect_identical(names(sub_lgl), c("recorded", "label"))
+  expect_s3_class(as.data.frame(sub_lgl)$recorded, "Date")
+
+  expect_identical(names(v[, -1L]), c("count", "active", "label"))
+  expect_identical(names(v[, -c(1L, 3L)]), c("count", "label"))
+  expect_error(v[, c(1L, -2L)], "mix positive and negative")
+  expect_error(v[, -5L], "out of range")
+  expect_error(v[, 1.9], "finite whole numbers")
+  expect_error(v[, c(TRUE, FALSE)], "must have length 1 or 4, not 2")
+  expect_error(v[, rep(TRUE, 5L)], "must have length 1 or 4, not 5")
+  expect_error(v[, c("count", "count")], "Duplicate field name")
+  expect_error(v[, c(1L, 1L)], "Duplicate column index 1 is not allowed")
+  expect_error(v[, 5L], "out of bounds")
+  expect_identical(names(v[, 0L]), character())
+  expect_identical(names(v[, c(0L, 2L)]), "count")
+  expect_identical(names(v[, c(0L, -1L)]), c("count", "active", "label"))
+  expect_error(v[, 3e9], "within integer range")
+  expect_error(v[, -3e9], "within integer range")
+  expect_error(v[, "missing"], "Unknown field name")
+})
+
 test_that("inline WKT is recognised as core recognises it", {
   v <- tr_vect("POINTZ (1 2 3)", crs = "EPSG:4326")
   expect_identical(dim(v)[1L], 1L)

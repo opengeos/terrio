@@ -325,6 +325,12 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
   }
 }
 
+`TrVect_subset_cols` <- function(self) {
+  function(`indices`) {
+    .savvy_wrap_TrVect(.Call(savvy_TrVect_subset_cols__impl, `self`, `indices`))
+  }
+}
+
 `TrVect_subset_rows` <- function(self) {
   function(`indices_1based`) {
     .savvy_wrap_TrVect(.Call(savvy_TrVect_subset_rows__impl, `self`, `indices_1based`))
@@ -374,6 +380,7 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
   e$`geom_type` <- `TrVect_geom_type`(ptr)
   e$`info_json` <- `TrVect_info_json`(ptr)
   e$`layer_names` <- `TrVect_layer_names`(ptr)
+  e$`subset_cols` <- `TrVect_subset_cols`(ptr)
   e$`subset_rows` <- `TrVect_subset_rows`(ptr)
   e$`with_active_layer` <- `TrVect_with_active_layer`(ptr)
   e$`with_crs` <- `TrVect_with_crs`(ptr)
@@ -390,6 +397,10 @@ class(`TrRast`) <- c("terrio::TrRast__bundle", "savvy_terrio__sealed")
 `TrVect` <- new.env(parent = emptyenv())
 
 ### associated functions for TrVect
+
+`TrVect`$`from_points` <- function(`xs`, `ys`, `col_names`, `col_types`, `cols_list`, `crs`, `layer_name`) {
+  .savvy_wrap_TrVect(.Call(savvy_TrVect_from_points__impl, `xs`, `ys`, `col_names`, `col_types`, `cols_list`, `crs`, `layer_name`))
+}
 
 `TrVect`$`from_text` <- function(`text`, `name`, `crs`) {
   .savvy_wrap_TrVect(.Call(savvy_TrVect_from_text__impl, `text`, `name`, `crs`))

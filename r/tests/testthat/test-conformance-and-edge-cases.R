@@ -204,3 +204,97 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expect_match(paste(capture.output(print(r_named_back)), collapse = "\n"), "in-memory")
   expect_identical(names(r_named_back), names(r_eager_named))
 })
+
+test_that("per-layer vector CRS overrides survive layer switching and readRDS()", {
+  skip_if_not_installed("sf")
+
+  tf <- tempfile(fileext = ".gpkg")
+  on.exit(unlink(tf), add = TRUE)
+  layer_a <- sf::st_sf(id = 1L, geometry = sf::st_sfc(sf::st_point(c(0, 0)), crs = 4326))
+  layer_b <- sf::st_sf(id = 2L, geometry = sf::st_sfc(sf::st_point(c(1, 1)), crs = 3857))
+  sf::st_write(layer_a, tf, layer = "layer_a", quiet = TRUE)
+  sf::st_write(layer_b, tf, layer = "layer_b", quiet = TRUE)
+
+  v <- tr_vect(tf)
+  expect_identical(tr_list_layers(v), c("layer_a", "layer_b"))
+  expect_identical(tr_crs(v)$epsg, 4326L)
+  tr_crs(v) <- "EPSG:32615"
+  expect_identical(tr_crs(v)$epsg, 32615L)
+
+  vb <- tr_vect(v, layer = "layer_b")
+  expect_identical(tr_crs(vb)$epsg, 3857L)
+
+  tf_rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(tf_rds), add = TRUE)
+  saveRDS(vb, tf_rds)
+  vb_back <- readRDS(tf_rds)
+  expect_identical(tr_crs(vb_back)$epsg, 3857L)
+
+  va_back <- tr_vect(vb_back, layer = "layer_a")
+  expect_identical(tr_crs(va_back)$epsg, 32615L)
+
+  # Default active_layer ("") must still be restored after replaying overrides on another layer.
+  v_default <- tr_vect(tf)
+  v_default$crs_overrides <- list(layer_b = "EPSG:32615")
+  saveRDS(v_default, tf_rds)
+  v_default_back <- readRDS(tf_rds)
+  expect_identical(tr_crs(v_default_back)$epsg, 4326L)
+  expect_identical(as.data.frame(v_default_back)$id, 1L)
+  expect_identical(tr_crs(tr_vect(v_default_back, layer = "layer_b"))$epsg, 32615L)
+
+  # A legacy scalar override survives a layer switch and another round trip.
+  v_legacy <- tr_vect(tf)
+  v_legacy$crs_overrides <- NULL
+  v_legacy$crs_override <- "EPSG:32615"
+  saveRDS(v_legacy, tf_rds)
+  vb_legacy <- tr_vect(readRDS(tf_rds), layer = "layer_b")
+  saveRDS(vb_legacy, tf_rds)
+  va_legacy <- tr_vect(readRDS(tf_rds), layer = "layer_a")
+  expect_identical(tr_crs(va_legacy)$epsg, 32615L)
+
+  # A legacy override set after switching with another case of the layer name.
+  v_case <- tr_vect(tr_vect(tf), layer = "LAYER_B")
+  v_case$crs_overrides <- NULL
+  v_case$crs_override <- "EPSG:32616"
+  saveRDS(v_case, tf_rds)
+  v_case_back <- readRDS(tf_rds)
+  expect_no_warning(expect_identical(tr_crs(v_case_back)$epsg, 32616L))
+
+  # An override for a layer no longer in the source is dropped with a warning.
+  v_stale <- tr_vect(tf)
+  v_stale$crs_overrides <- list(gone = "EPSG:32615", layer_b = "EPSG:32616")
+  saveRDS(v_stale, tf_rds)
+  v_stale_back <- readRDS(tf_rds)
+  expect_warning(dim(v_stale_back), "Layer 'gone' is no longer")
+  expect_identical(tr_crs(v_stale_back)$epsg, 4326L)
+  expect_identical(tr_crs(tr_vect(v_stale_back, layer = "layer_b"))$epsg, 32616L)
+})
+
+test_that("CRS overrides survive readRDS() for layers named with spaces or empty, and legacy objects", {
+  tf_rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(tf_rds), add = TRUE)
+  for (lyr in c(" points ", "")) {
+    tf <- tempfile(fileext = ".geojson")
+    writeLines(sprintf(
+      '{"type":"FeatureCollection","name":"%s","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}',
+      lyr
+    ), tf)
+    v <- tr_vect(tf)
+    tr_crs(v) <- "EPSG:3857"
+    saveRDS(v, tf_rds)
+    v_back <- readRDS(tf_rds)
+    expect_identical(tr_crs(v_back)$epsg, 3857L)
+    expect_identical(as.data.frame(v_back)$id, 1L)
+    unlink(tf)
+  }
+
+  # An object saved before overrides were kept per layer holds a scalar `crs_override`.
+  tf <- tempfile(fileext = ".geojson")
+  on.exit(unlink(tf), add = TRUE)
+  writeLines('{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}', tf)
+  v_old <- tr_vect(tf)
+  v_old$crs_overrides <- NULL
+  v_old$crs_override <- "EPSG:3857"
+  saveRDS(v_old, tf_rds)
+  expect_identical(tr_crs(readRDS(tf_rds))$epsg, 3857L)
+})
