@@ -5664,11 +5664,14 @@ impl WarpContext<'_> {
                     }))
         };
         let whole = (c.sx, c.sy, c.sw, c.sh) == (0, 0, self.src_w, self.src_h) && src.origin == (0, 0) && src.width == self.src_w;
-        // The other kernels read every pixel of a window they shrink, nearest one for each output
-        // pixel: looking at a window of many more costs more than the planes do. `Plan::context`
-        // decides for a source in memory, whose chunks share one answer.
-        let few_read =
-            self.resampling == Resampling::Nearest && !(whole && self.resident) && c.sw * c.sh / SCANNED_PER_OUTPUT_PIXEL > c.dw * c.dh;
+        // Looking at many more pixels than the chunk outputs costs more than the planes do, where
+        // most are not read: by nearest and by a copy, which read one for each output pixel, and of
+        // a source in memory. The other kernels read every pixel of a window they shrink, and it
+        // was just read for them. `Plan::context` decides for the whole of a source in memory, whose
+        // chunks share one answer.
+        let few_read = (self.resident || self.resampling == Resampling::Nearest || self.copies_pixels())
+            && !(whole && self.resident)
+            && c.sw * c.sh / SCANNED_PER_OUTPUT_PIXEL > c.dw * c.dh;
         let all_valid = !self.resampling.is_area_based()
             && !few_read
             && src.valid.iter().any(Option::is_some)
@@ -9693,6 +9696,19 @@ mod tests {
 
     /// Held by the tests that switch `KEEP_VALID_PLANES`, so that none clears it for another.
     static KEEP_PLANES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Runs `warp` with `KEEP_VALID_PLANES` set, and clears it also when `warp` panics.
+    fn keeping_planes<R>(warp: impl FnOnce() -> R) -> R {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                KEEP_VALID_PLANES.store(false, Ordering::Relaxed);
+            }
+        }
+        let _clear = Clear;
+        KEEP_VALID_PLANES.store(true, Ordering::Relaxed);
+        warp()
+    }
 
     /// RPCs of a 120 x 100 image near (10.0 E, 45.0 N), whose columns move with the height.
     fn test_rpc() -> super::super::rpc::Rpc {
@@ -14449,9 +14465,7 @@ mod tests {
                     assert_eq!(w_unmasked, w_masked, "{method:?} {dt:?} scale={px}");
                     // Without its validity planes, a window valid everywhere is warped as the
                     // masked kernels warp it.
-                    KEEP_VALID_PLANES.store(true, Ordering::Relaxed);
-                    let (kept, _) = rw.warp(region, win, &data, Some(&all_valid), 0.0, false).unwrap();
-                    KEEP_VALID_PLANES.store(false, Ordering::Relaxed);
+                    let (kept, _) = keeping_planes(|| rw.warp(region, win, &data, Some(&all_valid), 0.0, false).unwrap());
                     let bits = |v: &RasterData| v.to_f64_vec().into_iter().map(f64::to_bits).collect::<Vec<_>>();
                     assert_eq!(bits(&masked), bits(&kept), "{method:?} {dt:?} scale={px}: planes kept or dropped");
                     let a = unmasked.to_f64_vec();
@@ -14657,9 +14671,7 @@ mod tests {
                         memory_limit,
                         ..base.clone()
                     };
-                    KEEP_VALID_PLANES.store(true, Ordering::Relaxed);
-                    let masked = warp(sources, &options).unwrap().raster.data.to_f64_vec();
-                    KEEP_VALID_PLANES.store(false, Ordering::Relaxed);
+                    let masked = keeping_planes(|| warp(sources, &options).unwrap().raster.data.to_f64_vec());
                     let before = CHUNKS_WITHOUT_AND_WITH_PLANES.with(std::cell::Cell::get);
                     let bare = warp(sources, &options).unwrap().raster.data.to_f64_vec();
                     let after = CHUNKS_WITHOUT_AND_WITH_PLANES.with(std::cell::Cell::get);
@@ -14684,15 +14696,8 @@ mod tests {
         let source = raster(64, 64, [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0], 32631, |c, r| (c + r) as f64);
         let mut lazy = crate::LazyRaster::from(source.clone());
         // Whether the warp, of one chunk, dropped the planes.
-        let mut dropped = |in_memory: bool, resampling, size, grid_invariant| {
-            let options = WarpOptions {
-                dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
-                src_nodata: Nodata::Values(vec![-9999.0]),
-                resampling,
-                size: Some((size, size)),
-                grid_invariant,
-                ..Default::default()
-            };
+        let mut warp_drops = |in_memory: bool, options: WarpOptions| {
+            let options = WarpOptions { src_nodata: Nodata::Values(vec![-9999.0]), ..options };
             let before = CHUNKS_WITHOUT_AND_WITH_PLANES.with(std::cell::Cell::get);
             if in_memory {
                 warp(&[&source], &options).unwrap();
@@ -14702,6 +14707,24 @@ mod tests {
             let after = CHUNKS_WITHOUT_AND_WITH_PLANES.with(std::cell::Cell::get);
             assert_eq!(after.0 - before.0 + after.1 - before.1, 1);
             after.0 > before.0
+        };
+        for in_memory in [false, true] {
+            // A copy of 8 x 8 pixels, from a window of about as many and from one of many more.
+            for (source_extra, few_unread) in [(None, true), (Some(20), false)] {
+                let copy = WarpOptions {
+                    extent: Some((500_840.0, 4_648_920.0, 501_080.0, 4_649_160.0)),
+                    size: Some((8, 8)),
+                    resampling: Resampling::Bilinear,
+                    grid_invariant: false,
+                    source_extra,
+                    ..Default::default()
+                };
+                assert_eq!(warp_drops(in_memory, copy), few_unread, "in_memory={in_memory} {source_extra:?}");
+            }
+        }
+        let mut dropped = |in_memory: bool, resampling, size, grid_invariant| {
+            let dst_srs = Some(SpatialRef::from_epsg(4326).unwrap());
+            warp_drops(in_memory, WarpOptions { dst_srs, resampling, size: Some((size, size)), grid_invariant, ..Default::default() })
         };
         for grid_invariant in [false, true] {
             for in_memory in [false, true] {
