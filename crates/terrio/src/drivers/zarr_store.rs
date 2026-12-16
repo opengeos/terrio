@@ -102,6 +102,15 @@ fn join_key(base: &str, rel: &str) -> String {
     parts.join("/")
 }
 
+/// A local path whatever the current directory is when its files are read. Paths in memory stay as
+/// they are: on Windows, `std::path::absolute` would prefix the drive.
+fn absolute(path: &Path) -> PathBuf {
+    if crate::memfs::is_virtual(path) {
+        return path.to_path_buf();
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Whether a local directory is a Zarr node.
 fn local_node(p: &Path) -> bool {
     crate::memfs::is_dir(p) && METADATA_FILES.iter().any(|f| crate::memfs::is_file(&p.join(f)))
@@ -460,7 +469,8 @@ impl Node {
         if super::zarr::has_root_file(path) || !is_icechunk(path) {
             return Ok(Self::local(path));
         }
-        let (repository, documents) = super::icechunk::Repository::open(Store::directory(path))?;
+        let path = absolute(path);
+        let (repository, documents) = super::icechunk::Repository::open(Store::directory(&path))?;
         let mut store = Store::new(Backend::Icechunk(repository), path.display().to_string());
         store.consolidated = Some(documents);
         store.v3 = true;
@@ -480,12 +490,7 @@ impl Node {
     }
 
     fn local_settling(path: &Path, settle: std::time::Duration) -> Node {
-        // Paths in memory stay as they are: on Windows, `absolute` would prefix the drive.
-        let path = if crate::memfs::is_virtual(path) {
-            path.to_path_buf()
-        } else {
-            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-        };
+        let path = absolute(path);
         let mut root = path.clone();
         while let Some(parent) = root.parent()
             && local_node(parent)

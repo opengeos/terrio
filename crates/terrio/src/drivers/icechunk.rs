@@ -545,6 +545,14 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_path_is_made_absolute() {
+        // Tests run in the crate's directory. Chunks are read later, when it may no longer be the current one.
+        let node = Node::directory(Path::new("tests/data/icechunk/v2")).unwrap();
+        assert_eq!(node.source_directory(), Some(&*fixture(2)));
+        assert_eq!(node.display(), fixture(2).display().to_string());
+    }
+
+    #[test]
     fn a_newer_version_is_refused_by_its_number() {
         let dir = tempfile::tempdir().unwrap();
         copy(&fixture(2), dir.path());
