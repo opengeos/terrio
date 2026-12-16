@@ -709,13 +709,14 @@ fn same_point(a: &Coord, b: &Coord) -> bool {
     a.x == b.x && a.y == b.y && a.z == b.z
 }
 
-/// OGR's `forceToLineString` (joining lines in order only).
+/// OGR's `forceToLineString` (joining lines in order only, reference GDAL 3.13.4).
 fn force_to_line_string(g: Geometry) -> Geometry {
     match g {
         Geometry::LineString(_) => g,
         Geometry::Polygon { exterior, interiors } if interiors.is_empty() => Geometry::LineString(closed(exterior)),
         Geometry::Polygon { .. } => g,
         Geometry::MultiLineString(_) | Geometry::GeometryCollection(_) => {
+            let is_multi_line = matches!(g, Geometry::MultiLineString(_));
             let mut parts = members(g);
             if parts.is_empty() {
                 return Geometry::LineString(Vec::new());
@@ -764,7 +765,21 @@ fn force_to_line_string(g: Geometry) -> Geometry {
                     i0 += 1;
                 }
             }
-            if parts.len() == 1 { parts.remove(0) } else { Geometry::GeometryCollection(parts) }
+            if parts.len() == 1 {
+                parts.remove(0)
+            } else if is_multi_line {
+                Geometry::MultiLineString(
+                    parts
+                        .into_iter()
+                        .filter_map(|p| match p {
+                            Geometry::LineString(l) => Some(l),
+                            _ => None,
+                        })
+                        .collect(),
+                )
+            } else {
+                Geometry::GeometryCollection(parts)
+            }
         }
         g => g,
     }
@@ -1292,6 +1307,46 @@ mod tests {
         assert_eq!(
             wkt(&force_to(two, GeometryTypeSpec::parse("LINESTRING").unwrap())),
             wkt(&Geometry::LineString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 1.0), Coord::xy(2.0, 2.0)]))
+        );
+        // Partially connected MultiLineString keeps MultiLineString type rather than downgrading
+        // to GeometryCollection (issue #1927, matching GDAL 3.13.4's forceToLineString).
+        let partial_mls = Geometry::MultiLineString(vec![
+            vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0)],
+            vec![Coord::xy(1.0, 0.0), Coord::xy(2.0, 0.0)],
+            vec![Coord::xy(5.0, 0.0), Coord::xy(6.0, 0.0)],
+        ]);
+        assert_eq!(
+            force_to(partial_mls, GeometryTypeSpec::parse("LINESTRING").unwrap()),
+            Geometry::MultiLineString(vec![
+                vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0), Coord::xy(2.0, 0.0)],
+                vec![Coord::xy(5.0, 0.0), Coord::xy(6.0, 0.0)],
+            ])
+        );
+        // Reverse-ordered connected segments in a MultiLineString also join and keep MultiLineString.
+        let reversed_mls = Geometry::MultiLineString(vec![
+            vec![Coord::xy(1.0, 0.0), Coord::xy(2.0, 0.0)],
+            vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0)],
+            vec![Coord::xy(5.0, 0.0), Coord::xy(6.0, 0.0)],
+        ]);
+        assert_eq!(
+            force_to(reversed_mls, GeometryTypeSpec::parse("LINESTRING").unwrap()),
+            Geometry::MultiLineString(vec![
+                vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0), Coord::xy(2.0, 0.0)],
+                vec![Coord::xy(5.0, 0.0), Coord::xy(6.0, 0.0)],
+            ])
+        );
+        // A GeometryCollection whose lines don't all connect remains a GeometryCollection.
+        let partial_gc = Geometry::GeometryCollection(vec![
+            Geometry::LineString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0)]),
+            Geometry::LineString(vec![Coord::xy(1.0, 0.0), Coord::xy(2.0, 0.0)]),
+            Geometry::LineString(vec![Coord::xy(5.0, 0.0), Coord::xy(6.0, 0.0)]),
+        ]);
+        assert_eq!(
+            force_to(partial_gc, GeometryTypeSpec::parse("LINESTRING").unwrap()),
+            Geometry::GeometryCollection(vec![
+                Geometry::LineString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0), Coord::xy(2.0, 0.0)]),
+                Geometry::LineString(vec![Coord::xy(5.0, 0.0), Coord::xy(6.0, 0.0)]),
+            ])
         );
         let gc = Geometry::GeometryCollection(vec![
             Geometry::point(1.0, 1.0),
