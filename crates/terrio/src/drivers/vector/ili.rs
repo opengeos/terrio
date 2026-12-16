@@ -8,13 +8,16 @@
 //! What is read is parsed to the manual's grammar and nothing is guessed: a construct the reader
 //! does not know, a string or comment that does not end, a character outside the language, a
 //! model that stops short or nests deeper than [`MAX_NESTING`] is an error that names its line.
-//! What is only skipped, because it does not describe data, is skipped by its own end (units,
-//! functions, views, graphics, constraints, parameters and meta data baskets).
+//! What does not describe data (units, functions, views, graphics, constraints, parameters and meta
+//! data baskets) is skipped by its own end when it is read for the typing, and then read again by
+//! [`syntax`], which checks the whole file against the syntax of the manual.
 //!
 //! The file is UTF-8, or Latin-1 when it is not (models in use have accented comments); outside
 //! comments and strings the language is ASCII (manual 2.2.1).
 //!
 //! Written from the manual; no code is translated.
+
+mod syntax;
 
 use super::xml;
 use crate::{Error, Result};
@@ -198,20 +201,20 @@ fn is_blank(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{b}' | '\u{c}')
 }
 
-/// The reserved words (manual 2.2.7).
+/// The reserved words: the ones of the manual (2.2.7) that the compiler `ili2c` makes keywords. It accepts
+/// as names the others (`DATE`, `CODE`, `TABLE`, `TID`, ...), and a model that uses one is a model.
 const RESERVED: &str = "\
-    ABSTRACT ACCORDING AGGREGATES AGGREGATION ALL AND ANY ANYCLASS ANYSTRUCTURE ARCS AREA AS ASSOCIATION \
-    AT ATTRIBUTE ATTRIBUTES BAG BASE BASED BASKET BINARY BLACKBOX BLANK BOOLEAN BY CARDINALITY CIRCULAR \
-    CLASS CLOCKWISE CODE CONSTRAINT CONSTRAINTS CONTINUE CONTINUOUS CONTOUR CONTRACTED COORD \
-    COORD2 COORD3 COUNTERCLOCKWISE DATE DEFAULT DEFINED DEGREES DEPENDS DERIVATIVES DERIVED DIM1 DIM2 DIRECTED DOMAIN END \
-    ENUMTREEVAL ENUMVAL EQUAL EXISTENCE EXTENDED EXTENDS EXTERNAL FINAL FIRST FIX FONT FORM FORMAT FREE \
-    FROM FUNCTION GRADS GRAPHIC HALIGNMENT HIDING I16 I32 IDENT IMPORTS IN INHERITANCE INSPECTION INTERLIS JOIN \
-    LAST LINE LINEATTR LINESIZE LIST LNBASE LOCAL MANDATORY METAOBJECT MODEL MTEXT NAME NO NOT NULL \
-    NUMERIC OBJECT OBJECTS OF OID ON OPTIONAL OR ORDERED OTHERS OVERLAPS PARAMETER PARENT PERIPHERY PI \
-    POLYLINE PROJECTION RADIANS REFERENCE REFSYSTEM REQUIRED RESTRICTION ROTATION SET SIGN STRAIGHTS \
-    STRUCTURE SUBDIVISION SURFACE SYMBOLOGY TABLE TEXT THATAREA THIS THISAREA TID TIDSIZE TO TOPIC \
-    TRANSFER TRANSIENT TRANSLATION TYPE UNDEFINED UNION UNIQUE UNIT UNQUALIFIED URI VALIGNMENT VERSION \
-    VERTEX VERTEXINFO VIEW WHEN WHERE WITH WITHOUT";
+    ABSTRACT ACCORDING AGGREGATES AGGREGATION ALL AND ANY ANYCLASS ANYSTRUCTURE ARCS AREA AS \
+    ASSOCIATION AT ATTRIBUTE ATTRIBUTES BAG BASE BASED BASKET BINARY BLACKBOX BOOLEAN BY \
+    CARDINALITY CIRCULAR CLASS CLOCKWISE CONSTRAINT CONSTRAINTS CONTINUOUS CONTRACTED COORD \
+    COUNTERCLOCKWISE DATA DEFINED DEPENDS DERIVED DIRECTED DOMAIN END ENUMTREEVAL ENUMVAL EQUAL \
+    EXISTENCE EXTENDED EXTENDS EXTERNAL FINAL FIRST FORM FORMAT FROM FUNCTION GRAPHIC HALIGNMENT \
+    HIDING IMPORTS IN INHERITANCE INSPECTION INTERLIS JOIN LAST LINE LIST LNBASE LOCAL MANDATORY \
+    METAOBJECT MODEL MTEXT NAME NO NOT NULL NUMERIC OBJECT OBJECTS OF OID ON OR ORDERED OTHERS \
+    OVERLAPS PARAMETER PARENT PI POLYLINE PROJECTION REFERENCE REFSYSTEM REQUIRED RESTRICTION \
+    ROTATION SET SIGN STRAIGHTS STRUCTURE SUBDIVISION SURFACE SYMBOLOGY TEXT THATAREA THIS \
+    THISAREA TO TOPIC TRANSIENT TRANSLATION TYPE UNDEFINED UNION UNIQUE UNIT UNQUALIFIED URI \
+    VALIGNMENT VERSION VERTEX VIEW WHEN WHERE WITH WITHOUT XML";
 
 fn reserved(word: &str) -> bool {
     RESERVED.split_whitespace().any(|w| w == word)
@@ -553,6 +556,15 @@ impl Parser {
         if self.eat_kw(kw) { Ok(()) } else { self.fail(format!("expected `{kw}`")) }
     }
 
+    /// The name of what is declared: a reserved word is not one (a reference such as `INTERLIS.m`
+    /// may start with one, so those are read with [`Self::ident`]).
+    fn name(&mut self) -> Res<String> {
+        if matches!(self.peek(), Some(Tok::Id(k)) if reserved(k)) {
+            return self.fail("expected a name, and a reserved word is not one");
+        }
+        self.ident()
+    }
+
     fn ident(&mut self) -> Res<String> {
         match self.peek() {
             Some(Tok::Id(s)) => {
@@ -676,7 +688,7 @@ impl Parser {
         self.eat_kw("CONTRACTED");
         let _ = self.eat_kw("TYPE") || self.eat_kw("REFSYSTEM") || self.eat_kw("SYMBOLOGY");
         self.expect_kw("MODEL")?;
-        let mut model = Model { name: self.ident()?, ..Default::default() };
+        let mut model = Model { name: self.name()?, ..Default::default() };
         if self.eat_sym("(") {
             self.ident()?;
             self.expect_sym(")")?;
@@ -760,7 +772,7 @@ impl Parser {
                 self.reads();
                 self.unmapped = self.unmapped.or(Some("VIEW and GRAPHIC definitions"));
                 self.i += 1;
-                let name = self.ident()?;
+                let name = self.name()?;
                 self.skip_to_end(&name)
             }
             "CONSTRAINTS" => {
@@ -820,7 +832,7 @@ impl Parser {
                 break;
             }
             self.reads();
-            let mut domain = Domain { name: self.ident()?, extends: None, ty: None, mandatory: false };
+            let mut domain = Domain { name: self.name()?, extends: None, ty: None, mandatory: false };
             self.properties(&["ABSTRACT", "FINAL"])?;
             if self.eat_kw("EXTENDS") {
                 domain.extends = Some(self.qname()?);
@@ -844,7 +856,7 @@ impl Parser {
 
     fn topic(&mut self) -> Res<Topic> {
         self.expect_kw("TOPIC")?;
-        let mut topic = Topic { name: self.ident()?, ..Default::default() };
+        let mut topic = Topic { name: self.name()?, ..Default::default() };
         topic.is_abstract = self.properties(&["ABSTRACT", "FINAL"])?.iter().any(|f| f == "ABSTRACT");
         if self.eat_kw("EXTENDS") {
             topic.extends = Some(self.qname()?);
@@ -890,7 +902,7 @@ impl Parser {
         let description = (!docs.is_empty()).then(|| docs.join("\n"));
         let display_name = self.display_name_here();
         self.i += 1;
-        let mut class = Class { name: self.ident()?, is_structure, description, display_name, ..Default::default() };
+        let mut class = Class { name: self.name()?, is_structure, description, display_name, ..Default::default() };
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL"])?;
         class.is_abstract = flags.iter().any(|f| f == "ABSTRACT");
         class.extended = flags.iter().any(|f| f == "EXTENDED");
@@ -973,7 +985,7 @@ impl Parser {
         } else {
             self.eat_kw("SUBDIVISION");
         }
-        let name = self.ident()?;
+        let name = self.name()?;
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "TRANSIENT"])?;
         let extended = flags.iter().any(|f| f == "EXTENDED");
         let transient = flags.iter().any(|f| f == "TRANSIENT");
@@ -1076,7 +1088,7 @@ impl Parser {
 
     fn role(&mut self) -> Res<Role> {
         self.reads();
-        let name = self.ident()?;
+        let name = self.name()?;
         self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "HIDING", "ORDERED", "EXTERNAL"])?;
         let composition = self.is_sym("-<#>");
         if !(self.eat_sym("--") || self.eat_sym("-<>") || self.eat_sym("-<#>")) {
@@ -1261,7 +1273,20 @@ impl Parser {
                             self.qname()?;
                         }
                     }
-                    self.restriction()?;
+                    // What it restricts to are types, not names; `syntax` reads them.
+                    if self.eat_kw("RESTRICTION") {
+                        self.expect_sym("(")?;
+                        let mut depth = 1;
+                        while depth > 0 {
+                            match self.peek() {
+                                None => return self.fail("RESTRICTION does not end"),
+                                Some(Tok::Sym("(")) => depth += 1,
+                                Some(Tok::Sym(")")) => depth -= 1,
+                                _ => {}
+                            }
+                            self.i += 1;
+                        }
+                    }
                     Ok(Type::Text)
                 }
                 // `FORMAT domain "min" .. "max"` is a value of that formatted domain (manual 2.8.6); one built on a structure is text.
@@ -1456,9 +1481,9 @@ impl Parser {
                 }
                 // `a.b` names an element of the base enumeration (manual 2.8.2).
                 self.reads();
-                self.ident()?;
+                self.name()?;
                 while self.eat_sym(".") {
-                    self.ident()?;
+                    self.name()?;
                 }
                 if self.is_sym("(") {
                     self.enumeration(depth + 1)?;
@@ -1512,7 +1537,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Model>> {
     let lexed = lex(&text).map_err(fail)?;
     let mut parser =
         Parser { t: lexed.tokens, end: lexed.end, i: 0, notes: lexed.notes, unmapped: None, malformed: lexed.malformed, refused: None };
-    parser.models().map_err(fail)
+    let models = parser.models().map_err(fail)?;
+    // What the typing skips is still the language: ili2c refuses a model that is not.
+    syntax::check(&parser.t, parser.end).map_err(fail)?;
+    Ok(models)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2601,6 +2629,59 @@ mod tests {
     }
 
     #[test]
+    fn ili_the_syntax_is_the_one_of_ili2c_even_where_the_typing_does_not_look() {
+        // Each case was given to ili2c 5.6.3 (the compiler of ili2gpkg): it refuses the first list in its
+        // parser and does not refuse the second there.
+        let text = |body: &str| format!("INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n{body}\nEND M.\n");
+        for (what, body) in [
+            ("palabra_reservada_nombre", "TOPIC T = CLASS UNIQUE = END UNIQUE; END T;"),
+            ("xml_nombre", "TOPIC T = CLASS XML = END XML; END T;"),
+            ("dominio_alias", "DOMAIN A = TEXT; DOMAIN B = A;"),
+            ("join_uno", "TOPIC T = CLASS A = END A; VIEW V JOIN OF A; = END V; END T;"),
+            ("union_uno", "TOPIC T = CLASS A = END A; VIEW V UNION OF A; = END V; END T;"),
+            (
+                "base_con_puntoycoma",
+                "TOPIC T = CLASS A = END A; CLASS B = END B; VIEW V JOIN OF a ~ A, b ~ B; BASE c EXTENDED BY x ~ A; = END V; END T;",
+            ),
+            ("restriccion_entre_atributos", "TOPIC T = CLASS C = a : 0 .. 9; MANDATORY CONSTRAINT a < 5; b : 0 .. 9; END C; END T;"),
+            ("igual_simple", "TOPIC T = CLASS C = a : 0 .. 9; MANDATORY CONSTRAINT a = 5; END C; END T;"),
+            ("rango_lnbase", "DOMAIN X = 0 .. LNBASE;"),
+            ("rango_pi_negativo", "DOMAIN X = -PI .. PI;"),
+            ("no_cardinality", "TOPIC T = CLASS C = NO CARDINALITY; END C; END T;"),
+            ("continuous_solo", "TOPIC T = CLASS C = CONTINUOUS x : TEXT*5; END C; END T;"),
+            ("texto_sobra", "TOPIC T = CLASS C = x : TEXT*5 5; END C; END T;"),
+            ("oid_sin_dominio", "TOPIC T = CLASS C = OID AS ; END C; END T;"),
+            ("forma_interlis_sola", "DOMAIN X = POLYLINE WITH (INTERLIS);"),
+            ("set_vacio", "TOPIC T = CLASS C = x : 0 .. 9; SET CONSTRAINT ; END C; END T;"),
+            ("unidad_sin_cierre", "UNIT U [u] = 1 [INTERLIS.m]"),
+            ("existence_vacio", "TOPIC T = CLASS C = x : 0 .. 9; EXISTENCE CONSTRAINT x REQUIRED IN ; END C; END T;"),
+            ("enum_abierto", "TOPIC T = CLASS C = x : (a, b; END C; END T;"),
+            ("formato_sin_limites", "TOPIC T = CLASS C = x : FORMAT INTERLIS.XMLDate \"a\"; END C; END T;"),
+        ] {
+            assert!(parse(text(body).as_bytes()).is_err(), "{what} is refused");
+        }
+        for (what, body) in [
+            (
+                "asociacion_end_sin_nombre",
+                "TOPIC T = CLASS A = END A; CLASS B = END B; ASSOCIATION R = a -- {0..1} A; b -- {0..*} B; END ; END T;",
+            ),
+            ("enum_final", "DOMAIN X = (FINAL);"),
+            ("nombres_no_reservados", "TOPIC T = CLASS C = DATE : TEXT*5; CODE : TEXT*5; TID : TEXT*5; TABLE : TEXT*5; END C; END T;"),
+            ("importa_interlis", "IMPORTS UNQUALIFIED INTERLIS;"),
+            ("unidad", "UNIT U [u] = 1 [INTERLIS.m];"),
+            ("restriccion", "TOPIC T = CLASS C = x : 0 .. 9; MANDATORY CONSTRAINT x == 5 AND NOT (x > 7); END C; END T;"),
+            ("union_dos", "TOPIC T = CLASS A = END A; CLASS B = END B; VIEW V UNION OF A, B; = END V; END T;"),
+            (
+                "base_sin_puntoycoma",
+                "TOPIC T = CLASS A = END A; CLASS B = END B; VIEW V JOIN OF a ~ A, b ~ B; BASE c EXTENDED BY x ~ A = END V; END T;",
+            ),
+            ("atributo_restriccion", "TOPIC T = CLASS C = x : ATTRIBUTE RESTRICTION (TEXT*5; 0 .. 9); END C; END T;"),
+        ] {
+            assert!(parse(text(body).as_bytes()).is_ok(), "{what} is read");
+        }
+    }
+
+    #[test]
     fn ili_no_is_followed_by_oid_as_in_ili2c() {
         // Checked against ili2gpkg 5.3.1: `NO CARDINALITY` is refused (`expecting "OID"`).
         let parses = |body: &str| {
@@ -2751,15 +2832,17 @@ mod tests {
 
     #[test]
     fn ili_constraints_with_enumeration_constants_are_skipped_whole() {
-        let m = one("TOPIC T = CLASS C = A : (a, b); MANDATORY CONSTRAINT A = #a OR A = #b; N : TEXT; END C; END T;");
+        let m = one("TOPIC T = CLASS C = A : (a, b); N : TEXT; MANDATORY CONSTRAINT A == #a OR A == #b; END C; END T;");
         assert_eq!(m.topics[0].classes[0].attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "N"]);
     }
 
     #[test]
     fn ili_uniqueness_constraints_of_every_form_are_skipped_whole() {
-        let m = one("TOPIC T = STRUCTURE S = Z : TEXT; END S; CLASS C = A : TEXT; B : BAG OF S; UNIQUE A, B; UNIQUE WHERE A > 1 : A; \
+        let m = one(
+            "TOPIC T = STRUCTURE S = Z : TEXT; END S; CLASS C = A : TEXT; B : BAG OF S; N : TEXT; UNIQUE A, B; UNIQUE WHERE A > 1 : A; \
              UNIQUE (LOCAL) B : Z; UNIQUE a->b; EXISTENCE CONSTRAINT A REQUIRED IN C : A OR C : B; SET CONSTRAINT WHERE A == 1 : A < 2; \
-             CONSTRAINT <= 95 % A == 1; N : TEXT; END C; END T;");
+             CONSTRAINT <= 95 % A == 1; END C; END T;",
+        );
         assert_eq!(m.topics[0].classes[1].attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "B", "N"]);
     }
 
@@ -2785,8 +2868,6 @@ mod tests {
         assert_eq!(domain_kind("DOMAIN D = NUMERIC;"), Kind::Float);
         assert_eq!(domain_kind("DOMAIN D = HALIGNMENT;"), Kind::Text);
         assert_eq!(domain_kind("DOMAIN D = VALIGNMENT;"), Kind::Text);
-        assert_eq!(domain_kind("DOMAIN D = -PI .. PI;"), Kind::Float);
-        assert_eq!(domain_kind("DOMAIN D = 0 .. LNBASE;"), Kind::Float);
         assert!(parse(model("FUNCTION F (E : ENUMVAL; T : ENUMTREEVAL) : TEXT;").as_bytes()).is_ok());
     }
 
@@ -2822,8 +2903,8 @@ mod tests {
                CLASS L = END L;\n\
                ASSOCIATION = k -- {0..1} K; l -- {0..*} L; END;\n\
                CONSTRAINTS OF K = MANDATORY CONSTRAINT N == \"a;b\"; END;\n\
-               VIEW V = PROJECTION OF K; ALL OF K; N : TEXT; MANDATORY CONSTRAINT N == \"x\"; END V;\n\
-               GRAPHIC G BASED ON V = Rule : Sign (x := 1); END G;\n\
+               VIEW V PROJECTION OF K; = ALL OF K; N2 : TEXT; MANDATORY CONSTRAINT N == \"x\"; END V;\n\
+               GRAPHIC G BASED ON V = Rule OF Sign : (x := 1); END G;\n\
              END T;");
         assert_eq!(m.topics[0].associations[0].name, "kl", "named by its roles (manual 2.7.1)");
         assert_eq!(m.topics[0].classes.len(), 2);
@@ -3041,9 +3122,9 @@ mod tests {
     #[test]
     fn ili_domains_that_refer_to_themselves_are_an_error_and_not_a_crash() {
         for domains in ["DOMAIN A = A;", "DOMAIN A = B; DOMAIN B = A;"] {
-            let c = catalog(&format!("{domains} TOPIC T = CLASS C = a : A; END C; END T;"));
-            let e = c.kind(scope(&c), &Type::Named("A".into())).unwrap_err();
-            assert!(e.name.contains("nested deeper than 32"), "{domains}: {}", e.name);
+            // INTERLIS has no domain that is another domain (ili2c refuses it), so the cycle is not read.
+            let text = model(&format!("{domains} TOPIC T = CLASS C = a : A; END C; END T;"));
+            assert!(parse(text.as_bytes()).is_err(), "{domains}");
         }
     }
 

@@ -980,8 +980,9 @@ END M.
         };
         let e = import("DOMAIN E = 1 .. 2;");
         assert!(e.contains("the type D of C.a is not defined by the models given"), "{e}");
+        // A domain that is another domain is not INTERLIS (ili2c refuses it), so the model is not read.
         let e = import("DOMAIN D = D;");
-        assert!(e.contains("the type of C.a is") && !e.contains("not defined"), "{e}");
+        assert!(e.contains("m.ili: INTERLIS model: line 3"), "{e}");
     }
 
     #[test]
