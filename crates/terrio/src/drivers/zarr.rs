@@ -784,8 +784,9 @@ thread_local! {
     /// chunk's file and its decoded bytes are each allocated and freed in turn, and the allocator
     /// returns such blocks to the kernel at every free, so that each chunk faults its pages in
     /// again (22,700 faults, 30 ms of a 75 ms read of a 64 MB array). A thread's buffers are
-    /// those of the chunk it holds, so the memory kept is at most what a chunk in flight holds,
-    /// and a buffer over [`SPARE_KEPT`] is not kept at all.
+    /// those of the chunk it holds and of the cached chunks its reads evict, which may be of other
+    /// arrays or drivers: at most [`SPARE_BUFFERS`] of them, a buffer over [`SPARE_KEPT`] not kept
+    /// at all, so about 24 MiB a thread stays resident after its reads.
     static SPARE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2132,6 +2133,11 @@ fn decode_chunk(
                 tiff::decoder::DecodingResult::U8(buf.bytes),
                 (a.id, stamp),
                 kept_per_array(),
+                // The chunks it evicts offer their allocations to this thread's spares (up to
+                // `SPARE_BUFFERS`), for its next chunks, whose pages are then mapped already: a
+                // chunk kept is not recycled, so each chunk read whole would otherwise fault a new
+                // buffer's pages in.
+                recycle,
             );
         } else {
             // Placed and not kept: its allocation serves this thread's next chunk.
@@ -8152,6 +8158,46 @@ mod tests {
             }
             assert!(!kept(&a, 0));
             assert_eq!(*a.part_run.lock().unwrap(), (None, 0));
+            true
+        });
+    }
+
+    /// The chunks a read's kept chunks evict from the block cache give their buffers to the
+    /// reading thread's spares, for its next chunks: small reads, each in a chunk of its own, keep
+    /// more chunks than a 64 KiB cache holds, and afterwards the thread has a chunk's buffer to
+    /// spare. Without the eviction's buffers it has none: a kept chunk is not recycled.
+    #[test]
+    fn chunks_evicted_by_kept_chunks_leave_their_buffers_to_the_thread() {
+        crate::par::alone(60, || {
+            let _guard = crate::block_cache::tests::cache_test_guard(64 << 10);
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("e.zarr");
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("zarr.json"),
+                r#"{"zarr_format": 3, "node_type": "array", "shape": [512, 512], "data_type": "uint16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+            )
+            .unwrap();
+            for y in 0..32 {
+                std::fs::create_dir_all(p.join(format!("c/{y}"))).unwrap();
+                for x in 0..32 {
+                    std::fs::write(p.join(format!("c/{y}/{x}")), vec![1u8; 16 * 16 * 2]).unwrap();
+                }
+            }
+            crate::set_max_threads(1).unwrap();
+            while spare(0).is_some() {}
+            let a = read_array(&Node::local(&p)).unwrap();
+            // 1,024 chunks of 512 bytes kept in turn: about 0.6 MB, ten times the cache.
+            for y in 0..32 {
+                for x in 0..32 {
+                    read_region(&a, &[y * 16 + 4, x * 16 + 4], &[4, 4]).unwrap();
+                }
+            }
+            let spares: Vec<usize> = std::iter::from_fn(|| spare(0)).map(|b| b.capacity()).collect();
+            assert!(spares.iter().any(|&c| c >= 512), "spares {spares:?}");
             true
         });
     }
