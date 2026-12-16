@@ -1656,7 +1656,8 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
 /// `None` when that is the whole raster (or nothing).
 fn window_part(s: [f64; 4], d: [f64; 4], (w, h): (usize, usize)) -> Option<crate::Window> {
     let span = |off: f64, len: f64, dst: f64, n: usize| {
-        let margin = 3 * (len / dst).max(1.0).ceil() as usize + 3;
+        // A margin past the size clamps as the size does: capped so it cannot overflow.
+        let margin = 3 * ((len / dst).max(1.0).ceil().min(n as f64) as usize) + 3;
         let start = (off.floor().max(0.0) as usize).saturating_sub(margin).min(n);
         let end = ((off + len).ceil().max(0.0) as usize).saturating_add(margin).min(n);
         (start, end.max(start))
@@ -1948,6 +1949,85 @@ mod tests {
         }
         // Every window but the one past every edge reads a part.
         assert_eq!(parts, (windows.len() - 1) * methods.len() * sizes.len());
+    }
+
+    /// A downsampling ratio too large to count in pixels (a destination window of almost no
+    /// pixels) leaves the window read whole rather than overflowing its margin.
+    #[test]
+    fn a_huge_downsampling_ratio_reads_the_whole_window() {
+        assert_eq!(window_part([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 1e-300, 1e-300], (100, 100)), None);
+        assert_eq!(window_part([50.0, 50.0, 10.0, 10.0], [0.0, 0.0, 1e-300, 1.0], (100, 100)), Some(crate::Window::new(0, 17, 100, 76)));
+    }
+
+    /// A window past the edges translated from the part of a file it covers keeps the profile the
+    /// file read whole gives it: color table, band nodata, description, scale, offset, unit and
+    /// items, NBITS and the VRT's metadata domains, for a palette GeoTIFF and a VRT of it.
+    #[test]
+    fn windows_past_the_edge_keep_the_profile_of_the_whole_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("palette.tif");
+        let (cols, rows) = (64, 48);
+        let config = RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, nodata: 7.0, ..Default::default() };
+        let values = (0..cols * rows).map(|i| ((i % cols + i / cols) % 16) as u8).collect();
+        let mut source = RasterDataset::new(Raster::from_data_native(config, RasterData::U8(values)).unwrap(), true);
+        source.set_geo_transform([100.0, 10.0, 0.0, 200.0, 0.0, -10.0]);
+        source.color_table = (0..16u8).map(|i| [i * 16, 255 - i * 16, i, 255]).collect();
+        source.band_metadata = vec![crate::BandMetadata {
+            description: Some("classes".into()),
+            scale: Some(2.0),
+            offset: Some(1.0),
+            unit: Some("m".into()),
+            color_interp: Some("Palette".into()),
+            items: vec![("KEY".into(), "value".into())],
+            ..Default::default()
+        }];
+        source.metadata_domains = vec![(Some(0), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "4".into())])];
+        let options = crate::RasterWriteOptions { tile_size: Some(16), ..Default::default() };
+        crate::write_raster_dataset(&source, tif.to_str().unwrap(), &options).unwrap();
+        let entries: String = (0..16u8).map(|i| format!(r#"<Entry c1="{}" c2="{}" c3="{i}" c4="255"/>"#, i * 16, 255 - i * 16)).collect();
+        let vrt = dir.path().join("palette.vrt");
+        std::fs::write(
+            &vrt,
+            format!(
+                r#"<VRTDataset rasterXSize="{cols}" rasterYSize="{rows}">
+  <GeoTransform>100, 10, 0, 200, 0, -10</GeoTransform>
+  <Metadata domain="CUSTOM"><MDI key="A">1</MDI></Metadata>
+  <VRTRasterBand dataType="Byte" band="1">
+    <Description>classes</Description>
+    <NoDataValue>7</NoDataValue>
+    <ColorInterp>Palette</ColorInterp>
+    <ColorTable>{entries}</ColorTable>
+    <Metadata><MDI key="KEY">value</MDI></Metadata>
+    <Metadata domain="IMAGE_STRUCTURE"><MDI key="NBITS">4</MDI></Metadata>
+    <SimpleSource><SourceFilename relativeToVRT="1">palette.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource>
+  </VRTRasterBand>
+</VRTDataset>"#
+            ),
+        )
+        .unwrap();
+        let windows = [(-8.0, -4.0, 30.0, 20.0), (40.0, 30.0, 40.0, 30.0), (-2.5, 10.25, 20.0, 50.0)];
+        let sizes = [None, Some((Size::Pixels(9), Size::Pixels(7)))];
+        for path in [&tif, &vrt] {
+            let mut src = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+            assert_eq!(src.header().color_table.len(), 16, "{path:?}");
+            let read = src.read().unwrap();
+            let cases = windows.iter().flat_map(|&w| sizes.iter().map(move |&size| (w, size)));
+            for ((window, size), selection) in cases.flat_map(|c| [(c, OverviewSelection::Auto), (c, OverviewSelection::None)]) {
+                let case = format!("{path:?} {window:?} {size:?} {selection:?}");
+                let o = TranslateOptions { src_win: Some(window), out_size: size, ..Default::default() };
+                let expected = translate(&read, &o).unwrap();
+                let out = translate_lazy(&mut src, &o, selection).unwrap();
+                assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{case}");
+                assert_eq!(out.geo_transform(), expected.geo_transform(), "{case}");
+                assert_eq!(out.color_table, expected.color_table, "{case}");
+                assert_eq!(out.color_table.len(), 16, "{case}");
+                assert_eq!(out.band_metadata, expected.band_metadata, "{case}");
+                assert_eq!(out.band_nodata, expected.band_nodata, "{case}");
+                assert_eq!(out.metadata_domains, expected.metadata_domains, "{case}");
+                assert_eq!(out.gcps, expected.gcps, "{case}");
+                assert_eq!(out.raster.crs, expected.raster.crs, "{case}");
+            }
+        }
     }
 
     #[test]
