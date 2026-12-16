@@ -2186,7 +2186,21 @@ fn vrt_and_source_resampling_check_their_working_arrays() {
     };
     let small = terrio::ops::translate::translate(&data, &options).unwrap();
     assert_eq!(small.raster.data.to_f64_vec(), vec![11.; 256]);
+    // An average holds one row per thread, not every output row: it fits under the limit.
     let options = TranslateOptions { out_size: Some((Size::Pixels(3000), Size::Pixels(3000))), ..options };
+    let (result, largest) = largest_during(|| terrio::ops::translate::translate(&data, &options));
+    assert!(matches!(result.unwrap().raster.data, RasterData::U8(v) if v.len() == 9_000_000 && v.iter().all(|&v| v == 11)));
+    if COUNTED {
+        assert!(largest < 16 << 20, "an average requested {largest} bytes");
+    }
+    // It also holds the source columns of each pixel of a row, which a wide row is refused for.
+    let options = TranslateOptions { out_size: Some((Size::Pixels(5_000_000), Size::Pixels(1))), ..options };
+    let (result, largest) = largest_during(|| terrio::ops::translate::translate(&data, &options).map(|_| ()));
+    assert!(matches!(result, Err(terrio::Error::ResourceLimit(_))), "wide average: {result:?}");
+    assert!(largest < 16 << 20, "{largest} bytes requested before the average was refused");
+    // A kernel holds a Float64 sample of every output pixel.
+    let options = TranslateOptions { out_size: Some((Size::Pixels(3000), Size::Pixels(3000))), ..options };
+    let options = TranslateOptions { resampling: Some(terrio::ops::Resampling::Bilinear), ..options };
     let (result, largest) = largest_during(|| terrio::ops::translate::translate(&data, &options).map(|_| ()));
     let source_refused = matches!(result, Err(terrio::Error::ResourceLimit(_))) && largest < 16 << 20;
     assert!(vrt_refused && source_refused, "VRT {vrt_result}; source {result:?}, largest={largest}");
@@ -2224,7 +2238,8 @@ fn vrt_and_source_resampling_check_their_working_arrays() {
     assert!(matches!(result, Err(terrio::Error::ResourceLimit(_))), "nearest coordinates: {result:?}");
     assert!(largest <= 32 << 20, "{largest} bytes requested before coordinate refusal");
 
-    // Full materialization retains both output bands while one source is resampled.
+    // Full materialization retains both output bands while one source is resampled (by a kernel,
+    // whose samples do not fit with them).
     let mut cached = header(1024, 1024, 1);
     cached.raster.data_type = DataType::F64;
     cached.raster.data = RasterData::F64(vec![7.; 1024 * 1024]);
@@ -2232,7 +2247,7 @@ fn vrt_and_source_resampling_check_their_working_arrays() {
     terrio::write_raster_dataset(&cached, source_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
     drop(cached);
     let bands = (1..=2).map(|band| format!(
-        "<VRTRasterBand dataType=\"Float64\" band=\"{band}\"><ComplexSource resampling=\"average\"><SourceFilename relativeToVRT=\"1\">cached.tif</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"1024\" ySize=\"1024\"/><DstRect xOff=\"0\" yOff=\"0\" xSize=\"2000\" ySize=\"2000\"/></ComplexSource></VRTRasterBand>"
+        "<VRTRasterBand dataType=\"Float64\" band=\"{band}\"><ComplexSource resampling=\"bilinear\"><SourceFilename relativeToVRT=\"1\">cached.tif</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"1024\" ySize=\"1024\"/><DstRect xOff=\"0\" yOff=\"0\" xSize=\"2000\" ySize=\"2000\"/></ComplexSource></VRTRasterBand>"
     )).collect::<String>();
     let materialized_path = dir.path().join("materialized.vrt");
     std::fs::write(&materialized_path, format!("<VRTDataset rasterXSize=\"2000\" rasterYSize=\"2000\">{bands}</VRTDataset>")).unwrap();
