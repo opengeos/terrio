@@ -473,7 +473,8 @@ class CRS(Mapping[str, Any]):
         if axes is None:
             # A CRS pickled before `axes` joined its state: compute them from its definition.
             axes = self._recomputed_axes()
-            self._info["axes"] = axes
+            if axes:
+                self._info["axes"] = axes
         return [Axis(*a) for a in axes]
 
     def _recomputed_axes(self) -> list[tuple[str, str, str, str, float]]:

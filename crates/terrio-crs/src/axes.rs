@@ -112,10 +112,11 @@ pub(crate) fn axes(s: &SpatialRef) -> Vec<AxisInfo> {
         ];
     }
 
-    // 5. Explicit non-registry PROJ string (or WKT carrying a PROJ4 extension), where PROJ
-    // defaults to east/north (lon/lat) unless `+axis=` overrides it.
+    // 5. Explicit non-registry PROJ string (or WKT carrying a PROJ4 extension with no explicit
+    // AXIS nodes), where PROJ defaults to east/north (lon/lat) unless `+axis=` overrides it.
     let iau = wkt.as_deref().and_then(crate::iau::declared).is_some();
-    let extension = wkt.as_deref().and_then(crate::proj4_extension);
+    let has_wkt_axes = wkt.as_deref().and_then(wkt1::parse).is_some_and(|parsed| unwrap_bound(&parsed).children("AXIS").next().is_some());
+    let extension = (!has_wkt_axes).then(|| wkt.as_deref().and_then(crate::proj4_extension)).flatten();
     if !s.registry_entry()
         && !iau
         && let Some(proj_str) = s.proj4.as_deref().or(extension.as_deref())
@@ -251,14 +252,14 @@ fn axes_from_node(root: &Node, def: Option<&Def>) -> Vec<AxisInfo> {
             ]
         };
         if def.is_some_and(Def::has_height) {
-            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0)));
+            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", height_unit));
         }
         out
     } else {
         let mut out =
             vec![AxisInfo::new("Easting", "E", "east", default_unit.clone()), AxisInfo::new("Northing", "N", "north", default_unit)];
         if def.is_some_and(Def::has_height) {
-            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", ("metre".to_string(), 1.0)));
+            out.push(AxisInfo::new("Ellipsoidal height", "h", "up", height_unit));
         }
         out
     }
@@ -829,5 +830,14 @@ mod tests {
         let abbrevs = |axes: Vec<AxisInfo>| axes.into_iter().map(|a| a.abbrev).collect::<Vec<_>>();
         assert_eq!(abbrevs(s.axes_for_definition("OGC:CRS84")), ["Lon", "Lat"]);
         assert_eq!(abbrevs(s.axes()), ["Lat", "Lon"]);
+    }
+
+    #[test]
+    fn wkt_axis_nodes_take_precedence_over_proj4_extension() {
+        // Matches GDAL 3.13.3 / PROJ 9.9.0: explicit WKT AXIS nodes keep north-first order even
+        // when the WKT also carries EXTENSION["PROJ4", ...] without +axis=.
+        let wkt = r#"PROJCS["Custom North-First",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],AXIS["Northing",NORTH],AXIS["Easting",EAST],EXTENSION["PROJ4","+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs"]]"#;
+        let dirs: Vec<String> = SpatialRef::from_wkt(wkt).axes().into_iter().map(|a| a.direction).collect();
+        assert_eq!(dirs, ["north", "east"]);
     }
 }
