@@ -2686,6 +2686,16 @@ mod tests {
     }
 
     #[test]
+    fn ili_models_that_use_every_kind_of_definition_are_not_refused() {
+        // Two models written for the tests with units, functions, line forms, domains of every kind,
+        // constraints of every form, views, graphics and signs: ili2c 5.6.3 accepts the first and refuses the
+        // second only for its meaning (a view alias).
+        for (name, text) in [("ancho.ili", include_str!("ili/models/ancho.ili")), ("ancho2.ili", include_str!("ili/models/ancho2.ili"))] {
+            assert!(parse(text.as_bytes()).is_ok(), "{name}: {:?}", parse(text.as_bytes()).err());
+        }
+    }
+
+    #[test]
     fn ili_no_is_followed_by_oid_as_in_ili2c() {
         // Checked against ili2gpkg 5.3.1: `NO CARDINALITY` is refused (`expecting "OID"`).
         let parses = |body: &str| {

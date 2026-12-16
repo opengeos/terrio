@@ -1,0 +1,154 @@
+!! SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+!! SPDX-License-Identifier: MIT
+!! Written for the tests: syntax of every kind of definition. ili2c 5.6.3 reads it up to the meaning (it
+!! only reports undefined names), which the syntax check does not look at.
+INTERLIS 2.3;
+
+CONTRACTED MODEL Ancho2 (de) AT "http://example.org/a2" VERSION "2024-02-02" =
+  IMPORTS UNQUALIFIED INTERLIS;
+  IMPORTS Otro;
+
+  UNIT
+    Grado [Gr] = 180 / PI [INTERLIS.rad];
+    Metro2 (ABSTRACT);
+    Area2 [a2] EXTENDS Metro2;
+    Velocidad [ms] = (INTERLIS.m / INTERLIS.s);
+
+  FUNCTION Largo (Texto: TEXT) : NUMERIC;
+  FUNCTION Cuenta (Objetos: OBJECTS OF ANYCLASS; Orden: ENUMVAL; Arbol: ENUMTREEVAL) : 0 .. 100;
+
+  STRUCTURE Segmento =
+    inicio : COORD 0.000 .. 100.000 [INTERLIS.m], 0.000 .. 100.000 [INTERLIS.m], ROTATION 2 -> 1;
+  END Segmento;
+
+  STRUCTURE Reloj =
+    h : 0 .. 23;
+    m : 0 .. 59;
+  END Reloj;
+
+  LINE FORM
+    Espiral : Segmento;
+
+  PARAMETER
+    Escala : 1 .. 9;
+
+  STRUCTURE Parte =
+    codigo : TEXT*10;
+    valor : 0 .. 100;
+    ref : REFERENCE TO (EXTERNAL) ANYCLASS;
+  END Parte;
+
+  DOMAIN
+    Coord2 = COORD 0.00 .. 10.00 [INTERLIS.m], 0.00 .. 10.00 [INTERLIS.m];
+    Angulo = 0 .. 360 CIRCULAR [Gr] CLOCKWISE;
+    Genero = (masculino, femenino, otro (x, y, z)) ORDERED;
+    Todos = ALL OF Genero;
+    Identificador = OID TEXT*16;
+    Cualquiera = OID ANY;
+    Numerico = OID 0 .. 9999999;
+    Hora = FORMAT BASED ON Reloj ( h ":" m ) "00:00" .. "23:59";
+    Ruta = SURFACE WITH (STRAIGHTS, ARCS) VERTEX Coord2 WITHOUT OVERLAPS > 0.05 LINE ATTRIBUTES Parte;
+    Dirigida = DIRECTED POLYLINE WITH (Espiral) VERTEX Coord2;
+
+  TOPIC Datos =
+    BASKET OID AS INTERLIS.UUIDOID;
+    OID AS INTERLIS.UUIDOID;
+    DEPENDS ON Otro.Algo;
+
+    CLASS Persona =
+      nombre : MANDATORY TEXT*50;
+      edad : 0 .. 150;
+      sexo : Genero;
+      partes : BAG {0..*} OF Parte;
+      cercanas : LIST {1..5} OF Parte;
+      tipo : ATTRIBUTE RESTRICTION (TEXT*5; 0 .. 9);
+      clase : CLASS RESTRICTION (Ancho2.Datos.Persona);
+      mano : ATTRIBUTE OF clase;
+      estructura : STRUCTURE;
+      caja : BLACKBOX XML;
+      derivado : TEXT*5 := "x";
+      MANDATORY CONSTRAINT edad >= 18 AND NOT (nombre == "x");
+      MANDATORY CONSTRAINT DEFINED (nombre) OR (edad < 5 AND edad > 1);
+      MANDATORY CONSTRAINT INTERLIS.len (nombre) > 2;
+      MANDATORY CONSTRAINT sexo == #masculino OR sexo == #otro.x;
+      CONSTRAINT <= 5.5 % edad != UNDEFINED;
+      UNIQUE nombre, edad;
+      UNIQUE WHERE edad > 5 : nombre;
+      UNIQUE (LOCAL) partes : codigo, valor;
+      EXISTENCE CONSTRAINT nombre REQUIRED IN Ancho2.Datos.Persona : nombre OR Ancho2.Datos.Persona : nombre;
+      SET CONSTRAINT INTERLIS.objectCount (ALL) < 1000;
+      SET CONSTRAINT WHERE edad > 3 : INTERLIS.areAreas (ALL, UNDEFINED, UNDEFINED);
+    PARAMETER
+      escala : 1 .. 9;
+    END Persona;
+
+    CLASS Otra EXTENDS Persona =
+      OID AS Identificador;
+      nombre (EXTENDED) : MANDATORY TEXT*50;
+      otra : 0.00 .. 99.99 [INTERLIS.m];
+    END Otra;
+
+    CLASS Contexto (ABSTRACT) =
+      NO OID;
+    END Contexto;
+
+    ASSOCIATION Pareja =
+      OID AS INTERLIS.UUIDOID;
+      uno -- {0..1} Persona;
+      dos (ORDERED) -<> {0..*} Otra OR Persona RESTRICTION (Ancho2.Datos.Persona);
+      desde : INTERLIS.XMLDate;
+      CARDINALITY = {1..*};
+      MANDATORY CONSTRAINT desde != UNDEFINED;
+    END Pareja;
+
+    CONSTRAINTS OF Persona =
+      MANDATORY CONSTRAINT edad < 200;
+    END;
+
+    VIEW Union1
+      UNION OF Persona, Otra;
+      =
+    END Union1;
+
+    VIEW Union2
+      UNION OF Persona, Otra;
+      =
+    END Union2;
+  END Datos;
+
+  TOPIC Datos2 =
+    DEPENDS ON Ancho2.Datos;
+    VIEW Junta
+      JOIN OF a ~ Ancho2.Datos.Persona, b ~ Ancho2.Datos.Otra (OR NULL);
+      BASE c EXTENDED BY x ~ Ancho2.Datos.Persona
+      WHERE a->edad > 3;
+      =
+      ATTRIBUTE
+        ALL OF a;
+        mas : TEXT*5;
+        calculado := a->nombre;
+    END Junta;
+    VIEW Agrega
+      AGGREGATION OF Ancho2.Datos.Persona ALL;
+      =
+    END Agrega;
+    VIEW Agrega2
+      AGGREGATION OF Ancho2.Datos.Persona EQUAL (nombre, edad);
+      =
+    END Agrega2;
+    VIEW Inspecciona
+      AREA INSPECTION OF Ancho2.Datos.Persona -> partes -> otras;
+      =
+    END Inspecciona;
+    GRAPHIC Dibujo BASED ON Junta =
+      WHERE a->edad > 1;
+      Regla OF Signo : WHERE a->edad < 9 (tam := 1.5; color := {Colores.Rojo}),
+                       (tam := ACCORDING sexo ({Colores.Azul} WHEN IN #masculino..#femenino, {Colores.Rojo} WHEN IN #otro));
+    END Dibujo;
+  END Datos2;
+
+  REFSYSTEM BASKET Sistemas ~ Datos2
+    OBJECTS OF Persona : Uno, Dos;
+  SIGN BASKET Signos EXTENDS Sistemas ~ Datos2;
+
+END Ancho2.

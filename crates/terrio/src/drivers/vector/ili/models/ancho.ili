@@ -1,0 +1,111 @@
+!! SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+!! SPDX-License-Identifier: MIT
+!! Written for the tests: syntax of every kind of definition. ili2c 5.6.3 reads it up to the meaning (it
+!! only reports undefined names), which the syntax check does not look at.
+INTERLIS 2.3;
+
+/** Modelo amplio para el comparador. */
+MODEL Ancho (es) AT "http://example.org" VERSION "2024-01-01" =
+  IMPORTS UNQUALIFIED INTERLIS;
+  IMPORTS Otro;
+
+  UNIT
+    Km [km] = 1000 [INTERLIS.m];
+
+  DOMAIN
+    Texto = TEXT*20;
+    Nombre = TEXT;
+    Color = (rojo, verde, azul (claro, oscuro));
+    Ordenado = (a, b, c) ORDERED;
+    Circular = (x, y, z) CIRCULAR;
+    Entero = 0 .. 100;
+    Decimal = 0.00 .. 99.99;
+    Distancia = 0.0 .. 1000.0 [INTERLIS.m];
+    Booleano = BOOLEAN;
+    Fecha = FORMAT INTERLIS.XMLDate "1900-1-1" .. "2100-12-31";
+    Punto = COORD 0.000 .. 100.000, 0.000 .. 100.000;
+    Linea = POLYLINE WITH (STRAIGHTS, ARCS) VERTEX Punto;
+    Area = SURFACE WITH (STRAIGHTS) VERTEX Punto WITHOUT OVERLAPS > 0.001;
+    Poligono = AREA WITH (STRAIGHTS) VERTEX Punto WITHOUT OVERLAPS > 0.001;
+    Bloque = BLACKBOX BINARY;
+    Doc = MTEXT*200;
+    Etiqueta = NAME;
+
+  STRUCTURE Direccion =
+    calle : TEXT*30;
+    numero : 0 .. 9999;
+  END Direccion;
+
+  TOPIC Principal =
+    BASKET OID AS INTERLIS.UUIDOID;
+    OID AS INTERLIS.UUIDOID;
+
+    DOMAIN
+      Local = (uno, dos);
+
+    /** Una clase abstracta. */
+    CLASS Base (ABSTRACT) =
+      nombre : MANDATORY Nombre;
+      MANDATORY CONSTRAINT nombre != "";
+    END Base;
+
+    CLASS Predio EXTENDS Base =
+      OID AS INTERLIS.UUIDOID;
+      numero : MANDATORY 0 .. 99999;
+      area : Decimal;
+      tipo : Color;
+      local : Local;
+      lista : BAG {0..*} OF Direccion;
+      orden : LIST {1..3} OF Direccion;
+      geo : Poligono;
+      dir : Direccion;
+      nota : Doc;
+      fecha : Fecha;
+      UNIQUE numero;
+      CONSTRAINT >= 50 % numero > 0;
+      EXISTENCE CONSTRAINT nombre REQUIRED IN Ancho.Principal.Base : nombre;
+      SET CONSTRAINT WHERE area > 0 : INTERLIS.objectCount(ALL) >= 0;
+    END Predio;
+
+    CLASS Sin (FINAL) =
+      NO OID;
+      CONTINUOUS SUBDIVISION v : 0 .. 10;
+      SUBDIVISION w : 0 .. 10;
+      PARAMETER
+        p : TEXT*5;
+    END Sin;
+
+    CLASS Hija EXTENDS Predio =
+      nombre (EXTENDED) : MANDATORY TEXT*10;
+    END Hija;
+
+    ASSOCIATION Pertenece =
+      pred -- {0..*} Predio;
+      base -<> {0..1} Base;
+      extra : TEXT*5;
+    END Pertenece;
+
+    ASSOCIATION Compone =
+      todo -<#> {1} Base;
+      parte -- {0..*} Sin;
+      CARDINALITY = {0..*};
+    END Compone;
+
+    VIEW Vista
+      PROJECTION OF Predio;
+      =
+      ALL OF Predio;
+    END Vista;
+
+    CONSTRAINTS OF Predio =
+      MANDATORY CONSTRAINT numero < 100000;
+    END;
+  END Principal;
+
+  TOPIC Segundo EXTENDS Principal =
+    CLASS Extra =
+      v : TEXT*5;
+    END Extra;
+  END Segundo;
+
+END Ancho.
