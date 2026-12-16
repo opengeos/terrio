@@ -14847,11 +14847,6 @@ mod tests {
         }
     }
 
-    /// `warp_row_with`'s lean loop, which samples a point inside its chunk's window on the first
-    /// try without the general loop's checks, gives the general loop's values bit for bit: a UTM
-    /// source warped to longitudes and latitudes in GDAL's chunk-dependent sampling, in chunks
-    /// small enough that many points fall within a pixel of a window's edge (where the general
-    /// loop transforms them again exactly), for every point kernel and two output types.
     /// The Lanczos weights of GDAL's optimised kernel are the windowed sinc's, tap after tap: at a
     /// scale of 1 or more as they are, below 1 times GDAL's `pi^4`, which the weight sum divides
     /// out. Offsets across a pixel, taps from -3 on, scales above and below 1.
@@ -14914,6 +14909,11 @@ mod tests {
         assert_eq!(bits, GDAL_LANCZOS_10);
     }
 
+    /// `warp_row_with`'s lean loop, which samples a point inside its chunk's window on the first
+    /// try without the general loop's checks, gives the general loop's values bit for bit: a UTM
+    /// source warped to longitudes and latitudes in GDAL's chunk-dependent sampling, in chunks
+    /// small enough that many points fall within a pixel of a window's edge (where the general
+    /// loop transforms them again exactly), for every point kernel and two output types.
     #[test]
     fn lean_rows_sample_as_the_general_loop() {
         let source = raster(97, 83, [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0], 32631, |c, r| {
