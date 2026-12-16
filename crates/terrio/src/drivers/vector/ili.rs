@@ -244,15 +244,16 @@ fn lex(text: &str) -> Res<Lexed> {
     let mut marks = Marks::default();
     // The text of each `!!@` line, with the index of the token that follows it.
     let mut annotations: Vec<(usize, &[char])> = Vec::new();
+    // A CR alone ends a line too; CR LF ends one.
+    let breaks = |i: usize| c[i] == '\n' || (c[i] == '\r' && c.get(i + 1) != Some(&'\n'));
     while i < c.len() {
         let ch = c[i];
         let next = c.get(i + 1).copied();
         match ch {
-            '\n' => {
-                line += 1;
+            _ if is_blank(ch) => {
+                line += u32::from(breaks(i));
                 i += 1;
             }
-            _ if is_blank(ch) => i += 1,
             // A block comment nests, as ili2c reads it, and must end.
             '/' if next == Some('*') => {
                 let opened = line;
@@ -272,8 +273,8 @@ fn lex(text: &str) -> Res<Lexed> {
                             }
                             i += 2;
                         }
-                        (Some(&x), _) => {
-                            line += u32::from(x == '\n');
+                        (Some(_), _) => {
+                            line += u32::from(breaks(i));
                             i += 1;
                         }
                         (None, _) => return Err(format!("line {opened}: a /* comment does not end")),
@@ -292,13 +293,9 @@ fn lex(text: &str) -> Res<Lexed> {
                 i += 2;
                 // A line break right after `!!` belongs to the comment, which goes on to the end of the
                 // next line (an annotation starts with `@`, so it is never this case).
-                match c.get(i) {
-                    Some('\n') => {
-                        line += 1;
-                        i += 1;
-                    }
-                    Some('\r') => i += 1,
-                    _ => {}
+                if matches!(c.get(i), Some('\n' | '\r')) {
+                    line += u32::from(breaks(i));
+                    i += 1;
                 }
                 // The text of an annotation is the rest of the line, up to a CR (alone or before the LF).
                 while i < c.len() && c[i] != '\n' && c[i] != '\r' {
@@ -315,8 +312,8 @@ fn lex(text: &str) -> Res<Lexed> {
                 loop {
                     match (c.get(i), c.get(i + 1)) {
                         (Some('/'), Some('/')) => break,
-                        (Some(&x), _) => {
-                            line += u32::from(x == '\n');
+                        (Some(_), _) => {
+                            line += u32::from(breaks(i));
                             i += 1;
                         }
                         (None, _) => return Err(format!("line {opened}: a // explanation does not end")),
@@ -360,6 +357,7 @@ fn lex(text: &str) -> Res<Lexed> {
                             i += 1;
                         }
                         Some(&x) => {
+                            line += u32::from(breaks(i));
                             s.push(x);
                             i += 1;
                         }
@@ -579,8 +577,8 @@ impl Parser {
     /// Records that `ili2c` reads the annotation before the current token, which it refuses when it is
     /// not `key=value` pairs; the line is the one of the token that reads it, as `ili2c` reports. It reads
     /// them at the first token of a model, of a topic, class, structure, association, view, graphic or
-    /// function, of a constraint, of an attribute, and at the name of a unit, a parameter, a domain, a
-    /// role or an enumeration element; at no other token.
+    /// function, of a `SIGN` or `REFSYSTEM` basket, of a constraint, of an attribute, and at the name of a
+    /// unit, a parameter, a domain, a role or an enumeration element; at no other token.
     fn reads(&mut self) {
         if self.refused.is_none() && self.malformed.binary_search(&self.i).is_ok() {
             // Without the text: a file that is not a model must not give its content back.
@@ -2657,6 +2655,36 @@ mod tests {
         let marks = lex("a // e //\n b -5 - 5 +7").unwrap().marks;
         assert_eq!(marks.explanations, [(1, 1)]);
         assert_eq!(marks.glued_signs, [2, 6]);
+    }
+
+    #[test]
+    fn ili_a_lone_cr_ends_a_line() {
+        // In blanks, after a comment, right after `!!`, and inside comments, explanations and strings.
+        for (text, line) in [
+            ("\r\r\ry", 4),
+            ("\r\n\r\ny", 3),
+            ("!!x\ry", 2),
+            ("!!\rjunk\ry", 3),
+            ("!!\r\ny", 2),
+            ("/* \r */ // \r // \"\r\" y", 4),
+            ("/* \r\n */ // \r\n // y", 3),
+        ] {
+            assert_eq!(lex(text).unwrap().tokens.last().unwrap().1, line, "{text:?}");
+        }
+        let text = "INTERLIS 2.3;\rMODEL M (en) AT \"u\" VERSION \"1\" =\r!!x\rDOMAIN E = ;\rEND M.\r";
+        assert!(error(text).contains("line 4:"), "{}", error(text));
+    }
+
+    #[test]
+    fn ili_format_of_a_structure_and_line_form_names_are_read_as_ili2c_does() {
+        let file = |body: &str| format!("INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n{body}\nEND M.\n");
+        for args in ["", "INHERITANCE", "\"a\""] {
+            let text = file(&format!("STRUCTURE S = n : 0 .. 9; END S;\nDOMAIN D = FORMAT BASED ON S ({args});"));
+            assert!(parse(text.as_bytes()).is_ok(), "{text}");
+        }
+        let line = |form: &str| parse(file(&format!("DOMAIN D = POLYLINE WITH ({form}) VERTEX C;")).as_bytes());
+        assert!(line("L2").is_ok() && line("STRAIGHTS").is_ok());
+        assert!(line("A.L2").is_err());
     }
 
     #[test]

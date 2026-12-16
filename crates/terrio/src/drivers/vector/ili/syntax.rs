@@ -6,8 +6,8 @@
 //! Written from the reference manual (edition 2006-04-13, chapter 2) and from the observed behaviour of
 //! the compiler `ili2c` 5.6.3 (what it accepts and refuses, found by giving it models); no code is
 //! translated. The typing reads only what describes data, and skips the rest by its end; this reads
-//! everything again, so that a model that the compiler refuses is refused here too. It reads the syntax
-//! and nothing else: whether a name is defined, or a construct may carry a property, is not asked.
+//! everything again, so that a model that the compiler refuses is refused here too. It reads the syntax, and
+//! which properties each construct admits; whether a name is defined is not asked.
 //!
 //! The lexer keeps out of the tokens what the parser must not walk, and says it in [`Marks`]: the
 //! explanations `// ... //`, which the grammar requires in one place and allows in two and refuses
