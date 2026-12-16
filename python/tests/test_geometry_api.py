@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 
 import pytest
@@ -530,6 +531,30 @@ def test_is_curved_arcs_only_and_has_arcs() -> None:
             wkt
         )
         assert terrio.is_curved_wkb(wkb, arcs_only=True) is bool(g_gdal.HasCurveGeometry(True)), wkt
+
+
+def test_unsupported_iso_wkb_types_raise_unsupported_error() -> None:
+    ring = struct.pack("<I", 4) + b"".join(
+        struct.pack("<dd", *p) for p in [(0, 0), (1, 0), (1, 1), (0, 0)]
+    )
+    triangle = struct.pack("<BII", 1, 17, 1) + ring
+    tin = struct.pack("<BII", 1, 16, 1) + triangle
+    polyhedral = struct.pack("<BII", 1, 15, 1) + struct.pack("<BII", 1, 3, 1) + ring
+
+    for expected, wkb in [
+        ("unsupported WKB geometry type 17 (Triangle)", triangle),
+        ("unsupported WKB geometry type 16 (TIN)", tin),
+        ("unsupported WKB geometry type 15 (PolyhedralSurface)", polyhedral),
+    ]:
+        with pytest.raises(terrio.UnsupportedError, match=re.escape(expected)):
+            terrio.Geometry.from_wkb(wkb)
+        with pytest.raises(terrio.UnsupportedError, match=re.escape(expected)):
+            terrio.Geometry.from_ewkb(wkb)
+        with pytest.raises(terrio.UnsupportedError, match=re.escape(expected)):
+            terrio.wkb_bounds(wkb)
+
+    with pytest.raises(terrio.InvalidDataError):
+        terrio.Geometry.from_wkb(struct.pack("<BI", 1, 999))
 
 
 def test_wkb_warn_unclosed_ring_false_silences_warnings() -> None:

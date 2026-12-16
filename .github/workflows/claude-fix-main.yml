@@ -258,7 +258,7 @@ jobs:
 
       - name: Fix
         # Pinned to the same commit as claude-autofix.yml; Dependabot bumps both.
-        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1 (Claude Code 2.1.220)
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1 (Claude Code 2.1.220)
         with:
           github_token: ${{ github.token }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -283,7 +283,7 @@ jobs:
             --disallowedTools "Bash,Read(//proc/**),Read(//sys/**),Read(/${{ runner.temp }}/**),Read(~/.claude/**),Read(.git/config),Edit(/${{ runner.temp }}/**),Edit(.git/**),Edit(.github/**),Edit(~/.claude/**),Edit(~/.gitconfig),Edit(~/.config/git/**)"
             --allowedTools "Read(./**),Grep,Glob,Edit(./**),Write(./**)"
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: stable
           components: rustfmt
