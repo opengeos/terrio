@@ -424,13 +424,13 @@ fn copies_as_is(o: &TranslateOptions, whole: bool, in_order: bool, overview: Ove
 /// This direct in-memory operation resamples numeric samples, including palette indices.
 /// Use [`translate_path`] for palette-color Average/RMS resampling through the window reader.
 pub fn translate(ds: &RasterDataset, o: &TranslateOptions) -> Result<RasterDataset> {
-    translate_pixels(ds, o, None, OverviewSelection::Auto)
+    translate_pixels(ds, o, None, OverviewSelection::Auto, None)
 }
 
 /// [`translate`], with the dataset items `gdal_translate` copies to an output read with
 /// `overview` (`-ovr NONE` is not a copy as it is). The pixels are those of `ds`.
 fn translate_with_overview(ds: &RasterDataset, o: &TranslateOptions, overview: OverviewSelection) -> Result<RasterDataset> {
-    translate_pixels(ds, o, None, overview)
+    translate_pixels(ds, o, None, overview, None)
 }
 
 /// [`translate`] of a dataset it takes: an output that copies the whole of it, every band in
@@ -450,21 +450,37 @@ fn translate_owned(mut ds: RasterDataset, o: &TranslateOptions) -> Result<Raster
     }
     let empty = RasterData::new_filled(r.data_type, 0, 0.0);
     let pixels = std::mem::replace(&mut ds.raster.data, empty);
-    translate_pixels(&ds, o, Some(pixels), OverviewSelection::Auto)
+    translate_pixels(&ds, o, Some(pixels), OverviewSelection::Auto, None)
+}
+
+/// Where the pixels of a dataset translated lie in a larger raster, of which they are a
+/// rectangle: the larger raster's header (its size, geotransform, GCPs and CRS) and the
+/// rectangle's first column and row in it.
+#[derive(Clone, Copy)]
+struct Placement<'a> {
+    whole: &'a RasterDataset,
+    col0: usize,
+    row0: usize,
 }
 
 /// [`translate`], with the pixels of `ds` taken out as `pixels` when the output copies them all
-/// ([`translate_owned`]).
+/// ([`translate_owned`]). With `placement`, `ds` holds only a rectangle of the raster translated:
+/// the window, the output's geometry and the edges kernels stop at are those of the whole raster,
+/// and the rectangle must hold every pixel the output reads.
 fn translate_pixels(
     ds: &RasterDataset,
     o: &TranslateOptions,
     pixels: Option<RasterData>,
     overview: OverviewSelection,
+    placement: Option<Placement>,
 ) -> Result<RasterDataset> {
     let r = &ds.raster;
-    let (w, h) = (r.cols as f64, r.rows as f64);
+    let whole = placement.map_or(ds, |p| p.whole);
+    let (col0, row0) = placement.map_or((0, 0), |p| (p.col0, p.row0));
+    let (full_cols, full_rows) = (whole.raster.cols, whole.raster.rows);
+    let (w, h) = (full_cols as f64, full_rows as f64);
     let nearest = o.resampling.is_none_or(|m| m == Resampling::Nearest);
-    let Geometry { win, size: (ow, oh), gt, rects } = geometry(ds, o)?;
+    let Geometry { win, size: (ow, oh), gt, rects } = geometry(whole, o)?;
 
     let bands: Vec<usize> = if o.bands.is_empty() { (1..=r.bands).collect() } else { o.bands.clone() };
     if let Some(b) = bands.iter().find(|b| **b == 0 || **b > r.bands) {
@@ -510,9 +526,11 @@ fn translate_pixels(
         let read = SourceRead {
             values,
             valid: valid.as_deref(),
-            width: r.cols,
-            height: r.rows,
-            row0: 0,
+            width: full_cols,
+            height: full_rows,
+            row0,
+            col0,
+            stride: r.cols,
             src_type: r.data_type,
             src_rect: s,
             dst_rect: d,
@@ -626,8 +644,8 @@ fn translate_pixels(
     }
 
     if win != (0., 0., w, h)
-        || ow != r.cols
-        || oh != r.rows
+        || ow != full_cols
+        || oh != full_rows
         || out_type != r.data_type
         || o.scale.is_some()
         || o.exponent.is_some()
@@ -637,7 +655,8 @@ fn translate_pixels(
     }
 
     profile.gcps = if o.assign_ullr.is_none() {
-        ds.gcps
+        whole
+            .gcps
             .iter()
             .cloned()
             .map(|mut g| {
@@ -652,7 +671,7 @@ fn translate_pixels(
     profile.band_nodata = out_nodata;
     // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
     // selected.
-    res.raster.metadata = translated_items(&ds.raster.metadata, o, win, (r.cols, r.rows), &bands, r.bands, overview);
+    res.raster.metadata = translated_items(&ds.raster.metadata, o, win, (full_cols, full_rows), &bands, r.bands, overview);
     profile.apply_to(&mut res);
     res.driver = ds.driver;
     Ok(res)
@@ -1441,8 +1460,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     let source_type = src.data_type();
     let palette_read =
         matches!(resampling, Resampling::Average | Resampling::Rms) && bands.iter().any(|&b| src.level_band_has_color_table(b, level));
-    let lazy = (src.is_lazy() || !overviews.is_empty() || palette_read)
-        && request.is_some()
+    let reads_lazily = (src.is_lazy() || !overviews.is_empty() || palette_read)
         && o.scale.is_none()
         && o.exponent.is_none()
         && (nearest || o.output_type.is_none_or(|t| t == source_type))
@@ -1458,6 +1476,26 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 | Resampling::Rms
                 | Resampling::Mode
         );
+    let lazy = reads_lazily && request.is_some();
+    // A window past the raster's edge (or, for a level read alone, clamped to the level) has no
+    // request: it is translated from the part of the raster or level the clamped window and its
+    // kernels reach (`crop`), not from the raster or level read whole. Rows and columns of margin
+    // cover the taps of any kernel and the chunks GDAL's average reads; the pixels translated
+    // keep their place, so the output is the one translated from the whole.
+    let crop = match geom.rects {
+        // A level read alone was read by window already. Otherwise, a VRT whose windows are not
+        // read from its sources by window (warped or pansharpened) is still read whole.
+        Some((s, d))
+            if reads_lazily
+                && !lazy
+                && !palette_read
+                && (level.is_some() || src.reads_by_window() || src.driver() != crate::formats::RasterDriver::VRT)
+                && !(level.is_none() && src.dataset().is_some()) =>
+        {
+            window_part(s, d, level_size)
+        }
+        _ => None,
+    };
     let level_has_mask = level.map_or_else(|| src.has_mask(), |i| src.level_has_own_mask(i));
     if mask_plan == MaskPlan::Refuse && level_has_mask {
         return Err(Error::InvalidArgument("this output format does not preserve dataset masks; write GeoTIFF or COG".into()));
@@ -1469,13 +1507,18 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 "palette Average/RMS translation does not support partial output coverage, scaling or changing the output type".into(),
             ));
         }
-        let mut out = match level {
-            Some(i) => {
+        let mut out = match (crop, level) {
+            (Some(c), _) => {
+                let part = src.read_window(c, &crate::WindowOptions { bands: Vec::new(), overview: level })?;
+                let placement = Placement { whole: &level_header, col0: c.x, row0: c.y };
+                translate_pixels(&part, &level_options, None, OverviewSelection::Auto, Some(placement))?
+            }
+            (None, Some(i)) => {
                 let (lw, lh) = overviews[i];
                 let ds = src.read_window(crate::Window::full(lw, lh), &crate::WindowOptions { bands: Vec::new(), overview: Some(i) })?;
                 translate_owned(ds, &level_options)?
             }
-            None => match src.dataset() {
+            (None, None) => match src.dataset() {
                 Some(ds) => translate(ds, o)?,
                 None => translate_owned(src.read()?, o)?,
             },
@@ -1483,14 +1526,22 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         out.raster.metadata = metadata;
         let mask = if keep_mask {
             let (lw, lh) = level_size;
-            match src.read_level_mask(crate::Window::full(lw, lh), level)? {
+            // The part of the mask the pixels were translated from.
+            let part = crop.unwrap_or(crate::Window::full(lw, lh));
+            match src.read_level_mask(part, level)? {
                 Some(src_mask) => {
                     let n = crate::dataset::fallible::len(&[ow, oh], "a translated mask")?;
                     let mut dst_mask = crate::dataset::fallible::filled(n, 0u8, "a translated mask")?;
                     let (s, d) =
                         geom.rects.ok_or_else(|| Error::InvalidArgument("the source window does not intersect the raster".into()))?;
                     let mask_raster = crate::raster::Raster::from_data_native(
-                        crate::raster::RasterConfig { cols: lw, rows: lh, bands: 1, data_type: DataType::U8, ..Default::default() },
+                        crate::raster::RasterConfig {
+                            cols: part.width,
+                            rows: part.height,
+                            bands: 1,
+                            data_type: DataType::U8,
+                            ..Default::default()
+                        },
                         RasterData::U8(src_mask),
                     )?;
                     let read = SourceRead {
@@ -1498,7 +1549,9 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                         valid: None,
                         width: lw,
                         height: lh,
-                        row0: 0,
+                        row0: part.y,
+                        col0: part.x,
+                        stride: part.width,
                         src_type: DataType::U8,
                         src_rect: s,
                         dst_rect: d,
@@ -1594,6 +1647,22 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         metadata,
         has_mask: keep_mask,
     }))
+}
+
+/// The part of a raster of `size` pixels that translating its source window `s` (clamped to it)
+/// into the destination window `d` reads, with every resampling method: the window and, around
+/// it, as many pixels as the widest kernel (Lanczos, 3 pixels) stretched by the downsampling
+/// ratio reaches, plus 3 for the pixels GDAL's chunked average and area methods round out to.
+/// `None` when that is the whole raster (or nothing).
+fn window_part(s: [f64; 4], d: [f64; 4], (w, h): (usize, usize)) -> Option<crate::Window> {
+    let span = |off: f64, len: f64, dst: f64, n: usize| {
+        let margin = 3 * (len / dst).max(1.0).ceil() as usize + 3;
+        let start = (off.floor().max(0.0) as usize).saturating_sub(margin).min(n);
+        let end = ((off + len).ceil().max(0.0) as usize).saturating_add(margin).min(n);
+        (start, end.max(start))
+    };
+    let ((x0, x1), (y0, y1)) = (span(s[0], s[2], d[2], w), span(s[1], s[3], d[3], h));
+    (x1 > x0 && y1 > y0 && (x1 - x0, y1 - y0) != (w, h)).then(|| crate::Window::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 /// A value within 0.001 of a whole number, rounded to it, as `gdal_translate`'s VRT source rounds
@@ -1816,6 +1885,69 @@ mod tests {
         let n = cols * rows;
         let data = (0..2 * n).map(|i| (i % n) as f64 + (i / n) as f64 * 1000.0).collect();
         RasterDataset::new(Raster::from_data(cfg, data).unwrap(), false)
+    }
+
+    /// A window translated from the part of the raster [`window_part`] gives (a rectangle holding
+    /// the pixels at their place in the raster) is the window translated from the whole raster:
+    /// for every method a lazy translation reads with, windows past each edge and corner,
+    /// fractional ones, with nodata pixels, downsampled and upsampled.
+    #[test]
+    fn windows_translated_from_their_part_are_those_translated_from_the_whole() {
+        let mut whole = ds(90, 70);
+        if let RasterData::F32(v) = &mut whole.raster.data {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = if i % 13 == 0 || (i % 90 < 20 && (i / 90) % 70 < 9) { -1.0 } else { ((i * 7919) % 1000) as f32 / 3.0 };
+            }
+        }
+        let windows = [
+            (-15.0, 10.0, 40.0, 30.0),
+            (5.0, -12.5, 30.0, 40.0),
+            (70.25, 20.0, 40.0, 30.0),
+            (30.0, 55.0, 30.0, 33.3),
+            (-7.3, -4.9, 50.0, 40.0),
+            (80.0, 60.4, 30.0, 25.0),
+            (-3.0, -3.0, 96.0, 76.0),
+        ];
+        let methods = [
+            Resampling::Nearest,
+            Resampling::Bilinear,
+            Resampling::Cubic,
+            Resampling::CubicSpline,
+            Resampling::Lanczos,
+            Resampling::Average,
+            Resampling::Rms,
+            Resampling::Mode,
+        ];
+        let sizes = [None, Some((7, 5)), Some((13, 31)), Some((120, 90))];
+        let mut parts = 0;
+        let mut cases = Vec::new();
+        for win in windows {
+            for resampling in methods {
+                cases.extend(sizes.map(|size| (win, resampling, size)));
+            }
+        }
+        for (win, resampling, size) in cases {
+            let o = TranslateOptions {
+                src_win: Some(win),
+                resampling: Some(resampling),
+                out_size: size.map(|(w, h)| (Size::Pixels(w), Size::Pixels(h))),
+                ..Default::default()
+            };
+            let case = format!("{win:?} {resampling:?} {size:?}");
+            let expected = translate(&whole, &o).unwrap();
+            let (s, d) = geometry(&whole, &o).unwrap().rects.unwrap();
+            let Some(w) = window_part(s, d, (90, 70)) else { continue };
+            parts += 1;
+            let mut part = whole.clone();
+            part.raster.data = crate::cog::cut(&whole.raster, w, &[1, 2]);
+            (part.raster.cols, part.raster.rows) = (w.width, w.height);
+            let placement = Placement { whole: &whole, col0: w.x, row0: w.y };
+            let out = translate_pixels(&part, &o, None, OverviewSelection::Auto, Some(placement)).unwrap();
+            assert_eq!(out.geo_transform(), expected.geo_transform(), "{case}");
+            assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{case}");
+        }
+        // Every window but the one past every edge reads a part.
+        assert_eq!(parts, (windows.len() - 1) * methods.len() * sizes.len());
     }
 
     #[test]

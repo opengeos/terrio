@@ -1113,9 +1113,12 @@ GDAL's `RasterIO` chooses for the output's size (`--overview AUTO`, the default)
 `--outsize` or `--tr`, an explicit level number sets the output's resolution; `AUTO-n` keeps
 the full-resolution output size, even when reading a coarser level. `AUTO-0` is equivalent
 to `AUTO`. Rescaling (`--scale`,
-`--exponent`), `--ot` with resampling other than nearest neighbour (which GDAL resamples in the
-output type) and windows past the raster's edges read the window from the whole raster at full
-resolution (or the level read alone).
+`--exponent`) and `--ot` with resampling other than nearest neighbour (which GDAL resamples in the
+output type) read the window from the whole raster at full resolution (or the level read alone).
+A window past the raster's edges, or past the edges of the level read alone, is translated at full
+resolution (or from that level) from the part of it the window covers and the pixels around it
+that the resampling kernels reach (a few, more when downsampling), with the same pixels as from the
+whole raster; a VRT of warped or pansharpened sources is still read whole.
 
 A COG output of a translation that changes nothing (no window, band selection, type, scaling, size,
 nodata, CRS or bounds) copies the overviews of a GeoTIFF source with no mask, as
