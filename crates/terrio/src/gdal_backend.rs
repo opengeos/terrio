@@ -693,6 +693,24 @@ pub fn open_bytes(bytes: Vec<u8>, name: &str) -> Result<Dataset> {
     open_bytes_with(bytes, name, &VectorOpenOptions::default())
 }
 
+/// The list types of layers renamed to `stem`, each given with the names of its JSON fields: a
+/// field keeps its list type only when every layer with a JSON field of that name declares it,
+/// and [`VectorDataset::with_list_types`] keeps it only when they agree on it.
+fn renamed_list_types(
+    renamed: &[(std::collections::BTreeMap<String, OgrType>, std::collections::BTreeSet<String>)],
+    stem: &str,
+) -> crate::drivers::vector::geojson::ListTypes {
+    renamed
+        .iter()
+        .map(|(lists, _)| {
+            let shared =
+                lists.iter().filter(|(field, _)| renamed.iter().all(|(other, json)| other.contains_key(*field) || !json.contains(*field)));
+            (stem.to_string(), shared.map(|(f, t)| (f.clone(), *t)).collect::<Vec<_>>())
+        })
+        .filter(|(_, fields)| !fields.is_empty())
+        .collect()
+}
+
 /// [`open_bytes`] with vector open options.
 pub(crate) fn open_bytes_with(bytes: Vec<u8>, name: &str, options: &VectorOpenOptions) -> Result<Dataset> {
     let zipped = bytes.starts_with(b"PK\x03\x04");
@@ -707,17 +725,19 @@ pub(crate) fn open_bytes_with(bytes: Vec<u8>, name: &str, options: &VectorOpenOp
         // Name the layers after the file, not the in-memory path.
         Dataset::Vector(mut v) => {
             let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
+            // The list types and JSON fields of each layer renamed.
             let mut renamed = Vec::new();
             for l in &mut v.layers {
                 if l.name.starts_with("/vsimem/") || l.name.starts_with("terrio-") {
-                    if let Some(lists) = v.list_types.remove(&l.name) {
-                        renamed.push((stem.clone(), lists.into_iter().collect()));
-                    }
+                    let lists = v.list_types.remove(&l.name).unwrap_or_default();
+                    let json: std::collections::BTreeSet<String> =
+                        l.schema.fields().iter().filter(|f| f.field_type == FieldType::Json).map(|f| f.name.clone()).collect();
+                    renamed.push((lists, json));
                     l.name = stem.clone();
                 }
             }
-            // Layers renamed alike keep a field's list type only when they agree on it.
-            Dataset::Vector(v.with_list_types(renamed))
+            let lists = renamed_list_types(&renamed, &stem);
+            Dataset::Vector(v.with_list_types(lists))
         }
         r => r,
     })
@@ -1379,16 +1399,16 @@ fn list_field(feature: &gdal::vector::Feature, field: usize, kind: OGRFieldType:
     use serde_json::Value;
     list_type(kind, gdal_sys::OGRFieldSubType::OFSTNone)?;
     let index = i32::try_from(field).ok()?;
-    /// The `len` values GDAL points to, none for a null pointer.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` is null or points to `len` values that live while the slice is used.
-    unsafe fn values<'a, T>(ptr: *const T, len: i32) -> &'a [T] {
-        match usize::try_from(len) {
-            Ok(n) if n > 0 && !ptr.is_null() => unsafe { std::slice::from_raw_parts(ptr, n) },
-            _ => &[],
-        }
+    // The `len` values GDAL points to, none for a null pointer; expanded inside the unsafe block
+    // below, where the pointer is one GDAL returned with that length.
+    macro_rules! values {
+        ($ptr:expr, $len:expr) => {{
+            let ptr = $ptr;
+            match usize::try_from($len) {
+                Ok(n) if n > 0 && !ptr.is_null() => std::slice::from_raw_parts(ptr, n),
+                _ => &[],
+            }
+        }};
     }
     // SAFETY: the feature owns its live handle, and the index comes from its definition. The
     // lists GDAL returns stay owned by the feature and are copied before it changes.
@@ -1400,11 +1420,11 @@ fn list_field(feature: &gdal::vector::Feature, field: usize, kind: OGRFieldType:
         let mut len = 0;
         match kind {
             OGRFieldType::OFTIntegerList => {
-                let v = values(gdal_sys::OGR_F_GetFieldAsIntegerList(f, index, &mut len), len);
+                let v = values!(gdal_sys::OGR_F_GetFieldAsIntegerList(f, index, &mut len), len);
                 if boolean { v.iter().map(|&i| Value::from(i != 0)).collect() } else { v.iter().map(|&i| Value::from(i)).collect() }
             }
             OGRFieldType::OFTInteger64List => {
-                values(gdal_sys::OGR_F_GetFieldAsInteger64List(f, index, &mut len), len).iter().map(|&i| Value::from(i)).collect()
+                values!(gdal_sys::OGR_F_GetFieldAsInteger64List(f, index, &mut len), len).iter().map(|&i| Value::from(i)).collect()
             }
             OGRFieldType::OFTStringList => {
                 let mut items = Vec::new();
@@ -1415,7 +1435,7 @@ fn list_field(feature: &gdal::vector::Feature, field: usize, kind: OGRFieldType:
                 }
                 items
             }
-            _ => values(gdal_sys::OGR_F_GetFieldAsDoubleList(f, index, &mut len), len).iter().map(|&x| Value::from(x)).collect(),
+            _ => values!(gdal_sys::OGR_F_GetFieldAsDoubleList(f, index, &mut len), len).iter().map(|&x| Value::from(x)).collect(),
         }
     };
     Some(FieldValue::Text(Value::Array(items).to_string()))
@@ -1482,6 +1502,18 @@ fn binary_field(feature: &gdal::vector::Feature, field: usize) -> FieldValue {
 
 #[cfg(test)]
 mod limits_tests {
+    #[test]
+    fn renamed_layers_keep_a_list_type_only_when_every_json_field_declares_it() {
+        use crate::ops::vector_schema::{OgrFieldType, OgrType};
+        let t = |f: OgrFieldType| OgrType { field_type: f, subtype: Default::default() };
+        let set = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
+        let a: std::collections::BTreeMap<String, OgrType> =
+            [("x".to_string(), t(OgrFieldType::IntegerList)), ("y".to_string(), t(OgrFieldType::RealList))].into();
+        // `x` is a JSON field of the second layer that it does not declare; `y` it does not have.
+        let renamed = vec![(a, set(&["x", "y"])), (Default::default(), set(&["x"]))];
+        assert_eq!(super::renamed_list_types(&renamed, "s"), vec![("s".to_string(), vec![("y".to_string(), t(OgrFieldType::RealList))])]);
+    }
+
     use super::*;
 
     /// A real GDAL read, checked against GDAL 3.13.3. Sparse fields still require dense cells.

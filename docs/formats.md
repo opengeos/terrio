@@ -968,7 +968,8 @@ them: of booleans `IntegerList(Boolean)`, of 8, 16 and 32-bit integers (but unsi
 `IntegerList`, of unsigned 32-bit and signed 64-bit integers `Integer64List`, of unsigned 64-bit
 integers, decimals and doubles `RealList`, of half and single-precision reals
 `RealList(Float32)`, and of strings `StringList`; a null element is 0 (`false`) in an integer
-list, an empty string in a string list, and null in a list of reals or decimals, as is a real
+list and in a list of unsigned 64-bit integers, an empty string in a string list, and null in a
+list of other reals or decimals, as is a real
 that is not finite (GDAL reads NaN, which JSON cannot hold). Lists of lists, structs, binaries,
 dates or dictionaries, list views and maps stay JSON text: GDAL makes JSON of lists of lists
 and structs and of maps, a `StringList` of the raw bytes of binaries, and leaves the others out.
