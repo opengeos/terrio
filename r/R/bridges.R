@@ -72,6 +72,15 @@ as_terra.terrio_vect <- function(x, ...) {
     stop("Package 'terra' is required for `as_terra()`.", call. = FALSE)
   }
   wkt <- .vect_handle(x)$wkt_vec()
+  if (anyNA(wkt)) {
+    stop(
+      sprintf(
+        "`as_terra()` cannot convert features without a geometry (%d of %d); drop them first, e.g. `x[!is.na(as.data.frame(x, geom = \"wkt\")$geometry), ]`.",
+        sum(is.na(wkt)), length(wkt)
+      ),
+      call. = FALSE
+    )
+  }
   attrs <- as.data.frame(x, geom = "none")
   crs_wkt <- tr_crs(x)$wkt
   sv <- terra::vect(wkt, crs = crs_wkt)
@@ -97,7 +106,14 @@ as_sf.terrio_vect <- function(x, ...) {
   if (!requireNamespace("sf", quietly = TRUE)) {
     stop("Package 'sf' is required for `as_sf()`.", call. = FALSE)
   }
-  wkb <- structure(.vect_handle(x)$wkb_list(), class = "WKB")
+  wkb <- .vect_handle(x)$wkb_list()
+  # sf has no missing geometry and reads a null one from a file as empty, so a
+  # feature without a geometry becomes GEOMETRYCOLLECTION EMPTY.
+  missing_geom <- lengths(wkb) == 0L
+  if (any(missing_geom)) {
+    wkb[missing_geom] <- list(as.raw(c(1L, 7L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)))
+  }
+  wkb <- structure(wkb, class = "WKB")
   crs_info <- tr_crs(x)
   crs_arg <- if (!isTRUE(crs_info$is_empty) && nzchar(crs_info$wkt)) {
     sf::st_crs(crs_info$wkt)

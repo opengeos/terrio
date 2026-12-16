@@ -67,6 +67,11 @@ NULL
 }
 
 
+`tr_is_geometry_text_impl` <- function(`text`) {
+  .Call(savvy_tr_is_geometry_text_impl__impl, `text`)
+}
+
+
 `tr_is_null_xptr_impl` <- function(`xptr`) {
   .Call(savvy_tr_is_null_xptr_impl__impl, `xptr`)
 }
@@ -409,4 +414,3 @@ class(`TrVect`) <- c("terrio::TrVect__bundle", "savvy_terrio__sealed")
 `print.terrio::TrVect__bundle` <- function(x, ...) {
   cat('terrio::TrVect\n')
 }
-

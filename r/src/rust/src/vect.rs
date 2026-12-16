@@ -362,9 +362,8 @@ impl TrVect {
         if co_keys.len() != co_vals.len() {
             return Err(savvy::Error::new("creation_options keys and values must have equal length"));
         }
-        for (k, v) in co_keys.iter().zip(co_vals.iter()) {
-            opts.set_creation_option(path, k, v).map_err(to_err)?;
-        }
+        // Core rejects an unknown or duplicate option before anything is written.
+        opts.set_creation_options(path, co_keys.iter().zip(co_vals.iter())).map_err(to_err)?;
         if all_layers && self.ds.layers.len() > 1 {
             terrio::write_vector(&self.ds.layers, path, &opts).map_err(to_err)
         } else {
@@ -480,6 +479,14 @@ pub(crate) fn layer_attributes_to_sexp(l: &Layer) -> savvy::Result<Sexp> {
             }
         }
     }
+    Ok(out.into())
+}
+
+// Whether `text` is inline geometry (JSON or WKT, not an existing file), as core reads it.
+#[savvy]
+pub fn tr_is_geometry_text_impl(text: &str) -> savvy::Result<Sexp> {
+    let mut out = OwnedLogicalSexp::new(1)?;
+    out.set_elt(0, terrio::memory::is_geometry_text(text))?;
     Ok(out.into())
 }
 

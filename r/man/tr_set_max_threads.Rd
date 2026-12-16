@@ -23,7 +23,9 @@ and \code{terrio.max_threads()} do. \code{tr_set_max_threads()} must be called b
 the first threaded operation in the session (otherwise the native thread pool
 is already initialized and the call errors). When \verb{_R_CHECK_LIMIT_CORES_} is
 set, the package caps threads at 2 when it loads; a positive
-\code{OMP_THREAD_LIMIT} also caps them.
+\code{OMP_THREAD_LIMIT} also caps them. On WebAssembly (webR) \code{terrio} runs on
+one thread: \code{tr_max_threads()} returns \code{1L} and \code{tr_set_max_threads()} is an
+error.
 }
 \examples{
 tr_max_threads()

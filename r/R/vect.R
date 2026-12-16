@@ -199,10 +199,7 @@ tr_vect <- function(
     }
     src <- x[1L]
     trimmed <- trimws(src)
-    is_inline_geom <- !file.exists(src) && (
-      grepl("^\\{", trimmed) ||
-        grepl("^(SRID=[0-9]+;)?\\s*(POINT|LINESTRING|POLYGON|MULTIPOINT|MULTILINESTRING|MULTIPOLYGON|GEOMETRYCOLLECTION)\\b", trimmed, ignore.case = TRUE)
-    )
+    is_inline_geom <- !is.na(src) && isTRUE(tr_is_geometry_text_impl(src))
     if (is_inline_geom) {
       lname <- if (nzchar(layer)) layer else "geometry"
       h <- TrVect$from_text(trimmed, lname, as.character(crs)[1L])

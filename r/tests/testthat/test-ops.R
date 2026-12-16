@@ -32,10 +32,13 @@ test_that("tr_warp verifies projected Web Mercator extent, pixel values, and ter
 
   corners_3857 <- unname(tr_transform_points(cbind(c(-100, -98), c(18, 20)), src_crs = "EPSG:4326", dst_crs = "EPSG:3857"))
   ext_w <- as.double(tr_ext(rw))[c(1L, 3L, 2L, 4L)]
-  expect_equal(ext_w[1L], corners_3857[1L, 1L], tolerance = 1.0)
-  expect_equal(ext_w[2L], corners_3857[2L, 1L], tolerance = 1.0)
-  expect_equal(ext_w[3L], corners_3857[1L, 2L], tolerance = 1.0)
-  expect_equal(ext_w[4L], corners_3857[2L, 2L], tolerance = 1.0)
+  # The output grid covers the transformed corners to within one output pixel.
+  px <- (ext_w[2L] - ext_w[1L]) / dim(rw)[2L]
+  py <- (ext_w[4L] - ext_w[3L]) / dim(rw)[1L]
+  expect_lte(abs(ext_w[1L] - corners_3857[1L, 1L]), px)
+  expect_lte(abs(ext_w[2L] - corners_3857[2L, 1L]), px)
+  expect_lte(abs(ext_w[3L] - corners_3857[1L, 2L]), py)
+  expect_lte(abs(ext_w[4L] - corners_3857[2L, 2L]), py)
 
   vals_w <- tr_values(rw)
   finite_w <- vals_w[is.finite(vals_w)]
@@ -105,7 +108,7 @@ test_that("tr_crop masks and all 6 tr_dem products match analytical solutions", 
   dem_flat <- tr_rast(matrix(100.0, 10L, 10L), ext = c(xmin = 0, ymin = 0, xmax = 100, ymax = 100), crs = "EPSG:3857")
   hs_flat <- as.matrix(tr_dem(dem_flat, "hillshade", azimuth = 315, altitude = 45), wide = TRUE)[3:8, 3:8]
   expect_equal(hs_flat, matrix(hs_flat[1L, 1L], 6L, 6L), tolerance = 1e-5)
-  expect_equal(hs_flat[1L, 1L], 255.0 * sin(45.0 * pi / 180.0), tolerance = 1.5)
+  expect_lt(abs(hs_flat[1L, 1L] - 255.0 * sin(45.0 * pi / 180.0)), 1.5)
 
   if (requireNamespace("terra", quietly = TRUE)) {
     sr_plane <- as_terra(dem_plane)
@@ -129,6 +132,26 @@ test_that("tr_zonal computes exact fractional pixel-area coverage reductions", {
   expect_equal(zres$sum, 1.0 * 10 + 0.5 * 30, tolerance = 1e-6)
   expect_equal(zres$min, 10)
   expect_equal(zres$max, 30)
+})
+
+test_that("bind = TRUE refuses a statistic named like an attribute", {
+  r <- tr_rast(matrix(c(10, 30, 20, 40), nrow = 2, ncol = 2, byrow = TRUE),
+               ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:3857")
+  zone <- tr_vect("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))", crs = "EPSG:3857",
+                  attrs = data.frame(id = 1L, mean = -1))
+  expect_error(tr_zonal_stats(zone, r, stats = "mean", bind = TRUE), "'mean'")
+  zb <- tr_zonal_stats(zone, r, stats = c("sum", "max"), bind = TRUE)
+  expect_identical(names(zb), c("id", "mean", "sum", "max"))
+  expect_equal(zb$mean, -1)
+  expect_equal(zb$sum, 100)
+})
+
+test_that("an unknown vector creation option is an error and writes nothing", {
+  tf <- tempfile(fileext = ".geojson")
+  on.exit(unlink(tf), add = TRUE)
+  v <- tr_vect(cbind(x = 1:2, y = 1:2), crs = "EPSG:4326")
+  expect_error(tr_write(v, tf, creation_options = c(NOT_AN_OPTION = "YES")), "NOT_AN_OPTION")
+  expect_false(file.exists(tf))
 })
 
 

@@ -15,8 +15,9 @@ a length-2 numeric vector \code{c(x, y)}.}
 WKT, PROJ, PROJJSON).}
 }
 \value{
-A 2-column numeric matrix with columns \code{"x"} and \code{"y"}, or a
-\code{data.frame} when \code{x} is a \code{data.frame}.
+\code{x} with its \code{x} and \code{y} columns transformed: a \code{data.frame} for a
+\code{data.frame}, a matrix with the same columns for a named matrix, and
+otherwise a 2-column numeric matrix with columns \code{"x"} and \code{"y"}.
 }
 \description{
 Transforms coordinates from \code{src_crs} to \code{dst_crs}, as Python's

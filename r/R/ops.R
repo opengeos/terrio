@@ -140,8 +140,9 @@ tr_warp <- function(
 #'   a length-2 numeric vector `c(x, y)`.
 #' @param src_crs,dst_crs Source and destination CRS strings (`"EPSG:4326"`,
 #'   WKT, PROJ, PROJJSON).
-#' @return A 2-column numeric matrix with columns `"x"` and `"y"`, or a
-#'   `data.frame` when `x` is a `data.frame`.
+#' @return `x` with its `x` and `y` columns transformed: a `data.frame` for a
+#'   `data.frame`, a matrix with the same columns for a named matrix, and
+#'   otherwise a 2-column numeric matrix with columns `"x"` and `"y"`.
 #' @export
 #' @examples
 #' tr_transform_points(c(x = -99.1332, y = 19.4326), src_crs = "EPSG:4326", dst_crs = "EPSG:3857")
@@ -240,7 +241,18 @@ tr_zonal_stats <- function(
   }
   if (isTRUE(bind) && n_orig > 0L && ncol(df) > n_orig) {
     stat_idx <- seq.int(n_orig + 1L, ncol(df))
-    colnames(df)[stat_idx] <- sub("^__z__?", "", colnames(df)[stat_idx])
+    stat_nms <- sub("^__z__?", "", colnames(df)[stat_idx])
+    clash <- intersect(stat_nms, orig_cols)
+    if (length(clash) > 0L) {
+      stop(
+        sprintf(
+          "`bind = TRUE` would give statistic column(s) %s the name of an attribute; rename the attribute or use `bind = FALSE`.",
+          paste0("'", clash, "'", collapse = ", ")
+        ),
+        call. = FALSE
+      )
+    }
+    colnames(df)[stat_idx] <- stat_nms
   } else {
     colnames(df) <- sub("^__z__?", "", colnames(df))
   }

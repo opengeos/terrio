@@ -4,6 +4,7 @@ SEXP savvy_tr_crop_vect_impl__ffi(SEXP c_arg__r, SEXP c_arg__v, SEXP c_arg__mask
 SEXP savvy_tr_dem_impl__ffi(SEXP c_arg__r, SEXP c_arg__mode, SEXP c_arg__band, SEXP c_arg__z_factor, SEXP c_arg__scale, SEXP c_arg__has_scale, SEXP c_arg__azimuth, SEXP c_arg__altitude, SEXP c_arg__alg, SEXP c_arg__shading, SEXP c_arg__slope_percent, SEXP c_arg__compute_edges);
 SEXP savvy_tr_drivers_impl__ffi(SEXP c_arg__available_only);
 SEXP savvy_tr_info_path_impl__ffi(SEXP c_arg__path, SEXP c_arg__stats);
+SEXP savvy_tr_is_geometry_text_impl__ffi(SEXP c_arg__text);
 SEXP savvy_tr_is_null_xptr_impl__ffi(SEXP c_arg__xptr);
 SEXP savvy_tr_list_layers_impl__ffi(SEXP c_arg__path);
 SEXP savvy_tr_parse_crs_impl__ffi(SEXP c_arg__crs);

@@ -24,7 +24,9 @@ tr_version <- function() {
 #' the first threaded operation in the session (otherwise the native thread pool
 #' is already initialized and the call errors). When `_R_CHECK_LIMIT_CORES_` is
 #' set, the package caps threads at 2 when it loads; a positive
-#' `OMP_THREAD_LIMIT` also caps them.
+#' `OMP_THREAD_LIMIT` also caps them. On WebAssembly (webR) `terrio` runs on
+#' one thread: `tr_max_threads()` returns `1L` and `tr_set_max_threads()` is an
+#' error.
 #'
 #' @param threads Positive integer thread limit.
 #' @return `tr_max_threads()`: the limit, or `0L` when none is set.

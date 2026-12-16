@@ -69,6 +69,11 @@ SEXP savvy_tr_info_path_impl__impl(SEXP c_arg__path, SEXP c_arg__stats) {
     return handle_result(res);
 }
 
+SEXP savvy_tr_is_geometry_text_impl__impl(SEXP c_arg__text) {
+    SEXP res = savvy_tr_is_geometry_text_impl__ffi(c_arg__text);
+    return handle_result(res);
+}
+
 SEXP savvy_tr_is_null_xptr_impl__impl(SEXP c_arg__xptr) {
     SEXP res = savvy_tr_is_null_xptr_impl__ffi(c_arg__xptr);
     return handle_result(res);
@@ -311,6 +316,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"savvy_tr_dem_impl__impl", (DL_FUNC) &savvy_tr_dem_impl__impl, 12},
     {"savvy_tr_drivers_impl__impl", (DL_FUNC) &savvy_tr_drivers_impl__impl, 1},
     {"savvy_tr_info_path_impl__impl", (DL_FUNC) &savvy_tr_info_path_impl__impl, 2},
+    {"savvy_tr_is_geometry_text_impl__impl", (DL_FUNC) &savvy_tr_is_geometry_text_impl__impl, 1},
     {"savvy_tr_is_null_xptr_impl__impl", (DL_FUNC) &savvy_tr_is_null_xptr_impl__impl, 1},
     {"savvy_tr_list_layers_impl__impl", (DL_FUNC) &savvy_tr_list_layers_impl__impl, 1},
     {"savvy_tr_parse_crs_impl__impl", (DL_FUNC) &savvy_tr_parse_crs_impl__impl, 1},

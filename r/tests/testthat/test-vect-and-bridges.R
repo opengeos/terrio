@@ -129,3 +129,23 @@ test_that("Date attributes round-trip across GeoPackage, GeoJSON, and Shapefile"
     expect_equal(as.Date(got), d_vals, info = ext)
   }
 })
+
+test_that("inline WKT is recognised as core recognises it", {
+  v <- tr_vect("POINTZ (1 2 3)", crs = "EPSG:4326")
+  expect_identical(dim(v)[1L], 1L)
+  expect_error(tr_vect("POINTS_OF_INTEREST.gpkg"))
+})
+
+test_that("features without a geometry become empty in as_sf() and are refused by as_terra()", {
+  v <- tr_vect(c("POINT (1 2)", NA), attrs = data.frame(id = 1:2), crs = "EPSG:4326")
+  expect_identical(is.na(as.data.frame(v, geom = "wkt")$geometry), c(FALSE, TRUE))
+  if (requireNamespace("sf", quietly = TRUE)) {
+    s <- as_sf(v)
+    expect_identical(nrow(s), 2L)
+    expect_identical(s$id, 1:2)
+    expect_identical(as.logical(sf::st_is_empty(s)), c(FALSE, TRUE))
+  }
+  if (requireNamespace("terra", quietly = TRUE)) {
+    expect_error(as_terra(v), "without a geometry")
+  }
+})
