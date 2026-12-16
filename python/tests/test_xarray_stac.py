@@ -1656,6 +1656,33 @@ def test_bands_of_larger_pixels_are_enlarged_to_the_finest_ones(pyramids):
     )
 
 
+@pytest.mark.parametrize("resolution", [None, 5, 40])
+@pytest.mark.parametrize("merge_days", [False, True])
+def test_each_band_has_its_own_resampling(pyramids, resolution, merge_days):
+    def cube(resampling):
+        kw = dict(dst_crs="EPSG:32631", resolution=resolution, merge_days=merge_days)
+        return txr.open_stac(pyramids, ["red", "nir"], resampling=resampling, **kw).compute()
+
+    nearest, average, cubic = cube("nearest"), cube("average"), cube("cubic")
+    assert not nearest.nir.equals(average.nir) and not nearest.red.equals(cubic.red)
+    for resampling, red, nir in (
+        ({"nir": "average"}, nearest, average),
+        ({"*": "cubic", "nir": "nearest"}, cubic, nearest),
+        ({"red": rio.enums.Resampling.cubic, "nir": "average", "*": "max"}, cubic, average),
+        ({}, nearest, nearest),
+    ):
+        ds = cube(resampling)
+        xr.testing.assert_identical(ds.red, red.red)
+        xr.testing.assert_identical(ds.nir, nir.nir)
+
+
+def test_a_resampling_of_a_band_not_read_is_an_error(pyramids):
+    with pytest.raises(ValueError, match=r"assets that are not read: \['scl'\]"):
+        txr.open_stac(pyramids[:1], ["red", "nir"], resampling={"scl": "nearest"})
+    with pytest.raises(ValueError, match="'gauss' is not supported"):
+        txr.open_stac(pyramids[:1], ["red"], resampling={"red": "gauss"})
+
+
 def test_a_band_alone_is_enlarged_to_a_finer_resolution(pyramids):
     nir = txr.open_stac(pyramids[:1], ["nir"])
     ds = txr.open_stac(pyramids[:1], ["nir"], resolution=10)

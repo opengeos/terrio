@@ -195,9 +195,8 @@ cube.red.mean("time").compute()
   values, so items of one day should share a scale and offset.
 - Bands of several pixel sizes share a cube of the finest ones:
   `open_stac(items, ["red", "swir16", "scl"])` has 10 m pixels, with the 20 m bands enlarged by
-  `resampling`. It is one method for every band: `"nearest"` (the default) keeps the classes of
-  `scl`; for `"bilinear"` bands, open `scl` in a second call with the same `geometry`, and
-  `resolution=10` in both.
+  `resampling`: one method (default `"nearest"`), or one per band, `"*"` being the others:
+  `resampling={"scl": "nearest", "*": "bilinear"}` keeps the classes of `scl`.
 - `resolution` coarser than the items' pixels, such as `resolution=60` for Sentinel-2, reads much
   less: each file is resampled with `resampling` from its coarsest overview whose pixels are not
   larger than that (its full resolution when it has none, or for `"sum"`). A finer one
