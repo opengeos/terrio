@@ -348,7 +348,11 @@ pub fn reproject_wkb_many_with_options<B: AsRef<[u8]> + Sync>(
         });
     }
     let t = crate::crs::Transformer::with_options(src, dst, options)?;
-    reproject_wkb_many_with_transformer(items, &t, srid, wkb_options)
+    let res = reproject_wkb_many_with_transformer(items, &t, srid, wkb_options);
+    if res.is_err() {
+        t.suppress_warnings_on_drop();
+    }
+    res
 }
 
 /// Reprojects WKB/EWKB geometries in parallel using an existing [`crate::crs::Transformer`].
@@ -358,6 +362,7 @@ pub fn reproject_wkb_many_with_transformer<B: AsRef<[u8]> + Sync>(
     srid: Option<i32>,
     wkb_options: &crate::vector::WkbReadOptions,
 ) -> Result<Vec<Option<Vec<u8>>>> {
+    let before = t.diagnostic_snapshot();
     let out = match map_opt_many(items, |bytes| {
         let geom = Geometry::from_wkb_with_options(bytes.as_ref(), wkb_options).map_err(Error::from)?;
         let projected = t.transform_geometry_unchecked(&geom)?;
@@ -365,12 +370,12 @@ pub fn reproject_wkb_many_with_transformer<B: AsRef<[u8]> + Sync>(
     }) {
         Ok(out) => out,
         Err(err) => {
-            t.discard_pending_warnings();
+            t.restore_diagnostics_on_error(before);
             return Err(err);
         }
     };
     if let Err(err) = t.check_policy() {
-        t.discard_pending_warnings();
+        t.restore_diagnostics_on_error(before);
         return Err(err);
     }
     Ok(out)

@@ -736,15 +736,16 @@ impl Transformer {
     /// output Z; `promote_to_3d` transforms heights while keeping 2D geometries 2D). Emits any
     /// new transformation warnings and enforces strict coordinate-operation policy.
     pub fn transform_geometry(&self, geometry: &crate::Geometry) -> Result<crate::Geometry> {
+        let before = self.inner.diagnostic_snapshot();
         let out = match self.transform_geometry_unchecked(geometry) {
             Ok(out) => out,
             Err(err) => {
-                self.inner.discard_pending_warnings();
+                self.inner.restore_diagnostics_on_error(before);
                 return Err(err);
             }
         };
         if let Err(err) = self.check_policy() {
-            self.inner.discard_pending_warnings();
+            self.inner.restore_diagnostics_on_error(before);
             return Err(err);
         }
         Ok(out)
@@ -766,10 +767,17 @@ impl Transformer {
     pub fn flush_warnings(&self) {
         self.inner.flush_warnings();
     }
-    /// Discard un-emitted diagnostics recorded during a failed operation while retaining any
-    /// strict `only_best` failure state for [`Self::check_policy`].
-    pub fn discard_pending_warnings(&self) {
-        self.inner.discard_pending_warnings();
+    /// Snapshot currently recorded diagnostic bits before a compound operation.
+    pub(crate) fn diagnostic_snapshot(&self) -> u8 {
+        self.inner.diagnostic_snapshot()
+    }
+    /// Restore diagnostic bits to `before` when a compound operation aborts with an error.
+    pub(crate) fn restore_diagnostics_on_error(&self, before: u8) {
+        self.inner.restore_diagnostics_on_error(before);
+    }
+    /// Suppress warnings on a one-shot transformer that is being dropped after an error.
+    pub(crate) fn suppress_warnings_on_drop(&self) {
+        self.inner.suppress_warnings_on_drop();
     }
     /// Check strict coordinate-operation failures recorded by workers.
     pub fn check_policy(&self) -> Result<()> {

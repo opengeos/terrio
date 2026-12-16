@@ -2431,7 +2431,7 @@ pub struct Transformer {
     best_route: std::sync::OnceLock<route::Route>,
     bounds_reverse_route: std::sync::OnceLock<route::Route>,
     policy: TransformOptions,
-    missing_grid_checked: std::sync::OnceLock<()>,
+    missing_grid_checked: std::sync::atomic::AtomicBool,
     /// The missing grids of the best operation, for the warning: those of the first point it
     /// was found missing for.
     missing_grids: std::sync::OnceLock<String>,
@@ -2876,7 +2876,7 @@ impl Transformer {
             best_route: std::sync::OnceLock::new(),
             bounds_reverse_route: std::sync::OnceLock::new(),
             policy: opts.clone(),
-            missing_grid_checked: std::sync::OnceLock::new(),
+            missing_grid_checked: std::sync::atomic::AtomicBool::new(false),
             missing_grids: std::sync::OnceLock::new(),
             src_geoid_grids: std::sync::OnceLock::new(),
             dst_geoid_grids: std::sync::OnceLock::new(),
@@ -3076,14 +3076,31 @@ impl Transformer {
         }
     }
 
-    /// Clears recorded diagnostics that have not yet been emitted as warnings, while retaining
-    /// the strict `only_best` missing-grid failure bit for [`Self::check_policy`]. Used when a
-    /// compound operation (such as geometry reprojection) aborts with an error so warnings from
-    /// earlier vertices of the failed call are not emitted alongside the error.
-    pub fn discard_pending_warnings(&self) {
+    /// Snapshot of currently recorded diagnostic bits before a compound operation.
+    pub fn diagnostic_snapshot(&self) -> u8 {
+        self.diagnostics.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Restores recorded diagnostic bits to `before` after a failed compound operation (such as
+    /// `transform_geometry` or `reproject_wkb_many_with_transformer`), so warnings triggered only
+    /// by the failed call are not emitted alongside the error while preserving constructor-time
+    /// diagnostics (bit 16) and any previously recorded unflushed warnings for later successful
+    /// calls on the same transformer. Retains strict `only_best` failure state (bit 2) for
+    /// [`Self::check_policy`], and re-arms the advisory missing-grid check when bit 2 was newly
+    /// recorded and rolled back.
+    pub fn restore_diagnostics_on_error(&self, before: u8) {
         let emitted = self.emitted_diagnostics.load(std::sync::atomic::Ordering::Relaxed);
-        let keep = emitted | if self.policy.only_best { 2 } else { 0 };
-        self.diagnostics.fetch_and(keep, std::sync::atomic::Ordering::Relaxed);
+        let keep = before | emitted | if self.policy.only_best { 2 } else { 0 };
+        let prev = self.diagnostics.fetch_and(keep, std::sync::atomic::Ordering::Relaxed);
+        if !self.policy.only_best && (prev & 2) != 0 && (keep & 2) == 0 {
+            self.missing_grid_checked.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Suppresses all pending warnings on a one-shot transformer that is about to be dropped
+    /// after returning an error, so `Drop` does not emit warnings alongside the error.
+    pub fn suppress_warnings_on_drop(&self) {
+        self.emitted_diagnostics.store(u8::MAX, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return any strict coordinate-operation failure observed by this transformer, including
@@ -3134,14 +3151,14 @@ impl Transformer {
         if self.route.same_datum() {
             return;
         }
-        // Advisory availability diagnostics use the first point; strict selection checks
-        // every point. Ordinary transforms select their actual operation only once.
-        self.missing_grid_checked.get_or_init(|| {
+        // Advisory availability diagnostics use the first successful point; strict selection
+        // checks every point. Ordinary transforms select their actual operation only once.
+        if !self.missing_grid_checked.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let (ideal, _) = self.best_route().selected(&self.src, x, y, p);
             if let Some(op) = ideal.filter(|op| !op.available()) {
                 self.record_missing_grid(op);
             }
-        });
+        }
     }
 
     fn check_point_policy(&self, x: f64, y: f64, p: datum::Point) -> Result<(Option<&datum::Op>, bool)> {
@@ -3240,11 +3257,11 @@ impl Transformer {
             return Ok((tx, ty, z));
         }
         let (lon, lat) = self.src.unproject(x, y).ok_or_else(fail)?;
-        let p = datum::Point { lon, lat, h: z, t };
+        let input = datum::Point { lon, lat, h: z, t };
         let (selected, selected_outside) =
-            if record_diagnostics && self.policy.only_best { self.check_point_policy(x, y, p)? } else { (None, false) };
+            if record_diagnostics && self.policy.only_best { self.check_point_policy(x, y, input)? } else { (None, false) };
         let p = match &self.motion {
-            Some(steps) => datum::run(steps, p, false, true).ok_or_else(|| {
+            Some(steps) => datum::run(steps, input, false, true).ok_or_else(|| {
                 let names = steps.iter().flat_map(|s| s.grid_names()).map(|(g, _)| g).collect::<Vec<_>>().join(", ");
                 // A velocity grid that is not there, or whose download failed (with the network
                 // on, a grid counts as available until it is fetched), is a missing grid, not a
@@ -3256,7 +3273,7 @@ impl Transformer {
                 }
                 Error::Crs(format!("cannot move ({x}, {y}) between coordinate epochs: outside the velocity grid ({names})"))
             })?,
-            None => p,
+            None => input,
         };
         let mut reported_flags = 0u8;
         let q = if !record_diagnostics {
@@ -3291,7 +3308,7 @@ impl Transformer {
                     self.record_operation(selected, selected_outside);
                 }
             } else {
-                self.note_missing_grid(x, y, p);
+                self.note_missing_grid(x, y, input);
                 self.record_flags(reported_flags);
             }
         }

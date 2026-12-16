@@ -635,7 +635,11 @@ impl Geometry {
             return Ok(self.clone());
         }
         let t = crate::crs::Transformer::with_options(src, dst, options)?;
-        t.transform_geometry(self)
+        let res = t.transform_geometry(self);
+        if res.is_err() {
+            t.suppress_warnings_on_drop();
+        }
+        res
     }
 
     /// Returns `true` if geometry has no coordinates/components.
