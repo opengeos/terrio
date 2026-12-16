@@ -161,6 +161,7 @@ tr_rast <- function(
     ext_num <- if (is.null(ext)) {
       c(0.0, as.double(nc), 0.0, as.double(nr))
     } else {
+      .check_bbox_crs_str(ext, as.character(crs)[1L])
       .ext_terra_order(ext) %||%
         stop("`ext` must be a named numeric vector `c(xmin = , ymin = , xmax = , ymax = )`, `terra::ext()`, or `sf::st_bbox()`.", call. = FALSE)
     }
@@ -377,6 +378,9 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 .validate_pos_indices <- function(idx, max_n, label) {
   if (is.logical(idx)) {
     if (anyNA(idx)) stop(sprintf("`NA` not permitted in %s subscript.", label), call. = FALSE)
+    if (length(idx) > max_n) {
+      stop(sprintf("Logical %s subscript is longer than the %d %s(s).", label, max_n, label), call. = FALSE)
+    }
     return(which(rep_len(idx, max_n)))
   }
   ii <- as.integer(idx)
@@ -443,10 +447,16 @@ tr_ext <- function(x) {
 # Stops when `y` is an `sf::st_bbox()` whose CRS differs from raster `x`'s: its numbers would be
 # read in the wrong units. Other extents carry no CRS and are taken in `x`'s.
 .check_bbox_crs <- function(y, x) {
-  if (!inherits(y, "bbox") || !requireNamespace("sf", quietly = TRUE)) return(invisible())
+  if (!inherits(y, "bbox")) return(invisible())
+  .check_bbox_crs_str(y, tr_crs(x)$wkt)
+}
+
+# Refuses an `sf::st_bbox()` whose CRS differs from `crs` (a CRS string; `""` for none),
+# since its numbers would be read in the wrong units.
+.check_bbox_crs_str <- function(y, crs) {
+  if (!inherits(y, "bbox") || !nzchar(crs) || !requireNamespace("sf", quietly = TRUE)) return(invisible())
   y_crs <- sf::st_crs(y)
-  x_wkt <- tr_crs(x)$wkt
-  if (is.na(y_crs) || !nzchar(x_wkt) || y_crs == sf::st_crs(x_wkt)) return(invisible())
+  if (is.na(y_crs) || y_crs == sf::st_crs(crs)) return(invisible())
   stop(
     "The bbox's CRS differs from the raster's; transform it first, e.g. with `sf::st_transform()`.",
     call. = FALSE

@@ -344,3 +344,14 @@ test_that("tr_transform_points() keeps a named 2-column matrix's column order", 
 test_that("tr_set_max_threads() refuses a count beyond the integer range", {
   expect_error(tr_set_max_threads(3e9), "single positive integer")
 })
+
+test_that("a long logical subscript and a multi-feature WKT element are refused", {
+  r <- tr_rast(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  expect_error(r[c(TRUE, TRUE, TRUE), ], "longer than")
+  fc <- '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}},{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[3,4]}}]}'
+  expect_error(tr_vect(c(fc, "POINT (5 6)")), "one geometry")
+  if (requireNamespace("sf", quietly = TRUE)) {
+    bb <- sf::st_bbox(c(xmin = -100, ymin = 18, xmax = -98, ymax = 20), crs = sf::st_crs(4326))
+    expect_error(tr_rast(matrix(1:4, 2, 2), ext = bb, crs = "EPSG:3857"), "bbox's CRS")
+  }
+})

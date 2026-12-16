@@ -196,7 +196,11 @@ tr_vect <- function(
       wkb_list <- lapply(x, function(s) {
         if (is.na(s) || !nzchar(trimws(s))) return(raw(0))
         tmp <- TrVect$from_text(s, "wkt", "")
-        tmp$wkb_list()[[1L]]
+        wk <- tmp$wkb_list()
+        if (length(wk) != 1L) {
+          stop(sprintf("Each element of `x` must be one geometry; one holds %d.", length(wk)), call. = FALSE)
+        }
+        wk[[1L]]
       })
       return(.vect_from_wkb_and_df(wkb_list, attr_df, crs = crs, layer_name = if (nzchar(layer)) layer else "layer"))
     }
