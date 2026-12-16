@@ -10,7 +10,7 @@ LICENSE-THIRD-PARTY.md`, from `about.toml`.
 
 ## Overview
 
-- Apache License 2.0 (256)
+- Apache License 2.0 (261)
 - MIT License (73)
 - ISC License (20)
 - BSD 3-Clause "New" or "Revised" License (18)
@@ -4900,6 +4900,7 @@ Used by:
 - [parking_lot_core 0.9.12](https://github.com/Amanieu/parking_lot)
 - [percent-encoding 2.3.2](https://github.com/servo/rust-url/)
 - [png 0.18.1](https://github.com/image-rs/image-png)
+- [rand_xoshiro 0.6.0](https://github.com/rust-random/rngs)
 - [rawpointer 0.2.1](https://github.com/bluss/rawpointer/)
 - [rayon-core 1.13.0](https://github.com/rayon-rs/rayon)
 - [rayon 1.12.0](https://github.com/rayon-rs/rayon)
@@ -5774,6 +5775,7 @@ limitations under the License.
 Used by:
 
 - [rand_core 0.10.1](https://github.com/rust-random/rand_core)
+- [rand_core 0.6.4](https://github.com/rust-random/rand)
 - [rand_pcg 0.10.2](https://github.com/rust-random/rngs)
 
 ```text
@@ -6263,7 +6265,9 @@ Used by:
 - [android_system_properties 0.1.6](https://github.com/nical/android_system_properties)
 - [anyhow 1.0.104](https://github.com/dtolnay/anyhow)
 - [atomig-macro 0.4.0](https://github.com/LukasKalbertodt/atomig/)
+- [better_io 0.2.0](https://github.com/pcodec/pcodec)
 - [constant_time_eq 0.6.1](https://codeberg.org/cesarb/constant_time_eq)
+- [dtype_dispatch 0.2.1](https://github.com/pcodec/pcodec)
 - [fdeflate 0.3.7](https://github.com/image-rs/fdeflate)
 - [fearless_simd 1.2.0](https://github.com/linebender/fearless_simd)
 - [flatbuffers 24.12.23](https://github.com/google/flatbuffers)
@@ -6302,6 +6306,7 @@ Used by:
 - [netcdf-core 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
 - [netcdf-reader 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
 - [paste 1.0.15](https://github.com/dtolnay/paste)
+- [pco 1.1.0](https://github.com/pcodec/pcodec)
 - [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [portable-atomic-util 0.2.8](https://github.com/taiki-e/portable-atomic-util)
 - [portable-atomic 1.15.0](https://github.com/taiki-e/portable-atomic)
