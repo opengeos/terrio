@@ -5390,9 +5390,12 @@ impl ZarrWriter {
     }
 
     /// The shape of the units a block is made of, as `(bands, rows, columns)`: the array's shards (`SHARD_SIZE`), or
-    /// its chunks without shards. A block is a multiple of it along each dimension (but at the array's edge).
+    /// its chunks without shards, at most the array's extent (a shard past the array is the array rounded up to
+    /// chunks). A block is a multiple of it along each dimension (but at the array's edge).
     pub fn block_shape(&self) -> [usize; 3] {
-        raster_shape(self.shard.as_deref().unwrap_or(&self.chunks))
+        let [b, y, x] = raster_shape(self.shard.as_deref().unwrap_or(&self.chunks));
+        let [bands, rows, cols] = raster_shape(&self.shape);
+        [b.min(bands), y.min(rows), x.min(cols)]
     }
 
     /// Writes the chunks of a block of `shape` `(bands, rows, columns)` at `offset`, its samples band-major, each band
@@ -7126,6 +7129,14 @@ mod tests {
             assert_eq!(shards.block_shape()[1..], [32, 32]);
             let e = shards.write_block([0, 0, 0], [1, 16, 32], &one(16 * 32)).unwrap_err().to_string();
             assert!(e.contains("whole shards of 32"), "{e}");
+            shards.remove().unwrap();
+            assert!(!gone.exists());
+            // A shard past the array is the array rounded up to chunks: a block of the array's extent.
+            let mut large = options.clone();
+            large.creation_options.extend([("FORMAT".into(), "ZARR_V3".into()), ("SHARD_SIZE".into(), "4096".into())]);
+            let shards = ZarrWriter::create(gone.to_str().unwrap(), &header, &large).unwrap();
+            assert_eq!(shards.block_shape(), [1, rows, cols]);
+            shards.write_block([0, 0, 0], shards.block_shape(), &one(rows * cols)).unwrap();
             shards.remove().unwrap();
             assert!(!gone.exists());
             // `SHARD_SIZE=NONE` is no shards, so a writer of chunks takes it.
