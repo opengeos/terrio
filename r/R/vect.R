@@ -127,12 +127,16 @@ tr_vect <- function(
     attrs = NULL,
     name = "memory.geojson") {
   if (inherits(x, "terrio_vect")) {
+    if (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L)) {
+      stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
+    }
     if (nzchar(layer)) {
       lyr_nm <- as.character(layer)[1L]
       return(.clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm))
     }
     return(x)
   }
+  if (is.null(crs)) crs <- ""
   # Only file paths and raw bytes are read with a filter; refuse it elsewhere rather than drop it.
   from_memory <- !is.raw(x) && !(is.character(x) && length(x) == 1L && is.null(attrs) && file.exists(x[1L]))
   if (from_memory && (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L))) {
@@ -375,6 +379,7 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
   n <- h$dims()[1L]
   lst <- h$attributes_df()
   df <- if (length(lst)) {
+    lst <- lapply(lst, function(col) if (is.list(col)) I(col) else col)
     as.data.frame(lst, stringsAsFactors = FALSE, check.names = FALSE)
   } else {
     data.frame(row.names = seq_len(n))

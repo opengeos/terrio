@@ -388,14 +388,30 @@ pub(crate) fn layer_attributes_to_sexp(l: &Layer) -> savvy::Result<Sexp> {
                     }
                     out.set_name_and_value(col_idx, &fdef.name, col)?;
                 } else {
-                    let mut col = OwnedRealSexp::new(n_rows)?;
-                    for (r, feat) in l.features.iter().enumerate() {
-                        match feat.get_by_index(col_idx) {
-                            Some(FieldValue::Integer(v)) => col.set_elt(r, *v as f64)?,
-                            _ => col.set_na(r)?,
+                    const MAX_EXACT_F64: i64 = 1_i64 << 53;
+                    let fits_f64 = l.features.iter().all(|feat| match feat.get_by_index(col_idx) {
+                        Some(FieldValue::Integer(v)) => v.unsigned_abs() <= MAX_EXACT_F64 as u64,
+                        _ => true,
+                    });
+                    if fits_f64 {
+                        let mut col = OwnedRealSexp::new(n_rows)?;
+                        for (r, feat) in l.features.iter().enumerate() {
+                            match feat.get_by_index(col_idx) {
+                                Some(FieldValue::Integer(v)) => col.set_elt(r, *v as f64)?,
+                                _ => col.set_na(r)?,
+                            }
                         }
+                        out.set_name_and_value(col_idx, &fdef.name, col)?;
+                    } else {
+                        let mut col = OwnedStringSexp::new(n_rows)?;
+                        for (r, feat) in l.features.iter().enumerate() {
+                            match feat.get_by_index(col_idx) {
+                                Some(FieldValue::Integer(v)) => col.set_elt(r, &v.to_string())?,
+                                _ => col.set_na(r)?,
+                            }
+                        }
+                        out.set_name_and_value(col_idx, &fdef.name, col)?;
                     }
-                    out.set_name_and_value(col_idx, &fdef.name, col)?;
                 }
             }
             FieldType::Float => {

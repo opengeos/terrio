@@ -165,5 +165,25 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   expect_error(tr_rast(matrix(c(NA_real_, 1), 1, 2), datatype = "float32", nodata = 1e40), "Float32")
   expect_error(tr_rast(matrix(c(2^64, 1), 1, 2), datatype = "uint64"), "outside the representable range")
 
+  # 9. Overwriting a raster removes stale .aux.xml sidecar
+  tf_pam <- tempfile(fileext = ".tif")
+  on.exit(unlink(c(tf_pam, paste0(tf_pam, ".aux.xml"))), add = TRUE)
+  tr_write(tr_rast(matrix(7, 1, 1), nodata = 7), tf_pam)
+  writeLines("<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>7</NoDataValue></PAMRasterBand></PAMDataset>", paste0(tf_pam, ".aux.xml"))
+  tr_write(tr_rast(matrix(7, 1, 1)), tf_pam, overwrite = TRUE)
+  expect_false(file.exists(paste0(tf_pam, ".aux.xml")))
+  expect_equal(tr_values(tr_rast(tf_pam)), 7)
 
+  # 10. Large 64-bit integers beyond 2^53 are preserved losslessly as character rather than rounded
+  tf_i64 <- tempfile(fileext = ".geojson")
+  on.exit(unlink(tf_i64), add = TRUE)
+  writeLines(
+    '{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":9007199254740993},"geometry":{"type":"Point","coordinates":[0,0]}}]}',
+    tf_i64
+  )
+  expect_identical(as.data.frame(tr_vect(tf_i64))$id, "9007199254740993")
+
+  # 11. Scalar/NULL guards on crs and tr_dem scale
+  expect_s3_class(tr_rast(matrix(1:4, 2, 2), crs = NULL), "terrio_rast")
+  expect_error(tr_dem(r_1row, "slope", scale = c(1, 2)), "single numeric")
 })
