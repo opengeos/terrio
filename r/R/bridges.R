@@ -53,9 +53,8 @@ as_terra.terrio_rast <- function(x, ...) {
       if (!is.null(x$crs_override)) {
         terra::crs(sr_try) <- tr_crs(x)$wkt
       }
-      if (!is.null(x$names_override)) {
-        names(sr_try) <- names(x)
-      }
+      # The same band names whichever path converts the raster.
+      names(sr_try) <- names(x)
       return(sr_try)
     }
   }
