@@ -274,7 +274,7 @@ impl<'a> Checker<'a> {
     // ---- models -----------------------------------------------------------------------------
     fn file(&mut self) -> Res<()> {
         self.want_kw("INTERLIS")?;
-        if !matches!(self.cur(), Some(T::Num { text, signed: false }) if text == "2.3" || text == "2.4") {
+        if !matches!(self.cur(), Some(T::Num { text, signed: false }) if text == "2.3") {
             return self.err("the language version 2.3");
         }
         self.bump();
@@ -1770,6 +1770,7 @@ mod tests {
             "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION =\nEND M.\n",
             "INTERLIS 2.3;\nMODEL M () AT \"u\" VERSION \"1\" =\nEND M.\n",
             "INTERLIS 2.3;\nTYPE CONTRACTED MODEL M (en) AT \"u\" VERSION \"1\" =\nEND M.\n",
+            "INTERLIS 2.4;\nMODEL M (en) AT \"u\" VERSION \"1\" =\nEND M.\n",
             "INTERLIS 2.2;\nMODEL M (en) AT \"u\" VERSION \"1\" =\nEND M.\n",
         ] {
             assert!(verdict(text).is_err(), "{text}");
@@ -1798,6 +1799,21 @@ mod tests {
         // A sign is part of a number, and `1..2` is `1`, `..`, `2`.
         assert_eq!(model("DOMAIN D = -1 .. +2;"), Ok(()));
         assert_eq!(class("x : LIST {1..2} OF S;"), Ok(()));
+    }
+
+    // The manual's `RefSys` rule shows the axis index of `{ref[n]}` as optional; ili2c 5.6.3 was observed to
+    // require it on the axes of `COORD` and to refuse it elsewhere.
+    #[test]
+    fn syntax_takes_the_index_of_a_reference_system_in_coord_only() {
+        let numeric = |index: &str| model(&format!("DOMAIN N = 0.0 .. 9.0 [INTERLIS.m] {{RS{index}}};"));
+        assert_eq!(numeric(""), Ok(()));
+        assert!(numeric("[1]").is_err());
+        let coord = |first: &str, second: &str| {
+            let axis = |index| format!("0.0 .. 9.0 [INTERLIS.m] {{RS{index}}}");
+            model(&format!("DOMAIN C = COORD {}, {};", axis(first), axis(second)))
+        };
+        assert_eq!(coord("[1]", "[2]"), Ok(()));
+        assert!(coord("", "").is_err());
     }
 
     #[test]
