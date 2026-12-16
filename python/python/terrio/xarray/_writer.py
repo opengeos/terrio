@@ -415,7 +415,8 @@ def _write(
     open_options: dict[str, Any] = {**kwargs, "_zarr_blocks": True} if zarr_blocks else kwargs
     with rio_open(raster_path, "w", **open_options) as rds:
         _write_metadata(raster_handle=rds, xarray_dataset=da, tags=tags)
-        if is_dask_collection(da.data):
+        # `da.data` would read a file's array whole: only a chunked one is asked for it.
+        if da.chunks is not None and is_dask_collection(da.data):
             import dask.array
 
             data = encode_cf_variable(da.variable).data.astype(numpy_dtype)
@@ -505,7 +506,7 @@ def write_raster(
             kwargs.pop(key, None)
     if not kwargs.get("driver"):
         kwargs["driver"] = driver_from_extension(raster_path)
-    if not compute and is_dask_collection(da.data):
+    if not compute and da.chunks is not None and is_dask_collection(da.data):
         from dask.delayed import delayed
 
         def write_later() -> None:

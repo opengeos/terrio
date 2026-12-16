@@ -21,6 +21,7 @@ from terrio import _terrio  # noqa: E402
 from terrio.rio.errors import RasterioIOError  # noqa: E402
 from terrio.rio.io import DatasetWriter  # noqa: E402
 from terrio.xarray import _writer  # noqa: E402
+from terrio.xarray._io import TerrioArrayWrapper  # noqa: E402
 
 
 def _array(bands, height, width, *, dtype="float32", flip_y=False, flip_x=False, nodata=None):
@@ -172,9 +173,21 @@ def test_a_file_read_as_it_is_written_gives_its_pixels(tmp_path, monkeypatch):
     source = _array(3, 300, 260, dtype="uint16", nodata=7)
     source.terrio.to_raster(str(tmp_path / "source.tif"))
     monkeypatch.setattr(_writer, "_STRIP_BYTES", 1)
+    rows = []
+    read = TerrioArrayWrapper._getitem
+
+    def counted(self, key):
+        out = read(self, key)
+        rows.append(out.shape[-2])
+        return out
+
     for name, options in {"raw": {}, "masked": {"masked": True}}.items():
         lazy = txr.open_rasterio(str(tmp_path / "source.tif"), **options)
-        path = _written(tmp_path, name, lazy, blocksize="1,64,64")
+        with monkeypatch.context() as patch:
+            patch.setattr(TerrioArrayWrapper, "_getitem", counted)
+            path = _written(tmp_path, name, lazy, blocksize="1,64,64")
+        assert rows == [64, 64, 64, 64, 44], "a strip at a time, each once"
+        rows.clear()
         np.testing.assert_array_equal(txr.open_rasterio(path).values, source.values)
 
 
