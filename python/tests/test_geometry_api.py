@@ -747,6 +747,64 @@ def test_shared_only_best_transformer_concurrent_refusal_does_not_fail_good_batc
         terrio.set_network_enabled(None)
 
 
+def test_failed_batch_rollback_clears_missing_grid_names_and_restores_gate() -> None:
+    import warnings
+
+    terrio.set_network_enabled(False)
+    terrio.set_grid_search_paths([])
+    try:
+        # 1. Rolled-back CONUS missing-grid names must not leak into a later Alaska warning.
+        tx_nad = terrio.Transformer("EPSG:4267", "EPSG:4326")
+        conus = terrio.Geometry.from_wkt("POINT (-100 40)").to_wkb()
+        alaska = terrio.Geometry.from_wkt("POINT (-150 62)").to_wkb()
+        with warnings.catch_warnings(record=True) as caught_fail:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.InvalidDataError):
+                tx_nad.transform_wkb([conus, b""])
+        assert not [w for w in caught_fail if issubclass(w.category, UserWarning)], caught_fail
+
+        with warnings.catch_warnings(record=True) as caught_ak:
+            warnings.simplefilter("always")
+            tx_nad.transform_wkb(alaska)
+        ak_msgs = [str(w.message) for w in caught_ak if issubclass(w.category, UserWarning)]
+        assert any("us_noaa_alaska.tif" in m for m in ak_msgs), ak_msgs
+        assert not any("us_noaa_conus.tif" in m for m in ak_msgs), ak_msgs
+
+        # 2. Failed batch that consumed missing_grid_checked without setting bit 2 must restore
+        # the advisory gate so the next successful in-grid call still warns.
+        tx_de = terrio.Transformer("EPSG:25832", "EPSG:31467")
+        outside = terrio.Geometry.from_wkt("POINT (0 0)").to_wkb()
+        inside = terrio.Geometry.from_wkt("POINT (565000 5935000)").to_wkb()
+        with warnings.catch_warnings(record=True) as caught_fail2:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.InvalidDataError):
+                tx_de.transform_wkb([outside, b""])
+        assert not [w for w in caught_fail2 if issubclass(w.category, UserWarning)], caught_fail2
+
+        with warnings.catch_warnings(record=True) as caught_de:
+            warnings.simplefilter("always")
+            tx_de.transform_wkb(inside)
+        de_msgs = [str(w.message) for w in caught_de if issubclass(w.category, UserWarning)]
+        assert any("de_adv_BETA2007" in m for m in de_msgs), de_msgs
+
+        # 3. A gate already consumed by an earlier successful call stays consumed after a later
+        # failed batch.
+        tx_consumed = terrio.Transformer("EPSG:25832", "EPSG:31467")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            tx_consumed.transform_wkb(outside)
+        with pytest.raises(terrio.InvalidDataError):
+            tx_consumed.transform_wkb([outside, b""])
+        with warnings.catch_warnings(record=True) as caught_after:
+            warnings.simplefilter("always")
+            tx_consumed.transform_wkb(inside)
+        after_msgs = [str(w.message) for w in caught_after if issubclass(w.category, UserWarning)]
+        assert not any("de_adv_BETA2007" in m for m in after_msgs), after_msgs
+    finally:
+        terrio.set_grid_search_paths(None)
+        terrio.set_network_enabled(None)
+
+
 def test_unsupported_iso_wkb_types_raise_unsupported_error() -> None:
     ring = struct.pack("<I", 4) + b"".join(
         struct.pack("<dd", *p) for p in [(0, 0), (1, 0), (1, 1), (0, 0)]
