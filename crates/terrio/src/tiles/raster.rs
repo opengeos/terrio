@@ -1477,9 +1477,10 @@ mod tests {
                 }
             }
         }
-        // 5 levels, 2 band counts and 4 methods as pixels; 3 levels, 2 band counts and 3 formats
-        // (2 without the `webp` feature) encoded.
-        assert_eq!(checked, 5 * 2 * 4 + 3 * 2 * (2 + usize::from(cfg!(feature = "webp"))));
+        // 5 levels, 2 band counts and 4 methods as pixels; 3 levels, 2 band counts and the
+        // encoded formats (PNG, JPEG, and WebP with the `webp` feature).
+        let encoded_formats = if cfg!(feature = "webp") { 3 } else { 2 };
+        assert_eq!(checked, 5 * 2 * 4 + 3 * 2 * encoded_formats);
     }
 
     /// A raster of `w` by 520 pixels in EPSG:3857 on its zoom level's grid, written as a GeoTIFF.
