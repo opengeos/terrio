@@ -368,7 +368,7 @@ impl Store {
     }
 
     /// Drops what the process-wide cache keeps of a remote store's document, found or missing.
-    fn forget(&self, key: &str) {
+    pub(super) fn forget(&self, key: &str) {
         #[cfg(remote)]
         if let Backend::Remote { base, fetcher } = &self.backend {
             fetcher.forget_document(&remote_object(base, key));

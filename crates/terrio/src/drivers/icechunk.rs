@@ -247,7 +247,12 @@ pub(super) struct Repository {
 /// Reads a snapshot or a manifest, which must be there.
 fn metadata(files: &Store, name: &str, kind: Kind) -> Result<Vec<u8>> {
     let file = files.get_unchanging(name)?.ok_or_else(|| bad(format!("{name} is missing")))?;
-    payload(name, &file, kind)
+    let payload = payload(name, &file, kind);
+    if payload.is_err() {
+        // Not kept for the next open either: the server may answer well once it recovers.
+        files.forget(name);
+    }
+    payload
 }
 
 /// The name of the snapshot `main` is at in a version 2 repository, from its `repo` file.

@@ -68,6 +68,25 @@ fn a_window_requests_its_chunks_and_a_commit_is_seen_by_the_next_open() {
 }
 
 #[test]
+fn a_page_sent_in_place_of_a_file_is_not_kept() {
+    for (folder, opens) in [("snapshots", false), ("manifests", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, aside) = (dir.path().join("a.icechunk"), dir.path().join("aside"));
+        copy(&fixture(2), &repo);
+        copy(&repo.join(folder), &aside);
+        for e in std::fs::read_dir(repo.join(folder)).unwrap().flatten() {
+            std::fs::write(e.path(), "<html>busy</html>").unwrap();
+        }
+        let (url, ..) = serve(dir.path().to_path_buf());
+        let name = format!("{url}/a.icechunk");
+        assert_eq!(LazyRaster::open(&name).is_ok(), opens);
+        assert!(pixels(&name).is_err());
+        copy(&aside, &repo.join(folder));
+        assert_eq!(pixels(&name).unwrap(), pixels(&fixture(2).display().to_string()).unwrap(), "{folder}");
+    }
+}
+
+#[test]
 fn what_cannot_be_read_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     copy(&fixture(2), &dir.path().join("a.icechunk"));
