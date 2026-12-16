@@ -47,7 +47,7 @@ enum Command {
     ///
     /// Checks core and extension requirements.
     GpkgValidate(cmd::gpkg::ValidateArgs),
-    /// List the stored tables of a GeoPackage or SQLite database, or print a table's rows.
+    /// List a GeoPackage or SQLite database's stored tables or rows.
     ///
     /// Values keep their SQLite storage classes; reads are bounded.
     GpkgTables(cmd::gpkg::TablesArgs),

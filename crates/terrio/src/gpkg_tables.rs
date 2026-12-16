@@ -1,5 +1,5 @@
 // Written to match the behavior of:
-//   SQLite 3.50:
+//   SQLite 3.54.1:
 //     the database file format (https://sqlite.org/fileformat2.html), column affinity
 //     (https://sqlite.org/datatype3.html) and ALTER TABLE ADD COLUMN defaults
 //     (https://sqlite.org/lang_altertable.html)
@@ -39,7 +39,8 @@
 //! rollback journal is refused, as terrio's other GeoPackage readers refuse it, and a change to
 //! the file while it is open (its length, modification or status-change time, or inode) fails the
 //! next page read. A remote file (HTTP(S), S3, Google Cloud Storage, Azure) is read in place by
-//! range requests, which fail when the object changes; its `-wal` is not looked for. A `/vsimem/`
+//! range requests, and a response showing another `ETag` or `Last-Modified` than the open's fails
+//! the read; its `-wal` is not looked for. A `/vsimem/`
 //! file or bytes ([`GpkgTables::from_bytes`]) are read as they are.
 //!
 //! ```no_run
@@ -124,7 +125,8 @@ impl TextEncoding {
 /// How a table is stored, which says whether [`GpkgTables::rows`] reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoredTableKind {
-    /// An ordinary table, its rows keyed by rowid: read.
+    /// An ordinary table, its rows keyed by rowid: read, unless it has generated columns or a
+    /// declaration this reader cannot parse, which [`GpkgTables::rows`] refuses.
     Rowid,
     /// A `WITHOUT ROWID` table, its rows stored in a b-tree keyed by its primary key: listed, not
     /// read.
@@ -511,6 +513,8 @@ fn describe(name: String, root: u32, sql: String) -> StoredTable {
         table.refusal = Some("a table with generated columns stores its records without them, which this reader does not read".into());
         return table;
     }
+    // A STRICT table's ANY column keeps values as they are given.
+    let affinity = |declared: &str| if schema.strict && declared.eq_ignore_ascii_case("ANY") { Affinity::Blob } else { affinity(declared) };
     table.layout = Some(Layout {
         real: schema.columns.iter().map(|c| affinity(&c.data_type) == Affinity::Real).collect(),
         defaults: schema
@@ -599,7 +603,8 @@ fn literal(sql: &str) -> Option<StoredValue> {
             signed.parse::<i64>().map(StoredValue::Integer).unwrap_or_else(|_| StoredValue::Real(signed.parse().unwrap_or(f64::NAN))),
         );
     }
-    signed.parse::<f64>().ok().filter(|v| v.is_finite()).map(StoredValue::Real)
+    // 1e999 is an infinity, as SQLite reads it.
+    signed.parse::<f64>().ok().filter(|v| !v.is_nan()).map(StoredValue::Real)
 }
 
 /// A literal default converted to a column's affinity, as SQLite converts it: text that reads as

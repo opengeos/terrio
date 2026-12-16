@@ -54,7 +54,7 @@ fn check_storage(db: &GpkgTables, what: &str) {
     assert_eq!(kinds, [
         ("mixed values", "rowid"), ("implicit", "rowid"), ("negative", "rowid"), ("sqlite_sequence", "rowid"),
         ("added", "rowid"), ("added_unread", "rowid"), ("wr", "without rowid"), ("rt", "virtual"),
-        ("rt_rowid", "rowid"), ("rt_node", "rowid"), ("rt_parent", "rowid"), ("gen", "rowid"), ("st", "rowid"),
+        ("rt_rowid", "rowid"), ("rt_node", "rowid"), ("rt_parent", "rowid"), ("gen", "rowid"), ("st", "rowid"), ("st_added", "rowid"),
     ], "{what}");
     let columns = |name: &str| -> Vec<(String, String)> {
         db.table(name).unwrap().columns.iter().map(|c| (c.name.clone(), c.declared_type.clone())).collect()
@@ -97,17 +97,20 @@ fn check_storage(db: &GpkgTables, what: &str) {
     assert_rows(db, "negative", &[(-10, vec![I(-10), I(1)]), (-1, vec![I(-1), I(2)]), (0, vec![I(0), I(3)]), (5, vec![I(5), I(4)])], what);
     assert_rows(db, "sqlite_sequence", &[(1, vec![t("negative"), I(5)])], what);
     // Rows stored before ALTER TABLE ADD COLUMN take each default converted to the column's affinity.
-    let defaults = || vec![I(5), R(5.0), t("x'y"), Blob(vec![1, 0xff]), t("7"), I(1), I(-3), I(2), I(12), R(12.0), t("abc"), Null];
+    let defaults =
+        || vec![I(5), R(5.0), t("x'y"), Blob(vec![1, 0xff]), t("7"), I(1), I(-3), I(2), I(12), R(12.0), t("abc"), Null, R(f64::INFINITY)];
     let added = [
         (1, [vec![I(1), t("old")], defaults()].concat()),
         (2, [vec![I(2), Null], defaults()].concat()),
-        (3, vec![I(3), t("new"), I(1), R(2.0), t("z"), Blob(vec![0]), t("w"), I(0), I(9), R(1.5), I(4), R(5.0), I(6), t("set")]),
+        (3, vec![I(3), t("new"), I(1), R(2.0), t("z"), Blob(vec![0]), t("w"), I(0), I(9), R(1.5), I(4), R(5.0), I(6), t("set"), I(7)]),
     ];
     assert_rows(db, "added", &added, what);
     // SQLite formats a real default of a TEXT column as text; this reader refuses it.
     let error = db.rows("added_unread").unwrap().collect::<terrio::Result<Vec<_>>>().unwrap_err();
     assert!(matches!(&error, Error::Unsupported(m) if m.contains("default (1.5)")), "{error}");
     assert_rows(db, "st", &[(1, vec![I(1), R(2.0), I(2)]), (2, vec![I(2), R(2.5), t("2")]), (3, vec![I(3), Null, Blob(vec![2])])], what);
+    // A STRICT table's ANY column keeps a text default as text.
+    assert_rows(db, "st_added", &[(1, vec![I(1), t("000123"), I(123)])], what);
     assert_rows(db, "rt_rowid", &[(1, vec![I(1), I(1)])], what);
     let node = read(db, "rt_node");
     assert!(matches!(&node[..], [StoredRow { rowid: 1, values }] if matches!(&values[..], [I(1), Blob(_)])), "{what}: {node:?}");
@@ -228,6 +231,27 @@ fn a_local_file_is_read_as_one_version() {
     file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1)).unwrap();
     let error = rows.find_map(Result::err).expect("a changed file");
     assert!(error.to_string().contains("changed while it was being read"), "{error}");
+}
+
+/// A rollback journal is looked for beside the file a link points to, where SQLite writes it, and
+/// a path that is not a regular file is refused before it is opened (a FIFO would block).
+#[cfg(unix)]
+#[test]
+fn a_journal_beside_a_linked_file_and_a_fifo_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.gpkg");
+    std::fs::copy(fixture("storage.gpkg"), &real).unwrap();
+    let alias = dir.path().join("alias.gpkg");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    journal.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0]);
+    std::fs::write(dir.path().join("real.gpkg-journal"), &journal).unwrap();
+    let error = GpkgTables::open(alias.to_str().unwrap(), StoredTableLimits::default()).unwrap_err();
+    assert!(error.to_string().contains("hot rollback journal"), "{error}");
+    let fifo = dir.path().join("fifo.gpkg");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let error = GpkgTables::open(fifo.to_str().unwrap(), StoredTableLimits::default()).unwrap_err();
+    assert!(error.to_string().contains("not a regular file"), "{error}");
 }
 
 #[cfg(feature = "remote")]

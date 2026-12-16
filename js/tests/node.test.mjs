@@ -4859,7 +4859,7 @@ test("GpkgTables reads stored tables with their SQLite storage classes", { skip:
   const path = "/vsimem/js-gpkg-tables.gpkg";
   terrio.vsiWrite(path, bytes);
   try {
-    assert.equal(terrio.GpkgTables.openPath(path).tables().length, 13);
+    assert.equal(terrio.GpkgTables.openPath(path).tables().length, 14);
   } finally {
     terrio.vsiDelete(path);
   }

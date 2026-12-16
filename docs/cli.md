@@ -44,7 +44,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`footprint`](#footprint) | Compute the exact valid-data footprint of a raster |
 | [`formats`](#formats) | List the formats terrio reads and writes |
 | [`gpkg-repack`](#geopackage-repacking) | Repack a GeoPackage in place |
-| [`gpkg-tables`](#geopackage-stored-tables) | List the stored tables of a GeoPackage or SQLite database, or print a table's rows |
+| [`gpkg-tables`](#geopackage-stored-tables) | List a GeoPackage or SQLite database's stored tables or rows |
 | [`gpkg-validate`](#geopackage-validation) | Validate a self-contained GeoPackage |
 | [`grid`](#grid) | Grid a point cloud into a raster |
 | [`gti-create`](#rastervector-indexes-and-gti-creation) | Create a virtual-raster footprint catalog (GTI) |
@@ -632,8 +632,9 @@ columns are listed, but their rows are refused: their records are not laid out a
 A local file is read as one version of it: a pending write-ahead log or a hot rollback journal is
 refused, as terrio's other GeoPackage readers refuse it, and a change to the file while it is read
 (its length, modification or status-change time, or inode) fails the read. Remote files
-(`https://`, `s3://`, `gs://`, `az://`) are read in place by range requests, which fail when the
-object changes; a remote `-wal` is not looked for. `/vsimem/` files are read as they are. The
+(`https://`, `s3://`, `gs://`, `az://`) are read in place by range requests, and a response
+showing another `ETag` or `Last-Modified` than the open's fails the read; a remote `-wal` is not
+looked for. `/vsimem/` files are read as they are. The
 MCP `gpkg-tables` tool is read-only.
 
 ## convert

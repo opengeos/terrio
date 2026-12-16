@@ -50,7 +50,15 @@ impl Pages {
                 Ok(())
             }
             #[cfg(remote)]
-            Pages::Http { reader, .. } => read(reader, offset, buf),
+            Pages::Http { reader, .. } => {
+                read(reader, offset, buf)?;
+                // A response with another validator than the open's: the pages may come from two
+                // versions of the file.
+                if reader.changed() {
+                    return Err(std::io::Error::other("the remote database changed while it was being read"));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -122,8 +130,12 @@ impl FileDb {
     /// change to the file while it is read (its length, times or inode) fails the read of the
     /// page after it.
     pub(crate) fn open_pinned(path: &std::path::Path, schema_bytes: &mut usize) -> Result<Self> {
+        // A FIFO or device would block or never end: only a regular file is opened.
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(Error::InvalidArgument(format!("{}: not a regular file", path.display())));
+        }
         crate::drivers::sqlite_edit::ensure_no_wal(path)?;
-        if crate::drivers::sqlite_edit::has_hot_journal(path)? {
+        if crate::drivers::sqlite_edit::has_journal_header(path)? {
             return Err(Error::Unsupported(format!(
                 "{}: the database has a hot rollback journal; open it with SQLite to roll it back first",
                 path.display()

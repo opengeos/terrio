@@ -99,6 +99,26 @@ def from_gdal(kind, text):
     return ("text", text or "")
 
 
+def reference_kind(db, name):
+    """How SQLite stores a table, as `gpkg-tables` names it.
+
+    Args:
+        db: The sqlite3 connection.
+        name: The table.
+
+    Returns:
+        str: `virtual`, `without rowid` or `rowid`.
+    """
+    sql = db.execute("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", (name,)).fetchone()[0] or ""
+    if sql.upper().startswith("CREATE VIRTUAL"):
+        return "virtual"
+    try:
+        db.execute(f"SELECT rowid FROM {quote(name)} LIMIT 0")
+    except sqlite3.OperationalError:
+        return "without rowid"
+    return "rowid"
+
+
 def compare(path, terrio, gdal_reference):
     """Compares one database's tables and rows.
 
@@ -127,12 +147,21 @@ def compare(path, terrio, gdal_reference):
         for table in listing["tables"]:
             name = table["name"]
             info = db.execute(f"PRAGMA table_xinfo({quote(name)})").fetchall()
-            if table["kind"] != "rowid" or any(c[6] for c in info):
+            kind = reference_kind(db, name)
+            if table["kind"] != kind:
+                differences.append(f"{name}: kind {table['kind']} != {kind}")
+            # Listed but not read: WITHOUT ROWID and virtual tables, and generated columns.
+            if kind != "rowid" or any(c[6] for c in info):
                 continue
             try:
                 got = terrio_json(terrio, str(path), "--table", name)["rows"]
             except RuntimeError as e:
-                differences.append(f"{name}: {e}")
+                # The fixture's real default of a TEXT column, added by ALTER TABLE, is refused.
+                if not (name == "added_unread" and "default (1.5)" in str(e)):
+                    differences.append(f"{name}: {e}")
+                continue
+            if name == "added_unread":
+                differences.append(f"{name}: read, where its real default of a TEXT column is refused")
                 continue
             want = db.execute(f"SELECT rowid, * FROM {quote(name)} ORDER BY rowid").fetchall()
             got_rows = [(r["rowid"], [tagged(v) for v in r["values"]]) for r in got]

@@ -59,6 +59,7 @@ with connect("storage.gpkg") as db:
         CREATE VIRTUAL TABLE rt USING rtree(id, minx, maxx);
         CREATE TABLE gen(a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL);
         CREATE TABLE st(id INTEGER PRIMARY KEY, x REAL, y ANY) STRICT;
+        CREATE TABLE st_added(a INTEGER) STRICT;
     """)
     rows = [
         (-5, None, 1.0, "12", 123, b""),
@@ -93,13 +94,17 @@ with connect("storage.gpkg") as db:
         "tf REAL DEFAULT '12'",
         "tx NUMERIC DEFAULT 'abc'",
         "nul TEXT",
+        "inf BLOB DEFAULT 1e999",
     ]:
         db.execute(f"ALTER TABLE added ADD COLUMN {column}")
-    db.execute("INSERT INTO added VALUES(3, 'new', 1, 2, 'z', X'00', 'w', 0, 9, 1.5, 4, 5, 6, 'set')")
+    db.execute("INSERT INTO added VALUES(3, 'new', 1, 2, 'z', X'00', 'w', 0, 9, 1.5, 4, 5, 6, 'set', 7)")
     db.execute("INSERT INTO added_unread VALUES(1, 'old')")
     db.execute("ALTER TABLE added_unread ADD COLUMN n TEXT DEFAULT 1.5")
     db.execute("INSERT INTO wr VALUES('k', 1)")
     db.execute("INSERT INTO rt VALUES(1, 0.5, 1.5)")
     db.execute("INSERT INTO gen(a) VALUES(2)")
     db.executemany("INSERT INTO st VALUES(?, ?, ?)", [(1, 2, 2), (2, 2.5, "2"), (3, None, b"\x02")])
+    db.execute("INSERT INTO st_added VALUES(1)")
+    db.execute("ALTER TABLE st_added ADD COLUMN b ANY DEFAULT '000123'")
+    db.execute("ALTER TABLE st_added ADD COLUMN c INTEGER DEFAULT '000123'")
 db.close()

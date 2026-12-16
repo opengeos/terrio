@@ -142,12 +142,23 @@ impl PyGpkgTables {
     }
 }
 
+impl PyStoredRows {
+    /// The rows, unless another thread is reading them: waiting would hold this thread's GIL
+    /// against the one reading, which needs it back.
+    fn lock(&self) -> PyResult<std::sync::MutexGuard<'_, StoredRows<Arc<GpkgTables>>>> {
+        self.rows.try_lock().map_err(|e| match e {
+            std::sync::TryLockError::WouldBlock => invalid("the rows are in use by another thread"),
+            std::sync::TryLockError::Poisoned(_) => invalid("the rows are poisoned"),
+        })
+    }
+}
+
 #[pymethods]
 impl PyStoredRows {
     /// The table's name, as the schema spells it.
     #[getter]
     fn table(&self) -> PyResult<String> {
-        Ok(self.rows.lock().map_err(|_| invalid("the rows are in use"))?.table().to_owned())
+        Ok(self.lock()?.table().to_owned())
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -155,7 +166,7 @@ impl PyStoredRows {
     }
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let mut rows = self.rows.lock().map_err(|_| invalid("the rows are in use"))?;
+        let mut rows = self.lock()?;
         let rows = &mut *rows;
         let Some(row) = py.detach_result(|| rows.next().transpose()).py()? else { return Ok(None) };
         let values = row
