@@ -14885,7 +14885,7 @@ mod tests {
     /// `GDALReprojectImage` (rasterio 1.5.2, one thread, source nodata -9999); its
     /// `GWKResampleOptimizedLanczos()` is 3.13.3's. Each output pixel's centre falls on a source
     /// pixel's, the tap GDAL's stepped positions miss: the windowed sinc's own weights give other
-    /// values.
+    /// values. Both kernel versions, whose scales agree on this affine grid.
     #[test]
     fn a_lanczos_reduction_matches_gdal_bit_for_bit() {
         #[rustfmt::skip]
@@ -14893,20 +14893,22 @@ mod tests {
         let source = raster(30, 30, [2.0, 0.001, 0.0, 45.0, 0.0, -0.001], 4326, |c, r| {
             ((c * 37 + r * 91) % 251) as f64 * 1.25 - 40.0 + c as f64 * 0.13
         });
-        let options = WarpOptions {
-            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
-            resampling: Resampling::Lanczos,
-            size: Some((10, 10)),
-            grid_invariant: false,
-            kernel_version: KernelVersion::Gdal313,
-            ..Default::default()
-        };
-        let out = warp(&[&source], &options).unwrap().raster;
-        assert_eq!((out.x_min, out.cols, out.rows), (2.0, 10, 10));
-        assert!((out.cell_size_x - 0.003).abs() < 1e-15 && (out.cell_size_y - 0.003).abs() < 1e-15);
-        let RasterData::F32(values) = &out.data else { panic!("expected Float32, got {:?}", out.data.data_type()) };
-        let bits: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
-        assert_eq!(bits, GDAL_LANCZOS_10);
+        for kernel_version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+            let options = WarpOptions {
+                dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+                resampling: Resampling::Lanczos,
+                size: Some((10, 10)),
+                grid_invariant: false,
+                kernel_version,
+                ..Default::default()
+            };
+            let out = warp(&[&source], &options).unwrap().raster;
+            assert_eq!((out.x_min, out.cols, out.rows), (2.0, 10, 10));
+            assert!((out.cell_size_x - 0.003).abs() < 1e-15 && (out.cell_size_y - 0.003).abs() < 1e-15);
+            let RasterData::F32(values) = &out.data else { panic!("expected Float32, got {:?}", out.data.data_type()) };
+            let bits: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(bits, GDAL_LANCZOS_10, "{kernel_version:?}");
+        }
     }
 
     /// `warp_row_with`'s lean loop, which samples a point inside its chunk's window on the first
