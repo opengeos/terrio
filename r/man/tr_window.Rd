@@ -27,7 +27,8 @@ tr_window(
 \item{overview}{Optional overview level, counted from 0 as in GDAL and
 \code{\link[=tr_overviews]{tr_overviews()}} (\code{NULL} for full resolution).}
 
-\item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE}.}
+\item{unscale}{Logical; apply band scale/offset metadata when \code{TRUE} (which
+promotes scaled output pixels to \code{float64}).}
 }
 \value{
 A \code{terrio_rast} covering the requested window.

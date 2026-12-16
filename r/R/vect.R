@@ -63,7 +63,7 @@
       })
     } else {
       stop(
-        "This vector was built in memory and did not survive `saveRDS()`/`readRDS()`. ",
+        "This vector was built in memory, or derived from another, and did not survive `saveRDS()`/`readRDS()`. ",
         "Write it with `tr_write()` before saving, and save the file path.",
         call. = FALSE
       )
@@ -275,6 +275,12 @@ tr_vect <- function(
 }
 
 .vect_from_wkb_and_df <- function(wkb_list, attr_df, crs = "", layer_name = "layer") {
+  if (ncol(attr_df) > 0L && nrow(attr_df) != length(wkb_list)) {
+    stop(
+      sprintf("Attribute row count (%d) does not match geometry count (%d).", nrow(attr_df), length(wkb_list)),
+      call. = FALSE
+    )
+  }
   n_cols <- ncol(attr_df)
   col_names <- if (n_cols > 0L) as.character(colnames(attr_df)) else character()
   col_types <- character(n_cols)
@@ -329,7 +335,9 @@ tr_list_layers <- function(x) {
     return(.vect_handle(x)$layer_names())
   }
   if (is.character(x) && length(x) == 1L) {
-    return(tr_list_layers_impl(normalizePath(x, mustWork = TRUE)))
+    src <- x[1L]
+    norm_path <- if (file.exists(src)) normalizePath(src, mustWork = TRUE) else src
+    return(tr_list_layers_impl(norm_path))
   }
   stop("`tr_list_layers()` expects a file path or `terrio_vect`.", call. = FALSE)
 }

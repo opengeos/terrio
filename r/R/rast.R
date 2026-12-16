@@ -570,7 +570,8 @@ tr_info <- function(x, stats = FALSE) {
 #' @param bands Optional 1-based integer band indices (or band names).
 #' @param overview Optional overview level, counted from 0 as in GDAL and
 #'   [tr_overviews()] (`NULL` for full resolution).
-#' @param unscale Logical; apply band scale/offset metadata when `TRUE`.
+#' @param unscale Logical; apply band scale/offset metadata when `TRUE` (which
+#'   promotes scaled output pixels to `float64`).
 #' @return A `terrio_rast` covering the requested window.
 #' @export
 #' @examples
