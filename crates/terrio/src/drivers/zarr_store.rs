@@ -599,7 +599,7 @@ impl Node {
         };
         // A server ignores what it does not know of a query: `main` would be read.
         let revision =
-            matches!(&base, RemoteBase::Url { query, .. } if ["?branch=", "?tag=", "?snapshot="].iter().any(|r| query.starts_with(r)));
+            matches!(&base, RemoteBase::Url { query, .. } if ["?branch=", "?tag=", "?snapshot="].iter().any(|r| query.contains(r)));
         let icechunk = |key: String| {
             if revision {
                 return Err(crate::Error::InvalidArgument(

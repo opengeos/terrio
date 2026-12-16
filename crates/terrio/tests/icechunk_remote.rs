@@ -74,7 +74,11 @@ fn a_branch_a_tag_or_a_commit_is_read() {
         assert!(arrays.contains(&format!("ZARR:\"/vsiicechunk/{{{url}/a.icechunk?tag=v1}}\":/dem")), "{arrays:?}");
         assert!(!arrays.concat().contains("SECRET"));
         // Without the prefix, a server would ignore the revision.
-        for name in [format!("{url}/a.icechunk?tag=v1"), format!("ZARR:\"{url}/a.icechunk?branch=old\":/dem")] {
+        for query in ["?tag=v1", "?branch=old", "?sig=SECRET?tag=v1"] {
+            let name = format!("ZARR:\"{url}/a.icechunk{query}\":/dem");
+            assert!(pixels(&name).unwrap_err().to_string().contains("starts with ICECHUNK:"), "{query}");
+        }
+        for name in [format!("{url}/a.icechunk?tag=v1"), format!("{url}/a.icechunk?sig=SECRET?snapshot={first}")] {
             let error = pixels(&name).unwrap_err().to_string();
             assert!(error.contains("starts with ICECHUNK:"), "{error}");
         }
