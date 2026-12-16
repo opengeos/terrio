@@ -768,10 +768,10 @@ impl Transformer {
                 return Err(err);
             }
         };
-        if let Err(err) = self.check_policy() {
-            self.inner.restore_diagnostics_on_error(before);
-            return Err(err);
-        }
+        // Every coordinate call above propagates `ONLY_BEST=YES` / `ALLOW_BALLPARK=NO` directly;
+        // avoid `check_policy()` here so a concurrent failing call on a shared `Transformer`
+        // cannot spuriously fail this call via shared diagnostic bits.
+        self.flush_warnings();
         Ok(out)
     }
     /// The coordinate operation [`Transformer::transform_3d`] uses for a point (see the

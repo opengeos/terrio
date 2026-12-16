@@ -707,6 +707,46 @@ def test_shared_transformer_concurrent_threads() -> None:
         assert res == expected[offset::4]
 
 
+def test_shared_only_best_transformer_concurrent_refusal_does_not_fail_good_batch() -> None:
+    import threading
+    import warnings
+    from concurrent.futures import ThreadPoolExecutor
+
+    terrio.set_network_enabled(False)
+    terrio.set_grid_search_paths([])
+    try:
+        tx = terrio.Transformer("EPSG:25832", "EPSG:31467", only_best=True)
+        in_grid = terrio.Geometry.from_wkt("POINT (565000 5935000)").to_wkb()
+        good_batch = [terrio.Geometry.from_wkt(f"POINT ({i} {i})").to_wkb() for i in range(64)]
+        expected_good = tx.transform_wkb(good_batch)
+        barrier = threading.Barrier(2)
+
+        def fail_loop() -> int:
+            barrier.wait()
+            refusals = 0
+            for _ in range(100):
+                with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*de_adv_BETA2007"):
+                    tx.transform_wkb(in_grid)
+                refusals += 1
+            return refusals
+
+        def good_loop() -> None:
+            barrier.wait()
+            for _ in range(100):
+                assert tx.transform_wkb(good_batch) == expected_good
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_bad = pool.submit(fail_loop)
+                f_good = pool.submit(good_loop)
+                assert f_bad.result() == 100
+                f_good.result()
+    finally:
+        terrio.set_grid_search_paths(None)
+        terrio.set_network_enabled(None)
+
+
 def test_unsupported_iso_wkb_types_raise_unsupported_error() -> None:
     ring = struct.pack("<I", 4) + b"".join(
         struct.pack("<dd", *p) for p in [(0, 0), (1, 0), (1, 1), (0, 0)]

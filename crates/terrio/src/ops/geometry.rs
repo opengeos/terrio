@@ -385,10 +385,9 @@ pub fn reproject_wkb_many_with_transformer<B: AsRef<[u8]> + Sync>(
             return Err(err);
         }
     };
-    if let Err(err) = t.check_policy() {
-        t.restore_diagnostics_on_error(before);
-        return Err(err);
-    }
+    // Every coordinate call above propagates `ONLY_BEST=YES` / `ALLOW_BALLPARK=NO` directly;
+    // avoid `check_policy()` here so a concurrent failing call on a shared `Transformer` cannot
+    // spuriously fail this batch via shared diagnostic bits.
     t.flush_warnings();
     Ok(out)
 }
