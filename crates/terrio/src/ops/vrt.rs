@@ -1558,43 +1558,48 @@ pub(crate) fn gdal_average_with_origin(
         [x0 - ox, y0 - oy, x1 - ox, y1 - oy]
     });
     let cover = s.cover();
-    for (dst, src) in gdal_chunks(s, req_off, ratio, out, 0) {
-        let [dx0, dy0, nx, ny] = dst;
-        // Chunks outside the rows read: the whole output's chunks, so that each pixel is computed
-        // as for the whole output (the chunk's validity decides how it is averaged).
-        if dy0 >= rows.end || dy0 + ny <= rows.start {
-            continue;
+    struct SrcX {
+        x0: i64,
+        x1: i64,
+        left: f64,
+        right: f64,
+        full: f64,
+        empty: bool,
+    }
+    /// The source columns of a column of chunks, the same for each of its chunks.
+    struct Columns {
+        spacing_two: bool,
+        xs: Vec<SrcX>,
+    }
+    /// A chunk of the output, and what its rows are averaged with.
+    struct Chunk {
+        /// Its destination window.
+        dst: [usize; 4],
+        masked: bool,
+        /// Its source rows, request-relative.
+        ry: (i64, i64),
+        /// The index of its [`Columns`].
+        column: usize,
+    }
+    // The whole output's chunks that hold rows read, so that each pixel is computed as for the
+    // whole output (the chunk's validity decides how it is averaged).
+    let mut chunks = gdal_chunks(s, req_off, ratio, out, 0);
+    chunks.retain(|(dst, _)| dst[1] < rows.end && dst[1] + dst[3] > rows.start);
+    // A chunk's source window within the rectangles read.
+    let within = |[x0, y0, x1, y1]: [usize; 4]| {
+        if clip.is_none() {
+            return [x0, y0, x1, y1];
         }
-        let [mut cx0, mut cy0, mut cx1, mut cy1] = src;
-        if clip.is_some() {
-            (cx0, cy0) = (cx0.max(cover[0]), cy0.max(cover[1]));
-            (cx1, cy1) = (cx1.min(cover[2]).max(cx0), cy1.min(cover[3]).max(cy0));
-        }
-        // GDAL reads the chunk's mask: all valid, it averages without one; none valid, nodata.
-        let mut any_valid = false;
-        let mut all_valid = true;
-        for y in cy0..cy1 {
-            for x in cx0..cx1 {
-                let v = valid(x, y);
-                any_valid |= v;
-                all_valid &= v;
-            }
-        }
-        if !any_valid {
-            continue;
-        }
-        let masked = !all_valid;
+        let (x0, y0) = (x0.max(cover[0]), y0.max(cover[1]));
+        [x0, y0, x1.min(cover[2]).max(x0), y1.min(cover[3]).max(y0)]
+    };
+    // Chunks come row by row, each row cut at the same columns.
+    let across = chunks.iter().take_while(|(dst, _)| dst[1] == chunks[0].0[1]).count();
+    let columns = crate::par::map_range(across, |k| {
+        let ([dx0, _, nx, _], src) = chunks[k];
+        let [cx0, _, cx1, _] = within(src);
         // Request-relative chunk bounds.
         let (rx0, rx1) = (cx0 as i64 + source_origin.0, cx1 as i64 + source_origin.0);
-        let (ry0, ry1) = (cy0 as i64 + source_origin.1, cy1 as i64 + source_origin.1);
-        struct SrcX {
-            x0: i64,
-            x1: i64,
-            left: f64,
-            right: f64,
-            full: f64,
-            empty: bool,
-        }
         let mut spacing_two = true;
         let mut last_x1 = -1i64;
         let xs: Vec<SrcX> = (dx0..dx0 + nx)
@@ -1627,10 +1632,38 @@ pub(crate) fn gdal_average_with_origin(
                 SrcX { x0, x1, left, right, full, empty: clipped && b <= a }
             })
             .collect();
-        // Absolute source coordinates of request-relative ones.
-        let ax = |x: i64| (x - source_origin.0) as usize;
-        let ay = |y: i64| (y - source_origin.1) as usize;
-        for j in dy0.max(rows.start)..(dy0 + ny).min(rows.end) {
+        Columns { spacing_two, xs }
+    });
+    let chunks = crate::par::map_range(chunks.len(), |k| {
+        let (dst, src) = chunks[k];
+        let [cx0, cy0, cx1, cy1] = within(src);
+        // GDAL reads the chunk's mask: all valid, it averages without one; none valid, nodata.
+        let mut any_valid = false;
+        let mut all_valid = true;
+        for y in cy0..cy1 {
+            for x in cx0..cx1 {
+                let v = valid(x, y);
+                any_valid |= v;
+                all_valid &= v;
+            }
+        }
+        any_valid.then(|| Chunk {
+            dst,
+            masked: !all_valid,
+            ry: (cy0 as i64 + source_origin.1, cy1 as i64 + source_origin.1),
+            column: k % across,
+        })
+    });
+    // Absolute source coordinates of request-relative ones.
+    let ax = |x: i64| (x - source_origin.0) as usize;
+    let ay = |y: i64| (y - source_origin.1) as usize;
+    crate::par::chunks_mut(&mut res, ow, |k, line| {
+        let j = rows.start + k;
+        for &Chunk { dst: [dx0, dy0, nx, ny], masked, ry: (ry0, ry1), column } in chunks.iter().flatten() {
+            if !(dy0..dy0 + ny).contains(&j) {
+                continue;
+            }
+            let &Columns { spacing_two, ref xs } = &columns[column];
             let a = delta.1 + (j as f64 + o[1]) * ratio.1;
             let b = delta.1 + (j as f64 + o[1] + 1.) * ratio.1;
             let (a, b, clipped) = match clip {
@@ -1646,7 +1679,6 @@ pub(crate) fn gdal_average_with_origin(
                 y1 += 1;
             }
             y1 = y1.min(ry1);
-            let line = &mut res[(j - rows.start) * ow..(j - rows.start + 1) * ow];
             if spacing_two && !clipped && y1 == y0 + 2 && !masked {
                 // A factor of two without nodata.
                 let (r0, r1) = (ay(y0), ay(y0 + 1));
@@ -1775,7 +1807,7 @@ pub(crate) fn gdal_average_with_origin(
                 line[dx0 + c] = Some(replace(v));
             }
         }
-    }
+    });
     Ok(res)
 }
 
@@ -2303,6 +2335,65 @@ mod tests {
         let mut out = vec![-1.0; 4];
         r.read(2, 2, &mut out, |v| v).unwrap();
         assert_eq!(out, vec![2.5, 4.5, 10.5, 12.5]);
+    }
+
+    /// An average over several of GDAL's chunks, with and without nodata among them, is the same on
+    /// several threads as on one, whole and by ranges of rows: at a factor of two and at others, in
+    /// each working type, and within rectangles that cut pixels.
+    #[test]
+    fn an_average_on_several_threads_is_the_average_on_one() {
+        use crate::ops::BandView;
+        let (w, h) = (2100usize, 1300usize);
+        // Nodata over a whole chunk, over part of another, and none elsewhere.
+        let values: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let holed = (x < 1100 && y < 1100) || (x > 2000 && i % 3 == 0);
+                if holed { 0 } else { ((i * 7919) % 60_000) as u16 + 1 }
+            })
+            .collect();
+        let valid: Vec<bool> = values.iter().map(|&v| v != 0).collect();
+        let f32s: Vec<f32> = values.iter().map(|&v| f32::from(v) / 7.0).collect();
+        let f64s: Vec<f64> = values.iter().map(|&v| f64::from(v) / 7.0).collect();
+        let types = [(BandView::U16(&values), DataType::U16), (BandView::F32(&f32s), DataType::F32), (BandView::F64(&f64s), DataType::F64)];
+        let whole = [0.0, 0.0, w as f64, h as f64];
+        for (dw, dh, src_rect, within_rects) in [
+            (w / 2, h / 2, whole, false),
+            (700, 500, whole, false),
+            (333, 217, whole, false),
+            (w / 2, h / 2, [10.3, 7.6, 2050.5, 1250.2], true),
+        ] {
+            for ((view, src_type), valid) in types.iter().flat_map(|t| [(t, None), (t, Some(&valid[..]))]) {
+                let dst_rect = if within_rects { [3.4, 2.7, 1000.5, 600.1] } else { [0.0, 0.0, dw as f64, dh as f64] };
+                let read = SourceRead {
+                    values: *view,
+                    valid,
+                    width: w,
+                    height: h,
+                    row0: 0,
+                    src_type: *src_type,
+                    src_rect,
+                    dst_rect,
+                    resampling: Resampling::Average,
+                    working_float: false,
+                    invalid_value: valid.map(|_| 0.0),
+                    within_rects,
+                };
+                let rows = |rows: std::ops::Range<usize>| {
+                    let mut out = vec![-1.0; dw * rows.len()];
+                    read.read_rows(dw, dh, rows, &mut out, |v| v).unwrap();
+                    out
+                };
+                let what = format!("{dw}x{dh} {src_type:?} nodata {} within {within_rects}", valid.is_some());
+                let one = crate::par::with_thread_limit(1, || rows(0..dh));
+                // The rectangles leave the pixels around them unwritten, and only those.
+                assert_eq!(one.contains(&-1.0), within_rects, "{what}");
+                assert!(one.iter().any(|v| *v > 0.0), "{what}");
+                assert!(one == rows(0..dh), "{what}");
+                let cut = dh / 3;
+                assert!(one == [rows(0..cut), rows(cut..dh)].concat(), "{what}, by rows");
+            }
+        }
     }
 
     /// Interpolating kernels weigh nodata pixels as GDAL does: each source row is averaged over

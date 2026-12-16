@@ -13,6 +13,20 @@
 use super::curve;
 use super::error::{GeoError, VectorResult as Result};
 
+/// Options for decoding ISO WKB and PostGIS EWKB geometries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WkbReadOptions {
+    /// Emit a `"WKB: non-closed ring detected"` warning when a polygon or curve-polygon ring
+    /// does not repeat its opening coordinate (default `true`).
+    pub warn_unclosed_ring: bool,
+}
+
+impl Default for WkbReadOptions {
+    fn default() -> Self {
+        Self { warn_unclosed_ring: true }
+    }
+}
+
 // ── Coordinate ────────────────────────────────────────────────────────────────
 
 /// A 2-, 3-, or 4-D coordinate.
@@ -621,7 +635,11 @@ impl Geometry {
             return Ok(self.clone());
         }
         let t = crate::crs::Transformer::with_options(src, dst, options)?;
-        t.transform_geometry(self)
+        let res = t.transform_geometry(self);
+        if res.is_err() {
+            t.suppress_warnings_on_drop();
+        }
+        res
     }
 
     /// Returns `true` if geometry has no coordinates/components.
@@ -774,7 +792,13 @@ impl Geometry {
 
     /// Decode from ISO WKB or EWKB.
     pub fn from_wkb(data: &[u8]) -> Result<Self> {
-        crate::drivers::vector::wkb::from_wkb_result(data)
+        Self::from_wkb_with_options(data, &WkbReadOptions::default())
+    }
+
+    /// Decode from ISO WKB or EWKB using `options` (for example `warn_unclosed_ring: false` to
+    /// skip the non-closed ring warning once the caller has already validated the geometry).
+    pub fn from_wkb_with_options(data: &[u8], options: &WkbReadOptions) -> Result<Self> {
+        crate::drivers::vector::wkb::from_wkb_result(data, options.warn_unclosed_ring)
     }
 
     /// Encode to little-endian PostGIS EWKB, preserving circular-arc curves, Z/M dimensions, and
@@ -790,7 +814,12 @@ impl Geometry {
     /// `srid` is `Some(srid)` when the outermost EWKB header carries the SRID flag
     /// (`0x2000_0000`), and `None` otherwise. Rejects invalid byte orders and trailing bytes.
     pub fn from_ewkb(data: &[u8]) -> Result<(Self, Option<i32>)> {
-        crate::drivers::vector::wkb::from_ewkb_result(data)
+        Self::from_ewkb_with_options(data, &WkbReadOptions::default())
+    }
+
+    /// Decode from ISO WKB or PostGIS EWKB using `options`.
+    pub fn from_ewkb_with_options(data: &[u8], options: &WkbReadOptions) -> Result<(Self, Option<i32>)> {
+        crate::drivers::vector::wkb::from_ewkb_result(data, options.warn_unclosed_ring)
     }
 
     // ── GeoPackage WKB (GP header + ISO WKB) ─────────────────────────────────

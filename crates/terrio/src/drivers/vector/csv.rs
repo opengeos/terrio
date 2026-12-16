@@ -259,6 +259,12 @@ pub(crate) struct CsvStream {
 }
 
 impl CsvStream {
+    /// Whether any row has a geometry, or the file has coordinate columns: a CSV without either has
+    /// no geometry field.
+    pub(crate) fn has_geometry_field(&self) -> bool {
+        self.decoder.has_geometry || self.layer.geom_type.is_some()
+    }
+
     /// Opens a CSV file, scanning it once.
     pub(crate) fn open(path: &str, options: &CsvOptions) -> Result<Self> {
         let options = file_options(path, options);

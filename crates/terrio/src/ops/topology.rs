@@ -249,8 +249,10 @@ pub fn validity(layer: &Layer) -> Layer {
 /// Repairs invalid polygons with an odd-even triangulated fill, possibly returning a
 /// MultiPolygon. Collapsed area parts are dropped; fully collapsed polygons become empty
 /// MultiPolygons. Degenerate lines become empty lines. Collections are repaired recursively.
-/// Already-valid geometries retain Z/M exactly; repaired geometry is XY-only. Null geometries,
-/// attributes and IDs are preserved. Non-finite XY or a failed repair returns an error.
+/// Already-valid geometries (including curved geometries) are returned unchanged and retain Z/M
+/// exactly; invalid curved geometries are linearized before repair, and repaired geometry is
+/// XY-only. Null geometries, attributes and IDs are preserved. Non-finite XY or a failed repair
+/// returns an error.
 ///
 /// ```no_run
 /// let ds = terrio::open_vector("polygons.gpkg", &Default::default())?;
@@ -353,6 +355,7 @@ fn collapsed_reason(g: &Geometry) -> Option<String> {
     match g {
         Geometry::Polygon { exterior, interiors } => ring(exterior).or_else(|| interiors.iter().find_map(ring)),
         Geometry::MultiPolygon(ps) => ps.iter().find_map(|(e, i)| ring(e).or_else(|| i.iter().find_map(ring))),
+        Geometry::CurvePolygon { .. } | Geometry::MultiSurface(_) => collapsed_reason(&g.to_linear()),
         Geometry::GeometryCollection(gs) => gs.iter().find_map(collapsed_reason),
         _ => None,
     }
@@ -426,9 +429,17 @@ fn repair(g: &Geometry) -> Result<Geometry> {
             let p = polygons(g, 0)?.make_valid().map_err(|e| Error::InvalidData(format!("polygon repair failed: {e}")))?;
             from_polygons(p)
         }
+        Geometry::CurvePolygon { .. } | Geometry::MultiSurface(_) => {
+            let linear = g.to_linear();
+            let p = polygons(&linear, 0)?.make_valid().map_err(|e| Error::InvalidData(format!("polygon repair failed: {e}")))?;
+            from_polygons(p)
+        }
         Geometry::LineString(cs) => Geometry::LineString(clean_line(cs, 0.0, false)?),
         Geometry::MultiLineString(lines) => {
             Geometry::MultiLineString(lines.iter().map(|l| clean_line(l, 0.0, false)).collect::<Result<_>>()?)
+        }
+        Geometry::CircularString(_) | Geometry::CompoundCurve(_) | Geometry::MultiCurve(_) => {
+            return repair(&g.to_linear());
         }
         Geometry::GeometryCollection(gs) => Geometry::GeometryCollection(
             gs.iter().map(repair).collect::<Result<Vec<_>>>()?.into_iter().filter(|g| !g.all_coords().is_empty()).collect(),

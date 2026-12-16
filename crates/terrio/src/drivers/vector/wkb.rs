@@ -20,12 +20,13 @@ pub(crate) fn unsupported_wkb_type_name(base: u32) -> Option<&'static str> {
 /// Decodes supported WKB and EWKB directly, allocating coordinate vectors at their final size.
 /// Unlike `Geometry::from_wkb`, this skips EWKB SRIDs and rejects reserved type bits explicitly.
 pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
-    from_wkb_result(b).ok()
+    from_wkb_result(b, true).ok()
 }
 
 /// Decodes supported WKB and EWKB, distinguishing known unsupported ISO WKB geometry types
-/// (such as `PolyhedralSurface`, `TIN`, and `Triangle`) from malformed bytes.
-pub(crate) fn from_wkb_result(b: &[u8]) -> VectorResult<Geometry> {
+/// (such as `PolyhedralSurface`, `TIN`, and `Triangle`) from malformed bytes, and optionally
+/// suppressing the non-closed ring warning.
+pub(crate) fn from_wkb_result(b: &[u8], warn_unclosed_ring: bool) -> VectorResult<Geometry> {
     let mut reader = Wkb {
         b,
         pos: 0,
@@ -47,18 +48,19 @@ pub(crate) fn from_wkb_result(b: &[u8]) -> VectorResult<Geometry> {
         }
         return Err(GeoError::InvalidWkb { offset: 0, msg: "invalid or unsupported WKB geometry".into() });
     };
-    if reader.unclosed_ring {
+    if warn_unclosed_ring && reader.unclosed_ring {
         crate::warnings::warn("WKB: non-closed ring detected".into());
     }
     Ok(geom)
 }
 
-/// Decodes little-endian or big-endian ISO WKB or PostGIS EWKB, returning `(geometry, srid)`.
+/// Decodes little-endian or big-endian ISO WKB or PostGIS EWKB, returning `(geometry, srid)`,
+/// optionally suppressing the non-closed ring warning.
 ///
 /// Rejects invalid byte-order markers and trailing bytes. `srid` is `Some(srid)` when the
 /// outermost EWKB header sets the SRID flag (`0x2000_0000`), and `None` for ISO WKB or EWKB
 /// without an embedded SRID.
-pub(crate) fn from_ewkb_result(b: &[u8]) -> VectorResult<(Geometry, Option<i32>)> {
+pub(crate) fn from_ewkb_result(b: &[u8], warn_unclosed_ring: bool) -> VectorResult<(Geometry, Option<i32>)> {
     let mut reader = Wkb {
         b,
         pos: 0,
@@ -83,7 +85,7 @@ pub(crate) fn from_ewkb_result(b: &[u8]) -> VectorResult<(Geometry, Option<i32>)
     if reader.pos != b.len() {
         return Err(GeoError::InvalidWkb { offset: reader.pos, msg: "invalid or unsupported EWKB geometry".into() });
     }
-    if reader.unclosed_ring {
+    if warn_unclosed_ring && reader.unclosed_ring {
         crate::warnings::warn("WKB: non-closed ring detected".into());
     }
     Ok((geom, reader.srid))

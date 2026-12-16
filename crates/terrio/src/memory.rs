@@ -2006,6 +2006,29 @@ mod tests {
         assert_eq!(back.layers[0].crs_epsg(), Some(4326));
     }
 
+    /// A GeoPackage attribute table read from memory keeps its rows under a spatial filter, as a
+    /// local file does and as GDAL does for a layer without a geometry field: through the
+    /// GeoPackage reader's own filter and through the shared one a URL's bytes take.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn geopackage_attribute_table_in_memory_ignores_the_spatial_filter() {
+        use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Layer};
+        let mut layer = Layer::new("rows");
+        layer.add_field(FieldDef::new("id", FieldType::Integer));
+        for id in 0..3 {
+            let mut f = Feature::new();
+            f.attributes = vec![FieldValue::Integer(id)];
+            layer.features.push(f);
+        }
+        let bytes = codec::write_vector(&[layer], VectorDriver::GPKG, &Default::default()).unwrap();
+        let bytes_again = bytes.clone();
+        let options = crate::VectorOpenOptions { spatial_filter: Some((0.0, 0.0, 1.0, 1.0)), ..Default::default() };
+        let Dataset::Vector(v) = codec::open(bytes, "rows.gpkg", &options).unwrap() else { panic!() };
+        assert_eq!(v.layers[0].features.len(), 3);
+        let layers = crate::drivers::vector::read_bytes(bytes_again, "rows.gpkg", VectorDriver::GPKG, &options).unwrap().unwrap();
+        assert_eq!(layers[0].features.len(), 3);
+    }
+
     #[test]
     fn jpeg2000_codec_round_trips() {
         for (bands, dt) in [(1, DataType::I16), (3, DataType::U8), (2, DataType::U16)] {

@@ -124,6 +124,36 @@ trait FeatureSource: Send {
     }
 }
 
+/// The features of a source that reads every feature, kept when their geometry's envelope
+/// intersects `rect` (corners in any order), as [`crate::drivers::vector::read`] keeps them: what
+/// a stream of a format without its own spatial filter yields under one.
+struct EnvelopeSource {
+    inner: Box<dyn FeatureSource>,
+    rect: (f64, f64, f64, f64),
+}
+
+impl FeatureSource for EnvelopeSource {
+    fn filter_attributes(&mut self, expression: &crate::ops::sql::Expression) -> Result<()> {
+        self.inner.filter_attributes(expression)
+    }
+    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        while let Some(mut batch) = self.inner.next_batch()? {
+            batch.retain(|f| f.geometry.as_ref().is_some_and(|g| crate::ops::vector_filter::bbox_intersects(g, self.rect)));
+            if !batch.is_empty() {
+                return Ok(Some(batch));
+            }
+        }
+        Ok(None)
+    }
+    fn set_batch_bytes(&mut self, bytes: usize) {
+        self.inner.set_batch_bytes(bytes);
+    }
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        let rect = self.rect;
+        Some(self.inner.reopen()?.map(|inner| Box::new(EnvelopeSource { inner, rect }) as Box<dyn FeatureSource>))
+    }
+}
+
 /// The features of a source that reads a local copy of a remote file, which lives as long as the
 /// source does.
 struct UrlSource {
@@ -681,11 +711,13 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         return open_interlis(path, options, batch);
     }
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    let mut has_geometry_field = true;
     let (layer, source): (Layer, Box<dyn FeatureSource>) = match driver {
         VectorDriver::GeoJSON => open_geojson(path, stem, batch)?,
         VectorDriver::GeoJSONSeq => open_geojson_seq(path, stem, batch)?,
         VectorDriver::CSV => {
             let s = csv::CsvStream::open(path, &options.csv)?;
+            has_geometry_field = s.has_geometry_field();
             (s.layer.clone(), Box::new(CsvSource { s, batch }))
         }
         VectorDriver::Shapefile => open_shapefile(path, options, batch)?,
@@ -697,6 +729,14 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
             (s.layer.clone(), Box::new(ParquetSource(s)))
         }
         d => return Err(Error::Unsupported(format!("the {} driver is not read as a stream", d.name()))),
+    };
+    // GeoJSON and CSV streams have no spatial filter of their own; a CSV without coordinates has
+    // no geometry field and keeps its rows, as `open_vector` reads it.
+    let source = match options.spatial_filter {
+        Some(rect) if has_geometry_field && matches!(driver, VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV) => {
+            Box::new(EnvelopeSource { inner: source, rect }) as Box<dyn FeatureSource>
+        }
+        _ => source,
     };
     // Selected by the name the file gives, before a placeholder takes the file's stem, as
     // `open_vector` selects it (the stem selects a single layer either way).
@@ -880,8 +920,13 @@ fn open_gml(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec
         .into_iter()
         .map(|stream| {
             let layer = crate::dataset::fix_layer(stream.layer, path, VectorDriver::GML);
-            let source = GmlSource { features: stream.features, batch, bytes: source_bytes(CHUNK_BYTES) };
-            let mut reader = FeatureReader::new(layer, Box::new(source)).with_range(options);
+            let source: Box<dyn FeatureSource> = Box::new(GmlSource { features: stream.features, batch, bytes: source_bytes(CHUNK_BYTES) });
+            // Filtered before the range, as `open_vector` reads a local GML file.
+            let source = match options.spatial_filter {
+                Some(rect) => Box::new(EnvelopeSource { inner: source, rect }),
+                None => source,
+            };
+            let mut reader = FeatureReader::new(layer, source).with_range(options);
             reader.int64_fields = stream.wide_fields.into_iter().collect();
             reader
         })

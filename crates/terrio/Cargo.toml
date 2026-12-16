@@ -255,6 +255,11 @@ name = "merged"
 path = "tests/merged/main.rs"
 
 [[test]]
+name = "vector_open_filters"
+path = "tests/vector_open_filters.rs"
+required-features = ["flatgeobuf", "sqlite"]
+
+[[test]]
 name = "flatgeobuf_remote_open_vector"
 path = "tests/flatgeobuf_remote_open_vector.rs"
 required-features = ["flatgeobuf"]
@@ -383,6 +388,10 @@ path = "tests/hecras_corpus.rs"
 [[test]]
 name = "hgt_allow_list"
 path = "tests/hgt_allow_list.rs"
+
+[[test]]
+name = "warp_band_info"
+path = "tests/warp_band_info.rs"
 
 [[test]]
 name = "lazy_assign"
