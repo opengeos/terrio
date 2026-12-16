@@ -206,9 +206,9 @@ class _AssetReader:
 
         # A read waits for the network most of its time, so several files are read at once, within
         # the threads terrio may use: one, or Pyodide, which cannot start any, takes none.
-        limit = _terrio._scoped_thread_limit()
-        limits = (limit, _terrio.max_threads(), _BLOCK_THREADS, len(covering))
-        workers = min(n for n in limits if n is not None)
+        limits = (_terrio._scoped_thread_limit(), _terrio.max_threads())
+        limit = min((n for n in limits if n is not None), default=None)
+        workers = min(limit or _BLOCK_THREADS, _BLOCK_THREADS, len(covering))
         if workers < 2 or sys.platform == "emscripten":
             for step, box in covering:
                 place(step, box)
@@ -217,7 +217,7 @@ class _AssetReader:
 
         def one(step: int, box: tuple[int, int, int, int]) -> None:
             with contextlib.ExitStack() as scope:
-                for options in callers:  # the caller's Envs and limit, in this pool thread too
+                for options in callers:  # this thread's Envs and limit, in the pool's threads too
                     scope.enter_context(Env(**options))
                 if limit is not None:
                     scope.enter_context(thread_limit(limit // workers))

@@ -5,6 +5,7 @@ tiles); their pixels are compared with `open_rasterio` of the same files, window
 the cube's grid.
 """
 
+import contextlib
 import copy
 import re
 import threading
@@ -1209,9 +1210,10 @@ def test_an_error_in_one_of_several_reads_is_raised(items, tmp_path):
         txr.open_stac(items, ["red"], chunks=-1).red.compute()
 
 
+@pytest.mark.parametrize("whole_process", [False, True])
 @pytest.mark.parametrize("limit, reads, native", [(1, 1, 1), (2, 2, 1), (6, 3, 2)])
-def test_several_reads_stay_under_the_callers_thread_limit(
-    items, monkeypatch, limit, reads, native
+def test_several_reads_share_the_thread_limit(
+    items, monkeypatch, limit, reads, native, whole_process
 ):
     at_once, most, limits = 0, 0, set()
     lock, real = threading.Lock(), _stac._AssetReader._read
@@ -1232,9 +1234,12 @@ def test_several_reads_stay_under_the_callers_thread_limit(
     assert len(items) == 3
     red = txr.open_stac(items, ["red"], chunks=-1).red
     monkeypatch.setattr(_stac._AssetReader, "_read", read)
-    with terrio.thread_limit(limit):
+    if whole_process:  # `set_max_threads` can be called once per process
+        monkeypatch.setattr(_terrio, "max_threads", lambda: limit)
+    with contextlib.nullcontext() if whole_process else terrio.thread_limit(limit):
         red.compute(scheduler="synchronous")
-    assert (most, limits) == (reads, {native})
+    assert most == reads
+    assert limits == {None if whole_process and reads == 1 else native}
 
 
 def test_several_reads_are_cancelled_with_the_callers_scope(items):

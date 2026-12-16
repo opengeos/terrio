@@ -149,7 +149,7 @@ cube.red.mean("time").compute()
   or 0), and the CRS is the `spatial_ref` grid mapping.
 - `chunks=True` puts one time step in a chunk. For a reduction over time, such as a median, put them
   all in one, `chunks={"time": -1, "y": 1024, "x": 1024}`: a chunk reads up to 8 files at once (16
-  over all the chunks being computed), within `terrio.thread_limit`.
+  over all the chunks being computed), within the process's `terrio.set_max_threads`.
 - `masked=True` masks nodata values (each item's `raster:bands` nodata, else that of the first
   item's file; not alpha bands or internal masks) and pixels no item covers with NaN: integers
   of up to 16 bits become float32, as with `open_rasterio(masked=True)`. `mask_and_scale=True`
