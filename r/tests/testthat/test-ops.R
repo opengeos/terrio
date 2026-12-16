@@ -262,5 +262,24 @@ test_that("review fixes: bad overview factors, a saved raster whose file is gone
   rds <- tempfile(fileext = ".rds")
   saveRDS(tr_rast(f), rds)
   unlink(f)
-  expect_error(dim(readRDS(rds)), "no longer exists")
+  expect_error(dim(readRDS(rds)), "Can't reopen")
+})
+
+test_that("review fixes: band names count, named matrix columns, vector paths without jsonlite", {
+  expect_error(tr_rast(array(1, c(2, 2, 3)), names = "a"), "1 value\\(s\\) for 3 band")
+  expect_error(tr_vect(cbind(id = 1:3, value = 4:6)), "coordinate columns")
+  expect_equal(unname(tr_ext(tr_vect(cbind(1:3, 4:6))))[c(1, 3)], c(1, 3))
+
+  r <- tr_rast(matrix(1:4, 2, 2), ext = c(xmin = 0, ymin = 0, xmax = 2, ymax = 2), crs = "EPSG:4326")
+  f <- tempfile(fileext = ".tif")
+  tr_write(r, f)
+  g <- tempfile(fileext = ".geojson")
+  tr_write(tr_vect("POINT (1 2)", crs = "EPSG:4326"), g)
+  # tr_info() without jsonlite: the JSON text, unparsed.
+  unparsed <- function(x, ...) {
+    list(json = if (grepl("geojson$", x)) .vect_handle(tr_vect(x))$info_json() else .with_rast_io(tr_rast(x), function(h) h$info_json(FALSE)))
+  }
+  local_mocked_bindings(tr_info = unparsed)
+  expect_s3_class(as_terrio(g), "terrio_vect")
+  expect_s3_class(as_terrio(f), "terrio_rast")
 })

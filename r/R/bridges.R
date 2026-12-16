@@ -239,7 +239,8 @@ as_terrio.character <- function(x, ...) {
   p <- x[1L]
   if (file.exists(p)) {
     inf <- tryCatch(tr_info(p), error = function(e) NULL)
-    if (!is.null(inf) && !is.null(inf$layers)) {
+    # Without jsonlite, tr_info() returns the JSON text unparsed.
+    if (!is.null(inf) && (!is.null(inf$layers) || isTRUE(grepl('"layers"\\s*:', inf$json)))) {
       return(tr_vect(p, ...))
     }
   }

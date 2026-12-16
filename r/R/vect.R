@@ -57,7 +57,10 @@
     } else if (!is.null(x$path) && nzchar(x$path) && file.exists(x$path)) {
       h <- TrVect$open_path(x$path, olyr, bb, sk, mf)
     } else if (!is.null(x$path) && nzchar(x$path)) {
-      stop(sprintf("This vector's file '%s' no longer exists, so it can't be reopened after `readRDS()`.", x$path), call. = FALSE)
+      # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
+      h <- tryCatch(TrVect$open_path(x$path, olyr, bb, sk, mf), error = function(e) {
+        stop(sprintf("Can't reopen this vector's source '%s' after `readRDS()`: %s", x$path, conditionMessage(e)), call. = FALSE)
+      })
     } else {
       stop(
         "This vector was built in memory and did not survive `saveRDS()`/`readRDS()`. ",
@@ -165,11 +168,7 @@ tr_vect <- function(
   if (is.matrix(x) && is.numeric(x) && ncol(x) >= 2L) {
     df <- as.data.frame(x)
     if (is.null(colnames(x))) colnames(df)[1:2] <- c("x", "y")
-    if (is.null(geom_cols)) {
-      named <- tryCatch(.vect_from_point_df(df, crs = crs), error = function(e) NULL)
-      if (!is.null(named)) return(named)
-      geom_cols <- colnames(df)[1:2]
-    }
+    # An unnamed matrix takes its first two columns; a named one must name its coordinates.
     return(.vect_from_point_df(df, geom_cols = geom_cols, crs = crs))
   }
   if (is.data.frame(x)) {

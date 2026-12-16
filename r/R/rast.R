@@ -30,7 +30,10 @@
     } else if (!is.null(x$path) && nzchar(x$path) && (file.exists(x$path) || dir.exists(x$path))) {
       h <- TrRast$open_path(x$path, TRUE)
     } else if (!is.null(x$path) && nzchar(x$path)) {
-      stop(sprintf("This raster's file '%s' no longer exists, so it can't be reopened after `readRDS()`.", x$path), call. = FALSE)
+      # Core opens subdataset strings such as ZARR:"store.zarr":/arr, which file.exists() misses.
+      h <- tryCatch(TrRast$open_path(x$path, TRUE), error = function(e) {
+        stop(sprintf("Can't reopen this raster's source '%s' after `readRDS()`: %s", x$path, conditionMessage(e)), call. = FALSE)
+      })
     } else {
       stop(
         "This raster was built in memory and did not survive `saveRDS()`/`readRDS()`. ",
@@ -146,6 +149,9 @@ tr_rast <- function(
         paste0("lyr.", seq_len(nb))
       }
     } else {
+      if (length(names) != nb) {
+        stop(sprintf("`names` has %d value(s) for %d band(s).", length(names), nb), call. = FALSE)
+      }
       as.character(names)
     }
     has_nd <- !is.na(nodata)
@@ -617,7 +623,8 @@ tr_window <- function(
 #' @param creation_options Optional named character vector of driver creation options
 #'   (e.g. `c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")`).
 #' @param overwrite Logical; replace an existing target. By default an
-#'   existing target is an error, as in GDAL.
+#'   existing target is an error, as in GDAL. A `terrio_rast` already open on
+#'   the replaced file may read the new file afterwards; reopen it.
 #' @param all_layers Logical; when `TRUE` and `x` is a multi-layer
 #'   `terrio_vect`, writes every layer in the dataset rather than only the
 #'   active layer (for multi-layer drivers such as `GPKG`).

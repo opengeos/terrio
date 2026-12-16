@@ -43,7 +43,8 @@ from \code{path} extension when \code{NULL}.}
 (e.g. \code{c(FORMAT = "ZARR_V3", GEOREFERENCING_CONVENTION = "SPATIAL_PROJ")}).}
 
 \item{overwrite}{Logical; replace an existing target. By default an
-existing target is an error, as in GDAL.}
+existing target is an error, as in GDAL. A \code{terrio_rast} already open on
+the replaced file may read the new file afterwards; reopen it.}
 
 \item{all_layers}{Logical; when \code{TRUE} and \code{x} is a multi-layer
 \code{terrio_vect}, writes every layer in the dataset rather than only the
