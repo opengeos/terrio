@@ -53,3 +53,7 @@ def test_versions_of_a_raster_in_an_icechunk_repository(tmp_path):
     out = str(tmp_path / "out.tif")
     dem.terrio.to_raster(out)
     np.testing.assert_array_equal(txr.open_rasterio(out).values, source.values)
+    # The reprojection, written to a GeoTIFF, has the pixels of the original file's.
+    out_4326 = str(tmp_path / "out_4326.tif")
+    warped.terrio.to_raster(out_4326)
+    np.testing.assert_array_equal(txr.open_rasterio(out_4326, masked=True).values, expected.values)
