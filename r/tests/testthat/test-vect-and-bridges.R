@@ -149,3 +149,12 @@ test_that("features without a geometry become empty in as_sf() and are refused b
     expect_error(as_terra(v), "without a geometry")
   }
 })
+
+test_that("crs is refused for an existing terrio_vect and POSIXlt attributes are written as text", {
+  v <- tr_vect("POINT (1 2)", crs = "EPSG:4326")
+  expect_error(tr_vect(v, crs = "EPSG:3857"), "tr_crs<-")
+  d <- data.frame(x = 1, y = 2)
+  d$timestamp <- as.POSIXlt("2024-01-01 12:00:00", tz = "UTC")
+  vd <- tr_vect(d, crs = "EPSG:4326")
+  expect_identical(as.data.frame(vd)$timestamp, "2024-01-01 12:00:00")
+})

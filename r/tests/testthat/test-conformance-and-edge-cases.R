@@ -196,4 +196,11 @@ test_that("zonal mean/sd, masks, overrides, filters and input validation hold", 
   saveRDS(r_eager_rds, tf_eager_rds)
   r_eager_back <- readRDS(tf_eager_rds)
   expect_match(paste(capture.output(print(r_eager_back)), collapse = "\n"), "in-memory")
+  # Renaming bands keeps an eager raster eager across readRDS()
+  r_eager_named <- r_eager_rds
+  names(r_eager_named) <- paste0("b", seq_len(dim(r_eager_named)[3L]))
+  saveRDS(r_eager_named, tf_eager_rds)
+  r_named_back <- readRDS(tf_eager_rds)
+  expect_match(paste(capture.output(print(r_named_back)), collapse = "\n"), "in-memory")
+  expect_identical(names(r_named_back), names(r_eager_named))
 })

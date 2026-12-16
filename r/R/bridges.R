@@ -48,6 +48,15 @@ as_terra.terrio_rast <- function(x, ...) {
       return(sr_try)
     }
   }
+  # terra grids are axis-aligned: refuse a rotated or sheared one rather than move its pixels.
+  info <- .rast_handle(x)$info_json(FALSE)
+  gt_txt <- regmatches(info, regexec('"geo_transform":\\[([^]]*)\\]', info))[[1L]]
+  if (length(gt_txt) == 2L) {
+    gt <- as.numeric(strsplit(gt_txt[2L], ",", fixed = TRUE)[[1L]])
+    if (length(gt) == 6L && (gt[3L] != 0 || gt[5L] != 0)) {
+      stop("`as_terra()` cannot convert a rotated or sheared raster: terra grids are axis-aligned. Warp it first with `tr_warp()`.", call. = FALSE)
+    }
+  }
   d <- dim(x)
   ext <- .ext_internal(x)
   crs_wkt <- tr_crs(x)$wkt
@@ -147,7 +156,11 @@ as_terrio.SpatRaster <- function(x, ...) {
   if (!requireNamespace("terra", quietly = TRUE)) {
     stop("Package 'terra' is required.", call. = FALSE)
   }
-  if (!any(terra::inMemory(x)) && !any(terra::window(x)) && all(is.na(terra::NAflag(x)))) {
+  # A session NAflag or scale/offset override changes the values terra reads, so only an
+  # unmodified file-backed raster is reopened from its file.
+  so <- terra::scoff(x)
+  plain_scoff <- all(so[, 1L] == 1) && all(so[, 2L] == 0)
+  if (!any(terra::inMemory(x)) && !any(terra::window(x)) && all(is.na(terra::NAflag(x))) && plain_scoff) {
     src_df <- terra::sources(x, bands = TRUE)
     unique_files <- unique(src_df$source)
     if (length(unique_files) == 1L && nzchar(unique_files[1L]) && file.exists(unique_files[1L])) {

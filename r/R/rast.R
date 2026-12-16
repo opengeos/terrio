@@ -215,7 +215,8 @@ names.terrio_rast <- function(x) {
     raw = x$raw,
     raw_name = x$raw_name %||% "packed.tif",
     names_override = nms,
-    crs_override = x$crs_override
+    crs_override = x$crs_override,
+    lazy = !isFALSE(x$lazy)
   )
 }
 
@@ -720,6 +721,9 @@ tr_write <- function(
   commit_staged <- function() {
     if (!use_staging) return(invisible(path))
     staged <- list.files(stage_dir, all.files = TRUE, no.. = TRUE)
+    if (!length(staged)) {
+      stop(sprintf("The writer produced no output for '%s'; the existing target was left in place.", path), call. = FALSE)
+    }
     old <- replaced_paths(staged)
     backup_dir <- tempfile(pattern = paste0(".terrio_bak_", basename(path), "_"), tmpdir = parent_dir)
     if (length(old) && !dir.create(backup_dir)) {

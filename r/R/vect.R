@@ -130,6 +130,9 @@ tr_vect <- function(
     if (!is.null(ext) || !identical(as.integer(skip)[1L], 0L) || !identical(as.integer(max_features)[1L], -1L)) {
       stop("`ext`, `skip` and `max_features` apply only when reading a file or raw bytes.", call. = FALSE)
     }
+    if (!is.null(crs) && !identical(crs, "")) {
+      stop("`crs` doesn't apply to a `terrio_vect`; set it with `tr_crs<-`.", call. = FALSE)
+    }
     if (nzchar(layer)) {
       lyr_nm <- as.character(layer)[1L]
       return(.clone_terrio_vect_meta(x, .vect_handle(x)$with_active_layer(lyr_nm), active_layer = lyr_nm))
@@ -295,11 +298,11 @@ tr_vect <- function(
 
   for (j in seq_len(n_cols)) {
     col <- attr_df[[j]]
+    if (inherits(col, "POSIXt")) col <- format(col)
     if (is.list(col)) {
       stop(sprintf("Unsupported list attribute column '%s' (class '%s'); convert it to an atomic vector first.", col_names[j], class(col)[1L]), call. = FALSE)
     }
     if (is.factor(col)) col <- as.character(col)
-    if (inherits(col, "POSIXt")) col <- format(col)
     if (inherits(col, "Date")) {
       col_types[j] <- "date"
       cols_list[[j]] <- format(col, "%Y-%m-%d")
