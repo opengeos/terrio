@@ -868,7 +868,7 @@ pub(crate) fn insert_stamped(
     samples: DecodingResult,
     (owner, stamp): (u64, u64),
     most: u64,
-    reuse: impl FnMut(Vec<u8>),
+    mut reuse: impl FnMut(Vec<u8>),
 ) {
     if max_bytes() == 0 {
         return;
@@ -879,13 +879,11 @@ pub(crate) fn insert_stamped(
         let value = CachedChunk { stamp, owner, ..CachedChunk::new(samples, (len, 1)) };
         cache().insert_within_evicting(handle, ifd, chunk, value, most, &mut evicted);
     }
-    evicted
-        .into_iter()
-        .filter_map(|c| match Arc::try_unwrap(c).ok()?.samples {
-            DecodingResult::U8(bytes) => Some(bytes),
-            _ => None,
-        })
-        .for_each(reuse);
+    for c in evicted {
+        if let Ok(CachedChunk { samples: DecodingResult::U8(bytes), .. }) = Arc::try_unwrap(c) {
+            reuse(bytes);
+        }
+    }
 }
 
 /// Caches the rows from `first_row` on of a decoded image of size `dims`, as [`insert`] caches a
