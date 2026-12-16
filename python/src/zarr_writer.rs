@@ -140,6 +140,15 @@ impl PyZarrWriter {
         with_warnings(py, || self.inner.write_block([band, row, column], [bands, rows, cols], &data))
     }
 
+    /// Writes the overviews (``OVERVIEW_LEVELS``), once every block is written: each from the
+    /// level above it, read back from the store a strip of rows at a time.
+    ///
+    /// Raises:
+    ///     TerrioError: If the store was removed, or a level cannot be read or written.
+    fn finish(&self, py: Python<'_>) -> PyResult<()> {
+        with_warnings(py, || self.inner.finish())
+    }
+
     /// Removes the store, after a failure that leaves it incomplete.
     ///
     /// Raises:

@@ -672,18 +672,13 @@ fn apply(data: &mut PipelineData, step: &Step) -> Result<()> {
                 *layers = layers.iter().map(|l| crate::ops::vector_clip::clip(l, &region)).collect::<Result<_>>()?;
             }
             PipelineData::Raster(r) => {
-                let gt = r.header().geo_transform();
-                if gt[2] != 0. || gt[4] != 0. || gt[1] <= 0. || gt[5] >= 0. {
-                    return Err(invalid("raster bbox clip requires a north-up grid; reproject first"));
-                }
-                let x0 = ((bbox[0] - gt[0]) / gt[1] + 0.001).floor();
-                let y0 = ((bbox[3] - gt[3]) / gt[5] + 0.001).floor();
-                let x1 = ((bbox[2] - gt[0]) / gt[1] - 0.001).ceil();
-                let y1 = ((bbox[1] - gt[3]) / gt[5] - 0.001).ceil();
-                if x0 < 0. || y0 < 0. || x1 > r.width() as f64 || y1 > r.height() as f64 {
-                    return Err(invalid("pipeline raster clip bbox must lie within the source"));
-                }
-                let crop = Window::new(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
+                let crop = crate::ops::raster_clip::bbox_window(&r.header().geo_transform(), r.width(), r.height(), *bbox).map_err(
+                    |e| match e {
+                        Error::InvalidArgument(m) if m.starts_with("raster clip bbox must lie") => invalid(&format!("pipeline {m}")),
+                        Error::InvalidArgument(m) => invalid(&m),
+                        e => e,
+                    },
+                )?;
                 let source = r.shared();
                 *r = raster::view(source, vec![], Some(crop))?;
             }
@@ -1084,6 +1079,26 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(error.to_string().contains("north-up"));
+        }
+    }
+    #[test]
+    fn raster_clip_keeps_pipeline_wording_and_rejects_inverted_and_non_finite_bboxes() {
+        let header = crate::ops::raster_header(
+            crate::ops::Grid { width: 10, height: 10, geo_transform: [0., 1., 0., 10., 0., -1.] },
+            crate::raster::DataType::U8,
+            1,
+            None,
+            &crate::crs::SpatialRef::default(),
+        )
+        .unwrap();
+        let clip = |bbox: [f64; 4]| {
+            let mut data = PipelineData::Raster(LazyRaster::from(header.clone()));
+            apply(&mut data, &Step::Clip { bbox }).err().unwrap().to_string()
+        };
+        assert!(clip([-1., 0., 5., 5.]).contains("pipeline: pipeline raster clip bbox must lie within the source"));
+        // The parser rejects these first; `apply` is called directly to reach the core check.
+        for bbox in [[7., 2., 2., 8.], [2., 8., 7., 2.], [f64::NAN, 0., 5., 5.]] {
+            assert!(clip(bbox).contains("xmin < xmax and ymin < ymax"), "{bbox:?}");
         }
     }
     #[test]

@@ -6,6 +6,7 @@ the cube's grid.
 """
 
 import copy
+import re
 import warnings
 
 import numpy as np
@@ -256,7 +257,7 @@ def test_another_crs_is_an_error_naming_the_item(items, cog_dir, tmp_path):
         _transform(0, 0, 400000.0),
         crs="EPSG:32632",
     )
-    with pytest.raises(ValueError, match=r"item 'd'.*EPSG:32632.*not supported"):
+    with pytest.raises(ValueError, match=r"item 'd'.*EPSG:32632.*pass dst_crs"):
         txr.open_stac([*items, other], ["red"])
 
 
@@ -317,7 +318,8 @@ def test_a_chunk_reads_only_the_items_covering_it(items, monkeypatch):
     monkeypatch.setattr(_io._RasterPool, "acquire", counting)
     # The top-left tile of the cube is covered by item a only.
     ds.red.isel(y=slice(0, TILE), x=slice(0, TILE)).compute()
-    assert [p.rsplit("/", 1)[-1] for p in opened] == ["a_red.tif"]
+    # The file name after either separator: Windows paths use backslashes.
+    assert [re.split(r"[\\/]", p)[-1] for p in opened] == ["a_red.tif"]
 
 
 def test_dataset_round_trips_through_pickle_and_computes(items):
@@ -764,3 +766,418 @@ def test_errors_of_reads_do_not_show_the_signature_of_an_url(tmp_path):
             assert f"{name}.tif" in str(caught.value) and "SECRET" not in str(caught.value)
     finally:
         server.close()
+
+
+# A tile of the next UTM zone over the lattice's items: in EPSG:32632, whose grid
+# is turned by about 4 degrees.
+
+
+@pytest.fixture(scope="module")
+def next_zone(tmp_path_factory):
+    """An item in EPSG:32632 that covers part of the three others."""
+    from terrio.rio.warp import transform
+
+    d = tmp_path_factory.mktemp("zone")
+    (x,), (y,) = transform("EPSG:32631", "EPSG:32632", [X0 + 600.0], [Y0 - 300.0])
+    grid = Affine(10.0, 0.0, round(x, -1), 0.0, -10.0, round(y, -1))
+    for j, band in enumerate(("red", "nir")):
+        _write(d / f"z_{band}.tif", 50 + j, grid, crs="EPSG:32632")
+    return lambda when, **kw: _item(
+        "z", when, lambda n, b: str(d / f"{n}_{b}.tif"), grid, crs="EPSG:32632", **kw
+    )
+
+
+def _reprojected(ds, path, resampling="nearest"):
+    """A whole file reprojected at once onto the cube's grid, and its nodata or outside pixels."""
+    from terrio.rio.warp import Resampling, reproject
+
+    with rio.open(path) as src:
+        out = np.zeros((ds.sizes["y"], ds.sizes["x"]), src.dtypes[0])
+        reproject(
+            src.read(1),
+            out,
+            src_transform=src.transform,
+            src_crs=src.crs,
+            src_nodata=0,
+            dst_transform=ds.terrio.transform(),
+            dst_crs=ds.terrio.crs,
+            dst_nodata=0,
+            resampling=Resampling[resampling],
+        )
+    return out
+
+
+@pytest.mark.parametrize("when", ["2023-07-01T00:00:00Z", "2023-07-09T00:00:00Z"])
+@pytest.mark.parametrize("proj", [True, False])
+@pytest.mark.parametrize("area", [None, (X0 + 400, Y0 - 1900, X0 + 2600, Y0 - 250)])
+@pytest.mark.parametrize("resampling", ["nearest", "bilinear", "cubic", "average"])
+def test_items_in_another_crs_are_reprojected_onto_the_cubes_grid(
+    items, next_zone, when, proj, area, resampling
+):
+    other = next_zone(when, proj=proj)
+    # The other zone's item first and last, in time and in the list.
+    cube = [other, *items] if when < "2023-07-02" else [*items, other]
+    for item in cube:
+        item["assets"]["red"]["raster:bands"] = [{"nodata": 0, "scale": 0.5, "offset": -3}]
+    kw = dict(geometry=area, crs="EPSG:32631", dst_crs="EPSG:32631", resampling=resampling)
+    native = txr.open_stac(items, ["red"], geometry=area, crs="EPSG:32631")
+    ds = txr.open_stac(cube, ["red", "nir"], chunks={"y": 64, "x": 64}, **kw)
+    z = int(np.flatnonzero(ds.id.values == "z")[0])
+    expected = _reprojected(ds, other["assets"]["red"]["href"], resampling)
+    assert (expected != 0).sum() > 5000
+    assert (expected == 0).sum() > 4000
+    red = ds.red.compute()
+    np.testing.assert_array_equal(red[z], expected)
+    np.testing.assert_array_equal(
+        ds.nir[z], _reprojected(ds, other["assets"]["nir"]["href"], resampling)
+    )
+    # The items on the lattice are read as without it, whatever the chunks.
+    rest = red.isel(time=[k for k in range(4) if k != z])
+    for k, name in enumerate(rest.id.values):
+        alone = native.red[int(np.flatnonzero(native.id.values == name)[0])]
+        shared = rest[k].sel(x=alone.x, y=alone.y)
+        np.testing.assert_array_equal(shared, alone)
+    whole = txr.open_stac(cube, ["red"], chunks=-1, **kw)
+    np.testing.assert_array_equal(whole.red, red)
+    masked = txr.open_stac(cube, ["red"], masked=True, **kw).red
+    scaled = txr.open_stac(cube, ["red"], mask_and_scale=True, **kw).red
+    floats = np.where(red == 0, np.nan, red.values.astype("float32"))
+    np.testing.assert_array_equal(masked, floats)
+    np.testing.assert_allclose(scaled, floats * 0.5 - 3)
+
+
+def test_items_on_both_sides_of_the_date_line(tmp_path):
+    from terrio.rio.warp import transform
+
+    (x,), (y,) = transform("EPSG:4326", "EPSG:32660", [179.99], [-17.0])
+    west = Affine(10.0, 0.0, round(x, -1), 0.0, -10.0, round(y, -1))
+    (x,), (y,) = transform("EPSG:4326", "EPSG:32701", [-180.0], [-17.0])
+    east = Affine(10.0, 0.0, round(x, -1), 0.0, -10.0, round(y, -1))
+    cube = []
+    for name, grid, crs in (("w", west, "EPSG:32660"), ("e", east, "EPSG:32701")):
+        _write(tmp_path / f"{name}.tif", 1, grid, crs=crs)
+        href = str(tmp_path / f"{name}.tif")
+        cube.append(_item(name, "2023-07-05T00:00:00Z", lambda n, b, h=href: h, grid, crs=crs))
+    for crs, other in (("EPSG:32660", 0), ("EPSG:32701", 1)):
+        ds = txr.open_stac(cube, ["red"], dst_crs=crs)
+        assert max(ds.sizes.values()) < 500
+        red = ds.red.compute()
+        assert all((red[k] != 0).sum() > 38000 for k in range(2))
+        np.testing.assert_array_equal(
+            red[other], _reprojected(ds, tmp_path / ("e.tif", "w.tif")[other])
+        )
+
+
+def test_the_union_holds_every_pixel_of_an_item_in_another_crs(items, next_zone):
+    other = next_zone("2023-07-01T00:00:00Z")
+    ds = txr.open_stac([*items, other], ["red"], dst_crs="EPSG:32631")
+    inside = ds.red[0].values
+    assert (inside != 0).sum() == pytest.approx(SIZE * SIZE - 35, rel=0.01)
+    # Nothing reaches the cube's edges the item sets (they are a pixel out).
+    assert not inside[:, -1].any()
+    assert not inside[-1].any()
+
+
+def test_a_cube_of_very_many_chunks_warns_and_opens(items, next_zone, monkeypatch):
+    far = next_zone("2023-07-01T00:00:00Z")  # moved 500 km away
+    far["properties"]["proj:transform"][2] += 500_000
+    kw = dict(dst_crs="EPSG:32631", chunks=(1, 64, 64))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        small = txr.open_stac(items, ["red"], **kw)
+    monkeypatch.setattr("terrio.xarray._stac._MANY_CHUNKS", 10_000)
+    with pytest.warns(UserWarning, match="chunks per asset.*pass geometry"):
+        ds = txr.open_stac([*items, far], ["red"], **kw)
+    assert ds.sizes["x"] > 50_000
+    # Any part of it is read as from a small cube.
+    part = ds.red.sel(x=small.x, y=small.y)[1:]
+    np.testing.assert_array_equal(part, small.red)
+
+
+def test_a_chunk_an_item_in_another_crs_misses_opens_no_file(items, next_zone, monkeypatch):
+    other = next_zone("2023-07-01T00:00:00Z")
+    ds = txr.open_stac([*items, other], ["red"], dst_crs="EPSG:32631", chunks=(1, 20, 20))
+    opened = []
+    real = _io._RasterPool.acquire
+    monkeypatch.setattr(
+        _io._RasterPool, "acquire", lambda self: opened.append(self.path) or real(self)
+    )
+    assert not ds.red[0, :20, :20].values.any()
+    assert opened == []
+    assert ds.red[0, 100:120, 100:120].values.any()
+    assert len(opened) == 1
+
+
+def test_a_cube_with_reprojected_items_pickles(items, next_zone):
+    import pickle
+
+    other = next_zone("2023-07-01T00:00:00Z")
+    ds = txr.open_stac([*items, other], ["red"], dst_crs="EPSG:32631", masked=True)
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(ds)).red, ds.red)
+
+
+def test_dst_crs_must_be_the_crs_of_an_item(items, next_zone):
+    other = next_zone("2023-07-01T00:00:00Z")
+    with pytest.raises(
+        ValueError, match=r"no item is in dst_crs \(EPSG:4326\).*EPSG:32631, EPSG:32632"
+    ):
+        txr.open_stac([*items, other], ["red"], dst_crs="EPSG:4326")
+    # Items of one CRS on two lattices stay an error.
+    shifted = _item("e", "2023-07-08T10:00:00Z", lambda n, b: "e.tif", _transform(0, 0, X0 + 5.0))
+    with pytest.raises(ValueError, match=r"item 'e'.*off the pixel lattice"):
+        txr.open_stac([*items, shifted, other], ["red"], dst_crs="EPSG:32631")
+    with pytest.raises(ValueError, match="resampling"):
+        txr.open_stac([*items, other], ["red"], dst_crs="EPSG:32631", resampling="gauss")
+    # Without items in another CRS, `dst_crs` changes nothing.
+    same = txr.open_stac(items, ["red"], dst_crs=32631)
+    xr.testing.assert_identical(same.compute(), txr.open_stac(items, ["red"]).compute())
+
+
+def test_a_reprojected_file_of_another_type_is_an_error(items, next_zone, tmp_path):
+    other = next_zone("2023-07-09T00:00:00Z")
+    grid = Affine(*other["properties"]["proj:transform"])
+    _write(tmp_path / "f.tif", 3, grid, crs="EPSG:32632", dtype="float32")
+    other["assets"]["red"]["href"] = str(tmp_path / "f.tif")
+    with pytest.raises(ValueError, match="data type float32"):
+        txr.open_stac([*items, other], ["red"], dst_crs="EPSG:32631").red.compute()
+
+
+def test_the_items_read_as_they_are_set_the_nodata_and_the_chunks(items, next_zone, tmp_path):
+    other = next_zone("2023-07-01T00:00:00Z")  # the earliest
+    with rio.open(other["assets"]["red"]["href"]) as src:
+        profile = {**src.profile, "blockxsize": 48, "blockysize": 48, "nodata": 9}
+        pixels = src.read()
+    with rio.open(tmp_path / "z.tif", "w", **profile) as dst:
+        dst.write(pixels)
+    other["assets"]["red"]["href"] = str(tmp_path / "z.tif")
+    ds = txr.open_stac([other, *items], ["red"], dst_crs="EPSG:32631")
+    assert ds.red.attrs["_FillValue"] == 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # 48 pixel chunks are smaller than the cube's items' tiles
+        with pytest.raises(UserWarning, match="tiles of 64 x 64"):
+            txr.open_stac([other, *items], ["red"], dst_crs="EPSG:32631", chunks=(1, 48, 48))
+
+
+def test_masked_keeps_valid_pixels_at_the_cubes_nodata_value(items, next_zone):
+    # The file's 35 zeros are valid: this item's nodata is another value.
+    other = next_zone("2023-07-09T00:00:00Z")
+    other["assets"]["red"]["raster:bands"] = [{"nodata": 65535}]
+    red = txr.open_stac([*items, other], ["red"], dst_crs="EPSG:32631", masked=True).red[3].values
+    assert (red == 0).sum() == pytest.approx(35, abs=10)
+    del other["assets"]["red"]["raster:bands"]
+    usual = txr.open_stac([*items, other], ["red"], dst_crs="EPSG:32631", masked=True).red[3]
+    np.testing.assert_array_equal(np.where(red == 0, np.nan, red), usual)
+
+
+def test_an_item_whose_box_but_no_pixel_is_in_the_area_is_dropped(items, next_zone):
+    other = next_zone("2023-07-09T00:00:00Z")
+    whole = txr.open_stac([*items, other], ["red"], dst_crs="EPSG:32631").red[3].values
+    rows, cols = np.nonzero(whole)
+    # The corner of the item's box that its turned grid leaves empty, on the items' pixels.
+    corner = [
+        (X0 + 10 * c, Y0 - 10 * r - 30, X0 + 10 * c + 30, Y0 - 10 * r)
+        for r in (rows.min() + 1, rows.max() - 4)
+        for c in (cols.min() + 1, cols.max() - 4)
+    ]
+    empty = [b for b in corner if not whole[_block(b)].any()]
+    assert len(empty) >= 2
+    far = copy.deepcopy(items[0])  # in the cube's CRS, away from the areas
+    far["properties"]["proj:transform"] = list(_transform(5000, 5000))[:6]
+    for area in empty:
+        kw = dict(geometry=area, crs="EPSG:32631", dst_crs="EPSG:32631")
+        with pytest.raises(NoDataInBounds):
+            txr.open_stac([far, other], ["red"], **kw)
+
+
+def _block(b):
+    """Bounds on the items' lattice as (row, col) slices."""
+    return (
+        slice(round((Y0 - b[3]) / 10), round((Y0 - b[1]) / 10)),
+        slice(round((b[0] - X0) / 10), round((b[2] - X0) / 10)),
+    )
+
+
+@pytest.mark.parametrize("nodata", [None, 65535])  # of the reprojected item, if not the others'
+def test_a_masked_cube_with_reprojected_items_is_written_and_read_back(
+    items, next_zone, tmp_path, nodata
+):
+    other = next_zone("2023-07-09T00:00:00Z")
+    if nodata is not None:
+        other["assets"]["red"]["raster:bands"] = [{"nodata": nodata}]
+    # Cubic gives valid pixels the nodata value, 0. They stay 0 when the floats are written, and
+    # move off it when they are packed with 0 as the fill value.
+    kw = dict(dst_crs="EPSG:32631", resampling="cubic", masked=True)
+    ds = txr.open_stac([*items, other], ["red"], **kw)
+    packed = nodata is None
+    assert ("_FillValue" in ds.red.encoding) == packed
+    assert bool((ds.red == 0).any()) != packed
+    ds.to_netcdf(tmp_path / "cube.nc")
+    with xr.open_dataset(tmp_path / "cube.nc") as back:
+        np.testing.assert_array_equal(back.red, ds.red)
+
+
+WORLD = ("EPSG:4326", Affine(1.8, 0.0, -180.0, 0.0, -0.9, 90.0))
+POLE = ("EPSG:3031", Affine(40000.0, 0.0, -4e6, 0.0, -40000.0, 4e6))
+UTM31 = ("EPSG:32631", Affine(1000.0, 0.0, 1.2e6, 0.0, -1000.0, 4.6e6))
+
+
+@pytest.mark.parametrize(
+    "big, crs, grid",
+    [
+        (WORLD, *UTM31),
+        (WORLD, "EPSG:32631", Affine(1000.0, 0.0, -2e5, 0.0, -1000.0, 1e5)),
+        (WORLD, "EPSG:3031", Affine(1000.0, 0.0, 0.0, 0.0, -1000.0, 1e6)),
+        (POLE, "EPSG:3857", Affine(1000.0, 0.0, -1.9e7, 0.0, -1000.0, -9e6)),
+    ],
+)
+def test_an_item_its_edges_do_not_bound_in_the_cubes_crs_is_read(tmp_path, big, crs, grid):
+    cube = []
+    for name, (c, g) in (("big", big), ("home", (crs, grid))):
+        _write(tmp_path / f"{name}.tif", 1, g, crs=c)
+        href = str(tmp_path / f"{name}.tif")
+        kw = dict(crs=c, bbox=[-180, -90, 180, 90])
+        cube.append(_item(name, "2023-07-05T00:00:00Z", lambda n, b, h=href: h, g, **kw))
+    area = (grid.c, grid.f - 200_000, grid.c + 200_000, grid.f)
+    kw = dict(geometry=area, crs=crs, dst_crs=crs, chunks=(1, 100, 100))
+    ds = txr.open_stac(cube, ["red"], **kw)
+    assert list(ds.id.values) == ["big", "home"]
+    expected = _reprojected(ds, tmp_path / "big.tif")
+    assert (expected != 0).mean() > 0.9
+    np.testing.assert_array_equal(ds.red[0], expected)
+
+
+def test_an_item_too_large_for_the_cubes_crs_needs_an_area(items):
+    world = _item("w", "2023-07-05T00:00:00Z", lambda n, b: "w.tif", WORLD[1], crs=WORLD[0])
+    with pytest.raises(ValueError, match="item 'w' has no bounds in EPSG:32631.*pass geometry"):
+        txr.open_stac([*items, world], ["red"], dst_crs="EPSG:32631")
+
+
+def test_an_area_whose_edges_do_not_bound_it_in_an_items_crs_keeps_the_item(items, tmp_path):
+    world = _item("w", "2023-07-01T00:00:00Z", lambda n, b: str(tmp_path / "w.tif"), WORLD[1])
+    world["properties"]["proj:code"] = WORLD[0]
+    _write(tmp_path / "w.tif", 1, WORLD[1], crs=WORLD[0])
+    ds = txr.open_stac([world, *items], ["red"], geometry=(-180, -90, 180, 90), dst_crs=WORLD[0])
+    assert set(ds.id.values) == {"w", "a", "b", "c"}
+
+
+@pytest.mark.parametrize("proj", ["grid", "crs", "none"])  # what its metadata gives
+def test_an_item_in_dst_crs_the_area_misses_sets_the_grid(items, next_zone, cog_dir, proj):
+    name, when, col, row = ITEMS[0]
+    home = _item(
+        name,
+        when,
+        lambda n, b: str(cog_dir / f"{n}_{b}.tif"),
+        _transform(col, row),
+        proj=proj == "grid",
+    )
+    if proj == "crs":
+        home["properties"]["proj:code"] = "EPSG:32631"
+    other = next_zone("2023-07-09T00:00:00Z")
+    area = (X0 + 800, Y0 - 1500, X0 + 1500, Y0 - 800)
+    kw = dict(geometry=area, crs="EPSG:32631", dst_crs="EPSG:32631")
+    both = txr.open_stac([home, other], ["red"], **kw)
+    home["bbox"] = [10.0, 10.0, 11.0, 11.0]  # now its footprint misses the area
+    ds = txr.open_stac([home, other], ["red"], **kw)
+    assert list(ds.id.values) == ["z"]
+    xr.testing.assert_equal(
+        ds.red[0].compute(), both.red[list(both.id.values).index("z")].compute()
+    )
+    assert ds.red.values.any()
+    with pytest.raises(ValueError, match=r"no item is in dst_crs.*EPSG:32631, EPSG:32632"):
+        txr.open_stac([home, other], ["red"], **{**kw, "dst_crs": "EPSG:3857"})
+
+
+@pytest.mark.parametrize("framed", [False, True])
+@pytest.mark.parametrize("resampling", ["nearest", "average", "max", "mode"])
+def test_the_edge_pixels_of_a_turned_item_are_read(tmp_path, framed, resampling):
+    from terrio.rio.warp import transform
+
+    # Near the pole a pixel of the cube is long and flat on the item's turned grid: the methods
+    # that gather the pixels under it reach further than the item's own box.
+    (x,), (y,) = transform("EPSG:4326", "EPSG:32634", [22.0], [83.9])
+    home = Affine(20.0, 0.0, round(x, -1), 0.0, -20.0, round(y, -1))
+    turned = Affine.translation(22.0, 83.9) * Affine.rotation(20) * Affine.scale(2e-4, -2e-4)
+    cube = []
+    for name, crs, grid in (("home", "EPSG:32634", home), ("turned", "EPSG:4326", turned)):
+        _write(tmp_path / f"{name}.tif", 1, grid, crs=crs, size=60)
+        href = str(tmp_path / f"{name}.tif")
+        kw = dict(crs=crs, size=60, bbox=[20, 83, 24, 85])
+        cube.append(_item(name, "2023-07-05T00:00:00Z", lambda n, b, h=href: h, grid, **kw))
+    frame = (home.c - 2000, home.f - 4000, home.c + 4000, home.f + 4000)
+    kw = dict(dst_crs="EPSG:32634", resampling=resampling, chunks=(1, 50, 50))
+    ds = txr.open_stac(cube, ["red"], geometry=frame if framed else None, crs="EPSG:32634", **kw)
+    expected = _reprojected(ds, tmp_path / "turned.tif", resampling)
+    assert (expected != 0).sum() > 300
+    np.testing.assert_array_equal(ds.red[1], expected)
+
+
+@pytest.mark.parametrize("cube_crs", ["EPSG:32760", "EPSG:4326", "EPSG:3857"])
+def test_items_and_areas_past_the_antimeridian(tmp_path, cube_crs):
+    from terrio.rio.warp import transform
+
+    # One place, at 179.99 degrees west: in UTM, and past the edge of two world CRSs.
+    (x,), (y,) = transform("EPSG:4326", "EPSG:32760", [-179.99], [-17.0])
+    grids = {
+        "EPSG:32760": Affine(10.0, 0.0, round(x, -1), 0.0, -10.0, round(y, -1)),
+        "EPSG:4326": Affine(1e-4, 0.0, 180.01, 0.0, -1e-4, -17.0),
+    }
+    grids.setdefault(cube_crs, Affine(10.0, 0.0, 20_038_620.0, 0.0, -10.0, -1_920_830.0))
+    cube = []
+    for crs, grid in grids.items():
+        href = str(tmp_path / f"{crs[5:]}.tif")
+        _write(tmp_path / f"{crs[5:]}.tif", 1, grid, crs=crs, size=60)
+        kw = dict(crs=crs, size=60, bbox=[-180, -18, -179, -16])
+        cube.append(_item(crs[5:], "2023-07-05T00:00:00Z", lambda n, b, h=href: h, grid, **kw))
+    # And one far away, left out from its footprint alone: its file does not exist.
+    kw = dict(crs="EPSG:32633", size=60, bbox=[14, 46, 15, 47])
+    far = Affine(10.0, 0.0, 500_000, 0.0, -10.0, 5_200_000)
+    cube.append(_item("far", "2023-07-05T00:00:00Z", lambda n, b: "missing.tif", far, **kw))
+    t = grids[cube_crs]
+    frame = (t.c, t.f + 60 * t.e, t.c + 60 * t.a, t.f)
+    ds = txr.open_stac(cube, ["red"], geometry=frame, crs=cube_crs, dst_crs=cube_crs)
+    assert sorted(ds.id.values) == sorted(c[5:] for c in grids)
+    for other in (c[5:] for c in grids if c != cube_crs):
+        expected = _reprojected(ds, tmp_path / f"{other}.tif", "nearest")
+        assert (expected != 0).sum() > 1000
+        np.testing.assert_array_equal(ds.red[list(ds.id.values).index(other)], expected)
+
+
+@pytest.mark.parametrize("resampling", ["nearest", "average"])
+@pytest.mark.parametrize(
+    "crs, grid",
+    [
+        # Near the antimeridian, where a step of one pixel comes back from the other side.
+        ("EPSG:4326", (1e-4, 179.9975, -17.0)),
+        ("EPSG:4326", (1e-4, 179.994, -17.0)),
+        ("EPSG:3857", (10.0, 20_036_908.0, -1_920_830.0)),
+    ],
+)
+def test_an_item_at_the_antimeridian_needs_no_area(tmp_path, crs, grid, resampling):
+    from terrio.rio.warp import transform
+
+    (x,), (y,) = transform("EPSG:4326", "EPSG:32760", [179.99], [-17.0])
+    home = Affine(20.0, 0.0, round(x, -1), 0.0, -20.0, round(y, -1))
+    step, left, top = grid
+    cube = []
+    for name, code, t in (
+        ("home", "EPSG:32760", home),
+        ("edge", crs, Affine(step, 0.0, left, 0.0, -step, top)),
+    ):
+        href = str(tmp_path / f"{name}.tif")
+        _write(tmp_path / f"{name}.tif", 1, t, crs=code, size=60)
+        kw = dict(crs=code, size=60, bbox=[-180, -18, 180, -16])
+        cube.append(_item(name, "2023-07-05T00:00:00Z", lambda n, b, h=href: h, t, **kw))
+    ds = txr.open_stac(cube, ["red"], dst_crs="EPSG:32760", resampling=resampling)
+    assert ds.sizes["x"] < 200 and ds.sizes["y"] < 200
+    expected = _reprojected(ds, tmp_path / "edge.tif", resampling)
+    assert (expected != 0).sum() > 500
+    np.testing.assert_array_equal(ds.red[list(ds.id.values).index("edge")], expected)
+
+
+def test_bounds_stretched_by_a_projection_are_bounds():
+    from terrio.xarray import _stac
+
+    # The last of the 20 steps up to the pole makes most of the height, without a jump.
+    box = _stac._bounds_in("EPSG:4326", "EPSG:3857", (0.0, 0.0, 1.0, 89.999999))
+    assert box is not None and box[0] < 1 and box[1] < 1 and box[3] > 1e8
+    assert _stac._bounds_in("EPSG:4326", "EPSG:3857", (179.0, 0.0, 181.0, 1.0)) is None

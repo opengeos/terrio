@@ -1939,6 +1939,52 @@ impl LazyRaster {
         crate::drivers::common::keep_unreferenced(options, path, self.geotransform_present());
     }
 
+    /// Assigns `srs` as the raster's CRS without reprojecting, as `gdal_translate -of VRT -a_srs`
+    /// does (reference: GDAL 3.13.3). An unknown CRS removes it. Pixels are not read. Windows,
+    /// overviews, [`LazyRaster::header`], [`LazyRaster::shared`] handles and writes report the
+    /// assigned CRS; the source file is unchanged.
+    pub fn assign_crs(&mut self, srs: &SpatialRef) {
+        let known = !srs.is_unknown();
+        let info = if known { srs.to_crs_info() } else { crate::raster::CrsInfo::default() };
+        match &mut self.inner {
+            Inner::Tiff(t) => {
+                let tags = Arc::make_mut(&mut t.tags);
+                tags.epsg = info.epsg;
+                tags.crs = known.then_some(info);
+            }
+            Inner::Memory(ds) | Inner::Source(ds, _) => Arc::make_mut(ds).raster.crs = info,
+        }
+    }
+
+    /// Assigns band descriptions without reading pixels, as a VRT's `<Description>` does
+    /// (`gdal raster edit --band-description` applied to a virtual copy; reference: GDAL 3.13.3).
+    /// An empty name removes the band's description. Reads and writes report them; the source
+    /// file is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `descriptions` does not have one entry per band (per complex
+    /// band for a complex raster).
+    pub fn assign_band_descriptions(&mut self, descriptions: &[String]) -> Result<()> {
+        // A complex band's real and imaginary parts share one description, as one GDAL band.
+        let n = if self.is_complex() { self.band_count() / 2 } else { self.band_count() };
+        if descriptions.len() != n {
+            return Err(Error::InvalidArgument(format!("{} band descriptions for {n} bands", descriptions.len())));
+        }
+        let metadata = match &mut self.inner {
+            Inner::Tiff(t) => &mut Arc::make_mut(&mut t.tags).band_properties,
+            Inner::Memory(ds) | Inner::Source(ds, _) => &mut Arc::make_mut(ds).band_metadata,
+        };
+        // Clearing names on a raster without band metadata leaves it without any.
+        if metadata.len() < n && descriptions.iter().any(|name| !name.is_empty()) {
+            metadata.resize_with(n, Default::default);
+        }
+        for (band, name) in metadata.iter_mut().zip(descriptions) {
+            band.description = (!name.is_empty()).then(|| name.clone());
+        }
+        Ok(())
+    }
+
     /// The CRS.
     pub fn crs(&self) -> SpatialRef {
         match &self.inner {
@@ -2236,6 +2282,49 @@ impl LazyRaster {
         }
     }
 
+    /// The geotransform of a window's top-left pixel at an overview (or at full resolution for
+    /// `None`): the level's geotransform with its origin moved to the window's `(x, y)`, which is
+    /// in that level's pixels. Errors when the window is empty or outside the level.
+    pub fn window_geo_transform(&self, window: Window, overview: Option<usize>) -> Result<[f64; 6]> {
+        let gt = self.level_geo_transform(overview)?;
+        let (lw, lh) = self.level_size(overview)?;
+        window.check(lw, lh)?;
+        let (x, y) = (window.x as f64, window.y as f64);
+        Ok([gt[0] + x * gt[1] + y * gt[2], gt[1], gt[2], gt[3] + x * gt[4] + y * gt[5], gt[4], gt[5]])
+    }
+
+    /// Where overview `to` is, in its pixels, of a pixel position of level `from` (`None` for full
+    /// resolution), when the source places `to` or `from` apart from the full resolution's
+    /// transform scaled to its size (a GeoZarr multiscales level's own `spatial:transform`, see
+    /// [`placed_apart`]): `[ax, bx, ay, by]`, a column `c` of `from` being column `ax * c + bx` of
+    /// `to` and a row `r` row `ay * r + by`, through ground coordinates. `None` when the scaled
+    /// transform places both, whose pixels are mapped by the ratio of the levels' sizes, and for
+    /// rotated grids, whose axes are not mapped one by one.
+    pub(crate) fn placed_level_pixel_map(&self, from: Option<usize>, to: usize) -> Option<[f64; 4]> {
+        let apart = |level: Option<usize>| level.is_some_and(|i| self.placed_overview_geo_transform(i).is_some());
+        if !apart(Some(to)) && !apart(from) {
+            return None;
+        }
+        let placed = self.level_geo_transform(Some(to)).ok()?;
+        let f = self.level_geo_transform(from).ok()?;
+        if [f[2], f[4], placed[2], placed[4]].iter().any(|r| *r != 0.0) {
+            return None;
+        }
+        Some([f[1] / placed[1], (f[0] - placed[0]) / placed[1], f[5] / placed[5], (f[3] - placed[3]) / placed[5]])
+    }
+
+    /// The geotransform of an overview the source places apart from the full resolution's
+    /// transform scaled to its size ([`placed_apart`]); `None` for a level the scaled transform
+    /// places, to within rounding, and for rotated grids.
+    pub(crate) fn placed_overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        let placed = self.source_overview_geo_transform(overview)?;
+        let (w, h) = self.level_size(Some(overview)).ok()?;
+        let gt = self.geo_transform();
+        let (sx, sy) = (self.width() as f64 / w as f64, self.height() as f64 / h as f64);
+        let scaled = [gt[0], gt[1] * sx, gt[2] * sy, gt[3], gt[4] * sx, gt[5] * sy];
+        placed_apart(&placed, &scaled).then_some(placed)
+    }
+
     pub(crate) fn level_size(&self, overview: Option<usize>) -> Result<(usize, usize)> {
         match overview {
             None => Ok((self.width(), self.height())),
@@ -2366,9 +2455,11 @@ impl LazyRaster {
     /// raster [`LazyRaster::read`] reads. A GeoTIFF or JPEG 2000 file read in place, or a VRT of
     /// such files copied or picked by nearest neighbour, written as a GeoTIFF or a COG (in a
     /// compression terrio's own writer encodes) is read and written a strip of rows at a time,
-    /// so that it is never held whole; a PMTiles or MBTiles archive is built a tile row at a
-    /// time (and a raster already on its zoom level's Web Mercator pixel grid read a strip at a
-    /// time); other rasters are read whole, then written.
+    /// so that it is never held whole; a Zarr store of a raster without a mask is written as
+    /// [`crate::ops::translate::translate_lazy_to_file`] writes a copy (by strips when the raster
+    /// reads by window, its `OVERVIEW_LEVELS` each from the level above); a PMTiles or MBTiles
+    /// archive is built a tile row at a time (and a raster already on its zoom level's Web
+    /// Mercator pixel grid read a strip at a time); other rasters are read whole, then written.
     ///
     /// ```no_run
     /// use terrio::RasterWriteOptions;
@@ -2394,6 +2485,28 @@ impl LazyRaster {
             options.check_written_by_tiff_writer(d)?;
         }
         let source_mask = options.mask.is_none() && self.has_mask() && matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
+        // A Zarr store is written as `translate` writes a copy: a strip of rows at a time, then
+        // each of its `OVERVIEW_LEVELS` from the level above, when the source is read by window
+        // (else, and for a masked source, the copy is written whole, as here). A 64-bit integer source is
+        // written whole too: its samples are stored as they are, where `translate` passes them through f64.
+        // So is a sharded store, whose shards are built from the whole raster.
+        #[cfg(feature = "zarr")]
+        if driver == Some(RasterDriver::Zarr)
+            && self.reads_by_window()
+            && options.mask.is_none()
+            && !crate::drivers::zarr::asks_for_shards(&options.creation_options)
+            && !self.has_mask()
+            && !matches!(self.data_type(), crate::raster::DataType::U64 | crate::raster::DataType::I64)
+        {
+            let copy = crate::ops::translate::TranslateOptions::default();
+            return crate::ops::translate::translate_lazy_to_file(
+                self,
+                &copy,
+                crate::ops::overview::OverviewSelection::None,
+                path,
+                options,
+            );
+        }
         // Tile archives are built a tile row at a time (see `crate::tiles`). A source that cannot
         // list the files it reads, or an output replacing one of them, is read whole, as before.
         #[cfg(all(feature = "tiles", not(target_family = "wasm")))]
@@ -2512,8 +2625,9 @@ impl LazyRaster {
         {
             header.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
         }
-        // A COG write holds a slab and overview copies besides: its strips stay as they were.
-        // Tiled sources also keep `strip_rows`, even when a single tile covers the full width.
+        // Strips of about 32 MB, or a row of blocks when that is larger. Only a GeoTIFF in strips
+        // copied to a GeoTIFF takes larger ones: its blocks may be as wide as the image. A COG holds
+        // a slab and overview copies besides.
         let block_width = match &self.inner {
             Inner::Tiff(t) if driver != Some(RasterDriver::Cog) && !t.levels[0].tiled => Some(t.levels[0].block.0),
             _ => None,
@@ -2824,22 +2938,28 @@ impl LazyRaster {
         header
     }
 
+    /// The rows of the strips overview `i`, of `width` pixels, is copied to a COG in, and whether
+    /// they are whole rows of its blocks.
+    fn overview_strip_rows(&self, i: usize, width: usize) -> (usize, bool) {
+        let (bands, value_size) = (self.band_count(), self.data_type().size_bytes());
+        let block = match &self.inner {
+            Inner::Tiff(t) => t.levels.get(i + 1).map(|l| l.block.1),
+            _ => None,
+        };
+        let aligned = crate::ops::strips::bounded_alignment(width, bands, value_size, block);
+        (crate::ops::strips::strip_rows_of_blocks(width, bands, value_size, aligned, None), aligned.is_some())
+    }
+
     /// The rows of the overviews `copy` describes, written to `out` a strip at a time, each strip
-    /// of the rows of the overview's blocks that fit about 64 MB.
+    /// of the rows of the overview's blocks that fit about 32 MB.
     pub(crate) fn write_overviews(
         &mut self,
         copy: &crate::ops::strips::OverviewCopy,
         out: &mut crate::ops::strips::StripWriter,
         source_mask: bool,
     ) -> Result<()> {
-        let (bands, value_size) = (self.band_count(), self.data_type().size_bytes());
         for (i, &(width, height)) in copy.sizes.iter().enumerate() {
-            let block = match &self.inner {
-                Inner::Tiff(t) => t.levels.get(i + 1).map(|l| l.block.1),
-                _ => None,
-            };
-            let aligned = crate::ops::strips::bounded_alignment(width, bands, value_size, block);
-            let rows = crate::ops::strips::strip_rows(width, bands, value_size, aligned);
+            let (rows, aligned) = self.overview_strip_rows(i, width);
             let read = WindowOptions { bands: Vec::new(), overview: Some(i) };
             // As the full resolution's strips (see `LazyRaster::write`).
             for y in (0..height).step_by(rows) {
@@ -2852,7 +2972,7 @@ impl LazyRaster {
                     None
                 };
                 let mut pixels = || self.read_window(window, &read);
-                let data = if aligned.is_some() { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
+                let data = if aligned { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
                 out.write_level(i + 1, data, window.height, mask)?;
             }
         }
@@ -3751,6 +3871,12 @@ impl LazyRaster {
         }
     }
 
+    /// Whether the per-dataset mask band's levels are placed as the data levels of their sizes
+    /// ([`LazyRaster::placed_level_pixel_map`]): not a `.msk` sidecar's, a TIFF of its own grid.
+    pub(crate) fn mask_band_shares_placement(&self) -> bool {
+        self.sidecar_mask.is_none()
+    }
+
     /// The overviews of GDAL's per-dataset mask band (a band's `GetMaskBand()` when the dataset
     /// has a mask), largest first: the sidecar's overviews, or the levels of a GeoTIFF with an
     /// internal mask of their own. A mask read into another size chooses among these, and reads
@@ -4452,6 +4578,20 @@ fn tiff_err(e: tiff::TiffError) -> Error {
         }
         e => Error::InvalidData(format!("TIFF: {e}")),
     }
+}
+
+/// Whether a level's geotransform `level` places it apart from `scaled`, the full resolution's
+/// transform scaled to the level's size, and is not rotated: a GeoZarr multiscales level whose
+/// own `spatial:transform` is offset from the full resolution's. Placed as scaled to within
+/// rounding (a transform from a `spatial:bbox`, or decimals that round otherwise than the scaled
+/// product) is not apart: within a billionth of a level pixel, and a few units in the last place
+/// of each term (an origin of millions of metres).
+pub(crate) fn placed_apart(level: &[f64; 6], scaled: &[f64; 6]) -> bool {
+    if [level[2], level[4], scaled[2], scaled[4]] != [0.0; 4] {
+        return false;
+    }
+    let pixel = 1e-9 * level[1].abs().max(level[5].abs());
+    !level.iter().zip(scaled).all(|(l, s)| (l - s).abs() <= pixel + 16.0 * f64::EPSILON * l.abs().max(s.abs()))
 }
 
 /// The external TIFF pyramid of a local raster (`dem.flt.ovr`, `dem.tif.ovr`).
@@ -6235,6 +6375,24 @@ mod tests {
         assert_eq!(pixels.load(Ordering::Relaxed), 36);
     }
 
+    /// Copied overviews are held in strips of the size of the full resolution's.
+    #[test]
+    fn copied_overviews_are_read_in_strips_of_32_mb() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overviews.tif").to_string_lossy().into_owned();
+        let cfg = crate::RasterConfig { cols: 256, rows: 256, bands: 1, data_type: DataType::U16, nodata: 0.0, ..Default::default() };
+        let ds = RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0; 256 * 256]).unwrap(), true);
+        let options =
+            crate::RasterWriteOptions { tile_size: Some(64), creation_options: vec![("TILED".into(), "YES".into())], ..Default::default() };
+        crate::write_raster_dataset(&ds, &path, &options).unwrap();
+        let levels = crate::ops::overview::OverviewOptions { levels: vec![2], ..Default::default() };
+        crate::ops::overview::add_overviews(&path, &levels).unwrap();
+        let r = LazyRaster::open(&path).unwrap();
+        // As wide as a 65536-pixel-wide source's first overview: 64 KB a row. A memory limit may lower it.
+        let (rows, aligned) = r.overview_strip_rows(0, 32768);
+        assert!(aligned && rows <= 512, "{rows} rows of 64 KB");
+    }
+
     /// A masked input larger than one strip must never be requested whole, for pixels or masks.
     #[test]
     fn masked_geotiff_writes_keep_pixel_and_mask_reads_windowed() {
@@ -6277,8 +6435,8 @@ mod tests {
         source
             .write(path.to_str().unwrap(), &crate::RasterWriteOptions { compression: Some("DEFLATE".into()), ..Default::default() })
             .unwrap();
-        // A pixel read and a mask read per strip (two strips of 64 MiB; more under a memory limit).
-        let strips = HEIGHT.div_ceil(crate::ops::strips::strip_rows(WIDTH, 1, 8, Some(16)));
+        // A pixel read and a mask read per strip (three strips of 32 MiB; more under a memory limit).
+        let strips = HEIGHT.div_ceil(crate::ops::strips::strip_rows_of_blocks(WIDTH, 1, 8, Some(16), None));
         assert_eq!(reads.load(Ordering::Relaxed), 2 * strips);
         let mut output = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
         let window = Window::new(WIDTH / 2 - 1, HEIGHT - 2, 2, 2);
@@ -6869,6 +7027,38 @@ mod tests {
         let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
         assert_eq!(r.overviews(), vec![(128, 128)]);
         assert_eq!(r.approx_min_max(1).unwrap(), Some((30.0, 90.0)));
+    }
+
+    #[test]
+    fn window_geo_transform_offsets_origin_at_full_resolution() {
+        let cfg = crate::raster::RasterConfig { cols: 8, rows: 6, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let mut ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![0; 48])).unwrap(), false);
+        ds.set_geo_transform([100.0, 2.0, 0.5, 200.0, 0.25, -3.0]);
+        let lazy = LazyRaster::from(ds);
+        let gt = lazy.window_geo_transform(Window::new(3, 2, 2, 2), None).unwrap();
+        assert_eq!(gt, [100.0 + 6.0 + 1.0, 2.0, 0.5, 200.0 + 0.75 - 6.0, 0.25, -3.0]);
+        assert_eq!(lazy.window_geo_transform(Window::full(8, 6), None).unwrap(), lazy.level_geo_transform(None).unwrap());
+    }
+
+    /// Fixture `approx_min_max_mask_overview.tif`: 256 x 256 with one 128 x 128 overview.
+    #[test]
+    fn window_geo_transform_scales_with_overview() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/approx_min_max_mask_overview.tif");
+        let lazy = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let lvl = lazy.level_geo_transform(Some(0)).unwrap();
+        let gt = lazy.window_geo_transform(Window::new(10, 20, 4, 4), Some(0)).unwrap();
+        assert_eq!(gt, [lvl[0] + 10.0 * lvl[1] + 20.0 * lvl[2], lvl[1], lvl[2], lvl[3] + 10.0 * lvl[4] + 20.0 * lvl[5], lvl[4], lvl[5]]);
+        assert_eq!(lvl[1], lazy.geo_transform()[1] * 2.0);
+    }
+
+    #[test]
+    fn window_geo_transform_rejects_window_outside_level() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/approx_min_max_mask_overview.tif");
+        let lazy = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert!(matches!(lazy.window_geo_transform(Window::new(126, 0, 4, 4), Some(0)), Err(Error::InvalidArgument(_))));
+        assert!(matches!(lazy.window_geo_transform(Window::new(0, 0, 0, 4), None), Err(Error::InvalidArgument(_))));
+        assert!(matches!(lazy.window_geo_transform(Window::new(0, 0, 4, 4), Some(5)), Err(Error::InvalidArgument(_))));
+        assert!(lazy.window_geo_transform(Window::new(124, 124, 4, 4), Some(0)).is_ok());
     }
 
     /// The `approx_min_max_mask_blocks` layout with an unmasked -5 at (1,1) and nodata -5: a

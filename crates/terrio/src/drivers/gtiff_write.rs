@@ -6064,7 +6064,8 @@ mod tests {
     }
 
     /// Writing over a larger file gives the file a fresh write gives, through every writer, and
-    /// keeps the file itself (a hard link to it sees the new content).
+    /// keeps the file itself (a hard link to it sees the new content; on Windows, only for writes
+    /// that are not streamed).
     #[test]
     fn rewriting_a_larger_file_leaves_only_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -6092,11 +6093,18 @@ mod tests {
                 }
                 crate::write_raster_dataset(&raster(300), path.to_str().unwrap(), &options).unwrap();
                 std::fs::hard_link(&path, &link).unwrap();
+                let old = std::fs::read(&path).unwrap();
                 write(&path);
                 write(&fresh);
                 let expected = std::fs::read(&fresh).unwrap();
                 assert_eq!(std::fs::read(&path).unwrap(), expected, "{driver:?}, streamed {streamed}");
-                assert_eq!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}");
+                // On Windows a hard link is not seen, so a streamed write over the file is staged
+                // and renamed over it, and the link keeps the old file (see `stage_existing`).
+                if cfg!(unix) || !streamed {
+                    assert_eq!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}, link");
+                } else {
+                    assert_eq!(std::fs::read(&link).unwrap(), old, "{driver:?}, streamed {streamed}, link");
+                }
             }
         }
     }

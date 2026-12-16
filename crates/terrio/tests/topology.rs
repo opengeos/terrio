@@ -241,3 +241,71 @@ fn polygon_holes_collections_and_typed_groups() {
     let invalid = topology::validity(&layer(vec![Some(Geometry::point(f64::INFINITY, 0.))]));
     assert_eq!(invalid.features[0].attributes[1], V::Boolean(false));
 }
+
+#[test]
+fn make_valid_repairs_invalid_curved_geometries_and_keeps_valid_curves() {
+    let valid_cp = Geometry::from_wkt("CURVEPOLYGON (CIRCULARSTRING (0 0, 2 0, 2 2, 0 2, 0 0))").unwrap();
+    let bowtie_cp =
+        Geometry::from_wkt("CURVEPOLYGON (COMPOUNDCURVE ((0 0, 10 10, 10 0, 0 10), CIRCULARSTRING (0 10, -2 5, 0 0)))").unwrap();
+    let invalid_ms =
+        Geometry::from_wkt("MULTISURFACE (CURVEPOLYGON (COMPOUNDCURVE ((0 0, 10 10, 10 0, 0 10), CIRCULARSTRING (0 10, -2 5, 0 0))))")
+            .unwrap();
+    let degenerate_arc = Geometry::from_wkt("CIRCULARSTRING (1 1, 1 1, 1 1)").unwrap();
+    let collapsed_cp = Geometry::from_wkt("CURVEPOLYGON ((0 0, 1 0, 2 0, 0 0))").unwrap();
+    let mixed_gc = Geometry::GeometryCollection(vec![valid_cp.clone(), bowtie_cp.clone()]);
+
+    let input = layer(vec![
+        Some(valid_cp.clone()),
+        Some(bowtie_cp.clone()),
+        Some(invalid_ms),
+        Some(degenerate_arc),
+        Some(collapsed_cp),
+        Some(mixed_gc),
+    ]);
+    let report = topology::validity(&input);
+    assert_eq!(report.features[0].attributes[1], V::Boolean(true));
+    assert_eq!(report.features[1].attributes[1], V::Boolean(false));
+    assert_eq!(report.features[2].attributes[1], V::Boolean(false));
+    assert_eq!(report.features[3].attributes[1], V::Boolean(false));
+    assert_eq!(report.features[4].attributes[1], V::Boolean(false));
+    assert_eq!(report.features[5].attributes[1], V::Boolean(false));
+
+    let fixed = topology::make_valid(&input).unwrap();
+    let fixed_report = topology::validity(&fixed);
+    for (i, f) in fixed_report.features.iter().enumerate() {
+        assert_eq!(f.attributes[1], V::Boolean(true), "feature {i} remained invalid: {:?}", f.attributes[2]);
+    }
+
+    // Valid CurvePolygon keeps its arcs unchanged.
+    assert_eq!(fixed.features[0].geometry.as_ref(), Some(&valid_cp));
+    // Invalid CurvePolygon repairs to the same MultiPolygon as its stroked copy.
+    let stroked_fixed = topology::make_valid(&layer(vec![Some(bowtie_cp.to_linear())])).unwrap();
+    assert_eq!(fixed.features[1].geometry, stroked_fixed.features[0].geometry);
+    assert!(matches!(fixed.features[1].geometry, Some(Geometry::MultiPolygon(_))));
+    let area = total(&layer(vec![fixed.features[1].geometry.clone()]));
+    assert!((area - 63.75).abs() < 0.1, "expected ~63.75 (GDAL 3.13.3: 63.7501), got {area}");
+    // Invalid MultiSurface repairs identically to the single bowtie CurvePolygon.
+    assert_eq!(fixed.features[2].geometry, stroked_fixed.features[0].geometry);
+    // Degenerate CircularString repairs to an empty LineString.
+    assert_eq!(fixed.features[3].geometry, Some(Geometry::LineString(vec![])));
+    // Collapsed CurvePolygon repairs to an empty MultiPolygon.
+    assert_eq!(fixed.features[4].geometry, Some(Geometry::MultiPolygon(vec![])));
+    // Mixed GeometryCollection keeps the valid curved member and repairs the invalid one.
+    let Some(Geometry::GeometryCollection(parts)) = &fixed.features[5].geometry else {
+        panic!("expected GeometryCollection, got {:?}", fixed.features[5].geometry);
+    };
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0], valid_cp);
+    assert_eq!(Some(&parts[1]), stroked_fixed.features[0].geometry.as_ref());
+}
+
+#[test]
+fn make_valid_repairs_curves_with_a_degenerate_member() {
+    let multicurve = Geometry::from_wkt("MULTICURVE (CIRCULARSTRING (1 1, 1 1, 1 1), LINESTRING (0 0, 1 1))").unwrap();
+    let compound = Geometry::from_wkt("COMPOUNDCURVE (CIRCULARSTRING (1 1, 1 1, 1 1))").unwrap();
+    let input = layer(vec![Some(multicurve), Some(compound)]);
+    let fixed = topology::make_valid(&input).unwrap();
+    for (i, f) in topology::validity(&fixed).features.iter().enumerate() {
+        assert_eq!(f.attributes[1], V::Boolean(true), "feature {i} remained invalid: {:?}", f.attributes[2]);
+    }
+}

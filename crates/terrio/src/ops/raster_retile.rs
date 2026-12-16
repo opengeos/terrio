@@ -399,6 +399,9 @@ impl WarpSource for Raw<'_> {
         i.raster.raster.crs = self.crs.to_crs_info();
         Ok(i)
     }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        self.source.overview_geo_transform(overview)
+    }
     fn read_window(&mut self, w: Window, o: &WindowOptions) -> Result<RasterDataset> {
         let mut d = self.source.read_window(w, o)?;
         d.raster.crs = self.crs.to_crs_info();

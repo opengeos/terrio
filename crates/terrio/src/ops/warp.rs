@@ -1725,6 +1725,13 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
+    /// The source datasets, in input order.
+    fn datasets(&self) -> Vec<&'a RasterDataset> {
+        self.srcs.iter().map(|s| s.ds).collect()
+    }
+}
+
+impl<'a> Plan<'a> {
     /// Reads only the sources' metadata.
     fn new(sources: &[&'a RasterDataset], o: &WarpOptions) -> Result<Self> {
         Self::with_rpc_transformer(sources, o, None)
@@ -1935,6 +1942,21 @@ impl<'a> Plan<'a> {
             source.grid = Grid { width, height, geo_transform: [gt[0], gt[1] * sx, gt[2] * sy, gt[3], gt[4] * sx, gt[5] * sy] };
         }
         Ok(level)
+    }
+
+    /// Places source `k`'s level read, `level` (from [`Self::select_overview`]), at the
+    /// geotransform its source gives it, `placed`, when the source places it apart from the
+    /// scaled transform (see [`WarpSource::overview_geo_transform`]). A source georeferenced by
+    /// GCPs or RPCs keeps the scaled level, whose pixels its transformer scales back, and so does
+    /// a source given a transform of its own (`src_transform`), which places its levels scaled.
+    fn place_overview(&mut self, k: usize, level: Option<usize>, placed: Option<[f64; 6]>, o: &WarpOptions) {
+        let source = &mut self.srcs[k];
+        if let (Some(_), Some(gt)) = (level, placed)
+            && source.gcp.is_none()
+            && o.src_transform.is_none()
+        {
+            source.grid.geo_transform = gt;
+        }
     }
 
     /// The output's initial values for the warped data bands, rounded to its type.
@@ -2314,13 +2336,19 @@ fn warp_data_masked(
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     ds.band_nodata = p.dst_nodata_all.clone();
-    inherit_band_metadata(&mut ds, p.srcs[0].ds, &p.alpha, o);
+    inherit_band_metadata(&mut ds, &p.datasets(), &p.alpha, o);
     Ok(ds)
+}
+
+/// Copies the first source's color metadata and every source's band descriptions and units.
+fn inherit_band_metadata(out: &mut RasterDataset, srcs: &[&RasterDataset], alpha: &AlphaLayout, o: &WarpOptions) {
+    inherit_color_metadata(out, srcs[0], alpha, o);
+    inherit_band_descriptions_and_units(out, srcs);
 }
 
 /// Copies color interpretations for warped data bands and tags the destination alpha band
 /// as `"Alpha"`, then applies [`inherit_color_table`].
-fn inherit_band_metadata(out: &mut RasterDataset, src: &RasterDataset, alpha: &AlphaLayout, o: &WarpOptions) {
+fn inherit_color_metadata(out: &mut RasterDataset, src: &RasterDataset, alpha: &AlphaLayout, o: &WarpOptions) {
     let has_ci = alpha.dst_alpha.is_some()
         || alpha.data_src.iter().any(|&sb| src.band_metadata.get(sb).and_then(|m| m.color_interp.as_ref()).is_some());
     if has_ci {
@@ -2340,6 +2368,44 @@ fn inherit_band_metadata(out: &mut RasterDataset, src: &RasterDataset, alpha: &A
         }
     }
     inherit_color_table(out, src, alpha, o);
+}
+
+/// Copies band descriptions and units, as `gdalwarp` does without `-nomd` (reference: GDAL
+/// 3.13.3, `ProcessMetadata`): from the first source when it has as many bands as the output,
+/// then cleared where a later source with as many bands differs or has none. The comparison is
+/// case-insensitive, as GDAL's `EQUAL(pszSrcInfo, pszDstInfo)` in `apps/gdalwarp_lib.cpp`.
+fn inherit_band_descriptions_and_units(out: &mut RasterDataset, srcs: &[&RasterDataset]) {
+    let n = out.band_count();
+    let mut srcs = srcs.iter().copied();
+    let Some(first) = srcs.next().filter(|s| s.band_count() == n) else { return };
+    let info = |ds: &RasterDataset, b: usize| {
+        let m = ds.band_metadata.get(b);
+        let keep = |v: Option<&String>| v.filter(|v| !v.is_empty()).cloned();
+        (keep(m.and_then(|m| m.description.as_ref())), keep(m.and_then(|m| m.unit.as_ref())))
+    };
+    let mut bands: Vec<_> = (0..n).map(|b| info(first, b)).collect();
+    for src in srcs.filter(|s| s.band_count() == n) {
+        for (b, (desc, unit)) in bands.iter_mut().enumerate() {
+            let (d, u) = info(src, b);
+            let same = |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
+            if !same(desc, &d) {
+                *desc = None;
+            }
+            if !same(unit, &u) {
+                *unit = None;
+            }
+        }
+    }
+    if bands.iter().all(|(d, u)| d.is_none() && u.is_none()) {
+        return;
+    }
+    if out.band_metadata.len() < n {
+        out.band_metadata.resize_with(n, Default::default);
+    }
+    for (m, (desc, unit)) in out.band_metadata.iter_mut().zip(bands) {
+        m.description = desc;
+        m.unit = unit;
+    }
 }
 
 /// Gives `out` the first source's color table and its palette band the `Palette` interpretation,
@@ -2398,6 +2464,13 @@ pub trait WarpSource {
     fn read_mask(&mut self, _window: crate::Window, _overview: Option<usize>) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
+    /// The geotransform of an overview the source places apart from the full resolution's
+    /// transform scaled to the overview's size (a GeoZarr multiscales level's own
+    /// `spatial:transform`, offset from the full resolution's): a warp reading the overview maps
+    /// it through this transform. `None`, the default, warps it at the scaled transform.
+    fn overview_geo_transform(&mut self, _overview: usize) -> Option<[f64; 6]> {
+        None
+    }
     /// Reads valid raster data for this window and overview, with the requested bands.
     fn read_window(&mut self, window: crate::Window, options: &crate::WindowOptions) -> Result<RasterDataset>;
     /// Reads valid raster data with cooperative cancellation checked between blocks/chunks.
@@ -2433,6 +2506,9 @@ impl WarpSource for crate::LazyRaster {
     }
     fn info(&mut self) -> Result<WarpSourceInfo> {
         Ok(WarpSourceInfo { raster: self.header(), overviews: self.overviews() })
+    }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        self.placed_overview_geo_transform(overview)
     }
     fn read_window(&mut self, window: crate::Window, options: &crate::WindowOptions) -> Result<RasterDataset> {
         crate::LazyRaster::read_window(self, window, options)
@@ -2509,6 +2585,7 @@ fn warp_reader_selected(
         header.raster.rows = height;
         header.set_geo_transform([gt[0], gt[1] * sx, gt[2] * sy, gt[3], gt[4] * sx, gt[5] * sy]);
     }
+    let src_bands = header.band_count();
     if let Some(bands) = selection {
         header.band_nodata = bands.iter().map(|b| header.band_nodata(*b)).collect();
         header.has_nodata = header.band_nodata[0].is_some();
@@ -2530,6 +2607,9 @@ fn warp_reader_selected(
     // A serialized VRT's source view is already selected in OpenOptions and its
     // transformer. Selecting again would double-scale its source coordinates.
     let overview = if working.is_some() { source_overview } else { p.select_overview(0, &info.overviews, o)? };
+    if working.is_none() {
+        p.place_overview(0, overview, overview.and_then(|i| src.overview_geo_transform(i)), o);
+    }
     let read_options = crate::WindowOptions { bands: selection.map_or_else(Vec::new, |v| v.to_vec()), overview };
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let n = band_len(grid.width, grid.height, out_bands, out_type)?;
@@ -2746,7 +2826,18 @@ fn warp_reader_selected(
     ds.band_nodata = p.dst_nodata_all.clone();
     // The table belongs to the source's first band: another selected band keeps none.
     if selection.is_none_or(|bands| bands[0] == 1) {
-        inherit_band_metadata(&mut ds, p.srcs[0].ds, &p.alpha, o);
+        inherit_color_metadata(&mut ds, p.srcs[0].ds, &p.alpha, o);
+    }
+    // Unlike the whole-source warps, a subset of bands copies no descriptions or units: GDAL copies
+    // them by index only when the source and output band counts are equal. That index is the
+    // output band's, not the selected source band's: like `gdalwarp -srcband 2 -srcband 1`
+    // (GDAL 3.13.3 `apps/gdalwarp_lib.cpp`, "copy band-level metadata and other info"), a
+    // reordered or repeated selection labels output band i with source band i's description.
+    // The selected sources keep the whole source's band_metadata while their band_count is the
+    // selection's, so the inner count check always passes here: the outer check, comparing the
+    // selection with the source's own band count, is what excludes a subset.
+    if selection.is_none_or(|bands| bands.len() == src_bands) {
+        inherit_band_descriptions_and_units(&mut ds, &p.datasets());
     }
     Ok(ds)
 }
@@ -2827,6 +2918,9 @@ fn warp_sources_with_alpha_bits(
     let refs: Vec<_> = info.iter().map(|s| &s.raster).collect();
     let mut p = Plan::new(&refs, o)?;
     let overviews = (0..sources.len()).map(|k| p.select_overview(k, &info[k].overviews, o)).collect::<Result<Vec<_>>>()?;
+    for (k, source) in sources.iter_mut().enumerate() {
+        p.place_overview(k, overviews[k], overviews[k].and_then(|i| source.overview_geo_transform(i)), o);
+    }
     if o.resampling == Resampling::Sum {
         // Every source is read whole.
         let need = info.iter().enumerate().fold(0u64, |need, (k, s)| {
@@ -2984,6 +3078,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let o = &*with_file_gcps(o, &paths[0], &header)?;
     let mut p = Plan::new(&[&header], o)?;
     let overview = p.select_overview(0, &src.overviews(), o)?;
+    p.place_overview(0, overview, overview.and_then(|i| src.placed_overview_geo_transform(i)), o);
     let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let w = grid.width;
     let t = p.transformer(0)?;
@@ -3003,7 +3098,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let mut header = super::raster_header(stored, out_type, out_bands, p.dst_nodata, &p.dst_srs)?;
     header.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     header.band_nodata = p.dst_nodata_all.clone();
-    inherit_band_metadata(&mut header, p.srcs[0].ds, &p.alpha, o);
+    inherit_band_metadata(&mut header, &p.datasets(), &p.alpha, o);
     if let Some(gt) = gt {
         header.set_geo_transform(gt);
     }
@@ -3263,7 +3358,7 @@ pub(crate) fn virtual_header(source: &RasterDataset, o: &WarpOptions) -> Result<
         .collect();
     let mut header = super::raster_header(p.grid, p.out_type, p.alpha.out_bands, nodata[0], &p.dst_srs)?;
     header.band_nodata = nodata;
-    inherit_band_metadata(&mut header, source, &p.alpha, o);
+    inherit_band_metadata(&mut header, &[source], &p.alpha, o);
     Ok(header)
 }
 
@@ -9646,6 +9741,46 @@ mod tests {
         assert_eq!(values.iter().filter(|v| **v != 7.0).count(), 768);
     }
 
+    /// Reference: GDAL 3.13.3 `ProcessMetadata` copies band descriptions and units by index only
+    /// when the source and output band counts are equal.
+    #[test]
+    fn band_selection_copies_descriptions_and_units_by_index_only_when_counts_are_equal() {
+        let cfg = RasterConfig {
+            cols: 8,
+            rows: 8,
+            bands: 2,
+            x_min: -1.5,
+            y_min: 52.1,
+            cell_size: 0.05,
+            cell_size_y: Some(0.05),
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: crate::raster::CrsInfo::from_epsg(4326),
+            metadata: vec![],
+        };
+        let mut source = RasterDataset::new(Raster::from_data(cfg, vec![1.0; 128]).unwrap(), false);
+        source.band_metadata = ["red", "nir"]
+            .map(|d| crate::BandMetadata { description: Some(d.into()), unit: Some("m".into()), ..Default::default() })
+            .to_vec();
+        let mut lazy = crate::LazyRaster::from(source);
+        let options = WarpOptions { dst_srs: Some(SpatialRef::parse("EPSG:3857").unwrap()), ..Default::default() };
+        let mut info = |bands: &[usize]| {
+            let out = warp_lazy_bands_working(&mut lazy, bands, &options, None, false, None, None).unwrap();
+            (0..out.band_count())
+                .map(|b| out.band_metadata.get(b).map_or((None, None), |m| (m.description.clone(), m.unit.clone())))
+                .collect::<Vec<_>>()
+        };
+        let named = |d: &str| (Some(d.to_string()), Some("m".to_string()));
+        assert_eq!(info(&[1, 2]), vec![named("red"), named("nir")]);
+        // Fewer output bands than source bands: nothing is copied, whichever band is selected.
+        assert_eq!(info(&[1]), vec![(None, None)]);
+        assert_eq!(info(&[2]), vec![(None, None)]);
+        // Equal counts copy by index, not by the selected band, as GDAL 3.11.4's
+        // `gdalwarp -srcband 2 -srcband 1` and `-srcband 1 -srcband 1` label their outputs.
+        assert_eq!(info(&[2, 1]), vec![named("red"), named("nir")]);
+        assert_eq!(info(&[1, 1]), vec![named("red"), named("nir")]);
+    }
+
     #[test]
     fn point_metadata_survives_memory_and_lazy_warp() {
         let mut source = raster(8, 8, [10.0, 0.01, 0.0, 47.0, 0.0, -0.01], 4326, |x, y| (x + y) as f64);
@@ -12463,8 +12598,9 @@ mod tests {
     /// With stable sampling (`grid_invariant: true`), each method's pixels in about 15 chunks and in
     /// more than 100 are within 1e-7 of those in one chunk, in both kernel versions, with the
     /// coordinates transformed exactly and interpolated.
-    #[test]
-    fn reprojected_samples_are_invariant_to_memory_chunks() {
+    ///
+    /// One test for each version: together they take more than 30 s on a slow CI runner.
+    fn reprojected_samples_are_invariant_to_memory_chunks(version: KernelVersion) {
         let ds = raster(120, 80, [-120.0, 0.5, 0.0, 70.0, 0.0, -0.5], 4326, |c, r| ((c * 7 + r * 13) % 50) as f64 + 0.25);
         let polar = SpatialRef::from_epsg(3413).unwrap();
         let methods = [
@@ -12483,51 +12619,58 @@ mod tests {
             Resampling::Q3,
             Resampling::Sum,
         ];
-        for version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
-            for error_threshold in [0.0, 0.125] {
-                for resampling in methods {
-                    let warped = |memory_limit: f64| {
-                        let options = WarpOptions {
-                            dst_srs: Some(polar.clone()),
-                            resolution: Some((80000.0, 80000.0)),
-                            resampling,
-                            output_type: Some(DataType::F64),
-                            dst_nodata: Nodata::Values(vec![f64::NAN]),
-                            memory_limit,
-                            error_threshold,
-                            kernel_version: version,
-                            grid_invariant: true,
-                            ..Default::default()
-                        };
-                        warp(&[&ds], &options).unwrap().raster.data.to_f64_vec()
+        for error_threshold in [0.0, 0.125] {
+            for resampling in methods {
+                let warped = |memory_limit: f64| {
+                    let options = WarpOptions {
+                        dst_srs: Some(polar.clone()),
+                        resolution: Some((80000.0, 80000.0)),
+                        resampling,
+                        output_type: Some(DataType::F64),
+                        dst_nodata: Nodata::Values(vec![f64::NAN]),
+                        memory_limit,
+                        error_threshold,
+                        kernel_version: version,
+                        grid_invariant: true,
+                        ..Default::default()
                     };
-                    let whole = warped(64.0 * 1024.0 * 1024.0);
-                    for memory_limit in [20000.0, 3000.0] {
-                        let chunked = warped(memory_limit);
-                        assert_eq!(whole.len(), chunked.len());
-                        for (i, (&a, &b)) in whole.iter().zip(&chunked).enumerate() {
-                            assert!(
-                                (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-7,
-                                "{version:?} {resampling:?}, et={error_threshold}, memory={memory_limit}, pixel {i}: {a} != {b}"
-                            );
-                        }
+                    warp(&[&ds], &options).unwrap().raster.data.to_f64_vec()
+                };
+                let whole = warped(64.0 * 1024.0 * 1024.0);
+                for memory_limit in [20000.0, 3000.0] {
+                    let chunked = warped(memory_limit);
+                    assert_eq!(whole.len(), chunked.len());
+                    for (i, (&a, &b)) in whole.iter().zip(&chunked).enumerate() {
+                        assert!(
+                            (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-7,
+                            "{version:?} {resampling:?}, et={error_threshold}, memory={memory_limit}, pixel {i}: {a} != {b}"
+                        );
                     }
                 }
             }
         }
     }
 
+    #[test]
+    fn reprojected_samples_are_invariant_to_memory_chunks_gdal312() {
+        reprojected_samples_are_invariant_to_memory_chunks(KernelVersion::Gdal312);
+    }
+
+    #[test]
+    fn reprojected_samples_are_invariant_to_memory_chunks_gdal313() {
+        reprojected_samples_are_invariant_to_memory_chunks(KernelVersion::Gdal313);
+    }
+
     /// Through the RPCs of a source and a DEM, whose long rows of points sample the DEM together,
     /// a `sum` does not depend on the chunks either: in one chunk and in many, with the corners
     /// transformed exactly and interpolated, the output is the same, bit for bit.
-    #[test]
-    fn sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks() {
+    fn sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks(error_thresholds: &[f64]) {
         use super::super::rpc::{RpcOptions, tests};
         let dir = tempfile::tempdir().unwrap();
         let dem = tests::dem(dir.path()).to_str().unwrap().to_string();
         let mut src = raster(100, 100, [0.0, 1.0, 0.0, 100.0, 0.0, -1.0], 4326, |c, r| ((c * 7 + r * 13) % 50) as f64 + 0.25);
         src.has_nodata = false;
-        for error_threshold in [0.0, 0.125, 4.0] {
+        for &error_threshold in error_thresholds {
             let warped = |memory_limit: f64| {
                 let o = WarpOptions {
                     rpc: Some(tests::rpc()),
@@ -12555,6 +12698,17 @@ mod tests {
                 assert_eq!(differ, 0, "error threshold {error_threshold}, {memory_limit} bytes");
             }
         }
+    }
+
+    // Two tests, so that neither is over the 30 s after which `.config/nextest.toml` lists it as slow.
+    #[test]
+    fn sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks_exact() {
+        sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks(&[0.0]);
+    }
+
+    #[test]
+    fn sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks_interpolated() {
+        sum_through_rpcs_and_a_dem_is_the_same_whatever_the_chunks(&[0.125, 4.0]);
     }
 
     /// The shares of a `sum` footprint's pixels, computed a few rows at a time, are the same, bit
@@ -13501,8 +13655,9 @@ mod tests {
 
     /// Large regions read the windows that every [`SAMPLED_ROWS`]th row of corners bounds: they hold
     /// the windows bounded pixel by pixel, and the regions warp as the whole grid does, bit for bit.
-    #[test]
-    fn sampled_source_windows_hold_every_pixel_read() {
+    ///
+    /// One test for each kernel version: together they take more than 30 s on a slow CI runner.
+    fn sampled_source_windows_hold_every_pixel_read(kernel_version: KernelVersion, methods: [Resampling; 2]) {
         let value = |c: usize, r: usize| ((c * 7 + r * 13) % 251) as f64 + 0.25;
         let th = 20f64.to_radians();
         let rotated = [968_000.0, 60.0 * th.cos(), 60.0 * th.sin(), 5_008_000.0, 60.0 * th.sin(), -60.0 * th.cos()];
@@ -13600,12 +13755,7 @@ mod tests {
             ds.has_nodata = true;
             ds.raster.set(0, sh as isize / 2, sw as isize / 2, -9999.0).unwrap();
             let (src_srs, dst_srs) = (SpatialRef::from_epsg(src).unwrap(), SpatialRef::from_epsg(dst).unwrap());
-            for (resampling, kernel_version) in [
-                (Resampling::Nearest, KernelVersion::Gdal313),
-                (Resampling::Bilinear, KernelVersion::Gdal312),
-                (Resampling::Cubic, KernelVersion::Gdal313),
-                (Resampling::Lanczos, KernelVersion::Gdal312),
-            ] {
+            for resampling in methods {
                 let at = format!("{name} {resampling:?} {kernel_version:?}");
                 let o = WarpOptions {
                     dst_srs: Some(dst_srs.clone()),
@@ -13666,6 +13816,16 @@ mod tests {
                 assert!(if excess.is_some() { sampled >= 4 } else { sampled < 5 }, "{at}: {sampled} sampled windows");
             }
         }
+    }
+
+    #[test]
+    fn sampled_source_windows_hold_every_pixel_read_gdal312() {
+        sampled_source_windows_hold_every_pixel_read(KernelVersion::Gdal312, [Resampling::Bilinear, Resampling::Lanczos]);
+    }
+
+    #[test]
+    fn sampled_source_windows_hold_every_pixel_read_gdal313() {
+        sampled_source_windows_hold_every_pixel_read(KernelVersion::Gdal313, [Resampling::Nearest, Resampling::Cubic]);
     }
 
     /// A pixel's centre can lie inside the source, or far from the line between its corners, when

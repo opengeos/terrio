@@ -669,9 +669,18 @@ pub(crate) fn write(
                 "ZLIB_LEVEL",
                 "GZIP_LEVEL",
                 "ZSTD_LEVEL",
+                "BLOSC_CNAME",
+                "BLOSC_CLEVEL",
+                "BLOSC_SHUFFLE",
+                "BLOSC_BLOCKSIZE",
+                "BLOSC_NUM_THREADS",
+                "LZ4_ACCELERATION",
+                "SHARD_SIZE",
                 "GEOREFERENCING_CONVENTION",
                 "OVERVIEW_LEVELS",
                 "OVERVIEW_RESAMPLING",
+                "MULTISCALES_LAYOUT",
+                "MULTISCALES_LEVEL_NAMES",
             ]);
             co.warn_unknown(driver.name());
             zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata)

@@ -24,10 +24,11 @@ pub(crate) fn strip_rows(width: usize, bands: usize, value_size: usize, block: O
 /// [`strip_rows`] for a raster read from a GeoTIFF's blocks of `block_width` pixels: when a strip
 /// would hold a single block (a 32768-pixel-wide image in strips of 1024 rows), it is decoded on
 /// one thread while the others wait for it, so a strip is made of two blocks (up to twice the usual
-/// bytes) and a read decodes both at once. `block_width` is `None` for any other source, which keeps
-/// [`strip_rows`], as does a process whose memory limit is under 3 GiB for 64 MiB blocks (the doubled
-/// strips in flight must fit an eighth of it; [`strips_in_turn`] reads below 1 GiB in turn), and
-/// WebAssembly, which decodes on one thread.
+/// bytes) and a read decodes both at once. A process whose memory limit is under 3 GiB for 64 MiB
+/// blocks keeps [`strip_rows`] (the doubled strips in flight must fit an eighth of it;
+/// [`strips_in_turn`] reads below 1 GiB in turn), as does WebAssembly, which decodes on one thread.
+/// `block_width` is `None` for any other source and for a COG output: their strips hold about 32 MB,
+/// half of [`strip_rows`].
 pub(crate) fn strip_rows_of_blocks(
     width: usize,
     bands: usize,
@@ -46,7 +47,10 @@ fn strip_rows_of_blocks_within(
     block: Option<usize>,
     block_width: Option<usize>,
 ) -> usize {
-    let rows = rows_of(strip_bytes(usable), width, bands, value_size, block);
+    // Without a block width, half the usual bytes: a copy of tiles or Zarr chunks takes about the
+    // same time with half the pixels in flight.
+    let bytes = if block_width.is_some() { strip_bytes(usable) } else { strip_bytes(usable).min(STRIP_BYTES / 2) };
+    let rows = rows_of(bytes, width, bands, value_size, block);
     let row = width.saturating_mul(bands.max(1)).saturating_mul(value_size);
     match block.zip(block_width) {
         // About 3 strips are in flight (read, queued, written), twice as big once doubled: they
@@ -846,7 +850,13 @@ mod tests {
         assert_eq!(wide(Some(512 << 20), 32768), 1024);
         assert_eq!(strip_rows_of_blocks_within(Some(512 << 20), 32768, 1, 2, Some(256), Some(32768)), 512);
         assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, None, Some(32768)), 1024);
-        // A COG write, which holds more already, takes none.
+        // Tiles and Zarr chunks, many to a row, take strips of 32 MiB: one row of 512-row blocks, not two.
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(512), None), 512);
+        assert_eq!(strip_rows_of_blocks_within(None, 10980, 1, 2, Some(512), None), 1024);
+        assert_eq!(strip_rows_of_blocks_within(None, 10980, 3, 4, None, None), 254);
+        // A memory limit's strips are smaller still.
+        assert_eq!(strip_rows_of_blocks_within(Some(256 << 20), 32768, 1, 2, Some(16), None), 256);
+        // A COG write, which holds more already, takes one block.
         assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(1024), None), 1024);
     }
 
