@@ -462,18 +462,29 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
       if (anyNA(m)) {
         stop(sprintf("Unknown field name(s): %s", paste(j[is.na(m)], collapse = ", ")), call. = FALSE)
       }
+      if (anyDuplicated(j)) {
+        stop(sprintf("Duplicate field name(s): %s", paste(unique(j[duplicated(j)]), collapse = ", ")), call. = FALSE)
+      }
       as.integer(m)
     } else if (is.logical(j)) {
-      idx <- seq_along(fnames)[j]
-      if (anyNA(idx)) {
+      if (anyNA(j)) {
         stop("Invalid column subscript: `NA` is not permitted.", call. = FALSE)
       }
-      as.integer(idx)
+      if (!length(j) %in% c(0L, 1L, length(fnames))) {
+        stop(
+          sprintf("Logical column subscript must have length 1 or %d, not %d.", length(fnames), length(j)),
+          call. = FALSE
+        )
+      }
+      as.integer(seq_along(fnames)[j])
     } else if (is.numeric(j)) {
-      idx <- as.integer(j)
-      if (anyNA(idx)) {
+      if (anyNA(j)) {
         stop("Invalid column subscript: `NA` is not permitted.", call. = FALSE)
       }
+      if (any(!is.finite(j) | j != trunc(j))) {
+        stop("Numeric column subscripts must be finite whole numbers.", call. = FALSE)
+      }
+      idx <- as.integer(j)
       if (any(idx < 0L)) {
         if (any(idx > 0L)) {
           stop("Cannot mix positive and negative column subscripts.", call. = FALSE)

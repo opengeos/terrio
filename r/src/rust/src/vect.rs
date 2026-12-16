@@ -274,7 +274,7 @@ impl TrVect {
             }
             let idx = (idx1 as usize) - 1;
             if !seen.insert(idx) {
-                return Err(savvy::Error::new(format!("Duplicate column index {idx1} in subset_cols()")));
+                return Err(savvy::Error::new(format!("Duplicate column index {idx1} is not allowed.")));
             }
             selected.push(idx);
         }
