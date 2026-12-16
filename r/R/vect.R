@@ -11,7 +11,7 @@
     filter_bbox = numeric(),
     skip = 0L,
     max_features = -1L,
-    crs_override = NULL) {
+    crs_overrides = list()) {
   env <- new.env(parent = emptyenv())
   env$handle <- handle
   env$path <- path
@@ -22,12 +22,19 @@
   env$filter_bbox <- filter_bbox
   env$skip <- as.integer(skip)[1L]
   env$max_features <- as.integer(max_features)[1L]
-  env$crs_override <- crs_override
+  env$crs_overrides <- crs_overrides
   class(env) <- "terrio_vect"
   env
 }
 
-.clone_terrio_vect_meta <- function(x, handle, active_layer = x$active_layer %||% "", crs_override = x$crs_override) {
+# The per-layer CRS overrides of `x`. Reading the handle first migrates the scalar
+# `crs_override` of an object saved before overrides were kept per layer.
+.vect_crs_overrides <- function(x) {
+  .vect_handle(x)
+  x$crs_overrides %||% list()
+}
+
+.clone_terrio_vect_meta <- function(x, handle, active_layer = x$active_layer %||% "", crs_overrides = .vect_crs_overrides(x)) {
   .new_terrio_vect(
     handle,
     path = x$path,
@@ -38,7 +45,7 @@
     filter_bbox = x$filter_bbox %||% numeric(),
     skip = x$skip %||% 0L,
     max_features = x$max_features %||% -1L,
-    crs_override = crs_override
+    crs_overrides = crs_overrides
   )
 }
 
@@ -68,15 +75,44 @@
         call. = FALSE
       )
     }
-    if (nzchar(alyr) && !identical(alyr, h$active_layer_name())) {
-      h <- h$with_active_layer(alyr)
+    # The canonical name: `alyr` is the `layer=` the user passed, possibly another case.
+    target_lyr <- if (nzchar(alyr)) h$with_active_layer(alyr)$active_layer_name() else h$active_layer_name()
+    crs_overrides <- x$crs_overrides %||%
+      if (!is.null(x$crs_override)) {
+        # Objects saved before overrides were kept per layer hold one, set on the active layer.
+        structure(list(as.character(x$crs_override)[1L]), names = target_lyr)
+      } else {
+        list()
+      }
+    # Replay by position: `[[` does not find an empty name, and a layer may be named "".
+    lyrs <- names(crs_overrides)
+    known <- h$layer_names()
+    for (k in seq_along(crs_overrides)) {
+      if (!lyrs[[k]] %in% known) {
+        # The source changed since the object was saved: keep the other layers usable.
+        warning(sprintf("Layer '%s' is no longer in this vector's source; its CRS override is dropped.", lyrs[[k]]), call. = FALSE)
+        next
+      }
+      h <- h$with_active_layer(lyrs[[k]])$with_crs(as.character(crs_overrides[[k]])[1L])
     }
-    if (!is.null(x$crs_override)) {
-      h <- h$with_crs(as.character(x$crs_override)[1L])
+    x$crs_overrides <- crs_overrides[lyrs %in% known]
+    x$crs_override <- NULL
+    if (!identical(target_lyr, h$active_layer_name())) {
+      h <- h$with_active_layer(target_lyr)
     }
     x$handle <- h
   }
   x$handle
+}
+
+.vect_with_crs <- function(x, crs_str) {
+  h <- .vect_handle(x)
+  h_new <- h$with_crs(crs_str)
+  lyr <- h$active_layer_name()
+  ov <- x$crs_overrides %||% list()
+  # Replace by position, not `ov[[lyr]] <-`, which cannot address a layer named "".
+  ov <- c(ov[!(names(ov) %in% lyr)], structure(list(crs_str), names = lyr))
+  .clone_terrio_vect_meta(x, h_new, crs_overrides = ov)
 }
 
 `%||%` <- function(a, b) if (is.null(a)) b else a
@@ -270,28 +306,24 @@ tr_vect <- function(
   }
   xs <- .coord_double(df[[geom_cols[1L]]])
   ys <- .coord_double(df[[geom_cols[2L]]])
-  wkb_list <- Map(.encode_point_wkb_le, xs, ys)
   attr_df <- df[, setdiff(cn, geom_cols), drop = FALSE]
-  .vect_from_wkb_and_df(wkb_list, attr_df, crs = crs, layer_name = "points")
+  p <- .prepare_vect_attrs(attr_df, length(xs))
+  h <- TrVect$from_points(
+    xs,
+    ys,
+    p$col_names,
+    p$col_types,
+    p$cols_list,
+    as.character(crs)[1L],
+    "points"
+  )
+  .new_terrio_vect(h)
 }
 
-# Fast pure-R IEEE-754 little-endian 2D Point WKB encoder (21 bytes: 0x01 + uint32(1) + f64(x) + f64(y))
-.encode_point_wkb_le <- function(x, y) {
-  if (is.na(x) || is.na(y)) {
-    return(raw(0))
-  }
-  con <- rawConnection(raw(0), "wb")
-  on.exit(close(con))
-  writeBin(as.raw(1L), con, endian = "little")
-  writeBin(1L, con, size = 4L, endian = "little")
-  writeBin(c(as.double(x), as.double(y)), con, size = 8L, endian = "little")
-  rawConnectionValue(con)
-}
-
-.vect_from_wkb_and_df <- function(wkb_list, attr_df, crs = "", layer_name = "layer") {
-  if (ncol(attr_df) > 0L && nrow(attr_df) != length(wkb_list)) {
+.prepare_vect_attrs <- function(attr_df, n_geom) {
+  if (ncol(attr_df) > 0L && nrow(attr_df) != n_geom) {
     stop(
-      sprintf("Attribute row count (%d) does not match geometry count (%d).", nrow(attr_df), length(wkb_list)),
+      sprintf("Attribute row count (%d) does not match geometry count (%d).", nrow(attr_df), n_geom),
       call. = FALSE
     )
   }
@@ -324,12 +356,17 @@ tr_vect <- function(
       cols_list[[j]] <- as.character(col)
     }
   }
+  list(col_names = col_names, col_types = col_types, cols_list = cols_list)
+}
+
+.vect_from_wkb_and_df <- function(wkb_list, attr_df, crs = "", layer_name = "layer") {
+  p <- .prepare_vect_attrs(attr_df, length(wkb_list))
   wkb_clean <- lapply(wkb_list, function(el) if (is.null(el)) raw(0) else as.raw(el))
   h <- TrVect$from_wkb(
     wkb_clean,
-    col_names,
-    col_types,
-    cols_list,
+    p$col_names,
+    p$col_types,
+    p$cols_list,
     as.character(crs)[1L],
     as.character(layer_name)[1L]
   )
@@ -445,9 +482,52 @@ as.data.frame.terrio_vect <- function(x, row.names = NULL, optional = FALSE, geo
     .new_terrio_vect(h$subset_rows(as.integer(idx)))
   }
   if (!missing(j)) {
-    df <- as.data.frame(sub_v, geom = "none")[, j, drop = FALSE]
-    crs_wkt <- tr_crs(sub_v)$wkt
-    return(.vect_from_wkb_and_df(.vect_handle(sub_v)$wkb_list(), df, crs = crs_wkt, layer_name = h$active_layer_name()))
+    fnames <- h$field_names()
+    col_idx <- if (is.character(j)) {
+      m <- match(j, fnames)
+      if (anyNA(m)) {
+        stop(sprintf("Unknown field name(s): %s", paste(j[is.na(m)], collapse = ", ")), call. = FALSE)
+      }
+      if (anyDuplicated(j)) {
+        stop(sprintf("Duplicate field name(s): %s", paste(unique(j[duplicated(j)]), collapse = ", ")), call. = FALSE)
+      }
+      as.integer(m)
+    } else if (is.logical(j)) {
+      if (anyNA(j)) {
+        stop("Invalid column subscript: `NA` is not permitted.", call. = FALSE)
+      }
+      if (!length(j) %in% c(0L, 1L, length(fnames))) {
+        stop(
+          sprintf("Logical column subscript must have length 1 or %d, not %d.", length(fnames), length(j)),
+          call. = FALSE
+        )
+      }
+      as.integer(seq_along(fnames)[j])
+    } else if (is.numeric(j)) {
+      if (anyNA(j)) {
+        stop("Invalid column subscript: `NA` is not permitted.", call. = FALSE)
+      }
+      if (any(!is.finite(j) | j != trunc(j) | abs(j) > .Machine$integer.max)) {
+        stop("Numeric column subscripts must be finite whole numbers within integer range.", call. = FALSE)
+      }
+      # As in base R, a zero selects nothing.
+      idx <- as.integer(j)
+      idx <- idx[idx != 0L]
+      if (any(idx < 0L)) {
+        if (any(idx > 0L)) {
+          stop("Cannot mix positive and negative column subscripts.", call. = FALSE)
+        }
+        if (any(abs(idx) > length(fnames))) {
+          stop(sprintf("Column index out of range: the layer has %d fields.", length(fnames)), call. = FALSE)
+        }
+        seq_along(fnames)[idx]
+      } else {
+        idx
+      }
+    } else {
+      stop("Invalid column subscript type.", call. = FALSE)
+    }
+    return(.new_terrio_vect(.vect_handle(sub_v)$subset_cols(col_idx)))
   }
   sub_v
 }

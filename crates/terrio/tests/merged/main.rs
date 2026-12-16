@@ -171,6 +171,8 @@ mod tiff_limits;
 mod topology;
 #[path = "../transformer_thread_exit.rs"]
 mod transformer_thread_exit;
+#[path = "../translate_overview_window_remote.rs"]
+mod translate_overview_window_remote;
 #[path = "../unreferenced_writes.rs"]
 mod unreferenced_writes;
 #[path = "../user_crs.rs"]

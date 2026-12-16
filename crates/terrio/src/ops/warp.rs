@@ -604,6 +604,8 @@ struct GenImgProj {
     src_poles_srs: Option<SpatialRef>,
     /// The poles of `src_poles_srs`, found when a window first needs them.
     src_poles: std::sync::OnceLock<SourcePoles>,
+    /// The width of the world in `src_poles_srs` ([`Self::src_world_width`]), likewise.
+    src_world_width: std::sync::OnceLock<Option<f64>>,
     /// Exact RPC corner batches shared by neighbouring chunks and regions, bounded to 64 entries.
     sum_batches: std::sync::Mutex<std::collections::VecDeque<(usize, usize, CornerRow)>>,
 }
@@ -641,6 +643,7 @@ impl GenImgProj {
             dst_inv: IDENTITY,
             src_poles_srs: ct.is_some().then(|| src_srs.clone()),
             src_poles: std::sync::OnceLock::new(),
+            src_world_width: std::sync::OnceLock::new(),
             ct,
             sum_batches: Default::default(),
         })
@@ -663,6 +666,30 @@ impl GenImgProj {
     /// windows look for them ([`WarpContext::poles`]).
     fn src_poles(&self) -> &SourcePoles {
         self.src_poles.get_or_init(|| self.src_poles_srs.as_ref().map_or(SourcePoles::None, SourcePoles::of))
+    }
+
+    /// The width of the world in a projected source's CRS where x follows longitude alone, evenly
+    /// (Web Mercator, plate carrée): x jumps by it where the world is cut, at 180° in Web Mercator.
+    fn src_world_width(&self) -> Option<f64> {
+        *self.src_world_width.get_or_init(|| {
+            let srs = self.src_poles_srs.as_ref().filter(|_| self.src_longitude_period.is_none())?;
+            let geographic = SpatialRef::from_wkt(&srs.geographic_wkt()?);
+            let turn = geographic.longitude_period()?;
+            let t = Transformer::new(&geographic, srs).ok()?;
+            // Every 15° of longitude, none of them a round one: a CRS cuts its world at those, and at
+            // most one step then holds the jump.
+            let row = |latitude: f64| -> Option<Vec<(f64, f64)>> {
+                (0..24).map(|k| t.transform(((k as f64 + 0.37) / 24.0 - 0.5) * turn, latitude).ok()).collect()
+            };
+            let (equator, north) = (row(0.0)?, row(turn / 8.0)?);
+            let mut steps: Vec<f64> = equator.windows(2).map(|p| p[1].0 - p[0].0).collect();
+            steps.sort_unstable_by(f64::total_cmp);
+            let step = steps[steps.len() / 2];
+            let same = |a: f64, b: f64| (a - b).abs() <= step.abs() * 1e-9;
+            let even = steps.iter().filter(|s| same(**s, step)).count() + 1 >= steps.len();
+            let cylindrical = equator.iter().zip(&north).all(|(e, n)| same(e.0, n.0) && same(e.1, equator[0].1) && same(n.1, north[0].1));
+            (step.is_finite() && step != 0.0 && even && cylindrical).then(|| step.abs() * 24.0)
+        })
     }
 
     /// Source pixel/line to source georeferenced coordinates.
@@ -5182,7 +5209,9 @@ impl WarpContext<'_> {
         // A wider geographic source can choose a complete placement beyond the raw
         // sampled span, even when no second placement is needed. Area methods must
         // include that placement too, rather than clipping away its final column.
-        let wide_area = self.resampling.is_area_based() && self.longitude_turn().is_some_and(|turn| sw > turn && x1 - x0 > turn / 2.0);
+        // So must they of a projected source, for a footprint across the edge of its world.
+        let wide_area = self.resampling.is_area_based()
+            && self.longitude_turn().map_or_else(|| self.world_turn(x1 - x0).is_some(), |turn| sw > turn && x1 - x0 > turn / 2.0);
         if (self.resampling == Resampling::Sum || wide_area) && !self.copies_pixels() {
             // Sampled edges do not bound a strongly curved or folded transformation. Include
             // every exact footprint corner, in the same batches as the kernel (RPCs depend on
@@ -5208,9 +5237,10 @@ impl WarpContext<'_> {
             // use. Recompute rows y and y + 1 for each output row, retaining
             // two bounded corner rows without reading pixels.
             let images = self.global_longitude_turn().is_none()
-                && self.longitude_turn().is_some_and(|turn| {
+                && self.longitude_turn().or_else(|| self.world_turn(x1 - x0)).is_some_and(|turn| {
                     let overlaps = (-x1 / turn).floor() + 1.0 <= ((sw - x0) / turn).ceil() - 1.0;
-                    overlaps && (x1 - x0 > turn / 2.0 || x1 < 0.0 || x0 > sw)
+                    // Around a jump, the footprints across it lie outside the raw span.
+                    x1 - x0 > turn / 2.0 || (overlaps && (x1 < 0.0 || x0 > sw))
                 });
             if images {
                 let batch = SUM_CORNER_BATCH - 1;
@@ -6224,6 +6254,17 @@ impl WarpContext<'_> {
             .filter(|turn| turn.is_finite() && *turn > 0.0 && (self.t.ct.is_some() || self.src_w as f64 <= turn * (1.0 + 1e-10)))
     }
 
+    /// Columns per turn of longitude of a projected source ([`GenImgProj::src_world_width`]), when
+    /// a footprint `span` columns wide may hold the jump at the edge of its world: more than half a
+    /// turn. [`Self::unwrap_longitudes`] tells it from a pixel as wide.
+    fn world_turn(&self, span: f64) -> Option<f64> {
+        let gt = self.t.src_gt;
+        if gt[1] == 0.0 || gt[2] != 0.0 || gt[4] != 0.0 {
+            return None;
+        }
+        self.t.src_world_width().map(|width| width / gt[1].abs()).filter(|turn| span > turn / 2.0)
+    }
+
     /// Bounds equivalent longitude images, retaining a single image's off-source margins
     /// for filter scales and covering both stored edges when multiple images intersect.
     fn wrap_source_bounds(&self, left: f64, right: f64) -> (f64, f64) {
@@ -6303,12 +6344,18 @@ impl WarpContext<'_> {
     /// longitude is counted twice. Full-turn sources also move continuous footprints across
     /// their stored edge, including a cut at zero longitude and warps within the source CRS.
     /// Regional sources also take equivalent continuous footprints; wider sources retain their
-    /// existing rules for continuous footprints.
+    /// existing rules for continuous footprints. A projected source is cut likewise at the edge of
+    /// its world ([`Self::world_turn`]); its continuous footprints stay where they are.
     fn footprint_moves(&self, xs: &mut [f64], centre: (f64, f64)) -> [Option<f64>; 2] {
-        let Some(turn) = self.longitude_turn() else {
+        let span = || {
+            let (lo, hi) = xs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+            hi - lo
+        };
+        let Some(turn) = self.longitude_turn().or_else(|| self.world_turn(span())) else {
             return [Some(0.0), None];
         };
-        if !self.unwrap_longitudes(xs, turn, centre) && self.src_w as f64 > turn * (1.0 + 1e-10) {
+        // A projected source's footprint moves only when the edge of the world crosses it.
+        if !self.unwrap_longitudes(xs, turn, centre) && (self.longitude_turn().is_none() || self.src_w as f64 > turn * (1.0 + 1e-10)) {
             return [Some(0.0), None];
         }
         let w = self.src_w as f64;
@@ -10085,6 +10132,184 @@ mod tests {
         .unwrap()
         .with_grid_invariance(true);
         assert_eq!(region.source_window((20, 0, 1, 4)), Some((19, 0, 1, 4)));
+    }
+
+    /// The width of the world in metres, in CRSs where x follows longitude alone, wherever they cut
+    /// it, and none in others.
+    #[test]
+    fn the_width_of_the_world_is_known_of_a_cylindrical_source() {
+        let width = |srs: &str| {
+            let (src, dst) = (SpatialRef::parse(srs).unwrap(), SpatialRef::from_epsg(4326).unwrap());
+            GenImgProj::new(IDENTITY, &src, &dst).unwrap().src_world_width()
+        };
+        let equator = std::f64::consts::TAU * 6_378_137.0;
+        for srs in ["EPSG:3857", "EPSG:3832", "EPSG:32662", "+proj=mill +R=6378137", "+proj=eqc +datum=WGS84 +lon_0=77"] {
+            assert!(width(srs).is_some_and(|w| (w - equator).abs() < 1e-3), "{srs}: {:?}", width(srs));
+        }
+        for srs in ["EPSG:32660", "EPSG:3031", "EPSG:3035", "ESRI:54009", "+proj=sinu +datum=WGS84", "EPSG:4267"] {
+            assert_eq!(width(srs), None, "{srs}");
+        }
+    }
+
+    /// Web Mercator sources into pixels of 7.3 x 7.3 of theirs across 180°, in a Mercator centred
+    /// there: every area method and `sum` gives what it does from the same source stored in that
+    /// CRS, in which 180° is no edge, in both samplings, whole and in chunks. The sources hold the
+    /// whole world (400 columns), or twice that, or the 50 columns west or east of 180°, or end
+    /// 10 before it, or hold 20 columns beside 180° under pixels of 73, or 4 inside a pixel of 20.
+    #[test]
+    fn an_area_pixel_across_180_takes_the_web_mercator_source_inside_it() {
+        let edge = 20_037_508.342789244;
+        let cell = edge / 200.0;
+        let centred =
+            SpatialRef::parse("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=180 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +no_defs")
+                .unwrap();
+        let value = |c: usize, r: usize| ((c * 37 + r * 101) % 211) as f64;
+        for (first, columns, pixel) in [
+            (0, 400, 7.3),
+            (0, 800, 7.3),
+            (350, 50, 7.3),
+            (0, 50, 7.3),
+            (340, 50, 7.3),
+            (10, 50, 7.3),
+            (380, 20, 73.0),
+            (0, 20, 73.0),
+            (3, 4, 20.0),
+            (393, 4, 20.0),
+        ] {
+            let before = if pixel > 30.0 { 2 } else { 5 };
+            let gt = |x: f64| [x, cell, 0.0, 20.0 * cell, 0.0, -cell];
+            let source = raster(columns, 40, gt(-edge + first as f64 * cell), 3857, |c, r| value((first + c) % 400, r));
+            // In the centred CRS the world's column 200 comes first.
+            let mut twin = match columns {
+                400.. => raster(400, 40, gt(-edge), 3857, |c, r| value((c + 200) % 400, r)),
+                _ => raster(columns, 40, gt((first as f64 - if first >= 200 { 400.0 } else { 0.0 }) * cell), 3857, |c, r| {
+                    value(first + c, r)
+                }),
+            };
+            twin.raster.crs = centred.to_crs_info();
+            for resampling in [
+                Resampling::Average,
+                Resampling::Rms,
+                Resampling::Mode,
+                Resampling::Min,
+                Resampling::Max,
+                Resampling::Med,
+                Resampling::Q1,
+                Resampling::Q3,
+                Resampling::Sum,
+            ] {
+                for (shift, grid_invariant, memory_limit, error_threshold) in [
+                    (0.1, true, 1.0, 0.0),
+                    (0.4, true, 67_108_864.0, 0.125),
+                    (0.8, true, 1.0, 0.125),
+                    (0.1, false, 67_108_864.0, 0.0),
+                    (0.4, false, 1.0, 0.0),
+                    (0.8, false, 67_108_864.0, 0.125),
+                ] {
+                    let o = WarpOptions {
+                        dst_srs: Some(centred.clone()),
+                        dst_transform: Some([-(before as f64 + shift) * pixel * cell, pixel * cell, 0.0, 16.0 * cell, 0.0, -7.3 * cell]),
+                        size: Some((2 * before + 1, 4)),
+                        output_type: Some(DataType::F64),
+                        dst_nodata: Nodata::Values(vec![-1.0]),
+                        error_threshold,
+                        memory_limit,
+                        resampling,
+                        grid_invariant,
+                        ..Default::default()
+                    };
+                    let want = warp(&[&twin], &o).unwrap().raster.data.to_f64_vec();
+                    let got = warp(&[&source], &o).unwrap().raster.data.to_f64_vec();
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        assert!(
+                            (g - w).abs() <= 1e-6 * w.abs(),
+                            "{resampling:?}, columns {first} + {columns}, {shift}, grid_invariant {grid_invariant}, {memory_limit} bytes, \
+                             threshold {error_threshold}: pixel {i} holds {g}, not {w}"
+                        );
+                    }
+                }
+            }
+        }
+        // Columns stored past the edge of the world (10 to 19) are left out of the pixel that
+        // starts one column east of 180°, small or wide, and taken by the one across it.
+        let past = raster(20, 40, [edge - 10.0 * cell, cell, 0.0, 20.0 * cell, 0.0, -cell], 3857, |c, _| c as f64);
+        for (pixel, across) in [(2.0, 9.5), (73.0, 5.0)] {
+            let o = WarpOptions {
+                dst_srs: Some(centred.clone()),
+                dst_transform: Some([(1.0 - 2.0 * pixel) * cell, pixel * cell, 0.0, 16.0 * cell, 0.0, -7.3 * cell]),
+                size: Some((3, 4)),
+                output_type: Some(DataType::F64),
+                dst_nodata: Nodata::Values(vec![-1.0]),
+                error_threshold: 0.0,
+                resampling: Resampling::Average,
+                ..Default::default()
+            };
+            let out = warp(&[&past], &o).unwrap().raster.data.to_f64_vec();
+            assert!((out[1] - across).abs() < 1e-6, "{pixel}: {}", out[1]);
+            assert_eq!(out[2], -1.0, "{pixel}");
+        }
+        // Of the 50 columns west of 180°, the pixel across it reads the last three.
+        let region = RegionWarp::new(
+            (50, 40),
+            [edge - 50.0 * cell, cell, 0.0, 20.0 * cell, 0.0, -cell],
+            &SpatialRef::from_epsg(3857).unwrap(),
+            &centred,
+            [-5.4 * 7.3 * cell, 7.3 * cell, 0.0, 16.0 * cell, 0.0, -7.3 * cell],
+            Resampling::Average,
+            0.0,
+            DataType::F64,
+            vec![None],
+            None,
+        )
+        .unwrap()
+        .with_grid_invariance(true);
+        let (x, _, w, _) = region.source_window((5, 0, 1, 4)).unwrap();
+        assert_eq!((x, w), (47, 3));
+    }
+
+    /// A UTM grid of 20 m pixels across 180°, whose rows it crosses askew, takes nothing from Web
+    /// Mercator sources of 20 m pixels that end 5 of them before 180°, on either side, there.
+    #[test]
+    fn an_area_pixel_across_180_in_utm_leaves_a_web_mercator_source_beside_it_alone() {
+        let edge = 20_037_508.342789244;
+        let (w, h) = (40, 60);
+        let (utm, degrees, mercator) =
+            (SpatialRef::from_epsg(32660).unwrap(), SpatialRef::from_epsg(4326).unwrap(), SpatialRef::from_epsg(3857).unwrap());
+        let (x, y) = Transformer::new(&degrees, &utm).unwrap().transform(180.0, -17.0).unwrap();
+        let grid = [x - 400.0, 20.0, 0.0, y + 600.0, 0.0, -20.0];
+        let back = Transformer::new(&utm, &degrees).unwrap();
+        let east = |c: usize, r: usize| back.transform(grid[0] + c as f64 * 20.0, grid[3] - r as f64 * 20.0).unwrap().0 < 0.0;
+        let top = Transformer::new(&degrees, &mercator).unwrap().transform(180.0, -17.0).unwrap().1 + 2000.0;
+        for left in [edge - 205.0 * 20.0, -edge + 5.0 * 20.0] {
+            let ds = raster(200, 200, [left, 20.0, 0.0, top, 0.0, -20.0], 3857, |c, _| c as f64 + 1.0);
+            for resampling in [Resampling::Average, Resampling::Max, Resampling::Mode, Resampling::Med, Resampling::Sum] {
+                for (grid_invariant, memory_limit, error_threshold) in [(true, 1.0, 0.0), (true, 67_108_864.0, 0.125), (false, 1.0, 0.125)]
+                {
+                    let o = WarpOptions {
+                        dst_srs: Some(utm.clone()),
+                        dst_transform: Some(grid),
+                        size: Some((w, h)),
+                        output_type: Some(DataType::F64),
+                        dst_nodata: Nodata::Values(vec![-1.0]),
+                        error_threshold,
+                        memory_limit,
+                        resampling,
+                        grid_invariant,
+                        ..Default::default()
+                    };
+                    let out = warp(&[&ds], &o).unwrap().raster.data.to_f64_vec();
+                    assert!(out.iter().any(|v| *v != -1.0), "{resampling:?}, from {left}: the source is beside the grid");
+                    for (i, v) in out.iter().enumerate() {
+                        let (c, r) = (i % w, i / w);
+                        let sides = [east(c, r), east(c + 1, r), east(c, r + 1), east(c + 1, r + 1)];
+                        assert!(
+                            *v == -1.0 || sides.iter().all(|s| *s == sides[0]),
+                            "{resampling:?}, from {left}, {memory_limit} bytes: pixel {c}, {r} holds {v}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// A sum into a longitude and latitude grid centred on 180° (555 x 139 pixels from 20° W to

@@ -50,6 +50,8 @@ impl Step {
             width: w,
             height: h,
             row0,
+            col0: 0,
+            stride: w,
             src_type: self.data_type,
             src_rect: [0.0, 0.0, w as f64, h as f64],
             dst_rect: [0.0, 0.0, ow as f64, oh as f64],
