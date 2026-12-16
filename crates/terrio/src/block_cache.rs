@@ -36,7 +36,9 @@
 //! cache when that is more (above 64 MiB), its least recently used dropped first: the chunks (or
 //! inner chunks of a shard) a window read covers only in part (along its edges, which an adjacent
 //! tile of a grid shares, or along a band dimension), and none of those it covers whole, even when a
-//! later window overlapping it reads them again. A read whose decoded values take more than a
+//! later window overlapping it reads them again. Of an uncompressed chunk of 1 MiB or more on the
+//! disk, a window reads only the rows it needs, and the chunk is kept once reads that come back to it
+//! in a row have read as much as it holds. A read whose decoded values take more than a
 //! quarter of that share (or of the cache, when smaller) keeps none (a decimated read: the values of
 //! the window it samples). The arrays open at once on one local array share that budget and
 //! the chunks kept in it (a dataset per thread decodes each chunk once between them): a

@@ -328,6 +328,8 @@ struct Array {
     shard_indexes: ShardIndexes,
     /// The array's decoded chunks in [`crate::block_cache`] ([`decode_chunk`]).
     cache: CacheHandle,
+    /// The chunk that the last reads of a part were of, and the bytes they read ([`part_read`]).
+    part_run: std::sync::Mutex<(Option<usize>, usize)>,
     /// This open array, among those sharing `cache`: it places the chunks it kept itself as they
     /// were, and those of the others only from a file still as it was.
     id: u64,
@@ -453,6 +455,18 @@ impl Array {
             }
         }
         Ok(Some(index))
+    }
+
+    /// Counts `bytes` about to be read of the chunk at `slot`, as [`PART_READ_COST`] at least, and
+    /// whether the reads in a row of a part of that chunk, this one included, read more than the
+    /// `chunk` bytes it holds. The count then starts again: a chunk that the cache does not keep after
+    /// all is read whole once for that many bytes of parts, not at each read.
+    fn reads_whole_chunk(&self, slot: usize, bytes: usize, chunk: usize) -> bool {
+        let mut run = self.part_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read = if run.0 == Some(slot) { run.1 } else { 0 }.saturating_add(bytes.max(PART_READ_COST));
+        let more = read > chunk;
+        *run = (Some(slot), if more { 0 } else { read });
+        more
     }
 
     /// The index of the shard `key` this array already has ([`Array::shard_index`]).
@@ -603,6 +617,7 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
             attrs,
             shard_indexes: ShardIndexes::default(),
             cache: CacheHandle::of(node, &m),
+            part_run: std::sync::Mutex::default(),
             id: crate::block_cache::new_handle(),
             kept_remotely: false,
         }));
@@ -655,6 +670,7 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
         attrs: m["attributes"].clone(),
         shard_indexes: ShardIndexes::default(),
         cache: CacheHandle::of(node, &m),
+        part_run: std::sync::Mutex::default(),
         id: crate::block_cache::new_handle(),
         kept_remotely: false,
     }))
@@ -1980,6 +1996,59 @@ fn kept_region<'a>(a: &Array, start: &'a [usize], shape: &'a [usize]) -> Option<
     (bytes <= crate::block_cache::max_bytes().min(kept_per_array()) / 4).then_some((start, shape))
 }
 
+/// A region of an array, as its start and its shape.
+type Region<'a> = (&'a [usize], &'a [usize]);
+
+/// The smallest uncompressed chunk of which a part is read. One under it is read whole, and kept for
+/// the next read when the region is small ([`kept_region`]): its bytes cost little beside opening its
+/// file again for each read.
+const PART_READ_MIN: usize = 1 << 20;
+
+/// The fewest bytes a read of a part counts as ([`Array::reads_whole_chunk`]), so that many small reads of
+/// one chunk, such as pixels, keep it too: the 65th of a chunk of 4 MiB does.
+const PART_READ_COST: usize = 64 << 10;
+
+/// The part of a chunk file that a read needs: `bytes` bytes from byte `from`, of the `chunk` bytes of
+/// the chunk, the elements of the box of shape `shape` at `origin` of the array.
+struct PartRead {
+    chunk: usize,
+    from: u64,
+    bytes: usize,
+    origin: Vec<usize>,
+    shape: Vec<usize>,
+}
+
+/// The part to read of the chunk at `origin` for the region of shape `.1` at `.0`: from the first row
+/// the region needs to the last, when the chunk is a local file of at least [`PART_READ_MIN`] bytes
+/// that holds its elements as they are placed (uncompressed, in C order, of the array's type), and
+/// the part is at most half of it. 256 x 256 tiles of a Float32 array in chunks of 1024 x 1024 read
+/// 16 times the bytes they need otherwise, 4 times with it.
+fn part_read(a: &Array, origin: &[usize], (start, shape): Region) -> Option<PartRead> {
+    let (p, size) = (&a.pipeline, a.data_type.size_bytes());
+    let as_placed = p.codecs.is_empty() && p.shard.is_none() && p.order.is_none() && !p.converts(a.data_type);
+    if a.node.is_remote() || !as_placed || !(p.little_endian || size == 1) {
+        return None;
+    }
+    let whole = element_count(&a.chunks).ok()?.checked_mul(size).filter(|&n| n >= PART_READ_MIN)?;
+    let mut part = PartRead { chunk: whole, from: 0, bytes: 0, origin: origin.to_vec(), shape: a.chunks.clone() };
+    let mut inner = whole;
+    for d in 0..a.chunks.len() {
+        inner /= a.chunks[d];
+        let lo = start[d].saturating_sub(origin[d]);
+        let hi = (start[d] + shape[d]).saturating_sub(origin[d]).min(a.chunks[d]);
+        let n = hi.checked_sub(lo).filter(|&n| n > 0)?;
+        part.from += (lo * inner) as u64;
+        part.origin[d] += lo;
+        part.shape[d] = n;
+        // The elements of several indices are contiguous with the next dimensions whole only.
+        if n > 1 {
+            break;
+        }
+    }
+    part.bytes = part.shape.iter().product::<usize>() * size;
+    (part.bytes <= whole / 2).then_some(part)
+}
+
 /// Decodes the chunk at grid position `idx` of an array and hands it to `put`; for a shard read by
 /// parts, its index, then the inner chunks `wanted` keeps (given an inner chunk's origin and
 /// shape), nearby ones fetched in one request, decoded `inner_at_once` at a time (on threads
@@ -1993,13 +2062,17 @@ fn kept_region<'a>(a: &Array, start: &'a [usize], shape: &'a [usize]) -> Option<
 /// the chunks it covers whole, and a read larger than a quarter of what the array may keep none at
 /// all, so the reads that take the most memory add nothing to the cache. An array keeps at most
 /// [`kept_per_array`] bytes, its least recently used chunks dropped first.
+///
+/// `within` is the region read, whatever its size, or `None` when its elements are not a box: of a
+/// large uncompressed chunk, only the rows it needs are read ([`part_read`]), and nothing is kept,
+/// until reads in a row of that chunk have read as much as it holds.
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk(
     a: &Array,
     idx: &[usize],
     allow_big: bool,
     (inner_at_once, waiting): (usize, bool),
-    region: Option<(&[usize], &[usize])>,
+    (region, within): (Option<Region>, Option<Region>),
     cancel: Option<&crate::cancel::Cancellation>,
     wanted: &(dyn Fn(&[usize], &[usize]) -> bool + Sync),
     (put, place): (&Put, Option<&PlaceChunk>),
@@ -2060,6 +2133,27 @@ fn decode_chunk(
     };
     let Some(shard) = p.shard.as_ref().filter(|_| p.codecs.is_empty()) else {
         if place_cached(p, 0, &origin, &a.chunks) {
+            return Ok(());
+        }
+        // Reads that come back to the same chunk, one after another, read it whole once they have
+        // read as much as it holds, where it can be kept for the next ones: all the tiles of a chunk,
+        // read in turn, would read it many times over. A row of tiles across the chunk, each read as
+        // the rows it is in, reads exactly that much: it goes on to the next chunk by parts.
+        let keep_whole = |part: &PartRead| {
+            let most = kept_per_array().min(crate::block_cache::max_bytes());
+            keeps(&origin, &a.chunks)
+                && (part.chunk as u64) < most
+                && slot.is_some_and(|slot| a.reads_whole_chunk(slot, part.bytes, part.chunk))
+        };
+        // Of a file that holds the whole chunk: one cut short is read whole below, which says so.
+        if let Some(part) = within.and_then(|region| part_read(a, &origin, region))
+            && !keep_whole(&part)
+            && a.node.file_len(&key).is_some_and(|n| n >= part.chunk as u64)
+            && let Some(bytes) = a.node.get(&key, Range::At(part.from, part.bytes as u64)).map_err(err)?
+            && bytes.len() == part.bytes
+        {
+            put(&bytes, &strides(None, &part.shape), &part.origin, &part.shape);
+            recycle(bytes);
             return Ok(());
         }
         if keeps(&origin, &a.chunks) {
@@ -2325,7 +2419,7 @@ fn fill_region(
             c.check()?;
         }
         let idx: Vec<usize> = unravel(i, &counts).iter().zip(&first).map(|(k, f)| k + f).collect();
-        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, cancel, &wanted, (&put, Some(&place)))
+        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), (region, Some((start, shape))), cancel, &wanted, (&put, Some(&place)))
     })?;
     if let Some(c) = cancel {
         c.check()?;
@@ -2522,7 +2616,7 @@ fn read_points(a: &Array, sel: &[Vec<usize>], cancel: Option<&crate::cancel::Can
                 }
             }
         };
-        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), region, cancel, &wanted, (&put, None))
+        decode_chunk(a, &idx, allow_big, (inner_at_once, waiting), (region, None), cancel, &wanted, (&put, None))
     })?;
     if let Some(c) = cancel {
         c.check()?;
@@ -7845,6 +7939,163 @@ mod tests {
         assert!(error.to_string().contains("differ in rank"), "{error}");
     }
 
+    /// A window of large uncompressed chunks reads the rows it needs of each, with the values of a
+    /// whole read: in one to three dimensions, over chunks side by side, at the array's edge, and
+    /// with a missing chunk. A chunk cut short is an error, as for a whole read.
+    #[test]
+    fn a_window_of_uncompressed_chunks_reads_their_rows() {
+        let value = |i: usize| (i * 31 % 65_521) as u16;
+        // (array, chunk): 1 MiB chunks.
+        let arrays: [(&[usize], &[usize]); 3] =
+            [(&[1_100_000], &[524_288]), (&[700, 1500], &[512, 1024]), (&[5, 300, 1100], &[2, 256, 1024])];
+        for (array, chunks) in arrays {
+            let dir = tempfile::tempdir().unwrap();
+            let nd = array.len();
+            std::fs::write(
+                dir.path().join("zarr.json"),
+                format!(
+                    r#"{{"zarr_format": 3, "node_type": "array", "shape": {array:?}, "data_type": "uint16",
+                    "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": {chunks:?}}}}},
+                    "chunk_key_encoding": {{"name": "default", "configuration": {{"separator": "."}}}}, "fill_value": 7,
+                    "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}"#
+                ),
+            )
+            .unwrap();
+            let grid: Vec<usize> = array.iter().zip(chunks).map(|(n, c)| n.div_ceil(*c)).collect();
+            let place = strides(None, array);
+            let file = |g: &[usize]| dir.path().join(format!("c.{}", g.iter().map(usize::to_string).collect::<Vec<_>>().join(".")));
+            let last = unravel(grid.iter().product::<usize>() - 1, &grid);
+            for k in 0..grid.iter().product() {
+                let g = unravel(k, &grid);
+                let bytes: Vec<u8> = (0..chunks.iter().product())
+                    .flat_map(|e| {
+                        let at = unravel(e, chunks);
+                        let i = (0..nd).map(|d| (g[d] * chunks[d] + at[d]) * place[d]).sum::<usize>();
+                        value(i).to_le_bytes()
+                    })
+                    .collect();
+                // The last chunk is missing.
+                if g != last {
+                    std::fs::write(file(&g), bytes).unwrap();
+                }
+            }
+            let a = read_array(&Node::local(dir.path())).unwrap();
+            let first = vec![0; nd];
+            let mut parts = 0;
+            // Windows of a tenth and of a third of the array, inside and up to its end, and one
+            // element, then a row.
+            let mut windows: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+            for part in [10, 3] {
+                let shape: Vec<usize> = array.iter().map(|n| n.div_ceil(part)).collect();
+                windows.push((array.iter().map(|n| n / 5).collect(), shape.clone()));
+                windows.push((array.iter().zip(&shape).map(|(n, s)| n - s).collect(), shape));
+            }
+            windows.push((array.iter().map(|n| n / 2).collect(), vec![1; nd]));
+            let mut row = vec![1; nd];
+            row[nd - 1] = array[nd - 1];
+            windows.push((array.iter().enumerate().map(|(d, n)| if d + 1 < nd { n / 2 } else { 0 }).collect(), row));
+            for (start, shape) in &windows {
+                let got = read_region(&a, start, shape).unwrap();
+                for (k, got) in got.as_chunks::<2>().0.iter().enumerate() {
+                    let at: Vec<usize> = unravel(k, shape).iter().zip(start).map(|(i, s)| i + s).collect();
+                    let missing = (0..nd).all(|d| at[d] / chunks[d] == last[d]);
+                    let want = if missing { 7 } else { value((0..nd).map(|d| at[d] * place[d]).sum()) };
+                    assert_eq!(u16::from_le_bytes(*got), want, "{array:?}: {at:?} of {shape:?} at {start:?}");
+                }
+                if let Some(part) = part_read(&a, &first, (start, shape)) {
+                    parts += 1;
+                    assert!(part.bytes <= 1 << 19, "{array:?}: {} bytes", part.bytes);
+                }
+            }
+            assert!(parts > 0, "{array:?}: no window reads a part");
+            // A window of the whole first chunk but its last rows reads it whole.
+            assert!(part_read(&a, &first, (&first, &chunks.iter().map(|c| c - c / 8).collect::<Vec<_>>())).is_none());
+            // Elements that are not in the file as they are placed: the chunk is read whole.
+            let row = (vec![0; nd], vec![1; nd]);
+            let part = |change: &dyn Fn(&mut Pipeline)| {
+                let mut a = read_array(&Node::local(dir.path())).unwrap();
+                change(&mut a.pipeline);
+                part_read(&a, &first, (&row.0, &row.1)).is_some()
+            };
+            assert!(part(&|_| ()));
+            assert!(!part(&|p| p.codecs.push(Codec::Crc32c)));
+            assert!(!part(&|p| p.little_endian = false));
+            assert!(!part(&|p| p.order = Some((0..nd).rev().collect())));
+            assert!(!part(&|p| p.stored = Some(Stored::Type(DataType::I16))));
+            // The first chunk cut to its first quarter.
+            let f = std::fs::OpenOptions::new().write(true).open(file(&first)).unwrap();
+            f.set_len(1 << 18).unwrap();
+            // Opened again: an array keeps the chunks it read as they were.
+            let a = read_array(&Node::local(dir.path())).unwrap();
+            // An error as for a whole read, also where the rows of the window are still there.
+            let one = vec![1; nd];
+            for at in [first.clone(), chunks.iter().map(|c| c - 1).collect()] {
+                assert!(part_read(&a, &first, (&at, &one)).is_some());
+                let e = read_region(&a, &at, &one).unwrap_err().to_string();
+                assert!(e.contains("holds 262144 bytes, expected 1048576"), "{e}");
+            }
+        }
+    }
+
+    /// Reads of a part of a large uncompressed chunk keep nothing while they move from chunk to
+    /// chunk; those that come back to one, one after another, read it whole and keep it once they
+    /// have read as much as it holds, a pixel counted as 64 KiB.
+    #[test]
+    fn parts_of_one_chunk_read_in_a_row_keep_it() {
+        // In a process of its own: see `reads_keep_the_chunks_they_cover_in_part_while_small`.
+        crate::par::alone(60, || {
+            let _guard = crate::block_cache::tests::cache_test_guard(64 << 20);
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("zarr.json"),
+                r#"{"zarr_format": 3, "node_type": "array", "shape": [1024, 2048], "data_type": "uint8",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1024, 1024]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "."}}, "fill_value": 0,
+                "codecs": [{"name": "bytes"}]}"#,
+            )
+            .unwrap();
+            for x in 0..2u8 {
+                std::fs::write(dir.path().join(format!("c.0.{x}")), vec![x + 1; 1 << 20]).unwrap();
+            }
+            let kept = |a: &Array, x: usize| crate::block_cache::contains(a.cache.0, x, 0);
+            // An eighth of the chunk each: 128 of its rows, then the next.
+            let read = |a: &Array, i: usize, x: usize| {
+                let got = read_region(a, &[i * 128, x * 1024], &[128, 64]).unwrap();
+                assert!(got.iter().all(|&v| v as usize == x + 1));
+            };
+            let a = read_array(&Node::local(dir.path())).unwrap();
+            for i in 0..8 {
+                read(&a, i, 0);
+                read(&a, i, 1);
+            }
+            assert!(!kept(&a, 0) && !kept(&a, 1), "from chunk to chunk");
+            for i in 0..8 {
+                read(&a, i, 0);
+            }
+            assert!(!kept(&a, 0), "as much as it holds");
+            read(&a, 0, 0);
+            assert!(kept(&a, 0) && !kept(&a, 1), "more");
+            for i in 0..17 {
+                assert!(!kept(&a, 1), "{i} pixels");
+                read_region(&a, &[i * 9, 1024 + i * 31], &[1, 1]).unwrap();
+            }
+            assert!(kept(&a, 1), "17 pixels");
+            // Not kept after all: whole again only after as many bytes of parts.
+            let whole = |_: usize| a.reads_whole_chunk(9, 600 << 10, 1 << 20);
+            assert_eq!((0..5).map(whole).collect::<Vec<_>>(), [false, true, false, true, false]);
+            // A cache the chunk just does not fit in: parts, however many, and none counted.
+            drop(a);
+            crate::block_cache::set_max_bytes(1 << 20);
+            let a = read_array(&Node::local(dir.path())).unwrap();
+            for i in 0..20 {
+                read(&a, i % 8, 0);
+            }
+            assert!(!kept(&a, 0));
+            assert_eq!(*a.part_run.lock().unwrap(), (None, 0));
+            true
+        });
+    }
+
     /// A read keeps the chunks it covers in part while its elements take at most a quarter of the
     /// cache, and none of those it covers whole; a larger read keeps none.
     #[test]
@@ -8524,8 +8775,10 @@ mod tests {
         };
         // On the pool, as a read's chunks are: a call from outside it runs serially while
         // another test's call holds the pool.
-        crate::par::install(|| decode_chunk(&a, &[0, 0], false, (crate::par::threads(), false), None, None, &|_, _| true, (&put, None)))
-            .unwrap();
+        crate::par::install(|| {
+            decode_chunk(&a, &[0, 0], false, (crate::par::threads(), false), (None, None), None, &|_, _| true, (&put, None))
+        })
+        .unwrap();
         let (mut rows, _, most, _) = state.into_inner().unwrap();
         rows.sort();
         assert_eq!(rows, (0..8).map(|r| (r, (r * 8..r * 8 + 8).map(|v| v as u8).collect::<Vec<_>>())).collect::<Vec<_>>());
