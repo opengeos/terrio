@@ -1592,6 +1592,59 @@ fn scatter(chunk: &[u8], origin: &[usize], cshape: &[usize], out: &mut [u8], sta
     scatter_strided(chunk, &strides(None, cshape), origin, cshape, out, start, shape, size);
 }
 
+/// A chunk (its origin and shape), the region it is copied into (its start and shape) and the
+/// strides of the chunk's elements, along each dimension.
+struct Extents {
+    origin: Vec<usize>,
+    cshape: Vec<usize>,
+    start: Vec<usize>,
+    shape: Vec<usize>,
+    strides: Vec<usize>,
+}
+
+impl Extents {
+    /// The extents with each last dimension that the chunk and the region both hold whole joined to
+    /// the one before it, while the chunk's elements follow one another across the two: the bands
+    /// of an image stored with its bands last are then copied a row of pixels at a time, not a pixel.
+    /// `None`, without allocating, when the last dimension does not join, as in most reads of other
+    /// arrays. `strides` is `None` for a chunk in C order.
+    ///
+    /// The origin and the start are given from the lower of the two, along each dimension: what
+    /// counts is where one is in the other, and a product of their places in the array could be past
+    /// the address space (4 billion elements in WebAssembly) where these are within the chunk or
+    /// the region.
+    fn joined(origin: &[usize], cshape: &[usize], start: &[usize], shape: &[usize], strides: Option<&[usize]>) -> Option<Self> {
+        let last = cshape.len().checked_sub(1).filter(|&d| d > 0)?;
+        let follow = strides.is_none_or(|s| s[last - 1] == s[last] * cshape[last]);
+        if cshape[last] != shape[last] || origin[last] != start[last] || !follow {
+            return None;
+        }
+        let from_lower = |a: &[usize], b: &[usize]| a.iter().zip(b).map(|(a, b)| a.saturating_sub(*b)).collect();
+        let mut e = Self {
+            origin: from_lower(origin, start),
+            cshape: cshape.to_vec(),
+            start: from_lower(start, origin),
+            shape: shape.to_vec(),
+            strides: strides.map_or_else(|| self::strides(None, cshape), <[usize]>::to_vec),
+        };
+        while let Some(d) = e.cshape.len().checked_sub(2) {
+            let n = e.cshape[d + 1];
+            if n != e.shape[d + 1] || e.origin[d + 1] != e.start[d + 1] || e.strides[d] != e.strides[d + 1] * n {
+                break;
+            }
+            e.origin[d] = e.origin[d] * n + e.origin[d + 1];
+            e.start[d] = e.start[d] * n + e.start[d + 1];
+            e.cshape[d] *= n;
+            e.shape[d] *= n;
+            e.strides[d] = e.strides[d + 1];
+            for v in [&mut e.origin, &mut e.cshape, &mut e.start, &mut e.shape, &mut e.strides] {
+                v.truncate(d + 1);
+            }
+        }
+        Some(e)
+    }
+}
+
 /// [`scatter`] for a chunk whose elements are `strides` elements apart along each dimension: in
 /// runs along the last dimension when it is the chunk's fastest (C order), element by element
 /// otherwise.
@@ -1611,6 +1664,12 @@ fn scatter_strided(
         out[..size].copy_from_slice(&chunk[..size]);
         return;
     }
+    let joined = Extents::joined(origin, cshape, start, shape, Some(strides));
+    let (origin, cshape, start, shape, strides) = match &joined {
+        Some(e) => (&e.origin[..], &e.cshape[..], &e.start[..], &e.shape[..], &e.strides[..]),
+        None => (origin, cshape, start, shape, strides),
+    };
+    let nd = cshape.len();
     let lo: Vec<usize> = (0..nd).map(|d| origin[d].max(start[d])).collect();
     let hi: Vec<usize> = (0..nd).map(|d| (origin[d] + cshape[d]).min(start[d] + shape[d])).collect();
     if (0..nd).any(|d| lo[d] >= hi[d]) {
@@ -1665,6 +1724,11 @@ fn place_elements(
     size: usize,
     write: &mut dyn FnMut(usize, &mut [u8]),
 ) {
+    let joined = Extents::joined(origin, cshape, start, shape, None);
+    let (origin, cshape, start, shape) = match &joined {
+        Some(e) => (&e.origin[..], &e.cshape[..], &e.start[..], &e.shape[..]),
+        None => (origin, cshape, start, shape),
+    };
     let nd = cshape.len();
     let row = cshape[nd - 1].max(1);
     let (lo, hi) = (origin[nd - 1].max(start[nd - 1]), (origin[nd - 1] + row).min(start[nd - 1] + shape[nd - 1]));
@@ -3024,29 +3088,22 @@ impl Level {
             fill_region(a, &start, &shape, requests, allow_big, cancel, &mut bytes)?;
         }
         // Rearranged band-major, north-up, from the region's little-endian elements.
-        let index = |offset: usize, r: usize, c: usize| {
+        let index = |offset: usize, r: usize| {
             let rr = if self.south_up { w.height - 1 - r } else { r };
-            (c * xs + rr * ys + offset) * size
+            (rr * ys + offset) * size
         };
         macro_rules! reorder {
             ($t:ty, $variant:ident) => {{
-                let mut out: Vec<$t> = Vec::new();
-                crate::dataset::fallible::reserve(&mut out, len, "a Zarr window")?;
-                for &offset in &band_offsets {
-                    for r in 0..w.height {
-                        if xs == 1 {
-                            // The column stride is one element, so a row of the window is contiguous: converted in one pass.
-                            let i = index(offset, r, 0);
-                            let row = bytes[i..i + w.width * size].chunks_exact(size);
-                            out.extend(row.map(|e| <$t>::from_le_bytes(e.try_into().unwrap_or_default())));
-                            continue;
-                        }
-                        for c in 0..w.width {
-                            let i = index(offset, r, c);
-                            out.push(<$t>::from_le_bytes(bytes[i..i + size].try_into().unwrap_or_default()));
-                        }
+                let mut out: Vec<$t> = crate::dataset::fallible::filled(len, <$t>::default(), "a Zarr window")?;
+                // One row of one band at a time, its values `xs` elements apart in the region.
+                crate::par::chunks_mut(&mut out, w.width.max(1), |k, line| {
+                    let from = index(band_offsets[k / w.height], k % w.height);
+                    // Indexed whole: a region too short for the row is a panic, not zeros.
+                    let row = &bytes[from..from + ((line.len() - 1) * xs + 1) * size];
+                    for (v, e) in line.iter_mut().zip(row.chunks(xs * size)) {
+                        *v = <$t>::from_le_bytes(e[..size].try_into().unwrap_or_default());
                     }
-                }
+                });
                 RasterData::$variant(out)
             }};
         }
@@ -6103,6 +6160,149 @@ mod tests {
             let (stored, missing) = if bands[0] == 1 { (first, second) } else { (second, first) };
             assert!(stored.iter().enumerate().all(|(i, x)| *x == i as f32 * 0.5), "{bands:?}: {v:?}");
             assert!(missing.iter().all(|x| x.is_nan()), "{bands:?}: {v:?}");
+        }
+    }
+
+    /// A chunk is copied into a region, whole or by ranges of its elements, as one element at a time
+    /// would be: for chunks and regions that share no dimension, the last, or all but the first, and
+    /// for chunks stored in other orders.
+    #[test]
+    fn chunks_are_copied_as_one_element_at_a_time_would_be() {
+        // (chunk shape, origin, region start, region shape).
+        type Case = ([usize; 3], [usize; 3], [usize; 3], [usize; 3]);
+        // Rows so far down that their elements' positions in the array are past the address space, as
+        // those past 4 billion are in WebAssembly.
+        const FAR: usize = usize::MAX / 8;
+        let cases: [Case; 8] = [
+            ([4, 5, 3], [4, 5, 0], [2, 3, 0], [9, 11, 3]), // the bands last, whole
+            ([4, 5, 3], [4, 5, 0], [5, 6, 0], [2, 3, 3]),
+            ([4, 5, 3], [4, 5, 0], [2, 3, 1], [9, 11, 2]), // two of the three
+            ([4, 5, 2], [4, 5, 2], [2, 3, 0], [9, 11, 4]), // the bands in two chunks
+            ([4, 5, 3], [4, 0, 0], [1, 0, 0], [6, 5, 3]),  // whole rows
+            ([4, 5, 3], [FAR + 3, 0, 0], [FAR, 0, 0], [6, 5, 3]),
+            ([4, 5, 3], [0, 0, 0], [0, 0, 0], [4, 5, 3]), // the chunk itself
+            ([4, 5, 3], [4, 5, 3], [4, 5, 3], [4, 5, 3]),
+        ];
+        let size = 2;
+        for (cshape, origin, start, shape) in cases {
+            let n = cshape.iter().product::<usize>();
+            let bytes: Vec<u8> = (0..n * size).map(|i| (i * 37 % 251) as u8).collect();
+            for order in [None, Some([0, 2, 1]), Some([1, 0, 2]), Some([2, 1, 0])] {
+                let strides = strides(order.as_ref().map(|o| &o[..]), &cshape);
+                let mut want = vec![0xEE; shape.iter().product::<usize>() * size];
+                for k in 0..n {
+                    let at = unravel(k, &cshape);
+                    let to: Vec<usize> = (0..3).map(|d| (origin[d] + at[d]).wrapping_sub(start[d])).collect();
+                    if (0..3).all(|d| to[d] < shape[d]) {
+                        let from = (0..3).map(|d| at[d] * strides[d]).sum::<usize>() * size;
+                        let o = ((to[0] * shape[1] + to[1]) * shape[2] + to[2]) * size;
+                        want[o..o + size].copy_from_slice(&bytes[from..from + size]);
+                    }
+                }
+                let what = format!("{cshape:?} at {origin:?} into {shape:?} at {start:?}, order {order:?}");
+                let mut got = vec![0xEE; want.len()];
+                scatter_strided(&bytes, &strides, &origin, &cshape, &mut got, &start, &shape, size);
+                assert_eq!(got, want, "{what}");
+                if order.is_some() {
+                    continue;
+                }
+                for range in [1, 4, 7, n] {
+                    let mut got = vec![0xEE; want.len()];
+                    for first in (0..n).step_by(range) {
+                        place_elements(
+                            &origin,
+                            &cshape,
+                            (first, range.min(n - first)),
+                            &mut got,
+                            &start,
+                            &shape,
+                            size,
+                            &mut |from, dst| {
+                                dst.copy_from_slice(&bytes[(first + from) * size..][..dst.len()]);
+                            },
+                        );
+                    }
+                    assert_eq!(got, want, "{what}, by ranges of {range}");
+                }
+            }
+        }
+    }
+
+    /// An image stored with its bands last reads as its values, band by band: whole, by window, one
+    /// band and two out of order, in one chunk of the bands and in several, uncompressed and Blosc.
+    #[test]
+    fn an_image_with_its_bands_last_reads_band_by_band() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rows, cols, bands) = (9usize, 11usize, 3usize);
+        let value = |b: usize, r: usize, c: usize| ((b * 1000 + r * 40 + c + 1) * 3) as u16;
+        let stores = [
+            ("raw", [4usize, 5, 3], false, false),
+            ("split", [4, 5, 2], false, false),
+            ("blosc", [4, 5, 3], true, false),
+            ("south_up", [4, 5, 3], false, true),
+        ];
+        for (name, chunk, blosc, south_up) in stores {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let codec = r#", {"name": "blosc", "configuration": {"cname": "lz4", "clevel": 5, "shuffle": "shuffle", "typesize": 2, "blocksize": 0}}"#;
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("zarr.json"),
+                format!(
+                    r#"{{"zarr_format": 3, "node_type": "array", "shape": [{rows}, {cols}, {bands}], "data_type": "uint16",
+                    "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": {chunk:?}}}}},
+                    "chunk_key_encoding": {{"name": "default", "configuration": {{"separator": "/"}}}}, "fill_value": 0,
+                    "dimension_names": ["y", "x", "band"],{}
+                    "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}{}]}}"#,
+                    if south_up {
+                        r#" "attributes": {"spatial:transform": [10, 0, 500000, 0, 10, 4000000], "spatial:dimensions": ["y", "x"]},"#
+                    } else {
+                        ""
+                    },
+                    if blosc { codec } else { "" }
+                ),
+            )
+            .unwrap();
+            let grid: Vec<usize> = [rows, cols, bands].iter().zip(chunk).map(|(n, c)| n.div_ceil(c)).collect();
+            let n = chunk.iter().product::<usize>();
+            for k in 0..grid.iter().product() {
+                let g = unravel(k, &grid);
+                let mut elements = Vec::new();
+                for e in 0..n {
+                    let at: Vec<usize> = unravel(e, &chunk).iter().zip(&g).zip(chunk).map(|((i, g), c)| g * c + i).collect();
+                    let inside = at[0] < rows && at[1] < cols && at[2] < bands;
+                    elements.push(if inside { value(at[2], at[0], at[1]) } else { 0 });
+                }
+                let mut bytes: Vec<u8> = elements.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if blosc {
+                    // One shuffled block, its stream stored (as long as the block).
+                    let planes: Vec<u8> = (0..2).flat_map(|b| elements.iter().map(move |v| v.to_le_bytes()[b])).collect();
+                    let mut src = vec![2, 1, 1 << 5 | 0x10 | 0x01, 2];
+                    for v in [planes.len(), planes.len(), 0, 20, planes.len()] {
+                        src.extend((v as u32).to_le_bytes());
+                    }
+                    src.extend(&planes);
+                    bytes = src;
+                }
+                let file = p.join(format!("c/{}/{}/{}", g[0], g[1], g[2]));
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, bytes).unwrap();
+            }
+            let mut raster = crate::LazyRaster::open(&p.display().to_string()).unwrap();
+            // Read north-up: the last row stored first.
+            let stored = |r: usize| if south_up { rows - 1 - r } else { r };
+            for (x, y, w, h) in [(0, 0, cols, rows), (3, 2, 6, 5), (4, 7, 1, 1)] {
+                for wanted in [vec![1, 2, 3], vec![2], vec![3, 1]] {
+                    let options = crate::WindowOptions { bands: wanted.clone(), overview: None };
+                    let got = raster.read_window(crate::Window::new(x, y, w, h), &options).unwrap();
+                    let mut want = Vec::new();
+                    for b in &wanted {
+                        for r in y..y + h {
+                            want.extend((x..x + w).map(|c| f64::from(value(b - 1, stored(r), c))));
+                        }
+                    }
+                    assert_eq!(got.raster.data.to_f64_vec(), want, "{name}: bands {wanted:?} of {w}x{h} at {x},{y}");
+                }
+            }
         }
     }
 
