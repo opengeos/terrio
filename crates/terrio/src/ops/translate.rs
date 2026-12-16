@@ -2114,6 +2114,68 @@ mod tests {
         }
     }
 
+    /// A window past the edges of a mosaic VRT (two GeoTIFF sources placed apart and overlapping,
+    /// one copied and one shrunk by nearest neighbour, with gaps of nodata) translated from the
+    /// part of it the window covers is the one translated from the VRT read whole.
+    #[test]
+    fn windows_past_the_edge_of_a_mosaic_vrt_are_those_of_the_whole_read() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, (cols, rows), k) in [("a.tif", (120, 100), 3), ("b.tif", (100, 80), 7)] {
+            let config = RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let values = (0..cols * rows).map(|i| (((i % cols) * k + (i / cols) * 5) % 4000 + 1) as u16).collect();
+            let mut tile = RasterDataset::new(Raster::from_data_native(config, RasterData::U16(values)).unwrap(), false);
+            tile.set_geo_transform([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
+            let options = crate::RasterWriteOptions { tile_size: Some(16), ..Default::default() };
+            crate::write_raster_dataset(&tile, dir.path().join(name).to_str().unwrap(), &options).unwrap();
+        }
+        let source = |file: &str, src: (usize, usize, usize, usize), dst: (usize, usize, usize, usize)| {
+            format!(
+                r#"<SimpleSource><SourceFilename relativeToVRT="1">{file}</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="{}" yOff="{}" xSize="{}" ySize="{}"/><DstRect xOff="{}" yOff="{}" xSize="{}" ySize="{}"/></SimpleSource>"#,
+                src.0, src.1, src.2, src.3, dst.0, dst.1, dst.2, dst.3
+            )
+        };
+        let sources = [
+            source("a.tif", (0, 0, 120, 100), (0, 0, 120, 100)),
+            source("b.tif", (0, 0, 100, 80), (100, 60, 100, 80)),
+            source("b.tif", (0, 0, 100, 80), (10, 140, 50, 40)),
+        ]
+        .concat();
+        let vrt = dir.path().join("mosaic.vrt");
+        std::fs::write(
+            &vrt,
+            format!(
+                r#"<VRTDataset rasterXSize="200" rasterYSize="180">
+  <GeoTransform>1000, 10, 0, 2000, 0, -10</GeoTransform>
+  <VRTRasterBand dataType="UInt16" band="1"><NoDataValue>0</NoDataValue>{sources}</VRTRasterBand>
+</VRTDataset>"#
+            ),
+        )
+        .unwrap();
+        let mut src = crate::open_raster_lazy(vrt.to_str().unwrap()).unwrap();
+        assert!(src.reads_by_window());
+        let read = src.read().unwrap();
+        let windows = [(-30.0, -20.0, 100.0, 80.0), (150.0, 120.0, 90.0, 90.0), (-12.5, 40.25, 260.0, 60.0), (90.0, -7.0, 40.0, 200.0)];
+        let methods = [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::Lanczos, Resampling::Average];
+        let sizes = [None, Some((Size::Pixels(23), Size::Pixels(17)))];
+        let mut cases = Vec::new();
+        for window in windows {
+            for method in methods {
+                for size in sizes {
+                    cases.extend([OverviewSelection::Auto, OverviewSelection::None].map(|s| (window, method, size, s)));
+                }
+            }
+        }
+        for (window, method, size, selection) in cases {
+            let case = format!("{window:?} {method:?} {size:?} {selection:?}");
+            let o = TranslateOptions { src_win: Some(window), out_size: size, resampling: Some(method), ..Default::default() };
+            let expected = translate(&read, &o).unwrap();
+            let out = translate_lazy(&mut src, &o, selection).unwrap();
+            assert_eq!(out.geo_transform(), expected.geo_transform(), "{case}");
+            assert_eq!(out.band_nodata, expected.band_nodata, "{case}");
+            assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{case}");
+        }
+    }
+
     /// A part that does not hold every pixel its window reads is refused, not read past.
     #[test]
     fn a_part_short_of_its_window_is_refused() {
@@ -3700,7 +3762,7 @@ mod tests {
             }
         }
 
-        // A partially out-of-bounds window falls back to whole-image translation and marks pixels
+        // A partially out-of-bounds window is translated from the part of the raster it covers and marks pixels
         // outside the source extent invalid (0), matching GDAL `gdal_translate`.
         let oob_out = dir.path().join("oob.tif");
         let oob = TranslateOptions { src_win: Some((-4.0, -4.0, 16.0, 16.0)), ..Default::default() };
@@ -3713,6 +3775,19 @@ mod tests {
             for x in 0..16 {
                 let expected = if x < 4 || y < 4 { 0 } else { mask[(y - 4) * cols + (x - 4)] };
                 assert_eq!(oob_mask[y * 16 + x], expected, "oob pixel ({x}, {y})");
+            }
+        }
+        // Past the bottom-right corner, the mask is read from a part starting inside the raster
+        // (at column 14 and row 8), not at its origin.
+        let corner_out = dir.path().join("corner.tif");
+        let corner = TranslateOptions { src_win: Some((20.0, 14.0, 16.0, 16.0)), ..Default::default() };
+        translate_lazy_to_file(&mut src, &corner, OverviewSelection::Auto, corner_out.to_str().unwrap(), &Default::default()).unwrap();
+        let mut out = crate::open_raster_lazy(corner_out.to_str().unwrap()).unwrap();
+        let corner_mask = out.read_mask(crate::Window::full(16, 16), None).unwrap().unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                let expected = if x >= 12 || y >= 10 { 0 } else { mask[(y + 14) * cols + x + 20] };
+                assert_eq!(corner_mask[y * 16 + x], expected, "corner pixel ({x}, {y})");
             }
         }
 
