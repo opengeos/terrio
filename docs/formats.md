@@ -1839,14 +1839,26 @@ geometry-column options to distinguish it from coordinate-like attributes.
   values; a null geometry stays null, where GDAL writes a point with NaN coordinates. terrio reads
   the interleaved files of GDAL and of other GeoArrow writers.
   `GEOMETRY_NAME` names the geometry column (`geometry` by default, and the `geo` metadata's
-  `primary_column`), `WRITE_COVERING_BBOX=NO` leaves out the covering column and its metadata, and
+  `primary_column`), `WRITE_COVERING_BBOX=YES|NO|AUTO` controls the covering column and its
+  metadata (`AUTO` by default: written unless `USE_PARQUET_GEO_TYPES=ONLY`), and
   `COVERING_BBOX_NAME` names it (`<geometry name>_bbox` by default), as GDAL 3.13.3's do. A name
   that another column has (a field, or the geometry or covering column) is refused before the
   output is created, where GDAL writes two columns of one name. Without a source option GDAL keeps
   the geometry column name of a GeoParquet source (`geom` stays `geom`); terrio
   writes `geometry` unless `GEOMETRY_NAME` is given. A reader finds both columns through the `geo`
-  metadata; a file with no covering column is read with a bounding box by testing each geometry,
-  and no row group is skipped.
+  metadata or the Parquet `Geometry` logical type; a file with neither covering column nor native
+  geospatial statistics is read with a bounding box by testing each geometry, and no row group is
+  skipped.
+  `USE_PARQUET_GEO_TYPES=NO|YES|ONLY` (`NO` by default, as GDAL 3.13.3) controls whether WKB
+  geometries are annotated with the Parquet `Geometry` logical type (carrying the CRS when not
+  WGS 84 / OGC:CRS84) and per-row-group `geospatial_statistics` (bounding box, including Z and M
+  ranges when present, and sorted ISO WKB geometry type codes). `YES` writes both the Parquet
+  `Geometry` logical type/statistics and GeoParquet 1.1 `geo` metadata. `ONLY` writes the Parquet
+  `Geometry` logical type/statistics without `geo` metadata, and omits the covering bounding-box
+  column when `WRITE_COVERING_BBOX` is `AUTO` (default), so readers can prune row groups from the
+  native Parquet statistics without the extra column. `USE_PARQUET_GEO_TYPES=YES|ONLY` requires
+  `GEOMETRY_ENCODING=WKB`. terrio also reads files that carry only the Parquet `Geometry` or
+  `Geography` logical type without `geo` metadata.
   `SORT_BY_BBOX=YES` writes the features in the Hilbert order of the centres of their bounding
   boxes (the code of `terrio vector sort`, on the layer's extent), so that each row group covers a
   compact area and a bounding-box read skips the others; features with no bounding box go last.

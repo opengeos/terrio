@@ -7,7 +7,7 @@
 //! The row groups are decoded in parallel, a window of as many as there are threads at a time,
 //! and their batches come out in the file's order: memory holds a window's batches, not the file.
 
-use super::geoparquet::{covering_leaves, file_geo, group_bboxes, perr};
+use super::geoparquet::{covering_leaves, effective_geo, group_bboxes, perr};
 use super::geoparquet_zstd::{self, SharedInput};
 use crate::{Error, Result};
 use arrow_array::cast::AsArray;
@@ -482,7 +482,7 @@ impl GeoParquetBatches {
         let meta = ArrowReaderMetadata::load(&input, reader_options).map_err(|e| perr(&e))?;
         let pmeta = meta.metadata().clone();
         let file_schema = meta.schema().clone();
-        let geo = file_geo(&pmeta);
+        let geo = effective_geo(&pmeta);
         let geo_columns: HashMap<String, Value> =
             geo["columns"].as_object().map(|c| c.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
         let primary = geo["primary_column"].as_str().unwrap_or("geometry").to_string();

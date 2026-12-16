@@ -2819,8 +2819,9 @@ impl VectorWriteOptions {
     /// -7 to 4 are written at the nearest), `COMPRESSION_LEVEL`,
     /// `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING` (`WKB`, or `GEOARROW` or `GEOARROW_INTERLEAVED` for a native GeoArrow column of
     /// the type of the features) and `SORT_BY_BBOX` (`YES` writes the rows in the Hilbert order of
-    /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`NO` leaves out
-    /// the covering column) and `COVERING_BBOX_NAME` (`ParquetOptions`), and, like other formats, accepts and ignores
+    /// their bounding boxes, holding the layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` (`YES`, `NO` or
+    /// `AUTO`; `AUTO` omits the covering column when `USE_PARQUET_GEO_TYPES=ONLY`), `COVERING_BBOX_NAME` and
+    /// `USE_PARQUET_GEO_TYPES` (`NO`, `YES` or `ONLY`) (`ParquetOptions`), and, like other formats, accepts and ignores
     /// CSV's and GeoJSON's names. FlatGeobuf takes `SPATIAL_INDEX` (`NO` leaves out the index and
     /// keeps the input order), `TITLE` and `DESCRIPTION` (`FlatGeobufOptions`), and accepts and ignores CSV's and
     /// GeoJSON's names. Returns `false` for other names.
@@ -3546,8 +3547,14 @@ mod tests {
         assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_ENCODING", "WKT")]).is_err());
         assert!(csv.set_creation_options("points.csv", [("GEOMETRY_ENCODING", "GEOARROW")]).is_err());
         parquet.set_creation_options("out.parquet", [("GEOMETRY_NAME", "geom"), ("WRITE_COVERING_BBOX", "NO")]).unwrap();
-        assert_eq!((parquet.parquet.geometry_name.as_str(), parquet.parquet.write_covering_bbox), ("geom", false));
+        assert_eq!((parquet.parquet.geometry_name.as_str(), parquet.parquet.write_covering_bbox), ("geom", Some(false)));
         assert!(parquet.set_creation_options("out.parquet", [("WRITE_COVERING_BBOX", "MAYBE")]).is_err());
+        parquet.set_creation_options("out.parquet", [("USE_PARQUET_GEO_TYPES", "ONLY"), ("WRITE_COVERING_BBOX", "AUTO")]).unwrap();
+        assert_eq!(
+            (parquet.parquet.use_parquet_geo_types, parquet.parquet.writes_covering_bbox()),
+            (crate::drivers::vector::parquet_options::ParquetGeoTypes::Only, false)
+        );
+        assert!(parquet.set_creation_options("out.parquet", [("USE_PARQUET_GEO_TYPES", "MAYBE")]).is_err());
         assert!(parquet.set_creation_options("out.parquet", [("GEOMETRY_NAME", "")]).is_err());
         assert!(csv.set_creation_options("points.csv", [("COVERING_BBOX_NAME", "bb")]).is_err());
         // Other formats' names are accepted and ignored on a GeoParquet output, as on any other.
