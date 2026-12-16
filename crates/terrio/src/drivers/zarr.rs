@@ -985,13 +985,15 @@ fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
             out.truncate(out.len().saturating_sub(4));
             return Ok(out);
         }
-        // One element or none is as it was, whatever size the metadata gives.
-        Codec::Shuffle(size) if *size == 1 || b.len() / size <= 1 => return Ok(b),
         Codec::Shuffle(size) => {
             if b.len() > most {
                 return Err(bad(format!("shuffle: a chunk of {} bytes, more than {most}", b.len())));
             }
             let n = b.len() / size;
+            // One element or none is as it was, whatever size the metadata gives.
+            if *size == 1 || n <= 1 {
+                return Ok(b);
+            }
             let mut out = buffer(b.len(), "a Zarr chunk's decoded bytes")?;
             out.resize(b.len(), 0);
             interleave_avx2(&b, n, 0, &mut out, *size, n);
@@ -6528,7 +6530,9 @@ mod tests {
         for size in [4, 1 << 40, usize::MAX] {
             assert_eq!(decompress(&Codec::Shuffle(size), vec![1, 2, 3], 3).unwrap(), [1, 2, 3], "elements of {size} bytes");
         }
-        assert!(decompress(&Codec::Shuffle(4), vec![0; 9], 8).is_err(), "more than the chunk holds");
+        for size in [1, 4, 9] {
+            assert!(decompress(&Codec::Shuffle(size), vec![0; 9], 8).is_err(), "more than the chunk holds");
+        }
     }
 
     /// An image stored with its bands last reads as its values, band by band: whole, by window, one
