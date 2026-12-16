@@ -1856,6 +1856,8 @@ pub(crate) struct ObjectFetcher {
     /// response showed another.
     expected_validator: std::sync::OnceLock<String>,
     changed: AtomicBool,
+    /// Whether a 403 is an error ([`ObjectFetcher::of_written_objects`]) rather than a missing object.
+    denied_is_error: bool,
 }
 
 impl ObjectFetcher {
@@ -1875,9 +1877,16 @@ impl ObjectFetcher {
             other_key: AtomicBool::new(false),
             expected_validator: std::sync::OnceLock::new(),
             changed: AtomicBool::new(false),
+            denied_is_error: false,
             auth,
             config: crate::config::ThreadOptions::capture(),
         }
+    }
+
+    /// The fetcher of objects this process wrote: a 403 is then an error (an Azure token may allow writing and
+    /// listing but not reading), where a public store answers it for a missing object.
+    pub(crate) fn of_written_objects() -> Self {
+        Self { denied_is_error: true, ..Self::new() }
     }
 
     /// Whether every response this fetcher fetched came from the URL's origin, and with the
@@ -2121,6 +2130,7 @@ impl ObjectFetcher {
             *known = Some(r.clone());
         }
         match (fetched.status, range) {
+            (403, _) if self.denied_is_error => Err(status_error(&client.url, 403, " (the credentials must allow reading too)")),
             (403 | 404, _) => Ok(None),
             (200 | 206, ByteRange::Whole) => Ok(Some(fetched.data)),
             // A server that ignores ranges sends the whole object: cut the part asked.

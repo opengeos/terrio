@@ -722,6 +722,9 @@ mod remote_tests {
             "https://account.blob.core.windows.net/container/x.zarr#part",
             "https://account.blob.core.windows.net/container/x.zarr?sig=SECRET#part",
             "https://user:SECRET@account.blob.core.windows.net/container/x.zarr",
+            "https://account.blob.core.windows.net/container/x%3Fy.zarr",
+            "https://account.blob.core.windows.net/container/x%23y.zarr",
+            "http://account.blob.core.windows.net/container/x.zarr?sig=SECRET",
         ] {
             assert!(!Destination::new(Path::new(name)).is_remote(), "{name}");
         }

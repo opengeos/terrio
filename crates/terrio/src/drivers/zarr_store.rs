@@ -536,7 +536,8 @@ impl Node {
             }
             _ => return Err(crate::Error::InvalidArgument("not a remote location".into())),
         };
-        let mut store = Store::new(Backend::Remote { base, fetcher: Box::new(crate::http::ObjectFetcher::new()) }, array.shown());
+        let fetcher = Box::new(crate::http::ObjectFetcher::of_written_objects());
+        let mut store = Store::new(Backend::Remote { base, fetcher }, array.shown());
         store.consolidated = Some(documents);
         Ok(Node { store: Arc::new(store), key: String::new() })
     }
@@ -753,6 +754,31 @@ mod tests {
             assert_eq!(node.json(".zarray").unwrap(), None);
             assert!(!node.display().contains("SECRET"));
         });
+    }
+
+    /// A chunk of an array being written that the store refuses to give back is an error, not a chunk of nodata;
+    /// one it does not have is missing.
+    #[cfg(remote)]
+    #[test]
+    fn a_denied_chunk_of_an_unpublished_array_is_an_error() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let array = crate::vsi::Node::Url {
+            base: format!("http://{}/container/x", server.local_addr().unwrap()),
+            query: "sp=wl&sig=SECRET".into(),
+        };
+        let answers = std::thread::spawn(move || {
+            for status in ["403 Forbidden", "404 Not Found"] {
+                let (mut stream, _) = server.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]).unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let node = Node::unpublished(&array, HashMap::new()).unwrap();
+        let denied = node.get("c/0/0", Range::Whole).unwrap_err().to_string();
+        assert!(denied.contains("403") && denied.contains("allow reading") && !denied.contains("SECRET"), "{denied}");
+        assert_eq!(node.get("c/0/1", Range::Whole).unwrap(), None);
+        answers.join().unwrap();
     }
 
     /// A missing file or one that cannot be read has no stamp, so nothing is kept from it or placed

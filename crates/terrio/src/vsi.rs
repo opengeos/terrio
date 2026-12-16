@@ -367,7 +367,8 @@ impl Node {
     /// The "directory" `path` names in an object store terrio writes to (S3, Azure Blob Storage). `None`
     /// for any other name: a local or archived path, a location terrio only reads, one whose bucket or
     /// account is not valid, an S3 key with a query (a signed URL's), which would be part of the key, a URL with
-    /// a fragment or a user name, and any name with a `.` or `..` segment.
+    /// a fragment, a user name or an escaped `?` or `#` (no Zarr key has one), one whose token would be sent
+    /// over plain HTTP, and any name with a `.` or `..` segment.
     pub(crate) fn writable_prefix(path: &str) -> Option<Node> {
         use crate::vfs::Location;
         if !matches!(Location::parse(path), Location::S3 { .. } | Location::Url(_)) {
@@ -377,7 +378,10 @@ impl Node {
         let refused = match &node {
             Node::S3 { key, .. } => key.contains(['?', '#']),
             Node::Url { base, query } => {
-                base.contains('#') || query.contains('#') || base.split('/').nth(2).is_some_and(|host| host.contains('@'))
+                listing::uri_decode(base).contains(['?', '#'])
+                    || query.contains('#')
+                    || base.split('/').nth(2).is_some_and(|host| host.contains('@'))
+                    || (!query.is_empty() && !base.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")))
             }
             _ => false,
         };
