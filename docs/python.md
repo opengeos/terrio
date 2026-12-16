@@ -1136,6 +1136,26 @@ GeoPackage with its relations and returns the counts of what was written and lef
 `ili2db=True` writes the [layout of ili2gpkg](cli.md#the-layout-of-ili2gpkg). See
 [INTERLIS import](cli.md#interlis-import).
 
+### GeoPackage stored tables
+
+```python
+db = terrio.open_gpkg_tables("data.gpkg", max_rows=1_000_000)
+print(db.encoding)  # "UTF-8", "UTF-16le" or "UTF-16be"
+for table in db.tables():
+    print(table["name"], table["kind"], table["columns"], table["rowid_column"])
+for rowid, values in db.rows("gpkg_contents"):
+    print(rowid, values)  # values: None, int, float, str and bytes, as sqlite3 reads them
+```
+
+`open_gpkg_tables(source, *, max_rows=None, max_record_bytes=None, max_row_bytes=None,
+max_total_bytes=None, max_schema_bytes=None)` opens a GeoPackage or any SQLite database (a path,
+`/vsimem/` path, URL or `bytes`) to read its stored tables apart from its vector layers: the
+catalog and extension tables included. `tables()` lists them; `rows(table)` returns a
+`StoredRows` iterator of `(rowid, values)` tuples that reads the table as it is iterated, with
+each value in its SQLite storage class. Going past a limit raises `ResourceLimitError`; a
+`WITHOUT ROWID` or virtual table, a pending write-ahead log or hot journal raise
+`UnsupportedError`. See [the policies and limits](cli.md#geopackage-stored-tables).
+
 ## COG validation
 
 ```python

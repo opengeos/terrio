@@ -72,6 +72,8 @@ mod gml_lists;
 mod gml_open_options;
 #[path = "../gpkg_layers_writer.rs"]
 mod gpkg_layers_writer;
+#[path = "../gpkg_tables.rs"]
+mod gpkg_tables;
 #[path = "../grib.rs"]
 mod grib;
 #[path = "../hdf5_compound.rs"]

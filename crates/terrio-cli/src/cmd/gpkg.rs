@@ -4,7 +4,8 @@
 //     doc/source/programs/gdal_driver_gpkg_repack.rst
 // No code is translated from these sources.
 
-//! GeoPackage commands (maintenance, validation, INTERLIS import), shared with the MCP surface.
+//! GeoPackage commands (maintenance, validation, stored tables, INTERLIS import), shared with the
+//! MCP surface.
 #[derive(clap::Args)]
 pub struct RepackArgs {
     /// Native GeoPackage or an in-memory /vsimem/ file to compact in place.
@@ -79,6 +80,128 @@ pub fn validate(args: ValidateArgs) -> terrio::Result<()> {
         1
     });
     Ok(())
+}
+
+/// The stored tables of a GeoPackage or any SQLite database, and their rows with their storage
+/// classes, also exposed as an MCP tool.
+#[derive(clap::Args)]
+pub struct TablesArgs {
+    /// GeoPackage or SQLite database: a local, /vsimem/ or remote file (read by range requests).
+    input: String,
+    /// The table whose rows to print, in rowid order. Without it, the tables are listed.
+    #[arg(long)]
+    table: Option<String>,
+    /// Print at most this many rows, then stop without an error.
+    #[arg(long, value_name = "N")]
+    limit: Option<u64>,
+    /// The most rows a table may have: one past it is an error.
+    #[arg(long, value_name = "N", default_value_t = terrio::gpkg_tables::StoredTableLimits::default().max_rows)]
+    max_rows: u64,
+    /// The most bytes one stored row may take, checked before its overflow pages are read.
+    #[arg(long, value_name = "BYTES", default_value_t = terrio::gpkg_tables::StoredTableLimits::default().max_record_bytes)]
+    max_record_bytes: usize,
+    /// The most bytes a decoded row may allocate.
+    #[arg(long, value_name = "BYTES", default_value_t = terrio::gpkg_tables::StoredTableLimits::default().max_row_bytes)]
+    max_row_bytes: usize,
+    /// The most stored bytes read for the rows of the table.
+    #[arg(long, value_name = "BYTES", default_value_t = terrio::gpkg_tables::StoredTableLimits::default().max_total_bytes)]
+    max_total_bytes: u64,
+    /// The most bytes of schema records read when the database is opened.
+    #[arg(long, value_name = "BYTES", default_value_t = terrio::gpkg_tables::StoredTableLimits::default().max_schema_bytes)]
+    max_schema_bytes: usize,
+    /// Print JSON: the tables, or the table's columns and rows. Integers are JSON integers, reals
+    /// JSON numbers with a fraction or an exponent (an infinity is {"real": "inf"}), text strings
+    /// and blobs {"blob": "<hex>"}.
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn tables(args: TablesArgs) -> terrio::Result<()> {
+    use std::io::Write;
+    use terrio::gpkg_tables::{GpkgTables, StoredTableLimits};
+    let limits = StoredTableLimits {
+        max_schema_bytes: args.max_schema_bytes,
+        max_record_bytes: args.max_record_bytes,
+        max_row_bytes: args.max_row_bytes,
+        max_rows: args.max_rows,
+        max_total_bytes: args.max_total_bytes,
+    };
+    let db = super::quiet(|| GpkgTables::open(&args.input, limits))?;
+    let json_error = |e: serde_json::Error| terrio::Error::InvalidData(e.to_string());
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let Some(name) = &args.table else {
+        if args.json {
+            let tables: Vec<_> = db
+                .tables()
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "name": t.name,
+                        "kind": t.kind.name(),
+                        "columns": t.columns.iter().map(|c| serde_json::json!({"name": c.name, "type": c.declared_type})).collect::<Vec<_>>(),
+                        "rowid_column": t.rowid_column.map(|c| &t.columns[c].name),
+                        "sql": t.sql,
+                    })
+                })
+                .collect();
+            let listing = serde_json::json!({"encoding": db.encoding().name(), "tables": tables});
+            writeln!(out, "{}", serde_json::to_string_pretty(&listing).map_err(json_error)?)?;
+        } else {
+            writeln!(out, "Encoding: {}", db.encoding().name())?;
+            for t in db.tables() {
+                let columns: Vec<String> = t
+                    .columns
+                    .iter()
+                    .map(|c| if c.declared_type.is_empty() { c.name.clone() } else { format!("{} {}", c.name, c.declared_type) })
+                    .collect();
+                writeln!(out, "{} ({}): {}", t.name, t.kind.name(), columns.join(", "))?;
+            }
+        }
+        out.flush()?;
+        return Ok(());
+    };
+    let rows = db.rows(name)?;
+    let table = db.table(name).ok_or_else(|| terrio::Error::InvalidArgument(format!("no table '{name}'")))?;
+    let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+    if args.json {
+        write!(
+            out,
+            "{{\"table\": {}, \"columns\": {}, \"rows\": [",
+            serde_json::to_string(&table.name).map_err(json_error)?,
+            serde_json::to_string(&columns).map_err(json_error)?
+        )?;
+    } else {
+        writeln!(out, "rowid\t{}", columns.join("\t"))?;
+    }
+    for (i, row) in rows.take(args.limit.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX))).enumerate() {
+        let row = row?;
+        if args.json {
+            let values: Vec<serde_json::Value> = row.values.iter().map(json_value).collect();
+            let row = serde_json::json!({"rowid": row.rowid, "values": values});
+            write!(out, "{}\n  {}", if i == 0 { "" } else { "," }, serde_json::to_string(&row).map_err(json_error)?)?;
+        } else {
+            let values: Vec<String> = row.values.iter().map(ToString::to_string).collect();
+            writeln!(out, "{}\t{}", row.rowid, values.join("\t"))?;
+        }
+    }
+    if args.json {
+        writeln!(out, "\n]}}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// A stored value as `gpkg-tables --json` prints it.
+fn json_value(value: &terrio::gpkg_tables::StoredValue) -> serde_json::Value {
+    use terrio::gpkg_tables::StoredValue;
+    match value {
+        StoredValue::Null => serde_json::Value::Null,
+        StoredValue::Integer(v) => (*v).into(),
+        StoredValue::Real(v) if v.is_finite() => (*v).into(),
+        StoredValue::Real(v) => serde_json::json!({"real": if *v > 0.0 { "inf" } else { "-inf" }}),
+        StoredValue::Text(v) => v.as_str().into(),
+        StoredValue::Blob(v) => serde_json::json!({"blob": v.iter().map(|b| format!("{b:02x}")).collect::<String>()}),
+    }
 }
 
 /// Import an INTERLIS 2.3 transfer file as a GeoPackage with its relations.

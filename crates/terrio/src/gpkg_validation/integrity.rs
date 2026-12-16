@@ -41,7 +41,7 @@ fn affinity(kind: &str) -> Affinity {
         Affinity::Numeric
     }
 }
-pub(super) fn numeric(text: &str) -> Option<Value> {
+pub(crate) fn numeric(text: &str) -> Option<Value> {
     // SQLite's numeric conversion reads up to the first NUL and recognizes
     // all six ASCII whitespace characters (including vertical tab).
     let text = text.split('\0').next()?.trim_matches(|c: char| matches!(c, '\t'..='\r' | ' '));

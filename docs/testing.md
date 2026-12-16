@@ -3851,6 +3851,28 @@ restored-mtime replacements). Native first opens retain their original handle; i
 checks add metadata checks without extra archive opens.
 
 
+## GeoPackage stored tables
+
+`gpkg-tables` in `scripts/conformance.py` (`scripts/compare_gpkg_tables.py`) compares
+`terrio gpkg-tables --json` with SQLite on Natural Earth's `countries.gpkg` and the fixtures of
+`crates/terrio/tests/data/gpkg_tables` and `sqlite_encodings` (UTF-8, UTF-16le and UTF-16be):
+the tables of the schema, and for every rowid table the rowid, storage class and value of each
+row, reals by their bits. The reference is Python's sqlite3 (`SELECT rowid, *`) and, for files
+GDAL opens as GeoPackages, the same `typeof()` query run through GDAL 3.13.3's `ExecuteSQL`, its
+reals printed with 17 significant digits. Every compared row is identical; the fixture's
+`added_unread` table, a real default of a TEXT column added by `ALTER TABLE`, is refused by
+design. The Rust, Python and JavaScript tests compare the fixtures with `expected.json`, which
+`generate.py` recorded from sqlite3, and cover the limits, the refusals, the write-ahead log and
+a file changed while it is read.
+
+```sh
+cargo test -p terrio --test merged gpkg_tables::
+cargo test -p terrio-cli --test gpkg_tables
+python scripts/conformance.py ../terrio-data --only gpkg-tables
+pytest python/tests/test_gpkg_tables.py
+node --test --test-name-pattern='GpkgTables' js/tests/node.test.mjs
+```
+
 ## GeoPackage specification validation
 
 `gpkg-validate` in `scripts/conformance.py` compares the public CLI with GDAL

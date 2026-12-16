@@ -1898,6 +1898,22 @@ def suite_gpkg_repack(ctx):
     return suite
 
 
+def suite_gpkg_tables(ctx):
+    suite = Suite("gpkg-tables", "GeoPackage stored tables", "SQLite (Python sqlite3) / GDAL 3.13.3 SQL",
+                  "Natural Earth countries and SQLite-written fixtures (UTF-8, UTF-16le/be, defaults, REAL affinity, kinds): every table of the schema, and the rowid, storage class and value of every row of every rowid table, reals by their bits, compared with sqlite3 and with typeof() queries run through GDAL where GDAL opens the file.")
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_gpkg_tables.py"), ctx.data, "--terrio", ctx.terrio, "--json"])
+    try:
+        results = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    for result in results:
+        suite.cases.append(Case("GeoPackage stored tables", result["name"], IDENTICAL if result["status"] == "identical" else DIFFERS, result["detail"]))
+    if code and not any(case.status == DIFFERS for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
 def suite_pansharpen(ctx):
     """Real Landsat panchromatic/spectral pairs against GDAL's weighted Brovey."""
     return suite_json_ops(
@@ -5439,6 +5455,7 @@ SUITES = OrderedDict(
         ("fractional-zonal", suite_fractional_zonal),
         ("gpkg-repack", suite_gpkg_repack),
         ("gpkg-validate", suite_gpkg_validate),
+        ("gpkg-tables", suite_gpkg_tables),
         ("pansharpen", suite_pansharpen),
         ("vector-grid", suite_vector_grid),
         ("lineref", suite_lineref),

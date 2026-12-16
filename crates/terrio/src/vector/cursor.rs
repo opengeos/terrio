@@ -59,6 +59,12 @@ pub(crate) struct DecodeBudget {
 }
 
 impl DecodeBudget {
+    /// A budget of `limit` bytes.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn with_limit(limit: usize) -> Self {
+        Self { limit, remaining: limit }
+    }
+
     pub(crate) fn claim(&mut self, bytes: usize) -> Result<()> {
         self.remaining = self.remaining.checked_sub(bytes).ok_or_else(|| {
             Error::ResourceLimit(format!("decoded feature allocation exceeds the feature cursor byte limit of {} bytes", self.limit))

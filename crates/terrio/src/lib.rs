@@ -273,6 +273,9 @@ pub use drivers::hecras;
 pub mod gdal_backend;
 mod geotiff;
 pub mod gpkg_maintenance;
+#[cfg(feature = "sqlite")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
+pub mod gpkg_tables;
 mod gpkg_validate;
 #[cfg(feature = "sqlite")]
 mod gpkg_validation;

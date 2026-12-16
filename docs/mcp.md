@@ -74,8 +74,8 @@ client's tool permissions, the server's filesystem access and its cloud credenti
 you intend to allow, and review source and destination arguments before permitting a change.
 
 - `info`, `formats`, `crs`, `mdinfo`, `mdread`, `compare`, `validate-cog`, `gpkg-validate`,
-  `identify`, `dataset-files` and `check` are annotated read-only. The other commands can write
-  output files, and can overwrite existing ones.
+  `gpkg-tables`, `identify`, `dataset-files` and `check` are annotated read-only. The other
+  commands can write output files, and can overwrite existing ones.
 - These annotations are hints for the client, not enforcement. terrio requires no separate
   confirmation argument.
 - The `vsi` tool also copies local files to S3 or Azure destinations, without restricting them,

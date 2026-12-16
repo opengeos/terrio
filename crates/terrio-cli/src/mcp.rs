@@ -49,6 +49,7 @@ const READ_ONLY: &[&str] = &[
     "compare",
     "validate-cog",
     "gpkg-validate",
+    "gpkg-tables",
     "identify",
     "dataset-files",
     "check",

@@ -12,6 +12,12 @@ use std::sync::Mutex;
 /// Where the pages of a [`FileDb`] come from.
 enum Pages {
     File(std::fs::File),
+    /// A local file whose identity (length, modification and status-change times, inode) was
+    /// taken at open, and is checked again after each page read, so that pages read after a
+    /// writer changed the file are an error rather than rows from two versions of it.
+    Pinned(std::fs::File, FileStamp),
+    /// A database image held in memory.
+    Memory(Vec<u8>),
     /// A remote file, read by range requests through its cache of `cache_size` bytes in blocks
     /// of `block_size`.
     #[cfg(remote)]
@@ -30,9 +36,46 @@ impl Pages {
         }
         match self {
             Pages::File(f) => read(f, offset, buf),
+            Pages::Pinned(f, stamp) => {
+                read(f, offset, buf)?;
+                if FileStamp::of(f)? != *stamp {
+                    return Err(std::io::Error::other("the database file changed while it was being read"));
+                }
+                Ok(())
+            }
+            Pages::Memory(bytes) => {
+                let start = usize::try_from(offset).ok().filter(|&start| start <= bytes.len());
+                let src = start.and_then(|start| bytes.get(start..start.checked_add(buf.len())?));
+                buf.copy_from_slice(src.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?);
+                Ok(())
+            }
             #[cfg(remote)]
             Pages::Http { reader, .. } => read(reader, offset, buf),
         }
+    }
+}
+
+/// What identifies one version of a local file: its length, modification time and, on Unix, its
+/// device, inode and status-change time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn of(file: &std::fs::File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+        })
     }
 }
 
@@ -74,13 +117,50 @@ impl FileDb {
         Self::read(Pages::File(file), len, Some(metadata_bytes))
     }
 
+    /// Opens a local file as one consistent version of it, reading at most `schema_bytes` of
+    /// schema records: a pending write-ahead log or a hot rollback journal is refused, and a
+    /// change to the file while it is read (its length, times or inode) fails the read of the
+    /// page after it.
+    pub(crate) fn open_pinned(path: &std::path::Path, schema_bytes: &mut usize) -> Result<Self> {
+        crate::drivers::sqlite_edit::ensure_no_wal(path)?;
+        if crate::drivers::sqlite_edit::has_hot_journal(path)? {
+            return Err(Error::Unsupported(format!(
+                "{}: the database has a hot rollback journal; open it with SQLite to roll it back first",
+                path.display()
+            )));
+        }
+        let file = std::fs::File::open(path)?;
+        let stamp = FileStamp::of(&file)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::InvalidArgument(format!("{}: not a regular file", path.display())));
+        }
+        let len = stamp.len;
+        Self::read(Pages::Pinned(file, stamp), len, Some(schema_bytes))
+    }
+
+    /// Opens a database image held in memory, reading at most `schema_bytes` of schema records.
+    pub(crate) fn from_bytes(bytes: Vec<u8>, schema_bytes: &mut usize) -> Result<Self> {
+        let len = bytes.len() as u64;
+        Self::read(Pages::Memory(bytes), len, Some(schema_bytes))
+    }
+
     /// Opens a remote database file, reading its header and schema by range requests through
     /// `reader`, opened with `options`. A `-wal` file beside it is not looked for: its pages are
     /// read as the file holds them.
     #[cfg(remote)]
     pub(crate) fn open_remote(reader: crate::http::RangeReader, options: &crate::http::HttpOptions) -> Result<Self> {
+        Self::open_remote_with(reader, options, None)
+    }
+
+    /// [`FileDb::open_remote`], reading at most `schema_bytes` of schema records when given.
+    #[cfg(remote)]
+    pub(crate) fn open_remote_with(
+        reader: crate::http::RangeReader,
+        options: &crate::http::HttpOptions,
+        schema_bytes: Option<&mut usize>,
+    ) -> Result<Self> {
         let len = reader.len();
-        Self::read(Pages::Http { reader, cache_size: options.cache_size, block_size: options.block_size.max(1) }, len, None)
+        Self::read(Pages::Http { reader, cache_size: options.cache_size, block_size: options.block_size.max(1) }, len, schema_bytes)
     }
 
     /// Reads a database's header and schema from its pages; `len` is the file's length.
@@ -138,6 +218,11 @@ impl FileDb {
         Ok(db)
     }
 
+    /// The text encoding of the database: 1 for UTF-8, 2 and 3 for UTF-16LE and UTF-16BE.
+    pub(crate) fn text_encoding(&self) -> u32 {
+        self.encoding
+    }
+
     /// Fetches pages together, before they are read, when they come over the network: runs of
     /// adjacent pages as one range each, through the block cache, which coalesces and fetches
     /// them in parallel. A no-op for a local file.
@@ -169,7 +254,7 @@ impl FileDb {
         match &*self.file.lock().ok()? {
             #[cfg(remote)]
             Pages::Http { cache_size, block_size, .. } => Some((cache_size / 4 / (*block_size).max(self.page_size as u64)).max(1) as usize),
-            Pages::File(_) => None,
+            Pages::File(_) | Pages::Pinned(..) | Pages::Memory(_) => None,
         }
     }
 
