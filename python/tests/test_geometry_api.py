@@ -530,3 +530,106 @@ def test_is_curved_arcs_only_and_has_arcs() -> None:
             wkt
         )
         assert terrio.is_curved_wkb(wkb, arcs_only=True) is bool(g_gdal.HasCurveGeometry(True)), wkt
+
+
+def test_wkb_warn_unclosed_ring_false_silences_warnings() -> None:
+    import warnings
+
+    unclosed_poly = struct.pack("<BIII", 1, 3, 1, 4) + b"".join(
+        struct.pack("<dd", *p) for p in [(0, 0), (1, 0), (1, 1), (0, 1)]
+    )
+    unclosed_cp = terrio.Geometry.from_wkt(
+        "CURVEPOLYGON (COMPOUNDCURVE ((0 0, 1 0, 1 1, 0 1)))"
+    ).to_wkb()
+
+    quiet_single_calls = [
+        lambda b: terrio.Geometry.from_wkb(b, warn_unclosed_ring=False),
+        lambda b: terrio.Geometry.from_ewkb(b, warn_unclosed_ring=False),
+        lambda b: terrio.wkb_to_gml(b, gml_id="g1", warn_unclosed_ring=False),
+        lambda b: terrio.wkb_to_geojson(b, allow_curve=True, warn_unclosed_ring=False),
+        lambda b: terrio.to_multi_wkb(b, warn_unclosed_ring=False),
+        lambda b: terrio.to_single_wkb(b, warn_unclosed_ring=False),
+        lambda b: terrio.to_linear_wkb(b, warn_unclosed_ring=False),
+        lambda b: terrio.to_curve_wkb(b, warn_unclosed_ring=False),
+        lambda b: terrio.wkb_to_ewkb(b, 25832, warn_unclosed_ring=False),
+        lambda b: terrio.wkb_bounds(b, warn_unclosed_ring=False),
+        lambda b: terrio.is_curved_wkb(b, arcs_only=True, warn_unclosed_ring=False),
+        lambda b: terrio.reproject_wkb(b, "EPSG:25832", "EPSG:25833", warn_unclosed_ring=False),
+        lambda b: terrio.force_to_wkb(b, "POLYGON", warn_unclosed_ring=False),
+    ]
+    for fn in quiet_single_calls:
+        for bad in (unclosed_poly, unclosed_cp):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                fn(bad)
+            assert not [w for w in caught if issubclass(w.category, UserWarning)], caught
+
+    quiet_batch_calls = [
+        lambda items: terrio.wkb_to_gml(items, warn_unclosed_ring=False),
+        lambda items: terrio.wkb_to_geojson(items, warn_unclosed_ring=False),
+        lambda items: terrio.to_multi_wkb(items, warn_unclosed_ring=False),
+        lambda items: terrio.to_single_wkb(items, warn_unclosed_ring=False),
+        lambda items: terrio.to_linear_wkb(items, warn_unclosed_ring=False),
+        lambda items: terrio.to_curve_wkb(items, warn_unclosed_ring=False),
+        lambda items: terrio.wkb_to_ewkb(items, 25832, warn_unclosed_ring=False),
+        lambda items: terrio.wkb_bounds(items, warn_unclosed_ring=False),
+        lambda items: terrio.is_curved_wkb(items, warn_unclosed_ring=False),
+        lambda items: terrio.reproject_wkb(
+            items, "EPSG:25832", "EPSG:25833", warn_unclosed_ring=False
+        ),
+        lambda items: terrio.force_to_wkb(items, "POLYGON", warn_unclosed_ring=False),
+    ]
+    for fn in quiet_batch_calls:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fn([unclosed_poly, unclosed_cp, None])
+        assert not [w for w in caught if issubclass(w.category, UserWarning)], caught
+
+
+def test_refused_reproject_wkb_does_not_emit_duplicate_warnings() -> None:
+    import warnings
+
+    terrio.set_network_enabled(False)
+    terrio.set_grid_search_paths([])
+    try:
+        point = terrio.Geometry.from_wkt("POINT (565000 5935000)").to_wkb()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES.*de_adv_BETA2007"):
+                terrio.reproject_wkb(point, "EPSG:25832", "EPSG:31467", only_best=True)
+        assert not [w for w in caught if issubclass(w.category, UserWarning)], [
+            str(w.message) for w in caught
+        ]
+
+        # Batch refusal also emits no warning.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES"):
+                terrio.reproject_wkb([point], "EPSG:25832", "EPSG:31467", only_best=True)
+        assert not [w for w in caught if issubclass(w.category, UserWarning)], [
+            str(w.message) for w in caught
+        ]
+
+        # A line whose first vertex is outside the area of use and second vertex triggers
+        # ONLY_BEST=YES missing-grid refusal must not emit an outside-area warning alongside
+        # raising.
+        line = terrio.Geometry.from_wkt("LINESTRING (0 0, 565000 5935000)").to_wkb()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(terrio.CRSError, match="ONLY_BEST=YES"):
+                terrio.reproject_wkb(line, "EPSG:25832", "EPSG:31467", only_best=True)
+        assert not [w for w in caught if issubclass(w.category, UserWarning)], [
+            str(w.message) for w in caught
+        ]
+
+        # When only_best=False succeeds with a fallback, the advisory missing-grid warning
+        # still fires.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            terrio.reproject_wkb(point, "EPSG:25832", "EPSG:31467", only_best=False)
+        assert any("missing grid" in str(w.message) for w in caught), [
+            str(w.message) for w in caught
+        ]
+    finally:
+        terrio.set_grid_search_paths(None)
+        terrio.set_network_enabled(None)
