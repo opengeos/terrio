@@ -1131,7 +1131,7 @@ pub(crate) fn add_columns(definitions: &mut Vec<FieldDef>, columns: &mut Vec<Col
 /// The OGR list type GDAL's Arrow-based drivers (Parquet, Arrow IPC) give a list column, checked
 /// with GDAL 3.13.3's Parquet driver: a `List`, `LargeList` or `FixedSizeList` of booleans is an
 /// `IntegerList` of the `Boolean` subtype; of 8, 16 or 32-bit integers (save unsigned 32-bit) an
-/// `IntegerList`; of unsigned 32-bit or 64-bit integers an `Integer64List`; of unsigned 64-bit
+/// `IntegerList`; of unsigned 32-bit or signed 64-bit integers an `Integer64List`; of unsigned 64-bit
 /// integers, decimals or double-precision reals a `RealList`; of half or single-precision reals a
 /// `RealList` of the `Float32` subtype; of strings a `StringList`. Other lists (of lists, structs,
 /// binaries, dates, dictionaries) and list views stay JSON: GDAL makes JSON of the first two kinds

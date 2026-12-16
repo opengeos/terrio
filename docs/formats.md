@@ -965,7 +965,7 @@ fallback (a `GDAL:` path, or a format terrio has no driver for, such as an OGR S
 which keep the type GDAL reads, with the `Boolean`, `Int16` or `Float32` subtype. GeoParquet's
 `List`, `LargeList` and `FixedSizeList` columns are typed as GDAL 3.13.3's Parquet driver types
 them: of booleans `IntegerList(Boolean)`, of 8, 16 and 32-bit integers (but unsigned 32-bit)
-`IntegerList`, of unsigned 32-bit and 64-bit integers `Integer64List`, of unsigned 64-bit
+`IntegerList`, of unsigned 32-bit and signed 64-bit integers `Integer64List`, of unsigned 64-bit
 integers, decimals and doubles `RealList`, of half and single-precision reals
 `RealList(Float32)`, and of strings `StringList`; a null element is 0 (`false`) in an integer
 list, an empty string in a string list, and null in a list of reals or decimals, as is a real

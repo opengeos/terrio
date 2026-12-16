@@ -127,12 +127,12 @@ impl PyVectorDataset {
     /// Wraps a vector dataset read by terrio.
     pub(crate) fn new(py: Python<'_>, ds: VectorDataset) -> PyResult<Self> {
         let table: StyleTable = std::sync::Arc::new(ds.style_table);
-        let mut lists = ds.list_types;
+        let lists = ds.list_types;
         let layers = ds
             .layers
             .into_iter()
             .map(|l| {
-                let list_types = ListTypes::new(lists.remove(&l.name).unwrap_or_default());
+                let list_types = ListTypes::new(lists.get(&l.name).cloned().unwrap_or_default());
                 Py::new(py, PyLayer { inner: l, style_table: table.clone(), list_types })
             })
             .collect::<PyResult<_>>()?;
