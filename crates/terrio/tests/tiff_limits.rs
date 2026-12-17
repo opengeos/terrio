@@ -416,6 +416,32 @@ fn with_chunk_option<T>(value: &str, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// A GeoTIFF strip over the limit converts to a Zarr store by the rows that fit it, not by the
+/// whole strip, which would be refused.
+#[test]
+#[cfg(feature = "zarr")]
+fn a_strip_over_the_limit_converts_to_zarr_by_rows() {
+    let (w, h) = (8192, 4096);
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let cfg = terrio::RasterConfig { cols: w, rows: h, bands: 1, cell_size: 1.0, data_type: terrio::DataType::U8, ..Default::default() };
+    let pixels: Vec<u8> = (0..w * h).map(|i| (i / w * 7 + i % w * 3) as u8).collect();
+    let raster = terrio::Raster::from_data_native(cfg, terrio::raster::RasterData::U8(pixels.clone())).unwrap();
+    let options = |o: &[(&str, &str)]| terrio::RasterWriteOptions {
+        creation_options: o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        ..Default::default()
+    };
+    let strips = options(&[("TILED", "NO"), ("BLOCKYSIZE", "2048")]);
+    terrio::write_raster_dataset(&terrio::RasterDataset::new(raster, false), &at("strips.tif"), &strips).unwrap();
+    with_chunk_option("8388608", || {
+        let mut r = terrio::open_raster_lazy(&at("strips.tif")).unwrap();
+        assert_eq!(r.block_size(), Some((w, 2048)));
+        r.write(&at("copy.zarr"), &options(&[("BLOCKSIZE", "512,512")])).unwrap();
+    });
+    let copy = terrio::open_raster(&at("copy.zarr")).unwrap();
+    assert!(matches!(&copy.raster.data, terrio::raster::RasterData::U8(v) if *v == pixels), "the copy differs");
+}
+
 #[test]
 fn the_chunk_option_sets_the_limit_of_readers_opened_without_limits() {
     // A valid 4 x 4 Float64 strip: 128 bytes decoded, read lazily by path, from bytes, from a

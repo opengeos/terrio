@@ -971,6 +971,34 @@ fn a_failed_shard_start_request_does_not_fail_the_read() {
     assert_eq!(bytes, (256 * 256 * 2 + 64 * 16 + 4) as u64);
 }
 
+/// A store copied to a store of smaller chunks requests each of its chunks once, where strips of
+/// 512 rows would request those of 2048 rows several times: for an array that is not a whole
+/// number of chunks, of two bands, and the copy holds its pixels and georeferencing. Only the
+/// first chunk of a band may be requested twice: the header is read from a pixel of it.
+#[test]
+fn a_store_copied_to_smaller_chunks_is_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = raster(5000, 2500, 2);
+    write_zarr(dir.path(), "s.zarr", &ds, &[("FORMAT", "ZARR_V3"), ("BLOCKSIZE", "1,2048,2048")]);
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let mut r = terrio::open_raster_lazy(&format!("{url}/s.zarr")).unwrap();
+    counter.take_paths();
+    let copy = dir.path().join("copy.zarr");
+    let options = RasterWriteOptions { creation_options: vec![("BLOCKSIZE".into(), "1,512,512".into())], ..Default::default() };
+    r.write(copy.to_str().unwrap(), &options).unwrap();
+    let (first, mut others): (Vec<_>, Vec<_>) =
+        counter.take_paths().into_iter().filter(|p| p.contains("/c/")).partition(|p| p.ends_with("/0/0"));
+    assert!((2..=4).contains(&first.len()), "{first:?}");
+    let requests = others.len();
+    others.sort();
+    others.dedup();
+    assert_eq!((others.len(), requests), (10, 10));
+    let copied = terrio::open_raster(copy.to_str().unwrap()).unwrap();
+    assert!(copied.raster.data.to_f64_vec() == ds.raster.data.to_f64_vec(), "the copy differs");
+    assert_eq!(copied.geo_transform(), ds.geo_transform());
+    assert_eq!(copied.raster.crs.epsg, ds.raster.crs.epsg);
+}
+
 /// A server that ignores `Range` and answers 200 with the whole object, asked for the first MiB
 /// of a shard smaller than that, still serves the read: the answer is not a part of the shard
 /// that can be cut, so the read goes on without it, with the index and the runs.
