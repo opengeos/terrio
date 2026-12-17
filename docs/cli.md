@@ -639,8 +639,8 @@ file while it is read (its length, modification or status-change time) fails the
 renamed over the path is never read in its place, but replacing the file can change the opened
 one's status-change time, which then fails the read too.
 Remote files (`https://`, `s3://`, `gs://`, `az://`) are read in place by range requests, and a
-response showing another `ETag` or `Last-Modified` than the open's fails the read; a remote `-wal`
-is not looked for. `/vsimem/` files are read as they are. The MCP `gpkg-tables` tool is read-only;
+response showing another `ETag` or `Last-Modified` than the open's fails the read (a server that
+sends neither, or leaves one out, is not checked); a remote `-wal` is not looked for. `/vsimem/` files are read as they are. The MCP `gpkg-tables` tool is read-only;
 MCP clips a tool's output at 100 KB, so pass `--limit` to read a large table's rows through it as
 whole JSON.
 

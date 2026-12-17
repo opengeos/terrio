@@ -44,7 +44,8 @@
 //! the replacement can change the opened file's status-change time, which then fails the read too.
 //! A remote file (HTTP(S), S3, Google Cloud Storage,
 //! Azure) is read in place by range requests, and a response showing another `ETag` or
-//! `Last-Modified` than the open's fails the read; its `-wal` is not looked for. A `/vsimem/` file
+//! `Last-Modified` than the open's fails the read (a server that sends neither, or leaves one out,
+//! is not checked); its `-wal` is not looked for. A `/vsimem/` file
 //! or bytes ([`GpkgTables::from_bytes`]) are read as they are.
 //!
 //! ```no_run
