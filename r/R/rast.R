@@ -262,7 +262,7 @@ print.terrio_rast <- function(x, ...) {
     "  extent     : %.6g, %.6g, %.6g, %.6g  (xmin, ymin, xmax, ymax)\n",
     ext[1L], ext[3L], ext[2L], ext[4L]
   ))
-  crs_lbl <- if (nzchar(crs$input)) crs$input else if (!is.na(crs$epsg)) paste0("EPSG:", crs$epsg) else "(none)"
+  crs_lbl <- if (nzchar(crs$name)) crs$name else if (!is.na(crs$epsg)) paste0("EPSG:", crs$epsg) else "(none)"
   cat(sprintf("  coord. ref.: %s\n", crs_lbl))
   shown_names <- if (length(bnames) > 6L) c(bnames[1:6], "...") else bnames
   cat(sprintf("  names      : %s\n", paste(shown_names, collapse = ", ")))
@@ -404,8 +404,10 @@ as.matrix.terrio_rast <- function(x, wide = FALSE, ...) {
 #' - `tr_ext()`: Named numeric vector `c(xmin, ymin, xmax, ymax)` of class
 #'   `"terrio_ext"`, in GDAL order.
 #' - `tr_res()`: Named numeric vector `c(xres, yres)`.
-#' - `tr_crs()`: Named list of class `"terrio_crs"` containing `input`, `wkt`,
-#'   `proj4`, `projjson`, `epsg`, `is_geographic`, and `is_empty`.
+#' - `tr_crs()`: Named list of class `"terrio_crs"` containing `name`, `wkt`,
+#'   `proj4`, `projjson`, `epsg`, `esri`, `authority` (`c(name, code)` or `NA`), `is_geographic`,
+#'   `axes` (a `data.frame` of `name`, `abbrev`, `direction`, `unit_name` and
+#'   `unit_conversion_factor`), and `is_empty`.
 #' - `tr_overviews()`: `data.frame` of overview `(width, height)` levels. A raster
 #'   read with `lazy = FALSE`, or derived from another, reports none.
 #' - `tr_info()`: Parsed metadata list (or raw JSON list if `jsonlite` is not
@@ -531,7 +533,7 @@ print.terrio_crs <- function(x, ...) {
   if (isTRUE(x$is_empty)) {
     cat("<terrio_crs: empty>\n")
   } else {
-    lbl <- if (nzchar(x$input)) x$input else "custom CRS"
+    lbl <- if (nzchar(x$name)) x$name else "custom CRS"
     epsg_str <- if (!is.na(x$epsg)) sprintf(" [EPSG:%d]", x$epsg) else ""
     cat(sprintf("<terrio_crs: %s%s>\n", lbl, epsg_str))
   }

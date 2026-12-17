@@ -425,7 +425,7 @@ print.terrio_vect <- function(x, ...) {
       ext[1L], ext[3L], ext[2L], ext[4L]
     ))
   }
-  crs_lbl <- if (nzchar(crs$input)) crs$input else if (!is.na(crs$epsg)) paste0("EPSG:", crs$epsg) else "(none)"
+  crs_lbl <- if (nzchar(crs$name)) crs$name else if (!is.na(crs$epsg)) paste0("EPSG:", crs$epsg) else "(none)"
   cat(sprintf("  coord. ref.: %s\n", crs_lbl))
   if (length(fnames)) {
     shown <- if (length(fnames) > 8L) c(fnames[1:8], "...") else fnames

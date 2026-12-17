@@ -35,8 +35,10 @@ string.}
 \item \code{tr_ext()}: Named numeric vector \code{c(xmin, ymin, xmax, ymax)} of class
 \code{"terrio_ext"}, in GDAL order.
 \item \code{tr_res()}: Named numeric vector \code{c(xres, yres)}.
-\item \code{tr_crs()}: Named list of class \code{"terrio_crs"} containing \code{input}, \code{wkt},
-\code{proj4}, \code{projjson}, \code{epsg}, \code{is_geographic}, and \code{is_empty}.
+\item \code{tr_crs()}: Named list of class \code{"terrio_crs"} containing \code{name}, \code{wkt},
+\code{proj4}, \code{projjson}, \code{epsg}, \code{esri}, \code{authority} (\code{c(name, code)} or \code{NA}), \code{is_geographic},
+\code{axes} (a \code{data.frame} of \code{name}, \code{abbrev}, \code{direction}, \code{unit_name} and
+\code{unit_conversion_factor}), and \code{is_empty}.
 \item \code{tr_overviews()}: \code{data.frame} of overview \verb{(width, height)} levels. A raster
 read with \code{lazy = FALSE}, or derived from another, reports none.
 \item \code{tr_info()}: Parsed metadata list (or raw JSON list if \code{jsonlite} is not

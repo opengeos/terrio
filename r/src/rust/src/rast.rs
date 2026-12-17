@@ -194,14 +194,8 @@ impl TrRast {
                 extent_to_r(e.x_min, e.y_min, e.x_max, e.y_max)
             },
             |g| {
-                let (gt, w, h) = (g.geo_transform(), g.width() as f64, g.height() as f64);
-                let xs = [gt[0], gt[0] + w * gt[1], gt[0] + h * gt[2], gt[0] + w * gt[1] + h * gt[2]];
-                let ys = [gt[3], gt[3] + w * gt[4], gt[3] + h * gt[5], gt[3] + w * gt[4] + h * gt[5]];
-                let x_min = xs.into_iter().fold(f64::INFINITY, f64::min);
-                let x_max = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
-                let y_min = ys.into_iter().fold(f64::INFINITY, f64::min);
-                let y_max = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
-                extent_to_r(x_min, y_min, x_max, y_max)
+                let e = g.extent();
+                extent_to_r(e.x_min, e.y_min, e.x_max, e.y_max)
             },
         )?;
         let mut out = OwnedRealSexp::new(4)?;

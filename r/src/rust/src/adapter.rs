@@ -6,7 +6,7 @@
 use savvy::{OwnedIntegerSexp, OwnedListSexp, OwnedLogicalSexp, OwnedRealSexp, OwnedStringSexp, Sexp};
 use terrio::{
     BandMetadata, DataType, Raster, RasterConfig, RasterDataset,
-    crs::SpatialRef,
+    crs::{AxisInfo, SpatialRef},
     formats::{RasterDriver, VectorDriver},
     raster::{CrsInfo, RasterData},
 };
@@ -38,83 +38,79 @@ pub(crate) fn extent_to_r(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> [f6
     [min_x, max_x, min_y, max_y]
 }
 
-pub fn srs_to_sexp(srs: &SpatialRef) -> savvy::Result<Sexp> {
-    let mut out = OwnedListSexp::new(7, true)?;
+// An R character scalar; a missing value is `""`, the convention for empty strings in the CRS list.
+fn str_scalar(v: Option<&str>) -> savvy::Result<OwnedStringSexp> {
+    let mut s = OwnedStringSexp::new(1)?;
+    s.set_elt(0, v.unwrap_or(""))?;
+    Ok(s)
+}
 
-    // Use `to_crs_info()` so WKT/names carrying embedded NULs are truncated cleanly at NUL
-    // while describing the exact same CRS (matching `crates/terrio/src/crs.rs`).
-    let clean_info = srs.to_crs_info();
-    let clean_srs = if srs.is_unknown() {
-        srs.clone()
-    } else if let Some(code) = clean_info.epsg
-        && let Ok(by_epsg) = SpatialRef::from_epsg(code)
-    {
-        by_epsg
-    } else if let Some(ref wkt) = clean_info.wkt
-        && let Ok(by_wkt) = SpatialRef::parse(wkt)
-    {
-        by_wkt
-    } else {
-        srs.clone()
-    };
-
-    let mut label = OwnedStringSexp::new(1)?;
-    if !srs.is_unknown() {
-        let lbl = clean_srs.label().replace('\0', "");
-        label.set_elt(0, &lbl)?;
-    } else {
-        label.set_elt(0, "")?;
+fn int_scalar(v: Option<u32>) -> savvy::Result<OwnedIntegerSexp> {
+    let mut s = OwnedIntegerSexp::new(1)?;
+    match v {
+        Some(code) => s.set_elt(0, code as i32)?,
+        None => s.set_na(0)?,
     }
-    out.set_name_and_value(0, "input", label)?;
+    Ok(s)
+}
 
-    let mut wkt_sxp = OwnedStringSexp::new(1)?;
-    if let Some(wkt) = clean_info.wkt.as_deref().or(clean_srs.wkt.as_deref()) {
-        let clean_wkt = wkt.replace('\0', "");
-        wkt_sxp.set_elt(0, &clean_wkt)?;
-    } else if let Some(wkt) = srs.to_wkt() {
-        let clean_wkt = wkt.replace('\0', "");
-        wkt_sxp.set_elt(0, &clean_wkt)?;
-    } else {
-        wkt_sxp.set_elt(0, "")?;
-    }
-    out.set_name_and_value(1, "wkt", wkt_sxp)?;
+fn bool_scalar(v: bool) -> savvy::Result<OwnedLogicalSexp> {
+    let mut s = OwnedLogicalSexp::new(1)?;
+    s.set_elt(0, v)?;
+    Ok(s)
+}
 
-    let mut proj4_sxp = OwnedStringSexp::new(1)?;
-    if let Some(p4) = srs.to_proj4() {
-        proj4_sxp.set_elt(0, &p4)?;
-    } else {
-        proj4_sxp.set_elt(0, "")?;
-    }
-    out.set_name_and_value(2, "proj4", proj4_sxp)?;
-
-    let mut pjson_sxp = OwnedStringSexp::new(1)?;
-    if !srs.is_unknown() {
-        if let Ok(pj) = srs.to_projjson() {
-            pjson_sxp.set_elt(0, &pj)?;
-        } else {
-            pjson_sxp.set_elt(0, "")?;
+// The axes as a `data.frame` with one row per axis.
+fn axes_to_data_frame(axes: &[AxisInfo]) -> savvy::Result<OwnedListSexp> {
+    let n = axes.len();
+    let mut df = OwnedListSexp::new(5, true)?;
+    let text_column = |get: fn(&AxisInfo) -> &str| -> savvy::Result<OwnedStringSexp> {
+        let mut col = OwnedStringSexp::new(n)?;
+        for (j, a) in axes.iter().enumerate() {
+            col.set_elt(j, get(a))?;
         }
-    } else {
-        pjson_sxp.set_elt(0, "")?;
+        Ok(col)
+    };
+    df.set_name_and_value(0, "name", text_column(|a| &a.name)?)?;
+    df.set_name_and_value(1, "abbrev", text_column(|a| &a.abbrev)?)?;
+    df.set_name_and_value(2, "direction", text_column(|a| &a.direction)?)?;
+    df.set_name_and_value(3, "unit_name", text_column(|a| &a.unit_name)?)?;
+    let mut factor = OwnedRealSexp::new(n)?;
+    for (j, a) in axes.iter().enumerate() {
+        factor.set_elt(j, a.unit_conversion_factor)?;
     }
-    out.set_name_and_value(3, "projjson", pjson_sxp)?;
-
-    let mut epsg_sxp = OwnedIntegerSexp::new(1)?;
-    if let Some(code) = srs.epsg {
-        epsg_sxp.set_elt(0, code as i32)?;
-    } else {
-        epsg_sxp.set_na(0)?;
+    df.set_name_and_value(4, "unit_conversion_factor", factor)?;
+    let mut rows = OwnedIntegerSexp::new(n)?;
+    for j in 0..n {
+        rows.set_elt(j, j as i32 + 1)?;
     }
-    out.set_name_and_value(4, "epsg", epsg_sxp)?;
+    df.set_attrib("row.names", rows.into())?;
+    df.set_class(["data.frame"])?;
+    Ok(df)
+}
 
-    let mut is_geo = OwnedLogicalSexp::new(1)?;
-    is_geo.set_elt(0, srs.is_geographic())?;
-    out.set_name_and_value(5, "is_geographic", is_geo)?;
-
-    let mut is_empty = OwnedLogicalSexp::new(1)?;
-    is_empty.set_elt(0, srs.is_unknown())?;
-    out.set_name_and_value(6, "is_empty", is_empty)?;
-
+pub fn srs_to_sexp(srs: &SpatialRef) -> savvy::Result<Sexp> {
+    let c = srs.summary(None);
+    let mut out = OwnedListSexp::new(10, true)?;
+    out.set_name_and_value(0, "name", str_scalar(c.name.as_deref())?)?;
+    out.set_name_and_value(1, "wkt", str_scalar(c.wkt.as_deref())?)?;
+    // R reports the computed PROJ string, unlike `crs_info`, which reports only the stored one.
+    out.set_name_and_value(2, "proj4", str_scalar(srs.to_proj4().as_deref())?)?;
+    out.set_name_and_value(3, "projjson", str_scalar(c.projjson.as_deref())?)?;
+    out.set_name_and_value(4, "epsg", int_scalar(c.epsg)?)?;
+    out.set_name_and_value(5, "esri", int_scalar(c.esri)?)?;
+    let mut authority = OwnedStringSexp::new(if c.authority.is_some() { 2 } else { 1 })?;
+    match c.authority {
+        Some((name, code)) => {
+            authority.set_elt(0, name)?;
+            authority.set_elt(1, &code.to_string())?;
+        }
+        None => authority.set_na(0)?,
+    }
+    out.set_name_and_value(6, "authority", authority)?;
+    out.set_name_and_value(7, "is_geographic", bool_scalar(c.is_geographic)?)?;
+    out.set_name_and_value(8, "axes", axes_to_data_frame(&c.axes)?)?;
+    out.set_name_and_value(9, "is_empty", bool_scalar(c.is_unknown)?)?;
     Ok(out.into())
 }
 
