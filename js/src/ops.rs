@@ -1787,6 +1787,7 @@ pub fn enhance_luts(src: JsValue, options: JsValue) -> Result<String, JsError> {
     Ok(terrio::ops::enhance::format_luts(&enhance_tables(&ds, &a)?))
 }
 
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct CheckCoverageArgs {
@@ -1799,14 +1800,23 @@ struct CheckCoverageArgs {
 /// units; zero disables narrow gaps), `includeValid` (empty lines for valid features).
 #[wasm_bindgen(js_name = checkCoverage)]
 pub fn check_coverage(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let args: CheckCoverageArgs = parse_options(&options)?;
-    let options =
-        terrio::ops::coverage::CoverageCheckOptions { maximum_gap_width: args.maximum_gap_width, include_valid: args.include_valid };
-    let input = input_layers(&src)?;
-    let layers = terrio::ops::coverage::check_coverage_layers(&input, &options).map_err(js_err)?;
-    Ok(Dataset::from_layers(layers, VectorDriver::GeoJSON))
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: CheckCoverageArgs = parse_options(&options)?;
+        let options =
+            terrio::ops::coverage::CoverageCheckOptions { maximum_gap_width: args.maximum_gap_width, include_valid: args.include_valid };
+        let input = input_layers(&src)?;
+        let layers = terrio::ops::coverage::check_coverage_layers(&input, &options).map_err(js_err)?;
+        Ok(Dataset::from_layers(layers, VectorDriver::GeoJSON))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct SimplifyCoverageArgs {
@@ -1823,20 +1833,29 @@ struct SimplifyCoverageArgs {
 /// output feature IDs are sequential from 1 in each layer.
 #[wasm_bindgen(js_name = simplifyCoverage)]
 pub fn simplify_coverage(src: JsValue, tolerance: f64, options: JsValue) -> Result<Dataset, JsError> {
-    let args: SimplifyCoverageArgs = parse_options(&options)?;
-    if args.layer.is_some() && args.active_layer.is_some() {
-        return Err(invalid("layer and activeLayer are mutually exclusive"));
-    }
-    let mut input = input_layers(&src)?;
-    if let Some(name) = args.layer {
-        input.retain(|l| l.name == name);
-        if input.is_empty() {
-            return Err(invalid(format!("layer {name:?} not found")));
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: SimplifyCoverageArgs = parse_options(&options)?;
+        if args.layer.is_some() && args.active_layer.is_some() {
+            return Err(invalid("layer and activeLayer are mutually exclusive"));
         }
+        let mut input = input_layers(&src)?;
+        if let Some(name) = args.layer {
+            input.retain(|l| l.name == name);
+            if input.is_empty() {
+                return Err(invalid(format!("layer {name:?} not found")));
+            }
+        }
+        let options = terrio::ops::coverage_simplify::CoverageSimplifyOptions { tolerance, preserve_boundary: args.preserve_boundary };
+        let out =
+            terrio::ops::coverage_simplify::simplify_coverage_layers(&input, &options, args.active_layer.as_deref()).map_err(js_err)?;
+        Ok(Dataset::from_layers(out, VectorDriver::GeoJSON))
     }
-    let options = terrio::ops::coverage_simplify::CoverageSimplifyOptions { tolerance, preserve_boundary: args.preserve_boundary };
-    let out = terrio::ops::coverage_simplify::simplify_coverage_layers(&input, &options, args.active_layer.as_deref()).map_err(js_err)?;
-    Ok(Dataset::from_layers(out, VectorDriver::GeoJSON))
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, tolerance, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
 /// A tile/window source without eagerly reading uploaded or shared datasets.
@@ -1850,6 +1869,7 @@ pub(crate) fn tile_input(input: &JsValue) -> Result<WarpInput, JsError> {
     Err(invalid("expected a raster Dataset, Uint8Array or { bytes, filename }"))
 }
 
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct LayerAlgebraArgs {
@@ -1859,6 +1879,7 @@ struct LayerAlgebraArgs {
     input_prefix: Option<String>,
     method_prefix: Option<String>,
 }
+#[cfg(feature = "vector-ops")]
 impl Default for LayerAlgebraArgs {
     fn default() -> Self {
         Self { layer: None, method_layer: None, keep_lower_dimension_geometries: true, input_prefix: None, method_prefix: None }
@@ -1871,29 +1892,38 @@ impl Default for LayerAlgebraArgs {
 /// output IDs are sequential. All polygon, line and point types are supported.
 #[wasm_bindgen(js_name=layerAlgebra)]
 pub fn layer_algebra(src: JsValue, method: JsValue, operation: &str, options: JsValue) -> Result<Dataset, JsError> {
-    let args: LayerAlgebraArgs = parse_options(&options)?;
-    let select = |value: &JsValue, name: Option<String>| -> Result<Layer, JsError> {
-        let mut layers = input_layers(value)?;
-        if let Some(name) = name {
-            return layers.into_iter().find(|l| l.name == name).ok_or_else(|| invalid(format!("layer {name:?} not found")));
-        }
-        if layers.len() != 1 {
-            return Err(invalid("layer algebra requires one layer per source; choose layer or methodLayer"));
-        }
-        Ok(layers.remove(0))
-    };
-    let a = select(&src, args.layer)?;
-    let b = select(&method, args.method_layer)?;
-    let op = operation.parse().map_err(js_err)?;
-    let options = terrio::ops::layer_algebra::LayerAlgebraOptions {
-        keep_lower_dimension_geometries: args.keep_lower_dimension_geometries,
-        input_prefix: args.input_prefix,
-        method_prefix: args.method_prefix,
-    };
-    let output = terrio::ops::layer_algebra::layer_algebra(&a, &b, op, &options).map_err(js_err)?;
-    Ok(Dataset::from_layers(vec![output], VectorDriver::GeoJSON))
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: LayerAlgebraArgs = parse_options(&options)?;
+        let select = |value: &JsValue, name: Option<String>| -> Result<Layer, JsError> {
+            let mut layers = input_layers(value)?;
+            if let Some(name) = name {
+                return layers.into_iter().find(|l| l.name == name).ok_or_else(|| invalid(format!("layer {name:?} not found")));
+            }
+            if layers.len() != 1 {
+                return Err(invalid("layer algebra requires one layer per source; choose layer or methodLayer"));
+            }
+            Ok(layers.remove(0))
+        };
+        let a = select(&src, args.layer)?;
+        let b = select(&method, args.method_layer)?;
+        let op = operation.parse().map_err(js_err)?;
+        let options = terrio::ops::layer_algebra::LayerAlgebraOptions {
+            keep_lower_dimension_geometries: args.keep_lower_dimension_geometries,
+            input_prefix: args.input_prefix,
+            method_prefix: args.method_prefix,
+        };
+        let output = terrio::ops::layer_algebra::layer_algebra(&a, &b, op, &options).map_err(js_err)?;
+        Ok(Dataset::from_layers(vec![output], VectorDriver::GeoJSON))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, method, operation, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct CleanCoverageArgs {
@@ -1903,6 +1933,7 @@ struct CleanCoverageArgs {
     maximum_gap_width: f64,
     active_layer: Option<String>,
 }
+#[cfg(feature = "vector-ops")]
 impl Default for CleanCoverageArgs {
     fn default() -> Self {
         Self { layer: None, snapping_distance: -1., merge_strategy: "longest-border".into(), maximum_gap_width: 0., active_layer: None }
@@ -1916,23 +1947,31 @@ impl Default for CleanCoverageArgs {
 /// Attributes and CRS remain. Inactive layers are copied.
 #[wasm_bindgen(js_name = cleanCoverage)]
 pub fn clean_coverage(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let args: CleanCoverageArgs = parse_options(&options)?;
-    if args.layer.is_some() && args.active_layer.is_some() {
-        return Err(invalid("layer and activeLayer are mutually exclusive"));
-    }
-    let options = terrio::ops::coverage_clean::CoverageCleanOptions {
-        snapping_distance: args.snapping_distance,
-        merge_strategy: args.merge_strategy.parse().map_err(js_err)?,
-        maximum_gap_width: args.maximum_gap_width,
-    };
-    let input = input_layers(&src)?;
-    let mut input = input;
-    if let Some(name) = args.layer {
-        input.retain(|l| l.name == name);
-        if input.is_empty() {
-            return Err(invalid(format!("layer {name:?} not found")));
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: CleanCoverageArgs = parse_options(&options)?;
+        if args.layer.is_some() && args.active_layer.is_some() {
+            return Err(invalid("layer and activeLayer are mutually exclusive"));
         }
+        let options = terrio::ops::coverage_clean::CoverageCleanOptions {
+            snapping_distance: args.snapping_distance,
+            merge_strategy: args.merge_strategy.parse().map_err(js_err)?,
+            maximum_gap_width: args.maximum_gap_width,
+        };
+        let input = input_layers(&src)?;
+        let mut input = input;
+        if let Some(name) = args.layer {
+            input.retain(|l| l.name == name);
+            if input.is_empty() {
+                return Err(invalid(format!("layer {name:?} not found")));
+            }
+        }
+        let layers = terrio::ops::coverage_clean::clean_coverage_layers(&input, args.active_layer.as_deref(), &options).map_err(js_err)?;
+        Ok(Dataset::from_layers(layers, VectorDriver::GeoJSON))
     }
-    let layers = terrio::ops::coverage_clean::clean_coverage_layers(&input, args.active_layer.as_deref(), &options).map_err(js_err)?;
-    Ok(Dataset::from_layers(layers, VectorDriver::GeoJSON))
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }

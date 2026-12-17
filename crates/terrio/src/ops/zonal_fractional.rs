@@ -3,10 +3,6 @@ use crate::Geometry;
 use geo::BoundingRect;
 use rstar::{AABB, RTree, RTreeObject};
 
-#[path = "zonal_weighted_median.rs"]
-mod quantiles;
-pub(super) use quantiles::quantile;
-
 #[derive(Clone)]
 struct Edge(geo::Line<f64>);
 impl RTreeObject for Edge {

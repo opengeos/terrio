@@ -1,12 +1,20 @@
 //! Vector clipping through the shared core.
+#[cfg(feature = "vector-ops")]
 use crate::ops::{file_bytes, input_layers, invalid, selected_input_layers};
-use crate::{Dataset, Inner, js_err, parse_options};
+use crate::{Dataset, js_err};
+#[cfg(feature = "vector-ops")]
+use crate::{Inner, parse_options};
+#[cfg(feature = "vector-ops")]
 use serde::Deserialize;
+#[cfg(feature = "vector-ops")]
 use terrio::crs::SpatialRef;
+#[cfg(feature = "vector-ops")]
 use terrio::formats::{Kind, VectorDriver};
+#[cfg(feature = "vector-ops")]
 use terrio::ops::vector_clip::{ClipRegion, ClipTemplateOptions};
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct Args {
@@ -29,36 +37,45 @@ struct Args {
 /// polygon topology is XY.
 #[wasm_bindgen(js_name=clipVector)]
 pub fn clip_vector(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let (rest, taken) = crate::ops::split_options(&options, &["like"])?;
-    let args: Args = parse_options(&rest)?;
-    let like = taken[0].as_ref();
-    if usize::from(args.bbox.is_some()) + usize::from(args.geometry.is_some()) + usize::from(like.is_some()) != 1 {
-        return Err(invalid("provide exactly one of bbox, geometry or like"));
-    }
-    if like.is_none() && (args.like_layer.is_some() || args.like_where.is_some() || args.like_sql.is_some()) {
-        return Err(invalid("likeLayer/Where/Sql require like"));
-    }
-    if like.is_some() && args.crs.is_some() {
-        return Err(invalid("crs applies only to bbox/geometry"));
-    }
-    let crs = args.crs.as_deref().map(SpatialRef::parse_literal).transpose().map_err(js_err)?;
-    let template = ClipTemplateOptions { layer: args.like_layer, where_clause: args.like_where, sql: args.like_sql };
-    let region = if let Some(bbox) = args.bbox {
-        ClipRegion::bbox(bbox, crs).map_err(js_err)?
-    } else if let Some(geometry) = args.geometry {
-        let text = match geometry {
-            serde_json::Value::String(s) => s,
-            g => g.to_string(),
+    #[cfg(feature = "vector-ops")]
+    {
+        let (rest, taken) = crate::ops::split_options(&options, &["like"])?;
+        let args: Args = parse_options(&rest)?;
+        let like = taken[0].as_ref();
+        if usize::from(args.bbox.is_some()) + usize::from(args.geometry.is_some()) + usize::from(like.is_some()) != 1 {
+            return Err(invalid("provide exactly one of bbox, geometry or like"));
+        }
+        if like.is_none() && (args.like_layer.is_some() || args.like_where.is_some() || args.like_sql.is_some()) {
+            return Err(invalid("likeLayer/Where/Sql require like"));
+        }
+        if like.is_some() && args.crs.is_some() {
+            return Err(invalid("crs applies only to bbox/geometry"));
+        }
+        let crs = args.crs.as_deref().map(SpatialRef::parse_literal).transpose().map_err(js_err)?;
+        let template = ClipTemplateOptions { layer: args.like_layer, where_clause: args.like_where, sql: args.like_sql };
+        let region = if let Some(bbox) = args.bbox {
+            ClipRegion::bbox(bbox, crs).map_err(js_err)?
+        } else if let Some(geometry) = args.geometry {
+            let text = match geometry {
+                serde_json::Value::String(s) => s,
+                g => g.to_string(),
+            };
+            ClipRegion::parse(&text, crs).map_err(js_err)?
+        } else {
+            template_region(like.expect("checked above"), &template)?
         };
-        ClipRegion::parse(&text, crs).map_err(js_err)?
-    } else {
-        template_region(like.expect("checked above"), &template)?
-    };
-    let layers = selected_input_layers(&src, args.layers.as_deref().unwrap_or_default())?;
-    let out = layers.iter().map(|l| terrio::ops::vector_clip::clip(l, &region)).collect::<terrio::Result<Vec<_>>>().map_err(js_err)?;
-    Ok(Dataset::from_layers(out, VectorDriver::GeoJSON))
+        let layers = selected_input_layers(&src, args.layers.as_deref().unwrap_or_default())?;
+        let out = layers.iter().map(|l| terrio::ops::vector_clip::clip(l, &region)).collect::<terrio::Result<Vec<_>>>().map_err(js_err)?;
+        Ok(Dataset::from_layers(out, VectorDriver::GeoJSON))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
+#[cfg(feature = "vector-ops")]
 fn raster_options(options: &ClipTemplateOptions) -> Result<(), JsError> {
     if options.layer.is_some() || options.where_clause.is_some() || options.sql.is_some() {
         Err(invalid("likeLayer/Where/Sql require a vector template"))
@@ -66,6 +83,7 @@ fn raster_options(options: &ClipTemplateOptions) -> Result<(), JsError> {
         Ok(())
     }
 }
+#[cfg(feature = "vector-ops")]
 fn template_region(like: &JsValue, options: &ClipTemplateOptions) -> Result<ClipRegion, JsError> {
     if let Some(inner) = Dataset::lookup(like) {
         return match &*inner.borrow() {

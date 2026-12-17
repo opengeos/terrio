@@ -1107,9 +1107,10 @@ fn render_check_and_clip_templates_keep_a_rasters_refusal() {
     let tif = write(dir.path(), "x.tif", &ds, None);
     #[cfg(feature = "sqlite")]
     let gpkg = write(dir.path(), "x.gpkg", &ds, Some(RasterDriver::GPKG));
-    let opens: [PathOpen; 3] = [
+    let opens: &[PathOpen] = &[
         ("render::open_source", &|p| terrio::ops::render::open_source(p, &[], false).map(|_| ())),
         ("check::check_path", &|p| terrio::check::check_path(p, &Default::default()).map(|_| ())),
+        #[cfg(feature = "vector-ops")]
         ("ClipRegion::from_path", &|p| terrio::ops::vector_clip::ClipRegion::from_path(p, &Default::default()).map(|_| ())),
     ];
     let paths = [

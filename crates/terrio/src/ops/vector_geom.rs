@@ -31,6 +31,7 @@
 //! # Ok::<(), terrio::Error>(())
 //! ```
 
+#[cfg(feature = "vector-ops")]
 use super::hull;
 use super::simplify;
 use super::simplify_dp::{self, RingCollapse};
@@ -305,6 +306,10 @@ impl GeometryOp {
 
     /// Checks the operation's parameters.
     pub fn validate(&self) -> Result<()> {
+        #[cfg(not(feature = "vector-ops"))]
+        if matches!(self, Self::Simplify { .. } | Self::ConvexHull | Self::ConcaveHull(_)) {
+            return Err(Error::disabled("vector-ops"));
+        }
         match self {
             Self::Simplify { tolerance } | Self::SimplifyDouglasPeucker { tolerance, .. }
                 if !(*tolerance >= 0.0 && tolerance.is_finite()) =>
@@ -340,12 +345,19 @@ impl GeometryOp {
     /// `None` drops the feature (`set-geom-type --skip`).
     pub fn apply_geometry(&self, g: Geometry, layer_type: Option<GeometryType>) -> Result<Option<Geometry>> {
         Ok(Some(match self {
+            #[cfg(feature = "vector-ops")]
             Self::Simplify { tolerance } => simplify::simplify_preserve_topology(g.as_linear().as_ref(), *tolerance)?,
+            #[cfg(not(feature = "vector-ops"))]
+            Self::Simplify { .. } => return Err(Error::disabled("vector-ops")),
             Self::SimplifyDouglasPeucker { tolerance, collapse } => {
                 simplify_dp::simplify_douglas_peucker(g.as_linear().as_ref(), *tolerance, *collapse)?
             }
             Self::Segmentize { max_length } => simplify::segmentize(g.as_linear().as_ref(), *max_length)?,
+            #[cfg(feature = "vector-ops")]
             Self::ConvexHull => hull::convex_hull(g.as_linear().as_ref())?,
+            #[cfg(not(feature = "vector-ops"))]
+            Self::ConvexHull => return Err(Error::disabled("vector-ops")),
+            #[cfg(feature = "vector-ops")]
             Self::ConcaveHull(o) => {
                 let lin = g.as_linear();
                 let h = match lin.as_ref() {
@@ -358,6 +370,11 @@ impl GeometryOp {
                     Some(t) => force_to(h, GeometryTypeSpec::flat(t)),
                     None => h,
                 }
+            }
+            #[cfg(not(feature = "vector-ops"))]
+            Self::ConcaveHull(_) => {
+                let _ = layer_type;
+                return Err(Error::disabled("vector-ops"));
             }
             Self::SwapXy => swap_xy(g),
             Self::SetGeomType(o) => {
@@ -1509,25 +1526,31 @@ mod tests {
     fn simplify_and_segmentize_linearize_curved_layers_and_declared_types() {
         let mut l = layer(&[("arc", Some(Geometry::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 1.0), Coord::xy(2.0, 0.0)])))]);
         l.geom_type = Some(GeometryType::CircularString);
-        let simp = apply(&l, &GeometryOp::Simplify { tolerance: 0.01 }).unwrap();
-        assert_eq!(simp.geom_type, Some(GeometryType::LineString));
-        assert!(matches!(simp.features[0].geometry, Some(Geometry::LineString(_))));
+        #[cfg(feature = "vector-ops")]
+        {
+            let simp = apply(&l, &GeometryOp::Simplify { tolerance: 0.01 }).unwrap();
+            assert_eq!(simp.geom_type, Some(GeometryType::LineString));
+            assert!(matches!(simp.features[0].geometry, Some(Geometry::LineString(_))));
+        }
 
         let seg = apply(&l, &GeometryOp::Segmentize { max_length: 0.5 }).unwrap();
         assert_eq!(seg.geom_type, Some(GeometryType::LineString));
         assert!(matches!(seg.features[0].geometry, Some(Geometry::LineString(_))));
 
-        let mut poly_l = layer(&[(
-            "circle",
-            Some(Geometry::CurvePolygon {
-                exterior: Curve::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(0.0, 0.0)]),
-                interiors: Vec::new(),
-            }),
-        )]);
-        poly_l.geom_type = Some(GeometryType::CurvePolygon);
-        let simp_poly = apply(&poly_l, &GeometryOp::Simplify { tolerance: 0.01 }).unwrap();
-        assert_eq!(simp_poly.geom_type, Some(GeometryType::Polygon));
-        assert!(matches!(simp_poly.features[0].geometry, Some(Geometry::Polygon { .. })));
+        #[cfg(feature = "vector-ops")]
+        {
+            let mut poly_l = layer(&[(
+                "circle",
+                Some(Geometry::CurvePolygon {
+                    exterior: Curve::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(0.0, 0.0)]),
+                    interiors: Vec::new(),
+                }),
+            )]);
+            poly_l.geom_type = Some(GeometryType::CurvePolygon);
+            let simp_poly = apply(&poly_l, &GeometryOp::Simplify { tolerance: 0.01 }).unwrap();
+            assert_eq!(simp_poly.geom_type, Some(GeometryType::Polygon));
+            assert!(matches!(simp_poly.features[0].geometry, Some(Geometry::Polygon { .. })));
+        }
 
         // combine accepts curve-family members: CircularString -> MultiCurve and Polygon in CurvePolygon -> MultiSurface.
         let combined_arcs = combine(&l, &CombineOptions::default()).unwrap();
@@ -1548,5 +1571,28 @@ mod tests {
         let combined_surfaces = combine(&mixed_surfaces, &CombineOptions::default()).unwrap();
         assert_eq!(combined_surfaces.geom_type, Some(GeometryType::MultiSurface));
         assert!(matches!(&combined_surfaces.features[0].geometry, Some(Geometry::MultiSurface(ss)) if ss.len() == 2));
+    }
+
+    #[cfg(not(feature = "vector-ops"))]
+    #[test]
+    fn disabled_vector_ops_geometry_ops_report_the_feature() {
+        let l = layer(&[("p", Some(Geometry::LineString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 0.0)])))]);
+        for op in [
+            GeometryOp::Simplify { tolerance: 0.1 },
+            GeometryOp::ConvexHull,
+            GeometryOp::ConcaveHull(ConcaveHullOptions { ratio: 0.5, allow_holes: false, tight: false }),
+        ] {
+            let err = apply(&l, &op).unwrap_err();
+            assert!(err.to_string().contains("built without the `vector-ops` feature"), "{op:?}: {err}");
+            let filter_err = crate::ops::vector_filter::translate(
+                std::slice::from_ref(&l),
+                &crate::ops::vector_filter::VectorTranslateOptions { geometry_op: Some(op.clone()), ..Default::default() },
+            )
+            .unwrap_err();
+            assert!(filter_err.to_string().contains("built without the `vector-ops` feature"), "{op:?}: {filter_err}");
+        }
+        // Douglas-Peucker and segmentize still work without `vector-ops`.
+        assert!(apply(&l, &GeometryOp::SimplifyDouglasPeucker { tolerance: 0.1, collapse: Default::default() }).is_ok());
+        assert!(apply(&l, &GeometryOp::Segmentize { max_length: 0.5 }).is_ok());
     }
 }

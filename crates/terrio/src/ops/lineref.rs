@@ -334,7 +334,7 @@ fn as_double(v: Option<&FieldValue>) -> f64 {
         Some(FieldValue::Integer(i)) => *i as f64,
         Some(FieldValue::Float(f)) => *f,
         Some(FieldValue::Boolean(b)) => *b as i64 as f64,
-        Some(FieldValue::Text(s)) => super::vector_grid::leading_number(s),
+        Some(FieldValue::Text(s)) => super::leading_number(s),
         Some(FieldValue::Null) | None => f64::NAN,
         Some(_) => 0.0,
     }

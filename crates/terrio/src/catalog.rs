@@ -79,17 +79,6 @@ struct Entry {
     order: FieldValue,
     fid: u64,
 }
-#[derive(Clone)]
-struct IndexCell {
-    feature: usize,
-    envelope: rstar::AABB<[f64; 2]>,
-}
-impl rstar::RTreeObject for IndexCell {
-    type Envelope = rstar::AABB<[f64; 2]>;
-    fn envelope(&self) -> Self::Envelope {
-        self.envelope
-    }
-}
 trait IndexReader: Send + Sync {
     fn first(&mut self) -> Result<Layer>;
     fn query(&mut self, bounds: Option<Bounds>) -> Result<Layer>;
@@ -119,7 +108,7 @@ impl IndexReader for FgbIndex {
 }
 enum Index {
     File { path: String, layer: String, reader: Box<dyn IndexReader> },
-    Memory { layer: Box<Layer>, tree: rstar::RTree<IndexCell> },
+    Memory { layer: Box<Layer>, tree: crate::box_tree::BoxTree<usize> },
 }
 /// A named catalog source retained without materializing its pixels.
 /// Paths are opened only when selected and closed on cache eviction. Supplied raster handles
@@ -323,7 +312,7 @@ impl RasterCatalog {
     pub fn from_sources(layer: Layer, sources: HashMap<String, CatalogInput>, options: CatalogOptions) -> Result<Self> {
         let bounds = extent(&layer);
         let schema = crate::stream::schema_of(&layer);
-        let tree = rstar::RTree::bulk_load(
+        let tree = crate::box_tree::BoxTree::bulk_load(
             layer
                 .features
                 .iter()
@@ -333,7 +322,7 @@ impl RasterCatalog {
                     [b.min_x, b.min_y, b.max_x, b.max_y]
                         .iter()
                         .all(|v| v.is_finite())
-                        .then(|| IndexCell { feature, envelope: rstar::AABB::from_corners([b.min_x, b.min_y], [b.max_x, b.max_y]) })
+                        .then(|| (crate::box_tree::from_corners([b.min_x, b.min_y], [b.max_x, b.max_y]), feature))
                 })
                 .collect(),
         );
@@ -512,8 +501,8 @@ impl RasterCatalog {
             }
             Index::Memory { layer, tree } => {
                 if let Some(b) = bounds {
-                    for cell in tree.locate_in_envelope_intersecting(rstar::AABB::from_corners([b.0, b.1], [b.2, b.3])) {
-                        add(&layer.features[cell.feature])?;
+                    for &feature in tree.query(crate::box_tree::from_corners([b.0, b.1], [b.2, b.3])) {
+                        add(&layer.features[feature])?;
                     }
                 } else {
                     for feature in &layer.features {

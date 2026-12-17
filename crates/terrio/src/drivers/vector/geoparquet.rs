@@ -3342,11 +3342,14 @@ mod tests {
             }
 
             // A query that uses the geometry reads it, even when the result drops it.
-            let sql = format!("SELECT foglio FROM parcels WHERE {where_clause} AND ST_Area(geometry) > 0");
-            let result =
-                crate::ops::sql::query_path_with(&format!("{base}/area/parcels.parquet"), &sql, &Default::default(), none).unwrap();
-            assert_eq!(result.features.len(), 100);
-            assert!(result.features.iter().all(|f| f.geometry.is_none()));
+            #[cfg(feature = "vector-ops")]
+            {
+                let sql = format!("SELECT foglio FROM parcels WHERE {where_clause} AND ST_Area(geometry) > 0");
+                let result =
+                    crate::ops::sql::query_path_with(&format!("{base}/area/parcels.parquet"), &sql, &Default::default(), none).unwrap();
+                assert_eq!(result.features.len(), 100);
+                assert!(result.features.iter().all(|f| f.geometry.is_none()));
+            }
 
             // Without -nlt NONE, the query keeps the geometry, as OGR SQL does.
             let before = seen.lock().unwrap().len();

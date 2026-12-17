@@ -21,10 +21,7 @@
 //! probes are exact, including at the extremes of the tile coordinate type.
 
 use super::repair::{IPt, Polygon};
-use rstar::{
-    AABB, RTree,
-    primitives::{GeomWithData, Rectangle},
-};
+use crate::box_tree::{self, BoxTree};
 use std::collections::{HashMap, HashSet};
 
 type Wide = (i64, i64);
@@ -179,13 +176,13 @@ pub(crate) fn is_valid(polygons: &[Polygon<IPt>]) -> bool {
     }
     // Use floating envelopes: every i32 ordinate is exactly representable, and
     // envelope area/centre calculations cannot overflow integer arithmetic.
-    let tree = RTree::bulk_load(
+    let tree = BoxTree::bulk_load(
         segments
             .iter()
             .enumerate()
             .map(|(id, s)| {
-                GeomWithData::new(
-                    Rectangle::from_corners(
+                (
+                    box_tree::from_corners(
                         [s.a.0.min(s.b.0) as f64, s.a.1.min(s.b.1) as f64],
                         [s.a.0.max(s.b.0) as f64, s.a.1.max(s.b.1) as f64],
                     ),
@@ -199,12 +196,12 @@ pub(crate) fn is_valid(polygons: &[Polygon<IPt>]) -> bool {
     let mut touches: HashMap<(usize, IPt), HashSet<usize>> = HashMap::new();
     for (id, a) in segments.iter().enumerate() {
         let env =
-            AABB::from_corners([a.a.0.min(a.b.0) as f64, a.a.1.min(a.b.1) as f64], [a.a.0.max(a.b.0) as f64, a.a.1.max(a.b.1) as f64]);
-        for entry in tree.locate_in_envelope_intersecting(env) {
-            if entry.data <= id {
+            box_tree::from_corners([a.a.0.min(a.b.0) as f64, a.a.1.min(a.b.1) as f64], [a.a.0.max(a.b.0) as f64, a.a.1.max(a.b.1) as f64]);
+        for &other in tree.query(env) {
+            if other <= id {
                 continue;
             }
-            let b = &segments[entry.data];
+            let b = &segments[other];
             let ab = [turn(wide(a.a), wide(a.b), wide(b.a)), turn(wide(a.a), wide(a.b), wide(b.b))];
             let ba = [turn(wide(b.a), wide(b.b), wide(a.a)), turn(wide(b.a), wide(b.b), wide(a.b))];
             if ab[0].signum() * ab[1].signum() < 0 && ba[0].signum() * ba[1].signum() < 0 {
@@ -248,12 +245,10 @@ pub(crate) fn is_valid(polygons: &[Polygon<IPt>]) -> bool {
         .iter()
         .map(|r| {
             let (lo, hi) = r.bounds;
-            AABB::from_corners([lo.0 as f64, lo.1 as f64], [hi.0 as f64, hi.1 as f64])
+            box_tree::from_corners([lo.0 as f64, lo.1 as f64], [hi.0 as f64, hi.1 as f64])
         })
         .collect::<Vec<_>>();
-    let ring_index = RTree::bulk_load(
-        ring_envelopes.iter().enumerate().map(|(id, e)| GeomWithData::new(Rectangle::from_corners(e.lower(), e.upper()), id)).collect(),
-    );
+    let ring_index = BoxTree::bulk_load(ring_envelopes.iter().enumerate().map(|(id, &e)| (e, id)).collect());
     for ids in &by_polygon {
         let Some(&shell) = ids.first() else {
             continue;
@@ -262,8 +257,7 @@ pub(crate) fn is_valid(polygons: &[Polygon<IPt>]) -> bool {
             if !nested(&rings[hole], &rings[shell]) {
                 return false;
             }
-            if ring_index.locate_in_envelope_intersecting(ring_envelopes[hole]).any(|entry| {
-                let other = entry.data;
+            if ring_index.query(ring_envelopes[hole]).any(|&other| {
                 hole != other && rings[other].hole && rings[other].polygon == rings[hole].polygon && nested(&rings[hole], &rings[other])
             }) {
                 return false;
@@ -271,8 +265,7 @@ pub(crate) fn is_valid(polygons: &[Polygon<IPt>]) -> bool {
         }
     }
     for (id, shell) in rings.iter().enumerate().filter(|(_, r)| !r.hole) {
-        for entry in ring_index.locate_in_envelope_intersecting(ring_envelopes[id]) {
-            let other = entry.data;
+        for &other in ring_index.query(ring_envelopes[id]) {
             let target = &rings[other];
             if target.hole {
                 continue;

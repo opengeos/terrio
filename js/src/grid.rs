@@ -2,13 +2,17 @@
 //! `terrio lineref` (GDAL's `ogrlineref`): `linerefCreate`, `linerefPosition`,
 //! `linerefCoordinates` and `linerefSubline`.
 
-use crate::ops::{input_layers, selected_input_layers};
+use crate::ops::input_layers;
+#[cfg(feature = "vector-ops")]
+use crate::ops::selected_input_layers;
 use crate::{Dataset, Inner, js_err, parse_options};
 use serde::Deserialize;
 use terrio::Layer;
+#[cfg(feature = "vector-ops")]
 use terrio::crs::SpatialRef;
 use terrio::formats::VectorDriver;
 use terrio::ops::lineref::LineRefOptions;
+#[cfg(feature = "vector-ops")]
 use terrio::ops::vector_grid::{GridAlgorithm, GridParams, VectorGridOptions};
 use wasm_bindgen::prelude::*;
 
@@ -17,6 +21,7 @@ fn invalid(msg: impl std::fmt::Display) -> JsError {
 }
 
 /// Options of [`vector_grid`].
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct VectorGridArgs {
@@ -59,38 +64,46 @@ struct VectorGridArgs {
 /// `maxPointsPerQuadrant`, `nodata`.
 #[wasm_bindgen(js_name = vectorGrid)]
 pub fn vector_grid(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let a: VectorGridArgs = parse_options(&options)?;
-    let params = GridParams {
-        power: a.power,
-        smoothing: a.smoothing,
-        radius: a.radius,
-        radius1: a.radius1,
-        radius2: a.radius2,
-        angle: a.angle,
-        min_points: a.min_points,
-        max_points: a.max_points,
-        min_points_per_quadrant: a.min_points_per_quadrant,
-        max_points_per_quadrant: a.max_points_per_quadrant,
-        nodata: a.nodata,
-    };
-    let algorithm = GridAlgorithm::with_params(a.algorithm.as_deref().unwrap_or("invdist"), &params).map_err(js_err)?;
-    let named = a.layers.is_some();
-    let all = selected_input_layers(&src, a.layers.as_deref().unwrap_or_default())?;
-    let four = |v: Option<[f64; 4]>| v.map(|[a, b, c, d]| (a, b, c, d));
-    let o = VectorGridOptions {
-        algorithm,
-        z_field: a.zfield,
-        z_offset: a.zoffset.unwrap_or(0.0),
-        z_multiply: a.zmultiply.unwrap_or(1.0),
-        where_clause: a.r#where,
-        bbox: four(a.bbox),
-        extent: four(a.extent),
-        size: a.size.map(|[w, h]| (w, h)),
-        resolution: a.resolution.map(|[x, y]| (x, y)),
-        data_type: a.ot.as_deref().map(terrio::ops::parse_data_type).transpose().map_err(js_err)?.unwrap_or(terrio::DataType::F64),
-        crs: a.crs.as_deref().map(SpatialRef::parse_literal).transpose().map_err(js_err)?,
-    };
-    Ok(Dataset::from_raster(terrio::ops::vector_grid::vector_grid_from_layers(&all, a.sql.as_deref(), named, &o).map_err(js_err)?))
+    #[cfg(feature = "vector-ops")]
+    {
+        let a: VectorGridArgs = parse_options(&options)?;
+        let params = GridParams {
+            power: a.power,
+            smoothing: a.smoothing,
+            radius: a.radius,
+            radius1: a.radius1,
+            radius2: a.radius2,
+            angle: a.angle,
+            min_points: a.min_points,
+            max_points: a.max_points,
+            min_points_per_quadrant: a.min_points_per_quadrant,
+            max_points_per_quadrant: a.max_points_per_quadrant,
+            nodata: a.nodata,
+        };
+        let algorithm = GridAlgorithm::with_params(a.algorithm.as_deref().unwrap_or("invdist"), &params).map_err(js_err)?;
+        let named = a.layers.is_some();
+        let all = selected_input_layers(&src, a.layers.as_deref().unwrap_or_default())?;
+        let four = |v: Option<[f64; 4]>| v.map(|[a, b, c, d]| (a, b, c, d));
+        let o = VectorGridOptions {
+            algorithm,
+            z_field: a.zfield,
+            z_offset: a.zoffset.unwrap_or(0.0),
+            z_multiply: a.zmultiply.unwrap_or(1.0),
+            where_clause: a.r#where,
+            bbox: four(a.bbox),
+            extent: four(a.extent),
+            size: a.size.map(|[w, h]| (w, h)),
+            resolution: a.resolution.map(|[x, y]| (x, y)),
+            data_type: a.ot.as_deref().map(terrio::ops::parse_data_type).transpose().map_err(js_err)?.unwrap_or(terrio::DataType::F64),
+            crs: a.crs.as_deref().map(SpatialRef::parse_literal).transpose().map_err(js_err)?,
+        };
+        Ok(Dataset::from_raster(terrio::ops::vector_grid::vector_grid_from_layers(&all, a.sql.as_deref(), named, &o).map_err(js_err)?))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
 /// The first layer of a vector source, or the named one.

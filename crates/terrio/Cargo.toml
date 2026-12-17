@@ -27,9 +27,12 @@ terrio-crs.workspace = true
 # Additional projection methods, GDAL-style WKT and CF grid mappings from CRS parameters, and
 # loose EPSG identification (`crs-fallback`).
 wbprojection = { workspace = true, optional = true }
-geo.workspace = true
-rstar.workspace = true
-spade.workspace = true
+# Vector geometry operations: topology, clipping, coverage cleaning/simplification,
+# hulls, layer algebra, topology-preserving simplification, vector gridding, spatial SQL,
+# and fractional zonal statistics (`vector-ops`).
+geo = { workspace = true, optional = true }
+rstar = { workspace = true, optional = true }
+spade = { workspace = true, optional = true }
 thiserror.workspace = true
 serde.workspace = true
 shlex.workspace = true
@@ -100,11 +103,12 @@ ndarray = { workspace = true, optional = true }
 # Every driver is on by default. A build with `default-features = false` keeps the core: GeoTIFF
 # and COG (deflate, LZW, PackBits, ZSTD, JPEG), the raw and ASCII rasters (AAIGrid,
 # EHdr, ENVI, ERS, HFA, RST, SAGA, GSBG, XYZ...), PNG, JPEG, VRT, GeoJSON, Shapefile, KML/KMZ,
-# GML, GPX, CSV, MapInfo, the CRS engine and the operations, without C (Zstandard with `zrip`).
+# GML, GPX, CSV, MapInfo, the CRS engine and the raster operations (planar vector geometry
+# operations require `vector-ops`), without C (Zstandard with `zrip`).
 # Disabled drivers stay in the API (`RasterDriver`, `VectorDriver`) and fail with "built without
 # the `...` feature".
 [features]
-default = ["cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
+default = ["cad", "geotiff", "parquet", "remote", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx"]
 ## GeoTIFF and COG reading and writing. Always built (it is the core): the feature exists so that
 ## `features = ["geotiff"]` states what a build needs.
 geotiff = []
@@ -155,6 +159,12 @@ webp = ["dep:image-webp", "dep:webp-rust", "tiff/webp"]
 ## written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`,
 ## `spatial_ref`), without CF grid-mapping parameters.
 crs-fallback = ["dep:wbprojection", "terrio-crs/wbprojection-fallback"]
+## Planar vector geometry operations, through geo, rstar and spade: topology (buffer,
+## overlay, dissolve, validity, repair, clean), polygon clipping, layer algebra, coverage
+## validation, cleaning and simplification, convex and concave hulls, topology-preserving
+## simplification, point gridding, spatial SQL (`ST_Area`, `ST_Centroid`, `ST_Intersects`,
+## `ST_Buffer`), and fractional zonal statistics.
+vector-ops = ["dep:geo", "dep:rstar", "dep:spade"]
 ## Point clouds: LAS, LAZ, COPC, EPT, E57, PLY (the `pointcloud` module).
 pointcloud = ["dep:laz", "dep:e57", "dep:delaunator"]
 ## Raster and vector tiles: MBTiles, PMTiles and MVT (the `tiles` module).
@@ -248,6 +258,10 @@ gungraun.workspace = true
 [[bench]]
 name = "instructions"
 harness = false
+
+[[example]]
+name = "geometry_probe"
+required-features = ["vector-ops"]
 
 [[example]]
 name = "xlsx_workbook"

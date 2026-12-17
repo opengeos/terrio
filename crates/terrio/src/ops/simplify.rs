@@ -30,7 +30,9 @@
 
 use crate::vector::{Coord, Ring};
 use crate::{Error, Geometry, Result};
+#[cfg(feature = "vector-ops")]
 use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
+#[cfg(feature = "vector-ops")]
 use rstar::{
     AABB, RTree,
     primitives::{GeomWithData, Rectangle},
@@ -39,6 +41,7 @@ use rstar::{
 type P = (f64, f64);
 
 /// Robust orientation, positive for a counterclockwise turn.
+#[cfg(feature = "vector-ops")]
 pub(crate) fn orient(a: P, b: P, c: P) -> i32 {
     let xy = |p: P| geo::coord! { x: p.0, y: p.1 };
     match RobustKernel::orient2d(xy(a), xy(b), xy(c)) {
@@ -71,11 +74,13 @@ pub(crate) fn distance_to_segment(p: P, a: P, b: P) -> f64 {
     (((a.1 - p.1) * dx - (a.0 - p.0) * dy) / squared).abs() * squared.sqrt()
 }
 
+#[cfg(feature = "vector-ops")]
 fn bounds(a: P, b: P) -> AABB<[f64; 2]> {
     AABB::from_corners([a.0.min(b.0), a.1.min(b.1)], [a.0.max(b.0), a.1.max(b.1)])
 }
 
 /// JTS's invalid-intersection rule: equality, overlap, crossing or an interior touch.
+#[cfg(feature = "vector-ops")]
 pub(crate) fn conflicts(a: P, b: P, c: P, d: P) -> bool {
     if (a == c && b == d) || (a == d && b == c) {
         return true;
@@ -95,6 +100,7 @@ pub(crate) fn conflicts(a: P, b: P, c: P, d: P) -> bool {
 }
 
 /// The crossing count (not boundary classification) from JTS RayCrossingCounter.
+#[cfg(feature = "vector-ops")]
 fn ray_count(p: P, segments: impl Iterator<Item = (P, P)>) -> usize {
     segments
         .filter(|&(a, b)| {
@@ -110,6 +116,7 @@ fn ray_count(p: P, segments: impl Iterator<Item = (P, P)>) -> usize {
         .count()
 }
 
+#[cfg(feature = "vector-ops")]
 #[derive(Clone, Copy)]
 struct IndexedSegment {
     a: P,
@@ -119,11 +126,13 @@ struct IndexedSegment {
     active: bool,
 }
 
+#[cfg(feature = "vector-ops")]
 type Tree = RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>;
 
 /// JTS's separate input and output segment indexes. The bulk-loaded input index
 /// stays immutable; the output index is grown from empty. Inactive segment flags
 /// support removals without relying on geometric identity.
+#[cfg(feature = "vector-ops")]
 struct TaggedSimplifier {
     points: Vec<Vec<P>>,
     rings: Vec<bool>,
@@ -134,6 +143,7 @@ struct TaggedSimplifier {
     output_tree: Tree,
 }
 
+#[cfg(feature = "vector-ops")]
 impl TaggedSimplifier {
     fn new(parts: &[(Vec<Coord>, bool)]) -> Self {
         let points: Vec<Vec<P>> = parts.iter().map(|(cs, _)| cs.iter().map(|c| (c.x, c.y)).collect()).collect();
@@ -280,6 +290,7 @@ pub(crate) fn closed_ring(r: &[Coord]) -> Vec<Coord> {
 
 /// Visits linear components in geometry order (polygon shells before their
 /// holes), as `(coordinates, is_ring)`.
+#[cfg(feature = "vector-ops")]
 fn components(g: &Geometry, out: &mut Vec<(Vec<Coord>, bool)>) {
     match g {
         Geometry::Point(_) | Geometry::MultiPoint(_) => {}
@@ -315,6 +326,7 @@ fn components(g: &Geometry, out: &mut Vec<(Vec<Coord>, bool)>) {
 }
 
 /// Rebuilds a geometry from the simplified coordinates of its components, taken in order.
+#[cfg(feature = "vector-ops")]
 fn rebuild(g: &Geometry, results: &mut std::vec::IntoIter<Vec<Coord>>) -> Geometry {
     let xyz = |c: &Coord| Coord { x: c.x, y: c.y, z: c.z, m: None };
     let mut ring = |r: &Ring| if r.0.is_empty() { Ring(Vec::new()) } else { crate::vector::open_ring(results.next().unwrap_or_default()) };
@@ -349,6 +361,8 @@ fn rebuild(g: &Geometry, results: &mut std::vec::IntoIter<Vec<Coord>>) -> Geomet
 /// Simplifies linear components using JTS's topology-preserving algorithm.
 /// Points and Z values are preserved; M values are dropped. XY must be finite,
 /// and tolerance must be non-negative (positive infinity is accepted).
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub fn simplify_preserve_topology(g: &Geometry, tolerance: f64) -> Result<Geometry> {
     if tolerance.is_nan() || tolerance < 0.0 {
         return Err(Error::InvalidArgument("the simplification tolerance must be a non-negative number".into()));
@@ -508,6 +522,7 @@ fn segmentize_line_forward(cs: &[Coord], max_length: f64, remaining: &mut usize)
 mod tests {
     use super::*;
 
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn ring_endpoint_replacement_keeps_a_leaf_segment_barrier() {
         let coords = |p: &[(f64, f64)]| p.iter().map(|&(x, y)| Coord::xy(x, y)).collect::<Vec<_>>();
@@ -533,6 +548,7 @@ mod tests {
         cs.iter().map(|c| (c.x, c.y)).collect()
     }
 
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn simplification_keeps_unmeasurable_sections() {
         // Executable GEOS 3.14.1 retains the middle vertex when the
@@ -541,6 +557,7 @@ mod tests {
         assert_eq!(simplify_preserve_topology(&input, 0.3).unwrap(), input);
     }
 
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn mixed_unmeasurable_distances_match_the_reference() {
         // GEOS 3.14.1 also flattens this mixed NaN/finite-distance section.
@@ -550,6 +567,7 @@ mod tests {
         assert_eq!(simplify_preserve_topology(&input, 2.).unwrap(), expected);
     }
 
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn simplification_can_add_segments_after_index_bulk_loading() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!("../../tests/data/jts-index-panic.json")).unwrap();
@@ -564,6 +582,7 @@ mod tests {
         assert_eq!(result.to_wkb(), expected.to_wkb());
     }
 
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn simplifies_rings_like_geos() {
         // GEOS 3.14: POLYGON ((0 10,10 0,10 10,0 10)) alone, but with a hole whose point would
@@ -584,6 +603,7 @@ mod tests {
         assert_eq!(xy(&cs), [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]);
     }
 
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn simplification_keeps_z_and_drops_m() {
         let g = Geometry::LineString(vec![
@@ -596,6 +616,7 @@ mod tests {
         assert!(simplify_preserve_topology(&g, -1.0).is_err());
     }
 
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn simplification_does_not_cross_other_components() {
         // Flattening the shell's spike would leave the hole outside: the spike vertex stays.
@@ -629,8 +650,11 @@ mod tests {
     fn refuses_singleton_lines_like_geos_and_excessive_densification() {
         let many = Geometry::MultiLineString(vec![line(&[(0., 0.), (10., 0.)]), line(&[(0., 0.), (10., 0.)])]);
         assert!(segmentize_budget(&many, 3., &mut 9).unwrap_err().to_string().contains("too many points"));
-        let singleton = Geometry::LineString(vec![Coord::xy(1., 2.)]);
-        assert!(simplify_preserve_topology(&singleton, 1.).is_err());
+        #[cfg(feature = "vector-ops")]
+        {
+            let singleton = Geometry::LineString(vec![Coord::xy(1., 2.)]);
+            assert!(simplify_preserve_topology(&singleton, 1.).is_err());
+        }
         let source = Geometry::LineString(vec![Coord::xy(0., 0.), Coord::xy(10., 0.)]);
         assert!(segmentize(&source, 1e-200).unwrap_err().to_string().contains("too many points"));
         assert!(segmentize(&source, 1e-200).unwrap_err().to_string().contains("10,000,000"));
