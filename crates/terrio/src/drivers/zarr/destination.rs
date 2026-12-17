@@ -378,7 +378,8 @@ pub(crate) mod remote_tests {
                 out = "<Error><Code>InternalError</Code></Error>".into();
             } else {
                 let parts = b.parts.remove(path).unwrap();
-                assert_eq!(parts.len(), ids.len());
+                // Azure drops the blocks of other uploads.
+                assert!(parts.len() == ids.len() || method == "PUT");
                 let object = ids.iter().flat_map(|id| parts[*id].clone()).collect();
                 b.objects.insert(path.into(), object);
                 out = "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>".into();

@@ -788,7 +788,8 @@ const PART_SIZE: u64 = 8 << 20;
 /// The most parts of an upload to S3, whose parts are larger when the file needs it.
 const MAX_PARTS: u64 = 10_000;
 
-/// The parts sent at once, each held in memory, unless they hold more than [`PARTS_HELD`] bytes.
+/// The parts sent at once, each held in memory: fewer when they would hold more than [`PARTS_HELD`]
+/// bytes, and at least one.
 const PARTS_AT_ONCE: u64 = 8;
 const PARTS_HELD: u64 = 256 << 20;
 
@@ -826,8 +827,12 @@ fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Re
         let auth = if s3 { (Credentials::from_env(), region.clone().or_else(s3::region_from_env)) } else { (None, None) };
         write_request_with(method, remote, query, headers, payload, accept, auth, &[])
     };
-    // Digits, whose base64 needs no escape, as many for each block.
-    let block = |number: u64| base64(format!("{number:09}").as_bytes());
+    // The blocks of all the uploads of an Azure blob are kept together, so the ids of each start with
+    // bits of its own: no list names the block of another, whose file would be mixed with this one. The
+    // process is hashed too, as a forked one has the keys of its parent. Hexadecimal digits, whose
+    // base64 needs no escape, as many for each block.
+    let own = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), std::process::id());
+    let block = |number: u64| base64(format!("{own:016x}{number:011}").as_bytes());
     // Sends a part, and returns its entity tag, which S3 gives.
     let send = |index: u64| -> Result<Option<String>> {
         use std::io::{Seek, SeekFrom};
@@ -1114,6 +1119,29 @@ mod part_tests {
         });
     }
 
+    /// The blocks of two uploads of one Azure blob do not replace each other, and a third one, complete
+    /// while they are there, is its own file.
+    #[test]
+    fn uploads_of_one_blob_at_once_are_not_mixed() {
+        each(|bucket, remote| {
+            if matches!(remote, Remote::S3(_)) {
+                return;
+            }
+            bucket.lock().unwrap().objects.insert(PATH.into(), b"old".to_vec());
+            for uploads in [1, 2] {
+                // Stopped before the end, by an object that is there: the blocks stay.
+                put_parts(remote, file(20_001).path(), true, 1000).unwrap_err();
+                let b = bucket.lock().unwrap();
+                assert_eq!(b.parts[PATH].len(), uploads * 21);
+                // A blob takes ids of one length only.
+                assert!(b.parts[PATH].keys().all(|id| id.len() == 36 && id.bytes().all(|c| c.is_ascii_alphanumeric())));
+            }
+            let third = file(15_000);
+            put_parts(remote, third.path(), false, 1000).unwrap();
+            assert_eq!(bucket.lock().unwrap().objects[PATH], std::fs::read(third.path()).unwrap());
+        });
+    }
+
     /// An upload in parts that fails keeps the object: a part that is refused, a file that is there
     /// and only new ones are written, and an error after the status. No part is left in S3.
     #[test]
@@ -1121,7 +1149,7 @@ mod part_tests {
         each(|bucket, remote| {
             let file = file(20_001);
             let s3 = matches!(remote, Remote::S3(_));
-            let part = if s3 { "partNumber=7" } else { "comp=block&blockid=MDAwMDAwMDA3" };
+            let part = if s3 { "partNumber=7" } else { "comp=block&blockid=" };
             for case in ["refused", "exists", "incomplete"] {
                 if case == "incomplete" && !s3 {
                     continue;
