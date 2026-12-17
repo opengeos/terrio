@@ -12,6 +12,7 @@ mod dataset_files;
 mod focal;
 mod geometry;
 mod gpkg_maintenance;
+mod gpkg_tables;
 mod grid;
 mod hyperspectral;
 mod inspection;
@@ -289,6 +290,7 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     inspection::register(m)?;
     grid::register(m)?;
     gpkg_maintenance::register(m)?;
+    gpkg_tables::register(m)?;
     hyperspectral::register(m)?;
     multidim::register(m)?;
     terrain::register(m)?;

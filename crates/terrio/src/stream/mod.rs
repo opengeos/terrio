@@ -2014,7 +2014,7 @@ impl FeatureSource for GpkgSource {
 /// gives may be on pages scattered over the file, and a larger block fetches pages around each
 /// that are not needed.
 #[cfg(all(remote, feature = "sqlite"))]
-fn open_remote_gpkg(remote: &crate::http::Remote) -> Result<(crate::http::RangeReader, crate::http::HttpOptions)> {
+pub(crate) fn open_remote_gpkg(remote: &crate::http::Remote) -> Result<(crate::http::RangeReader, crate::http::HttpOptions)> {
     let mut http = crate::http::HttpOptions::from_env();
     let set = crate::config::get_any(&["TERRIO_HTTP_BLOCK_SIZE", "CPL_VSIL_CURL_CHUNK_SIZE"]);
     if set.and_then(|v| v.trim().parse::<u64>().ok()).is_none_or(|b| b < 1024) {

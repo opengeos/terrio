@@ -305,6 +305,13 @@ Command-group progress:
       reports for unsupported SQL; 50 GDAL 3.13.3 validation attempts (34 compared,
       16 not compared because GDAL refuses the malformed inputs), registered as `gpkg-validate`.
 
+- [x] GeoPackage stored tables: every table of a GeoPackage or SQLite schema listed (catalog,
+      extension and unregistered tables), and the rows of rowid tables with their SQLite storage
+      classes, read a page at a time under explicit limits, through Rust, CLI/MCP, Python and
+      JavaScript. WITHOUT ROWID, virtual and generated-column tables are listed, not read. Landed in
+      [#2000](https://github.com/opengeos/terrio/pull/2000); comparisons with SQLite and SQL run
+      through GDAL 3.13.3 are registered as `gpkg-tables`.
+
 - [x] Dataset identification: bounded 16 KiB headers, ordered input batches, recursive local
       discovery and explicit companion-file reader fallback through Rust, CLI/MCP, Python and
       JavaScript. Landed in [#375](https://github.com/opengeos/terrio/pull/375);

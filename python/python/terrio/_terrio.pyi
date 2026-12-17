@@ -30,6 +30,9 @@ __all__ = [
     "gpkg_repack",
     "gpkg_repack_bytes",
     "import_interlis_gpkg",
+    "GpkgTables",
+    "StoredRows",
+    "open_gpkg_tables",
     "Raster",
     "GeoTiffWriter",
     "Geometry",
@@ -2855,6 +2858,42 @@ def import_interlis_gpkg(
     the types of the model. `ili2db` writes the layout of ili2gpkg instead.
     """
 
+class _StoredTable(TypedDict):
+    name: str
+    kind: Literal["rowid", "without rowid", "virtual"]
+    columns: list[tuple[str, str]]
+    rowid_column: str | None
+    sql: str
+
+_StoredValue: TypeAlias = int | float | str | bytes | None
+
+@final
+class GpkgTables:
+    """A GeoPackage or SQLite database opened to read its stored tables."""
+
+    @property
+    def encoding(self) -> Literal["UTF-8", "UTF-16le", "UTF-16be"]: ...
+    def tables(self) -> list[_StoredTable]: ...
+    def rows(self, table: str) -> StoredRows: ...
+
+@final
+class StoredRows:
+    """The rows of a stored table: `(rowid, values)` tuples, in rowid order."""
+
+    @property
+    def table(self) -> str: ...
+    def __iter__(self) -> StoredRows: ...
+    def __next__(self) -> tuple[int, tuple[_StoredValue, ...]]: ...
+
+def open_gpkg_tables(
+    source: str | os.PathLike[str] | bytes,
+    *,
+    max_rows: int | None = None,
+    max_record_bytes: int | None = None,
+    max_row_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_schema_bytes: int | None = None,
+) -> GpkgTables: ...
 def mosaic_multidim(
     sources: Sequence[MultidimDataset | str | os.PathLike[str] | bytes | dict[str, bytes]],
     dst: str | os.PathLike[str] | None = None,

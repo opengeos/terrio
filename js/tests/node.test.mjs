@@ -4830,6 +4830,41 @@ test("validateGpkg reports complete verdicts for bytes and memory paths", {
   assert.throws(() => terrio.validateGpkg(bytes, { unknownOption: true }), /unknown field/);
 });
 
+test("GpkgTables reads stored tables with their SQLite storage classes", { skip: needs("sqlite") }, () => {
+  const dir = new URL("../../crates/terrio/tests/data/gpkg_tables/", import.meta.url);
+  // The issue's reproduction; the Rust and Python tests compare every table with SQLite.
+  const db = new terrio.GpkgTables(new Uint8Array(readFileSync(new URL("tables.gpkg", dir))));
+  assert.equal(db.encoding, "UTF-8");
+  assert.deepEqual(db.tables().map((t) => t.name), ["gpkg_contents", "gpkg_geometry_columns", "gpkg_spatial_ref_sys", "features", "extension_metadata"]);
+  const features = db.tables()[3];
+  assert.equal(features.rowidColumn, "fid");
+  assert.deepEqual(features.columns, [{ name: "fid", type: "INTEGER" }, { name: "name", type: "TEXT" }]);
+  assert.deepEqual(Iterator.from(db.rows("features")).toArray(), [{ rowid: 1n, values: [1n, "example"] }]);
+  assert.deepEqual(Iterator.from(db.rows("extension_metadata")).toArray(), [{ rowid: 1n, values: [Uint8Array.of(0, 255)] }]);
+  assert.deepEqual(Iterator.from(db.rows("gpkg_geometry_columns")).toArray(), []);
+  const bytes = new Uint8Array(readFileSync(new URL("storage.gpkg", dir)));
+  const storage = new terrio.GpkgTables(bytes);
+  // Integers are BigInt and reals numbers, so the storage classes stay distinct.
+  const mixed = Iterator.from(storage.rows("mixed values")).toArray();
+  assert.deepEqual(mixed[0], { rowid: -5n, values: [-5n, null, 1, 12n, "123", new Uint8Array()] });
+  assert.deepEqual(mixed[4].values.slice(0, 4), [4n, 65535n, Infinity, 2 ** 70]);
+  assert.equal(mixed[8].values[1], 9223372036854775807n);
+  assert.throws(() => storage.rows("wr"), /WITHOUT ROWID|without rowid/i);
+  const rows = new terrio.GpkgTables(bytes, { maxRows: 3 }).rows("implicit");
+  assert.equal(rows.table, "implicit");
+  for (let i = 0; i < 3; i++) assert.equal(rows.next().done, false);
+  assert.throws(() => rows.next(), /max_rows/);
+  assert.equal(rows.next().done, true);
+  assert.throws(() => new terrio.GpkgTables(bytes, { maxRowz: 1 }), /unknown field/);
+  const path = "/vsimem/js-gpkg-tables.gpkg";
+  terrio.vsiWrite(path, bytes);
+  try {
+    assert.equal(terrio.GpkgTables.openPath(path).tables().length, 14);
+  } finally {
+    terrio.vsiDelete(path);
+  }
+});
+
 test("clipVector preserves attributes, boundary points and interpolated line Z", () => {
   const src = {type: "FeatureCollection", features: [
     {type: "Feature", properties: {name: "road"}, geometry: {type: "LineString", coordinates: [[-1,1,0],[3,1,40]]}},

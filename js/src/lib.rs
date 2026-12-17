@@ -17,6 +17,8 @@ mod dataset_files;
 mod geojson;
 mod geometry;
 mod gpkg_maintenance;
+#[cfg(feature = "sqlite")]
+mod gpkg_tables;
 mod grid;
 #[cfg(feature = "hyperspectral")]
 mod hyperspectral;

@@ -44,6 +44,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`footprint`](#footprint) | Compute the exact valid-data footprint of a raster |
 | [`formats`](#formats) | List the formats terrio reads and writes |
 | [`gpkg-repack`](#geopackage-repacking) | Repack a GeoPackage in place |
+| [`gpkg-tables`](#geopackage-stored-tables) | List a GeoPackage or SQLite database's stored tables or rows |
 | [`gpkg-validate`](#geopackage-validation) | Validate a self-contained GeoPackage |
 | [`grid`](#grid) | Grid a point cloud into a raster |
 | [`gti-create`](#rastervector-indexes-and-gti-creation) | Create a virtual-raster footprint catalog (GTI) |
@@ -584,6 +585,66 @@ an incomplete verdict; this includes the cost of character-class ranges.
 
 Checks are stricter than GDAL for some malformed geometry, image and metadata
 payloads. See [validation details and known differences](testing.md#geopackage-specification-validation).
+
+## GeoPackage stored tables
+
+```sh
+terrio gpkg-tables data.gpkg                                   # the tables, their kinds and columns
+terrio gpkg-tables data.gpkg --json                            # ... with each CREATE TABLE statement
+terrio gpkg-tables data.gpkg --table gpkg_contents             # the rows, as SQL literals
+terrio gpkg-tables data.gpkg --table gpkg_spatial_ref_sys --json --limit 10
+```
+
+`gpkg-tables` reads the tables of a GeoPackage, or of any SQLite database, as SQLite stores
+them, apart from its vector layers and without SQL: the catalog tables (`gpkg_contents`,
+`gpkg_geometry_columns`, `gpkg_spatial_ref_sys`...), extension tables, R-tree shadow tables and
+tables no catalog registers. Without `--table` it lists every table of the schema, in its order,
+with its kind (`rowid`, `without rowid` or `virtual`) and declared columns; views, indexes and
+triggers are not tables. With `--table` it prints the table's rows in rowid order, a row at a
+time as they are read: the rowid, then a value for each column.
+
+Values keep their SQLite storage class, as SQLite's `SELECT *` gives them and `typeof()` reports
+them: NULL, 64-bit signed integers, reals, text and blobs, not converted to vector field types.
+Text output writes them as SQL literals (`NULL`, `42`, `1.0`, `'it''s'`, `X'00FF'`, an
+infinity as `9.0e+999`), a control character, line separator or bidirectional override in text as
+`char(N)` (`'a'||char(10)||'b'`) and in a table or column name as `\u{N}`, so that each row is one
+line and database content sends no terminal escapes. JSON output writes integers as JSON integers, reals as JSON numbers
+with a fraction or an exponent (an infinity as `{"real": "inf"}`), text as strings and blobs as
+`{"blob": "<hex>"}`. The integers are exact in the text; a parser that reads JSON numbers as
+doubles, such as JavaScript's `JSON.parse`, rounds those past 2^53 (the JavaScript binding gives
+them as `BigInt`). As SQLite reads them:
+
+- The `INTEGER PRIMARY KEY` column, which SQLite stores as NULL, holds the rowid.
+- A real stored as an integer in a column of REAL affinity reads as a real (`1.0`, not `1`).
+- A stored REAL NaN reads as NULL.
+- Text is decoded from the database's encoding (UTF-8, UTF-16le or UTF-16be, from the header);
+  text that is not valid in it is an error, not replaced.
+- A row stored before `ALTER TABLE ADD COLUMN` added columns gets their declared default,
+  converted to the column's affinity. A real default of a column of TEXT affinity, which SQLite
+  formats as text in its own way, is an error.
+
+Reads are bounded, each limit checked before the work or allocation it bounds, and going past one
+is an error naming it: `--max-schema-bytes` (the schema read at open, 16 MiB),
+`--max-record-bytes` (one stored row, checked before its overflow pages are read, 64 MiB),
+`--max-row-bytes` (what a decoded row allocates, 128 MiB), `--max-rows` (10,000,000) and
+`--max-total-bytes` (the stored bytes of the rows read, 1 GiB). `--limit N` prints the first `N`
+rows and stops without an error. Rows printed before an error stay printed, and the command then
+fails; with `--json` the output is closed with an `"error"` member naming it, so it still parses.
+
+`WITHOUT ROWID` tables, virtual tables (R-tree indexes among them) and tables with generated
+columns are listed, but their rows are refused: their records are not laid out as a rowid table's.
+A local file is read as one version of it: a pending write-ahead log is refused, as terrio's other
+GeoPackage readers refuse it, and so is a rollback journal with a valid header, which the vector
+reader instead rolls back in memory (only the journal's header is read, so a leftover journal with
+no pages to roll back is refused too; open the file with SQLite to clear it), and a change to the
+file while it is read (its length, modification or status-change time) fails the read. A file
+renamed over the path is never read in its place, but replacing the file can change the opened
+one's status-change time, which then fails the read too.
+Remote files (`https://`, `s3://`, `gs://`, `az://`) are read in place by range requests, and a
+response showing another `ETag` or `Last-Modified` than the open's fails the read (a server that
+sends neither, or leaves one out, is not checked); a remote `-wal` is not looked for. `/vsimem/` files are read as they are. The MCP `gpkg-tables` tool is read-only;
+MCP clips a tool's output at 100 KB, so pass `--limit` to read a large table's rows through it as
+whole JSON.
 
 ## convert
 

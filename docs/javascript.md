@@ -896,6 +896,25 @@ written and left unrelated. `models` is an object of `.ili` file names to `Uint8
 the columns. `ili2db` set to `true` writes the [layout of ili2gpkg](cli.md#the-layout-of-ili2gpkg). See
 [INTERLIS import](cli.md#interlis-import).
 
+### GeoPackage stored tables
+
+```javascript
+const db = new terrio.GpkgTables(gpkgBytes, { maxRows: 1_000_000 });
+console.log(db.encoding, db.tables().map((t) => [t.name, t.kind]));
+for (const { rowid, values } of Iterator.from(db.rows("gpkg_contents"))) {
+  console.log(rowid, values); // null, BigInt (integers), number (reals), string, Uint8Array
+}
+const fromPath = terrio.GpkgTables.openPath("/vsimem/data.gpkg");
+```
+
+`GpkgTables` reads the stored tables of a GeoPackage or any SQLite database apart from its
+vector layers, catalog and extension tables included. `tables()` returns `{name, kind, columns,
+rowidColumn, sql}` for each; `rows(table)` returns a `StoredRows` iterator that reads the table as
+it is iterated, `{rowid, values}` for each row with each value in its SQLite storage class: an
+integer is a `BigInt` and a real a number, so they stay apart. Options (`maxRows`,
+`maxRecordBytes`, `maxRowBytes`, `maxTotalBytes`, `maxSchemaBytes`) bound the reads; going past
+one throws. See [the policies and limits](cli.md#geopackage-stored-tables).
+
 ## GeoPackage validation
 
 ```javascript

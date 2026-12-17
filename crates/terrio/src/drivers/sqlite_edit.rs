@@ -1337,6 +1337,28 @@ pub(crate) fn has_hot_journal(path: &Path) -> Result<bool> {
     }
 }
 
+/// Whether a rollback journal with a valid header goes with the database file (beside the file a
+/// symbolic link points to, where SQLite writes it): one an interrupted transaction may have left,
+/// which SQLite would roll back before reading. Reads at most the journal's 28-byte header, so it
+/// is stricter than [`has_hot_journal`]: a journal with no checksum-valid pages, which SQLite
+/// deletes as cold, also counts. For readers that refuse rather than recover.
+#[cfg(feature = "sqlite")]
+pub(crate) fn has_journal_header(path: &Path) -> Result<bool> {
+    use std::io::Read;
+    let journal = with_suffix(&std::fs::canonicalize(path).unwrap_or_else(|_| path.into()), "-journal");
+    let metadata = match std::fs::symlink_metadata(&journal) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.file_type().is_file() {
+        return Err(Error::Unsupported(format!("{}: the rollback journal is not a regular file", journal.display())));
+    }
+    let mut header = Vec::with_capacity(28);
+    std::fs::File::open(&journal)?.take(28).read_to_end(&mut header)?;
+    Ok(header.len() == 28 && header[..8] == JOURNAL_MAGIC)
+}
+
 /// Opens a database as SQLite readers see it: mapped in place, or, when a hot journal goes with
 /// it, read with the journal's original pages put back (see [`read_consistent`]).
 pub(crate) fn open_consistent(path: &Path) -> Result<crate::drivers::sqlite::Db> {

@@ -788,6 +788,33 @@ errors, warnings and unsupported checks. It serializes validity/completeness as
 `valid`/`complete`. The `sqlite` feature is required. See the
 [supported checks and limitations](cli.md#geopackage-validation).
 
+## GeoPackage stored tables
+
+```rust,no_run
+use terrio::gpkg_tables::{GpkgTables, StoredTableLimits, StoredValue};
+let db = GpkgTables::open("data.gpkg", StoredTableLimits { max_rows: 1_000_000, ..Default::default() })?;
+for table in db.tables() {
+    println!("{} ({}): {} columns", table.name, table.kind.name(), table.columns.len());
+}
+let srs = db.table("gpkg_spatial_ref_sys").ok_or_else(|| terrio::Error::InvalidArgument("no SRS table".into()))?;
+let column = srs.columns.iter().position(|c| c.name.eq_ignore_ascii_case("srs_id")).unwrap_or(0);
+for row in db.rows(&srs.name)? {
+    let row = row?;
+    if let Some(StoredValue::Integer(srs_id)) = row.values.get(column) {
+        println!("{srs_id}");
+    }
+}
+# Ok::<(), terrio::Error>(())
+```
+
+`terrio::gpkg_tables` reads the stored tables of a GeoPackage or any SQLite database apart from
+its vector layers and SQL: every table of the schema, and each table's rows as an iterator that
+reads them as it goes, their values in SQLite's storage classes (`StoredValue`). `GpkgTables::open`
+takes a local, `/vsimem/` or remote path and `GpkgTables::from_bytes` an image in memory;
+`StoredRows::new` holds the database through an `Arc` for an iterator that owns it.
+`StoredTableLimits` bounds every read. The `sqlite` feature is required. See [the policies and
+limits](cli.md#geopackage-stored-tables).
+
 ## Features
 
 Every driver is on by default. A program that needs only part of terrio turns the default
