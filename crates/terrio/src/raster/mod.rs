@@ -536,6 +536,24 @@ pub struct Extent {
 }
 
 impl Extent {
+    /// Extent of a `width` x `height` grid from its geotransform: the min and
+    /// max over all four corners, so rotated grids are covered.
+    ///
+    /// Matches the corner coordinates of GDAL 3.13.3 `gdalinfo` for rotated grids.
+    pub fn from_geo_transform(gt: &[f64; 6], width: usize, height: usize) -> Self {
+        let (w, h) = (width as f64, height as f64);
+        let mut e = Self { x_min: f64::INFINITY, y_min: f64::INFINITY, x_max: f64::NEG_INFINITY, y_max: f64::NEG_INFINITY };
+        for (c, r) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+            let x = gt[0] + c * gt[1] + r * gt[2];
+            let y = gt[3] + c * gt[4] + r * gt[5];
+            e.x_min = e.x_min.min(x);
+            e.x_max = e.x_max.max(x);
+            e.y_min = e.y_min.min(y);
+            e.y_max = e.y_max.max(y);
+        }
+        e
+    }
+
     /// Compute the extent from origin + grid dimensions.
     pub fn from_origin(x_min: f64, y_min: f64, cols: usize, rows: usize, cell_size: f64) -> Self {
         Self { x_min, y_min, x_max: x_min + cols as f64 * cell_size, y_max: y_min + rows as f64 * cell_size }
@@ -1308,5 +1326,22 @@ impl Raster {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod extent_tests {
+    use super::Extent;
+
+    #[test]
+    fn extent_of_north_up_grid_is_its_corners() {
+        let e = Extent::from_geo_transform(&[100.0, 2.0, 0.0, 200.0, 0.0, -2.0], 10, 5);
+        assert_eq!((e.x_min, e.y_min, e.x_max, e.y_max), (100.0, 190.0, 120.0, 200.0));
+    }
+
+    #[test]
+    fn extent_of_rotated_grid_covers_all_four_corners() {
+        let e = Extent::from_geo_transform(&[100.0, 2.0, 1.0, 200.0, 1.0, -2.0], 10, 5);
+        assert_eq!((e.x_min, e.y_min, e.x_max, e.y_max), (100.0, 190.0, 125.0, 210.0));
     }
 }
