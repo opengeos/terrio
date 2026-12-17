@@ -197,6 +197,10 @@ cube.red.mean("time").compute()
   `open_stac(items, ["red", "swir16", "scl"])` has 10 m pixels, with the 20 m bands enlarged by
   `resampling`: one method (default `"nearest"`), or one per band, `"*"` being the others:
   `resampling={"scl": "nearest", "*": "bilinear"}` keeps the classes of `scl`.
+- `like=cube` takes the grid of a DataArray or Dataset: its CRS, pixels, extent and coordinates,
+  instead of `geometry`, `crs`, `dst_crs` and `resolution`. Two sensors then share a grid, each
+  with its own dates and bands: `landsat = open_stac(landsat_items, ["red"], like=sentinel2)`. The
+  grid can be in a CRS that no item is in.
 - `resolution` coarser than the items' pixels, such as `resolution=60` for Sentinel-2, reads much
   less: each file is resampled with `resampling` from its coarsest overview whose pixels are not
   larger than that (its full resolution when it has none, or for `"sum"`). A finer one
@@ -219,7 +223,7 @@ cube.red.mean("time").compute()
 | `xr.open_dataset(..., engine="terrio")`, `xr.open_dataarray` | rioxarray's backend options (`mask_and_scale=True` by default), `overview_level`, `open_kwargs`, `drop_variables` |
 | DataArray and Dataset `.terrio` | `crs`, `write_crs`, `set_crs`, `estimate_utm_crs`, `grid_mapping`, `write_grid_mapping`, `transform(recalc=)`, `write_transform`, `write_coordinate_system`, `bounds`, `transform_bounds`, `resolution`, `shape`, `width`, `height`, `count`, `x_dim`, `y_dim`, `set_spatial_dims`, `set_attrs`, `update_attrs`, `set_encoding`, `update_encoding`, `isel_window` (`pad`), `slice_xy`, `clip_box` (`crs`, `auto_expand`), `clip` (`crs`, `all_touched`, `drop`, `invert`, `from_disk`), `pad_box`, `reproject` (`dst_crs`, `resolution`, `shape`, `transform`, `resampling`, `nodata`, `chunks`), `reproject_match`, `interpolate_na` (with SciPy), `to_raster` (`driver`, `dtype`, `tags`, `windowed`, `recalc_transform`, `compute`, creation options); Datasets: `vars` |
 | DataArray `.terrio` only | `nodata`, `encoded_nodata`, `write_nodata` (`encoded`), `set_nodata`, `pad_xy`, `to_rasterio_dataset` |
-| `terrio.xarray` | `open_stac` (`assets`, `geometry`, `crs`, `dst_crs`, `resolution`, `resampling`, `merge_days`, `chunks`, `masked`, `mask_and_scale`), `merge_arrays`, `merge_datasets` (`bounds`, `res`, `nodata`, `method`, `crs`), `register_rio_accessor`, `set_options` (`export_grid_mapping`, `skip_missing_spatial_dims`), `crs_to_cf`, `exceptions` |
+| `terrio.xarray` | `open_stac` (`assets`, `geometry`, `crs`, `dst_crs`, `resolution`, `like`, `resampling`, `merge_days`, `chunks`, `masked`, `mask_and_scale`), `merge_arrays`, `merge_datasets` (`bounds`, `res`, `nodata`, `method`, `crs`), `register_rio_accessor`, `set_options` (`export_grid_mapping`, `skip_missing_spatial_dims`), `crs_to_cf`, `exceptions` |
 
 ## terrio operations
 
